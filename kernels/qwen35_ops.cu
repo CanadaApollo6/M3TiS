@@ -1,0 +1,760 @@
+// Clean-room M3TiS sm_86 CUDA kernels for Qwen3.5-MoE (Ornith-1.5 35B / 122B / 397B).
+// Implements exact upstream Apache-2.0 transformers Qwen3_5Moe equations:
+// - Zero-centered RMSNorm: rmsnorm(x, eps) * (1.0 + w)
+// - Gated RMSNorm (NO +1.0): bf16(rmsnorm(o, eps)) * w * silu(z)
+// - 4-tap causal depthwise Conv1D + SiLU with rolling [3, C] state & speculative commit
+// - Register-resident GatedDeltaNet recurrence (FP32 state [nh_v, 128, 128], zero-copy speculative verify)
+// - Full-attention Q/Gate split + Q/K zero-centered norm + partial RoPE (rotary_dim=64, theta=1e7) + BF16 KV cache
+// - Online-softmax causal GQA attention (single-pass & Split-KV FlashDecoding) + sigmoid output gate
+// - FP32 Softmax Top-K router + renormalize (E=256/512, K=8/10) + fused MoE shared-gate residual add
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+namespace m3tis_q35 {
+
+constexpr float INV_SQRT_128 = 0.08838834764831845f;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float softplus_f32(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+} // namespace m3tis_q35
+
+extern "C" {
+
+// 1. Zero-centered RMSNorm: out[r, i] = bf16(rmsnorm(x[r, i], eps) * (1.0 + w[i])).
+// in_f32: 0 = x is __nv_bfloat16, 1 = x is float.
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_rmsnorm(
+    const void* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    int32_t in_f32
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[8];
+
+    float sq = 0.0f;
+    if (in_f32) {
+        const float* xr = reinterpret_cast<const float*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            float v = xr[i];
+            sq = fmaf(v, v, sq);
+        }
+    } else {
+        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            float v = __bfloat162float(xr[i]);
+            sq = fmaf(v, v, sq);
+        }
+    }
+    sq = m3tis_q35::warp_sum(sq);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    float tot = 0.0f;
+    if (warp == 0) {
+        tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+
+    __nv_bfloat16* dst = out + (size_t)r * dim;
+    if (in_f32) {
+        const float* xr = reinterpret_cast<const float*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            float y = xr[i] * inv * (1.0f + __bfloat162float(w[i]));
+            dst[i] = __float2bfloat16_rn(y);
+        }
+    } else {
+        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            float y = __bfloat162float(xr[i]) * inv * (1.0f + __bfloat162float(w[i]));
+            dst[i] = __float2bfloat16_rn(y);
+        }
+    }
+}
+
+// 2. 4-tap causal depthwise Conv1D + SiLU with coalesced rolling state [3, C].
+// w: [C, 4] BF16 where w[c*4 + 3] is current token tap and w[c*4 + 0] is t-3 tap.
+// update_state: 1 = update conv_state in-place after `rows` tokens; 0 = read-only (speculative verify).
+// Launch: grid((C + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_conv1d_silu(
+    const __nv_bfloat16* __restrict__ qkv_raw, // [rows, C]
+    const __nv_bfloat16* __restrict__ w,       // [C, 4]
+    __nv_bfloat16* __restrict__ conv_state,    // [3, C]
+    __nv_bfloat16* __restrict__ out_qkv,       // [rows, C]
+    int32_t rows,
+    int32_t C,
+    int32_t update_state
+) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+
+    const float w0 = __bfloat162float(w[(size_t)c * 4 + 0]);
+    const float w1 = __bfloat162float(w[(size_t)c * 4 + 1]);
+    const float w2 = __bfloat162float(w[(size_t)c * 4 + 2]);
+    const float w3 = __bfloat162float(w[(size_t)c * 4 + 3]);
+
+    __nv_bfloat16 b0 = conv_state[(size_t)0 * C + c];
+    __nv_bfloat16 b1 = conv_state[(size_t)1 * C + c];
+    __nv_bfloat16 b2 = conv_state[(size_t)2 * C + c];
+    float s0 = __bfloat162float(b0);
+    float s1 = __bfloat162float(b1);
+    float s2 = __bfloat162float(b2);
+
+    for (int r = 0; r < rows; ++r) {
+        const __nv_bfloat16 bx = qkv_raw[(size_t)r * C + c];
+        const float x = __bfloat162float(bx);
+        const float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
+        out_qkv[(size_t)r * C + c] = __float2bfloat16_rn(m3tis_q35::silu_f32(acc));
+        b0 = b1;
+        b1 = b2;
+        b2 = bx;
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+    }
+    if (update_state) {
+        conv_state[(size_t)0 * C + c] = b0;
+        conv_state[(size_t)1 * C + c] = b1;
+        conv_state[(size_t)2 * C + c] = b2;
+    }
+}
+
+// 2b. Advance conv_state[3, C] by `commit_rows` tokens from saved pre-conv `qkv_raw[commit_rows, C]`.
+// Launch: grid((C + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_conv1d_commit(
+    const __nv_bfloat16* __restrict__ qkv_raw,
+    __nv_bfloat16* __restrict__ conv_state,
+    int32_t commit_rows,
+    int32_t C
+) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C || commit_rows <= 0) return;
+
+    __nv_bfloat16 n0, n1, n2;
+    if (commit_rows >= 3) {
+        n0 = qkv_raw[(size_t)(commit_rows - 3) * C + c];
+        n1 = qkv_raw[(size_t)(commit_rows - 2) * C + c];
+        n2 = qkv_raw[(size_t)(commit_rows - 1) * C + c];
+    } else if (commit_rows == 2) {
+        n0 = conv_state[(size_t)2 * C + c];
+        n1 = qkv_raw[(size_t)0 * C + c];
+        n2 = qkv_raw[(size_t)1 * C + c];
+    } else {
+        n0 = conv_state[(size_t)1 * C + c];
+        n1 = conv_state[(size_t)2 * C + c];
+        n2 = qkv_raw[(size_t)0 * C + c];
+    }
+    conv_state[(size_t)0 * C + c] = n0;
+    conv_state[(size_t)1 * C + c] = n1;
+    conv_state[(size_t)2 * C + c] = n2;
+}
+
+// 3. Register-resident GatedDeltaNet recurrence (key_head_dim = 128, val_head_dim = 128).
+// Reads S_in[nh_v, 128, 128] once into registers, steps `rows` tokens purely in registers+smem,
+// optionally writes out_f32[rows, nh_v, 128] (if non-null) and optionally writes S_out (if non-null).
+// Setting S_out = nullptr enables zero-copy, zero-extra-VRAM speculative verification!
+// Launch: grid(nh_v, 4, 1), block(32, 4, 1)  (4 CTAs per value head, 32 V-cols per CTA)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
+    const __nv_bfloat16* __restrict__ qkv_conv, // [rows, 2*nh_k*128 + nh_v*128]
+    const float* __restrict__ a_f32,            // [rows, nh_v]
+    const float* __restrict__ b_f32,            // [rows, nh_v]
+    const float* __restrict__ a_log,            // [nh_v] fp32
+    const float* __restrict__ dt_bias,          // [nh_v] fp32
+    const float* __restrict__ s_in,             // [nh_v, 128, 128] fp32
+    float* __restrict__ s_out,                  // nullable [nh_v, 128, 128] fp32 (may alias s_in)
+    float* __restrict__ out_f32,                // nullable [rows, nh_v, 128] fp32
+    int32_t rows,
+    int32_t nh_k,
+    int32_t nh_v
+) {
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y; // 0..3 -> 32 columns of V
+    const int tx = threadIdx.x;   // 0..31 -> local V column
+    const int ty = threadIdx.y;   // 0..3  -> 32 rows of K
+    const int tid = ty * 32 + tx; // 0..127
+    const int v0 = v_blk * 32;
+    const int v_col = v0 + tx;
+
+    const int groups = nh_v / nh_k;
+    const int hk = hv / groups;
+    const int key_dim = nh_k * 128;
+    const int C = 2 * key_dim + nh_v * 128;
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = s_in[s_base + (size_t)k_idx * 128 + v_col];
+    }
+
+    __shared__ float q_sh[128];
+    __shared__ float k_sh[128];
+    __shared__ float red[4][32];
+    __shared__ float scalars[2];
+
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+
+    for (int t = 0; t < rows; ++t) {
+        const size_t row_off = (size_t)t * C;
+        const float qv = __bfloat162float(qkv_conv[row_off + (size_t)hk * 128 + tid]);
+        const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+
+        const float q2 = m3tis_q35::warp_sum(qv * qv);
+        const float k2 = m3tis_q35::warp_sum(kv * kv);
+        if (tx == 0) {
+            red[ty][0] = q2;
+            red[ty][1] = k2;
+        }
+        if (tid == 0) {
+            const float a_val = a_f32[(size_t)t * nh_v + hv];
+            const float b_val = b_f32[(size_t)t * nh_v + hv];
+            const float g = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_b);
+            scalars[0] = expf(g);
+            scalars[1] = m3tis_q35::sigmoid_f32(b_val);
+        }
+        __syncthreads();
+
+        const float q_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f) * m3tis_q35::INV_SQRT_128;
+        const float k_norm = rsqrtf(red[0][1] + red[1][1] + red[2][1] + red[3][1] + 1e-6f);
+        q_sh[tid] = qv * q_norm;
+        k_sh[tid] = kv * k_norm;
+        __syncthreads();
+
+        const float decay = scalars[0];
+        const float beta = scalars[1];
+        float kv_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            s_reg[j] *= decay;
+            kv_part = fmaf(s_reg[j], k_sh[ty * 32 + j], kv_part);
+        }
+        red[ty][tx] = kv_part;
+        __syncthreads();
+
+        const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+        const float v_val = __bfloat162float(qkv_conv[row_off + (size_t)(2 * key_dim) + (size_t)hv * 128 + v_col]);
+        const float delta = (v_val - kv_mem) * beta;
+
+        float o_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int k_idx = ty * 32 + j;
+            s_reg[j] = fmaf(k_sh[k_idx], delta, s_reg[j]);
+            o_part = fmaf(s_reg[j], q_sh[k_idx], o_part);
+        }
+        red[ty][tx] = o_part;
+        __syncthreads();
+
+        if (ty == 0 && out_f32 != nullptr) {
+            out_f32[((size_t)t * nh_v + hv) * 128 + v_col] =
+                red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+        }
+        __syncthreads();
+    }
+
+    if (s_out != nullptr) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int k_idx = ty * 32 + j;
+            s_out[s_base + (size_t)k_idx * 128 + v_col] = s_reg[j];
+        }
+    }
+}
+
+// 4. Qwen3_5MoeRMSNormGated (NO +1.0!):
+// out[h, d] = bf16(bf16(rmsnorm(o[h, d], eps)) * w[d] * silu(z[h, d])).
+// Launch: grid(rows * nh_v, 1, 1), block(128, 1, 1)
+__global__ void m3tis_qwen35_rmsnorm_gated(
+    const float* __restrict__ o_f32,      // [rows * nh_v, 128]
+    const __nv_bfloat16* __restrict__ z,  // [rows * nh_v, 128]
+    const __nv_bfloat16* __restrict__ w,  // [128]
+    __nv_bfloat16* __restrict__ out_bf16, // [rows * nh_v, 128]
+    int32_t total_heads,
+    float eps
+) {
+    const int h = blockIdx.x;
+    if (h >= total_heads) return;
+    const int tid = threadIdx.x; // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[4];
+
+    const size_t idx = (size_t)h * 128 + tid;
+    const float ov = o_f32[idx];
+    const float sq = m3tis_q35::warp_sum(ov * ov);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    const float var = (smem[0] + smem[1] + smem[2] + smem[3]) * (1.0f / 128.0f);
+    const float inv = rsqrtf(var + eps);
+    const float normed = __bfloat162float(__float2bfloat16_rn(ov * inv));
+    const float wv = __bfloat162float(w[tid]);
+    const float zv = __bfloat162float(z[idx]);
+    const float y = (wv * normed) * m3tis_q35::silu_f32(zv);
+    out_bf16[idx] = __float2bfloat16_rn(y);
+}
+
+// 5. Fused Full-Attention Q/K zero-centered norm + partial RoPE (non-interleaved rotate_half) + BF16 KV cache write.
+// qg_raw: [rows, nh_q, 2 * head_dim] BF16 (first head_dim = Q, second head_dim = gate).
+// k_raw, v_raw: [rows, nh_kv, head_dim] BF16.
+// k_cache, v_cache: [max_seq, nh_kv, head_dim] BF16 (written at `(pos0 + r) % max_seq`).
+// Requires head_dim == 256, rotary_dim <= 256 (even).
+// Launch: grid(rows, nh_q + nh_kv, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_qkv_prep_rope_kv(
+    const __nv_bfloat16* __restrict__ qg_raw,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    __nv_bfloat16* __restrict__ q_out,   // [rows, nh_q, 256]
+    __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
+    __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t rotary_dim,
+    int32_t pos0,
+    int32_t max_seq,
+    float rope_theta,
+    float eps
+) {
+    const int r = blockIdx.x;
+    const int head_blk = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    if (r >= rows) return;
+
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    __shared__ float smem[8];
+    __shared__ float x_sh[256];
+
+    const bool is_q = head_blk < nh_q;
+    float xv;
+    const __nv_bfloat16* norm_w;
+    if (is_q) {
+        const size_t off = ((size_t)r * nh_q + head_blk) * 512 + d;
+        xv = __bfloat162float(qg_raw[off]);
+        norm_w = q_norm_w;
+    } else {
+        const int kh = head_blk - nh_q;
+        const size_t off = ((size_t)r * nh_kv + kh) * 256 + d;
+        xv = __bfloat162float(k_raw[off]);
+        norm_w = k_norm_w;
+    }
+
+    const float sq = m3tis_q35::warp_sum(xv * xv);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot * (1.0f / 256.0f) + eps);
+    }
+    __syncthreads();
+
+    const float normed = xv * smem[0] * (1.0f + __bfloat162float(norm_w[d]));
+    x_sh[d] = __bfloat162float(__float2bfloat16_rn(normed));
+    __syncthreads();
+
+    float out_v = x_sh[d];
+    const int half_rot = rotary_dim >> 1;
+    if (d < rotary_dim) {
+        const int pair_i = (d < half_rot) ? d : (d - half_rot);
+        const double inv_freq = 1.0 / pow((double)rope_theta, (double)(2 * pair_i) / (double)rotary_dim);
+        const double ang = (double)(pos0 + r) * inv_freq;
+        const float c = (float)cos(ang);
+        const float s = (float)sin(ang);
+        if (d < half_rot) {
+            out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
+        } else {
+            out_v = x_sh[d] * c + x_sh[d - half_rot] * s;
+        }
+    }
+
+    if (is_q) {
+        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = __float2bfloat16_rn(out_v);
+    } else {
+        const int kh = head_blk - nh_q;
+        const int pos = (pos0 + r) % max_seq;
+        const size_t dst_off = ((size_t)pos * nh_kv + kh) * 256 + d;
+        const size_t src_off = ((size_t)r * nh_kv + kh) * 256 + d;
+        k_cache[dst_off] = __float2bfloat16_rn(out_v);
+        v_cache[dst_off] = v_raw[src_off];
+    }
+}
+
+// 6a. Single-pass Online-Softmax Causal GQA Attention + Sigmoid Output Gate (head_dim = 256).
+// Reads gate directly from `qg_raw[r, h, 256..511]` — zero extra gate copy!
+// Launch: grid(rows, nh_q, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_gqa_attend_gated(
+    const __nv_bfloat16* __restrict__ q,       // [rows, nh_q, 256]
+    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, nh_q, 512] (second half = gate)
+    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
+    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
+    __nv_bfloat16* __restrict__ out_bf16,      // [rows, nh_q, 256]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t pos0,
+    int32_t max_seq,
+    float scale
+) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    if (r >= rows || h >= nh_q) return;
+
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    __shared__ float smem[8];
+
+    const int groups = nh_q / nh_kv;
+    const int kh = h / groups;
+    const float q_reg = __bfloat162float(q[((size_t)r * nh_q + h) * 256 + d]) * scale;
+
+    const int kv_len = pos0 + r + 1;
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc = 0.0f;
+
+    for (int t = 0; t < kv_len; ++t) {
+        const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d;
+        const float kv = __bfloat162float(k_cache[kv_off]);
+        const float prod = m3tis_q35::warp_sum(q_reg * kv);
+        if (lane == 0) smem[warp] = prod;
+        __syncthreads();
+        if (warp == 0) {
+            float s = (lane < 8) ? smem[lane] : 0.0f;
+            s = m3tis_q35::warp_sum(s);
+            if (lane == 0) smem[0] = s;
+        }
+        __syncthreads();
+        const float score = smem[0];
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = expf(m_val - m_new);
+        const float p = expf(score - m_new);
+        const float vv = __bfloat162float(v_cache[kv_off]);
+        l_val = l_val * alpha + p;
+        acc = fmaf(p, vv, acc * alpha);
+        m_val = m_new;
+    }
+
+    const float attn_v = (l_val > 0.0f) ? (acc / l_val) : 0.0f;
+    const float gate_v = __bfloat162float(qg_raw[((size_t)r * nh_q + h) * 512 + 256 + d]);
+    out_bf16[((size_t)r * nh_q + h) * 256 + d] = __float2bfloat16_rn(attn_v * m3tis_q35::sigmoid_f32(gate_v));
+}
+
+// 6b. Split-KV FlashDecoding Phase 1: each CTA handles a contiguous slice of `[0 .. pos0 + r + 1)`.
+// Launch: grid(splits, nh_q, rows), block(256, 1, 1)
+__global__ void m3tis_qwen35_gqa_split_part(
+    const __nv_bfloat16* __restrict__ q,       // [rows, nh_q, 256]
+    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
+    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
+    float* __restrict__ part_m,                // [rows, nh_q, splits]
+    float* __restrict__ part_l,                // [rows, nh_q, splits]
+    float* __restrict__ part_o,                // [rows, nh_q, splits, 256]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t splits,
+    int32_t pos0,
+    int32_t max_seq,
+    float scale
+) {
+    const int sp = blockIdx.x;
+    const int h = blockIdx.y;
+    const int r = blockIdx.z;
+    const int d = threadIdx.x;
+    if (r >= rows || h >= nh_q || sp >= splits) return;
+
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    __shared__ float smem[8];
+
+    const int kv_len = pos0 + r + 1;
+    const int chunk = (kv_len + splits - 1) / splits;
+    const int t0 = sp * chunk;
+    const int t1 = (t0 + chunk < kv_len) ? (t0 + chunk) : kv_len;
+
+    const size_t slot = ((size_t)r * nh_q + h) * splits + sp;
+    if (t0 >= t1) {
+        if (d == 0) {
+            part_m[slot] = -1e30f;
+            part_l[slot] = 0.0f;
+        }
+        part_o[slot * 256 + d] = 0.0f;
+        return;
+    }
+
+    const int groups = nh_q / nh_kv;
+    const int kh = h / groups;
+    const float q_reg = __bfloat162float(q[((size_t)r * nh_q + h) * 256 + d]) * scale;
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc = 0.0f;
+    for (int t = t0; t < t1; ++t) {
+        const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d;
+        const float kv = __bfloat162float(k_cache[kv_off]);
+        const float prod = m3tis_q35::warp_sum(q_reg * kv);
+        if (lane == 0) smem[warp] = prod;
+        __syncthreads();
+        if (warp == 0) {
+            float s = (lane < 8) ? smem[lane] : 0.0f;
+            s = m3tis_q35::warp_sum(s);
+            if (lane == 0) smem[0] = s;
+        }
+        __syncthreads();
+        const float score = smem[0];
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = expf(m_val - m_new);
+        const float p = expf(score - m_new);
+        const float vv = __bfloat162float(v_cache[kv_off]);
+        l_val = l_val * alpha + p;
+        acc = fmaf(p, vv, acc * alpha);
+        m_val = m_new;
+    }
+
+    if (d == 0) {
+        part_m[slot] = m_val;
+        part_l[slot] = l_val;
+    }
+    part_o[slot * 256 + d] = acc;
+}
+
+// 6c. Split-KV FlashDecoding Phase 2: log-sum-exp combine + sigmoid output gate -> BF16.
+// Launch: grid(rows, nh_q, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_gqa_split_reduce_gated(
+    const float* __restrict__ part_m,         // [rows, nh_q, splits]
+    const float* __restrict__ part_l,         // [rows, nh_q, splits]
+    const float* __restrict__ part_o,         // [rows, nh_q, splits, 256]
+    const __nv_bfloat16* __restrict__ qg_raw, // [rows, nh_q, 512]
+    __nv_bfloat16* __restrict__ out_bf16,     // [rows, nh_q, 256]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t splits
+) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    if (r >= rows || h >= nh_q) return;
+
+    const size_t base = ((size_t)r * nh_q + h) * splits;
+    float m_max = -1e30f;
+    for (int s = 0; s < splits; ++s) {
+        if (part_l[base + s] > 0.0f) {
+            m_max = fmaxf(m_max, part_m[base + s]);
+        }
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float ls = part_l[base + s];
+        if (ls > 0.0f) {
+            const float w = expf(part_m[base + s] - m_max);
+            l_tot = fmaf(w, ls, l_tot);
+            o_tot = fmaf(w, part_o[(base + s) * 256 + d], o_tot);
+        }
+    }
+    const float attn_v = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+    const float gate_v = __bfloat162float(qg_raw[((size_t)r * nh_q + h) * 512 + 256 + d]);
+    out_bf16[((size_t)r * nh_q + h) * 256 + d] = __float2bfloat16_rn(attn_v * m3tis_q35::sigmoid_f32(gate_v));
+}
+
+// 7. FP32 Softmax + Top-K + Renormalize Router (supports E <= 1024, e.g. 256 for 35B/122B, 512 for 397B).
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_softmax_topk(
+    const float* __restrict__ logits, // [rows, E]
+    int32_t* __restrict__ out_picks,  // [rows, top_k]
+    float* __restrict__ out_wts,      // [rows, top_k]
+    int32_t rows,
+    int32_t E,
+    int32_t top_k
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float probs[1024];
+    __shared__ float smem_v[8];
+    __shared__ int32_t smem_i[8];
+
+    const float* lr = logits + (size_t)r * E;
+    float local_max = -1e30f;
+    for (int e = tid; e < E; e += 256) {
+        local_max = fmaxf(local_max, lr[e]);
+    }
+    local_max = m3tis_q35::warp_max(local_max);
+    if (lane == 0) smem_v[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? smem_v[lane] : -1e30f;
+        m = m3tis_q35::warp_max(m);
+        if (lane == 0) smem_v[0] = m;
+    }
+    __syncthreads();
+    const float max_v = smem_v[0];
+
+    float local_sum = 0.0f;
+    for (int e = tid; e < E; e += 256) {
+        const float p = expf(lr[e] - max_v);
+        probs[e] = p;
+        local_sum += p;
+    }
+    local_sum = m3tis_q35::warp_sum(local_sum);
+    if (lane == 0) smem_v[warp] = local_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? smem_v[lane] : 0.0f;
+        s = m3tis_q35::warp_sum(s);
+        if (lane == 0) smem_v[0] = 1.0f / fmaxf(s, 1e-30f);
+    }
+    __syncthreads();
+    const float inv_sum = smem_v[0];
+    for (int e = tid; e < E; e += 256) {
+        probs[e] *= inv_sum;
+    }
+    __syncthreads();
+
+    __shared__ int32_t chosen_idx[32];
+    __shared__ float chosen_val[32];
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1.0f;
+        int32_t best_i = -1;
+        for (int e = tid; e < E; e += 256) {
+            const float v = probs[e];
+            if (v > best_v || (v == best_v && (best_i < 0 || e < best_i))) {
+                best_v = v;
+                best_i = e;
+            }
+        }
+        // Warp argmax reduction
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            smem_v[warp] = best_v;
+            smem_i[warp] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = -1.0f;
+            int32_t gi = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (smem_v[w] > gv || (smem_v[w] == gv && smem_i[w] < gi)) {
+                    gv = smem_v[w];
+                    gi = smem_i[w];
+                }
+            }
+            chosen_idx[k] = gi;
+            chosen_val[k] = gv;
+            probs[gi] = -2.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        for (int k = 0; k < top_k; ++k) w_sum += chosen_val[k];
+        const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        for (int k = 0; k < top_k; ++k) {
+            out_picks[(size_t)r * top_k + k] = chosen_idx[k];
+            out_wts[(size_t)r * top_k + k] = chosen_val[k] * inv_w;
+        }
+    }
+}
+
+// 8. Fused MoE residual add: x_f32[r, d] += routed_f32[r, d] + sigmoid(gate_logit[r]) * shared_f32[r, d].
+// Launch: grid((rows * D + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_moe_residual_add(
+    float* __restrict__ x_f32,
+    const float* __restrict__ routed_f32,
+    const float* __restrict__ shared_f32,
+    const float* __restrict__ shared_gate_logit, // [rows]
+    int32_t rows,
+    int32_t D
+) {
+    const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    const size_t total = (size_t)rows * (size_t)D;
+    if (idx >= total) return;
+    const int r = (int)(idx / D);
+    const float g = m3tis_q35::sigmoid_f32(shared_gate_logit[r]);
+    x_f32[idx] += routed_f32[idx] + g * shared_f32[idx];
+}
+
+// 9. Simple elementwise residual add & f32 <-> bf16 conversions.
+__global__ void m3tis_qwen35_residual_add_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int64_t n
+) {
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+__global__ void m3tis_qwen35_f32_to_bf16(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int64_t n
+) {
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+__global__ void m3tis_qwen35_bf16_to_f32(
+    const __nv_bfloat16* __restrict__ src,
+    float* __restrict__ dst,
+    int64_t n
+) {
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] = __bfloat162float(src[i]);
+}
+
+} // extern "C"

@@ -113,6 +113,37 @@ impl LinearKernels {
         Ok(Q4Weight { qdata, scales, n, k })
     }
 
+    /// Pack a chunk of BF16 rows `[n_chunk, K]` (`K % 64 == 0`) directly into pre-allocated `qdata` / `scales` slices.
+    pub fn pack_bf16_to_q4_into(
+        &self,
+        stream: &Stream,
+        mut d_bf16: CuDevicePtr,
+        mut qdata_dst: CuDevicePtr,
+        mut scales_dst: CuDevicePtr,
+        n_chunk: usize,
+        k: usize,
+    ) -> Result<()> {
+        assert!(n_chunk > 0 && k > 0 && k % 64 == 0);
+        let mut n_i = n_chunk as i32;
+        let mut k_i = k as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut d_bf16 as *mut _ as *mut c_void,
+            &mut qdata_dst as *mut _ as *mut c_void,
+            &mut scales_dst as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.pack_bf16_to_q4.launch(
+                (n_chunk as u32, (k / 64) as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     /// Compute `Y[rows, N] = X[rows, K] @ W_q4[N, K]^T` into BF16 or FP32 output with arbitrary row strides.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_q4(

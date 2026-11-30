@@ -1,0 +1,996 @@
+//! Clean-room Rust host wrappers and GPU unit tests for Qwen3.5-MoE CUDA kernels (`qwen35_ops.cu`).
+
+use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+const QWEN35_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen35_ops.cubin"));
+
+pub struct Qwen35Ops {
+    _module: CudaModule,
+    rmsnorm: CudaFunction,
+    conv1d_silu: CudaFunction,
+    conv1d_commit: CudaFunction,
+    gdn_step: CudaFunction,
+    rmsnorm_gated: CudaFunction,
+    qkv_prep_rope_kv: CudaFunction,
+    gqa_attend_gated: CudaFunction,
+    gqa_split_part: CudaFunction,
+    gqa_split_reduce_gated: CudaFunction,
+    softmax_topk: CudaFunction,
+    moe_residual_add: CudaFunction,
+    residual_add_f32: CudaFunction,
+    f32_to_bf16: CudaFunction,
+    bf16_to_f32: CudaFunction,
+}
+
+impl Qwen35Ops {
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let module = ctx.load_module(QWEN35_OPS_CUBIN)?;
+        Ok(Self {
+            rmsnorm: module.function("m3tis_qwen35_rmsnorm")?,
+            conv1d_silu: module.function("m3tis_qwen35_conv1d_silu")?,
+            conv1d_commit: module.function("m3tis_qwen35_conv1d_commit")?,
+            gdn_step: module.function("m3tis_qwen35_gdn_step")?,
+            rmsnorm_gated: module.function("m3tis_qwen35_rmsnorm_gated")?,
+            qkv_prep_rope_kv: module.function("m3tis_qwen35_qkv_prep_rope_kv")?,
+            gqa_attend_gated: module.function("m3tis_qwen35_gqa_attend_gated")?,
+            gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
+            gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
+            softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
+            moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
+            residual_add_f32: module.function("m3tis_qwen35_residual_add_f32")?,
+            f32_to_bf16: module.function("m3tis_qwen35_f32_to_bf16")?,
+            bf16_to_f32: module.function("m3tis_qwen35_bf16_to_f32")?,
+            _module: module,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm(
+        &self,
+        stream: &Stream,
+        mut x_ptr: CuDevicePtr,
+        mut w_bf16: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        mut eps: f32,
+        in_f32: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut f_i: i32 = if in_f32 { 1 } else { 0 };
+        let mut args: [*mut c_void; 7] = [
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut w_bf16 as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut f_i as *mut _ as *mut c_void,
+        ];
+        unsafe { self.rmsnorm.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_silu(
+        &self,
+        stream: &Stream,
+        mut qkv_raw: CuDevicePtr,
+        mut w_bf16: CuDevicePtr,
+        mut conv_state: CuDevicePtr,
+        mut out_qkv: CuDevicePtr,
+        rows: usize,
+        channels: usize,
+        update_state: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut c_i = channels as i32;
+        let mut u_i: i32 = if update_state { 1 } else { 0 };
+        let mut args: [*mut c_void; 7] = [
+            &mut qkv_raw as *mut _ as *mut c_void,
+            &mut w_bf16 as *mut _ as *mut c_void,
+            &mut conv_state as *mut _ as *mut c_void,
+            &mut out_qkv as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut u_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((channels + 255) / 256) as u32;
+        unsafe { self.conv1d_silu.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn conv1d_commit(
+        &self,
+        stream: &Stream,
+        mut qkv_raw: CuDevicePtr,
+        mut conv_state: CuDevicePtr,
+        commit_rows: usize,
+        channels: usize,
+    ) -> Result<()> {
+        if commit_rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = commit_rows as i32;
+        let mut c_i = channels as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut qkv_raw as *mut _ as *mut c_void,
+            &mut conv_state as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((channels + 255) / 256) as u32;
+        unsafe { self.conv1d_commit.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step(
+        &self,
+        stream: &Stream,
+        mut qkv_conv: CuDevicePtr,
+        mut a_f32: CuDevicePtr,
+        mut b_f32: CuDevicePtr,
+        mut a_log: CuDevicePtr,
+        mut dt_bias: CuDevicePtr,
+        mut s_in: CuDevicePtr,
+        mut s_out: CuDevicePtr,
+        mut out_f32: CuDevicePtr,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(nh_v % nh_k == 0);
+        let mut r_i = rows as i32;
+        let mut nk_i = nh_k as i32;
+        let mut nv_i = nh_v as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut qkv_conv as *mut _ as *mut c_void,
+            &mut a_f32 as *mut _ as *mut c_void,
+            &mut b_f32 as *mut _ as *mut c_void,
+            &mut a_log as *mut _ as *mut c_void,
+            &mut dt_bias as *mut _ as *mut c_void,
+            &mut s_in as *mut _ as *mut c_void,
+            &mut s_out as *mut _ as *mut c_void,
+            &mut out_f32 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gdn_step
+                .launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn rmsnorm_gated(
+        &self,
+        stream: &Stream,
+        mut o_f32: CuDevicePtr,
+        mut z_bf16: CuDevicePtr,
+        mut w_bf16: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        total_heads: usize,
+        mut eps: f32,
+    ) -> Result<()> {
+        if total_heads == 0 {
+            return Ok(());
+        }
+        let mut h_i = total_heads as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut o_f32 as *mut _ as *mut c_void,
+            &mut z_bf16 as *mut _ as *mut c_void,
+            &mut w_bf16 as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rmsnorm_gated
+                .launch((total_heads as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv(
+        &self,
+        stream: &Stream,
+        mut qg_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_norm_w: CuDevicePtr,
+        mut k_norm_w: CuDevicePtr,
+        mut q_out: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut rope_theta: f32,
+        mut eps: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        let mut args: [*mut c_void; 16] = [
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut q_norm_w as *mut _ as *mut c_void,
+            &mut k_norm_w as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut rd_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_rope_kv.launch(
+                (rows as u32, (nh_q + nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attend_gated(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut qg_raw: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gqa_attend_gated
+                .launch((rows as u32, nh_q as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attend_split_gated(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut qg_raw: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if splits <= 1 {
+            return self.gqa_attend_gated(
+                stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale,
+            );
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut sp_i = splits as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        {
+            let mut args: [*mut c_void; 13] = [
+                &mut q as *mut _ as *mut c_void,
+                &mut k_cache as *mut _ as *mut c_void,
+                &mut v_cache as *mut _ as *mut c_void,
+                &mut part_m as *mut _ as *mut c_void,
+                &mut part_l as *mut _ as *mut c_void,
+                &mut part_o as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut nq_i as *mut _ as *mut c_void,
+                &mut nkv_i as *mut _ as *mut c_void,
+                &mut sp_i as *mut _ as *mut c_void,
+                &mut p0_i as *mut _ as *mut c_void,
+                &mut ms_i as *mut _ as *mut c_void,
+                &mut scale as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.gqa_split_part.launch(
+                    (splits as u32, nh_q as u32, rows as u32),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+        {
+            let mut args: [*mut c_void; 8] = [
+                &mut part_m as *mut _ as *mut c_void,
+                &mut part_l as *mut _ as *mut c_void,
+                &mut part_o as *mut _ as *mut c_void,
+                &mut qg_raw as *mut _ as *mut c_void,
+                &mut out_bf16 as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut nq_i as *mut _ as *mut c_void,
+                &mut sp_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.gqa_split_reduce_gated.launch(
+                    (rows as u32, nh_q as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn softmax_topk(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut out_picks: CuDevicePtr,
+        mut out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(experts <= 1024 && top_k <= 32);
+        let mut r_i = rows as i32;
+        let mut e_i = experts as i32;
+        let mut k_i = top_k as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut out_picks as *mut _ as *mut c_void,
+            &mut out_wts as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut e_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+        ];
+        unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_residual_add(
+        &self,
+        stream: &Stream,
+        mut x_f32: CuDevicePtr,
+        mut routed_f32: CuDevicePtr,
+        mut shared_f32: CuDevicePtr,
+        mut shared_gate_logit: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let total = rows * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut x_f32 as *mut _ as *mut c_void,
+            &mut routed_f32 as *mut _ as *mut c_void,
+            &mut shared_f32 as *mut _ as *mut c_void,
+            &mut shared_gate_logit as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((total + 255) / 256) as u32;
+        unsafe { self.moe_residual_add.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn residual_add_f32(
+        &self,
+        stream: &Stream,
+        mut dst: CuDevicePtr,
+        mut src: CuDevicePtr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_i = n as i64;
+        let mut args: [*mut c_void; 3] = [
+            &mut dst as *mut _ as *mut c_void,
+            &mut src as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((n + 255) / 256) as u32;
+        unsafe { self.residual_add_f32.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn f32_to_bf16(
+        &self,
+        stream: &Stream,
+        mut src: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_i = n as i64;
+        let mut args: [*mut c_void; 3] = [
+            &mut src as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((n + 255) / 256) as u32;
+        unsafe { self.f32_to_bf16.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn bf16_to_f32(
+        &self,
+        stream: &Stream,
+        mut src: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_i = n as i64;
+        let mut args: [*mut c_void; 3] = [
+            &mut src as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((n + 255) / 256) as u32;
+        unsafe { self.bf16_to_f32.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m3tis_format::exl3_ref::f32_to_bf16;
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    fn lcg(s: &mut u64) -> f32 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((*s >> 40) as f32) / ((1u32 << 24) as f32);
+        u * 2.0 - 1.0
+    }
+
+    #[test]
+    fn gpu_qwen35_rmsnorm_and_gated_norm_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 12345u64;
+
+        // 1. Zero-centered RMSNorm (1.0 + w)
+        let rows = 3usize;
+        let dim = 2048usize;
+        let x_f32: Vec<f32> = (0..rows * dim).map(|_| lcg(&mut seed)).collect();
+        let w_bf16: Vec<u16> = (0..dim).map(|_| f32_to_bf16(lcg(&mut seed) * 0.3)).collect();
+        let d_x = ctx.alloc_device(x_f32.len() * 4).unwrap();
+        let d_w = ctx.alloc_device(w_bf16.len() * 2).unwrap();
+        let d_out = ctx.alloc_device(rows * dim * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_x.ptr(), x_f32.as_ptr() as *const u8, x_f32.len() * 4).unwrap();
+            stream.htod_async(d_w.ptr(), w_bf16.as_ptr() as *const u8, w_bf16.len() * 2).unwrap();
+        }
+        ops.rmsnorm(&stream, d_x.ptr(), d_w.ptr(), d_out.ptr(), rows, dim, 1e-6, true).unwrap();
+        let mut gpu_bf16 = vec![0u16; rows * dim];
+        unsafe {
+            stream.dtoh_async(gpu_bf16.as_mut_ptr() as *mut u8, d_out.ptr(), gpu_bf16.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let gpu_f32: Vec<f32> = gpu_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
+
+        let mut ref_f32 = vec![0.0f32; rows * dim];
+        for r in 0..rows {
+            let ms: f64 = x_f32[r * dim..(r + 1) * dim].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / dim as f64;
+            let inv = 1.0 / (ms + 1e-6).sqrt();
+            for i in 0..dim {
+                let y = (x_f32[r * dim + i] as f64) * inv * (1.0 + bf16_to_f32(w_bf16[i]) as f64);
+                ref_f32[r * dim + i] = bf16_to_f32(f32_to_bf16(y as f32));
+            }
+        }
+        let cos = cos_sim(&gpu_f32, &ref_f32);
+        assert!(cos > 0.999999, "zero-centered rmsnorm cos={cos}");
+
+        // 2. RMSNormGated (NO +1.0! Use weights around 0.25 so +1.0 bug would catastrophically fail)
+        let heads = 64usize;
+        let o_f32: Vec<f32> = (0..heads * 128).map(|_| lcg(&mut seed)).collect();
+        let z_bf16: Vec<u16> = (0..heads * 128).map(|_| f32_to_bf16(lcg(&mut seed) * 2.0)).collect();
+        let wg_bf16: Vec<u16> = (0..128).map(|_| f32_to_bf16(0.25 + lcg(&mut seed) * 0.1)).collect();
+        let d_o = ctx.alloc_device(o_f32.len() * 4).unwrap();
+        let d_z = ctx.alloc_device(z_bf16.len() * 2).unwrap();
+        let d_wg = ctx.alloc_device(wg_bf16.len() * 2).unwrap();
+        let d_og = ctx.alloc_device(heads * 128 * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_o.ptr(), o_f32.as_ptr() as *const u8, o_f32.len() * 4).unwrap();
+            stream.htod_async(d_z.ptr(), z_bf16.as_ptr() as *const u8, z_bf16.len() * 2).unwrap();
+            stream.htod_async(d_wg.ptr(), wg_bf16.as_ptr() as *const u8, wg_bf16.len() * 2).unwrap();
+        }
+        ops.rmsnorm_gated(&stream, d_o.ptr(), d_z.ptr(), d_wg.ptr(), d_og.ptr(), heads, 1e-6).unwrap();
+        let mut gpu_g_bf16 = vec![0u16; heads * 128];
+        unsafe {
+            stream.dtoh_async(gpu_g_bf16.as_mut_ptr() as *mut u8, d_og.ptr(), gpu_g_bf16.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let gpu_g: Vec<f32> = gpu_g_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
+        let mut ref_g = vec![0.0f32; heads * 128];
+        for h in 0..heads {
+            let ms: f64 = o_f32[h * 128..(h + 1) * 128].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 128.0;
+            let inv = 1.0 / (ms + 1e-6).sqrt();
+            for d in 0..128 {
+                let n = bf16_to_f32(f32_to_bf16(((o_f32[h * 128 + d] as f64) * inv) as f32)) as f64;
+                let zv = bf16_to_f32(z_bf16[h * 128 + d]) as f64;
+                let silu = zv / (1.0 + (-zv).exp());
+                let y = n * (bf16_to_f32(wg_bf16[d]) as f64) * silu;
+                ref_g[h * 128 + d] = bf16_to_f32(f32_to_bf16(y as f32));
+            }
+        }
+        let cos_g = cos_sim(&gpu_g, &ref_g);
+        assert!(cos_g > 0.999995, "rmsnorm_gated cos={cos_g}");
+        println!("[RTX 3090 Qwen3.5 Norms] zero-centered cos={cos:.8} gated(no+1) cos={cos_g:.8}");
+    }
+
+    #[test]
+    fn gpu_qwen35_conv1d_and_gdn_prefill_verify_commit_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 777u64;
+
+        // Test BOTH 35B (nh_k=16, nh_v=32) and 122B/397B (nh_k=16, nh_v=64)
+        for (nh_k, nh_v) in [(16usize, 32usize), (16usize, 64usize)] {
+            let key_dim = nh_k * 128;
+            let val_dim = nh_v * 128;
+            let c_dim = 2 * key_dim + val_dim;
+            let t_prefill = 5usize;
+            let t_verify = 6usize;
+            let t_accept = 3usize;
+            let t_total = t_prefill + t_verify;
+
+            let qkv_raw: Vec<u16> = (0..t_total * c_dim).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+            let conv_w: Vec<u16> = (0..c_dim * 4).map(|_| f32_to_bf16(lcg(&mut seed) * 0.4)).collect();
+            let a_f32: Vec<f32> = (0..t_total * nh_v).map(|_| lcg(&mut seed) * 0.5).collect();
+            let b_f32: Vec<f32> = (0..t_total * nh_v).map(|_| lcg(&mut seed) * 1.5).collect();
+            let a_log: Vec<f32> = (0..nh_v).map(|_| lcg(&mut seed) * 0.5 - 1.0).collect();
+            let dt_bias: Vec<f32> = (0..nh_v).map(|_| lcg(&mut seed) * 0.2).collect();
+
+            // Clean-room CPU FP64 oracle for all t_total steps
+            let mut conv_st_ref = vec![0.0f64; 3 * c_dim];
+            let mut qkv_conv_ref = vec![0.0f32; t_total * c_dim];
+            for t in 0..t_total {
+                for c in 0..c_dim {
+                    let x = bf16_to_f32(qkv_raw[t * c_dim + c]) as f64;
+                    let acc = (bf16_to_f32(conv_w[c * 4]) as f64) * conv_st_ref[c]
+                        + (bf16_to_f32(conv_w[c * 4 + 1]) as f64) * conv_st_ref[c_dim + c]
+                        + (bf16_to_f32(conv_w[c * 4 + 2]) as f64) * conv_st_ref[2 * c_dim + c]
+                        + (bf16_to_f32(conv_w[c * 4 + 3]) as f64) * x;
+                    let silu = acc / (1.0 + (-acc).exp());
+                    qkv_conv_ref[t * c_dim + c] = bf16_to_f32(f32_to_bf16(silu as f32));
+                    conv_st_ref[c] = conv_st_ref[c_dim + c];
+                    conv_st_ref[c_dim + c] = conv_st_ref[2 * c_dim + c];
+                    conv_st_ref[2 * c_dim + c] = x;
+                }
+            }
+
+            let mut s_ref = vec![0.0f64; nh_v * 128 * 128];
+            let mut s_ref_after_accept = vec![0.0f64; nh_v * 128 * 128];
+            let mut out_ref = vec![0.0f32; t_total * val_dim];
+            let groups = nh_v / nh_k;
+            for t in 0..t_total {
+                for hv in 0..nh_v {
+                    let hk = hv / groups;
+                    let mut q = [0.0f64; 128];
+                    let mut k = [0.0f64; 128];
+                    let mut v = [0.0f64; 128];
+                    let mut q2 = 0.0f64;
+                    let mut k2 = 0.0f64;
+                    for i in 0..128 {
+                        q[i] = qkv_conv_ref[t * c_dim + hk * 128 + i] as f64;
+                        k[i] = qkv_conv_ref[t * c_dim + key_dim + hk * 128 + i] as f64;
+                        v[i] = qkv_conv_ref[t * c_dim + 2 * key_dim + hv * 128 + i] as f64;
+                        q2 += q[i] * q[i];
+                        k2 += k[i] * k[i];
+                    }
+                    let q_inv = (1.0 / (q2 + 1e-6).sqrt()) / (128.0f64).sqrt();
+                    let k_inv = 1.0 / (k2 + 1e-6).sqrt();
+                    for i in 0..128 {
+                        q[i] *= q_inv;
+                        k[i] *= k_inv;
+                    }
+                    let ap = (a_f32[t * nh_v + hv] as f64) + (dt_bias[hv] as f64);
+                    let sp = if ap > 20.0 { ap } else { (1.0 + ap.exp()).ln() };
+                    let decay = (-(a_log[hv] as f64).exp() * sp).exp();
+                    let beta = 1.0 / (1.0 + (-(b_f32[t * nh_v + hv] as f64)).exp());
+
+                    let base = hv * 128 * 128;
+                    for j in 0..128 * 128 {
+                        s_ref[base + j] *= decay;
+                    }
+                    let mut kv_mem = [0.0f64; 128];
+                    for ki in 0..128 {
+                        for vi in 0..128 {
+                            kv_mem[vi] += s_ref[base + ki * 128 + vi] * k[ki];
+                        }
+                    }
+                    let mut delta = [0.0f64; 128];
+                    for vi in 0..128 {
+                        delta[vi] = (v[vi] - kv_mem[vi]) * beta;
+                    }
+                    for ki in 0..128 {
+                        for vi in 0..128 {
+                            s_ref[base + ki * 128 + vi] += k[ki] * delta[vi];
+                        }
+                    }
+                    for vi in 0..128 {
+                        let mut o = 0.0f64;
+                        for ki in 0..128 {
+                            o += s_ref[base + ki * 128 + vi] * q[ki];
+                        }
+                        out_ref[t * val_dim + hv * 128 + vi] = o as f32;
+                    }
+                }
+                if t == t_prefill + t_accept - 1 {
+                    s_ref_after_accept.copy_from_slice(&s_ref);
+                }
+            }
+
+            // Upload to GPU and run: (A) prefill t_prefill, (B) read-only verify t_verify, (C) commit t_accept!
+            let d_raw = ctx.alloc_device(qkv_raw.len() * 2).unwrap();
+            let d_cw = ctx.alloc_device(conv_w.len() * 2).unwrap();
+            let d_cst = ctx.alloc_device(3 * c_dim * 2).unwrap();
+            let d_conv_out = ctx.alloc_device(t_total * c_dim * 2).unwrap();
+            let d_a = ctx.alloc_device(a_f32.len() * 4).unwrap();
+            let d_b = ctx.alloc_device(b_f32.len() * 4).unwrap();
+            let d_alog = ctx.alloc_device(a_log.len() * 4).unwrap();
+            let d_dtb = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+            let d_s = ctx.alloc_device(nh_v * 128 * 128 * 4).unwrap();
+            let d_out = ctx.alloc_device(t_total * val_dim * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_raw.ptr(), qkv_raw.as_ptr() as *const u8, qkv_raw.len() * 2).unwrap();
+                stream.htod_async(d_cw.ptr(), conv_w.as_ptr() as *const u8, conv_w.len() * 2).unwrap();
+                stream.htod_async(d_a.ptr(), a_f32.as_ptr() as *const u8, a_f32.len() * 4).unwrap();
+                stream.htod_async(d_b.ptr(), b_f32.as_ptr() as *const u8, b_f32.len() * 4).unwrap();
+                stream.htod_async(d_alog.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+                stream.htod_async(d_dtb.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+            }
+            stream.memset_d32_async(d_cst.ptr(), 0, (3 * c_dim * 2) / 4).unwrap();
+            stream.memset_d32_async(d_s.ptr(), 0, nh_v * 128 * 128).unwrap();
+
+            // (A) Prefill t_prefill tokens (mutates conv_state & S in place)
+            ops.conv1d_silu(&stream, d_raw.ptr(), d_cw.ptr(), d_cst.ptr(), d_conv_out.ptr(), t_prefill, c_dim, true)
+                .unwrap();
+            ops.gdn_step(
+                &stream,
+                d_conv_out.ptr(),
+                d_a.ptr(),
+                d_b.ptr(),
+                d_alog.ptr(),
+                d_dtb.ptr(),
+                d_s.ptr(),
+                d_s.ptr(),
+                d_out.ptr(),
+                t_prefill,
+                nh_k,
+                nh_v,
+            )
+            .unwrap();
+
+            // (B) Speculative verify t_verify tokens (READ-ONLY: update_state=false, s_out=0!)
+            let raw_ver_ptr = d_raw.at(t_prefill * c_dim * 2);
+            let conv_ver_ptr = d_conv_out.at(t_prefill * c_dim * 2);
+            let a_ver_ptr = d_a.at(t_prefill * nh_v * 4);
+            let b_ver_ptr = d_b.at(t_prefill * nh_v * 4);
+            let out_ver_ptr = d_out.at(t_prefill * val_dim * 4);
+            ops.conv1d_silu(&stream, raw_ver_ptr, d_cw.ptr(), d_cst.ptr(), conv_ver_ptr, t_verify, c_dim, false)
+                .unwrap();
+            ops.gdn_step(
+                &stream,
+                conv_ver_ptr,
+                a_ver_ptr,
+                b_ver_ptr,
+                d_alog.ptr(),
+                d_dtb.ptr(),
+                d_s.ptr(),
+                0, // read-only verify!
+                out_ver_ptr,
+                t_verify,
+                nh_k,
+                nh_v,
+            )
+            .unwrap();
+
+            // (C) Commit only first `t_accept` tokens into live conv_state & live S!
+            ops.conv1d_commit(&stream, raw_ver_ptr, d_cst.ptr(), t_accept, c_dim).unwrap();
+            ops.gdn_step(
+                &stream,
+                conv_ver_ptr,
+                a_ver_ptr,
+                b_ver_ptr,
+                d_alog.ptr(),
+                d_dtb.ptr(),
+                d_s.ptr(),
+                d_s.ptr(),
+                0, // state commit only!
+                t_accept,
+                nh_k,
+                nh_v,
+            )
+            .unwrap();
+
+            let mut gpu_out = vec![0.0f32; t_total * val_dim];
+            let mut gpu_s = vec![0.0f32; nh_v * 128 * 128];
+            unsafe {
+                stream.dtoh_async(gpu_out.as_mut_ptr() as *mut u8, d_out.ptr(), gpu_out.len() * 4).unwrap();
+                stream.dtoh_async(gpu_s.as_mut_ptr() as *mut u8, d_s.ptr(), gpu_s.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            let cos_out = cos_sim(&gpu_out, &out_ref);
+            let s_ref_f32: Vec<f32> = s_ref_after_accept.iter().map(|&x| x as f32).collect();
+            let cos_s = cos_sim(&gpu_s, &s_ref_f32);
+            println!("[RTX 3090 Qwen3.5 GDN nh_k={nh_k} nh_v={nh_v}] out_cos={cos_out:.8} commit_state_cos={cos_s:.8}");
+            assert!(cos_out > 0.999995, "GDN out cos={cos_out}");
+            assert!(cos_s > 0.999995, "GDN commit state cos={cos_s}");
+        }
+    }
+
+    #[test]
+    fn gpu_qwen35_full_attn_rope_gqa_splitkv_and_router_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 9999u64;
+
+        let nh_q = 16usize;
+        let nh_kv = 2usize;
+        let hd = 256usize;
+        let rot = 64usize;
+        let theta = 10_000_000.0f32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let seq = 17usize;
+        let max_seq = 64usize;
+
+        let qg_raw: Vec<u16> = (0..seq * nh_q * 2 * hd).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let k_raw: Vec<u16> = (0..seq * nh_kv * hd).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let v_raw: Vec<u16> = (0..seq * nh_kv * hd).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let qn_w: Vec<u16> = (0..hd).map(|_| f32_to_bf16(lcg(&mut seed) * 0.3)).collect();
+        let kn_w: Vec<u16> = (0..hd).map(|_| f32_to_bf16(lcg(&mut seed) * 0.3)).collect();
+
+        // CPU FP64 oracle for q_norm, k_norm, partial RoPE, causal GQA, and sigmoid gate
+        let apply_norm_rope = |src: &[u16], w: &[u16], pos: usize| -> [f64; 256] {
+            let mut tmp = [0.0f64; 256];
+            let mut sq = 0.0f64;
+            for d in 0..256 {
+                let x = bf16_to_f32(src[d]) as f64;
+                sq += x * x;
+            }
+            let inv = 1.0 / (sq / 256.0 + 1e-6).sqrt();
+            for d in 0..256 {
+                let y = (bf16_to_f32(src[d]) as f64) * inv * (1.0 + bf16_to_f32(w[d]) as f64);
+                tmp[d] = bf16_to_f32(f32_to_bf16(y as f32)) as f64;
+            }
+            let mut out = tmp;
+            for i in 0..rot / 2 {
+                let inv_freq = 1.0 / (theta as f64).powf((2 * i) as f64 / rot as f64);
+                let ang = (pos as f64) * inv_freq;
+                let (s, c) = ang.sin_cos();
+                out[i] = tmp[i] * c - tmp[i + rot / 2] * s;
+                out[i + rot / 2] = tmp[i + rot / 2] * c + tmp[i] * s;
+            }
+            for v in out.iter_mut() {
+                *v = bf16_to_f32(f32_to_bf16(*v as f32)) as f64;
+            }
+            out
+        };
+
+        let mut q_ref = vec![[0.0f64; 256]; seq * nh_q];
+        let mut k_ref = vec![[0.0f64; 256]; seq * nh_kv];
+        let mut v_ref = vec![[0.0f64; 256]; seq * nh_kv];
+        for r in 0..seq {
+            for h in 0..nh_q {
+                q_ref[r * nh_q + h] = apply_norm_rope(&qg_raw[(r * nh_q + h) * 512..(r * nh_q + h) * 512 + 256], &qn_w, r);
+            }
+            for kh in 0..nh_kv {
+                k_ref[r * nh_kv + kh] = apply_norm_rope(&k_raw[(r * nh_kv + kh) * 256..(r * nh_kv + kh + 1) * 256], &kn_w, r);
+                for d in 0..256 {
+                    v_ref[r * nh_kv + kh][d] = bf16_to_f32(v_raw[(r * nh_kv + kh) * 256 + d]) as f64;
+                }
+            }
+        }
+        let mut attn_ref = vec![0.0f32; seq * nh_q * 256];
+        let groups = nh_q / nh_kv;
+        for r in 0..seq {
+            for h in 0..nh_q {
+                let kh = h / groups;
+                let mut scores = vec![0.0f64; r + 1];
+                let mut mx = -1e30f64;
+                for t in 0..=r {
+                    let mut dot = 0.0f64;
+                    for d in 0..256 {
+                        dot += q_ref[r * nh_q + h][d] * k_ref[t * nh_kv + kh][d];
+                    }
+                    scores[t] = dot * (scale as f64);
+                    mx = mx.max(scores[t]);
+                }
+                let mut denom = 0.0f64;
+                for t in 0..=r {
+                    scores[t] = (scores[t] - mx).exp();
+                    denom += scores[t];
+                }
+                for d in 0..256 {
+                    let mut acc = 0.0f64;
+                    for t in 0..=r {
+                        acc += (scores[t] / denom) * v_ref[t * nh_kv + kh][d];
+                    }
+                    let gate = bf16_to_f32(qg_raw[(r * nh_q + h) * 512 + 256 + d]) as f64;
+                    let sig = 1.0 / (1.0 + (-gate).exp());
+                    attn_ref[(r * nh_q + h) * 256 + d] = bf16_to_f32(f32_to_bf16((acc * sig) as f32));
+                }
+            }
+        }
+
+        // Run GPU prep + single-pass GQA + Split-KV (splits=4) GQA
+        let d_qg = ctx.alloc_device(qg_raw.len() * 2).unwrap();
+        let d_kr = ctx.alloc_device(k_raw.len() * 2).unwrap();
+        let d_vr = ctx.alloc_device(v_raw.len() * 2).unwrap();
+        let d_qnw = ctx.alloc_device(hd * 2).unwrap();
+        let d_knw = ctx.alloc_device(hd * 2).unwrap();
+        let d_q = ctx.alloc_device(seq * nh_q * hd * 2).unwrap();
+        let d_kc = ctx.alloc_device(max_seq * nh_kv * hd * 2).unwrap();
+        let d_vc = ctx.alloc_device(max_seq * nh_kv * hd * 2).unwrap();
+        let d_out1 = ctx.alloc_device(seq * nh_q * hd * 2).unwrap();
+        let d_out_sp = ctx.alloc_device(seq * nh_q * hd * 2).unwrap();
+        let splits = 4usize;
+        let d_pm = ctx.alloc_device(seq * nh_q * splits * 4).unwrap();
+        let d_pl = ctx.alloc_device(seq * nh_q * splits * 4).unwrap();
+        let d_po = ctx.alloc_device(seq * nh_q * splits * hd * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_qg.ptr(), qg_raw.as_ptr() as *const u8, qg_raw.len() * 2).unwrap();
+            stream.htod_async(d_kr.ptr(), k_raw.as_ptr() as *const u8, k_raw.len() * 2).unwrap();
+            stream.htod_async(d_vr.ptr(), v_raw.as_ptr() as *const u8, v_raw.len() * 2).unwrap();
+            stream.htod_async(d_qnw.ptr(), qn_w.as_ptr() as *const u8, hd * 2).unwrap();
+            stream.htod_async(d_knw.ptr(), kn_w.as_ptr() as *const u8, hd * 2).unwrap();
+        }
+        ops.qkv_prep_rope_kv(
+            &stream, d_qg.ptr(), d_kr.ptr(), d_vr.ptr(), d_qnw.ptr(), d_knw.ptr(), d_q.ptr(), d_kc.ptr(), d_vc.ptr(),
+            seq, nh_q, nh_kv, rot, 0, max_seq, theta, 1e-6,
+        )
+        .unwrap();
+        ops.gqa_attend_gated(&stream, d_q.ptr(), d_qg.ptr(), d_kc.ptr(), d_vc.ptr(), d_out1.ptr(), seq, nh_q, nh_kv, 0, max_seq, scale)
+            .unwrap();
+        ops.gqa_attend_split_gated(
+            &stream, d_q.ptr(), d_qg.ptr(), d_kc.ptr(), d_vc.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_out_sp.ptr(),
+            seq, nh_q, nh_kv, splits, 0, max_seq, scale,
+        )
+        .unwrap();
+
+        let mut h_out1 = vec![0u16; seq * nh_q * hd];
+        let mut h_out_sp = vec![0u16; seq * nh_q * hd];
+        unsafe {
+            stream.dtoh_async(h_out1.as_mut_ptr() as *mut u8, d_out1.ptr(), h_out1.len() * 2).unwrap();
+            stream.dtoh_async(h_out_sp.as_mut_ptr() as *mut u8, d_out_sp.ptr(), h_out_sp.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let f_out1: Vec<f32> = h_out1.iter().map(|&b| bf16_to_f32(b)).collect();
+        let f_out_sp: Vec<f32> = h_out_sp.iter().map(|&b| bf16_to_f32(b)).collect();
+        let cos1 = cos_sim(&f_out1, &attn_ref);
+        let cos_sp = cos_sim(&f_out_sp, &attn_ref);
+        println!("[RTX 3090 Qwen3.5 FullAttn+RoPE+GQA+Gate] single_cos={cos1:.8} split4_cos={cos_sp:.8}");
+        assert!(cos1 > 0.99998 && cos_sp > 0.99998);
+
+        // Softmax Top-K router test for E=256/K=8 AND E=512/K=10!
+        for (e_cnt, top_k) in [(256usize, 8usize), (512usize, 10usize)] {
+            let rows = 3usize;
+            let logits: Vec<f32> = (0..rows * e_cnt).map(|_| lcg(&mut seed) * 3.0).collect();
+            let d_l = ctx.alloc_device(logits.len() * 4).unwrap();
+            let d_p = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_w = ctx.alloc_device(rows * top_k * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_l.ptr(), logits.as_ptr() as *const u8, logits.len() * 4).unwrap();
+            }
+            ops.softmax_topk(&stream, d_l.ptr(), d_p.ptr(), d_w.ptr(), rows, e_cnt, top_k).unwrap();
+            let mut picks = vec![0i32; rows * top_k];
+            let mut wts = vec![0.0f32; rows * top_k];
+            unsafe {
+                stream.dtoh_async(picks.as_mut_ptr() as *mut u8, d_p.ptr(), picks.len() * 4).unwrap();
+                stream.dtoh_async(wts.as_mut_ptr() as *mut u8, d_w.ptr(), wts.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            for r in 0..rows {
+                let row_l = &logits[r * e_cnt..(r + 1) * e_cnt];
+                let mx = row_l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let mut exps: Vec<(usize, f64)> = row_l.iter().enumerate().map(|(i, &v)| (i, ((v as f64) - mx).exp())).collect();
+                let sum: f64 = exps.iter().map(|&(_, v)| v).sum();
+                for (_, v) in &mut exps {
+                    *v /= sum;
+                }
+                exps.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
+                let tk_sum: f64 = exps[..top_k].iter().map(|&(_, v)| v).sum();
+                for k in 0..top_k {
+                    assert_eq!(picks[r * top_k + k] as usize, exps[k].0, "router E={e_cnt} r={r} k={k} mismatch");
+                    let expected_w = (exps[k].1 / tk_sum) as f32;
+                    assert!((wts[r * top_k + k] - expected_w).abs() < 1e-5, "weight mismatch");
+                }
+            }
+        }
+        println!("[RTX 3090 Qwen3.5 Router] E=256/K=8 & E=512/K=10 exact match!");
+    }
+}

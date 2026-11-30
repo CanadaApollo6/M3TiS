@@ -14,6 +14,7 @@ pub mod exl3;
 pub mod exl3_requant;
 pub mod glm_ops;
 pub mod linear;
+pub mod qwen35_ops;
 
 pub type CuResult = c_int;
 pub type CuDevice = c_int;
