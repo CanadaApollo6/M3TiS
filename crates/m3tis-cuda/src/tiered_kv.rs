@@ -293,6 +293,39 @@ impl TieredKvKernels {
         stream: &Stream,
         fmt: ColdKvFormat,
         head_dim: usize,
+        q: CuDevicePtr,
+        q_row_stride: usize,
+        sink_k: CuDevicePtr,
+        sink_v: CuDevicePtr,
+        cold_k_q: CuDevicePtr,
+        cold_k_s: CuDevicePtr,
+        cold_v_q: CuDevicePtr,
+        cold_v_s: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        n_sink: usize,
+        cold_len: usize,
+        n_cold_splits: usize,
+        total_splits: usize,
+        scale: f32,
+    ) -> Result<()> {
+        self.attend_cold_splitk_ctrl(
+            stream, fmt, head_dim, q, q_row_stride, sink_k, sink_v,
+            cold_k_q, cold_k_s, cold_v_q, cold_v_s, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, n_sink, cold_len, n_cold_splits, total_splits, scale, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_cold_splitk_ctrl(
+        &self,
+        stream: &Stream,
+        fmt: ColdKvFormat,
+        head_dim: usize,
         mut q: CuDevicePtr,
         q_row_stride: usize,
         mut sink_k: CuDevicePtr,
@@ -312,11 +345,12 @@ impl TieredKvKernels {
         n_cold_splits: usize,
         total_splits: usize,
         mut scale: f32,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 || n_cold_splits == 0 {
             return Ok(());
         }
-        if n_cold_splits == 1 && total_splits == 1 && rows >= 16 {
+        if ctrl_ptr == 0 && n_cold_splits == 1 && total_splits == 1 && rows >= 16 {
             let func = match (fmt, head_dim) {
                 (ColdKvFormat::WhtQ4, 64) => &self.attend_tc_q4_64,
                 (ColdKvFormat::WhtQ4, 128) => &self.attend_tc_q4_128,
@@ -371,7 +405,7 @@ impl TieredKvKernels {
         let mut cl_i = cold_len as i32;
         let mut ncs_i = n_cold_splits as i32;
         let mut ts_i = total_splits as i32;
-        let mut args: [*mut c_void; 19] = [
+        let mut args: [*mut c_void; 20] = [
             &mut q as *mut _ as *mut c_void,
             &mut qs_i as *mut _ as *mut c_void,
             &mut sink_k as *mut _ as *mut c_void,
@@ -391,6 +425,7 @@ impl TieredKvKernels {
             &mut ncs_i as *mut _ as *mut c_void,
             &mut ts_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         let gy = ((nh_q + 3) / 4) as u32;
         let gz = ((rows + 3) / 4) as u32;
@@ -698,10 +733,33 @@ impl TieredKvLayer {
         total_splits: usize,
         scale: f32,
     ) -> Result<()> {
+        self.attend_cold_splitk_ctrl(
+            kernels, stream, q, q_row_stride, part_m, part_l, part_o,
+            rows, nh_q, n_cold_splits, total_splits, scale, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_cold_splitk_ctrl(
+        &self,
+        kernels: &TieredKvKernels,
+        stream: &Stream,
+        q: CuDevicePtr,
+        q_row_stride: usize,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        n_cold_splits: usize,
+        total_splits: usize,
+        scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
         let cold = self.cold.as_ref().expect("attend_cold_splitk called on non-tiered layer");
         let cold_len = self.cold_len();
-        debug_assert!(cold_len > 0);
-        kernels.attend_cold_splitk(
+        debug_assert!(ctrl_ptr != 0 || cold_len > 0);
+        kernels.attend_cold_splitk_ctrl(
             stream,
             self.cfg.cold_fmt,
             self.head_dim,
@@ -724,6 +782,7 @@ impl TieredKvLayer {
             n_cold_splits,
             total_splits,
             scale,
+            ctrl_ptr,
         )
     }
 

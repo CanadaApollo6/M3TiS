@@ -20,6 +20,7 @@ pub struct Qwen35Ops {
     gqa_split_reduce_gated: CudaFunction,
     gqa_flash_tc_gated: CudaFunction,
     softmax_topk: CudaFunction,
+    route_remap_group: CudaFunction,
     softmax_topk_biased: CudaFunction,
     moe_residual_add: CudaFunction,
     shared_residual_add: CudaFunction,
@@ -27,6 +28,8 @@ pub struct Qwen35Ops {
     f32_to_bf16: CudaFunction,
     bf16_to_f32: CudaFunction,
     copy_tap_f32_to_bf16: CudaFunction,
+    argmax_part_f32: CudaFunction,
+    argmax_reduce_f32: CudaFunction,
 }
 
 impl Qwen35Ops {
@@ -45,6 +48,7 @@ impl Qwen35Ops {
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
+            route_remap_group: module.function("m3tis_qwen35_route_remap_group")?,
             softmax_topk_biased: module.function("m3tis_qwen35_softmax_topk_biased")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
             shared_residual_add: module.function("m3tis_qwen35_shared_residual_add")?,
@@ -52,6 +56,8 @@ impl Qwen35Ops {
             f32_to_bf16: module.function("m3tis_qwen35_f32_to_bf16")?,
             bf16_to_f32: module.function("m3tis_qwen35_bf16_to_f32")?,
             copy_tap_f32_to_bf16: module.function("m3tis_qwen35_copy_tap_f32_to_bf16")?,
+            argmax_part_f32: module.function("m3tis_qwen35_argmax_part_f32")?,
+            argmax_reduce_f32: module.function("m3tis_qwen35_argmax_reduce_f32")?,
             _module: module,
         })
     }
@@ -90,12 +96,30 @@ impl Qwen35Ops {
     pub fn conv1d_silu(
         &self,
         stream: &Stream,
+        qkv_raw: CuDevicePtr,
+        w_bf16: CuDevicePtr,
+        conv_state: CuDevicePtr,
+        out_qkv: CuDevicePtr,
+        rows: usize,
+        channels: usize,
+        update_state: bool,
+    ) -> Result<()> {
+        self.conv1d_silu_strided(
+            stream, qkv_raw, w_bf16, conv_state, out_qkv, rows, channels, channels, update_state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_silu_strided(
+        &self,
+        stream: &Stream,
         mut qkv_raw: CuDevicePtr,
         mut w_bf16: CuDevicePtr,
         mut conv_state: CuDevicePtr,
         mut out_qkv: CuDevicePtr,
         rows: usize,
         channels: usize,
+        in_stride: usize,
         update_state: bool,
     ) -> Result<()> {
         if rows == 0 {
@@ -103,14 +127,16 @@ impl Qwen35Ops {
         }
         let mut r_i = rows as i32;
         let mut c_i = channels as i32;
+        let mut is_i = in_stride as i32;
         let mut u_i: i32 = if update_state { 1 } else { 0 };
-        let mut args: [*mut c_void; 7] = [
+        let mut args: [*mut c_void; 8] = [
             &mut qkv_raw as *mut _ as *mut c_void,
             &mut w_bf16 as *mut _ as *mut c_void,
             &mut conv_state as *mut _ as *mut c_void,
             &mut out_qkv as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut c_i as *mut _ as *mut c_void,
+            &mut is_i as *mut _ as *mut c_void,
             &mut u_i as *mut _ as *mut c_void,
         ];
         let gx = ((channels + 255) / 256) as u32;
@@ -120,21 +146,49 @@ impl Qwen35Ops {
     pub fn conv1d_commit(
         &self,
         stream: &Stream,
+        qkv_raw: CuDevicePtr,
+        conv_state: CuDevicePtr,
+        commit_rows: usize,
+        channels: usize,
+    ) -> Result<()> {
+        self.conv1d_commit_strided(stream, qkv_raw, conv_state, commit_rows, channels, channels)
+    }
+
+    pub fn conv1d_commit_strided(
+        &self,
+        stream: &Stream,
+        qkv_raw: CuDevicePtr,
+        conv_state: CuDevicePtr,
+        commit_rows: usize,
+        channels: usize,
+        in_stride: usize,
+    ) -> Result<()> {
+        self.conv1d_commit_strided_ctrl(stream, qkv_raw, conv_state, commit_rows, channels, in_stride, 0)
+    }
+
+    pub fn conv1d_commit_strided_ctrl(
+        &self,
+        stream: &Stream,
         mut qkv_raw: CuDevicePtr,
         mut conv_state: CuDevicePtr,
         commit_rows: usize,
         channels: usize,
+        in_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
-        if commit_rows == 0 {
+        if ctrl_ptr == 0 && commit_rows == 0 {
             return Ok(());
         }
         let mut r_i = commit_rows as i32;
         let mut c_i = channels as i32;
-        let mut args: [*mut c_void; 4] = [
+        let mut is_i = in_stride as i32;
+        let mut args: [*mut c_void; 6] = [
             &mut qkv_raw as *mut _ as *mut c_void,
             &mut conv_state as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut c_i as *mut _ as *mut c_void,
+            &mut is_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         let gx = ((channels + 255) / 256) as u32;
         unsafe { self.conv1d_commit.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
@@ -142,6 +196,49 @@ impl Qwen35Ops {
 
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_step(
+        &self,
+        stream: &Stream,
+        qkv_conv: CuDevicePtr,
+        a_f32: CuDevicePtr,
+        b_f32: CuDevicePtr,
+        a_log: CuDevicePtr,
+        dt_bias: CuDevicePtr,
+        s_in: CuDevicePtr,
+        s_out: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+    ) -> Result<()> {
+        self.gdn_step_strided_ctrl(
+            stream, qkv_conv, a_f32, b_f32, a_log, dt_bias, s_in, s_out, out_f32, rows, nh_k, nh_v, nh_v, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_strided(
+        &self,
+        stream: &Stream,
+        qkv_conv: CuDevicePtr,
+        a_f32: CuDevicePtr,
+        b_f32: CuDevicePtr,
+        a_log: CuDevicePtr,
+        dt_bias: CuDevicePtr,
+        s_in: CuDevicePtr,
+        s_out: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+        ab_stride: usize,
+    ) -> Result<()> {
+        self.gdn_step_strided_ctrl(
+            stream, qkv_conv, a_f32, b_f32, a_log, dt_bias, s_in, s_out, out_f32, rows, nh_k, nh_v, ab_stride, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_strided_ctrl(
         &self,
         stream: &Stream,
         mut qkv_conv: CuDevicePtr,
@@ -155,15 +252,18 @@ impl Qwen35Ops {
         rows: usize,
         nh_k: usize,
         nh_v: usize,
+        ab_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
-        if rows == 0 {
+        if ctrl_ptr == 0 && rows == 0 {
             return Ok(());
         }
         assert!(nh_v % nh_k == 0);
         let mut r_i = rows as i32;
         let mut nk_i = nh_k as i32;
         let mut nv_i = nh_v as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 13] = [
             &mut qkv_conv as *mut _ as *mut c_void,
             &mut a_f32 as *mut _ as *mut c_void,
             &mut b_f32 as *mut _ as *mut c_void,
@@ -175,6 +275,8 @@ impl Qwen35Ops {
             &mut r_i as *mut _ as *mut c_void,
             &mut nk_i as *mut _ as *mut c_void,
             &mut nv_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe {
             self.gdn_step
@@ -185,23 +287,43 @@ impl Qwen35Ops {
     pub fn rmsnorm_gated(
         &self,
         stream: &Stream,
+        o_f32: CuDevicePtr,
+        z_bf16: CuDevicePtr,
+        w_bf16: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        total_heads: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.rmsnorm_gated_strided(stream, o_f32, z_bf16, w_bf16, out_bf16, total_heads, 1, 128, eps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gated_strided(
+        &self,
+        stream: &Stream,
         mut o_f32: CuDevicePtr,
         mut z_bf16: CuDevicePtr,
         mut w_bf16: CuDevicePtr,
         mut out_bf16: CuDevicePtr,
         total_heads: usize,
+        nh_v: usize,
+        z_row_stride: usize,
         mut eps: f32,
     ) -> Result<()> {
         if total_heads == 0 {
             return Ok(());
         }
         let mut h_i = total_heads as i32;
-        let mut args: [*mut c_void; 6] = [
+        let mut nv_i = nh_v as i32;
+        let mut zs_i = z_row_stride as i32;
+        let mut args: [*mut c_void; 8] = [
             &mut o_f32 as *mut _ as *mut c_void,
             &mut z_bf16 as *mut _ as *mut c_void,
             &mut w_bf16 as *mut _ as *mut c_void,
             &mut out_bf16 as *mut _ as *mut c_void,
             &mut h_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut zs_i as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
         ];
         unsafe {
@@ -212,6 +334,79 @@ impl Qwen35Ops {
 
     #[allow(clippy::too_many_arguments)]
     pub fn qkv_prep_rope_kv(
+        &self,
+        stream: &Stream,
+        qg_raw: CuDevicePtr,
+        k_raw: CuDevicePtr,
+        v_raw: CuDevicePtr,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        q_out: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) -> Result<()> {
+        self.qkv_prep_rope_kv_strided(
+            stream,
+            qg_raw,
+            k_raw,
+            v_raw,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            k_cache,
+            v_cache,
+            rows,
+            nh_q,
+            nh_kv,
+            rotary_dim,
+            pos0,
+            max_seq,
+            rope_theta,
+            eps,
+            nh_q * 512,
+            nh_kv * 256,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_strided(
+        &self,
+        stream: &Stream,
+        qg_raw: CuDevicePtr,
+        k_raw: CuDevicePtr,
+        v_raw: CuDevicePtr,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        q_out: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+    ) -> Result<()> {
+        self.qkv_prep_rope_kv_strided_ctrl(
+            stream, qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, q_out, k_cache, v_cache,
+            rows, nh_q, nh_kv, rotary_dim, pos0, max_seq, rope_theta, eps, qg_stride, kv_stride, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_strided_ctrl(
         &self,
         stream: &Stream,
         mut qg_raw: CuDevicePtr,
@@ -230,6 +425,9 @@ impl Qwen35Ops {
         max_seq: usize,
         mut rope_theta: f32,
         mut eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -240,7 +438,9 @@ impl Qwen35Ops {
         let mut rd_i = rotary_dim as i32;
         let mut p0_i = pos0 as i32;
         let mut ms_i = max_seq as i32;
-        let mut args: [*mut c_void; 16] = [
+        let mut qgs_i = qg_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut args: [*mut c_void; 19] = [
             &mut qg_raw as *mut _ as *mut c_void,
             &mut k_raw as *mut _ as *mut c_void,
             &mut v_raw as *mut _ as *mut c_void,
@@ -257,6 +457,9 @@ impl Qwen35Ops {
             &mut ms_i as *mut _ as *mut c_void,
             &mut rope_theta as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe {
             self.qkv_prep_rope_kv.launch(
@@ -273,6 +476,27 @@ impl Qwen35Ops {
     pub fn gqa_attend_gated(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+    ) -> Result<()> {
+        self.gqa_attend_gated_strided(
+            stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale, nh_q * 512,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attend_gated_strided(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut qg_raw: CuDevicePtr,
         mut k_cache: CuDevicePtr,
@@ -284,6 +508,7 @@ impl Qwen35Ops {
         pos0: usize,
         max_seq: usize,
         mut scale: f32,
+        qg_stride: usize,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -293,7 +518,8 @@ impl Qwen35Ops {
         let mut nkv_i = nh_kv as i32;
         let mut p0_i = pos0 as i32;
         let mut ms_i = max_seq as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut qgs_i = qg_stride as i32;
+        let mut args: [*mut c_void; 12] = [
             &mut q as *mut _ as *mut c_void,
             &mut qg_raw as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -305,6 +531,7 @@ impl Qwen35Ops {
             &mut p0_i as *mut _ as *mut c_void,
             &mut ms_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
         ];
         let q_groups = ((nh_q + 7) / 8) as u32;
         unsafe {
@@ -329,14 +556,40 @@ impl Qwen35Ops {
         max_seq: usize,
         scale: f32,
     ) -> Result<()> {
-        self.gqa_flash_tc_gated_with_init(
+        self.gqa_flash_tc_gated_with_init_strided(
             stream, q, qg_raw, k_cache, v_cache, out_bf16,
-            rows, nh_q, nh_kv, pos0, max_seq, scale, 0, 0, 0, 0,
+            rows, nh_q, nh_kv, pos0, max_seq, scale, 0, 0, 0, 0, nh_q * 512,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn gqa_flash_tc_gated_with_init(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        kv_start_override: usize,
+        init_m: CuDevicePtr,
+        init_l: CuDevicePtr,
+        init_o: CuDevicePtr,
+    ) -> Result<()> {
+        self.gqa_flash_tc_gated_with_init_strided(
+            stream, q, qg_raw, k_cache, v_cache, out_bf16,
+            rows, nh_q, nh_kv, pos0, max_seq, scale, kv_start_override, init_m, init_l, init_o, nh_q * 512,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_flash_tc_gated_with_init_strided(
         &self,
         stream: &Stream,
         mut q: CuDevicePtr,
@@ -354,6 +607,7 @@ impl Qwen35Ops {
         mut init_m: CuDevicePtr,
         mut init_l: CuDevicePtr,
         mut init_o: CuDevicePtr,
+        qg_stride: usize,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -364,7 +618,8 @@ impl Qwen35Ops {
         let mut p0_i = pos0 as i32;
         let mut ms_i = max_seq as i32;
         let mut kso_i = kv_start_override as i32;
-        let mut args: [*mut c_void; 15] = [
+        let mut qgs_i = qg_stride as i32;
+        let mut args: [*mut c_void; 16] = [
             &mut q as *mut _ as *mut c_void,
             &mut qg_raw as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -380,6 +635,7 @@ impl Qwen35Ops {
             &mut init_m as *mut _ as *mut c_void,
             &mut init_l as *mut _ as *mut c_void,
             &mut init_o as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
         ];
         let q_tiles = ((rows + 15) / 16) as u32;
         unsafe {
@@ -408,23 +664,79 @@ impl Qwen35Ops {
         max_seq: usize,
         scale: f32,
     ) -> Result<()> {
+        self.gqa_attend_split_gated_strided(
+            stream, q, qg_raw, k_cache, v_cache, part_m, part_l, part_o, out_bf16,
+            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, nh_q * 512,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attend_split_gated_strided(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        qg_stride: usize,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         if splits <= 1 {
-            return self.gqa_attend_gated(
-                stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale,
+            return self.gqa_attend_gated_strided(
+                stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale, qg_stride,
             );
         }
         self.gqa_split_part(
             stream, q, k_cache, v_cache, part_m, part_l, part_o,
             rows, nh_q, nh_kv, splits, pos0, max_seq, scale, 0, 0, splits,
         )?;
-        self.gqa_split_reduce_gated(stream, part_m, part_l, part_o, qg_raw, out_bf16, rows, nh_q, splits)
+        self.gqa_split_reduce_gated_strided(
+            stream, part_m, part_l, part_o, qg_raw, out_bf16, rows, nh_q, splits, qg_stride,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn gqa_split_part(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        self.gqa_split_part_ctrl(
+            stream, q, k_cache, v_cache, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, kv_start_override, split_offset, total_splits, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_part_ctrl(
         &self,
         stream: &Stream,
         mut q: CuDevicePtr,
@@ -443,6 +755,7 @@ impl Qwen35Ops {
         kv_start_override: usize,
         split_offset: usize,
         total_splits: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 || splits == 0 {
             return Ok(());
@@ -456,7 +769,7 @@ impl Qwen35Ops {
         let mut kso_i = kv_start_override as i32;
         let mut so_i = split_offset as i32;
         let mut ts_i = total_splits as i32;
-        let mut args: [*mut c_void; 16] = [
+        let mut args: [*mut c_void; 17] = [
             &mut q as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
             &mut v_cache as *mut _ as *mut c_void,
@@ -473,6 +786,7 @@ impl Qwen35Ops {
             &mut kso_i as *mut _ as *mut c_void,
             &mut so_i as *mut _ as *mut c_void,
             &mut ts_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         let q_groups = ((nh_q + 7) / 8) as u32;
         if rows >= 2 {
@@ -503,6 +817,24 @@ impl Qwen35Ops {
     pub fn gqa_split_reduce_gated(
         &self,
         stream: &Stream,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        self.gqa_split_reduce_gated_strided(
+            stream, part_m, part_l, part_o, qg_raw, out_bf16, rows, nh_q, total_splits, nh_q * 512,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_reduce_gated_strided(
+        &self,
+        stream: &Stream,
         mut part_m: CuDevicePtr,
         mut part_l: CuDevicePtr,
         mut part_o: CuDevicePtr,
@@ -511,6 +843,7 @@ impl Qwen35Ops {
         rows: usize,
         nh_q: usize,
         total_splits: usize,
+        qg_stride: usize,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -518,7 +851,8 @@ impl Qwen35Ops {
         let mut r_i = rows as i32;
         let mut nq_i = nh_q as i32;
         let mut sp_i = total_splits as i32;
-        let mut args: [*mut c_void; 8] = [
+        let mut qgs_i = qg_stride as i32;
+        let mut args: [*mut c_void; 9] = [
             &mut part_m as *mut _ as *mut c_void,
             &mut part_l as *mut _ as *mut c_void,
             &mut part_o as *mut _ as *mut c_void,
@@ -527,6 +861,7 @@ impl Qwen35Ops {
             &mut r_i as *mut _ as *mut c_void,
             &mut nq_i as *mut _ as *mut c_void,
             &mut sp_i as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.gqa_split_reduce_gated.launch(
@@ -565,6 +900,54 @@ impl Qwen35Ops {
             &mut k_i as *mut _ as *mut c_void,
         ];
         unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_remap_group(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        logits_stride: usize,
+        mut layer_map: CuDevicePtr,
+        mut out_mapped: CuDevicePtr,
+        mut out_wts: CuDevicePtr,
+        mut out_uids: CuDevicePtr,
+        mut out_ucount: CuDevicePtr,
+        mut out_members: CuDevicePtr,
+        mut out_sh_gate: CuDevicePtr, // 0 if not stacked
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        vram_slots: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(rows <= 16 && experts <= 512 && top_k <= 16 && rows * top_k <= 256);
+        let mut ls_i = logits_stride as i32;
+        let mut r_i = rows as i32;
+        let mut e_i = experts as i32;
+        let mut k_i = top_k as i32;
+        let mut vs_i = vram_slots as i32;
+        let mut args: [*mut c_void; 13] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut ls_i as *mut _ as *mut c_void,
+            &mut layer_map as *mut _ as *mut c_void,
+            &mut out_mapped as *mut _ as *mut c_void,
+            &mut out_wts as *mut _ as *mut c_void,
+            &mut out_uids as *mut _ as *mut c_void,
+            &mut out_ucount as *mut _ as *mut c_void,
+            &mut out_members as *mut _ as *mut c_void,
+            &mut out_sh_gate as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut e_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut vs_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.route_remap_group
+                .launch((1, 1, 1), ((rows * 32) as u32, 1, 1), 0, stream, &mut args)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -759,6 +1142,48 @@ impl Qwen35Ops {
         unsafe {
             self.copy_tap_f32_to_bf16
                 .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Two-stage exact GPU greedy FP32 argmax (`logits[rows, vocab]` -> `out_argmax[rows]`).
+    /// `part_val` and `part_idx` must hold at least `rows * 32 * 4` bytes each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_f32(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut part_val: CuDevicePtr,
+        mut part_idx: CuDevicePtr,
+        mut out_argmax: CuDevicePtr,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut v_i = vocab as i32;
+        let mut args1: [*mut c_void; 5] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut part_val as *mut _ as *mut c_void,
+            &mut part_idx as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_part_f32
+                .launch((32, rows as u32, 1), (256, 1, 1), 0, stream, &mut args1)?;
+        }
+        let mut args2: [*mut c_void; 5] = [
+            &mut part_val as *mut _ as *mut c_void,
+            &mut part_idx as *mut _ as *mut c_void,
+            &mut out_argmax as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_reduce_f32
+                .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
         }
     }
 }
@@ -1359,5 +1784,51 @@ mod tests {
         let wsum: f32 = wb.iter().sum();
         assert!(kept >= 4 && kept <= top_k && (wsum - 1.0).abs() < 1e-5, "dyntopk kept={kept} wsum={wsum}");
         println!("[RTX 3090 Qwen3.5 Biased+DynTopK Router] exact match! kept={kept}/{top_k} wsum={wsum:.6}");
+    }
+
+    #[test]
+    fn gpu_argmax_exact_248k() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let rows = 8usize;
+        let vocab = 248_320usize;
+        let mut host_logits = vec![-10.0f32; rows * vocab];
+        let expected: [i32; 8] = [0, 17, 255, 4096, 123_456, 248_319, 88_888, 100];
+        for r in 0..rows {
+            let base = r * vocab;
+            for i in 0..vocab {
+                host_logits[base + i] = -5.0 + ((i.wrapping_mul(131) ^ r) % 97) as f32 * 0.01;
+            }
+            host_logits[base + expected[r] as usize] = 42.5;
+            // Exact tie at higher index must lose to lower index!
+            if (expected[r] as usize) + 5000 < vocab {
+                host_logits[base + expected[r] as usize + 5000] = 42.5;
+            }
+        }
+        // Row 7: all -inf -> must return 0
+        for i in 0..vocab {
+            host_logits[7 * vocab + i] = f32::NEG_INFINITY;
+        }
+        let mut exp_final = expected;
+        exp_final[7] = 0;
+
+        let d_logits = ctx.alloc_device(rows * vocab * 4).unwrap();
+        let d_pv = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_pi = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_out = ctx.alloc_device(rows * 4).unwrap();
+        let mut h_out = ctx.alloc_pinned(rows * 4).unwrap();
+        unsafe {
+            stream
+                .htod_async(d_logits.ptr(), host_logits.as_ptr() as *const u8, rows * vocab * 4)
+                .unwrap();
+        }
+        ops.argmax_f32(&stream, d_logits.ptr(), d_pv.ptr(), d_pi.ptr(), d_out.ptr(), rows, vocab)
+            .unwrap();
+        unsafe {
+            stream.dtoh_async(h_out.as_mut_ptr(), d_out.ptr(), rows * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_out.as_i32_mut(), &exp_final);
     }
 }

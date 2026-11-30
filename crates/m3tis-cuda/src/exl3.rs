@@ -405,6 +405,83 @@ impl Exl3MoeKernels {
         max_unique: usize,
         accum_out: bool,
     ) -> Result<()> {
+        self.run_moe_ext_inner(
+            stream,
+            v,
+            sc,
+            x_ptr,
+            x_stride,
+            x_dtype,
+            mapped_picks,
+            wts_ptr,
+            out_ptr,
+            rows,
+            slots,
+            use_ahead,
+            max_unique,
+            accum_out,
+            false,
+        )
+    }
+
+    /// Same as `run_moe_ext`, when the caller already populated `sc.uids`, `sc.ucount`, `sc.members`
+    /// (e.g. via fused `m3tis_qwen35_route_remap_group`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_ext_pregrouped(
+        &self,
+        stream: &Stream,
+        v: &Exl3ExpertsView,
+        sc: &Exl3MoeScratch,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        x_dtype: InputDType,
+        mapped_picks: CuDevicePtr,
+        wts_ptr: CuDevicePtr,
+        out_ptr: CuDevicePtr,
+        rows: usize,
+        slots: usize,
+        use_ahead: bool,
+        max_unique: usize,
+        accum_out: bool,
+    ) -> Result<()> {
+        self.run_moe_ext_inner(
+            stream,
+            v,
+            sc,
+            x_ptr,
+            x_stride,
+            x_dtype,
+            mapped_picks,
+            wts_ptr,
+            out_ptr,
+            rows,
+            slots,
+            use_ahead,
+            max_unique,
+            accum_out,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_moe_ext_inner(
+        &self,
+        stream: &Stream,
+        v: &Exl3ExpertsView,
+        sc: &Exl3MoeScratch,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        x_dtype: InputDType,
+        mapped_picks: CuDevicePtr,
+        wts_ptr: CuDevicePtr,
+        out_ptr: CuDevicePtr,
+        rows: usize,
+        slots: usize,
+        use_ahead: bool,
+        max_unique: usize,
+        accum_out: bool,
+        skip_group: bool,
+    ) -> Result<()> {
         assert!(rows > 0 && rows <= sc.max_rows);
         assert!(slots > 0 && slots <= sc.max_slots);
         assert_eq!(v.dims % 128, 0);
@@ -416,8 +493,8 @@ impl Exl3MoeKernels {
         let maxm = rows;
         let mt = (maxm + 15) / 16;
 
-        // 1. Group active VRAM slots into unique expert lists (1 block, 1024 threads)
-        {
+        // 1. Group active VRAM slots into unique expert lists (O(P) fast path when P <= 256!)
+        if !skip_group {
             let mut pick_a = mapped_picks;
             let mut uids_a = sc.uids.ptr();
             let mut ucnt_a = sc.ucount.ptr();
@@ -437,7 +514,8 @@ impl Exl3MoeKernels {
                 &mut maxm_i as *mut _ as *mut c_void,
             ];
             let shmem = (p * 4) as u32;
-            unsafe { self.group.launch((1, 1, 1), (1024, 1, 1), shmem, stream, &mut args)? };
+            let block_x = if p <= 256 { 256u32 } else { 1024u32 };
+            unsafe { self.group.launch((1, 1, 1), (block_x, 1, 1), shmem, stream, &mut args)? };
         }
 
         // 2. Hadamard input rotation for gate (z=0) and up (z=1)

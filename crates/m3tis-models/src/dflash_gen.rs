@@ -11,10 +11,11 @@
 
 use m3tis_cuda::dflash_gen::DFlashGenKernels;
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
-use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
+use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::safetensors::SafetensorsIndex;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -200,6 +201,39 @@ impl DfLinear {
             ),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_row_slice(
+        &self,
+        lin: &LinearKernels,
+        stream: &Stream,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        row_off: usize,
+        n_slice: usize,
+        out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        out_f32: bool,
+    ) -> m3tis_cuda::Result<()> {
+        match self {
+            DfLinear::Q4(q) => lin.linear_q4_row_slice(
+                stream, x_ptr, x_stride, q, row_off, n_slice, out_ptr, out_stride, rows, out_f32,
+            ),
+            DfLinear::Bf16 { buf, k, .. } => lin.linear_bf16(
+                stream,
+                x_ptr,
+                x_stride,
+                buf.at(row_off * *k * 2),
+                out_ptr,
+                out_stride,
+                rows,
+                n_slice,
+                *k,
+                out_f32,
+            ),
+        }
+    }
 }
 
 struct DfConvWeights {
@@ -224,9 +258,7 @@ struct DfLayer {
     q_norm: DeviceBuf,
     k_norm: DeviceBuf,
     conv: Option<DfConvWeights>,
-    q_proj: DfLinear,
-    k_proj: DfLinear,
-    v_proj: DfLinear,
+    qkv_proj: DfLinear,     // stacked [q; k; v] [q_dim + 2*kv_dim, D]
     o_proj: DfLinear,
     gate_up_proj: DfLinear, // fused [gate; up] [2*FF, D]
     down_proj: DfLinear,
@@ -248,20 +280,26 @@ pub struct DFlashGenDrafter {
     pub mask_embedding_bf16: Option<Vec<u16>>,
     pub from_pos: i64,
     max_ingest: usize,
+    min_ring_cap: usize,
+    graphs_enabled: bool,
     // Context ingest scratch
-    c1: DeviceBuf,   // [max_ingest, D] bf16
-    ctx: DeviceBuf,  // [max_ingest, D] bf16
-    ck: DeviceBuf,   // [max_ingest, kv_dim] bf16
-    cv: DeviceBuf,   // [max_ingest, kv_dim] bf16
+    c1: DeviceBuf,              // [max_ingest, D] bf16
+    ctx: DeviceBuf,             // [max_ingest, D] bf16
+    ckv: DeviceBuf,             // [max_ingest, 2 * kv_dim] bf16 (stacked [K; V])
+    h_ctx_stage: PinnedHostBuf, // [max_ingest, D] bf16 (async pinned staging -> zero sync stalls!)
+    pending_ctx_rows: usize,
+    d_ingest_ctrl: DeviceBuf,   // [4] i64: [pos0, 0, 0, 0]
+    h_ingest_ctrl: PinnedHostBuf,
+    ingest_graphs: HashMap<(usize, CuDevicePtr), CudaGraphExec>,
     // Block pass scratch (M = block_size)
     h_emb: PinnedHostBuf, // [M, D] bf16
     x: DeviceBuf,         // [M, D] bf16
     y: DeviceBuf,         // [M, D] bf16
     y2: DeviceBuf,        // [M, D] bf16
     dyn_w: Option<DeviceBuf>, // [M, 4 * groups] bf16 (DFlash2 only)
-    q: DeviceBuf,         // [M, q_dim] bf16
-    kb: DeviceBuf,        // [M, kv_dim] bf16
-    vb: DeviceBuf,        // [M, kv_dim] bf16
+    qkv_buf: DeviceBuf,   // [M, q_dim + 2 * kv_dim] bf16 (stacked [Q; K; V])
+    q: DeviceBuf,         // [M, q_dim] bf16 (post-RoPE contiguous Q)
+    kb: DeviceBuf,        // [M, kv_dim] bf16 (post-RoPE contiguous K)
     att: DeviceBuf,       // [M, q_dim] bf16
     a_buf: DeviceBuf,     // [M, D] bf16
     mlp_gu: DeviceBuf,    // [M, 2 * FF] bf16
@@ -277,6 +315,9 @@ pub struct DFlashGenDrafter {
     d_top_vals: DeviceBuf,// [M - 1, 16] f32
     h_top_ids: PinnedHostBuf,  // [M - 1, 16] i32
     h_top_vals: PinnedHostBuf, // [M - 1, 16] f32
+    d_propose_ctrl: DeviceBuf, // [4] i64: [pos, from_pos, 0, 0]
+    h_propose_ctrl: PinnedHostBuf,
+    propose_graphs: HashMap<usize, CudaGraphExec>,
     pub vram_bytes: usize,
     pub load_secs: f64,
 }
@@ -343,24 +384,28 @@ fn load_linear(
     }
 }
 
-fn load_fused_gate_up(
+fn load_fused_stacked(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
     lin: &LinearKernels,
     st: &SafetensorsIndex,
-    gate_name: &str,
-    up_name: &str,
+    names: &[&str],
     pack_q4: bool,
 ) -> Result<DfLinear, Box<dyn Error>> {
-    let gloc = st.get(gate_name)?;
-    let uloc = st.get(up_name)?;
-    let n = gloc.shape[0] + uloc.shape[0];
-    let k = gloc.shape[1];
-    let g_bf16 = to_bf16_vec(&st.read_vec(gate_name)?, &gloc.dtype)?;
-    let u_bf16 = to_bf16_vec(&st.read_vec(up_name)?, &uloc.dtype)?;
-    let mut fused = Vec::with_capacity(g_bf16.len() + u_bf16.len());
-    fused.extend_from_slice(&g_bf16);
-    fused.extend_from_slice(&u_bf16);
+    let mut n = 0usize;
+    let mut k = 0usize;
+    let mut fused = Vec::new();
+    for &name in names {
+        let loc = st.get(name)?;
+        n += loc.shape[0];
+        if k == 0 {
+            k = loc.shape[1];
+        } else {
+            assert_eq!(k, loc.shape[1], "stacked weight K mismatch for {name}");
+        }
+        let bf16 = to_bf16_vec(&st.read_vec(name)?, &loc.dtype)?;
+        fused.extend_from_slice(&bf16);
+    }
     let d_bf16 = ctx.alloc_device(fused.len() * 2)?;
     unsafe {
         stream.htod_async(d_bf16.ptr(), fused.as_ptr() as *const u8, fused.len() * 2)?;
@@ -457,17 +502,28 @@ impl DFlashGenDrafter {
                 None
             };
 
-            let q_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.q_proj.weight"), pack_q4)?;
-            let k_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.k_proj.weight"), pack_q4)?;
-            let v_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.v_proj.weight"), pack_q4)?;
-            let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4)?;
-            let gate_up_proj = load_fused_gate_up(
+            let qkv_proj = load_fused_stacked(
                 ctx,
                 stream,
                 lin,
                 &st,
-                &format!("{lp}.mlp.gate_proj.weight"),
-                &format!("{lp}.mlp.up_proj.weight"),
+                &[
+                    &format!("{lp}.self_attn.q_proj.weight"),
+                    &format!("{lp}.self_attn.k_proj.weight"),
+                    &format!("{lp}.self_attn.v_proj.weight"),
+                ],
+                pack_q4,
+            )?;
+            let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4)?;
+            let gate_up_proj = load_fused_stacked(
+                ctx,
+                stream,
+                lin,
+                &st,
+                &[
+                    &format!("{lp}.mlp.gate_proj.weight"),
+                    &format!("{lp}.mlp.up_proj.weight"),
+                ],
                 pack_q4,
             )?;
             let down_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4)?;
@@ -485,9 +541,7 @@ impl DFlashGenDrafter {
                 + post_norm.len()
                 + q_norm.len()
                 + k_norm.len()
-                + q_proj.vram_bytes()
-                + k_proj.vram_bytes()
-                + v_proj.vram_bytes()
+                + qkv_proj.vram_bytes()
                 + o_proj.vram_bytes()
                 + gate_up_proj.vram_bytes()
                 + down_proj.vram_bytes()
@@ -500,9 +554,7 @@ impl DFlashGenDrafter {
                 q_norm,
                 k_norm,
                 conv,
-                q_proj,
-                k_proj,
-                v_proj,
+                qkv_proj,
                 o_proj,
                 gate_up_proj,
                 down_proj,
@@ -542,11 +594,18 @@ impl DFlashGenDrafter {
             Ok(b)
         };
 
+        let min_ring_cap = layers.iter().map(|l| l.ring_cap).min().unwrap_or(0);
+        let graphs_enabled = std::env::var_os("M3TIS_NO_GRAPH").is_none();
+
         let mi = max_ingest.max(block);
         let c1 = alloc_d(mi * d * 2)?;
         let ctx_buf = alloc_d(mi * d * 2)?;
-        let ck = alloc_d(mi * kv_dim * 2)?;
-        let cv = alloc_d(mi * kv_dim * 2)?;
+        let ckv = alloc_d(mi * 2 * kv_dim * 2)?;
+        let h_ctx_stage = ctx.alloc_pinned(mi * d * 2)?;
+        let d_ingest_ctrl = alloc_d(4 * 8)?;
+        let mut h_ingest_ctrl = ctx.alloc_pinned(4 * 8)?;
+        h_ingest_ctrl.as_mut_slice().fill(0);
+        stream.memset_d32_async(d_ingest_ctrl.ptr(), 0, 8)?;
 
         let h_emb = ctx.alloc_pinned(block * d * 2)?;
         let x = alloc_d(block * d * 2)?;
@@ -558,9 +617,9 @@ impl DFlashGenDrafter {
         } else {
             None
         };
+        let qkv_buf = alloc_d(block * (q_dim + 2 * kv_dim) * 2)?;
         let q = alloc_d(block * q_dim * 2)?;
         let kb = alloc_d(block * kv_dim * 2)?;
-        let vb = alloc_d(block * kv_dim * 2)?;
         let att = alloc_d(block * q_dim * 2)?;
         let a_buf = alloc_d(block * d * 2)?;
         let mlp_gu = alloc_d(block * 2 * ff * 2)?;
@@ -576,6 +635,10 @@ impl DFlashGenDrafter {
         let d_top_vals = alloc_d(n_draft_max * TOPK * 4)?;
         let h_top_ids = ctx.alloc_pinned(n_draft_max * TOPK * 4)?;
         let h_top_vals = ctx.alloc_pinned(n_draft_max * TOPK * 4)?;
+        let d_propose_ctrl = alloc_d(4 * 8)?;
+        let mut h_propose_ctrl = ctx.alloc_pinned(4 * 8)?;
+        h_propose_ctrl.as_mut_slice().fill(0);
+        stream.memset_d32_async(d_propose_ctrl.ptr(), 0, 8)?;
 
         drop(alloc_d);
         stream.synchronize()?;
@@ -591,18 +654,24 @@ impl DFlashGenDrafter {
             mask_embedding_bf16,
             from_pos: 0,
             max_ingest: mi,
+            min_ring_cap,
+            graphs_enabled,
             c1,
             ctx: ctx_buf,
-            ck,
-            cv,
+            ckv,
+            h_ctx_stage,
+            pending_ctx_rows: 0,
+            d_ingest_ctrl,
+            h_ingest_ctrl,
+            ingest_graphs: HashMap::new(),
             h_emb,
             x,
             y,
             y2,
             dyn_w,
+            qkv_buf,
             q,
             kb,
-            vb,
             att,
             a_buf,
             mlp_gu,
@@ -618,6 +687,9 @@ impl DFlashGenDrafter {
             d_top_vals,
             h_top_ids,
             h_top_vals,
+            d_propose_ctrl,
+            h_propose_ctrl,
+            propose_graphs: HashMap::new(),
             vram_bytes: vram,
             load_secs: t0.elapsed().as_secs_f64(),
         })
@@ -625,6 +697,18 @@ impl DFlashGenDrafter {
 
     pub fn reset(&mut self, from_pos: i64) {
         self.from_pos = from_pos;
+        self.pending_ctx_rows = 0;
+    }
+
+    /// Flush any pending async-staged `ctx` BF16 rows into `ctx_log` (call after `stream.synchronize()`).
+    pub fn flush_ctx_log(&mut self, ctx_log: &mut Vec<u16>) {
+        if self.pending_ctx_rows == 0 {
+            return;
+        }
+        let n = self.pending_ctx_rows * self.cfg.hidden_size;
+        let src = unsafe { std::slice::from_raw_parts(self.h_ctx_stage.as_ptr() as *const u16, n) };
+        ctx_log.extend_from_slice(src);
+        self.pending_ctx_rows = 0;
     }
 
     /// Ingest `rows` concatenated target taps `taps_bf16[rows, n_taps * D]` at positions `pos0..pos0+rows`.
@@ -636,8 +720,39 @@ impl DFlashGenDrafter {
         taps_bf16: CuDevicePtr,
         rows: usize,
         pos0: usize,
-        mut ctx_log: Option<&mut Vec<u16>>,
+        ctx_log: Option<&mut Vec<u16>>,
     ) -> Result<(), Box<dyn Error>> {
+        self.ingest_taps_inner(stream, lin, taps_bf16, rows, pos0, ctx_log, false)
+    }
+
+    /// Zero-sync decode variant of `ingest_taps`: uses CUDA Graph capture/replay (`rows <= 16`) and
+    /// stages `ctx` into pinned `h_ctx_stage` asynchronously (flushed after the next `propose` sync!).
+    pub fn ingest_taps_async(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        taps_bf16: CuDevicePtr,
+        rows: usize,
+        pos0: usize,
+        ctx_log: Option<&mut Vec<u16>>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.ingest_taps_inner(stream, lin, taps_bf16, rows, pos0, ctx_log, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_taps_inner(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        taps_bf16: CuDevicePtr,
+        rows: usize,
+        pos0: usize,
+        mut ctx_log: Option<&mut Vec<u16>>,
+        defer_ctx_copy: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Some(ref mut log) = ctx_log {
+            self.flush_ctx_log(log);
+        }
         if rows == 0 {
             return Ok(());
         }
@@ -650,24 +765,63 @@ impl DFlashGenDrafter {
         while off < rows {
             let m = (rows - off).min(self.max_ingest);
             let src = taps_bf16 + (off * concat_d * 2) as u64;
-            self.fc.apply(lin, stream, src, concat_d, self.c1.ptr(), d, m, false)?;
-            self.kernels.rmsnorm(
-                stream,
-                self.c1.ptr(),
-                self.hnorm.ptr(),
-                self.ctx.ptr(),
-                m,
-                d,
-                self.cfg.rms_norm_eps,
-            )?;
-            if let Some(ref mut log) = ctx_log {
-                let start = log.len();
-                log.resize(start + m * d, 0);
+            let cur_pos = pos0 + off;
+            let can_graph = self.graphs_enabled && m <= 16 && m <= self.min_ring_cap;
+            if can_graph {
                 unsafe {
-                    stream.dtoh_async(log[start..].as_mut_ptr() as *mut u8, self.ctx.ptr(), m * d * 2)?;
+                    *(self.h_ingest_ctrl.as_mut_ptr() as *mut i64) = cur_pos as i64;
+                    stream.htod_async(self.d_ingest_ctrl.ptr(), self.h_ingest_ctrl.as_ptr(), 16)?;
+                }
+                let gkey = (m, src);
+                if !self.ingest_graphs.contains_key(&gkey) {
+                    let ctrl_ptr = self.d_ingest_ctrl.ptr();
+                    stream.begin_capture()?;
+                    let cap_res: Result<(), Box<dyn Error>> = (|| {
+                        self.fc.apply(lin, stream, src, concat_d, self.c1.ptr(), d, m, false)?;
+                        self.kernels.rmsnorm(
+                            stream,
+                            self.c1.ptr(),
+                            self.hnorm.ptr(),
+                            self.ctx.ptr(),
+                            m,
+                            d,
+                            self.cfg.rms_norm_eps,
+                        )?;
+                        self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, cur_pos, ctrl_ptr)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = cap_res {
+                        stream.abort_capture();
+                        return Err(e);
+                    }
+                    let exec = stream.end_capture_instantiate()?;
+                    self.ingest_graphs.insert(gkey, exec);
+                }
+                self.ingest_graphs[&gkey].launch(stream)?;
+            } else {
+                self.fc.apply(lin, stream, src, concat_d, self.c1.ptr(), d, m, false)?;
+                self.kernels.rmsnorm(
+                    stream,
+                    self.c1.ptr(),
+                    self.hnorm.ptr(),
+                    self.ctx.ptr(),
+                    m,
+                    d,
+                    self.cfg.rms_norm_eps,
+                )?;
+                self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, cur_pos, 0)?;
+            }
+
+            if let Some(ref mut log) = ctx_log {
+                unsafe {
+                    stream.dtoh_async(self.h_ctx_stage.as_mut_ptr(), self.ctx.ptr(), m * d * 2)?;
+                }
+                self.pending_ctx_rows = m;
+                if !defer_ctx_copy || off + m < rows {
+                    stream.synchronize()?;
+                    self.flush_ctx_log(log);
                 }
             }
-            self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, pos0 + off)?;
             off += m;
         }
         Ok(())
@@ -693,7 +847,7 @@ impl DFlashGenDrafter {
                     m * d * 2,
                 )?;
             }
-            self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, pos0 + off)?;
+            self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, pos0 + off, 0)?;
             off += m;
         }
         Ok(())
@@ -706,17 +860,29 @@ impl DFlashGenDrafter {
         ctx_ptr: CuDevicePtr,
         m: usize,
         pos0: usize,
+        ctrl_ptr: CuDevicePtr,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
+        let q_dim = self.cfg.q_dim();
         let kv_dim = self.cfg.kv_dim();
         let kvh = self.cfg.num_key_value_heads;
         for lw in &self.layers {
-            lw.k_proj.apply(lin, stream, ctx_ptr, d, self.ck.ptr(), kv_dim, m, false)?;
-            lw.v_proj.apply(lin, stream, ctx_ptr, d, self.cv.ptr(), kv_dim, m, false)?;
-            self.kernels.ctx_kv(
+            lw.qkv_proj.apply_row_slice(
+                lin,
                 stream,
-                self.ck.ptr(),
-                self.cv.ptr(),
+                ctx_ptr,
+                d,
+                q_dim,
+                2 * kv_dim,
+                self.ckv.ptr(),
+                2 * kv_dim,
+                m,
+                false,
+            )?;
+            self.kernels.ctx_kv_strided_ctrl(
+                stream,
+                self.ckv.ptr(),
+                self.ckv.at(kv_dim * 2),
                 lw.k_norm.ptr(),
                 lw.ring_k.ptr(),
                 lw.ring_v.ptr(),
@@ -726,53 +892,38 @@ impl DFlashGenDrafter {
                 pos0 as i64,
                 self.cfg.rms_norm_eps,
                 self.cfg.rope_theta,
+                2 * kv_dim,
+                ctrl_ptr,
             )?;
         }
         Ok(())
     }
 
-    /// Propose up to `max_drafts` (`<= block_size - 1`) speculative draft tokens following `anchor` at `pos`.
     #[allow(clippy::too_many_arguments)]
-    pub fn propose<G, H>(
-        &mut self,
+    fn launch_propose_body<H>(
+        &self,
         stream: &Stream,
         lin: &LinearKernels,
-        mut gather_bf16: G,
-        mut apply_lm_head: H,
-        anchor: i32,
+        apply_lm_head: &mut H,
+        block: usize,
+        n_draft: usize,
         pos: usize,
-        max_drafts: usize,
-        conf_threshold: f64,
-    ) -> Result<Vec<i32>, Box<dyn Error>>
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<(), Box<dyn Error>>
     where
-        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
     {
-        let block_cap = self.cfg.block_size;
-        let n_draft = max_drafts.min(block_cap.saturating_sub(1)).max(1);
-        let block = (n_draft + 1).min(block_cap);
         let d = self.cfg.hidden_size;
         let ff = self.cfg.intermediate_size;
         let qh = self.cfg.num_attention_heads;
         let kvh = self.cfg.num_key_value_heads;
         let q_dim = self.cfg.q_dim();
         let kv_dim = self.cfg.kv_dim();
+        let qkv_stride = q_dim + 2 * kv_dim;
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
         let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
 
-        // 1. Build block input embeddings `[anchor, mask, mask, ..., mask]` (full `block` rows for in-distribution attn!)
-        let mut block_toks = vec![self.cfg.mask_token_id; block];
-        block_toks[0] = anchor;
-        let emb_slice = unsafe {
-            std::slice::from_raw_parts_mut(self.h_emb.as_mut_ptr() as *mut u16, block * d)
-        };
-        gather_bf16(&block_toks, self.mask_embedding_bf16.as_deref(), emb_slice);
-        unsafe {
-            stream.htod_async(self.x.ptr(), self.h_emb.as_ptr(), block * d * 2)?;
-        }
-
-        // 2. Run all 6 Qwen3 block-diffusion layers (with optional DFlash2 2-tap dynamic convs!)
         for lw in &self.layers {
             self.kernels.rmsnorm(stream, self.x.ptr(), lw.in_norm.ptr(), self.y.ptr(), block, d, eps)?;
             let attn_in = if let Some(ref conv) = lw.conv {
@@ -788,13 +939,11 @@ impl DFlashGenDrafter {
                 self.y.ptr()
             };
 
-            lw.q_proj.apply(lin, stream, attn_in, d, self.q.ptr(), q_dim, block, false)?;
-            lw.k_proj.apply(lin, stream, attn_in, d, self.kb.ptr(), kv_dim, block, false)?;
-            lw.v_proj.apply(lin, stream, attn_in, d, self.vb.ptr(), kv_dim, block, false)?;
-            self.kernels.block_qk_rope(
+            lw.qkv_proj.apply(lin, stream, attn_in, d, self.qkv_buf.ptr(), qkv_stride, block, false)?;
+            self.kernels.block_qk_rope_strided_ctrl(
                 stream,
-                self.q.ptr(),
-                self.kb.ptr(),
+                self.qkv_buf.ptr(),
+                self.qkv_buf.at(q_dim * 2),
                 lw.q_norm.ptr(),
                 lw.k_norm.ptr(),
                 block,
@@ -805,12 +954,15 @@ impl DFlashGenDrafter {
                 theta,
                 self.q.ptr(),
                 self.kb.ptr(),
+                qkv_stride,
+                qkv_stride,
+                ctrl_ptr,
             )?;
-            self.kernels.attn(
+            self.kernels.attn_strided_ctrl(
                 stream,
                 self.q.ptr(),
                 self.kb.ptr(),
-                self.vb.ptr(),
+                self.qkv_buf.at((q_dim + kv_dim) * 2),
                 lw.ring_k.ptr(),
                 lw.ring_v.ptr(),
                 block,
@@ -826,6 +978,8 @@ impl DFlashGenDrafter {
                 self.pl.ptr(),
                 self.pacc.ptr(),
                 self.att.ptr(),
+                qkv_stride,
+                ctrl_ptr,
             )?;
             lw.o_proj.apply(lin, stream, self.att.ptr(), q_dim, self.a_buf.ptr(), d, block, false)?;
             if let Some(ref conv) = lw.conv {
@@ -881,7 +1035,7 @@ impl DFlashGenDrafter {
             self.d_top_vals.ptr(),
         )?;
 
-        if let Some(ref mut sel) = self.selector {
+        if let Some(ref sel) = self.selector {
             lin.linear_bf16(
                 stream,
                 self.hn.ptr(),
@@ -894,6 +1048,69 @@ impl DFlashGenDrafter {
                 d,
                 true,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Propose up to `max_drafts` (`<= block_size - 1`) speculative draft tokens following `anchor` at `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose<G, H>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        mut gather_bf16: G,
+        mut apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+    ) -> Result<Vec<i32>, Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+    {
+        let block_cap = self.cfg.block_size;
+        let n_draft = max_drafts.min(block_cap.saturating_sub(1)).max(1);
+        let block = (n_draft + 1).min(block_cap);
+        let d = self.cfg.hidden_size;
+
+        // 1. Build block input embeddings `[anchor, mask, mask, ..., mask]` (full `block` rows for in-distribution attn!)
+        let mut block_toks = vec![self.cfg.mask_token_id; block];
+        block_toks[0] = anchor;
+        let emb_slice = unsafe {
+            std::slice::from_raw_parts_mut(self.h_emb.as_mut_ptr() as *mut u16, block * d)
+        };
+        gather_bf16(&block_toks, self.mask_embedding_bf16.as_deref(), emb_slice);
+        unsafe {
+            stream.htod_async(self.x.ptr(), self.h_emb.as_ptr(), block * d * 2)?;
+        }
+
+        // 2. Run all Qwen3 block-diffusion layers + final norm + lm_head + top16 (captured in 1 CUDA Graph!)
+        if self.graphs_enabled {
+            unsafe {
+                let p = self.h_propose_ctrl.as_mut_ptr() as *mut i64;
+                *p = pos as i64;
+                *p.add(1) = self.from_pos;
+                stream.htod_async(self.d_propose_ctrl.ptr(), self.h_propose_ctrl.as_ptr(), 16)?;
+            }
+            if !self.propose_graphs.contains_key(&n_draft) {
+                let ctrl_ptr = self.d_propose_ctrl.ptr();
+                stream.begin_capture()?;
+                if let Err(e) = self.launch_propose_body(
+                    stream, lin, &mut apply_lm_head, block, n_draft, pos, ctrl_ptr,
+                ) {
+                    stream.abort_capture();
+                    return Err(e);
+                }
+                let exec = stream.end_capture_instantiate()?;
+                self.propose_graphs.insert(n_draft, exec);
+            }
+            self.propose_graphs[&n_draft].launch(stream)?;
+        } else {
+            self.launch_propose_body(stream, lin, &mut apply_lm_head, block, n_draft, pos, 0)?;
+        }
+
+        if let Some(ref mut sel) = self.selector {
             unsafe {
                 stream.dtoh_async(sel.h_g.as_mut_ptr(), sel.g_dev.ptr(), n_draft * sel.rank * 4)?;
             }

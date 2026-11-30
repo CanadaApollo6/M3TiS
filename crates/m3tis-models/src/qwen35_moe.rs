@@ -19,7 +19,7 @@ use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
-use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
+use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -264,6 +264,65 @@ impl DenseWeight {
         }
         Ok(())
     }
+
+    /// Stack multiple same-K `DenseWeight` matrices vertically into one `[sum(N_i), K]` matrix on GPU.
+    fn stack_rows(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        parts: &[DenseWeight],
+    ) -> Result<Self, Box<dyn Error>> {
+        assert!(!parts.is_empty());
+        match &parts[0] {
+            DenseWeight::Q4(w0) => {
+                let k = w0.k;
+                let total_n: usize = parts
+                    .iter()
+                    .map(|p| match p {
+                        DenseWeight::Q4(w) => {
+                            assert_eq!(w.k, k);
+                            w.n
+                        }
+                        _ => panic!("cannot stack mixed Q4/BF16 DenseWeight"),
+                    })
+                    .sum();
+                let qdata = ctx.alloc_device(total_n * (k / 8) * 4)?;
+                let scales = ctx.alloc_device(total_n * (k / 64) * 4)?;
+                let mut n_off = 0usize;
+                for p in parts {
+                    if let DenseWeight::Q4(w) = p {
+                        stream.dtod_async(qdata.at(n_off * (k / 8) * 4), w.qdata.ptr(), w.qdata.len())?;
+                        stream.dtod_async(scales.at(n_off * (k / 64) * 4), w.scales.ptr(), w.scales.len())?;
+                        n_off += w.n;
+                    }
+                }
+                stream.synchronize()?;
+                Ok(DenseWeight::Q4(Q4Weight { qdata, scales, n: total_n, k }))
+            }
+            DenseWeight::Bf16 { k: k0, .. } => {
+                let k = *k0;
+                let total_n: usize = parts
+                    .iter()
+                    .map(|p| match p {
+                        DenseWeight::Bf16 { n, k: kp, .. } => {
+                            assert_eq!(*kp, k);
+                            *n
+                        }
+                        _ => panic!("cannot stack mixed BF16/Q4 DenseWeight"),
+                    })
+                    .sum();
+                let buf = ctx.alloc_device(total_n * k * 2)?;
+                let mut n_off = 0usize;
+                for p in parts {
+                    if let DenseWeight::Bf16 { buf: b, n, .. } = p {
+                        stream.dtod_async(buf.at(n_off * k * 2), b.ptr(), b.len())?;
+                        n_off += *n;
+                    }
+                }
+                stream.synchronize()?;
+                Ok(DenseWeight::Bf16 { buf, n: total_n, k })
+            }
+        }
+    }
 }
 
 /// Host-RAM embedding table supporting BF16, grouped INT4 (`vllm-quantpack`), and per-row INT8.
@@ -434,25 +493,21 @@ impl EmbedTable {
 
 struct LinearAttnWeights {
     lin_idx: usize,
-    in_proj_qkv: DenseWeight,
-    in_proj_z: DenseWeight,
-    in_proj_a: DeviceBuf, // [nh_v, D] BF16
-    in_proj_b: DeviceBuf, // [nh_v, D] BF16
-    conv1d_w: DeviceBuf,  // [C, 4] BF16
-    a_log: DeviceBuf,     // [nh_v] FP32
-    dt_bias: DeviceBuf,   // [nh_v] FP32
-    norm_w: DeviceBuf,    // [128] BF16
+    in_proj_qkvz: DenseWeight, // stacked [c_dim + val_dim, D]
+    in_proj_ab: DeviceBuf,     // stacked [2 * nh_v, D] BF16
+    conv1d_w: DeviceBuf,       // [C, 4] BF16
+    a_log: DeviceBuf,          // [nh_v] FP32
+    dt_bias: DeviceBuf,        // [nh_v] FP32
+    norm_w: DeviceBuf,         // [128] BF16
     out_proj: DenseWeight,
 }
 
 struct FullAttnWeights {
     full_idx: usize,
-    q_proj: DenseWeight,
-    k_proj: DenseWeight,
-    v_proj: DenseWeight,
+    qkv_proj: DenseWeight, // stacked [nh_q * 512 + 2 * nh_kv * 256, D]
     o_proj: DenseWeight,
-    q_norm_w: DeviceBuf, // [256] BF16
-    k_norm_w: DeviceBuf, // [256] BF16
+    q_norm_w: DeviceBuf,   // [256] BF16
+    k_norm_w: DeviceBuf,   // [256] BF16
 }
 
 enum LayerAttn {
@@ -464,11 +519,9 @@ struct Qwen35Layer {
     input_layernorm: DeviceBuf,          // [D] BF16
     post_attention_layernorm: DeviceBuf, // [D] BF16
     attn: LayerAttn,
-    gate_w: DeviceBuf,              // [E, D] BF16
-    shared_gate_proj: DenseWeight,  // [shared_inter, D]
-    shared_up_proj: DenseWeight,    // [shared_inter, D]
-    shared_down_proj: DenseWeight,  // [D, shared_inter]
-    shared_expert_gate_w: DeviceBuf,// [1, D] BF16
+    router_shgate_w: DeviceBuf,          // stacked [E + 1, D] BF16 (first E = router, last 1 = shared gate)
+    shared_gu_proj: DenseWeight,         // stacked [2 * shared_inter, D]
+    shared_down_proj: DenseWeight,       // [D, shared_inter]
 }
 
 /// Reusable on-GPU EXL3 -> BF16 dequant workspace used only during checkpoint load.
@@ -526,6 +579,26 @@ fn upload_bf16_tensor(
     let buf = ctx.alloc_device(bf16.len() * 2)?;
     unsafe {
         stream.htod_async(buf.ptr(), bf16.as_ptr() as *const u8, bf16.len() * 2)?;
+    }
+    stream.synchronize()?;
+    Ok(buf)
+}
+
+fn upload_stacked_bf16_tensors(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    st: &SafetensorsIndex,
+    names: &[&str],
+) -> Result<DeviceBuf, Box<dyn Error>> {
+    let mut all = Vec::new();
+    for &name in names {
+        let loc = st.get(name)?;
+        let raw = st.read_vec(name)?;
+        all.extend_from_slice(&bytes_to_bf16_vec(&raw, &loc.dtype)?);
+    }
+    let buf = ctx.alloc_device(all.len() * 2)?;
+    unsafe {
+        stream.htod_async(buf.ptr(), all.as_ptr() as *const u8, all.len() * 2)?;
     }
     stream.synchronize()?;
     Ok(buf)
@@ -714,28 +787,23 @@ pub struct Qwen35MoeState {
     // Full-attention KV cache (per full layer: uniform BF16 or tiered Sinks+Cold+Hot)
     kv_caches: Vec<TieredKvLayer>,
     // Speculative verify replay buffers (per linear layer, up to VERIFY_MAX = 16 tokens)
-    verify_qkv_raw: Vec<DeviceBuf>,  // [16, C] BF16
+    verify_qkvz: Vec<DeviceBuf>,     // [16, C + val_dim] BF16
     verify_qkv_conv: Vec<DeviceBuf>, // [16, C] BF16
-    verify_a: Vec<DeviceBuf>,        // [16, nh_v] FP32
-    verify_b: Vec<DeviceBuf>,        // [16, nh_v] FP32
+    verify_ab: Vec<DeviceBuf>,       // [16, 2 * nh_v] FP32
     // Activation scratch (sized for `max_chunk` rows)
     h_embed: PinnedHostBuf, // [max_chunk, D] f32
     x_f32: DeviceBuf,       // [max_chunk, D] f32
     normed: DeviceBuf,      // [max_chunk, D] bf16
     sub_out_f32: DeviceBuf, // [max_chunk, D] f32
     // Linear attention scratch
-    qkv_raw: DeviceBuf,     // [max_chunk, C] bf16
+    qkvz_raw: DeviceBuf,    // [max_chunk, C + val_dim] bf16
     qkv_conv: DeviceBuf,    // [max_chunk, C] bf16
-    z_bf16: DeviceBuf,      // [max_chunk, val_dim] bf16
-    a_f32: DeviceBuf,       // [max_chunk, nh_v] f32
-    b_f32: DeviceBuf,       // [max_chunk, nh_v] f32
+    ab_f32: DeviceBuf,      // [max_chunk, 2 * nh_v] f32
     gdn_out_f32: DeviceBuf, // [max_chunk, val_dim] f32
     attn_out_bf16: DeviceBuf, // [max_chunk, max(val_dim, nh_q * 256)] bf16
     // Full attention scratch
-    qg_raw: DeviceBuf,   // [max_chunk, nh_q * 512] bf16
-    k_raw: DeviceBuf,    // [max_chunk, nh_kv * 256] bf16
-    v_raw: DeviceBuf,    // [max_chunk, nh_kv * 256] bf16
-    q_rot: DeviceBuf,    // [max_chunk, nh_q * 256] bf16
+    qkv_full_raw: DeviceBuf, // [max_chunk, nh_q * 512 + 2 * nh_kv * 256] bf16
+    q_rot: DeviceBuf,        // [max_chunk, nh_q * 256] bf16
     part_m: DeviceBuf,   // [max(16*32, 32*8) * nh_q] f32
     part_l: DeviceBuf,   // [max(16*32, 32*8) * nh_q] f32
     part_o: DeviceBuf,   // [max(16*32, 32*8) * nh_q * 256] f32
@@ -743,7 +811,7 @@ pub struct Qwen35MoeState {
     cold_init_l: Option<DeviceBuf>, // [max_chunk, nh_q] f32
     cold_init_o: Option<DeviceBuf>, // [max_chunk, nh_q, 256] f32
     // MoE scratch
-    router_logits: DeviceBuf,      // [max_chunk, E] f32
+    router_logits: DeviceBuf,      // [max_chunk, E + 1] f32 (last col = shared gate logit when stacked)
     d_picks: DeviceBuf,            // [max_chunk, top_k] i32
     d_mapped: DeviceBuf,           // [max_chunk, top_k] i32
     d_wts: DeviceBuf,              // [max_chunk, top_k] f32
@@ -758,8 +826,7 @@ pub struct Qwen35MoeState {
     h_st_wts: [PinnedHostBuf; 2],    // [2][VERIFY_MAX_ROWS, top_k] f32
     stage_buf: usize,
     skipped_cold: Vec<usize>,
-    sh_gate: DeviceBuf,            // [max_chunk, shared_inter] bf16
-    sh_up: DeviceBuf,              // [max_chunk, shared_inter] bf16
+    sh_gu: DeviceBuf,              // [max_chunk, 2 * shared_inter] bf16 (stacked gate + up)
     sh_act: DeviceBuf,             // [max_chunk, shared_inter] bf16
     sh_out_f32: DeviceBuf,         // [max_chunk, D] f32
     sh_gate_logit: DeviceBuf,      // [max_chunk] f32
@@ -774,9 +841,20 @@ pub struct Qwen35MoeState {
     d_macro_wts: Option<DeviceBuf>,       // [pf_macro_batch, top_k] f32
     h_macro_picks: Option<PinnedHostBuf>, // [pf_macro_batch, top_k] i32
     h_macro_wts: Option<PinnedHostBuf>,   // [pf_macro_batch, top_k] f32
-    // Logits scratch (sized for up to 16 verify rows)
-    d_logits: DeviceBuf,     // [16, vocab] f32
-    h_logits: PinnedHostBuf, // [16, vocab] f32
+    // Logits & GPU greedy argmax scratch (sized for up to 16 verify rows)
+    d_logits: DeviceBuf,        // [16, vocab] f32
+    h_logits: PinnedHostBuf,    // [16, vocab] f32
+    argmax_part_val: DeviceBuf, // [16, 32] f32
+    argmax_part_idx: DeviceBuf, // [16, 32] i32
+    d_argmax: DeviceBuf,        // [16] i32
+    h_argmax: PinnedHostBuf,    // [16] i32
+    // CUDA Graph device step-control (`[pos0, cold_len, hot_start, n_sink, accept_len, 0, 0, 0]`) + exec cache
+    d_step_ctrl: DeviceBuf,     // [8] i32
+    h_step_ctrl: PinnedHostBuf, // [8] i32
+    d_commit_ctrl: DeviceBuf,   // [8] i32
+    h_commit_ctrl: PinnedHostBuf, // [8] i32
+    decode_graphs: HashMap<(usize, bool, usize, bool, bool, bool), CudaGraphExec>,
+    commit_graph: Option<CudaGraphExec>,
     // Optional DFlash / DFlash2 target tap buffer (`[max_chunk, n_taps * D]` bf16) + rolling ctx log
     taps_bf16: Option<DeviceBuf>,
     drafter_ctx_log: Vec<u16>,
@@ -822,10 +900,9 @@ impl Qwen35MoeState {
 
         let mut conv_states = Vec::with_capacity(n_lin);
         let mut gdn_states = Vec::with_capacity(n_lin);
-        let mut verify_qkv_raw = Vec::with_capacity(n_lin);
+        let mut verify_qkvz = Vec::with_capacity(n_lin);
         let mut verify_qkv_conv = Vec::with_capacity(n_lin);
-        let mut verify_a = Vec::with_capacity(n_lin);
-        let mut verify_b = Vec::with_capacity(n_lin);
+        let mut verify_ab = Vec::with_capacity(n_lin);
         for _ in 0..n_lin {
             let cs = alloc_d(3 * c_dim * 2)?;
             let gs = alloc_d(nh_v * 128 * 128 * 4)?;
@@ -833,10 +910,9 @@ impl Qwen35MoeState {
             stream.memset_d32_async(gs.ptr(), 0, gs.len() / 4)?;
             conv_states.push(cs);
             gdn_states.push(gs);
-            verify_qkv_raw.push(alloc_d(VERIFY_MAX_ROWS * c_dim * 2)?);
+            verify_qkvz.push(alloc_d(VERIFY_MAX_ROWS * (c_dim + val_dim) * 2)?);
             verify_qkv_conv.push(alloc_d(VERIFY_MAX_ROWS * c_dim * 2)?);
-            verify_a.push(alloc_d(VERIFY_MAX_ROWS * nh_v * 4)?);
-            verify_b.push(alloc_d(VERIFY_MAX_ROWS * nh_v * 4)?);
+            verify_ab.push(alloc_d(VERIFY_MAX_ROWS * 2 * nh_v * 4)?);
         }
 
         let mut kv_caches = Vec::with_capacity(n_full);
@@ -860,17 +936,13 @@ impl Qwen35MoeState {
         let normed = alloc_d(mc * d * 2)?;
         let sub_out_f32 = alloc_d(mc * d * 4)?;
 
-        let qkv_raw = alloc_d(mc * c_dim * 2)?;
+        let qkvz_raw = alloc_d(mc * (c_dim + val_dim) * 2)?;
         let qkv_conv = alloc_d(mc * c_dim * 2)?;
-        let z_bf16 = alloc_d(mc * val_dim * 2)?;
-        let a_f32 = alloc_d(mc * nh_v * 4)?;
-        let b_f32 = alloc_d(mc * nh_v * 4)?;
+        let ab_f32 = alloc_d(mc * 2 * nh_v * 4)?;
         let gdn_out_f32 = alloc_d(mc * val_dim * 4)?;
         let attn_out_bf16 = alloc_d(mc * val_dim.max(nh_q * 256) * 2)?;
 
-        let qg_raw = alloc_d(mc * nh_q * 512 * 2)?;
-        let k_raw = alloc_d(mc * nh_kv * 256 * 2)?;
-        let v_raw = alloc_d(mc * nh_kv * 256 * 2)?;
+        let qkv_full_raw = alloc_d(mc * (nh_q * 512 + 2 * nh_kv * 256) * 2)?;
         let q_rot = alloc_d(mc * nh_q * 256 * 2)?;
         let split_rows = VERIFY_MAX_ROWS.min(mc);
         let max_splits = 32usize;
@@ -889,7 +961,7 @@ impl Qwen35MoeState {
             (None, None, None)
         };
 
-        let router_logits = alloc_d(mc * cfg.num_experts * 4)?;
+        let router_logits = alloc_d(mc * (cfg.num_experts + 1) * 4)?;
         let d_picks = alloc_d(mc * top_k * 4)?;
         let d_mapped = alloc_d(mc * top_k * 4)?;
         let d_wts = alloc_d(mc * top_k * 4)?;
@@ -908,8 +980,7 @@ impl Qwen35MoeState {
             ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
             ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
         ];
-        let sh_gate = alloc_d(mc * sh_i * 2)?;
-        let sh_up = alloc_d(mc * sh_i * 2)?;
+        let sh_gu = alloc_d(mc * 2 * sh_i * 2)?;
         let sh_act = alloc_d(mc * sh_i * 2)?;
         let sh_out_f32 = alloc_d(mc * d * 4)?;
         let sh_gate_logit = alloc_d(mc * 4)?;
@@ -935,6 +1006,18 @@ impl Qwen35MoeState {
             };
         let d_logits = alloc_d(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let h_logits = ctx.alloc_pinned(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
+        let argmax_part_val = alloc_d(VERIFY_MAX_ROWS * 32 * 4)?;
+        let argmax_part_idx = alloc_d(VERIFY_MAX_ROWS * 32 * 4)?;
+        let d_argmax = alloc_d(VERIFY_MAX_ROWS * 4)?;
+        let h_argmax = ctx.alloc_pinned(VERIFY_MAX_ROWS * 4)?;
+        let d_step_ctrl = alloc_d(8 * 4)?;
+        let mut h_step_ctrl = ctx.alloc_pinned(8 * 4)?;
+        h_step_ctrl.as_i32_mut().fill(0);
+        let d_commit_ctrl = alloc_d(8 * 4)?;
+        let mut h_commit_ctrl = ctx.alloc_pinned(8 * 4)?;
+        h_commit_ctrl.as_i32_mut().fill(0);
+        stream.memset_d32_async(d_step_ctrl.ptr(), 0, 8)?;
+        stream.memset_d32_async(d_commit_ctrl.ptr(), 0, 8)?;
         let taps_bf16 = if drafter_taps > 0 {
             Some(alloc_d(mc * drafter_taps * d * 2)?)
         } else {
@@ -952,24 +1035,19 @@ impl Qwen35MoeState {
             conv_states,
             gdn_states,
             kv_caches,
-            verify_qkv_raw,
+            verify_qkvz,
             verify_qkv_conv,
-            verify_a,
-            verify_b,
+            verify_ab,
             h_embed,
             x_f32,
             normed,
             sub_out_f32,
-            qkv_raw,
+            qkvz_raw,
             qkv_conv,
-            z_bf16,
-            a_f32,
-            b_f32,
+            ab_f32,
             gdn_out_f32,
             attn_out_bf16,
-            qg_raw,
-            k_raw,
-            v_raw,
+            qkv_full_raw,
             q_rot,
             part_m,
             part_l,
@@ -992,8 +1070,7 @@ impl Qwen35MoeState {
             h_st_wts,
             stage_buf: 0,
             skipped_cold: Vec::new(),
-            sh_gate,
-            sh_up,
+            sh_gu,
             sh_act,
             sh_out_f32,
             sh_gate_logit,
@@ -1009,6 +1086,16 @@ impl Qwen35MoeState {
             h_macro_wts,
             d_logits,
             h_logits,
+            argmax_part_val,
+            argmax_part_idx,
+            d_argmax,
+            h_argmax,
+            d_step_ctrl,
+            h_step_ctrl,
+            d_commit_ctrl,
+            h_commit_ctrl,
+            decode_graphs: HashMap::new(),
+            commit_graph: None,
             taps_bf16,
             drafter_ctx_log: Vec::new(),
             snapshots: Vec::new(),
@@ -1150,6 +1237,7 @@ pub struct Qwen35MoeModel {
     tkv: TieredKvKernels,
     remap: RouterRemapKernels,
     compute_stream: Stream,
+    graphs_enabled: bool,
     prof_enabled: bool,
     prof: Qwen35Prof,
     pub load_summary: LoadSummary,
@@ -1216,8 +1304,16 @@ impl Qwen35MoeModel {
                         ctx, &compute_stream, &st, &exl3, &linear, &deq,
                         &format!("{lp}.linear_attn.in_proj_z"), val_dim, d, opts.pack_dense_q4,
                     )?;
-                    let in_proj_a = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.in_proj_a.weight"))?;
-                    let in_proj_b = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.in_proj_b.weight"))?;
+                    let in_proj_qkvz = DenseWeight::stack_rows(ctx, &compute_stream, &[in_proj_qkv, in_proj_z])?;
+                    let in_proj_ab = upload_stacked_bf16_tensors(
+                        ctx,
+                        &compute_stream,
+                        &st,
+                        &[
+                            &format!("{lp}.linear_attn.in_proj_a.weight"),
+                            &format!("{lp}.linear_attn.in_proj_b.weight"),
+                        ],
+                    )?;
                     let conv1d_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.conv1d.weight"))?;
                     let a_log = upload_f32_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.A_log"))?;
                     let dt_bias = upload_f32_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.dt_bias"))?;
@@ -1226,10 +1322,8 @@ impl Qwen35MoeModel {
                         ctx, &compute_stream, &st, &exl3, &linear, &deq,
                         &format!("{lp}.linear_attn.out_proj"), d, val_dim, opts.pack_dense_q4,
                     )?;
-                    dense_vram_bytes += in_proj_qkv.vram_bytes()
-                        + in_proj_z.vram_bytes()
-                        + in_proj_a.len()
-                        + in_proj_b.len()
+                    dense_vram_bytes += in_proj_qkvz.vram_bytes()
+                        + in_proj_ab.len()
                         + conv1d_w.len()
                         + a_log.len()
                         + dt_bias.len()
@@ -1237,10 +1331,8 @@ impl Qwen35MoeModel {
                         + out_proj.vram_bytes();
                     let w = LinearAttnWeights {
                         lin_idx,
-                        in_proj_qkv,
-                        in_proj_z,
-                        in_proj_a,
-                        in_proj_b,
+                        in_proj_qkvz,
+                        in_proj_ab,
                         conv1d_w,
                         a_log,
                         dt_bias,
@@ -1263,23 +1355,20 @@ impl Qwen35MoeModel {
                         ctx, &compute_stream, &st, &exl3, &linear, &deq,
                         &format!("{lp}.self_attn.v_proj"), nh_kv * cfg.head_dim, d, opts.pack_dense_q4,
                     )?;
+                    let qkv_proj = DenseWeight::stack_rows(ctx, &compute_stream, &[q_proj, k_proj, v_proj])?;
                     let o_proj = load_dense_weight(
                         ctx, &compute_stream, &st, &exl3, &linear, &deq,
                         &format!("{lp}.self_attn.o_proj"), d, nh_q * cfg.head_dim, opts.pack_dense_q4,
                     )?;
                     let q_norm_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.self_attn.q_norm.weight"))?;
                     let k_norm_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.self_attn.k_norm.weight"))?;
-                    dense_vram_bytes += q_proj.vram_bytes()
-                        + k_proj.vram_bytes()
-                        + v_proj.vram_bytes()
+                    dense_vram_bytes += qkv_proj.vram_bytes()
                         + o_proj.vram_bytes()
                         + q_norm_w.len()
                         + k_norm_w.len();
                     let w = FullAttnWeights {
                         full_idx,
-                        q_proj,
-                        k_proj,
-                        v_proj,
+                        qkv_proj,
                         o_proj,
                         q_norm_w,
                         k_norm_w,
@@ -1289,7 +1378,15 @@ impl Qwen35MoeModel {
                 }
             };
 
-            let gate_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.mlp.gate.weight"))?;
+            let router_shgate_w = upload_stacked_bf16_tensors(
+                ctx,
+                &compute_stream,
+                &st,
+                &[
+                    &format!("{lp}.mlp.gate.weight"),
+                    &format!("{lp}.mlp.shared_expert_gate.weight"),
+                ],
+            )?;
             let shared_gate_proj = load_dense_weight(
                 ctx, &compute_stream, &st, &exl3, &linear, &deq,
                 &format!("{lp}.mlp.shared_expert.gate_proj"), sh_i, d, opts.pack_dense_q4,
@@ -1298,27 +1395,22 @@ impl Qwen35MoeModel {
                 ctx, &compute_stream, &st, &exl3, &linear, &deq,
                 &format!("{lp}.mlp.shared_expert.up_proj"), sh_i, d, opts.pack_dense_q4,
             )?;
+            let shared_gu_proj = DenseWeight::stack_rows(ctx, &compute_stream, &[shared_gate_proj, shared_up_proj])?;
             let shared_down_proj = load_dense_weight(
                 ctx, &compute_stream, &st, &exl3, &linear, &deq,
                 &format!("{lp}.mlp.shared_expert.down_proj"), d, sh_i, opts.pack_dense_q4,
             )?;
-            let shared_expert_gate_w =
-                upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.mlp.shared_expert_gate.weight"))?;
-            dense_vram_bytes += gate_w.len()
-                + shared_gate_proj.vram_bytes()
-                + shared_up_proj.vram_bytes()
-                + shared_down_proj.vram_bytes()
-                + shared_expert_gate_w.len();
+            dense_vram_bytes += router_shgate_w.len()
+                + shared_gu_proj.vram_bytes()
+                + shared_down_proj.vram_bytes();
 
             layers.push(Qwen35Layer {
                 input_layernorm,
                 post_attention_layernorm,
                 attn,
-                gate_w,
-                shared_gate_proj,
-                shared_up_proj,
+                router_shgate_w,
+                shared_gu_proj,
                 shared_down_proj,
-                shared_expert_gate_w,
             });
         }
 
@@ -1467,6 +1559,8 @@ impl Qwen35MoeModel {
         };
 
         let prof_enabled = std::env::var_os("M3TIS_PROF").is_some();
+        let graphs_enabled =
+            all_experts_in_vram && !prof_enabled && std::env::var_os("M3TIS_NO_GRAPH").is_none();
         Ok((
             Self {
                 cfg,
@@ -1486,6 +1580,7 @@ impl Qwen35MoeModel {
                 tkv,
                 remap,
                 compute_stream,
+                graphs_enabled,
                 prof_enabled,
                 prof: Qwen35Prof::default(),
                 load_summary,
@@ -1540,27 +1635,25 @@ impl Qwen35MoeModel {
         }
     }
 
-    /// Execute shared expert MLP + scalar gate for layer `l` on `m` tokens (`normed_ptr[m, D]` -> `sh_out_f32`, `sh_gate_logit`).
+    /// Execute shared expert MLP + optional scalar gate for layer `l` on `m` tokens (`normed_ptr[m, D]` -> `sh_out_f32`).
     fn run_layer_shared_mlp_ptr(
         &self,
         st: &Qwen35MoeState,
         l: usize,
         normed_ptr: CuDevicePtr,
         m: usize,
+        skip_sh_gate: bool,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let sh_i = self.cfg.shared_expert_intermediate_size;
+        let e_cnt = self.cfg.num_experts;
         let layer = &self.layers[l];
-        layer.shared_gate_proj.forward(
-            &self.linear, &self.compute_stream, normed_ptr, d, st.sh_gate.ptr(), sh_i, m, false,
+        layer.shared_gu_proj.forward(
+            &self.linear, &self.compute_stream, normed_ptr, d, st.sh_gu.ptr(), 2 * sh_i, m, false,
         )?;
-        layer.shared_up_proj.forward(
-            &self.linear, &self.compute_stream, normed_ptr, d, st.sh_up.ptr(), sh_i, m, false,
-        )?;
-        self.linear.swiglu_bf16(
+        self.linear.swiglu_split_bf16(
             &self.compute_stream,
-            st.sh_gate.ptr(),
-            st.sh_up.ptr(),
+            st.sh_gu.ptr(),
             st.sh_act.ptr(),
             m,
             sh_i,
@@ -1569,18 +1662,20 @@ impl Qwen35MoeModel {
         layer.shared_down_proj.forward(
             &self.linear, &self.compute_stream, st.sh_act.ptr(), sh_i, st.sh_out_f32.ptr(), d, m, true,
         )?;
-        self.linear.linear_bf16(
-            &self.compute_stream,
-            normed_ptr,
-            d,
-            layer.shared_expert_gate_w.ptr(),
-            st.sh_gate_logit.ptr(),
-            1,
-            m,
-            1,
-            d,
-            true,
-        )?;
+        if !skip_sh_gate {
+            self.linear.linear_bf16(
+                &self.compute_stream,
+                normed_ptr,
+                d,
+                layer.router_shgate_w.at(e_cnt * d * 2),
+                st.sh_gate_logit.ptr(),
+                1,
+                m,
+                1,
+                d,
+                true,
+            )?;
+        }
         Ok(())
     }
 
@@ -1590,7 +1685,7 @@ impl Qwen35MoeModel {
         l: usize,
         m: usize,
     ) -> Result<(), Box<dyn Error>> {
-        self.run_layer_shared_mlp_ptr(st, l, st.normed.ptr(), m)
+        self.run_layer_shared_mlp_ptr(st, l, st.normed.ptr(), m, false)
     }
 
     /// Run EXL3 flat-tile prefill for a list of `(expert_slot, pairs)` into `out_f32` (via atomicAdd),
@@ -1747,66 +1842,114 @@ impl Qwen35MoeModel {
 
         // Fast Path A: 100% VRAM-resident small batch / decode (ZERO CPU-GPU sync!)
         if self.all_experts_in_vram && m <= VERIFY_MAX_ROWS {
+            let can_fuse_route = m <= 16 && e_cnt <= 512 && top_k <= 16 && m * top_k <= 256;
             let t_sh = if do_prof {
                 self.compute_stream.synchronize()?;
                 Some(Instant::now())
             } else {
                 None
             };
-            self.run_layer_shared_mlp(st, l, m)?;
+            self.run_layer_shared_mlp_ptr(st, l, st.normed.ptr(), m, can_fuse_route)?;
             if let Some(t) = t_sh {
                 self.compute_stream.synchronize()?;
                 self.prof.shared_mlp_secs += t.elapsed().as_secs_f64();
             }
             let t_moe = if do_prof { Some(Instant::now()) } else { None };
-            self.linear.linear_bf16(
-                &self.compute_stream,
-                st.normed.ptr(),
-                d,
-                self.layers[l].gate_w.ptr(),
-                st.router_logits.ptr(),
-                e_cnt,
-                m,
-                e_cnt,
-                d,
-                true,
-            )?;
-            self.ops.softmax_topk(
-                &self.compute_stream,
-                st.router_logits.ptr(),
-                st.d_picks.ptr(),
-                st.d_wts.ptr(),
-                m,
-                e_cnt,
-                top_k,
-            )?;
-            self.remap.remap_i32(
-                &self.compute_stream,
-                st.d_picks.ptr(),
-                st.d_mapped.ptr(),
-                layer_map_ptr,
-                (m * top_k) as i32,
-                e_cnt as i32,
-                e_cnt as i32,
-                vram_slots as i32,
-            )?;
             let view = self.vram_view();
-            self.exl3.run_moe_ext(
-                &self.compute_stream,
-                &view,
-                &st.exl3_sc,
-                st.normed.ptr(),
-                d,
-                InputDType::Bf16,
-                st.d_mapped.ptr(),
-                st.d_wts.ptr(),
-                st.routed_out_f32.ptr(),
-                m,
-                top_k,
-                true,
-                m * top_k,
-                false,
-            )?;
+            if can_fuse_route {
+                self.linear.linear_bf16(
+                    &self.compute_stream,
+                    st.normed.ptr(),
+                    d,
+                    self.layers[l].router_shgate_w.ptr(),
+                    st.router_logits.ptr(),
+                    e_cnt + 1,
+                    m,
+                    e_cnt + 1,
+                    d,
+                    true,
+                )?;
+                self.ops.route_remap_group(
+                    &self.compute_stream,
+                    st.router_logits.ptr(),
+                    e_cnt + 1,
+                    layer_map_ptr,
+                    st.d_mapped.ptr(),
+                    st.d_wts.ptr(),
+                    st.exl3_sc.uids.ptr(),
+                    st.exl3_sc.ucount.ptr(),
+                    st.exl3_sc.members.ptr(),
+                    st.sh_gate_logit.ptr(),
+                    m,
+                    e_cnt,
+                    top_k,
+                    vram_slots,
+                )?;
+                self.exl3.run_moe_ext_pregrouped(
+                    &self.compute_stream,
+                    &view,
+                    &st.exl3_sc,
+                    st.normed.ptr(),
+                    d,
+                    InputDType::Bf16,
+                    st.d_mapped.ptr(),
+                    st.d_wts.ptr(),
+                    st.routed_out_f32.ptr(),
+                    m,
+                    top_k,
+                    true,
+                    m * top_k,
+                    false,
+                )?;
+            } else {
+                self.linear.linear_bf16(
+                    &self.compute_stream,
+                    st.normed.ptr(),
+                    d,
+                    self.layers[l].router_shgate_w.ptr(),
+                    st.router_logits.ptr(),
+                    e_cnt,
+                    m,
+                    e_cnt,
+                    d,
+                    true,
+                )?;
+                self.ops.softmax_topk(
+                    &self.compute_stream,
+                    st.router_logits.ptr(),
+                    st.d_picks.ptr(),
+                    st.d_wts.ptr(),
+                    m,
+                    e_cnt,
+                    top_k,
+                )?;
+                self.remap.remap_i32(
+                    &self.compute_stream,
+                    st.d_picks.ptr(),
+                    st.d_mapped.ptr(),
+                    layer_map_ptr,
+                    (m * top_k) as i32,
+                    e_cnt as i32,
+                    e_cnt as i32,
+                    vram_slots as i32,
+                )?;
+                self.exl3.run_moe_ext(
+                    &self.compute_stream,
+                    &view,
+                    &st.exl3_sc,
+                    st.normed.ptr(),
+                    d,
+                    InputDType::Bf16,
+                    st.d_mapped.ptr(),
+                    st.d_wts.ptr(),
+                    st.routed_out_f32.ptr(),
+                    m,
+                    top_k,
+                    true,
+                    m * top_k,
+                    false,
+                )?;
+            }
             if let Some(t) = t_moe {
                 self.compute_stream.synchronize()?;
                 self.prof.moe_secs += t.elapsed().as_secs_f64();
@@ -1825,7 +1968,7 @@ impl Qwen35MoeModel {
             &self.compute_stream,
             st.normed.ptr(),
             d,
-            self.layers[l].gate_w.ptr(),
+            self.layers[l].router_shgate_w.ptr(),
             st.router_logits.ptr(),
             e_cnt,
             m,
@@ -2427,13 +2570,106 @@ impl Qwen35MoeModel {
         scale: f32,
         commit: bool,
         prefer_tc_ge16: bool,
+        ctrl_ptr: CuDevicePtr,
     ) -> Result<(), Box<dyn Error>> {
         let nh_q = self.cfg.num_attention_heads;
         let nh_kv = self.cfg.num_key_value_heads;
+        let qkv_stride = nh_q * 512 + 2 * nh_kv * 256;
         let kv = &mut st.kv_caches[fi];
-        kv.on_kv_written(&self.tkv, &self.compute_stream, pos0, m)?;
-
         let cold_len = kv.cold_len();
+        if ctrl_ptr != 0 {
+            // Graphed fast path: fixed split counts + dynamic `(pos0, cold_len, hot_start, n_sink)` from `ctrl_ptr`.
+            // Caller ensures `!tiered || pos0 >= n_sink` (so `on_kv_written` is a no-op) and runs `maybe_evict` after replay.
+            if cold_len > 0 {
+                let n_cold_splits = 28usize;
+                let n_hot_splits = 4usize;
+                let total_splits = 32usize;
+                kv.attend_cold_splitk_ctrl(
+                    &self.tkv,
+                    &self.compute_stream,
+                    st.q_rot.ptr(),
+                    nh_q * 256,
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    m,
+                    nh_q,
+                    n_cold_splits,
+                    total_splits,
+                    scale,
+                    ctrl_ptr,
+                )?;
+                self.ops.gqa_split_part_ctrl(
+                    &self.compute_stream,
+                    st.q_rot.ptr(),
+                    kv.hot_k_ptr(),
+                    kv.hot_v_ptr(),
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    m,
+                    nh_q,
+                    nh_kv,
+                    n_hot_splits,
+                    pos0,
+                    kv.hot_cap,
+                    scale,
+                    0,
+                    n_cold_splits,
+                    total_splits,
+                    ctrl_ptr,
+                )?;
+                self.ops.gqa_split_reduce_gated_strided(
+                    &self.compute_stream,
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    st.qkv_full_raw.ptr(),
+                    st.attn_out_bf16.ptr(),
+                    m,
+                    nh_q,
+                    total_splits,
+                    qkv_stride,
+                )?;
+            } else {
+                let splits = if m <= 4 { 24usize } else { 16usize };
+                self.ops.gqa_split_part_ctrl(
+                    &self.compute_stream,
+                    st.q_rot.ptr(),
+                    kv.hot_k_ptr(),
+                    kv.hot_v_ptr(),
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    m,
+                    nh_q,
+                    nh_kv,
+                    splits,
+                    pos0,
+                    kv.hot_cap,
+                    scale,
+                    0,
+                    0,
+                    splits,
+                    ctrl_ptr,
+                )?;
+                self.ops.gqa_split_reduce_gated_strided(
+                    &self.compute_stream,
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    st.qkv_full_raw.ptr(),
+                    st.attn_out_bf16.ptr(),
+                    m,
+                    nh_q,
+                    splits,
+                    qkv_stride,
+                )?;
+            }
+            return Ok(());
+        }
+
+        kv.on_kv_written(&self.tkv, &self.compute_stream, pos0, m)?;
         let use_tc = if prefer_tc_ge16 { m >= 16 } else { m > VERIFY_MAX_ROWS };
         if cold_len > 0 {
             let hot_start = kv.hot_start();
@@ -2486,10 +2722,10 @@ impl Qwen35MoeModel {
                         scale,
                     )?;
                 }
-                self.ops.gqa_flash_tc_gated_with_init(
+                self.ops.gqa_flash_tc_gated_with_init_strided(
                     &self.compute_stream,
                     st.q_rot.ptr(),
-                    st.qg_raw.ptr(),
+                    st.qkv_full_raw.ptr(),
                     kv.hot_k_ptr(),
                     kv.hot_v_ptr(),
                     st.attn_out_bf16.ptr(),
@@ -2503,6 +2739,7 @@ impl Qwen35MoeModel {
                     cm,
                     cl,
                     co,
+                    qkv_stride,
                 )?;
             } else {
                 let hot_len = (pos0 + m).saturating_sub(hot_start);
@@ -2544,23 +2781,24 @@ impl Qwen35MoeModel {
                     n_cold_splits,
                     total_splits,
                 )?;
-                self.ops.gqa_split_reduce_gated(
+                self.ops.gqa_split_reduce_gated_strided(
                     &self.compute_stream,
                     st.part_m.ptr(),
                     st.part_l.ptr(),
                     st.part_o.ptr(),
-                    st.qg_raw.ptr(),
+                    st.qkv_full_raw.ptr(),
                     st.attn_out_bf16.ptr(),
                     m,
                     nh_q,
                     total_splits,
+                    qkv_stride,
                 )?;
             }
         } else if use_tc {
-            self.ops.gqa_flash_tc_gated(
+            self.ops.gqa_flash_tc_gated_with_init_strided(
                 &self.compute_stream,
                 st.q_rot.ptr(),
-                st.qg_raw.ptr(),
+                st.qkv_full_raw.ptr(),
                 kv.hot_k_ptr(),
                 kv.hot_v_ptr(),
                 st.attn_out_bf16.ptr(),
@@ -2570,12 +2808,17 @@ impl Qwen35MoeModel {
                 pos0,
                 kv.hot_cap,
                 scale,
+                0,
+                0,
+                0,
+                0,
+                qkv_stride,
             )?;
         } else if prefer_tc_ge16 {
-            self.ops.gqa_attend_gated(
+            self.ops.gqa_attend_gated_strided(
                 &self.compute_stream,
                 st.q_rot.ptr(),
-                st.qg_raw.ptr(),
+                st.qkv_full_raw.ptr(),
                 kv.hot_k_ptr(),
                 kv.hot_v_ptr(),
                 st.attn_out_bf16.ptr(),
@@ -2585,6 +2828,7 @@ impl Qwen35MoeModel {
                 pos0,
                 kv.hot_cap,
                 scale,
+                qkv_stride,
             )?;
         } else {
             let q_groups = (nh_q + 7) / 8;
@@ -2594,10 +2838,10 @@ impl Qwen35MoeModel {
             } else {
                 1
             };
-            self.ops.gqa_attend_split_gated(
+            self.ops.gqa_attend_split_gated_strided(
                 &self.compute_stream,
                 st.q_rot.ptr(),
-                st.qg_raw.ptr(),
+                st.qkv_full_raw.ptr(),
                 kv.hot_k_ptr(),
                 kv.hot_v_ptr(),
                 st.part_m.ptr(),
@@ -2611,6 +2855,7 @@ impl Qwen35MoeModel {
                 pos0,
                 kv.hot_cap,
                 scale,
+                qkv_stride,
             )?;
         }
 
@@ -2623,6 +2868,7 @@ impl Qwen35MoeModel {
     /// Run a chunk of `m` tokens (`m <= st.max_chunk`) starting at `pos0`.
     /// When `commit_state == false` (speculative verify, `m <= 16`), live `conv_state` and `gdn_state`
     /// remain untouched and replay buffers are saved so `commit_verify` can advance by `accept_len`.
+    /// When `greedy_argmax == true`, computes exact GPU argmax (`st.h_argmax`) instead of copying full logits!
     #[allow(clippy::too_many_arguments)]
     fn forward_chunk(
         &mut self,
@@ -2631,6 +2877,7 @@ impl Qwen35MoeModel {
         pos0: usize,
         commit_state: bool,
         compute_logits_rows: usize, // 0 = skip lm_head, 1 = last token only, m = all m tokens
+        greedy_argmax: bool,
         capture_taps: bool,
         fwd_opts: ForwardOpts,
     ) -> Result<(), Box<dyn Error>> {
@@ -2640,6 +2887,121 @@ impl Qwen35MoeModel {
             assert!(m <= VERIFY_MAX_ROWS);
         }
         let d = self.cfg.hidden_size;
+
+        // 1. Gather embeddings on host -> upload to GPU x_f32[m, D]
+        self.embed.gather_f32(tokens, &mut st.h_embed.as_f32_mut()[..m * d]);
+        unsafe {
+            self.compute_stream
+                .htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), m * d * 4)?;
+        }
+
+        // 2. Capture/replay CUDA Graph when 100% VRAM-resident small batch (collapses ~700 launches -> 1!)
+        let tiered_active = st.kv_caches.first().map(|kv| kv.is_tiered()).unwrap_or(false);
+        let n_sink = st.kv_caches.first().map(|kv| kv.cfg.n_sink).unwrap_or(0);
+        let (cold_len, hot_start) = st
+            .kv_caches
+            .first()
+            .map(|kv| (kv.cold_len(), kv.hot_start()))
+            .unwrap_or((0, 0));
+        let has_cold = cold_len > 0;
+        let can_graph = self.graphs_enabled
+            && m <= VERIFY_MAX_ROWS
+            && self.cfg.num_experts <= 512
+            && self.cfg.num_experts_per_tok <= 16
+            && m * self.cfg.num_experts_per_tok <= 256
+            && (!tiered_active || pos0 >= n_sink);
+
+        if can_graph {
+            let ctrl = st.h_step_ctrl.as_i32_mut();
+            ctrl[0] = pos0 as i32;
+            ctrl[1] = cold_len as i32;
+            ctrl[2] = hot_start as i32;
+            ctrl[3] = if tiered_active { n_sink as i32 } else { 0 };
+            ctrl[4] = m as i32;
+            unsafe {
+                self.compute_stream
+                    .htod_async(st.d_step_ctrl.ptr(), st.h_step_ctrl.as_ptr(), 32)?;
+            }
+            let gkey = (m, commit_state, compute_logits_rows, greedy_argmax, capture_taps, has_cold);
+            if !st.decode_graphs.contains_key(&gkey) {
+                let ctrl_ptr = st.d_step_ctrl.ptr();
+                self.compute_stream.begin_capture()?;
+                let cap_res = self.launch_forward_chunk_body(
+                    st,
+                    m,
+                    pos0,
+                    commit_state,
+                    compute_logits_rows,
+                    greedy_argmax,
+                    capture_taps,
+                    fwd_opts,
+                    ctrl_ptr,
+                );
+                if let Err(e) = cap_res {
+                    self.compute_stream.abort_capture();
+                    return Err(e);
+                }
+                let exec = self.compute_stream.end_capture_instantiate()?;
+                st.decode_graphs.insert(gkey, exec);
+            }
+            st.decode_graphs[&gkey].launch(&self.compute_stream)?;
+            if commit_state {
+                for kv in &mut st.kv_caches {
+                    kv.maybe_evict(&self.tkv, &self.compute_stream, pos0 + m)?;
+                }
+            }
+        } else {
+            self.launch_forward_chunk_body(
+                st,
+                m,
+                pos0,
+                commit_state,
+                compute_logits_rows,
+                greedy_argmax,
+                capture_taps,
+                fwd_opts,
+                0,
+            )?;
+        }
+
+        // 3. Async DtoH for logits or 32-byte greedy argmax token IDs
+        if compute_logits_rows > 0 {
+            let n_rows = if compute_logits_rows == 1 { 1 } else { m };
+            if greedy_argmax {
+                unsafe {
+                    self.compute_stream.dtoh_async(
+                        st.h_argmax.as_mut_ptr(),
+                        st.d_argmax.ptr(),
+                        n_rows * 4,
+                    )?;
+                }
+            } else {
+                unsafe {
+                    self.compute_stream.dtoh_async(
+                        st.h_logits.as_mut_ptr(),
+                        st.d_logits.ptr(),
+                        n_rows * self.cfg.vocab_size * 4,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_forward_chunk_body(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        m: usize,
+        pos0: usize,
+        commit_state: bool,
+        compute_logits_rows: usize,
+        greedy_argmax: bool,
+        capture_taps: bool,
+        fwd_opts: ForwardOpts,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<(), Box<dyn Error>> {
+        let d = self.cfg.hidden_size;
         let c_dim = self.cfg.linear_qkv_dim();
         let val_dim = self.cfg.linear_val_dim();
         let nh_k = self.cfg.linear_num_key_heads;
@@ -2648,17 +3010,10 @@ impl Qwen35MoeModel {
         let nh_kv = self.cfg.num_key_value_heads;
         let eps = self.cfg.rms_norm_eps;
         let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
-        let do_prof = self.prof_enabled && m <= VERIFY_MAX_ROWS;
+        let do_prof = self.prof_enabled && ctrl_ptr == 0 && m <= VERIFY_MAX_ROWS;
         if do_prof {
             self.prof.calls += 1;
             self.prof.total_rows += m;
-        }
-
-        // 1. Gather embeddings on host -> upload to GPU x_f32[m, D]
-        self.embed.gather_f32(tokens, &mut st.h_embed.as_f32_mut()[..m * d]);
-        unsafe {
-            self.compute_stream
-                .htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), m * d * 4)?;
         }
 
         // 2. All decoder layers
@@ -2686,51 +3041,53 @@ impl Qwen35MoeModel {
             match &self.layers[l].attn {
                 LayerAttn::Linear(la) => {
                     let li = la.lin_idx;
-                    let qkv_raw_ptr = if commit_state {
-                        st.qkv_raw.ptr()
+                    let qkvz_stride = c_dim + val_dim;
+                    let qkvz_ptr = if commit_state {
+                        st.qkvz_raw.ptr()
                     } else {
-                        st.verify_qkv_raw[li].ptr()
+                        st.verify_qkvz[li].ptr()
                     };
                     let qkv_conv_ptr = if commit_state {
                         st.qkv_conv.ptr()
                     } else {
                         st.verify_qkv_conv[li].ptr()
                     };
-                    let a_ptr = if commit_state {
-                        st.a_f32.ptr()
+                    let ab_ptr = if commit_state {
+                        st.ab_f32.ptr()
                     } else {
-                        st.verify_a[li].ptr()
+                        st.verify_ab[li].ptr()
                     };
-                    let b_ptr = if commit_state {
-                        st.b_f32.ptr()
-                    } else {
-                        st.verify_b[li].ptr()
-                    };
+                    let a_ptr = ab_ptr;
+                    let b_ptr = ab_ptr + (nh_v * 4) as u64;
 
-                    la.in_proj_qkv.forward(
-                        &self.linear, &self.compute_stream, st.normed.ptr(), d, qkv_raw_ptr, c_dim, m, false,
-                    )?;
-                    la.in_proj_z.forward(
-                        &self.linear, &self.compute_stream, st.normed.ptr(), d, st.z_bf16.ptr(), val_dim, m, false,
+                    la.in_proj_qkvz.forward(
+                        &self.linear, &self.compute_stream, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
                     )?;
                     self.linear.linear_bf16(
-                        &self.compute_stream, st.normed.ptr(), d, la.in_proj_a.ptr(), a_ptr, nh_v, m, nh_v, d, true,
-                    )?;
-                    self.linear.linear_bf16(
-                        &self.compute_stream, st.normed.ptr(), d, la.in_proj_b.ptr(), b_ptr, nh_v, m, nh_v, d, true,
-                    )?;
-                    self.ops.conv1d_silu(
                         &self.compute_stream,
-                        qkv_raw_ptr,
+                        st.normed.ptr(),
+                        d,
+                        la.in_proj_ab.ptr(),
+                        ab_ptr,
+                        2 * nh_v,
+                        m,
+                        2 * nh_v,
+                        d,
+                        true,
+                    )?;
+                    self.ops.conv1d_silu_strided(
+                        &self.compute_stream,
+                        qkvz_ptr,
                         la.conv1d_w.ptr(),
                         st.conv_states[li].ptr(),
                         qkv_conv_ptr,
                         m,
                         c_dim,
+                        qkvz_stride,
                         commit_state,
                     )?;
                     let s_out_ptr = if commit_state { st.gdn_states[li].ptr() } else { 0 };
-                    self.ops.gdn_step(
+                    self.ops.gdn_step_strided(
                         &self.compute_stream,
                         qkv_conv_ptr,
                         a_ptr,
@@ -2743,14 +3100,17 @@ impl Qwen35MoeModel {
                         m,
                         nh_k,
                         nh_v,
+                        2 * nh_v,
                     )?;
-                    self.ops.rmsnorm_gated(
+                    self.ops.rmsnorm_gated_strided(
                         &self.compute_stream,
                         st.gdn_out_f32.ptr(),
-                        st.z_bf16.ptr(),
+                        qkvz_ptr + (c_dim * 2) as u64,
                         la.norm_w.ptr(),
                         st.attn_out_bf16.ptr(),
                         m * nh_v,
+                        nh_v,
+                        qkvz_stride,
                         eps,
                     )?;
                     la.out_proj.forward(
@@ -2761,20 +3121,15 @@ impl Qwen35MoeModel {
                     let fi = fa.full_idx;
                     let qg_dim = nh_q * 512;
                     let kv_dim = nh_kv * 256;
-                    fa.q_proj.forward(
-                        &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qg_raw.ptr(), qg_dim, m, false,
+                    let qkv_stride = qg_dim + 2 * kv_dim;
+                    fa.qkv_proj.forward(
+                        &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                     )?;
-                    fa.k_proj.forward(
-                        &self.linear, &self.compute_stream, st.normed.ptr(), d, st.k_raw.ptr(), kv_dim, m, false,
-                    )?;
-                    fa.v_proj.forward(
-                        &self.linear, &self.compute_stream, st.normed.ptr(), d, st.v_raw.ptr(), kv_dim, m, false,
-                    )?;
-                    self.ops.qkv_prep_rope_kv(
+                    self.ops.qkv_prep_rope_kv_strided_ctrl(
                         &self.compute_stream,
-                        st.qg_raw.ptr(),
-                        st.k_raw.ptr(),
-                        st.v_raw.ptr(),
+                        st.qkv_full_raw.ptr(),
+                        st.qkv_full_raw.at(qg_dim * 2),
+                        st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
                         fa.q_norm_w.ptr(),
                         fa.k_norm_w.ptr(),
                         st.q_rot.ptr(),
@@ -2788,8 +3143,11 @@ impl Qwen35MoeModel {
                         st.kv_caches[fi].hot_cap,
                         self.cfg.rope_theta,
                         eps,
+                        qkv_stride,
+                        qkv_stride,
+                        ctrl_ptr,
                     )?;
-                    self.run_full_attn_kv(st, fi, m, pos0, scale, commit_state, false)?;
+                    self.run_full_attn_kv(st, fi, m, pos0, scale, commit_state, false, ctrl_ptr)?;
                     fa.o_proj.forward(
                         &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                     )?;
@@ -2883,11 +3241,15 @@ impl Qwen35MoeModel {
                 n_rows,
                 true,
             )?;
-            unsafe {
-                self.compute_stream.dtoh_async(
-                    st.h_logits.as_mut_ptr(),
+            if greedy_argmax {
+                self.ops.argmax_f32(
+                    &self.compute_stream,
                     st.d_logits.ptr(),
-                    n_rows * self.cfg.vocab_size * 4,
+                    st.argmax_part_val.ptr(),
+                    st.argmax_part_idx.ptr(),
+                    st.d_argmax.ptr(),
+                    n_rows,
+                    self.cfg.vocab_size,
                 )?;
             }
             if let Some(t) = t_hd {
@@ -3002,33 +3364,38 @@ impl Qwen35MoeModel {
                 match &self.layers[l].attn {
                     LayerAttn::Linear(la) => {
                         let li = la.lin_idx;
-                        la.in_proj_qkv.forward(
-                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkv_raw.ptr(), c_dim, m, false,
-                        )?;
-                        la.in_proj_z.forward(
-                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.z_bf16.ptr(), val_dim, m, false,
+                        let qkvz_stride = c_dim + val_dim;
+                        la.in_proj_qkvz.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkvz_raw.ptr(), qkvz_stride, m, false,
                         )?;
                         self.linear.linear_bf16(
-                            &self.compute_stream, st.normed.ptr(), d, la.in_proj_a.ptr(), st.a_f32.ptr(), nh_v, m, nh_v, d, true,
-                        )?;
-                        self.linear.linear_bf16(
-                            &self.compute_stream, st.normed.ptr(), d, la.in_proj_b.ptr(), st.b_f32.ptr(), nh_v, m, nh_v, d, true,
-                        )?;
-                        self.ops.conv1d_silu(
                             &self.compute_stream,
-                            st.qkv_raw.ptr(),
+                            st.normed.ptr(),
+                            d,
+                            la.in_proj_ab.ptr(),
+                            st.ab_f32.ptr(),
+                            2 * nh_v,
+                            m,
+                            2 * nh_v,
+                            d,
+                            true,
+                        )?;
+                        self.ops.conv1d_silu_strided(
+                            &self.compute_stream,
+                            st.qkvz_raw.ptr(),
                             la.conv1d_w.ptr(),
                             st.conv_states[li].ptr(),
                             st.qkv_conv.ptr(),
                             m,
                             c_dim,
+                            qkvz_stride,
                             true,
                         )?;
-                        self.ops.gdn_step(
+                        self.ops.gdn_step_strided(
                             &self.compute_stream,
                             st.qkv_conv.ptr(),
-                            st.a_f32.ptr(),
-                            st.b_f32.ptr(),
+                            st.ab_f32.ptr(),
+                            st.ab_f32.at(nh_v * 4),
                             la.a_log.ptr(),
                             la.dt_bias.ptr(),
                             st.gdn_states[li].ptr(),
@@ -3037,14 +3404,17 @@ impl Qwen35MoeModel {
                             m,
                             nh_k,
                             nh_v,
+                            2 * nh_v,
                         )?;
-                        self.ops.rmsnorm_gated(
+                        self.ops.rmsnorm_gated_strided(
                             &self.compute_stream,
                             st.gdn_out_f32.ptr(),
-                            st.z_bf16.ptr(),
+                            st.qkvz_raw.at(c_dim * 2),
                             la.norm_w.ptr(),
                             st.attn_out_bf16.ptr(),
                             m * nh_v,
+                            nh_v,
+                            qkvz_stride,
                             eps,
                         )?;
                         la.out_proj.forward(
@@ -3055,20 +3425,15 @@ impl Qwen35MoeModel {
                         let fi = fa.full_idx;
                         let qg_dim = nh_q * 512;
                         let kv_dim = nh_kv * 256;
-                        fa.q_proj.forward(
-                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qg_raw.ptr(), qg_dim, m, false,
+                        let qkv_stride = qg_dim + 2 * kv_dim;
+                        fa.qkv_proj.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                         )?;
-                        fa.k_proj.forward(
-                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.k_raw.ptr(), kv_dim, m, false,
-                        )?;
-                        fa.v_proj.forward(
-                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.v_raw.ptr(), kv_dim, m, false,
-                        )?;
-                        self.ops.qkv_prep_rope_kv(
+                        self.ops.qkv_prep_rope_kv_strided(
                             &self.compute_stream,
-                            st.qg_raw.ptr(),
-                            st.k_raw.ptr(),
-                            st.v_raw.ptr(),
+                            st.qkv_full_raw.ptr(),
+                            st.qkv_full_raw.at(qg_dim * 2),
+                            st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
                             fa.q_norm_w.ptr(),
                             fa.k_norm_w.ptr(),
                             st.q_rot.ptr(),
@@ -3082,8 +3447,10 @@ impl Qwen35MoeModel {
                             st.kv_caches[fi].hot_cap,
                             self.cfg.rope_theta,
                             eps,
+                            qkv_stride,
+                            qkv_stride,
                         )?;
-                        self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true)?;
+                        self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0)?;
                         fa.o_proj.forward(
                             &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                         )?;
@@ -3105,7 +3472,7 @@ impl Qwen35MoeModel {
                 )?;
 
                 // 2d. Shared expert MLP + fold `sigmoid(gate) * shared` directly into `pf_x_dev[s..s+m, D]`
-                self.run_layer_shared_mlp_ptr(st, l, normed_slice, m)?;
+                self.run_layer_shared_mlp_ptr(st, l, normed_slice, m, false)?;
                 self.ops.shared_residual_add(
                     &self.compute_stream,
                     x_slice,
@@ -3120,7 +3487,7 @@ impl Qwen35MoeModel {
                     &self.compute_stream,
                     normed_slice,
                     d,
-                    self.layers[l].gate_w.ptr(),
+                    self.layers[l].router_shgate_w.ptr(),
                     st.router_logits.ptr(),
                     e_cnt,
                     m,
@@ -3426,32 +3793,87 @@ impl Qwen35MoeModel {
             return Ok(());
         }
         let c_dim = self.cfg.linear_qkv_dim();
+        let val_dim = self.cfg.linear_val_dim();
+        let qkvz_stride = c_dim + val_dim;
         let nh_k = self.cfg.linear_num_key_heads;
         let nh_v = self.cfg.linear_num_value_heads;
-        for layer in &self.layers {
-            if let LayerAttn::Linear(la) = &layer.attn {
-                let li = la.lin_idx;
-                self.ops.conv1d_commit(
-                    &self.compute_stream,
-                    st.verify_qkv_raw[li].ptr(),
-                    st.conv_states[li].ptr(),
-                    accept_len,
-                    c_dim,
-                )?;
-                self.ops.gdn_step(
-                    &self.compute_stream,
-                    st.verify_qkv_conv[li].ptr(),
-                    st.verify_a[li].ptr(),
-                    st.verify_b[li].ptr(),
-                    la.a_log.ptr(),
-                    la.dt_bias.ptr(),
-                    st.gdn_states[li].ptr(),
-                    st.gdn_states[li].ptr(),
-                    0,
-                    accept_len,
-                    nh_k,
-                    nh_v,
-                )?;
+        if self.graphs_enabled {
+            st.h_commit_ctrl.as_i32_mut()[4] = accept_len as i32;
+            unsafe {
+                self.compute_stream
+                    .htod_async(st.d_commit_ctrl.ptr(), st.h_commit_ctrl.as_ptr(), 32)?;
+            }
+            if st.commit_graph.is_none() {
+                let ctrl_ptr = st.d_commit_ctrl.ptr();
+                self.compute_stream.begin_capture()?;
+                let cap_res: Result<(), Box<dyn Error>> = (|| {
+                    for layer in &self.layers {
+                        if let LayerAttn::Linear(la) = &layer.attn {
+                            let li = la.lin_idx;
+                            self.ops.conv1d_commit_strided_ctrl(
+                                &self.compute_stream,
+                                st.verify_qkvz[li].ptr(),
+                                st.conv_states[li].ptr(),
+                                accept_len,
+                                c_dim,
+                                qkvz_stride,
+                                ctrl_ptr,
+                            )?;
+                            self.ops.gdn_step_strided_ctrl(
+                                &self.compute_stream,
+                                st.verify_qkv_conv[li].ptr(),
+                                st.verify_ab[li].ptr(),
+                                st.verify_ab[li].at(nh_v * 4),
+                                la.a_log.ptr(),
+                                la.dt_bias.ptr(),
+                                st.gdn_states[li].ptr(),
+                                st.gdn_states[li].ptr(),
+                                0,
+                                accept_len,
+                                nh_k,
+                                nh_v,
+                                2 * nh_v,
+                                ctrl_ptr,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = cap_res {
+                    self.compute_stream.abort_capture();
+                    return Err(e);
+                }
+                st.commit_graph = Some(self.compute_stream.end_capture_instantiate()?);
+            }
+            st.commit_graph.as_ref().unwrap().launch(&self.compute_stream)?;
+        } else {
+            for layer in &self.layers {
+                if let LayerAttn::Linear(la) = &layer.attn {
+                    let li = la.lin_idx;
+                    self.ops.conv1d_commit_strided(
+                        &self.compute_stream,
+                        st.verify_qkvz[li].ptr(),
+                        st.conv_states[li].ptr(),
+                        accept_len,
+                        c_dim,
+                        qkvz_stride,
+                    )?;
+                    self.ops.gdn_step_strided(
+                        &self.compute_stream,
+                        st.verify_qkv_conv[li].ptr(),
+                        st.verify_ab[li].ptr(),
+                        st.verify_ab[li].at(nh_v * 4),
+                        la.a_log.ptr(),
+                        la.dt_bias.ptr(),
+                        st.gdn_states[li].ptr(),
+                        st.gdn_states[li].ptr(),
+                        0,
+                        accept_len,
+                        nh_k,
+                        nh_v,
+                        2 * nh_v,
+                    )?;
+                }
             }
         }
         st.pos += accept_len;
@@ -3582,6 +4004,7 @@ impl Qwen35MoeModel {
                     off,
                     true,
                     if is_last { 1 } else { 0 },
+                    false,
                     has_dr,
                     ForwardOpts::default(),
                 )?;
@@ -3594,6 +4017,9 @@ impl Qwen35MoeModel {
                         off,
                         Some(&mut st.drafter_ctx_log),
                     )?;
+                } else if !is_last {
+                    // Ensure `st.h_embed` / `st.h_step_ctrl` HtoD completes before next chunk overwrites them.
+                    self.compute_stream.synchronize()?;
                 }
             }
             st.pos = end;
@@ -3685,7 +4111,7 @@ impl Qwen35MoeModel {
 
                 if want_d == 0 {
                     // Final single token
-                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, fwd_opts)?;
+                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, true, fwd_opts)?;
                     if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                         dr.ingest_taps(
                             &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
@@ -3695,7 +4121,7 @@ impl Qwen35MoeModel {
                     self.compute_stream.synchronize()?;
                     st.pos += 1;
                     st.live_tokens.push(cur_tok);
-                    let next_tok = sample_next_token(&st.h_logits.as_f32_mut()[..vocab], 0.0, 1.0, &mut rng);
+                    let next_tok = st.h_argmax.as_i32_mut()[0];
                     if self.cfg.is_stop(next_tok) {
                         finish_reason = "stop";
                     } else {
@@ -3705,9 +4131,19 @@ impl Qwen35MoeModel {
                     break;
                 }
 
-                // 1. Propose `k` speculative tokens using DFlash v1 / DFlash2 drafter
+                // 1. Propose `k` speculative tokens: try exact 6-gram prompt/history copy first (<5 us CPU, 0 ms GPU!),
+                //    up to 7 tokens (stays in fast m8 swapped-operand graph!), falling back to DFlash on novel spans.
                 let t_dr = Instant::now();
-                let drafts = {
+                let copy_d = max_drafts
+                    .max(7)
+                    .min(7)
+                    .min(max_room.saturating_sub(1))
+                    .min(remain_gen.saturating_sub(1));
+                let drafts = if let Some(copied) =
+                    propose_ngram_copy(&st.live_tokens, cur_tok, copy_d)
+                {
+                    copied
+                } else {
                     let dr = self.drafter.as_mut().unwrap();
                     let embed = &self.embed;
                     let lm_head = &self.lm_head;
@@ -3733,19 +4169,19 @@ impl Qwen35MoeModel {
                 verify_toks.extend_from_slice(&drafts);
                 let m = verify_toks.len();
 
-                // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps
+                // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps + GPU greedy argmax
                 let t_ver = Instant::now();
-                self.forward_chunk(st, &verify_toks, pos0, false, m, true, fwd_opts)?;
+                self.forward_chunk(st, &verify_toks, pos0, false, m, true, true, fwd_opts)?;
                 self.compute_stream.synchronize()?;
                 spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
 
-                // 3. Exact greedy verification loop
-                let all_logits = &st.h_logits.as_f32_mut()[..m * vocab];
+                // 3. Exact greedy verification loop (reads 32-byte GPU argmax directly; zero 8 MB logit DtoH!)
+                let argmax_ids = &st.h_argmax.as_i32_mut()[..m];
                 let mut emitted = Vec::with_capacity(m);
                 let mut accept_len = 0usize;
                 let mut hit_stop_tok: Option<i32> = None;
                 for i in 0..m {
-                    let t_i = sample_next_token(&all_logits[i * vocab..(i + 1) * vocab], 0.0, 1.0, &mut rng);
+                    let t_i = argmax_ids[i];
                     accept_len = i + 1;
                     if self.cfg.is_stop(t_i) {
                         hit_stop_tok = Some(t_i);
@@ -3757,11 +4193,11 @@ impl Qwen35MoeModel {
                     }
                 }
 
-                // 4. Commit ONLY accepted prefix `[0..accept_len)` to GDN/conv state + drafter KV rings
+                // 4. Commit ONLY accepted prefix `[0..accept_len)` to GDN/conv state + drafter KV rings (ZERO sync!)
                 let t_com = Instant::now();
                 self.commit_verify(st, &verify_toks[..accept_len])?;
                 if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                    dr.ingest_taps(
+                    dr.ingest_taps_async(
                         &self.compute_stream,
                         &self.linear,
                         taps.ptr(),
@@ -3796,7 +4232,7 @@ impl Qwen35MoeModel {
                 if let Some(eos_tok) = hit_stop_tok {
                     if eos_tok == 248_046 && st.pos + 1 < st.max_ctx {
                         let p_eos = st.pos;
-                        let _ = self.forward_chunk(st, &[eos_tok], p_eos, true, 0, true, fwd_opts);
+                        let _ = self.forward_chunk(st, &[eos_tok], p_eos, true, 0, false, true, fwd_opts);
                         if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                             let _ = dr.ingest_taps(
                                 &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
@@ -3812,11 +4248,15 @@ impl Qwen35MoeModel {
                 }
             }
             self.compute_stream.synchronize()?;
+            if let Some(ref mut dr) = self.drafter {
+                dr.flush_ctx_log(&mut st.drafter_ctx_log);
+            }
         } else {
             let has_dr = self.drafter.is_some();
+            let greedy = temperature <= 1e-5;
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                 let pos0 = st.pos;
-                self.forward_chunk(st, &[cur_tok], pos0, true, 1, has_dr, fwd_opts)?;
+                self.forward_chunk(st, &[cur_tok], pos0, true, 1, greedy, has_dr, fwd_opts)?;
                 if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                     dr.ingest_taps(
                         &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
@@ -3827,12 +4267,16 @@ impl Qwen35MoeModel {
                 st.pos += 1;
                 st.live_tokens.push(cur_tok);
 
-                let logits = &st.h_logits.as_f32_mut()[..vocab];
-                let next_tok = sample_next_token(logits, temperature, top_p, &mut rng);
+                let next_tok = if greedy {
+                    st.h_argmax.as_i32_mut()[0]
+                } else {
+                    let logits = &st.h_logits.as_f32_mut()[..vocab];
+                    sample_next_token(logits, temperature, top_p, &mut rng)
+                };
                 if self.cfg.is_stop(next_tok) {
                     if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
                         let p_eos = st.pos;
-                        let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0, has_dr, fwd_opts);
+                        let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0, false, has_dr, fwd_opts);
                         if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                             let _ = dr.ingest_taps(
                                 &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
@@ -3888,6 +4332,28 @@ fn xorshift64(state: &mut u64) -> u64 {
     x ^= x << 17;
     *state = x;
     x
+}
+
+/// Exact 6-gram suffix lookup over recent prompt + generated history (`live_tokens` + `cur_tok`).
+/// Returns `Some(drafts)` (up to `want_d` tokens) on an exact match with >= 2 continuation tokens,
+/// avoiding a GPU drafter pass entirely during code edits, quotes, and repetitive spans.
+fn propose_ngram_copy(history: &[i32], cur_tok: i32, want_d: usize) -> Option<Vec<i32>> {
+    const NGRAM: usize = 6;
+    if want_d < 2 || history.len() < NGRAM + 2 {
+        return None;
+    }
+    let tail = &history[history.len() - (NGRAM - 1)..];
+    let end_limit = history.len() - 2; // need at least 2 continuation tokens after match
+    let scan_lo = end_limit.saturating_sub(16_384).max(NGRAM - 1);
+    for j in (scan_lo..end_limit).rev() {
+        if history[j] == cur_tok && &history[j + 1 - NGRAM..j] == tail {
+            let take = want_d.min(history.len() - (j + 1));
+            if take >= 2 {
+                return Some(history[j + 1..j + 1 + take].to_vec());
+            }
+        }
+    }
+    None
 }
 
 fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {

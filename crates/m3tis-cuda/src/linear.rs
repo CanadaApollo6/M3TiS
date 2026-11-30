@@ -41,12 +41,14 @@ pub struct LinearKernels {
     pack_bf16_to_q4: CudaFunction,
     linear_q4: CudaFunction,
     linear_q4_tc: CudaFunction,
+    linear_q4_tc_m8: CudaFunction,
     linear_q4_tc64: CudaFunction,
     pack_bf16_to_q3: CudaFunction,
     linear_q3: CudaFunction,
     linear_q3_tc: CudaFunction,
     linear_q3_tc64: CudaFunction,
     linear_bf16: CudaFunction,
+    linear_bf16_m8: CudaFunction,
     linear_bf16_tc16: CudaFunction,
     linear_bf16_tc64: CudaFunction,
     swiglu_bf16: CudaFunction,
@@ -63,12 +65,14 @@ impl LinearKernels {
             pack_bf16_to_q4: module.function("m3tis_pack_bf16_to_q4")?,
             linear_q4: module.function("m3tis_linear_q4")?,
             linear_q4_tc: module.function("m3tis_linear_q4_tc")?,
+            linear_q4_tc_m8: module.function("m3tis_linear_q4_tc_m8")?,
             linear_q4_tc64: module.function("m3tis_linear_q4_tc64")?,
             pack_bf16_to_q3: module.function("m3tis_pack_bf16_to_q3")?,
             linear_q3: module.function("m3tis_linear_q3")?,
             linear_q3_tc: module.function("m3tis_linear_q3_tc")?,
             linear_q3_tc64: module.function("m3tis_linear_q3_tc64")?,
             linear_bf16: module.function("m3tis_linear_bf16")?,
+            linear_bf16_m8: module.function("m3tis_linear_bf16_m8")?,
             linear_bf16_tc16: module.function("m3tis_linear_bf16_tc16")?,
             linear_bf16_tc64: module.function("m3tis_linear_bf16_tc64")?,
             swiglu_bf16: module.function("m3tis_swiglu_bf16")?,
@@ -151,23 +155,42 @@ impl LinearKernels {
     pub fn linear_q4(
         &self,
         stream: &Stream,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        w: &Q4Weight,
+        out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        self.linear_q4_row_slice(stream, x_ptr, x_stride, w, 0, w.n, out_ptr, out_stride, rows, out_f32)
+    }
+
+    /// Compute `Y[rows, n_slice] = X[rows, K] @ W_q4[row_off..row_off+n_slice, K]^T` without allocating a sub-buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_q4_row_slice(
+        &self,
+        stream: &Stream,
         mut x_ptr: CuDevicePtr,
         x_stride: usize,
         w: &Q4Weight,
+        row_off: usize,
+        n_slice: usize,
         mut out_ptr: CuDevicePtr,
         out_stride: usize,
         rows: usize,
         out_f32: bool,
     ) -> Result<()> {
-        if rows == 0 {
+        if rows == 0 || n_slice == 0 {
             return Ok(());
         }
+        debug_assert!(row_off + n_slice <= w.n);
         let mut xs_i = x_stride as i32;
-        let mut q_ptr = w.qdata.ptr();
-        let mut s_ptr = w.scales.ptr();
+        let mut q_ptr = w.qdata.at(row_off * (w.k / 8) * 4);
+        let mut s_ptr = w.scales.at(row_off * (w.k / 64) * 4);
         let mut os_i = out_stride as i32;
         let mut r_i = rows as i32;
-        let mut n_i = w.n as i32;
+        let mut n_i = n_slice as i32;
         let mut k_i = w.k as i32;
         let mut f32_i: i32 = if out_f32 { 1 } else { 0 };
         let mut args: [*mut c_void; 10] = [
@@ -184,24 +207,31 @@ impl LinearKernels {
         ];
         // Dispatch Ampere sm_86 Tensor Core Q4 GEMM:
         // - rows >= 32: 64x128 8-warp native BF16 TC tile (`linear_q4_tc64`)
-        // - rows >= 16 || (rows >= 2 && N >= 256): 16x64 coalesced K=128 BF16 TC tile (`linear_q4_tc`)
-        // - rows == 1 (or tiny N): 16-group 128-bit warp GEMV (`linear_q4`)
+        // - rows == 1..=8 && K % 512 == 0: 16-row swapped-operand in-CTA 4-warp split-K TC (`linear_q4_tc_m8`)
+        // - rows >= 9 || (rows >= 2 && N >= 256): 16x64 coalesced K=128 BF16 TC tile (`linear_q4_tc`)
+        // - fallback: 16-group 128-bit warp GEMV (`linear_q4`)
         if rows >= 32 && x_stride % 8 == 0 {
-            let gx = ((w.n + 127) / 128) as u32;
+            let gx = ((n_slice + 127) / 128) as u32;
             let gy = ((rows + 63) / 64) as u32;
             unsafe {
                 self.linear_q4_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if (rows >= 16 || (rows >= 2 && w.n >= 256)) && x_stride % 8 == 0 {
-            let gx = ((w.n + 63) / 64) as u32;
+        } else if rows <= 8 && w.k % 512 == 0 && x_stride % 8 == 0 {
+            let gx = ((n_slice + 15) / 16) as u32;
+            unsafe {
+                self.linear_q4_tc_m8
+                    .launch((gx, 1, 1), (128, 1, 1), 0, stream, &mut args)
+            }
+        } else if (rows >= 16 || (rows >= 2 && n_slice >= 256)) && x_stride % 8 == 0 {
+            let gx = ((n_slice + 63) / 64) as u32;
             let gy = ((rows + 15) / 16) as u32;
             unsafe {
                 self.linear_q4_tc
                     .launch((gx, gy, 1), (128, 1, 1), 0, stream, &mut args)
             }
         } else {
-            let gx = ((w.n + 3) / 4) as u32;
+            let gx = ((n_slice + 3) / 4) as u32;
             let gy = ((rows + 3) / 4) as u32;
             unsafe {
                 self.linear_q4
@@ -340,19 +370,28 @@ impl LinearKernels {
             &mut k_i as *mut _ as *mut c_void,
             &mut f32_i as *mut _ as *mut c_void,
         ];
-        if rows >= 16 && k % 64 == 0 && x_stride % 8 == 0 {
+        let tc64_ctas = ((n + 127) / 128) * ((rows + 63) / 64);
+        if rows >= 32 && n >= 256 && tc64_ctas >= 32 && k % 64 == 0 && x_stride % 8 == 0 {
             let gx = ((n + 127) / 128) as u32;
             let gy = ((rows + 63) / 64) as u32;
             unsafe {
                 self.linear_bf16_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if rows >= 2 && n >= 1024 && k % 64 == 0 && x_stride % 8 == 0 {
+        } else if ((rows >= 16 && n >= 32) || (rows >= 2 && n >= 1024))
+            && k % 64 == 0
+            && x_stride % 8 == 0
+        {
             let gx = ((n + 63) / 64) as u32;
             let gy = ((rows + 15) / 16) as u32;
             unsafe {
                 self.linear_bf16_tc16
                     .launch((gx, gy, 1), (128, 1, 1), 0, stream, &mut args)
+            }
+        } else if rows <= 8 && n <= 1024 && k >= 256 && k % 8 == 0 && x_stride % 8 == 0 {
+            unsafe {
+                self.linear_bf16_m8
+                    .launch((n as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)
             }
         } else {
             let gx = ((n + 3) / 4) as u32;
@@ -802,6 +841,46 @@ mod tests {
         assert!(c_q4_64 > 0.99998, "Q4 tc64 mismatch: {c_q4_64}");
         assert!(c_q3_64 > 0.99998, "Q3 tc64 mismatch: {c_q3_64}");
         assert!(c_bf_64 > 0.999999, "BF16 tc64 mismatch: {c_bf_64}");
+
+        // Wide-N 0-SMEM m8 + row_slice test (rows = 5, N = 4096, K = 512)
+        let (rw, nw, kw) = (5usize, 4096usize, 512usize);
+        let xw: Vec<u16> = (0..rw * kw)
+            .map(|i| f32_to_bf16((((i * 37 + 5) % 197) as f32 - 98.0) * 0.012))
+            .collect();
+        let ww: Vec<u16> = (0..nw * kw)
+            .map(|i| f32_to_bf16((((i * 61 + 13) % 241) as f32 - 120.0) * 0.007))
+            .collect();
+        let d_xw = ctx.alloc_device(xw.len() * 2).unwrap();
+        let d_ww = ctx.alloc_device(ww.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_xw.ptr(), xw.as_ptr() as *const u8, xw.len() * 2).unwrap();
+            stream.htod_async(d_ww.ptr(), ww.as_ptr() as *const u8, ww.len() * 2).unwrap();
+        }
+        let w_q4_wide = lin.pack_bf16_to_q4(&ctx, &stream, d_ww.ptr(), nw, kw).unwrap();
+        let d_yw = ctx.alloc_device(rw * nw * 4).unwrap();
+        let d_yw_bf = ctx.alloc_device(rw * nw * 4).unwrap();
+        let d_yslice = ctx.alloc_device(rw * 1024 * 4).unwrap();
+        lin.linear_q4(&stream, d_xw.ptr(), kw, &w_q4_wide, d_yw.ptr(), nw, rw, true).unwrap();
+        lin.linear_bf16(&stream, d_xw.ptr(), kw, d_ww.ptr(), d_yw_bf.ptr(), nw, rw, nw, kw, true).unwrap();
+        lin.linear_q4_row_slice(&stream, d_xw.ptr(), kw, &w_q4_wide, 2048, 1024, d_yslice.ptr(), 1024, rw, true).unwrap();
+        let mut h_yw = vec![0.0f32; rw * nw];
+        let mut h_yw_bf = vec![0.0f32; rw * nw];
+        let mut h_yslice = vec![0.0f32; rw * 1024];
+        unsafe {
+            stream.dtoh_async(h_yw.as_mut_ptr() as *mut u8, d_yw.ptr(), h_yw.len() * 4).unwrap();
+            stream.dtoh_async(h_yw_bf.as_mut_ptr() as *mut u8, d_yw_bf.ptr(), h_yw_bf.len() * 4).unwrap();
+            stream.dtoh_async(h_yslice.as_mut_ptr() as *mut u8, d_yslice.ptr(), h_yslice.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let c_wide = cos_sim(&h_yw, &h_yw_bf);
+        let mut h_yw_sub = Vec::with_capacity(rw * 1024);
+        for r in 0..rw {
+            h_yw_sub.extend_from_slice(&h_yw[r * nw + 2048..r * nw + 3072]);
+        }
+        let c_slice = cos_sim(&h_yslice, &h_yw_sub);
+        println!("[RTX 3090 linear_q4_tc_m8 + slice] m8_vs_bf16={c_wide:.8} slice_vs_m8={c_slice:.8}");
+        assert!(c_wide > 0.99, "m8 vs bf16 mismatch: {c_wide}");
+        assert!(c_slice > 0.999999, "row_slice mismatch: {c_slice}");
 
         // Milestone 8: Test 16x64 native BF16 TC16 path (rows = 11, N = 1024, K = 128 -> KDA f_b/g_b shape!)
         let (r16, n16, k16) = (11usize, 1024usize, 128usize);

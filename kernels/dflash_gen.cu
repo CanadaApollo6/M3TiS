@@ -46,10 +46,11 @@ __device__ __forceinline__ void norm_rope_hd128(
 
     const float na = bf(tobf(bf(w[d]) * bf(tobf(a * rinv))));
     const float nb = bf(tobf(bf(w[d + 64]) * bf(tobf(b * rinv))));
-    const double inv_freq = 1.0 / pow((double)theta, (double)(2 * d) / 128.0);
-    const double ang = (double)pos * inv_freq;
-    const float c = (float)cos(ang);
-    const float sn = (float)sin(ang);
+    const float inv_freq = exp2f(-2.0f * (float)d * (1.0f / 128.0f) * log2f(theta));
+    double ang = (double)pos * (double)inv_freq;
+    ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+    float sn, c;
+    sincosf((float)ang, &sn, &c);
     out[d] = tobf(na * c - nb * sn);
     out[d + 64] = tobf(nb * c + na * sn);
 }
@@ -167,8 +168,8 @@ __global__ void m3tis_dfg_add_bf16(
 // Ingest N context rows' K and V into layer's ring buffer at slots `(pos0 + r) % ring_cap`.
 // Launch: grid(N, kvh, 1), block(64, 1, 1)
 __global__ void m3tis_dfg_ctx_kv(
-    const __nv_bfloat16* __restrict__ k_in, // [N, kvh * 128]
-    const __nv_bfloat16* __restrict__ v_in, // [N, kvh * 128]
+    const __nv_bfloat16* __restrict__ k_in, // [N, kv_stride] (first kvh*128 = K)
+    const __nv_bfloat16* __restrict__ v_in, // [N, kv_stride] (first kvh*128 = V)
     const __nv_bfloat16* __restrict__ kn,   // [128]
     __nv_bfloat16* __restrict__ ring_k,     // [ring_cap, kvh * 128]
     __nv_bfloat16* __restrict__ ring_v,     // [ring_cap, kvh * 128]
@@ -176,17 +177,20 @@ __global__ void m3tis_dfg_ctx_kv(
     int32_t ring_cap,
     int64_t pos0,
     float eps,
-    float theta
+    float theta,
+    int32_t kv_stride,
+    const int64_t* __restrict__ ctrl_ptr
 ) {
     __shared__ float red[2];
     const int r = blockIdx.x;
     const int kh = blockIdx.y;
     const int kvw = kvh * 128;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
     const int64_t p = pos0 + r;
     const int slot = (int)(p % ring_cap);
 
     m3tis_dfg::norm_rope_hd128(
-        k_in + (size_t)r * kvw + kh * 128,
+        k_in + (size_t)r * (size_t)kv_stride + kh * 128,
         kn,
         eps,
         p,
@@ -194,7 +198,7 @@ __global__ void m3tis_dfg_ctx_kv(
         ring_k + (size_t)slot * kvw + kh * 128,
         red
     );
-    const __nv_bfloat16* vi = v_in + (size_t)r * kvw + kh * 128;
+    const __nv_bfloat16* vi = v_in + (size_t)r * (size_t)kv_stride + kh * 128;
     __nv_bfloat16* vo = ring_v + (size_t)slot * kvw + kh * 128;
     vo[threadIdx.x] = vi[threadIdx.x];
     vo[threadIdx.x + 64] = vi[threadIdx.x + 64];
@@ -213,17 +217,21 @@ __global__ void m3tis_dfg_block_qk_rope(
     float eps,
     float theta,
     __nv_bfloat16* __restrict__ q_out,
-    __nv_bfloat16* __restrict__ k_out
+    __nv_bfloat16* __restrict__ k_out,
+    int32_t q_in_stride,
+    int32_t k_in_stride,
+    const int64_t* __restrict__ ctrl_ptr
 ) {
     __shared__ float red[2];
     const int r = blockIdx.x;
     const int h = blockIdx.y;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
     const int64_t p = pos0 + r;
     const int qw = qh * 128;
     const int kvw = kvh * 128;
     if (h < qh) {
         m3tis_dfg::norm_rope_hd128(
-            q_in + (size_t)r * qw + h * 128,
+            q_in + (size_t)r * (size_t)q_in_stride + h * 128,
             qn,
             eps,
             p,
@@ -234,7 +242,7 @@ __global__ void m3tis_dfg_block_qk_rope(
     } else {
         const int kh = h - qh;
         m3tis_dfg::norm_rope_hd128(
-            k_in + (size_t)r * kvw + kh * 128,
+            k_in + (size_t)r * (size_t)k_in_stride + kh * 128,
             kn,
             eps,
             p,
@@ -297,13 +305,19 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
     float scale,
     float* __restrict__ pm,                   // [M, qh, CH]
     float* __restrict__ pl,                   // [M, qh, CH]
-    float* __restrict__ pacc                  // [M, qh, CH, 128]
+    float* __restrict__ pacc,                 // [M, qh, CH, 128]
+    int32_t vb_stride,
+    const int64_t* __restrict__ ctrl_ptr
 ) {
     const int kh = blockIdx.x;
     const int c = blockIdx.y;
     const int j = blockIdx.z * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (j >= M) return;
+    if (ctrl_ptr != nullptr) {
+        start_pos = ctrl_ptr[0];
+        from_pos = ctrl_ptr[1];
+    }
 
     const int qw = qh * 128;
     const int kvw = kvh * 128;
@@ -350,7 +364,7 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
         } else {
             const int64_t rb = n - n_ctx;
             kr = kb + (size_t)rb * kvw + kh * 128 + lane * 4;
-            vr = vb + (size_t)rb * kvw + kh * 128 + lane * 4;
+            vr = vb + (size_t)rb * (size_t)vb_stride + kh * 128 + lane * 4;
         }
         const uint2 k_u2 = *reinterpret_cast<const uint2*>(kr);
         const uint2 v_u2 = *reinterpret_cast<const uint2*>(vr);

@@ -394,13 +394,18 @@ __device__ __forceinline__ void attend_cold_splitk_impl(
     int32_t cold_len,
     int32_t n_cold_splits,
     int32_t total_splits,
-    float scale
+    float scale,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 4 + threadIdx.y;
     const int r0 = blockIdx.z * 4;
     const int lane = threadIdx.x;
     if (sp >= n_cold_splits || h >= nh_q || r0 >= rows) return;
+    if (ctrl_ptr != nullptr) {
+        cold_len = ctrl_ptr[1];
+        n_sink = ctrl_ptr[3];
+    }
 
     constexpr int E = D / 32;
     const int nr = min(4, rows - r0);
@@ -1069,12 +1074,13 @@ __global__ void __launch_bounds__(128, 2) NAME( \
     int32_t cold_len, \
     int32_t n_cold_splits, \
     int32_t total_splits, \
-    float scale \
+    float scale, \
+    const int32_t* __restrict__ ctrl_ptr \
 ) { \
     m3tis_tkv::attend_cold_splitk_impl<D, USE_Q4>( \
         q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
         part_m, part_l, part_o, rows, nh_q, nh_kv, n_sink, cold_len, \
-        n_cold_splits, total_splits, scale); \
+        n_cold_splits, total_splits, scale, ctrl_ptr); \
 }
 
 DEFINE_ATTEND(m3tis_tiered_kv_attend_q4_64,    64,  true)

@@ -86,6 +86,27 @@ impl DFlashGenKernels {
     pub fn ctx_kv(
         &self,
         stream: &Stream,
+        k_in: CuDevicePtr,
+        v_in: CuDevicePtr,
+        kn: CuDevicePtr,
+        ring_k: CuDevicePtr,
+        ring_v: CuDevicePtr,
+        rows: usize,
+        kvh: usize,
+        ring_cap: usize,
+        pos0: i64,
+        eps: f32,
+        theta: f32,
+    ) -> Result<()> {
+        self.ctx_kv_strided_ctrl(
+            stream, k_in, v_in, kn, ring_k, ring_v, rows, kvh, ring_cap, pos0, eps, theta, kvh * 128, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ctx_kv_strided_ctrl(
+        &self,
+        stream: &Stream,
         mut k_in: CuDevicePtr,
         mut v_in: CuDevicePtr,
         mut kn: CuDevicePtr,
@@ -97,6 +118,8 @@ impl DFlashGenKernels {
         mut pos0: i64,
         mut eps: f32,
         mut theta: f32,
+        kv_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -104,8 +127,9 @@ impl DFlashGenKernels {
         // Prevent parallel write races on `p % ring_cap` when `rows > ring_cap`:
         // only the last `ring_cap` consecutive rows survive in the ring buffer.
         if rows > ring_cap {
+            assert_eq!(ctrl_ptr, 0, "ctx_kv_strided_ctrl requires rows <= ring_cap in graph mode");
             let skip = rows - ring_cap;
-            let row_bytes = (kvh * 128 * 2) as u64;
+            let row_bytes = (kv_stride * 2) as u64;
             k_in += skip as u64 * row_bytes;
             v_in += skip as u64 * row_bytes;
             pos0 += skip as i64;
@@ -113,7 +137,8 @@ impl DFlashGenKernels {
         let eff_rows = rows.min(ring_cap);
         let mut kvh_i = kvh as i32;
         let mut rc_i = ring_cap as i32;
-        let mut args: [*mut c_void; 10] = [
+        let mut kvs_i = kv_stride as i32;
+        let mut args: [*mut c_void; 12] = [
             &mut k_in as *mut _ as *mut c_void,
             &mut v_in as *mut _ as *mut c_void,
             &mut kn as *mut _ as *mut c_void,
@@ -124,12 +149,36 @@ impl DFlashGenKernels {
             &mut pos0 as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
             &mut theta as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe { self.ctx_kv.launch((eff_rows as u32, kvh as u32, 1), (64, 1, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn block_qk_rope(
+        &self,
+        stream: &Stream,
+        q_in: CuDevicePtr,
+        k_in: CuDevicePtr,
+        qn: CuDevicePtr,
+        kn: CuDevicePtr,
+        rows: usize,
+        qh: usize,
+        kvh: usize,
+        pos0: i64,
+        eps: f32,
+        theta: f32,
+        q_out: CuDevicePtr,
+        k_out: CuDevicePtr,
+    ) -> Result<()> {
+        self.block_qk_rope_strided_ctrl(
+            stream, q_in, k_in, qn, kn, rows, qh, kvh, pos0, eps, theta, q_out, k_out, qh * 128, kvh * 128, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_qk_rope_strided_ctrl(
         &self,
         stream: &Stream,
         mut q_in: CuDevicePtr,
@@ -144,13 +193,18 @@ impl DFlashGenKernels {
         mut theta: f32,
         mut q_out: CuDevicePtr,
         mut k_out: CuDevicePtr,
+        q_in_stride: usize,
+        k_in_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         let mut qh_i = qh as i32;
         let mut kvh_i = kvh as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut qis_i = q_in_stride as i32;
+        let mut kis_i = k_in_stride as i32;
+        let mut args: [*mut c_void; 14] = [
             &mut q_in as *mut _ as *mut c_void,
             &mut k_in as *mut _ as *mut c_void,
             &mut qn as *mut _ as *mut c_void,
@@ -162,6 +216,9 @@ impl DFlashGenKernels {
             &mut theta as *mut _ as *mut c_void,
             &mut q_out as *mut _ as *mut c_void,
             &mut k_out as *mut _ as *mut c_void,
+            &mut qis_i as *mut _ as *mut c_void,
+            &mut kis_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe {
             self.block_qk_rope.launch(
@@ -215,6 +272,35 @@ impl DFlashGenKernels {
     pub fn attn(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        kb: CuDevicePtr,
+        vb: CuDevicePtr,
+        ring_k: CuDevicePtr,
+        ring_v: CuDevicePtr,
+        rows: usize,
+        qh: usize,
+        kvh: usize,
+        ring_cap: usize,
+        sliding_win: usize,
+        is_causal: bool,
+        start_pos: i64,
+        from_pos: i64,
+        scale: f32,
+        pm: CuDevicePtr,
+        pl: CuDevicePtr,
+        pacc: CuDevicePtr,
+        out: CuDevicePtr,
+    ) -> Result<()> {
+        self.attn_strided_ctrl(
+            stream, q, kb, vb, ring_k, ring_v, rows, qh, kvh, ring_cap, sliding_win, is_causal,
+            start_pos, from_pos, scale, pm, pl, pacc, out, kvh * 128, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_strided_ctrl(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut kb: CuDevicePtr,
         mut vb: CuDevicePtr,
@@ -233,6 +319,8 @@ impl DFlashGenKernels {
         mut pl: CuDevicePtr,
         mut pacc: CuDevicePtr,
         mut out: CuDevicePtr,
+        vb_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -243,8 +331,9 @@ impl DFlashGenKernels {
         let mut rc_i = ring_cap as i32;
         let mut sw_i = sliding_win as i32;
         let mut causal_i: i32 = if is_causal { 1 } else { 0 };
+        let mut vbs_i = vb_stride as i32;
         {
-            let mut args: [*mut c_void; 17] = [
+            let mut args: [*mut c_void; 19] = [
                 &mut q as *mut _ as *mut c_void,
                 &mut kb as *mut _ as *mut c_void,
                 &mut vb as *mut _ as *mut c_void,
@@ -262,6 +351,8 @@ impl DFlashGenKernels {
                 &mut pm as *mut _ as *mut c_void,
                 &mut pl as *mut _ as *mut c_void,
                 &mut pacc as *mut _ as *mut c_void,
+                &mut vbs_i as *mut _ as *mut c_void,
+                &mut ctrl_ptr as *mut _ as *mut c_void,
             ];
             let gz = ((rows + 7) / 8) as u32;
             unsafe {

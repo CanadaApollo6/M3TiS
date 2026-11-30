@@ -26,12 +26,15 @@ pub type CuDevice = c_int;
 pub type CuContext = *mut c_void;
 pub type CuStream = *mut c_void;
 pub type CuEvent = *mut c_void;
+pub type CuGraph = *mut c_void;
+pub type CuGraphExec = *mut c_void;
 pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 pub type CuDevicePtr = u64;
 
 const CUDA_SUCCESS: CuResult = 0;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
 const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 2;
@@ -89,6 +92,12 @@ struct DriverApi {
     cuStreamDestroy_v2: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamSynchronize: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamWaitEvent: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
+    cuStreamBeginCapture_v2: unsafe extern "C" fn(CuStream, c_uint) -> CuResult,
+    cuStreamEndCapture: unsafe extern "C" fn(CuStream, *mut CuGraph) -> CuResult,
+    cuGraphInstantiateWithFlags: unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult,
+    cuGraphLaunch: unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult,
+    cuGraphDestroy: unsafe extern "C" fn(CuGraph) -> CuResult,
+    cuGraphExecDestroy: unsafe extern "C" fn(CuGraphExec) -> CuResult,
     cuEventCreate: unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult,
     cuEventDestroy_v2: unsafe extern "C" fn(CuEvent) -> CuResult,
     cuEventRecord: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
@@ -160,6 +169,12 @@ impl DriverApi {
                 cuStreamDestroy_v2: load_sym(lib, "cuStreamDestroy_v2")?,
                 cuStreamSynchronize: load_sym(lib, "cuStreamSynchronize")?,
                 cuStreamWaitEvent: load_sym(lib, "cuStreamWaitEvent")?,
+                cuStreamBeginCapture_v2: load_sym(lib, "cuStreamBeginCapture_v2")?,
+                cuStreamEndCapture: load_sym(lib, "cuStreamEndCapture")?,
+                cuGraphInstantiateWithFlags: load_sym(lib, "cuGraphInstantiateWithFlags")?,
+                cuGraphLaunch: load_sym(lib, "cuGraphLaunch")?,
+                cuGraphDestroy: load_sym(lib, "cuGraphDestroy")?,
+                cuGraphExecDestroy: load_sym(lib, "cuGraphExecDestroy")?,
                 cuEventCreate: load_sym(lib, "cuEventCreate")?,
                 cuEventDestroy_v2: load_sym(lib, "cuEventDestroy_v2")?,
                 cuEventRecord: load_sym(lib, "cuEventRecord")?,
@@ -309,12 +324,14 @@ impl CudaContext {
     /// zero-copy Linux `O_DIRECT` `io_uring` DMA and async PCIe HtoD/DtoH transfers.
     pub fn alloc_pinned(self: &Arc<Self>, bytes: usize) -> Result<PinnedHostBuf> {
         assert!(bytes > 0);
+        // Round allocation size to 4K so NVIDIA's small-block sub-allocator never breaks 4K O_DIRECT alignment.
+        let alloc_bytes = (bytes + 4095) & !4095;
         let mut ptr: *mut c_void = ptr::null_mut();
         unsafe {
             self.api.check(
                 (self.api.cuMemHostAlloc)(
                     &mut ptr,
-                    bytes,
+                    alloc_bytes,
                     CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
                 ),
                 "cuMemHostAlloc",
@@ -412,6 +429,75 @@ impl Stream {
                 (self.ctx.api.cuMemsetD32Async)(dst_ptr, val, count_u32, self.raw),
                 "cuMemsetD32Async",
             )
+        }
+    }
+
+    /// Begin thread-local CUDA stream capture into an executable graph.
+    pub fn begin_capture(&self) -> Result<()> {
+        unsafe {
+            self.ctx.api.check(
+                (self.ctx.api.cuStreamBeginCapture_v2)(self.raw, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+                "cuStreamBeginCapture_v2",
+            )
+        }
+    }
+
+    /// Abort an in-progress stream capture without instantiating a graph.
+    pub fn abort_capture(&self) {
+        let mut graph: CuGraph = ptr::null_mut();
+        unsafe {
+            let _ = (self.ctx.api.cuStreamEndCapture)(self.raw, &mut graph);
+            if !graph.is_null() {
+                let _ = (self.ctx.api.cuGraphDestroy)(graph);
+            }
+        }
+    }
+
+    /// End stream capture and instantiate a replayable `CudaGraphExec`.
+    pub fn end_capture_instantiate(&self) -> Result<CudaGraphExec> {
+        let mut graph: CuGraph = ptr::null_mut();
+        unsafe {
+            self.ctx.api.check(
+                (self.ctx.api.cuStreamEndCapture)(self.raw, &mut graph),
+                "cuStreamEndCapture",
+            )?;
+            let mut exec: CuGraphExec = ptr::null_mut();
+            let res = self.ctx.api.check(
+                (self.ctx.api.cuGraphInstantiateWithFlags)(&mut exec, graph, 0),
+                "cuGraphInstantiateWithFlags",
+            );
+            let _ = (self.ctx.api.cuGraphDestroy)(graph);
+            res?;
+            Ok(CudaGraphExec {
+                ctx: Arc::clone(&self.ctx),
+                raw: exec,
+            })
+        }
+    }
+}
+
+/// Owned, instantiated CUDA executable graph (`CUgraphExec`).
+pub struct CudaGraphExec {
+    ctx: Arc<CudaContext>,
+    raw: CuGraphExec,
+}
+
+unsafe impl Send for CudaGraphExec {}
+
+impl CudaGraphExec {
+    pub fn launch(&self, stream: &Stream) -> Result<()> {
+        unsafe {
+            self.ctx
+                .api
+                .check((self.ctx.api.cuGraphLaunch)(self.raw, stream.raw), "cuGraphLaunch")
+        }
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.ctx.api.cuGraphExecDestroy)(self.raw);
         }
     }
 }
@@ -918,5 +1004,54 @@ mod tests {
         let sum_kept: f32 = h_wts.as_f32_mut()[..8].iter().sum();
         assert!((sum_kept - 2.5).abs() < 1e-4, "renorm sum failed: {sum_kept}");
         assert_eq!(h_wts.as_f32_mut()[8], 1.0);
+    }
+
+    #[test]
+    fn cuda_graph_capture_and_replay() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let kernels = RouterRemapKernels::load(&ctx).unwrap();
+
+        let d_in = ctx.alloc_device(4 * 4).unwrap();
+        let d_out = ctx.alloc_device(4 * 4).unwrap();
+        let d_map = ctx.alloc_device(8 * 4).unwrap();
+        let mut h_in = ctx.alloc_pinned(4 * 4).unwrap();
+        let mut h_out = ctx.alloc_pinned(4 * 4).unwrap();
+        let mut h_map = ctx.alloc_pinned(8 * 4).unwrap();
+        h_map.as_i32_mut().copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        unsafe {
+            stream.htod_async(d_map.ptr(), h_map.as_ptr(), 8 * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        stream.begin_capture().unwrap();
+        kernels
+            .remap_i32(&stream, d_in.ptr(), d_out.ptr(), d_map.ptr(), 4, 8, 8, 99)
+            .unwrap();
+        let graph = stream.end_capture_instantiate().unwrap();
+
+        // Replay 1
+        h_in.as_i32_mut().copy_from_slice(&[0, 2, 5, 7]);
+        unsafe {
+            stream.htod_async(d_in.ptr(), h_in.as_ptr(), 4 * 4).unwrap();
+        }
+        graph.launch(&stream).unwrap();
+        unsafe {
+            stream.dtoh_async(h_out.as_mut_ptr(), d_out.ptr(), 4 * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_out.as_i32_mut(), &[10, 30, 60, 80]);
+
+        // Replay 2 with updated input
+        h_in.as_i32_mut().copy_from_slice(&[7, 4, 1, 8]);
+        unsafe {
+            stream.htod_async(d_in.ptr(), h_in.as_ptr(), 4 * 4).unwrap();
+        }
+        graph.launch(&stream).unwrap();
+        unsafe {
+            stream.dtoh_async(h_out.as_mut_ptr(), d_out.ptr(), 4 * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_out.as_i32_mut(), &[80, 50, 20, 99]);
     }
 }

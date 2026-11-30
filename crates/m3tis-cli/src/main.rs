@@ -1079,6 +1079,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             max_drafts
         } else if engine.arch() == ModelArch::Inkling2Loop && engine.has_drafter() {
             5
+        } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
+            5
         } else if engine.has_drafter() {
             7
         } else {
@@ -1633,7 +1635,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else if engine.arch() == ModelArch::Inkling2Loop {
         5
     } else if engine.arch() == ModelArch::Qwen35Moe {
-        7
+        if ls.prewarm_ram_loaded == 0 { 5 } else { 7 }
     } else {
         max_drafts
     };

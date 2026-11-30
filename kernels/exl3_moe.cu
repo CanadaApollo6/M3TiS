@@ -231,6 +231,67 @@ __device__ __forceinline__ void warp_tiles(
     }
 }
 
+// Swapped-operand Ampere sm_86 Tensor Core EXL3 tile loop for `MAX_M <= 8` (`m1` & `m8` decode/verify):
+// Places decoded `W^T[16, 16]` directly on MMA operand A (`{b0[0], b1[0], b0[1], b1[1]}`) with ZERO shuffles
+// and `X[<=8, 16]` on operand B (`{x0_lo, x0_hi}`) -> 1 MMA per 16-col tile (2x fewer MMAs, half accum regs!).
+template <int K2, int NT, bool AHEAD, int CB>
+__device__ __forceinline__ void warp_tiles_swapped(
+    const uint32_t* __restrict__ T,
+    int ntiles,
+    int kt0,
+    int nkt,
+    int nt0,
+    const half* __restrict__ x0,
+    bool ok0,
+    int lane,
+    float (&acc)[NT][4]
+) {
+    constexpr int TW = tile_words<K2>();
+    constexpr int LW = lane_words<K2>();
+    const size_t kstride = (size_t)ntiles * (size_t)TW;
+    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+
+    uint32_t nx[NT][LW];
+    if constexpr (AHEAD) {
+        if (nkt > 0) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tb + j * TW, lane, nx[j]);
+        }
+    }
+
+    for (int i = 0; i < nkt; ++i) {
+        uint32_t w[NT][LW];
+        if constexpr (AHEAD) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int l = 0; l < LW; ++l) w[j][l] = nx[j][l];
+            if (i + 1 < nkt) {
+                const uint32_t* tn = tb + (size_t)(i + 1) * kstride;
+#pragma unroll
+                for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tn + j * TW, lane, nx[j]);
+            }
+        } else {
+            const uint32_t* tc = tb + (size_t)i * kstride;
+#pragma unroll
+            for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tc + j * TW, lane, w[j]);
+        }
+
+        const int k = (kt0 + i) * 16;
+        const uint32_t bx[2] = {
+            ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+            ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+        };
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            uint32_t b0[2], b1[2];
+            decode_lane<K2, CB>(w[j], lane, b0, b1);
+            const uint32_t aw[4] = {b0[0], b1[0], b0[1], b1[1]};
+            mma_m16n8k16_f16(acc[j], aw, bx);
+        }
+    }
+}
+
 template <int NT, int W, bool AHEAD, int MAX_M, int CB>
 __device__ __forceinline__ void grouped_impl(
     const half* __restrict__ x0_all,
@@ -289,40 +350,77 @@ __device__ __forceinline__ void grouped_impl(
     const int kt0 = split * (per_warp * W) + warp * per_warp;
     const int nt0 = nblock * NT;
 
-    float acc[NT][2][4];
-#pragma unroll
-    for (int i = 0; i < NT; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-#pragma unroll
-            for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
-
-    switch (k2) {
-#define M3TIS_EXL3_K2_CASE(K2_) \
-    case K2_: warp_tiles<K2_, NT, AHEAD, CB>(T, ntiles, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc); break;
-        M3TIS_EXL3_K2_CASE(2)
-        M3TIS_EXL3_K2_CASE(4)
-        M3TIS_EXL3_K2_CASE(6)
-        M3TIS_EXL3_K2_CASE(8)
-        M3TIS_EXL3_K2_CASE(10)
-        M3TIS_EXL3_K2_CASE(12)
-        M3TIS_EXL3_K2_CASE(14)
-        M3TIS_EXL3_K2_CASE(16)
-#undef M3TIS_EXL3_K2_CASE
-        default:
-            __trap();
-    }
-
     __shared__ __align__(16) float red[W][MAX_M][NT * 16];
-    if (g < MAX_M) {
+    if constexpr (MAX_M <= 8) {
+        float acc[NT][4];
 #pragma unroll
-        for (int i = 0; i < NT; ++i) {
+        for (int i = 0; i < NT; ++i)
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int col = i * 16 + h * 8 + 2 * t;
-                red[warp][g][col]     = acc[i][h][0];
-                red[warp][g][col + 1] = acc[i][h][1];
-                if constexpr (MAX_M > 8) {
+            for (int c = 0; c < 4; ++c) acc[i][c] = 0.0f;
+
+        switch (k2) {
+#define M3TIS_EXL3_K2_SW_CASE(K2_) \
+        case K2_: warp_tiles_swapped<K2_, NT, AHEAD, CB>(T, ntiles, kt0, per_warp, nt0, x0, r0 >= 0, lane, acc); break;
+            M3TIS_EXL3_K2_SW_CASE(2)
+            M3TIS_EXL3_K2_SW_CASE(4)
+            M3TIS_EXL3_K2_SW_CASE(6)
+            M3TIS_EXL3_K2_SW_CASE(8)
+            M3TIS_EXL3_K2_SW_CASE(10)
+            M3TIS_EXL3_K2_SW_CASE(12)
+            M3TIS_EXL3_K2_SW_CASE(14)
+            M3TIS_EXL3_K2_SW_CASE(16)
+#undef M3TIS_EXL3_K2_SW_CASE
+            default:
+                __trap();
+        }
+
+        if (2 * t < MAX_M) {
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                red[warp][2 * t][i * 16 + g]     = acc[i][0];
+                red[warp][2 * t][i * 16 + g + 8] = acc[i][2];
+            }
+        }
+        if (2 * t + 1 < MAX_M) {
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                red[warp][2 * t + 1][i * 16 + g]     = acc[i][1];
+                red[warp][2 * t + 1][i * 16 + g + 8] = acc[i][3];
+            }
+        }
+    } else {
+        float acc[NT][2][4];
+#pragma unroll
+        for (int i = 0; i < NT; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
+
+        switch (k2) {
+#define M3TIS_EXL3_K2_CASE(K2_) \
+        case K2_: warp_tiles<K2_, NT, AHEAD, CB>(T, ntiles, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc); break;
+            M3TIS_EXL3_K2_CASE(2)
+            M3TIS_EXL3_K2_CASE(4)
+            M3TIS_EXL3_K2_CASE(6)
+            M3TIS_EXL3_K2_CASE(8)
+            M3TIS_EXL3_K2_CASE(10)
+            M3TIS_EXL3_K2_CASE(12)
+            M3TIS_EXL3_K2_CASE(14)
+            M3TIS_EXL3_K2_CASE(16)
+#undef M3TIS_EXL3_K2_CASE
+            default:
+                __trap();
+        }
+
+        if (g < MAX_M) {
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int col = i * 16 + h * 8 + 2 * t;
+                    red[warp][g][col]         = acc[i][h][0];
+                    red[warp][g][col + 1]     = acc[i][h][1];
                     red[warp][g + 8][col]     = acc[i][h][2];
                     red[warp][g + 8][col + 1] = acc[i][h][3];
                 }
@@ -479,7 +577,8 @@ __device__ __forceinline__ void dequant_tile_16x16(
 
 extern "C" {
 
-// 1-block grouper supporting arbitrary VRAM slot counts (supports small-expert MoEs with >4096 VRAM slots).
+// 1-block grouper supporting arbitrary VRAM slot counts (O(P) fast path when P <= blockDim.x,
+// completely independent of `experts` = 10,240+ VRAM slots!).
 __global__ void __launch_bounds__(1024) m3tis_exl3_group(
     const int32_t* __restrict__ pick,
     int32_t* __restrict__ uids,
@@ -492,12 +591,58 @@ __global__ void __launch_bounds__(1024) m3tis_exl3_group(
 ) {
     extern __shared__ int32_t sh_pick[];
     __shared__ int32_t warp_tot[32];
+    const int tid = threadIdx.x;
     const int n = rows * slots;
-    for (int i = threadIdx.x; i < n; i += 1024) sh_pick[i] = pick[i];
+    for (int i = tid; i < n; i += blockDim.x) sh_pick[i] = pick[i];
     __syncthreads();
 
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (n <= (int)blockDim.x) {
+        const int nwarps = blockDim.x >> 5;
+        const int32_t e = (tid < n) ? sh_pick[tid] : -1;
+        int is_first = (tid < n && e >= 0 && e < experts) ? 1 : 0;
+        if (is_first) {
+            for (int j = 0; j < tid; ++j) {
+                if (sh_pick[j] == e) {
+                    is_first = 0;
+                    break;
+                }
+            }
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, is_first);
+        const int w_cnt = __popc(mask);
+        const int l_off = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) warp_tot[warp] = w_cnt;
+        __syncthreads();
+        if (warp == 0) {
+            const int v = (lane < nwarps) ? warp_tot[lane] : 0;
+            int s = v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int x = __shfl_up_sync(0xffffffffu, s, o);
+                if (lane >= o) s += x;
+            }
+            if (lane < nwarps) warp_tot[lane] = s - v;
+            if (lane == nwarps - 1) ucount[0] = s;
+        }
+        __syncthreads();
+        if (is_first) {
+            const int place = warp_tot[warp] + l_off;
+            uids[place] = e;
+            int cnt = 0;
+            for (int j = tid; j < n && cnt < maxm; ++j) {
+                if (sh_pick[j] == e) {
+                    members[place * maxm + cnt++] = (j / slots) * 32 + (j % slots);
+                }
+            }
+            for (; cnt < maxm; ++cnt) members[place * maxm + cnt] = -1;
+        }
+        return;
+    }
+
     int used = 0;
-    for (int e = threadIdx.x; e < experts; e += 1024) {
+    for (int e = tid; e < experts; e += blockDim.x) {
         for (int i = 0; i < n; ++i) {
             if (sh_pick[i] == e) {
                 ++used;
@@ -505,8 +650,6 @@ __global__ void __launch_bounds__(1024) m3tis_exl3_group(
             }
         }
     }
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
     int inc = used;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -529,7 +672,7 @@ __global__ void __launch_bounds__(1024) m3tis_exl3_group(
     __syncthreads();
     int place = warp_tot[warp] + inc - used;
     if (used > 0) {
-        for (int e = threadIdx.x; e < experts; e += 1024) {
+        for (int e = tid; e < experts; e += blockDim.x) {
             int j = 0;
             for (int i = 0; i < n && j < maxm; ++i) {
                 if (sh_pick[i] == e) members[place * maxm + j++] = (i / slots) * 32 + (i % slots);

@@ -115,12 +115,13 @@ __global__ void m3tis_qwen35_rmsnorm(
 // update_state: 1 = update conv_state in-place after `rows` tokens; 0 = read-only (speculative verify).
 // Launch: grid((C + 255) / 256, 1, 1), block(256, 1, 1)
 __global__ void m3tis_qwen35_conv1d_silu(
-    const __nv_bfloat16* __restrict__ qkv_raw, // [rows, C]
+    const __nv_bfloat16* __restrict__ qkv_raw, // [rows, in_stride] (first C cols = QKV)
     const __nv_bfloat16* __restrict__ w,       // [C, 4]
     __nv_bfloat16* __restrict__ conv_state,    // [3, C]
     __nv_bfloat16* __restrict__ out_qkv,       // [rows, C]
     int32_t rows,
     int32_t C,
+    int32_t in_stride,
     int32_t update_state
 ) {
     const int c = blockIdx.x * 256 + threadIdx.x;
@@ -139,7 +140,7 @@ __global__ void m3tis_qwen35_conv1d_silu(
     float s2 = __bfloat162float(b2);
 
     for (int r = 0; r < rows; ++r) {
-        const __nv_bfloat16 bx = qkv_raw[(size_t)r * C + c];
+        const __nv_bfloat16 bx = qkv_raw[(size_t)r * in_stride + c];
         const float x = __bfloat162float(bx);
         const float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
         out_qkv[(size_t)r * C + c] = __float2bfloat16_rn(m3tis_q35::silu_f32(acc));
@@ -157,30 +158,33 @@ __global__ void m3tis_qwen35_conv1d_silu(
     }
 }
 
-// 2b. Advance conv_state[3, C] by `commit_rows` tokens from saved pre-conv `qkv_raw[commit_rows, C]`.
+// 2b. Advance conv_state[3, C] by `commit_rows` tokens from saved pre-conv `qkv_raw[commit_rows, in_stride]`.
 // Launch: grid((C + 255) / 256, 1, 1), block(256, 1, 1)
 __global__ void m3tis_qwen35_conv1d_commit(
     const __nv_bfloat16* __restrict__ qkv_raw,
     __nv_bfloat16* __restrict__ conv_state,
     int32_t commit_rows,
-    int32_t C
+    int32_t C,
+    int32_t in_stride,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int c = blockIdx.x * 256 + threadIdx.x;
+    if (ctrl_ptr != nullptr) commit_rows = ctrl_ptr[4];
     if (c >= C || commit_rows <= 0) return;
 
     __nv_bfloat16 n0, n1, n2;
     if (commit_rows >= 3) {
-        n0 = qkv_raw[(size_t)(commit_rows - 3) * C + c];
-        n1 = qkv_raw[(size_t)(commit_rows - 2) * C + c];
-        n2 = qkv_raw[(size_t)(commit_rows - 1) * C + c];
+        n0 = qkv_raw[(size_t)(commit_rows - 3) * in_stride + c];
+        n1 = qkv_raw[(size_t)(commit_rows - 2) * in_stride + c];
+        n2 = qkv_raw[(size_t)(commit_rows - 1) * in_stride + c];
     } else if (commit_rows == 2) {
         n0 = conv_state[(size_t)2 * C + c];
-        n1 = qkv_raw[(size_t)0 * C + c];
-        n2 = qkv_raw[(size_t)1 * C + c];
+        n1 = qkv_raw[(size_t)0 * in_stride + c];
+        n2 = qkv_raw[(size_t)1 * in_stride + c];
     } else {
         n0 = conv_state[(size_t)1 * C + c];
         n1 = conv_state[(size_t)2 * C + c];
-        n2 = qkv_raw[(size_t)0 * C + c];
+        n2 = qkv_raw[(size_t)0 * in_stride + c];
     }
     conv_state[(size_t)0 * C + c] = n0;
     conv_state[(size_t)1 * C + c] = n1;
@@ -194,8 +198,8 @@ __global__ void m3tis_qwen35_conv1d_commit(
 // Launch: grid(nh_v, 4, 1), block(32, 4, 1)  (4 CTAs per value head, 32 V-cols per CTA)
 __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
     const __nv_bfloat16* __restrict__ qkv_conv, // [rows, 2*nh_k*128 + nh_v*128]
-    const float* __restrict__ a_f32,            // [rows, nh_v]
-    const float* __restrict__ b_f32,            // [rows, nh_v]
+    const float* __restrict__ a_f32,            // [rows, ab_stride]
+    const float* __restrict__ b_f32,            // [rows, ab_stride]
     const float* __restrict__ a_log,            // [nh_v] fp32
     const float* __restrict__ dt_bias,          // [nh_v] fp32
     const float* __restrict__ s_in,             // [nh_v, 128, 128] fp32
@@ -203,8 +207,12 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
     float* __restrict__ out_f32,                // nullable [rows, nh_v, 128] fp32
     int32_t rows,
     int32_t nh_k,
-    int32_t nh_v
+    int32_t nh_v,
+    int32_t ab_stride,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
+    if (ctrl_ptr != nullptr) rows = ctrl_ptr[4];
+    if (rows <= 0) return;
     const int hv = blockIdx.x;
     const int v_blk = blockIdx.y; // 0..3 -> 32 columns of V
     const int tx = threadIdx.x;   // 0..31 -> local V column
@@ -246,8 +254,8 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
             red[ty][1] = k2;
         }
         if (tid == 0) {
-            const float a_val = a_f32[(size_t)t * nh_v + hv];
-            const float b_val = b_f32[(size_t)t * nh_v + hv];
+            const float a_val = a_f32[(size_t)t * ab_stride + hv];
+            const float b_val = b_f32[(size_t)t * ab_stride + hv];
             const float g = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_b);
             scalars[0] = expf(g);
             scalars[1] = m3tis_q35::sigmoid_f32(b_val);
@@ -306,10 +314,12 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
 // Launch: grid(rows * nh_v, 1, 1), block(128, 1, 1)
 __global__ void m3tis_qwen35_rmsnorm_gated(
     const float* __restrict__ o_f32,      // [rows * nh_v, 128]
-    const __nv_bfloat16* __restrict__ z,  // [rows * nh_v, 128]
+    const __nv_bfloat16* __restrict__ z,  // [rows, z_row_stride] (first nh_v*128 cols = Z)
     const __nv_bfloat16* __restrict__ w,  // [128]
     __nv_bfloat16* __restrict__ out_bf16, // [rows * nh_v, 128]
     int32_t total_heads,
+    int32_t nh_v,
+    int32_t z_row_stride,
     float eps
 ) {
     const int h = blockIdx.x;
@@ -320,6 +330,9 @@ __global__ void m3tis_qwen35_rmsnorm_gated(
     __shared__ float smem[4];
 
     const size_t idx = (size_t)h * 128 + tid;
+    const int r = h / nh_v;
+    const int hv = h - r * nh_v;
+    const size_t z_idx = (size_t)r * (size_t)z_row_stride + (size_t)hv * 128 + tid;
     const float ov = o_f32[idx];
     const float sq = m3tis_q35::warp_sum(ov * ov);
     if (lane == 0) smem[warp] = sq;
@@ -328,14 +341,14 @@ __global__ void m3tis_qwen35_rmsnorm_gated(
     const float inv = rsqrtf(var + eps);
     const float normed = __bfloat162float(__float2bfloat16_rn(ov * inv));
     const float wv = __bfloat162float(w[tid]);
-    const float zv = __bfloat162float(z[idx]);
+    const float zv = __bfloat162float(z[z_idx]);
     const float y = (wv * normed) * m3tis_q35::silu_f32(zv);
     out_bf16[idx] = __float2bfloat16_rn(y);
 }
 
 // 5. Fused Full-Attention Q/K zero-centered norm + partial RoPE (non-interleaved rotate_half) + BF16 KV cache write.
-// qg_raw: [rows, nh_q, 2 * head_dim] BF16 (first head_dim = Q, second head_dim = gate).
-// k_raw, v_raw: [rows, nh_kv, head_dim] BF16.
+// qg_raw: [rows, qg_stride] BF16 (first nh_q * 512 cols = interleaved Q+gate).
+// k_raw, v_raw: [rows, kv_stride] BF16 (first nh_kv * 256 cols = K / V).
 // k_cache, v_cache: [max_seq, nh_kv, head_dim] BF16 (written at `(pos0 + r) % max_seq`).
 // Requires head_dim == 256, rotary_dim <= 256 (even).
 // Launch: grid(rows, nh_q + nh_kv, 1), block(256, 1, 1)
@@ -355,12 +368,16 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     int32_t pos0,
     int32_t max_seq,
     float rope_theta,
-    float eps
+    float eps,
+    int32_t qg_stride,
+    int32_t kv_stride,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int r = blockIdx.x;
     const int head_blk = blockIdx.y;
     const int d = threadIdx.x; // 0..255
     if (r >= rows) return;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
 
     const int lane = d & 31;
     const int warp = d >> 5;
@@ -371,12 +388,12 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     float xv;
     const __nv_bfloat16* norm_w;
     if (is_q) {
-        const size_t off = ((size_t)r * nh_q + head_blk) * 512 + d;
+        const size_t off = (size_t)r * (size_t)qg_stride + (size_t)head_blk * 512 + d;
         xv = __bfloat162float(qg_raw[off]);
         norm_w = q_norm_w;
     } else {
         const int kh = head_blk - nh_q;
-        const size_t off = ((size_t)r * nh_kv + kh) * 256 + d;
+        const size_t off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
         xv = __bfloat162float(k_raw[off]);
         norm_w = k_norm_w;
     }
@@ -399,10 +416,11 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     const int half_rot = rotary_dim >> 1;
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
-        const double inv_freq = 1.0 / pow((double)rope_theta, (double)(2 * pair_i) / (double)rotary_dim);
-        const double ang = (double)(pos0 + r) * inv_freq;
-        const float c = (float)cos(ang);
-        const float s = (float)sin(ang);
+        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+        double ang = (double)(pos0 + r) * (double)inv_freq;
+        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+        float s, c;
+        sincosf((float)ang, &s, &c);
         if (d < half_rot) {
             out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
         } else {
@@ -416,7 +434,7 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
         const int kh = head_blk - nh_q;
         const int pos = (pos0 + r) % max_seq;
         const size_t dst_off = ((size_t)pos * nh_kv + kh) * 256 + d;
-        const size_t src_off = ((size_t)r * nh_kv + kh) * 256 + d;
+        const size_t src_off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
         k_cache[dst_off] = __float2bfloat16_rn(out_v);
         v_cache[dst_off] = v_raw[src_off];
     }
@@ -427,7 +445,7 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
 // Launch: grid(rows, (nh_q + 7) / 8, 1), block(32, 8, 1)
 __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
     const __nv_bfloat16* __restrict__ q,       // [rows, nh_q, 256]
-    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, nh_q, 512] (second half = gate)
+    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, qg_stride] (first nh_q*512 cols = Q+gate)
     const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
     const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
     __nv_bfloat16* __restrict__ out_bf16,      // [rows, nh_q, 256]
@@ -436,7 +454,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
     int32_t nh_kv,
     int32_t pos0,
     int32_t max_seq,
-    float scale
+    float scale,
+    int32_t qg_stride
 ) {
     const int r = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -491,7 +510,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
     }
 
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-    const uint4 g_u4 = *reinterpret_cast<const uint4*>(qg_raw + ((size_t)r * nh_q + h) * 512 + 256 + d0);
+    const uint4 g_u4 = *reinterpret_cast<const uint4*>(qg_raw + (size_t)r * (size_t)qg_stride + (size_t)h * 512 + 256 + d0);
     const __nv_bfloat162* g_b2 = reinterpret_cast<const __nv_bfloat162*>(&g_u4);
     uint4 out_u4;
     __nv_bfloat162* out_b2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
@@ -509,7 +528,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
 // Launch: grid((rows + 7) / 8, nh_q, 1), block(32, 8, 1)
 __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated_r8(
     const __nv_bfloat16* __restrict__ q,       // [rows, nh_q, 256]
-    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, nh_q, 512]
+    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, qg_stride]
     const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
     const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
     __nv_bfloat16* __restrict__ out_bf16,      // [rows, nh_q, 256]
@@ -518,7 +537,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated_r8(
     int32_t nh_kv,
     int32_t pos0,
     int32_t max_seq,
-    float scale
+    float scale,
+    int32_t qg_stride
 ) {
     const int r = blockIdx.x * 8 + threadIdx.y;
     const int h = blockIdx.y;
@@ -572,7 +592,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated_r8(
     }
 
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-    const uint4 g_u4 = *reinterpret_cast<const uint4*>(qg_raw + ((size_t)r * nh_q + h) * 512 + 256 + d0);
+    const uint4 g_u4 = *reinterpret_cast<const uint4*>(qg_raw + (size_t)r * (size_t)qg_stride + (size_t)h * 512 + 256 + d0);
     const __nv_bfloat162* g_b2 = reinterpret_cast<const __nv_bfloat162*>(&g_u4);
     uint4 out_u4;
     __nv_bfloat162* out_b2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
@@ -604,13 +624,18 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     float scale,
     int32_t kv_start_override,
     int32_t split_offset,
-    int32_t total_splits
+    int32_t total_splits,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
     const int r = blockIdx.z;
     const int lane = threadIdx.x;
     if (r >= rows || h >= nh_q || sp >= splits) return;
+    if (ctrl_ptr != nullptr) {
+        pos0 = ctrl_ptr[0];
+        kv_start_override = ctrl_ptr[2];
+    }
 
     const int kv_len = pos0 + r + 1;
     const int span = kv_len - kv_start_override;
@@ -701,13 +726,18 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     float scale,
     int32_t kv_start_override,
     int32_t split_offset,
-    int32_t total_splits
+    int32_t total_splits,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
     const int r0 = blockIdx.z * 4;
     const int lane = threadIdx.x;
     if (r0 >= rows || h >= nh_q || sp >= splits) return;
+    if (ctrl_ptr != nullptr) {
+        pos0 = ctrl_ptr[0];
+        kv_start_override = ctrl_ptr[2];
+    }
 
     const int nr = (rows - r0 < 4) ? (rows - r0) : 4;
     const int kv_max = pos0 + r0 + nr;
@@ -808,11 +838,12 @@ __global__ void m3tis_qwen35_gqa_split_reduce_gated(
     const float* __restrict__ part_m,         // [rows, nh_q, splits]
     const float* __restrict__ part_l,         // [rows, nh_q, splits]
     const float* __restrict__ part_o,         // [rows, nh_q, splits, 256]
-    const __nv_bfloat16* __restrict__ qg_raw, // [rows, nh_q, 512]
+    const __nv_bfloat16* __restrict__ qg_raw, // [rows, qg_stride]
     __nv_bfloat16* __restrict__ out_bf16,     // [rows, nh_q, 256]
     int32_t rows,
     int32_t nh_q,
-    int32_t splits
+    int32_t splits,
+    int32_t qg_stride
 ) {
     const int r = blockIdx.x;
     const int h = blockIdx.y;
@@ -837,7 +868,7 @@ __global__ void m3tis_qwen35_gqa_split_reduce_gated(
         }
     }
     const float attn_v = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
-    const float gate_v = __bfloat162float(qg_raw[((size_t)r * nh_q + h) * 512 + 256 + d]);
+    const float gate_v = __bfloat162float(qg_raw[(size_t)r * (size_t)qg_stride + (size_t)h * 512 + 256 + d]);
     out_bf16[((size_t)r * nh_q + h) * 256 + d] = __float2bfloat16_rn(attn_v * m3tis_q35::sigmoid_f32(gate_v));
 }
 
@@ -860,7 +891,8 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
     int32_t kv_start_override,
     const float* __restrict__ init_m, // nullptr normally; [rows, nh_q] from tiered cold+sink
     const float* __restrict__ init_l, // nullptr normally; [rows, nh_q]
-    const float* __restrict__ init_o  // nullptr normally; [rows, nh_q, 256]
+    const float* __restrict__ init_o, // nullptr normally; [rows, nh_q, 256]
+    int32_t qg_stride
 ) {
     const int r0 = blockIdx.x * 16;
     const int h = blockIdx.y;
@@ -1080,7 +1112,7 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
     // Normalize by 1/l, apply sigmoid output gate from qg_raw[:, h, 256..512], store BF16
     if (g < q_rows) {
         const float il0 = sh_inv_l[g];
-        const __nv_bfloat16* grow0 = qg_raw + ((size_t)(r0 + g) * nh_q + h) * 512 + 256 + c0;
+        const __nv_bfloat16* grow0 = qg_raw + (size_t)(r0 + g) * (size_t)qg_stride + (size_t)h * 512 + 256 + c0;
         __nv_bfloat16* orow0 = out_bf16 + ((size_t)(r0 + g) * nh_q + h) * 256 + c0;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -1094,7 +1126,7 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
     }
     if (g + 8 < q_rows) {
         const float il1 = sh_inv_l[g + 8];
-        const __nv_bfloat16* grow1 = qg_raw + ((size_t)(r0 + g + 8) * nh_q + h) * 512 + 256 + c0;
+        const __nv_bfloat16* grow1 = qg_raw + (size_t)(r0 + g + 8) * (size_t)qg_stride + (size_t)h * 512 + 256 + c0;
         __nv_bfloat16* orow1 = out_bf16 + ((size_t)(r0 + g + 8) * nh_q + h) * 256 + c0;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -1216,6 +1248,213 @@ __global__ void m3tis_qwen35_softmax_topk(
             out_picks[(size_t)r * top_k + k] = chosen_idx[k];
             out_wts[(size_t)r * top_k + k] = chosen_val[k] * inv_w;
         }
+    }
+}
+
+// 7a2. Fused 1-CTA Softmax Top-K + VRAM Remap + O(P) EXL3 Grouper (+ optional stacked shared-gate split).
+// Replaces 3 separate launches (`softmax_topk` + `remap_i32` + `exl3_group`) with one ~2.5 us launch
+// when all experts are VRAM-resident (`rows <= 16`, `E <= 512`, `top_k <= 16`, `rows * top_k <= 256`).
+// Launch: grid(1, 1, 1), block(rows * 32, 1, 1)
+__global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
+    const float* __restrict__ logits,      // [rows, logits_stride] (first E cols = router, optional col E = shared gate)
+    int32_t logits_stride,
+    const int32_t* __restrict__ layer_map, // [E] -> VRAM slot in [0, vram_slots)
+    int32_t* __restrict__ out_mapped,      // [rows, top_k]
+    float* __restrict__ out_wts,           // [rows, top_k]
+    int32_t* __restrict__ out_uids,        // [rows * top_k]
+    int32_t* __restrict__ out_ucount,      // [1]
+    int32_t* __restrict__ out_members,     // [rows * top_k, rows]
+    float* __restrict__ out_sh_gate,       // nullable [rows] (if non-null, writes logits[r, E])
+    int32_t rows,
+    int32_t E,
+    int32_t top_k,
+    int32_t vram_slots
+) {
+    __shared__ int32_t sh_pick[256];
+    __shared__ int32_t warp_tot[16];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int r = tid >> 5;
+    if (r >= rows) return;
+
+    const float* lr = logits + (size_t)r * (size_t)logits_stride;
+    if (out_sh_gate != nullptr && lane == 0) {
+        out_sh_gate[r] = lr[E];
+    }
+
+    const int n_it = (E + 31) >> 5;
+    float p[16];
+    float local_max = -1e30f;
+    if (E <= 256) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = (i << 5) + lane;
+            const float v = (e < E) ? lr[e] : -1e30f;
+            p[i] = v;
+            local_max = fmaxf(local_max, v);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < n_it) {
+                const int e = (i << 5) + lane;
+                const float v = (e < E) ? lr[e] : -1e30f;
+                p[i] = v;
+                local_max = fmaxf(local_max, v);
+            } else {
+                p[i] = -1e30f;
+            }
+        }
+    }
+    const float max_v = m3tis_q35::warp_max(local_max);
+
+    float local_sum = 0.0f;
+    if (E <= 256) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = (i << 5) + lane;
+            const float ex = (e < E) ? __expf(p[i] - max_v) : 0.0f;
+            p[i] = (e < E) ? ex : -2.0f;
+            local_sum += ex;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < n_it) {
+                const int e = (i << 5) + lane;
+                const float ex = (e < E) ? __expf(p[i] - max_v) : 0.0f;
+                p[i] = (e < E) ? ex : -2.0f;
+                local_sum += ex;
+            } else {
+                p[i] = -2.0f;
+            }
+        }
+    }
+    const float inv_sum = 1.0f / fmaxf(m3tis_q35::warp_sum(local_sum), 1e-30f);
+    if (E <= 256) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (((i << 5) + lane) < E) p[i] *= inv_sum;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < n_it && ((i << 5) + lane) < E) p[i] *= inv_sum;
+        }
+    }
+
+    int32_t my_e = -1;
+    float my_v = 0.0f;
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1.0f;
+        int32_t best_i = -1;
+        if (E <= 256) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = (i << 5) + lane;
+                const float v = p[i];
+                if (e < E && (v > best_v || (v == best_v && (best_i < 0 || e < best_i)))) {
+                    best_v = v;
+                    best_i = e;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (i < n_it) {
+                    const int e = (i << 5) + lane;
+                    const float v = p[i];
+                    if (e < E && (v > best_v || (v == best_v && (best_i < 0 || e < best_i)))) {
+                        best_v = v;
+                        best_i = e;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (best_i >= 0 && (best_i & 31) == lane) {
+            const int bi = best_i >> 5;
+            if (E <= 256) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (i == bi) p[i] = -2.0f;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (i == bi) p[i] = -2.0f;
+                }
+            }
+        }
+        if (lane == k) {
+            my_e = best_i;
+            my_v = best_v;
+        }
+        w_sum += best_v;
+    }
+
+    if (lane < top_k) {
+        const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        int32_t mapped = (my_e >= 0 && my_e < E) ? layer_map[my_e] : vram_slots;
+        if (mapped < 0 || mapped >= vram_slots) mapped = vram_slots;
+        const int idx = r * top_k + lane;
+        out_mapped[idx] = mapped;
+        out_wts[idx] = my_v * inv_w;
+        sh_pick[idx] = mapped;
+    }
+    __syncthreads();
+
+    // O(P) parallel deduplication directly into EXL3 grouper scratch (`rows * top_k <= rows * 32`)
+    const int n = rows * top_k;
+    const int32_t e = (tid < n) ? sh_pick[tid] : -1;
+    int is_first = (tid < n && e >= 0 && e < vram_slots) ? 1 : 0;
+    if (is_first) {
+        for (int j = 0; j < tid; ++j) {
+            if (sh_pick[j] == e) {
+                is_first = 0;
+                break;
+            }
+        }
+    }
+    const unsigned mask = __ballot_sync(0xffffffffu, is_first);
+    const int w_cnt = __popc(mask);
+    const int l_off = __popc(mask & ((1u << lane) - 1u));
+    if (lane == 0) warp_tot[r] = w_cnt;
+    __syncthreads();
+
+    if (r == 0) {
+        const int v = (lane < rows) ? warp_tot[lane] : 0;
+        int s = v;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, s, o);
+            if (lane >= o) s += x;
+        }
+        if (lane < rows) warp_tot[lane] = s - v;
+        if (lane == rows - 1) out_ucount[0] = s;
+    }
+    __syncthreads();
+
+    if (is_first) {
+        const int place = warp_tot[r] + l_off;
+        out_uids[place] = e;
+        int cnt = 0;
+        for (int j = tid; j < n && cnt < rows; ++j) {
+            if (sh_pick[j] == e) {
+                out_members[place * rows + cnt++] = (j / top_k) * 32 + (j % top_k);
+            }
+        }
+        for (; cnt < rows; ++cnt) out_members[place * rows + cnt] = -1;
     }
 }
 
@@ -1455,6 +1694,95 @@ __global__ void m3tis_qwen35_copy_tap_f32_to_bf16(
     const int d = (int)(idx % D);
     taps_bf16[(size_t)r * (size_t)(n_taps * D) + (size_t)tap_slot * (size_t)D + d] =
         __float2bfloat16_rn(x_f32[idx]);
+}
+
+// 10. Two-stage exact greedy FP32 argmax (`logits[rows, vocab]` -> `out_argmax[rows]`).
+// Matches CPU left-to-right `if v > best_v` (lowest index wins on exact tie).
+// Stage 1: grid(32, rows, 1), block(256, 1, 1) -> writes 32 partial (val, idx) per row.
+__global__ void __launch_bounds__(256) m3tis_qwen35_argmax_part_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_val,   // [rows, 32]
+    int32_t* __restrict__ part_idx, // [rows, 32]
+    int32_t rows,
+    int32_t vocab
+) {
+    const int b = blockIdx.x; // 0..31
+    const int r = blockIdx.y;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float* row = logits + (size_t)r * (size_t)vocab;
+    float best_v = -__int_as_float(0x7f800000); // -INFINITY
+    int32_t best_i = vocab;
+    for (int i = b * 256 + tid; i < vocab; i += 32 * 256) {
+        const float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if (lane == 0) {
+        sm_v[warp] = best_v;
+        sm_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = (lane < 8) ? sm_v[lane] : -__int_as_float(0x7f800000);
+        int32_t bi = (lane < 8) ? sm_i[lane] : vocab;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            part_val[(size_t)r * 32 + b] = bv;
+            part_idx[(size_t)r * 32 + b] = bi;
+        }
+    }
+}
+
+// Stage 2: grid(rows, 1, 1), block(32, 1, 1) -> reduces 32 partial pairs per row -> out_argmax[rows].
+__global__ void __launch_bounds__(32) m3tis_qwen35_argmax_reduce_f32(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    int32_t* __restrict__ out_argmax,
+    int32_t rows,
+    int32_t vocab
+) {
+    const int r = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
+    if (r >= rows) return;
+    float bv = part_val[(size_t)r * 32 + lane];
+    int32_t bi = part_idx[(size_t)r * 32 + lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        out_argmax[r] = (bi < vocab) ? bi : 0;
+    }
 }
 
 } // extern "C"
