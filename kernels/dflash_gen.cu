@@ -352,23 +352,27 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
             kr = kb + (size_t)rb * kvw + kh * 128 + lane * 4;
             vr = vb + (size_t)rb * kvw + kh * 128 + lane * 4;
         }
-        float kf[4], vf[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            kf[i] = m3tis_dfg::bf(kr[i]);
-            vf[i] = m3tis_dfg::bf(vr[i]);
-        }
+        const uint2 k_u2 = *reinterpret_cast<const uint2*>(kr);
+        const uint2 v_u2 = *reinterpret_cast<const uint2*>(vr);
+        const __nv_bfloat162* k_b2 = reinterpret_cast<const __nv_bfloat162*>(&k_u2);
+        const __nv_bfloat162* v_b2 = reinterpret_cast<const __nv_bfloat162*>(&v_u2);
+        const float2 kf0 = __bfloat1622float2(k_b2[0]);
+        const float2 kf1 = __bfloat1622float2(k_b2[1]);
+        const float2 vf0 = __bfloat1622float2(v_b2[0]);
+        const float2 vf1 = __bfloat1622float2(v_b2[1]);
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             if (h >= gqa) break;
-            float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
+            float d = fmaf(qv[h][0], kf0.x, fmaf(qv[h][1], kf0.y, fmaf(qv[h][2], kf1.x, qv[h][3] * kf1.y)));
             d = m3tis_dfg::warp_sum(d);
             const float mn = fmaxf(m[h], d);
             const float corr = __expf(m[h] - mn);
             const float pe = __expf(d - mn);
             l[h] = l[h] * corr + pe;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
+            acc[h][0] = fmaf(pe, vf0.x, acc[h][0] * corr);
+            acc[h][1] = fmaf(pe, vf0.y, acc[h][1] * corr);
+            acc[h][2] = fmaf(pe, vf1.x, acc[h][2] * corr);
+            acc[h][3] = fmaf(pe, vf1.y, acc[h][3] * corr);
             m[h] = mn;
         }
     }

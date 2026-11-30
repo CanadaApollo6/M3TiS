@@ -1042,6 +1042,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         };
         let eff_draft_conf = if has_flag(args, "--draft-conf") {
             draft_conf
+        } else if ls.prewarm_ram_loaded > 0 {
+            0.85
         } else {
             0.0
         };
@@ -1531,7 +1533,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let eff_draft_conf = if has_flag(args, "--draft-conf") {
         draft_conf
     } else if engine.arch() == ModelArch::Qwen35Moe {
-        0.0
+        if ls.ram_slots > 0 && ls.prewarm_ram_loaded > 0 { 0.85 } else { 0.0 }
     } else {
         draft_conf
     };

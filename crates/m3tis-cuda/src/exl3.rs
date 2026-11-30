@@ -334,9 +334,9 @@ impl Exl3MoeKernels {
 
     /// Choose split-K factor so `(k / 16) % (sk * 4) == 0` while keeping strong SM occupancy on RTX 3090 (82 SMs).
     #[inline]
-    fn pick_sk(k: usize, rows: usize, max_sk: usize) -> usize {
+    fn pick_sk(k: usize, rows: usize, _nexp_max: usize, max_sk: usize) -> usize {
         let k_groups = (k / 16) / 4; // 4 warps per block
-        // Keep identical split-K across decode (rows=1) and DFlash2 verify (rows<=8) for bit-exact parity!
+        // Keep identical split-K across decode (rows=1) and DFlash verify (rows<=8) for 100% bit-exact greedy parity!
         let target = if rows <= 8 { 4 } else { 1 };
         let mut sk = target.min(max_sk).min(k_groups).max(1);
         while sk > 1 && (k_groups % sk) != 0 {
@@ -503,7 +503,7 @@ impl Exl3MoeKernels {
         };
 
         // 3. Grouped EXL3 MCG GEMM for Gate + Up (mats = 2)
-        let sk_gu = Self::pick_sk(v.dims, rows, sc.max_sk);
+        let sk_gu = Self::pick_sk(v.dims, rows, nexp_max, sc.max_sk);
         assert!(2 * sk_gu * p * v.inter <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (gate+up)");
         {
             let mut x0 = sc.xg.ptr();
@@ -592,7 +592,7 @@ impl Exl3MoeKernels {
         }
 
         // 5. Grouped EXL3 MCG GEMM for Down (mats = 1)
-        let sk_d = Self::pick_sk(v.inter, rows, sc.max_sk);
+        let sk_d = Self::pick_sk(v.inter, rows, nexp_max, sc.max_sk);
         assert!(sk_d * p * v.dims <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (down)");
         {
             let mut x0 = sc.xd.ptr();

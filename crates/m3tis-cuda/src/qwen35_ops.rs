@@ -16,6 +16,7 @@ pub struct Qwen35Ops {
     qkv_prep_rope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
     gqa_split_part: CudaFunction,
+    gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
     softmax_topk: CudaFunction,
     moe_residual_add: CudaFunction,
@@ -37,6 +38,7 @@ impl Qwen35Ops {
             qkv_prep_rope_kv: module.function("m3tis_qwen35_qkv_prep_rope_kv")?,
             gqa_attend_gated: module.function("m3tis_qwen35_gqa_attend_gated")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
+            gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
@@ -356,14 +358,27 @@ impl Qwen35Ops {
                 &mut scale as *mut _ as *mut c_void,
             ];
             let q_groups = ((nh_q + 7) / 8) as u32;
-            unsafe {
-                self.gqa_split_part.launch(
-                    (splits as u32, q_groups, rows as u32),
-                    (32, 8, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )?;
+            if rows >= 2 {
+                let r_tiles = ((rows + 3) / 4) as u32;
+                unsafe {
+                    self.gqa_split_part_m4.launch(
+                        (splits as u32, q_groups, r_tiles),
+                        (32, 8, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+            } else {
+                unsafe {
+                    self.gqa_split_part.launch(
+                        (splits as u32, q_groups, rows as u32),
+                        (32, 8, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
             }
         }
         {

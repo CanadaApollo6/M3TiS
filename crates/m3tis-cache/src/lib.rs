@@ -91,6 +91,7 @@ pub struct SlotCache {
     a1_fifo: VecDeque<usize>,
     am_count: usize,
     am_cap: usize,
+    free_count: usize,
     hand: usize,
     pub hits: u64,
     pub evictions: u64,
@@ -117,6 +118,7 @@ impl SlotCache {
             a1_fifo: VecDeque::with_capacity(capacity),
             am_count: 0,
             am_cap,
+            free_count: capacity,
             hand: 0,
             hits: 0,
             evictions: 0,
@@ -310,7 +312,118 @@ impl SlotCache {
         self.current.clear();
         self.a1_fifo.clear();
         self.am_count = 0;
+        self.free_count = self.slots.len();
         self.hand = 0;
+    }
+
+    #[inline]
+    pub fn free_slots(&self) -> usize {
+        self.free_count
+    }
+
+    /// Explicitly remove a ready, non-leased key from the cache, returning its now-free slot index.
+    pub fn evict_key(&mut self, key: usize) -> Option<usize> {
+        let s_idx = self.map[key];
+        if s_idx < 0 {
+            return None;
+        }
+        let idx = s_idx as usize;
+        let s = &mut self.slots[idx];
+        if s.reading || s.leased {
+            return None;
+        }
+        self.map[key] = ABSENT;
+        if s.queue == QueueKind::Protected {
+            self.am_count = self.am_count.saturating_sub(1);
+        }
+        let next_gen = s.generation.wrapping_add(1);
+        *s = Slot {
+            generation: next_gen,
+            ..Slot::default()
+        };
+        self.free_count += 1;
+        Some(idx)
+    }
+
+    /// Frequency-dominant sampled-LFU reservation: ONLY evicts a non-leased slot if a sampled victim
+    /// has strictly fewer `expert_hits` than `in_hits` (or if a free slot exists). Eliminates cyclic
+    /// thrashing and DtoH churn once the hot working set converges!
+    pub fn reserve_if_hotter(
+        &mut self,
+        key: usize,
+        in_hits: u64,
+        expert_hits: &[u64],
+    ) -> io::Result<Option<(Ticket, Option<usize>)>> {
+        if key >= self.map.len() || !self.demand_mark[key] {
+            return Ok(None);
+        }
+        if self.peek(key).is_some() || self.pending(key).is_some() {
+            return Ok(None);
+        }
+        let cap = self.slots.len();
+        let mut best_slot: Option<usize> = None;
+        let mut best_hits: u64 = u64::MAX;
+        let samples = cap.min(96);
+        let step = 37usize;
+        for _ in 0..samples {
+            let i = self.hand;
+            self.hand = (self.hand + step) % cap;
+            let s = &self.slots[i];
+            if s.reading || s.leased {
+                continue;
+            }
+            if s.key.is_none() {
+                best_slot = Some(i);
+                best_hits = 0;
+                break;
+            }
+            let k = s.key.unwrap();
+            let kh = expert_hits.get(k).copied().unwrap_or(0);
+            if kh < best_hits {
+                best_hits = kh;
+                best_slot = Some(i);
+                if kh == 0 {
+                    break;
+                }
+            }
+        }
+        let Some(victim) = best_slot else {
+            return Ok(None);
+        };
+        if self.slots[victim].key.is_some() && best_hits >= in_hits {
+            return Ok(None);
+        }
+        let old_key = self.slots[victim].key;
+        let old_queue = self.slots[victim].queue;
+        if let Some(ok) = old_key {
+            self.map[ok] = ABSENT;
+            self.evictions += 1;
+        } else {
+            self.free_count = self.free_count.saturating_sub(1);
+        }
+        if old_queue == QueueKind::Protected {
+            self.am_count = self.am_count.saturating_sub(1);
+        }
+        let gen_next = self.slots[victim].generation.wrapping_add(1);
+        self.slots[victim] = Slot {
+            key: Some(key),
+            generation: gen_next,
+            reading: true,
+            ready: false,
+            leased: self.demand_mark[key],
+            freq: 1,
+            queue: QueueKind::Protected,
+        };
+        self.am_count += 1;
+        self.inflight[key] = victim as i32;
+        Ok(Some((
+            Ticket {
+                key,
+                slot: victim,
+                generation: gen_next,
+            },
+            old_key,
+        )))
     }
 
     /// Reserve a slot for `key`. Returns `Ok(None)` if `key` is already `Ready` OR already
@@ -340,6 +453,8 @@ impl SlotCache {
         if let Some(ok) = old_key {
             self.map[ok] = ABSENT;
             self.evictions += 1;
+        } else {
+            self.free_count = self.free_count.saturating_sub(1);
         }
         if old_queue == QueueKind::Protected {
             self.am_count = self.am_count.saturating_sub(1);
@@ -486,6 +601,7 @@ impl SlotCache {
             generation: s.generation,
             ..Slot::default()
         };
+        self.free_count += 1;
         Ok(())
     }
 
@@ -738,18 +854,75 @@ impl SplitSlotCache {
         Ok(())
     }
 
-    pub fn reserve(&mut self, key: usize, is_prefetch: bool) -> io::Result<Option<Ticket>> {
+    #[inline]
+    pub fn has_free_slot_for(&self, key: usize) -> bool {
+        if self.cold.is_some() && self.is_cold[key] {
+            self.cold.as_ref().unwrap().free_slots() > 0
+        } else {
+            self.hot.free_slots() > 0
+        }
+    }
+
+    pub fn evict_key(&mut self, key: usize) -> Option<usize> {
+        let res = if self.cold.is_some() && self.is_cold[key] {
+            self.cold.as_mut().unwrap().evict_key(key).map(|s| self.hot_cap + s)
+        } else {
+            self.hot.evict_key(key)
+        };
+        if res.is_some() {
+            self.map[key] = ABSENT;
+        }
+        res
+    }
+
+    pub fn reserve_if_hotter(
+        &mut self,
+        key: usize,
+        in_hits: u64,
+        expert_hits: &[u64],
+    ) -> io::Result<Option<(Ticket, Option<usize>)>> {
+        if self.cold.is_some() && self.is_cold[key] {
+            let c = self.cold.as_mut().unwrap();
+            if let Some((t, evicted)) = c.reserve_if_hotter(key, in_hits, expert_hits)? {
+                if let Some(ok) = evicted {
+                    self.map[ok] = ABSENT;
+                }
+                Ok(Some((
+                    Ticket {
+                        key: t.key,
+                        slot: self.hot_cap + t.slot,
+                        generation: t.generation,
+                    },
+                    evicted,
+                )))
+            } else {
+                Ok(None)
+            }
+        } else if let Some((t, evicted)) = self.hot.reserve_if_hotter(key, in_hits, expert_hits)? {
+            if let Some(ok) = evicted {
+                self.map[ok] = ABSENT;
+            }
+            Ok(Some((t, evicted)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn reserve_evict(&mut self, key: usize, is_prefetch: bool) -> io::Result<Option<(Ticket, Option<usize>)>> {
         if self.cold.is_some() && self.is_cold[key] {
             let c = self.cold.as_mut().unwrap();
             if let Some((t, evicted)) = c.reserve_evict(key, is_prefetch)? {
                 if let Some(ok) = evicted {
                     self.map[ok] = ABSENT;
                 }
-                Ok(Some(Ticket {
-                    key: t.key,
-                    slot: self.hot_cap + t.slot,
-                    generation: t.generation,
-                }))
+                Ok(Some((
+                    Ticket {
+                        key: t.key,
+                        slot: self.hot_cap + t.slot,
+                        generation: t.generation,
+                    },
+                    evicted,
+                )))
             } else {
                 Ok(None)
             }
@@ -757,10 +930,14 @@ impl SplitSlotCache {
             if let Some(ok) = evicted {
                 self.map[ok] = ABSENT;
             }
-            Ok(Some(t))
+            Ok(Some((t, evicted)))
         } else {
             Ok(None)
         }
+    }
+
+    pub fn reserve(&mut self, key: usize, is_prefetch: bool) -> io::Result<Option<Ticket>> {
+        Ok(self.reserve_evict(key, is_prefetch)?.map(|(t, _)| t))
     }
 
     pub fn publish(&mut self, ticket: Ticket) -> io::Result<()> {
@@ -1146,7 +1323,15 @@ impl TieredExpertPool {
                 copy_stream.htod_async(d_ptrs.ptr(), h_ptrs.as_ptr() as *const u8, PF_STAGE_SLOTS * 8)?;
             }
             pf_stage_ptrs_v.push(d_ptrs);
-            pf_d_k2_v.push(ctx.alloc_device(PF_STAGE_SLOTS * 4)?);
+            let d_k2_buf = ctx.alloc_device(PF_STAGE_SLOTS * 4)?;
+            if !is_mixed {
+                let uni = (catalog.entries[0].components[p].bits as i32) * 2;
+                let init_k2 = vec![uni; PF_STAGE_SLOTS];
+                unsafe {
+                    copy_stream.htod_async(d_k2_buf.ptr(), init_k2.as_ptr() as *const u8, PF_STAGE_SLOTS * 4)?;
+                }
+            }
+            pf_d_k2_v.push(d_k2_buf);
             pf_h_k2_0.push(ctx.alloc_pinned(PF_WAVE_SLOTS * 4)?);
             pf_h_k2_1.push(ctx.alloc_pinned(PF_WAVE_SLOTS * 4)?);
         }
@@ -2437,8 +2622,10 @@ impl TieredExpertPool {
         if self.pf_compute_armed[buf] {
             self.copy_stream.wait(&self.pf_compute_done[buf])?;
         }
-        // If copying from Tier-2 RAM into `pf_h_k2[buf]`, ensure previous copy on `buf` finished reading `pf_h_k2[buf]`!
-        if self.pf_copy_armed[buf] {
+        // Only sync previous `pf_copy_done[buf]` on host if we must overwrite `pf_h_k2[buf]` (mixed-bitwidth)
+        // or `pf_stage_ram[buf]` (NVMe prefill). Uniform Tier-2 RAM streaming is 100% async with ZERO host sync!
+        let need_k2_upload = self.is_mixed || !from_tier2_ram;
+        if need_k2_upload && self.pf_copy_armed[buf] {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
         }
@@ -2464,14 +2651,18 @@ impl TieredExpertPool {
                     self.copy_stream.htod_async(dst, src, len)?;
                 }
                 self.stats.htod_bytes += len as u64;
-                self.pf_h_k2[buf][p].as_i32_mut()[i] = (entry.components[p].bits as i32) * 2;
+                if need_k2_upload {
+                    self.pf_h_k2[buf][p].as_i32_mut()[i] = (entry.components[p].bits as i32) * 2;
+                }
             }
             scales.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
         }
-        for p in 0..3 {
-            let dst = self.pf_d_k2[p].at(slot_base * 4);
-            unsafe {
-                self.copy_stream.htod_async(dst, self.pf_h_k2[buf][p].as_ptr(), keys.len() * 4)?;
+        if need_k2_upload {
+            for p in 0..3 {
+                let dst = self.pf_d_k2[p].at(slot_base * 4);
+                unsafe {
+                    self.copy_stream.htod_async(dst, self.pf_h_k2[buf][p].as_ptr(), keys.len() * 4)?;
+                }
             }
         }
         if from_tier2_ram {
@@ -2605,19 +2796,21 @@ impl TieredExpertPool {
     ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
         let t0 = std::time::Instant::now();
         let total = self.catalog.total_experts();
-        let mut hot_keys: Vec<(u32, usize)> = Vec::new();
-        let mut cold_keys: Vec<(u32, usize)> = Vec::new();
+        let mut hot_keys: Vec<((u32, u32, u32), usize)> = Vec::new();
+        let mut cold_keys: Vec<((u32, u32, u32), usize)> = Vec::new();
         let has_split = self.vram_cold_slots > 0;
+        let epl = self.catalog.experts_per_layer.max(1);
         for k in 0..total {
             let e = &self.catalog.entries[k];
             let is_c = has_split && (0..3).all(|p| e.components[p].aligned_len < self.hot_strides[p]);
+            // Tie-break equal zipf_rank by expert_idx-major so every layer receives an equal share of VRAM!
+            let sort_key = (e.zipf_rank, (k % epl) as u32, (k / epl) as u32);
             if is_c {
-                cold_keys.push((e.zipf_rank, k));
+                cold_keys.push((sort_key, k));
             } else {
-                hot_keys.push((e.zipf_rank, k));
+                hot_keys.push((sort_key, k));
             }
         }
-        // Sort by (per-layer zipf_rank, key) so every layer receives an equal share of its hottest experts!
         hot_keys.sort_unstable();
         cold_keys.sort_unstable();
 
@@ -2918,6 +3111,164 @@ impl TieredExpertPool {
             compute_stream.wait(&self.copy_done)?;
         }
         Ok(())
+    }
+
+    fn enqueue_dtoh(&mut self, key: usize, vram_slot: usize, ram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {
+        let entry = &self.catalog.entries[key];
+        for p in 0..3 {
+            let len = entry.components[p].len;
+            let roff = self.ram_slot_byte_offset(p, ram_slot);
+            let voff = self.vram_slot_byte_offset(p, vram_slot);
+            let src = self.vram_slabs[p].at(voff);
+            let dst = unsafe { self.ram_slabs[p].as_mut_ptr().add(roff) };
+            unsafe {
+                self.copy_stream.dtoh_async(dst, src, len)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclusive Zero-NVMe Split-Wave Phase 1 (for models 100% resident across `VRAM ∪ RAM`, e.g. 122B!):
+    /// Protects all active keys in `vram_cache` (so Wave-1 hits are immune from eviction), syncs any
+    /// stale hit scales, updates per-expert hit counts, and partitions `active_keys` into
+    /// `(vram_hits, ram_misses)`.
+    pub fn prepare_exclusive_demand(
+        &mut self,
+        compute_stream: &Stream,
+        active_keys: &[usize],
+        scales: &mut scales::Exl3ScaleBank,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.vram_cache.release();
+        self.vram_cache.protect(active_keys)?;
+        let mut vram_hits = Vec::with_capacity(active_keys.len());
+        let mut ram_misses = Vec::with_capacity(active_keys.len());
+        let mut need_fence = self.bg_copy_pending;
+        for &key in active_keys {
+            if key < self.expert_hits.len() {
+                self.expert_hits[key] += 1;
+            }
+            if let Some(vslot) = self.vram_cache.peek(key) {
+                if scales.sync_slot_async(&self.copy_stream, key, vslot)? {
+                    need_fence = true;
+                }
+                vram_hits.push(key);
+            } else {
+                ram_misses.push(key);
+            }
+        }
+        self.stats.vram_hits += vram_hits.len() as u64;
+        if need_fence {
+            self.copy_done.record(&self.copy_stream)?;
+            compute_stream.wait(&self.copy_done)?;
+            self.bg_copy_pending = false;
+        }
+        Ok((vram_hits, ram_misses))
+    }
+
+    /// Exclusive Zero-NVMe Split-Wave Phase 2 (called immediately after Wave-1 + shared_mlp launch!):
+    /// Promotes up to `max_promote` genuinely hot RAM experts (`expert_hits[k] >= min_hits`) into VRAM
+    /// via FIFO-safe exclusive `DtoH(victim -> free_ram_slot)` + `HtoD(src_ram_slot -> vslot)` so ZERO
+    /// experts ever fall out of `VRAM ∪ RAM` (`NVMe = 0` forever!).
+    /// Remaining cold RAM misses are returned in `stream_keys` to stream directly through `pf_stage`
+    /// with ZERO VRAM eviction and ZERO DtoH!
+    pub fn finish_exclusive_promote(
+        &mut self,
+        compute_stream: &Stream,
+        ram_misses: &[usize],
+        max_promote: usize,
+        min_hits: u64,
+        scales: &mut scales::Exl3ScaleBank,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        if ram_misses.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.ram_cache.release();
+        self.ram_cache.protect(ram_misses)?;
+
+        let mut promoted = Vec::new();
+        let mut stream_keys = Vec::with_capacity(ram_misses.len());
+
+        // Pick up to `max_promote` hottest RAM misses eligible for exclusive VRAM swap
+        let mut candidates: Vec<(u64, usize)> = ram_misses
+            .iter()
+            .filter_map(|&k| {
+                let h = self.expert_hits.get(k).copied().unwrap_or(0);
+                if h >= min_hits && self.ram_cache.peek(k).is_some() {
+                    Some((h, k))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        candidates.truncate(max_promote);
+
+        let mut did_copy = false;
+        for &(in_hits, k_in) in &candidates {
+            if !self.ram_cache.has_free_slot_for(k_in) {
+                break;
+            }
+            let Some(src_rslot) = self.ram_cache.peek(k_in) else {
+                continue;
+            };
+            let Some((vticket, victim_opt)) = self.vram_cache.reserve_if_hotter(k_in, in_hits, &self.expert_hits)? else {
+                continue;
+            };
+            if !did_copy {
+                if self.has_prev_compute {
+                    self.copy_stream.wait(&self.prev_compute_done)?;
+                }
+                did_copy = true;
+            }
+            if let Some(k_vic) = victim_opt {
+                if self.ram_cache.peek(k_vic).is_none() {
+                    // Guaranteed free RAM slot because `has_free_slot_for` was checked above
+                    // (for uniform packs all slots are hot; for mixed packs check `k_vic` too).
+                    if self.ram_cache.has_free_slot_for(k_vic) {
+                        if let Some((rticket, ram_ev)) = self.ram_cache.reserve_evict(k_vic, true)? {
+                            debug_assert!(ram_ev.is_none());
+                            self.enqueue_dtoh(k_vic, vticket.slot, rticket.slot)?;
+                            self.ram_cache.publish(rticket)?;
+                        }
+                    }
+                }
+            }
+            self.enqueue_htod(k_in, src_rslot, vticket.slot)?;
+            scales.sync_slot_async(&self.copy_stream, k_in, vticket.slot)?;
+            self.vram_cache.publish(vticket)?;
+            self.stats.ram_hits += 1;
+            self.stats.vram_misses += 1;
+            promoted.push(k_in);
+        }
+
+        for &k in ram_misses {
+            if !promoted.contains(&k) {
+                stream_keys.push(k);
+            }
+        }
+
+        // Release RAM leases and free promoted keys' old RAM slots (FIFO on copy_stream guarantees
+        // our HtoD completes before any subsequent layer's DtoH can reuse that RAM slot!).
+        self.ram_cache.release();
+        for &k_in in &promoted {
+            let _ = self.ram_cache.evict_key(k_in);
+        }
+
+        if !promoted.is_empty() {
+            if self.k2_dirty {
+                let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
+                for p in 0..3 {
+                    unsafe {
+                        self.copy_stream.htod_async(self.d_k2[p].ptr(), self.h_k2[p].as_ptr(), k2_bytes)?;
+                    }
+                }
+                self.k2_dirty = false;
+            }
+            self.copy_done.record(&self.copy_stream)?;
+            compute_stream.wait(&self.copy_done)?;
+        }
+
+        Ok((promoted, stream_keys))
     }
 
     fn enqueue_htod(&mut self, key: usize, ram_slot: usize, vram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {

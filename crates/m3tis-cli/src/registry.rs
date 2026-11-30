@@ -61,7 +61,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_max_ctx: 32_768,
         default_prefill_batch: 2048,
         default_kv_int8: false,
-        default_ram_gib: 36.0,
+        default_ram_gib: 30.0,
         default_thinking: true,
         max_output_tokens: 16_384,
     },

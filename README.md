@@ -2,13 +2,20 @@
 
 M3TiS is a zero-dependency Rust, C++, and CUDA inference engine for large sparse Mixture-of-Experts language models on single-GPU consumer workstations. It treats GPU VRAM, pinned host RAM, and raw NVMe storage (`O_DIRECT` via dual Linux `io_uring` rings) as one exclusive 3-tier expert residency pool.
 
-On a single NVIDIA RTX 3090 (24 GiB VRAM), Intel i5-13600K, 64 GiB DDR5, and a Samsung 990 PRO NVMe drive, M3TiS runs GLM-5.3-Flash (320B total parameters, 18B active, EXL3 mixed 3-bit and 2-bit routed experts) at 73.8 tokens per second on Rust code generation, 51.1 tokens per second on prose, 679.9 tokens per second cold prefill at 128K context, and 0.21 seconds time to first token when resuming a saved 114K-token session from NVMe.
+On a single NVIDIA RTX 3090 (24 GiB VRAM), Intel i5-13600K, 64 GiB DDR5, and a Samsung 990 PRO NVMe drive, M3TiS runs two sparse MoE model families:
+
+- **GLM-5.3-Flash** (320B total parameters, 18B active, EXL3 MCG 3-bit and 2-bit routed experts with DFlash2): 73.8 tok/s on Rust code generation, 51.1 tok/s on prose, 679.9 tok/s cold prefill at 128K context, and 0.21 s time to first token from an NVMe prefix cache.
+- **Qwen3.5-MoE and Ornith-1.5** (EXL3 `mul1` routed experts with DFlash v1 and DFlash2): `Ornith-1.5-35B-A3B` runs at 239.4 tok/s on Rust code and up to 256.6 tok/s with 2,840 tok/s prefill in multi-turn Pi tool-calling sessions. `Ornith-1.5-122B` runs at 58.5 tok/s on Rust code and 34.4 to 43.8 tok/s in multi-turn Pi sessions at 7.4K to 9.9K context with zero NVMe misses during decode.
 
 ![M3TiS RTX 3090 Benchmarks](docs/assets/benchmarks.png)
 
 ## Benchmarks
 
-All numbers below were measured on one RTX 3090 (24 GiB, with desktop applications holding ~4.8 GiB VRAM, leaving ~18.8 GiB free), 64 GiB DDR5, and one Samsung 990 PRO NVMe SSD running GLM-5.3-Flash (`glm53_v2_3b2b.m3tis`, 81.51 GiB, 30% 3-bit hot experts and 70% 2-bit cold experts) paired with `GLM-5.3-Flash-DFlash2`.
+All numbers below were measured on one RTX 3090 (24 GiB, with desktop applications holding ~4.8 GiB VRAM, leaving ~18.6 to 18.8 GiB free), 64 GiB DDR5, and one Samsung 990 PRO NVMe SSD.
+
+### GLM-5.3-Flash (320B total, 18B active)
+
+Measured with `glm53_v2_3b2b.m3tis` (81.51 GiB, 30% 3-bit hot experts and 70% 2-bit cold experts) paired with `GLM-5.3-Flash-DFlash2`.
 
 | Workload | Configuration | Throughput | Verification |
 | --- | --- | --- | --- |
@@ -19,29 +26,42 @@ All numbers below were measured on one RTX 3090 (24 GiB, with desktop applicatio
 | 128K context cold prefill (114,261 tokens) | `--max-ctx 131072 --kv-int8 --prefill-batch 8192` | **679.91 tok/s** (168.05 s total, 1.77 GiB KV state) | Exact verbatim needle recall (`HYPERNOVA-ZENITH-128K`) at token 20 |
 | 128K NVMe disk prefix reload (new process) | `--prefix-cache-dir`, 877.03 MiB `.m3tispfx` | **0.21 s TTFT** (538,876 tok/s effective) | Bit-exact top-5 logits and bit-exact output tokens |
 
+### Qwen3.5-MoE and Ornith-1.5 (`qwen3_5_moe`)
+
+Measured with `Ornith-1.5-35B-A3B` (3.0 bpw EXL3 `mul1`, 11.25 GiB `experts.m3tis`, 100% VRAM-resident with 5.2 to 5.7 GiB VRAM left, paired with `Ornith-1.5-35B-A3B-DFlash`) and `Ornith-1.5-122B` (3.0 bpw EXL3 `mul1`, 40.50 GiB `experts.m3tis`, 4,138 to 4,190 Tier-1 VRAM slots plus 9,102 Tier-2 pinned RAM slots, paired with `Ornith-1.5-122B-DFlash2`). All runs use lossless greedy verification with zero NVMe misses during decode.
+
+| Model and workload | Configuration | Throughput | Verification |
+| --- | --- | --- | --- |
+| `Ornith-1.5-35B-A3B` Rust code (160 tokens) | Q4 dense, DFlash v1 (`max-drafts=7`) | **239.40 tok/s** (3.98 tok/round, 100% VRAM hit) | Bit-exact with 157.3 tok/s serial greedy baseline |
+| `Ornith-1.5-35B-A3B` 10K context (10,028 prompt tokens) | Q4 dense, DFlash v1, `chunk-rows=512` | **2,683.1 tok/s** prefill, **136.06 tok/s** decode | 100% VRAM hit, 0 NVMe misses |
+| `Ornith-1.5-35B-A3B` live Pi session (7.4K to 7.7K ctx) | `m3tis serve ornith-1.5-35b` + Pi 1.6.0 | **2,840.3 tok/s** prefill (2.62 s), **153.3 to 256.6 tok/s** decode (179 ms cached TTFT) | Multi-turn `read` tool call and accurate crate summary |
+| `Ornith-1.5-122B` Rust code (160 tokens, warm) | Q4 dense, DFlash2 (`max-drafts=7`, `conf=0.85 to 0.90`) | **57.49 to 58.45 tok/s** (83.3% accept, 0 NVMe misses) | Bit-exact with 49.7 tok/s serial baseline |
+| `Ornith-1.5-122B` Rust code (160 tokens, cold) | Same, first turn after startup prewarm | **36.59 to 37.16 tok/s** (0 NVMe misses) | Zero NVMe decode misses via exclusive VRAM and RAM swap |
+| `Ornith-1.5-122B` live Pi session (7.4K to 9.9K ctx) | `m3tis serve ornith-1.5-122b` + Pi 1.6.0 | **331.2 tok/s** prefill (22.45 s), **34.4 to 43.8 tok/s** decode (0.95 to 1.52 s cached TTFT) | 6-turn autonomous tool calling across repo manifests, 0 NVMe misses |
+
 ## Architecture
 
-M3TiS uses zero third-party Rust crates. The workspace contains six crates and seven kernel files.
+M3TiS uses zero third-party Rust crates. The workspace contains six crates and nine kernel files.
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/m3tis-format` | 4K-aligned `.m3tis` container reader (`M3TISPK1` and `M3TISPK2`), zero-copy safetensors indexer, CPU FP64 EXL3 reference, BPE tokenizer, order-preserving JSON DOM, and GLM-5.3 chat and streaming `<tool_call>` parser. |
+| `crates/m3tis-format` | 4K-aligned `.m3tis` container reader (`M3TISPK1` and `M3TISPK2`), zero-copy safetensors indexer, CPU FP64 EXL3 reference (MCG and `mul1`), BPE tokenizer, order-preserving JSON DOM, and GLM-5.3 and Qwen3.5 chat and streaming `<tool_call>` parsers. |
 | `crates/m3tis-io` | Linux `io_uring` wrapper with `O_DIRECT`, registered pinned buffers, and separate demand and prefetch rings. |
 | `crates/m3tis-cuda` | CUDA driver FFI (`libcuda.so`), stream and event management, and launchers for `sm_86` cubins. |
-| `crates/m3tis-cache` | Exclusive 3-tier `VRAM <- Pinned Host RAM <- NVMe` expert pool, split 3-bit and 2-bit slabs, scan-resistant 2Q/LFU eviction, resident `suh`/`svh` scale bank, layer-ahead NVMe streamer, and AVX2 CPU EXL3 engine. |
-| `crates/m3tis-models` | Model-agnostic `InferenceEngine` boundary and `config.json` architecture detector, GLM-5.3-Flash forward pass (KDA, MLA, sparse top-2048 DSA, INT8 KV, Split-Wave async MoE), DFlash2 speculative drafter, and persistent `.m3tispfx` disk prefix cache. |
+| `crates/m3tis-cache` | Exclusive 3-tier `VRAM <- Pinned Host RAM <- NVMe` expert pool, split 3-bit and 2-bit slabs, frequency-dominant sampled-LFU and 2Q/LFU eviction, zero-eviction RAM stage-streaming, resident `suh` and `svh` scale bank, layer-ahead NVMe streamer, and AVX2 CPU EXL3 engine. |
+| `crates/m3tis-models` | Model-agnostic `InferenceEngine` boundary and `config.json` architecture detector, GLM-5.3-Flash engine (KDA, MLA, sparse DSA, INT8 KV, Split-Wave MoE), Qwen3.5-MoE engine (GatedDeltaNet, partial-RoPE gated GQA, EXL3 `mul1`, exclusive VRAM and RAM swap), DFlash v1 and DFlash2 drafters, and prefix caches. |
 | `crates/m3tis-cli` | CLI binary (`m3tis`), OpenAI-compatible HTTP/1.1 and SSE server (with tool calling), model catalog and `pull` helper, `pi` integration, benchmarks, and `pack-v2` Zipf mixed-bitwidth packer. |
-| `kernels/` | Six CUDA `.cu` files (`exl3_moe.cu`, `linear_q4.cu`, `glm_ops.cu`, `dflash2.cu`, `exl3_requant.cu`, `router_remap.cu`) and one AVX2 C++ file (`exl3_cpu.cpp`). |
-| `tools/` | `m3tis_pack.py` (pack EXL3 safetensors to `.m3tis` v1) and `m3tis_bundle.py` (build a self-contained ~98.5 GiB checkpoint bundle). |
+| `kernels/` | Eight CUDA `.cu` files (`exl3_moe.cu`, `linear_q4.cu`, `glm_ops.cu`, `qwen35_ops.cu`, `dflash2.cu`, `dflash_gen.cu`, `exl3_requant.cu`, `router_remap.cu`) and one AVX2 C++ file (`exl3_cpu.cpp`). |
+| `tools/` | `m3tis_pack.py` (universal EXL3 MCG and `mul1` safetensors packer emitting `M3TISPK1` or `M3TISPK2`) and `m3tis_bundle.py` (build a self-contained checkpoint bundle). |
 
 ### Key mechanisms
 
-- **Exclusive 3-tier split-slab caching.** VRAM and pinned host RAM hold distinct sets of routed experts with zero cross-tier duplication, split into separate 3-bit hot slabs and 2-bit cold slabs. Resident EXL3 Hadamard scales (`suh` and `svh`) stay pinned in ~425 MiB of host RAM and mirror into ~21 MiB of VRAM.
-- **Split-Wave async MoE.** Resident VRAM experts run on the compute stream while Tier-2 RAM promotions and Tier-3 NVMe misses transfer asynchronously on a separate copy stream, followed by a second wave over newly promoted experts.
-- **On-GPU dense Q4 packing.** Non-routed backbone weights pack into affine Q4 (`gs=64`) on startup through a single reusable 136 MiB staging buffer, keeping the entire 320B non-routed backbone plus `lm_head` around 5.1 GiB of VRAM. `embed_tokens` stays in pinned host RAM.
-- **Compact 128K context.** Per-token INT8 MLA KV caches and sparse top-2048 DeepSeek Sparse Attention (DSA) indexers fit 128K context state into 1.77 GiB of VRAM, leaving over 1,400 Tier-1 VRAM expert slots on a 24 GiB GPU.
-- **Layer-ahead streaming prefill.** Expert-major prefill streams one MoE layer ahead from NVMe through a pinned ring buffer so disk I/O stays overlapped behind BF16 Tensor Core GEMMs.
-- **Persistent disk prefix cache.** Prompt KV, KDA recurrent state, and DSA indexer state serialize to `.m3tispfx` files on NVMe and reload across process restarts with bit-exact logits.
+- **Exclusive 3-tier split-slab caching and zero-NVMe VRAM and RAM swap.** VRAM and pinned host RAM hold distinct sets of routed experts with zero cross-tier duplication, split into separate 3-bit hot slabs and 2-bit cold slabs. When a model fits across VRAM and pinned RAM (such as `Ornith-1.5-122B`), frequency-dominant sampled-LFU promotes repeated experts by swapping victims back to RAM over PCIe while cold one-hit experts stream through a double-buffered staging ring without evicting hot VRAM slots.
+- **Split-Wave async MoE.** Resident VRAM experts and shared expert MLPs run on the compute stream while Tier-2 RAM promotions and Tier-3 NVMe misses transfer asynchronously on the copy stream, followed by a second wave over newly promoted or staged experts.
+- **On-GPU dense EXL3 dequant and Q4 packing.** Non-routed BF16 and EXL3 (`mul1` and MCG) weights dequantize and pack into affine Q4 (`gs=64`) on startup through reusable staging buffers. `embed_tokens` stays in host RAM (supporting BF16, FP16, and INT4/INT8 quantized embeddings).
+- **Compact 128K context and hybrid linear attention.** GLM-5.3-Flash combines per-token INT8 MLA KV caches with sparse top-2048 DSA indexers (1.77 GiB at 128K context). Qwen3.5-MoE pairs register-resident recurrent GatedDeltaNet layers with 4-row-tiled FlashDecoding GQA layers and lossless speculative state replay.
+- **Generalized DFlash v1 and DFlash2 speculative decoding.** Shared-head parallel block-diffusion drafters support per-layer causal sliding windows and bidirectional full attention, DFlash2 dynamic 2-tap grouped convolutions, and host-RAM bigram candidate selectors with lossless greedy verification.
+- **Layer-ahead streaming prefill and prefix caching.** Expert-major prefill batches tokens into Ampere `M=16` Tensor Core tiles (`chunk-rows=512`), streams experts from RAM or NVMe without evicting hot decode slots, and caches prompt snapshots (in RAM or `.m3tispfx` files on NVMe) for sub-second multi-turn TTFT.
 
 ## Requirements
 
@@ -69,27 +89,45 @@ The build produces `./target/release/m3tis`.
 
 ## Quick start
 
-1. Pull the self-contained GLM-5.3-Flash bundle ([`CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2`](https://huggingface.co/CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2), 98.54 GiB) and its DFlash2 drafter ([`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)):
+List built-in catalog models (`glm-5.3-flash`, `ornith-1.5-35b`, `ornith-1.5-122b`, and `ornith-1.5-397b`):
 
 ```bash
+./target/release/m3tis models
+```
+
+1. Pull a model and its companion DFlash drafter (for example `ornith-1.5-35b`, `ornith-1.5-122b`, or `glm-5.3-flash`):
+
+```bash
+./target/release/m3tis pull ornith-1.5-35b
+# Or pull Ornith-1.5-122B + 122B-DFlash2, or GLM-5.3-Flash + DFlash2:
+./target/release/m3tis pull ornith-1.5-122b
 ./target/release/m3tis pull glm-5.3-flash
 ```
 
-2. Start the OpenAI-compatible HTTP and SSE server. Named catalog models enable `--preset warp`, 128K INT8 KV context, DFlash2 speculative decoding, and persistent disk prefix caching automatically:
+2. If you pulled an upstream EXL3 safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once:
 
 ```bash
+python3 tools/m3tis_pack.py /path/to/model-dir /path/to/model-dir/experts.m3tis
+```
+
+3. Start the OpenAI-compatible HTTP and SSE server. Named catalog models configure their preset, context window, RAM pool, and DFlash drafter automatically:
+
+```bash
+./target/release/m3tis serve ornith-1.5-35b
+# Or serve 122B or GLM-5.3-Flash:
+./target/release/m3tis serve ornith-1.5-122b
 ./target/release/m3tis serve glm-5.3-flash
 ```
 
-To pull and serve in one command, run `./target/release/m3tis run glm-5.3-flash`. You can also pass any local checkpoint directory (and optional `.m3tis` path) directly.
+To pull and serve in one command, run `./target/release/m3tis run <model>`. You can also pass any local checkpoint directory (and optional `.m3tis` path) directly.
 
-3. Query the server with any OpenAI-compatible client:
+4. Query the server with any OpenAI-compatible client:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
 	-H "Content-Type: application/json" \
 	-d '{
-		"model": "glm-5.3-flash",
+		"model": "ornith-1.5-35b",
 		"messages": [{"role": "user", "content": "Write a ring buffer in Rust."}],
 		"max_tokens": 512,
 		"stream": true
@@ -105,19 +143,19 @@ Endpoints exposed by `m3tis serve`:
 
 ## Use with Pi
 
-M3TiS writes a local `m3tis` custom provider entry directly into `~/.pi/agent/models.json` for [Pi](https://pi.dev) (tested with Pi 1.6.0):
+M3TiS writes a local `m3tis` custom provider entry directly into `~/.pi/agent/models.json` for [Pi](https://pi.dev) (tested with Pi 1.6.0) covering all catalog models:
 
 ```bash
 # 1. Configure ~/.pi/agent/models.json (idempotent, preserves existing providers)
 ./target/release/m3tis pi setup
 
 # 2. Start the server in one terminal
-./target/release/m3tis serve glm-5.3-flash
+./target/release/m3tis serve ornith-1.5-122b
 
-# 3. Launch Pi against local GLM-5.3-Flash with full tool calling
-pi --provider m3tis --model glm-5.3-flash
+# 3. Launch Pi against your local model with full tool calling
+pi --provider m3tis --model ornith-1.5-122b
 # Or launch through M3TiS after checking /health:
-./target/release/m3tis pi launch
+./target/release/m3tis pi launch --model ornith-1.5-122b
 ```
 
 Run `./target/release/m3tis pi status` to check your Pi CLI version, `~/.pi/agent/models.json`, and local server health.
@@ -169,10 +207,10 @@ Built-in presets for `forward-check` and `serve`:
 
 ## Limitations
 
-- **Single model family.** M3TiS currently implements GLM-5.3-Flash (EXL3 MCG routed experts plus DFlash2 speculative decoding). Vision tensors are not loaded.
+- **Supported model families.** M3TiS currently implements GLM-5.3-Flash (`glm5_moe_dsa`, EXL3 MCG plus DFlash2) and Qwen3.5-MoE (`qwen3_5_moe`, EXL3 `mul1` plus DFlash v1 and DFlash2). Vision tensors are not loaded.
 - **Ampere-focused kernels.** Custom PTX and Tensor Core kernels target `sm_86`. Other CUDA architectures may compile with `M3TIS_CUDA_ARCH` but have not been tuned or verified.
 - **Single-request server.** `m3tis serve` processes one active request at a time without continuous multi-user batching.
-- **Cold startup time.** On-GPU Q4 dense packing plus VRAM and RAM Zipf prewarming takes roughly 21 to 26 seconds at process startup before serving requests.
+- **Cold startup time.** On-GPU Q4 dense packing plus VRAM and RAM prewarming takes roughly 6 seconds for `Ornith-1.5-35B-A3B`, 17 seconds for `Ornith-1.5-122B`, and 21 to 26 seconds for `GLM-5.3-Flash` before serving requests.
 
 ## License
 
