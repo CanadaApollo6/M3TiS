@@ -1726,6 +1726,7 @@ impl Qwen35MoeModel {
         st: &mut Qwen35MoeState,
         l: usize,
         m: usize,
+        fwd_opts: ForwardOpts,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let e_cnt = self.cfg.num_experts;
@@ -1823,15 +1824,35 @@ impl Qwen35MoeModel {
             d,
             true,
         )?;
-        self.ops.softmax_topk(
-            &self.compute_stream,
-            st.router_logits.ptr(),
-            st.d_picks.ptr(),
-            st.d_wts.ptr(),
-            m,
-            e_cnt,
-            top_k,
-        )?;
+        let use_biased = m <= VERIFY_MAX_ROWS
+            && !self.all_experts_in_vram
+            && (fwd_opts.residency_bias > 0.0 || fwd_opts.dyn_topk_mass > 0.0);
+        if use_biased {
+            self.ops.softmax_topk_biased(
+                &self.compute_stream,
+                st.router_logits.ptr(),
+                layer_map_ptr,
+                st.d_picks.ptr(),
+                st.d_wts.ptr(),
+                m,
+                e_cnt,
+                top_k,
+                fwd_opts.residency_bias,
+                fwd_opts.residency_strict_k,
+                fwd_opts.dyn_topk_mass,
+                fwd_opts.dyn_topk_min_k,
+            )?;
+        } else {
+            self.ops.softmax_topk(
+                &self.compute_stream,
+                st.router_logits.ptr(),
+                st.d_picks.ptr(),
+                st.d_wts.ptr(),
+                m,
+                e_cnt,
+                top_k,
+            )?;
+        }
 
         let p_cnt = m * top_k;
         unsafe {
@@ -2244,8 +2265,8 @@ impl Qwen35MoeModel {
         let mut vram_exps: Vec<(usize, usize)> = Vec::new();
         let mut miss_exps: Vec<usize> = Vec::new();
         for (&key, list) in &by_exp {
-            if key < self.pool.expert_hits.len() {
-                self.pool.expert_hits[key] += list.len() as u64;
+            if key < self.pool.zipf_hits.len() {
+                self.pool.zipf_hits[key] += list.len() as u64;
             }
             if let Some(vslot) = self.pool.vram_cache.peek(key) {
                 vram_exps.push((key, vslot));
@@ -2388,6 +2409,7 @@ impl Qwen35MoeModel {
     /// Run a chunk of `m` tokens (`m <= st.max_chunk`) starting at `pos0`.
     /// When `commit_state == false` (speculative verify, `m <= 16`), live `conv_state` and `gdn_state`
     /// remain untouched and replay buffers are saved so `commit_verify` can advance by `accept_len`.
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk(
         &mut self,
         st: &mut Qwen35MoeState,
@@ -2396,6 +2418,7 @@ impl Qwen35MoeModel {
         commit_state: bool,
         compute_logits_rows: usize, // 0 = skip lm_head, 1 = last token only, m = all m tokens
         capture_taps: bool,
+        fwd_opts: ForwardOpts,
     ) -> Result<(), Box<dyn Error>> {
         let m = tokens.len();
         assert!(m > 0 && m <= st.max_chunk);
@@ -2623,7 +2646,7 @@ impl Qwen35MoeModel {
             )?;
 
             // 2d+2e. Shared expert MLP + Routed MoE experts (overlapped on tiered 122B/397B!)
-            self.run_layer_moe_block(st, l, m)?;
+            self.run_layer_moe_block(st, l, m, fwd_opts)?;
 
             // 2f. Fused MoE residual add: x += routed + sigmoid(gate_logit) * shared
             self.ops.moe_residual_add(
@@ -3024,8 +3047,8 @@ impl Qwen35MoeModel {
                     continue;
                 }
                 let key = layer_base + pe;
-                if key < self.pool.expert_hits.len() {
-                    self.pool.expert_hits[key] += cnt as u64;
+                if key < self.pool.zipf_hits.len() {
+                    self.pool.zipf_hits[key] += cnt as u64;
                 }
                 if let Some(vslot) = self.pool.vram_cache.peek(key) {
                     vram_exps.push((pe, key, vslot));
@@ -3414,6 +3437,7 @@ impl Qwen35MoeModel {
                     true,
                     if is_last { 1 } else { 0 },
                     has_dr,
+                    ForwardOpts::default(),
                 )?;
                 if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                     dr.ingest_taps(
@@ -3456,7 +3480,7 @@ impl Qwen35MoeModel {
         temperature: f32,
         top_p: f32,
         seed: u64,
-        _fwd_opts: ForwardOpts,
+        fwd_opts: ForwardOpts,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>> {
         let t_pf = Instant::now();
@@ -3515,7 +3539,7 @@ impl Qwen35MoeModel {
 
                 if want_d == 0 {
                     // Final single token
-                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, true)?;
+                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, fwd_opts)?;
                     if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                         dr.ingest_taps(
                             &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
@@ -3565,7 +3589,7 @@ impl Qwen35MoeModel {
 
                 // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps
                 let t_ver = Instant::now();
-                self.forward_chunk(st, &verify_toks, pos0, false, m, true)?;
+                self.forward_chunk(st, &verify_toks, pos0, false, m, true, fwd_opts)?;
                 self.compute_stream.synchronize()?;
                 spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
 
@@ -3626,7 +3650,7 @@ impl Qwen35MoeModel {
                 if let Some(eos_tok) = hit_stop_tok {
                     if eos_tok == 248_046 && st.pos + 1 < st.max_ctx {
                         let p_eos = st.pos;
-                        let _ = self.forward_chunk(st, &[eos_tok], p_eos, true, 0, true);
+                        let _ = self.forward_chunk(st, &[eos_tok], p_eos, true, 0, true, fwd_opts);
                         if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                             let _ = dr.ingest_taps(
                                 &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
@@ -3646,7 +3670,7 @@ impl Qwen35MoeModel {
             let has_dr = self.drafter.is_some();
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                 let pos0 = st.pos;
-                self.forward_chunk(st, &[cur_tok], pos0, true, 1, has_dr)?;
+                self.forward_chunk(st, &[cur_tok], pos0, true, 1, has_dr, fwd_opts)?;
                 if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                     dr.ingest_taps(
                         &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
@@ -3662,7 +3686,7 @@ impl Qwen35MoeModel {
                 if self.cfg.is_stop(next_tok) {
                     if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
                         let p_eos = st.pos;
-                        let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0, has_dr);
+                        let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0, has_dr, fwd_opts);
                         if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                             let _ = dr.ingest_taps(
                                 &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
@@ -3819,7 +3843,7 @@ impl InferenceEngine for Qwen35MoeEngine {
     }
 
     fn expert_hits(&self) -> &[u64] {
-        &self.model.pool.expert_hits
+        &self.model.pool.zipf_hits
     }
 
     fn health(&self) -> EngineHealth {

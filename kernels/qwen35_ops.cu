@@ -1174,6 +1174,161 @@ __global__ void m3tis_qwen35_softmax_topk(
     }
 }
 
+// 7b. Residency-Biased + Optional DynTopK FP32 Softmax Top-K Router (decode/verify only, E <= 1024).
+// - Primary ranks `0..strict_k-1` NEVER apply any residency bonus (100% exact top primary experts!).
+// - Tail ranks `strict_k..top_k-1` multiply candidate softmax probabilities by:
+//     * `1.0 + residency_bias * 36.0` for Tier-1 VRAM residents (`layer_map[e] >= 0`)
+//     * `1.0 + residency_bias * 16.0` for Tier-2 RAM residents (`layer_map[e] == -2`)
+//   (scale-invariant in logit space, so near-zero irrelevant VRAM experts can never hijack strong RAM experts).
+// - Final output weights ALWAYS use the true unbiased softmax probabilities `probs[chosen]`!
+// - Optional `dyn_topk_mass > 0.0` drops low-mass tail picks beyond `dyn_topk_min_k` once cumulative weight
+//   reaches `dyn_topk_mass * topk_sum`, writing `pick = -1, wt = 0.0` and renormalizing kept weights to 1.0.
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_softmax_topk_biased(
+    const float* __restrict__ logits,    // [rows, E]
+    const int32_t* __restrict__ layer_map, // [E] (>=0 VRAM, -2 RAM, -1 cold), nullable
+    int32_t* __restrict__ out_picks,     // [rows, top_k]
+    float* __restrict__ out_wts,         // [rows, top_k]
+    int32_t rows,
+    int32_t E,
+    int32_t top_k,
+    float residency_bias,
+    int32_t strict_k,
+    float dyn_topk_mass,
+    int32_t dyn_topk_min_k
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float probs[1024];
+    __shared__ float smem_v[8];
+    __shared__ int32_t smem_i[8];
+
+    const float* lr = logits + (size_t)r * E;
+    float local_max = -1e30f;
+    for (int e = tid; e < E; e += 256) {
+        local_max = fmaxf(local_max, lr[e]);
+    }
+    local_max = m3tis_q35::warp_max(local_max);
+    if (lane == 0) smem_v[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? smem_v[lane] : -1e30f;
+        m = m3tis_q35::warp_max(m);
+        if (lane == 0) smem_v[0] = m;
+    }
+    __syncthreads();
+    const float max_v = smem_v[0];
+
+    float local_sum = 0.0f;
+    for (int e = tid; e < E; e += 256) {
+        const float p = expf(lr[e] - max_v);
+        probs[e] = p;
+        local_sum += p;
+    }
+    local_sum = m3tis_q35::warp_sum(local_sum);
+    if (lane == 0) smem_v[warp] = local_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? smem_v[lane] : 0.0f;
+        s = m3tis_q35::warp_sum(s);
+        if (lane == 0) smem_v[0] = 1.0f / fmaxf(s, 1e-30f);
+    }
+    __syncthreads();
+    const float inv_sum = smem_v[0];
+    for (int e = tid; e < E; e += 256) {
+        probs[e] *= inv_sum;
+    }
+    __syncthreads();
+
+    const bool has_rb = (layer_map != nullptr && residency_bias > 0.0f);
+    const float vram_mult = 1.0f + residency_bias * 36.0f;
+    const float ram_mult = 1.0f + residency_bias * 16.0f;
+
+    __shared__ int32_t chosen_idx[32];
+    __shared__ float chosen_val[32];
+    for (int k = 0; k < top_k; ++k) {
+        const bool apply_rb = has_rb && (k >= strict_k);
+        float best_v = -1.0f;
+        int32_t best_i = -1;
+        for (int e = tid; e < E; e += 256) {
+            const float p = probs[e];
+            float score = p;
+            if (apply_rb && p > 0.0f) {
+                const int32_t slot = layer_map[e];
+                if (slot >= 0) score = p * vram_mult;
+                else if (slot == -2) score = p * ram_mult;
+            }
+            if (score > best_v || (score == best_v && (best_i < 0 || e < best_i))) {
+                best_v = score;
+                best_i = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            smem_v[warp] = best_v;
+            smem_i[warp] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = -1.0f;
+            int32_t gi = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (smem_v[w] > gv || (smem_v[w] == gv && smem_i[w] < gi)) {
+                    gv = smem_v[w];
+                    gi = smem_i[w];
+                }
+            }
+            chosen_idx[k] = gi;
+            chosen_val[k] = probs[gi]; // ALWAYS use true unbiased softmax probability!
+            probs[gi] = -2.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float full_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) full_sum += chosen_val[k];
+
+        int kept = top_k;
+        float kept_sum = full_sum;
+        if (dyn_topk_mass > 0.0f && dyn_topk_mass < 1.0f && full_sum > 0.0f) {
+            const int min_k = max(1, min(dyn_topk_min_k, top_k));
+            const float thresh = dyn_topk_mass * full_sum;
+            float cum = 0.0f;
+            kept = 0;
+            for (int k = 0; k < top_k; ++k) {
+                cum += chosen_val[k];
+                kept = k + 1;
+                if (kept >= min_k && cum >= thresh) break;
+            }
+            kept_sum = cum;
+        }
+
+        const float inv_w = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 1.0f;
+        for (int k = 0; k < top_k; ++k) {
+            if (k < kept) {
+                out_picks[(size_t)r * top_k + k] = chosen_idx[k];
+                out_wts[(size_t)r * top_k + k] = chosen_val[k] * inv_w;
+            } else {
+                out_picks[(size_t)r * top_k + k] = -1;
+                out_wts[(size_t)r * top_k + k] = 0.0f;
+            }
+        }
+    }
+}
+
 // 8. Fused MoE residual add: x_f32[r, d] += routed_f32[r, d] + sigmoid(gate_logit[r]) * shared_f32[r, d].
 // Launch: grid((rows * D + 255) / 256, 1, 1), block(256, 1, 1)
 __global__ void m3tis_qwen35_moe_residual_add(

@@ -57,7 +57,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "Ornith-1.5-122B (M3TiS Qwen3.5-MoE)",
         hf_repo: "davetha/Ornith-1.5-122B-EXL3-3bpw-mixed",
         drafter_hf_repo: Some("incoai/Ornith-1.5-122B-DFlash2"),
-        default_preset: "exact",
+        default_preset: "warp",
         default_max_ctx: 32_768,
         default_prefill_batch: 8192,
         default_kv_int8: false,

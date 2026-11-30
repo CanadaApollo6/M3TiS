@@ -1100,6 +1100,7 @@ pub struct TieredExpertPool {
     pub ahead: Option<layer_stream::LayerAheadStreamer>,
     ahead_disk_bytes: u64,
     pub expert_hits: Vec<u64>,
+    pub zipf_hits: Vec<u64>,
     pub stats: PoolStats,
 }
 
@@ -1423,6 +1424,7 @@ impl TieredExpertPool {
             ahead,
             ahead_disk_bytes: 0,
             expert_hits: vec![0u64; total],
+            zipf_hits: vec![0u64; total],
             stats: PoolStats::default(),
         })
     }
@@ -3154,6 +3156,7 @@ impl TieredExpertPool {
         for &key in active_keys {
             if key < self.expert_hits.len() {
                 self.expert_hits[key] += 1;
+                self.zipf_hits[key] += 1;
             }
             if let Some(vslot) = self.vram_cache.peek(key) {
                 if scales.sync_slot_async(&self.copy_stream, key, vslot)? {

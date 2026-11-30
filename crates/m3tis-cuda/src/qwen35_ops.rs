@@ -20,6 +20,7 @@ pub struct Qwen35Ops {
     gqa_split_reduce_gated: CudaFunction,
     gqa_flash_tc_gated: CudaFunction,
     softmax_topk: CudaFunction,
+    softmax_topk_biased: CudaFunction,
     moe_residual_add: CudaFunction,
     shared_residual_add: CudaFunction,
     residual_add_f32: CudaFunction,
@@ -44,6 +45,7 @@ impl Qwen35Ops {
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
+            softmax_topk_biased: module.function("m3tis_qwen35_softmax_topk_biased")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
             shared_residual_add: module.function("m3tis_qwen35_shared_residual_add")?,
             residual_add_f32: module.function("m3tis_qwen35_residual_add_f32")?,
@@ -479,6 +481,50 @@ impl Qwen35Ops {
             &mut k_i as *mut _ as *mut c_void,
         ];
         unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_topk_biased(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut layer_map: CuDevicePtr,
+        mut out_picks: CuDevicePtr,
+        mut out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        mut residency_bias: f32,
+        strict_k: usize,
+        mut dyn_topk_mass: f32,
+        dyn_topk_min_k: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(experts <= 1024 && top_k <= 32);
+        let mut r_i = rows as i32;
+        let mut e_i = experts as i32;
+        let mut k_i = top_k as i32;
+        let mut sk_i = strict_k as i32;
+        let mut mk_i = dyn_topk_min_k as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut layer_map as *mut _ as *mut c_void,
+            &mut out_picks as *mut _ as *mut c_void,
+            &mut out_wts as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut e_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut residency_bias as *mut _ as *mut c_void,
+            &mut sk_i as *mut _ as *mut c_void,
+            &mut dyn_topk_mass as *mut _ as *mut c_void,
+            &mut mk_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.softmax_topk_biased
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1156,5 +1202,78 @@ mod tests {
                 assert!((x_gpu[r * sr_dim + i] - x_host[r * sr_dim + i]).abs() < 1e-5);
             }
         }
+
+        // Residency-biased + DynTopK router parity check
+        let e_cnt = 256usize;
+        let top_k = 8usize;
+        let rb = 0.05f32;
+        let strict_k = 2usize;
+        let logits_b: Vec<f32> = (0..e_cnt).map(|_| lcg(&mut seed) * 2.5).collect();
+        let lmap: Vec<i32> = (0..e_cnt)
+            .map(|e| if e % 4 == 0 { (e / 4) as i32 } else if e % 2 == 0 { -2 } else { -1 })
+            .collect();
+        let d_lb = ctx.alloc_device(e_cnt * 4).unwrap();
+        let d_lm = ctx.alloc_device(e_cnt * 4).unwrap();
+        let d_pb = ctx.alloc_device(top_k * 4).unwrap();
+        let d_wb = ctx.alloc_device(top_k * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_lb.ptr(), logits_b.as_ptr() as *const u8, e_cnt * 4).unwrap();
+            stream.htod_async(d_lm.ptr(), lmap.as_ptr() as *const u8, e_cnt * 4).unwrap();
+        }
+        // Check biased routing (dyn off)
+        ops.softmax_topk_biased(&stream, d_lb.ptr(), d_lm.ptr(), d_pb.ptr(), d_wb.ptr(), 1, e_cnt, top_k, rb, strict_k, 0.0, 4)
+            .unwrap();
+        let mut pb = vec![0i32; top_k];
+        let mut wb = vec![0.0f32; top_k];
+        unsafe {
+            stream.dtoh_async(pb.as_mut_ptr() as *mut u8, d_pb.ptr(), top_k * 4).unwrap();
+            stream.dtoh_async(wb.as_mut_ptr() as *mut u8, d_wb.ptr(), top_k * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mx = logits_b.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<f32> = logits_b.iter().map(|&v| (v - mx).exp()).collect();
+        let psum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= psum;
+        }
+        let mut used = vec![false; e_cnt];
+        let mut exp_idx = Vec::new();
+        let mut exp_val = Vec::new();
+        for k in 0..top_k {
+            let mut bi = 0usize;
+            let mut bs = -1.0f32;
+            for e in 0..e_cnt {
+                if used[e] { continue; }
+                let mut sc = probs[e];
+                if k >= strict_k {
+                    if lmap[e] >= 0 { sc *= 1.0 + rb * 36.0; }
+                    else if lmap[e] == -2 { sc *= 1.0 + rb * 16.0; }
+                }
+                if sc > bs {
+                    bs = sc;
+                    bi = e;
+                }
+            }
+            used[bi] = true;
+            exp_idx.push(bi as i32);
+            exp_val.push(probs[bi]);
+        }
+        let esum: f32 = exp_val.iter().sum();
+        for k in 0..top_k {
+            assert_eq!(pb[k], exp_idx[k], "biased router pick mismatch at k={k}");
+            assert!((wb[k] - exp_val[k] / esum).abs() < 1e-5, "biased router unbiased weight mismatch at k={k}");
+        }
+        // Check DynTopK cutoff keeps >= min_k and renormalizes kept weights to 1.0
+        ops.softmax_topk_biased(&stream, d_lb.ptr(), d_lm.ptr(), d_pb.ptr(), d_wb.ptr(), 1, e_cnt, top_k, rb, strict_k, 0.70, 4)
+            .unwrap();
+        unsafe {
+            stream.dtoh_async(pb.as_mut_ptr() as *mut u8, d_pb.ptr(), top_k * 4).unwrap();
+            stream.dtoh_async(wb.as_mut_ptr() as *mut u8, d_wb.ptr(), top_k * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let kept = pb.iter().filter(|&&x| x >= 0).count();
+        let wsum: f32 = wb.iter().sum();
+        assert!(kept >= 4 && kept <= top_k && (wsum - 1.0).abs() < 1e-5, "dyntopk kept={kept} wsum={wsum}");
+        println!("[RTX 3090 Qwen3.5 Biased+DynTopK Router] exact match! kept={kept}/{top_k} wsum={wsum:.6}");
     }
 }
