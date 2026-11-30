@@ -21,6 +21,7 @@ use m3tis_cache::PoolStats;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels;
+use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
@@ -375,13 +376,11 @@ struct Inkling2Layer {
 }
 
 struct VisitCache {
-    kv_cap: usize,
-    k_cache: DeviceBuf,    // [kv_cap, nh_kv, head_dim] BF16
-    v_cache: DeviceBuf,    // [kv_cap, nh_kv, head_dim] BF16
-    k_conv: DeviceBuf,     // [3, nh_kv * head_dim] BF16
-    v_conv: DeviceBuf,     // [3, nh_kv * head_dim] BF16
-    attn_conv: DeviceBuf,  // [3, D] BF16
-    mlp_conv: DeviceBuf,   // [3, D] BF16
+    kv: TieredKvLayer,
+    k_conv: DeviceBuf,    // [3, nh_kv * head_dim] BF16
+    v_conv: DeviceBuf,    // [3, nh_kv * head_dim] BF16
+    attn_conv: DeviceBuf, // [3, D] BF16
+    mlp_conv: DeviceBuf,  // [3, D] BF16
 }
 
 /// Per-visit 11-slot SConv history ring (`[3 + 8, C]` BF16) for O(1) bit-exact speculative rollback.
@@ -447,10 +446,14 @@ struct Scratch {
     sorted_src_rows: DeviceBuf, // [max_rows * top_k] I32
     sorted_gammas: DeviceBuf,  // [max_rows * top_k] F32
     tok_slot_pos: DeviceBuf,   // [max_rows * top_k] I32
-    // Split-K FlashDecoding scratch (rows <= 8, n_splits <= 16)
+    // Split-K FlashDecoding scratch (rows <= 8 x 16 splits, OR prefill tail rows <= 32 x 8 splits)
     sk_m: DeviceBuf,
     sk_l: DeviceBuf,
     sk_o: DeviceBuf,
+    // Prefill cold+sink initial softmax state (`[max_rows, nh_q]` + `[max_rows, nh_q, 128]`, only when tiered KV active)
+    cold_init_m: Option<DeviceBuf>,
+    cold_init_l: Option<DeviceBuf>,
+    cold_init_o: Option<DeviceBuf>,
     // Logits scratch (`[8, unpadded_vocab_size]` F32 so both 1-row decode & 8-row MTP verify fit!)
     logits_f32: DeviceBuf,
     embed_tmp: DeviceBuf,  // [max_rows, D] BF16
@@ -459,8 +462,7 @@ struct Scratch {
 struct PrefixSnapshot {
     tokens: Vec<i32>,
     // Packed host copy of all 48 visits' active KV + sconv states (for instant multi-turn reuse!)
-    visit_k: Vec<Vec<u8>>,
-    visit_v: Vec<Vec<u8>>,
+    visit_kv: Vec<TieredKvSnapshot>,
     visit_sconv: Vec<Vec<u8>>,
     draft_kv: Option<DraftKvSnapshot>,
 }
@@ -472,6 +474,7 @@ pub struct Inkling2LoopEngine {
     lin: LinearKernels,
     moe: Nvfp4MoeKernels,
     ops: Inkling2OpsKernels,
+    tkv: TieredKvKernels,
     visits: Vec<(usize, usize)>,
     // Host-resident token embeddings (0 VRAM!)
     embed_host: Vec<u16>,
@@ -510,6 +513,9 @@ impl Inkling2LoopEngine {
         let lin = LinearKernels::load(ctx)?;
         let moe = Nvfp4MoeKernels::load(ctx)?;
         let ops = Inkling2OpsKernels::load(ctx)?;
+        let tkv = TieredKvKernels::load(ctx)?;
+        // Enforce `hot_window >= rel_extent (1024)` so cold/sink tokens never require RelSink bias!
+        let tiered_kv = opts.tiered_kv.with_min_hot_window(cfg.rel_extent);
 
         let idx = SafetensorsIndex::open_dir(ckpt_dir)?;
 
@@ -635,15 +641,17 @@ impl Inkling2LoopEngine {
             0
         };
         let max_ctx_est = opts.max_ctx.max(2048);
+        let max_rows_est = opts.max_chunk_rows.clamp(64, 512);
         let kv_dim_est = cfg.nh_kv * cfg.head_dim;
-        let swa_cap_est = (cfg.sliding_window + 16).next_power_of_two().max(1024);
+        let swa_cap_est = (cfg.sliding_window + max_rows_est).max(2048);
         let visit_sched = cfg.visits();
         let n_global_v = visit_sched.iter().filter(|&&(l, _)| !cfg.is_local[l]).count();
         let n_local_v = visit_sched.len() - n_global_v;
-        let draft_global_kv = if has_mtp_file { max_ctx_est * kv_dim_est * 4 } else { 0 };
-        let kv_and_scratch_est = n_global_v * max_ctx_est * kv_dim_est * 4
+        let global_layer_bytes =
+            tiered_kv.estimate_layer_vram_bytes(max_ctx_est, cfg.nh_kv, cfg.head_dim, max_rows_est);
+        let n_global_all = n_global_v + usize::from(has_mtp_file);
+        let kv_and_scratch_est = n_global_all * global_layer_bytes
             + n_local_v * swa_cap_est * kv_dim_est * 4
-            + draft_global_kv
             + 512usize * 1024 * 1024;
         let non_expert_reserve = cfg.num_layers * dense_per_layer_est + mtp_est + kv_and_scratch_est;
         let mut expert_vram_budget = free_for_layers.saturating_sub(non_expert_reserve);
@@ -1081,10 +1089,29 @@ impl Inkling2LoopEngine {
         // Reserve activation scratch + optional MTP fixed footprint + safety headroom
         let scratch_and_headroom =
             220usize * 1024 * 1024 + swa_bytes_total + sconv_bytes_total + mtp_fixed_reserve;
-        // 8 global target visits (32 KiB/tok) + 1 global draft layer (4 KiB/tok when MTP active)
-        let bytes_per_global_tok = (n_global_visits + usize::from(has_mtp)) * 2 * kv_dim * 2;
+        // 8 global target visits + 1 global draft layer (when MTP active)
+        let n_global_all = n_global_visits + usize::from(has_mtp);
         let avail_for_global = free_before_kv.saturating_sub(scratch_and_headroom);
-        let max_fitting_ctx = (avail_for_global / bytes_per_global_tok.max(1)).max(512);
+        let max_fitting_ctx = if tiered_kv.cold_fmt != ColdKvFormat::Bf16 {
+            let fixed_per_layer = tiered_kv.estimate_layer_vram_bytes(
+                tiered_kv.n_sink + tiered_kv.hot_window + tiered_kv.flush_block + 1,
+                cfg.nh_kv,
+                cfg.head_dim,
+                max_rows,
+            );
+            let fixed_total = n_global_all * fixed_per_layer;
+            if avail_for_global > fixed_total {
+                let extra_per_tok = n_global_all * tiered_kv.bytes_per_extra_tok(cfg.nh_kv, cfg.head_dim);
+                let cold_fit = (avail_for_global - fixed_total) / extra_per_tok.max(1);
+                (tiered_kv.n_sink + tiered_kv.hot_window + tiered_kv.flush_block + cold_fit).max(512)
+            } else {
+                let bf16_per_tok = n_global_all * 2 * kv_dim * 2;
+                (avail_for_global / bf16_per_tok.max(1)).max(512)
+            }
+        } else {
+            let bytes_per_global_tok = n_global_all * 2 * kv_dim * 2;
+            (avail_for_global / bytes_per_global_tok.max(1)).max(512)
+        };
         let max_ctx = opts.max_ctx.min(max_fitting_ctx);
         if max_ctx < opts.max_ctx {
             println!(
@@ -1092,6 +1119,17 @@ impl Inkling2LoopEngine {
                 opts.max_ctx,
                 max_ctx,
                 free_before_kv as f64 / (1u64 << 30) as f64
+            );
+        }
+        if tiered_kv.is_active_for(max_ctx) {
+            println!(
+                "[inkling2] tiered KV enabled on {} global visits (+{} draft): sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={})",
+                n_global_visits,
+                usize::from(has_mtp),
+                tiered_kv.n_sink,
+                tiered_kv.hot_window,
+                tiered_kv.cold_fmt.as_str(),
+                max_ctx
             );
         }
 
@@ -1110,6 +1148,7 @@ impl Inkling2LoopEngine {
                     max_rows,
                     opts.pack_drafter_q4,
                     opts.pack_head_q4,
+                    tiered_kv,
                 )?;
                 println!(
                     "[inkling2] loaded native MTP DSpark+Markov drafter ({:.1} MiB VRAM, block_size={}, targets={:?}, markov_w1 host-RAM)",
@@ -1127,23 +1166,36 @@ impl Inkling2LoopEngine {
         let mut caches = Vec::with_capacity(visits.len());
         let mut sconv_hists = Vec::with_capacity(if drafter.is_some() { visits.len() } else { 0 });
         for &(l, _) in &visits {
-            let kv_cap = if cfg.is_local[l] { swa_kv_cap } else { max_ctx };
-            let k_cache = ctx.alloc_device(kv_cap * kv_dim * 2)?;
-            let v_cache = ctx.alloc_device(kv_cap * kv_dim * 2)?;
+            let kv = if cfg.is_local[l] {
+                TieredKvLayer::alloc(
+                    ctx,
+                    TieredKvConfig::bf16(),
+                    swa_kv_cap,
+                    cfg.nh_kv,
+                    cfg.head_dim,
+                    max_rows,
+                )?
+            } else {
+                TieredKvLayer::alloc(
+                    ctx,
+                    tiered_kv,
+                    max_ctx,
+                    cfg.nh_kv,
+                    cfg.head_dim,
+                    max_rows,
+                )?
+            };
             let k_conv = ctx.alloc_device(3 * kv_dim * 2)?;
             let v_conv = ctx.alloc_device(3 * kv_dim * 2)?;
             let attn_conv = ctx.alloc_device(3 * cfg.hidden * 2)?;
             let mlp_conv = ctx.alloc_device(3 * cfg.hidden * 2)?;
-            state_vram_bytes += k_cache.len()
-                + v_cache.len()
+            state_vram_bytes += kv.vram_bytes()
                 + k_conv.len()
                 + v_conv.len()
                 + attn_conv.len()
                 + mlp_conv.len();
             caches.push(VisitCache {
-                kv_cap,
-                k_cache,
-                v_cache,
+                kv,
                 k_conv,
                 v_conv,
                 attn_conv,
@@ -1169,6 +1221,17 @@ impl Inkling2LoopEngine {
         let q_dim = cfg.nh_q * cfg.head_dim;
         let r_dim = cfg.nh_q * cfg.d_rel;
         let sk_splits = 16usize;
+        let tiered_active = tiered_kv.is_active_for(max_ctx);
+        let sk_slots = (8 * sk_splits).max(if tiered_active { 32 * 8 } else { 0 });
+        let (cold_init_m, cold_init_l, cold_init_o) = if tiered_active {
+            (
+                Some(ctx.alloc_device(max_rows * cfg.nh_q * 4)?),
+                Some(ctx.alloc_device(max_rows * cfg.nh_q * 4)?),
+                Some(ctx.alloc_device(max_rows * cfg.nh_q * cfg.head_dim * 4)?),
+            )
+        } else {
+            (None, None, None)
+        };
         let logits_rows = if drafter.is_some() { 8usize } else { 1usize };
         let scratch = Scratch {
             max_rows,
@@ -1212,9 +1275,12 @@ impl Inkling2LoopEngine {
             sorted_src_rows: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
             sorted_gammas: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
             tok_slot_pos: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
-            sk_m: ctx.alloc_device(8 * cfg.nh_q * sk_splits * 4)?,
-            sk_l: ctx.alloc_device(8 * cfg.nh_q * sk_splits * 4)?,
-            sk_o: ctx.alloc_device(8 * cfg.nh_q * sk_splits * 128 * 4)?,
+            sk_m: ctx.alloc_device(sk_slots * cfg.nh_q * 4)?,
+            sk_l: ctx.alloc_device(sk_slots * cfg.nh_q * 4)?,
+            sk_o: ctx.alloc_device(sk_slots * cfg.nh_q * 128 * 4)?,
+            cold_init_m,
+            cold_init_l,
+            cold_init_o,
             logits_f32: ctx.alloc_device(logits_rows * cfg.unpadded_vocab_size * 4)?,
             embed_tmp: ctx.alloc_device(max_rows * d * 2)?,
         };
@@ -1248,6 +1314,7 @@ impl Inkling2LoopEngine {
             lin,
             moe,
             ops,
+            tkv,
             visits,
             embed_host,
             embed_norm,
@@ -1276,15 +1343,26 @@ impl Inkling2LoopEngine {
     }
 
     pub fn reset_state(&mut self) -> Result<(), Box<dyn Error>> {
-        for c in &self.caches {
+        for c in &mut self.caches {
+            c.kv.reset();
             self.stream.memset_d32_async(c.k_conv.ptr(), 0, c.k_conv.len() / 4)?;
             self.stream.memset_d32_async(c.v_conv.ptr(), 0, c.v_conv.len() / 4)?;
             self.stream.memset_d32_async(c.attn_conv.ptr(), 0, c.attn_conv.len() / 4)?;
             self.stream.memset_d32_async(c.mlp_conv.ptr(), 0, c.mlp_conv.len() / 4)?;
         }
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.reset();
+        }
         self.stream.synchronize()?;
         self.cur_pos = 0;
         self.cached_tokens.clear();
+        Ok(())
+    }
+
+    fn maybe_evict_tiered_kv(&mut self, committed_pos: usize) -> Result<(), Box<dyn Error>> {
+        for c in &mut self.caches {
+            c.kv.maybe_evict(&self.tkv, &self.stream, committed_pos)?;
+        }
         Ok(())
     }
 
@@ -1293,30 +1371,22 @@ impl Inkling2LoopEngine {
             return Ok(());
         }
         self.stream.synchronize()?;
-        let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
-        let mut visit_k = Vec::with_capacity(self.caches.len());
-        let mut visit_v = Vec::with_capacity(self.caches.len());
+        let mut visit_kv = Vec::with_capacity(self.caches.len());
         let mut visit_sconv = Vec::with_capacity(self.caches.len());
 
         for (v_idx, c) in self.caches.iter().enumerate() {
             let is_local = self.cfg.is_local[self.visits[v_idx].0];
-            let n_slots = if is_local { c.kv_cap } else { self.cur_pos };
-            let nbytes = n_slots * kv_dim * 2;
-            let mut kb = vec![0u8; nbytes];
-            let mut vb = vec![0u8; nbytes];
+            let snap_pos = if is_local { c.kv.hot_cap } else { self.cur_pos };
+            visit_kv.push(c.kv.snapshot(&self.stream, snap_pos)?);
             let sc_bytes = c.k_conv.len() + c.v_conv.len() + c.attn_conv.len() + c.mlp_conv.len();
             let mut sc = vec![0u8; sc_bytes];
             unsafe {
-                self.stream.dtoh_async(kb.as_mut_ptr(), c.k_cache.ptr(), nbytes)?;
-                self.stream.dtoh_async(vb.as_mut_ptr(), c.v_cache.ptr(), nbytes)?;
                 let mut off = 0usize;
                 for buf in [&c.k_conv, &c.v_conv, &c.attn_conv, &c.mlp_conv] {
                     self.stream.dtoh_async(sc[off..].as_mut_ptr(), buf.ptr(), buf.len())?;
                     off += buf.len();
                 }
             }
-            visit_k.push(kb);
-            visit_v.push(vb);
             visit_sconv.push(sc);
         }
         let draft_kv = match self.drafter.as_ref() {
@@ -1327,8 +1397,7 @@ impl Inkling2LoopEngine {
 
         let snap = PrefixSnapshot {
             tokens: self.cached_tokens.clone(),
-            visit_k,
-            visit_v,
+            visit_kv,
             visit_sconv,
             draft_kv,
         };
@@ -1360,10 +1429,9 @@ impl Inkling2LoopEngine {
             return Ok(0);
         };
         let snap = &self.prefix_cache[idx];
-        for (v_idx, c) in self.caches.iter().enumerate() {
+        for (v_idx, c) in self.caches.iter_mut().enumerate() {
+            c.kv.restore(&self.stream, &snap.visit_kv[v_idx])?;
             unsafe {
-                self.stream.htod_async(c.k_cache.ptr(), snap.visit_k[v_idx].as_ptr(), snap.visit_k[v_idx].len())?;
-                self.stream.htod_async(c.v_cache.ptr(), snap.visit_v[v_idx].as_ptr(), snap.visit_v[v_idx].len())?;
                 let sc = &snap.visit_sconv[v_idx];
                 let mut off = 0usize;
                 for buf in [&c.k_conv, &c.v_conv, &c.attn_conv, &c.mlp_conv] {
@@ -1372,7 +1440,7 @@ impl Inkling2LoopEngine {
                 }
             }
         }
-        if let (Some(dr), Some(dkv)) = (self.drafter.as_ref(), snap.draft_kv.as_ref()) {
+        if let (Some(dr), Some(dkv)) = (self.drafter.as_mut(), snap.draft_kv.as_ref()) {
             dr.restore_kv(&self.stream, dkv)?;
         }
         self.stream.synchronize()?;
@@ -1408,7 +1476,9 @@ impl Inkling2LoopEngine {
         let capture_taps = self.drafter.is_some();
         let pos0 = self.cur_pos;
         let out = self.forward_chunk_internal(tokens, capture_taps, false, mode)?;
-        if let Some(dr) = self.drafter.as_ref() {
+        let committed_pos = self.cur_pos;
+        self.maybe_evict_tiered_kv(committed_pos)?;
+        if let Some(dr) = self.drafter.as_mut() {
             dr.ingest_context(&self.stream, &self.lin, tokens.len(), pos0, compute_logits)?;
         }
         Ok(out)
@@ -1759,19 +1829,152 @@ impl Inkling2LoopEngine {
                 &self.stream,
                 self.scratch.kv_conv_tmp.ptr(),
                 self.scratch.k_buf.ptr(),
-                cache.k_cache.ptr(),
-                cache.v_cache.ptr(),
+                cache.kv.hot_k_ptr(),
+                cache.kv.hot_v_ptr(),
                 rows,
                 self.cfg.nh_kv,
                 self.cfg.head_dim,
                 pos0,
-                cache.kv_cap,
+                cache.kv.hot_cap,
                 self.cfg.qk_clip,
                 self.cfg.rms_eps,
             )?;
+            cache.kv.on_kv_written(&self.tkv, &self.stream, pos0, rows)?;
 
             let win = if layer.is_local { self.cfg.sliding_window } else { 0 };
-            if !layer.is_local && rows <= 8 && pos0 > 256 {
+            if !layer.is_local && cache.kv.cold_len() > 0 {
+                let hot_start = cache.kv.hot_start();
+                if rows <= 8 {
+                    let hot_len = (pos0 + rows).saturating_sub(hot_start);
+                    let n_hot_splits = ((hot_len + 511) / 512).clamp(1, 4);
+                    let n_cold_splits = (16 - n_hot_splits)
+                        .min(((cache.kv.cold_len() + 255) / 256).max(1));
+                    let total_splits = n_cold_splits + n_hot_splits;
+                    cache.kv.attend_cold_splitk(
+                        &self.tkv,
+                        &self.stream,
+                        self.scratch.q_buf.ptr(),
+                        q_dim,
+                        self.scratch.sk_m.ptr(),
+                        self.scratch.sk_l.ptr(),
+                        self.scratch.sk_o.ptr(),
+                        rows,
+                        self.cfg.nh_q,
+                        n_cold_splits,
+                        total_splits,
+                        attn_scale,
+                    )?;
+                    self.ops.attn_rel_sink_splitk_part(
+                        &self.stream,
+                        self.scratch.q_buf.ptr(),
+                        self.scratch.r_buf.ptr(),
+                        cache.kv.hot_k_ptr(),
+                        cache.kv.hot_v_ptr(),
+                        layer.rel_proj_t.ptr(),
+                        self.scratch.sk_m.ptr(),
+                        self.scratch.sk_l.ptr(),
+                        self.scratch.sk_o.ptr(),
+                        rows,
+                        self.cfg.nh_q,
+                        self.cfg.nh_kv,
+                        pos0,
+                        cache.kv.hot_cap,
+                        0,
+                        self.cfg.rel_extent,
+                        n_hot_splits,
+                        attn_scale,
+                        hot_start,
+                        n_cold_splits,
+                        total_splits,
+                    )?;
+                    self.ops.attn_rel_sink_splitk_reduce(
+                        &self.stream,
+                        self.scratch.sk_m.ptr(),
+                        self.scratch.sk_l.ptr(),
+                        self.scratch.sk_o.ptr(),
+                        self.scratch.gate_buf.ptr(),
+                        self.scratch.sink_buf.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        rows,
+                        self.cfg.nh_q,
+                        total_splits,
+                    )?;
+                } else {
+                    // Chunked prefill (`rows > 8`): compute cold+sink initial softmax into `cold_init_{m,l,o}`,
+                    // then merge seamlessly inside `attn_rel_sink_with_init` over `hot_start .. pos0+rows`!
+                    let cm = self.scratch.cold_init_m.as_ref().unwrap().ptr();
+                    let cl = self.scratch.cold_init_l.as_ref().unwrap().ptr();
+                    let co = self.scratch.cold_init_o.as_ref().unwrap().ptr();
+                    if rows <= 32 {
+                        let n_cold_splits = 8usize.min(((cache.kv.cold_len() + 255) / 256).max(1));
+                        cache.kv.attend_cold_splitk(
+                            &self.tkv,
+                            &self.stream,
+                            self.scratch.q_buf.ptr(),
+                            q_dim,
+                            self.scratch.sk_m.ptr(),
+                            self.scratch.sk_l.ptr(),
+                            self.scratch.sk_o.ptr(),
+                            rows,
+                            self.cfg.nh_q,
+                            n_cold_splits,
+                            n_cold_splits,
+                            attn_scale,
+                        )?;
+                        self.tkv.reduce_splits(
+                            &self.stream,
+                            self.scratch.sk_m.ptr(),
+                            self.scratch.sk_l.ptr(),
+                            self.scratch.sk_o.ptr(),
+                            cm,
+                            cl,
+                            co,
+                            rows,
+                            self.cfg.nh_q,
+                            n_cold_splits,
+                            self.cfg.head_dim,
+                        )?;
+                    } else {
+                        cache.kv.attend_cold_splitk(
+                            &self.tkv,
+                            &self.stream,
+                            self.scratch.q_buf.ptr(),
+                            q_dim,
+                            cm,
+                            cl,
+                            co,
+                            rows,
+                            self.cfg.nh_q,
+                            1,
+                            1,
+                            attn_scale,
+                        )?;
+                    }
+                    self.ops.attn_rel_sink_with_init(
+                        &self.stream,
+                        self.scratch.q_buf.ptr(),
+                        self.scratch.r_buf.ptr(),
+                        self.scratch.gate_buf.ptr(),
+                        self.scratch.sink_buf.ptr(),
+                        cache.kv.hot_k_ptr(),
+                        cache.kv.hot_v_ptr(),
+                        layer.rel_proj_t.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        rows,
+                        self.cfg.nh_q,
+                        self.cfg.nh_kv,
+                        pos0,
+                        cache.kv.hot_cap,
+                        0,
+                        self.cfg.rel_extent,
+                        attn_scale,
+                        hot_start,
+                        cm,
+                        cl,
+                        co,
+                    )?;
+                }
+            } else if !layer.is_local && rows <= 8 && pos0 > 256 {
                 let n_splits = ((pos0 + rows + 255) / 256).clamp(2, 16);
                 self.ops.attn_rel_sink_splitk(
                     &self.stream,
@@ -1779,8 +1982,8 @@ impl Inkling2LoopEngine {
                     self.scratch.r_buf.ptr(),
                     self.scratch.gate_buf.ptr(),
                     self.scratch.sink_buf.ptr(),
-                    cache.k_cache.ptr(),
-                    cache.v_cache.ptr(),
+                    cache.kv.hot_k_ptr(),
+                    cache.kv.hot_v_ptr(),
                     layer.rel_proj_t.ptr(),
                     self.scratch.sk_m.ptr(),
                     self.scratch.sk_l.ptr(),
@@ -1790,7 +1993,7 @@ impl Inkling2LoopEngine {
                     self.cfg.nh_q,
                     self.cfg.nh_kv,
                     pos0,
-                    cache.kv_cap,
+                    cache.kv.hot_cap,
                     win,
                     self.cfg.rel_extent,
                     n_splits,
@@ -1803,15 +2006,15 @@ impl Inkling2LoopEngine {
                     self.scratch.r_buf.ptr(),
                     self.scratch.gate_buf.ptr(),
                     self.scratch.sink_buf.ptr(),
-                    cache.k_cache.ptr(),
-                    cache.v_cache.ptr(),
+                    cache.kv.hot_k_ptr(),
+                    cache.kv.hot_v_ptr(),
                     layer.rel_proj_t.ptr(),
                     self.scratch.attn_out.ptr(),
                     rows,
                     self.cfg.nh_q,
                     self.cfg.nh_kv,
                     pos0,
-                    cache.kv_cap,
+                    cache.kv.hot_cap,
                     win,
                     self.cfg.rel_extent,
                     attn_scale,
@@ -2591,15 +2794,22 @@ impl InferenceEngine for Inkling2LoopEngine {
         }
 
         let remaining = &prompt[restored..];
-        let mut last_logits: Option<Vec<f32>> = None;
         let max_rows = self.scratch.max_rows;
-        let mut off = 0usize;
-        while off < remaining.len() {
-            let chunk_len = (remaining.len() - off).min(max_rows);
-            let is_last = off + chunk_len == remaining.len();
-            last_logits = self.forward_chunk(&remaining[off..off + chunk_len], is_last)?;
-            off += chunk_len;
-        }
+        let last_logits = if remaining.len() > 1 {
+            // Prefill `prompt[restored .. prompt.len() - 1]` and snapshot right before the final token so
+            // repeated or branching prompts reuse the compressed tiered KV prefix cache (`n < prompt.len()`).
+            let body = &remaining[..remaining.len() - 1];
+            let mut off = 0usize;
+            while off < body.len() {
+                let chunk_len = (body.len() - off).min(max_rows);
+                self.forward_chunk(&body[off..off + chunk_len], false)?;
+                off += chunk_len;
+            }
+            let _ = self.save_prefix_snapshot();
+            self.forward_chunk(&remaining[remaining.len() - 1..], true)?
+        } else {
+            self.forward_chunk(remaining, true)?
+        };
         let prefill_secs = t_pf.elapsed().as_secs_f64();
         let logits = last_logits.ok_or("prefill produced no logits")?;
 
@@ -2811,8 +3021,9 @@ impl InferenceEngine for Inkling2LoopEngine {
                         let t_com = Instant::now();
                         self.commit_sconv_history(n_commit)?;
                         self.cur_pos = pos0 + n_commit;
+                        self.maybe_evict_tiered_kv(self.cur_pos)?;
                         self.cached_tokens.extend_from_slice(&verify_tokens[..n_commit]);
-                        if let Some(dr) = self.drafter.as_ref() {
+                        if let Some(dr) = self.drafter.as_mut() {
                             dr.ingest_context(&self.stream, &self.lin, n_commit, pos0, true)?;
                         }
                         spec_stats.commit_secs += t_com.elapsed().as_secs_f64();

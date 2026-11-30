@@ -18,6 +18,7 @@ use m3tis_cache::{PoolStats, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
+use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
@@ -696,8 +697,7 @@ struct PrefixSnapshot {
     tokens: Vec<i32>,
     conv_states: Vec<Vec<u8>>, // [n_lin][3 * C * 2]
     gdn_states: Vec<Vec<u8>>,  // [n_lin][nh_v * 128 * 128 * 4]
-    k_caches: Vec<Vec<u8>>,    // [n_full][pos * nh_kv * 256 * 2]
-    v_caches: Vec<Vec<u8>>,    // [n_full][pos * nh_kv * 256 * 2]
+    kv_caches: Vec<TieredKvSnapshot>,
     drafter_ctx: Vec<u16>,     // tail [saved_rows * D] BF16 fused ctx for instant drafter restore
     drafter_from_pos: usize,
     last_logits: Option<Vec<f32>>,
@@ -711,9 +711,8 @@ pub struct Qwen35MoeState {
     // Recurrent linear-attention state (per linear layer)
     conv_states: Vec<DeviceBuf>, // [3, C] BF16
     gdn_states: Vec<DeviceBuf>,  // [nh_v, 128, 128] FP32
-    // Full-attention BF16 KV cache (per full layer)
-    k_caches: Vec<DeviceBuf>, // [max_ctx, nh_kv, 256] BF16
-    v_caches: Vec<DeviceBuf>, // [max_ctx, nh_kv, 256] BF16
+    // Full-attention KV cache (per full layer: uniform BF16 or tiered Sinks+Cold+Hot)
+    kv_caches: Vec<TieredKvLayer>,
     // Speculative verify replay buffers (per linear layer, up to VERIFY_MAX = 16 tokens)
     verify_qkv_raw: Vec<DeviceBuf>,  // [16, C] BF16
     verify_qkv_conv: Vec<DeviceBuf>, // [16, C] BF16
@@ -737,9 +736,12 @@ pub struct Qwen35MoeState {
     k_raw: DeviceBuf,    // [max_chunk, nh_kv * 256] bf16
     v_raw: DeviceBuf,    // [max_chunk, nh_kv * 256] bf16
     q_rot: DeviceBuf,    // [max_chunk, nh_q * 256] bf16
-    part_m: DeviceBuf,   // [max_chunk * nh_q * 8] f32
-    part_l: DeviceBuf,   // [max_chunk * nh_q * 8] f32
-    part_o: DeviceBuf,   // [max_chunk * nh_q * 8 * 256] f32
+    part_m: DeviceBuf,   // [max(16*32, 32*8) * nh_q] f32
+    part_l: DeviceBuf,   // [max(16*32, 32*8) * nh_q] f32
+    part_o: DeviceBuf,   // [max(16*32, 32*8) * nh_q * 256] f32
+    cold_init_m: Option<DeviceBuf>, // [max_chunk, nh_q] f32 (only when tiered KV active)
+    cold_init_l: Option<DeviceBuf>, // [max_chunk, nh_q] f32
+    cold_init_o: Option<DeviceBuf>, // [max_chunk, nh_q, 256] f32
     // MoE scratch
     router_logits: DeviceBuf,      // [max_chunk, E] f32
     d_picks: DeviceBuf,            // [max_chunk, top_k] i32
@@ -796,6 +798,7 @@ impl Qwen35MoeState {
         pf_macro_batch: usize,
         pf_max_pairs: usize,
         drafter_taps: usize,
+        tiered_kv: TieredKvConfig,
     ) -> Result<Self, Box<dyn Error>> {
         let d = cfg.hidden_size;
         let c_dim = cfg.linear_qkv_dim();
@@ -836,11 +839,20 @@ impl Qwen35MoeState {
             verify_b.push(alloc_d(VERIFY_MAX_ROWS * nh_v * 4)?);
         }
 
-        let mut k_caches = Vec::with_capacity(n_full);
-        let mut v_caches = Vec::with_capacity(n_full);
+        let mut kv_caches = Vec::with_capacity(n_full);
+        let mut kv_vram = 0usize;
         for _ in 0..n_full {
-            k_caches.push(alloc_d(max_ctx * nh_kv * 256 * 2)?);
-            v_caches.push(alloc_d(max_ctx * nh_kv * 256 * 2)?);
+            let kv = TieredKvLayer::alloc(ctx, tiered_kv, max_ctx, nh_kv, 256, mc)?;
+            kv_vram += kv.vram_bytes();
+            kv_caches.push(kv);
+        }
+        if tiered_kv.is_active_for(max_ctx) {
+            println!(
+                "[qwen35-moe] tiered KV enabled on {n_full} full-attn layers: sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={max_ctx})",
+                tiered_kv.n_sink,
+                tiered_kv.hot_window,
+                tiered_kv.cold_fmt.as_str(),
+            );
         }
 
         let h_embed = ctx.alloc_pinned(mc * d * 4)?;
@@ -862,9 +874,20 @@ impl Qwen35MoeState {
         let q_rot = alloc_d(mc * nh_q * 256 * 2)?;
         let split_rows = VERIFY_MAX_ROWS.min(mc);
         let max_splits = 32usize;
-        let part_m = alloc_d(split_rows * nh_q * max_splits * 4)?;
-        let part_l = alloc_d(split_rows * nh_q * max_splits * 4)?;
-        let part_o = alloc_d(split_rows * nh_q * max_splits * 256 * 4)?;
+        let tiered_active = tiered_kv.is_active_for(max_ctx);
+        let part_slots = (split_rows * max_splits).max(if tiered_active { 32 * 8 } else { 0 });
+        let part_m = alloc_d(part_slots * nh_q * 4)?;
+        let part_l = alloc_d(part_slots * nh_q * 4)?;
+        let part_o = alloc_d(part_slots * nh_q * 256 * 4)?;
+        let (cold_init_m, cold_init_l, cold_init_o) = if tiered_active {
+            (
+                Some(alloc_d(mc * nh_q * 4)?),
+                Some(alloc_d(mc * nh_q * 4)?),
+                Some(alloc_d(mc * nh_q * 256 * 4)?),
+            )
+        } else {
+            (None, None, None)
+        };
 
         let router_logits = alloc_d(mc * cfg.num_experts * 4)?;
         let d_picks = alloc_d(mc * top_k * 4)?;
@@ -918,7 +941,7 @@ impl Qwen35MoeState {
             None
         };
         drop(alloc_d);
-        vram += pf_sc.vram_bytes + exl3_sc.z.len() + exl3_sc.slot_y.len() + exl3_sc.xg.len() + exl3_sc.xu.len() + exl3_sc.xd.len();
+        vram += kv_vram + pf_sc.vram_bytes + exl3_sc.z.len() + exl3_sc.slot_y.len() + exl3_sc.xg.len() + exl3_sc.xu.len() + exl3_sc.xd.len();
         stream.synchronize()?;
 
         Ok(Self {
@@ -928,8 +951,7 @@ impl Qwen35MoeState {
             live_tokens: Vec::new(),
             conv_states,
             gdn_states,
-            k_caches,
-            v_caches,
+            kv_caches,
             verify_qkv_raw,
             verify_qkv_conv,
             verify_a,
@@ -952,6 +974,9 @@ impl Qwen35MoeState {
             part_m,
             part_l,
             part_o,
+            cold_init_m,
+            cold_init_l,
+            cold_init_o,
             router_logits,
             d_picks,
             d_mapped,
@@ -1001,6 +1026,9 @@ impl Qwen35MoeState {
         for gs in &self.gdn_states {
             stream.memset_d32_async(gs.ptr(), 0, gs.len() / 4)?;
         }
+        for kv in &mut self.kv_caches {
+            kv.reset();
+        }
         Ok(())
     }
 
@@ -1017,7 +1045,6 @@ impl Qwen35MoeState {
         if self.snapshots.iter().any(|s| s.tokens == self.live_tokens) {
             return Ok(());
         }
-        let kv_bytes = self.pos * cfg.num_key_value_heads * 256 * 2;
         let mut conv_states = Vec::with_capacity(self.conv_states.len());
         let mut gdn_states = Vec::with_capacity(self.gdn_states.len());
         for (cs, gs) in self.conv_states.iter().zip(self.gdn_states.iter()) {
@@ -1030,17 +1057,9 @@ impl Qwen35MoeState {
             conv_states.push(cb);
             gdn_states.push(gb);
         }
-        let mut k_caches = Vec::with_capacity(self.k_caches.len());
-        let mut v_caches = Vec::with_capacity(self.v_caches.len());
-        for (kc, vc) in self.k_caches.iter().zip(self.v_caches.iter()) {
-            let mut kb = vec![0u8; kv_bytes];
-            let mut vb = vec![0u8; kv_bytes];
-            unsafe {
-                stream.dtoh_async(kb.as_mut_ptr(), kc.ptr(), kv_bytes)?;
-                stream.dtoh_async(vb.as_mut_ptr(), vc.ptr(), kv_bytes)?;
-            }
-            k_caches.push(kb);
-            v_caches.push(vb);
+        let mut kv_caches = Vec::with_capacity(self.kv_caches.len());
+        for kv in &self.kv_caches {
+            kv_caches.push(kv.snapshot(stream, self.pos)?);
         }
         stream.synchronize()?;
 
@@ -1068,8 +1087,7 @@ impl Qwen35MoeState {
             tokens: self.live_tokens.clone(),
             conv_states,
             gdn_states,
-            k_caches,
-            v_caches,
+            kv_caches,
             drafter_ctx,
             drafter_from_pos,
             last_logits,
@@ -1093,21 +1111,8 @@ impl Qwen35MoeState {
                 stream.htod_async(gs.ptr(), snap.gdn_states[i].as_ptr(), snap.gdn_states[i].len())?;
             }
         }
-        for (i, kc) in self.k_caches.iter().enumerate() {
-            let kb = &snap.k_caches[i];
-            if !kb.is_empty() {
-                unsafe {
-                    stream.htod_async(kc.ptr(), kb.as_ptr(), kb.len())?;
-                }
-            }
-        }
-        for (i, vc) in self.v_caches.iter().enumerate() {
-            let vb = &snap.v_caches[i];
-            if !vb.is_empty() {
-                unsafe {
-                    stream.htod_async(vc.ptr(), vb.as_ptr(), vb.len())?;
-                }
-            }
+        for (i, kv) in self.kv_caches.iter_mut().enumerate() {
+            kv.restore(stream, &snap.kv_caches[i])?;
         }
         self.pos = snap.tokens.len();
         self.live_tokens = snap.tokens.clone();
@@ -1142,6 +1147,7 @@ pub struct Qwen35MoeModel {
     linear: LinearKernels,
     exl3: Exl3MoeKernels,
     ops: Qwen35Ops,
+    tkv: TieredKvKernels,
     remap: RouterRemapKernels,
     compute_stream: Stream,
     prof_enabled: bool,
@@ -1163,6 +1169,7 @@ impl Qwen35MoeModel {
         let linear = LinearKernels::load(ctx)?;
         let exl3 = Exl3MoeKernels::load(ctx)?;
         let ops = Qwen35Ops::load(ctx)?;
+        let tkv = TieredKvKernels::load(ctx)?;
         let remap = RouterRemapKernels::load(ctx)?;
 
         // Temporary on-GPU EXL3->BF16 dequant scratch (dropped before TieredExpertPool allocation)
@@ -1390,6 +1397,7 @@ impl Qwen35MoeModel {
             pf_macro_batch,
             pf_max_pairs,
             drafter_taps,
+            opts.tiered_kv,
         )?;
 
         let (free_vram, _tot_vram) = ctx.mem_info()?;
@@ -1475,6 +1483,7 @@ impl Qwen35MoeModel {
                 linear,
                 exl3,
                 ops,
+                tkv,
                 remap,
                 compute_stream,
                 prof_enabled,
@@ -2406,6 +2415,211 @@ impl Qwen35MoeModel {
         Ok(())
     }
 
+    /// Execute full-attention GQA over `st.kv_caches[fi]` (uniform BF16 or tiered Sinks+Cold+Hot),
+    /// covering both prefill (Tensor Core FlashAttn-2 on hot window) and decode/verify (4-row split-K).
+    #[allow(clippy::too_many_arguments)]
+    fn run_full_attn_kv(
+        &self,
+        st: &mut Qwen35MoeState,
+        fi: usize,
+        m: usize,
+        pos0: usize,
+        scale: f32,
+        commit: bool,
+        prefer_tc_ge16: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let nh_q = self.cfg.num_attention_heads;
+        let nh_kv = self.cfg.num_key_value_heads;
+        let kv = &mut st.kv_caches[fi];
+        kv.on_kv_written(&self.tkv, &self.compute_stream, pos0, m)?;
+
+        let cold_len = kv.cold_len();
+        let use_tc = if prefer_tc_ge16 { m >= 16 } else { m > VERIFY_MAX_ROWS };
+        if cold_len > 0 {
+            let hot_start = kv.hot_start();
+            if use_tc {
+                let cm = st.cold_init_m.as_ref().unwrap().ptr();
+                let cl = st.cold_init_l.as_ref().unwrap().ptr();
+                let co = st.cold_init_o.as_ref().unwrap().ptr();
+                if m <= 32 {
+                    let n_cold_splits = 8usize.min(((cold_len + 255) / 256).max(1));
+                    kv.attend_cold_splitk(
+                        &self.tkv,
+                        &self.compute_stream,
+                        st.q_rot.ptr(),
+                        nh_q * 256,
+                        st.part_m.ptr(),
+                        st.part_l.ptr(),
+                        st.part_o.ptr(),
+                        m,
+                        nh_q,
+                        n_cold_splits,
+                        n_cold_splits,
+                        scale,
+                    )?;
+                    self.tkv.reduce_splits(
+                        &self.compute_stream,
+                        st.part_m.ptr(),
+                        st.part_l.ptr(),
+                        st.part_o.ptr(),
+                        cm,
+                        cl,
+                        co,
+                        m,
+                        nh_q,
+                        n_cold_splits,
+                        256,
+                    )?;
+                } else {
+                    kv.attend_cold_splitk(
+                        &self.tkv,
+                        &self.compute_stream,
+                        st.q_rot.ptr(),
+                        nh_q * 256,
+                        cm,
+                        cl,
+                        co,
+                        m,
+                        nh_q,
+                        1,
+                        1,
+                        scale,
+                    )?;
+                }
+                self.ops.gqa_flash_tc_gated_with_init(
+                    &self.compute_stream,
+                    st.q_rot.ptr(),
+                    st.qg_raw.ptr(),
+                    kv.hot_k_ptr(),
+                    kv.hot_v_ptr(),
+                    st.attn_out_bf16.ptr(),
+                    m,
+                    nh_q,
+                    nh_kv,
+                    pos0,
+                    kv.hot_cap,
+                    scale,
+                    hot_start,
+                    cm,
+                    cl,
+                    co,
+                )?;
+            } else {
+                let hot_len = (pos0 + m).saturating_sub(hot_start);
+                let n_hot_splits = ((hot_len + 511) / 512).clamp(1, 6);
+                let max_total = 32usize;
+                let n_cold_splits = (max_total - n_hot_splits)
+                    .min(((cold_len + 255) / 256).max(1));
+                let total_splits = n_cold_splits + n_hot_splits;
+                kv.attend_cold_splitk(
+                    &self.tkv,
+                    &self.compute_stream,
+                    st.q_rot.ptr(),
+                    nh_q * 256,
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    m,
+                    nh_q,
+                    n_cold_splits,
+                    total_splits,
+                    scale,
+                )?;
+                self.ops.gqa_split_part(
+                    &self.compute_stream,
+                    st.q_rot.ptr(),
+                    kv.hot_k_ptr(),
+                    kv.hot_v_ptr(),
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    m,
+                    nh_q,
+                    nh_kv,
+                    n_hot_splits,
+                    pos0,
+                    kv.hot_cap,
+                    scale,
+                    hot_start,
+                    n_cold_splits,
+                    total_splits,
+                )?;
+                self.ops.gqa_split_reduce_gated(
+                    &self.compute_stream,
+                    st.part_m.ptr(),
+                    st.part_l.ptr(),
+                    st.part_o.ptr(),
+                    st.qg_raw.ptr(),
+                    st.attn_out_bf16.ptr(),
+                    m,
+                    nh_q,
+                    total_splits,
+                )?;
+            }
+        } else if use_tc {
+            self.ops.gqa_flash_tc_gated(
+                &self.compute_stream,
+                st.q_rot.ptr(),
+                st.qg_raw.ptr(),
+                kv.hot_k_ptr(),
+                kv.hot_v_ptr(),
+                st.attn_out_bf16.ptr(),
+                m,
+                nh_q,
+                nh_kv,
+                pos0,
+                kv.hot_cap,
+                scale,
+            )?;
+        } else if prefer_tc_ge16 {
+            self.ops.gqa_attend_gated(
+                &self.compute_stream,
+                st.q_rot.ptr(),
+                st.qg_raw.ptr(),
+                kv.hot_k_ptr(),
+                kv.hot_v_ptr(),
+                st.attn_out_bf16.ptr(),
+                m,
+                nh_q,
+                nh_kv,
+                pos0,
+                kv.hot_cap,
+                scale,
+            )?;
+        } else {
+            let q_groups = (nh_q + 7) / 8;
+            let r_tiles = if m >= 2 { (m + 3) / 4 } else { 1 };
+            let splits = if pos0 + m >= 128 {
+                (82 / (r_tiles * q_groups).max(1)).clamp(1, 32)
+            } else {
+                1
+            };
+            self.ops.gqa_attend_split_gated(
+                &self.compute_stream,
+                st.q_rot.ptr(),
+                st.qg_raw.ptr(),
+                kv.hot_k_ptr(),
+                kv.hot_v_ptr(),
+                st.part_m.ptr(),
+                st.part_l.ptr(),
+                st.part_o.ptr(),
+                st.attn_out_bf16.ptr(),
+                m,
+                nh_q,
+                nh_kv,
+                splits,
+                pos0,
+                kv.hot_cap,
+                scale,
+            )?;
+        }
+
+        if commit {
+            kv.maybe_evict(&self.tkv, &self.compute_stream, pos0 + m)?;
+        }
+        Ok(())
+    }
+
     /// Run a chunk of `m` tokens (`m <= st.max_chunk`) starting at `pos0`.
     /// When `commit_state == false` (speculative verify, `m <= 16`), live `conv_state` and `gdn_state`
     /// remain untouched and replay buffers are saved so `commit_verify` can advance by `accept_len`.
@@ -2564,59 +2778,18 @@ impl Qwen35MoeModel {
                         fa.q_norm_w.ptr(),
                         fa.k_norm_w.ptr(),
                         st.q_rot.ptr(),
-                        st.k_caches[fi].ptr(),
-                        st.v_caches[fi].ptr(),
+                        st.kv_caches[fi].hot_k_ptr(),
+                        st.kv_caches[fi].hot_v_ptr(),
                         m,
                         nh_q,
                         nh_kv,
                         self.cfg.rotary_dim,
                         pos0,
-                        st.max_ctx,
+                        st.kv_caches[fi].hot_cap,
                         self.cfg.rope_theta,
                         eps,
                     )?;
-                    if m > VERIFY_MAX_ROWS {
-                        self.ops.gqa_flash_tc_gated(
-                            &self.compute_stream,
-                            st.q_rot.ptr(),
-                            st.qg_raw.ptr(),
-                            st.k_caches[fi].ptr(),
-                            st.v_caches[fi].ptr(),
-                            st.attn_out_bf16.ptr(),
-                            m,
-                            nh_q,
-                            nh_kv,
-                            pos0,
-                            st.max_ctx,
-                            scale,
-                        )?;
-                    } else {
-                        let q_groups = (nh_q + 7) / 8;
-                        let r_tiles = if m >= 2 { (m + 3) / 4 } else { 1 };
-                        let splits = if pos0 + m >= 128 {
-                            (82 / (r_tiles * q_groups).max(1)).clamp(1, 32)
-                        } else {
-                            1
-                        };
-                        self.ops.gqa_attend_split_gated(
-                            &self.compute_stream,
-                            st.q_rot.ptr(),
-                            st.qg_raw.ptr(),
-                            st.k_caches[fi].ptr(),
-                            st.v_caches[fi].ptr(),
-                            st.part_m.ptr(),
-                            st.part_l.ptr(),
-                            st.part_o.ptr(),
-                            st.attn_out_bf16.ptr(),
-                            m,
-                            nh_q,
-                            nh_kv,
-                            splits,
-                            pos0,
-                            st.max_ctx,
-                            scale,
-                        )?;
-                    }
+                    self.run_full_attn_kv(st, fi, m, pos0, scale, commit_state, false)?;
                     fa.o_proj.forward(
                         &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                     )?;
@@ -2899,48 +3072,18 @@ impl Qwen35MoeModel {
                             fa.q_norm_w.ptr(),
                             fa.k_norm_w.ptr(),
                             st.q_rot.ptr(),
-                            st.k_caches[fi].ptr(),
-                            st.v_caches[fi].ptr(),
+                            st.kv_caches[fi].hot_k_ptr(),
+                            st.kv_caches[fi].hot_v_ptr(),
                             m,
                             nh_q,
                             nh_kv,
                             self.cfg.rotary_dim,
                             pos0 + s,
-                            st.max_ctx,
+                            st.kv_caches[fi].hot_cap,
                             self.cfg.rope_theta,
                             eps,
                         )?;
-                        if m >= 16 {
-                            self.ops.gqa_flash_tc_gated(
-                                &self.compute_stream,
-                                st.q_rot.ptr(),
-                                st.qg_raw.ptr(),
-                                st.k_caches[fi].ptr(),
-                                st.v_caches[fi].ptr(),
-                                st.attn_out_bf16.ptr(),
-                                m,
-                                nh_q,
-                                nh_kv,
-                                pos0 + s,
-                                st.max_ctx,
-                                scale,
-                            )?;
-                        } else {
-                            self.ops.gqa_attend_gated(
-                                &self.compute_stream,
-                                st.q_rot.ptr(),
-                                st.qg_raw.ptr(),
-                                st.k_caches[fi].ptr(),
-                                st.v_caches[fi].ptr(),
-                                st.attn_out_bf16.ptr(),
-                                m,
-                                nh_q,
-                                nh_kv,
-                                pos0 + s,
-                                st.max_ctx,
-                                scale,
-                            )?;
-                        }
+                        self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true)?;
                         fa.o_proj.forward(
                             &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                         )?;
@@ -3312,6 +3455,9 @@ impl Qwen35MoeModel {
             }
         }
         st.pos += accept_len;
+        for kv in &mut st.kv_caches {
+            kv.maybe_evict(&self.tkv, &self.compute_stream, st.pos)?;
+        }
         st.live_tokens.extend_from_slice(accepted_tokens);
         Ok(())
     }

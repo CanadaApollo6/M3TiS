@@ -357,7 +357,10 @@ __global__ void __launch_bounds__(256) m3tis_dspark_block_attn_splitk_part(
     int32_t kv_cap,
     int32_t window,
     int32_t n_splits,
-    float scale
+    float scale,
+    int32_t kv_start_override,
+    int32_t split_offset,
+    int32_t total_splits
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
@@ -368,13 +371,13 @@ __global__ void __launch_bounds__(256) m3tis_dspark_block_attn_splitk_part(
     const bool valid_t = (warp < block_size);
 
     const int kv_end = pos0 + block_size;
-    const int kv_start = (window > 0) ? max(0, kv_end - window) : 0;
+    const int kv_start = max(kv_start_override, (window > 0) ? max(0, kv_end - window) : 0);
     const int kv_len = kv_end - kv_start;
     const int chunk = (kv_len + n_splits - 1) / n_splits;
     const int s_beg = kv_start + sp * chunk;
     const int s_end = min(kv_end, s_beg + chunk);
 
-    const size_t p_idx = ((size_t)warp * (size_t)nh_q + (size_t)h) * (size_t)n_splits + (size_t)sp;
+    const size_t p_idx = ((size_t)warp * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)(split_offset + sp);
     if (s_beg >= s_end) {
         if (valid_t) {
             if (lane == 0) {

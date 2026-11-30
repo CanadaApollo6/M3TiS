@@ -17,6 +17,7 @@ mod server;
 use m3tis_cache::scales::Exl3ScaleBank;
 use m3tis_cache::{EvictionPolicy, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
+use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
 use m3tis_format::chat::{format_inkling2_messages, format_qwen35_messages, RichChatMessage};
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
@@ -92,7 +93,8 @@ fn print_usage() {
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [...]");
     eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
-    eprintln!("      [--kv-int8 | --no-kv-int8] [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--ram-gib 28] [--thinking | --no-thinking]");
+    eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
+    eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
@@ -100,7 +102,8 @@ fn print_usage() {
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>)");
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
-    eprintln!("      [--kv-int8 | --no-kv-int8] [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
+    eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
+    eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--warm-runs 1] [--save-zipf <path>]");
@@ -110,6 +113,16 @@ fn print_usage() {
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let resolved = registry::resolve_model_target(args, false, false, false)?;
     Ok((resolved.ckpt_dir, resolved.pack_path))
+}
+
+fn parse_tiered_kv(args: &[String]) -> Result<TieredKvConfig, Box<dyn std::error::Error>> {
+    let tier_str: String = parse_flag(args, "--kv-tier", "q4".to_string());
+    let cold_fmt = ColdKvFormat::parse(&tier_str).ok_or_else(|| {
+        format!("unknown --kv-tier '{tier_str}' (expected q4|int8|bf16)")
+    })?;
+    let n_sink: usize = parse_flag(args, "--kv-sink", 64);
+    let hot_window: usize = parse_flag(args, "--kv-window", 2048);
+    Ok(TieredKvConfig::tiered(cold_fmt, n_sink, hot_window))
 }
 
 fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
@@ -1004,6 +1017,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         max_ctx >= 65536
     };
+    let tiered_kv = parse_tiered_kv(args)?;
     let load_opts = Glm53LoadOptions {
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
@@ -1015,6 +1029,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ram_gib,
         max_ctx,
         kv_int8,
+        tiered_kv,
         max_chunk_rows: chunk_rows,
         prefill_batch,
         ram_policy,
@@ -1553,6 +1568,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else {
         cat.map_or(max_ctx >= 65536, |c| c.default_kv_int8 || max_ctx >= 65536)
     };
+    let tiered_kv = parse_tiered_kv(args)?;
     let load_opts = LoadOptions {
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
@@ -1564,6 +1580,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         ram_gib,
         max_ctx,
         kv_int8,
+        tiered_kv,
         max_chunk_rows: chunk_rows,
         prefill_batch,
         prefix_cache_slots,

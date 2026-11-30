@@ -289,6 +289,35 @@ impl Inkling2DSparkKernels {
     pub fn block_attn_splitk(
         &self,
         stream: &Stream,
+        qkv: CuDevicePtr,
+        qkv_stride: usize,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        out: CuDevicePtr,
+        block_size: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window: usize,
+        n_splits: usize,
+        scale: f32,
+    ) -> Result<()> {
+        self.block_attn_splitk_part(
+            stream, qkv, qkv_stride, k_cache, v_cache, part_m, part_l, part_o,
+            block_size, nh_q, nh_kv, pos0, kv_cap, window, n_splits, scale,
+            0, 0, n_splits,
+        )?;
+        self.block_attn_splitk_reduce(stream, part_m, part_l, part_o, out, block_size, nh_q, n_splits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_attn_splitk_part(
+        &self,
+        stream: &Stream,
         mut qkv: CuDevicePtr,
         qkv_stride: usize,
         mut k_cache: CuDevicePtr,
@@ -296,7 +325,6 @@ impl Inkling2DSparkKernels {
         mut part_m: CuDevicePtr,
         mut part_l: CuDevicePtr,
         mut part_o: CuDevicePtr,
-        mut out: CuDevicePtr,
         block_size: usize,
         nh_q: usize,
         nh_kv: usize,
@@ -305,7 +333,13 @@ impl Inkling2DSparkKernels {
         window: usize,
         n_splits: usize,
         mut scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
     ) -> Result<()> {
+        if n_splits == 0 {
+            return Ok(());
+        }
         let mut qs_i = qkv_stride as i32;
         let mut bs_i = block_size as i32;
         let mut nq_i = nh_q as i32;
@@ -314,7 +348,10 @@ impl Inkling2DSparkKernels {
         let mut cap_i = kv_cap as i32;
         let mut win_i = window as i32;
         let mut ns_i = n_splits as i32;
-        let mut args1: [*mut c_void; 15] = [
+        let mut kso_i = kv_start_override as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args1: [*mut c_void; 18] = [
             &mut qkv as *mut _ as *mut c_void,
             &mut qs_i as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -330,6 +367,9 @@ impl Inkling2DSparkKernels {
             &mut win_i as *mut _ as *mut c_void,
             &mut ns_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
+            &mut kso_i as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.block_attn_splitk_part.launch(
@@ -338,8 +378,25 @@ impl Inkling2DSparkKernels {
                 0,
                 stream,
                 &mut args1,
-            )?;
+            )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_attn_splitk_reduce(
+        &self,
+        stream: &Stream,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut out: CuDevicePtr,
+        block_size: usize,
+        nh_q: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        let mut bs_i = block_size as i32;
+        let mut nq_i = nh_q as i32;
+        let mut ns_i = total_splits as i32;
         let mut args2: [*mut c_void; 7] = [
             &mut part_m as *mut _ as *mut c_void,
             &mut part_l as *mut _ as *mut c_void,

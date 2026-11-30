@@ -92,7 +92,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         drafter_hf_repo: None,
         default_lora_hf_repo: Some("harness-hub/Inkling-2-Mini-pi-adapted"),
         default_preset: "exact",
-        default_max_ctx: 32_768,
+        default_max_ctx: 65_536,
         default_prefill_batch: 4096,
         default_kv_int8: false,
         default_ram_gib: 1.0,

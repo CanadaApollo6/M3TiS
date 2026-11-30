@@ -36,6 +36,7 @@ Measured with `Ornith-1.5-35B-A3B` (3.0 bpw EXL3 `mul1`, 11.25 GiB `experts.m3ti
 | `Ornith-1.5-35B-A3B` Rust code (160 tokens) | Q4 dense, DFlash v1 (`max-drafts=7`) | **239.40 tok/s** (3.98 tok/round, 100% VRAM hit) | Bit-exact with 157.3 tok/s serial greedy baseline |
 | `Ornith-1.5-35B-A3B` 8K to 10K context prefill | Q4 dense, `--prefill-batch 4096`, TC FlashAttn-2 GQA | **2,824.7 tok/s** (8K) / **2,683.1 tok/s** (10K), **136.06 tok/s** decode | 100% VRAM hit, bit-exact greedy parity |
 | `Ornith-1.5-35B-A3B` live Pi session (7.4K to 7.7K ctx) | `m3tis serve ornith-1.5-35b` + Pi 1.6.0 | **2,840.3 tok/s** prefill (2.62 s), **153.3 to 256.6 tok/s** decode (179 ms cached TTFT) | Multi-turn `read` tool call and accurate crate summary |
+| `Ornith-1.5-35B-A3B` 29K cold-archive needle (`max_ctx=65536`) | `--kv-tier q4` (default), DFlash v1, TC cold prefill | **1,338.9 tok/s** prefill (vs 1,360.6 BF16), `690.3 MiB` state+kv (vs `1,516.7 MiB` BF16, **2.20x** smaller), **0.17 s** warm prefix restore | Exact verbatim recall (`M3TIS-SAPPHIRE-9042-DELTA`) from >27K deep in WHT-Q4 cold archive |
 | `Ornith-1.5-122B` Rust `RingBuf<T>` (685 to 690 tok, warm) | `--preset warp` (`rb=0.05` to `0.12`, `strict_k=2`), DFlash2 | **92.68 to 106.73 tok/s** (6.12 to 6.16 tok/rd, 86.6% to 89.9% VRAM hit) | Generated `RingBuf<T>` compiles and passes 2/2 `rustc --test` cases |
 | `Ornith-1.5-122B` Rust `RingBuf<T>` (634 to 671 tok, cold) | `--preset warp` (`rb=0.05` to `0.12`, `strict_k=2`), DFlash2 | **73.42 to 84.32 tok/s** (0 NVMe misses) | Same compiled `rustc --test` verification |
 | `Ornith-1.5-122B` Rust `RingBuf<T>` (690 tok, exact) | `--preset exact`, DFlash2 (`conf=0.85`) | **54.23 to 58.45 tok/s** warm / **44.42 tok/s** cold (92.9% acc) | Exact routing, passes 2/2 `rustc --test` cases, 0 NVMe misses |
@@ -53,23 +54,27 @@ Measured with `thinkingmachines/Inkling-2-Mini` (24 physical layers unrolled to 
 | 4.8K context prefill and decode (`4,784` tok) | `--max-ctx 8192`, default `--max-drafts 5` | **311.01 tok/s** prefill, **50.50 tok/s** decode (4.20 tok/rd, 66.2% acc) | 2.04 GiB VRAM left, zero host streaming |
 | 9.2K context prefill and decode (`9,204` tok) | `--max-ctx 12288`, default `--max-drafts 5` | **303.70 tok/s** prefill, **43.78 tok/s** decode (3.71 tok/rd, 55.6% acc) | 1.91 GiB VRAM left under 100% concurrent GPU load |
 | Live Pi 1.6.0 coding agent (8.4K to 14.6K ctx) | `m3tis serve inkling-2-mini` (`max_ctx=32768`, `max_drafts=5`) + Pi 1.6.0 | **52.27 to 57.86 tok/s** decode (4.92 to 5.18 tok/rd, up to 87.1% acc), 0.27 s cached TTFT (99.8% prefix hit) | Multi-turn `read`, `write`, `edit`, and `bash` loop builds `RingBuf<T>` and passes 10/10 `rustc --test` cases |
+| 11K cold-archive needle at 64K ctx (`max_ctx=65536`) | `--kv-tier q4` (default), `--max-drafts 5` | **301.3 tok/s** prefill, **41.6 to 49.4 tok/s** decode, **0.12 s** warm prefix restore (`96,872 tok/s`) | Saves **1.46 GiB** VRAM vs BF16 (`1,047.9 + 294.6 MiB` vs `2,376.5 + 460.6 MiB`), keeping 24/24 lossless native experts with 1.49 GiB spare; bit-exact 123-token recall |
+| 33.7K cold-archive needle at 128K ctx (`max_ctx=131072`) | `--kv-tier q4` (default), TC cold prefill, `--max-drafts 5` | **275.2 tok/s** prefill, **33.2 to 34.9 tok/s** decode (`3.81 tok/rd`, 57.7% acc) | Fits **128K context + 24/24 lossless native experts** in VRAM with 0.70 GiB spare; exact verbatim recall (`M3TIS-SAPPHIRE-9042-DELTA`) |
 
 ## Architecture
 
-M3TiS uses zero third-party Rust crates. The workspace contains six crates and twelve kernel files.
+M3TiS uses zero third-party Rust crates. The workspace contains six crates and thirteen kernel files.
 
 | Path | Responsibility |
 | --- | --- |
 | `crates/m3tis-format` | 4K-aligned `.m3tis` container reader (`M3TISPK1` and `M3TISPK2`), zero-copy safetensors indexer, PEFT LoRA adapter loader, CPU FP64 EXL3 reference (MCG and `mul1`), BPE tokenizer (including `o200k_base` regex parity), order-preserving JSON DOM, and GLM-5.3, Qwen3.5, and Inkling-2 chat and streaming tool parsers. |
 | `crates/m3tis-io` | Linux `io_uring` wrapper with `O_DIRECT`, registered pinned buffers, and separate demand and prefetch rings. |
-| `crates/m3tis-cuda` | CUDA driver FFI (`libcuda.so`), stream, event, and zero-copy mapped pinned host memory management, and launchers for `sm_86` cubins. |
+| `crates/m3tis-cuda` | CUDA driver FFI (`libcuda.so`), stream, event, and zero-copy mapped pinned host memory management, shared `tiered_kv` cache owner, and launchers for `sm_86` cubins. |
 | `crates/m3tis-cache` | Exclusive 3-tier `VRAM <- Pinned Host RAM <- NVMe` expert pool, split 3-bit and 2-bit slabs, frequency-dominant sampled-LFU and 2Q/LFU eviction, zero-eviction RAM stage-streaming, resident `suh` and `svh` scale bank, layer-ahead NVMe streamer, and AVX2 CPU EXL3 engine. |
 | `crates/m3tis-models` | Model-agnostic `InferenceEngine` boundary and `config.json` architecture detector, GLM-5.3-Flash engine (KDA, MLA, sparse DSA, INT8 KV, Split-Wave MoE), Qwen3.5-MoE engine (GatedDeltaNet, partial-RoPE gated GQA, EXL3 `mul1`, exclusive VRAM and RAM swap), Inkling-2-Mini looped MoE engine (AttnRes, SConv, RelSink GQA, NVFP4 and MXFP8 MoE, native DSpark and Markov RNN MTP drafter), DFlash v1 and DFlash2 drafters, and prefix caches. |
 | `crates/m3tis-cli` | CLI binary (`m3tis`), OpenAI-compatible HTTP/1.1 and SSE server (with tool calling), model catalog and `pull` helper, `pi` integration, benchmarks, and `pack-v2` Zipf mixed-bitwidth packer. |
-| `kernels/` | Eleven CUDA `.cu` files (`exl3_moe.cu`, `linear_q4.cu`, `glm_ops.cu`, `qwen35_ops.cu`, `dflash2.cu`, `dflash_gen.cu`, `exl3_requant.cu`, `router_remap.cu`, `inkling2_ops.cu`, `nvfp4_moe.cu`, `inkling2_dspark.cu`) and one AVX2 C++ file (`exl3_cpu.cpp`). |
+| `kernels/` | Twelve CUDA `.cu` files (`exl3_moe.cu`, `linear_q4.cu`, `glm_ops.cu`, `qwen35_ops.cu`, `dflash2.cu`, `dflash_gen.cu`, `exl3_requant.cu`, `router_remap.cu`, `inkling2_ops.cu`, `nvfp4_moe.cu`, `inkling2_dspark.cu`, `tiered_kv.cu`) and one AVX2 C++ file (`exl3_cpu.cpp`). |
 | `tools/` | `m3tis_pack.py` (universal EXL3 MCG and `mul1` safetensors packer emitting `M3TISPK1` or `M3TISPK2`) and `m3tis_bundle.py` (build a self-contained checkpoint bundle). |
 
 ### Key mechanisms
+
+- **Shared tiered KV cache (`--kv-tier q4|int8|bf16`, default `q4`).** Global-attention layers pin the first 64 attention-sink tokens in BF16 (`--kv-sink`), keep the active 2,048-token sliding tail in a BF16 ring buffer (`--kv-window`), and flush older blocks in 128-token chunks into a compressed cold archive. The default `q4` tier applies an orthogonal Randomized Walsh-Hadamard Transform (`H_D * S`) with per-group-32 affine Q4 quantization (`5.0` bits per element, `3.20x` compression vs BF16, zero inverse transforms in the inner attention loop); `int8` stores symmetric per-head-token INT8 with FP32 scales (`1.94x` compression). Prefill runs Ampere `sm_86` Tensor Core (`mma.sync.m16n8k16`) dequant-to-SMEM attention over the cold archive (`0.9999` cosine similarity vs FP64 across `D=64, 128, 256`), while decode uses split-K online softmax merged directly into each engine's native BF16 hot-window kernel. Prefix snapshots store the compressed archive directly for sub-second multi-turn restores.
 
 - **Exclusive 3-tier split-slab caching and zero-NVMe VRAM and RAM swap.** VRAM and pinned host RAM hold distinct sets of routed experts with zero cross-tier duplication, split into separate 3-bit hot slabs and 2-bit cold slabs. When a model fits across VRAM and pinned RAM (such as `Ornith-1.5-122B`), frequency-dominant sampled-LFU promotes repeated experts by swapping victims back to RAM over PCIe while cold one-hit experts stream through a double-buffered staging ring without evicting hot VRAM slots.
 - **Split-Wave async MoE.** Resident VRAM experts and shared expert MLPs run on the compute stream while Tier-2 RAM promotions and Tier-3 NVMe misses transfer asynchronously on the copy stream, followed by a second wave over newly promoted or staged experts.
@@ -205,14 +210,14 @@ python3 tools/m3tis_bundle.py /path/to/exl3-3bpw-ckpt glm53_v2_3b2b.m3tis \
 ```text
 m3tis models
 m3tis pull <model|owner/repo> [--no-drafter] [--no-lora] [--force]
-m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--lora <dir|repo> | --no-lora] [options]
-m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora] [options]
+m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--lora <dir|repo> | --no-lora] [--kv-tier q4|int8|bf16] [options]
+m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048] [options]
 m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]
 m3tis info <pack.m3tis>
 m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]
 m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]
-m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--lora <dir|repo> | --no-lora] [options]
+m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--lora <dir|repo> | --no-lora] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048] [options]
 m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--codebook auto|mcg|mul1] [--zipf <hits.bin>] [--hot-frac 0.30]
 ```
 

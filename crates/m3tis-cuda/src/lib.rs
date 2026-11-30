@@ -19,6 +19,7 @@ pub mod inkling2_ops;
 pub mod linear;
 pub mod nvfp4_moe;
 pub mod qwen35_ops;
+pub mod tiered_kv;
 
 pub type CuResult = c_int;
 pub type CuDevice = c_int;

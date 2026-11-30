@@ -157,6 +157,9 @@ pub struct Glm53LoadOptions {
     pub max_ctx: usize,
     /// Symmetric per-token INT8 latent KV cache (`516 B/tok` vs `1024 B/tok` -> 2x smaller KV VRAM & HBM BW!).
     pub kv_int8: bool,
+    /// Shared Tiered KV Cache config (BF16 sinks + compressed cold archive + BF16 hot sliding window)
+    /// for global-attention layers across Inkling-2-Mini, Qwen3.5-MoE, Qwen3.8, and LFM2.5.
+    pub tiered_kv: m3tis_cuda::tiered_kv::TieredKvConfig,
     /// Max rows per forward chunk (prefill chunks automatically split to this size).
     pub max_chunk_rows: usize,
     /// Milestone 5B Expert-Major Streaming Prefill super-batch size (`0` = legacy chunk-16 prefill;
@@ -200,6 +203,7 @@ impl Default for Glm53LoadOptions {
             exl3_k2: 6,
             max_ctx: 2048,
             kv_int8: false,
+            tiered_kv: m3tis_cuda::tiered_kv::TieredKvConfig::default(),
             max_chunk_rows: 64,
             prefill_batch: 2048,
             drafter_dir: None,

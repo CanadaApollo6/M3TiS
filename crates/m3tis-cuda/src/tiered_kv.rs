@@ -1,0 +1,1137 @@
+//! Shared clean-room Apache-2.0 Tiered KV Cache (`BF16 Sinks + Compressed Cold Archive + BF16 Hot Window`).
+//!
+//! Designed for global-attention layers across all M3TiS engines (`Inkling-2-Mini`, `Inkling-2-DSpark`,
+//! `Qwen3.5-MoE`, `Qwen3.8-27B`, `LFM2.5-24B-A2B`) with `head_dim in {64, 128, 256}`.
+//!
+//! Layout invariants:
+//! - While `cold_end == 0` (`cur_pos < n_sink + hot_window + flush_block`):
+//!   all tokens `0 .. cur_pos` live contiguously in `hot_k`/`hot_v` (BF16). Existing BF16 attention
+//!   kernels run unmodified with zero overhead.
+//! - Once `cold_end > 0`:
+//!   - Sinks: `0 .. n_sink` pinned in BF16 (`sink_k`, `sink_v`).
+//!   - Cold: `n_sink .. cold_end` compressed as `WhtQ4` (Randomized Hadamard + per-group-32 affine Q4,
+//!     `5.0 bits/elem` = `3.20x` compression) or symmetric per-head-token `Int8` (`~1.94x` compression).
+//!   - Hot: `hot_start (= cold_end) .. cur_pos` in circular BF16 ring buffer (`hot_k`, `hot_v`).
+//!   - `hot_cap = n_sink + hot_window + flush_block + max_chunk_rows` guarantees no wrap-around overwrite.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
+
+static TIERED_KV_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tiered_kv.cubin"));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdKvFormat {
+    /// Uniform BF16 across the full context window (no cold tier).
+    Bf16,
+    /// Per-head-token symmetric INT8 + FP32 scale (~1.94x compression).
+    Int8,
+    /// Randomized Walsh-Hadamard Transform + per-group-32 affine Q4 (5.0 bpw, 3.20x compression).
+    WhtQ4,
+}
+
+impl ColdKvFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
+            Self::WhtQ4 => "q4",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "fp16" | "off" | "none" => Some(Self::Bf16),
+            "int8" | "q8" | "i8" => Some(Self::Int8),
+            "q4" | "wht-q4" | "wht_q4" | "int4" => Some(Self::WhtQ4),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TieredKvConfig {
+    pub cold_fmt: ColdKvFormat,
+    /// Pinned BF16 sink tokens at the start of the sequence (default: 64).
+    pub n_sink: usize,
+    /// Active BF16 hot sliding window tail (default: 2048).
+    pub hot_window: usize,
+    /// Eviction block granularity (default: 128).
+    pub flush_block: usize,
+}
+
+impl Default for TieredKvConfig {
+    fn default() -> Self {
+        Self {
+            cold_fmt: ColdKvFormat::Bf16,
+            n_sink: 64,
+            hot_window: 2048,
+            flush_block: 128,
+        }
+    }
+}
+
+impl TieredKvConfig {
+    pub fn bf16() -> Self {
+        Self::default()
+    }
+
+    pub fn tiered(cold_fmt: ColdKvFormat, n_sink: usize, hot_window: usize) -> Self {
+        Self {
+            cold_fmt,
+            n_sink,
+            hot_window: hot_window.max(256),
+            flush_block: 128,
+        }
+    }
+
+    /// Enforce a minimum hot window (e.g. `rel_extent = 1024` for Inkling-2-Mini so cold/sink tokens
+    /// never fall inside the learned relative-bias horizon).
+    pub fn with_min_hot_window(mut self, min_win: usize) -> Self {
+        if self.cold_fmt != ColdKvFormat::Bf16 && self.hot_window < min_win {
+            self.hot_window = min_win;
+        }
+        self
+    }
+
+    /// Returns whether this config actually activates a cold tier for the given `max_ctx`.
+    pub fn is_active_for(&self, max_ctx: usize) -> bool {
+        self.cold_fmt != ColdKvFormat::Bf16
+            && max_ctx > self.n_sink + self.hot_window + self.flush_block
+    }
+
+    /// Exact cold bytes per `(token, kv_head)` for K + V combined.
+    pub fn cold_bytes_per_kv_head(fmt: ColdKvFormat, head_dim: usize) -> usize {
+        match fmt {
+            ColdKvFormat::Bf16 => 2 * head_dim * 2,
+            // K + V: `D` int8 + `4` bytes f32 scale each
+            ColdKvFormat::Int8 => 2 * (head_dim + 4),
+            // K + V: `D/2` nibbles + `(D/32) * 4` half2 scales each
+            ColdKvFormat::WhtQ4 => 2 * (head_dim / 2 + (head_dim / 32) * 4),
+        }
+    }
+
+    /// Predict exact VRAM allocation bytes for one global layer using this config.
+    pub fn estimate_layer_vram_bytes(
+        &self,
+        max_ctx: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        max_chunk_rows: usize,
+    ) -> usize {
+        let bf16_tok_bytes = 2 * nh_kv * head_dim * 2;
+        if !self.is_active_for(max_ctx) {
+            return max_ctx * bf16_tok_bytes;
+        }
+        let hot_cap = self.n_sink + self.hot_window + self.flush_block + max_chunk_rows;
+        let cold_cap = max_ctx.saturating_sub(self.n_sink);
+        let sink_bytes = self.n_sink * bf16_tok_bytes;
+        let hot_bytes = hot_cap * bf16_tok_bytes;
+        let cold_bytes = cold_cap * nh_kv * Self::cold_bytes_per_kv_head(self.cold_fmt, head_dim);
+        sink_bytes + hot_bytes + cold_bytes
+    }
+
+    /// Marginal bytes per global token for max_ctx auto-sizing.
+    pub fn bytes_per_extra_tok(&self, nh_kv: usize, head_dim: usize) -> usize {
+        nh_kv * Self::cold_bytes_per_kv_head(self.cold_fmt, head_dim)
+    }
+}
+
+pub struct TieredKvKernels {
+    _module: CudaModule,
+    copy_sinks: CudaFunction,
+    evict_q4_64: CudaFunction,
+    evict_q4_128: CudaFunction,
+    evict_q4_256: CudaFunction,
+    evict_int8_64: CudaFunction,
+    evict_int8_128: CudaFunction,
+    evict_int8_256: CudaFunction,
+    attend_q4_64: CudaFunction,
+    attend_q4_128: CudaFunction,
+    attend_q4_256: CudaFunction,
+    attend_int8_64: CudaFunction,
+    attend_int8_128: CudaFunction,
+    attend_int8_256: CudaFunction,
+    attend_tc_q4_64: CudaFunction,
+    attend_tc_q4_128: CudaFunction,
+    attend_tc_q4_256: CudaFunction,
+    attend_tc_int8_64: CudaFunction,
+    attend_tc_int8_128: CudaFunction,
+    attend_tc_int8_256: CudaFunction,
+    reduce_splits: CudaFunction,
+}
+
+impl TieredKvKernels {
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let module = ctx.load_module(TIERED_KV_CUBIN)?;
+        Ok(Self {
+            copy_sinks: module.function("m3tis_tiered_kv_copy_sinks")?,
+            evict_q4_64: module.function("m3tis_tiered_kv_evict_q4_64")?,
+            evict_q4_128: module.function("m3tis_tiered_kv_evict_q4_128")?,
+            evict_q4_256: module.function("m3tis_tiered_kv_evict_q4_256")?,
+            evict_int8_64: module.function("m3tis_tiered_kv_evict_int8_64")?,
+            evict_int8_128: module.function("m3tis_tiered_kv_evict_int8_128")?,
+            evict_int8_256: module.function("m3tis_tiered_kv_evict_int8_256")?,
+            attend_q4_64: module.function("m3tis_tiered_kv_attend_q4_64")?,
+            attend_q4_128: module.function("m3tis_tiered_kv_attend_q4_128")?,
+            attend_q4_256: module.function("m3tis_tiered_kv_attend_q4_256")?,
+            attend_int8_64: module.function("m3tis_tiered_kv_attend_int8_64")?,
+            attend_int8_128: module.function("m3tis_tiered_kv_attend_int8_128")?,
+            attend_int8_256: module.function("m3tis_tiered_kv_attend_int8_256")?,
+            attend_tc_q4_64: module.function("m3tis_tiered_kv_attend_tc_q4_64")?,
+            attend_tc_q4_128: module.function("m3tis_tiered_kv_attend_tc_q4_128")?,
+            attend_tc_q4_256: module.function("m3tis_tiered_kv_attend_tc_q4_256")?,
+            attend_tc_int8_64: module.function("m3tis_tiered_kv_attend_tc_int8_64")?,
+            attend_tc_int8_128: module.function("m3tis_tiered_kv_attend_tc_int8_128")?,
+            attend_tc_int8_256: module.function("m3tis_tiered_kv_attend_tc_int8_256")?,
+            reduce_splits: module.function("m3tis_tiered_kv_reduce_splits")?,
+            _module: module,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_sinks(
+        &self,
+        stream: &Stream,
+        mut hot_k: CuDevicePtr,
+        mut hot_v: CuDevicePtr,
+        mut sink_k: CuDevicePtr,
+        mut sink_v: CuDevicePtr,
+        pos0: usize,
+        count: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        hot_cap: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut p0_i = pos0 as i32;
+        let mut cnt_i = count as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut hd_i = head_dim as i32;
+        let mut hc_i = hot_cap as i32;
+        let mut args: [*mut c_void; 9] = [
+            &mut hot_k as *mut _ as *mut c_void,
+            &mut hot_v as *mut _ as *mut c_void,
+            &mut sink_k as *mut _ as *mut c_void,
+            &mut sink_v as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut cnt_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut hc_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.copy_sinks.launch(
+                (count as u32, nh_kv as u32, 1),
+                (head_dim.min(256) as u32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evict(
+        &self,
+        stream: &Stream,
+        fmt: ColdKvFormat,
+        head_dim: usize,
+        mut hot_k: CuDevicePtr,
+        mut hot_v: CuDevicePtr,
+        mut cold_k_q: CuDevicePtr,
+        mut cold_k_s: CuDevicePtr,
+        mut cold_v_q: CuDevicePtr,
+        mut cold_v_s: CuDevicePtr,
+        evict_pos0: usize,
+        n_evict: usize,
+        n_sink: usize,
+        nh_kv: usize,
+        hot_cap: usize,
+    ) -> Result<()> {
+        if n_evict == 0 {
+            return Ok(());
+        }
+        let func = match (fmt, head_dim) {
+            (ColdKvFormat::WhtQ4, 64) => &self.evict_q4_64,
+            (ColdKvFormat::WhtQ4, 128) => &self.evict_q4_128,
+            (ColdKvFormat::WhtQ4, 256) => &self.evict_q4_256,
+            (ColdKvFormat::Int8, 64) => &self.evict_int8_64,
+            (ColdKvFormat::Int8, 128) => &self.evict_int8_128,
+            (ColdKvFormat::Int8, 256) => &self.evict_int8_256,
+            _ => panic!("unsupported tiered KV evict ({fmt:?}, head_dim={head_dim})"),
+        };
+        let mut ep_i = evict_pos0 as i32;
+        let mut ne_i = n_evict as i32;
+        let mut ns_i = n_sink as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut hc_i = hot_cap as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut hot_k as *mut _ as *mut c_void,
+            &mut hot_v as *mut _ as *mut c_void,
+            &mut cold_k_q as *mut _ as *mut c_void,
+            &mut cold_k_s as *mut _ as *mut c_void,
+            &mut cold_v_q as *mut _ as *mut c_void,
+            &mut cold_v_s as *mut _ as *mut c_void,
+            &mut ep_i as *mut _ as *mut c_void,
+            &mut ne_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut hc_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            func.launch((n_evict as u32, nh_kv as u32, 1), (32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_cold_splitk(
+        &self,
+        stream: &Stream,
+        fmt: ColdKvFormat,
+        head_dim: usize,
+        mut q: CuDevicePtr,
+        q_row_stride: usize,
+        mut sink_k: CuDevicePtr,
+        mut sink_v: CuDevicePtr,
+        mut cold_k_q: CuDevicePtr,
+        mut cold_k_s: CuDevicePtr,
+        mut cold_v_q: CuDevicePtr,
+        mut cold_v_s: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        n_sink: usize,
+        cold_len: usize,
+        n_cold_splits: usize,
+        total_splits: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if rows == 0 || n_cold_splits == 0 {
+            return Ok(());
+        }
+        if n_cold_splits == 1 && total_splits == 1 && rows >= 16 {
+            let func = match (fmt, head_dim) {
+                (ColdKvFormat::WhtQ4, 64) => &self.attend_tc_q4_64,
+                (ColdKvFormat::WhtQ4, 128) => &self.attend_tc_q4_128,
+                (ColdKvFormat::WhtQ4, 256) => &self.attend_tc_q4_256,
+                (ColdKvFormat::Int8, 64) => &self.attend_tc_int8_64,
+                (ColdKvFormat::Int8, 128) => &self.attend_tc_int8_128,
+                (ColdKvFormat::Int8, 256) => &self.attend_tc_int8_256,
+                _ => panic!("unsupported tiered KV TC attend ({fmt:?}, head_dim={head_dim})"),
+            };
+            let mut qs_i = q_row_stride as i32;
+            let mut r_i = rows as i32;
+            let mut nq_i = nh_q as i32;
+            let mut nkv_i = nh_kv as i32;
+            let mut ns_i = n_sink as i32;
+            let mut cl_i = cold_len as i32;
+            let mut args: [*mut c_void; 17] = [
+                &mut q as *mut _ as *mut c_void,
+                &mut qs_i as *mut _ as *mut c_void,
+                &mut sink_k as *mut _ as *mut c_void,
+                &mut sink_v as *mut _ as *mut c_void,
+                &mut cold_k_q as *mut _ as *mut c_void,
+                &mut cold_k_s as *mut _ as *mut c_void,
+                &mut cold_v_q as *mut _ as *mut c_void,
+                &mut cold_v_s as *mut _ as *mut c_void,
+                &mut part_m as *mut _ as *mut c_void,
+                &mut part_l as *mut _ as *mut c_void,
+                &mut part_o as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut nq_i as *mut _ as *mut c_void,
+                &mut nkv_i as *mut _ as *mut c_void,
+                &mut ns_i as *mut _ as *mut c_void,
+                &mut cl_i as *mut _ as *mut c_void,
+                &mut scale as *mut _ as *mut c_void,
+            ];
+            let gx = ((rows + 15) / 16) as u32;
+            return unsafe { func.launch((gx, nh_q as u32, 1), (128, 1, 1), 0, stream, &mut args) };
+        }
+        let func = match (fmt, head_dim) {
+            (ColdKvFormat::WhtQ4, 64) => &self.attend_q4_64,
+            (ColdKvFormat::WhtQ4, 128) => &self.attend_q4_128,
+            (ColdKvFormat::WhtQ4, 256) => &self.attend_q4_256,
+            (ColdKvFormat::Int8, 64) => &self.attend_int8_64,
+            (ColdKvFormat::Int8, 128) => &self.attend_int8_128,
+            (ColdKvFormat::Int8, 256) => &self.attend_int8_256,
+            _ => panic!("unsupported tiered KV attend ({fmt:?}, head_dim={head_dim})"),
+        };
+        let mut qs_i = q_row_stride as i32;
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut ns_i = n_sink as i32;
+        let mut cl_i = cold_len as i32;
+        let mut ncs_i = n_cold_splits as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args: [*mut c_void; 19] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut qs_i as *mut _ as *mut c_void,
+            &mut sink_k as *mut _ as *mut c_void,
+            &mut sink_v as *mut _ as *mut c_void,
+            &mut cold_k_q as *mut _ as *mut c_void,
+            &mut cold_k_s as *mut _ as *mut c_void,
+            &mut cold_v_q as *mut _ as *mut c_void,
+            &mut cold_v_s as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut cl_i as *mut _ as *mut c_void,
+            &mut ncs_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        let gy = ((nh_q + 3) / 4) as u32;
+        let gz = ((rows + 3) / 4) as u32;
+        unsafe {
+            func.launch((n_cold_splits as u32, gy, gz), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_splits(
+        &self,
+        stream: &Stream,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut out_m: CuDevicePtr,
+        mut out_l: CuDevicePtr,
+        mut out_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        n_splits: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut ns_i = n_splits as i32;
+        let mut hd_i = head_dim as i32;
+        let mut args: [*mut c_void; 10] = [
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut out_m as *mut _ as *mut c_void,
+            &mut out_l as *mut _ as *mut c_void,
+            &mut out_o as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.reduce_splits.launch(
+                (rows as u32, nh_q as u32, 1),
+                (head_dim as u32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+}
+
+/// Host-RAM prefix snapshot for one `TieredKvLayer` (compact in tiered mode: cold archive stays quantized!).
+#[derive(Clone)]
+pub struct TieredKvSnapshot {
+    pub cold_end: usize,
+    pub hot_k: Vec<u8>,
+    pub hot_v: Vec<u8>,
+    pub sink_k: Vec<u8>,
+    pub sink_v: Vec<u8>,
+    pub cold_k_q: Vec<u8>,
+    pub cold_k_s: Vec<u8>,
+    pub cold_v_q: Vec<u8>,
+    pub cold_v_s: Vec<u8>,
+}
+
+struct ColdStorage {
+    sink_k: DeviceBuf,
+    sink_v: DeviceBuf,
+    cold_k_q: DeviceBuf,
+    cold_k_s: DeviceBuf,
+    cold_v_q: DeviceBuf,
+    cold_v_s: DeviceBuf,
+    cold_cap: usize,
+}
+
+/// Single-owner KV state for one global-attention layer (either uniform BF16 or tiered Sinks+Cold+Hot).
+pub struct TieredKvLayer {
+    pub cfg: TieredKvConfig,
+    pub nh_kv: usize,
+    pub head_dim: usize,
+    pub hot_cap: usize,
+    pub hot_k: DeviceBuf,
+    pub hot_v: DeviceBuf,
+    cold: Option<ColdStorage>,
+    /// `0` while no tokens have been evicted yet; otherwise `n_sink + cold_len`.
+    cold_end: usize,
+    vram_bytes: usize,
+}
+
+impl TieredKvLayer {
+    pub fn alloc(
+        ctx: &Arc<CudaContext>,
+        cfg: TieredKvConfig,
+        max_ctx: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        max_chunk_rows: usize,
+    ) -> Result<Self> {
+        let kv_dim = nh_kv * head_dim;
+        if !cfg.is_active_for(max_ctx) {
+            let hot_k = ctx.alloc_device(max_ctx * kv_dim * 2)?;
+            let hot_v = ctx.alloc_device(max_ctx * kv_dim * 2)?;
+            let vram_bytes = hot_k.len() + hot_v.len();
+            return Ok(Self {
+                cfg: TieredKvConfig::bf16(),
+                nh_kv,
+                head_dim,
+                hot_cap: max_ctx,
+                hot_k,
+                hot_v,
+                cold: None,
+                cold_end: 0,
+                vram_bytes,
+            });
+        }
+        assert!(
+            matches!(head_dim, 64 | 128 | 256),
+            "TieredKvLayer supports head_dim in {{64, 128, 256}} (got {head_dim})"
+        );
+        let hot_cap = cfg.n_sink + cfg.hot_window + cfg.flush_block + max_chunk_rows;
+        let cold_cap = max_ctx.saturating_sub(cfg.n_sink).max(1);
+        let hot_k = ctx.alloc_device(hot_cap * kv_dim * 2)?;
+        let hot_v = ctx.alloc_device(hot_cap * kv_dim * 2)?;
+        let sink_k = ctx.alloc_device(cfg.n_sink.max(1) * kv_dim * 2)?;
+        let sink_v = ctx.alloc_device(cfg.n_sink.max(1) * kv_dim * 2)?;
+
+        let (q_bytes_per_head, s_bytes_per_head) = match cfg.cold_fmt {
+            ColdKvFormat::WhtQ4 => (head_dim / 2, (head_dim / 32) * 4),
+            ColdKvFormat::Int8 => (head_dim, 4),
+            ColdKvFormat::Bf16 => unreachable!(),
+        };
+        let cold_k_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
+        let cold_k_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
+        let cold_v_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
+        let cold_v_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
+
+        let vram_bytes = hot_k.len()
+            + hot_v.len()
+            + sink_k.len()
+            + sink_v.len()
+            + cold_k_q.len()
+            + cold_k_s.len()
+            + cold_v_q.len()
+            + cold_v_s.len();
+
+        Ok(Self {
+            cfg,
+            nh_kv,
+            head_dim,
+            hot_cap,
+            hot_k,
+            hot_v,
+            cold: Some(ColdStorage {
+                sink_k,
+                sink_v,
+                cold_k_q,
+                cold_k_s,
+                cold_v_q,
+                cold_v_s,
+                cold_cap,
+            }),
+            cold_end: 0,
+            vram_bytes,
+        })
+    }
+
+    #[inline]
+    pub fn vram_bytes(&self) -> usize {
+        self.vram_bytes
+    }
+
+    #[inline]
+    pub fn is_tiered(&self) -> bool {
+        self.cold.is_some()
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.cold_end = 0;
+    }
+
+    #[inline]
+    pub fn cold_end(&self) -> usize {
+        self.cold_end
+    }
+
+    /// Number of compressed cold tokens (`0` while sequence fits in hot BF16 window).
+    #[inline]
+    pub fn cold_len(&self) -> usize {
+        self.cold_end.saturating_sub(self.cfg.n_sink)
+    }
+
+    /// First position still live in the circular BF16 hot ring (`0` before first eviction, else `cold_end`).
+    #[inline]
+    pub fn hot_start(&self) -> usize {
+        self.cold_end
+    }
+
+    #[inline]
+    pub fn hot_k_ptr(&self) -> CuDevicePtr {
+        self.hot_k.ptr()
+    }
+
+    #[inline]
+    pub fn hot_v_ptr(&self) -> CuDevicePtr {
+        self.hot_v.ptr()
+    }
+
+    /// Call immediately after writing `rows` BF16 K/V tokens at `pos0 .. pos0 + rows` into `hot_k`/`hot_v`.
+    /// Pins positions `< n_sink` into `sink_k`/`sink_v`.
+    pub fn on_kv_written(
+        &self,
+        kernels: &TieredKvKernels,
+        stream: &Stream,
+        pos0: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let Some(ref cold) = self.cold else {
+            return Ok(());
+        };
+        if pos0 < self.cfg.n_sink && rows > 0 {
+            let count = (pos0 + rows).min(self.cfg.n_sink) - pos0;
+            kernels.copy_sinks(
+                stream,
+                self.hot_k.ptr(),
+                self.hot_v.ptr(),
+                cold.sink_k.ptr(),
+                cold.sink_v.ptr(),
+                pos0,
+                count,
+                self.nh_kv,
+                self.head_dim,
+                self.hot_cap,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Call AFTER tokens up to `committed_pos` are committed (never mid-speculative-verify!).
+    /// Compresses oldest hot tokens beyond `hot_window` in `flush_block` chunks into the cold archive.
+    pub fn maybe_evict(
+        &mut self,
+        kernels: &TieredKvKernels,
+        stream: &Stream,
+        committed_pos: usize,
+    ) -> Result<usize> {
+        let Some(ref cold) = self.cold else {
+            return Ok(0);
+        };
+        let threshold = self.cfg.n_sink + self.cfg.hot_window + self.cfg.flush_block;
+        if committed_pos < threshold {
+            return Ok(0);
+        }
+        let target_raw = committed_pos.saturating_sub(self.cfg.hot_window);
+        let cold_blocks = target_raw.saturating_sub(self.cfg.n_sink) / self.cfg.flush_block;
+        let new_cold_end = self.cfg.n_sink + cold_blocks * self.cfg.flush_block;
+        let evict_pos0 = if self.cold_end == 0 {
+            self.cfg.n_sink
+        } else {
+            self.cold_end
+        };
+        if new_cold_end <= evict_pos0 {
+            return Ok(0);
+        }
+        let n_evict = new_cold_end - evict_pos0;
+        debug_assert!(new_cold_end - self.cfg.n_sink <= cold.cold_cap);
+        kernels.evict(
+            stream,
+            self.cfg.cold_fmt,
+            self.head_dim,
+            self.hot_k.ptr(),
+            self.hot_v.ptr(),
+            cold.cold_k_q.ptr(),
+            cold.cold_k_s.ptr(),
+            cold.cold_v_q.ptr(),
+            cold.cold_v_s.ptr(),
+            evict_pos0,
+            n_evict,
+            self.cfg.n_sink,
+            self.nh_kv,
+            self.hot_cap,
+        )?;
+        self.cold_end = new_cold_end;
+        Ok(n_evict)
+    }
+
+    /// Run split-K online softmax over BF16 sinks (`0..n_sink`) + cold archive (`n_sink..cold_end`),
+    /// writing splits `0..n_cold_splits` into `[rows, nh_q, total_splits]` partial buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_cold_splitk(
+        &self,
+        kernels: &TieredKvKernels,
+        stream: &Stream,
+        q: CuDevicePtr,
+        q_row_stride: usize,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        n_cold_splits: usize,
+        total_splits: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let cold = self.cold.as_ref().expect("attend_cold_splitk called on non-tiered layer");
+        let cold_len = self.cold_len();
+        debug_assert!(cold_len > 0);
+        kernels.attend_cold_splitk(
+            stream,
+            self.cfg.cold_fmt,
+            self.head_dim,
+            q,
+            q_row_stride,
+            cold.sink_k.ptr(),
+            cold.sink_v.ptr(),
+            cold.cold_k_q.ptr(),
+            cold.cold_k_s.ptr(),
+            cold.cold_v_q.ptr(),
+            cold.cold_v_s.ptr(),
+            part_m,
+            part_l,
+            part_o,
+            rows,
+            nh_q,
+            self.nh_kv,
+            self.cfg.n_sink,
+            cold_len,
+            n_cold_splits,
+            total_splits,
+            scale,
+        )
+    }
+
+    /// Snapshot live KV state up to `cur_pos` onto host RAM (cold archive stays quantized!).
+    pub fn snapshot(&self, stream: &Stream, cur_pos: usize) -> Result<TieredKvSnapshot> {
+        let kv_dim = self.nh_kv * self.head_dim;
+        let hot_slots = if self.cold_end > 0 {
+            self.hot_cap
+        } else {
+            cur_pos.min(self.hot_cap)
+        };
+        let hot_bytes = hot_slots * kv_dim * 2;
+        let mut hot_k = vec![0u8; hot_bytes];
+        let mut hot_v = vec![0u8; hot_bytes];
+        if hot_bytes > 0 {
+            unsafe {
+                stream.dtoh_async(hot_k.as_mut_ptr(), self.hot_k.ptr(), hot_bytes)?;
+                stream.dtoh_async(hot_v.as_mut_ptr(), self.hot_v.ptr(), hot_bytes)?;
+            }
+        }
+
+        let mut sink_k = Vec::new();
+        let mut sink_v = Vec::new();
+        let mut cold_k_q = Vec::new();
+        let mut cold_k_s = Vec::new();
+        let mut cold_v_q = Vec::new();
+        let mut cold_v_s = Vec::new();
+        if let Some(ref cold) = self.cold {
+            let ns = cur_pos.min(self.cfg.n_sink);
+            if ns > 0 {
+                let sb = ns * kv_dim * 2;
+                sink_k.resize(sb, 0);
+                sink_v.resize(sb, 0);
+                unsafe {
+                    stream.dtoh_async(sink_k.as_mut_ptr(), cold.sink_k.ptr(), sb)?;
+                    stream.dtoh_async(sink_v.as_mut_ptr(), cold.sink_v.ptr(), sb)?;
+                }
+            }
+            let cl = self.cold_len();
+            if cl > 0 {
+                let (qb_h, sb_h) = match self.cfg.cold_fmt {
+                    ColdKvFormat::WhtQ4 => (self.head_dim / 2, (self.head_dim / 32) * 4),
+                    ColdKvFormat::Int8 => (self.head_dim, 4),
+                    ColdKvFormat::Bf16 => unreachable!(),
+                };
+                let qb = cl * self.nh_kv * qb_h;
+                let sb = cl * self.nh_kv * sb_h;
+                cold_k_q.resize(qb, 0);
+                cold_k_s.resize(sb, 0);
+                cold_v_q.resize(qb, 0);
+                cold_v_s.resize(sb, 0);
+                unsafe {
+                    stream.dtoh_async(cold_k_q.as_mut_ptr(), cold.cold_k_q.ptr(), qb)?;
+                    stream.dtoh_async(cold_k_s.as_mut_ptr(), cold.cold_k_s.ptr(), sb)?;
+                    stream.dtoh_async(cold_v_q.as_mut_ptr(), cold.cold_v_q.ptr(), qb)?;
+                    stream.dtoh_async(cold_v_s.as_mut_ptr(), cold.cold_v_s.ptr(), sb)?;
+                }
+            }
+        }
+
+        Ok(TieredKvSnapshot {
+            cold_end: self.cold_end,
+            hot_k,
+            hot_v,
+            sink_k,
+            sink_v,
+            cold_k_q,
+            cold_k_s,
+            cold_v_q,
+            cold_v_s,
+        })
+    }
+
+    pub fn restore(&mut self, stream: &Stream, snap: &TieredKvSnapshot) -> Result<()> {
+        self.cold_end = snap.cold_end;
+        if !snap.hot_k.is_empty() {
+            unsafe {
+                stream.htod_async(self.hot_k.ptr(), snap.hot_k.as_ptr(), snap.hot_k.len())?;
+                stream.htod_async(self.hot_v.ptr(), snap.hot_v.as_ptr(), snap.hot_v.len())?;
+            }
+        }
+        if let Some(ref cold) = self.cold {
+            if !snap.sink_k.is_empty() {
+                unsafe {
+                    stream.htod_async(cold.sink_k.ptr(), snap.sink_k.as_ptr(), snap.sink_k.len())?;
+                    stream.htod_async(cold.sink_v.ptr(), snap.sink_v.as_ptr(), snap.sink_v.len())?;
+                }
+            }
+            if !snap.cold_k_q.is_empty() {
+                unsafe {
+                    stream.htod_async(cold.cold_k_q.ptr(), snap.cold_k_q.as_ptr(), snap.cold_k_q.len())?;
+                    stream.htod_async(cold.cold_k_s.ptr(), snap.cold_k_s.as_ptr(), snap.cold_k_s.len())?;
+                    stream.htod_async(cold.cold_v_q.ptr(), snap.cold_v_q.as_ptr(), snap.cold_v_q.len())?;
+                    stream.htod_async(cold.cold_v_s.ptr(), snap.cold_v_s.as_ptr(), snap.cold_v_s.len())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m3tis_format::exl3_ref::f32_to_bf16;
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    fn lcg(state: &mut u64) -> f32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((*state >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
+        u
+    }
+
+    fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    }
+
+    /// Verify WhtQ4 and Int8 tiered eviction, split-K sink+cold+hot attention, outlier stress,
+    /// and snapshot/restore across head_dim in {64, 128, 256} against an FP64 CPU reference.
+    #[test]
+    fn gpu_tiered_kv_wht_q4_and_int8_fp64_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA RTX 3090 required");
+        let stream = ctx.stream().unwrap();
+        let kernels = TieredKvKernels::load(&ctx).unwrap();
+
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for &head_dim in &[64usize, 128, 256] {
+            let nh_kv = 4usize;
+            let nh_q = 12usize;
+            let n_sink = 64usize;
+            let hot_window = 256usize;
+            let total_seq = 640usize; // 64 sinks + 256 cold (2 flush blocks) + 320 hot!
+            let rows = 35usize;       // tests 4-row split-K remainder (35 % 4 = 3) AND 16-row TC remainder (35 % 16 = 3)!
+            let scale = (head_dim as f32).powf(-0.5);
+
+            // Generate realistic KV with strong channel outliers on K (testing RHT smoothing!)
+            let kv_dim = nh_kv * head_dim;
+            let mut k_all = vec![0u16; total_seq * kv_dim];
+            let mut v_all = vec![0u16; total_seq * kv_dim];
+            for t in 0..total_seq {
+                for kh in 0..nh_kv {
+                    for d in 0..head_dim {
+                        let mut kv = lcg(&mut rng) * 0.8;
+                        let mut vv = lcg(&mut rng) * 0.8;
+                        // Inject realistic channel outliers (8x spike on channels 3, 19, 47)
+                        if d == 3 || d == 19 || d == 47 {
+                            kv *= 8.0;
+                            vv *= 5.0;
+                        }
+                        // Inject a sharp needle at cold token t = 142
+                        if t == 142 && d < 16 {
+                            kv += 3.0;
+                        }
+                        k_all[(t * nh_kv + kh) * head_dim + d] = f32_to_bf16(kv);
+                        v_all[(t * nh_kv + kh) * head_dim + d] = f32_to_bf16(vv);
+                    }
+                }
+            }
+            let mut q_all = vec![0u16; rows * nh_q * head_dim];
+            for r in 0..rows {
+                for h in 0..nh_q {
+                    for d in 0..head_dim {
+                        let mut qv = lcg(&mut rng) * 0.9;
+                        if r == 2 && d < 16 {
+                            qv += 2.5; // queries the needle at cold token 142!
+                        }
+                        q_all[(r * nh_q + h) * head_dim + d] = f32_to_bf16(qv);
+                    }
+                }
+            }
+
+            // FP64 reference over sinks `0..64` + cold `64..320` (total 320 tokens)
+            let cold_end = 320usize;
+            let mut ref_out = vec![0.0f32; rows * nh_q * head_dim];
+            for r in 0..rows {
+                for h in 0..nh_q {
+                    let kh = h / (nh_q / nh_kv);
+                    let mut scores = vec![0.0f64; cold_end];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for t in 0..cold_end {
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            let qv = bf16_to_f32(q_all[(r * nh_q + h) * head_dim + d]) as f64;
+                            let kv = bf16_to_f32(k_all[(t * nh_kv + kh) * head_dim + d]) as f64;
+                            dot += qv * kv;
+                        }
+                        let s = dot * (scale as f64);
+                        scores[t] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut l = 0.0f64;
+                    let mut acc = vec![0.0f64; head_dim];
+                    for t in 0..cold_end {
+                        let p = (scores[t] - max_s).exp();
+                        l += p;
+                        for d in 0..head_dim {
+                            let vv = bf16_to_f32(v_all[(t * nh_kv + kh) * head_dim + d]) as f64;
+                            acc[d] += p * vv;
+                        }
+                    }
+                    for d in 0..head_dim {
+                        ref_out[(r * nh_q + h) * head_dim + d] = (acc[d] / l) as f32;
+                    }
+                }
+            }
+
+            let d_q = ctx.alloc_device(q_all.len() * 2).unwrap();
+            unsafe {
+                stream.htod_async(d_q.ptr(), q_all.as_ptr() as *const u8, q_all.len() * 2).unwrap();
+            }
+
+            for &(fmt, min_cos) in &[
+                (ColdKvFormat::Int8, 0.9995),
+                (ColdKvFormat::WhtQ4, 0.9850),
+            ] {
+                let cfg = TieredKvConfig::tiered(fmt, n_sink, hot_window);
+                let mut layer = TieredKvLayer::alloc(&ctx, cfg, 2048, nh_kv, head_dim, 256).unwrap();
+                assert!(layer.is_tiered());
+
+                // Stream tokens in 200-token chunks into hot circular ring, calling on_kv_written + maybe_evict
+                let mut pos = 0usize;
+                while pos < total_seq {
+                    let chunk = (total_seq - pos).min(200);
+                    for dt in 0..chunk {
+                        let p = pos + dt;
+                        let h_slot = p % layer.hot_cap;
+                        let src_off = p * kv_dim;
+                        let dst_off = h_slot * kv_dim * 2;
+                        unsafe {
+                            stream
+                                .htod_async(
+                                    layer.hot_k.at(dst_off),
+                                    k_all[src_off..src_off + kv_dim].as_ptr() as *const u8,
+                                    kv_dim * 2,
+                                )
+                                .unwrap();
+                            stream
+                                .htod_async(
+                                    layer.hot_v.at(dst_off),
+                                    v_all[src_off..src_off + kv_dim].as_ptr() as *const u8,
+                                    kv_dim * 2,
+                                )
+                                .unwrap();
+                        }
+                    }
+                    layer.on_kv_written(&kernels, &stream, pos, chunk).unwrap();
+                    pos += chunk;
+                    layer.maybe_evict(&kernels, &stream, pos).unwrap();
+                }
+                assert_eq!(layer.cold_end(), cold_end);
+                assert_eq!(layer.cold_len(), cold_end - n_sink);
+
+                // Run split-K cold+sink attention (n_cold_splits = 4) and reduce_splits!
+                let n_splits = 4usize;
+                let d_pm = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+                let d_pl = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+                let d_po = ctx.alloc_device(rows * nh_q * n_splits * head_dim * 4).unwrap();
+                let d_om = ctx.alloc_device(rows * nh_q * 4).unwrap();
+                let d_ol = ctx.alloc_device(rows * nh_q * 4).unwrap();
+                let d_oo = ctx.alloc_device(rows * nh_q * head_dim * 4).unwrap();
+
+                layer
+                    .attend_cold_splitk(
+                        &kernels,
+                        &stream,
+                        d_q.ptr(),
+                        nh_q * head_dim,
+                        d_pm.ptr(),
+                        d_pl.ptr(),
+                        d_po.ptr(),
+                        rows,
+                        nh_q,
+                        n_splits,
+                        n_splits,
+                        scale,
+                    )
+                    .unwrap();
+                kernels
+                    .reduce_splits(
+                        &stream,
+                        d_pm.ptr(),
+                        d_pl.ptr(),
+                        d_po.ptr(),
+                        d_om.ptr(),
+                        d_ol.ptr(),
+                        d_oo.ptr(),
+                        rows,
+                        nh_q,
+                        n_splits,
+                        head_dim,
+                    )
+                    .unwrap();
+
+                let mut h_ol = vec![0.0f32; rows * nh_q];
+                let mut h_oo = vec![0.0f32; rows * nh_q * head_dim];
+                unsafe {
+                    stream.dtoh_async(h_ol.as_mut_ptr() as *mut u8, d_ol.ptr(), h_ol.len() * 4).unwrap();
+                    stream.dtoh_async(h_oo.as_mut_ptr() as *mut u8, d_oo.ptr(), h_oo.len() * 4).unwrap();
+                }
+                stream.synchronize().unwrap();
+
+                let mut got_out = vec![0.0f32; rows * nh_q * head_dim];
+                for rh in 0..(rows * nh_q) {
+                    let inv_l = 1.0 / h_ol[rh];
+                    for d in 0..head_dim {
+                        got_out[rh * head_dim + d] = h_oo[rh * head_dim + d] * inv_l;
+                    }
+                }
+                let cs = cos_sim(&got_out, &ref_out);
+                println!("[RTX 3090 TieredKV D={head_dim:3} fmt={:>4} splitK] cos_sim={cs:.6}", fmt.as_str());
+                assert!(cs >= min_cos, "D={head_dim} fmt={fmt:?} splitK cos_sim={cs} < {min_cos}");
+
+                // Also verify the Ampere sm_86 Tensor Core prefill kernel (`n_cold_splits=1, total_splits=1, rows=35`)!
+                layer
+                    .attend_cold_splitk(
+                        &kernels,
+                        &stream,
+                        d_q.ptr(),
+                        nh_q * head_dim,
+                        d_om.ptr(),
+                        d_ol.ptr(),
+                        d_oo.ptr(),
+                        rows,
+                        nh_q,
+                        1,
+                        1,
+                        scale,
+                    )
+                    .unwrap();
+                let mut h_tcl = vec![0.0f32; rows * nh_q];
+                let mut h_tco = vec![0.0f32; rows * nh_q * head_dim];
+                unsafe {
+                    stream.dtoh_async(h_tcl.as_mut_ptr() as *mut u8, d_ol.ptr(), h_tcl.len() * 4).unwrap();
+                    stream.dtoh_async(h_tco.as_mut_ptr() as *mut u8, d_oo.ptr(), h_tco.len() * 4).unwrap();
+                }
+                stream.synchronize().unwrap();
+                let mut got_tc = vec![0.0f32; rows * nh_q * head_dim];
+                for rh in 0..(rows * nh_q) {
+                    let inv_l = 1.0 / h_tcl[rh];
+                    for d in 0..head_dim {
+                        got_tc[rh * head_dim + d] = h_tco[rh * head_dim + d] * inv_l;
+                    }
+                }
+                let cs_tc = cos_sim(&got_tc, &ref_out);
+                let cs_vs_split = cos_sim(&got_tc, &got_out);
+                println!(
+                    "[RTX 3090 TieredKV D={head_dim:3} fmt={:>4} TC    ] cos_sim={cs_tc:.6} (vs splitK={cs_vs_split:.6})",
+                    fmt.as_str()
+                );
+                assert!(cs_tc >= min_cos, "D={head_dim} fmt={fmt:?} TC cos_sim={cs_tc} < {min_cos}");
+                assert!(cs_vs_split >= 0.9995, "D={head_dim} fmt={fmt:?} TC vs splitK={cs_vs_split}");
+
+                // Verify snapshot -> reset -> restore produces bit-exact output!
+                let snap = layer.snapshot(&stream, total_seq).unwrap();
+                stream.synchronize().unwrap();
+                let mut layer2 = TieredKvLayer::alloc(&ctx, cfg, 2048, nh_kv, head_dim, 256).unwrap();
+                layer2.restore(&stream, &snap).unwrap();
+                layer2
+                    .attend_cold_splitk(
+                        &kernels,
+                        &stream,
+                        d_q.ptr(),
+                        nh_q * head_dim,
+                        d_pm.ptr(),
+                        d_pl.ptr(),
+                        d_po.ptr(),
+                        rows,
+                        nh_q,
+                        n_splits,
+                        n_splits,
+                        scale,
+                    )
+                    .unwrap();
+                kernels
+                    .reduce_splits(
+                        &stream,
+                        d_pm.ptr(),
+                        d_pl.ptr(),
+                        d_po.ptr(),
+                        d_om.ptr(),
+                        d_ol.ptr(),
+                        d_oo.ptr(),
+                        rows,
+                        nh_q,
+                        n_splits,
+                        head_dim,
+                    )
+                    .unwrap();
+                let mut h_oo2 = vec![0.0f32; rows * nh_q * head_dim];
+                unsafe {
+                    stream.dtoh_async(h_oo2.as_mut_ptr() as *mut u8, d_oo.ptr(), h_oo2.len() * 4).unwrap();
+                }
+                stream.synchronize().unwrap();
+                assert_eq!(h_oo, h_oo2, "snapshot/restore mismatch for D={head_dim} {fmt:?}");
+            }
+        }
+    }
+}

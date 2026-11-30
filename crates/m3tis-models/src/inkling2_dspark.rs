@@ -17,6 +17,7 @@ use std::sync::Arc;
 use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
+use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
 use m3tis_format::json::{JsonVal, parse_json};
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -174,7 +175,6 @@ impl DraftLinear {
 
 struct DraftLayer {
     is_local: bool,
-    kv_cap: usize,
     dflare_norm: DeviceBuf,
     input_layernorm: DeviceBuf,
     post_attention_layernorm: DeviceBuf,
@@ -186,8 +186,7 @@ struct DraftLayer {
     o_proj: DraftLinear,
     gate_up_proj: DraftLinear,
     down_proj: DraftLinear,
-    k_cache: DeviceBuf,
-    v_cache: DeviceBuf,
+    kv: TieredKvLayer,
 }
 
 impl DraftLayer {
@@ -206,19 +205,19 @@ impl DraftLayer {
     }
 
     fn kv_vram_bytes(&self) -> usize {
-        self.k_cache.len() + self.v_cache.len()
+        self.kv.vram_bytes()
     }
 }
 
 pub struct DraftKvSnapshot {
-    pub k_layers: Vec<Vec<u8>>,
-    pub v_layers: Vec<Vec<u8>>,
+    pub kv_layers: Vec<TieredKvSnapshot>,
     pub f_rnn: Vec<u8>,
 }
 
 pub struct Inkling2DSparkDrafter {
     pub cfg: Inkling2DSparkConfig,
     pub dspark: Inkling2DSparkKernels,
+    pub tkv: TieredKvKernels,
     fuse_alpha: DeviceBuf, // [4, 4] F32
     _mask_embed: DeviceBuf, // [D] BF16 (prefilled into block_x[1..block_size])
     norm_w: DeviceBuf,     // [D] BF16
@@ -312,10 +311,12 @@ impl Inkling2DSparkDrafter {
         max_ctx_rows: usize,
         pack_drafter_q4: bool,
         pack_head_q4: bool,
+        tiered_kv: TieredKvConfig,
     ) -> Result<Self, Box<dyn Error>> {
         let mtp_path = ckpt_dir.join("mtp.safetensors");
         let idx = SafetensorsIndex::open_file(&mtp_path)?;
         let dspark = Inkling2DSparkKernels::load(ctx)?;
+        let tkv = TieredKvKernels::load(ctx)?;
 
         let d = cfg.hidden;
         let q_dim = cfg.nh_q * cfg.head_dim;
@@ -373,7 +374,6 @@ impl Inkling2DSparkDrafter {
         for i in 0..cfg.num_layers {
             let pfx = format!("layers.{i}");
             let is_local = cfg.is_local[i];
-            let kv_cap = if is_local { swa_kv_cap } else { max_ctx };
 
             let dflare_norm = upload_raw(ctx, stream, &idx, &format!("{pfx}.dflare_norm.weight"))?;
             let input_layernorm = upload_raw(ctx, stream, &idx, &format!("{pfx}.input_layernorm.weight"))?;
@@ -410,12 +410,28 @@ impl Inkling2DSparkDrafter {
             )?;
             let down_proj = load_stacked_linear(&[format!("{pfx}.mlp.down_proj.weight")], d, cfg.inter)?;
 
-            let k_cache = ctx.alloc_device(kv_cap * kv_dim * 2)?;
-            let v_cache = ctx.alloc_device(kv_cap * kv_dim * 2)?;
+            let kv = if is_local {
+                TieredKvLayer::alloc(
+                    ctx,
+                    TieredKvConfig::bf16(),
+                    swa_kv_cap,
+                    cfg.nh_kv,
+                    cfg.head_dim,
+                    max_ctx_rows,
+                )?
+            } else {
+                TieredKvLayer::alloc(
+                    ctx,
+                    tiered_kv,
+                    max_ctx,
+                    cfg.nh_kv,
+                    cfg.head_dim,
+                    max_ctx_rows.max(cfg.block_size),
+                )?
+            };
 
             layers.push(DraftLayer {
                 is_local,
-                kv_cap,
                 dflare_norm,
                 input_layernorm,
                 post_attention_layernorm,
@@ -427,8 +443,7 @@ impl Inkling2DSparkDrafter {
                 o_proj,
                 gate_up_proj,
                 down_proj,
-                k_cache,
-                v_cache,
+                kv,
             });
         }
 
@@ -621,6 +636,7 @@ impl Inkling2DSparkDrafter {
         Ok(Self {
             cfg,
             dspark,
+            tkv,
             fuse_alpha,
             _mask_embed: mask_embed,
             norm_w,
@@ -677,11 +693,17 @@ impl Inkling2DSparkDrafter {
         self.layers.iter().map(|l| l.kv_vram_bytes()).sum()
     }
 
+    pub fn reset(&mut self) {
+        for layer in &mut self.layers {
+            layer.kv.reset();
+        }
+    }
+
     /// Project & store committed target hidden-state taps `[rows, 4, D]` at positions `pos0..pos0+rows-1`
     /// into all 3 draft layers' KV caches, and optionally update `f_rnn` from the last row (`rows - 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_context(
-        &self,
+        &mut self,
         stream: &Stream,
         lin: &LinearKernels,
         rows: usize,
@@ -696,7 +718,7 @@ impl Inkling2DSparkDrafter {
         let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
         let n_taps = self.cfg.target_layer_ids.len();
 
-        for (i, layer) in self.layers.iter().enumerate() {
+        for (i, layer) in self.layers.iter_mut().enumerate() {
             self.dspark.mix_rmsnorm(
                 stream,
                 self.taps_buf.ptr(),
@@ -722,15 +744,17 @@ impl Inkling2DSparkDrafter {
                 stream,
                 self.ctx_kv.ptr(),
                 layer.k_norm_ctx.ptr(),
-                layer.k_cache.ptr(),
-                layer.v_cache.ptr(),
+                layer.kv.hot_k_ptr(),
+                layer.kv.hot_v_ptr(),
                 rows,
                 self.cfg.nh_kv,
                 pos0,
-                layer.kv_cap,
+                layer.kv.hot_cap,
                 self.cfg.rope_theta,
                 self.cfg.rms_eps,
             )?;
+            layer.kv.on_kv_written(&self.tkv, stream, pos0, rows)?;
+            layer.kv.maybe_evict(&self.tkv, stream, pos0 + rows)?;
         }
 
         if update_f_rnn {
@@ -855,13 +879,13 @@ impl Inkling2DSparkDrafter {
             self.dspark.block_kv_store(
                 stream,
                 self.qkv_buf.ptr(),
-                layer.k_cache.ptr(),
-                layer.v_cache.ptr(),
+                layer.kv.hot_k_ptr(),
+                layer.kv.hot_v_ptr(),
                 bs,
                 self.cfg.nh_q,
                 self.cfg.nh_kv,
                 pos0,
-                layer.kv_cap,
+                layer.kv.hot_cap,
             )?;
 
             let window = if layer.is_local {
@@ -869,48 +893,101 @@ impl Inkling2DSparkDrafter {
             } else {
                 0
             };
-            let kv_len = if window > 0 {
-                (pos0 + bs).min(window)
-            } else {
-                pos0 + bs
-            };
-            if kv_len > 512 {
-                let n_splits = ((kv_len + 255) / 256).clamp(2, 16);
-                self.dspark.block_attn_splitk(
+            if !layer.is_local && layer.kv.cold_len() > 0 {
+                let hot_start = layer.kv.hot_start();
+                let hot_len = (pos0 + bs).saturating_sub(hot_start);
+                let n_hot_splits = ((hot_len + 511) / 512).clamp(1, 4);
+                let n_cold_splits = (16 - n_hot_splits).min(((layer.kv.cold_len() + 255) / 256).max(1));
+                let total_splits = n_cold_splits + n_hot_splits;
+                layer.kv.attend_cold_splitk(
+                    &self.tkv,
                     stream,
                     self.qkv_buf.ptr(),
                     qkv_dim,
-                    layer.k_cache.ptr(),
-                    layer.v_cache.ptr(),
+                    self.sk_m.ptr(),
+                    self.sk_l.ptr(),
+                    self.sk_o.ptr(),
+                    bs,
+                    self.cfg.nh_q,
+                    n_cold_splits,
+                    total_splits,
+                    attn_scale,
+                )?;
+                self.dspark.block_attn_splitk_part(
+                    stream,
+                    self.qkv_buf.ptr(),
+                    qkv_dim,
+                    layer.kv.hot_k_ptr(),
+                    layer.kv.hot_v_ptr(),
+                    self.sk_m.ptr(),
+                    self.sk_l.ptr(),
+                    self.sk_o.ptr(),
+                    bs,
+                    self.cfg.nh_q,
+                    self.cfg.nh_kv,
+                    pos0,
+                    layer.kv.hot_cap,
+                    0,
+                    n_hot_splits,
+                    attn_scale,
+                    hot_start,
+                    n_cold_splits,
+                    total_splits,
+                )?;
+                self.dspark.block_attn_splitk_reduce(
+                    stream,
                     self.sk_m.ptr(),
                     self.sk_l.ptr(),
                     self.sk_o.ptr(),
                     self.attn_out.ptr(),
                     bs,
                     self.cfg.nh_q,
-                    self.cfg.nh_kv,
-                    pos0,
-                    layer.kv_cap,
-                    window,
-                    n_splits,
-                    attn_scale,
+                    total_splits,
                 )?;
             } else {
-                self.dspark.block_attn(
-                    stream,
-                    self.qkv_buf.ptr(),
-                    qkv_dim,
-                    layer.k_cache.ptr(),
-                    layer.v_cache.ptr(),
-                    self.attn_out.ptr(),
-                    bs,
-                    self.cfg.nh_q,
-                    self.cfg.nh_kv,
-                    pos0,
-                    layer.kv_cap,
-                    window,
-                    attn_scale,
-                )?;
+                let kv_len = if window > 0 {
+                    (pos0 + bs).min(window)
+                } else {
+                    pos0 + bs
+                };
+                if kv_len > 512 {
+                    let n_splits = ((kv_len + 255) / 256).clamp(2, 16);
+                    self.dspark.block_attn_splitk(
+                        stream,
+                        self.qkv_buf.ptr(),
+                        qkv_dim,
+                        layer.kv.hot_k_ptr(),
+                        layer.kv.hot_v_ptr(),
+                        self.sk_m.ptr(),
+                        self.sk_l.ptr(),
+                        self.sk_o.ptr(),
+                        self.attn_out.ptr(),
+                        bs,
+                        self.cfg.nh_q,
+                        self.cfg.nh_kv,
+                        pos0,
+                        layer.kv.hot_cap,
+                        window,
+                        n_splits,
+                        attn_scale,
+                    )?;
+                } else {
+                    self.dspark.block_attn(
+                        stream,
+                        self.qkv_buf.ptr(),
+                        qkv_dim,
+                        layer.kv.hot_k_ptr(),
+                        layer.kv.hot_v_ptr(),
+                        self.attn_out.ptr(),
+                        bs,
+                        self.cfg.nh_q,
+                        self.cfg.nh_kv,
+                        pos0,
+                        layer.kv.hot_cap,
+                        window,
+                        attn_scale,
+                    )?;
+                }
             }
 
             layer.o_proj.forward(
@@ -1154,48 +1231,20 @@ impl Inkling2DSparkDrafter {
     }
 
     pub fn snapshot_kv(&self, stream: &Stream, cur_pos: usize) -> Result<DraftKvSnapshot, Box<dyn Error>> {
-        let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
-        let mut k_layers = Vec::with_capacity(self.layers.len());
-        let mut v_layers = Vec::with_capacity(self.layers.len());
+        let mut kv_layers = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
-            let n_slots = if layer.is_local {
-                cur_pos.min(layer.kv_cap)
-            } else {
-                cur_pos
-            };
-            let bytes = n_slots * kv_dim * 2;
-            let mut kb = vec![0u8; bytes];
-            let mut vb = vec![0u8; bytes];
-            if bytes > 0 {
-                unsafe {
-                    stream.dtoh_async(kb.as_mut_ptr(), layer.k_cache.ptr(), bytes)?;
-                    stream.dtoh_async(vb.as_mut_ptr(), layer.v_cache.ptr(), bytes)?;
-                }
-            }
-            k_layers.push(kb);
-            v_layers.push(vb);
+            kv_layers.push(layer.kv.snapshot(stream, cur_pos)?);
         }
         let mut f_rnn = vec![0u8; self.f_rnn.len()];
         unsafe {
             stream.dtoh_async(f_rnn.as_mut_ptr(), self.f_rnn.ptr(), f_rnn.len())?;
         }
-        Ok(DraftKvSnapshot {
-            k_layers,
-            v_layers,
-            f_rnn,
-        })
+        Ok(DraftKvSnapshot { kv_layers, f_rnn })
     }
 
-    pub fn restore_kv(&self, stream: &Stream, snap: &DraftKvSnapshot) -> Result<(), Box<dyn Error>> {
-        for (i, layer) in self.layers.iter().enumerate() {
-            let kb = &snap.k_layers[i];
-            let vb = &snap.v_layers[i];
-            if !kb.is_empty() {
-                unsafe {
-                    stream.htod_async(layer.k_cache.ptr(), kb.as_ptr(), kb.len())?;
-                    stream.htod_async(layer.v_cache.ptr(), vb.as_ptr(), vb.len())?;
-                }
-            }
+    pub fn restore_kv(&mut self, stream: &Stream, snap: &DraftKvSnapshot) -> Result<(), Box<dyn Error>> {
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            layer.kv.restore(stream, &snap.kv_layers[i])?;
         }
         unsafe {
             stream.htod_async(self.f_rnn.ptr(), snap.f_rnn.as_ptr(), snap.f_rnn.len())?;

@@ -536,7 +536,11 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_attn_rel_sink(
     int32_t kv_cap,
     int32_t window_size, // 1024 for local SWA, <= 0 for full global attention
     int32_t rel_extent,  // 1024
-    float scale          // 1 / sqrt(128)
+    float scale,         // 1 / sqrt(128)
+    int32_t kv_start_override,        // 0 normally; hot_start when tiered cold KV active
+    const float* __restrict__ init_m, // nullptr normally; [rows, nh_q] from cold+sink prefill
+    const float* __restrict__ init_l, // nullptr normally; [rows, nh_q]
+    const float* __restrict__ init_o  // nullptr normally; [rows, nh_q, 128]
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -567,6 +571,23 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_attn_rel_sink(
             sh_r[warp][lane] = __bfloat162float(rh[lane]);
         }
         m_val = __bfloat162float(sinks[(size_t)t * (size_t)nh_q + (size_t)h]);
+        if (init_m != nullptr && init_l != nullptr && init_o != nullptr) {
+            const size_t rh = (size_t)t * (size_t)nh_q + (size_t)h;
+            const float cm = init_m[rh];
+            const float cl = init_l[rh];
+            if (cl > 0.0f) {
+                const float m_new = fmaxf(m_val, cm);
+                const float ws = expf(m_val - m_new);
+                const float wc = expf(cm - m_new);
+                m_val = m_new;
+                l_val = ws + wc * cl;
+                const float* co = init_o + rh * 128;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc[i] = wc * co[lane * 4 + i];
+                }
+            }
+        }
     } else if (lane < 16) {
         sh_r[warp][lane] = 0.0f;
     }
@@ -576,7 +597,7 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_attn_rel_sink(
     const int r0_pos = pos0 + blockIdx.x * 8;
     const int r_last = min(rows - 1, (int)(blockIdx.x * 8 + 7));
     const int r_last_pos = pos0 + r_last;
-    const int kv_start = (window_size > 0) ? max(0, r0_pos - window_size + 1) : 0;
+    const int kv_start = max(kv_start_override, (window_size > 0) ? max(0, r0_pos - window_size + 1) : 0);
     const int kv_end = r_last_pos + 1;
 
     const size_t kv_stride = (size_t)nh_kv * 128;
@@ -683,7 +704,10 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_attn_splitk_part(
     int32_t window_size,
     int32_t rel_extent,
     int32_t n_splits,
-    float scale
+    float scale,
+    int32_t kv_start_override,
+    int32_t split_offset,
+    int32_t total_splits
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
@@ -693,14 +717,14 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_attn_splitk_part(
     const int h_kv = h / (nh_q / nh_kv);
     const int q_pos = pos0 + t;
 
-    const int kv_start = (window_size > 0) ? max(0, q_pos - window_size + 1) : 0;
+    const int kv_start = max(kv_start_override, (window_size > 0) ? max(0, q_pos - window_size + 1) : 0);
     const int kv_end = q_pos + 1;
     const int kv_len = kv_end - kv_start;
     const int chunk = (kv_len + n_splits - 1) / n_splits;
     const int s_beg = kv_start + sp * chunk;
     const int s_end = min(kv_end, s_beg + chunk);
 
-    const size_t p_idx = ((size_t)t * (size_t)nh_q + (size_t)h) * (size_t)n_splits + (size_t)sp;
+    const size_t p_idx = ((size_t)t * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)(split_offset + sp);
     if (s_beg >= s_end) {
         if (lane == 0) {
             part_m[p_idx] = -1e30f;

@@ -373,6 +373,34 @@ impl Inkling2OpsKernels {
     pub fn attn_rel_sink(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        r_in: CuDevicePtr,
+        gate: CuDevicePtr,
+        sinks: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rel_proj_t: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize, // 0 for global
+        rel_extent: usize,
+        scale: f32,
+    ) -> Result<()> {
+        self.attn_rel_sink_with_init(
+            stream, q, r_in, gate, sinks, k_cache, v_cache, rel_proj_t, out,
+            rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, scale,
+            0, 0, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_with_init(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut r_in: CuDevicePtr,
         mut gate: CuDevicePtr,
@@ -386,9 +414,13 @@ impl Inkling2OpsKernels {
         nh_kv: usize,
         pos0: usize,
         kv_cap: usize,
-        window_size: usize, // 0 for global
+        window_size: usize,
         rel_extent: usize,
         mut scale: f32,
+        kv_start_override: usize,
+        mut init_m: CuDevicePtr,
+        mut init_l: CuDevicePtr,
+        mut init_o: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -400,7 +432,8 @@ impl Inkling2OpsKernels {
         let mut cap_i = kv_cap as i32;
         let mut win_i = window_size as i32;
         let mut rel_i = rel_extent as i32;
-        let mut args: [*mut c_void; 16] = [
+        let mut kso_i = kv_start_override as i32;
+        let mut args: [*mut c_void; 20] = [
             &mut q as *mut _ as *mut c_void,
             &mut r_in as *mut _ as *mut c_void,
             &mut gate as *mut _ as *mut c_void,
@@ -417,6 +450,10 @@ impl Inkling2OpsKernels {
             &mut win_i as *mut _ as *mut c_void,
             &mut rel_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
+            &mut kso_i as *mut _ as *mut c_void,
+            &mut init_m as *mut _ as *mut c_void,
+            &mut init_l as *mut _ as *mut c_void,
+            &mut init_o as *mut _ as *mut c_void,
         ];
         let gx = ((rows + 7) / 8) as u32;
         unsafe {
@@ -429,17 +466,47 @@ impl Inkling2OpsKernels {
     pub fn attn_rel_sink_splitk(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        r_in: CuDevicePtr,
+        gate: CuDevicePtr,
+        sinks: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rel_proj_t: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        n_splits: usize,
+        scale: f32,
+    ) -> Result<()> {
+        self.attn_rel_sink_splitk_part(
+            stream, q, r_in, k_cache, v_cache, rel_proj_t, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, n_splits, scale,
+            0, 0, n_splits,
+        )?;
+        self.attn_rel_sink_splitk_reduce(stream, part_m, part_l, part_o, gate, sinks, out, rows, nh_q, n_splits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_splitk_part(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut r_in: CuDevicePtr,
-        mut gate: CuDevicePtr,
-        mut sinks: CuDevicePtr,
         mut k_cache: CuDevicePtr,
         mut v_cache: CuDevicePtr,
         mut rel_proj_t: CuDevicePtr,
         mut part_m: CuDevicePtr,
         mut part_l: CuDevicePtr,
         mut part_o: CuDevicePtr,
-        mut out: CuDevicePtr,
         rows: usize,
         nh_q: usize,
         nh_kv: usize,
@@ -449,8 +516,11 @@ impl Inkling2OpsKernels {
         rel_extent: usize,
         n_splits: usize,
         mut scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
     ) -> Result<()> {
-        if rows == 0 {
+        if rows == 0 || n_splits == 0 {
             return Ok(());
         }
         let mut r_i = rows as i32;
@@ -461,7 +531,10 @@ impl Inkling2OpsKernels {
         let mut win_i = window_size as i32;
         let mut rel_i = rel_extent as i32;
         let mut ns_i = n_splits as i32;
-        let mut args1: [*mut c_void; 17] = [
+        let mut kso_i = kv_start_override as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args1: [*mut c_void; 20] = [
             &mut q as *mut _ as *mut c_void,
             &mut r_in as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -479,6 +552,9 @@ impl Inkling2OpsKernels {
             &mut rel_i as *mut _ as *mut c_void,
             &mut ns_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
+            &mut kso_i as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attn_splitk_part.launch(
@@ -487,8 +563,30 @@ impl Inkling2OpsKernels {
                 0,
                 stream,
                 &mut args1,
-            )?;
+            )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_splitk_reduce(
+        &self,
+        stream: &Stream,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut gate: CuDevicePtr,
+        mut sinks: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut hq_i = nh_q as i32;
+        let mut ns_i = total_splits as i32;
         let mut args2: [*mut c_void; 9] = [
             &mut part_m as *mut _ as *mut c_void,
             &mut part_l as *mut _ as *mut c_void,

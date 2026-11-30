@@ -601,7 +601,10 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     int32_t splits,
     int32_t pos0,
     int32_t max_seq,
-    float scale
+    float scale,
+    int32_t kv_start_override,
+    int32_t split_offset,
+    int32_t total_splits
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -610,11 +613,12 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     if (r >= rows || h >= nh_q || sp >= splits) return;
 
     const int kv_len = pos0 + r + 1;
-    const int chunk = (kv_len + splits - 1) / splits;
-    const int t0 = sp * chunk;
+    const int span = kv_len - kv_start_override;
+    const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
+    const int t0 = kv_start_override + sp * chunk;
     const int t1 = (t0 + chunk < kv_len) ? (t0 + chunk) : kv_len;
 
-    const size_t slot = ((size_t)r * nh_q + h) * splits + sp;
+    const size_t slot = ((size_t)r * nh_q + h) * total_splits + (split_offset + sp);
     const int d0 = lane * 8;
     if (t0 >= t1) {
         if (lane == 0) {
@@ -694,7 +698,10 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     int32_t splits,
     int32_t pos0,
     int32_t max_seq,
-    float scale
+    float scale,
+    int32_t kv_start_override,
+    int32_t split_offset,
+    int32_t total_splits
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -704,8 +711,9 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
 
     const int nr = (rows - r0 < 4) ? (rows - r0) : 4;
     const int kv_max = pos0 + r0 + nr;
-    const int chunk = (kv_max + splits - 1) / splits;
-    const int t0 = sp * chunk;
+    const int span = kv_max - kv_start_override;
+    const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
+    const int t0 = kv_start_override + sp * chunk;
     const int t1 = (t0 + chunk < kv_max) ? (t0 + chunk) : kv_max;
     const int d0 = lane * 8;
 
@@ -783,7 +791,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         if (j >= nr) break;
-        const size_t slot = ((size_t)(r0 + j) * nh_q + h) * splits + sp;
+        const size_t slot = ((size_t)(r0 + j) * nh_q + h) * total_splits + (split_offset + sp);
         if (lane == 0) {
             part_m[slot] = m_val[j];
             part_l[slot] = l_val[j];
@@ -848,7 +856,11 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
     int32_t nh_kv,
     int32_t pos0,
     int32_t max_seq,
-    float scale
+    float scale,
+    int32_t kv_start_override,
+    const float* __restrict__ init_m, // nullptr normally; [rows, nh_q] from tiered cold+sink
+    const float* __restrict__ init_l, // nullptr normally; [rows, nh_q]
+    const float* __restrict__ init_o  // nullptr normally; [rows, nh_q, 256]
 ) {
     const int r0 = blockIdx.x * 16;
     const int h = blockIdx.y;
@@ -910,8 +922,41 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
     float m_max[2] = {-1e30f, -1e30f};
     float l_sum[2] = {0.0f, 0.0f};
 
+    if (init_m != nullptr && init_l != nullptr && init_o != nullptr) {
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int qr = qr0 + ri;
+            if (qr < q_rows) {
+                const size_t rh = (size_t)(r0 + qr) * nh_q + h;
+                const float cl = init_l[rh];
+                if (cl > 0.0f) {
+                    m_max[ri] = init_m[rh];
+                    l_sum[ri] = cl;
+                }
+            }
+        }
+        if (g < q_rows) {
+            const float* row0 = init_o + ((size_t)(r0 + g) * nh_q + h) * 256 + c0;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int oc = nt * 8 + 2 * t;
+                o_acc[nt][0] = row0[oc];
+                o_acc[nt][1] = row0[oc + 1];
+            }
+        }
+        if (g + 8 < q_rows) {
+            const float* row1 = init_o + ((size_t)(r0 + g + 8) * nh_q + h) * 256 + c0;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int oc = nt * 8 + 2 * t;
+                o_acc[nt][2] = row1[oc];
+                o_acc[nt][3] = row1[oc + 1];
+            }
+        }
+    }
+
     const int total_k = pos0 + r0 + q_rows;
-    for (int kb = 0; kb < total_k; kb += 16) {
+    for (int kb = kv_start_override; kb < total_k; kb += 16) {
         // Cooperatively load K[kb..kb+16, kh, 0..256] and V[kb..kb+16, kh, 0..256]
 #pragma unroll
         for (int i = 0; i < 4; ++i) {

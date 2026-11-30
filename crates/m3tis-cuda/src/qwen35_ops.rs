@@ -317,6 +317,28 @@ impl Qwen35Ops {
     pub fn gqa_flash_tc_gated(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+    ) -> Result<()> {
+        self.gqa_flash_tc_gated_with_init(
+            stream, q, qg_raw, k_cache, v_cache, out_bf16,
+            rows, nh_q, nh_kv, pos0, max_seq, scale, 0, 0, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_flash_tc_gated_with_init(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut qg_raw: CuDevicePtr,
         mut k_cache: CuDevicePtr,
@@ -328,6 +350,10 @@ impl Qwen35Ops {
         pos0: usize,
         max_seq: usize,
         mut scale: f32,
+        kv_start_override: usize,
+        mut init_m: CuDevicePtr,
+        mut init_l: CuDevicePtr,
+        mut init_o: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -337,7 +363,8 @@ impl Qwen35Ops {
         let mut nkv_i = nh_kv as i32;
         let mut p0_i = pos0 as i32;
         let mut ms_i = max_seq as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut kso_i = kv_start_override as i32;
+        let mut args: [*mut c_void; 15] = [
             &mut q as *mut _ as *mut c_void,
             &mut qg_raw as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -349,6 +376,10 @@ impl Qwen35Ops {
             &mut p0_i as *mut _ as *mut c_void,
             &mut ms_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
+            &mut kso_i as *mut _ as *mut c_void,
+            &mut init_m as *mut _ as *mut c_void,
+            &mut init_l as *mut _ as *mut c_void,
+            &mut init_o as *mut _ as *mut c_void,
         ];
         let q_tiles = ((rows + 15) / 16) as u32;
         unsafe {
@@ -361,21 +392,21 @@ impl Qwen35Ops {
     pub fn gqa_attend_split_gated(
         &self,
         stream: &Stream,
-        mut q: CuDevicePtr,
-        mut qg_raw: CuDevicePtr,
-        mut k_cache: CuDevicePtr,
-        mut v_cache: CuDevicePtr,
-        mut part_m: CuDevicePtr,
-        mut part_l: CuDevicePtr,
-        mut part_o: CuDevicePtr,
-        mut out_bf16: CuDevicePtr,
+        q: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        out_bf16: CuDevicePtr,
         rows: usize,
         nh_q: usize,
         nh_kv: usize,
         splits: usize,
         pos0: usize,
         max_seq: usize,
-        mut scale: f32,
+        scale: f32,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -385,74 +416,127 @@ impl Qwen35Ops {
                 stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale,
             );
         }
+        self.gqa_split_part(
+            stream, q, k_cache, v_cache, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, 0, 0, splits,
+        )?;
+        self.gqa_split_reduce_gated(stream, part_m, part_l, part_o, qg_raw, out_bf16, rows, nh_q, splits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_part(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if rows == 0 || splits == 0 {
+            return Ok(());
+        }
         let mut r_i = rows as i32;
         let mut nq_i = nh_q as i32;
         let mut nkv_i = nh_kv as i32;
         let mut sp_i = splits as i32;
         let mut p0_i = pos0 as i32;
         let mut ms_i = max_seq as i32;
-        {
-            let mut args: [*mut c_void; 13] = [
-                &mut q as *mut _ as *mut c_void,
-                &mut k_cache as *mut _ as *mut c_void,
-                &mut v_cache as *mut _ as *mut c_void,
-                &mut part_m as *mut _ as *mut c_void,
-                &mut part_l as *mut _ as *mut c_void,
-                &mut part_o as *mut _ as *mut c_void,
-                &mut r_i as *mut _ as *mut c_void,
-                &mut nq_i as *mut _ as *mut c_void,
-                &mut nkv_i as *mut _ as *mut c_void,
-                &mut sp_i as *mut _ as *mut c_void,
-                &mut p0_i as *mut _ as *mut c_void,
-                &mut ms_i as *mut _ as *mut c_void,
-                &mut scale as *mut _ as *mut c_void,
-            ];
-            let q_groups = ((nh_q + 7) / 8) as u32;
-            if rows >= 2 {
-                let r_tiles = ((rows + 3) / 4) as u32;
-                unsafe {
-                    self.gqa_split_part_m4.launch(
-                        (splits as u32, q_groups, r_tiles),
-                        (32, 8, 1),
-                        0,
-                        stream,
-                        &mut args,
-                    )?;
-                }
-            } else {
-                unsafe {
-                    self.gqa_split_part.launch(
-                        (splits as u32, q_groups, rows as u32),
-                        (32, 8, 1),
-                        0,
-                        stream,
-                        &mut args,
-                    )?;
-                }
-            }
-        }
-        {
-            let mut args: [*mut c_void; 8] = [
-                &mut part_m as *mut _ as *mut c_void,
-                &mut part_l as *mut _ as *mut c_void,
-                &mut part_o as *mut _ as *mut c_void,
-                &mut qg_raw as *mut _ as *mut c_void,
-                &mut out_bf16 as *mut _ as *mut c_void,
-                &mut r_i as *mut _ as *mut c_void,
-                &mut nq_i as *mut _ as *mut c_void,
-                &mut sp_i as *mut _ as *mut c_void,
-            ];
+        let mut kso_i = kv_start_override as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args: [*mut c_void; 16] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut sp_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut kso_i as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+        ];
+        let q_groups = ((nh_q + 7) / 8) as u32;
+        if rows >= 2 {
+            let r_tiles = ((rows + 3) / 4) as u32;
             unsafe {
-                self.gqa_split_reduce_gated.launch(
-                    (rows as u32, nh_q as u32, 1),
-                    (256, 1, 1),
+                self.gqa_split_part_m4.launch(
+                    (splits as u32, q_groups, r_tiles),
+                    (32, 8, 1),
                     0,
                     stream,
                     &mut args,
-                )?;
+                )
+            }
+        } else {
+            unsafe {
+                self.gqa_split_part.launch(
+                    (splits as u32, q_groups, rows as u32),
+                    (32, 8, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )
             }
         }
-        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_reduce_gated(
+        &self,
+        stream: &Stream,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut qg_raw: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut sp_i = total_splits as i32;
+        let mut args: [*mut c_void; 8] = [
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut sp_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gqa_split_reduce_gated.launch(
+                (rows as u32, nh_q as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
     }
 
     pub fn softmax_topk(
