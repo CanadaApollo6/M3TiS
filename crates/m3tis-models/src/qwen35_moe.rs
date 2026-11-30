@@ -797,10 +797,11 @@ impl Qwen35MoeState {
         let k_raw = alloc_d(mc * nh_kv * 256 * 2)?;
         let v_raw = alloc_d(mc * nh_kv * 256 * 2)?;
         let q_rot = alloc_d(mc * nh_q * 256 * 2)?;
-        let split_rows = 4usize.min(mc);
-        let part_m = alloc_d(split_rows * nh_q * 8 * 4)?;
-        let part_l = alloc_d(split_rows * nh_q * 8 * 4)?;
-        let part_o = alloc_d(split_rows * nh_q * 8 * 256 * 4)?;
+        let split_rows = VERIFY_MAX_ROWS.min(mc);
+        let max_splits = 32usize;
+        let part_m = alloc_d(split_rows * nh_q * max_splits * 4)?;
+        let part_l = alloc_d(split_rows * nh_q * max_splits * 4)?;
+        let part_o = alloc_d(split_rows * nh_q * max_splits * 256 * 4)?;
 
         let router_logits = alloc_d(mc * cfg.num_experts * 4)?;
         let d_picks = alloc_d(mc * top_k * 4)?;
@@ -1771,8 +1772,9 @@ impl Qwen35MoeModel {
                         self.cfg.rope_theta,
                         eps,
                     )?;
-                    let splits = if m <= 4 && pos0 + m > 256 {
-                        (64 / (m * nh_q).max(1)).clamp(1, 8)
+                    let q_groups = (nh_q + 7) / 8;
+                    let splits = if m <= VERIFY_MAX_ROWS && pos0 + m >= 128 {
+                        (82 / (m * q_groups).max(1)).clamp(1, 32)
                     } else {
                         1
                     };

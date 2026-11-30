@@ -296,9 +296,10 @@ impl Qwen35Ops {
             &mut ms_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
         ];
+        let q_groups = ((nh_q + 7) / 8) as u32;
         unsafe {
             self.gqa_attend_gated
-                .launch((rows as u32, nh_q as u32, 1), (256, 1, 1), 0, stream, &mut args)
+                .launch((rows as u32, q_groups, 1), (32, 8, 1), 0, stream, &mut args)
         }
     }
 
@@ -352,10 +353,11 @@ impl Qwen35Ops {
                 &mut ms_i as *mut _ as *mut c_void,
                 &mut scale as *mut _ as *mut c_void,
             ];
+            let q_groups = ((nh_q + 7) / 8) as u32;
             unsafe {
                 self.gqa_split_part.launch(
-                    (splits as u32, nh_q as u32, rows as u32),
-                    (256, 1, 1),
+                    (splits as u32, q_groups, rows as u32),
+                    (32, 8, 1),
                     0,
                     stream,
                     &mut args,
