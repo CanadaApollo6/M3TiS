@@ -1,16 +1,20 @@
 //! Zero-dependency OpenAI-compatible HTTP/1.1 + SSE inference server (`m3tis serve`).
 //!
 //! Endpoints:
-//! - `GET  /health`                : Live status, VRAM slots, drafter state
+//! - `GET  /health`                : Live status, architecture, context window, VRAM/RAM slots, drafter state
 //! - `GET  /v1/models`             : OpenAI model catalog
-//! - `POST /v1/chat/completions`   : OpenAI Chat Completions (non-streaming JSON & `stream: true` SSE,
-//!                                   including `<think>...</think>` -> `reasoning_content` splitting!)
+//! - `POST /v1/chat/completions`   : OpenAI Chat Completions (streaming SSE & JSON) with `<think>`
+//!                                   -> `reasoning_content` and `<tool_call>` -> `tool_calls` support
 //! - `POST /v1/completions`        : Raw text completion endpoint
 
-use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage, StreamDecoder};
+use m3tis_format::chat::{
+    format_glm53_messages, parse_openai_tools, parse_tool_call_args_kv, Glm53StreamParser,
+    ParsedToolCall, RichChatMessage, StreamDelta, ToolCallMsg,
+};
+use m3tis_format::json::{json_quote, parse_json, JsonVal};
+use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
 use m3tis_models::engine::{GenerateRequest, InferenceEngine};
 use m3tis_models::glm53::ForwardOpts;
-use std::collections::HashMap;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -152,8 +156,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, String, V
             }
         }
     }
-    if content_length > 16 * 1024 * 1024 {
-        return Err("request body exceeds 16 MiB".into());
+    if content_length > 64 * 1024 * 1024 {
+        return Err("request body exceeds 64 MiB".into());
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
@@ -196,6 +200,131 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
+/// Resolve thinking toggle across OpenAI (`reasoning_effort`), Z.AI/DeepSeek (`thinking.type`),
+/// Qwen (`enable_thinking`), and `chat_template_kwargs.enable_thinking`.
+fn resolve_thinking_mode(req: &JsonVal, default_thinking: bool) -> (bool, Option<String>) {
+    let effort = req.get_str("reasoning_effort").map(|s| s.to_owned());
+
+    if let Some(thinking_v) = req.get("thinking") {
+        match thinking_v {
+            JsonVal::Bool(b) => return (*b, effort),
+            JsonVal::Str(s) => {
+                let on = !matches!(s.to_ascii_lowercase().as_str(), "off" | "disabled" | "none" | "false");
+                return (on, effort);
+            }
+            JsonVal::Obj(_) => {
+                if let Some(t) = thinking_v.get_str("type") {
+                    let on = !matches!(t.to_ascii_lowercase().as_str(), "disabled" | "off" | "none");
+                    return (on, effort);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(b) = req.get_bool("enable_thinking") {
+        return (b, effort);
+    }
+    if let Some(b) = req
+        .get("chat_template_kwargs")
+        .and_then(|kw| kw.get_bool("enable_thinking"))
+    {
+        return (b, effort);
+    }
+    if let Some(ref eff) = effort {
+        let low = eff.to_ascii_lowercase();
+        if matches!(low.as_str(), "none" | "off" | "disabled") {
+            return (false, None);
+        }
+        return (true, effort);
+    }
+    (default_thinking, None)
+}
+
+fn parse_chat_messages(req: &JsonVal) -> Option<Vec<RichChatMessage>> {
+    let arr = req.get("messages")?.as_arr()?;
+    let mut msgs = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item.as_obj().is_none() {
+            continue;
+        }
+        let role = item.get_str("role").unwrap_or("user").to_owned();
+        let content = extract_message_content(item.get("content"));
+        let reasoning_content = item.get_str("reasoning_content").map(|s| s.to_owned());
+        let tool_call_id = item.get_str("tool_call_id").map(|s| s.to_owned());
+
+        let mut tool_calls = Vec::new();
+        if let Some(tcs) = item.get("tool_calls").and_then(JsonVal::as_arr) {
+            for tc in tcs {
+                let id = tc.get_str("id").unwrap_or("").to_owned();
+                let fn_obj = tc.get("function").unwrap_or(tc);
+                let Some(name) = fn_obj.get_str("name") else {
+                    continue;
+                };
+                let args_kv = parse_tool_call_args_kv(fn_obj.get("arguments"));
+                tool_calls.push(ToolCallMsg {
+                    id,
+                    name: name.to_owned(),
+                    args_kv,
+                });
+            }
+        }
+        msgs.push(RichChatMessage {
+            role,
+            content,
+            reasoning_content,
+            tool_calls,
+            tool_call_id,
+        });
+    }
+    Some(msgs)
+}
+
+fn format_sse_delta(req_id: &str, created: u64, model: &str, delta: &StreamDelta) -> String {
+    match delta {
+        StreamDelta::Reasoning(text) => format!(
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            json_quote(req_id),
+            created,
+            json_quote(model),
+            json_quote(text),
+        ),
+        StreamDelta::Content(text) => format!(
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            json_quote(req_id),
+            created,
+            json_quote(model),
+            json_quote(text),
+        ),
+        StreamDelta::ToolCall(tc) => format!(
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            json_quote(req_id),
+            created,
+            json_quote(model),
+            tc.index,
+            json_quote(&tc.id),
+            json_quote(&tc.name),
+            json_quote(&tc.arguments_json),
+        ),
+    }
+}
+
+fn format_tool_calls_json(calls: &[ParsedToolCall]) -> String {
+    let mut out = String::from("[");
+    for (i, tc) in calls.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+            json_quote(&tc.id),
+            json_quote(&tc.name),
+            json_quote(&tc.arguments_json),
+        ));
+    }
+    out.push(']');
+    out
+}
+
 fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &[u8],
@@ -203,8 +332,8 @@ fn handle_chat_completions(
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
-    let req = match parse_json_value(body) {
-        Ok(JsonVal::Obj(m)) => m,
+    let req = match parse_json(body) {
+        Ok(v @ JsonVal::Obj(_)) => v,
         Ok(_) => {
             write_response(
                 stream,
@@ -225,34 +354,24 @@ fn handle_chat_completions(
         }
     };
 
-    let req_model = get_str(&req, "model").unwrap_or(&cfg.model_name).to_owned();
-    let max_tokens = get_i64(&req, "max_completion_tokens")
-        .or_else(|| get_i64(&req, "max_tokens"))
-        .unwrap_or(512)
-        .clamp(1, 4096) as usize;
-    let temperature = get_f64(&req, "temperature").unwrap_or(0.0) as f32;
-    let top_p = get_f64(&req, "top_p").unwrap_or(0.95) as f32;
-    let do_stream = get_bool(&req, "stream").unwrap_or(false);
-    let enable_thinking = get_bool(&req, "enable_thinking")
-        .or_else(|| get_bool(&req, "thinking"))
-        .unwrap_or(cfg.default_thinking);
-    let reasoning_effort = get_str(&req, "reasoning_effort");
-    let seed = get_i64(&req, "seed").map(|v| v as u64).unwrap_or_else(unix_now);
+    let req_model = req.get_str("model").unwrap_or(&cfg.model_name).to_owned();
+    let max_cap = engine.max_ctx().min(32768) as i64;
+    let max_tokens = req
+        .get_i64("max_completion_tokens")
+        .or_else(|| req.get_i64("max_tokens"))
+        .unwrap_or(2048)
+        .clamp(1, max_cap) as usize;
+    let temperature = req.get_f64("temperature").unwrap_or(0.0) as f32;
+    let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
+    let do_stream = req.get_bool("stream").unwrap_or(false);
+    let (enable_thinking, reasoning_effort) = resolve_thinking_mode(&req, cfg.default_thinking);
+    let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
+    let tools = parse_openai_tools(req.get("tools"));
 
-    let messages = match req.get("messages") {
-        Some(JsonVal::Arr(arr)) => {
-            let mut msgs = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let JsonVal::Obj(mo) = item {
-                    let role = get_str(mo, "role").unwrap_or("user").to_owned();
-                    let content = extract_message_content(mo.get("content"));
-                    msgs.push(ChatMessage { role, content });
-                }
-            }
-            msgs
-        }
-        _ => {
+    let messages = match parse_chat_messages(&req) {
+        Some(m) => m,
+        None => {
             write_response(
                 stream,
                 400,
@@ -264,7 +383,7 @@ fn handle_chat_completions(
         }
     };
 
-    let prompt_str = tokenizer.format_glm53_chat(&messages, enable_thinking, reasoning_effort);
+    let prompt_str = format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref());
     let prompt_tokens = tokenizer.encode(&prompt_str);
     if prompt_tokens.len() >= engine.max_ctx().saturating_sub(2) {
         let msg = format!(
@@ -276,10 +395,11 @@ fn handle_chat_completions(
         return Ok(());
     }
 
-    let req_id = format!("chatcmpl-m3tis-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let req_seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("chatcmpl-m3tis-{req_seq}");
+    let call_prefix = format!("call_m3tis_{req_seq}");
     let created = unix_now();
     let pre_stats = engine.pool_stats();
-    let think_ids = engine.think_token_ids();
     let gen_req = GenerateRequest {
         prompt_tokens: &prompt_tokens,
         max_tokens,
@@ -293,7 +413,6 @@ fn handle_chat_completions(
 
     if do_stream {
         write_sse_headers(stream)?;
-        // Initial assistant role delta
         let init_chunk = format!(
             "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
             json_quote(&req_id),
@@ -306,21 +425,11 @@ fn handle_chat_completions(
         let _ = stream.flush();
 
         let mut dec = StreamDecoder::new();
-        let mut in_think = enable_thinking;
+        let mut parser = Glm53StreamParser::new(enable_thinking, &tools, &call_prefix);
         let mut full_text = String::new();
         let mut write_failed = false;
 
         let res = engine.generate_stream(&gen_req, &mut |tok_id| {
-            if let Some((open_id, close_id)) = think_ids {
-                if tok_id == close_id && in_think {
-                    in_think = false;
-                    return true;
-                }
-                if tok_id == open_id && !in_think {
-                    in_think = true;
-                    return true;
-                }
-            }
             let piece = dec.push(tokenizer, tok_id, true);
             if piece.is_empty() {
                 return true;
@@ -329,18 +438,12 @@ fn handle_chat_completions(
             if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
                 return false;
             }
-            let field = if in_think { "reasoning_content" } else { "content" };
-            let chunk = format!(
-                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{{}:{}}},\"finish_reason\":null}}]}}\n\n",
-                json_quote(&req_id),
-                created,
-                json_quote(&req_model),
-                json_quote(field),
-                json_quote(&piece)
-            );
-            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-                write_failed = true;
-                return false;
+            for delta in parser.push(&piece) {
+                let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
+                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                    write_failed = true;
+                    return false;
+                }
             }
             true
         })?;
@@ -348,24 +451,27 @@ fn handle_chat_completions(
         if !write_failed {
             let tail = dec.flush();
             if !tail.is_empty() {
-                let field = if in_think { "reasoning_content" } else { "content" };
-                let chunk = format!(
-                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{{}:{}}},\"finish_reason\":null}}]}}\n\n",
-                    json_quote(&req_id),
-                    created,
-                    json_quote(&req_model),
-                    json_quote(field),
-                    json_quote(&tail)
-                );
+                for delta in parser.push(&tail) {
+                    let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
+                    let _ = stream.write_all(chunk.as_bytes());
+                }
+            }
+            for delta in parser.finish() {
+                let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
                 let _ = stream.write_all(chunk.as_bytes());
             }
+            let finish_reason = if parser.tool_call_count() > 0 {
+                "tool_calls"
+            } else {
+                res.finish_reason
+            };
             let comp_toks = res.generated_tokens.len();
             let done_chunk = format!(
                 "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
                 json_quote(&req_id),
                 created,
                 json_quote(&req_model),
-                json_quote(res.finish_reason),
+                json_quote(finish_reason),
                 res.prompt_tokens,
                 res.prefix_cached_tokens,
                 comp_toks,
@@ -387,7 +493,6 @@ fn handle_chat_completions(
             true
         })?;
         full_text.push_str(&dec.flush());
-        // Trim matched stop suffix if present
         for s in &stop_seqs {
             if !s.is_empty() && full_text.ends_with(s) {
                 let new_len = full_text.len() - s.len();
@@ -395,7 +500,19 @@ fn handle_chat_completions(
                 break;
             }
         }
-        let (reasoning, content) = split_thinking(&full_text, enable_thinking);
+
+        let mut parser = Glm53StreamParser::new(enable_thinking, &tools, &call_prefix);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        for delta in parser.push(&full_text).into_iter().chain(parser.finish()) {
+            match delta {
+                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                StreamDelta::Content(s) => content.push_str(&s),
+                StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+            }
+        }
+
         let post_stats = engine.pool_stats();
         let comp_toks = res.generated_tokens.len();
         let pf_tps = res.prompt_tokens as f64 / res.prefill_secs.max(1e-6);
@@ -409,18 +526,37 @@ fn handle_chat_completions(
             1.0
         };
 
-        let reasoning_field = match reasoning {
-            Some(r) => format!(",\"reasoning_content\":{}", json_quote(&r)),
-            None => String::new(),
+        let reasoning_trimmed = reasoning.trim();
+        let reasoning_field = if !reasoning_trimmed.is_empty() {
+            format!(",\"reasoning_content\":{}", json_quote(reasoning_trimmed))
+        } else {
+            String::new()
         };
+        let content_json = if content.is_empty() && !tool_calls.is_empty() {
+            "null".to_owned()
+        } else {
+            json_quote(&content)
+        };
+        let tool_calls_field = if !tool_calls.is_empty() {
+            format!(",\"tool_calls\":{}", format_tool_calls_json(&tool_calls))
+        } else {
+            String::new()
+        };
+        let finish_reason = if !tool_calls.is_empty() {
+            "tool_calls"
+        } else {
+            res.finish_reason
+        };
+
         let resp = format!(
-            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{}}}}}",
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{}}}}}",
             json_quote(&req_id),
             created,
             json_quote(&req_model),
-            json_quote(&content),
+            content_json,
             reasoning_field,
-            json_quote(res.finish_reason),
+            tool_calls_field,
+            json_quote(finish_reason),
             res.prompt_tokens,
             res.prefix_cached_tokens,
             comp_toks,
@@ -445,8 +581,8 @@ fn handle_completions(
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
-    let req = match parse_json_value(body) {
-        Ok(JsonVal::Obj(m)) => m,
+    let req = match parse_json(body) {
+        Ok(v @ JsonVal::Obj(_)) => v,
         _ => {
             write_response(
                 stream,
@@ -458,7 +594,7 @@ fn handle_completions(
             return Ok(());
         }
     };
-    let prompt = match get_str(&req, "prompt") {
+    let prompt = match req.get_str("prompt") {
         Some(p) => p,
         None => {
             write_response(
@@ -471,13 +607,14 @@ fn handle_completions(
             return Ok(());
         }
     };
-    let req_model = get_str(&req, "model").unwrap_or(&cfg.model_name).to_owned();
-    let max_tokens = get_i64(&req, "max_tokens")
+    let req_model = req.get_str("model").unwrap_or(&cfg.model_name).to_owned();
+    let max_tokens = req
+        .get_i64("max_tokens")
         .unwrap_or(128)
         .clamp(1, engine.max_ctx().min(32768) as i64) as usize;
-    let temperature = get_f64(&req, "temperature").unwrap_or(0.0) as f32;
-    let top_p = get_f64(&req, "top_p").unwrap_or(0.95) as f32;
-    let seed = get_i64(&req, "seed").map(|v| v as u64).unwrap_or_else(unix_now);
+    let temperature = req.get_f64("temperature").unwrap_or(0.0) as f32;
+    let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
+    let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let prompt_tokens = tokenizer.encode(prompt);
     let req_id = format!("cmpl-m3tis-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let pre_stats = engine.pool_stats();
@@ -509,18 +646,6 @@ fn handle_completions(
     write_response(stream, 200, "OK", "application/json", resp.as_bytes())?;
     log_request_stats(&req_id, false, &res, &pre_stats, &engine.pool_stats());
     Ok(())
-}
-
-fn split_thinking(text: &str, started_in_think: bool) -> (Option<String>, String) {
-    if let Some((before, after)) = text.split_once("</think>") {
-        let r = before.strip_prefix("<think>").unwrap_or(before).trim().to_owned();
-        let c = after.trim_start_matches('\n').to_owned();
-        (if r.is_empty() { None } else { Some(r) }, c)
-    } else if started_in_think {
-        (Some(text.trim().to_owned()), String::new())
-    } else {
-        (None, text.to_owned())
-    }
 }
 
 fn log_request_stats(
@@ -560,55 +685,12 @@ fn log_request_stats(
     );
 }
 
-// --- Zero-dep minimal JSON DOM for OpenAI request parsing & safe JSON string escaping ---
-
-#[derive(Debug)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(HashMap<String, JsonVal>),
-}
-
-fn get_str<'a>(m: &'a HashMap<String, JsonVal>, k: &str) -> Option<&'a str> {
-    match m.get(k) {
-        Some(JsonVal::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn get_bool(m: &HashMap<String, JsonVal>, k: &str) -> Option<bool> {
-    match m.get(k) {
-        Some(JsonVal::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-
-fn get_i64(m: &HashMap<String, JsonVal>, k: &str) -> Option<i64> {
-    match m.get(k) {
-        Some(JsonVal::Num(n)) => Some(*n as i64),
-        _ => None,
-    }
-}
-
-fn get_f64(m: &HashMap<String, JsonVal>, k: &str) -> Option<f64> {
-    match m.get(k) {
-        Some(JsonVal::Num(n)) => Some(*n),
-        _ => None,
-    }
-}
-
-fn extract_stops(m: &HashMap<String, JsonVal>) -> Vec<String> {
-    match m.get("stop") {
+fn extract_stops(req: &JsonVal) -> Vec<String> {
+    match req.get("stop") {
         Some(JsonVal::Str(s)) => vec![s.clone()],
         Some(JsonVal::Arr(arr)) => arr
             .iter()
-            .filter_map(|v| match v {
-                JsonVal::Str(s) => Some(s.clone()),
-                _ => None,
-            })
+            .filter_map(|v| v.as_str().map(|s| s.to_owned()))
             .collect(),
         _ => Vec::new(),
     }
@@ -620,13 +702,11 @@ fn extract_message_content(v: Option<&JsonVal>) -> String {
         Some(JsonVal::Arr(arr)) => {
             let mut out = String::new();
             for item in arr {
-                if let JsonVal::Obj(o) = item {
-                    if get_str(o, "type") == Some("text") {
-                        if let Some(t) = get_str(o, "text") {
-                            out.push_str(t);
-                        }
+                if item.get_str("type") == Some("text") {
+                    if let Some(t) = item.get_str("text") {
+                        out.push_str(t);
                     }
-                } else if let JsonVal::Str(s) = item {
+                } else if let Some(s) = item.as_str() {
                     out.push_str(s);
                 }
             }
@@ -636,198 +716,71 @@ fn extract_message_content(v: Option<&JsonVal>) -> String {
     }
 }
 
-pub fn json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn parse_json_value(raw: &[u8]) -> Result<JsonVal, String> {
-    let mut pos = 0usize;
-    parse_val(raw, &mut pos)
-}
-
-fn skip_ws(b: &[u8], pos: &mut usize) {
-    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-        *pos += 1;
-    }
-}
-
-fn parse_val(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
-    skip_ws(b, pos);
-    let c = *b.get(*pos).ok_or_else(|| "unexpected EOF".to_string())?;
-    match c {
-        b'{' => {
-            *pos += 1;
-            let mut m = HashMap::new();
-            loop {
-                skip_ws(b, pos);
-                if b.get(*pos) == Some(&b'}') {
-                    *pos += 1;
-                    return Ok(JsonVal::Obj(m));
-                }
-                let k = parse_str(b, pos)?;
-                skip_ws(b, pos);
-                if b.get(*pos) != Some(&b':') {
-                    return Err(format!("expected ':' at {}", *pos));
-                }
-                *pos += 1;
-                let v = parse_val(b, pos)?;
-                m.insert(k, v);
-                skip_ws(b, pos);
-                if b.get(*pos) == Some(&b',') {
-                    *pos += 1;
-                } else if b.get(*pos) != Some(&b'}') {
-                    return Err(format!("expected ',' or '}}' at {}", *pos));
-                }
-            }
-        }
-        b'[' => {
-            *pos += 1;
-            let mut a = Vec::new();
-            loop {
-                skip_ws(b, pos);
-                if b.get(*pos) == Some(&b']') {
-                    *pos += 1;
-                    return Ok(JsonVal::Arr(a));
-                }
-                a.push(parse_val(b, pos)?);
-                skip_ws(b, pos);
-                if b.get(*pos) == Some(&b',') {
-                    *pos += 1;
-                } else if b.get(*pos) != Some(&b']') {
-                    return Err(format!("expected ',' or ']' at {}", *pos));
-                }
-            }
-        }
-        b'"' => Ok(JsonVal::Str(parse_str(b, pos)?)),
-        b't' if b[*pos..].starts_with(b"true") => {
-            *pos += 4;
-            Ok(JsonVal::Bool(true))
-        }
-        b'f' if b[*pos..].starts_with(b"false") => {
-            *pos += 5;
-            Ok(JsonVal::Bool(false))
-        }
-        b'n' if b[*pos..].starts_with(b"null") => {
-            *pos += 4;
-            Ok(JsonVal::Null)
-        }
-        b'-' | b'0'..=b'9' => {
-            let s0 = *pos;
-            while *pos < b.len()
-                && matches!(b[*pos], b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E')
-            {
-                *pos += 1;
-            }
-            let s = std::str::from_utf8(&b[s0..*pos]).map_err(|e| e.to_string())?;
-            let v: f64 = s.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
-            Ok(JsonVal::Num(v))
-        }
-        other => Err(format!("unexpected byte '{}' at {}", other as char, *pos)),
-    }
-}
-
-fn parse_str(b: &[u8], pos: &mut usize) -> Result<String, String> {
-    if b.get(*pos) != Some(&b'"') {
-        return Err(format!("expected '\"' at {}", *pos));
-    }
-    *pos += 1;
-    let mut out = String::new();
-    while *pos < b.len() {
-        let c = b[*pos];
-        *pos += 1;
-        if c == b'"' {
-            return Ok(out);
-        }
-        if c == b'\\' {
-            let esc = *b.get(*pos).ok_or_else(|| "truncated escape".to_string())?;
-            *pos += 1;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000C}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' => {
-                    if *pos + 4 > b.len() {
-                        return Err("truncated \\u".into());
-                    }
-                    let hex = std::str::from_utf8(&b[*pos..*pos + 4]).map_err(|e| e.to_string())?;
-                    let u1 = u16::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-                    *pos += 4;
-                    if (0xD800..=0xDBFF).contains(&u1)
-                        && *pos + 6 <= b.len()
-                        && b[*pos] == b'\\'
-                        && b[*pos + 1] == b'u'
-                    {
-                        *pos += 2;
-                        let hex2 = std::str::from_utf8(&b[*pos..*pos + 4]).map_err(|e| e.to_string())?;
-                        let u2 = u16::from_str_radix(hex2, 16).map_err(|e| e.to_string())?;
-                        *pos += 4;
-                        if (0xDC00..=0xDFFF).contains(&u2) {
-                            let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(ch) = char::from_u32(u1 as u32) {
-                        out.push(ch);
-                    }
-                }
-                other => out.push(other as char),
-            }
-        } else if c < 0x80 {
-            out.push(c as char);
-        } else {
-            let s0 = *pos - 1;
-            let mut len = 1;
-            while s0 + len < b.len() && (b[s0 + len] & 0xC0) == 0x80 {
-                len += 1;
-            }
-            let slice = std::str::from_utf8(&b[s0..s0 + len]).map_err(|e| e.to_string())?;
-            out.push_str(slice);
-            *pos = s0 + len;
-        }
-    }
-    Err("unterminated string".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn openai_json_parser_and_thinking_split() {
-        let body = r#"{"model":"glm-5.3-flash","stream":true,"max_tokens":64,"temperature":0.0,"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Hi \"Métis\"!\nLine 2"}]}"#.as_bytes();
-        let v = parse_json_value(body).expect("parse openai json");
-        let obj = match v {
-            JsonVal::Obj(m) => m,
-            _ => panic!("expected obj"),
+    fn openai_request_parses_tools_thinking_dialects_and_sse_tool_chunks() {
+        let body = br#"{
+            "model":"glm-5.3-flash",
+            "stream":true,
+            "max_tokens":512,
+            "thinking":{"type":"enabled"},
+            "tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}],
+            "messages":[
+                {"role":"developer","content":"Be terse."},
+                {"role":"user","content":"Check git status"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"git status\"}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"clean"}
+            ]
+        }"#;
+        let req = parse_json(body).unwrap();
+        let (think, effort) = resolve_thinking_mode(&req, false);
+        assert!(think);
+        assert_eq!(effort, None);
+
+        let msgs = parse_chat_messages(&req).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2].tool_calls.len(), 1);
+        assert_eq!(msgs[2].tool_calls[0].name, "bash");
+        assert_eq!(msgs[2].tool_calls[0].args_kv, vec![("command".into(), "git status".into())]);
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_1"));
+
+        let tc = ParsedToolCall {
+            index: 0,
+            id: "call_m3tis_1_1".into(),
+            name: "bash".into(),
+            arguments_json: r#"{"command":"ls"}"#.into(),
         };
-        assert_eq!(get_str(&obj, "model"), Some("glm-5.3-flash"));
-        assert_eq!(get_bool(&obj, "stream"), Some(true));
-        assert_eq!(get_i64(&obj, "max_tokens"), Some(64));
-        assert_eq!(json_quote("a\"b\nc"), "\"a\\\"b\\nc\"");
-        let (r, c) = split_thinking("step 1\nstep 2</think>\nFinal answer!", true);
-        assert_eq!(r.as_deref(), Some("step 1\nstep 2"));
-        assert_eq!(c, "Final answer!");
+        let sse = format_sse_delta("chatcmpl-1", 100, "glm-5.3-flash", &StreamDelta::ToolCall(tc));
+        assert!(sse.starts_with("data: "));
+        let json_part = sse.strip_prefix("data: ").unwrap().trim();
+        let parsed = parse_json(json_part.as_bytes()).unwrap();
+        let delta_tc = &parsed.get("choices").unwrap().as_arr().unwrap()[0]
+            .get("delta")
+            .unwrap()
+            .get("tool_calls")
+            .unwrap()
+            .as_arr()
+            .unwrap()[0];
+        assert_eq!(delta_tc.get_str("id"), Some("call_m3tis_1_1"));
+        assert_eq!(delta_tc.get("function").unwrap().get_str("name"), Some("bash"));
+        assert_eq!(
+            delta_tc.get("function").unwrap().get_str("arguments"),
+            Some(r#"{"command":"ls"}"#)
+        );
+    }
+
+    #[test]
+    fn thinking_dialect_off_overrides_default() {
+        let req1 = parse_json(br#"{"thinking":{"type":"disabled"}}"#).unwrap();
+        assert_eq!(resolve_thinking_mode(&req1, true), (false, None));
+
+        let req2 = parse_json(br#"{"reasoning_effort":"none"}"#).unwrap();
+        assert_eq!(resolve_thinking_mode(&req2, true), (false, None));
+
+        let req3 = parse_json(br#"{"chat_template_kwargs":{"enable_thinking":true}}"#).unwrap();
+        assert_eq!(resolve_thinking_mode(&req3, false), (true, None));
     }
 }

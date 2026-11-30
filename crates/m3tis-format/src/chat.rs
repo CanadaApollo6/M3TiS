@@ -1,0 +1,801 @@
+//! Structured OpenAI chat messages, GLM-5.3 chat + tool-call template rendering,
+//! and streaming `<think>` / `<tool_call>` XML state machine.
+//!
+//! Matches GLM-5.3-Flash's `chat_template.jinja` verbatim for:
+//! - `<tools>` function definitions block (stripping `defer_loading` and `strict`)
+//! - Assistant `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value>...</tool_call>`
+//! - Contiguous `tool` observation grouping (`<|observation|><tool_response>...</tool_response>`)
+//! - Preserving `<think>...</think>` reasoning within an active multi-turn tool loop
+//!   (`index > last_user_index`) while clearing reasoning on older user turns
+
+use crate::json::{json_quote, parse_json, JsonVal};
+use std::collections::HashMap;
+
+/// Expected JSON parameter type from a tool's OpenAI JSON Schema (`parameters.properties`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolParamType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+    Any,
+}
+
+/// Parsed OpenAI function tool definition.
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    /// Jinja `tool_to_json(tool)` representation (excluding `defer_loading` and `strict`).
+    pub function_json: String,
+    pub defer_loading: bool,
+    pub param_types: HashMap<String, ToolParamType>,
+}
+
+/// An assistant tool call in conversation history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallMsg {
+    pub id: String,
+    pub name: String,
+    /// Ordered `(arg_key, formatted_arg_value)` pairs for GLM-5.3 XML replay.
+    /// String values stay raw unquoted text; non-strings are JSON strings.
+    pub args_kv: Vec<(String, String)>,
+}
+
+/// Rich OpenAI chat message supporting `system`, `developer`, `user`, `assistant` (with optional
+/// `reasoning_content` and `tool_calls`), and `tool` (`tool_call_id`).
+#[derive(Debug, Clone)]
+pub struct RichChatMessage {
+    pub role: String,
+    pub content: String,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ToolCallMsg>,
+    pub tool_call_id: Option<String>,
+}
+
+/// A parsed tool call emitted by the model during generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+/// Incremental output delta produced by [`Glm53StreamParser`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    Reasoning(String),
+    Content(String),
+    ToolCall(ParsedToolCall),
+}
+
+/// Extract OpenAI `tools` array into [`ToolSpec`] entries for prompt formatting & typed argument parsing.
+pub fn parse_openai_tools(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
+    let Some(arr) = tools_val.and_then(JsonVal::as_arr) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let fn_obj = item.get("function").unwrap_or(item);
+        let Some(entries) = fn_obj.as_obj() else {
+            continue;
+        };
+        let Some(name) = fn_obj.get_str("name") else {
+            continue;
+        };
+        let defer_loading = fn_obj.get_bool("defer_loading").unwrap_or(false);
+        let filtered: Vec<(String, JsonVal)> = entries
+            .iter()
+            .filter(|(k, _)| k != "defer_loading" && k != "strict")
+            .cloned()
+            .collect();
+        let function_json = JsonVal::Obj(filtered).to_json_spaced();
+
+        let mut param_types = HashMap::new();
+        if let Some(props) = fn_obj
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(JsonVal::as_obj)
+        {
+            for (pname, pschema) in props {
+                let pt = match pschema.get_str("type") {
+                    Some("string") => ToolParamType::String,
+                    Some("integer") => ToolParamType::Integer,
+                    Some("number") => ToolParamType::Number,
+                    Some("boolean") => ToolParamType::Boolean,
+                    Some("object") => ToolParamType::Object,
+                    Some("array") => ToolParamType::Array,
+                    _ => ToolParamType::Any,
+                };
+                param_types.insert(pname.clone(), pt);
+            }
+        }
+
+        out.push(ToolSpec {
+            name: name.to_owned(),
+            function_json,
+            defer_loading,
+            param_types,
+        });
+    }
+    out
+}
+
+/// Parse an OpenAI `tool_calls[].function.arguments` value (JSON string or JSON object) into
+/// ordered `(key, glm53_xml_value)` pairs.
+pub fn parse_tool_call_args_kv(args_val: Option<&JsonVal>) -> Vec<(String, String)> {
+    let parsed_owned;
+    let obj_val = match args_val {
+        Some(JsonVal::Str(s)) => {
+            if let Ok(v) = parse_json(s.as_bytes()) {
+                parsed_owned = v;
+                Some(&parsed_owned)
+            } else {
+                None
+            }
+        }
+        Some(v @ JsonVal::Obj(_)) => Some(v),
+        _ => None,
+    };
+    let Some(entries) = obj_val.and_then(JsonVal::as_obj) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let rendered = match v {
+            JsonVal::Str(s) => s.clone(),
+            other => other.to_json_spaced(),
+        };
+        out.push((k.clone(), rendered));
+    }
+    out
+}
+
+/// Format OpenAI chat messages + optional tools using GLM-5.3's native `chat_template.jinja`.
+pub fn format_glm53_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let mut s = String::with_capacity(512);
+    s.push_str("[gMASK]<sop>");
+
+    if let Some(eff) = reasoning_effort {
+        let cap = match eff.to_ascii_lowercase().as_str() {
+            "low" => Some("Low"),
+            "medium" | "high" => Some("High"),
+            "max" | "xhigh" => Some("Max"),
+            _ => None,
+        };
+        if let Some(label) = cap {
+            s.push_str("<|system|>Reasoning Effort: ");
+            s.push_str(label);
+        }
+    }
+
+    if !tools.is_empty() {
+        s.push_str("<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in tools {
+            if !t.defer_loading {
+                s.push_str(&t.function_json);
+                s.push('\n');
+            }
+        }
+        s.push_str("</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>");
+    }
+
+    let last_user_idx: Option<usize> = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == "user")
+        .map(|(i, _)| i);
+
+    let mut i = 0usize;
+    while i < messages.len() {
+        let m = &messages[i];
+        match m.role.as_str() {
+            "system" | "developer" => {
+                s.push_str("<|system|>");
+                s.push_str(&m.content);
+                i += 1;
+            }
+            "user" => {
+                s.push_str("<|user|>");
+                s.push_str(&m.content);
+                i += 1;
+            }
+            "assistant" => {
+                s.push_str("<|assistant|>");
+                let (mut reasoning, mut content) = (m.reasoning_content.as_deref(), m.content.as_str());
+                if reasoning.is_none() {
+                    if let Some((before, after)) = content.split_once("</think>") {
+                        let r = before.rsplit_once("<think>").map_or(before, |(_, rhs)| rhs);
+                        reasoning = Some(r);
+                        content = after;
+                    }
+                }
+                let keep_reasoning = last_user_idx.map_or(true, |lu| i > lu);
+                if keep_reasoning {
+                    if let Some(r) = reasoning {
+                        s.push_str("<think>");
+                        s.push_str(r);
+                        s.push_str("</think>");
+                    } else {
+                        s.push_str("<think></think>");
+                    }
+                } else {
+                    s.push_str("<think></think>");
+                }
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    s.push_str(trimmed);
+                }
+                for tc in &m.tool_calls {
+                    s.push_str("<tool_call>");
+                    s.push_str(&tc.name);
+                    for (k, v) in &tc.args_kv {
+                        s.push_str("<arg_key>");
+                        s.push_str(k);
+                        s.push_str("</arg_key><arg_value>");
+                        s.push_str(v);
+                        s.push_str("</arg_value>");
+                    }
+                    s.push_str("</tool_call>");
+                }
+                i += 1;
+            }
+            "tool" => {
+                // Collect contiguous tool responses into one `<|observation|>` block, sorted to
+                // match the preceding assistant's `tool_calls` IDs when all IDs are present.
+                let block_start = i;
+                while i < messages.len() && messages[i].role == "tool" {
+                    i += 1;
+                }
+                let block = &messages[block_start..i];
+                s.push_str("<|observation|>");
+
+                let prev_tcs: Option<&[ToolCallMsg]> = if block_start > 0
+                    && messages[block_start - 1].role == "assistant"
+                    && !messages[block_start - 1].tool_calls.is_empty()
+                {
+                    Some(&messages[block_start - 1].tool_calls)
+                } else {
+                    None
+                };
+
+                let can_sort = prev_tcs.is_some_and(|tcs| {
+                    tcs.iter().all(|tc| !tc.id.is_empty())
+                        && block
+                            .iter()
+                            .all(|tm| tm.tool_call_id.as_deref().is_some_and(|id| !id.is_empty()))
+                });
+
+                if can_sort {
+                    let tcs = prev_tcs.unwrap();
+                    let mut used = vec![false; block.len()];
+                    for tc in tcs {
+                        for (bi, tm) in block.iter().enumerate() {
+                            if tm.tool_call_id.as_deref() == Some(tc.id.as_str()) {
+                                used[bi] = true;
+                                s.push_str("<tool_response>");
+                                s.push_str(&tm.content);
+                                s.push_str("</tool_response>");
+                            }
+                        }
+                    }
+                    for (bi, tm) in block.iter().enumerate() {
+                        if !used[bi] {
+                            s.push_str("<tool_response>");
+                            s.push_str(&tm.content);
+                            s.push_str("</tool_response>");
+                        }
+                    }
+                } else {
+                    for tm in block {
+                        s.push_str("<tool_response>");
+                        s.push_str(&tm.content);
+                        s.push_str("</tool_response>");
+                    }
+                }
+            }
+            _ => {
+                s.push_str("<|user|>");
+                s.push_str(&m.content);
+                i += 1;
+            }
+        }
+    }
+
+    s.push_str("<|assistant|>");
+    if enable_thinking {
+        s.push_str("<think>");
+    } else {
+        s.push_str("<think></think>");
+    }
+    s
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParserState {
+    Thinking,
+    Content,
+    InToolCall,
+}
+
+/// Streaming state machine that cleanly separates GLM-5.3 `<think>...</think>` reasoning,
+/// visible assistant `content`, and `<tool_call>...</tool_call>` structured tool invocations
+/// even when XML tags split arbitrarily across token boundaries.
+pub struct Glm53StreamParser {
+    state: ParserState,
+    buf: String,
+    tool_buf: String,
+    tool_types: HashMap<String, HashMap<String, ToolParamType>>,
+    call_counter: usize,
+    id_prefix: String,
+    trim_leading_content_nl: bool,
+}
+
+impl Glm53StreamParser {
+    pub fn new(started_in_think: bool, tools: &[ToolSpec], id_prefix: impl Into<String>) -> Self {
+        let mut tool_types = HashMap::with_capacity(tools.len());
+        for t in tools {
+            tool_types.insert(t.name.clone(), t.param_types.clone());
+        }
+        Self {
+            state: if started_in_think {
+                ParserState::Thinking
+            } else {
+                ParserState::Content
+            },
+            buf: String::new(),
+            tool_buf: String::new(),
+            tool_types,
+            call_counter: 0,
+            id_prefix: id_prefix.into(),
+            trim_leading_content_nl: false,
+        }
+    }
+
+    pub fn tool_call_count(&self) -> usize {
+        self.call_counter
+    }
+
+    /// Push one decoded text fragment and return all complete deltas ready to emit now.
+    pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        if piece.is_empty() {
+            return out;
+        }
+        self.buf.push_str(piece);
+        self.drain(&mut out, false);
+        out
+    }
+
+    /// Flush all buffered text at end-of-generation.
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        self.drain(&mut out, true);
+        out
+    }
+
+    fn drain(&mut self, out: &mut Vec<StreamDelta>, eof: bool) {
+        const CLOSE_THINK: &str = "</think>";
+        const OPEN_THINK: &str = "<think>";
+        const OPEN_TC: &str = "<tool_call>";
+        const CLOSE_TC: &str = "</tool_call>";
+
+        loop {
+            match self.state {
+                ParserState::Thinking => {
+                    if let Some(idx) = self.buf.find(CLOSE_THINK) {
+                        let before = self.buf[..idx].to_owned();
+                        self.buf.drain(..idx + CLOSE_THINK.len());
+                        if !before.is_empty() {
+                            out.push(StreamDelta::Reasoning(before));
+                        }
+                        self.state = ParserState::Content;
+                        self.trim_leading_content_nl = true;
+                        continue;
+                    }
+                    if eof {
+                        if !self.buf.is_empty() {
+                            out.push(StreamDelta::Reasoning(std::mem::take(&mut self.buf)));
+                        }
+                        break;
+                    }
+                    let hold = partial_tag_suffix(&self.buf, &[CLOSE_THINK]);
+                    let emit_len = self.buf.len() - hold;
+                    if emit_len > 0 {
+                        let chunk = self.buf[..emit_len].to_owned();
+                        self.buf.drain(..emit_len);
+                        out.push(StreamDelta::Reasoning(chunk));
+                    }
+                    break;
+                }
+                ParserState::Content => {
+                    if self.trim_leading_content_nl {
+                        let stripped = self.buf.trim_start_matches('\n');
+                        if stripped.len() != self.buf.len() {
+                            let drop_n = self.buf.len() - stripped.len();
+                            self.buf.drain(..drop_n);
+                        }
+                        if !self.buf.is_empty() {
+                            self.trim_leading_content_nl = false;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let tc_pos = self.buf.find(OPEN_TC);
+                    let th_pos = self.buf.find(OPEN_THINK);
+                    match (tc_pos, th_pos) {
+                        (Some(tci), Some(thi)) if thi < tci => {
+                            let before = self.buf[..thi].to_owned();
+                            self.buf.drain(..thi + OPEN_THINK.len());
+                            if !before.is_empty() {
+                                out.push(StreamDelta::Content(before));
+                            }
+                            self.state = ParserState::Thinking;
+                            continue;
+                        }
+                        (Some(tci), _) => {
+                            let before = self.buf[..tci].to_owned();
+                            self.buf.drain(..tci + OPEN_TC.len());
+                            if !before.is_empty() {
+                                out.push(StreamDelta::Content(before));
+                            }
+                            self.tool_buf.clear();
+                            self.state = ParserState::InToolCall;
+                            continue;
+                        }
+                        (None, Some(thi)) => {
+                            let before = self.buf[..thi].to_owned();
+                            self.buf.drain(..thi + OPEN_THINK.len());
+                            if !before.is_empty() {
+                                out.push(StreamDelta::Content(before));
+                            }
+                            self.state = ParserState::Thinking;
+                            continue;
+                        }
+                        (None, None) => {}
+                    }
+
+                    if eof {
+                        if !self.buf.is_empty() {
+                            out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+                        }
+                        break;
+                    }
+                    let hold = partial_tag_suffix(&self.buf, &[OPEN_TC, OPEN_THINK]);
+                    let emit_len = self.buf.len() - hold;
+                    if emit_len > 0 {
+                        let chunk = self.buf[..emit_len].to_owned();
+                        self.buf.drain(..emit_len);
+                        out.push(StreamDelta::Content(chunk));
+                    }
+                    break;
+                }
+                ParserState::InToolCall => {
+                    self.tool_buf.push_str(&std::mem::take(&mut self.buf));
+                    if let Some(end_idx) = self.tool_buf.find(CLOSE_TC) {
+                        let body = self.tool_buf[..end_idx].to_owned();
+                        let rest = self.tool_buf[end_idx + CLOSE_TC.len()..].to_owned();
+                        self.tool_buf.clear();
+                        self.buf = rest;
+                        self.state = ParserState::Content;
+                        self.trim_leading_content_nl = true;
+                        if let Some(tc) = self.parse_tool_call_body(&body) {
+                            out.push(StreamDelta::ToolCall(tc));
+                        }
+                        continue;
+                    }
+                    if eof && !self.tool_buf.is_empty() {
+                        // Unterminated `<tool_call>` at EOF (e.g. max_tokens cut off): emit best-effort if valid, else surface raw text.
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        if let Some(tc) = self.parse_tool_call_body(&raw) {
+                            out.push(StreamDelta::ToolCall(tc));
+                        } else {
+                            out.push(StreamDelta::Content(format!("{OPEN_TC}{raw}")));
+                        }
+                        self.state = ParserState::Content;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn parse_tool_call_body(&mut self, body: &str) -> Option<ParsedToolCall> {
+        const ARG_KEY_OPEN: &str = "<arg_key>";
+        const ARG_KEY_CLOSE: &str = "</arg_key>";
+        const ARG_VAL_OPEN: &str = "<arg_value>";
+        const ARG_VAL_CLOSE: &str = "</arg_value>";
+
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let (name_raw, mut rest) = match trimmed.find(ARG_KEY_OPEN) {
+            Some(i) => (&trimmed[..i], &trimmed[i..]),
+            None => (trimmed, ""),
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return None;
+        }
+
+        let schema_types = self.tool_types.get(name);
+        let mut args_json = String::from("{");
+        let mut first = true;
+
+        while let Some(ks) = rest.find(ARG_KEY_OPEN) {
+            let after_ko = &rest[ks + ARG_KEY_OPEN.len()..];
+            let Some(ke) = after_ko.find(ARG_KEY_CLOSE) else {
+                break;
+            };
+            let key = after_ko[..ke].trim();
+            let after_kc = &after_ko[ke + ARG_KEY_CLOSE.len()..];
+            let Some(vs) = after_kc.find(ARG_VAL_OPEN) else {
+                break;
+            };
+            let after_vo = &after_kc[vs + ARG_VAL_OPEN.len()..];
+            let Some(ve) = after_vo.find(ARG_VAL_CLOSE) else {
+                break;
+            };
+            let raw_val = &after_vo[..ve];
+            rest = &after_vo[ve + ARG_VAL_CLOSE.len()..];
+
+            if !first {
+                args_json.push(',');
+            }
+            first = false;
+            args_json.push_str(&json_quote(key));
+            args_json.push(':');
+
+            let expected = schema_types
+                .and_then(|m| m.get(key))
+                .copied()
+                .unwrap_or(ToolParamType::Any);
+            args_json.push_str(&format_typed_arg_value(raw_val, expected));
+        }
+        args_json.push('}');
+
+        let index = self.call_counter;
+        self.call_counter += 1;
+        let id = format!("{}_{}", self.id_prefix, index + 1);
+        Some(ParsedToolCall {
+            index,
+            id,
+            name: name.to_owned(),
+            arguments_json: args_json,
+        })
+    }
+}
+
+fn format_typed_arg_value(raw: &str, expected: ToolParamType) -> String {
+    match expected {
+        ToolParamType::String => json_quote(raw),
+        ToolParamType::Integer | ToolParamType::Number => {
+            let t = raw.trim();
+            if matches!(parse_json(t.as_bytes()), Ok(JsonVal::Num(_))) {
+                t.to_owned()
+            } else {
+                json_quote(raw)
+            }
+        }
+        ToolParamType::Boolean => {
+            let t = raw.trim();
+            if t == "true" || t == "false" {
+                t.to_owned()
+            } else {
+                json_quote(raw)
+            }
+        }
+        ToolParamType::Object => {
+            let t = raw.trim();
+            if let Ok(v @ JsonVal::Obj(_)) = parse_json(t.as_bytes()) {
+                v.to_json_compact()
+            } else {
+                json_quote(raw)
+            }
+        }
+        ToolParamType::Array => {
+            let t = raw.trim();
+            if let Ok(v @ JsonVal::Arr(_)) = parse_json(t.as_bytes()) {
+                v.to_json_compact()
+            } else {
+                json_quote(raw)
+            }
+        }
+        ToolParamType::Any => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return json_quote(raw);
+            }
+            if t == "true" || t == "false" || t == "null" {
+                return t.to_owned();
+            }
+            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+                if let Ok(v) = parse_json(t.as_bytes()) {
+                    return v.to_json_compact();
+                }
+            }
+            if t.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'.') {
+                if matches!(parse_json(t.as_bytes()), Ok(JsonVal::Num(_))) {
+                    return t.to_owned();
+                }
+            }
+            json_quote(raw)
+        }
+    }
+}
+
+/// Length in bytes of the longest trailing suffix of `buf` that is a strict prefix of any tag in `tags`.
+fn partial_tag_suffix(buf: &str, tags: &[&str]) -> usize {
+    let mut max_hold = 0usize;
+    let b = buf.as_bytes();
+    for tag in tags {
+        let tb = tag.as_bytes();
+        let max_k = (tb.len().saturating_sub(1)).min(b.len());
+        for k in (1..=max_k).rev() {
+            if k <= max_hold {
+                break;
+            }
+            if b[b.len() - k..] == tb[..k] {
+                max_hold = k;
+                break;
+            }
+        }
+    }
+    max_hold
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tools() -> Vec<ToolSpec> {
+        let raw = r#"[
+            {
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "offset": {"type": "integer"},
+                            "limit": {"type": "integer"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Run a shell command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"}
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }
+        ]"#;
+        let v = parse_json(raw.as_bytes()).unwrap();
+        parse_openai_tools(Some(&v))
+    }
+
+    #[test]
+    fn glm53_template_formats_tools_history_and_sorted_observations() {
+        let tools = sample_tools();
+        let msgs = vec![
+            RichChatMessage {
+                role: "system".into(),
+                content: "You are Pi.".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".into(),
+                content: "Check Cargo.toml".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: Some("Need to read Cargo.toml".into()),
+                tool_calls: vec![
+                    ToolCallMsg {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        args_kv: vec![
+                            ("path".into(), "Cargo.toml".into()),
+                            ("limit".into(), "20".into()),
+                        ],
+                    },
+                    ToolCallMsg {
+                        id: "c2".into(),
+                        name: "bash".into(),
+                        args_kv: vec![("command".into(), "git status".into())],
+                    },
+                ],
+                tool_call_id: None,
+            },
+            // Intentionally reversed order vs assistant tool_calls to verify ID sorting!
+            RichChatMessage {
+                role: "tool".into(),
+                content: "clean".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c2".into()),
+            },
+            RichChatMessage {
+                role: "tool".into(),
+                content: "[workspace]".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c1".into()),
+            },
+        ];
+
+        let prompt = format_glm53_messages(&msgs, &tools, true, Some("high"));
+        assert!(prompt.starts_with("[gMASK]<sop><|system|>Reasoning Effort: High<|system|>\n# Tools\n"));
+        assert!(prompt.contains("<tools>\n{\"name\": \"read\""));
+        assert!(prompt.contains("<|assistant|><think>Need to read Cargo.toml</think><tool_call>read<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value><arg_key>limit</arg_key><arg_value>20</arg_value></tool_call><tool_call>bash<arg_key>command</arg_key><arg_value>git status</arg_value></tool_call>"));
+        assert!(prompt.contains("<|observation|><tool_response>[workspace]</tool_response><tool_response>clean</tool_response><|assistant|><think>"));
+    }
+
+    #[test]
+    fn stream_parser_handles_split_tags_and_schema_types() {
+        let tools = sample_tools();
+        let mut parser = Glm53StreamParser::new(true, &tools, "call_test");
+
+        // Feed byte-by-byte to stress every possible tag split boundary!
+        let full = "Let me check.</think>\nSure, reading now.<tool_call>read<arg_key>path</arg_key><arg_value>123</arg_value><arg_key>offset</arg_key><arg_value>10</arg_value></tool_call><tool_call>bash<arg_key>command</arg_key><arg_value>true</arg_value></tool_call>";
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls = Vec::new();
+
+        for ch in full.chars() {
+            let mut tmp = [0u8; 4];
+            let piece = ch.encode_utf8(&mut tmp);
+            for ev in parser.push(piece) {
+                match ev {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => calls.push(tc),
+                }
+            }
+        }
+        for ev in parser.finish() {
+            match ev {
+                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                StreamDelta::Content(s) => content.push_str(&s),
+                StreamDelta::ToolCall(tc) => calls.push(tc),
+            }
+        }
+
+        assert_eq!(reasoning, "Let me check.");
+        assert_eq!(content, "Sure, reading now.");
+        assert_eq!(calls.len(), 2);
+        // Schema says `path` is string ("123"), `offset` is integer (10), `command` is string ("true")!
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments_json, r#"{"path":"123","offset":10}"#);
+        assert_eq!(calls[1].name, "bash");
+        assert_eq!(calls[1].arguments_json, r#"{"command":"true"}"#);
+    }
+}
