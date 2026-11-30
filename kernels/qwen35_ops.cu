@@ -446,6 +446,7 @@ __global__ void m3tis_qwen35_gqa_attend_gated(
     const int lane = d & 31;
     const int warp = d >> 5;
     __shared__ float smem[8];
+    __shared__ float score_sh;
 
     const int groups = nh_q / nh_kv;
     const int kh = h / groups;
@@ -465,10 +466,10 @@ __global__ void m3tis_qwen35_gqa_attend_gated(
         if (warp == 0) {
             float s = (lane < 8) ? smem[lane] : 0.0f;
             s = m3tis_q35::warp_sum(s);
-            if (lane == 0) smem[0] = s;
+            if (lane == 0) score_sh = s;
         }
         __syncthreads();
-        const float score = smem[0];
+        const float score = score_sh;
         const float m_new = fmaxf(m_val, score);
         const float alpha = expf(m_val - m_new);
         const float p = expf(score - m_new);
@@ -509,6 +510,7 @@ __global__ void m3tis_qwen35_gqa_split_part(
     const int lane = d & 31;
     const int warp = d >> 5;
     __shared__ float smem[8];
+    __shared__ float score_sh;
 
     const int kv_len = pos0 + r + 1;
     const int chunk = (kv_len + splits - 1) / splits;
@@ -541,10 +543,10 @@ __global__ void m3tis_qwen35_gqa_split_part(
         if (warp == 0) {
             float s = (lane < 8) ? smem[lane] : 0.0f;
             s = m3tis_q35::warp_sum(s);
-            if (lane == 0) smem[0] = s;
+            if (lane == 0) score_sh = s;
         }
         __syncthreads();
-        const float score = smem[0];
+        const float score = score_sh;
         const float m_new = fmaxf(m_val, score);
         const float alpha = expf(m_val - m_new);
         const float p = expf(score - m_new);
