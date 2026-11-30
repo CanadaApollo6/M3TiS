@@ -25,12 +25,12 @@ M3TiS uses zero third-party Rust crates. The workspace contains six crates and s
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/m3tis-format` | 4K-aligned `.m3tis` container reader (`M3TISPK1` and `M3TISPK2`), zero-copy safetensors indexer, CPU FP64 EXL3 reference, and BPE tokenizer. |
+| `crates/m3tis-format` | 4K-aligned `.m3tis` container reader (`M3TISPK1` and `M3TISPK2`), zero-copy safetensors indexer, CPU FP64 EXL3 reference, BPE tokenizer, order-preserving JSON DOM, and GLM-5.3 chat and streaming `<tool_call>` parser. |
 | `crates/m3tis-io` | Linux `io_uring` wrapper with `O_DIRECT`, registered pinned buffers, and separate demand and prefetch rings. |
 | `crates/m3tis-cuda` | CUDA driver FFI (`libcuda.so`), stream and event management, and launchers for `sm_86` cubins. |
 | `crates/m3tis-cache` | Exclusive 3-tier `VRAM <- Pinned Host RAM <- NVMe` expert pool, split 3-bit and 2-bit slabs, scan-resistant 2Q/LFU eviction, resident `suh`/`svh` scale bank, layer-ahead NVMe streamer, and AVX2 CPU EXL3 engine. |
-| `crates/m3tis-models` | GLM-5.3-Flash forward pass (KDA linear attention, MLA latent attention, sparse top-2048 DSA indexer, INT8 KV cache, Split-Wave async MoE), DFlash2 speculative drafter, and persistent `.m3tispfx` disk prefix cache. |
-| `crates/m3tis-cli` | CLI binary (`m3tis`), OpenAI-compatible HTTP/1.1 and SSE server, benchmarks, and `pack-v2` Zipf mixed-bitwidth packer. |
+| `crates/m3tis-models` | Model-agnostic `InferenceEngine` boundary and `config.json` architecture detector, GLM-5.3-Flash forward pass (KDA, MLA, sparse top-2048 DSA, INT8 KV, Split-Wave async MoE), DFlash2 speculative drafter, and persistent `.m3tispfx` disk prefix cache. |
+| `crates/m3tis-cli` | CLI binary (`m3tis`), OpenAI-compatible HTTP/1.1 and SSE server (with tool calling), model catalog and `pull` helper, `pi` integration, benchmarks, and `pack-v2` Zipf mixed-bitwidth packer. |
 | `kernels/` | Six CUDA `.cu` files (`exl3_moe.cu`, `linear_q4.cu`, `glm_ops.cu`, `dflash2.cu`, `exl3_requant.cu`, `router_remap.cu`) and one AVX2 C++ file (`exl3_cpu.cpp`). |
 | `tools/` | `m3tis_pack.py` (pack EXL3 safetensors to `.m3tis` v1) and `m3tis_bundle.py` (build a self-contained ~98.5 GiB checkpoint bundle). |
 
@@ -69,30 +69,19 @@ The build produces `./target/release/m3tis`.
 
 ## Quick start
 
-1. Download the self-contained M3TiS checkpoint bundle ([`CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2`](https://huggingface.co/CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2), 98.54 GiB) and the DFlash2 drafter ([`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)):
+1. Pull the self-contained GLM-5.3-Flash bundle ([`CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2`](https://huggingface.co/CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2), 98.54 GiB) and its DFlash2 drafter ([`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)):
 
 ```bash
-uvx --from huggingface_hub hf download CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2 \
-	--local-dir ./GLM-5.3-Flash-Uncensored-M3TiS-v2
-uvx --from huggingface_hub hf download incoai/GLM-5.3-Flash-DFlash2 \
-	--local-dir ./GLM-5.3-Flash-DFlash2
+./target/release/m3tis pull glm-5.3-flash
 ```
 
-2. Start the OpenAI-compatible HTTP and SSE server:
+2. Start the OpenAI-compatible HTTP and SSE server. Named catalog models enable `--preset warp`, 128K INT8 KV context, DFlash2 speculative decoding, and persistent disk prefix caching automatically:
 
 ```bash
-./target/release/m3tis serve ./GLM-5.3-Flash-Uncensored-M3TiS-v2 \
-	--preset warp \
-	--drafter ./GLM-5.3-Flash-DFlash2 \
-	--max-ctx 131072 \
-	--kv-int8 \
-	--prefill-batch 8192 \
-	--prefix-cache-dir /tmp/m3tis-prefix-cache \
-	--host 127.0.0.1 \
-	--port 8080
+./target/release/m3tis serve glm-5.3-flash
 ```
 
-When a directory contains a single `.m3tis` file, `m3tis` discovers it automatically. You can also pass the `.m3tis` path explicitly as the second positional argument.
+To pull and serve in one command, run `./target/release/m3tis run glm-5.3-flash`. You can also pass any local checkpoint directory (and optional `.m3tis` path) directly.
 
 3. Query the server with any OpenAI-compatible client:
 
@@ -111,8 +100,27 @@ Endpoints exposed by `m3tis serve`:
 
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (supports `stream: true` SSE and `<think>` to `reasoning_content` splitting)
+- `POST /v1/chat/completions` (supports `stream: true` SSE, OpenAI `tools` and streaming `tool_calls`, `<think>` to `reasoning_content` splitting, and `prompt_tokens_details.cached_tokens`)
 - `POST /v1/completions`
+
+## Use with Pi
+
+M3TiS writes a local `m3tis` custom provider entry directly into `~/.pi/agent/models.json` for [Pi](https://pi.dev) (tested with Pi 1.6.0):
+
+```bash
+# 1. Configure ~/.pi/agent/models.json (idempotent, preserves existing providers)
+./target/release/m3tis pi setup
+
+# 2. Start the server in one terminal
+./target/release/m3tis serve glm-5.3-flash
+
+# 3. Launch Pi against local GLM-5.3-Flash with full tool calling
+pi --provider m3tis --model glm-5.3-flash
+# Or launch through M3TiS after checking /health:
+./target/release/m3tis pi launch
+```
+
+Run `./target/release/m3tis pi status` to check your Pi CLI version, `~/.pi/agent/models.json`, and local server health.
 
 ## Pack and bundle checkpoints
 
@@ -138,12 +146,16 @@ python3 tools/m3tis_bundle.py /path/to/exl3-3bpw-ckpt glm53_v2_3b2b.m3tis \
 ## CLI reference
 
 ```text
+m3tis models
+m3tis pull <model|owner/repo> [--no-drafter] [--force]
+m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [options]
+m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [options]
+m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]
 m3tis info <pack.m3tis>
 m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]
 m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]
-m3tis forward-check <checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [options]
-m3tis serve <checkpoint_dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [options]
+m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [options]
 m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30]
 ```
 
