@@ -1,0 +1,289 @@
+//! First-class Pi coding agent integration (`m3tis pi setup|launch|status`).
+//!
+//! Writes an idempotent `m3tis` custom provider entry into `~/.pi/agent/models.json`
+//! following Pi's `models.json` schema (`openai-completions`, `thinkingFormat: "zai"`,
+//! `samplingParams: { "temperature": 0 }` for full DFlash2 speculative throughput).
+
+use crate::registry::{home_dir, CATALOG};
+use m3tis_format::json::{parse_json, JsonVal};
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+
+pub fn default_pi_models_json_path() -> PathBuf {
+    if let Ok(d) = env::var("PI_CODING_AGENT_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d).join("models.json");
+        }
+    }
+    home_dir().join(".pi/agent/models.json")
+}
+
+pub struct PiSetupOpts {
+    pub models_json_path: PathBuf,
+    pub base_url: String,
+    pub extra_model_id: Option<String>,
+    pub context_window: usize,
+    pub max_tokens: usize,
+}
+
+fn build_model_entry(id: &str, name: &str, context_window: usize, max_tokens: usize) -> JsonVal {
+    JsonVal::Obj(vec![
+        ("id".into(), JsonVal::Str(id.into())),
+        ("name".into(), JsonVal::Str(name.into())),
+        ("reasoning".into(), JsonVal::Bool(true)),
+        ("input".into(), JsonVal::Arr(vec![JsonVal::Str("text".into())])),
+        (
+            "cost".into(),
+            JsonVal::Obj(vec![
+                ("input".into(), JsonVal::Num(0.0)),
+                ("output".into(), JsonVal::Num(0.0)),
+                ("cacheRead".into(), JsonVal::Num(0.0)),
+                ("cacheWrite".into(), JsonVal::Num(0.0)),
+            ]),
+        ),
+        ("contextWindow".into(), JsonVal::Num(context_window as f64)),
+        ("maxTokens".into(), JsonVal::Num(max_tokens as f64)),
+        (
+            "samplingParams".into(),
+            JsonVal::Obj(vec![("temperature".into(), JsonVal::Num(0.0))]),
+        ),
+    ])
+}
+
+/// Build the `providers.m3tis` JSON object for Pi's `models.json`.
+pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
+    let mut models = Vec::new();
+    let mut seen_extra = false;
+
+    for entry in CATALOG {
+        let ctx = opts.context_window.max(entry.default_max_ctx);
+        let max_t = opts.max_tokens.min(entry.max_output_tokens).max(4096);
+        if opts.extra_model_id.as_deref() == Some(entry.id) {
+            seen_extra = true;
+        }
+        models.push(build_model_entry(entry.id, entry.display_name, ctx, max_t));
+    }
+
+    if let Some(ref extra_id) = opts.extra_model_id {
+        if !seen_extra && !extra_id.trim().is_empty() {
+            models.push(build_model_entry(
+                extra_id,
+                &format!("{extra_id} (M3TiS)"),
+                opts.context_window,
+                opts.max_tokens,
+            ));
+        }
+    }
+
+    JsonVal::Obj(vec![
+        ("name".into(), JsonVal::Str("M3TiS (Local)".into())),
+        ("baseUrl".into(), JsonVal::Str(opts.base_url.clone())),
+        ("api".into(), JsonVal::Str("openai-completions".into())),
+        ("apiKey".into(), JsonVal::Str("m3tis-local".into())),
+        (
+            "compat".into(),
+            JsonVal::Obj(vec![
+                ("supportsStore".into(), JsonVal::Bool(false)),
+                ("supportsDeveloperRole".into(), JsonVal::Bool(false)),
+                ("supportsReasoningEffort".into(), JsonVal::Bool(true)),
+                ("supportsUsageInStreaming".into(), JsonVal::Bool(true)),
+                ("maxTokensField".into(), JsonVal::Str("max_tokens".into())),
+                ("thinkingFormat".into(), JsonVal::Str("zai".into())),
+            ]),
+        ),
+        ("models".into(), JsonVal::Arr(models)),
+    ])
+}
+
+/// Merge `providers.m3tis` into an existing `models.json` string (or empty/new config),
+/// preserving all other providers and top-level fields untouched.
+pub fn merge_pi_models_json(existing_raw: Option<&str>, opts: &PiSetupOpts) -> Result<String, Box<dyn Error>> {
+    let mut root = match existing_raw {
+        Some(raw) if !raw.trim().is_empty() => match parse_json(raw.as_bytes()) {
+            Ok(v @ JsonVal::Obj(_)) => v,
+            Ok(_) => return Err("existing models.json root is not a JSON object".into()),
+            Err(e) => return Err(format!("failed to parse existing models.json: {e}").into()),
+        },
+        _ => JsonVal::Obj(vec![(
+            "$schema".into(),
+            JsonVal::Str("https://pi.dev/schemas/models.schema.json".into()),
+        )]),
+    };
+
+    if root.get("$schema").is_none() {
+        if let JsonVal::Obj(entries) = &mut root {
+            entries.insert(
+                0,
+                (
+                    "$schema".into(),
+                    JsonVal::Str("https://pi.dev/schemas/models.schema.json".into()),
+                ),
+            );
+        }
+    }
+
+    let provider_obj = build_m3tis_provider_json(opts);
+    match root.get_mut("providers") {
+        Some(provs @ JsonVal::Obj(_)) => provs.set("m3tis", provider_obj),
+        _ => root.set("providers", JsonVal::Obj(vec![("m3tis".into(), provider_obj)])),
+    }
+    Ok(root.to_json_pretty())
+}
+
+/// Idempotently write or update `~/.pi/agent/models.json` with atomic rename.
+pub fn run_pi_setup(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
+    let existing = if opts.models_json_path.exists() {
+        Some(fs::read_to_string(&opts.models_json_path)?)
+    } else {
+        None
+    };
+    let updated = merge_pi_models_json(existing.as_deref(), opts)?;
+    if let Some(parent) = opts.models_json_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = opts.models_json_path.with_extension("json.m3tis.tmp");
+    fs::write(&tmp, &updated)?;
+    fs::rename(&tmp, &opts.models_json_path)?;
+
+    let model_id = opts
+        .extra_model_id
+        .as_deref()
+        .unwrap_or(CATALOG[0].id);
+    println!(
+        "[m3tis pi] configured provider 'm3tis' ({}) in {}",
+        opts.base_url,
+        opts.models_json_path.display()
+    );
+    println!("[m3tis pi] start M3TiS server: m3tis serve {model_id}");
+    println!("[m3tis pi] launch Pi with    : pi --provider m3tis --model {model_id}");
+    Ok(())
+}
+
+/// Quick HTTP `GET /health` check against an M3TiS server URL (e.g. `http://127.0.0.1:8080/v1`).
+pub fn probe_server_health(base_url: &str) -> Option<String> {
+    let stripped = base_url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| base_url.trim().strip_prefix("https://"))?;
+    let host_port = stripped.split('/').next()?;
+    let addr = if host_port.contains(':') {
+        host_port.to_owned()
+    } else {
+        format!("{host_port}:80")
+    };
+    let sock_addr = addr.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let (_, body) = resp.split_once("\r\n\r\n")?;
+    if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+        Some(body.trim().to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn run_pi_status(models_json_path: &Path, base_url: &str) {
+    println!("M3TiS Pi Integration Status:");
+    let pi_ok = Command::new("pi").arg("--version").output().ok();
+    match pi_ok {
+        Some(o) if o.status.success() => {
+            println!("  Pi CLI      : {}", String::from_utf8_lossy(&o.stdout).trim());
+        }
+        _ => println!("  Pi CLI      : not found on PATH"),
+    }
+    let configured = fs::read_to_string(models_json_path)
+        .ok()
+        .and_then(|s| parse_json(s.as_bytes()).ok())
+        .and_then(|v| v.get("providers")?.get("m3tis").cloned())
+        .is_some();
+    println!(
+        "  models.json : {} ({})",
+        models_json_path.display(),
+        if configured { "configured" } else { "missing 'm3tis' provider (run: m3tis pi setup)" }
+    );
+    match probe_server_health(base_url) {
+        Some(body) => println!("  Server      : ONLINE at {base_url} -> {body}"),
+        None => println!("  Server      : offline at {base_url} (run: m3tis serve glm-5.3-flash)"),
+    }
+}
+
+pub fn run_pi_launch(
+    opts: &PiSetupOpts,
+    model_id: &str,
+    extra_pi_args: &[String],
+) -> Result<(), Box<dyn Error>> {
+    if !opts.models_json_path.exists() {
+        run_pi_setup(opts)?;
+    }
+    if probe_server_health(&opts.base_url).is_none() {
+        return Err(format!(
+            "M3TiS server is not responding at {}.\nStart it in another terminal first: m3tis serve {model_id}",
+            opts.base_url
+        )
+        .into());
+    }
+    let status = Command::new("pi")
+        .args(["--provider", "m3tis", "--model", model_id])
+        .args(extra_pi_args)
+        .status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_pi_models_json_preserves_existing_providers_and_is_idempotent() {
+        let existing = r#"{
+  "providers": {
+    "other": {
+      "baseUrl": "http://localhost:9999/v1",
+      "api": "openai-completions",
+      "models": []
+    }
+  }
+}"#;
+        let opts = PiSetupOpts {
+            models_json_path: PathBuf::from("/tmp/models.json"),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: None,
+            context_window: 131_072,
+            max_tokens: 16_384,
+        };
+        let first = merge_pi_models_json(Some(existing), &opts).unwrap();
+        let second = merge_pi_models_json(Some(&first), &opts).unwrap();
+        assert_eq!(first, second, "merge must be idempotent");
+
+        let parsed = parse_json(first.as_bytes()).unwrap();
+        assert!(parsed.get("providers").unwrap().get("other").is_some());
+        let m3 = parsed.get("providers").unwrap().get("m3tis").unwrap();
+        assert_eq!(m3.get_str("baseUrl"), Some(DEFAULT_BASE_URL));
+        assert_eq!(m3.get("compat").unwrap().get_str("thinkingFormat"), Some("zai"));
+        let models = m3.get("models").unwrap().as_arr().unwrap();
+        assert_eq!(models[0].get_str("id"), Some("glm-5.3-flash"));
+        assert_eq!(
+            models[0]
+                .get("samplingParams")
+                .unwrap()
+                .get_f64("temperature"),
+            Some(0.0)
+        );
+    }
+}

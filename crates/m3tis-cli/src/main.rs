@@ -10,6 +10,8 @@
 //! - `pack-v2 <in> <out>`       : Mixed-bitwidth (`3b` hot / `2b` cold) Zipf `.m3tis` v2 packer.
 
 mod pack_v2;
+mod pi;
+mod registry;
 mod server;
 
 use m3tis_cache::scales::Exl3ScaleBank;
@@ -51,12 +53,19 @@ fn main() {
         std::process::exit(2);
     }
     let res = match args[1].as_str() {
+        "models" => {
+            registry::print_models_catalog();
+            Ok(())
+        }
+        "pull" => cmd_pull(&args[2..]),
+        "run" => cmd_serve(&args[2..], true),
+        "serve" => cmd_serve(&args[2..], false),
+        "pi" => cmd_pi(&args[2..]),
         "info" => cmd_info(&args[2..]),
         "bench-io" => cmd_bench_io(&args[2..]),
         "bench-pool" => cmd_bench_pool(&args[2..]),
         "bench-moe" => cmd_bench_moe(&args[2..]),
         "forward-check" => cmd_forward_check(&args[2..]),
-        "serve" => cmd_serve(&args[2..]),
         "pack-v2" => cmd_pack_v2(&args[2..]),
         _ => {
             print_usage();
@@ -75,49 +84,29 @@ fn print_usage() {
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
+    eprintln!("  m3tis models");
+    eprintln!("  m3tis pull <model|owner/repo> [--no-drafter] [--force]");
+    eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [...]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter]");
+    eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
+    eprintln!("      [--kv-int8 | --no-kv-int8] [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--ram-gib 28] [--thinking | --no-thinking]");
+    eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
-    eprintln!("  m3tis forward-check <checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>)");
+    eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>)");
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--warm-runs 1] [--save-zipf <path>]");
-    eprintln!("  m3tis serve <checkpoint_dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>]");
-    eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name glm-5.3-flash] [--max-ctx 2048] [--prefill-batch 2048]");
-    eprintln!("      [--kv-int8 | --no-kv-int8] [--prefix-cache-slots 4] [--prefix-cache-dir <dir>] [--ram-gib 10] [--thinking]");
     eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30]");
 }
 
-/// Resolve `<checkpoint_dir> [pack.m3tis]`.
-/// When `[pack.m3tis]` is omitted (or next arg is a `--flag`), auto-discovers a single `*.m3tis` inside `<checkpoint_dir>`.
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
-    let ckpt_dir = PathBuf::from(args.first().ok_or("missing <checkpoint_dir>")?);
-    if let Some(arg1) = args.get(1) {
-        if !arg1.starts_with('-') {
-            return Ok((ckpt_dir, PathBuf::from(arg1)));
-        }
-    }
-    let mut packs: Vec<PathBuf> = std::fs::read_dir(&ckpt_dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("m3tis"))
-        .collect();
-    packs.sort();
-    match packs.len() {
-        1 => Ok((ckpt_dir, packs.remove(0))),
-        0 => Err(format!(
-            "missing <pack.m3tis> and no *.m3tis file found in {}",
-            ckpt_dir.display()
-        )
-        .into()),
-        _ => Err(format!(
-            "multiple *.m3tis files in {}; pass <pack.m3tis> explicitly",
-            ckpt_dir.display()
-        )
-        .into()),
-    }
+    let resolved = registry::resolve_model_target(args, false, false)?;
+    Ok((resolved.ckpt_dir, resolved.pack_path))
 }
 
 fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
@@ -146,9 +135,12 @@ struct DecodeTuning {
     drafter_q3: bool,
 }
 
-/// Resolve Milestone 4A/4B `--preset exact|balanced|turbo|ludicrous|warp` defaults, then apply explicit CLI overrides.
-fn parse_decode_tuning(args: &[String]) -> Result<DecodeTuning, Box<dyn std::error::Error>> {
-    let preset: String = parse_flag(args, "--preset", String::new());
+/// Resolve `--preset exact|balanced|turbo|ludicrous|warp` defaults, then apply explicit CLI overrides.
+fn parse_decode_tuning(
+    args: &[String],
+    default_preset: &str,
+) -> Result<DecodeTuning, Box<dyn std::error::Error>> {
+    let preset: String = parse_flag(args, "--preset", default_preset.to_string());
     let mut t = match preset.as_str() {
         "" | "exact" => DecodeTuning {
             fwd: ForwardOpts {
@@ -939,7 +931,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
     let ram_gib: f64 = parse_flag(args, "--ram-gib", 10.0);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let tuning = parse_decode_tuning(args)?;
+    let tuning = parse_decode_tuning(args, "")?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let policy_str: String = parse_flag(args, "--policy", "2q".to_string());
     let ram_policy = match policy_str.as_str() {
@@ -1227,16 +1219,97 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     })
 }
 
-/// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve`).
-fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let (ckpt_dir, pack_path) = resolve_ckpt_and_pack(args)?;
+fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let target = args
+        .first()
+        .ok_or("usage: m3tis pull <model|owner/repo> [--no-drafter] [--force]")?;
+    let include_drafter = !has_flag(args, "--no-drafter");
+    let force = has_flag(args, "--force");
+    let res = registry::pull_target(target, include_drafter, force)?;
+    println!("[m3tis pull] ready: {}", res.model_dir.display());
+    if let Some(dr) = res.drafter_dir {
+        println!("[m3tis pull] drafter: {}", dr.display());
+    }
+    if let Some(cat) = res.catalog {
+        println!("[m3tis pull] next: m3tis serve {}", cat.id);
+    }
+    Ok(())
+}
+
+fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    let (flag_args, extra_pi_args) = match rest.iter().position(|a| a == "--") {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, &[][..]),
+    };
+
+    let base_url: String = parse_flag(flag_args, "--url", pi::DEFAULT_BASE_URL.to_string());
+    let model_id: String = parse_flag(flag_args, "--model", registry::CATALOG[0].id.to_string());
+    let context_window: usize = parse_flag(flag_args, "--context", 131_072);
+    let max_tokens: usize = parse_flag(flag_args, "--max-tokens", 16_384);
+    let models_json_str: String = parse_flag(flag_args, "--models-json", String::new());
+    let models_json_path = if models_json_str.is_empty() {
+        pi::default_pi_models_json_path()
+    } else {
+        PathBuf::from(models_json_str)
+    };
+
+    let opts = pi::PiSetupOpts {
+        models_json_path,
+        base_url: base_url.clone(),
+        extra_model_id: if has_flag(flag_args, "--model") {
+            Some(model_id.clone())
+        } else {
+            None
+        },
+        context_window,
+        max_tokens,
+    };
+
+    match sub {
+        "setup" => pi::run_pi_setup(&opts),
+        "status" => {
+            pi::run_pi_status(&opts.models_json_path, &base_url);
+            Ok(())
+        }
+        "launch" | "run" => pi::run_pi_launch(&opts, &model_id, extra_pi_args),
+        other => Err(format!(
+            "unknown 'm3tis pi' subcommand '{other}' (expected setup|launch|status)"
+        )
+        .into()),
+    }
+}
+
+/// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
+fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
+    let no_drafter = has_flag(args, "--no-drafter");
+    let resolved = registry::resolve_model_target(args, auto_pull, !no_drafter)?;
+    let ckpt_dir = resolved.ckpt_dir;
+    let pack_path = resolved.pack_path;
+    let cat = resolved.catalog;
+
     let host: String = parse_flag(args, "--host", "127.0.0.1".to_string());
     let port: u16 = parse_flag(args, "--port", 8080);
-    let model_name: String = parse_flag(args, "--model-name", "glm-5.3-flash".to_string());
-    let ram_gib: f64 = parse_flag(args, "--ram-gib", 10.0);
+    let model_name: String = parse_flag(args, "--model-name", resolved.default_model_name);
+    let ram_gib: f64 = parse_flag(
+        args,
+        "--ram-gib",
+        cat.map_or(18.0, |c| c.default_ram_gib),
+    );
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let max_ctx: usize = parse_flag(args, "--max-ctx", 2048);
-    let prefill_batch: usize = parse_flag(args, "--prefill-batch", 2048);
+    let max_ctx: usize = parse_flag(
+        args,
+        "--max-ctx",
+        cat.map_or(2048, |c| c.default_max_ctx),
+    );
+    let prefill_batch: usize = parse_flag(
+        args,
+        "--prefill-batch",
+        cat.map_or(2048, |c| c.default_prefill_batch),
+    );
     let chunk_rows: usize = parse_flag(
         args,
         "--chunk-rows",
@@ -1244,20 +1317,31 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     let prefix_cache_slots: usize = parse_flag(args, "--prefix-cache-slots", 4);
     let pfx_dir_str: String = parse_flag(args, "--prefix-cache-dir", String::new());
-    let prefix_cache_dir = if pfx_dir_str.is_empty() {
+    let prefix_cache_dir = if has_flag(args, "--no-prefix-cache-dir") {
         None
-    } else {
+    } else if !pfx_dir_str.is_empty() {
         Some(PathBuf::from(pfx_dir_str))
+    } else {
+        Some(registry::default_prefix_cache_dir())
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
-    let tuning = parse_decode_tuning(args)?;
+    let default_preset = cat.map_or("", |c| c.default_preset);
+    let tuning = parse_decode_tuning(args, default_preset)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
-    let default_thinking = has_flag(args, "--thinking");
-    let drafter_str: String = parse_flag(args, "--drafter", String::new());
-    let drafter_dir = if drafter_str.is_empty() {
-        None
+    let default_thinking = if has_flag(args, "--no-thinking") {
+        false
+    } else if has_flag(args, "--thinking") {
+        true
     } else {
+        cat.map_or(false, |c| c.default_thinking)
+    };
+    let drafter_str: String = parse_flag(args, "--drafter", String::new());
+    let drafter_dir = if no_drafter {
+        None
+    } else if !drafter_str.is_empty() {
         Some(PathBuf::from(drafter_str))
+    } else {
+        resolved.auto_drafter
     };
 
     let t_tok = Instant::now();
@@ -1274,7 +1358,7 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else if has_flag(args, "--kv-int8") {
         true
     } else {
-        max_ctx >= 65536
+        cat.map_or(max_ctx >= 65536, |c| c.default_kv_int8 || max_ctx >= 65536)
     };
     let load_opts = LoadOptions {
         pack_dense_q4: !bf16_dense,
