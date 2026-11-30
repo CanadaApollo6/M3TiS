@@ -1033,14 +1033,27 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
+        let eff_max_drafts = if has_flag(args, "--max-drafts") {
+            max_drafts
+        } else if engine.has_drafter() {
+            7
+        } else {
+            0
+        };
+        let eff_draft_conf = if has_flag(args, "--draft-conf") {
+            draft_conf
+        } else {
+            0.0
+        };
         println!(
-            "[load {}] {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | state+kv={:.1} MiB | experts={:.1} MiB ({} VRAM, {} RAM) | VRAM left={:.2} GiB",
+            "[load {}] {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | drafter={:.1} MiB | state+kv={:.1} MiB | experts={:.1} MiB ({} VRAM, {} RAM) | VRAM left={:.2} GiB",
             engine.arch().as_str(),
             ls.load_secs,
             ls.prewarm_loaded,
             ls.prewarm_ram_loaded,
             ls.prewarm_secs,
             ls.dense_vram_mib,
+            ls.drafter_vram_mib,
             ls.state_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
@@ -1053,8 +1066,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             let req = GenerateRequest {
                 prompt_tokens: &prompt_tokens,
                 max_tokens,
-                max_drafts,
-                conf_threshold: draft_conf,
+                max_drafts: eff_max_drafts,
+                conf_threshold: eff_draft_conf,
                 temperature: 0.0,
                 top_p: 1.0,
                 seed: 42,
@@ -1067,8 +1080,21 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             let v_miss = post_stats.vram_misses - pre_stats.vram_misses;
             let r_hits = post_stats.ram_hits - pre_stats.ram_hits;
             let d_miss = post_stats.disk_misses - pre_stats.disk_misses;
+            let spec_note = if res.spec_stats.rounds > 0 {
+                let tok_rd = dec_steps as f64 / res.spec_stats.rounds as f64;
+                let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
+                format!(
+                    " | DFlash={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
+                    res.spec_stats.rounds,
+                    res.spec_stats.draft_secs,
+                    res.spec_stats.verify_secs,
+                    res.spec_stats.commit_secs,
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} tok in {:.2}s ({:.2} tok/s) | finish={} | VRAM={}/{} RAM={} NVMe={}",
+                "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} tok in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
                 res.prompt_tokens,
                 res.prompt_tokens as f64 / res.prefill_secs.max(1e-6),
                 res.prefix_cached_tokens,
@@ -1495,13 +1521,27 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         fwd_opts.self_spec_conf
     );
 
+    let eff_max_drafts = if has_flag(args, "--max-drafts") {
+        max_drafts
+    } else if engine.arch() == ModelArch::Qwen35Moe {
+        7
+    } else {
+        max_drafts
+    };
+    let eff_draft_conf = if has_flag(args, "--draft-conf") {
+        draft_conf
+    } else if engine.arch() == ModelArch::Qwen35Moe {
+        0.0
+    } else {
+        draft_conf
+    };
     let srv_cfg = server::ServerConfig {
         host,
         port,
         model_name,
         fwd_opts,
-        max_drafts,
-        draft_conf,
+        max_drafts: eff_max_drafts,
+        draft_conf: eff_draft_conf,
         default_thinking,
     };
     server::run_server(engine.as_mut(), &tokenizer, &srv_cfg)

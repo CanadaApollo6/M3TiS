@@ -22,6 +22,7 @@ pub struct Qwen35Ops {
     residual_add_f32: CudaFunction,
     f32_to_bf16: CudaFunction,
     bf16_to_f32: CudaFunction,
+    copy_tap_f32_to_bf16: CudaFunction,
 }
 
 impl Qwen35Ops {
@@ -42,6 +43,7 @@ impl Qwen35Ops {
             residual_add_f32: module.function("m3tis_qwen35_residual_add_f32")?,
             f32_to_bf16: module.function("m3tis_qwen35_f32_to_bf16")?,
             bf16_to_f32: module.function("m3tis_qwen35_bf16_to_f32")?,
+            copy_tap_f32_to_bf16: module.function("m3tis_qwen35_copy_tap_f32_to_bf16")?,
             _module: module,
         })
     }
@@ -503,6 +505,39 @@ impl Qwen35Ops {
         ];
         let gx = ((n + 255) / 256) as u32;
         unsafe { self.bf16_to_f32.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn copy_tap_f32_to_bf16(
+        &self,
+        stream: &Stream,
+        mut x_f32: CuDevicePtr,
+        mut taps_bf16: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        n_taps: usize,
+        tap_slot: usize,
+    ) -> Result<()> {
+        let total = rows * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut nt_i = n_taps as i32;
+        let mut ts_i = tap_slot as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut x_f32 as *mut _ as *mut c_void,
+            &mut taps_bf16 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut nt_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((total + 255) / 256) as u32;
+        unsafe {
+            self.copy_tap_f32_to_bf16
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
     }
 }
 

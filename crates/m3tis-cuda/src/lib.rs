@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 
 pub mod dflash2;
+pub mod dflash_gen;
 pub mod exl3;
 pub mod exl3_requant;
 pub mod glm_ops;

@@ -10,6 +10,7 @@
 //! - Exact multi-slot in-RAM prefix cache (system boundary + prompt + turn continuation)
 //! - Zero-copy speculative verification hooks (`forward_verify` + `commit_verify`) for DFlash v1 / DFlash2
 
+use crate::dflash_gen::DFlashGenDrafter;
 use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, ModelArch, LoadOptions};
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
@@ -392,6 +393,42 @@ impl EmbedTable {
             }
         }
     }
+
+    fn gather_bf16(
+        &self,
+        tokens: &[i32],
+        mask_id: i32,
+        mask_override: Option<&[u16]>,
+        dst: &mut [u16],
+    ) {
+        let h = match self {
+            EmbedTable::Bf16 { hidden, .. }
+            | EmbedTable::Int4 { hidden, .. }
+            | EmbedTable::Int8 { hidden, .. } => *hidden,
+        };
+        let mut tmp = vec![0.0f32; h];
+        for (r, &tok) in tokens.iter().enumerate() {
+            let out = &mut dst[r * h..(r + 1) * h];
+            if tok == mask_id {
+                if let Some(ov) = mask_override {
+                    out.copy_from_slice(ov);
+                    continue;
+                }
+            }
+            match self {
+                EmbedTable::Bf16 { data, vocab, .. } => {
+                    let tid = (tok.max(0) as usize).min(vocab - 1);
+                    out.copy_from_slice(&data[tid * h..(tid + 1) * h]);
+                }
+                _ => {
+                    self.gather_f32(&[tok], &mut tmp);
+                    for i in 0..h {
+                        out[i] = f32_to_bf16(tmp[i]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct LinearAttnWeights {
@@ -661,6 +698,8 @@ struct PrefixSnapshot {
     gdn_states: Vec<Vec<u8>>,  // [n_lin][nh_v * 128 * 128 * 4]
     k_caches: Vec<Vec<u8>>,    // [n_full][pos * nh_kv * 256 * 2]
     v_caches: Vec<Vec<u8>>,    // [n_full][pos * nh_kv * 256 * 2]
+    drafter_ctx: Vec<u16>,     // tail [saved_rows * D] BF16 fused ctx for instant drafter restore
+    drafter_from_pos: usize,
     last_logits: Option<Vec<f32>>,
 }
 
@@ -719,6 +758,9 @@ pub struct Qwen35MoeState {
     // Logits scratch (sized for up to 16 verify rows)
     d_logits: DeviceBuf,     // [16, vocab] f32
     h_logits: PinnedHostBuf, // [16, vocab] f32
+    // Optional DFlash / DFlash2 target tap buffer (`[max_chunk, n_taps * D]` bf16) + rolling ctx log
+    taps_bf16: Option<DeviceBuf>,
+    drafter_ctx_log: Vec<u16>,
     // Prefix snapshots (host RAM, keeps up to 4 exact prefix states)
     snapshots: Vec<PrefixSnapshot>,
     pub state_vram_bytes: usize,
@@ -733,6 +775,7 @@ impl Qwen35MoeState {
         cfg: &Qwen35MoeConfig,
         max_ctx: usize,
         max_chunk: usize,
+        drafter_taps: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let d = cfg.hidden_size;
         let c_dim = cfg.linear_qkv_dim();
@@ -823,6 +866,11 @@ impl Qwen35MoeState {
         let pf_sc = Exl3PrefillScratch::alloc(ctx, max_pairs, max_tiles, d, cfg.moe_intermediate_size)?;
         let d_logits = alloc_d(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let h_logits = ctx.alloc_pinned(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
+        let taps_bf16 = if drafter_taps > 0 {
+            Some(alloc_d(mc * drafter_taps * d * 2)?)
+        } else {
+            None
+        };
         drop(alloc_d);
         vram += pf_sc.vram_bytes + exl3_sc.z.len() + exl3_sc.slot_y.len() + exl3_sc.xg.len() + exl3_sc.xu.len() + exl3_sc.xd.len();
         stream.synchronize()?;
@@ -874,6 +922,8 @@ impl Qwen35MoeState {
             pf_sc,
             d_logits,
             h_logits,
+            taps_bf16,
+            drafter_ctx_log: Vec::new(),
             snapshots: Vec::new(),
             state_vram_bytes: vram,
         })
@@ -882,6 +932,7 @@ impl Qwen35MoeState {
     pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
         self.pos = 0;
         self.live_tokens.clear();
+        self.drafter_ctx_log.clear();
         for cs in &self.conv_states {
             stream.memset_d32_async(cs.ptr(), 0, cs.len() / 4)?;
         }
@@ -940,12 +991,25 @@ impl Qwen35MoeState {
             };
             self.snapshots.remove(evict_idx);
         }
+        // Save up to last 16384 rows of fused drafter ctx for instant full-context snapshot restore
+        let d = cfg.hidden_size;
+        let logged_rows = self.drafter_ctx_log.len() / d;
+        let keep_rows = logged_rows.min(16_384);
+        let drafter_ctx = if keep_rows > 0 {
+            self.drafter_ctx_log[(logged_rows - keep_rows) * d..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let drafter_from_pos = self.pos.saturating_sub(keep_rows);
+
         self.snapshots.push(PrefixSnapshot {
             tokens: self.live_tokens.clone(),
             conv_states,
             gdn_states,
             k_caches,
             v_caches,
+            drafter_ctx,
+            drafter_from_pos,
             last_logits,
         });
         Ok(())
@@ -955,7 +1019,7 @@ impl Qwen35MoeState {
         &mut self,
         stream: &Stream,
         idx: usize,
-    ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
+    ) -> Result<(Option<Vec<f32>>, Vec<u16>, usize), Box<dyn Error>> {
         let snap = &self.snapshots[idx];
         for (i, cs) in self.conv_states.iter().enumerate() {
             unsafe {
@@ -985,7 +1049,8 @@ impl Qwen35MoeState {
         }
         self.pos = snap.tokens.len();
         self.live_tokens = snap.tokens.clone();
-        Ok(snap.last_logits.clone())
+        self.drafter_ctx_log = snap.drafter_ctx.clone();
+        Ok((snap.last_logits.clone(), snap.drafter_ctx.clone(), snap.drafter_from_pos))
     }
 }
 
@@ -999,6 +1064,7 @@ pub struct Qwen35MoeModel {
     scales: Exl3ScaleBank,
     exl3_ptr_tables: [DeviceBuf; 3],
     pub all_experts_in_vram: bool,
+    pub drafter: Option<DFlashGenDrafter>,
     linear: LinearKernels,
     exl3: Exl3MoeKernels,
     ops: Qwen35Ops,
@@ -1181,9 +1247,31 @@ impl Qwen35MoeModel {
         dense_vram_bytes += final_norm.len() + lm_head.vram_bytes();
         drop(deq);
 
-        // Allocate sequence state & scratch BEFORE measuring remaining free VRAM for TieredExpertPool
         let chunk_rows = opts.max_chunk_rows.clamp(16, 128);
-        let state = Qwen35MoeState::alloc(ctx, &compute_stream, &cfg, opts.max_ctx, chunk_rows)?;
+        // Optional DFlash v1 (35B/397B) or DFlash2 (122B) speculative drafter
+        let drafter = match &opts.drafter_dir {
+            Some(dr_dir) => Some(DFlashGenDrafter::load(
+                ctx,
+                &compute_stream,
+                &linear,
+                dr_dir,
+                opts.pack_drafter_q4,
+                opts.max_ctx,
+                chunk_rows,
+            )?),
+            None => None,
+        };
+        let drafter_vram_mib = drafter
+            .as_ref()
+            .map(|d| d.vram_bytes as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let drafter_taps = drafter
+            .as_ref()
+            .map(|d| d.cfg.target_layer_ids.len())
+            .unwrap_or(0);
+
+        // Allocate sequence state & scratch BEFORE measuring remaining free VRAM for TieredExpertPool
+        let state = Qwen35MoeState::alloc(ctx, &compute_stream, &cfg, opts.max_ctx, chunk_rows, drafter_taps)?;
 
         // Inspect pack catalog to size VRAM & RAM tiers cleanly
         let catalog = PackCatalog::open(pack_path)?;
@@ -1244,7 +1332,7 @@ impl Qwen35MoeModel {
         let load_summary = LoadSummary {
             load_secs: t0.elapsed().as_secs_f64(),
             dense_vram_mib: dense_vram_bytes as f64 / (1024.0 * 1024.0),
-            drafter_vram_mib: 0.0,
+            drafter_vram_mib,
             state_vram_mib: state.state_vram_bytes as f64 / (1024.0 * 1024.0),
             expert_vram_mib: pool.expert_vram_bytes() as f64 / (1024.0 * 1024.0),
             vram_slots,
@@ -1271,6 +1359,7 @@ impl Qwen35MoeModel {
                 scales,
                 exl3_ptr_tables,
                 all_experts_in_vram,
+                drafter,
                 linear,
                 exl3,
                 ops,
@@ -1627,6 +1716,7 @@ impl Qwen35MoeModel {
         pos0: usize,
         commit_state: bool,
         compute_logits_rows: usize, // 0 = skip lm_head, 1 = last token only, m = all m tokens
+        capture_taps: bool,
     ) -> Result<(), Box<dyn Error>> {
         let m = tokens.len();
         assert!(m > 0 && m <= st.max_chunk);
@@ -1864,6 +1954,23 @@ impl Qwen35MoeModel {
                 m,
                 d,
             )?;
+
+            // 2g. Optional DFlash / DFlash2 target hidden-state tap capture
+            if capture_taps {
+                if let (Some(dr), Some(taps)) = (&self.drafter, &st.taps_bf16) {
+                    if let Some(slot) = dr.cfg.tap_slot(l) {
+                        self.ops.copy_tap_f32_to_bf16(
+                            &self.compute_stream,
+                            st.x_f32.ptr(),
+                            taps.ptr(),
+                            m,
+                            d,
+                            dr.cfg.target_layer_ids.len(),
+                            slot,
+                        )?;
+                    }
+                }
+            }
         }
 
         // 3. Optional final norm + lm_head
@@ -1991,18 +2098,31 @@ impl Qwen35MoeModel {
 
         let mut restored_logits = None;
         if let Some(si) = best_snap {
-            restored_logits = st.restore_snapshot(&self.compute_stream, si)?;
+            let (rl, dr_ctx, dr_from) = st.restore_snapshot(&self.compute_stream, si)?;
+            restored_logits = rl;
+            if let Some(ref mut dr) = self.drafter {
+                dr.reset(dr_from as i64);
+                if !dr_ctx.is_empty() {
+                    dr.ingest_saved_ctx_host(&self.compute_stream, &self.linear, &dr_ctx, dr_from)?;
+                }
+            }
         } else if !live_exact {
             st.reset(&self.compute_stream)?;
+            if let Some(ref mut dr) = self.drafter {
+                dr.reset(0);
+            }
             best_cached = 0;
         }
 
         if best_cached == prompt_tokens.len() {
             if let Some(logits) = restored_logits {
+                self.compute_stream.synchronize()?;
                 return Ok((logits, best_cached));
             }
-            // Need last token logits -> recompute last token only if we don't have saved logits
             st.reset(&self.compute_stream)?;
+            if let Some(ref mut dr) = self.drafter {
+                dr.reset(0);
+            }
             best_cached = 0;
         }
 
@@ -2018,6 +2138,7 @@ impl Qwen35MoeModel {
             }
         }
 
+        let has_dr = self.drafter.is_some();
         let mut off = best_cached;
         let vocab = self.cfg.vocab_size;
         while off < prompt_tokens.len() {
@@ -2033,13 +2154,25 @@ impl Qwen35MoeModel {
                 false
             };
             let is_last = end == prompt_tokens.len();
+            let chunk_len = end - off;
             self.forward_chunk(
                 st,
                 &prompt_tokens[off..end],
                 off,
                 true,
                 if is_last { 1 } else { 0 },
+                has_dr,
             )?;
+            if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                dr.ingest_taps(
+                    &self.compute_stream,
+                    &self.linear,
+                    taps.ptr(),
+                    chunk_len,
+                    off,
+                    Some(&mut st.drafter_ctx_log),
+                )?;
+            }
             st.pos = end;
             st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);
             off = end;
@@ -2059,11 +2192,14 @@ impl Qwen35MoeModel {
         Ok((first_logits, best_cached))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_stream(
         &mut self,
         st: &mut Qwen35MoeState,
         prompt_tokens: &[i32],
         max_tokens: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
         temperature: f32,
         top_p: f32,
         seed: u64,
@@ -2106,35 +2242,192 @@ impl Qwen35MoeModel {
         let t_dec = Instant::now();
         let mut cur_tok = first_tok;
         let vocab = self.cfg.vocab_size;
+        let mut spec_stats = SpecDecodeStats::default();
+        let use_dflash = self.drafter.is_some() && max_drafts > 0 && temperature <= 1e-5;
 
-        while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
-            let pos0 = st.pos;
-            self.forward_chunk(st, &[cur_tok], pos0, true, 1)?;
-            self.compute_stream.synchronize()?;
-            st.pos += 1;
-            st.live_tokens.push(cur_tok);
+        if use_dflash {
+            let block_size = self.drafter.as_ref().unwrap().cfg.block_size;
+            let mask_id = self.drafter.as_ref().unwrap().cfg.mask_token_id;
+            let d = self.cfg.hidden_size;
 
-            let logits = &st.h_logits.as_f32_mut()[..vocab];
-            let next_tok = sample_next_token(logits, temperature, top_p, &mut rng);
-            if self.cfg.is_stop(next_tok) {
-                // Feed the `<|im_end|>` token? No — keep state right before `<|im_end|>` or feed `<|im_end|>`
-                // so multi-turn prefix matches `<|im_end|>\n`? In chat template, the assistant turn ends with `<|im_end|>\n`.
-                // Feeding `next_tok` into live state lets turn N+1 hit 100% of turn N including `<|im_end|>`!
-                if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
-                    let p_eos = st.pos;
-                    let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0);
-                    let _ = self.compute_stream.synchronize();
+            while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
+                let pos0 = st.pos;
+                let max_room = (st.max_ctx - 1 - pos0).min(VERIFY_MAX_ROWS);
+                let remain_gen = max_tokens - generated.len();
+                let want_d = max_drafts
+                    .min(block_size.saturating_sub(1))
+                    .min(max_room.saturating_sub(1))
+                    .min(remain_gen.saturating_sub(1));
+
+                if want_d == 0 {
+                    // Final single token
+                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, true)?;
+                    if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                        dr.ingest_taps(
+                            &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
+                            Some(&mut st.drafter_ctx_log),
+                        )?;
+                    }
+                    self.compute_stream.synchronize()?;
                     st.pos += 1;
-                    st.live_tokens.push(next_tok);
+                    st.live_tokens.push(cur_tok);
+                    let next_tok = sample_next_token(&st.h_logits.as_f32_mut()[..vocab], 0.0, 1.0, &mut rng);
+                    if self.cfg.is_stop(next_tok) {
+                        finish_reason = "stop";
+                    } else {
+                        generated.push(next_tok);
+                        let _ = on_token(next_tok);
+                    }
+                    break;
                 }
-                finish_reason = "stop";
-                break;
+
+                // 1. Propose `k` speculative tokens using DFlash v1 / DFlash2 drafter
+                let t_dr = Instant::now();
+                let drafts = {
+                    let dr = self.drafter.as_mut().unwrap();
+                    let embed = &self.embed;
+                    let lm_head = &self.lm_head;
+                    let lin = &self.linear;
+                    let stream = &self.compute_stream;
+                    dr.propose(
+                        stream,
+                        lin,
+                        |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                        |s, hn_ptr, logits_ptr, rows| {
+                            lm_head.forward(lin, s, hn_ptr, d, logits_ptr, vocab, rows, true)
+                        },
+                        cur_tok,
+                        pos0,
+                        want_d,
+                        conf_threshold,
+                    )?
+                };
+                spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
+                let k = drafts.len();
+                let mut verify_toks = Vec::with_capacity(1 + k);
+                verify_toks.push(cur_tok);
+                verify_toks.extend_from_slice(&drafts);
+                let m = verify_toks.len();
+
+                // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps
+                let t_ver = Instant::now();
+                self.forward_chunk(st, &verify_toks, pos0, false, m, true)?;
+                self.compute_stream.synchronize()?;
+                spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
+
+                // 3. Exact greedy verification loop
+                let all_logits = &st.h_logits.as_f32_mut()[..m * vocab];
+                let mut emitted = Vec::with_capacity(m);
+                let mut accept_len = 0usize;
+                let mut hit_stop_tok: Option<i32> = None;
+                for i in 0..m {
+                    let t_i = sample_next_token(&all_logits[i * vocab..(i + 1) * vocab], 0.0, 1.0, &mut rng);
+                    accept_len = i + 1;
+                    if self.cfg.is_stop(t_i) {
+                        hit_stop_tok = Some(t_i);
+                        break;
+                    }
+                    emitted.push(t_i);
+                    if i >= k || t_i != drafts[i] {
+                        break;
+                    }
+                }
+
+                // 4. Commit ONLY accepted prefix `[0..accept_len)` to GDN/conv state + drafter KV rings
+                let t_com = Instant::now();
+                self.commit_verify(st, &verify_toks[..accept_len])?;
+                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                    dr.ingest_taps(
+                        &self.compute_stream,
+                        &self.linear,
+                        taps.ptr(),
+                        accept_len,
+                        pos0,
+                        Some(&mut st.drafter_ctx_log),
+                    )?;
+                }
+                spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
+
+                spec_stats.rounds += 1;
+                spec_stats.total_drafted += k;
+                spec_stats.total_accepted += accept_len.saturating_sub(1);
+
+                // 5. Stream emitted tokens
+                let mut aborted = false;
+                for &tok in &emitted {
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    generated.push(tok);
+                    cur_tok = tok;
+                    if !on_token(tok) {
+                        finish_reason = "stop";
+                        aborted = true;
+                        break;
+                    }
+                }
+                if aborted {
+                    break;
+                }
+                if let Some(eos_tok) = hit_stop_tok {
+                    if eos_tok == 248_046 && st.pos + 1 < st.max_ctx {
+                        let p_eos = st.pos;
+                        let _ = self.forward_chunk(st, &[eos_tok], p_eos, true, 0, true);
+                        if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                            let _ = dr.ingest_taps(
+                                &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
+                                Some(&mut st.drafter_ctx_log),
+                            );
+                        }
+                        let _ = self.compute_stream.synchronize();
+                        st.pos += 1;
+                        st.live_tokens.push(eos_tok);
+                    }
+                    finish_reason = "stop";
+                    break;
+                }
             }
-            generated.push(next_tok);
-            cur_tok = next_tok;
-            if !on_token(next_tok) {
-                finish_reason = "stop";
-                break;
+            self.compute_stream.synchronize()?;
+        } else {
+            let has_dr = self.drafter.is_some();
+            while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
+                let pos0 = st.pos;
+                self.forward_chunk(st, &[cur_tok], pos0, true, 1, has_dr)?;
+                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                    dr.ingest_taps(
+                        &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
+                        Some(&mut st.drafter_ctx_log),
+                    )?;
+                }
+                self.compute_stream.synchronize()?;
+                st.pos += 1;
+                st.live_tokens.push(cur_tok);
+
+                let logits = &st.h_logits.as_f32_mut()[..vocab];
+                let next_tok = sample_next_token(logits, temperature, top_p, &mut rng);
+                if self.cfg.is_stop(next_tok) {
+                    if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
+                        let p_eos = st.pos;
+                        let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0, has_dr);
+                        if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                            let _ = dr.ingest_taps(
+                                &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
+                                Some(&mut st.drafter_ctx_log),
+                            );
+                        }
+                        let _ = self.compute_stream.synchronize();
+                        st.pos += 1;
+                        st.live_tokens.push(next_tok);
+                    }
+                    finish_reason = "stop";
+                    break;
+                }
+                generated.push(next_tok);
+                cur_tok = next_tok;
+                if !on_token(next_tok) {
+                    finish_reason = "stop";
+                    break;
+                }
             }
         }
         let decode_secs = t_dec.elapsed().as_secs_f64();
@@ -2146,7 +2439,7 @@ impl Qwen35MoeModel {
             prefix_cached_tokens,
             prefill_secs,
             decode_secs,
-            spec_stats: SpecDecodeStats::default(),
+            spec_stats,
         })
     }
 }
@@ -2251,7 +2544,7 @@ impl InferenceEngine for Qwen35MoeEngine {
     }
 
     fn has_drafter(&self) -> bool {
-        false
+        self.model.drafter.is_some()
     }
 
     fn pool_stats(&self) -> PoolStats {
@@ -2262,7 +2555,7 @@ impl InferenceEngine for Qwen35MoeEngine {
         let ls = &self.model.load_summary;
         EngineHealth {
             arch: self.arch().as_str(),
-            drafter: false,
+            drafter: self.model.drafter.is_some(),
             max_ctx: self.state.max_ctx,
             vram_slots: ls.vram_slots,
             ram_slots: ls.ram_slots,
@@ -2284,6 +2577,8 @@ impl InferenceEngine for Qwen35MoeEngine {
             &mut self.state,
             req.prompt_tokens,
             req.max_tokens,
+            req.max_drafts,
+            req.conf_threshold,
             req.temperature,
             req.top_p,
             req.seed,

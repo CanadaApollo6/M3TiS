@@ -794,4 +794,23 @@ __global__ void m3tis_qwen35_bf16_to_f32(
     if (i < n) dst[i] = __bfloat162float(src[i]);
 }
 
+// Copy target layer FP32 hidden state `x_f32[rows, D]` into concatenated BF16 tap slice
+// `taps_bf16[r * (n_taps * D) + tap_slot * D + d]` for DFlash / DFlash2 context conditioning.
+__global__ void m3tis_qwen35_copy_tap_f32_to_bf16(
+    const float* __restrict__ x_f32,
+    __nv_bfloat16* __restrict__ taps_bf16,
+    int32_t rows,
+    int32_t D,
+    int32_t n_taps,
+    int32_t tap_slot
+) {
+    const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    const size_t total = (size_t)rows * (size_t)D;
+    if (idx >= total) return;
+    const int r = (int)(idx / D);
+    const int d = (int)(idx % D);
+    taps_bf16[(size_t)r * (size_t)(n_taps * D) + (size_t)tap_slot * (size_t)D + d] =
+        __float2bfloat16_rn(x_f32[idx]);
+}
+
 } // extern "C"
