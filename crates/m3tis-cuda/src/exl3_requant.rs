@@ -1,5 +1,6 @@
-//! Clean-room Rust host wrapper for `sm_86` on-GPU EXL3 3-bit -> 2-bit MCG trellis requantization.
+//! Clean-room Rust host wrapper for `sm_86` on-GPU EXL3 3-bit -> 2-bit MCG / MUL1 trellis requantization.
 
+use crate::exl3::Codebook;
 use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ const EXL3_REQUANT_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exl3
 pub struct Exl3RequantKernels {
     _module: CudaModule,
     requant_3b_to_2b: CudaFunction,
+    requant_3b_to_2b_mul1: CudaFunction,
 }
 
 impl Exl3RequantKernels {
@@ -16,17 +18,20 @@ impl Exl3RequantKernels {
         let module = ctx.load_module(EXL3_REQUANT_CUBIN)?;
         Ok(Self {
             requant_3b_to_2b: module.function("m3tis_exl3_requant_3b_to_2b")?,
+            requant_3b_to_2b_mul1: module.function("m3tis_exl3_requant_3b_to_2b_mul1")?,
             _module: module,
         })
     }
 
-    /// Requantize `num_tiles` 3-bit (`k2 = 6`, 96 B/tile) MCG tiles -> 2-bit (`k2 = 4`, 64 B/tile) on GPU.
-    pub fn requant_3b_to_2b(
+    /// Requantize `num_tiles` 3-bit (`k2 = 6`, 96 B/tile) tiles -> 2-bit (`k2 = 4`, 64 B/tile) on GPU
+    /// using the selected EXL3 codebook (`Codebook::Mcg` or `Codebook::Mul1`).
+    pub fn requant_3b_to_2b_cb(
         &self,
         stream: &Stream,
         mut in_trellis: CuDevicePtr,
         mut out_trellis: CuDevicePtr,
         num_tiles: usize,
+        cb: Codebook,
     ) -> Result<()> {
         if num_tiles == 0 {
             return Ok(());
@@ -38,17 +43,29 @@ impl Exl3RequantKernels {
             &mut nt_i as *mut _ as *mut c_void,
         ];
         let grid_x = ((num_tiles + 1) / 2) as u32;
-        unsafe {
-            self.requant_3b_to_2b
-                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut args)
-        }
+        let func = match cb {
+            Codebook::Mcg => &self.requant_3b_to_2b,
+            Codebook::Mul1 => &self.requant_3b_to_2b_mul1,
+        };
+        unsafe { func.launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Requantize `num_tiles` 3-bit (`k2 = 6`, 96 B/tile) MCG tiles -> 2-bit (`k2 = 4`, 64 B/tile) on GPU.
+    pub fn requant_3b_to_2b(
+        &self,
+        stream: &Stream,
+        in_trellis: CuDevicePtr,
+        out_trellis: CuDevicePtr,
+        num_tiles: usize,
+    ) -> Result<()> {
+        self.requant_3b_to_2b_cb(stream, in_trellis, out_trellis, num_tiles, Codebook::Mcg)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use m3tis_format::exl3_ref::decode_mcg_tile_16x16;
+    use m3tis_format::exl3_ref::{decode_exl3_tile_16x16, decode_mcg_tile_16x16, Exl3Codebook};
 
     #[test]
     fn gpu_exl3_requant_3b_to_2b_quality_and_speed() {
@@ -112,5 +129,40 @@ mod tests {
             "[RTX 3090 EXL3 3b->2b 32-beam Viterbi] 32,768 tiles (1 matrix) in {dt_ms:.2} ms | cos_sim={cos:.5} | SQNR={snr_db:.2} dB"
         );
         assert!(cos > 0.94, "2-bit MCG Viterbi quality too low: cos={cos:.5}");
+
+        // Verify MUL1 codebook requantization against exact CPU FP64 Exl3Codebook::Mul1 decoder!
+        let t1 = std::time::Instant::now();
+        req.requant_3b_to_2b_cb(&stream, d_in.ptr(), d_out.ptr(), num_tiles, Codebook::Mul1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let dt_mul1_ms = t1.elapsed().as_secs_f64() * 1e3;
+        unsafe {
+            stream
+                .dtoh_async(out_words.as_mut_ptr() as *mut u8, d_out.ptr(), out_words.len() * 4)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut mdot = 0.0f64;
+        let mut mn3 = 0.0f64;
+        let mut mn2 = 0.0f64;
+        let mut merr = 0.0f64;
+        for t in 0..64 {
+            let w3 = decode_exl3_tile_16x16(&in_words[t * 24..(t + 1) * 24], 6, Exl3Codebook::Mul1);
+            let w2 = decode_exl3_tile_16x16(&out_words[t * 16..(t + 1) * 16], 4, Exl3Codebook::Mul1);
+            for i in 0..256 {
+                let a = w3[i] as f64;
+                let b = w2[i] as f64;
+                mdot += a * b;
+                mn3 += a * a;
+                mn2 += b * b;
+                merr += (a - b) * (a - b);
+            }
+        }
+        let mcos = mdot / (mn3.sqrt() * mn2.sqrt());
+        let msnr = 10.0 * (mn3 / merr.max(1e-30)).log10();
+        println!(
+            "[RTX 3090 EXL3 MUL1 3b->2b 32-beam Viterbi] 32,768 tiles in {dt_mul1_ms:.2} ms | cos_sim={mcos:.5} | SQNR={msnr:.2} dB"
+        );
+        assert!(mcos > 0.94, "2-bit MUL1 Viterbi quality too low: cos={mcos:.5}");
     }
 }

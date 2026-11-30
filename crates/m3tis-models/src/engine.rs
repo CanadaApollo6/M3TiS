@@ -93,6 +93,7 @@ pub trait InferenceEngine {
     fn max_ctx(&self) -> usize;
     fn has_drafter(&self) -> bool;
     fn pool_stats(&self) -> PoolStats;
+    fn expert_hits(&self) -> &[u64];
     fn health(&self) -> EngineHealth;
     /// Optional `(open_think_id, close_think_id)` special token IDs if `<think>`/`</think>` are single tokens.
     fn think_token_ids(&self) -> Option<(i32, i32)>;
@@ -144,6 +145,10 @@ impl InferenceEngine for Glm53Engine {
 
     fn pool_stats(&self) -> PoolStats {
         self.model.pool_stats()
+    }
+
+    fn expert_hits(&self) -> &[u64] {
+        &self.model.pool.expert_hits
     }
 
     fn health(&self) -> EngineHealth {

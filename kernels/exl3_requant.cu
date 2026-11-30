@@ -20,6 +20,27 @@ __device__ __forceinline__ float decode_mcg_f32(uint32_t state) {
     return f2.x + f2.y;
 }
 
+__device__ __forceinline__ float decode_mul1_f32(uint32_t state) {
+    const uint32_t x = state * 0x83DCD12Du;
+    const uint32_t bsum = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
+    const uint16_t h_s = (uint16_t)(0x6400u + bsum);
+    const uint16_t h_inv = 0x1EEEu;
+    const uint16_t h_bias = 0xC931u;
+    const __half s = *reinterpret_cast<const __half*>(&h_s);
+    const __half inv = *reinterpret_cast<const __half*>(&h_inv);
+    const __half bias = *reinterpret_cast<const __half*>(&h_bias);
+    return __half2float(__hfma(s, inv, bias));
+}
+
+template <int CB>
+__device__ __forceinline__ float decode_cb_f32(uint32_t state) {
+    if constexpr (CB == 1) {
+        return decode_mul1_f32(state);
+    } else {
+        return decode_mcg_f32(state);
+    }
+}
+
 __device__ __forceinline__ uint32_t read_16bits_ring(const uint32_t* words, int total_bits, int start) {
     uint32_t state = 0u;
 #pragma unroll
@@ -77,13 +98,8 @@ __device__ __forceinline__ void merge_top32_reg(
     }
 }
 
-} // namespace m3tis_req
-
-extern "C" {
-
-// Requantize `num_tiles` 3-bit (`k2 = 6`, 24 u32 words/tile) EXL3 MCG tiles -> 2-bit (`k2 = 4`, 16 u32 words/tile).
-// Launch: grid((num_tiles + 1) / 2, 1, 1), block(64, 1, 1) -> 2 warps = 2 tiles per CTA.
-__global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
+template <int CB>
+__device__ __forceinline__ void requant_3b_to_2b_impl(
     const uint32_t* __restrict__ in_trellis, // [num_tiles, 24]
     uint32_t* __restrict__ out_trellis,      // [num_tiles, 16]
     int32_t num_tiles
@@ -97,14 +113,14 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
     m3tis_req::WarpBuf& wb = smem[warp];
     const uint32_t* src = in_trellis + (size_t)tile * 24;
 
-    // 1. Decode incoming 3-bit (k2=6, 768 bits) MCG tile -> target[0..255] (8 values per lane).
+    // 1. Decode incoming 3-bit (k2=6, 768 bits) tile -> target[0..255] (8 values per lane).
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int p = lane * 8 + j;
         const int end = (p + 1) * 3;
         const int start = (end + 768 - 16) % 768;
         const uint32_t st3 = m3tis_req::read_16bits_ring(src, 768, start);
-        wb.target[p] = m3tis_req::decode_mcg_f32(st3);
+        wb.target[p] = m3tis_req::decode_cb_f32<CB>(st3);
     }
     __syncwarp();
 
@@ -120,7 +136,7 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
 #pragma unroll
             for (uint32_t sym = 0u; sym < 4u; ++sym) {
                 const uint32_t ns = shifted | sym;
-                const float diff = m3tis_req::decode_mcg_f32(ns) - tgt;
+                const float diff = m3tis_req::decode_cb_f32<CB>(ns) - tgt;
                 const float nc = b_cost + diff * diff;
                 if (nc < c0) { c1 = c0; s1 = s0; c0 = nc; s0 = ns; }
                 else if (nc < c1) { c1 = nc; s1 = ns; }
@@ -136,7 +152,7 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
     // 3. Main 32-beam Viterbi pass (p = 0..247 free, p = 248..255 steered cleanly back to seed_state!).
     if (lane < 4) {
         const uint32_t ns = ((seed_state << 2) | (uint32_t)lane) & 0xFFFFu;
-        const float diff = m3tis_req::decode_mcg_f32(ns) - wb.target[0];
+        const float diff = m3tis_req::decode_cb_f32<CB>(ns) - wb.target[0];
         b_cost = diff * diff;
         b_state = ns;
         wb.parent[0][lane] = (uint8_t)(lane << 5);
@@ -156,7 +172,7 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
 #pragma unroll
             for (uint32_t sym = 0u; sym < 4u; ++sym) {
                 const uint32_t ns = shifted | sym;
-                const float diff = m3tis_req::decode_mcg_f32(ns) - tgt;
+                const float diff = m3tis_req::decode_cb_f32<CB>(ns) - tgt;
                 const float nc = b_cost + diff * diff;
                 const uint32_t meta = (sym << 5) | (uint32_t)lane;
                 if (nc < c0) { c1 = c0; s1 = s0; m1 = m0; c0 = nc; s0 = ns; m0 = meta; }
@@ -175,7 +191,7 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
         const uint32_t sym = (seed_state >> (14 - 2 * (p - 248))) & 3u;
         const uint32_t ns = ((b_state << 2) | sym) & 0xFFFFu;
         if (b_cost < 1e29f) {
-            const float diff = m3tis_req::decode_mcg_f32(ns) - wb.target[p];
+            const float diff = m3tis_req::decode_cb_f32<CB>(ns) - wb.target[p];
             b_cost += diff * diff;
         }
         b_state = ns;
@@ -209,6 +225,30 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
 #pragma unroll
         for (int w = 0; w < 16; ++w) dst[w] = words[w];
     }
+}
+
+} // namespace m3tis_req
+
+extern "C" {
+
+// Requantize `num_tiles` 3-bit (`k2 = 6`, 24 u32 words/tile) EXL3 MCG tiles -> 2-bit (`k2 = 4`, 16 u32 words/tile).
+// Launch: grid((num_tiles + 1) / 2, 1, 1), block(64, 1, 1) -> 2 warps = 2 tiles per CTA.
+__global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b(
+    const uint32_t* __restrict__ in_trellis,
+    uint32_t* __restrict__ out_trellis,
+    int32_t num_tiles
+) {
+    m3tis_req::requant_3b_to_2b_impl<0>(in_trellis, out_trellis, num_tiles);
+}
+
+// Requantize `num_tiles` 3-bit (`k2 = 6`, 24 u32 words/tile) EXL3 MUL1 tiles -> 2-bit (`k2 = 4`, 16 u32 words/tile).
+// Launch: grid((num_tiles + 1) / 2, 1, 1), block(64, 1, 1) -> 2 warps = 2 tiles per CTA.
+__global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b_mul1(
+    const uint32_t* __restrict__ in_trellis,
+    uint32_t* __restrict__ out_trellis,
+    int32_t num_tiles
+) {
+    m3tis_req::requant_3b_to_2b_impl<1>(in_trellis, out_trellis, num_tiles);
 }
 
 } // extern "C"

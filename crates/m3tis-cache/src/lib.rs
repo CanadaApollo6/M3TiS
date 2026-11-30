@@ -1166,14 +1166,22 @@ impl TieredExpertPool {
         let ram_bytes_budget = (ram_gib * (1u64 << 30) as f64) as usize;
 
         let (vram_hot_slots, vram_cold_slots, ram_hot_slots, ram_cold_slots) = if use_split {
-            // VRAM: 65% hot 3b (super-expert core) / 35% compact 2b (prevents 2b thrash & maximizes total slots!)
+            // If ALL hot 3b experts fit inside 82% of VRAM (leaving >= 18% VRAM for compact 2b cold working set,
+            // e.g. Ornith-1.5-122B), pin 100% of hot 3b experts in VRAM so hot experts never evict or cross PCIe!
+            // Otherwise (e.g. 320B/397B), keep the balanced 65% hot / 35% cold split.
             let min_vh = max_hot_layer.max(16).min(n_hot_keys);
             let min_vc = max_cold_layer.max(16).min(n_cold_keys);
-            let vh = (((vram_bytes_budget as f64 * 0.65) as usize) / hot_per_exp).clamp(min_vh, n_hot_keys);
+            let hot_all_bytes = n_hot_keys.saturating_mul(hot_per_exp);
+            let hot_vram_target = if hot_all_bytes <= ((vram_bytes_budget as f64) * 0.82) as usize {
+                hot_all_bytes
+            } else {
+                (vram_bytes_budget as f64 * 0.65) as usize
+            };
+            let vh = (hot_vram_target / hot_per_exp).clamp(min_vh, n_hot_keys);
             let rem_v = vram_bytes_budget.saturating_sub(vh * hot_per_exp);
             let vc = (rem_v / cold_per_exp).clamp(min_vc, n_cold_keys);
 
-            // RAM: 65% hot 3b / 35% compact 2b (keeps ~1,400+ compact 2b RAM slots to eliminate 2b SSD misses!)
+            // RAM: cap hot slots at remaining un-pinned hot experts (+ 1 layer scratch) so all spare RAM goes to cold 2b!
             let min_rh = (max_hot_layer + MAX_SPEC_INFLIGHT).max(32).min(n_hot_keys);
             let min_rc = (max_cold_layer + MAX_SPEC_INFLIGHT).max(32).min(n_cold_keys);
             let max_useful_rh = (n_hot_keys.saturating_sub(vh) + max_hot_layer).clamp(min_rh, n_hot_keys);
@@ -3206,7 +3214,7 @@ impl TieredExpertPool {
         let mut did_copy = false;
         for &(in_hits, k_in) in &candidates {
             if !self.ram_cache.has_free_slot_for(k_in) {
-                break;
+                continue;
             }
             let Some(src_rslot) = self.ram_cache.peek(k_in) else {
                 continue;
@@ -3255,6 +3263,15 @@ impl TieredExpertPool {
         }
 
         if !promoted.is_empty() {
+            // Keep GPU `dev_map` live for residency-biased routing (`>= 0` VRAM, `-2` RAM, `-1` cold)!
+            self.fill_host_map_tiered();
+            unsafe {
+                self.copy_stream.htod_async(
+                    self.dev_map.ptr(),
+                    self.host_map.as_ptr(),
+                    self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
+                )?;
+            }
             if self.k2_dirty {
                 let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
                 for p in 0..3 {
@@ -3264,6 +3281,7 @@ impl TieredExpertPool {
                 }
                 self.k2_dirty = false;
             }
+            self.dev_map_dirty = false;
             self.copy_done.record(&self.copy_stream)?;
             compute_stream.wait(&self.copy_done)?;
         }

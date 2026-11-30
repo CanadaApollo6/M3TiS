@@ -3818,6 +3818,10 @@ impl InferenceEngine for Qwen35MoeEngine {
         self.model.pool.stats
     }
 
+    fn expert_hits(&self) -> &[u64] {
+        &self.model.pool.expert_hits
+    }
+
     fn health(&self) -> EngineHealth {
         let ls = &self.model.load_summary;
         EngineHealth {

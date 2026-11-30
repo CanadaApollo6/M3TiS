@@ -1048,7 +1048,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             0.0
         };
         println!(
-            "[load {}] {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | drafter={:.1} MiB | state+kv={:.1} MiB | experts={:.1} MiB ({} VRAM, {} RAM) | VRAM left={:.2} GiB",
+            "[load {}] {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | drafter={:.1} MiB | state+kv={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}], {} RAM [{}+{}]) | VRAM left={:.2} GiB",
             engine.arch().as_str(),
             ls.load_secs,
             ls.prewarm_loaded,
@@ -1059,7 +1059,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             ls.state_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
+            ls.vram_hot_slots,
+            ls.vram_cold_slots,
             ls.ram_slots,
+            ls.ram_hot_slots,
+            ls.ram_cold_slots,
             free1 as f64 / (1u64 << 30) as f64
         );
         for run_idx in 0..warm_runs {
@@ -1113,6 +1117,19 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             if let Some(tok) = &tokenizer {
                 println!("[text #{run_idx}] {}", tok.decode(&res.generated_tokens, false));
             }
+        }
+        if !save_zipf.is_empty() {
+            let hits = engine.expert_hits();
+            let mut bytes = Vec::with_capacity(hits.len() * 8);
+            for &c in hits {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            std::fs::write(&save_zipf, &bytes)?;
+            let active = hits.iter().filter(|&&c| c > 0).count();
+            println!(
+                "[zipf] saved {} expert routing counts ({active} active) to {save_zipf}",
+                hits.len()
+            );
         }
         return Ok(());
     }
@@ -1315,6 +1332,24 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let zipf_str: String = parse_flag(args, "--zipf", String::new());
     let hot_frac: f64 = parse_flag(args, "--hot-frac", 0.30);
     let requant_cold_2b = has_flag(args, "--requant-cold-2b");
+    let cb_str: String = parse_flag(args, "--codebook", "auto".to_string());
+    let codebook = match cb_str.to_ascii_lowercase().as_str() {
+        "mcg" => Codebook::Mcg,
+        "mul1" => Codebook::Mul1,
+        "auto" => {
+            // Auto-detect MUL1 vs MCG from sibling checkpoint safetensors index if present
+            let mut detected = Codebook::Mcg;
+            if let Some(dir) = hot_pack.parent() {
+                if let Ok(st) = SafetensorsIndex::open_dir(dir) {
+                    if st.tensors.keys().any(|k| k.ends_with(".mul1")) {
+                        detected = Codebook::Mul1;
+                    }
+                }
+            }
+            detected
+        }
+        other => return Err(format!("unknown --codebook '{other}' (expected mcg, mul1, or auto)").into()),
+    };
     pack_v2::run_pack_v2(&pack_v2::PackV2Opts {
         hot_pack,
         cold_pack: if cold_str.is_empty() { None } else { Some(PathBuf::from(cold_str)) },
@@ -1322,6 +1357,7 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         zipf_path: if zipf_str.is_empty() { None } else { Some(PathBuf::from(zipf_str)) },
         hot_frac,
         requant_cold_2b,
+        codebook,
     })
 }
 

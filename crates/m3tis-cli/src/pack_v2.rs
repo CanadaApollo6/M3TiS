@@ -6,6 +6,7 @@
 //!    `--hot-frac` (default 0.30) experts at untouched 3.0 bpw and requantizes the cold 70% tail
 //!    directly to 2.0 bpw on the RTX 3090 in 4K-aligned `M3TISPK2` layout (33% smaller cold NVMe reads!).
 
+use m3tis_cuda::exl3::Codebook;
 use m3tis_cuda::exl3_requant::Exl3RequantKernels;
 use m3tis_cuda::CudaContext;
 use m3tis_format::safetensors::drop_page_cache;
@@ -24,6 +25,7 @@ pub struct PackV2Opts {
     pub zipf_path: Option<std::path::PathBuf>,
     pub hot_frac: f64,
     pub requant_cold_2b: bool,
+    pub codebook: Codebook,
 }
 
 /// Load raw `[u64; total]` routing hit counts saved via `--save-zipf` and return `(ranks, is_hot)`
@@ -180,6 +182,14 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
         hdr[32 + p * 8..40 + p * 8].copy_from_slice(&(max_strides[p] as u64).to_le_bytes());
     }
 
+    let mode_label = if cold_cat.is_some() {
+        "dual-pack"
+    } else {
+        match opts.codebook {
+            Codebook::Mcg => "gpu-requant-3b-to-2b(mcg)",
+            Codebook::Mul1 => "gpu-requant-3b-to-2b(mul1)",
+        }
+    };
     println!(
         "[pack-v2] {} layers x {} experts ({} total) | hot={} (3b) cold={} (2b) | mode={} | output={:.2} GiB (vs {:.2} GiB v1)",
         layers,
@@ -187,7 +197,7 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
         total,
         hot_count,
         cold_count,
-        if cold_cat.is_some() { "dual-pack" } else { "gpu-requant-3b-to-2b" },
+        mode_label,
         cursor as f64 / (1u64 << 30) as f64,
         hot_cat.file_bytes as f64 / (1u64 << 30) as f64
     );
@@ -270,7 +280,7 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
                 unsafe {
                     stream.htod_async(d_in.ptr(), read_buf.as_ptr(), c.len)?;
                 }
-                kern.requant_3b_to_2b(stream, d_in.ptr(), d_out.ptr(), n_tiles)?;
+                kern.requant_3b_to_2b_cb(stream, d_in.ptr(), d_out.ptr(), n_tiles, opts.codebook)?;
                 unsafe {
                     stream.dtoh_async(out_buf.as_mut_ptr(), d_out.ptr(), out_len)?;
                 }
@@ -373,6 +383,7 @@ mod tests {
             zipf_path: Some(zipf_p.clone()),
             hot_frac: 0.25,
             requant_cold_2b: false,
+            codebook: Codebook::Mcg,
         })
         .unwrap();
 

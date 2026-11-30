@@ -409,11 +409,28 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
             ckpt_dir.display()
         )
         .into()),
-        _ => Err(format!(
-            "multiple *.m3tis files in {}; pass <pack.m3tis> explicitly",
-            ckpt_dir.display()
-        )
-        .into()),
+        _ => {
+            // If exactly one M3TISPK2 mixed-bitwidth v2 pack exists alongside v1 pack(s), prefer it automatically!
+            let v2_packs: Vec<PathBuf> = packs
+                .iter()
+                .filter(|p| {
+                    m3tis_format::PackCatalog::open(p)
+                        .ok()
+                        .map(|c| c.version == m3tis_format::PackVersion::V2MixedZipf)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if v2_packs.len() == 1 {
+                Ok(v2_packs.into_iter().next().unwrap())
+            } else {
+                Err(format!(
+                    "multiple *.m3tis files in {}; pass <pack.m3tis> explicitly",
+                    ckpt_dir.display()
+                )
+                .into())
+            }
+        }
     }
 }
 
