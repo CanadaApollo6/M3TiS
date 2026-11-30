@@ -4,3 +4,4 @@ pub mod dflash2;
 pub mod engine;
 pub mod glm53;
 pub mod prefix_disk;
+pub mod qwen35_moe;

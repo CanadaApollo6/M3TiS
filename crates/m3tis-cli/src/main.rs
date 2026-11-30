@@ -18,12 +18,15 @@ use m3tis_cache::scales::Exl3ScaleBank;
 use m3tis_cache::{EvictionPolicy, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
+use m3tis_format::chat::{format_qwen35_messages, RichChatMessage};
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
 use m3tis_format::PackCatalog;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
-use m3tis_models::engine::{open_engine, LoadOptions};
+use m3tis_models::engine::{
+    detect_model_arch, open_engine, ChatTemplateKind, GenerateRequest, LoadOptions, ModelArch,
+};
 use m3tis_models::glm53::{ForwardOpts, Glm53LoadOptions, Glm53Model};
 use std::env;
 use std::fs::File;
@@ -900,6 +903,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         None
     };
+    let arch = detect_model_arch(&ckpt_dir)?;
     let prompt_tokens: Vec<i32> = if !tokens_csv.is_empty() {
         tokens_csv
             .split(',')
@@ -908,14 +912,27 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             .collect::<Result<_, _>>()?
     } else if !prompt_text.is_empty() {
         let tok = tokenizer.as_ref().unwrap();
-        let formatted = tok.format_glm53_chat(
-            &[ChatMessage {
-                role: "user".to_string(),
-                content: prompt_text.clone(),
-            }],
-            thinking,
-            None,
-        );
+        let formatted = match arch.default_chat_template() {
+            ChatTemplateKind::Glm5 => tok.format_glm53_chat(
+                &[ChatMessage {
+                    role: "user".to_string(),
+                    content: prompt_text.clone(),
+                }],
+                thinking,
+                None,
+            ),
+            ChatTemplateKind::ChatMl => format_qwen35_messages(
+                &[RichChatMessage {
+                    role: "user".to_string(),
+                    content: prompt_text.clone(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                &[],
+                thinking,
+            ),
+        };
         tok.encode(&formatted)
     } else {
         return Err("missing --tokens <csv>, --prompt <text>, or --prompt-file <path>".into());
@@ -1011,6 +1028,66 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         fwd_opts.nvme_mass,
         fwd_opts.nvme_tail_row
     );
+
+    if arch != ModelArch::Glm5Next {
+        let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
+        let ls = engine.load_summary().clone();
+        let (free1, _) = ctx.mem_info()?;
+        println!(
+            "[load {}] {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | state+kv={:.1} MiB | experts={:.1} MiB ({} VRAM, {} RAM) | VRAM left={:.2} GiB",
+            engine.arch().as_str(),
+            ls.load_secs,
+            ls.prewarm_loaded,
+            ls.prewarm_ram_loaded,
+            ls.prewarm_secs,
+            ls.dense_vram_mib,
+            ls.state_vram_mib,
+            ls.expert_vram_mib,
+            ls.vram_slots,
+            ls.ram_slots,
+            free1 as f64 / (1u64 << 30) as f64
+        );
+        for run_idx in 0..warm_runs {
+            let tag = if run_idx == 0 { "cold" } else { "warm" };
+            let pre_stats = engine.pool_stats();
+            let req = GenerateRequest {
+                prompt_tokens: &prompt_tokens,
+                max_tokens,
+                max_drafts,
+                conf_threshold: draft_conf,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: 42,
+                fwd_opts,
+            };
+            let res = engine.generate_stream(&req, &mut |_| true)?;
+            let post_stats = engine.pool_stats();
+            let dec_steps = res.generated_tokens.len().saturating_sub(1);
+            let v_hits = post_stats.vram_hits - pre_stats.vram_hits;
+            let v_miss = post_stats.vram_misses - pre_stats.vram_misses;
+            let r_hits = post_stats.ram_hits - pre_stats.ram_hits;
+            let d_miss = post_stats.disk_misses - pre_stats.disk_misses;
+            println!(
+                "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} tok in {:.2}s ({:.2} tok/s) | finish={} | VRAM={}/{} RAM={} NVMe={}",
+                res.prompt_tokens,
+                res.prompt_tokens as f64 / res.prefill_secs.max(1e-6),
+                res.prefix_cached_tokens,
+                dec_steps,
+                res.decode_secs,
+                dec_steps as f64 / res.decode_secs.max(1e-6),
+                res.finish_reason,
+                v_hits,
+                v_hits + v_miss,
+                r_hits,
+                d_miss,
+            );
+            println!("[tokens #{run_idx}] {:?}", res.generated_tokens);
+            if let Some(tok) = &tokenizer {
+                println!("[text #{run_idx}] {}", tok.decode(&res.generated_tokens, false));
+            }
+        }
+        return Ok(());
+    }
 
     let (mut model, mut state) = Glm53Model::load(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
     let ls = &model.load_summary;

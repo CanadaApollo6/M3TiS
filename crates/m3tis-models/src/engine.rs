@@ -5,6 +5,7 @@
 //! interface to the OpenAI/SSE HTTP server and CLI.
 
 use crate::glm53::{ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary};
+use crate::qwen35_moe::Qwen35MoeEngine;
 use m3tis_cache::PoolStats;
 use m3tis_cuda::CudaContext;
 use std::error::Error;
@@ -238,6 +239,7 @@ pub fn open_engine(
     let arch = detect_model_arch(ckpt_dir)?;
     match arch {
         ModelArch::Glm5Next => Ok(Box::new(Glm53Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
+        ModelArch::Qwen35Moe => Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?)),
         other => Err(format!(
             "detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",
             other.as_str()

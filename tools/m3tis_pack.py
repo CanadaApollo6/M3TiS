@@ -92,7 +92,7 @@ def main():
                     min_lens[pi] = nbytes
                 bits_seen.add(bits)
 
-    uniform = (max_lens == min_lens) and (not force_v2)
+    uniform = (max_lens == min_lens) and (bits_seen == {3}) and (not force_v2)
     max_strides = [align4k(x) for x in max_lens]
     total_exp = len(moe_layers) * n_experts
     fmt_tag = "M3TISPK1 (uniform)" if uniform else "M3TISPK2 (mixed-bitwidth)"

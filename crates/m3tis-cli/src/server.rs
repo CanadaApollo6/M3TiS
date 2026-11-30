@@ -8,12 +8,12 @@
 //! - `POST /v1/completions`        : Raw text completion endpoint
 
 use m3tis_format::chat::{
-    format_glm53_messages, parse_openai_tools, parse_tool_call_args_kv, Glm53StreamParser,
-    ParsedToolCall, RichChatMessage, StreamDelta, ToolCallMsg,
+    format_glm53_messages, format_qwen35_messages, parse_openai_tools, parse_tool_call_args_kv,
+    Glm53StreamParser, ParsedToolCall, RichChatMessage, StreamDelta, ToolCallMsg,
 };
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
-use m3tis_models::engine::{GenerateRequest, InferenceEngine};
+use m3tis_models::engine::{ChatTemplateKind, GenerateRequest, InferenceEngine};
 use m3tis_models::glm53::ForwardOpts;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -383,7 +383,12 @@ fn handle_chat_completions(
         }
     };
 
-    let prompt_str = format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref());
+    let prompt_str = match engine.chat_template() {
+        ChatTemplateKind::Glm5 => {
+            format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
+        }
+        ChatTemplateKind::ChatMl => format_qwen35_messages(&messages, &tools, enable_thinking),
+    };
     let prompt_tokens = tokenizer.encode(&prompt_str);
     if prompt_tokens.len() >= engine.max_ctx().saturating_sub(2) {
         let msg = format!(

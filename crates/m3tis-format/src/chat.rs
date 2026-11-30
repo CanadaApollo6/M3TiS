@@ -319,6 +319,133 @@ pub fn format_glm53_messages(
     s
 }
 
+/// Format OpenAI chat messages + optional tools using Qwen3.5-MoE / Ornith-1.5's native `chat_template.jinja`.
+pub fn format_qwen35_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+) -> String {
+    let mut s = String::with_capacity(512);
+
+    // Collect leading system/developer content (Qwen3.5 template expects system at the start)
+    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut non_sys_start = 0usize;
+    while non_sys_start < messages.len()
+        && matches!(messages[non_sys_start].role.as_str(), "system" | "developer")
+    {
+        let t = messages[non_sys_start].content.trim();
+        if !t.is_empty() {
+            sys_parts.push(t);
+        }
+        non_sys_start += 1;
+    }
+    let sys_text = sys_parts.join("\n\n");
+
+    if !tools.is_empty() {
+        s.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            if !t.defer_loading {
+                s.push_str("\n{\"type\": \"function\", \"function\": ");
+                s.push_str(&t.function_json);
+                s.push('}');
+            }
+        }
+        s.push_str("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+        if !sys_text.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&sys_text);
+        }
+        s.push_str("<|im_end|>\n");
+    } else if !sys_text.is_empty() {
+        s.push_str("<|im_start|>system\n");
+        s.push_str(&sys_text);
+        s.push_str("<|im_end|>\n");
+    }
+
+    let mut i = non_sys_start;
+    while i < messages.len() {
+        let m = &messages[i];
+        match m.role.as_str() {
+            "system" | "developer" => {
+                // Mid-conversation system/developer instructions rendered as system block
+                s.push_str("<|im_start|>system\n");
+                s.push_str(m.content.trim());
+                s.push_str("<|im_end|>\n");
+                i += 1;
+            }
+            "user" => {
+                s.push_str("<|im_start|>user\n");
+                s.push_str(m.content.trim());
+                s.push_str("<|im_end|>\n");
+                i += 1;
+            }
+            "assistant" => {
+                let mut reasoning = m.reasoning_content.as_deref().unwrap_or("");
+                let mut content = m.content.trim();
+                if m.reasoning_content.is_none() {
+                    if let Some((before, after)) = content.split_once("</think>") {
+                        let r = before.rsplit_once("<think>").map_or(before, |(_, rhs)| rhs);
+                        reasoning = r.trim();
+                        content = after.trim_start_matches('\n');
+                    }
+                }
+                let reasoning = reasoning.trim();
+                s.push_str("<|im_start|>assistant\n<think>\n");
+                s.push_str(reasoning);
+                s.push_str("\n</think>\n\n");
+                s.push_str(content);
+                for (tci, tc) in m.tool_calls.iter().enumerate() {
+                    if tci == 0 {
+                        if !content.trim().is_empty() {
+                            s.push_str("\n\n<tool_call>\n<function=");
+                        } else {
+                            s.push_str("<tool_call>\n<function=");
+                        }
+                    } else {
+                        s.push_str("\n<tool_call>\n<function=");
+                    }
+                    s.push_str(&tc.name);
+                    s.push_str(">\n");
+                    for (k, v) in &tc.args_kv {
+                        s.push_str("<parameter=");
+                        s.push_str(k);
+                        s.push_str(">\n");
+                        s.push_str(v);
+                        s.push_str("\n</parameter>\n");
+                    }
+                    s.push_str("</function>\n</tool_call>");
+                }
+                s.push_str("<|im_end|>\n");
+                i += 1;
+            }
+            "tool" => {
+                s.push_str("<|im_start|>user");
+                while i < messages.len() && messages[i].role == "tool" {
+                    s.push_str("\n<tool_response>\n");
+                    s.push_str(messages[i].content.trim());
+                    s.push_str("\n</tool_response>");
+                    i += 1;
+                }
+                s.push_str("<|im_end|>\n");
+            }
+            _ => {
+                s.push_str("<|im_start|>user\n");
+                s.push_str(m.content.trim());
+                s.push_str("<|im_end|>\n");
+                i += 1;
+            }
+        }
+    }
+
+    s.push_str("<|im_start|>assistant\n");
+    if enable_thinking {
+        s.push_str("<think>\n");
+    } else {
+        s.push_str("<think>\n\n</think>\n\n");
+    }
+    s
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
     Thinking,
@@ -510,15 +637,96 @@ impl Glm53StreamParser {
     }
 
     fn parse_tool_call_body(&mut self, body: &str) -> Option<ParsedToolCall> {
-        const ARG_KEY_OPEN: &str = "<arg_key>";
-        const ARG_KEY_CLOSE: &str = "</arg_key>";
-        const ARG_VAL_OPEN: &str = "<arg_value>";
-        const ARG_VAL_CLOSE: &str = "</arg_value>";
-
         let trimmed = body.trim();
         if trimmed.is_empty() {
             return None;
         }
+
+        // Dialect 1: Qwen3.5 `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>`
+        if let Some(fn_pos) = trimmed.find("<function=") {
+            let after_eq = &trimmed[fn_pos + "<function=".len()..];
+            let gt = after_eq.find('>')?;
+            let name = after_eq[..gt].trim();
+            if name.is_empty() {
+                return None;
+            }
+            let inner = &after_eq[gt + 1..];
+            let mut rest = match inner.find("</function>") {
+                Some(end) => &inner[..end],
+                None => inner,
+            };
+            let schema_types = self.tool_types.get(name);
+            let mut args_json = String::from("{");
+            let mut first = true;
+            while let Some(ps) = rest.find("<parameter=") {
+                let after_peq = &rest[ps + "<parameter=".len()..];
+                let Some(pgt) = after_peq.find('>') else {
+                    break;
+                };
+                let key = after_peq[..pgt].trim();
+                let after_open = &after_peq[pgt + 1..];
+                let Some(pe) = after_open.find("</parameter>") else {
+                    break;
+                };
+                let mut raw_val = &after_open[..pe];
+                if let Some(s) = raw_val.strip_prefix('\n') {
+                    raw_val = s;
+                }
+                if let Some(s) = raw_val.strip_suffix('\n') {
+                    raw_val = s;
+                }
+                rest = &after_open[pe + "</parameter>".len()..];
+                if !first {
+                    args_json.push(',');
+                }
+                first = false;
+                args_json.push_str(&json_quote(key));
+                args_json.push(':');
+                let expected = schema_types
+                    .and_then(|m| m.get(key))
+                    .copied()
+                    .unwrap_or(ToolParamType::Any);
+                args_json.push_str(&format_typed_arg_value(raw_val, expected));
+            }
+            args_json.push('}');
+            let index = self.call_counter;
+            self.call_counter += 1;
+            let id = format!("{}_{}", self.id_prefix, index + 1);
+            return Some(ParsedToolCall {
+                index,
+                id,
+                name: name.to_owned(),
+                arguments_json: args_json,
+            });
+        }
+
+        // Dialect 2: JSON fallback `{"name": "fn", "arguments": {...}}`
+        if trimmed.starts_with('{') {
+            if let Ok(val) = parse_json(trimmed.as_bytes()) {
+                if let Some(name) = val.get_str("name") {
+                    let args_json = match val.get("arguments") {
+                        Some(JsonVal::Str(s)) => s.clone(),
+                        Some(v) => v.to_json_compact(),
+                        None => "{}".to_owned(),
+                    };
+                    let index = self.call_counter;
+                    self.call_counter += 1;
+                    let id = format!("{}_{}", self.id_prefix, index + 1);
+                    return Some(ParsedToolCall {
+                        index,
+                        id,
+                        name: name.to_owned(),
+                        arguments_json: args_json,
+                    });
+                }
+            }
+        }
+
+        // Dialect 3: GLM-5.3 `NAME<arg_key>K</arg_key><arg_value>V</arg_value>`
+        const ARG_KEY_OPEN: &str = "<arg_key>";
+        const ARG_KEY_CLOSE: &str = "</arg_key>";
+        const ARG_VAL_OPEN: &str = "<arg_value>";
+        const ARG_VAL_CLOSE: &str = "</arg_value>";
 
         let (name_raw, mut rest) = match trimmed.find(ARG_KEY_OPEN) {
             Some(i) => (&trimmed[..i], &trimmed[i..]),
@@ -797,5 +1005,74 @@ mod tests {
         assert_eq!(calls[0].arguments_json, r#"{"path":"123","offset":10}"#);
         assert_eq!(calls[1].name, "bash");
         assert_eq!(calls[1].arguments_json, r#"{"command":"true"}"#);
+    }
+
+    #[test]
+    fn qwen35_template_and_stream_parser_handle_tools_and_multiline_params() {
+        let tools = sample_tools();
+        let msgs = vec![
+            RichChatMessage {
+                role: "system".into(),
+                content: "You are a coding assistant.".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".into(),
+                content: "Read Cargo.toml".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: Some("Need to read it.".into()),
+                tool_calls: vec![ToolCallMsg {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    args_kv: vec![("path".into(), "Cargo.toml".into()), ("offset".into(), "5".into())],
+                }],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "tool".into(),
+                content: "[workspace]".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c1".into()),
+            },
+        ];
+        let prompt = format_qwen35_messages(&msgs, &tools, true);
+        assert!(prompt.starts_with("<|im_start|>system\n# Tools\n"));
+        assert!(prompt.contains("\n{\"type\": \"function\", \"function\": {\"name\": \"read\""));
+        assert!(prompt.contains("You are a coding assistant.<|im_end|>\n"));
+        assert!(prompt.contains("<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=offset>\n5\n</parameter>\n</function>\n</tool_call><|im_end|>\n"));
+        assert!(prompt.ends_with("<|im_start|>user\n<tool_response>\n[workspace]\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"));
+
+        let mut parser = Glm53StreamParser::new(true, &tools, "call_q35");
+        let stream = "Thinking carefully.\n</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=offset>\n10\n</parameter>\n</function>\n</tool_call>";
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        for ch in stream.chars() {
+            let mut b = [0u8; 4];
+            for ev in parser.push(ch.encode_utf8(&mut b)) {
+                match ev {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::ToolCall(tc) => calls.push(tc),
+                    StreamDelta::Content(_) => {}
+                }
+            }
+        }
+        for ev in parser.finish() {
+            if let StreamDelta::ToolCall(tc) = ev {
+                calls.push(tc);
+            }
+        }
+        assert_eq!(reasoning.trim(), "Thinking carefully.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments_json, r#"{"path":"Cargo.toml","offset":10}"#);
     }
 }

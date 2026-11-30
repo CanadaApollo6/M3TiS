@@ -25,6 +25,7 @@ pub struct BpeTokenizer {
     added_tokens: Vec<(String, i32, bool)>, // sorted longest-first for greedy matching
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+    max_digit_run: usize,
 }
 
 /// Build the standard GPT-2 / HuggingFace ByteLevel 256-entry reversible byte<->char table.
@@ -129,6 +130,17 @@ impl BpeTokenizer {
 
     pub fn from_json_bytes(raw: &[u8]) -> io::Result<Self> {
         let (byte_to_char, char_to_byte) = build_byte_level_tables();
+        // Detect digit grouping in pre_tokenizer regex: cl100k/GLM uses `\p{N}{1,3}` (3),
+        // while Qwen2/Qwen3/Qwen3.5 uses single-digit `\p{N}` (1).
+        let max_digit_run = if raw.windows(10).any(|w| w == br"\p{N}{1,3}")
+            || raw.windows(11).any(|w| w == br"\\p{N}{1,3}")
+        {
+            3usize
+        } else if raw.windows(5).any(|w| w == br"\p{N}") || raw.windows(6).any(|w| w == br"\\p{N}") {
+            1usize
+        } else {
+            3usize
+        };
         let mut p = JsonCursor::new(raw);
         p.skip_ws();
         p.expect(b'{')?;
@@ -322,6 +334,7 @@ impl BpeTokenizer {
             added_tokens,
             byte_to_char,
             char_to_byte,
+            max_digit_run,
         })
     }
 
@@ -442,7 +455,7 @@ impl BpeTokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<i32>) {
         let mut pos = 0usize;
         while pos < text.len() {
-            let next = next_cl100k_piece(text, pos);
+            let next = next_cl100k_piece(text, pos, self.max_digit_run);
             let piece = &text[pos..next];
             self.encode_piece(piece, out);
             pos = next;
@@ -496,9 +509,8 @@ impl BpeTokenizer {
     }
 }
 
-/// Zero-dep exact implementation of the cl100k / GLM-5.3 pre-tokenizer regex:
-/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-fn next_cl100k_piece(s: &str, start: usize) -> usize {
+/// Zero-dep exact implementation of the cl100k / GLM-5.3 (`max_digit_run=3`) and Qwen3.5 (`max_digit_run=1`) pre-tokenizer regex.
+fn next_cl100k_piece(s: &str, start: usize, max_digit_run: usize) -> usize {
     let tail = &s[start..];
     let bytes = tail.as_bytes();
     if bytes.is_empty() {
@@ -554,12 +566,12 @@ fn next_cl100k_piece(s: &str, start: usize) -> usize {
         }
     }
 
-    // 3. \p{N}{1,3}
+    // 3. \p{N}{1,max_digit_run}
     if c0.is_numeric() {
         let mut end = 0usize;
         let mut cnt = 0usize;
         for (i, c) in tail.char_indices() {
-            if c.is_numeric() && cnt < 3 {
+            if c.is_numeric() && cnt < max_digit_run {
                 end = i + c.len_utf8();
                 cnt += 1;
             } else {
