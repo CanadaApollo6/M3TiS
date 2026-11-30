@@ -69,13 +69,21 @@ The build produces `./target/release/m3tis`.
 
 ## Quick start
 
-1. Download the self-contained M3TiS checkpoint bundle (or pack one locally using the next section) and the DFlash2 drafter (`incoai/GLM-5.3-Flash-DFlash2`).
+1. Download the self-contained M3TiS checkpoint bundle ([`CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2`](https://huggingface.co/CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2), 98.54 GiB) and the DFlash2 drafter ([`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)):
+
+```bash
+uvx --from huggingface_hub hf download CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2 \
+	--local-dir ./GLM-5.3-Flash-Uncensored-M3TiS-v2
+uvx --from huggingface_hub hf download incoai/GLM-5.3-Flash-DFlash2 \
+	--local-dir ./GLM-5.3-Flash-DFlash2
+```
+
 2. Start the OpenAI-compatible HTTP and SSE server:
 
 ```bash
-./target/release/m3tis serve /path/to/GLM-5.3-Flash-Uncensored-M3TiS-v2 \
+./target/release/m3tis serve ./GLM-5.3-Flash-Uncensored-M3TiS-v2 \
 	--preset warp \
-	--drafter /path/to/GLM-5.3-Flash-DFlash2 \
+	--drafter ./GLM-5.3-Flash-DFlash2 \
 	--max-ctx 131072 \
 	--kv-int8 \
 	--prefill-batch 8192 \
