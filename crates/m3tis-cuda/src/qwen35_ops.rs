@@ -18,8 +18,10 @@ pub struct Qwen35Ops {
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
+    gqa_flash_tc_gated: CudaFunction,
     softmax_topk: CudaFunction,
     moe_residual_add: CudaFunction,
+    shared_residual_add: CudaFunction,
     residual_add_f32: CudaFunction,
     f32_to_bf16: CudaFunction,
     bf16_to_f32: CudaFunction,
@@ -40,8 +42,10 @@ impl Qwen35Ops {
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
+            gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
+            shared_residual_add: module.function("m3tis_qwen35_shared_residual_add")?,
             residual_add_f32: module.function("m3tis_qwen35_residual_add_f32")?,
             f32_to_bf16: module.function("m3tis_qwen35_f32_to_bf16")?,
             bf16_to_f32: module.function("m3tis_qwen35_bf16_to_f32")?,
@@ -308,6 +312,50 @@ impl Qwen35Ops {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn gqa_flash_tc_gated(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut qg_raw: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        let q_tiles = ((rows + 15) / 16) as u32;
+        unsafe {
+            self.gqa_flash_tc_gated
+                .launch((q_tiles, nh_q as u32, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn gqa_attend_split_gated(
         &self,
         stream: &Stream,
@@ -460,6 +508,35 @@ impl Qwen35Ops {
         ];
         let gx = ((total + 255) / 256) as u32;
         unsafe { self.moe_residual_add.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn shared_residual_add(
+        &self,
+        stream: &Stream,
+        mut x_f32: CuDevicePtr,
+        mut shared_f32: CuDevicePtr,
+        mut shared_gate_logit: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let total = rows * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut x_f32 as *mut _ as *mut c_void,
+            &mut shared_f32 as *mut _ as *mut c_void,
+            &mut shared_gate_logit as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((total + 255) / 256) as u32;
+        unsafe {
+            self.shared_residual_add
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
     }
 
     pub fn residual_add_f32(
@@ -970,6 +1047,7 @@ mod tests {
         let d_vc = ctx.alloc_device(max_seq * nh_kv * hd * 2).unwrap();
         let d_out1 = ctx.alloc_device(seq * nh_q * hd * 2).unwrap();
         let d_out_sp = ctx.alloc_device(seq * nh_q * hd * 2).unwrap();
+        let d_out_tc = ctx.alloc_device(seq * nh_q * hd * 2).unwrap();
         let splits = 4usize;
         let d_pm = ctx.alloc_device(seq * nh_q * splits * 4).unwrap();
         let d_pl = ctx.alloc_device(seq * nh_q * splits * 4).unwrap();
@@ -993,20 +1071,26 @@ mod tests {
             seq, nh_q, nh_kv, splits, 0, max_seq, scale,
         )
         .unwrap();
+        ops.gqa_flash_tc_gated(&stream, d_q.ptr(), d_qg.ptr(), d_kc.ptr(), d_vc.ptr(), d_out_tc.ptr(), seq, nh_q, nh_kv, 0, max_seq, scale)
+            .unwrap();
 
         let mut h_out1 = vec![0u16; seq * nh_q * hd];
         let mut h_out_sp = vec![0u16; seq * nh_q * hd];
+        let mut h_out_tc = vec![0u16; seq * nh_q * hd];
         unsafe {
             stream.dtoh_async(h_out1.as_mut_ptr() as *mut u8, d_out1.ptr(), h_out1.len() * 2).unwrap();
             stream.dtoh_async(h_out_sp.as_mut_ptr() as *mut u8, d_out_sp.ptr(), h_out_sp.len() * 2).unwrap();
+            stream.dtoh_async(h_out_tc.as_mut_ptr() as *mut u8, d_out_tc.ptr(), h_out_tc.len() * 2).unwrap();
         }
         stream.synchronize().unwrap();
         let f_out1: Vec<f32> = h_out1.iter().map(|&b| bf16_to_f32(b)).collect();
         let f_out_sp: Vec<f32> = h_out_sp.iter().map(|&b| bf16_to_f32(b)).collect();
+        let f_out_tc: Vec<f32> = h_out_tc.iter().map(|&b| bf16_to_f32(b)).collect();
         let cos1 = cos_sim(&f_out1, &attn_ref);
         let cos_sp = cos_sim(&f_out_sp, &attn_ref);
-        println!("[RTX 3090 Qwen3.5 FullAttn+RoPE+GQA+Gate] single_cos={cos1:.8} split4_cos={cos_sp:.8}");
-        assert!(cos1 > 0.99998 && cos_sp > 0.99998);
+        let cos_tc = cos_sim(&f_out_tc, &attn_ref);
+        println!("[RTX 3090 Qwen3.5 FullAttn+RoPE+GQA+Gate] single_cos={cos1:.8} split4_cos={cos_sp:.8} flash_tc_cos={cos_tc:.8}");
+        assert!(cos1 > 0.99998 && cos_sp > 0.99998 && cos_tc > 0.99995);
 
         // Softmax Top-K router test for E=256/K=8 AND E=512/K=10!
         for (e_cnt, top_k) in [(256usize, 8usize), (512usize, 10usize)] {
@@ -1044,5 +1128,33 @@ mod tests {
             }
         }
         println!("[RTX 3090 Qwen3.5 Router] E=256/K=8 & E=512/K=10 exact match!");
+
+        // Shared-only gated residual add test (macro-batch Phase A)
+        let sr_rows = 4usize;
+        let sr_dim = 512usize;
+        let mut x_host: Vec<f32> = (0..sr_rows * sr_dim).map(|_| lcg(&mut seed)).collect();
+        let sh_host: Vec<f32> = (0..sr_rows * sr_dim).map(|_| lcg(&mut seed)).collect();
+        let gl_host: Vec<f32> = (0..sr_rows).map(|_| lcg(&mut seed) * 2.0).collect();
+        let d_xr = ctx.alloc_device(x_host.len() * 4).unwrap();
+        let d_sh = ctx.alloc_device(sh_host.len() * 4).unwrap();
+        let d_gl = ctx.alloc_device(gl_host.len() * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_xr.ptr(), x_host.as_ptr() as *const u8, x_host.len() * 4).unwrap();
+            stream.htod_async(d_sh.ptr(), sh_host.as_ptr() as *const u8, sh_host.len() * 4).unwrap();
+            stream.htod_async(d_gl.ptr(), gl_host.as_ptr() as *const u8, gl_host.len() * 4).unwrap();
+        }
+        ops.shared_residual_add(&stream, d_xr.ptr(), d_sh.ptr(), d_gl.ptr(), sr_rows, sr_dim).unwrap();
+        let mut x_gpu = vec![0.0f32; sr_rows * sr_dim];
+        unsafe {
+            stream.dtoh_async(x_gpu.as_mut_ptr() as *mut u8, d_xr.ptr(), x_gpu.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for r in 0..sr_rows {
+            let g = 1.0f32 / (1.0f32 + (-gl_host[r]).exp());
+            for i in 0..sr_dim {
+                x_host[r * sr_dim + i] += g * sh_host[r * sr_dim + i];
+                assert!((x_gpu[r * sr_dim + i] - x_host[r * sr_dim + i]).abs() < 1e-5);
+            }
+        }
     }
 }

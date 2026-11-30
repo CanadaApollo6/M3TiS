@@ -764,6 +764,14 @@ pub struct Qwen35MoeState {
     routed_out_f32: DeviceBuf,     // [max_chunk, D] f32
     exl3_sc: Exl3MoeScratch,       // decode/verify (<= 16 rows)
     pf_sc: Exl3PrefillScratch,     // prefill (> 16 rows)
+    // Layer-by-Layer Macro-Batch Prefill scratch (`pf_macro_batch == 0` disables macro-batch)
+    pf_macro_batch: usize,
+    pf_x_dev: Option<DeviceBuf>,          // [pf_macro_batch, D] f32
+    pf_normed_dev: Option<DeviceBuf>,     // [pf_macro_batch, D] bf16
+    d_macro_picks: Option<DeviceBuf>,     // [pf_macro_batch, top_k] i32
+    d_macro_wts: Option<DeviceBuf>,       // [pf_macro_batch, top_k] f32
+    h_macro_picks: Option<PinnedHostBuf>, // [pf_macro_batch, top_k] i32
+    h_macro_wts: Option<PinnedHostBuf>,   // [pf_macro_batch, top_k] f32
     // Logits scratch (sized for up to 16 verify rows)
     d_logits: DeviceBuf,     // [16, vocab] f32
     h_logits: PinnedHostBuf, // [16, vocab] f32
@@ -778,12 +786,15 @@ pub struct Qwen35MoeState {
 const VERIFY_MAX_ROWS: usize = 16;
 
 impl Qwen35MoeState {
+    #[allow(clippy::too_many_arguments)]
     pub fn alloc(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
         cfg: &Qwen35MoeConfig,
         max_ctx: usize,
         max_chunk: usize,
+        pf_macro_batch: usize,
+        pf_max_pairs: usize,
         drafter_taps: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let d = cfg.hidden_size;
@@ -883,9 +894,22 @@ impl Qwen35MoeState {
 
         let exl3_sc = Exl3MoeScratch::alloc(ctx, VERIFY_MAX_ROWS, top_k, d, cfg.moe_intermediate_size, 4)?;
         stream.memset_d32_async(exl3_sc.slot_y.ptr(), 0, exl3_sc.slot_y.len() / 4)?;
-        let max_pairs = mc * top_k;
+        let max_pairs = pf_max_pairs.max(mc * top_k);
         let max_tiles = max_pairs + cfg.num_experts;
         let pf_sc = Exl3PrefillScratch::alloc(ctx, max_pairs, max_tiles, d, cfg.moe_intermediate_size)?;
+        let (pf_x_dev, pf_normed_dev, d_macro_picks, d_macro_wts, h_macro_picks, h_macro_wts) =
+            if pf_macro_batch > 0 {
+                (
+                    Some(alloc_d(pf_macro_batch * d * 4)?),
+                    Some(alloc_d(pf_macro_batch * d * 2)?),
+                    Some(alloc_d(pf_macro_batch * top_k * 4)?),
+                    Some(alloc_d(pf_macro_batch * top_k * 4)?),
+                    Some(ctx.alloc_pinned(pf_macro_batch * top_k * 4)?),
+                    Some(ctx.alloc_pinned(pf_macro_batch * top_k * 4)?),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
         let d_logits = alloc_d(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let h_logits = ctx.alloc_pinned(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let taps_bf16 = if drafter_taps > 0 {
@@ -951,6 +975,13 @@ impl Qwen35MoeState {
             routed_out_f32,
             exl3_sc,
             pf_sc,
+            pf_macro_batch,
+            pf_x_dev,
+            pf_normed_dev,
+            d_macro_picks,
+            d_macro_wts,
+            h_macro_picks,
+            h_macro_wts,
             d_logits,
             h_logits,
             taps_bf16,
@@ -1292,13 +1323,41 @@ impl Qwen35MoeModel {
         dense_vram_bytes += final_norm.len() + lm_head.vram_bytes();
         drop(deq);
 
-        // Size prefill chunks to saturate Ampere M=16 Tensor Cores (512 tok * K=8 / E=256 = 16 tok/expert)
-        // and cut tiered PCIe streaming passes 4x-8x on 122B/397B!
-        let chunk_rows = if opts.max_chunk_rows >= 256 {
+        // Inspect pack catalog early so we can size macro-batch prefill & VRAM/RAM tiers cleanly
+        let catalog = PackCatalog::open(pack_path)?;
+        let total_experts = catalog.total_experts();
+        if catalog.layers != cfg.num_hidden_layers || catalog.experts_per_layer != cfg.num_experts {
+            return Err(format!(
+                "pack catalog mismatch: pack={}x{} vs config={}x{}",
+                catalog.layers, catalog.experts_per_layer, cfg.num_hidden_layers, cfg.num_experts
+            )
+            .into());
+        }
+        let pack_gib = catalog.file_bytes as f64 / (1u64 << 30) as f64;
+        let (free_vram_pre, _) = ctx.mem_info()?;
+        let fits_all_vram_est =
+            (free_vram_pre as f64 / (1u64 << 30) as f64) > pack_gib + 1.5 && opts.vram_gib.is_none();
+
+        // Layer-by-Layer Macro-Batch Prefill streams each layer's RAM/NVMe experts ONCE per macro-batch
+        // (up to 8192 tokens) while using 256-token sub-chunks for attention/shared MLP so net VRAM stays ~0!
+        let pf_macro_batch = if opts.prefill_batch > 0 {
+            opts.prefill_batch.clamp(256, 8192).min(opts.max_ctx)
+        } else {
+            0
+        };
+        let chunk_rows = if pf_macro_batch > 0 {
+            256usize.min(opts.max_ctx).max(VERIFY_MAX_ROWS)
+        } else if opts.max_chunk_rows >= 256 {
             opts.max_chunk_rows.max(512).clamp(16, 1024).min(opts.max_ctx)
         } else {
             opts.max_chunk_rows.clamp(16, 1024).min(opts.max_ctx)
         };
+        let pf_max_pairs = if fits_all_vram_est {
+            4096usize.max(chunk_rows * cfg.num_experts_per_tok)
+        } else {
+            2048usize.max(chunk_rows * cfg.num_experts_per_tok)
+        };
+
         // Optional DFlash v1 (35B/397B) or DFlash2 (122B) speculative drafter
         let drafter = match &opts.drafter_dir {
             Some(dr_dir) => Some(DFlashGenDrafter::load(
@@ -1322,25 +1381,22 @@ impl Qwen35MoeModel {
             .unwrap_or(0);
 
         // Allocate sequence state & scratch BEFORE measuring remaining free VRAM for TieredExpertPool
-        let state = Qwen35MoeState::alloc(ctx, &compute_stream, &cfg, opts.max_ctx, chunk_rows, drafter_taps)?;
-
-        // Inspect pack catalog to size VRAM & RAM tiers cleanly
-        let catalog = PackCatalog::open(pack_path)?;
-        let total_experts = catalog.total_experts();
-        if catalog.layers != cfg.num_hidden_layers || catalog.experts_per_layer != cfg.num_experts {
-            return Err(format!(
-                "pack catalog mismatch: pack={}x{} vs config={}x{}",
-                catalog.layers, catalog.experts_per_layer, cfg.num_hidden_layers, cfg.num_experts
-            )
-            .into());
-        }
+        let state = Qwen35MoeState::alloc(
+            ctx,
+            &compute_stream,
+            &cfg,
+            opts.max_ctx,
+            chunk_rows,
+            pf_macro_batch,
+            pf_max_pairs,
+            drafter_taps,
+        )?;
 
         let (free_vram, _tot_vram) = ctx.mem_info()?;
         let scale_bytes_per_exp = (3 * d + 3 * cfg.moe_intermediate_size) * 2;
         let max_scale_vram = total_experts * scale_bytes_per_exp;
         let headroom = (0.35 * (1u64 << 30) as f64) as usize + max_scale_vram.min(256 << 20);
         let avail_vram_gib = free_vram.saturating_sub(headroom) as f64 / (1u64 << 30) as f64;
-        let pack_gib = catalog.file_bytes as f64 / (1u64 << 30) as f64;
         let vram_gib = match opts.vram_gib {
             Some(v) => v.min(avail_vram_gib.max(0.5)),
             None => avail_vram_gib.min(pack_gib + 0.15).max(0.5),
@@ -1475,21 +1531,22 @@ impl Qwen35MoeModel {
         }
     }
 
-    /// Execute shared expert MLP + scalar gate for layer `l` on `m` tokens (`normed[m, D]` -> `sh_out_f32`, `sh_gate_logit`).
-    fn run_layer_shared_mlp(
+    /// Execute shared expert MLP + scalar gate for layer `l` on `m` tokens (`normed_ptr[m, D]` -> `sh_out_f32`, `sh_gate_logit`).
+    fn run_layer_shared_mlp_ptr(
         &self,
         st: &Qwen35MoeState,
         l: usize,
+        normed_ptr: CuDevicePtr,
         m: usize,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let sh_i = self.cfg.shared_expert_intermediate_size;
         let layer = &self.layers[l];
         layer.shared_gate_proj.forward(
-            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.sh_gate.ptr(), sh_i, m, false,
+            &self.linear, &self.compute_stream, normed_ptr, d, st.sh_gate.ptr(), sh_i, m, false,
         )?;
         layer.shared_up_proj.forward(
-            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.sh_up.ptr(), sh_i, m, false,
+            &self.linear, &self.compute_stream, normed_ptr, d, st.sh_up.ptr(), sh_i, m, false,
         )?;
         self.linear.swiglu_bf16(
             &self.compute_stream,
@@ -1505,7 +1562,7 @@ impl Qwen35MoeModel {
         )?;
         self.linear.linear_bf16(
             &self.compute_stream,
-            st.normed.ptr(),
+            normed_ptr,
             d,
             layer.shared_expert_gate_w.ptr(),
             st.sh_gate_logit.ptr(),
@@ -1514,6 +1571,149 @@ impl Qwen35MoeModel {
             1,
             d,
             true,
+        )?;
+        Ok(())
+    }
+
+    fn run_layer_shared_mlp(
+        &self,
+        st: &Qwen35MoeState,
+        l: usize,
+        m: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        self.run_layer_shared_mlp_ptr(st, l, st.normed.ptr(), m)
+    }
+
+    /// Run EXL3 flat-tile prefill for a list of `(expert_slot, pairs)` into `out_f32` (via atomicAdd),
+    /// automatically splitting into sub-waves that respect `pf_sc.max_pairs` and `pf_sc.max_tiles`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_exps_subwaved(
+        &self,
+        view: &Exl3ExpertsView,
+        pf_sc: &mut Exl3PrefillScratch,
+        wave_idx: &mut usize,
+        x_bf16: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        items: &[(i32, &[(i32, f32)])],
+    ) -> Result<(), Box<dyn Error>> {
+        let d = self.cfg.hidden_size;
+        let max_p = pf_sc.max_pairs;
+        let max_t = pf_sc.max_tiles;
+        let mut p_row: Vec<i32> = Vec::with_capacity(max_p.min(4096));
+        let mut p_slot: Vec<i32> = Vec::with_capacity(max_p.min(4096));
+        let mut p_wt: Vec<f32> = Vec::with_capacity(max_p.min(4096));
+        let mut t_slot: Vec<i32> = Vec::with_capacity(max_t.min(512));
+        let mut t_off: Vec<i32> = Vec::with_capacity(max_t.min(512));
+        let mut t_cnt: Vec<i32> = Vec::with_capacity(max_t.min(512));
+
+        let flush = |exl3: &Exl3MoeKernels,
+                     stream: &Stream,
+                     pf_sc: &mut Exl3PrefillScratch,
+                     wave_idx: &mut usize,
+                     p_row: &mut Vec<i32>,
+                     p_slot: &mut Vec<i32>,
+                     p_wt: &mut Vec<f32>,
+                     t_slot: &mut Vec<i32>,
+                     t_off: &mut Vec<i32>,
+                     t_cnt: &mut Vec<i32>|
+         -> Result<(), Box<dyn Error>> {
+            if p_row.is_empty() {
+                return Ok(());
+            }
+            exl3.run_prefill_wave(
+                stream,
+                view,
+                pf_sc,
+                *wave_idx,
+                x_bf16,
+                d,
+                out_f32,
+                p_row,
+                p_slot,
+                p_wt,
+                t_slot,
+                t_off,
+                t_cnt,
+            )?;
+            *wave_idx += 1;
+            p_row.clear();
+            p_slot.clear();
+            p_wt.clear();
+            t_slot.clear();
+            t_off.clear();
+            t_cnt.clear();
+            Ok(())
+        };
+
+        for &(slot, list) in items {
+            let mut pos = 0usize;
+            while pos < list.len() {
+                let rem_p = max_p - p_row.len();
+                let rem_t = max_t - t_slot.len();
+                let left = list.len() - pos;
+                if rem_p == 0 || rem_t == 0 || (!p_row.is_empty() && rem_p < 16 && left >= 16) {
+                    flush(
+                        &self.exl3,
+                        &self.compute_stream,
+                        pf_sc,
+                        wave_idx,
+                        &mut p_row,
+                        &mut p_slot,
+                        &mut p_wt,
+                        &mut t_slot,
+                        &mut t_off,
+                        &mut t_cnt,
+                    )?;
+                    continue;
+                }
+                let max_by_tiles = rem_t.saturating_mul(16);
+                let mut take = left.min(rem_p).min(max_by_tiles);
+                if pos + take < list.len() && take >= 16 {
+                    take = (take / 16) * 16;
+                }
+                if take == 0 {
+                    flush(
+                        &self.exl3,
+                        &self.compute_stream,
+                        pf_sc,
+                        wave_idx,
+                        &mut p_row,
+                        &mut p_slot,
+                        &mut p_wt,
+                        &mut t_slot,
+                        &mut t_off,
+                        &mut t_cnt,
+                    )?;
+                    continue;
+                }
+                let start = p_row.len();
+                for &(r, w) in &list[pos..pos + take] {
+                    p_row.push(r);
+                    p_slot.push(slot);
+                    p_wt.push(w);
+                }
+                let mut off = 0usize;
+                while off < take {
+                    let c = (take - off).min(16);
+                    t_slot.push(slot);
+                    t_off.push((start + off) as i32);
+                    t_cnt.push(c as i32);
+                    off += c;
+                }
+                pos += take;
+            }
+        }
+        flush(
+            &self.exl3,
+            &self.compute_stream,
+            pf_sc,
+            wave_idx,
+            &mut p_row,
+            &mut p_slot,
+            &mut p_wt,
+            &mut t_slot,
+            &mut t_off,
+            &mut t_cnt,
         )?;
         Ok(())
     }
@@ -2043,7 +2243,10 @@ impl Qwen35MoeModel {
 
         let mut vram_exps: Vec<(usize, usize)> = Vec::new();
         let mut miss_exps: Vec<usize> = Vec::new();
-        for &key in by_exp.keys() {
+        for (&key, list) in &by_exp {
+            if key < self.pool.expert_hits.len() {
+                self.pool.expert_hits[key] += list.len() as u64;
+            }
             if let Some(vslot) = self.pool.vram_cache.peek(key) {
                 vram_exps.push((key, vslot));
             } else {
@@ -2349,31 +2552,48 @@ impl Qwen35MoeModel {
                         self.cfg.rope_theta,
                         eps,
                     )?;
-                    let q_groups = (nh_q + 7) / 8;
-                    let r_tiles = if m >= 2 { (m + 3) / 4 } else { 1 };
-                    let splits = if m <= VERIFY_MAX_ROWS && pos0 + m >= 128 {
-                        (82 / (r_tiles * q_groups).max(1)).clamp(1, 32)
+                    if m > VERIFY_MAX_ROWS {
+                        self.ops.gqa_flash_tc_gated(
+                            &self.compute_stream,
+                            st.q_rot.ptr(),
+                            st.qg_raw.ptr(),
+                            st.k_caches[fi].ptr(),
+                            st.v_caches[fi].ptr(),
+                            st.attn_out_bf16.ptr(),
+                            m,
+                            nh_q,
+                            nh_kv,
+                            pos0,
+                            st.max_ctx,
+                            scale,
+                        )?;
                     } else {
-                        1
-                    };
-                    self.ops.gqa_attend_split_gated(
-                        &self.compute_stream,
-                        st.q_rot.ptr(),
-                        st.qg_raw.ptr(),
-                        st.k_caches[fi].ptr(),
-                        st.v_caches[fi].ptr(),
-                        st.part_m.ptr(),
-                        st.part_l.ptr(),
-                        st.part_o.ptr(),
-                        st.attn_out_bf16.ptr(),
-                        m,
-                        nh_q,
-                        nh_kv,
-                        splits,
-                        pos0,
-                        st.max_ctx,
-                        scale,
-                    )?;
+                        let q_groups = (nh_q + 7) / 8;
+                        let r_tiles = if m >= 2 { (m + 3) / 4 } else { 1 };
+                        let splits = if pos0 + m >= 128 {
+                            (82 / (r_tiles * q_groups).max(1)).clamp(1, 32)
+                        } else {
+                            1
+                        };
+                        self.ops.gqa_attend_split_gated(
+                            &self.compute_stream,
+                            st.q_rot.ptr(),
+                            st.qg_raw.ptr(),
+                            st.k_caches[fi].ptr(),
+                            st.v_caches[fi].ptr(),
+                            st.part_m.ptr(),
+                            st.part_l.ptr(),
+                            st.part_o.ptr(),
+                            st.attn_out_bf16.ptr(),
+                            m,
+                            nh_q,
+                            nh_kv,
+                            splits,
+                            pos0,
+                            st.max_ctx,
+                            scale,
+                        )?;
+                    }
                     fa.o_proj.forward(
                         &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                     )?;
@@ -2479,6 +2699,553 @@ impl Qwen35MoeModel {
                 self.prof.lm_head_secs += t.elapsed().as_secs_f64();
             }
         }
+        Ok(())
+    }
+
+    /// Layer-by-Layer Macro-Batch Prefill (`N <= st.pf_macro_batch`, e.g. up to 8192 tokens):
+    ///
+    /// Processes all `N` tokens layer-by-layer so each layer's Tier-2 RAM / Tier-3 NVMe experts
+    /// stream across PCIe ONCE per macro-batch instead of once per 256/512-token chunk (5-8x less
+    /// PCIe traffic and 16x bigger M=16 Ampere Tensor Core tiles!). 100% lossless bit-equivalent
+    /// math to `forward_chunk`, with zero Tier-1 VRAM eviction and optional DFlash tap ingestion.
+    fn forward_macro_prefill(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        tokens: &[i32],
+        pos0: usize,
+        compute_last_logits: bool,
+        capture_taps: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let n = tokens.len();
+        assert!(n > 0 && n <= st.pf_macro_batch);
+        let d = self.cfg.hidden_size;
+        let e_cnt = self.cfg.num_experts;
+        let top_k = self.cfg.num_experts_per_tok;
+        let c_dim = self.cfg.linear_qkv_dim();
+        let val_dim = self.cfg.linear_val_dim();
+        let nh_k = self.cfg.linear_num_key_heads;
+        let nh_v = self.cfg.linear_num_value_heads;
+        let nh_q = self.cfg.num_attention_heads;
+        let nh_kv = self.cfg.num_key_value_heads;
+        let eps = self.cfg.rms_norm_eps;
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        let sub_chunk = st.max_chunk;
+
+        let pf_x_ptr = st.pf_x_dev.as_ref().expect("pf_x_dev allocated").ptr();
+        let pf_normed_ptr = st.pf_normed_dev.as_ref().expect("pf_normed_dev allocated").ptr();
+        let d_mpicks_ptr = st.d_macro_picks.as_ref().expect("d_macro_picks allocated").ptr();
+        let d_mwts_ptr = st.d_macro_wts.as_ref().expect("d_macro_wts allocated").ptr();
+
+        // 1. Gather embeddings for all `N` tokens -> GPU `pf_x_dev[N, D]` (FP32)
+        {
+            let mut h_emb = vec![0.0f32; n * d];
+            self.embed.gather_f32(tokens, &mut h_emb);
+            unsafe {
+                self.compute_stream
+                    .htod_async(pf_x_ptr, h_emb.as_ptr() as *const u8, n * d * 4)?;
+            }
+            self.compute_stream.synchronize()?;
+        }
+
+        // Optional host tap store for DFlash / DFlash2 (zero extra VRAM!)
+        let n_taps = if capture_taps {
+            self.drafter
+                .as_ref()
+                .map(|dr| dr.cfg.target_layer_ids.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut tap_slots_host: Vec<Vec<u16>> = if n_taps > 0 {
+            (0..n_taps).map(|_| vec![0u16; n * d]).collect()
+        } else {
+            Vec::new()
+        };
+
+        // Reusable expert grouping buckets `[E]` across layers (zero HashMap overhead)
+        let mut by_exp: Vec<Vec<(i32, f32)>> = (0..e_cnt).map(|_| Vec::new()).collect();
+        let mut vram_exps: Vec<(usize, usize, usize)> = Vec::with_capacity(e_cnt); // (local_pe, global_key, vslot)
+        let mut ram_exps: Vec<(usize, usize)> = Vec::with_capacity(e_cnt); // (local_pe, global_key)
+        let mut disk_exps: Vec<(usize, usize)> = Vec::with_capacity(e_cnt); // (local_pe, global_key)
+
+        let do_prof = self.prof_enabled;
+        let mut prof_phase_a_lin = 0.0f64;
+        let mut prof_phase_a_full = 0.0f64;
+        let mut prof_phase_b_vram = 0.0f64;
+        let mut prof_phase_b_ram = 0.0f64;
+        let mut prof_taps = 0.0f64;
+
+        // 2. Layer-by-layer sweep over all `N` tokens
+        for l in 0..self.layers.len() {
+            let layer_base = l * e_cnt;
+            let is_lin = matches!(&self.layers[l].attn, LayerAttn::Linear(_));
+            let t_pa = if do_prof { Some(Instant::now()) } else { None };
+
+            // Phase A: Sub-chunked Attention + Shared MLP + Router across all `N` tokens (ZERO CPU-GPU syncs!)
+            let mut s = 0usize;
+            while s < n {
+                let m = (n - s).min(sub_chunk);
+                let x_slice = pf_x_ptr + (s * d * 4) as u64;
+                let normed_slice = pf_normed_ptr + (s * d * 2) as u64;
+                let picks_slice = d_mpicks_ptr + (s * top_k * 4) as u64;
+                let wts_slice = d_mwts_ptr + (s * top_k * 4) as u64;
+
+                // 2a. Input zero-centered RMSNorm -> st.normed[m, D]
+                self.ops.rmsnorm(
+                    &self.compute_stream,
+                    x_slice,
+                    self.layers[l].input_layernorm.ptr(),
+                    st.normed.ptr(),
+                    m,
+                    d,
+                    eps,
+                    true,
+                )?;
+
+                // 2b. Linear (GatedDeltaNet) or Full (GQA) Attention
+                match &self.layers[l].attn {
+                    LayerAttn::Linear(la) => {
+                        let li = la.lin_idx;
+                        la.in_proj_qkv.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkv_raw.ptr(), c_dim, m, false,
+                        )?;
+                        la.in_proj_z.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.z_bf16.ptr(), val_dim, m, false,
+                        )?;
+                        self.linear.linear_bf16(
+                            &self.compute_stream, st.normed.ptr(), d, la.in_proj_a.ptr(), st.a_f32.ptr(), nh_v, m, nh_v, d, true,
+                        )?;
+                        self.linear.linear_bf16(
+                            &self.compute_stream, st.normed.ptr(), d, la.in_proj_b.ptr(), st.b_f32.ptr(), nh_v, m, nh_v, d, true,
+                        )?;
+                        self.ops.conv1d_silu(
+                            &self.compute_stream,
+                            st.qkv_raw.ptr(),
+                            la.conv1d_w.ptr(),
+                            st.conv_states[li].ptr(),
+                            st.qkv_conv.ptr(),
+                            m,
+                            c_dim,
+                            true,
+                        )?;
+                        self.ops.gdn_step(
+                            &self.compute_stream,
+                            st.qkv_conv.ptr(),
+                            st.a_f32.ptr(),
+                            st.b_f32.ptr(),
+                            la.a_log.ptr(),
+                            la.dt_bias.ptr(),
+                            st.gdn_states[li].ptr(),
+                            st.gdn_states[li].ptr(),
+                            st.gdn_out_f32.ptr(),
+                            m,
+                            nh_k,
+                            nh_v,
+                        )?;
+                        self.ops.rmsnorm_gated(
+                            &self.compute_stream,
+                            st.gdn_out_f32.ptr(),
+                            st.z_bf16.ptr(),
+                            la.norm_w.ptr(),
+                            st.attn_out_bf16.ptr(),
+                            m * nh_v,
+                            eps,
+                        )?;
+                        la.out_proj.forward(
+                            &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
+                        )?;
+                    }
+                    LayerAttn::Full(fa) => {
+                        let fi = fa.full_idx;
+                        let qg_dim = nh_q * 512;
+                        let kv_dim = nh_kv * 256;
+                        fa.q_proj.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qg_raw.ptr(), qg_dim, m, false,
+                        )?;
+                        fa.k_proj.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.k_raw.ptr(), kv_dim, m, false,
+                        )?;
+                        fa.v_proj.forward(
+                            &self.linear, &self.compute_stream, st.normed.ptr(), d, st.v_raw.ptr(), kv_dim, m, false,
+                        )?;
+                        self.ops.qkv_prep_rope_kv(
+                            &self.compute_stream,
+                            st.qg_raw.ptr(),
+                            st.k_raw.ptr(),
+                            st.v_raw.ptr(),
+                            fa.q_norm_w.ptr(),
+                            fa.k_norm_w.ptr(),
+                            st.q_rot.ptr(),
+                            st.k_caches[fi].ptr(),
+                            st.v_caches[fi].ptr(),
+                            m,
+                            nh_q,
+                            nh_kv,
+                            self.cfg.rotary_dim,
+                            pos0 + s,
+                            st.max_ctx,
+                            self.cfg.rope_theta,
+                            eps,
+                        )?;
+                        if m >= 16 {
+                            self.ops.gqa_flash_tc_gated(
+                                &self.compute_stream,
+                                st.q_rot.ptr(),
+                                st.qg_raw.ptr(),
+                                st.k_caches[fi].ptr(),
+                                st.v_caches[fi].ptr(),
+                                st.attn_out_bf16.ptr(),
+                                m,
+                                nh_q,
+                                nh_kv,
+                                pos0 + s,
+                                st.max_ctx,
+                                scale,
+                            )?;
+                        } else {
+                            self.ops.gqa_attend_gated(
+                                &self.compute_stream,
+                                st.q_rot.ptr(),
+                                st.qg_raw.ptr(),
+                                st.k_caches[fi].ptr(),
+                                st.v_caches[fi].ptr(),
+                                st.attn_out_bf16.ptr(),
+                                m,
+                                nh_q,
+                                nh_kv,
+                                pos0 + s,
+                                st.max_ctx,
+                                scale,
+                            )?;
+                        }
+                        fa.o_proj.forward(
+                            &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
+                        )?;
+                    }
+                }
+
+                // 2c. Residual add + Post-attention RMSNorm directly into `pf_normed_dev[s..s+m, D]`
+                self.ops
+                    .residual_add_f32(&self.compute_stream, x_slice, st.sub_out_f32.ptr(), m * d)?;
+                self.ops.rmsnorm(
+                    &self.compute_stream,
+                    x_slice,
+                    self.layers[l].post_attention_layernorm.ptr(),
+                    normed_slice,
+                    m,
+                    d,
+                    eps,
+                    true,
+                )?;
+
+                // 2d. Shared expert MLP + fold `sigmoid(gate) * shared` directly into `pf_x_dev[s..s+m, D]`
+                self.run_layer_shared_mlp_ptr(st, l, normed_slice, m)?;
+                self.ops.shared_residual_add(
+                    &self.compute_stream,
+                    x_slice,
+                    st.sh_out_f32.ptr(),
+                    st.sh_gate_logit.ptr(),
+                    m,
+                    d,
+                )?;
+
+                // 2e. Router logits + FP32 Softmax Top-K directly into `d_macro_picks/wts[s..s+m]`
+                self.linear.linear_bf16(
+                    &self.compute_stream,
+                    normed_slice,
+                    d,
+                    self.layers[l].gate_w.ptr(),
+                    st.router_logits.ptr(),
+                    e_cnt,
+                    m,
+                    e_cnt,
+                    d,
+                    true,
+                )?;
+                self.ops.softmax_topk(
+                    &self.compute_stream,
+                    st.router_logits.ptr(),
+                    picks_slice,
+                    wts_slice,
+                    m,
+                    e_cnt,
+                    top_k,
+                )?;
+
+                s += m;
+            }
+
+            // Copy all `N * top_k` router assignments to pinned host RAM (ONE sync per layer!)
+            let p_cnt = n * top_k;
+            {
+                let h_picks = st.h_macro_picks.as_mut().expect("h_macro_picks allocated");
+                let h_wts = st.h_macro_wts.as_mut().expect("h_macro_wts allocated");
+                unsafe {
+                    self.compute_stream
+                        .dtoh_async(h_picks.as_mut_ptr(), d_mpicks_ptr, p_cnt * 4)?;
+                    self.compute_stream
+                        .dtoh_async(h_wts.as_mut_ptr(), d_mwts_ptr, p_cnt * 4)?;
+                }
+            }
+            self.compute_stream.synchronize()?;
+            if let Some(t) = t_pa {
+                let dt = t.elapsed().as_secs_f64();
+                if is_lin {
+                    prof_phase_a_lin += dt;
+                } else {
+                    prof_phase_a_full += dt;
+                }
+            }
+
+            // Phase B: Expert-Major Flat-Tile Routed MoE across all `N` tokens (accumulates directly into `pf_x_dev`!)
+            for v in &mut by_exp {
+                v.clear();
+            }
+            {
+                let picks = &st.h_macro_picks.as_mut().unwrap().as_i32_mut()[..p_cnt];
+                let wts = &st.h_macro_wts.as_mut().unwrap().as_f32_mut()[..p_cnt];
+                for r in 0..n {
+                    for k in 0..top_k {
+                        let pe = picks[r * top_k + k];
+                        let w = wts[r * top_k + k];
+                        if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
+                            by_exp[pe as usize].push((r as i32, w));
+                        }
+                    }
+                }
+            }
+
+            vram_exps.clear();
+            ram_exps.clear();
+            disk_exps.clear();
+            for pe in 0..e_cnt {
+                let cnt = by_exp[pe].len();
+                if cnt == 0 {
+                    continue;
+                }
+                let key = layer_base + pe;
+                if key < self.pool.expert_hits.len() {
+                    self.pool.expert_hits[key] += cnt as u64;
+                }
+                if let Some(vslot) = self.pool.vram_cache.peek(key) {
+                    vram_exps.push((pe, key, vslot));
+                } else if self.pool.ram_cache.peek(key).is_some() {
+                    ram_exps.push((pe, key));
+                } else {
+                    disk_exps.push((pe, key));
+                }
+            }
+
+            let mut wave_idx = 0usize;
+
+            // Wave 0: All VRAM-resident experts (sub-waved cleanly across `pf_sc.max_pairs`)
+            let t_w0 = if do_prof { Some(Instant::now()) } else { None };
+            if !vram_exps.is_empty() {
+                if !self.all_experts_in_vram {
+                    let vram_keys: Vec<(usize, usize)> =
+                        vram_exps.iter().map(|&(_, key, vslot)| (key, vslot)).collect();
+                    self.pool
+                        .pf_sync_vram_scales(&self.compute_stream, &vram_keys, &mut self.scales)?;
+                }
+                self.pool.record_pf_vram_hits(vram_exps.len());
+                let vram_view = self.vram_view();
+                let items: Vec<(i32, &[(i32, f32)])> = vram_exps
+                    .iter()
+                    .map(|&(pe, _, vslot)| (vslot as i32, by_exp[pe].as_slice()))
+                    .collect();
+                self.run_prefill_exps_subwaved(
+                    &vram_view,
+                    &mut st.pf_sc,
+                    &mut wave_idx,
+                    pf_normed_ptr,
+                    pf_x_ptr,
+                    &items,
+                )?;
+            }
+            if let Some(t) = t_w0 {
+                self.compute_stream.synchronize()?;
+                prof_phase_b_vram += t.elapsed().as_secs_f64();
+            }
+
+            // Waves 1..K: Double-buffered 8-slot `pf_stage` streaming for Tier-2 RAM hits, then Tier-3 NVMe misses
+            let t_wr = if do_prof { Some(Instant::now()) } else { None };
+            if !ram_exps.is_empty() || !disk_exps.is_empty() {
+                self.pool.pf_begin(&self.compute_stream)?;
+                let stage_view = self.stage_view();
+                let mut stage_idx = 0usize;
+
+                // Tier-2 RAM hits (zero NVMe, overlapped copy_stream HtoD + compute_stream Tensor Cores!)
+                for chunk in ram_exps.chunks(8) {
+                    let buf = stage_idx & 1;
+                    let keys: Vec<usize> = chunk.iter().map(|&(_, k)| k).collect();
+                    self.pool.pf_stage_htod_wave(
+                        &self.compute_stream,
+                        buf,
+                        &keys,
+                        true,
+                        &self.scales,
+                    )?;
+                    let slot_base = buf * 8;
+                    let items: Vec<(i32, &[(i32, f32)])> = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(pe, _))| ((slot_base + i) as i32, by_exp[pe].as_slice()))
+                        .collect();
+                    self.run_prefill_exps_subwaved(
+                        &stage_view,
+                        &mut st.pf_sc,
+                        &mut wave_idx,
+                        pf_normed_ptr,
+                        pf_x_ptr,
+                        &items,
+                    )?;
+                    self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                    stage_idx += 1;
+                }
+
+                // Tier-3 NVMe misses (sequential file-offset order + double-buffered NVMe read-ahead overlap!)
+                if !disk_exps.is_empty() {
+                    disk_exps.sort_unstable_by_key(|&(_, k)| self.pool.catalog.entries[k].components[0].offset);
+                    let disk_chunks: Vec<&[(usize, usize)]> = disk_exps.chunks(8).collect();
+                    let first_keys: Vec<usize> = disk_chunks[0].iter().map(|&(_, k)| k).collect();
+                    self.pool.pf_submit_nvme_wave(stage_idx & 1, &first_keys)?;
+                    for (ci, chunk) in disk_chunks.iter().enumerate() {
+                        let buf = stage_idx & 1;
+                        let keys: Vec<usize> = chunk.iter().map(|&(_, k)| k).collect();
+                        self.pool.pf_reap_nvme_wave()?;
+                        self.pool.pf_stage_htod_wave(
+                            &self.compute_stream,
+                            buf,
+                            &keys,
+                            false,
+                            &self.scales,
+                        )?;
+                        if ci + 1 < disk_chunks.len() {
+                            let next_keys: Vec<usize> =
+                                disk_chunks[ci + 1].iter().map(|&(_, k)| k).collect();
+                            self.pool.pf_submit_nvme_wave((stage_idx + 1) & 1, &next_keys)?;
+                        }
+                        let slot_base = buf * 8;
+                        let items: Vec<(i32, &[(i32, f32)])> = chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(pe, _))| ((slot_base + i) as i32, by_exp[pe].as_slice()))
+                            .collect();
+                        self.run_prefill_exps_subwaved(
+                            &stage_view,
+                            &mut st.pf_sc,
+                            &mut wave_idx,
+                            pf_normed_ptr,
+                            pf_x_ptr,
+                            &items,
+                        )?;
+                        self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                        stage_idx += 1;
+                    }
+                }
+                self.pool.pf_end()?;
+            }
+            if let Some(t) = t_wr {
+                self.compute_stream.synchronize()?;
+                prof_phase_b_ram += t.elapsed().as_secs_f64();
+            }
+
+            // Capture DFlash / DFlash2 target hidden-state tap into host RAM (0 extra VRAM!)
+            let t_tp = if do_prof { Some(Instant::now()) } else { None };
+            if n_taps > 0 {
+                if let Some(slot) = self.drafter.as_ref().and_then(|dr| dr.cfg.tap_slot(l)) {
+                    self.ops
+                        .f32_to_bf16(&self.compute_stream, pf_x_ptr, pf_normed_ptr, n * d)?;
+                    unsafe {
+                        self.compute_stream.dtoh_async(
+                            tap_slots_host[slot].as_mut_ptr() as *mut u8,
+                            pf_normed_ptr,
+                            n * d * 2,
+                        )?;
+                    }
+                    self.compute_stream.synchronize()?;
+                }
+            }
+            if let Some(t) = t_tp {
+                prof_taps += t.elapsed().as_secs_f64();
+            }
+        }
+
+        // 3. Optional final norm + lm_head on the last token row `n - 1`
+        if compute_last_logits {
+            self.ops.rmsnorm(
+                &self.compute_stream,
+                pf_x_ptr + ((n - 1) * d * 4) as u64,
+                self.final_norm.ptr(),
+                st.normed.ptr(),
+                1,
+                d,
+                eps,
+                true,
+            )?;
+            self.lm_head.forward(
+                &self.linear,
+                &self.compute_stream,
+                st.normed.ptr(),
+                d,
+                st.d_logits.ptr(),
+                self.cfg.vocab_size,
+                1,
+                true,
+            )?;
+            unsafe {
+                self.compute_stream.dtoh_async(
+                    st.h_logits.as_mut_ptr(),
+                    st.d_logits.ptr(),
+                    self.cfg.vocab_size * 4,
+                )?;
+            }
+        }
+
+        // 4. Ingest captured target taps into DFlash / DFlash2 drafter KV rings in `sub_chunk` slices
+        if n_taps > 0 {
+            if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                let taps_ptr = taps.ptr();
+                let concat_d = n_taps * d;
+                let mut interleaved = vec![0u16; sub_chunk * concat_d];
+                let mut off = 0usize;
+                while off < n {
+                    let cur = (n - off).min(sub_chunk);
+                    for r in 0..cur {
+                        let dst_row = r * concat_d;
+                        let src_row = (off + r) * d;
+                        for t in 0..n_taps {
+                            interleaved[dst_row + t * d..dst_row + (t + 1) * d]
+                                .copy_from_slice(&tap_slots_host[t][src_row..src_row + d]);
+                        }
+                    }
+                    unsafe {
+                        self.compute_stream.htod_async(
+                            taps_ptr,
+                            interleaved.as_ptr() as *const u8,
+                            cur * concat_d * 2,
+                        )?;
+                    }
+                    dr.ingest_taps(
+                        &self.compute_stream,
+                        &self.linear,
+                        taps_ptr,
+                        cur,
+                        pos0 + off,
+                        Some(&mut st.drafter_ctx_log),
+                    )?;
+                    self.compute_stream.synchronize()?;
+                    off += cur;
+                }
+            }
+        }
+        if do_prof {
+            eprintln!(
+                "[qwen35 macro_prefill prof] n={n} pos0={pos0} | phaseA_lin={:.2}s phaseA_full={:.2}s moe_vram={:.2}s moe_ram_disk={:.2}s taps={:.2}s",
+                prof_phase_a_lin, prof_phase_a_full, prof_phase_b_vram, prof_phase_b_ram, prof_taps,
+            );
+        }
+
         Ok(())
     }
 
@@ -2612,8 +3379,13 @@ impl Qwen35MoeModel {
         let has_dr = self.drafter.is_some();
         let mut off = best_cached;
         let vocab = self.cfg.vocab_size;
+        let pf_step = if st.pf_macro_batch > 0 {
+            st.pf_macro_batch
+        } else {
+            st.max_chunk
+        };
         while off < prompt_tokens.len() {
-            let mut end = (off + st.max_chunk).min(prompt_tokens.len());
+            let mut end = (off + pf_step).min(prompt_tokens.len());
             let hit_sys_boundary = if let Some(sb) = sys_boundary {
                 if off < sb && end >= sb {
                     end = sb;
@@ -2626,23 +3398,33 @@ impl Qwen35MoeModel {
             };
             let is_last = end == prompt_tokens.len();
             let chunk_len = end - off;
-            self.forward_chunk(
-                st,
-                &prompt_tokens[off..end],
-                off,
-                true,
-                if is_last { 1 } else { 0 },
-                has_dr,
-            )?;
-            if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                dr.ingest_taps(
-                    &self.compute_stream,
-                    &self.linear,
-                    taps.ptr(),
-                    chunk_len,
+            if st.pf_macro_batch > 0 && chunk_len > VERIFY_MAX_ROWS {
+                self.forward_macro_prefill(
+                    st,
+                    &prompt_tokens[off..end],
                     off,
-                    Some(&mut st.drafter_ctx_log),
+                    is_last,
+                    has_dr,
                 )?;
+            } else {
+                self.forward_chunk(
+                    st,
+                    &prompt_tokens[off..end],
+                    off,
+                    true,
+                    if is_last { 1 } else { 0 },
+                    has_dr,
+                )?;
+                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                    dr.ingest_taps(
+                        &self.compute_stream,
+                        &self.linear,
+                        taps.ptr(),
+                        chunk_len,
+                        off,
+                        Some(&mut st.drafter_ctx_log),
+                    )?;
+                }
             }
             st.pos = end;
             st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);

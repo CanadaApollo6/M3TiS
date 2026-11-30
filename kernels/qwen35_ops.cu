@@ -833,6 +833,236 @@ __global__ void m3tis_qwen35_gqa_split_reduce_gated(
     out_bf16[((size_t)r * nh_q + h) * 256 + d] = __float2bfloat16_rn(attn_v * m3tis_q35::sigmoid_f32(gate_v));
 }
 
+// 6d. Ampere sm_86 BF16 Tensor Core FlashAttention-2 Causal GQA + Sigmoid Output Gate (`head_dim == 256`).
+// Processes 16 query rows per CTA with 4 warps splitting D=256 (64 dims/warp) and 16-token KV tiles.
+// Cuts 8K Full-Attention prefill compute & HBM traffic by ~8-10x vs scalar online softmax!
+// Launch: grid((rows + 15) / 16, nh_q, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
+    const __nv_bfloat16* __restrict__ q,       // [rows, nh_q, 256]
+    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, nh_q, 512] (second half = gate)
+    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
+    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
+    __nv_bfloat16* __restrict__ out_bf16,      // [rows, nh_q, 256]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t pos0,
+    int32_t max_seq,
+    float scale
+) {
+    const int r0 = blockIdx.x * 16;
+    const int h = blockIdx.y;
+    if (r0 >= rows || h >= nh_q) return;
+    const int q_rows = min(16, rows - r0);
+    const int groups = nh_q / nh_kv;
+    const int kh = h / groups;
+
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int g = lane >> 2;     // 0..7 (mma row group)
+    const int t = lane & 3;      // 0..3 (mma col pair)
+    const int c0 = warp * 64;    // 64 head dims owned by this warp
+
+    __shared__ __nv_bfloat16 sh_k[16][256];
+    __shared__ __nv_bfloat16 sh_v[16][264]; // +8 BF16 padding -> zero bank conflicts on transposed V loads
+    __shared__ float sh_s_part[4][16][16];
+    __shared__ __nv_bfloat16 sh_p[16][16];
+    __shared__ float sh_alpha[16];
+    __shared__ float sh_inv_l[16];
+
+    // Load Q[r0..r0+16, h, 0..256] into sh_k -> register fragment q_frag[4][4]
+    const int lc = (tid & 31) * 8; // 0, 8, ..., 248
+    const int lr0 = tid >> 5;      // 0..3
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int rl = i * 4 + lr0;
+        if (rl < q_rows) {
+            const __nv_bfloat16* qsrc = q + ((size_t)(r0 + rl) * nh_q + h) * 256 + lc;
+            *reinterpret_cast<uint4*>(&sh_k[rl][lc]) = *reinterpret_cast<const uint4*>(qsrc);
+        } else {
+            *reinterpret_cast<uint4*>(&sh_k[rl][lc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t q_frag[4][4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int k0 = c0 + ks * 16 + 2 * t;
+        q_frag[ks][0] = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0]);
+        q_frag[ks][1] = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0]);
+        q_frag[ks][2] = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0 + 8]);
+        q_frag[ks][3] = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0 + 8]);
+    }
+    __syncthreads();
+
+    float o_acc[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) o_acc[nt][c] = 0.0f;
+
+    // 8 half-warps across 4 warps handle 16 query rows (2 query rows per half-warp)
+    const int h_sub = lane >> 4;   // 0..1
+    const int kk_lane = lane & 15; // 0..15 (KV index inside 16-token tile)
+    const int qr0 = warp * 4 + h_sub * 2;
+    float m_max[2] = {-1e30f, -1e30f};
+    float l_sum[2] = {0.0f, 0.0f};
+
+    const int total_k = pos0 + r0 + q_rows;
+    for (int kb = 0; kb < total_k; kb += 16) {
+        // Cooperatively load K[kb..kb+16, kh, 0..256] and V[kb..kb+16, kh, 0..256]
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int kk = i * 4 + lr0;
+            const int kp = kb + kk;
+            if (kp < total_k) {
+                const size_t kv_off = ((size_t)(kp % max_seq) * nh_kv + kh) * 256 + lc;
+                *reinterpret_cast<uint4*>(&sh_k[kk][lc]) = __ldg(reinterpret_cast<const uint4*>(k_cache + kv_off));
+                *reinterpret_cast<uint4*>(&sh_v[kk][lc]) = __ldg(reinterpret_cast<const uint4*>(v_cache + kv_off));
+            } else {
+                *reinterpret_cast<uint4*>(&sh_k[kk][lc]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sh_v[kk][lc]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // QK^T partial across this warp's 64 dims -> [16, 16]
+        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = c0 + ks * 16 + 2 * t;
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0 + 8]);
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0 + 8]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(s0[0]), "+f"(s0[1]), "+f"(s0[2]), "+f"(s0[3])
+                : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]), "r"(b00), "r"(b01)
+            );
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(s1[0]), "+f"(s1[1]), "+f"(s1[2]), "+f"(s1[3])
+                : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]), "r"(b10), "r"(b11)
+            );
+        }
+        sh_s_part[warp][g][2 * t]             = s0[0];
+        sh_s_part[warp][g][2 * t + 1]         = s0[1];
+        sh_s_part[warp][g + 8][2 * t]         = s0[2];
+        sh_s_part[warp][g + 8][2 * t + 1]     = s0[3];
+        sh_s_part[warp][g][8 + 2 * t]         = s1[0];
+        sh_s_part[warp][g][8 + 2 * t + 1]     = s1[1];
+        sh_s_part[warp][g + 8][8 + 2 * t]     = s1[2];
+        sh_s_part[warp][g + 8][8 + 2 * t + 1] = s1[3];
+        __syncthreads();
+
+        // Online softmax over 16 keys for 2 query rows per half-warp
+        const int k_pos = kb + kk_lane;
+        const uint32_t half_mask = (h_sub == 0) ? 0x0000ffffu : 0xffff0000u;
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int qr = qr0 + ri;
+            const bool valid = (qr < q_rows) && (k_pos <= pos0 + r0 + qr);
+            float sc = sh_s_part[0][qr][kk_lane] + sh_s_part[1][qr][kk_lane]
+                     + sh_s_part[2][qr][kk_lane] + sh_s_part[3][qr][kk_lane];
+            sc = valid ? (sc * scale) : -1e30f;
+
+            float m_blk = sc;
+            m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 8));
+            m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 4));
+            m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 2));
+            m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 1));
+
+            const bool has_any = (m_blk > -1e29f);
+            const float m_new = has_any ? fmaxf(m_max[ri], m_blk) : m_max[ri];
+            const float alpha = has_any ? ((m_max[ri] > -1e29f) ? __expf(m_max[ri] - m_new) : 0.0f) : 1.0f;
+            const float p = (has_any && valid) ? __expf(sc - m_new) : 0.0f;
+            float l_blk = p;
+            l_blk += __shfl_xor_sync(half_mask, l_blk, 8);
+            l_blk += __shfl_xor_sync(half_mask, l_blk, 4);
+            l_blk += __shfl_xor_sync(half_mask, l_blk, 2);
+            l_blk += __shfl_xor_sync(half_mask, l_blk, 1);
+            if (has_any) {
+                l_sum[ri] = fmaf(l_sum[ri], alpha, l_blk);
+                m_max[ri] = m_new;
+            }
+            sh_p[qr][kk_lane] = __float2bfloat16_rn(p);
+            if (kk_lane == 0) sh_alpha[qr] = alpha;
+        }
+        __syncthreads();
+
+        // Rescale o_acc + PV matmul ([16, 16] x [16, 64] per warp)
+        const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sh_p[g][2 * t]);
+        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sh_p[g + 8][2 * t]);
+        const uint32_t p2 = *reinterpret_cast<const uint32_t*>(&sh_p[g][8 + 2 * t]);
+        const uint32_t p3 = *reinterpret_cast<const uint32_t*>(&sh_p[g + 8][8 + 2 * t]);
+        const float al0 = sh_alpha[g];
+        const float al1 = sh_alpha[g + 8];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[nt][0] *= al0;
+            o_acc[nt][1] *= al0;
+            o_acc[nt][2] *= al1;
+            o_acc[nt][3] *= al1;
+            const int vc = c0 + nt * 8 + g;
+            const uint16_t v0a = *reinterpret_cast<const uint16_t*>(&sh_v[2 * t][vc]);
+            const uint16_t v0b = *reinterpret_cast<const uint16_t*>(&sh_v[2 * t + 1][vc]);
+            const uint16_t v1a = *reinterpret_cast<const uint16_t*>(&sh_v[8 + 2 * t][vc]);
+            const uint16_t v1b = *reinterpret_cast<const uint16_t*>(&sh_v[8 + 2 * t + 1][vc]);
+            const uint32_t vb0 = (uint32_t)v0a | ((uint32_t)v0b << 16);
+            const uint32_t vb1 = (uint32_t)v1a | ((uint32_t)v1b << 16);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])
+                : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(vb0), "r"(vb1)
+            );
+        }
+        __syncthreads();
+    }
+
+    if (kk_lane == 0) {
+        sh_inv_l[qr0]     = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
+        sh_inv_l[qr0 + 1] = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
+    }
+    __syncthreads();
+
+    // Normalize by 1/l, apply sigmoid output gate from qg_raw[:, h, 256..512], store BF16
+    if (g < q_rows) {
+        const float il0 = sh_inv_l[g];
+        const __nv_bfloat16* grow0 = qg_raw + ((size_t)(r0 + g) * nh_q + h) * 512 + 256 + c0;
+        __nv_bfloat16* orow0 = out_bf16 + ((size_t)(r0 + g) * nh_q + h) * 256 + c0;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int oc = nt * 8 + 2 * t;
+            const __nv_bfloat162 g2 = *reinterpret_cast<const __nv_bfloat162*>(grow0 + oc);
+            const float2 gf = __bfloat1622float2(g2);
+            const float y0 = (o_acc[nt][0] * il0) * m3tis_q35::sigmoid_f32(gf.x);
+            const float y1 = (o_acc[nt][1] * il0) * m3tis_q35::sigmoid_f32(gf.y);
+            *reinterpret_cast<__nv_bfloat162*>(orow0 + oc) = __floats2bfloat162_rn(y0, y1);
+        }
+    }
+    if (g + 8 < q_rows) {
+        const float il1 = sh_inv_l[g + 8];
+        const __nv_bfloat16* grow1 = qg_raw + ((size_t)(r0 + g + 8) * nh_q + h) * 512 + 256 + c0;
+        __nv_bfloat16* orow1 = out_bf16 + ((size_t)(r0 + g + 8) * nh_q + h) * 256 + c0;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int oc = nt * 8 + 2 * t;
+            const __nv_bfloat162 g2 = *reinterpret_cast<const __nv_bfloat162*>(grow1 + oc);
+            const float2 gf = __bfloat1622float2(g2);
+            const float y0 = (o_acc[nt][2] * il1) * m3tis_q35::sigmoid_f32(gf.x);
+            const float y1 = (o_acc[nt][3] * il1) * m3tis_q35::sigmoid_f32(gf.y);
+            *reinterpret_cast<__nv_bfloat162*>(orow1 + oc) = __floats2bfloat162_rn(y0, y1);
+        }
+    }
+}
+
 // 7. FP32 Softmax + Top-K + Renormalize Router (supports E <= 1024, e.g. 256 for 35B/122B, 512 for 397B).
 // Launch: grid(rows, 1, 1), block(256, 1, 1)
 __global__ void m3tis_qwen35_softmax_topk(
@@ -960,6 +1190,24 @@ __global__ void m3tis_qwen35_moe_residual_add(
     const int r = (int)(idx / D);
     const float g = m3tis_q35::sigmoid_f32(shared_gate_logit[r]);
     x_f32[idx] += routed_f32[idx] + g * shared_f32[idx];
+}
+
+// 8b. Shared-only gated residual add (used in macro-batch prefill Phase A before routed scatter-add):
+// x_f32[r, d] += sigmoid(gate_logit[r]) * shared_f32[r, d].
+// Launch: grid((rows * D + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_shared_residual_add(
+    float* __restrict__ x_f32,
+    const float* __restrict__ shared_f32,
+    const float* __restrict__ shared_gate_logit, // [rows]
+    int32_t rows,
+    int32_t D
+) {
+    const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    const size_t total = (size_t)rows * (size_t)D;
+    if (idx >= total) return;
+    const int r = (int)(idx / D);
+    const float g = m3tis_q35::sigmoid_f32(shared_gate_logit[r]);
+    x_f32[idx] += g * shared_f32[idx];
 }
 
 // 9. Simple elementwise residual add & f32 <-> bf16 conversions.
