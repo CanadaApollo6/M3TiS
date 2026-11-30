@@ -323,7 +323,7 @@ __device__ __forceinline__ void grouped_mcg_impl(
 
 extern "C" {
 
-// 1-block grouper for up to 4096 VRAM slots (1024 threads x 4 slots/thread).
+// 1-block grouper supporting arbitrary VRAM slot counts (supports small-expert MoEs with >4096 VRAM slots).
 __global__ void __launch_bounds__(1024) m3tis_exl3_group(
     const int32_t* __restrict__ pick,
     int32_t* __restrict__ uids,
@@ -340,17 +340,14 @@ __global__ void __launch_bounds__(1024) m3tis_exl3_group(
     for (int i = threadIdx.x; i < n; i += 1024) sh_pick[i] = pick[i];
     __syncthreads();
 
-    int cnt[4];
     int used = 0;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int e = threadIdx.x * 4 + q;
-        int c = 0;
-        if (e < experts) {
-            for (int i = 0; i < n; ++i) c += (sh_pick[i] == e);
+    for (int e = threadIdx.x; e < experts; e += 1024) {
+        for (int i = 0; i < n; ++i) {
+            if (sh_pick[i] == e) {
+                ++used;
+                break;
+            }
         }
-        cnt[q] = c;
-        used += (c > 0);
     }
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -375,17 +372,18 @@ __global__ void __launch_bounds__(1024) m3tis_exl3_group(
     }
     __syncthreads();
     int place = warp_tot[warp] + inc - used;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        if (cnt[q] == 0) continue;
-        const int e = threadIdx.x * 4 + q;
-        uids[place] = e;
-        int j = 0;
-        for (int i = 0; i < n && j < maxm; ++i) {
-            if (sh_pick[i] == e) members[place * maxm + j++] = (i / slots) * 32 + (i % slots);
+    if (used > 0) {
+        for (int e = threadIdx.x; e < experts; e += 1024) {
+            int j = 0;
+            for (int i = 0; i < n && j < maxm; ++i) {
+                if (sh_pick[i] == e) members[place * maxm + j++] = (i / slots) * 32 + (i % slots);
+            }
+            if (j > 0) {
+                uids[place] = e;
+                for (; j < maxm; ++j) members[place * maxm + j] = -1;
+                ++place;
+            }
         }
-        for (; j < maxm; ++j) members[place * maxm + j] = -1;
-        ++place;
     }
 }
 

@@ -21,6 +21,7 @@ use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
 use m3tis_format::PackCatalog;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
+use m3tis_models::engine::{open_engine, LoadOptions};
 use m3tis_models::glm53::{ForwardOpts, Glm53LoadOptions, Glm53Model};
 use std::env;
 use std::fs::File;
@@ -1275,7 +1276,7 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         max_ctx >= 65536
     };
-    let load_opts = Glm53LoadOptions {
+    let load_opts = LoadOptions {
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
         pack_dense_q3_moe: tuning.dense_q3_moe && !bf16_dense,
@@ -1296,13 +1297,15 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         drafter_dir,
         prewarm_vram: tuning.prewarm_vram,
         prewarm_ram: tuning.prewarm_ram,
-        ..Glm53LoadOptions::default()
+        ..LoadOptions::default()
     };
     let ctx = CudaContext::new(0)?;
-    let (mut model, mut state) = Glm53Model::load(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
-    let ls = &model.load_summary;
+    let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
+    let ls = engine.load_summary();
     println!(
-        "[m3tis serve] loaded GLM-5.3-Flash in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB ({}) | drafter={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | spec={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} zero_stall={:.2} self_spec={}/{:.2}",
+        "[m3tis serve] loaded {} ({}) in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB ({}) | drafter={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | spec={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} zero_stall={:.2} self_spec={}/{:.2}",
+        model_name,
+        engine.arch().as_str(),
         ls.load_secs,
         ls.prewarm_loaded,
         ls.prewarm_ram_loaded,
@@ -1339,5 +1342,5 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         draft_conf,
         default_thinking,
     };
-    server::run_server(&mut model, &mut state, &tokenizer, &srv_cfg)
+    server::run_server(engine.as_mut(), &tokenizer, &srv_cfg)
 }

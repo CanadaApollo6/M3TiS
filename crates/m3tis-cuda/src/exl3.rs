@@ -278,7 +278,7 @@ impl Exl3MoeKernels {
         assert!(slots > 0 && slots <= sc.max_slots);
         assert_eq!(v.dims % 128, 0);
         assert_eq!(v.inter % 128, 0);
-        assert!(v.experts <= 4096);
+        assert!(v.experts > 0);
 
         let p = rows * slots;
         let nexp_max = max_unique.clamp(1, p).min(v.experts);

@@ -8,7 +8,8 @@
 //! - `POST /v1/completions`        : Raw text completion endpoint
 
 use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage, StreamDecoder};
-use m3tis_models::glm53::{ForwardOpts, Glm53Model, Glm53State};
+use m3tis_models::engine::{GenerateRequest, InferenceEngine};
+use m3tis_models::glm53::ForwardOpts;
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,22 +30,21 @@ pub struct ServerConfig {
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn run_server(
-    model: &mut Glm53Model,
-    state: &mut Glm53State,
+    engine: &mut dyn InferenceEngine,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr)?;
+    let ls = engine.load_summary();
     println!(
-        "[m3tis serve] listening on http://{addr} | model={} | drafter={} | vram_slots={} | ram_slots={} | spec={} | dyn_mass={:.2}/{} | thinking={}",
+        "[m3tis serve] listening on http://{addr} | model={} ({}) | drafter={} | vram_slots={} | ram_slots={} | max_ctx={} | thinking={}",
         cfg.model_name,
-        model.drafter.is_some(),
-        model.load_summary.vram_slots,
-        model.load_summary.ram_slots,
-        cfg.fwd_opts.spec_prefetch_p,
-        cfg.fwd_opts.dyn_topk_mass,
-        cfg.fwd_opts.dyn_topk_min_k,
+        engine.arch().as_str(),
+        engine.has_drafter(),
+        ls.vram_slots,
+        ls.ram_slots,
+        engine.max_ctx(),
         cfg.default_thinking,
     );
     println!("[m3tis serve] endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/completions");
@@ -52,7 +52,7 @@ pub fn run_server(
     for incoming in listener.incoming() {
         match incoming {
             Ok(mut stream) => {
-                if let Err(e) = handle_connection(&mut stream, model, state, tokenizer, cfg) {
+                if let Err(e) = handle_connection(&mut stream, engine, tokenizer, cfg) {
                     eprintln!("[serve] connection error: {e}");
                 }
             }
@@ -71,8 +71,7 @@ fn unix_now() -> u64 {
 
 fn handle_connection(
     stream: &mut TcpStream,
-    model: &mut Glm53Model,
-    state: &mut Glm53State,
+    engine: &mut dyn InferenceEngine,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
@@ -89,15 +88,17 @@ fn handle_connection(
 
     match (method.as_str(), clean_path) {
         ("GET", "/health") => {
-            let ls = &model.load_summary;
+            let h = engine.health();
             let body = format!(
-                r#"{{"status":"ok","model":{},"drafter":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
+                r#"{{"status":"ok","model":{},"arch":{},"drafter":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
                 json_quote(&cfg.model_name),
-                model.drafter.is_some(),
-                ls.vram_slots,
-                ls.ram_slots,
-                model.pool.vram_cache.protected_count(),
-                model.pool.ram_cache.protected_count(),
+                json_quote(h.arch),
+                h.drafter,
+                h.max_ctx,
+                h.vram_slots,
+                h.ram_slots,
+                h.vram_am_pinned,
+                h.ram_am_pinned,
             );
             write_response(stream, 200, "OK", "application/json", body.as_bytes())?;
         }
@@ -111,10 +112,10 @@ fn handle_connection(
             write_response(stream, 200, "OK", "application/json", body.as_bytes())?;
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(stream, &body, model, state, tokenizer, cfg)?;
+            handle_chat_completions(stream, &body, engine, tokenizer, cfg)?;
         }
         ("POST", "/v1/completions") => {
-            handle_completions(stream, &body, model, state, tokenizer, cfg)?;
+            handle_completions(stream, &body, engine, tokenizer, cfg)?;
         }
         _ => {
             let err = format!(
@@ -198,8 +199,7 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
 fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &[u8],
-    model: &mut Glm53Model,
-    state: &mut Glm53State,
+    engine: &mut dyn InferenceEngine,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
@@ -266,11 +266,11 @@ fn handle_chat_completions(
 
     let prompt_str = tokenizer.format_glm53_chat(&messages, enable_thinking, reasoning_effort);
     let prompt_tokens = tokenizer.encode(&prompt_str);
-    if prompt_tokens.len() >= state.max_ctx.saturating_sub(2) {
+    if prompt_tokens.len() >= engine.max_ctx().saturating_sub(2) {
         let msg = format!(
             r#"{{"error":{{"message":"prompt {} tokens exceeds max_ctx {}","type":"invalid_request_error"}}}}"#,
             prompt_tokens.len(),
-            state.max_ctx
+            engine.max_ctx()
         );
         write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
         return Ok(());
@@ -278,7 +278,18 @@ fn handle_chat_completions(
 
     let req_id = format!("chatcmpl-m3tis-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let created = unix_now();
-    let pre_stats = model.pool_stats();
+    let pre_stats = engine.pool_stats();
+    let think_ids = engine.think_token_ids();
+    let gen_req = GenerateRequest {
+        prompt_tokens: &prompt_tokens,
+        max_tokens,
+        max_drafts: cfg.max_drafts,
+        conf_threshold: cfg.draft_conf,
+        temperature,
+        top_p,
+        seed,
+        fwd_opts: cfg.fwd_opts,
+    };
 
     if do_stream {
         write_sse_headers(stream)?;
@@ -299,50 +310,40 @@ fn handle_chat_completions(
         let mut full_text = String::new();
         let mut write_failed = false;
 
-        let res = model.generate_stream(
-            state,
-            &prompt_tokens,
-            max_tokens,
-            cfg.max_drafts,
-            cfg.draft_conf,
-            temperature,
-            top_p,
-            seed,
-            cfg.fwd_opts,
-            |tok_id| {
-                // Handle GLM-5.3 </think> (154842) / <think> (154841) transitions cleanly!
-                if tok_id == 154842 && in_think {
+        let res = engine.generate_stream(&gen_req, &mut |tok_id| {
+            if let Some((open_id, close_id)) = think_ids {
+                if tok_id == close_id && in_think {
                     in_think = false;
                     return true;
                 }
-                if tok_id == 154841 && !in_think {
+                if tok_id == open_id && !in_think {
                     in_think = true;
                     return true;
                 }
-                let piece = dec.push(tokenizer, tok_id, true);
-                if piece.is_empty() {
-                    return true;
-                }
-                full_text.push_str(&piece);
-                if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
-                    return false;
-                }
-                let field = if in_think { "reasoning_content" } else { "content" };
-                let chunk = format!(
-                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{{}:{}}},\"finish_reason\":null}}]}}\n\n",
-                    json_quote(&req_id),
-                    created,
-                    json_quote(&req_model),
-                    json_quote(field),
-                    json_quote(&piece)
-                );
-                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-                    write_failed = true;
-                    return false;
-                }
-                true
-            },
-        )?;
+            }
+            let piece = dec.push(tokenizer, tok_id, true);
+            if piece.is_empty() {
+                return true;
+            }
+            full_text.push_str(&piece);
+            if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                return false;
+            }
+            let field = if in_think { "reasoning_content" } else { "content" };
+            let chunk = format!(
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{{}:{}}},\"finish_reason\":null}}]}}\n\n",
+                json_quote(&req_id),
+                created,
+                json_quote(&req_model),
+                json_quote(field),
+                json_quote(&piece)
+            );
+            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                write_failed = true;
+                return false;
+            }
+            true
+        })?;
 
         if !write_failed {
             let tail = dec.flush();
@@ -360,41 +361,31 @@ fn handle_chat_completions(
             }
             let comp_toks = res.generated_tokens.len();
             let done_chunk = format!(
-                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
                 json_quote(&req_id),
                 created,
                 json_quote(&req_model),
                 json_quote(res.finish_reason),
                 res.prompt_tokens,
+                res.prefix_cached_tokens,
                 comp_toks,
                 res.prompt_tokens + comp_toks
             );
             let _ = stream.write_all(done_chunk.as_bytes());
             let _ = stream.flush();
         }
-        log_request_stats(&req_id, true, &res, &pre_stats, &model.pool_stats());
+        log_request_stats(&req_id, true, &res, &pre_stats, &engine.pool_stats());
     } else {
         let mut dec = StreamDecoder::new();
         let mut full_text = String::new();
-        let res = model.generate_stream(
-            state,
-            &prompt_tokens,
-            max_tokens,
-            cfg.max_drafts,
-            cfg.draft_conf,
-            temperature,
-            top_p,
-            seed,
-            cfg.fwd_opts,
-            |tok_id| {
-                let piece = dec.push(tokenizer, tok_id, true);
-                full_text.push_str(&piece);
-                if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
-                    return false;
-                }
-                true
-            },
-        )?;
+        let res = engine.generate_stream(&gen_req, &mut |tok_id| {
+            let piece = dec.push(tokenizer, tok_id, true);
+            full_text.push_str(&piece);
+            if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                return false;
+            }
+            true
+        })?;
         full_text.push_str(&dec.flush());
         // Trim matched stop suffix if present
         for s in &stop_seqs {
@@ -405,7 +396,7 @@ fn handle_chat_completions(
             }
         }
         let (reasoning, content) = split_thinking(&full_text, enable_thinking);
-        let post_stats = model.pool_stats();
+        let post_stats = engine.pool_stats();
         let comp_toks = res.generated_tokens.len();
         let pf_tps = res.prompt_tokens as f64 / res.prefill_secs.max(1e-6);
         let dec_tps = comp_toks.saturating_sub(1) as f64 / res.decode_secs.max(1e-6);
@@ -450,8 +441,7 @@ fn handle_chat_completions(
 fn handle_completions(
     stream: &mut TcpStream,
     body: &[u8],
-    model: &mut Glm53Model,
-    state: &mut Glm53State,
+    engine: &mut dyn InferenceEngine,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
@@ -482,26 +472,27 @@ fn handle_completions(
         }
     };
     let req_model = get_str(&req, "model").unwrap_or(&cfg.model_name).to_owned();
-    let max_tokens = get_i64(&req, "max_tokens").unwrap_or(128).clamp(1, 4096) as usize;
+    let max_tokens = get_i64(&req, "max_tokens")
+        .unwrap_or(128)
+        .clamp(1, engine.max_ctx().min(32768) as i64) as usize;
     let temperature = get_f64(&req, "temperature").unwrap_or(0.0) as f32;
     let top_p = get_f64(&req, "top_p").unwrap_or(0.95) as f32;
     let seed = get_i64(&req, "seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let prompt_tokens = tokenizer.encode(prompt);
     let req_id = format!("cmpl-m3tis-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let pre_stats = model.pool_stats();
+    let pre_stats = engine.pool_stats();
 
-    let res = model.generate_stream(
-        state,
-        &prompt_tokens,
+    let gen_req = GenerateRequest {
+        prompt_tokens: &prompt_tokens,
         max_tokens,
-        cfg.max_drafts,
-        cfg.draft_conf,
+        max_drafts: cfg.max_drafts,
+        conf_threshold: cfg.draft_conf,
         temperature,
         top_p,
         seed,
-        cfg.fwd_opts,
-        |_| true,
-    )?;
+        fwd_opts: cfg.fwd_opts,
+    };
+    let res = engine.generate_stream(&gen_req, &mut |_| true)?;
     let text = tokenizer.decode(&res.generated_tokens, true);
     let comp_toks = res.generated_tokens.len();
     let resp = format!(
@@ -516,7 +507,7 @@ fn handle_completions(
         res.prompt_tokens + comp_toks
     );
     write_response(stream, 200, "OK", "application/json", resp.as_bytes())?;
-    log_request_stats(&req_id, false, &res, &pre_stats, &model.pool_stats());
+    log_request_stats(&req_id, false, &res, &pre_stats, &engine.pool_stats());
     Ok(())
 }
 
