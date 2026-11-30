@@ -5,6 +5,7 @@
 //! interface to the OpenAI/SSE HTTP server and CLI.
 
 use crate::glm53::{ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary};
+use crate::inkling2::Inkling2LoopEngine;
 use crate::qwen35_moe::Qwen35MoeEngine;
 use m3tis_cache::PoolStats;
 use m3tis_cuda::CudaContext;
@@ -40,10 +41,10 @@ impl ModelArch {
     pub fn default_chat_template(self) -> ChatTemplateKind {
         match self {
             ModelArch::Glm5Next => ChatTemplateKind::Glm5,
-            ModelArch::Qwen35Moe
-            | ModelArch::Qwen4Exp
-            | ModelArch::MiMoV2
-            | ModelArch::Inkling2Loop => ChatTemplateKind::ChatMl,
+            ModelArch::Qwen35Moe | ModelArch::Qwen4Exp | ModelArch::MiMoV2 => {
+                ChatTemplateKind::ChatMl
+            }
+            ModelArch::Inkling2Loop => ChatTemplateKind::Inkling2,
         }
     }
 }
@@ -55,6 +56,8 @@ pub enum ChatTemplateKind {
     Glm5,
     /// Qwen / ChatML `<|im_start|>/<|im_end|>`.
     ChatMl,
+    /// Inkling-2 `<|message_system|>/<|message_user|>/<|message_model|>/<|content_thinking|>/<|content_invoke_tool_json|>`.
+    Inkling2,
 }
 
 /// Live server health snapshot returned by `GET /health`.
@@ -245,6 +248,7 @@ pub fn open_engine(
     match arch {
         ModelArch::Glm5Next => Ok(Box::new(Glm53Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Qwen35Moe => Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?)),
+        ModelArch::Inkling2Loop => Ok(Box::new(Inkling2LoopEngine::load(ctx, ckpt_dir, opts)?)),
         other => Err(format!(
             "detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",
             other.as_str()

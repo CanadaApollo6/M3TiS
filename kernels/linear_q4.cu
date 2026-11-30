@@ -1775,4 +1775,57 @@ __global__ void m3tis_add_f32_inplace(
     if (idx < count) dst[idx] += src[idx];
 }
 
+// Load-time PEFT LoRA fusion directly into a BF16 dense weight matrix on GPU (zero runtime overhead):
+//   W[n, k] = bf16(f32(W[n, k]) + scale * sum_{r=0..rank-1} B[n, r] * A[r, k])
+// W: [N, K] row-major BF16 (updated in place)
+// A: [rank, K] row-major F32
+// B: [N, rank] row-major F32
+// Launch: grid((K + 31) / 32, (N + 7) / 8, 1), block(32, 8, 1)
+__global__ void __launch_bounds__(256) m3tis_lora_merge_bf16(
+    __nv_bfloat16* __restrict__ W,
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    int32_t N,
+    int32_t K,
+    int32_t rank,
+    float scale
+) {
+    const int k = blockIdx.x * 32 + threadIdx.x;
+    const int n = blockIdx.y * 8 + threadIdx.y;
+    const bool valid = (n < N) && (k < K);
+
+    __shared__ float sh_a[32][32]; // [r_tile, k_tile]
+    __shared__ float sh_b[8][32];  // [n_tile, r_tile]
+
+    float acc = 0.0f;
+    for (int r0 = 0; r0 < rank; r0 += 32) {
+        const int r_lim = min(32, rank - r0);
+        // Load A[r0..r0+r_lim, k0..k0+31] (4 rows per threadIdx.y)
+        for (int dr = threadIdx.y; dr < 32; dr += 8) {
+            const int r = r0 + dr;
+            sh_a[dr][threadIdx.x] = (r < rank && k < K) ? A[(size_t)r * (size_t)K + (size_t)k] : 0.0f;
+        }
+        // Load B[n0..n0+7, r0..r0+31] (threadIdx.y = row, threadIdx.x = r)
+        const int r_b = r0 + threadIdx.x;
+        sh_b[threadIdx.y][threadIdx.x] = (n < N && r_b < rank) ? B[(size_t)n * (size_t)rank + (size_t)r_b] : 0.0f;
+        __syncthreads();
+
+        if (valid) {
+#pragma unroll
+            for (int dr = 0; dr < 32; ++dr) {
+                if (dr < r_lim) {
+                    acc = fmaf(sh_b[threadIdx.y][dr], sh_a[dr][threadIdx.x], acc);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        const size_t idx = (size_t)n * (size_t)K + (size_t)k;
+        const float w_old = __bfloat162float(W[idx]);
+        W[idx] = __float2bfloat16_rn(fmaf(scale, acc, w_old));
+    }
+}
+
 } // extern "C"

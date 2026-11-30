@@ -42,19 +42,42 @@ pub struct SafetensorsIndex {
 }
 
 impl SafetensorsIndex {
+    /// Open a single explicit `.safetensors` file (e.g., `adapter_model.safetensors` or `mtp.safetensors`).
+    pub fn open_file(path: &Path) -> io::Result<Self> {
+        Self::open_files(vec![path.to_path_buf()])
+    }
+
+    /// Open all `*.safetensors` files in `dir` except auxiliary standalone files (like `mtp.safetensors`)
+    /// when standard model shards are present.
     pub fn open_dir(dir: &Path) -> io::Result<Self> {
         let mut shards: Vec<PathBuf> = fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
             .collect();
         shards.sort();
+        if shards.len() > 1 {
+            let filtered: Vec<PathBuf> = shards
+                .iter()
+                .filter(|p| {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    name != "mtp.safetensors" && name != "adapter_model.safetensors"
+                })
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                shards = filtered;
+            }
+        }
         if shards.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no *.safetensors found in {}", dir.display()),
             ));
         }
+        Self::open_files(shards)
+    }
 
+    fn open_files(shards: Vec<PathBuf>) -> io::Result<Self> {
         let mut files = Vec::with_capacity(shards.len());
         let mut tensors = HashMap::new();
         for (shard_idx, path) in shards.iter().enumerate() {

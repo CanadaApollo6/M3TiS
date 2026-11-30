@@ -26,6 +26,7 @@ pub struct BpeTokenizer {
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     max_digit_run: usize,
+    is_o200k: bool,
 }
 
 /// Build the standard GPT-2 / HuggingFace ByteLevel 256-entry reversible byte<->char table.
@@ -141,6 +142,8 @@ impl BpeTokenizer {
         } else {
             3usize
         };
+        let is_o200k = raw.windows(7).any(|w| w == br"\\p{Lu}")
+            || raw.windows(6).any(|w| w == br"\p{Lu}");
         let mut p = JsonCursor::new(raw);
         p.skip_ws();
         p.expect(b'{')?;
@@ -335,6 +338,7 @@ impl BpeTokenizer {
             byte_to_char,
             char_to_byte,
             max_digit_run,
+            is_o200k,
         })
     }
 
@@ -455,7 +459,11 @@ impl BpeTokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<i32>) {
         let mut pos = 0usize;
         while pos < text.len() {
-            let next = next_cl100k_piece(text, pos, self.max_digit_run);
+            let next = if self.is_o200k {
+                next_o200k_piece(text, pos, self.max_digit_run)
+            } else {
+                next_cl100k_piece(text, pos, self.max_digit_run)
+            };
             let piece = &text[pos..next];
             self.encode_piece(piece, out);
             pos = next;
@@ -643,6 +651,175 @@ fn next_cl100k_piece(s: &str, start: usize, max_digit_run: usize) -> usize {
             return start + prev_ws_end;
         }
         // Branch 7: \s+
+        return start + ws_end;
+    }
+
+    start + c0.len_utf8()
+}
+
+fn match_o200k_contraction(s: &str) -> usize {
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] != b'\'' {
+        return 0;
+    }
+    if b.len() >= 3 {
+        let a = b[1].to_ascii_lowercase();
+        let c = b[2].to_ascii_lowercase();
+        if matches!((a, c), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+            return 3;
+        }
+    }
+    if b.len() >= 2 {
+        let a = b[1].to_ascii_lowercase();
+        if matches!(a, b's' | b't' | b'm' | b'd') {
+            return 2;
+        }
+    }
+    0
+}
+
+#[inline]
+fn is_o200k_upper(c: char) -> bool {
+    c.is_alphabetic() && !c.is_lowercase()
+}
+
+#[inline]
+fn is_o200k_lower(c: char) -> bool {
+    c.is_alphabetic() && !c.is_uppercase()
+}
+
+/// Zero-dep exact implementation of the o200k_base pre-tokenizer regex used by Inkling-2-Mini.
+fn next_o200k_piece(s: &str, start: usize, max_digit_run: usize) -> usize {
+    let tail = &s[start..];
+    if tail.is_empty() {
+        return start;
+    }
+    let c0 = tail.chars().next().unwrap();
+    let prefix_len = if c0 != '\r' && c0 != '\n' && !c0.is_alphabetic() && !c0.is_numeric() {
+        c0.len_utf8()
+    } else {
+        0
+    };
+    let body = &tail[prefix_len..];
+
+    // Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    if !body.is_empty() {
+        let mut u_splits = Vec::with_capacity(8);
+        u_splits.push(0usize);
+        for (i, c) in body.char_indices() {
+            if is_o200k_upper(c) {
+                u_splits.push(i + c.len_utf8());
+            } else {
+                break;
+            }
+        }
+        for &split in u_splits.iter().rev() {
+            let mut l_end = split;
+            for (i, c) in body[split..].char_indices() {
+                if is_o200k_lower(c) {
+                    l_end = split + i + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if l_end > split {
+                let mut end = prefix_len + l_end;
+                end += match_o200k_contraction(&tail[end..]);
+                return start + end;
+            }
+        }
+
+        // Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+        if let Some(&u_end) = u_splits.last() {
+            if u_end > 0 {
+                let mut end = prefix_len + u_end;
+                for (i, c) in body[u_end..].char_indices() {
+                    if is_o200k_lower(c) {
+                        end = prefix_len + u_end + i + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                end += match_o200k_contraction(&tail[end..]);
+                return start + end;
+            }
+        }
+    }
+
+    // Branch 3: \p{N}{1,max_digit_run}
+    if c0.is_numeric() {
+        let mut end = 0usize;
+        let mut cnt = 0usize;
+        for (i, c) in tail.char_indices() {
+            if c.is_numeric() && cnt < max_digit_run {
+                end = i + c.len_utf8();
+                cnt += 1;
+            } else {
+                break;
+            }
+        }
+        return start + end;
+    }
+
+    // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    let is_punct = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+    let punct_start = if c0 == ' ' {
+        if tail[1..].chars().next().is_some_and(is_punct) {
+            Some(1usize)
+        } else {
+            None
+        }
+    } else if is_punct(c0) {
+        Some(0usize)
+    } else {
+        None
+    };
+    if let Some(p0) = punct_start {
+        let mut end = p0;
+        let mut rest_start = p0;
+        for (i, c) in tail[p0..].char_indices() {
+            if is_punct(c) {
+                end = p0 + i + c.len_utf8();
+                rest_start = end;
+            } else {
+                break;
+            }
+        }
+        for (i, c) in tail[rest_start..].char_indices() {
+            if c == '\r' || c == '\n' || c == '/' {
+                end = rest_start + i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return start + end;
+    }
+
+    // Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if c0.is_whitespace() {
+        let mut ws_end = 0usize;
+        let mut last_nl_end = 0usize;
+        let mut prev_ws_end = 0usize;
+        for (i, c) in tail.char_indices() {
+            if c.is_whitespace() {
+                prev_ws_end = ws_end;
+                ws_end = i + c.len_utf8();
+                if c == '\r' || c == '\n' {
+                    last_nl_end = ws_end;
+                }
+            } else {
+                break;
+            }
+        }
+        if last_nl_end > 0 {
+            return start + last_nl_end;
+        }
+        if ws_end == tail.len() {
+            return start + ws_end;
+        }
+        if prev_ws_end > 0 {
+            return start + prev_ws_end;
+        }
         return start + ws_end;
     }
 
@@ -940,6 +1117,36 @@ mod tests {
             }
             streamed.push_str(&sd.flush());
             assert_eq!(streamed, sample, "streaming decode mismatch on {sample:?}");
+        }
+    }
+
+    #[test]
+    fn real_inkling2_o200k_tokenizer_parity_if_present() {
+        let p = Path::new("/home/riels/models/Inkling-2-Mini/tokenizer.json");
+        if !p.exists() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(p).expect("load Inkling-2-Mini tokenizer.json");
+        assert!(tok.is_o200k, "Inkling-2-Mini must detect o200k_base pre-tokenizer");
+        assert_eq!(tok.vocab_size(), 200_058);
+        let cases: &[(&str, &[i32])] = &[
+            (
+                "<|message_system|><|content_text|>Reasoning effort: high<|end_message|><|message_user|><|content_text|>Explain what a ring buffer is in one sentence.<|end_message|>",
+                &[200002, 200004, 34358, 279, 154554, 25, 150378, 200010, 200000, 200004, 100887, 150161, 149878, 154498, 153623, 149884, 149881, 150011, 156021, 13, 200010],
+            ),
+            (
+                "pub struct RingBuf<T> { buf: Vec<Option<T>>, head: usize, len: usize }\n// 1234567890 == 0xdeadbeef\n",
+                &[3899, 151910, 161219, 55340, 27, 51, 29, 196983, 159357, 25, 155613, 27, 33497, 27, 51, 145053, 11, 151191, 25, 157078, 11, 151083, 25, 157078, 196991, 198, 145055, 220, 70904, 81554, 91927, 15, 197010, 220, 15, 87, 3762, 34424, 198],
+            ),
+            (
+                "Hello,   world!\n\n\t12345 9999999 café 🚀 don't won't isn't",
+                &[32269, 11, 149859, 150770, 0, 68014, 197, 70904, 68358, 220, 72942, 72942, 24, 162389, 220, 108185, 150388, 6, 83, 153609, 6, 83, 155674, 6, 83],
+            ),
+        ];
+        for (text, expected) in cases {
+            let got = tok.encode(text);
+            assert_eq!(got.as_slice(), *expected, "o200k parity mismatch on {text:?}");
+            assert_eq!(tok.decode(&got, false), *text);
         }
     }
 }

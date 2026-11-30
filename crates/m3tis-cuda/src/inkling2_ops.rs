@@ -1,0 +1,913 @@
+//! Clean-room Rust host wrappers for Inkling-2-Mini CUDA kernels (`inkling2_ops.cu`).
+
+use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+const INKLING2_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkling2_ops.cubin"));
+
+pub struct Inkling2OpsKernels {
+    _module: CudaModule,
+    rmsnorm_bf16: CudaFunction,
+    attn_res: CudaFunction,
+    pair_rmsnorm_bf16: CudaFunction,
+    blend_rmsnorm_bf16: CudaFunction,
+    q_r_clip_logscale: CudaFunction,
+    sconv_static_bf16: CudaFunction,
+    sconv_dynamic_bf16: CudaFunction,
+    kv_norm_store: CudaFunction,
+    attn_rel_sink: CudaFunction,
+    attn_splitk_part: CudaFunction,
+    attn_splitk_reduce: CudaFunction,
+    add_bf16: CudaFunction,
+    add3_bf16: CudaFunction,
+    softcap_f32: CudaFunction,
+    transpose_bf16: CudaFunction,
+}
+
+impl Inkling2OpsKernels {
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let module = ctx.load_module(INKLING2_OPS_CUBIN)?;
+        Ok(Self {
+            rmsnorm_bf16: module.function("m3tis_inkling2_rmsnorm_bf16")?,
+            attn_res: module.function("m3tis_inkling2_attn_res")?,
+            pair_rmsnorm_bf16: module.function("m3tis_inkling2_pair_rmsnorm_bf16")?,
+            blend_rmsnorm_bf16: module.function("m3tis_inkling2_blend_rmsnorm_bf16")?,
+            q_r_clip_logscale: module.function("m3tis_inkling2_q_r_clip_logscale")?,
+            sconv_static_bf16: module.function("m3tis_inkling2_sconv_static_bf16")?,
+            sconv_dynamic_bf16: module.function("m3tis_inkling2_sconv_dynamic_bf16")?,
+            kv_norm_store: module.function("m3tis_inkling2_kv_norm_store")?,
+            attn_rel_sink: module.function("m3tis_inkling2_attn_rel_sink")?,
+            attn_splitk_part: module.function("m3tis_inkling2_attn_splitk_part")?,
+            attn_splitk_reduce: module.function("m3tis_inkling2_attn_splitk_reduce")?,
+            add_bf16: module.function("m3tis_inkling2_add_bf16")?,
+            add3_bf16: module.function("m3tis_inkling2_add3_bf16")?,
+            softcap_f32: module.function("m3tis_inkling2_softcap_f32")?,
+            transpose_bf16: module.function("m3tis_inkling2_transpose_bf16")?,
+            _module: module,
+        })
+    }
+
+    pub fn rmsnorm_bf16(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        d: usize,
+        mut eps: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = d as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rmsnorm_bf16
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_res(
+        &self,
+        stream: &Stream,
+        mut stack: CuDevicePtr,
+        mut stack_stride_elems: i64,
+        mut last: CuDevicePtr,
+        mut addend: CuDevicePtr, // 0 if none
+        mut queries: CuDevicePtr,
+        mut norm_w: CuDevicePtr, // 0 if output F32 without RMSNorm
+        mut out: CuDevicePtr,
+        num_q: usize,
+        rows: usize,
+        d: usize,
+        n_stack: usize,
+        mut eps: f32,
+        mut norm_eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || num_q == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = d as i32;
+        let mut ns_i = n_stack as i32;
+        let mut args: [*mut c_void; 12] = [
+            &mut stack as *mut _ as *mut c_void,
+            &mut stack_stride_elems as *mut _ as *mut c_void,
+            &mut last as *mut _ as *mut c_void,
+            &mut addend as *mut _ as *mut c_void,
+            &mut queries as *mut _ as *mut c_void,
+            &mut norm_w as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut norm_eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attn_res
+                .launch((num_q as u32, rows as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_rmsnorm_bf16(
+        &self,
+        stream: &Stream,
+        mut dest: CuDevicePtr,
+        mut msg: CuDevicePtr,
+        mut pair: CuDevicePtr,
+        s: usize,
+        rows: usize,
+        d: usize,
+        broadcast_dest: bool,
+        mut eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || s == 0 {
+            return Ok(());
+        }
+        let mut s_i = s as i32;
+        let mut r_i = rows as i32;
+        let mut d_i = d as i32;
+        let mut bd_i: i32 = if broadcast_dest { 1 } else { 0 };
+        let mut args: [*mut c_void; 8] = [
+            &mut dest as *mut _ as *mut c_void,
+            &mut msg as *mut _ as *mut c_void,
+            &mut pair as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut bd_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.pair_rmsnorm_bf16
+                .launch((s as u32, rows as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_rmsnorm_bf16(
+        &self,
+        stream: &Stream,
+        mut dest: CuDevicePtr,
+        mut msg: CuDevicePtr,
+        mut gf: CuDevicePtr,
+        mut norm_w: CuDevicePtr,
+        mut out: CuDevicePtr,
+        s: usize,
+        rows: usize,
+        d: usize,
+        broadcast_dest: bool,
+        broadcast_norm: bool,
+        mut norm_eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || s == 0 {
+            return Ok(());
+        }
+        let mut s_i = s as i32;
+        let mut r_i = rows as i32;
+        let mut d_i = d as i32;
+        let mut bd_i: i32 = if broadcast_dest { 1 } else { 0 };
+        let mut bn_i: i32 = if broadcast_norm { 1 } else { 0 };
+        let mut args: [*mut c_void; 11] = [
+            &mut dest as *mut _ as *mut c_void,
+            &mut msg as *mut _ as *mut c_void,
+            &mut gf as *mut _ as *mut c_void,
+            &mut norm_w as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut bd_i as *mut _ as *mut c_void,
+            &mut bn_i as *mut _ as *mut c_void,
+            &mut norm_eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.blend_rmsnorm_bf16
+                .launch((s as u32, rows as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q_r_clip_logscale(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut r: CuDevicePtr,
+        mut q_scale: CuDevicePtr,
+        mut r_scale: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        head_dim: usize,
+        d_rel: usize,
+        pos0: usize,
+        mut qk_clip: f32,
+        mut rel_clip: f32,
+        apply_log_scale: bool,
+        mut log_n_floor: f32,
+        mut log_alpha: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut h_i = nh_q as i32;
+        let mut hd_i = head_dim as i32;
+        let mut dr_i = d_rel as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ls_i: i32 = if apply_log_scale { 1 } else { 0 };
+        let mut args: [*mut c_void; 14] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut q_scale as *mut _ as *mut c_void,
+            &mut r_scale as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut dr_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut qk_clip as *mut _ as *mut c_void,
+            &mut rel_clip as *mut _ as *mut c_void,
+            &mut ls_i as *mut _ as *mut c_void,
+            &mut log_n_floor as *mut _ as *mut c_void,
+            &mut log_alpha as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.q_r_clip_logscale
+                .launch((rows as u32, nh_q as u32, 1), (32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sconv_static_bf16(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut weight: CuDevicePtr,
+        mut conv_state: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        c: usize,
+        update_state: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut c_i = c as i32;
+        let mut upd_i: i32 = if update_state { 1 } else { 0 };
+        let mut args: [*mut c_void; 7] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut weight as *mut _ as *mut c_void,
+            &mut conv_state as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut upd_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((c + 255) / 256) as u32;
+        unsafe {
+            self.sconv_static_bf16
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sconv_dynamic_bf16(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut static_w: CuDevicePtr,
+        mut dyn_w: CuDevicePtr,
+        mut conv_state: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        c: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        update_state: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut c_i = c as i32;
+        let mut nh_i = nh_kv as i32;
+        let mut hd_i = head_dim as i32;
+        let mut upd_i: i32 = if update_state { 1 } else { 0 };
+        let mut args: [*mut c_void; 10] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut static_w as *mut _ as *mut c_void,
+            &mut dyn_w as *mut _ as *mut c_void,
+            &mut conv_state as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut nh_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut upd_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((c + 255) / 256) as u32;
+        unsafe {
+            self.sconv_dynamic_bf16
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_norm_store(
+        &self,
+        stream: &Stream,
+        mut k_in: CuDevicePtr,
+        mut v_in: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        rows: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        pos0: usize,
+        kv_cap: usize,
+        mut qk_clip: f32,
+        mut eps: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut h_i = nh_kv as i32;
+        let mut hd_i = head_dim as i32;
+        let mut p0_i = pos0 as i32;
+        let mut cap_i = kv_cap as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut k_in as *mut _ as *mut c_void,
+            &mut v_in as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut qk_clip as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.kv_norm_store
+                .launch((rows as u32, nh_kv as u32, 1), (32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut r_in: CuDevicePtr,
+        mut gate: CuDevicePtr,
+        mut sinks: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut rel_proj_t: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize, // 0 for global
+        rel_extent: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut hq_i = nh_q as i32;
+        let mut hkv_i = nh_kv as i32;
+        let mut p0_i = pos0 as i32;
+        let mut cap_i = kv_cap as i32;
+        let mut win_i = window_size as i32;
+        let mut rel_i = rel_extent as i32;
+        let mut args: [*mut c_void; 16] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut r_in as *mut _ as *mut c_void,
+            &mut gate as *mut _ as *mut c_void,
+            &mut sinks as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_proj_t as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut win_i as *mut _ as *mut c_void,
+            &mut rel_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        let gx = ((rows + 7) / 8) as u32;
+        unsafe {
+            self.attn_rel_sink
+                .launch((gx, nh_q as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_splitk(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut r_in: CuDevicePtr,
+        mut gate: CuDevicePtr,
+        mut sinks: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut rel_proj_t: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        n_splits: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut hq_i = nh_q as i32;
+        let mut hkv_i = nh_kv as i32;
+        let mut p0_i = pos0 as i32;
+        let mut cap_i = kv_cap as i32;
+        let mut win_i = window_size as i32;
+        let mut rel_i = rel_extent as i32;
+        let mut ns_i = n_splits as i32;
+        let mut args1: [*mut c_void; 17] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut r_in as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_proj_t as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut win_i as *mut _ as *mut c_void,
+            &mut rel_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attn_splitk_part.launch(
+                (n_splits as u32, nh_q as u32, rows as u32),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args1,
+            )?;
+        }
+        let mut args2: [*mut c_void; 9] = [
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut gate as *mut _ as *mut c_void,
+            &mut sinks as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attn_splitk_reduce.launch(
+                (rows as u32, nh_q as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args2,
+            )
+        }
+    }
+
+    pub fn add_bf16(
+        &self,
+        stream: &Stream,
+        mut a: CuDevicePtr,
+        mut b: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut c_i = count as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut a as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((count + 255) / 256) as u32;
+        unsafe {
+            self.add_bf16
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn add3_bf16(
+        &self,
+        stream: &Stream,
+        mut a: CuDevicePtr,
+        mut b: CuDevicePtr,
+        mut c: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut n_i = count as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut a as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((count + 255) / 256) as u32;
+        unsafe {
+            self.add3_bf16
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn softcap_f32(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        count: usize,
+        mut cap: f32,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut n_i = count as i32;
+        let mut args: [*mut c_void; 3] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
+        ];
+        let gx = ((count + 255) / 256) as u32;
+        unsafe {
+            self.softcap_f32
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn transpose_bf16(
+        &self,
+        stream: &Stream,
+        mut src: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        r: usize,
+        c: usize,
+    ) -> Result<()> {
+        let mut r_i = r as i32;
+        let mut c_i = c as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut src as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((r * c + 255) / 256) as u32;
+        unsafe {
+            self.transpose_bf16
+                .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m3tis_format::exl3_ref::f32_to_bf16;
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    }
+
+    #[test]
+    fn gpu_inkling2_ops_fp64_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).expect("load inkling2_ops.cubin");
+
+        // 1. AttnRes with n_stack=2, addend=Some, num_q=3, norm_w=Some
+        let (rows, d, n_stack, num_q) = (4usize, 512usize, 2usize, 3usize);
+        let stack: Vec<u16> = (0..n_stack * rows * d)
+            .map(|i| f32_to_bf16((((i * 29 + 7) % 199) as f32 - 99.0) * 0.02))
+            .collect();
+        let last: Vec<u16> = (0..rows * d)
+            .map(|i| f32_to_bf16((((i * 41 + 3) % 193) as f32 - 96.0) * 0.02))
+            .collect();
+        let addend: Vec<u16> = (0..rows * d)
+            .map(|i| f32_to_bf16((((i * 17 + 5) % 181) as f32 - 90.0) * 0.01))
+            .collect();
+        let queries: Vec<f32> = (0..num_q * d)
+            .map(|i| (((i * 53 + 11) % 173) as f32 - 86.0) * 0.01 / (d as f32).sqrt())
+            .collect();
+        let norm_w: Vec<u16> = (0..num_q * d)
+            .map(|i| f32_to_bf16(0.8 + ((i % 40) as f32) * 0.01))
+            .collect();
+
+        // CPU FP64 AttnRes reference
+        let mut ar_ref = vec![0.0f32; num_q * rows * d];
+        for q in 0..num_q {
+            for t in 0..rows {
+                let mut srcs = vec![vec![0.0f64; d]; n_stack + 1];
+                for n in 0..n_stack {
+                    for c in 0..d {
+                        srcs[n][c] = bf16_to_f32(stack[(n * rows + t) * d + c]) as f64;
+                    }
+                }
+                for c in 0..d {
+                    srcs[n_stack][c] = bf16_to_f32(last[t * d + c]) as f64
+                        + bf16_to_f32(addend[t * d + c]) as f64;
+                }
+                let mut inv_rms = vec![0.0f64; n_stack + 1];
+                let mut logits = vec![0.0f64; n_stack + 1];
+                for n in 0..=n_stack {
+                    let sq: f64 = srcs[n].iter().map(|x| x * x).sum::<f64>() / (d as f64);
+                    inv_rms[n] = 1.0 / (sq + 1e-6).sqrt();
+                    let dot: f64 = (0..d)
+                        .map(|c| (queries[q * d + c] as f64) * srcs[n][c])
+                        .sum();
+                    logits[n] = dot * inv_rms[n];
+                }
+                let mx = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = logits.iter().map(|&l| (l - mx).exp()).collect();
+                let se: f64 = exps.iter().sum();
+                let mut mix = vec![0.0f64; d];
+                for n in 0..=n_stack {
+                    let w = (exps[n] / se) * inv_rms[n];
+                    for c in 0..d {
+                        mix[c] += w * srcs[n][c];
+                    }
+                }
+                let msq = mix.iter().map(|x| x * x).sum::<f64>() / (d as f64);
+                let orstd = 1.0 / (msq + 1e-6).sqrt();
+                for c in 0..d {
+                    ar_ref[(q * rows + t) * d + c] =
+                        (mix[c] * orstd * bf16_to_f32(norm_w[q * d + c]) as f64) as f32;
+                }
+            }
+        }
+
+        let d_stack = ctx.alloc_device(stack.len() * 2).unwrap();
+        let d_last = ctx.alloc_device(last.len() * 2).unwrap();
+        let d_add = ctx.alloc_device(addend.len() * 2).unwrap();
+        let d_q = ctx.alloc_device(queries.len() * 4).unwrap();
+        let d_nw = ctx.alloc_device(norm_w.len() * 2).unwrap();
+        let d_ar = ctx.alloc_device(num_q * rows * d * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_stack.ptr(), stack.as_ptr() as *const u8, stack.len() * 2).unwrap();
+            stream.htod_async(d_last.ptr(), last.as_ptr() as *const u8, last.len() * 2).unwrap();
+            stream.htod_async(d_add.ptr(), addend.as_ptr() as *const u8, addend.len() * 2).unwrap();
+            stream.htod_async(d_q.ptr(), queries.as_ptr() as *const u8, queries.len() * 4).unwrap();
+            stream.htod_async(d_nw.ptr(), norm_w.as_ptr() as *const u8, norm_w.len() * 2).unwrap();
+        }
+        ops.attn_res(
+            &stream, d_stack.ptr(), (rows * d) as i64, d_last.ptr(), d_add.ptr(),
+            d_q.ptr(), d_nw.ptr(), d_ar.ptr(), num_q, rows, d, n_stack, 1e-6, 1e-6,
+        ).unwrap();
+        let mut h_ar = vec![0u16; num_q * rows * d];
+        unsafe {
+            stream.dtoh_async(h_ar.as_mut_ptr() as *mut u8, d_ar.ptr(), h_ar.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let ar_gpu: Vec<f32> = h_ar.iter().map(|&b| bf16_to_f32(b)).collect();
+        let c_ar = cos_sim(&ar_gpu, &ar_ref);
+        println!("[RTX 3090 Inkling2 AttnRes] cos_sim={c_ar:.8}");
+        assert!(c_ar > 0.99995, "AttnRes cos too low: {c_ar}");
+
+        // 2. Test Static & Dynamic SConv vs CPU FP64 (prefill + incremental step equivalence!)
+        let (seq, c_dim, nh_kv, hd) = (6usize, 256usize, 2usize, 128usize);
+        let sx: Vec<u16> = (0..seq * c_dim)
+            .map(|i| f32_to_bf16((((i * 37 + 9) % 199) as f32 - 99.0) * 0.03))
+            .collect();
+        let sw: Vec<u16> = (0..c_dim * 4)
+            .map(|i| f32_to_bf16((((i * 23 + 1) % 97) as f32 - 48.0) * 0.02))
+            .collect();
+        let d_sx = ctx.alloc_device(sx.len() * 2).unwrap();
+        let d_sw = ctx.alloc_device(sw.len() * 2).unwrap();
+        let d_st_batch = ctx.alloc_device(3 * c_dim * 2).unwrap();
+        let d_st_step = ctx.alloc_device(3 * c_dim * 2).unwrap();
+        let d_out_batch = ctx.alloc_device(seq * c_dim * 2).unwrap();
+        let d_out_step = ctx.alloc_device(seq * c_dim * 2).unwrap();
+        let st_u32 = (3 * c_dim * 2) / 4;
+        stream.memset_d32_async(d_st_batch.ptr(), 0, st_u32).unwrap();
+        stream.memset_d32_async(d_st_step.ptr(), 0, st_u32).unwrap();
+        unsafe {
+            stream.htod_async(d_sx.ptr(), sx.as_ptr() as *const u8, sx.len() * 2).unwrap();
+            stream.htod_async(d_sw.ptr(), sw.as_ptr() as *const u8, sw.len() * 2).unwrap();
+        }
+        ops.sconv_static_bf16(&stream, d_sx.ptr(), d_sw.ptr(), d_st_batch.ptr(), d_out_batch.ptr(), seq, c_dim, true).unwrap();
+        for t in 0..seq {
+            ops.sconv_static_bf16(&stream, d_sx.at(t * c_dim * 2), d_sw.ptr(), d_st_step.ptr(), d_out_step.at(t * c_dim * 2), 1, c_dim, true).unwrap();
+        }
+        let mut h_sb = vec![0u16; seq * c_dim];
+        let mut h_ss = vec![0u16; seq * c_dim];
+        unsafe {
+            stream.dtoh_async(h_sb.as_mut_ptr() as *mut u8, d_out_batch.ptr(), h_sb.len() * 2).unwrap();
+            stream.dtoh_async(h_ss.as_mut_ptr() as *mut u8, d_out_step.ptr(), h_ss.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_sb, h_ss, "Static SConv batch != step-by-step!");
+        // Dynamic SConv batch vs step + CPU FP64
+        let dsw: Vec<u16> = (0..4 * c_dim)
+            .map(|i| f32_to_bf16((((i * 31 + 5) % 89) as f32 - 44.0) * 0.02))
+            .collect();
+        let dynw: Vec<u16> = (0..seq * nh_kv * 4)
+            .map(|i| f32_to_bf16((((i * 19 + 3) % 79) as f32 - 39.0) * 0.015))
+            .collect();
+        let d_dsw = ctx.alloc_device(dsw.len() * 2).unwrap();
+        let d_dynw = ctx.alloc_device(dynw.len() * 2).unwrap();
+        let st_u32 = (3 * c_dim * 2) / 4;
+        stream.memset_d32_async(d_st_batch.ptr(), 0, st_u32).unwrap();
+        stream.memset_d32_async(d_st_step.ptr(), 0, st_u32).unwrap();
+        unsafe {
+            stream.htod_async(d_dsw.ptr(), dsw.as_ptr() as *const u8, dsw.len() * 2).unwrap();
+            stream.htod_async(d_dynw.ptr(), dynw.as_ptr() as *const u8, dynw.len() * 2).unwrap();
+        }
+        ops.sconv_dynamic_bf16(&stream, d_sx.ptr(), d_dsw.ptr(), d_dynw.ptr(), d_st_batch.ptr(), d_out_batch.ptr(), seq, c_dim, nh_kv, hd, true).unwrap();
+        for t in 0..seq {
+            ops.sconv_dynamic_bf16(&stream, d_sx.at(t * c_dim * 2), d_dsw.ptr(), d_dynw.at(t * nh_kv * 4 * 2), d_st_step.ptr(), d_out_step.at(t * c_dim * 2), 1, c_dim, nh_kv, hd, true).unwrap();
+        }
+        unsafe {
+            stream.dtoh_async(h_sb.as_mut_ptr() as *mut u8, d_out_batch.ptr(), h_sb.len() * 2).unwrap();
+            stream.dtoh_async(h_ss.as_mut_ptr() as *mut u8, d_out_step.ptr(), h_ss.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_sb, h_ss, "Dynamic SConv batch != step-by-step!");
+        let mut dyn_ref = vec![0.0f32; seq * c_dim];
+        for t in 0..seq {
+            for c in 0..c_dim {
+                let h = c / hd;
+                let mut y = bf16_to_f32(sx[t * c_dim + c]) as f64;
+                for lag in 0..4usize {
+                    if t >= lag {
+                        let w = bf16_to_f32(dsw[lag * c_dim + c]) as f64
+                            + bf16_to_f32(dynw[(t * nh_kv + h) * 4 + lag]) as f64;
+                        y += w * bf16_to_f32(sx[(t - lag) * c_dim + c]) as f64;
+                    }
+                }
+                dyn_ref[t * c_dim + c] = (y / 3.0) as f32;
+            }
+        }
+        let dyn_gpu: Vec<f32> = h_sb.iter().map(|&b| bf16_to_f32(b)).collect();
+        let c_dyn = cos_sim(&dyn_gpu, &dyn_ref);
+        println!("[RTX 3090 Inkling2 Static & Dynamic SConv] batch==step exact, dyn_cos={c_dyn:.8}");
+        assert!(c_dyn > 0.99995, "Dynamic SConv cos too low: {c_dyn}");
+
+        // 3. Test Relative-Biased GQA + Per-Token Sinks + Split-K equivalence vs CPU FP64!
+        let (a_rows, nh_q, nh_kv_a, kv_cap, rel_ext) = (10usize, 6usize, 2usize, 64usize, 16usize);
+        let q_a: Vec<u16> = (0..a_rows * nh_q * 128).map(|i| f32_to_bf16((((i * 23 + 5) % 131) as f32 - 65.0) * 0.04)).collect();
+        let r_a: Vec<u16> = (0..a_rows * nh_q * 16).map(|i| f32_to_bf16((((i * 31 + 7) % 113) as f32 - 56.0) * 0.05)).collect();
+        let g_a: Vec<u16> = (0..a_rows * nh_q * 128).map(|i| f32_to_bf16((((i * 19 + 3) % 97) as f32 - 48.0) * 0.04)).collect();
+        let s_a: Vec<u16> = (0..a_rows * nh_q).map(|i| f32_to_bf16(((i % 15) as f32 - 7.0) * 0.25)).collect();
+        let kc_a: Vec<u16> = (0..kv_cap * nh_kv_a * 128).map(|i| f32_to_bf16((((i * 41 + 11) % 127) as f32 - 63.0) * 0.04)).collect();
+        let vc_a: Vec<u16> = (0..kv_cap * nh_kv_a * 128).map(|i| f32_to_bf16((((i * 47 + 13) % 139) as f32 - 69.0) * 0.04)).collect();
+        let rp_a: Vec<u16> = (0..rel_ext * 16).map(|i| f32_to_bf16((((i * 17 + 2) % 83) as f32 - 41.0) * 0.03)).collect();
+
+        let pos0 = 20usize;
+        let win = 0usize; // global
+        let scale = (128.0f32).powf(-0.5);
+
+        let mut attn_ref = vec![0.0f32; a_rows * nh_q * 128];
+        for t in 0..a_rows {
+            let q_pos = pos0 + t;
+            for h in 0..nh_q {
+                let h_kv = h / (nh_q / nh_kv_a);
+                let sink = bf16_to_f32(s_a[t * nh_q + h]) as f64;
+                let mut scores = vec![0.0f64; q_pos + 1];
+                let mut mx = sink;
+                for kp in 0..=q_pos {
+                    let mut dot = 0.0f64;
+                    for d in 0..128 {
+                        dot += (bf16_to_f32(q_a[(t * nh_q + h) * 128 + d]) as f64)
+                            * (bf16_to_f32(kc_a[((kp % kv_cap) * nh_kv_a + h_kv) * 128 + d]) as f64);
+                    }
+                    let mut sc = dot * scale as f64;
+                    let dist = q_pos - kp;
+                    if dist < rel_ext {
+                        let mut rb = 0.0f64;
+                        for u in 0..16 {
+                            rb += (bf16_to_f32(r_a[(t * nh_q + h) * 16 + u]) as f64)
+                                * (bf16_to_f32(rp_a[dist * 16 + u]) as f64);
+                        }
+                        sc += rb;
+                    }
+                    scores[kp] = sc;
+                    if sc > mx { mx = sc; }
+                }
+                let mut z = (sink - mx).exp();
+                let mut acc = [0.0f64; 128];
+                for kp in 0..=q_pos {
+                    let p = (scores[kp] - mx).exp();
+                    z += p;
+                    for d in 0..128 {
+                        acc[d] += p * (bf16_to_f32(vc_a[((kp % kv_cap) * nh_kv_a + h_kv) * 128 + d]) as f64);
+                    }
+                }
+                for d in 0..128 {
+                    let gv = bf16_to_f32(g_a[(t * nh_q + h) * 128 + d]) as f64;
+                    let sig = 1.0 / (1.0 + (-gv).exp());
+                    attn_ref[(t * nh_q + h) * 128 + d] = ((acc[d] / z) * sig) as f32;
+                }
+            }
+        }
+
+        let d_qa = ctx.alloc_device(q_a.len() * 2).unwrap();
+        let d_ra = ctx.alloc_device(r_a.len() * 2).unwrap();
+        let d_ga = ctx.alloc_device(g_a.len() * 2).unwrap();
+        let d_sa = ctx.alloc_device(s_a.len() * 2).unwrap();
+        let d_kca = ctx.alloc_device(kc_a.len() * 2).unwrap();
+        let d_vca = ctx.alloc_device(vc_a.len() * 2).unwrap();
+        let d_rpa = ctx.alloc_device(rp_a.len() * 2).unwrap();
+        let d_oa = ctx.alloc_device(a_rows * nh_q * 128 * 2).unwrap();
+        let d_oa_sk = ctx.alloc_device(a_rows * nh_q * 128 * 2).unwrap();
+        let n_splits = 4usize;
+        let d_pm = ctx.alloc_device(a_rows * nh_q * n_splits * 4).unwrap();
+        let d_pl = ctx.alloc_device(a_rows * nh_q * n_splits * 4).unwrap();
+        let d_po = ctx.alloc_device(a_rows * nh_q * n_splits * 128 * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_qa.ptr(), q_a.as_ptr() as *const u8, q_a.len() * 2).unwrap();
+            stream.htod_async(d_ra.ptr(), r_a.as_ptr() as *const u8, r_a.len() * 2).unwrap();
+            stream.htod_async(d_ga.ptr(), g_a.as_ptr() as *const u8, g_a.len() * 2).unwrap();
+            stream.htod_async(d_sa.ptr(), s_a.as_ptr() as *const u8, s_a.len() * 2).unwrap();
+            stream.htod_async(d_kca.ptr(), kc_a.as_ptr() as *const u8, kc_a.len() * 2).unwrap();
+            stream.htod_async(d_vca.ptr(), vc_a.as_ptr() as *const u8, vc_a.len() * 2).unwrap();
+            stream.htod_async(d_rpa.ptr(), rp_a.as_ptr() as *const u8, rp_a.len() * 2).unwrap();
+        }
+        ops.attn_rel_sink(
+            &stream, d_qa.ptr(), d_ra.ptr(), d_ga.ptr(), d_sa.ptr(),
+            d_kca.ptr(), d_vca.ptr(), d_rpa.ptr(), d_oa.ptr(),
+            a_rows, nh_q, nh_kv_a, pos0, kv_cap, win, rel_ext, scale,
+        ).unwrap();
+        ops.attn_rel_sink_splitk(
+            &stream, d_qa.ptr(), d_ra.ptr(), d_ga.ptr(), d_sa.ptr(),
+            d_kca.ptr(), d_vca.ptr(), d_rpa.ptr(),
+            d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_oa_sk.ptr(),
+            a_rows, nh_q, nh_kv_a, pos0, kv_cap, win, rel_ext, n_splits, scale,
+        ).unwrap();
+        let mut h_oa = vec![0u16; a_rows * nh_q * 128];
+        let mut h_oa_sk = vec![0u16; a_rows * nh_q * 128];
+        unsafe {
+            stream.dtoh_async(h_oa.as_mut_ptr() as *mut u8, d_oa.ptr(), h_oa.len() * 2).unwrap();
+            stream.dtoh_async(h_oa_sk.as_mut_ptr() as *mut u8, d_oa_sk.ptr(), h_oa_sk.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let oa_f: Vec<f32> = h_oa.iter().map(|&b| bf16_to_f32(b)).collect();
+        let oask_f: Vec<f32> = h_oa_sk.iter().map(|&b| bf16_to_f32(b)).collect();
+        let c_attn = cos_sim(&oa_f, &attn_ref);
+        let c_sk = cos_sim(&oask_f, &attn_ref);
+        println!("[RTX 3090 Inkling2 RelSink GQA] fused_cos={c_attn:.8} splitk_cos={c_sk:.8}");
+        assert!(c_attn > 0.99995, "RelSink GQA cos too low: {c_attn}");
+        assert!(c_sk > 0.99995, "RelSink SplitK cos too low: {c_sk}");
+    }
+}

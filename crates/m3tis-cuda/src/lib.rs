@@ -14,7 +14,10 @@ pub mod dflash_gen;
 pub mod exl3;
 pub mod exl3_requant;
 pub mod glm_ops;
+pub mod inkling2_dspark;
+pub mod inkling2_ops;
 pub mod linear;
+pub mod nvfp4_moe;
 pub mod qwen35_ops;
 
 pub type CuResult = c_int;
@@ -72,6 +75,8 @@ struct DriverApi {
     cuMemFree_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
     cuMemHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
     cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    cuMemHostGetDevicePointer_v2:
+        unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult,
     cuMemsetD32Async: unsafe extern "C" fn(CuDevicePtr, c_uint, usize, CuStream) -> CuResult,
     cuMemcpyHtoDAsync_v2:
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
@@ -145,6 +150,7 @@ impl DriverApi {
                 cuMemFree_v2: load_sym(lib, "cuMemFree_v2")?,
                 cuMemHostAlloc: load_sym(lib, "cuMemHostAlloc")?,
                 cuMemFreeHost: load_sym(lib, "cuMemFreeHost")?,
+                cuMemHostGetDevicePointer_v2: load_sym(lib, "cuMemHostGetDevicePointer_v2")?,
                 cuMemsetD32Async: load_sym(lib, "cuMemsetD32Async")?,
                 cuMemcpyHtoDAsync_v2: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
                 cuMemcpyDtoHAsync_v2: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
@@ -524,6 +530,18 @@ impl PinnedHostBuf {
     pub fn as_f32_mut(&mut self) -> &mut [f32] {
         assert_eq!(self.len % 4, 0);
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, self.len / 4) }
+    }
+
+    /// Zero-copy GPU-mapped device pointer (`CU_MEMHOSTALLOC_DEVICEMAP`) into this pinned host buffer.
+    pub fn device_ptr(&self) -> Result<CuDevicePtr> {
+        let mut dev_ptr: CuDevicePtr = 0;
+        unsafe {
+            self.ctx.api.check(
+                (self.ctx.api.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, self.ptr as *mut c_void, 0),
+                "cuMemHostGetDevicePointer_v2",
+            )?;
+        }
+        Ok(dev_ptr)
     }
 }
 

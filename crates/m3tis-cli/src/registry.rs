@@ -13,6 +13,7 @@ pub struct CatalogEntry {
     pub display_name: &'static str,
     pub hf_repo: &'static str,
     pub drafter_hf_repo: Option<&'static str>,
+    pub default_lora_hf_repo: Option<&'static str>,
     pub default_preset: &'static str,
     pub default_max_ctx: usize,
     pub default_prefill_batch: usize,
@@ -29,6 +30,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "GLM-5.3-Flash (M3TiS 320B)",
         hf_repo: "CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2",
         drafter_hf_repo: Some("incoai/GLM-5.3-Flash-DFlash2"),
+        default_lora_hf_repo: None,
         default_preset: "warp",
         default_max_ctx: 131_072,
         default_prefill_batch: 8192,
@@ -43,6 +45,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "Ornith-1.5-35B-A3B (M3TiS Qwen3.5-MoE)",
         hf_repo: "JRamirez-UAB/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB",
         drafter_hf_repo: Some("ornith-ai/Ornith-1.5-35B-A3B-DFlash"),
+        default_lora_hf_repo: None,
         default_preset: "exact",
         default_max_ctx: 65_536,
         default_prefill_batch: 4096,
@@ -57,6 +60,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "Ornith-1.5-122B (M3TiS Qwen3.5-MoE)",
         hf_repo: "davetha/Ornith-1.5-122B-EXL3-3bpw-mixed",
         drafter_hf_repo: Some("incoai/Ornith-1.5-122B-DFlash2"),
+        default_lora_hf_repo: None,
         default_preset: "warp",
         default_max_ctx: 32_768,
         default_prefill_batch: 8192,
@@ -71,6 +75,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "Ornith-1.5-397B (M3TiS Qwen3.5-MoE)",
         hf_repo: "emwesoft/Ornith-1.5-397B-EXL3-HQ-35bpw",
         drafter_hf_repo: Some("ornith-ai/Ornith-1.5-397B-DFlash"),
+        default_lora_hf_repo: None,
         default_preset: "warp",
         default_max_ctx: 32_768,
         default_prefill_batch: 4096,
@@ -78,6 +83,21 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_ram_gib: 36.0,
         default_thinking: true,
         max_output_tokens: 16_384,
+    },
+    CatalogEntry {
+        id: "inkling-2-mini",
+        aliases: &["inkling-2-mini", "inkling2-mini", "inkling2", "inkling"],
+        display_name: "Inkling-2-Mini (Pi-Adapted Looped MoE + MTP)",
+        hf_repo: "thinkingmachines/Inkling-2-Mini",
+        drafter_hf_repo: None,
+        default_lora_hf_repo: Some("harness-hub/Inkling-2-Mini-pi-adapted"),
+        default_preset: "exact",
+        default_max_ctx: 32_768,
+        default_prefill_batch: 4096,
+        default_kv_int8: false,
+        default_ram_gib: 1.0,
+        default_thinking: true,
+        max_output_tokens: 32_768,
     },
 ];
 
@@ -223,6 +243,7 @@ fn command_exists(name: &str) -> bool {
 pub struct PullResult {
     pub model_dir: PathBuf,
     pub drafter_dir: Option<PathBuf>,
+    pub lora_dir: Option<PathBuf>,
     pub catalog: Option<&'static CatalogEntry>,
 }
 
@@ -230,6 +251,7 @@ pub struct PullResult {
 pub fn pull_target(
     target: &str,
     include_drafter: bool,
+    include_lora: bool,
     force: bool,
 ) -> Result<PullResult, Box<dyn Error>> {
     let catalog = lookup_catalog(target);
@@ -283,17 +305,68 @@ pub fn pull_target(
         None
     };
 
+    let lora_dir = if include_lora {
+        if let Some(lr_repo) = catalog.and_then(|c| c.default_lora_hf_repo) {
+            let lr_path = if !force {
+                if let Some(existing) = find_local_repo_dir(lr_repo) {
+                    println!("[m3tis pull] LoRA adapter already local at {}", existing.display());
+                    existing
+                } else {
+                    let dest = default_download_dir(lr_repo);
+                    hf_download_repo(lr_repo, &dest)?;
+                    dest
+                }
+            } else {
+                let dest = find_local_repo_dir(lr_repo).unwrap_or_else(|| default_download_dir(lr_repo));
+                hf_download_repo(lr_repo, &dest)?;
+                dest
+            };
+            Some(lr_path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(PullResult {
         model_dir,
         drafter_dir,
+        lora_dir,
         catalog,
     })
+}
+
+/// Resolve an explicit `--lora <dir|hf_repo>` argument into a local directory (pulling if `auto_pull`).
+pub fn resolve_lora_spec(spec: &str, auto_pull: bool) -> Result<PathBuf, Box<dyn Error>> {
+    let trimmed = spec.trim();
+    let as_path = PathBuf::from(trimmed);
+    if as_path.is_dir() {
+        return Ok(as_path);
+    }
+    let hf_repo = trimmed.strip_prefix("hf:").unwrap_or(trimmed);
+    if hf_repo.contains('/') {
+        if let Some(dir) = find_local_repo_dir(hf_repo) {
+            return Ok(dir);
+        }
+        if auto_pull {
+            let dest = default_download_dir(hf_repo);
+            hf_download_repo(hf_repo, &dest)?;
+            return Ok(dest);
+        }
+        return Err(format!(
+            "LoRA repo '{hf_repo}' not downloaded locally. Run 'm3tis pull {hf_repo}' or pass a local directory."
+        )
+        .into());
+    }
+    Err(format!("LoRA path '{trimmed}' not found").into())
 }
 
 pub struct ResolvedModelTarget {
     pub ckpt_dir: PathBuf,
     pub pack_path: PathBuf,
     pub auto_drafter: Option<PathBuf>,
+    pub auto_lora: Option<PathBuf>,
     pub catalog: Option<&'static CatalogEntry>,
     pub default_model_name: String,
 }
@@ -304,6 +377,7 @@ pub fn resolve_model_target(
     args: &[String],
     auto_pull: bool,
     allow_auto_drafter: bool,
+    allow_auto_lora: bool,
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
     let raw = args
         .first()
@@ -314,7 +388,7 @@ pub fn resolve_model_target(
         .map(PathBuf::from);
 
     let as_path = PathBuf::from(raw);
-    let (ckpt_dir, catalog, auto_drafter) = if as_path.is_dir() {
+    let (ckpt_dir, catalog, auto_drafter, auto_lora) = if as_path.is_dir() {
         let cat = lookup_catalog_by_dir(&as_path);
         let dr = if allow_auto_drafter {
             cat.and_then(|c| c.drafter_hf_repo)
@@ -322,7 +396,13 @@ pub fn resolve_model_target(
         } else {
             None
         };
-        (as_path, cat, dr)
+        let lr = if allow_auto_lora {
+            cat.and_then(|c| c.default_lora_hf_repo)
+                .and_then(find_local_repo_dir)
+        } else {
+            None
+        };
+        (as_path, cat, dr, lr)
     } else if let Some(cat) = lookup_catalog(raw) {
         if let Some(dir) = find_local_repo_dir(cat.hf_repo) {
             let dr = if allow_auto_drafter {
@@ -341,10 +421,26 @@ pub fn resolve_model_target(
             } else {
                 None
             };
-            (dir, Some(cat), dr)
+            let lr = if allow_auto_lora {
+                match cat.default_lora_hf_repo {
+                    Some(lr_repo) => match find_local_repo_dir(lr_repo) {
+                        Some(p) => Some(p),
+                        None if auto_pull => {
+                            let dest = default_download_dir(lr_repo);
+                            hf_download_repo(lr_repo, &dest)?;
+                            Some(dest)
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            (dir, Some(cat), dr, lr)
         } else if auto_pull {
-            let pulled = pull_target(cat.id, allow_auto_drafter, false)?;
-            (pulled.model_dir, pulled.catalog, pulled.drafter_dir)
+            let pulled = pull_target(cat.id, allow_auto_drafter, allow_auto_lora, false)?;
+            (pulled.model_dir, pulled.catalog, pulled.drafter_dir, pulled.lora_dir)
         } else {
             return Err(format!(
                 "model '{}' ({}) is not downloaded yet. Run 'm3tis pull {}' first, or use 'm3tis run {}'.",
@@ -355,10 +451,10 @@ pub fn resolve_model_target(
     } else if raw.starts_with("hf:") || raw.contains('/') {
         let hf_repo = raw.strip_prefix("hf:").unwrap_or(raw);
         if let Some(dir) = find_local_repo_dir(hf_repo) {
-            (dir, None, None)
+            (dir, None, None, None)
         } else if auto_pull {
-            let pulled = pull_target(hf_repo, allow_auto_drafter, false)?;
-            (pulled.model_dir, pulled.catalog, pulled.drafter_dir)
+            let pulled = pull_target(hf_repo, allow_auto_drafter, allow_auto_lora, false)?;
+            (pulled.model_dir, pulled.catalog, pulled.drafter_dir, pulled.lora_dir)
         } else {
             return Err(format!(
                 "repo '{hf_repo}' is not downloaded yet. Run 'm3tis pull {hf_repo}' first, or use 'm3tis run {hf_repo}'."
@@ -374,7 +470,20 @@ pub fn resolve_model_target(
 
     let pack_path = match explicit_pack {
         Some(p) => p,
-        None => discover_pack_in_dir(&ckpt_dir)?,
+        None => match discover_pack_in_dir(&ckpt_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                // Native safetensors models (e.g. Inkling-2-Mini NVFP4/MXFP8) do not require a `.m3tis` pack.
+                if matches!(
+                    m3tis_models::engine::detect_model_arch(&ckpt_dir),
+                    Ok(m3tis_models::engine::ModelArch::Inkling2Loop)
+                ) {
+                    PathBuf::new()
+                } else {
+                    return Err(e);
+                }
+            }
+        },
     };
 
     let default_model_name = catalog
@@ -391,6 +500,7 @@ pub fn resolve_model_target(
         ckpt_dir,
         pack_path,
         auto_drafter,
+        auto_lora,
         catalog,
         default_model_name,
     })
@@ -439,6 +549,7 @@ pub fn print_models_catalog() {
     for entry in CATALOG {
         let local_m = find_local_repo_dir(entry.hf_repo);
         let local_d = entry.drafter_hf_repo.and_then(find_local_repo_dir);
+        let local_l = entry.default_lora_hf_repo.and_then(find_local_repo_dir);
         let status = match &local_m {
             Some(p) => format!("local ({})", p.display()),
             None => "not downloaded (run: m3tis pull)".to_owned(),
@@ -448,10 +559,18 @@ pub fn print_models_catalog() {
             (Some(r), None) => format!("not downloaded ({r})"),
             (None, _) => "none".to_owned(),
         };
+        let lr_status = match (entry.default_lora_hf_repo, &local_l) {
+            (Some(_), Some(p)) => format!("local ({})", p.display()),
+            (Some(r), None) => format!("not downloaded ({r})"),
+            (None, _) => "none".to_owned(),
+        };
         println!("  {}  [{}]", entry.id, entry.display_name);
         println!("    HF repo : {}", entry.hf_repo);
         println!("    Status  : {status}");
         println!("    Drafter : {dr_status}");
+        if entry.default_lora_hf_repo.is_some() {
+            println!("    Pi LoRA : {lr_status}");
+        }
         println!(
             "    Defaults: preset={}, max_ctx={}, kv_int8={}, prefill_batch={}",
             entry.default_preset,

@@ -8,8 +8,9 @@
 //! - `POST /v1/completions`        : Raw text completion endpoint
 
 use m3tis_format::chat::{
-    format_glm53_messages, format_qwen35_messages, parse_openai_tools, parse_tool_call_args_kv,
-    Glm53StreamParser, ParsedToolCall, RichChatMessage, StreamDelta, ToolCallMsg,
+    format_glm53_messages, format_inkling2_messages, format_qwen35_messages, parse_openai_tools,
+    parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall,
+    RichChatMessage, StreamDelta, ToolCallMsg,
 };
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
@@ -388,7 +389,12 @@ fn handle_chat_completions(
             format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
         }
         ChatTemplateKind::ChatMl => format_qwen35_messages(&messages, &tools, enable_thinking),
+        ChatTemplateKind::Inkling2 => {
+            format_inkling2_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
+        }
     };
+    let is_inkling2 = engine.chat_template() == ChatTemplateKind::Inkling2;
+    let skip_special_decode = !is_inkling2;
     let prompt_tokens = tokenizer.encode(&prompt_str);
     if prompt_tokens.len() >= engine.max_ctx().saturating_sub(2) {
         let msg = format!(
@@ -430,12 +436,13 @@ fn handle_chat_completions(
         let _ = stream.flush();
 
         let mut dec = StreamDecoder::new();
-        let mut parser = Glm53StreamParser::new(enable_thinking, &tools, &call_prefix);
+        let mut glm_parser = (!is_inkling2).then(|| Glm53StreamParser::new(enable_thinking, &tools, &call_prefix));
+        let mut ink_parser = is_inkling2.then(|| Inkling2StreamParser::new(&call_prefix));
         let mut full_text = String::new();
         let mut write_failed = false;
 
         let res = engine.generate_stream(&gen_req, &mut |tok_id| {
-            let piece = dec.push(tokenizer, tok_id, true);
+            let piece = dec.push(tokenizer, tok_id, skip_special_decode);
             if piece.is_empty() {
                 return true;
             }
@@ -443,7 +450,12 @@ fn handle_chat_completions(
             if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
                 return false;
             }
-            for delta in parser.push(&piece) {
+            let deltas = if let Some(ref mut p) = ink_parser {
+                p.push(&piece)
+            } else {
+                glm_parser.as_mut().unwrap().push(&piece)
+            };
+            for delta in deltas {
                 let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
                 if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
                     write_failed = true;
@@ -456,16 +468,31 @@ fn handle_chat_completions(
         if !write_failed {
             let tail = dec.flush();
             if !tail.is_empty() {
-                for delta in parser.push(&tail) {
+                let deltas = if let Some(ref mut p) = ink_parser {
+                    p.push(&tail)
+                } else {
+                    glm_parser.as_mut().unwrap().push(&tail)
+                };
+                for delta in deltas {
                     let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
                     let _ = stream.write_all(chunk.as_bytes());
                 }
             }
-            for delta in parser.finish() {
+            let fin_deltas = if let Some(ref mut p) = ink_parser {
+                p.finish()
+            } else {
+                glm_parser.as_mut().unwrap().finish()
+            };
+            for delta in fin_deltas {
                 let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
                 let _ = stream.write_all(chunk.as_bytes());
             }
-            let finish_reason = if parser.tool_call_count() > 0 {
+            let n_calls = if let Some(ref p) = ink_parser {
+                p.tool_call_count()
+            } else {
+                glm_parser.as_ref().unwrap().tool_call_count()
+            };
+            let finish_reason = if n_calls > 0 {
                 "tool_calls"
             } else {
                 res.finish_reason
@@ -490,7 +517,7 @@ fn handle_chat_completions(
         let mut dec = StreamDecoder::new();
         let mut full_text = String::new();
         let res = engine.generate_stream(&gen_req, &mut |tok_id| {
-            let piece = dec.push(tokenizer, tok_id, true);
+            let piece = dec.push(tokenizer, tok_id, skip_special_decode);
             full_text.push_str(&piece);
             if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
                 return false;
@@ -506,11 +533,21 @@ fn handle_chat_completions(
             }
         }
 
-        let mut parser = Glm53StreamParser::new(enable_thinking, &tools, &call_prefix);
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut tool_calls = Vec::new();
-        for delta in parser.push(&full_text).into_iter().chain(parser.finish()) {
+        let deltas: Vec<StreamDelta> = if is_inkling2 {
+            let mut p = Inkling2StreamParser::new(&call_prefix);
+            let mut d = p.push(&full_text);
+            d.extend(p.finish());
+            d
+        } else {
+            let mut p = Glm53StreamParser::new(enable_thinking, &tools, &call_prefix);
+            let mut d = p.push(&full_text);
+            d.extend(p.finish());
+            d
+        };
+        for delta in deltas {
             match delta {
                 StreamDelta::Reasoning(s) => reasoning.push_str(&s),
                 StreamDelta::Content(s) => content.push_str(&s),

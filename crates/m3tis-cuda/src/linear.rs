@@ -53,6 +53,7 @@ pub struct LinearKernels {
     swiglu_split_bf16: CudaFunction,
     put_shared_slot_f32: CudaFunction,
     add_f32_inplace: CudaFunction,
+    lora_merge_bf16: CudaFunction,
 }
 
 impl LinearKernels {
@@ -74,6 +75,7 @@ impl LinearKernels {
             swiglu_split_bf16: module.function("m3tis_swiglu_split_bf16")?,
             put_shared_slot_f32: module.function("m3tis_put_shared_slot_f32")?,
             add_f32_inplace: module.function("m3tis_add_f32_inplace")?,
+            lora_merge_bf16: module.function("m3tis_lora_merge_bf16")?,
             _module: module,
         })
     }
@@ -478,6 +480,44 @@ impl LinearKernels {
                 .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
+
+    /// In-place load-time PEFT LoRA merge into a row-major BF16 weight matrix `[N, K]`:
+    /// `W[n, k] = bf16(f32(W[n, k]) + scale * sum_{i=0..rank-1} B[n, i] * A[i, k])`.
+    /// `d_a` is `[rank, K]` F32 and `d_b` is `[N, rank]` F32 on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_merge_bf16(
+        &self,
+        stream: &Stream,
+        mut d_w: CuDevicePtr,
+        mut d_a: CuDevicePtr,
+        mut d_b: CuDevicePtr,
+        n: usize,
+        k: usize,
+        rank: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if n == 0 || k == 0 || rank == 0 {
+            return Ok(());
+        }
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut r_i = rank as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut d_w as *mut _ as *mut c_void,
+            &mut d_a as *mut _ as *mut c_void,
+            &mut d_b as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        let gx = ((k + 31) / 32) as u32;
+        let gy = ((n + 7) / 8) as u32;
+        unsafe {
+            self.lora_merge_bf16
+                .launch((gx, gy, 1), (32, 8, 1), 0, stream, &mut args)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -794,5 +834,70 @@ mod tests {
         let c_bf_16 = cos_sim(&h16_tc, &h16_ref);
         println!("[RTX 3090 linear_bf16_tc16 16x64] rows={r16} n={n16} k={k16} bf16_cos={c_bf_16:.8}");
         assert!(c_bf_16 > 0.999999, "BF16 tc16 mismatch: {c_bf_16}");
+    }
+
+    #[test]
+    fn gpu_lora_merge_bf16_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).expect("load linear_q4.cubin");
+
+        // Non-multiples of tile (8, 32, 32) to exercise all boundary tails!
+        let (n, k, r) = (133usize, 261usize, 37usize);
+        let scale = 2.0f32;
+        let mut w_bf16 = vec![0u16; n * k];
+        let mut w_f64 = vec![0.0f64; n * k];
+        for i in 0..n * k {
+            let b = f32_to_bf16((((i * 37 + 13) % 211) as f32 - 105.0) * 0.008);
+            w_bf16[i] = b;
+            w_f64[i] = bf16_to_f32(b) as f64;
+        }
+        let a_f32: Vec<f32> = (0..r * k)
+            .map(|i| (((i * 23 + 5) % 197) as f32 - 98.0) * 0.005)
+            .collect();
+        let b_f32: Vec<f32> = (0..n * r)
+            .map(|i| (((i * 59 + 11) % 193) as f32 - 96.0) * 0.004)
+            .collect();
+
+        // CPU FP64 reference rounded to BF16
+        let mut ref_f32 = vec![0.0f32; n * k];
+        for row in 0..n {
+            for col in 0..k {
+                let mut acc = 0.0f64;
+                for ri in 0..r {
+                    acc += (b_f32[row * r + ri] as f64) * (a_f32[ri * k + col] as f64);
+                }
+                let merged = (w_f64[row * k + col] + (scale as f64) * acc) as f32;
+                ref_f32[row * k + col] = bf16_to_f32(f32_to_bf16(merged));
+            }
+        }
+
+        let d_w = ctx.alloc_device(w_bf16.len() * 2).unwrap();
+        let d_a = ctx.alloc_device(a_f32.len() * 4).unwrap();
+        let d_b = ctx.alloc_device(b_f32.len() * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_w.ptr(), w_bf16.as_ptr() as *const u8, w_bf16.len() * 2).unwrap();
+            stream.htod_async(d_a.ptr(), a_f32.as_ptr() as *const u8, a_f32.len() * 4).unwrap();
+            stream.htod_async(d_b.ptr(), b_f32.as_ptr() as *const u8, b_f32.len() * 4).unwrap();
+        }
+        lin.lora_merge_bf16(&stream, d_w.ptr(), d_a.ptr(), d_b.ptr(), n, k, r, scale)
+            .unwrap();
+        let mut gpu_bf16 = vec![0u16; n * k];
+        unsafe {
+            stream
+                .dtoh_async(gpu_bf16.as_mut_ptr() as *mut u8, d_w.ptr(), gpu_bf16.len() * 2)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let gpu_f32: Vec<f32> = gpu_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
+        let c = cos_sim(&gpu_f32, &ref_f32);
+        let max_err = gpu_f32
+            .iter()
+            .zip(ref_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("[RTX 3090 lora_merge_bf16] n={n} k={k} r={r} cos={c:.8} max_abs_err={max_err:.6e}");
+        assert!(c > 0.999999, "lora_merge_bf16 cos too low: {c}");
+        assert!(max_err < 1e-2, "lora_merge_bf16 max_err too high: {max_err}");
     }
 }

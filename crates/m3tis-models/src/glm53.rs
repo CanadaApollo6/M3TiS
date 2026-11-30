@@ -164,6 +164,9 @@ pub struct Glm53LoadOptions {
     pub prefill_batch: usize,
     /// Optional DFlash2 speculative drafter directory (`GLM-5.3-Flash-DFlash2`).
     pub drafter_dir: Option<PathBuf>,
+    /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
+    /// fused directly into BF16 dense weights on GPU at load time (zero runtime overhead).
+    pub lora_dir: Option<PathBuf>,
     /// Pack DFlash2 drafter linears to Q4 (`gs=64`, ~650 MiB VRAM vs ~2.2 GiB BF16).
     pub pack_drafter_q4: bool,
     /// Pack DFlash2 drafter linears to Q3 (`gs=64`, ~505 MiB VRAM -> +20 VRAM experts & -22% draft HBM, 100% lossless!).
@@ -200,6 +203,7 @@ impl Default for Glm53LoadOptions {
             max_chunk_rows: 64,
             prefill_batch: 2048,
             drafter_dir: None,
+            lora_dir: None,
             pack_drafter_q4: true,
             pack_drafter_q3: false,
             prefix_cache_slots: 4,

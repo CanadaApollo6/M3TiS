@@ -18,7 +18,7 @@ use m3tis_cache::scales::Exl3ScaleBank;
 use m3tis_cache::{EvictionPolicy, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
-use m3tis_format::chat::{format_qwen35_messages, RichChatMessage};
+use m3tis_format::chat::{format_inkling2_messages, format_qwen35_messages, RichChatMessage};
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
@@ -108,7 +108,7 @@ fn print_usage() {
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
-    let resolved = registry::resolve_model_target(args, false, false)?;
+    let resolved = registry::resolve_model_target(args, false, false, false)?;
     Ok((resolved.ckpt_dir, resolved.pack_path))
 }
 
@@ -932,6 +932,18 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 &[],
                 thinking,
             ),
+            ChatTemplateKind::Inkling2 => format_inkling2_messages(
+                &[RichChatMessage {
+                    role: "user".to_string(),
+                    content: prompt_text.clone(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                &[],
+                thinking,
+                None,
+            ),
         };
         tok.encode(&formatted)
     } else {
@@ -957,10 +969,24 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         _ => EvictionPolicy::TwoQLfu,
     };
     let drafter_str: String = parse_flag(args, "--drafter", String::new());
-    let drafter_dir = if drafter_str.is_empty() {
+    let drafter_dir = if has_flag(args, "--no-drafter") {
         None
-    } else {
+    } else if !drafter_str.is_empty() {
         Some(PathBuf::from(drafter_str))
+    } else if ckpt_dir.join("mtp.safetensors").exists() {
+        Some(ckpt_dir.clone())
+    } else {
+        None
+    };
+    let lora_str: String = parse_flag(args, "--lora", String::new());
+    let lora_dir = if has_flag(args, "--no-lora") {
+        None
+    } else if !lora_str.is_empty() {
+        Some(registry::resolve_lora_spec(&lora_str, false)?)
+    } else {
+        registry::lookup_catalog_by_dir(&ckpt_dir)
+            .and_then(|c| c.default_lora_hf_repo)
+            .and_then(registry::find_local_repo_dir)
     };
     let pfx_dir_str: String = parse_flag(args, "--prefix-cache-dir", String::new());
     let prefix_cache_dir = if pfx_dir_str.is_empty() {
@@ -994,6 +1020,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ram_policy,
         sqpoll: has_flag(args, "--sqpoll"),
         drafter_dir,
+        lora_dir,
         prefix_cache_dir: prefix_cache_dir.clone(),
         prefix_cache_max_gib,
         prewarm_vram: tuning.prewarm_vram,
@@ -1035,6 +1062,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let (free1, _) = ctx.mem_info()?;
         let eff_max_drafts = if has_flag(args, "--max-drafts") {
             max_drafts
+        } else if engine.arch() == ModelArch::Inkling2Loop && engine.has_drafter() {
+            5
         } else if engine.has_drafter() {
             7
         } else {
@@ -1364,13 +1393,17 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let target = args
         .first()
-        .ok_or("usage: m3tis pull <model|owner/repo> [--no-drafter] [--force]")?;
+        .ok_or("usage: m3tis pull <model|owner/repo> [--no-drafter] [--no-lora] [--force]")?;
     let include_drafter = !has_flag(args, "--no-drafter");
+    let include_lora = !has_flag(args, "--no-lora");
     let force = has_flag(args, "--force");
-    let res = registry::pull_target(target, include_drafter, force)?;
+    let res = registry::pull_target(target, include_drafter, include_lora, force)?;
     println!("[m3tis pull] ready: {}", res.model_dir.display());
     if let Some(dr) = res.drafter_dir {
         println!("[m3tis pull] drafter: {}", dr.display());
+    }
+    if let Some(lr) = res.lora_dir {
+        println!("[m3tis pull] LoRA: {}", lr.display());
     }
     if let Some(cat) = res.catalog {
         println!("[m3tis pull] next: m3tis serve {}", cat.id);
@@ -1428,7 +1461,14 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
     let no_drafter = has_flag(args, "--no-drafter");
-    let resolved = registry::resolve_model_target(args, auto_pull, !no_drafter)?;
+    let no_lora = has_flag(args, "--no-lora");
+    let lora_str: String = parse_flag(args, "--lora", String::new());
+    let resolved = registry::resolve_model_target(
+        args,
+        auto_pull,
+        !no_drafter,
+        !no_lora && lora_str.is_empty(),
+    )?;
     let ckpt_dir = resolved.ckpt_dir;
     let pack_path = resolved.pack_path;
     let cat = resolved.catalog;
@@ -1482,8 +1522,19 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         None
     } else if !drafter_str.is_empty() {
         Some(PathBuf::from(drafter_str))
-    } else {
+    } else if resolved.auto_drafter.is_some() {
         resolved.auto_drafter
+    } else if ckpt_dir.join("mtp.safetensors").exists() {
+        Some(ckpt_dir.clone())
+    } else {
+        None
+    };
+    let lora_dir = if no_lora {
+        None
+    } else if !lora_str.is_empty() {
+        Some(registry::resolve_lora_spec(&lora_str, auto_pull)?)
+    } else {
+        resolved.auto_lora
     };
 
     let t_tok = Instant::now();
@@ -1521,6 +1572,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         ram_policy: EvictionPolicy::TwoQLfu,
         sqpoll: has_flag(args, "--sqpoll"),
         drafter_dir,
+        lora_dir,
         prewarm_vram: tuning.prewarm_vram,
         prewarm_ram: tuning.prewarm_ram,
         ..LoadOptions::default()
@@ -1561,6 +1613,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
 
     let eff_max_drafts = if has_flag(args, "--max-drafts") {
         max_drafts
+    } else if engine.arch() == ModelArch::Inkling2Loop {
+        5
     } else if engine.arch() == ModelArch::Qwen35Moe {
         7
     } else {

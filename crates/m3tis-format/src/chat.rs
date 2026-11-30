@@ -29,6 +29,8 @@ pub struct ToolSpec {
     pub name: String,
     /// Jinja `tool_to_json(tool)` representation (excluding `defer_loading` and `strict`).
     pub function_json: String,
+    /// Inkling-2 compact sorted-key spec (`{"description":...,"name":...,"parameters":...,"type":"function"}`).
+    pub inkling2_json: String,
     pub defer_loading: bool,
     pub param_types: HashMap<String, ToolParamType>,
 }
@@ -92,6 +94,19 @@ pub fn parse_openai_tools(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
             .cloned()
             .collect();
         let function_json = JsonVal::Obj(filtered).to_json_spaced();
+        let desc_str = fn_obj.get_str("description").unwrap_or("");
+        let params_val = fn_obj
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| JsonVal::Obj(Vec::new()));
+        let tool_type = item.get_str("type").unwrap_or("function");
+        let inkling2_json = JsonVal::Obj(vec![
+            ("description".to_owned(), JsonVal::Str(desc_str.to_owned())),
+            ("name".to_owned(), JsonVal::Str(name.to_owned())),
+            ("parameters".to_owned(), sort_json_keys(params_val)),
+            ("type".to_owned(), JsonVal::Str(tool_type.to_owned())),
+        ])
+        .to_json_compact();
 
         let mut param_types = HashMap::new();
         if let Some(props) = fn_obj
@@ -116,6 +131,7 @@ pub fn parse_openai_tools(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
         out.push(ToolSpec {
             name: name.to_owned(),
             function_json,
+            inkling2_json,
             defer_loading,
             param_types,
         });
@@ -843,6 +859,312 @@ fn format_typed_arg_value(raw: &str, expected: ToolParamType) -> String {
     }
 }
 
+fn sort_json_keys(v: JsonVal) -> JsonVal {
+    match v {
+        JsonVal::Obj(entries) => {
+            let mut sorted: Vec<(String, JsonVal)> = entries
+                .into_iter()
+                .map(|(k, val)| (k, sort_json_keys(val)))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            JsonVal::Obj(sorted)
+        }
+        JsonVal::Arr(items) => JsonVal::Arr(items.into_iter().map(sort_json_keys).collect()),
+        other => other,
+    }
+}
+
+/// Format OpenAI chat messages + optional tools using Inkling-2-Mini's native `chat_template.jinja`.
+///
+/// Exact match to `thinkingmachines/Inkling-2-Mini/chat_template.jinja`:
+/// - Tool declarations: `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`
+/// - Thinking effort before first non-system message: `<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>`
+/// - Prompt ends between messages (model opens its own `<|message_model|><|content_thinking|>...` turn).
+pub fn format_inkling2_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let mut s = String::with_capacity(512);
+
+    if !tools.is_empty() {
+        s.push_str("<|message_system|>tool_declare<|content_xml|>[");
+        for (idx, t) in tools.iter().enumerate() {
+            if idx > 0 {
+                s.push(',');
+            }
+            s.push_str(&t.inkling2_json);
+        }
+        s.push_str("]<|end_message|>");
+    }
+
+    let effort_str = if !enable_thinking {
+        "0"
+    } else {
+        match reasoning_effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+            Some("none") | Some("off") | Some("disabled") => "0",
+            Some("minimal") => "0.1",
+            Some("low") => "0.2",
+            Some("medium") => "0.7",
+            Some("high") | None => "0.9",
+            Some("xhigh") | Some("max") => "0.99",
+            Some(_) => "0.9",
+        }
+    };
+
+    let emit_effort = |out: &mut String| {
+        out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+        out.push_str(effort_str);
+        out.push_str("<|end_message|>");
+    };
+
+    let mut effort_emitted = false;
+    for m in messages {
+        let role_norm = if m.role == "developer" { "system" } else { m.role.as_str() };
+        if !effort_emitted && role_norm != "system" {
+            emit_effort(&mut s);
+            effort_emitted = true;
+        }
+
+        let mut header = match role_norm {
+            "system" => "<|message_system|>".to_owned(),
+            "user" => "<|message_user|>".to_owned(),
+            "assistant" => "<|message_model|>".to_owned(),
+            "tool" => "<|message_tool|>".to_owned(),
+            _ => "<|message_user|>".to_owned(),
+        };
+
+        if role_norm == "tool" {
+            if let Some(ref tc_id) = m.tool_call_id {
+                'find_tool: for prev in messages {
+                    if prev.role == "assistant" {
+                        for tc in &prev.tool_calls {
+                            if tc.id == *tc_id {
+                                header.push_str(&tc.name);
+                                break 'find_tool;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if role_norm == "assistant" {
+            if let Some(ref r) = m.reasoning_content {
+                if !r.is_empty() {
+                    s.push_str(&header);
+                    s.push_str("<|content_thinking|>");
+                    s.push_str(r);
+                    s.push_str("<|end_message|>");
+                }
+            }
+            if !m.content.is_empty() || (m.tool_calls.is_empty() && m.reasoning_content.as_deref().unwrap_or("").is_empty()) {
+                s.push_str(&header);
+                s.push_str("<|content_text|>");
+                s.push_str(&m.content);
+                s.push_str("<|end_message|>");
+            }
+            for tc in &m.tool_calls {
+                s.push_str("<|message_model|>");
+                s.push_str(&tc.name);
+                s.push_str("<|content_invoke_tool_json|>{\"name\":");
+                s.push_str(&json_quote(&tc.name));
+                s.push_str(",\"args\":{");
+                let mut sorted_kv = tc.args_kv.clone();
+                sorted_kv.sort_by(|a, b| a.0.cmp(&b.0));
+                let tool_spec = tools.iter().find(|t| t.name == tc.name);
+                for (ki, (k, v)) in sorted_kv.iter().enumerate() {
+                    if ki > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&json_quote(k));
+                    s.push(':');
+                    let ptype = tool_spec
+                        .and_then(|ts| ts.param_types.get(k).copied())
+                        .unwrap_or(ToolParamType::Any);
+                    s.push_str(&format_typed_arg_value(v, ptype));
+                }
+                s.push_str("}}<|end_message|>");
+            }
+            s.push_str("<|content_model_end_sampling|>");
+        } else {
+            s.push_str(&header);
+            s.push_str("<|content_text|>");
+            s.push_str(&m.content);
+            s.push_str("<|end_message|>");
+        }
+    }
+
+    if !effort_emitted {
+        emit_effort(&mut s);
+    }
+    s
+}
+
+/// Incremental streaming parser for Inkling-2-Mini typed block markers:
+/// - `<|message_model|>[opt_name]<|content_thinking|>...<|end_message|>` -> `StreamDelta::Reasoning`
+/// - `<|message_model|><|content_text|>...<|end_message|>` -> `StreamDelta::Content`
+/// - `<|message_model|>[name]<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>` -> `StreamDelta::ToolCall`
+pub struct Inkling2StreamParser {
+    state: Inkling2ParseState,
+    buf: String,
+    tool_buf: String,
+    call_prefix: String,
+    call_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inkling2ParseState {
+    Header,
+    Thinking,
+    Content,
+    ToolJson,
+}
+
+const INKLING2_TAGS: &[&str] = &[
+    "<|message_model|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_invoke_tool_text|>",
+    "<|content_tool_error|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+];
+
+impl Inkling2StreamParser {
+    pub fn new(call_prefix: &str) -> Self {
+        Self {
+            state: Inkling2ParseState::Header,
+            buf: String::new(),
+            tool_buf: String::new(),
+            call_prefix: call_prefix.to_owned(),
+            call_count: 0,
+        }
+    }
+
+    pub fn tool_call_count(&self) -> usize {
+        self.call_count
+    }
+
+    pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+        self.buf.push_str(piece);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut out = self.drain(true);
+        if self.state == Inkling2ParseState::ToolJson && !self.tool_buf.trim().is_empty() {
+            if let Some(tc) = self.emit_tool_json() {
+                out.push(StreamDelta::ToolCall(tc));
+            }
+        }
+        out
+    }
+
+    fn drain(&mut self, eof: bool) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        loop {
+            // Find earliest matching tag in `self.buf`.
+            let mut best: Option<(usize, &str)> = None;
+            for &tag in INKLING2_TAGS {
+                if let Some(pos) = self.buf.find(tag) {
+                    if best.map_or(true, |(bp, _)| pos < bp) {
+                        best = Some((pos, tag));
+                    }
+                }
+            }
+
+            if let Some((pos, tag)) = best {
+                if pos > 0 {
+                    let chunk = self.buf[..pos].to_owned();
+                    self.emit_text(&chunk, &mut out);
+                }
+                let after = pos + tag.len();
+                self.buf.drain(..after);
+
+                // Close any open tool call when leaving ToolJson.
+                if self.state == Inkling2ParseState::ToolJson {
+                    if let Some(tc) = self.emit_tool_json() {
+                        out.push(StreamDelta::ToolCall(tc));
+                    }
+                }
+
+                match tag {
+                    "<|message_model|>" | "<|end_message|>" | "<|content_model_end_sampling|>" => {
+                        self.state = Inkling2ParseState::Header;
+                    }
+                    "<|content_thinking|>" => {
+                        self.state = Inkling2ParseState::Thinking;
+                    }
+                    "<|content_text|>" | "<|content_invoke_tool_text|>" | "<|content_tool_error|>" => {
+                        self.state = Inkling2ParseState::Content;
+                    }
+                    "<|content_invoke_tool_json|>" => {
+                        self.tool_buf.clear();
+                        self.state = Inkling2ParseState::ToolJson;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // No complete tag in buffer: emit safe prefix, holding potential partial tag suffix.
+            let hold = if eof { 0 } else { partial_tag_suffix(&self.buf, INKLING2_TAGS) };
+            let emit_len = self.buf.len().saturating_sub(hold);
+            if emit_len > 0 {
+                let chunk = self.buf[..emit_len].to_owned();
+                self.buf.drain(..emit_len);
+                self.emit_text(&chunk, &mut out);
+            }
+            break;
+        }
+        out
+    }
+
+    fn emit_text(&mut self, text: &str, out: &mut Vec<StreamDelta>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            Inkling2ParseState::Header => {} // optional function-name header metadata, never emitted
+            Inkling2ParseState::Thinking => out.push(StreamDelta::Reasoning(text.to_owned())),
+            Inkling2ParseState::Content => out.push(StreamDelta::Content(text.to_owned())),
+            Inkling2ParseState::ToolJson => self.tool_buf.push_str(text),
+        }
+    }
+
+    fn emit_tool_json(&mut self) -> Option<ParsedToolCall> {
+        let raw = self.tool_buf.trim().to_owned();
+        self.tool_buf.clear();
+        if raw.is_empty() {
+            return None;
+        }
+        let Ok(v) = parse_json(raw.as_bytes()) else {
+            return None;
+        };
+        let name = v.get_str("name")?.to_owned();
+        let args_json = match v
+            .get("args")
+            .or_else(|| v.get("arguments"))
+            .or_else(|| v.get("parameters"))
+        {
+            Some(JsonVal::Str(s)) => s.clone(),
+            Some(other) => other.to_json_compact(),
+            None => "{}".to_owned(),
+        };
+        let index = self.call_count;
+        self.call_count += 1;
+        Some(ParsedToolCall {
+            index,
+            id: format!("{}_{}", self.call_prefix, index),
+            name,
+            arguments_json: args_json,
+        })
+    }
+}
+
 /// Length in bytes of the longest trailing suffix of `buf` that is a strict prefix of any tag in `tags`.
 fn partial_tag_suffix(buf: &str, tags: &[&str]) -> usize {
     let mut max_hold = 0usize;
@@ -1074,5 +1396,81 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");
         assert_eq!(calls[0].arguments_json, r#"{"path":"Cargo.toml","offset":10}"#);
+    }
+
+    #[test]
+    fn inkling2_template_and_stream_parser_round_trip() {
+        let tools = sample_tools();
+        let msgs = vec![
+            RichChatMessage {
+                role: "system".into(),
+                content: "You are Pi.".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".into(),
+                content: "Read Cargo.toml".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: Some("Need to inspect Cargo.toml.".into()),
+                tool_calls: vec![ToolCallMsg {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    args_kv: vec![
+                        ("path".into(), "Cargo.toml".into()),
+                        ("offset".into(), "1".into()),
+                    ],
+                }],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "tool".into(),
+                content: "[workspace]".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c1".into()),
+            },
+        ];
+
+        let prompt = format_inkling2_messages(&msgs, &tools, true, Some("high"));
+        assert!(prompt.starts_with("<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a file\",\"name\":\"read\""));
+        assert!(prompt.contains("<|message_system|><|content_text|>You are Pi.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Read Cargo.toml<|end_message|>"));
+        assert!(prompt.contains("<|message_model|><|content_thinking|>Need to inspect Cargo.toml.<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"offset\":1,\"path\":\"Cargo.toml\"}}<|end_message|><|content_model_end_sampling|>"));
+        assert!(prompt.ends_with("<|message_tool|>read<|content_text|>[workspace]<|end_message|>"));
+
+        let mut parser = Inkling2StreamParser::new("call_ink");
+        let stream = "<|message_model|><|content_thinking|>Checking now.<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"Cargo.toml\",\"offset\":5}}<|end_message|><|message_model|><|content_text|>Done!<|end_message|><|content_model_end_sampling|>";
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ch in stream.chars() {
+            let mut b = [0u8; 4];
+            for ev in parser.push(ch.encode_utf8(&mut b)) {
+                match ev {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => calls.push(tc),
+                }
+            }
+        }
+        for ev in parser.finish() {
+            match ev {
+                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                StreamDelta::Content(s) => content.push_str(&s),
+                StreamDelta::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert_eq!(reasoning, "Checking now.");
+        assert_eq!(content, "Done!");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments_json, r#"{"path":"Cargo.toml","offset":5}"#);
     }
 }
