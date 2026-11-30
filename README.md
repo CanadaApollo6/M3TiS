@@ -5,7 +5,7 @@ M3TiS is a zero-dependency Rust, C++, and CUDA inference engine for large sparse
 On a single NVIDIA RTX 3090 (24 GiB VRAM), Intel i5-13600K, 64 GiB DDR5, and a Samsung 990 PRO NVMe drive, M3TiS runs two sparse MoE model families:
 
 - **GLM-5.3-Flash** (320B total parameters, 18B active, EXL3 MCG 3-bit and 2-bit routed experts with DFlash2): 73.8 tok/s on Rust code generation, 51.1 tok/s on prose, 679.9 tok/s cold prefill at 128K context, and 0.21 s time to first token from an NVMe prefix cache.
-- **Qwen3.5-MoE and Ornith-1.5** (EXL3 `mul1` routed experts with DFlash v1 and DFlash2): `Ornith-1.5-35B-A3B` runs at 239.4 tok/s on Rust code and up to 256.6 tok/s with 2,840 tok/s prefill in multi-turn Pi tool-calling sessions. `Ornith-1.5-122B` runs at 58.5 tok/s on Rust code and 34.4 to 43.8 tok/s in multi-turn Pi sessions at 7.4K to 9.9K context with zero NVMe misses during decode.
+- **Qwen3.5-MoE and Ornith-1.5** (EXL3 `mul1` routed experts with DFlash v1 and DFlash2): `Ornith-1.5-35B-A3B` runs at 239.4 tok/s on Rust code and up to 256.6 tok/s with 2,825 to 2,840 tok/s prefill in multi-turn Pi sessions. `Ornith-1.5-122B` runs at **1,158.3 tok/s** cold 8K prefill, **92.7 to 106.7 tok/s** warm Rust decode under `--preset warp` (`54.2 to 58.5 tok/s` under `--preset exact`), and **1,015.4 tok/s** prefill with **42.0 to 50.4 tok/s** decode in live 7.5K to 10.3K Pi tool-calling sessions with zero NVMe misses.
 
 ![M3TiS RTX 3090 Benchmarks](docs/assets/benchmarks.png)
 
@@ -28,16 +28,18 @@ Measured with `glm53_v2_3b2b.m3tis` (81.51 GiB, 30% 3-bit hot experts and 70% 2-
 
 ### Qwen3.5-MoE and Ornith-1.5 (`qwen3_5_moe`)
 
-Measured with `Ornith-1.5-35B-A3B` (3.0 bpw EXL3 `mul1`, 11.25 GiB `experts.m3tis`, 100% VRAM-resident with 5.2 to 5.7 GiB VRAM left, paired with `Ornith-1.5-35B-A3B-DFlash`) and `Ornith-1.5-122B` (3.0 bpw EXL3 `mul1`, 40.50 GiB `experts.m3tis`, 4,138 to 4,190 Tier-1 VRAM slots plus 9,102 Tier-2 pinned RAM slots, paired with `Ornith-1.5-122B-DFlash2`). All runs use lossless greedy verification with zero NVMe misses during decode.
+Measured with `Ornith-1.5-35B-A3B` (3.0 bpw EXL3 `mul1`, 11.25 GiB `experts.m3tis`, 100% VRAM-resident with 5.1 to 5.7 GiB VRAM left, paired with `Ornith-1.5-35B-A3B-DFlash`) and `Ornith-1.5-122B` (3.0 bpw EXL3 `mul1`, 40.50 GiB `experts.m3tis`, 3,998 to 4,190 Tier-1 VRAM slots plus 9,102 Tier-2 pinned RAM slots, paired with `Ornith-1.5-122B-DFlash2`). All runs use lossless greedy DFlash verification with zero NVMe misses during decode.
 
 | Model and workload | Configuration | Throughput | Verification |
 | --- | --- | --- | --- |
 | `Ornith-1.5-35B-A3B` Rust code (160 tokens) | Q4 dense, DFlash v1 (`max-drafts=7`) | **239.40 tok/s** (3.98 tok/round, 100% VRAM hit) | Bit-exact with 157.3 tok/s serial greedy baseline |
-| `Ornith-1.5-35B-A3B` 10K context (10,028 prompt tokens) | Q4 dense, DFlash v1, `chunk-rows=512` | **2,683.1 tok/s** prefill, **136.06 tok/s** decode | 100% VRAM hit, 0 NVMe misses |
+| `Ornith-1.5-35B-A3B` 8K to 10K context prefill | Q4 dense, `--prefill-batch 4096`, TC FlashAttn-2 GQA | **2,824.7 tok/s** (8K) / **2,683.1 tok/s** (10K), **136.06 tok/s** decode | 100% VRAM hit, bit-exact greedy parity |
 | `Ornith-1.5-35B-A3B` live Pi session (7.4K to 7.7K ctx) | `m3tis serve ornith-1.5-35b` + Pi 1.6.0 | **2,840.3 tok/s** prefill (2.62 s), **153.3 to 256.6 tok/s** decode (179 ms cached TTFT) | Multi-turn `read` tool call and accurate crate summary |
-| `Ornith-1.5-122B` Rust code (160 tokens, warm) | Q4 dense, DFlash2 (`max-drafts=7`, `conf=0.85 to 0.90`) | **57.49 to 58.45 tok/s** (83.3% accept, 0 NVMe misses) | Bit-exact with 49.7 tok/s serial baseline |
-| `Ornith-1.5-122B` Rust code (160 tokens, cold) | Same, first turn after startup prewarm | **36.59 to 37.16 tok/s** (0 NVMe misses) | Zero NVMe decode misses via exclusive VRAM and RAM swap |
-| `Ornith-1.5-122B` live Pi session (7.4K to 9.9K ctx) | `m3tis serve ornith-1.5-122b` + Pi 1.6.0 | **331.2 tok/s** prefill (22.45 s), **34.4 to 43.8 tok/s** decode (0.95 to 1.52 s cached TTFT) | 6-turn autonomous tool calling across repo manifests, 0 NVMe misses |
+| `Ornith-1.5-122B` Rust `RingBuf<T>` (685 to 690 tok, warm) | `--preset warp` (`rb=0.05` to `0.12`, `strict_k=2`), DFlash2 | **92.68 to 106.73 tok/s** (6.12 to 6.16 tok/rd, 86.6% to 89.9% VRAM hit) | Generated `RingBuf<T>` compiles and passes 2/2 `rustc --test` cases |
+| `Ornith-1.5-122B` Rust `RingBuf<T>` (634 to 671 tok, cold) | `--preset warp` (`rb=0.05` to `0.12`, `strict_k=2`), DFlash2 | **73.42 to 84.32 tok/s** (0 NVMe misses) | Same compiled `rustc --test` verification |
+| `Ornith-1.5-122B` Rust `RingBuf<T>` (690 tok, exact) | `--preset exact`, DFlash2 (`conf=0.85`) | **54.23 to 58.45 tok/s** warm / **44.42 tok/s** cold (92.9% acc) | Exact routing, passes 2/2 `rustc --test` cases, 0 NVMe misses |
+| `Ornith-1.5-122B` 8K context prefill + prose decode | `--prefill-batch 8192`, TC FlashAttn-2 GQA, `--preset warp` | **1,158.3 tok/s** cold prefill (6.93 s), **41.2 cold / 52.8 tok/s** warm decode (110 ms cached TTFT) | 90.4% warm VRAM hit, bit-exact macro prefill parity, 0 NVMe misses |
+| `Ornith-1.5-122B` live Pi session (7.5K to 10.3K ctx) | `m3tis serve ornith-1.5-122b` (`warp`) + Pi 1.6.0 | **1,015.4 tok/s** cold prefill (7.38 s), **50.38 tok/s** Turn 1 (6.28 tok/rd), **42.04 tok/s** Turn 2 at 10.3K ctx | Multi-turn `read` + `bash` (`cargo test`), 0 NVMe misses |
 
 ## Architecture
 
@@ -59,9 +61,10 @@ M3TiS uses zero third-party Rust crates. The workspace contains six crates and n
 - **Exclusive 3-tier split-slab caching and zero-NVMe VRAM and RAM swap.** VRAM and pinned host RAM hold distinct sets of routed experts with zero cross-tier duplication, split into separate 3-bit hot slabs and 2-bit cold slabs. When a model fits across VRAM and pinned RAM (such as `Ornith-1.5-122B`), frequency-dominant sampled-LFU promotes repeated experts by swapping victims back to RAM over PCIe while cold one-hit experts stream through a double-buffered staging ring without evicting hot VRAM slots.
 - **Split-Wave async MoE.** Resident VRAM experts and shared expert MLPs run on the compute stream while Tier-2 RAM promotions and Tier-3 NVMe misses transfer asynchronously on the copy stream, followed by a second wave over newly promoted or staged experts.
 - **On-GPU dense EXL3 dequant and Q4 packing.** Non-routed BF16 and EXL3 (`mul1` and MCG) weights dequantize and pack into affine Q4 (`gs=64`) on startup through reusable staging buffers. `embed_tokens` stays in host RAM (supporting BF16, FP16, and INT4/INT8 quantized embeddings).
-- **Compact 128K context and hybrid linear attention.** GLM-5.3-Flash combines per-token INT8 MLA KV caches with sparse top-2048 DSA indexers (1.77 GiB at 128K context). Qwen3.5-MoE pairs register-resident recurrent GatedDeltaNet layers with 4-row-tiled FlashDecoding GQA layers and lossless speculative state replay.
+- **Compact 128K context and hybrid linear attention.** GLM-5.3-Flash combines per-token INT8 MLA KV caches with sparse top-2048 DSA indexers (1.77 GiB at 128K context). Qwen3.5-MoE pairs register-resident recurrent GatedDeltaNet layers with `sm_86` BF16 Tensor Core FlashAttention-2 GQA prefill, 4-row-tiled FlashDecoding GQA decode, and lossless speculative state replay.
+- **Residency-biased tail routing (`--preset warp`).** Primary ranks `0..strict_k` stay strictly exact, while tail ranks apply a tiebreak bonus for VRAM-resident experts (multiplicative in softmax space for Qwen3.5-MoE, additive in sigmoid space for GLM-5.3) and renormalize final weights with true unbiased probabilities.
 - **Generalized DFlash v1 and DFlash2 speculative decoding.** Shared-head parallel block-diffusion drafters support per-layer causal sliding windows and bidirectional full attention, DFlash2 dynamic 2-tap grouped convolutions, and host-RAM bigram candidate selectors with lossless greedy verification.
-- **Layer-ahead streaming prefill and prefix caching.** Expert-major prefill batches tokens into Ampere `M=16` Tensor Core tiles (`chunk-rows=512`), streams experts from RAM or NVMe without evicting hot decode slots, and caches prompt snapshots (in RAM or `.m3tispfx` files on NVMe) for sub-second multi-turn TTFT.
+- **Layer-by-layer macro-batch prefill and prefix caching.** Expert-major prefill processes up to 8,192 tokens layer by layer so each layer's RAM or NVMe experts stream across PCIe once per macro-batch into Ampere `M=16` Tensor Core tiles without evicting hot decode slots, and caches prompt snapshots (in RAM or `.m3tispfx` files on NVMe) for sub-second multi-turn TTFT.
 
 ## Requirements
 
@@ -194,16 +197,16 @@ m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]
 m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]
 m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [options]
-m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30]
+m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--codebook auto|mcg|mul1] [--zipf <hits.bin>] [--hot-frac 0.30]
 ```
 
 Built-in presets for `forward-check` and `serve`:
 
 - `exact`: Bit-exact routing without residency bias or NVMe pruning.
-- `balanced`: Light residency bias and strict NVMe gating for top experts.
+- `balanced`: Light residency bias (`strict_k=3`) and strict NVMe gating for top experts.
 - `turbo`: Higher NVMe mass pruning with moderate draft depth.
 - `ludicrous`: Aggressive NVMe mass pruning.
-- `warp`: Exclusive VRAM and RAM prewarming, confidence-gated NVMe pruning (`--nvme-prune-prob 0.65`), and 7-token DFlash2 drafting (used for the 51 to 74 tok/s benchmarks above).
+- `warp`: Exclusive VRAM and RAM prewarming, residency-biased tail routing (`strict_k=2`), confidence-gated NVMe pruning (`--nvme-prune-prob 0.65`), and 7-token DFlash2 drafting (51 to 74 tok/s on GLM-5.3-Flash; 93 to 107 tok/s on `Ornith-1.5-122B`).
 
 ## Limitations
 
