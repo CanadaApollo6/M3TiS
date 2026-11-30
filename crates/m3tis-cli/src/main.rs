@@ -16,7 +16,7 @@ mod server;
 
 use m3tis_cache::scales::Exl3ScaleBank;
 use m3tis_cache::{EvictionPolicy, TieredExpertPool};
-use m3tis_cuda::exl3::{Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
+use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -768,6 +768,7 @@ fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         inter,
         swiglu_limit: 10.0,
         act_mode: 0,
+        codebook: Codebook::Mcg,
     };
 
     // 1. REAL GLM-5.3 PARITY CHECK (rows = 1, all 8 real 3.0bpw Layer-3 experts combined!)

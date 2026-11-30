@@ -1,6 +1,6 @@
-//! Clean-room Rust host driver for M3TiS `sm_86` EXL3 MCG Grouped MoE kernels.
-//! Supports arbitrary per-expert mixed bitwidth (2b/3b/4b..8b in a single launch),
-//! Ampere register-pipelined tile-ahead loads, FWHT128 rotations, and GLM-5.3 clamped SwiGLU.
+//! Clean-room Rust host driver for M3TiS `sm_86` EXL3 (MCG & MUL1) Grouped MoE & Dequant kernels.
+//! Supports arbitrary per-expert mixed bitwidth (1b..8b in a single launch),
+//! Ampere register-pipelined tile-ahead loads, FWHT128 rotations, SwiGLU, and chunked GPU EXL3->BF16 dequant.
 
 use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, DeviceBuf, Event, PinnedHostBuf, Result, Stream};
 use std::ffi::c_void;
@@ -15,6 +15,12 @@ pub enum InputDType {
     F32 = 2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codebook {
+    Mcg = 1,
+    Mul1 = 2,
+}
+
 /// Device-resident view of one layer's (or FSR VRAM slab's) EXL3 experts.
 #[derive(Debug, Clone, Copy)]
 pub struct Exl3ExpertsView {
@@ -22,7 +28,7 @@ pub struct Exl3ExpertsView {
     pub gt_ptrs: CuDevicePtr,
     pub ut_ptrs: CuDevicePtr,
     pub dt_ptrs: CuDevicePtr,
-    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 6=3b, 8=4b).
+    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 6=3b, 8=4b, 10=5b, ...).
     pub k2_g: CuDevicePtr,
     pub k2_u: CuDevicePtr,
     pub k2_d: CuDevicePtr,
@@ -41,6 +47,8 @@ pub struct Exl3ExpertsView {
     pub swiglu_limit: f32,
     /// `0` = bf16-rounded GLM SwiGLU, `1` = fp32 SwiGLU.
     pub act_mode: i32,
+    /// Procedural EXL3 codebook (`Mcg` for GLM-5.3, `Mul1` for Qwen3.5-MoE / Ornith-1.5).
+    pub codebook: Codebook,
 }
 
 /// Reusable GPU scratch buffers for `Exl3MoeKernels::run_moe`.
@@ -171,15 +179,23 @@ pub struct Exl3MoeKernels {
     _module: CudaModule,
     group: CudaFunction,
     rot_in: CudaFunction,
-    grouped_ahead_m1: CudaFunction,
-    grouped_ahead_m8: CudaFunction,
-    grouped_ahead: CudaFunction,
-    grouped_plain: CudaFunction,
+    grouped_mcg_ahead_m1: CudaFunction,
+    grouped_mcg_ahead_m8: CudaFunction,
+    grouped_mcg_ahead: CudaFunction,
+    grouped_mcg_plain: CudaFunction,
+    grouped_mul1_ahead_m1: CudaFunction,
+    grouped_mul1_ahead_m8: CudaFunction,
+    grouped_mul1_ahead: CudaFunction,
+    grouped_mul1_plain: CudaFunction,
     gateup_epilogue: CudaFunction,
     down_combine: CudaFunction,
     pf_rot_in: CudaFunction,
-    pf_gemm: CudaFunction,
+    pf_gemm_mcg: CudaFunction,
+    pf_gemm_mul1: CudaFunction,
     pf_down_scatter: CudaFunction,
+    dequant_tiles_chunk: CudaFunction,
+    dequant_fwht_n: CudaFunction,
+    dequant_fwht_k_transpose_bf16: CudaFunction,
 }
 
 impl Exl3MoeKernels {
@@ -188,17 +204,132 @@ impl Exl3MoeKernels {
         Ok(Self {
             group: module.function("m3tis_exl3_group")?,
             rot_in: module.function("m3tis_exl3_rot_in")?,
-            grouped_ahead_m1: module.function("m3tis_exl3_grouped_mcg_ahead_m1")?,
-            grouped_ahead_m8: module.function("m3tis_exl3_grouped_mcg_ahead_m8")?,
-            grouped_ahead: module.function("m3tis_exl3_grouped_mcg_ahead")?,
-            grouped_plain: module.function("m3tis_exl3_grouped_mcg_plain")?,
+            grouped_mcg_ahead_m1: module.function("m3tis_exl3_grouped_mcg_ahead_m1")?,
+            grouped_mcg_ahead_m8: module.function("m3tis_exl3_grouped_mcg_ahead_m8")?,
+            grouped_mcg_ahead: module.function("m3tis_exl3_grouped_mcg_ahead")?,
+            grouped_mcg_plain: module.function("m3tis_exl3_grouped_mcg_plain")?,
+            grouped_mul1_ahead_m1: module.function("m3tis_exl3_grouped_mul1_ahead_m1")?,
+            grouped_mul1_ahead_m8: module.function("m3tis_exl3_grouped_mul1_ahead_m8")?,
+            grouped_mul1_ahead: module.function("m3tis_exl3_grouped_mul1_ahead")?,
+            grouped_mul1_plain: module.function("m3tis_exl3_grouped_mul1_plain")?,
             gateup_epilogue: module.function("m3tis_exl3_gateup_epilogue")?,
             down_combine: module.function("m3tis_exl3_down_combine")?,
             pf_rot_in: module.function("m3tis_exl3_pf_rot_in")?,
-            pf_gemm: module.function("m3tis_exl3_pf_gemm")?,
+            pf_gemm_mcg: module.function("m3tis_exl3_pf_gemm")?,
+            pf_gemm_mul1: module.function("m3tis_exl3_pf_gemm_mul1")?,
             pf_down_scatter: module.function("m3tis_exl3_pf_down_scatter")?,
+            dequant_tiles_chunk: module.function("m3tis_exl3_dequant_tiles_chunk")?,
+            dequant_fwht_n: module.function("m3tis_exl3_dequant_fwht_n")?,
+            dequant_fwht_k_transpose_bf16: module.function("m3tis_exl3_dequant_fwht_k_transpose_bf16")?,
             _module: module,
         })
+    }
+
+    /// Chunked on-GPU EXL3 -> row-major BF16 `[n_chunk, k_dim]` weight reconstruction.
+    ///
+    /// Reconstructs `W_out[dn, k] = bf16(suh[k] * (H_K * W_q[:, n0..n0+n_chunk] * H_N)[k, dn] * svh[n0 + dn])`.
+    /// Requires `k_dim % 128 == 0`, `n_dim % 128 == 0`, `n0 % 128 == 0`, `n_chunk % 128 == 0`, `n0 + n_chunk <= n_dim`.
+    /// `tmp_f32_ptr` must hold at least `k_dim * n_chunk * 4` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_to_bf16_chunk(
+        &self,
+        stream: &Stream,
+        trellis_ptr: CuDevicePtr,
+        suh_ptr: CuDevicePtr,
+        svh_ptr: CuDevicePtr,
+        tmp_f32_ptr: CuDevicePtr,
+        out_bf16_ptr: CuDevicePtr,
+        k_dim: usize,
+        n_dim: usize,
+        n0: usize,
+        n_chunk: usize,
+        k2: usize,
+        codebook: Codebook,
+    ) -> Result<()> {
+        assert_eq!(k_dim % 128, 0);
+        assert_eq!(n_dim % 128, 0);
+        assert_eq!(n0 % 128, 0);
+        assert_eq!(n_chunk % 128, 0);
+        assert!(n_chunk > 0 && n0 + n_chunk <= n_dim);
+        assert!(matches!(k2, 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16));
+
+        // Stage 1: Decode 16x16 trellis tiles into fp32 tmp[k_dim, n_chunk]
+        {
+            let mut tr = trellis_ptr;
+            let mut tmp = tmp_f32_ptr;
+            let mut nt_tot = (n_dim / 16) as i32;
+            let mut nt_start = (n0 / 16) as i32;
+            let mut nc = n_chunk as i32;
+            let mut k2_i = k2 as i32;
+            let mut cb_i = codebook as i32;
+            let mut args: [*mut c_void; 7] = [
+                &mut tr as *mut _ as *mut c_void,
+                &mut tmp as *mut _ as *mut c_void,
+                &mut nt_tot as *mut _ as *mut c_void,
+                &mut nt_start as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+                &mut k2_i as *mut _ as *mut c_void,
+                &mut cb_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.dequant_tiles_chunk.launch(
+                    ((n_chunk / 16) as u32, (k_dim / 16) as u32, 1),
+                    (32, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+
+        // Stage 2: In-place FWHT128 along N + multiply by svh[n0..n0+n_chunk]
+        {
+            let mut tmp = tmp_f32_ptr;
+            let mut svh = svh_ptr;
+            let mut n0_i = n0 as i32;
+            let mut nc = n_chunk as i32;
+            let mut args: [*mut c_void; 4] = [
+                &mut tmp as *mut _ as *mut c_void,
+                &mut svh as *mut _ as *mut c_void,
+                &mut n0_i as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.dequant_fwht_n.launch(
+                    (k_dim as u32, (n_chunk / 128) as u32, 1),
+                    (32, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+
+        // Stage 3: FWHT128 along K + multiply by suh + transpose -> row-major BF16 [n_chunk, k_dim]
+        {
+            let mut tmp = tmp_f32_ptr;
+            let mut suh = suh_ptr;
+            let mut out = out_bf16_ptr;
+            let mut k_i = k_dim as i32;
+            let mut nc = n_chunk as i32;
+            let mut args: [*mut c_void; 5] = [
+                &mut tmp as *mut _ as *mut c_void,
+                &mut suh as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut k_i as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.dequant_fwht_k_transpose_bf16.launch(
+                    ((n_chunk / 32) as u32, (k_dim / 128) as u32, 1),
+                    (32, 4, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Choose split-K factor so `(k / 16) % (sk * 4) == 0` while keeping strong SM occupancy on RTX 3090 (82 SMs).
@@ -346,14 +477,29 @@ impl Exl3MoeKernels {
             }
         }
 
-        let (grouped_fn, cols_per_blk) = if !use_ahead {
-            (&self.grouped_plain, 128usize)
-        } else if rows == 1 {
-            (&self.grouped_ahead_m1, 64usize)
-        } else if rows <= 8 {
-            (&self.grouped_ahead_m8, 64usize)
-        } else {
-            (&self.grouped_ahead, 128usize)
+        let (grouped_fn, cols_per_blk) = match v.codebook {
+            Codebook::Mcg => {
+                if !use_ahead {
+                    (&self.grouped_mcg_plain, 128usize)
+                } else if rows == 1 {
+                    (&self.grouped_mcg_ahead_m1, 64usize)
+                } else if rows <= 8 {
+                    (&self.grouped_mcg_ahead_m8, 64usize)
+                } else {
+                    (&self.grouped_mcg_ahead, 128usize)
+                }
+            }
+            Codebook::Mul1 => {
+                if !use_ahead {
+                    (&self.grouped_mul1_plain, 128usize)
+                } else if rows == 1 {
+                    (&self.grouped_mul1_ahead_m1, 64usize)
+                } else if rows <= 8 {
+                    (&self.grouped_mul1_ahead_m8, 64usize)
+                } else {
+                    (&self.grouped_mul1_ahead, 128usize)
+                }
+            }
         };
 
         // 3. Grouped EXL3 MCG GEMM for Gate + Up (mats = 2)
@@ -629,7 +775,12 @@ impl Exl3MoeKernels {
             }
         }
 
-        // 2. Flat-tile EXL3 MCG Tensor Core GEMM for Gate + Up (mats = 2, sk = 1)
+        let pf_gemm_fn = match v.codebook {
+            Codebook::Mcg => &self.pf_gemm_mcg,
+            Codebook::Mul1 => &self.pf_gemm_mul1,
+        };
+
+        // 2. Flat-tile EXL3 Tensor Core GEMM for Gate + Up (mats = 2, sk = 1)
         {
             let mut x0 = sc.xg.ptr();
             let mut x1 = sc.xu.ptr();
@@ -660,7 +811,7 @@ impl Exl3MoeKernels {
                 &mut p_i as *mut _ as *mut c_void,
             ];
             unsafe {
-                self.pf_gemm.launch(
+                pf_gemm_fn.launch(
                     (n_tiles as u32, (v.inter / 128) as u32, 2),
                     (128, 1, 1),
                     0,
@@ -740,7 +891,7 @@ impl Exl3MoeKernels {
                 &mut p_i as *mut _ as *mut c_void,
             ];
             unsafe {
-                self.pf_gemm.launch(
+                pf_gemm_fn.launch(
                     (n_tiles as u32, (v.dims / 128) as u32, 1),
                     (128, 1, 1),
                     0,
@@ -785,7 +936,10 @@ impl Exl3MoeKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
+    use m3tis_format::exl3_ref::{
+        Exl3Codebook, f32_to_bf16, reference_exl3_expert_mlp, reference_exl3_expert_mlp_cb,
+        reference_exl3_matvec_cb,
+    };
 
     fn make_f16_one() -> u16 {
         0x3C00 // 1.0 in IEEE fp16
@@ -935,6 +1089,7 @@ mod tests {
             inter,
             swiglu_limit: 10.0,
             act_mode: 0,
+            codebook: Codebook::Mcg,
         };
 
         kernels
@@ -1092,5 +1247,352 @@ mod tests {
         println!("[RTX 3090 EXL3 5B Prefill Wave vs AHEAD] max_abs={pf_max_abs:.6} cos_sim={pf_cos:.8}");
         assert!(pf_cos > 0.999999, "prefill wave cos_sim too low: {pf_cos}");
         assert!(pf_max_abs < 1e-3, "prefill wave max_abs too high: {pf_max_abs}");
+    }
+
+    #[test]
+    fn gpu_exl3_mul1_mixed_2b_3b_4b_5b_matches_cpu_reference() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let kernels = Exl3MoeKernels::load(&ctx).expect("load exl3_moe.cubin");
+
+        let dims = 256usize;
+        let inter = 256usize;
+        let rows = 2usize;
+        let slots = 4usize;
+        let n_experts = 4usize;
+        let k2s = [4usize, 6usize, 8usize, 10usize]; // 2b, 3b, 4b, 5b in ONE MUL1 launch!
+
+        let mut gt_host = Vec::new();
+        let mut ut_host = Vec::new();
+        let mut dt_host = Vec::new();
+        let mut gt_dev = Vec::new();
+        let mut ut_dev = Vec::new();
+        let mut dt_dev = Vec::new();
+        for e in 0..n_experts {
+            let g = gen_trellis(500 + e as u64 * 19, dims / 16, inter / 16, k2s[e]);
+            let u = gen_trellis(600 + e as u64 * 29, dims / 16, inter / 16, k2s[e]);
+            let d = gen_trellis(700 + e as u64 * 37, inter / 16, dims / 16, k2s[e]);
+            let dg = ctx.alloc_device(g.len()).unwrap();
+            let du = ctx.alloc_device(u.len()).unwrap();
+            let dd = ctx.alloc_device(d.len()).unwrap();
+            unsafe {
+                stream.htod_async(dg.ptr(), g.as_ptr(), g.len()).unwrap();
+                stream.htod_async(du.ptr(), u.as_ptr(), u.len()).unwrap();
+                stream.htod_async(dd.ptr(), d.as_ptr(), d.len()).unwrap();
+            }
+            gt_host.push(g);
+            ut_host.push(u);
+            dt_host.push(d);
+            gt_dev.push(dg);
+            ut_dev.push(du);
+            dt_dev.push(dd);
+        }
+
+        let gt_ptrs_h: Vec<u64> = gt_dev.iter().map(|b| b.ptr()).collect();
+        let ut_ptrs_h: Vec<u64> = ut_dev.iter().map(|b| b.ptr()).collect();
+        let dt_ptrs_h: Vec<u64> = dt_dev.iter().map(|b| b.ptr()).collect();
+        let k2_i32: Vec<i32> = k2s.iter().map(|&x| x as i32).collect();
+
+        let d_gt_ptrs = ctx.alloc_device(n_experts * 8).unwrap();
+        let d_ut_ptrs = ctx.alloc_device(n_experts * 8).unwrap();
+        let d_dt_ptrs = ctx.alloc_device(n_experts * 8).unwrap();
+        let d_k2 = ctx.alloc_device(n_experts * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_gt_ptrs.ptr(), gt_ptrs_h.as_ptr() as *const u8, n_experts * 8).unwrap();
+            stream.htod_async(d_ut_ptrs.ptr(), ut_ptrs_h.as_ptr() as *const u8, n_experts * 8).unwrap();
+            stream.htod_async(d_dt_ptrs.ptr(), dt_ptrs_h.as_ptr() as *const u8, n_experts * 8).unwrap();
+            stream.htod_async(d_k2.ptr(), k2_i32.as_ptr() as *const u8, n_experts * 4).unwrap();
+        }
+
+        let suh_g_h: Vec<u16> = (0..n_experts * dims).map(make_f16_scale).collect();
+        let suh_u_h: Vec<u16> = (0..n_experts * dims).map(|i| make_f16_scale(i + 1)).collect();
+        let svh_g_h: Vec<u16> = (0..n_experts * inter).map(|_| make_f16_one()).collect();
+        let svh_u_h: Vec<u16> = (0..n_experts * inter).map(|_| make_f16_one()).collect();
+        let suh_d_h: Vec<u16> = (0..n_experts * inter).map(make_f16_scale).collect();
+        let svh_d_h: Vec<u16> = (0..n_experts * dims).map(|_| make_f16_one()).collect();
+
+        let upload_u16 = |v: &[u16]| -> DeviceBuf {
+            let b = ctx.alloc_device(v.len() * 2).unwrap();
+            unsafe {
+                stream.htod_async(b.ptr(), v.as_ptr() as *const u8, v.len() * 2).unwrap();
+            }
+            b
+        };
+        let d_suh_g = upload_u16(&suh_g_h);
+        let d_suh_u = upload_u16(&suh_u_h);
+        let d_svh_g = upload_u16(&svh_g_h);
+        let d_svh_u = upload_u16(&svh_u_h);
+        let d_suh_d = upload_u16(&suh_d_h);
+        let d_svh_d = upload_u16(&svh_d_h);
+
+        let mut x_f32 = vec![0.0f32; rows * dims];
+        let mut x_bf16 = vec![0u16; rows * dims];
+        for i in 0..rows * dims {
+            let val = (((i * 29 + 7) % 200) as f32 - 100.0) * 0.01;
+            let b16 = f32_to_bf16(val);
+            x_bf16[i] = b16;
+            x_f32[i] = f32::from_bits((b16 as u32) << 16);
+        }
+        let d_x = upload_u16(&x_bf16);
+
+        let picks_h: [i32; 8] = [0, 1, 2, 3, 3, 2, 1, 0];
+        let wts_h: [f32; 8] = [0.25, 0.35, 0.2, 0.2, 0.4, 0.3, 0.2, 0.1];
+        let d_picks = ctx.alloc_device(8 * 4).unwrap();
+        let d_wts = ctx.alloc_device(8 * 4).unwrap();
+        let d_out_ahead = ctx.alloc_device(rows * dims * 4).unwrap();
+        let d_out_plain = ctx.alloc_device(rows * dims * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_picks.ptr(), picks_h.as_ptr() as *const u8, 8 * 4).unwrap();
+            stream.htod_async(d_wts.ptr(), wts_h.as_ptr() as *const u8, 8 * 4).unwrap();
+        }
+
+        let sc = Exl3MoeScratch::alloc(&ctx, rows, slots, dims, inter, 4).unwrap();
+        stream.memset_d32_async(sc.slot_y.ptr(), 0, rows * slots * dims).unwrap();
+
+        let view = Exl3ExpertsView {
+            gt_ptrs: d_gt_ptrs.ptr(),
+            ut_ptrs: d_ut_ptrs.ptr(),
+            dt_ptrs: d_dt_ptrs.ptr(),
+            k2_g: d_k2.ptr(),
+            k2_u: d_k2.ptr(),
+            k2_d: d_k2.ptr(),
+            suh_g: d_suh_g.ptr(),
+            suh_u: d_suh_u.ptr(),
+            svh_g: d_svh_g.ptr(),
+            svh_u: d_svh_u.ptr(),
+            suh_d: d_suh_d.ptr(),
+            svh_d: d_svh_d.ptr(),
+            experts: n_experts,
+            dims,
+            inter,
+            swiglu_limit: 0.0,
+            act_mode: 0,
+            codebook: Codebook::Mul1,
+        };
+
+        kernels
+            .run_moe(&stream, &view, &sc, d_x.ptr(), dims, InputDType::Bf16, d_picks.ptr(), d_wts.ptr(), d_out_ahead.ptr(), rows, slots, true)
+            .unwrap();
+        kernels
+            .run_moe(&stream, &view, &sc, d_x.ptr(), dims, InputDType::Bf16, d_picks.ptr(), d_wts.ptr(), d_out_plain.ptr(), rows, slots, false)
+            .unwrap();
+
+        let mut out_ahead = vec![0.0f32; rows * dims];
+        let mut out_plain = vec![0.0f32; rows * dims];
+        unsafe {
+            stream.dtoh_async(out_ahead.as_mut_ptr() as *mut u8, d_out_ahead.ptr(), rows * dims * 4).unwrap();
+            stream.dtoh_async(out_plain.as_mut_ptr() as *mut u8, d_out_plain.ptr(), rows * dims * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        for i in 0..rows * dims {
+            assert_eq!(out_ahead[i].to_bits(), out_plain[i].to_bits(), "MUL1 AHEAD != PLAIN at {i}");
+        }
+
+        let mut err_sq = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut n_gpu = 0.0f64;
+        let mut n_ref = 0.0f64;
+        for r in 0..rows {
+            let mut ref_row = vec![0.0f32; dims];
+            for s in 0..slots {
+                let e = picks_h[r * slots + s] as usize;
+                let w = wts_h[r * slots + s];
+                let y = reference_exl3_expert_mlp_cb(
+                    &x_f32[r * dims..(r + 1) * dims],
+                    &gt_host[e],
+                    &ut_host[e],
+                    &dt_host[e],
+                    k2s[e],
+                    k2s[e],
+                    k2s[e],
+                    &suh_g_h[e * dims..(e + 1) * dims],
+                    &suh_u_h[e * dims..(e + 1) * dims],
+                    &svh_g_h[e * inter..(e + 1) * inter],
+                    &svh_u_h[e * inter..(e + 1) * inter],
+                    &suh_d_h[e * inter..(e + 1) * inter],
+                    &svh_d_h[e * dims..(e + 1) * dims],
+                    dims,
+                    inter,
+                    0.0,
+                    Exl3Codebook::Mul1,
+                );
+                for j in 0..dims {
+                    ref_row[j] += w * y[j];
+                }
+            }
+            for j in 0..dims {
+                let g = out_ahead[r * dims + j] as f64;
+                let rf = ref_row[j] as f64;
+                let diff = g - rf;
+                err_sq += diff * diff;
+                dot += g * rf;
+                n_gpu += g * g;
+                n_ref += rf * rf;
+            }
+        }
+        let rel_l2 = (err_sq / n_ref.max(1e-30)).sqrt();
+        let cos = dot / (n_gpu.sqrt() * n_ref.sqrt());
+        println!("[RTX 3090 EXL3 MUL1 2b+3b+4b+5b parity] rel_L2={rel_l2:.6} cos_sim={cos:.8}");
+        assert!(cos > 0.99995, "MUL1 cos_sim too low: {cos}");
+        assert!(rel_l2 < 0.005, "MUL1 rel_L2 too high: {rel_l2}");
+
+        // Also check MUL1 prefill wave matches AHEAD
+        let mut pf_sc = Exl3PrefillScratch::alloc(&ctx, 64, 32, dims, inter).unwrap();
+        let d_out_pf = ctx.alloc_device(rows * dims * 4).unwrap();
+        stream.memset_d32_async(d_out_pf.ptr(), 0, rows * dims).unwrap();
+        let mut p_row = Vec::new();
+        let mut p_slot = Vec::new();
+        let mut p_wt = Vec::new();
+        let mut t_slot = Vec::new();
+        let mut t_off = Vec::new();
+        let mut t_cnt = Vec::new();
+        for e in 0..n_experts {
+            let start = p_row.len();
+            for r in 0..rows {
+                for s in 0..slots {
+                    if picks_h[r * slots + s] as usize == e {
+                        p_row.push(r as i32);
+                        p_slot.push(e as i32);
+                        p_wt.push(wts_h[r * slots + s]);
+                    }
+                }
+            }
+            let tot = p_row.len() - start;
+            t_slot.push(e as i32);
+            t_off.push(start as i32);
+            t_cnt.push(tot as i32);
+        }
+        kernels
+            .run_prefill_wave(
+                &stream,
+                &view,
+                &mut pf_sc,
+                0,
+                d_x.ptr(),
+                dims,
+                d_out_pf.ptr(),
+                &p_row,
+                &p_slot,
+                &p_wt,
+                &t_slot,
+                &t_off,
+                &t_cnt,
+            )
+            .unwrap();
+        let mut out_pf = vec![0.0f32; rows * dims];
+        unsafe {
+            stream.dtoh_async(out_pf.as_mut_ptr() as *mut u8, d_out_pf.ptr(), rows * dims * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut pf_dot = 0.0f64;
+        let mut pf_na = 0.0f64;
+        let mut pf_nb = 0.0f64;
+        for i in 0..rows * dims {
+            let a = out_ahead[i] as f64;
+            let b = out_pf[i] as f64;
+            pf_dot += a * b;
+            pf_na += a * a;
+            pf_nb += b * b;
+        }
+        let pf_cos = pf_dot / (pf_na.sqrt() * pf_nb.sqrt());
+        assert!(pf_cos > 0.999999, "MUL1 prefill wave cos_sim too low: {pf_cos}");
+    }
+
+    #[test]
+    fn gpu_exl3_dequant_to_bf16_matches_cpu_reference_mcg_and_mul1() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let kernels = Exl3MoeKernels::load(&ctx).expect("load exl3_moe.cubin");
+
+        let k_dim = 256usize;
+        let n_dim = 512usize;
+        let n_chunk = 256usize;
+        let d_tmp = ctx.alloc_device(k_dim * n_chunk * 4).unwrap();
+        let d_out = ctx.alloc_device(n_chunk * k_dim * 2).unwrap();
+
+        let suh_h: Vec<u16> = (0..k_dim).map(make_f16_scale).collect();
+        let svh_h: Vec<u16> = (0..n_dim).map(|i| make_f16_scale(i + 2)).collect();
+        let d_suh = ctx.alloc_device(k_dim * 2).unwrap();
+        let d_svh = ctx.alloc_device(n_dim * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_suh.ptr(), suh_h.as_ptr() as *const u8, k_dim * 2).unwrap();
+            stream.htod_async(d_svh.ptr(), svh_h.as_ptr() as *const u8, n_dim * 2).unwrap();
+        }
+        let x: Vec<f32> = (0..k_dim)
+            .map(|i| (((i * 41 + 13) % 200) as f32 - 100.0) * 0.01)
+            .collect();
+
+        for (cb_gpu, cb_ref) in [
+            (Codebook::Mcg, Exl3Codebook::Mcg),
+            (Codebook::Mul1, Exl3Codebook::Mul1),
+        ] {
+            for k2 in [4usize, 6, 8, 10, 12, 14, 16] {
+                let trellis = gen_trellis(900 + k2 as u64 * 101 + (cb_gpu as u64), k_dim / 16, n_dim / 16, k2);
+                let d_tr = ctx.alloc_device(trellis.len()).unwrap();
+                unsafe {
+                    stream.htod_async(d_tr.ptr(), trellis.as_ptr(), trellis.len()).unwrap();
+                }
+
+                let mut w_full_bf16 = vec![0u16; n_dim * k_dim];
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    kernels
+                        .dequant_to_bf16_chunk(
+                            &stream,
+                            d_tr.ptr(),
+                            d_suh.ptr(),
+                            d_svh.ptr(),
+                            d_tmp.ptr(),
+                            d_out.ptr(),
+                            k_dim,
+                            n_dim,
+                            n0,
+                            n_chunk,
+                            k2,
+                            cb_gpu,
+                        )
+                        .unwrap();
+                    unsafe {
+                        stream
+                            .dtoh_async(
+                                w_full_bf16[n0 * k_dim..(n0 + n_chunk) * k_dim].as_mut_ptr() as *mut u8,
+                                d_out.ptr(),
+                                n_chunk * k_dim * 2,
+                            )
+                            .unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    n0 += n_chunk;
+                }
+
+                // Compare y = x @ W_dequant^T against exact CPU FP64 EXL3 matvec reference
+                let y_ref = reference_exl3_matvec_cb(&x, &trellis, k2, &suh_h, &svh_h, k_dim, n_dim, cb_ref);
+                let mut err_sq = 0.0f64;
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for n in 0..n_dim {
+                    let mut acc = 0.0f64;
+                    for k in 0..k_dim {
+                        let w = f32::from_bits((w_full_bf16[n * k_dim + k] as u32) << 16) as f64;
+                        acc += (x[k] as f64) * w;
+                    }
+                    let rf = y_ref[n] as f64;
+                    let d = acc - rf;
+                    err_sq += d * d;
+                    dot += acc * rf;
+                    na += acc * acc;
+                    nb += rf * rf;
+                }
+                let rel_l2 = (err_sq / nb.max(1e-30)).sqrt();
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                assert!(
+                    cos > 0.99995 && rel_l2 < 0.005,
+                    "dequant cb={cb_gpu:?} k2={k2}: cos={cos:.8} rel_L2={rel_l2:.6}"
+                );
+            }
+        }
+        println!("[RTX 3090 EXL3 dequant_to_bf16] MCG + MUL1 across 2b..8b verified exact!");
     }
 }

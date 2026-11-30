@@ -18,7 +18,7 @@ use crate::prefix_disk::{fnv1a_u64, DiskPrefixPayload, DiskPrefixStore};
 use m3tis_cache::cpu_exl3::{CpuExl3Engine, CpuExl3ExpertJob, MAX_CPU_JOB_ROWS};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{EvictionPolicy, PF_WAVE_SLOTS, PoolStats, TieredExpertPool};
-use m3tis_cuda::exl3::{Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
+use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
 use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::{
@@ -4413,6 +4413,7 @@ impl Glm53Model {
                                 inter: self.cfg.moe_inter,
                                 swiglu_limit: self.cfg.swiglu_limit,
                                 act_mode: 0,
+                                codebook: Codebook::Mcg,
                             };
                             self.exl3.run_moe(
                                 &self.compute_stream,
@@ -4972,6 +4973,7 @@ impl Glm53Model {
                                 inter: self.cfg.moe_inter,
                                 swiglu_limit: self.cfg.swiglu_limit,
                                 act_mode: 0,
+                                codebook: Codebook::Mcg,
                             };
 
                             if use_split_wave {
@@ -5822,6 +5824,7 @@ impl Glm53Model {
             inter: self.cfg.moe_inter,
             swiglu_limit: self.cfg.swiglu_limit,
             act_mode: 0,
+            codebook: Codebook::Mcg,
         };
         let stage_view = Exl3ExpertsView {
             gt_ptrs: self.pool.pf_stage_ptr_table(0),
@@ -5841,6 +5844,7 @@ impl Glm53Model {
             inter: self.cfg.moe_inter,
             swiglu_limit: self.cfg.swiglu_limit,
             act_mode: 0,
+            codebook: Codebook::Mcg,
         };
 
         // 2. Run all 45 layers

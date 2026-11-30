@@ -1,7 +1,8 @@
-// Clean-room M3TiS sm_86 EXL3 (MCG codebook) Grouped MoE Kernels.
-// EXL3 trellis bit-packing & MCG codebook math follows ExLlamaV3 (MIT, Copyright (c) 2025 Turboderp).
+// Clean-room M3TiS sm_86 EXL3 (MCG + MUL1 codebooks) Grouped MoE & Dequant Kernels.
+// EXL3 trellis bit-packing & MCG/MUL1 codebook math follows ExLlamaV3 (MIT, Copyright (c) 2025 Turboderp).
 // Native Ampere sm_86 Tensor Core (mma.sync.aligned.m16n8k16 f16->f32) with per-expert mixed bitwidth
-// (2b/3b/4b..8b in a single launch), register-pipelined tile-ahead streaming loads, and fused FWHT128.
+// (1b..8b in a single launch), register-pipelined tile-ahead streaming loads, fused FWHT128, and
+// chunked GPU EXL3->BF16 weight reconstruction for dense/attention/lm_head projections.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -111,7 +112,7 @@ __device__ __forceinline__ uint32_t window16(uint32_t hi, uint32_t mid, uint32_t
     return __funnelshift_l(lo, mid, d - 32) >> 16;
 }
 
-// MCG codebook: 2 16-bit states -> packed half2 in 4 integer/fp16 instructions.
+// MCG codebook (CB = 1): 2 16-bit states -> packed half2 in 4 integer/fp16 instructions.
 __device__ __forceinline__ uint32_t decode2_mcg(uint32_t s0, uint32_t s1) {
     uint32_t x0 = (s0 * 0xCBAC1FEDu & 0x8FFF8FFFu) ^ 0x3B603B60u;
     uint32_t x1 = (s1 * 0xCBAC1FEDu & 0x8FFF8FFFu) ^ 0x3B603B60u;
@@ -121,8 +122,31 @@ __device__ __forceinline__ uint32_t decode2_mcg(uint32_t s0, uint32_t s1) {
     return *reinterpret_cast<const uint32_t*>(&r);
 }
 
-template <int K2>
-__device__ __forceinline__ void decode_lane_mcg(
+// MUL1 codebook (CB = 2): 2 16-bit states -> packed half2 via dp4a byte-sum + fp16 FMA.
+__device__ __forceinline__ uint32_t decode2_mul1(uint32_t s0, uint32_t s1) {
+    const uint32_t x0 = s0 * 0x83DCD12Du;
+    const uint32_t x1 = s1 * 0x83DCD12Du;
+    const uint32_t sum0 = __dp4a(x0, 0x01010101u, 0x6400u);
+    const uint32_t sum1 = __dp4a(x1, 0x01010101u, 0x6400u);
+    const uint32_t packed = __byte_perm(sum0, sum1, 0x5410);
+    const half2 h = *reinterpret_cast<const half2*>(&packed);
+    const half2 k_inv = __half2half2(__ushort_as_half(0x1EEEu));
+    const half2 k_bias = __half2half2(__ushort_as_half(0xC931u));
+    const half2 r = __hfma2(h, k_inv, k_bias);
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+template <int CB>
+__device__ __forceinline__ uint32_t decode2_cb(uint32_t s0, uint32_t s1) {
+    if constexpr (CB == 1) {
+        return decode2_mcg(s0, s1);
+    } else {
+        return decode2_mul1(s0, s1);
+    }
+}
+
+template <int K2, int CB>
+__device__ __forceinline__ void decode_lane(
     const uint32_t (&w)[lane_words<K2>()],
     int lane,
     uint32_t (&b0)[2],
@@ -139,14 +163,14 @@ __device__ __forceinline__ void decode_lane_mcg(
     for (int j = 0; j < 8; ++j) {
         s[j] = window16(hi, mid, lo, stream_end<K2>(j) - stream_end<K2>(0));
     }
-    b0[0] = decode2_mcg(s[0], s[1]);
-    b0[1] = decode2_mcg(s[2], s[3]);
-    b1[0] = decode2_mcg(s[4], s[5]);
-    b1[1] = decode2_mcg(s[6], s[7]);
+    b0[0] = decode2_cb<CB>(s[0], s[1]);
+    b0[1] = decode2_cb<CB>(s[2], s[3]);
+    b1[0] = decode2_cb<CB>(s[4], s[5]);
+    b1[1] = decode2_cb<CB>(s[6], s[7]);
 }
 
-template <int K2, int NT, bool AHEAD>
-__device__ __forceinline__ void warp_tiles_mcg(
+template <int K2, int NT, bool AHEAD, int CB>
+__device__ __forceinline__ void warp_tiles(
     const uint32_t* __restrict__ T,
     int ntiles,
     int kt0,
@@ -200,15 +224,15 @@ __device__ __forceinline__ void warp_tiles_mcg(
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             uint32_t b0[2], b1[2];
-            decode_lane_mcg<K2>(w[j], lane, b0, b1);
+            decode_lane<K2, CB>(w[j], lane, b0, b1);
             mma_m16n8k16_f16(acc[j][0], a, b0);
             mma_m16n8k16_f16(acc[j][1], a, b1);
         }
     }
 }
 
-template <int NT, int W, bool AHEAD, int MAX_M>
-__device__ __forceinline__ void grouped_mcg_impl(
+template <int NT, int W, bool AHEAD, int MAX_M, int CB>
+__device__ __forceinline__ void grouped_impl(
     const half* __restrict__ x0_all,
     const half* __restrict__ x1_all,
     const uint64_t* __restrict__ tp0,
@@ -275,7 +299,7 @@ __device__ __forceinline__ void grouped_mcg_impl(
 
     switch (k2) {
 #define M3TIS_EXL3_K2_CASE(K2_) \
-    case K2_: warp_tiles_mcg<K2_, NT, AHEAD>(T, ntiles, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc); break;
+    case K2_: warp_tiles<K2_, NT, AHEAD, CB>(T, ntiles, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc); break;
         M3TIS_EXL3_K2_CASE(2)
         M3TIS_EXL3_K2_CASE(4)
         M3TIS_EXL3_K2_CASE(6)
@@ -317,6 +341,138 @@ __device__ __forceinline__ void grouped_mcg_impl(
         for (int w = 1; w < W; ++w) s += red[w][row][col];
         z[(((size_t)mat * (size_t)sk + (size_t)split) * (size_t)P + (size_t)r) * (size_t)N + (size_t)nt0 * 16 + col] = s;
     }
+}
+
+template <int CB>
+__device__ __forceinline__ void pf_gemm_impl(
+    const half* __restrict__ x0_all,
+    const half* __restrict__ x1_all,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ tile_slot,
+    const int32_t* __restrict__ tile_off,
+    const int32_t* __restrict__ tile_cnt,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P
+) {
+    constexpr int NT = 8;
+    constexpr int W = 4;
+    constexpr int MAX_M = 16;
+
+    const int ti = blockIdx.x;
+    const int nblock = blockIdx.y;
+    const int mat = blockIdx.z;
+
+    const int e = tile_slot[ti];
+    const int base_p = tile_off[ti];
+    const int cnt = tile_cnt[ti];
+    if (cnt <= 0) return;
+
+    const half* X = mat ? x1_all : x0_all;
+    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? tp1[e] : tp0[e]);
+    const int k2 = mat ? k2_1[e] : k2_0[e];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int ntiles = N >> 4;
+
+    const bool ok0 = g < cnt;
+    const bool ok1 = (g + 8) < cnt;
+    const half* x0 = X + (size_t)(ok0 ? (base_p + g) : 0) * (size_t)K + 2 * t;
+    const half* x1 = X + (size_t)(ok1 ? (base_p + g + 8) : 0) * (size_t)K + 2 * t;
+
+    const int per_warp = (K >> 4) / W;
+    const int kt0 = warp * per_warp;
+    const int nt0 = nblock * NT;
+
+    float acc[NT][2][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
+
+    switch (k2) {
+#define M3TIS_EXL3_PF_K2_CASE(K2_) \
+    case K2_: warp_tiles<K2_, NT, true, CB>(T, ntiles, kt0, per_warp, nt0, x0, x1, ok0, ok1, lane, acc); break;
+        M3TIS_EXL3_PF_K2_CASE(2)
+        M3TIS_EXL3_PF_K2_CASE(4)
+        M3TIS_EXL3_PF_K2_CASE(6)
+        M3TIS_EXL3_PF_K2_CASE(8)
+        M3TIS_EXL3_PF_K2_CASE(10)
+        M3TIS_EXL3_PF_K2_CASE(12)
+        M3TIS_EXL3_PF_K2_CASE(14)
+        M3TIS_EXL3_PF_K2_CASE(16)
+#undef M3TIS_EXL3_PF_K2_CASE
+        default:
+            __trap();
+    }
+
+    __shared__ __align__(16) float red[W][MAX_M][NT * 16];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = i * 16 + h * 8 + 2 * t;
+            red[warp][g][col]         = acc[i][h][0];
+            red[warp][g][col + 1]     = acc[i][h][1];
+            red[warp][g + 8][col]     = acc[i][h][2];
+            red[warp][g + 8][col + 1] = acc[i][h][3];
+        }
+    }
+    __syncthreads();
+
+    const int total_out = cnt * NT * 16;
+    for (int idx = threadIdx.x; idx < total_out; idx += W * 32) {
+        const int row = idx / (NT * 16);
+        const int col = idx % (NT * 16);
+        float s = red[0][row][col];
+#pragma unroll
+        for (int w = 1; w < W; ++w) s += red[w][row][col];
+        z[((size_t)mat * (size_t)P + (size_t)(base_p + row)) * (size_t)N + (size_t)nt0 * 16 + col] = s;
+    }
+}
+
+template <int K2, int CB>
+__device__ __forceinline__ void dequant_tile_16x16(
+    const uint32_t* __restrict__ tile,
+    int lane,
+    float* __restrict__ dst_row_major,
+    int dst_stride
+) {
+    constexpr int LW = lane_words<K2>();
+    uint32_t w[LW];
+    ldg_lane_words<K2>(tile, lane, w);
+    uint32_t b0[2], b1[2];
+    decode_lane<K2, CB>(w, lane, b0, b1);
+
+    const half2 h00 = *reinterpret_cast<const half2*>(&b0[0]);
+    const half2 h01 = *reinterpret_cast<const half2*>(&b0[1]);
+    const half2 h10 = *reinterpret_cast<const half2*>(&b1[0]);
+    const half2 h11 = *reinterpret_cast<const half2*>(&b1[1]);
+
+    const float2 f00 = __half22float2(h00);
+    const float2 f01 = __half22float2(h01);
+    const float2 f10 = __half22float2(h10);
+    const float2 f11 = __half22float2(h11);
+
+    const int r0 = 2 * (lane & 3);
+    const int c0 = lane >> 2;
+    dst_row_major[(size_t)(r0 + 0) * dst_stride + (c0 + 0)] = f00.x;
+    dst_row_major[(size_t)(r0 + 1) * dst_stride + (c0 + 0)] = f00.y;
+    dst_row_major[(size_t)(r0 + 8) * dst_stride + (c0 + 0)] = f01.x;
+    dst_row_major[(size_t)(r0 + 9) * dst_stride + (c0 + 0)] = f01.y;
+    dst_row_major[(size_t)(r0 + 0) * dst_stride + (c0 + 8)] = f10.x;
+    dst_row_major[(size_t)(r0 + 1) * dst_stride + (c0 + 8)] = f10.y;
+    dst_row_major[(size_t)(r0 + 8) * dst_stride + (c0 + 8)] = f11.x;
+    dst_row_major[(size_t)(r0 + 9) * dst_stride + (c0 + 8)] = f11.y;
 }
 
 } // namespace m3tis_exl3
@@ -453,7 +609,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_ahead_m1(
     int32_t maxm,
     int32_t slots
 ) {
-    m3tis_exl3::grouped_mcg_impl<4, 4, true, 1>(
+    m3tis_exl3::grouped_impl<4, 4, true, 1, 1>(
         x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
     );
 }
@@ -476,7 +632,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_ahead_m8(
     int32_t maxm,
     int32_t slots
 ) {
-    m3tis_exl3::grouped_mcg_impl<4, 4, true, 8>(
+    m3tis_exl3::grouped_impl<4, 4, true, 8, 1>(
         x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
     );
 }
@@ -499,7 +655,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_ahead(
     int32_t maxm,
     int32_t slots
 ) {
-    m3tis_exl3::grouped_mcg_impl<8, 4, true, 16>(
+    m3tis_exl3::grouped_impl<8, 4, true, 16, 1>(
         x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
     );
 }
@@ -523,7 +679,100 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_plain(
     int32_t maxm,
     int32_t slots
 ) {
-    m3tis_exl3::grouped_mcg_impl<8, 4, false, 16>(
+    m3tis_exl3::grouped_impl<8, 4, false, 16, 1>(
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+    );
+}
+
+// MUL1 codebook (CB = 2) grouped EXL3 GEMMs (used by Qwen3.5-MoE / Ornith-1.5 checkpoints).
+__global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead_m1(
+    const half* __restrict__ x0,
+    const half* __restrict__ x1,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P,
+    int32_t sk,
+    int32_t maxm,
+    int32_t slots
+) {
+    m3tis_exl3::grouped_impl<4, 4, true, 1, 2>(
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+    );
+}
+
+__global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead_m8(
+    const half* __restrict__ x0,
+    const half* __restrict__ x1,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P,
+    int32_t sk,
+    int32_t maxm,
+    int32_t slots
+) {
+    m3tis_exl3::grouped_impl<4, 4, true, 8, 2>(
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+    );
+}
+
+__global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead(
+    const half* __restrict__ x0,
+    const half* __restrict__ x1,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P,
+    int32_t sk,
+    int32_t maxm,
+    int32_t slots
+) {
+    m3tis_exl3::grouped_impl<8, 4, true, 16, 2>(
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+    );
+}
+
+__global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_plain(
+    const half* __restrict__ x0,
+    const half* __restrict__ x1,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P,
+    int32_t sk,
+    int32_t maxm,
+    int32_t slots
+) {
+    m3tis_exl3::grouped_impl<8, 4, false, 16, 2>(
         x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
     );
 }
@@ -719,84 +968,153 @@ __global__ void __launch_bounds__(128) m3tis_exl3_pf_gemm(
     int32_t N,
     int32_t P
 ) {
-    constexpr int NT = 8;
-    constexpr int W = 4;
-    constexpr int MAX_M = 16;
+    m3tis_exl3::pf_gemm_impl<1>(
+        x0_all, x1_all, tp0, tp1, k2_0, k2_1, tile_slot, tile_off, tile_cnt, z, K, N, P
+    );
+}
 
-    const int ti = blockIdx.x;
-    const int nblock = blockIdx.y;
-    const int mat = blockIdx.z;
+// Flat-tile Ampere sm_86 EXL3 MUL1 Tensor Core GEMM (CB = 2).
+__global__ void __launch_bounds__(128) m3tis_exl3_pf_gemm_mul1(
+    const half* __restrict__ x0_all,
+    const half* __restrict__ x1_all,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ tile_slot,
+    const int32_t* __restrict__ tile_off,
+    const int32_t* __restrict__ tile_cnt,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P
+) {
+    m3tis_exl3::pf_gemm_impl<2>(
+        x0_all, x1_all, tp0, tp1, k2_0, k2_1, tile_slot, tile_off, tile_cnt, z, K, N, P
+    );
+}
 
-    const int e = tile_slot[ti];
-    const int base_p = tile_off[ti];
-    const int cnt = tile_cnt[ti];
-    if (cnt <= 0) return;
+// =================================================================================================
+// Chunked GPU EXL3 -> BF16 Weight Reconstruction (supports both MCG cb=1 and MUL1 cb=2, 1b..8b).
+// Reconstructs row-major BF16 `W_out[n_chunk, K]` = diag(suh) * H_K * W_q[:, n0..n0+n_chunk] * H_N * diag(svh).
+// =================================================================================================
 
-    const half* X = mat ? x1_all : x0_all;
-    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? tp1[e] : tp0[e]);
-    const int k2 = mat ? k2_1[e] : k2_0[e];
+// Stage 1: Decode 16x16 EXL3 trellis tiles for `n0 .. n0 + n_chunk` into fp32 `tmp[K, n_chunk]`.
+// Launch: grid(n_chunk / 16, K / 16, 1), block(32, 1, 1)
+__global__ void m3tis_exl3_dequant_tiles_chunk(
+    const uint32_t* __restrict__ trellis,
+    float* __restrict__ tmp,
+    int32_t ntiles_total,
+    int32_t nt_start,
+    int32_t n_chunk,
+    int32_t k2,
+    int32_t cb
+) {
+    const int nt_local = blockIdx.x;
+    const int kt = blockIdx.y;
+    const int lane = threadIdx.x;
+    const size_t tw = (size_t)(4 * k2);
+    const size_t tile_idx = (size_t)kt * (size_t)ntiles_total + (size_t)(nt_start + nt_local);
+    const uint32_t* tile = trellis + tile_idx * tw;
+    float* dst = tmp + (size_t)(kt * 16) * (size_t)n_chunk + (size_t)(nt_local * 16);
 
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int ntiles = N >> 4;
-
-    const bool ok0 = g < cnt;
-    const bool ok1 = (g + 8) < cnt;
-    const half* x0 = X + (size_t)(ok0 ? (base_p + g) : 0) * (size_t)K + 2 * t;
-    const half* x1 = X + (size_t)(ok1 ? (base_p + g + 8) : 0) * (size_t)K + 2 * t;
-
-    const int per_warp = (K >> 4) / W;
-    const int kt0 = warp * per_warp;
-    const int nt0 = nblock * NT;
-
-    float acc[NT][2][4];
-#pragma unroll
-    for (int i = 0; i < NT; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-#pragma unroll
-            for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
-
-    switch (k2) {
-#define M3TIS_EXL3_PF_K2_CASE(K2_) \
-    case K2_: m3tis_exl3::warp_tiles_mcg<K2_, NT, true>(T, ntiles, kt0, per_warp, nt0, x0, x1, ok0, ok1, lane, acc); break;
-        M3TIS_EXL3_PF_K2_CASE(2)
-        M3TIS_EXL3_PF_K2_CASE(4)
-        M3TIS_EXL3_PF_K2_CASE(6)
-        M3TIS_EXL3_PF_K2_CASE(8)
-        M3TIS_EXL3_PF_K2_CASE(10)
-        M3TIS_EXL3_PF_K2_CASE(12)
-        M3TIS_EXL3_PF_K2_CASE(14)
-        M3TIS_EXL3_PF_K2_CASE(16)
-#undef M3TIS_EXL3_PF_K2_CASE
-        default:
-            __trap();
-    }
-
-    __shared__ __align__(16) float red[W][MAX_M][NT * 16];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int col = i * 16 + h * 8 + 2 * t;
-            red[warp][g][col]         = acc[i][h][0];
-            red[warp][g][col + 1]     = acc[i][h][1];
-            red[warp][g + 8][col]     = acc[i][h][2];
-            red[warp][g + 8][col + 1] = acc[i][h][3];
+    if (cb == 1) {
+        switch (k2) {
+#define M3TIS_DQ_CASE(K2_) case K2_: m3tis_exl3::dequant_tile_16x16<K2_, 1>(tile, lane, dst, n_chunk); break;
+            M3TIS_DQ_CASE(2)
+            M3TIS_DQ_CASE(4)
+            M3TIS_DQ_CASE(6)
+            M3TIS_DQ_CASE(8)
+            M3TIS_DQ_CASE(10)
+            M3TIS_DQ_CASE(12)
+            M3TIS_DQ_CASE(14)
+            M3TIS_DQ_CASE(16)
+#undef M3TIS_DQ_CASE
+            default: __trap();
         }
+    } else {
+        switch (k2) {
+#define M3TIS_DQ_CASE(K2_) case K2_: m3tis_exl3::dequant_tile_16x16<K2_, 2>(tile, lane, dst, n_chunk); break;
+            M3TIS_DQ_CASE(2)
+            M3TIS_DQ_CASE(4)
+            M3TIS_DQ_CASE(6)
+            M3TIS_DQ_CASE(8)
+            M3TIS_DQ_CASE(10)
+            M3TIS_DQ_CASE(12)
+            M3TIS_DQ_CASE(14)
+            M3TIS_DQ_CASE(16)
+#undef M3TIS_DQ_CASE
+            default: __trap();
+        }
+    }
+}
+
+// Stage 2: In-place FWHT128 along N + multiply by `svh[n0 + n]` on `tmp[K, n_chunk]`.
+// Launch: grid(K, n_chunk / 128, 1), block(32, 1, 1)
+__global__ void m3tis_exl3_dequant_fwht_n(
+    float* __restrict__ tmp,
+    const half* __restrict__ svh,
+    int32_t n0,
+    int32_t n_chunk
+) {
+    const int k = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int col = blk * 128 + 4 * lane;
+    float* row = tmp + (size_t)k * (size_t)n_chunk + col;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = row[j];
+    m3tis_exl3::fwht128(v, lane);
+    const half* sv = svh + (size_t)n0 + col;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        row[j] = v[j] * m3tis_exl3::HAD_SCALE * __half2float(sv[j]);
+    }
+}
+
+// Stage 3: FWHT128 along K + multiply by `suh[k]` + transpose `[K, n_chunk]` -> row-major BF16 `[n_chunk, K]`.
+// Launch: grid(n_chunk / 32, K / 128, 1), block(32, 4, 1)
+__global__ void m3tis_exl3_dequant_fwht_k_transpose_bf16(
+    const float* __restrict__ tmp,
+    const half* __restrict__ suh,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int32_t K,
+    int32_t n_chunk
+) {
+    __shared__ float sh[128][33];
+    const int n_tile = blockIdx.x * 32;
+    const int k_tile = blockIdx.y * 128;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+
+    for (int kr = warp; kr < 128; kr += 4) {
+        sh[kr][lane] = tmp[(size_t)(k_tile + kr) * (size_t)n_chunk + (size_t)(n_tile + lane)];
     }
     __syncthreads();
 
-    const int total_out = cnt * NT * 16;
-    for (int idx = threadIdx.x; idx < total_out; idx += W * 32) {
-        const int row = idx / (NT * 16);
-        const int col = idx % (NT * 16);
-        float s = red[0][row][col];
+    float su_v[4];
 #pragma unroll
-        for (int w = 1; w < W; ++w) s += red[w][row][col];
-        z[((size_t)mat * (size_t)P + (size_t)(base_p + row)) * (size_t)N + (size_t)nt0 * 16 + col] = s;
+    for (int j = 0; j < 4; ++j) {
+        su_v[j] = __half2float(suh[k_tile + 4 * lane + j]) * m3tis_exl3::HAD_SCALE;
+    }
+    for (int c = warp; c < 32; c += 4) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = sh[4 * lane + j][c];
+        m3tis_exl3::fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sh[4 * lane + j][c] = v[j] * su_v[j];
+    }
+    __syncthreads();
+
+    for (int nc = warp; nc < 32; nc += 4) {
+        __nv_bfloat16* dst = out_bf16 + (size_t)(n_tile + nc) * (size_t)K + (size_t)k_tile;
+#pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            const int kr = chunk * 32 + lane;
+            dst[kr] = __float2bfloat16_rn(sh[kr][nc]);
+        }
     }
 }
 
