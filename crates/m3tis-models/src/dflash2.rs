@@ -195,6 +195,8 @@ pub struct DFlash2Drafter {
     h_g: PinnedHostBuf,        // [7, 256] f32
     pub vram_bytes: usize,
     pub load_secs: f64,
+    pub content_digest: u64,
+    pub pack_mode: u8,
 }
 
 impl DFlash2Drafter {
@@ -209,7 +211,15 @@ impl DFlash2Drafter {
     ) -> Result<Self, Box<dyn Error>> {
         let t0 = Instant::now();
         let kernels = DFlash2Kernels::load(ctx)?;
-        let st = SafetensorsIndex::open_dir(drafter_dir)?;
+        let mut st = SafetensorsIndex::open_dir(drafter_dir)?;
+        st.enable_content_digest();
+        let pack_mode = if pack_q3 {
+            3
+        } else if pack_q4 {
+            4
+        } else {
+            16
+        };
 
         // Reusable staging buffer: largest linear is fused gate_up [24576, 4096] BF16 = 192 MiB
         let max_stage = (DF_D * (5 * DF_D)).max(2 * DF_FF * DF_D) * 2;
@@ -442,6 +452,8 @@ impl DFlash2Drafter {
             h_g,
             vram_bytes,
             load_secs: t0.elapsed().as_secs_f64(),
+            content_digest: st.content_digest(),
+            pack_mode,
         };
         dr.reset(stream)?;
         Ok(dr)

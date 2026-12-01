@@ -908,4 +908,99 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_transpose_bf16(
     dst[(size_t)c * (size_t)R + (size_t)r] = src[idx];
 }
 
+// Two-stage FP32 greedy argmax with strict lowest-index tie-break (matching CPU `argmax_logits`).
+// Stage 1: grid(32, rows, 1), block(256, 1, 1) -> part_val[rows, 32], part_idx[rows, 32]
+__global__ void __launch_bounds__(256) m3tis_inkling2_argmax_part_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    int32_t rows,
+    int32_t vocab
+) {
+    const int blk = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* row = logits + (size_t)r * (size_t)vocab;
+
+    const int stride = gridDim.x * 256;
+    float bv = -INFINITY;
+    int32_t bi = 0;
+    bool has = false;
+    for (int i = blk * 256 + tid; i < vocab; i += stride) {
+        const float v = row[i];
+        if (!has || v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+            has = true;
+        }
+    }
+    if (!has) {
+        bv = -INFINITY;
+        bi = 0x7fffffff;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < 8) ? sv[lane] : -INFINITY;
+        int32_t wi = (lane < 8) ? si[lane] : 0x7fffffff;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            part_val[(size_t)r * (size_t)gridDim.x + (size_t)blk] = wv;
+            part_idx[(size_t)r * (size_t)gridDim.x + (size_t)blk] = wi;
+        }
+    }
+}
+
+// Stage 2: grid(rows, 1, 1), block(32, 1, 1) -> out_ids[rows]
+__global__ void __launch_bounds__(32) m3tis_inkling2_argmax_reduce_f32(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    int32_t* __restrict__ out_ids,
+    int32_t rows,
+    int32_t n_parts
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int lane = threadIdx.x;
+    float bv = (lane < n_parts) ? part_val[(size_t)r * (size_t)n_parts + (size_t)lane] : -INFINITY;
+    int32_t bi = (lane < n_parts) ? part_idx[(size_t)r * (size_t)n_parts + (size_t)lane] : 0x7fffffff;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        out_ids[r] = (bi == 0x7fffffff) ? 0 : bi;
+    }
+}
+
 } // extern "C"

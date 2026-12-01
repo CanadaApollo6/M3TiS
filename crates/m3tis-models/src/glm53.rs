@@ -531,6 +531,7 @@ pub struct SpecDecodeStats {
 enum ChunkMode {
     Prefill,
     DecodeSerial,
+    DecodeSerialGreedy,
     Verify,
     DraftResident,
 }
@@ -1901,16 +1902,14 @@ impl Glm53Model {
 
         if use_dflash {
             let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
-            let min_room = if opts.tree_verify { st.max_verify } else { DF_BLOCK };
-            while generated.len() < max_tokens && st.pos + min_room < st.max_ctx {
-                let (cur_k, is_probe) = ctrl.next_step();
+            while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
+                let (cur_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
                 if cur_k == 0 {
                     // Ultra-fast serial step (keeps DFlash2 target KV rings 100% synchronized!)
                     let ts0 = Instant::now();
-                    let logits = self.forward(st, &[anchor], opts)?;
+                    let next_tok = self.forward_greedy_id(st, anchor, opts)?;
                     ctrl.record_serial(ts0.elapsed().as_secs_f64(), is_probe);
                     committed_tokens.push(anchor);
-                    let next_tok = sample_logits(&logits, 0.0, 1.0, &mut seed);
                     if self.cfg.eos_tokens.contains(&next_tok) {
                         finish_reason = "stop";
                         break;
@@ -2141,8 +2140,9 @@ impl Glm53Model {
                 let pred_ids = self.verify_block(st, &verify_toks, opts)?;
                 spec_stats.verify_secs += tv0.elapsed().as_secs_f64();
 
+                let max_acc = drafts.len().min(pred_ids.len().saturating_sub(1));
                 let mut accepted = 0usize;
-                for i in 0..drafts.len() {
+                for i in 0..max_acc {
                     if pred_ids[i] == drafts[i] {
                         accepted += 1;
                         if self.cfg.eos_tokens.contains(&drafts[i]) {
@@ -2203,10 +2203,15 @@ impl Glm53Model {
             }
             self.compute_stream.synchronize()?;
         } else {
+            let is_greedy = temperature <= 1e-5;
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
-                let logits = self.forward(st, &[anchor], opts)?;
+                let next_tok = if is_greedy {
+                    self.forward_greedy_id(st, anchor, opts)?
+                } else {
+                    let logits = self.forward(st, &[anchor], opts)?;
+                    sample_logits(&logits, temperature, top_p, &mut seed)
+                };
                 committed_tokens.push(anchor);
-                let next_tok = sample_logits(&logits, temperature, top_p, &mut seed);
                 if self.cfg.eos_tokens.contains(&next_tok) {
                     finish_reason = "stop";
                     break;
@@ -2259,7 +2264,10 @@ impl Glm53Model {
         let router_remap = RouterRemapKernels::load(ctx)?;
         let exl3 = Exl3MoeKernels::load(ctx)?;
 
-        let st = SafetensorsIndex::open_dir(ckpt_dir)?;
+        let mut st = SafetensorsIndex::open_dir(ckpt_dir)?;
+        if opts.prefix_cache_dir.is_some() {
+            st.enable_content_digest();
+        }
 
         // Single reusable 136 MiB staging buffer (host + device) for packing Q4 linears with ZERO VRAM spikes!
         let max_stage_bytes = 16384 * cfg.hidden * 2; // 128 MiB (covers every layer matrix & 16k-row lm_head chunks)
@@ -2802,6 +2810,7 @@ impl Glm53Model {
             opts.ram_policy,
             opts.sqpoll,
         )?;
+        let initial_pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd()));
         let (exl3_ptr_tables, _unused_k2) =
             pool.build_exl3_slot_tables(ctx, &compute_stream, opts.exl3_k2)?;
         compute_stream.synchronize()?;
@@ -2853,38 +2862,181 @@ impl Glm53Model {
         };
 
         let disk_store = if let Some(ref pdir) = opts.prefix_cache_dir {
-            let pack_len = std::fs::metadata(pack_path).map(|m| m.len()).unwrap_or(0);
-            let fp_str = format!(
-                "glm53:l={}:d={}:v={}:e={}:pack={}:{}:dr={}:dsa={}:dm={}{}{}{}:kvq8={}:dring=1",
-                cfg.num_layers,
-                cfg.hidden,
-                cfg.vocab,
-                cfg.num_experts,
-                pack_len,
-                pool.catalog.total_experts(),
-                drafter.is_some() as u8,
-                (opts.max_ctx > DSA_WIDTH) as u8,
-                opts.pack_dense_q4 as u8,
-                opts.pack_dense_q3 as u8,
-                opts.pack_dense_q3_moe as u8,
-                opts.pack_head_q4 as u8,
-                opts.kv_int8 as u8,
-            );
-            let fp = fnv1a_u64(fp_str.as_bytes());
-            let max_bytes = (opts.prefix_cache_max_gib.max(0.1) * ((1u64 << 30) as f64)) as u64;
-            match DiskPrefixStore::open(pdir.clone(), fp, max_bytes) {
-                Ok(store) => {
-                    eprintln!(
-                        "[prefix-disk] opened {} ({} cached prefixes, {:.2} MiB / {:.1} GiB cap)",
-                        pdir.display(),
-                        store.len(),
-                        store.total_bytes() as f64 / (1024.0 * 1024.0),
-                        opts.prefix_cache_max_gib
-                    );
-                    Some(store)
+            fn read_full_digest(path: &Path) -> std::io::Result<u64> {
+                use m3tis_format::safetensors::fast_digest_bytes;
+                use std::io::Read;
+                let mut f = std::fs::File::open(path)?;
+                let mut h = 0xcbf29ce484222325u64;
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    h = fast_digest_bytes(h, &buf[..n]);
+                }
+                Ok(h)
+            }
+            fn pack_identity_digest(
+                path: &Path,
+                pool_fd: std::os::unix::io::RawFd,
+                initial_meta: &std::fs::Metadata,
+                catalog: &m3tis_format::PackCatalog,
+            ) -> std::io::Result<u64> {
+                use m3tis_format::safetensors::fast_digest_bytes;
+                use std::io::{Read, Seek, SeekFrom};
+                use std::os::unix::fs::MetadataExt;
+                let fd_path = format!("/proc/self/fd/{pool_fd}");
+                let same_file = |a: &std::fs::Metadata, b: &std::fs::Metadata| {
+                    a.dev() == b.dev()
+                        && a.ino() == b.ino()
+                        && a.len() == b.len()
+                        && a.mtime() == b.mtime()
+                        && a.mtime_nsec() == b.mtime_nsec()
+                        && a.ctime() == b.ctime()
+                        && a.ctime_nsec() == b.ctime_nsec()
+                };
+                let pool_meta = std::fs::metadata(&fd_path)?;
+                let mut f = std::fs::File::open(path)?;
+                let meta = f.metadata()?;
+                if !same_file(&pool_meta, initial_meta) || !same_file(&meta, initial_meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "pack file replaced or modified since expert pool open",
+                    ));
+                }
+                let len = meta.len();
+                let mut meta_bytes = [0u8; 56];
+                meta_bytes[0..8].copy_from_slice(&meta.dev().to_le_bytes());
+                meta_bytes[8..16].copy_from_slice(&meta.ino().to_le_bytes());
+                meta_bytes[16..24].copy_from_slice(&len.to_le_bytes());
+                meta_bytes[24..32].copy_from_slice(&meta.mtime().to_le_bytes());
+                meta_bytes[32..40].copy_from_slice(&meta.mtime_nsec().to_le_bytes());
+                meta_bytes[40..48].copy_from_slice(&meta.ctime().to_le_bytes());
+                meta_bytes[48..56].copy_from_slice(&meta.ctime_nsec().to_le_bytes());
+                let mut h = fast_digest_bytes(0x84222325cbf29ce4u64, &meta_bytes);
+                for entry in &catalog.entries {
+                    let mut eb = [0u8; 64];
+                    eb[0..4].copy_from_slice(&(entry.key as u32).to_le_bytes());
+                    eb[4..8].copy_from_slice(&entry.zipf_rank.to_le_bytes());
+                    for p in 0..3 {
+                        eb[8 + p * 16..16 + p * 16].copy_from_slice(&entry.components[p].offset.to_le_bytes());
+                        eb[16 + p * 16..24 + p * 16].copy_from_slice(&(entry.components[p].len as u64).to_le_bytes());
+                        eb[56 + p] = entry.components[p].bits;
+                    }
+                    h = fast_digest_bytes(h, &eb);
+                }
+                const FULL_PACK_DIGEST_LIMIT: u64 = 256 * 1024 * 1024;
+                if len <= FULL_PACK_DIGEST_LIMIT {
+                    let mut buf = vec![0u8; 65536];
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        h = fast_digest_bytes(h, &buf[..n]);
+                    }
+                } else {
+                    let mut buf = vec![0u8; 65536];
+                    f.read_exact(&mut buf)?;
+                    h = fast_digest_bytes(h, &buf);
+                    f.seek(SeekFrom::End(-65536))?;
+                    f.read_exact(&mut buf)?;
+                    h = fast_digest_bytes(h, &buf);
+                    let mut page = [0u8; 4096];
+                    let samples = 64u64;
+                    let stride = (len - 4096) / samples;
+                    for i in 1..samples {
+                        f.seek(SeekFrom::Start(i * stride))?;
+                        f.read_exact(&mut page)?;
+                        h = fast_digest_bytes(h, &page);
+                    }
+                }
+                let post_meta = f.metadata()?;
+                let post_pool_meta = std::fs::metadata(&fd_path)?;
+                if !same_file(&post_meta, initial_meta) || !same_file(&post_pool_meta, initial_meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "pack file modified while computing fingerprint",
+                    ));
+                }
+                Ok(h)
+            }
+            let fp_res: std::io::Result<u64> = (|| {
+                let init_meta = initial_pack_meta.as_ref().map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("failed to stat opened pack fd: {e}"))
+                })?;
+                let pack_cid =
+                    pack_identity_digest(pack_path, pool.pack_fd(), init_meta, &pool.catalog)?;
+                let cfg_cid = read_full_digest(&ckpt_dir.join("config.json"))?;
+                let idx_path = ckpt_dir.join("model.safetensors.index.json");
+                let idx_cid = if idx_path.exists() {
+                    read_full_digest(&idx_path)?
+                } else {
+                    0
+                };
+                let dense_cid = st.content_digest();
+                let (dr_mode, dr_cid, dr_cfg_cid) = if let Some(dr) = drafter.as_ref() {
+                    let dcfg = opts
+                        .drafter_dir
+                        .as_deref()
+                        .map(|d| d.join("config.json"))
+                        .filter(|p| p.exists())
+                        .map(|p| read_full_digest(&p))
+                        .transpose()?
+                        .unwrap_or(0);
+                    (dr.pack_mode, dr.content_digest, dcfg)
+                } else {
+                    (0u8, 0u64, 0u64)
+                };
+                let fp_str = format!(
+                    "glm53v3:l={}:d={}:v={}:e={}:pack={}:{}:{:016x}:cfg={:016x}:idx={:016x}:dense={:016x}:drm={}:dr={:016x}:drcfg={:016x}:dsa={}:dm={}{}{}{}:kvq8={}:dring=1",
+                    cfg.num_layers,
+                    cfg.hidden,
+                    cfg.vocab,
+                    cfg.num_experts,
+                    pool.catalog.file_bytes,
+                    pool.catalog.total_experts(),
+                    pack_cid,
+                    cfg_cid,
+                    idx_cid,
+                    dense_cid,
+                    dr_mode,
+                    dr_cid,
+                    dr_cfg_cid,
+                    (opts.max_ctx > DSA_WIDTH) as u8,
+                    opts.pack_dense_q4 as u8,
+                    opts.pack_dense_q3 as u8,
+                    opts.pack_dense_q3_moe as u8,
+                    opts.pack_head_q4 as u8,
+                    opts.kv_int8 as u8,
+                );
+                Ok(fnv1a_u64(fp_str.as_bytes()))
+            })();
+            match fp_res {
+                Ok(fp) => {
+                    let max_bytes = (opts.prefix_cache_max_gib.max(0.1) * ((1u64 << 30) as f64)) as u64;
+                    match DiskPrefixStore::open(pdir.clone(), fp, max_bytes) {
+                        Ok(store) => {
+                            eprintln!(
+                                "[prefix-disk] opened {} ({} cached prefixes, {:.2} MiB / {:.1} GiB cap)",
+                                pdir.display(),
+                                store.len(),
+                                store.total_bytes() as f64 / (1024.0 * 1024.0),
+                                opts.prefix_cache_max_gib
+                            );
+                            Some(store)
+                        }
+                        Err(e) => {
+                            eprintln!("[prefix-disk] warning: could not open {}: {e}", pdir.display());
+                            None
+                        }
+                    }
                 }
                 Err(e) => {
-                    eprintln!("[prefix-disk] warning: could not open {}: {e}", pdir.display());
+                    eprintln!(
+                        "[prefix-disk] warning: could not fingerprint loaded checkpoint/pack ({e}); disabling disk prefix cache"
+                    );
                     None
                 }
             }
@@ -3019,9 +3171,51 @@ impl Glm53Model {
         Ok(state.h_logits.as_f32_mut()[..self.cfg.vocab].to_vec())
     }
 
-    /// Run a batched speculative verify pass over `tokens` (`1..=max_verify` rows: `[anchor, d0, ..., d_{k-1}]`),
-    /// leaving KDA recurrent & conv state uncommitted until `commit_verify(keep)` is called!
-    /// Returns target greedy argmax token IDs for EVERY row in `tokens`.
+    #[inline]
+    fn dflash_next_k(st: &Glm53State, opts: ForwardOpts, ctrl: &mut AdaptiveDraftCtrl) -> (usize, bool) {
+        let min_room = if opts.tree_verify && st.max_verify > DF_BLOCK {
+            st.max_verify
+        } else {
+            DF_BLOCK
+        };
+        if st.pos + min_room >= st.max_ctx {
+            (0, false)
+        } else {
+            ctrl.next_step()
+        }
+    }
+
+    /// Run a single-token serial decode step and return only the GPU-computed greedy argmax token ID (4-byte D2H).
+    pub fn forward_greedy_id(
+        &mut self,
+        state: &mut Glm53State,
+        token: i32,
+        opts: ForwardOpts,
+    ) -> Result<i32, Box<dyn Error>> {
+        if state.pos + 1 > state.max_ctx {
+            return Err(format!(
+                "sequence length {} exceeds --max-ctx {}",
+                state.pos + 1,
+                state.max_ctx
+            )
+            .into());
+        }
+        let pos0 = state.pos;
+        let has_dr = self.drafter.is_some();
+        self.forward_chunk(state, &[token], opts, ChunkMode::DecodeSerialGreedy, has_dr, true)?;
+        if let Some(dr) = self.drafter.as_ref() {
+            dr.ingest(
+                &self.compute_stream,
+                &self.lin,
+                &self.glm,
+                state.taps_buf.ptr(),
+                pos0,
+                1,
+            )?;
+        }
+        Ok(state.h_argmax_ids.as_i32_mut()[0])
+    }
+
     pub fn verify_block(
         &mut self,
         state: &mut Glm53State,
@@ -3378,22 +3572,14 @@ impl Glm53Model {
         let vocab = self.cfg.vocab;
         let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
 
-        while generated.len() < max_tokens && !self.cfg.eos_tokens.contains(&anchor) {
-            let (cur_k, is_probe) = ctrl.next_step();
+        while generated.len() < max_tokens && st.pos + 1 < st.max_ctx && !self.cfg.eos_tokens.contains(&anchor) {
+            let (cur_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
             if cur_k == 0 {
-                // Ultra-fast serial step while keeping DFlash2 target KV rings 100% synchronized!
                 let tv0 = Instant::now();
-                let logits = self.forward(st, &[anchor], opts)?;
+                let next_tok = self.forward_greedy_id(st, anchor, opts)?;
                 let dt_s = tv0.elapsed().as_secs_f64();
                 stats.verify_secs += dt_s;
                 ctrl.record_serial(dt_s, is_probe);
-                let (best_id, _) = logits
-                    .iter()
-                    .enumerate()
-                    .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-                        if v > bv { (i, v) } else { (bi, bv) }
-                    });
-                let next_tok = best_id as i32;
                 generated.push(next_tok);
                 anchor = next_tok;
                 continue;
@@ -5573,12 +5759,32 @@ impl Glm53Model {
                     1,
                     true,
                 )?;
-                unsafe {
-                    self.compute_stream.dtoh_async(
-                        st.h_logits.as_mut_ptr(),
+                if mode == ChunkMode::DecodeSerialGreedy {
+                    self.glm.argmax_f32(
+                        &self.compute_stream,
                         st.d_logits.ptr(),
-                        self.cfg.vocab * 4,
+                        st.d_argmax_ids.ptr(),
+                        st.d_argmax_vals.ptr(),
+                        1,
+                        self.cfg.vocab,
                     )?;
+                    unsafe {
+                        self.compute_stream.dtoh_async(
+                            st.h_argmax_ids.as_mut_ptr(),
+                            st.d_argmax_ids.ptr(),
+                            4,
+                        )?;
+                    }
+                } else {
+                    unsafe {
+                        self.compute_stream.dtoh_async(
+                            st.h_logits.as_mut_ptr(),
+                            st.d_logits.ptr(),
+                            self.cfg.vocab * 4,
+                        )?;
+                    }
+                }
+                unsafe {
                     if is_warp_zero_sync {
                         self.compute_stream.dtoh_async(
                             st.h_all_picks.as_mut_ptr(),

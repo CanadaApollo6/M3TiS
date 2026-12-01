@@ -249,9 +249,11 @@ pub fn json_quote(s: &str) -> String {
     out
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(raw: &[u8]) -> Result<JsonVal, String> {
     let mut pos = 0usize;
-    let v = parse_val(raw, &mut pos)?;
+    let v = parse_val(raw, &mut pos, 0)?;
     skip_ws(raw, &mut pos);
     if pos != raw.len() {
         return Err(format!("trailing bytes at offset {pos}"));
@@ -265,11 +267,14 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_val(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
+fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVal, String> {
     skip_ws(b, pos);
     let c = *b.get(*pos).ok_or_else(|| "unexpected EOF".to_string())?;
     match c {
         b'{' => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(format!("JSON nesting depth exceeds {MAX_JSON_DEPTH} at {}", *pos));
+            }
             *pos += 1;
             let mut entries = Vec::new();
             loop {
@@ -284,7 +289,7 @@ fn parse_val(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
                     return Err(format!("expected ':' at {}", *pos));
                 }
                 *pos += 1;
-                let v = parse_val(b, pos)?;
+                let v = parse_val(b, pos, depth + 1)?;
                 if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| ek == &k) {
                     *existing = v;
                 } else {
@@ -299,6 +304,9 @@ fn parse_val(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
             }
         }
         b'[' => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(format!("JSON nesting depth exceeds {MAX_JSON_DEPTH} at {}", *pos));
+            }
             *pos += 1;
             let mut a = Vec::new();
             loop {
@@ -307,7 +315,7 @@ fn parse_val(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
                     *pos += 1;
                     return Ok(JsonVal::Arr(a));
                 }
-                a.push(parse_val(b, pos)?);
+                a.push(parse_val(b, pos, depth + 1)?);
                 skip_ws(b, pos);
                 if b.get(*pos) == Some(&b',') {
                     *pos += 1;
@@ -429,5 +437,14 @@ mod tests {
         let pretty = parsed.to_json_pretty();
         let reparsed = parse_json(pretty.as_bytes()).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn json_rejects_excessive_nesting_depth() {
+        let deep: String = "[".repeat(512) + &"]".repeat(512);
+        let err = parse_json(deep.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "unexpected error: {err}");
+        let deep_obj = "{\"a\":".repeat(200) + "0" + &"}".repeat(200);
+        assert!(parse_json(deep_obj.as_bytes()).is_err());
     }
 }

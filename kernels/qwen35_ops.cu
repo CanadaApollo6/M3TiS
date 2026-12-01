@@ -237,6 +237,7 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
     __shared__ float q_sh[128];
     __shared__ float k_sh[128];
     __shared__ float red[4][32];
+    __shared__ float red_o[4][32];
     __shared__ float scalars[2];
 
     const float neg_exp_a = -expf(a_log[hv]);
@@ -290,12 +291,12 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
             s_reg[j] = fmaf(k_sh[k_idx], delta, s_reg[j]);
             o_part = fmaf(s_reg[j], q_sh[k_idx], o_part);
         }
-        red[ty][tx] = o_part;
+        red_o[ty][tx] = o_part;
         __syncthreads();
 
         if (ty == 0 && out_f32 != nullptr) {
             out_f32[((size_t)t * nh_v + hv) * 128 + v_col] =
-                red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+                red_o[0][tx] + red_o[1][tx] + red_o[2][tx] + red_o[3][tx];
         }
         __syncthreads();
     }
@@ -1159,6 +1160,8 @@ __global__ void m3tis_qwen35_softmax_topk(
     __shared__ float probs[1024];
     __shared__ float smem_v[8];
     __shared__ int32_t smem_i[8];
+    __shared__ float smem_max;
+    __shared__ float smem_inv;
 
     const float* lr = logits + (size_t)r * E;
     float local_max = -1e30f;
@@ -1171,10 +1174,10 @@ __global__ void m3tis_qwen35_softmax_topk(
     if (warp == 0) {
         float m = (lane < 8) ? smem_v[lane] : -1e30f;
         m = m3tis_q35::warp_max(m);
-        if (lane == 0) smem_v[0] = m;
+        if (lane == 0) smem_max = m;
     }
     __syncthreads();
-    const float max_v = smem_v[0];
+    const float max_v = smem_max;
 
     float local_sum = 0.0f;
     for (int e = tid; e < E; e += 256) {
@@ -1188,10 +1191,10 @@ __global__ void m3tis_qwen35_softmax_topk(
     if (warp == 0) {
         float s = (lane < 8) ? smem_v[lane] : 0.0f;
         s = m3tis_q35::warp_sum(s);
-        if (lane == 0) smem_v[0] = 1.0f / fmaxf(s, 1e-30f);
+        if (lane == 0) smem_inv = 1.0f / fmaxf(s, 1e-30f);
     }
     __syncthreads();
-    const float inv_sum = smem_v[0];
+    const float inv_sum = smem_inv;
     for (int e = tid; e < E; e += 256) {
         probs[e] *= inv_sum;
     }
@@ -1490,6 +1493,8 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
     __shared__ float probs[1024];
     __shared__ float smem_v[8];
     __shared__ int32_t smem_i[8];
+    __shared__ float smem_max;
+    __shared__ float smem_inv;
 
     const float* lr = logits + (size_t)r * E;
     float local_max = -1e30f;
@@ -1502,10 +1507,10 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
     if (warp == 0) {
         float m = (lane < 8) ? smem_v[lane] : -1e30f;
         m = m3tis_q35::warp_max(m);
-        if (lane == 0) smem_v[0] = m;
+        if (lane == 0) smem_max = m;
     }
     __syncthreads();
-    const float max_v = smem_v[0];
+    const float max_v = smem_max;
 
     float local_sum = 0.0f;
     for (int e = tid; e < E; e += 256) {
@@ -1519,10 +1524,10 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
     if (warp == 0) {
         float s = (lane < 8) ? smem_v[lane] : 0.0f;
         s = m3tis_q35::warp_sum(s);
-        if (lane == 0) smem_v[0] = 1.0f / fmaxf(s, 1e-30f);
+        if (lane == 0) smem_inv = 1.0f / fmaxf(s, 1e-30f);
     }
     __syncthreads();
-    const float inv_sum = smem_v[0];
+    const float inv_sum = smem_inv;
     for (int e = tid; e < E; e += 256) {
         probs[e] *= inv_sum;
     }

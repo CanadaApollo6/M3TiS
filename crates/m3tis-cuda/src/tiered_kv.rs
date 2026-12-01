@@ -350,7 +350,7 @@ impl TieredKvKernels {
         if rows == 0 || n_cold_splits == 0 {
             return Ok(());
         }
-        if ctrl_ptr == 0 && n_cold_splits == 1 && total_splits == 1 && rows >= 16 {
+        if ctrl_ptr == 0 && rows >= 16 {
             let func = match (fmt, head_dim) {
                 (ColdKvFormat::WhtQ4, 64) => &self.attend_tc_q4_64,
                 (ColdKvFormat::WhtQ4, 128) => &self.attend_tc_q4_128,
@@ -366,7 +366,9 @@ impl TieredKvKernels {
             let mut nkv_i = nh_kv as i32;
             let mut ns_i = n_sink as i32;
             let mut cl_i = cold_len as i32;
-            let mut args: [*mut c_void; 17] = [
+            let mut nsp_i = n_cold_splits as i32;
+            let mut tsp_i = total_splits as i32;
+            let mut args: [*mut c_void; 19] = [
                 &mut q as *mut _ as *mut c_void,
                 &mut qs_i as *mut _ as *mut c_void,
                 &mut sink_k as *mut _ as *mut c_void,
@@ -383,10 +385,14 @@ impl TieredKvKernels {
                 &mut nkv_i as *mut _ as *mut c_void,
                 &mut ns_i as *mut _ as *mut c_void,
                 &mut cl_i as *mut _ as *mut c_void,
+                &mut nsp_i as *mut _ as *mut c_void,
+                &mut tsp_i as *mut _ as *mut c_void,
                 &mut scale as *mut _ as *mut c_void,
             ];
             let gx = ((rows + 15) / 16) as u32;
-            return unsafe { func.launch((gx, nh_q as u32, 1), (128, 1, 1), 0, stream, &mut args) };
+            return unsafe {
+                func.launch((gx, nh_q as u32, n_cold_splits as u32), (128, 1, 1), 0, stream, &mut args)
+            };
         }
         let func = match (fmt, head_dim) {
             (ColdKvFormat::WhtQ4, 64) => &self.attend_q4_64,

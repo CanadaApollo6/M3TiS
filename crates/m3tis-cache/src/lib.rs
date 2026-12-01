@@ -1022,22 +1022,30 @@ pub const PF_STAGE_SLOTS: usize = PF_WAVE_SLOTS * PF_RING_BUFS;
 
 struct InflightSpec {
     tickets: [Option<Ticket>; MAX_SPEC_INFLIGHT],
+    expected_lens: [usize; MAX_SPEC_INFLIGHT * 3],
     count: usize,
     done_mask: u64,
     published_mask: u16,
+    queued_sqes: usize,
     submitted_sqes: usize,
     completed_sqes: usize,
+    poisoned: bool,
+    submit_uncertain: bool,
 }
 
 impl Default for InflightSpec {
     fn default() -> Self {
         Self {
             tickets: [None; MAX_SPEC_INFLIGHT],
+            expected_lens: [0; MAX_SPEC_INFLIGHT * 3],
             count: 0,
             done_mask: 0,
             published_mask: 0,
+            queued_sqes: 0,
             submitted_sqes: 0,
             completed_sqes: 0,
+            poisoned: false,
+            submit_uncertain: false,
         }
     }
 }
@@ -1082,6 +1090,7 @@ pub struct TieredExpertPool {
     budget_buf: Vec<usize>,
     demand_jobs: Vec<Ticket>,
     demand_ops: Vec<ReadOp>,
+    demand_ring_poisoned: bool,
     // Milestone 5B: Double-buffered Expert-Major Streaming Prefill Ring (zero cache eviction!)
     pf_stage_ram: [PinnedHostBuf; 3],
     pf_stage_ram_buf_idx: [i32; 3],
@@ -1354,9 +1363,9 @@ impl TieredExpertPool {
         let pf_copy_done = [ctx.event()?, ctx.event()?];
         let pf_compute_done = [ctx.event()?, ctx.event()?];
         let ahead = if ram_bytes_budget >= (4u64 << 30) as usize {
-            Some(layer_stream::LayerAheadStreamer::open(
+            Some(layer_stream::LayerAheadStreamer::open_with_file(
                 ctx,
-                pack_path,
+                file.try_clone()?,
                 hot_strides,
                 layer_stream::AHEAD_RING_SLOTS,
             )?)
@@ -1408,6 +1417,7 @@ impl TieredExpertPool {
             budget_buf: Vec::with_capacity(512),
             demand_jobs: Vec::with_capacity(vram_slots),
             demand_ops: Vec::with_capacity(vram_slots * 3),
+            demand_ring_poisoned: false,
             pf_stage_ram,
             pf_stage_ram_buf_idx,
             pf_stage_vram,
@@ -1515,6 +1525,11 @@ impl TieredExpertPool {
     }
 
     #[inline]
+    pub fn pack_fd(&self) -> std::os::unix::io::RawFd {
+        self.file.fd()
+    }
+
+    #[inline]
     pub fn vram_slots(&self) -> usize {
         self.vram_cache.capacity()
     }
@@ -1574,35 +1589,208 @@ impl TieredExpertPool {
         Ok(([g, u, d], d_k2))
     }
 
-    fn poll_spec_prefetch(&mut self, wait_all: bool) -> io::Result<()> {
-        if self.spec.count == 0 {
+    fn drain_abandoned_pf_wave(&mut self) -> io::Result<()> {
+        if self.demand_ring_poisoned || self.io.demand.is_poisoned() {
+            self.demand_ring_poisoned = true;
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "demand io_uring ring retired after undrained error",
+            ));
+        }
+        if self.pf_io_inflight_sqes > 0 {
+            if let Err(e) = self.pf_reap_nvme_wave() {
+                // CQE-level errors still drained every CQE (`pf_io_inflight_sqes == 0` and ring idle);
+                // reap/ring errors set `demand_ring_poisoned = true`.
+                if self.demand_ring_poisoned
+                    || self.io.demand.is_poisoned()
+                    || self.io.demand.inflight_sqes() > 0
+                    || self.io.demand.sq_ready() > 0
+                {
+                    self.demand_ring_poisoned = true;
+                    return Err(e);
+                }
+            }
+        }
+        if self.io.demand.inflight_sqes() > 0 || self.io.demand.sq_ready() > 0 {
+            self.demand_ring_poisoned = true;
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "demand io_uring ring has undrained SQEs",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_demand_and_publish(&mut self) -> io::Result<()> {
+        if self.demand_ops.is_empty() {
             return Ok(());
         }
+        if let Err(e) = self.drain_abandoned_pf_wave() {
+            for &t in &self.demand_jobs {
+                let _ = self.ram_cache.abort(t);
+            }
+            self.demand_jobs.clear();
+            self.demand_ops.clear();
+            return Err(e);
+        }
+        if let Err((e, ops_drained)) = self.io.read_demand_checked(&self.demand_ops) {
+            if ops_drained {
+                for &t in &self.demand_jobs {
+                    let _ = self.ram_cache.abort(t);
+                }
+            } else {
+                // Keep demand tickets reserved so in-flight kernel DMA cannot hit reassigned slots.
+                self.demand_ring_poisoned = true;
+            }
+            self.demand_jobs.clear();
+            self.demand_ops.clear();
+            return Err(e);
+        }
+        for &t in &self.demand_jobs {
+            self.ram_cache.publish(t)?;
+        }
+        Ok(())
+    }
+
+    fn finish_spec_abort_if_drained(&mut self) {
+        let target_sqes = self.spec.queued_sqes.max(self.spec.submitted_sqes);
+        if self.spec.completed_sqes >= target_sqes && self.io.prefetch.sq_ready() == 0 {
+            for i in 0..self.spec.count {
+                if (self.spec.published_mask & (1u16 << i)) == 0 {
+                    if let Some(t) = self.spec.tickets[i] {
+                        let _ = self.ram_cache.abort(t);
+                    }
+                }
+            }
+            self.spec = InflightSpec::default();
+        } else {
+            // Keep unpublished tickets reserved until every published read completes or the ring drops.
+            self.spec.poisoned = true;
+        }
+    }
+
+    fn drain_and_abort_spec(&mut self) {
+        self.spec.poisoned = true;
+        let target_sqes = self.spec.queued_sqes.max(self.spec.submitted_sqes);
         let mut ud = [0u64; 64];
         let mut res = [0i32; 64];
-        while self.spec.completed_sqes < self.spec.submitted_sqes {
-            let rem = self.spec.submitted_sqes - self.spec.completed_sqes;
-            let wait_nr = if wait_all { rem as u32 } else { 0 };
-            let got = self
+        // Never block waiting for completions when submission count is uncertain (partial/failed submit).
+        if self.spec.submit_uncertain {
+            while self.spec.completed_sqes < target_sqes {
+                let rem = target_sqes - self.spec.completed_sqes;
+                match self
+                    .io
+                    .prefetch
+                    .reap_async(&mut ud[..rem], &mut res[..rem], 0, &mut self.io.prefetch_stats)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(got) => self.spec.completed_sqes += got,
+                }
+            }
+            self.finish_spec_abort_if_drained();
+            return;
+        }
+        while self.spec.completed_sqes < target_sqes {
+            let rem = target_sqes - self.spec.completed_sqes;
+            match self
                 .io
                 .prefetch
-                .reap_async(&mut ud[..rem], &mut res[..rem], wait_nr, &mut self.io.prefetch_stats)?;
-            if got == 0 {
-                break;
-            }
-            for i in 0..got {
-                let sqe_idx = ud[i] as usize;
-                if res[i] < 0 {
-                    return Err(io::Error::from_raw_os_error(-res[i]));
-                }
-                self.spec.done_mask |= 1u64 << sqe_idx;
-                self.spec.completed_sqes += 1;
-            }
-            if !wait_all {
-                break;
+                .reap_async(&mut ud[..rem], &mut res[..rem], rem as u32, &mut self.io.prefetch_stats)
+            {
+                Ok(0) => break,
+                Ok(got) => self.spec.completed_sqes += got,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
-        // Publish any expert whose 3 component SQEs have all completed.
+        self.finish_spec_abort_if_drained();
+    }
+
+    /// Reap one batch of speculative prefetch CQEs with complete CQE accounting, short-read validation,
+    /// and clean drain/abort on any error so the ring never hangs subsequent callers.
+    fn reap_spec_batch(&mut self, wait_nr: u32, count_early: bool) -> io::Result<usize> {
+        if self.spec.count == 0 {
+            return Ok(0);
+        }
+        let target_sqes = self.spec.queued_sqes.max(self.spec.submitted_sqes);
+        if self.spec.poisoned {
+            if wait_nr > 0 && !self.spec.submit_uncertain {
+                self.drain_and_abort_spec();
+            } else if self.spec.completed_sqes < target_sqes {
+                let rem = target_sqes - self.spec.completed_sqes;
+                let mut ud = [0u64; 64];
+                let mut res = [0i32; 64];
+                if let Ok(got) = self.io.prefetch.reap_async(
+                    &mut ud[..rem],
+                    &mut res[..rem],
+                    0,
+                    &mut self.io.prefetch_stats,
+                ) {
+                    self.spec.completed_sqes += got;
+                }
+                self.finish_spec_abort_if_drained();
+            } else {
+                self.finish_spec_abort_if_drained();
+            }
+            if self.spec.poisoned {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "speculative io_uring prefetch ring has undrained reads",
+                ));
+            }
+            return Ok(0);
+        }
+        if self.spec.completed_sqes >= self.spec.submitted_sqes {
+            self.spec = InflightSpec::default();
+            return Ok(0);
+        }
+        let rem = self.spec.submitted_sqes - self.spec.completed_sqes;
+        let mut ud = [0u64; 64];
+        let mut res = [0i32; 64];
+        let got = loop {
+            match self.io.prefetch.reap_async(
+                &mut ud[..rem],
+                &mut res[..rem],
+                wait_nr,
+                &mut self.io.prefetch_stats,
+            ) {
+                Ok(g) => break g,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.drain_and_abort_spec();
+                    return Err(e);
+                }
+            }
+        };
+        if got == 0 {
+            return Ok(0);
+        }
+        let mut first_err: Option<io::Error> = None;
+        for i in 0..got {
+            self.spec.completed_sqes += 1;
+            let sqe_idx = ud[i] as usize;
+            if res[i] < 0 {
+                if first_err.is_none() {
+                    first_err = Some(io::Error::from_raw_os_error(-res[i]));
+                }
+            } else if sqe_idx >= self.spec.submitted_sqes
+                || (res[i] as usize) != self.spec.expected_lens[sqe_idx]
+            {
+                if first_err.is_none() {
+                    let exp = self.spec.expected_lens.get(sqe_idx).copied().unwrap_or(0);
+                    first_err = Some(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("short speculative io_uring read: got {} bytes, expected {exp}", res[i]),
+                    ));
+                }
+            } else {
+                self.spec.done_mask |= 1u64 << sqe_idx;
+            }
+        }
+        if let Some(err) = first_err {
+            self.drain_and_abort_spec();
+            return Err(err);
+        }
         for i in 0..self.spec.count {
             let bit = 1u16 << i;
             if (self.spec.published_mask & bit) != 0 {
@@ -1613,14 +1801,29 @@ impl TieredExpertPool {
                 if let Some(t) = self.spec.tickets[i] {
                     self.ram_cache.publish(t)?;
                     self.spec.published_mask |= bit;
-                    if !wait_all {
+                    if count_early {
                         self.stats.spec_ready_early += 1;
                     }
                 }
             }
         }
-        if wait_all || self.spec.completed_sqes >= self.spec.submitted_sqes {
+        if self.spec.completed_sqes >= self.spec.submitted_sqes {
             self.spec = InflightSpec::default();
+        }
+        Ok(got)
+    }
+
+    fn poll_spec_prefetch(&mut self, wait_all: bool) -> io::Result<()> {
+        if self.spec.count == 0 {
+            return Ok(());
+        }
+        while self.spec.count > 0 && self.spec.completed_sqes < self.spec.submitted_sqes {
+            let rem = self.spec.submitted_sqes - self.spec.completed_sqes;
+            let wait_nr = if wait_all { rem as u32 } else { 0 };
+            let got = self.reap_spec_batch(wait_nr, !wait_all)?;
+            if got == 0 || !wait_all {
+                break;
+            }
         }
         Ok(())
     }
@@ -1678,6 +1881,7 @@ impl TieredExpertPool {
                     user_data: (count * 3 + p) as u64,
                     fixed_buf_idx: fidx,
                 };
+                self.spec.expected_lens[count * 3 + p] = comp.aligned_len;
             }
             self.spec.tickets[count] = Some(ticket);
             count += 1;
@@ -1686,16 +1890,59 @@ impl TieredExpertPool {
             return Ok(0);
         }
         let sqes = count * 3;
-        self.io
+        match self
+            .io
             .prefetch
-            .submit_async(&ops[..sqes], &mut self.io.prefetch_stats)?;
-        self.spec.count = count;
-        self.spec.submitted_sqes = sqes;
-        self.spec.completed_sqes = 0;
-        self.spec.done_mask = 0;
-        self.spec.published_mask = 0;
-        self.stats.spec_submitted += count as u64;
-        Ok(count)
+            .submit_async_checked(&ops[..sqes], &mut self.io.prefetch_stats)
+        {
+            Ok(submitted) if submitted == sqes => {
+                self.spec.count = count;
+                self.spec.queued_sqes = sqes;
+                self.spec.submitted_sqes = sqes;
+                self.spec.completed_sqes = 0;
+                self.spec.done_mask = 0;
+                self.spec.published_mask = 0;
+                self.spec.poisoned = false;
+                self.spec.submit_uncertain = false;
+                self.stats.spec_submitted += count as u64;
+                Ok(count)
+            }
+            Ok(submitted) => {
+                self.spec.count = count;
+                self.spec.queued_sqes = sqes;
+                self.spec.submitted_sqes = submitted;
+                self.spec.completed_sqes = 0;
+                self.spec.done_mask = 0;
+                self.spec.published_mask = 0;
+                self.spec.poisoned = true;
+                self.spec.submit_uncertain = true;
+                self.drain_and_abort_spec();
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("partial speculative io_uring submit: {submitted}/{sqes} SQEs"),
+                ))
+            }
+            Err((e, 0)) => {
+                for i in 0..count {
+                    if let Some(t) = self.spec.tickets[i] {
+                        let _ = self.ram_cache.abort(t);
+                    }
+                }
+                self.spec = InflightSpec::default();
+                Err(e)
+            }
+            Err((e, queued)) => {
+                self.spec.count = count;
+                self.spec.queued_sqes = queued;
+                self.spec.submitted_sqes = queued;
+                self.spec.completed_sqes = 0;
+                self.spec.done_mask = 0;
+                self.spec.published_mask = 0;
+                self.spec.poisoned = true;
+                self.spec.submit_uncertain = true;
+                Err(e)
+            }
+        }
     }
 
     /// Fill `host_map` with 3-tier residency encoding:
@@ -1899,52 +2146,14 @@ impl TieredExpertPool {
         self.stats.disk_misses += new_disk;
         self.stats.ram_hits += (miss_len as u64).saturating_sub(new_disk).max(ready_hits);
 
-        if !self.demand_ops.is_empty() {
-            self.io.read_demand(&self.demand_ops)?;
-            for &t in &self.demand_jobs {
-                self.ram_cache.publish(t)?;
-            }
-        }
+        self.read_demand_and_publish()?;
         if self.spec.count > 0 {
             let mut wait_needed = self.cold_buf.iter().any(|&k| self.ram_cache.pending(k).is_some());
             if !wait_needed {
                 self.poll_spec_prefetch(false)?;
             } else {
-                while wait_needed && self.spec.completed_sqes < self.spec.submitted_sqes {
-                    let rem = self.spec.submitted_sqes - self.spec.completed_sqes;
-                    let mut ud = [0u64; 64];
-                    let mut res = [0i32; 64];
-                    let got = self.io.prefetch.reap_async(
-                        &mut ud[..rem],
-                        &mut res[..rem],
-                        1,
-                        &mut self.io.prefetch_stats,
-                    )?;
-                    for i in 0..got {
-                        let sqe_idx = ud[i] as usize;
-                        if res[i] < 0 {
-                            return Err(Box::new(io::Error::from_raw_os_error(-res[i])));
-                        }
-                        self.spec.done_mask |= 1u64 << sqe_idx;
-                        self.spec.completed_sqes += 1;
-                    }
-                    for i in 0..self.spec.count {
-                        let bit = 1u16 << i;
-                        if (self.spec.published_mask & bit) != 0 {
-                            continue;
-                        }
-                        let need = 0b111u64 << (i * 3);
-                        if (self.spec.done_mask & need) == need {
-                            if let Some(t) = self.spec.tickets[i] {
-                                self.ram_cache.publish(t)?;
-                                self.spec.published_mask |= bit;
-                            }
-                        }
-                    }
-                    if self.spec.completed_sqes >= self.spec.submitted_sqes {
-                        self.spec = InflightSpec::default();
-                        break;
-                    }
+                while wait_needed && self.spec.count > 0 && self.spec.completed_sqes < self.spec.submitted_sqes {
+                    self.reap_spec_batch(1, false)?;
                     wait_needed = self.cold_buf.iter().any(|&k| self.ram_cache.pending(k).is_some());
                 }
             }
@@ -2191,12 +2400,7 @@ impl TieredExpertPool {
             self.stats.ram_hits += (miss_len as u64).saturating_sub(new_disk).max(ready_hits);
 
             // 5. Execute unpredicted cold NVMe reads concurrently with RAM-hit PCIe HtoD & in-flight prefetch!
-            if !self.demand_ops.is_empty() {
-                self.io.read_demand(&self.demand_ops)?;
-                for &t in &self.demand_jobs {
-                    self.ram_cache.publish(t)?;
-                }
-            }
+            self.read_demand_and_publish()?;
             // 6. Drain ONLY still-pending speculative prefetches that are actually needed by `cold_buf`!
             // Unneeded speculative misses stay in-flight asynchronously and never stall this layer's critical path!
             if self.spec.count > 0 {
@@ -2204,41 +2408,8 @@ impl TieredExpertPool {
                 if !wait_needed {
                     self.poll_spec_prefetch(false)?;
                 } else {
-                    while wait_needed && self.spec.completed_sqes < self.spec.submitted_sqes {
-                        let rem = self.spec.submitted_sqes - self.spec.completed_sqes;
-                        let mut ud = [0u64; 64];
-                        let mut res = [0i32; 64];
-                        let got = self.io.prefetch.reap_async(
-                            &mut ud[..rem],
-                            &mut res[..rem],
-                            1,
-                            &mut self.io.prefetch_stats,
-                        )?;
-                        for i in 0..got {
-                            let sqe_idx = ud[i] as usize;
-                            if res[i] < 0 {
-                                return Err(Box::new(io::Error::from_raw_os_error(-res[i])));
-                            }
-                            self.spec.done_mask |= 1u64 << sqe_idx;
-                            self.spec.completed_sqes += 1;
-                        }
-                        for i in 0..self.spec.count {
-                            let bit = 1u16 << i;
-                            if (self.spec.published_mask & bit) != 0 {
-                                continue;
-                            }
-                            let need = 0b111u64 << (i * 3);
-                            if (self.spec.done_mask & need) == need {
-                                if let Some(t) = self.spec.tickets[i] {
-                                    self.ram_cache.publish(t)?;
-                                    self.spec.published_mask |= bit;
-                                }
-                            }
-                        }
-                        if self.spec.completed_sqes >= self.spec.submitted_sqes {
-                            self.spec = InflightSpec::default();
-                            break;
-                        }
+                    while wait_needed && self.spec.count > 0 && self.spec.completed_sqes < self.spec.submitted_sqes {
+                        self.reap_spec_batch(1, false)?;
                         wait_needed = self.cold_buf.iter().any(|&k| self.ram_cache.pending(k).is_some());
                     }
                 }
@@ -2505,8 +2676,15 @@ impl TieredExpertPool {
             self.bg_copy_pending = false;
         }
         if self.spec.count > 0 {
-            self.poll_spec_prefetch(true)?;
+            if self.spec.submit_uncertain {
+                // Non-blocking peek only: uncertain submit entries stay retired without stalling prefill.
+                let _ = self.poll_spec_prefetch(false);
+            } else {
+                self.poll_spec_prefetch(true)?;
+            }
         }
+        // Drain any abandoned in-flight prefill wave before admitting a new demand-ring batch.
+        self.drain_abandoned_pf_wave()?;
         if self.has_prev_compute {
             self.copy_stream.wait(&self.prev_compute_done)?;
             self.has_prev_compute = false;
@@ -2514,8 +2692,6 @@ impl TieredExpertPool {
         // Also ensure all Tier-1 VRAM experts' scales are already mirrored (no-op if prewarmed)
         self.pf_copy_armed = [false; PF_RING_BUFS];
         self.pf_compute_armed = [false; PF_RING_BUFS];
-        self.pf_io_inflight_sqes = 0;
-        self.pf_io_inflight_experts = 0;
         let _ = compute_stream;
         Ok(())
     }
@@ -2543,9 +2719,24 @@ impl TieredExpertPool {
     /// Non-blocking `io_uring` `read_fixed` submission of `keys` (`<= PF_WAVE_SLOTS`, sorted by file offset!)
     /// directly into `pf_stage_ram[buf]`. Returns in ~5 µs while NVMe streams at ~6.8 GB/s!
     pub fn pf_submit_nvme_wave(&mut self, buf: usize, keys: &[usize]) -> Result<(), Box<dyn std::error::Error>> {
+        if self.demand_ring_poisoned
+            || self.pf_io_inflight_sqes > 0
+            || self.io.demand.is_poisoned()
+            || self.io.demand.inflight_sqes() > 0
+            || self.io.demand.sq_ready() > 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "demand io_uring ring unavailable for new wave (poisoned={}, inflight={})",
+                    self.demand_ring_poisoned || self.io.demand.is_poisoned(),
+                    self.pf_io_inflight_sqes.max(self.io.demand.inflight_sqes())
+                ),
+            )
+            .into());
+        }
         debug_assert!(buf < PF_RING_BUFS);
         debug_assert!(keys.len() <= PF_WAVE_SLOTS);
-        debug_assert_eq!(self.pf_io_inflight_sqes, 0);
         if keys.is_empty() {
             return Ok(());
         }
@@ -2572,10 +2763,36 @@ impl TieredExpertPool {
                 });
             }
         }
-        let n = self.io.demand.submit_async(&self.pf_io_ops, &mut self.io.demand_stats)?;
-        self.pf_io_inflight_sqes = n;
-        self.pf_io_inflight_experts = keys.len();
-        Ok(())
+        let expected_sqes = self.pf_io_ops.len();
+        match self
+            .io
+            .demand
+            .submit_async_checked(&self.pf_io_ops, &mut self.io.demand_stats)
+        {
+            Ok(n) if n == expected_sqes => {
+                self.pf_io_inflight_sqes = n;
+                self.pf_io_inflight_experts = keys.len();
+                Ok(())
+            }
+            Ok(n) => {
+                self.demand_ring_poisoned = true;
+                self.pf_io_inflight_sqes = 0;
+                self.pf_io_inflight_experts = 0;
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("partial prefill io_uring submit: {n}/{expected_sqes} SQEs"),
+                )
+                .into())
+            }
+            Err((e, queued)) => {
+                if queued > 0 {
+                    self.demand_ring_poisoned = true;
+                }
+                self.pf_io_inflight_sqes = 0;
+                self.pf_io_inflight_experts = 0;
+                Err(e.into())
+            }
+        }
     }
 
     /// Block until the currently in-flight streaming prefill NVMe wave completes.
@@ -2588,15 +2805,48 @@ impl TieredExpertPool {
         let mut res = [0i32; 64];
         let mut first_err: Option<io::Error> = None;
         while rem > 0 {
-            let got = self.io.demand.reap_async(
-                &mut ud[..rem],
-                &mut res[..rem],
-                rem as u32,
-                &mut self.io.demand_stats,
-            )?;
+            let got = loop {
+                match self.io.demand.reap_async(
+                    &mut ud[..rem],
+                    &mut res[..rem],
+                    rem as u32,
+                    &mut self.io.demand_stats,
+                ) {
+                    Ok(g) => break g,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        self.demand_ring_poisoned = true;
+                        self.pf_io_inflight_sqes = 0;
+                        self.pf_io_inflight_experts = 0;
+                        return Err(e);
+                    }
+                }
+            };
+            if got == 0 {
+                self.demand_ring_poisoned = true;
+                self.pf_io_inflight_sqes = 0;
+                self.pf_io_inflight_experts = 0;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "prefill io_uring reap returned 0 before wave completed",
+                ));
+            }
             for i in 0..got {
-                if res[i] < 0 && first_err.is_none() {
-                    first_err = Some(io::Error::from_raw_os_error(-res[i]));
+                if res[i] < 0 {
+                    if first_err.is_none() {
+                        first_err = Some(io::Error::from_raw_os_error(-res[i]));
+                    }
+                } else {
+                    let expected = self.pf_io_ops.get(ud[i] as usize).map_or(0, |op| op.len);
+                    if (res[i] as usize) != expected && first_err.is_none() {
+                        first_err = Some(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "short prefill io_uring read: got {} bytes, expected {expected}",
+                                res[i]
+                            ),
+                        ));
+                    }
                 }
             }
             rem -= got;
@@ -2869,12 +3119,7 @@ impl TieredExpertPool {
                     batch_keys.push(key);
                 }
             }
-            if !self.demand_ops.is_empty() {
-                self.io.read_demand(&self.demand_ops)?;
-                for &t in &self.demand_jobs {
-                    self.ram_cache.publish(t)?;
-                }
-            }
+            self.read_demand_and_publish()?;
             for &key in &batch_keys {
                 if let Some(rslot) = self.ram_cache.peek(key) {
                     if let Some(vticket) = self.vram_cache.reserve(key, false)? {
@@ -2972,11 +3217,9 @@ impl TieredExpertPool {
                     }
                 }
                 if !self.demand_ops.is_empty() {
-                    self.io.read_demand(&self.demand_ops)?;
-                    for &t in &self.demand_jobs {
-                        self.ram_cache.publish(t)?;
-                        ram_loaded += 1;
-                    }
+                    let added = self.demand_jobs.len();
+                    self.read_demand_and_publish()?;
+                    ram_loaded += added;
                 }
             }
 

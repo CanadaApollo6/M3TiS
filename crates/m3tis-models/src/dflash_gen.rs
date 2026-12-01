@@ -11,7 +11,7 @@
 
 use m3tis_cuda::dflash_gen::DFlashGenKernels;
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
-use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, Stream};
+use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -288,6 +288,8 @@ pub struct DFlashGenDrafter {
     ckv: DeviceBuf,             // [max_ingest, 2 * kv_dim] bf16 (stacked [K; V])
     h_ctx_stage: PinnedHostBuf, // [max_ingest, D] bf16 (async pinned staging -> zero sync stalls!)
     pending_ctx_rows: usize,
+    ingest_done: Event,
+    ingest_done_pending: bool,
     d_ingest_ctrl: DeviceBuf,   // [4] i64: [pos0, 0, 0, 0]
     h_ingest_ctrl: PinnedHostBuf,
     ingest_graphs: HashMap<(usize, CuDevicePtr), CudaGraphExec>,
@@ -640,6 +642,7 @@ impl DFlashGenDrafter {
         h_propose_ctrl.as_mut_slice().fill(0);
         stream.memset_d32_async(d_propose_ctrl.ptr(), 0, 8)?;
 
+        let ingest_done = ctx.event()?;
         drop(alloc_d);
         stream.synchronize()?;
 
@@ -661,6 +664,8 @@ impl DFlashGenDrafter {
             ckv,
             h_ctx_stage,
             pending_ctx_rows: 0,
+            ingest_done,
+            ingest_done_pending: false,
             d_ingest_ctrl,
             h_ingest_ctrl,
             ingest_graphs: HashMap::new(),
@@ -696,12 +701,20 @@ impl DFlashGenDrafter {
     }
 
     pub fn reset(&mut self, from_pos: i64) {
+        if self.ingest_done_pending {
+            let _ = self.ingest_done.synchronize();
+            self.ingest_done_pending = false;
+        }
         self.from_pos = from_pos;
         self.pending_ctx_rows = 0;
     }
 
-    /// Flush any pending async-staged `ctx` BF16 rows into `ctx_log` (call after `stream.synchronize()`).
+    /// Flush any pending async-staged `ctx` BF16 rows into `ctx_log` after waiting for DMA completion.
     pub fn flush_ctx_log(&mut self, ctx_log: &mut Vec<u16>) {
+        if self.ingest_done_pending {
+            let _ = self.ingest_done.synchronize();
+            self.ingest_done_pending = false;
+        }
         if self.pending_ctx_rows == 0 {
             return;
         }
@@ -750,6 +763,10 @@ impl DFlashGenDrafter {
         mut ctx_log: Option<&mut Vec<u16>>,
         defer_ctx_copy: bool,
     ) -> Result<(), Box<dyn Error>> {
+        if self.ingest_done_pending {
+            self.ingest_done.synchronize()?;
+            self.ingest_done_pending = false;
+        }
         if let Some(ref mut log) = ctx_log {
             self.flush_ctx_log(log);
         }
@@ -812,14 +829,25 @@ impl DFlashGenDrafter {
                 self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, cur_pos, 0)?;
             }
 
+            let is_last = off + m >= rows;
             if let Some(ref mut log) = ctx_log {
                 unsafe {
                     stream.dtoh_async(self.h_ctx_stage.as_mut_ptr(), self.ctx.ptr(), m * d * 2)?;
                 }
                 self.pending_ctx_rows = m;
-                if !defer_ctx_copy || off + m < rows {
+                if !defer_ctx_copy || !is_last {
                     stream.synchronize()?;
                     self.flush_ctx_log(log);
+                } else {
+                    self.ingest_done.record(stream)?;
+                    self.ingest_done_pending = true;
+                }
+            } else if can_graph {
+                if !defer_ctx_copy || !is_last {
+                    stream.synchronize()?;
+                } else {
+                    self.ingest_done.record(stream)?;
+                    self.ingest_done_pending = true;
                 }
             }
             off += m;

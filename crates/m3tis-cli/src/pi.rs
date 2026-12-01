@@ -138,20 +138,70 @@ pub fn merge_pi_models_json(existing_raw: Option<&str>, opts: &PiSetupOpts) -> R
     Ok(root.to_json_pretty())
 }
 
-/// Idempotently write or update `~/.pi/agent/models.json` with atomic rename.
+/// Idempotently write or update `~/.pi/agent/models.json` with atomic rename and restrictive permissions.
 pub fn run_pi_setup(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
     let existing = if opts.models_json_path.exists() {
         Some(fs::read_to_string(&opts.models_json_path)?)
     } else {
         None
     };
+    #[cfg(unix)]
+    let target_mode: u32 = {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::metadata(&opts.models_json_path) {
+            Ok(meta) => meta.permissions().mode() & 0o600,
+            Err(_) => 0o600,
+        }
+    };
     let updated = merge_pi_models_json(existing.as_deref(), opts)?;
     if let Some(parent) = opts.models_json_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = opts.models_json_path.with_extension("json.m3tis.tmp");
-    fs::write(&tmp, &updated)?;
-    fs::rename(&tmp, &opts.models_json_path)?;
+    let pid = std::process::id();
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for attempt in 0u32..64 {
+        let cand = opts.models_json_path.with_file_name(format!(
+            ".{}.m3tis.{pid}.{attempt}.tmp",
+            opts.models_json_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("models.json")
+        ));
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(target_mode);
+        }
+        match open.open(&cand) {
+            Ok(f) => {
+                tmp = cand;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut f = file.ok_or("could not allocate unique temp file for pi setup")?;
+    let write_res: Result<(), Box<dyn Error>> = (|| {
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+        drop(f);
+        fs::rename(&tmp, &opts.models_json_path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
 
     let model_id = opts
         .extra_model_id
@@ -285,5 +335,29 @@ mod tests {
                 .get_f64("temperature"),
             Some(0.0)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_pi_setup_preserves_restrictive_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("m3tis_pi_perm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models.json");
+        fs::write(&path, r#"{"providers":{"secret":{"apiKey":"sk-test"}}}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let opts = PiSetupOpts {
+            models_json_path: path.clone(),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: None,
+            context_window: 131_072,
+            max_tokens: 16_384,
+        };
+        run_pi_setup(&opts).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "models.json permissions broadened to {:o}", mode);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

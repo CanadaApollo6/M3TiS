@@ -23,6 +23,8 @@ pub struct Inkling2OpsKernels {
     add3_bf16: CudaFunction,
     softcap_f32: CudaFunction,
     transpose_bf16: CudaFunction,
+    argmax_part_f32: CudaFunction,
+    argmax_reduce_f32: CudaFunction,
 }
 
 impl Inkling2OpsKernels {
@@ -44,6 +46,8 @@ impl Inkling2OpsKernels {
             add3_bf16: module.function("m3tis_inkling2_add3_bf16")?,
             softcap_f32: module.function("m3tis_inkling2_softcap_f32")?,
             transpose_bf16: module.function("m3tis_inkling2_transpose_bf16")?,
+            argmax_part_f32: module.function("m3tis_inkling2_argmax_part_f32")?,
+            argmax_reduce_f32: module.function("m3tis_inkling2_argmax_reduce_f32")?,
             _module: module,
         })
     }
@@ -706,6 +710,53 @@ impl Inkling2OpsKernels {
                 .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_f32(
+        &self,
+        stream: &Stream,
+        mut logits_f32: CuDevicePtr,
+        mut part_val: CuDevicePtr,
+        mut part_idx: CuDevicePtr,
+        mut out_ids: CuDevicePtr,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        if rows == 0 || vocab == 0 {
+            return Ok(());
+        }
+        const N_PARTS: usize = 32;
+        let mut r_i = rows as i32;
+        let mut v_i = vocab as i32;
+        let mut args1: [*mut c_void; 5] = [
+            &mut logits_f32 as *mut _ as *mut c_void,
+            &mut part_val as *mut _ as *mut c_void,
+            &mut part_idx as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_part_f32.launch(
+                (N_PARTS as u32, rows as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args1,
+            )?;
+        }
+        let mut np_i = N_PARTS as i32;
+        let mut args2: [*mut c_void; 5] = [
+            &mut part_val as *mut _ as *mut c_void,
+            &mut part_idx as *mut _ as *mut c_void,
+            &mut out_ids as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut np_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_reduce_f32
+                .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1007,5 +1058,51 @@ mod tests {
         println!("[RTX 3090 Inkling2 RelSink GQA] fused_cos={c_attn:.8} splitk_cos={c_sk:.8}");
         assert!(c_attn > 0.99995, "RelSink GQA cos too low: {c_attn}");
         assert!(c_sk > 0.99995, "RelSink SplitK cos too low: {c_sk}");
+    }
+
+    #[test]
+    fn gpu_inkling2_argmax_f32_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).expect("load inkling2_ops.cubin");
+
+        let (rows, vocab) = (5usize, 20003usize);
+        let mut logits = vec![-12.5f32; rows * vocab];
+        let expected = [0i32, 19999i32, 4097i32, 12345i32, 20002i32];
+        // Row 0: tie between index 0 and 15000 (lowest index must win)
+        logits[0] = 3.25;
+        logits[15000] = 3.25;
+        // Row 1: peak near end
+        logits[vocab + 19999] = 42.0;
+        // Row 2: all negative, tie across partitions
+        for v in 0..vocab {
+            logits[2 * vocab + v] = -50.0 - ((v % 97) as f32) * 0.1;
+        }
+        logits[2 * vocab + 4097] = -1.25;
+        logits[2 * vocab + 16385] = -1.25;
+        // Row 3: unique positive peak
+        logits[3 * vocab + 12345] = 7.5;
+        // Row 4: very last vocab slot
+        logits[4 * vocab + 20002] = 0.0;
+
+        let d_logits = ctx.alloc_device(logits.len() * 4).unwrap();
+        let d_pv = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_pi = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_out = ctx.alloc_device(rows * 4).unwrap();
+        unsafe {
+            stream
+                .htod_async(d_logits.ptr(), logits.as_ptr() as *const u8, logits.len() * 4)
+                .unwrap();
+        }
+        ops.argmax_f32(&stream, d_logits.ptr(), d_pv.ptr(), d_pi.ptr(), d_out.ptr(), rows, vocab)
+            .unwrap();
+        let mut h_out = vec![-1i32; rows];
+        unsafe {
+            stream
+                .dtoh_async(h_out.as_mut_ptr() as *mut u8, d_out.ptr(), h_out.len() * 4)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_out, expected);
     }
 }

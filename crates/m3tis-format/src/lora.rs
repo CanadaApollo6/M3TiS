@@ -183,6 +183,17 @@ impl PeftLoraAdapter {
         self.pairs.is_empty()
     }
 
+    /// Maximum `(lora_A elements, lora_B elements)` across all pairs, accounting for per-module rank overrides.
+    pub fn max_ab_elems(&self) -> (usize, usize) {
+        let mut max_a = 0usize;
+        let mut max_b = 0usize;
+        for p in self.pairs.values() {
+            max_a = max_a.max(p.rank.saturating_mul(p.in_features));
+            max_b = max_b.max(p.out_features.saturating_mul(p.rank));
+        }
+        (max_a, max_b)
+    }
+
     pub fn module_keys(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.pairs.keys().map(|s| s.as_str()).collect();
         v.sort_unstable();

@@ -7,6 +7,7 @@
 //!                                   -> `reasoning_content` and `<tool_call>` -> `tool_calls` support
 //! - `POST /v1/completions`        : Raw text completion endpoint
 
+use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
     format_glm53_messages, format_inkling2_messages, format_qwen35_messages, parse_openai_tools,
     parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall,
@@ -14,13 +15,15 @@ use m3tis_format::chat::{
 };
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
-use m3tis_models::engine::{ChatTemplateKind, GenerateRequest, InferenceEngine};
-use m3tis_models::glm53::ForwardOpts;
+use m3tis_models::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine};
+use m3tis_models::glm53::{ForwardOpts, GenerateResult};
 use std::error::Error;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct ServerConfig {
     pub host: String,
@@ -34,6 +37,154 @@ pub struct ServerConfig {
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+const HTTP_WORKERS: usize = 12;
+const MAX_INFLIGHT_GEN: usize = 8;
+const CONN_QUEUE_CAP: usize = 32;
+const JOB_QUEUE_CAP: usize = MAX_INFLIGHT_GEN;
+const TOKEN_CHANNEL_CAP: usize = 256;
+const GPU_TOKEN_SEND_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINES: usize = 128;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(5);
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(30);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ServerMeta {
+    chat_template: ChatTemplateKind,
+    max_ctx: usize,
+    health: Mutex<EngineHealth>,
+    active_gen: AtomicUsize,
+}
+
+struct GenPermit<'a>(&'a AtomicUsize);
+
+impl<'a> GenPermit<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for GenPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InferDone {
+    res: GenerateResult,
+    pre_stats: PoolStats,
+    post_stats: PoolStats,
+}
+
+struct EngineJob {
+    prompt_tokens: Vec<i32>,
+    max_tokens: usize,
+    max_drafts: usize,
+    conf_threshold: f64,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    fwd_opts: ForwardOpts,
+    cancel: Arc<AtomicBool>,
+    tok_tx: SyncSender<i32>,
+    done_tx: SyncSender<Result<InferDone, String>>,
+}
+
+/// Incremental stop-sequence matcher that holds back the longest suffix matching any stop prefix
+/// so stops inside a single token piece, across multiple pieces, and at EOF are handled identically
+/// across SSE streaming, non-streaming chat, and `/v1/completions`.
+struct StopMatcher {
+    stops: Vec<String>,
+    max_stop_bytes: usize,
+    pending: String,
+    matched: bool,
+}
+
+impl StopMatcher {
+    fn new(raw_stops: Vec<String>) -> Self {
+        let stops: Vec<String> = raw_stops.into_iter().filter(|s| !s.is_empty()).collect();
+        let max_stop_bytes = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            stops,
+            max_stop_bytes,
+            pending: String::new(),
+            matched: false,
+        }
+    }
+
+    fn matched(&self) -> bool {
+        self.matched
+    }
+
+    fn push(&mut self, piece: &str) -> (String, bool) {
+        if self.matched {
+            return (String::new(), true);
+        }
+        if self.stops.is_empty() {
+            return (piece.to_owned(), false);
+        }
+        self.pending.push_str(piece);
+        let mut earliest: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.pending.find(s.as_str()) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(cut) = earliest {
+            let emit = self.pending[..cut].to_owned();
+            self.pending.clear();
+            self.matched = true;
+            return (emit, true);
+        }
+
+        let mut start = self
+            .pending
+            .len()
+            .saturating_sub(self.max_stop_bytes.saturating_sub(1));
+        while start < self.pending.len() && !self.pending.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut hold = 0usize;
+        for (rel_off, _) in self.pending[start..].char_indices() {
+            let suf = &self.pending[start + rel_off..];
+            if self.stops.iter().any(|s| s.starts_with(suf)) {
+                hold = suf.len();
+                break;
+            }
+        }
+        let emit_len = self.pending.len() - hold;
+        let emit = self.pending[..emit_len].to_owned();
+        self.pending.drain(..emit_len);
+        (emit, false)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.matched {
+            String::new()
+        } else {
+            std::mem::take(&mut self.pending)
+        }
+    }
+}
+
 pub fn run_server(
     engine: &mut dyn InferenceEngine,
     tokenizer: &BpeTokenizer,
@@ -43,7 +194,7 @@ pub fn run_server(
     let listener = TcpListener::bind(&addr)?;
     let ls = engine.load_summary();
     println!(
-        "[m3tis serve] listening on http://{addr} | model={} ({}) | drafter={} | vram_slots={} | ram_slots={} | max_ctx={} | thinking={}",
+        "[m3tis serve] listening on http://{addr} | model={} ({}) | drafter={} | vram_slots={} | ram_slots={} | max_ctx={} | thinking={} | workers={}",
         cfg.model_name,
         engine.arch().as_str(),
         engine.has_drafter(),
@@ -51,19 +202,128 @@ pub fn run_server(
         ls.ram_slots,
         engine.max_ctx(),
         cfg.default_thinking,
+        HTTP_WORKERS,
     );
     println!("[m3tis serve] endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/completions");
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
-                if let Err(e) = handle_connection(&mut stream, engine, tokenizer, cfg) {
+    let meta = Arc::new(ServerMeta {
+        chat_template: engine.chat_template(),
+        max_ctx: engine.max_ctx(),
+        health: Mutex::new(engine.health()),
+        active_gen: AtomicUsize::new(0),
+    });
+    let (conn_tx, conn_rx) = mpsc::sync_channel::<TcpStream>(CONN_QUEUE_CAP);
+    let conn_rx = Arc::new(Mutex::new(conn_rx));
+    let (job_tx, job_rx) = mpsc::sync_channel::<EngineJob>(JOB_QUEUE_CAP);
+
+    std::thread::scope(|s| {
+        // Bounded HTTP I/O workers: parse/tokenize/write concurrently without blocking accept or /health
+        for _ in 0..HTTP_WORKERS {
+            let rx = Arc::clone(&conn_rx);
+            let meta = Arc::clone(&meta);
+            let job_tx = job_tx.clone();
+            s.spawn(move || loop {
+                let stream = {
+                    let guard = rx.lock().unwrap();
+                    guard.recv()
+                };
+                let Ok(mut stream) = stream else { break };
+                if let Err(e) = handle_connection(&mut stream, &meta, &job_tx, tokenizer, cfg) {
                     eprintln!("[serve] connection error: {e}");
                 }
-            }
-            Err(e) => eprintln!("[serve] accept error: {e}"),
+            });
         }
-    }
+        drop(job_tx);
+
+        // Non-blocking TCP accept thread
+        s.spawn(move || {
+            for incoming in listener.incoming() {
+                match incoming {
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
+                        match conn_tx.try_send(stream) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(mut s_full)) => {
+                                let _ = write_response(
+                                    &mut s_full,
+                                    503,
+                                    "Service Unavailable",
+                                    "application/json",
+                                    br#"{"error":{"message":"server busy","type":"server_error"}}"#,
+                                );
+                            }
+                            Err(TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                    Err(e) => eprintln!("[serve] accept error: {e}"),
+                }
+            }
+        });
+
+        // Dedicated single GPU/CUDA owner loop on the thread that created the CUDA context
+        while let Ok(job) = job_rx.recv() {
+            let pre_stats = engine.pool_stats();
+            let gen_req = GenerateRequest {
+                prompt_tokens: &job.prompt_tokens,
+                max_tokens: job.max_tokens,
+                max_drafts: job.max_drafts,
+                conf_threshold: job.conf_threshold,
+                temperature: job.temperature,
+                top_p: job.top_p,
+                seed: job.seed,
+                fwd_opts: job.fwd_opts,
+            };
+            let cancel = &job.cancel;
+            let tok_tx = job.tok_tx;
+            let mut send_timed_out = false;
+            let res = engine.generate_stream(&gen_req, &mut |tok_id| {
+                if cancel.load(Ordering::Acquire) {
+                    return false;
+                }
+                match tok_tx.try_send(tok_id) {
+                    Ok(()) => true,
+                    Err(TrySendError::Disconnected(_)) => false,
+                    Err(TrySendError::Full(mut pending)) => {
+                        let deadline = Instant::now() + GPU_TOKEN_SEND_DEADLINE;
+                        loop {
+                            if cancel.load(Ordering::Acquire) {
+                                return false;
+                            }
+                            if Instant::now() >= deadline {
+                                send_timed_out = true;
+                                return false;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                            match tok_tx.try_send(pending) {
+                                Ok(()) => return true,
+                                Err(TrySendError::Disconnected(_)) => return false,
+                                Err(TrySendError::Full(v)) => pending = v,
+                            }
+                        }
+                    }
+                }
+            });
+            drop(tok_tx);
+            let post_stats = engine.pool_stats();
+            if let Ok(mut h) = meta.health.lock() {
+                *h = engine.health();
+            }
+            let payload = if send_timed_out {
+                Err("stream consumer timed out".to_owned())
+            } else {
+                match res {
+                    Ok(r) => Ok(InferDone {
+                        res: r,
+                        pre_stats,
+                        post_stats,
+                    }),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            let _ = job.done_tx.send(payload);
+        }
+    });
     Ok(())
 }
 
@@ -74,15 +334,71 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+enum HttpReadErr {
+    Timeout,
+    HeaderTooLarge,
+    BodyTooLarge,
+    BadRequest(&'static str),
+    Io(io::Error),
+}
+
+fn write_http_read_err(stream: &mut TcpStream, err: HttpReadErr) -> Result<(), Box<dyn Error>> {
+    match err {
+        HttpReadErr::Timeout => {
+            let _ = write_response(
+                stream,
+                408,
+                "Request Timeout",
+                "application/json",
+                br#"{"error":{"message":"request read deadline exceeded","type":"invalid_request_error"}}"#,
+            );
+            Ok(())
+        }
+        HttpReadErr::HeaderTooLarge => {
+            let _ = write_response(
+                stream,
+                431,
+                "Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":{"message":"request headers exceed limit","type":"invalid_request_error"}}"#,
+            );
+            Ok(())
+        }
+        HttpReadErr::BodyTooLarge => {
+            let _ = write_response(
+                stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                br#"{"error":{"message":"request body exceeds 64 MiB","type":"invalid_request_error"}}"#,
+            );
+            Ok(())
+        }
+        HttpReadErr::BadRequest(msg) => {
+            let err = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(msg)
+            );
+            let _ = write_response(stream, 400, "Bad Request", "application/json", err.as_bytes());
+            Ok(())
+        }
+        HttpReadErr::Io(e) => Err(e.into()),
+    }
+}
+
 fn handle_connection(
     stream: &mut TcpStream,
-    engine: &mut dyn InferenceEngine,
+    meta: &ServerMeta,
+    job_tx: &SyncSender<EngineJob>,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
-    let (method, path, body) = match read_http_request(stream)? {
-        Some(r) => r,
-        None => return Ok(()),
+    let head_deadline = Instant::now() + HEADER_READ_DEADLINE;
+    let body_deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    let (method, path, content_length, mut reader) = match read_http_head(stream, head_deadline) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(e) => return write_http_read_err(stream, e),
     };
     let clean_path = path.split('?').next().unwrap_or(&path);
 
@@ -93,7 +409,7 @@ fn handle_connection(
 
     match (method.as_str(), clean_path) {
         ("GET", "/health") => {
-            let h = engine.health();
+            let h = *meta.health.lock().unwrap();
             let body = format!(
                 r#"{{"status":"ok","model":{},"arch":{},"drafter":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
                 json_quote(&cfg.model_name),
@@ -116,16 +432,33 @@ fn handle_connection(
             );
             write_response(stream, 200, "OK", "application/json", body.as_bytes())?;
         }
-        ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(stream, &body, engine, tokenizer, cfg)?;
-        }
-        ("POST", "/v1/completions") => {
-            handle_completions(stream, &body, engine, tokenizer, cfg)?;
+        ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
+            // Admit generation requests BEFORE reading potentially large bodies or tokenizing
+            // so reserved control workers stay immediately available for /health, /v1/models, and 503s.
+            let Some(_gen_permit) = GenPermit::try_acquire(&meta.active_gen, MAX_INFLIGHT_GEN) else {
+                write_response(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"error":{"message":"inference queue full","type":"server_error"}}"#,
+                )?;
+                return Ok(());
+            };
+            let body = match read_http_body(stream, &mut reader, content_length, body_deadline) {
+                Ok(b) => b,
+                Err(e) => return write_http_read_err(stream, e),
+            };
+            if clean_path == "/v1/chat/completions" {
+                handle_chat_completions(stream, &body, meta, job_tx, tokenizer, cfg)?;
+            } else {
+                handle_completions(stream, &body, meta, job_tx, tokenizer, cfg)?;
+            }
         }
         _ => {
             let err = format!(
-                r#"{{"error":{{"message":"unknown route {} {}","type":"invalid_request_error"}}}}"#,
-                method, clean_path
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&format!("unknown route {method} {clean_path}"))
             );
             write_response(stream, 404, "Not Found", "application/json", err.as_bytes())?;
         }
@@ -133,37 +466,140 @@ fn handle_connection(
     Ok(())
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, String, Vec<u8>)>, Box<dyn Error>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Ok(None);
+fn read_line_bounded(
+    stream: &TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpReadErr> {
+    let mut line = Vec::new();
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(HttpReadErr::Timeout);
+        };
+        if rem.is_zero() {
+            return Err(HttpReadErr::Timeout);
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(HttpReadErr::Timeout);
+            }
+            Err(e) => return Err(HttpReadErr::Io(e)),
+        };
+        if buf.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(line)
+                .map(Some)
+                .map_err(|_| HttpReadErr::BadRequest("non-UTF-8 request headers"));
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if line.len() + take > max_bytes {
+                return Err(HttpReadErr::HeaderTooLarge);
+            }
+            line.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return String::from_utf8(line)
+                .map(Some)
+                .map_err(|_| HttpReadErr::BadRequest("non-UTF-8 request headers"));
+        }
+        let take = buf.len();
+        if line.len() + take > max_bytes {
+            return Err(HttpReadErr::HeaderTooLarge);
+        }
+        line.extend_from_slice(buf);
+        reader.consume(take);
     }
+}
+
+fn read_http_head(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<Option<(String, String, usize, BufReader<TcpStream>)>, HttpReadErr> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(HttpReadErr::Io)?);
+    let mut budget = MAX_HEADER_BYTES;
+    let Some(request_line) = read_line_bounded(stream, &mut reader, deadline, budget)? else {
+        return Ok(None);
+    };
+    budget = budget.saturating_sub(request_line.len());
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let path = parts.next().unwrap_or("/").to_owned();
+    if method.is_empty() {
+        return Err(HttpReadErr::BadRequest("empty HTTP request line"));
+    }
 
     let mut content_length = 0usize;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_line_bounded(stream, &mut reader, deadline, budget)? else {
             break;
+        };
+        budget = budget.saturating_sub(line.len());
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            return Err(HttpReadErr::HeaderTooLarge);
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                content_length = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| HttpReadErr::BadRequest("invalid Content-Length header"))?;
             }
         }
     }
-    if content_length > 64 * 1024 * 1024 {
-        return Err("request body exceeds 64 MiB".into());
+    if content_length > MAX_BODY_BYTES {
+        return Err(HttpReadErr::BodyTooLarge);
     }
+    Ok(Some((method, path, content_length, reader)))
+}
+
+fn read_http_body(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    content_length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, HttpReadErr> {
     let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
+    let mut read_off = 0usize;
+    while read_off < content_length {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(HttpReadErr::Timeout);
+        };
+        if rem.is_zero() {
+            return Err(HttpReadErr::Timeout);
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match reader.read(&mut body[read_off..]) {
+            Ok(0) => return Err(HttpReadErr::BadRequest("unexpected EOF while reading body")),
+            Ok(n) => read_off += n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(HttpReadErr::Timeout);
+            }
+            Err(e) => return Err(HttpReadErr::Io(e)),
+        }
     }
+    Ok(body)
+}
+
+#[cfg(test)]
+fn read_http_request(
+    stream: &mut TcpStream,
+    read_deadline: Duration,
+) -> Result<Option<(String, String, Vec<u8>)>, HttpReadErr> {
+    let deadline = Instant::now() + read_deadline;
+    let Some((method, path, content_length, mut reader)) = read_http_head(stream, deadline)? else {
+        return Ok(None);
+    };
+    let body = read_http_body(stream, &mut reader, content_length, deadline)?;
     Ok(Some((method, path, body)))
 }
 
@@ -326,10 +762,60 @@ fn format_tool_calls_json(calls: &[ParsedToolCall]) -> String {
     out
 }
 
+fn submit_engine_job(
+    stream: &mut TcpStream,
+    job_tx: &SyncSender<EngineJob>,
+    prompt_tokens: Vec<i32>,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    cfg: &ServerConfig,
+) -> Result<
+    Option<(
+        Arc<AtomicBool>,
+        mpsc::Receiver<i32>,
+        mpsc::Receiver<Result<InferDone, String>>,
+    )>,
+    Box<dyn Error>,
+> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tok_tx, tok_rx) = mpsc::sync_channel::<i32>(TOKEN_CHANNEL_CAP);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<InferDone, String>>(1);
+    let job = EngineJob {
+        prompt_tokens,
+        max_tokens,
+        max_drafts: cfg.max_drafts,
+        conf_threshold: cfg.draft_conf,
+        temperature,
+        top_p,
+        seed,
+        fwd_opts: cfg.fwd_opts,
+        cancel: Arc::clone(&cancel),
+        tok_tx,
+        done_tx,
+    };
+    match job_tx.try_send(job) {
+        Ok(()) => Ok(Some((cancel, tok_rx, done_rx))),
+        Err(TrySendError::Full(_)) => {
+            write_response(
+                stream,
+                503,
+                "Service Unavailable",
+                "application/json",
+                br#"{"error":{"message":"inference queue full","type":"server_error"}}"#,
+            )?;
+            Ok(None)
+        }
+        Err(TrySendError::Disconnected(_)) => Err("engine worker stopped".into()),
+    }
+}
+
 fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &[u8],
-    engine: &mut dyn InferenceEngine,
+    meta: &ServerMeta,
+    job_tx: &SyncSender<EngineJob>,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
@@ -356,7 +842,7 @@ fn handle_chat_completions(
     };
 
     let req_model = req.get_str("model").unwrap_or(&cfg.model_name).to_owned();
-    let max_cap = engine.max_ctx().min(32768) as i64;
+    let max_cap = meta.max_ctx.min(32768) as i64;
     let max_tokens = req
         .get_i64("max_completion_tokens")
         .or_else(|| req.get_i64("max_tokens"))
@@ -384,7 +870,7 @@ fn handle_chat_completions(
         }
     };
 
-    let prompt_str = match engine.chat_template() {
+    let prompt_str = match meta.chat_template {
         ChatTemplateKind::Glm5 => {
             format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
         }
@@ -393,14 +879,14 @@ fn handle_chat_completions(
             format_inkling2_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
         }
     };
-    let is_inkling2 = engine.chat_template() == ChatTemplateKind::Inkling2;
+    let is_inkling2 = meta.chat_template == ChatTemplateKind::Inkling2;
     let skip_special_decode = !is_inkling2;
     let prompt_tokens = tokenizer.encode(&prompt_str);
-    if prompt_tokens.len() >= engine.max_ctx().saturating_sub(2) {
+    if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
         let msg = format!(
-            r#"{{"error":{{"message":"prompt {} tokens exceeds max_ctx {}","type":"invalid_request_error"}}}}"#,
+            r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
             prompt_tokens.len(),
-            engine.max_ctx()
+            meta.max_ctx
         );
         write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
         return Ok(());
@@ -410,73 +896,110 @@ fn handle_chat_completions(
     let req_id = format!("chatcmpl-m3tis-{req_seq}");
     let call_prefix = format!("call_m3tis_{req_seq}");
     let created = unix_now();
-    let pre_stats = engine.pool_stats();
-    let gen_req = GenerateRequest {
-        prompt_tokens: &prompt_tokens,
+
+    let Some((cancel, tok_rx, done_rx)) = submit_engine_job(
+        stream,
+        job_tx,
+        prompt_tokens,
         max_tokens,
-        max_drafts: cfg.max_drafts,
-        conf_threshold: cfg.draft_conf,
         temperature,
         top_p,
         seed,
-        fwd_opts: cfg.fwd_opts,
+        cfg,
+    )?
+    else {
+        return Ok(());
     };
 
+    let mut matcher = StopMatcher::new(stop_seqs);
+
     if do_stream {
-        write_sse_headers(stream)?;
+        if write_sse_headers(stream).is_err() {
+            cancel.store(true, Ordering::Release);
+            drop(tok_rx);
+            return Ok(());
+        }
         let init_chunk = format!(
             "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
             json_quote(&req_id),
             created,
             json_quote(&req_model)
         );
-        if stream.write_all(init_chunk.as_bytes()).is_err() {
+        if stream.write_all(init_chunk.as_bytes()).is_err() || stream.flush().is_err() {
+            cancel.store(true, Ordering::Release);
+            drop(tok_rx);
             return Ok(());
         }
-        let _ = stream.flush();
 
         let mut dec = StreamDecoder::new();
         let mut glm_parser = (!is_inkling2).then(|| Glm53StreamParser::new(enable_thinking, &tools, &call_prefix));
         let mut ink_parser = is_inkling2.then(|| Inkling2StreamParser::new(&call_prefix));
-        let mut full_text = String::new();
         let mut write_failed = false;
 
-        let res = engine.generate_stream(&gen_req, &mut |tok_id| {
-            let piece = dec.push(tokenizer, tok_id, skip_special_decode);
-            if piece.is_empty() {
+        let mut emit_text = |text: &str, stream: &mut TcpStream| -> bool {
+            if text.is_empty() {
                 return true;
             }
-            full_text.push_str(&piece);
-            if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
-                return false;
-            }
             let deltas = if let Some(ref mut p) = ink_parser {
-                p.push(&piece)
+                p.push(text)
             } else {
-                glm_parser.as_mut().unwrap().push(&piece)
+                glm_parser.as_mut().unwrap().push(text)
             };
             for delta in deltas {
                 let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
                 if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-                    write_failed = true;
                     return false;
                 }
             }
             true
-        })?;
+        };
+
+        let mut consumed_toks = 0usize;
+        for tok_id in &tok_rx {
+            consumed_toks += 1;
+            let piece = dec.push(tokenizer, tok_id, skip_special_decode);
+            if piece.is_empty() {
+                continue;
+            }
+            let (ready, hit_stop) = matcher.push(&piece);
+            if !emit_text(&ready, stream) {
+                write_failed = true;
+                cancel.store(true, Ordering::Release);
+                break;
+            }
+            if hit_stop {
+                cancel.store(true, Ordering::Release);
+                break;
+            }
+        }
+        drop(tok_rx);
+
+        let done = match done_rx.recv() {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                if !write_failed {
+                    let err_chunk = format!(
+                        "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\n",
+                        json_quote(&e)
+                    );
+                    let _ = stream.write_all(err_chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+                return Err(e.into());
+            }
+            Err(_) => return Err("engine worker disconnected".into()),
+        };
+        let res = &done.res;
 
         if !write_failed {
-            let tail = dec.flush();
+            let tail_piece = dec.flush();
+            if !tail_piece.is_empty() && !matcher.matched() {
+                let (ready, _) = matcher.push(&tail_piece);
+                let _ = emit_text(&ready, stream);
+            }
+            let tail = matcher.finish();
             if !tail.is_empty() {
-                let deltas = if let Some(ref mut p) = ink_parser {
-                    p.push(&tail)
-                } else {
-                    glm_parser.as_mut().unwrap().push(&tail)
-                };
-                for delta in deltas {
-                    let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
-                    let _ = stream.write_all(chunk.as_bytes());
-                }
+                let _ = emit_text(&tail, stream);
             }
             let fin_deltas = if let Some(ref mut p) = ink_parser {
                 p.finish()
@@ -494,10 +1017,12 @@ fn handle_chat_completions(
             };
             let finish_reason = if n_calls > 0 {
                 "tool_calls"
+            } else if matcher.matched() {
+                "stop"
             } else {
                 res.finish_reason
             };
-            let comp_toks = res.generated_tokens.len();
+            let comp_toks = consumed_toks;
             let done_chunk = format!(
                 "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
                 json_quote(&req_id),
@@ -512,26 +1037,39 @@ fn handle_chat_completions(
             let _ = stream.write_all(done_chunk.as_bytes());
             let _ = stream.flush();
         }
-        log_request_stats(&req_id, true, &res, &pre_stats, &engine.pool_stats());
+        log_request_stats(&req_id, true, res, &done.pre_stats, &done.post_stats);
     } else {
         let mut dec = StreamDecoder::new();
         let mut full_text = String::new();
-        let res = engine.generate_stream(&gen_req, &mut |tok_id| {
+        let mut consumed_toks = 0usize;
+        for tok_id in &tok_rx {
+            consumed_toks += 1;
             let piece = dec.push(tokenizer, tok_id, skip_special_decode);
-            full_text.push_str(&piece);
-            if !stop_seqs.is_empty() && stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
-                return false;
+            if piece.is_empty() {
+                continue;
             }
-            true
-        })?;
-        full_text.push_str(&dec.flush());
-        for s in &stop_seqs {
-            if !s.is_empty() && full_text.ends_with(s) {
-                let new_len = full_text.len() - s.len();
-                full_text.truncate(new_len);
+            let (ready, hit_stop) = matcher.push(&piece);
+            full_text.push_str(&ready);
+            if hit_stop {
+                cancel.store(true, Ordering::Release);
                 break;
             }
         }
+        drop(tok_rx);
+
+        let done = match done_rx.recv() {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err("engine worker disconnected".into()),
+        };
+        let res = &done.res;
+
+        let tail_piece = dec.flush();
+        if !tail_piece.is_empty() && !matcher.matched() {
+            let (ready, _) = matcher.push(&tail_piece);
+            full_text.push_str(&ready);
+        }
+        full_text.push_str(&matcher.finish());
 
         let mut reasoning = String::new();
         let mut content = String::new();
@@ -555,15 +1093,15 @@ fn handle_chat_completions(
             }
         }
 
-        let post_stats = engine.pool_stats();
-        let comp_toks = res.generated_tokens.len();
+        let comp_toks = consumed_toks;
+        let gen_toks = res.generated_tokens.len();
         let pf_tps = res.prompt_tokens as f64 / res.prefill_secs.max(1e-6);
-        let dec_tps = comp_toks.saturating_sub(1) as f64 / res.decode_secs.max(1e-6);
-        let vh = post_stats.vram_hits - pre_stats.vram_hits;
-        let vm = post_stats.vram_misses - pre_stats.vram_misses;
+        let dec_tps = gen_toks.saturating_sub(1) as f64 / res.decode_secs.max(1e-6);
+        let vh = done.post_stats.vram_hits - done.pre_stats.vram_hits;
+        let vm = done.post_stats.vram_misses - done.pre_stats.vram_misses;
         let vhit_pct = 100.0 * vh as f64 / (vh + vm).max(1) as f64;
         let tok_rd = if res.spec_stats.rounds > 0 {
-            comp_toks.saturating_sub(1) as f64 / res.spec_stats.rounds as f64
+            gen_toks.saturating_sub(1) as f64 / res.spec_stats.rounds as f64
         } else {
             1.0
         };
@@ -586,6 +1124,8 @@ fn handle_chat_completions(
         };
         let finish_reason = if !tool_calls.is_empty() {
             "tool_calls"
+        } else if matcher.matched() {
+            "stop"
         } else {
             res.finish_reason
         };
@@ -611,7 +1151,7 @@ fn handle_chat_completions(
             res.prefix_cached_tokens
         );
         write_response(stream, 200, "OK", "application/json", resp.as_bytes())?;
-        log_request_stats(&req_id, false, &res, &pre_stats, &post_stats);
+        log_request_stats(&req_id, false, res, &done.pre_stats, &done.post_stats);
     }
     Ok(())
 }
@@ -619,7 +1159,8 @@ fn handle_chat_completions(
 fn handle_completions(
     stream: &mut TcpStream,
     body: &[u8],
-    engine: &mut dyn InferenceEngine,
+    meta: &ServerMeta,
+    job_tx: &SyncSender<EngineJob>,
     tokenizer: &BpeTokenizer,
     cfg: &ServerConfig,
 ) -> Result<(), Box<dyn Error>> {
@@ -653,40 +1194,89 @@ fn handle_completions(
     let max_tokens = req
         .get_i64("max_tokens")
         .unwrap_or(128)
-        .clamp(1, engine.max_ctx().min(32768) as i64) as usize;
+        .clamp(1, meta.max_ctx.min(32768) as i64) as usize;
     let temperature = req.get_f64("temperature").unwrap_or(0.0) as f32;
     let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
+    let stop_seqs = extract_stops(&req);
     let prompt_tokens = tokenizer.encode(prompt);
+    if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
+        let msg = format!(
+            r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
+            prompt_tokens.len(),
+            meta.max_ctx
+        );
+        write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+        return Ok(());
+    }
     let req_id = format!("cmpl-m3tis-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let pre_stats = engine.pool_stats();
 
-    let gen_req = GenerateRequest {
-        prompt_tokens: &prompt_tokens,
+    let Some((cancel, tok_rx, done_rx)) = submit_engine_job(
+        stream,
+        job_tx,
+        prompt_tokens,
         max_tokens,
-        max_drafts: cfg.max_drafts,
-        conf_threshold: cfg.draft_conf,
         temperature,
         top_p,
         seed,
-        fwd_opts: cfg.fwd_opts,
+        cfg,
+    )?
+    else {
+        return Ok(());
     };
-    let res = engine.generate_stream(&gen_req, &mut |_| true)?;
-    let text = tokenizer.decode(&res.generated_tokens, true);
-    let comp_toks = res.generated_tokens.len();
+
+    let mut dec = StreamDecoder::new();
+    let mut matcher = StopMatcher::new(stop_seqs);
+    let mut text = String::new();
+    let mut consumed_toks = 0usize;
+    for tok_id in &tok_rx {
+        consumed_toks += 1;
+        let piece = dec.push(tokenizer, tok_id, true);
+        if piece.is_empty() {
+            continue;
+        }
+        let (ready, hit_stop) = matcher.push(&piece);
+        text.push_str(&ready);
+        if hit_stop {
+            cancel.store(true, Ordering::Release);
+            break;
+        }
+    }
+    drop(tok_rx);
+
+    let done = match done_rx.recv() {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("engine worker disconnected".into()),
+    };
+    let res = &done.res;
+
+    let tail_piece = dec.flush();
+    if !tail_piece.is_empty() && !matcher.matched() {
+        let (ready, _) = matcher.push(&tail_piece);
+        text.push_str(&ready);
+    }
+    text.push_str(&matcher.finish());
+
+    let comp_toks = consumed_toks;
+    let finish_reason = if matcher.matched() {
+        "stop"
+    } else {
+        res.finish_reason
+    };
     let resp = format!(
         "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
         json_quote(&req_id),
         unix_now(),
         json_quote(&req_model),
         json_quote(&text),
-        json_quote(res.finish_reason),
+        json_quote(finish_reason),
         res.prompt_tokens,
         comp_toks,
         res.prompt_tokens + comp_toks
     );
     write_response(stream, 200, "OK", "application/json", resp.as_bytes())?;
-    log_request_stats(&req_id, false, &res, &pre_stats, &engine.pool_stats());
+    log_request_stats(&req_id, false, res, &done.pre_stats, &done.post_stats);
     Ok(())
 }
 
@@ -824,5 +1414,61 @@ mod tests {
 
         let req3 = parse_json(br#"{"chat_template_kwargs":{"enable_thinking":true}}"#).unwrap();
         assert_eq!(resolve_thinking_mode(&req3, false), (true, None));
+    }
+
+    #[test]
+    fn stop_matcher_handles_mid_piece_cross_piece_and_eof() {
+        // 1. Mid-piece stop ("ell" inside "hello")
+        let mut m = StopMatcher::new(vec!["ell".into()]);
+        let (out, hit) = m.push("hello");
+        assert!(hit);
+        assert_eq!(out, "h");
+        assert_eq!(m.finish(), "");
+
+        // 2. Piece-ending stop preserves prefix text before stop
+        let mut m2 = StopMatcher::new(vec!["END".into()]);
+        let (out, hit) = m2.push("fooEND");
+        assert!(hit);
+        assert_eq!(out, "foo");
+
+        // 3. Multi-piece stop holds back suffix so no fragment leaks
+        let mut m3 = StopMatcher::new(vec!["\n\nHuman:".into()]);
+        let mut emitted = String::new();
+        for (piece, expect_hit) in [("hi ", false), ("\n\n", false), ("Human", false), (":", true)] {
+            let (s, hit) = m3.push(piece);
+            emitted.push_str(&s);
+            assert_eq!(hit, expect_hit);
+        }
+        assert_eq!(emitted, "hi ");
+        assert_eq!(m3.finish(), "");
+
+        // 4. False alarm flushes held suffix cleanly on next piece or EOF
+        let mut m4 = StopMatcher::new(vec!["\n\nHuman:".into()]);
+        let (s1, h1) = m4.push("ok\n\nHu");
+        assert!(!h1);
+        assert_eq!(s1, "ok");
+        assert_eq!(m4.finish(), "\n\nHu");
+    }
+
+    #[test]
+    fn read_http_request_enforces_deadline_and_header_limit() {
+        // 1. Stalled peer hits read deadline cleanly instead of hanging forever
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        let res = read_http_request(&mut srv, Duration::from_millis(80));
+        assert!(matches!(res, Err(HttpReadErr::Timeout)));
+
+        // 2. Oversized header line rejected with HeaderTooLarge
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        let (mut srv2, _) = listener.accept().unwrap();
+        let big = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HEADER_BYTES + 128));
+        let h = std::thread::spawn(move || {
+            let _ = c2.write_all(big.as_bytes());
+        });
+        let res2 = read_http_request(&mut srv2, Duration::from_secs(2));
+        let _ = h.join();
+        assert!(matches!(res2, Err(HttpReadErr::HeaderTooLarge)));
     }
 }

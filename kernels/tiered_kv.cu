@@ -767,19 +767,22 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     const void* __restrict__ cold_k_s,
     const void* __restrict__ cold_v_q,
     const void* __restrict__ cold_v_s,
-    float* __restrict__ out_m, // [rows, nh_q]
-    float* __restrict__ out_l, // [rows, nh_q]
-    float* __restrict__ out_o, // [rows, nh_q, D]
+    float* __restrict__ out_m, // [rows, nh_q, total_splits]
+    float* __restrict__ out_l, // [rows, nh_q, total_splits]
+    float* __restrict__ out_o, // [rows, nh_q, total_splits, D]
     int32_t rows,
     int32_t nh_q,
     int32_t nh_kv,
     int32_t n_sink,
     int32_t cold_len,
+    int32_t n_splits,
+    int32_t total_splits,
     float scale
 ) {
     const int r0 = blockIdx.x * 16;
     const int h = blockIdx.y;
-    if (r0 >= rows || h >= nh_q) return;
+    const int sp = blockIdx.z;
+    if (r0 >= rows || h >= nh_q || sp >= n_splits) return;
 
     constexpr int E = D / 32;
     constexpr int D_W = D / 4;
@@ -853,15 +856,19 @@ __device__ __forceinline__ void attend_cold_tc_impl(
         __syncthreads();
     };
 
-    // 1. Cold compressed archive loop (in rotated space if USE_Q4).
-    if (cold_len > 0) {
+    // 1. Cold compressed archive loop (in rotated space if USE_Q4), sharded across `blockIdx.z`.
+    const int n_tiles = (cold_len + 15) >> 4;
+    const int tiles_per_sp = (n_tiles + n_splits - 1) / n_splits;
+    const int cb_beg = min(cold_len, sp * tiles_per_sp * 16);
+    const int cb_end = min(cold_len, (sp + 1) * tiles_per_sp * 16);
+    if (cb_beg < cb_end) {
         load_q(USE_Q4);
-        for (int cb = 0; cb < cold_len; cb += 16) {
+        for (int cb = cb_beg; cb < cb_end; cb += 16) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int kk = warp * 4 + i;
                 const int ci = cb + kk;
-                if (ci < cold_len) {
+                if (ci < cb_end) {
                     const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
                     float kf[E], vf[E];
                     if constexpr (USE_Q4) {
@@ -893,7 +900,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
             __syncthreads();
             tc_step_16<D>(
                 q_frag, sh_k, sh_v, sh_s_part, sh_p, sh_alpha,
-                o_acc, m_max, l_sum, q_rows, min(16, cold_len - cb), scale, warp, lane
+                o_acc, m_max, l_sum, q_rows, min(16, cb_end - cb), scale, warp, lane
             );
         }
 
@@ -934,11 +941,11 @@ __device__ __forceinline__ void attend_cold_tc_impl(
         }
     }
 
-    // 2. Fold exact unrotated BF16 sinks `0 .. n_sink` into `(m_max, l_sum, o_acc)`.
-    if (n_sink > 0) {
+    // 2. Fold exact unrotated BF16 sinks `0 .. n_sink` into `(m_max, l_sum, o_acc)` on split 0 only.
+    if (sp == 0 && n_sink > 0) {
         if constexpr (USE_Q4) {
             load_q(false);
-        } else if (cold_len == 0) {
+        } else if (cb_beg >= cb_end) {
             load_q(false);
         }
         for (int sb = 0; sb < n_sink; sb += 16) {
@@ -963,20 +970,21 @@ __device__ __forceinline__ void attend_cold_tc_impl(
         }
     }
 
-    // 3. Store `(out_m, out_l, out_o)` directly for hot-window FlashAttention-2 initialization.
+    // 3. Store `(out_m, out_l, out_o)` at `((row * nh_q + h) * total_splits + sp)`.
     if (kk_lane == 0) {
 #pragma unroll
         for (int ri = 0; ri < 2; ++ri) {
             const int qr = qr0 + ri;
             if (qr < q_rows) {
-                const size_t rh = (size_t)(r0 + qr) * (size_t)nh_q + (size_t)h;
+                const size_t rh = ((size_t)(r0 + qr) * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)sp;
                 out_m[rh] = m_max[ri];
                 out_l[rh] = l_sum[ri];
             }
         }
     }
     if (g < q_rows) {
-        float* po = out_o + ((size_t)(r0 + g) * (size_t)nh_q + (size_t)h) * (size_t)D + c0;
+        const size_t rh = ((size_t)(r0 + g) * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)sp;
+        float* po = out_o + rh * (size_t)D + c0;
 #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) {
             const int oc = nt * 8 + 2 * t;
@@ -985,7 +993,8 @@ __device__ __forceinline__ void attend_cold_tc_impl(
         }
     }
     if (g + 8 < q_rows) {
-        float* po = out_o + ((size_t)(r0 + g + 8) * (size_t)nh_q + (size_t)h) * (size_t)D + c0;
+        const size_t rh = ((size_t)(r0 + g + 8) * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)sp;
+        float* po = out_o + rh * (size_t)D + c0;
 #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) {
             const int oc = nt * 8 + 2 * t;
@@ -1091,7 +1100,7 @@ DEFINE_ATTEND(m3tis_tiered_kv_attend_int8_128, 128, false)
 DEFINE_ATTEND(m3tis_tiered_kv_attend_int8_256, 256, false)
 
 // 3b. Ampere sm_86 Tensor Core Cold + Sink Prefill Attention for D in {64, 128, 256} (`rows >= 16`).
-// Launch: grid((rows + 15) / 16, nh_q, 1), block(128, 1, 1)
+// Launch: grid((rows + 15) / 16, nh_q, n_splits), block(128, 1, 1)
 #define DEFINE_ATTEND_TC(NAME, D, USE_Q4) \
 __global__ void __launch_bounds__(128) NAME( \
     const __nv_bfloat16* __restrict__ q, \
@@ -1110,11 +1119,13 @@ __global__ void __launch_bounds__(128) NAME( \
     int32_t nh_kv, \
     int32_t n_sink, \
     int32_t cold_len, \
+    int32_t n_splits, \
+    int32_t total_splits, \
     float scale \
 ) { \
     m3tis_tkv::attend_cold_tc_impl<D, USE_Q4>( \
         q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
-        out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, scale); \
+        out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, n_splits, total_splits, scale); \
 }
 
 DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_64,    64,  true)

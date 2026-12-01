@@ -23,6 +23,7 @@ pub const MAX_BATCH_SQES: usize = 64;
 const O_RDONLY: c_int = 0;
 const O_CLOEXEC: c_int = 0x80000;
 const O_DIRECT: c_int = 0x4000;
+const F_DUPFD_CLOEXEC: c_int = 1030;
 
 #[repr(C)]
 struct M3tisUring {
@@ -31,6 +32,7 @@ struct M3tisUring {
 
 unsafe extern "C" {
     fn open(path: *const std::ffi::c_char, oflag: c_int, ...) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
 
@@ -52,6 +54,7 @@ unsafe extern "C" {
         user_data: u64,
         fixed_buf_idx: c_int,
     ) -> c_int;
+    fn m3tis_uring_sq_ready(h: *const M3tisUring) -> c_uint;
     fn m3tis_uring_submit(h: *mut M3tisUring) -> c_int;
     fn m3tis_uring_submit_and_wait(h: *mut M3tisUring, wait_nr: c_uint) -> c_int;
     fn m3tis_uring_reap(
@@ -117,6 +120,18 @@ impl DirectFile {
     pub fn fd(&self) -> RawFd {
         self.fd
     }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        let dup_fd = unsafe { fcntl(self.fd, F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd: dup_fd,
+            len: self.len,
+            direct: self.direct,
+        })
+    }
 }
 
 impl Drop for DirectFile {
@@ -150,6 +165,8 @@ pub struct IoRing {
     pub entries: u32,
     pub sqpoll: bool,
     pub registered_bufs: bool,
+    inflight_sqes: usize,
+    poisoned: bool,
 }
 
 impl IoRing {
@@ -165,7 +182,19 @@ impl IoRing {
             entries,
             sqpoll,
             registered_bufs: false,
+            inflight_sqes: 0,
+            poisoned: false,
         })
+    }
+
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    #[inline]
+    pub fn inflight_sqes(&self) -> usize {
+        self.inflight_sqes
     }
 
     /// Register pinned host slab buffers with the kernel (`IORING_REGISTER_BUFFERS`) so `read_fixed`
@@ -193,13 +222,34 @@ impl IoRing {
     }
 
     /// Submit a batch of 4K-aligned reads and block until every SQE completes (demand path).
-    pub fn read_batch_sync(&mut self, ops: &[ReadOp], stats: &mut IoStats) -> io::Result<()> {
+    /// Returns `Err((err, ops_drained))` where `ops_drained == true` only when none of `ops` remain
+    /// queued or in-flight on the ring (safe for callers to release target buffers for `ops`).
+    pub fn read_batch_sync_checked(
+        &mut self,
+        ops: &[ReadOp],
+        stats: &mut IoStats,
+    ) -> Result<(), (io::Error, bool)> {
         if ops.is_empty() {
             return Ok(());
         }
+        if self.poisoned || self.inflight_sqes > 0 || self.sq_ready() != 0 {
+            return Err((
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!(
+                        "io_uring ring busy or retired (poisoned={}, inflight={}, sq_ready={})",
+                        self.poisoned,
+                        self.inflight_sqes,
+                        self.sq_ready()
+                    ),
+                ),
+                true,
+            ));
+        }
         let max_chunk = (self.entries as usize).min(MAX_BATCH_SQES);
         for chunk in ops.chunks(max_chunk) {
-            for op in chunk {
+            let mut queued = 0usize;
+            for (idx, op) in chunk.iter().enumerate() {
                 debug_assert_eq!(op.offset % SECTOR_BYTES as u64, 0);
                 debug_assert_eq!((op.dst as usize) % SECTOR_BYTES, 0);
                 debug_assert_eq!(op.len % SECTOR_BYTES, 0);
@@ -211,19 +261,59 @@ impl IoRing {
                         op.dst as *mut c_void,
                         op.len as c_uint,
                         op.offset,
-                        op.user_data,
+                        idx as u64,
                         fixed,
                     )
                 };
                 if ret < 0 {
-                    return Err(io::Error::from_raw_os_error(-ret));
+                    if queued > 0 {
+                        self.poisoned = true;
+                        self.inflight_sqes = queued;
+                    }
+                    return Err((io::Error::from_raw_os_error(-ret), queued == 0));
                 }
+                queued += 1;
             }
             let sub = unsafe { m3tis_uring_submit_and_wait(self.raw, chunk.len() as c_uint) };
             if sub < 0 {
-                return Err(io::Error::from_raw_os_error(-sub));
+                self.poisoned = true;
+                self.inflight_sqes = queued;
+                return Err((io::Error::from_raw_os_error(-sub), false));
             }
             stats.submissions += 1;
+            let mut zero_retries = 0u32;
+            while self.sq_ready() > 0 {
+                let more = unsafe { m3tis_uring_submit(self.raw) };
+                if more > 0 {
+                    stats.submissions += 1;
+                    zero_retries = 0;
+                } else if more == 0 {
+                    if self.sq_ready() == 0 {
+                        break;
+                    }
+                    zero_retries += 1;
+                    if zero_retries >= 64 {
+                        self.poisoned = true;
+                        self.inflight_sqes = queued;
+                        return Err((
+                            io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "partial demand io_uring submit left unsubmitted SQEs",
+                            ),
+                            false,
+                        ));
+                    }
+                } else {
+                    let err = io::Error::from_raw_os_error(-more);
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.poisoned = true;
+                    self.inflight_sqes = queued;
+                    return Err((err, false));
+                }
+            }
+            self.inflight_sqes = queued;
             let mut remaining = chunk.len();
             let mut ud = [0u64; MAX_BATCH_SQES];
             let mut res = [0i32; MAX_BATCH_SQES];
@@ -239,7 +329,22 @@ impl IoRing {
                     )
                 };
                 if got < 0 {
-                    return Err(io::Error::from_raw_os_error(-got));
+                    let err = io::Error::from_raw_os_error(-got);
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.poisoned = true;
+                    return Err((err, false));
+                }
+                if got == 0 {
+                    self.poisoned = true;
+                    return Err((
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "io_uring demand reap returned 0 before batch completed",
+                        ),
+                        false,
+                    ));
                 }
                 for i in 0..got as usize {
                     if res[i] < 0 {
@@ -247,25 +352,72 @@ impl IoRing {
                             first_err = Some(io::Error::from_raw_os_error(-res[i]));
                         }
                     } else {
-                        stats.bytes += res[i] as u64;
-                        stats.ops += 1;
+                        let expected = chunk.get(ud[i] as usize).map_or(0, |op| op.len);
+                        if (res[i] as usize) != expected {
+                            if first_err.is_none() {
+                                first_err = Some(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "short io_uring read: got {} bytes, expected {expected}",
+                                        res[i]
+                                    ),
+                                ));
+                            }
+                        } else {
+                            stats.bytes += res[i] as u64;
+                            stats.ops += 1;
+                        }
                     }
                 }
                 remaining -= got as usize;
+                self.inflight_sqes = remaining;
             }
             if let Some(e) = first_err {
-                return Err(e);
+                return Err((e, true));
             }
         }
         Ok(())
     }
 
-    /// Submit up to `entries` reads NON-BLOCKING (returns in ~5 µs after `io_uring_enter`).
-    pub fn submit_async(&mut self, ops: &[ReadOp], stats: &mut IoStats) -> io::Result<usize> {
+    /// Submit a batch of 4K-aligned reads and block until every SQE completes (demand path).
+    pub fn read_batch_sync(&mut self, ops: &[ReadOp], stats: &mut IoStats) -> io::Result<()> {
+        self.read_batch_sync_checked(ops, stats).map_err(|(e, _)| e)
+    }
+
+    /// Number of queued SQEs not yet consumed by the kernel.
+    #[inline]
+    pub fn sq_ready(&self) -> usize {
+        unsafe { m3tis_uring_sq_ready(self.raw) as usize }
+    }
+
+    /// Submit an entire async read batch non-blocking. Requires an idle, clean ring
+    /// (`!poisoned && inflight_sqes == 0 && sq_ready == 0`) so leftover SQEs or CQEs never bleed
+    /// across batches. On failure, returns `(err, queued_sqes)` where `queued_sqes` is the number
+    /// of SQEs published into the SQ ring.
+    pub fn submit_async_checked(
+        &mut self,
+        ops: &[ReadOp],
+        stats: &mut IoStats,
+    ) -> Result<usize, (io::Error, usize)> {
         if ops.is_empty() {
             return Ok(0);
         }
         assert!(ops.len() <= (self.entries as usize).min(MAX_BATCH_SQES));
+        if self.poisoned || self.inflight_sqes > 0 || self.sq_ready() != 0 {
+            return Err((
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!(
+                        "io_uring ring busy or retired (poisoned={}, inflight={}, sq_ready={})",
+                        self.poisoned,
+                        self.inflight_sqes,
+                        self.sq_ready()
+                    ),
+                ),
+                0,
+            ));
+        }
+        let mut queued = 0usize;
         for op in ops {
             debug_assert_eq!(op.offset % SECTOR_BYTES as u64, 0);
             debug_assert_eq!((op.dst as usize) % SECTOR_BYTES, 0);
@@ -283,15 +435,59 @@ impl IoRing {
                 )
             };
             if ret < 0 {
-                return Err(io::Error::from_raw_os_error(-ret));
+                if queued > 0 {
+                    self.poisoned = true;
+                    self.inflight_sqes = queued;
+                }
+                return Err((io::Error::from_raw_os_error(-ret), queued));
+            }
+            queued += 1;
+        }
+        let mut zero_retries = 0u32;
+        loop {
+            if self.sq_ready() == 0 {
+                self.inflight_sqes = queued;
+                return Ok(queued);
+            }
+            let sub = unsafe { m3tis_uring_submit(self.raw) };
+            if sub > 0 {
+                stats.submissions += 1;
+                zero_retries = 0;
+            } else if sub == 0 {
+                if self.sq_ready() == 0 {
+                    self.inflight_sqes = queued;
+                    return Ok(queued);
+                }
+                zero_retries += 1;
+                if zero_retries >= 64 {
+                    self.poisoned = true;
+                    self.inflight_sqes = queued;
+                    return Err((
+                        io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            format!(
+                                "partial async io_uring submit: {} of {queued} SQEs still unsubmitted",
+                                self.sq_ready()
+                            ),
+                        ),
+                        queued,
+                    ));
+                }
+            } else {
+                let err = io::Error::from_raw_os_error(-sub);
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.poisoned = true;
+                self.inflight_sqes = queued;
+                return Err((err, queued));
             }
         }
-        let sub = unsafe { m3tis_uring_submit(self.raw) };
-        if sub < 0 {
-            return Err(io::Error::from_raw_os_error(-sub));
-        }
-        stats.submissions += 1;
-        Ok(ops.len())
+    }
+
+    /// Submit up to `entries` reads NON-BLOCKING (returns in ~5 µs after `io_uring_enter`).
+    pub fn submit_async(&mut self, ops: &[ReadOp], stats: &mut IoStats) -> io::Result<usize> {
+        self.submit_async_checked(ops, stats).map_err(|(e, _)| e)
     }
 
     /// Reap completions from an async batch.
@@ -318,6 +514,10 @@ impl IoRing {
             return Err(io::Error::from_raw_os_error(-got));
         }
         let n = got as usize;
+        self.inflight_sqes = self.inflight_sqes.saturating_sub(n);
+        if self.poisoned && self.inflight_sqes == 0 && self.sq_ready() == 0 {
+            self.poisoned = false;
+        }
         for &r in &out_res[..n] {
             if r > 0 {
                 stats.bytes += r as u64;
@@ -358,13 +558,13 @@ impl DualRingIo {
         })
     }
 
-    pub fn read_demand(&mut self, ops: &[ReadOp]) -> io::Result<()> {
+    pub fn read_demand_checked(&mut self, ops: &[ReadOp]) -> Result<(), (io::Error, bool)> {
         if ops.is_empty() {
             return Ok(());
         }
         let b0 = self.demand_stats.bytes;
         let t0 = Instant::now();
-        self.demand.read_batch_sync(ops, &mut self.demand_stats)?;
+        self.demand.read_batch_sync_checked(ops, &mut self.demand_stats)?;
         let dt = t0.elapsed().as_secs_f64();
         let read_b = self.demand_stats.bytes.saturating_sub(b0);
         if read_b >= 4 * 1024 * 1024 && dt > 1e-5 {
@@ -372,6 +572,10 @@ impl DualRingIo {
             self.bw_bps_ema = 0.85 * self.bw_bps_ema + 0.15 * sample;
         }
         Ok(())
+    }
+
+    pub fn read_demand(&mut self, ops: &[ReadOp]) -> io::Result<()> {
+        self.read_demand_checked(ops).map_err(|(e, _)| e)
     }
 
     /// Compute optimal speculative prefetch count `P` matched to the measured GPU compute window `W`.
@@ -430,6 +634,11 @@ mod tests {
         assert_eq!(ud[0], 99);
         assert_eq!(res[0] as usize, 4 * SECTOR_BYTES);
         assert_eq!(&dst2.0[..], &data[..]);
+
+        // 3. Truncated file triggers short read -> must fail with UnexpectedEof instead of publishing stale bytes
+        std::fs::OpenOptions::new().write(true).open(&tmp).unwrap().set_len(SECTOR_BYTES as u64).unwrap();
+        let err = io.read_demand(&ops1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         let _ = std::fs::remove_file(&tmp);
     }

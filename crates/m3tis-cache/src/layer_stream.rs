@@ -70,6 +70,16 @@ impl LayerAheadStreamer {
         strides: [usize; 3],
         ring_slots: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let file = DirectFile::open(pack_path)?;
+        Self::open_with_file(ctx, file, strides, ring_slots)
+    }
+
+    pub fn open_with_file(
+        ctx: &Arc<CudaContext>,
+        file: DirectFile,
+        strides: [usize; 3],
+        ring_slots: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let ring_slots = ring_slots.max(32);
         let mut slabs_v = Vec::with_capacity(3);
         let mut ring_ptrs = [0usize; 3];
@@ -99,11 +109,10 @@ impl LayerAheadStreamer {
             last_err: Mutex::new(None),
         });
 
-        let path_owned = pack_path.to_path_buf();
         let sh = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("m3tis-nvme-ahead".to_string())
-            .spawn(move || worker_loop(path_owned, sh))?;
+            .spawn(move || worker_loop(file, sh))?;
 
         Ok(Self {
             shared,
@@ -240,14 +249,9 @@ impl Drop for LayerAheadStreamer {
     }
 }
 
-fn worker_loop(pack_path: std::path::PathBuf, shared: Arc<Shared>) {
-    let open_res = (|| -> io::Result<(DirectFile, IoRing)> {
-        let file = DirectFile::open(&pack_path)?;
-        let ring = IoRing::new(64, false)?;
-        Ok((file, ring))
-    })();
-    let (file, mut ring) = match open_res {
-        Ok(pair) => pair,
+fn worker_loop(file: DirectFile, shared: Arc<Shared>) {
+    let ring_init = match IoRing::new(64, false) {
+        Ok(r) => r,
         Err(e) => {
             *shared.last_err.lock().unwrap() = Some(format!("layer-ahead init failed: {e}"));
             loop {
@@ -262,6 +266,7 @@ fn worker_loop(pack_path: std::path::PathBuf, shared: Arc<Shared>) {
             }
         }
     };
+    let mut ring = Some(ring_init);
 
     let fd = file.fd();
     let ring_slots = shared.ring_slots;
@@ -285,6 +290,11 @@ fn worker_loop(pack_path: std::path::PathBuf, shared: Arc<Shared>) {
         let total = items.len();
         let mut io_stats = IoStats::default();
         while cursor < total && !shared.cancel.load(Ordering::Acquire) {
+            let Some(active_ring) = ring.as_mut() else {
+                *shared.last_err.lock().unwrap() =
+                    Some("layer-ahead io_uring ring retired after undrained error".to_owned());
+                break;
+            };
             let tail = shared.tail.load(Ordering::Acquire);
             let inflight = cursor.saturating_sub(tail);
             if inflight >= ring_slots {
@@ -312,7 +322,12 @@ fn worker_loop(pack_path: std::path::PathBuf, shared: Arc<Shared>) {
                     batch_bytes += it.lens[p] as u64;
                 }
             }
-            if let Err(e) = ring.read_batch_sync(&ops, &mut io_stats) {
+            if let Err((e, ops_drained)) = active_ring.read_batch_sync_checked(&ops, &mut io_stats) {
+                if !ops_drained {
+                    // Tear down the io_uring ring before publishing done_gen so no pending DMA
+                    // can target staging slots reused by a subsequent plan.
+                    drop(ring.take());
+                }
                 *shared.last_err.lock().unwrap() = Some(format!("layer-ahead io_uring read failed: {e}"));
                 break;
             }

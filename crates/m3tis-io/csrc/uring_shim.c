@@ -95,12 +95,24 @@ int m3tis_uring_queue_read(
     return 0;
 }
 
+unsigned m3tis_uring_sq_ready(const m3tis_uring_t* h) {
+    return h ? io_uring_sq_ready(&h->ring) : 0;
+}
+
 int m3tis_uring_submit(m3tis_uring_t* h) {
-    return io_uring_submit(&h->ring);
+    int ret;
+    do {
+        ret = io_uring_submit(&h->ring);
+    } while (ret == -EINTR);
+    return ret;
 }
 
 int m3tis_uring_submit_and_wait(m3tis_uring_t* h, unsigned wait_nr) {
-    return io_uring_submit_and_wait(&h->ring, wait_nr);
+    int ret;
+    do {
+        ret = io_uring_submit_and_wait(&h->ring, wait_nr);
+    } while (ret == -EINTR);
+    return ret;
 }
 
 // Reap up to `max_cqes` completions. If `wait_nr == 0`, strictly non-blocking user-space peek!
@@ -117,7 +129,10 @@ int m3tis_uring_reap(
     unsigned got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     if (got == 0 && wait_nr > 0) {
         struct io_uring_cqe* first = NULL;
-        int ret = io_uring_wait_cqe_nr(&h->ring, &first, wait_nr);
+        int ret;
+        do {
+            ret = io_uring_wait_cqe_nr(&h->ring, &first, wait_nr);
+        } while (ret == -EINTR);
         if (ret < 0) return ret;
         got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     }

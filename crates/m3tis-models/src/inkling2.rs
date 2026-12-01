@@ -155,6 +155,20 @@ impl Inkling2Config {
             }
         }
 
+        if num_experts == 0 || num_experts > 256 {
+            return Err(format!(
+                "inkling2 config n_routed_experts={num_experts} out of supported range 1..=256"
+            )
+            .into());
+        }
+        if top_k == 0 || top_k > 16 || top_k > num_experts {
+            return Err(format!(
+                "inkling2 config num_experts_per_tok={top_k} out of supported range 1..={} (num_experts={num_experts})",
+                16.min(num_experts)
+            )
+            .into());
+        }
+
         Ok(Self {
             hidden,
             num_layers,
@@ -446,7 +460,8 @@ struct Scratch {
     sorted_src_rows: DeviceBuf, // [max_rows * top_k] I32
     sorted_gammas: DeviceBuf,  // [max_rows * top_k] F32
     tok_slot_pos: DeviceBuf,   // [max_rows * top_k] I32
-    // Split-K FlashDecoding scratch (rows <= 8 x 16 splits, OR prefill tail rows <= 32 x 8 splits)
+    // Split-K FlashDecoding scratch (rows <= 8 x 16 splits, OR prefill multi-split cold attention)
+    sk_slots: usize,
     sk_m: DeviceBuf,
     sk_l: DeviceBuf,
     sk_o: DeviceBuf,
@@ -456,7 +471,11 @@ struct Scratch {
     cold_init_o: Option<DeviceBuf>,
     // Logits scratch (`[8, unpadded_vocab_size]` F32 so both 1-row decode & 8-row MTP verify fit!)
     logits_f32: DeviceBuf,
-    embed_tmp: DeviceBuf,  // [max_rows, D] BF16
+    argmax_part_val: DeviceBuf, // [8, 32] F32
+    argmax_part_idx: DeviceBuf, // [8, 32] I32
+    d_argmax: DeviceBuf,        // [8] I32
+    h_argmax: PinnedHostBuf,    // [8] I32 (32-byte greedy verify D2H!)
+    embed_tmp: DeviceBuf,       // [max_rows, D] BF16
 }
 
 struct PrefixSnapshot {
@@ -538,9 +557,14 @@ impl Inkling2LoopEngine {
         // Reusable staging buffers for dense upload + LoRA merge + Q4 pack (peak ~128 MiB).
         let max_dense_elems = (cfg.unpadded_vocab_size * cfg.hidden).min(4096 * cfg.hidden);
         let d_stage_bf16 = ctx.alloc_device(max_dense_elems * 2)?;
-        let max_lora_r = lora.as_ref().map_or(1, |a| a.default_rank.max(64));
-        let d_lora_a = ctx.alloc_device(max_lora_r * 4096 * 4)?;
-        let d_lora_b = ctx.alloc_device(4096 * max_lora_r * 4)?;
+        let (max_lora_a_elems, max_lora_b_elems) = lora
+            .as_ref()
+            .map_or((1, 1), |a| {
+                let (ma, mb) = a.max_ab_elems();
+                (ma.max(1), mb.max(1))
+            });
+        let d_lora_a = ctx.alloc_device(max_lora_a_elems * 4)?;
+        let d_lora_b = ctx.alloc_device(max_lora_b_elems * 4)?;
 
         let mut dense_vram_bytes = 0usize;
         let mut expert_vram_bytes = 0usize;
@@ -1275,6 +1299,7 @@ impl Inkling2LoopEngine {
             sorted_src_rows: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
             sorted_gammas: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
             tok_slot_pos: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
+            sk_slots,
             sk_m: ctx.alloc_device(sk_slots * cfg.nh_q * 4)?,
             sk_l: ctx.alloc_device(sk_slots * cfg.nh_q * 4)?,
             sk_o: ctx.alloc_device(sk_slots * cfg.nh_q * 128 * 4)?,
@@ -1282,6 +1307,10 @@ impl Inkling2LoopEngine {
             cold_init_l,
             cold_init_o,
             logits_f32: ctx.alloc_device(logits_rows * cfg.unpadded_vocab_size * 4)?,
+            argmax_part_val: ctx.alloc_device(logits_rows * 32 * 4)?,
+            argmax_part_idx: ctx.alloc_device(logits_rows * 32 * 4)?,
+            d_argmax: ctx.alloc_device(logits_rows * 4)?,
+            h_argmax: ctx.alloc_pinned(logits_rows * 4)?,
             embed_tmp: ctx.alloc_device(max_rows * d * 2)?,
         };
 
@@ -1484,6 +1513,49 @@ impl Inkling2LoopEngine {
         Ok(out)
     }
 
+    fn forward_chunk_argmax(
+        &mut self,
+        tokens: &[i32],
+        save_sconv_hist: bool,
+        all_rows: bool,
+    ) -> Result<Vec<i32>, Box<dyn Error>> {
+        let mode = if all_rows {
+            LogitsMode::AllRows
+        } else {
+            LogitsMode::LastOnly
+        };
+        let out_rows = if all_rows { tokens.len() } else { 1usize };
+        let pos0 = self.cur_pos;
+        let capture_taps = self.drafter.is_some();
+        self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, mode)?;
+        let vocab = self.cfg.unpadded_vocab_size;
+        self.ops.argmax_f32(
+            &self.stream,
+            self.scratch.logits_f32.ptr(),
+            self.scratch.argmax_part_val.ptr(),
+            self.scratch.argmax_part_idx.ptr(),
+            self.scratch.d_argmax.ptr(),
+            out_rows,
+            vocab,
+        )?;
+        unsafe {
+            self.stream.dtoh_async(
+                self.scratch.h_argmax.as_mut_ptr(),
+                self.scratch.d_argmax.ptr(),
+                out_rows * 4,
+            )?;
+        }
+        if !save_sconv_hist {
+            let committed_pos = self.cur_pos;
+            self.maybe_evict_tiered_kv(committed_pos)?;
+            if let Some(dr) = self.drafter.as_mut() {
+                dr.ingest_context(&self.stream, &self.lin, tokens.len(), pos0, false)?;
+            }
+        }
+        self.stream.synchronize()?;
+        Ok(self.scratch.h_argmax.as_i32_mut()[..out_rows].to_vec())
+    }
+
     fn forward_chunk_internal(
         &mut self,
         tokens: &[i32],
@@ -1491,6 +1563,30 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
+        let out_rows = match self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, logits_mode)? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let vocab = self.cfg.unpadded_vocab_size;
+        let mut logits = vec![0.0f32; out_rows * vocab];
+        unsafe {
+            self.stream.dtoh_async(
+                logits.as_mut_ptr() as *mut u8,
+                self.scratch.logits_f32.ptr(),
+                logits.len() * 4,
+            )?;
+        }
+        self.stream.synchronize()?;
+        Ok(Some(logits))
+    }
+
+    fn forward_chunk_to_logits(
+        &mut self,
+        tokens: &[i32],
+        capture_taps: bool,
+        save_sconv_hist: bool,
+        logits_mode: LogitsMode,
+    ) -> Result<Option<usize>, Box<dyn Error>> {
         let rows = tokens.len();
         assert!(rows > 0 && rows <= self.scratch.max_rows);
         let pos0 = self.cur_pos;
@@ -1905,8 +2001,13 @@ impl Inkling2LoopEngine {
                     let cm = self.scratch.cold_init_m.as_ref().unwrap().ptr();
                     let cl = self.scratch.cold_init_l.as_ref().unwrap().ptr();
                     let co = self.scratch.cold_init_o.as_ref().unwrap().ptr();
-                    if rows <= 32 {
-                        let n_cold_splits = 8usize.min(((cache.kv.cold_len() + 255) / 256).max(1));
+                    let max_splits = (self.scratch.sk_slots / rows).min(8);
+                    let n_cold_splits = if max_splits > 1 {
+                        max_splits.min(((cache.kv.cold_len() + 255) / 256).max(1))
+                    } else {
+                        1
+                    };
+                    if n_cold_splits > 1 {
                         cache.kv.attend_cold_splitk(
                             &self.tkv,
                             &self.stream,
@@ -2243,8 +2344,8 @@ impl Inkling2LoopEngine {
                         unreachable!()
                     }
                 }
-            } else if rows <= 256 {
-                // Zero-sync GPU expert-grouped fused NVFP4/MXFP8 MoE: reads each active expert ONCE for all routed tokens!
+            } else if rows < 32 || (d % 64 == 0 && self.cfg.inter % 64 == 0) {
+                let use_tc_prefill = rows >= 32 && d % 64 == 0 && self.cfg.inter % 64 == 0;
                 let max_active = (rows * self.cfg.top_k).min(self.cfg.num_experts);
                 self.moe.group_small_batch(
                     &self.stream,
@@ -2270,38 +2371,73 @@ impl Inkling2LoopEngine {
                         w2_gs,
                         ..
                     } => {
-                        self.moe.nvfp4_gate_up_situ_batched(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            self.scratch.sorted_src_rows.ptr(),
-                            self.scratch.sorted_gammas.ptr(),
-                            w13_u8.ptr(),
-                            w13_scale.ptr(),
-                            w13_gs.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            max_active,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.nvfp4_down_batched(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            w2_u8.ptr(),
-                            w2_scale.ptr(),
-                            w2_gs.ptr(),
-                            self.scratch.sorted_y.ptr(),
-                            max_active,
-                            d,
-                            self.cfg.inter,
-                        )?;
+                        if use_tc_prefill {
+                            self.moe.nvfp4_pf_gate_up_situ(
+                                &self.stream,
+                                self.scratch.mlp_in.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                self.scratch.sorted_src_rows.ptr(),
+                                self.scratch.sorted_gammas.ptr(),
+                                w13_u8.ptr(),
+                                w13_scale.ptr(),
+                                w13_gs.ptr(),
+                                self.scratch.moe_mid.ptr(),
+                                max_active,
+                                self.cfg.inter,
+                                d,
+                                self.cfg.gate_softcap,
+                                self.cfg.up_softcap,
+                            )?;
+                            self.moe.nvfp4_pf_down(
+                                &self.stream,
+                                self.scratch.moe_mid.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                w2_u8.ptr(),
+                                w2_scale.ptr(),
+                                w2_gs.ptr(),
+                                self.scratch.sorted_y.ptr(),
+                                max_active,
+                                d,
+                                self.cfg.inter,
+                            )?;
+                        } else {
+                            self.moe.nvfp4_gate_up_situ_batched(
+                                &self.stream,
+                                self.scratch.mlp_in.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                self.scratch.sorted_src_rows.ptr(),
+                                self.scratch.sorted_gammas.ptr(),
+                                w13_u8.ptr(),
+                                w13_scale.ptr(),
+                                w13_gs.ptr(),
+                                self.scratch.moe_mid.ptr(),
+                                max_active,
+                                self.cfg.inter,
+                                d,
+                                self.cfg.gate_softcap,
+                                self.cfg.up_softcap,
+                            )?;
+                            self.moe.nvfp4_down_batched(
+                                &self.stream,
+                                self.scratch.moe_mid.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                w2_u8.ptr(),
+                                w2_scale.ptr(),
+                                w2_gs.ptr(),
+                                self.scratch.sorted_y.ptr(),
+                                max_active,
+                                d,
+                                self.cfg.inter,
+                            )?;
+                        }
                     }
                     ExpertWeights::Mxfp8 {
                         w13_fp8,
@@ -2309,36 +2445,69 @@ impl Inkling2LoopEngine {
                         w2_fp8,
                         w2_scale,
                     } => {
-                        self.moe.mxfp8_gate_up_situ_batched(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            self.scratch.sorted_src_rows.ptr(),
-                            self.scratch.sorted_gammas.ptr(),
-                            w13_fp8.ptr(),
-                            w13_scale.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            max_active,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.mxfp8_down_batched(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            w2_fp8.ptr(),
-                            w2_scale.ptr(),
-                            self.scratch.sorted_y.ptr(),
-                            max_active,
-                            d,
-                            self.cfg.inter,
-                        )?;
+                        if use_tc_prefill {
+                            self.moe.mxfp8_pf_gate_up_situ(
+                                &self.stream,
+                                self.scratch.mlp_in.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                self.scratch.sorted_src_rows.ptr(),
+                                self.scratch.sorted_gammas.ptr(),
+                                w13_fp8.ptr(),
+                                w13_scale.ptr(),
+                                self.scratch.moe_mid.ptr(),
+                                max_active,
+                                self.cfg.inter,
+                                d,
+                                self.cfg.gate_softcap,
+                                self.cfg.up_softcap,
+                            )?;
+                            self.moe.mxfp8_pf_down(
+                                &self.stream,
+                                self.scratch.moe_mid.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                w2_fp8.ptr(),
+                                w2_scale.ptr(),
+                                self.scratch.sorted_y.ptr(),
+                                max_active,
+                                d,
+                                self.cfg.inter,
+                            )?;
+                        } else {
+                            self.moe.mxfp8_gate_up_situ_batched(
+                                &self.stream,
+                                self.scratch.mlp_in.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                self.scratch.sorted_src_rows.ptr(),
+                                self.scratch.sorted_gammas.ptr(),
+                                w13_fp8.ptr(),
+                                w13_scale.ptr(),
+                                self.scratch.moe_mid.ptr(),
+                                max_active,
+                                self.cfg.inter,
+                                d,
+                                self.cfg.gate_softcap,
+                                self.cfg.up_softcap,
+                            )?;
+                            self.moe.mxfp8_down_batched(
+                                &self.stream,
+                                self.scratch.moe_mid.ptr(),
+                                self.scratch.moe_unique_experts.ptr(),
+                                self.scratch.moe_expert_offsets.ptr(),
+                                self.scratch.moe_num_active.ptr(),
+                                w2_fp8.ptr(),
+                                w2_scale.ptr(),
+                                self.scratch.sorted_y.ptr(),
+                                max_active,
+                                d,
+                                self.cfg.inter,
+                            )?;
+                        }
                     }
                     ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
                         unreachable!()
@@ -2354,7 +2523,7 @@ impl Inkling2LoopEngine {
                     d,
                 )?;
             } else {
-                // Grouped-expert Tensor Core prefill path (`rows > 256`)!
+                // Fallback for unaligned expert dimensions (`d % 64 != 0` or `inter % 64 != 0`).
                 self.run_grouped_moe_prefill(layer_idx, rows)?;
             }
 
@@ -2469,17 +2638,7 @@ impl Inkling2LoopEngine {
             out_rows * vocab,
             self.cfg.final_logit_softcap,
         )?;
-
-        let mut logits = vec![0.0f32; out_rows * vocab];
-        unsafe {
-            self.stream.dtoh_async(
-                logits.as_mut_ptr() as *mut u8,
-                self.scratch.logits_f32.ptr(),
-                logits.len() * 4,
-            )?;
-        }
-        self.stream.synchronize()?;
-        Ok(Some(logits))
+        Ok(Some(out_rows))
     }
 
     fn run_grouped_moe_prefill(&self, layer_idx: usize, rows: usize) -> Result<(), Box<dyn Error>> {
@@ -2834,25 +2993,32 @@ impl InferenceEngine for Inkling2LoopEngine {
                     finish_reason = "stop";
                 } else {
                     let mut anchor_tok = next_tok;
+                    let dspark_bs = self.drafter.as_ref().map_or(1, |d| d.cfg.block_size);
                     while generated.len() < req.max_tokens && self.cur_pos < self.max_ctx {
                         let rem_tokens = req.max_tokens - generated.len();
                         let rem_ctx = self.max_ctx - self.cur_pos;
                         let max_verify = rem_tokens.min(rem_ctx).min(8);
-                        if max_verify <= 1 {
-                            // Final single token (or context boundary): serial step
-                            let logits = self
-                                .forward_chunk(&[anchor_tok], true)?
-                                .ok_or("decode produced no logits")?;
-                            let t = sample_logits(&logits, req.temperature, req.top_p, &mut rng_state);
+                        if max_verify <= 1 || rem_ctx < dspark_bs {
+                            // Final single token or near context boundary (avoid wrapping full DSpark block onto prefix slots 0..)
+                            let t = if is_greedy {
+                                self.forward_chunk_argmax(&[anchor_tok], false, false)?[0]
+                            } else {
+                                let logits = self
+                                    .forward_chunk(&[anchor_tok], true)?
+                                    .ok_or("decode produced no logits")?;
+                                sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
+                            };
                             if t == eos || t == 199999 {
                                 finish_reason = "stop";
-                            } else {
-                                generated.push(t);
-                                if !on_token(t) {
-                                    finish_reason = "stop";
-                                }
+                                break;
                             }
-                            break;
+                            generated.push(t);
+                            if !on_token(t) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            anchor_tok = t;
+                            continue;
                         }
 
                         // 1. Draft `k_draft` tokens with native DSpark + Markov RNN head
@@ -2918,19 +3084,14 @@ impl InferenceEngine for Inkling2LoopEngine {
                         let t_len = verify_tokens.len();
 
                         let t_ver = Instant::now();
-                        let all_logits = self
-                            .forward_chunk_internal(&verify_tokens, true, true, LogitsMode::AllRows)?
-                            .ok_or("spec verify produced no logits")?;
-                        spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
-
-                        // 3. Exact greedy match or lossless speculative rejection sampling
                         let mut n_accepted = 0usize;
                         let mut final_tok = 0i32;
                         if is_greedy {
+                            let argmax_ids = self.forward_chunk_argmax(&verify_tokens, true, true)?;
+                            spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
                             let mut matched_all = true;
                             for k in 0..n_draft {
-                                let row = &all_logits[k * vocab..(k + 1) * vocab];
-                                let target_tok = argmax_logits(row);
+                                let target_tok = argmax_ids[k];
                                 if target_tok == drafted[k] {
                                     n_accepted += 1;
                                 } else {
@@ -2940,10 +3101,13 @@ impl InferenceEngine for Inkling2LoopEngine {
                                 }
                             }
                             if matched_all {
-                                let last_row = &all_logits[n_draft * vocab..(n_draft + 1) * vocab];
-                                final_tok = argmax_logits(last_row);
+                                final_tok = argmax_ids[n_draft];
                             }
                         } else {
+                            let all_logits = self
+                                .forward_chunk_internal(&verify_tokens, true, true, LogitsMode::AllRows)?
+                                .ok_or("spec verify produced no logits")?;
+                            spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
                             let mut matched_all = true;
                             for k in 0..n_draft {
                                 let row = &all_logits[k * vocab..(k + 1) * vocab];
@@ -3036,6 +3200,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 }
             }
         } else {
+            let is_greedy = req.temperature <= 1e-5;
             for step in 0..req.max_tokens {
                 if next_tok == self.cfg.eos_token_id || next_tok == 199999 {
                     finish_reason = "stop";
@@ -3049,10 +3214,14 @@ impl InferenceEngine for Inkling2LoopEngine {
                 if step + 1 == req.max_tokens || self.cur_pos >= self.max_ctx {
                     break;
                 }
-                let logits = self
-                    .forward_chunk(&[next_tok], true)?
-                    .ok_or("decode produced no logits")?;
-                next_tok = sample_logits(&logits, req.temperature, req.top_p, &mut rng_state);
+                next_tok = if is_greedy {
+                    self.forward_chunk_argmax(&[next_tok], false, false)?[0]
+                } else {
+                    let logits = self
+                        .forward_chunk(&[next_tok], true)?
+                        .ok_or("decode produced no logits")?;
+                    sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
+                };
             }
         }
         let decode_secs = t_dec.elapsed().as_secs_f64();
@@ -3173,11 +3342,33 @@ fn load_dense_linear(
                 .into());
             }
             let (a_f32, b_f32) = adapter.read_ab_f32(pair)?;
-            unsafe {
-                stream.htod_async(d_lora_a.ptr(), a_f32.as_ptr() as *const u8, a_f32.len() * 4)?;
-                stream.htod_async(d_lora_b.ptr(), b_f32.as_ptr() as *const u8, b_f32.len() * 4)?;
+            let a_bytes = a_f32.len() * 4;
+            let b_bytes = b_f32.len() * 4;
+            if a_bytes > d_lora_a.len() || b_bytes > d_lora_b.len() {
+                let _ = stream.synchronize();
+                return Err(format!(
+                    "LoRA staging overflow for {name}: A={a_bytes}B (cap {}), B={b_bytes}B (cap {})",
+                    d_lora_a.len(),
+                    d_lora_b.len()
+                )
+                .into());
             }
-            lin.lora_merge_bf16(stream, d_w_ptr, d_lora_a.ptr(), d_lora_b.ptr(), n, k, pair.rank, pair.scale)?;
+            unsafe {
+                stream.htod_async(d_lora_a.ptr(), a_f32.as_ptr() as *const u8, a_bytes)?;
+                stream.htod_async(d_lora_b.ptr(), b_f32.as_ptr() as *const u8, b_bytes)?;
+            }
+            let merge_res = lin.lora_merge_bf16(
+                stream,
+                d_w_ptr,
+                d_lora_a.ptr(),
+                d_lora_b.ptr(),
+                n,
+                k,
+                pair.rank,
+                pair.scale,
+            );
+            stream.synchronize()?;
+            merge_res?;
             matched_lora.insert(pair.module_key.clone());
         }
     }

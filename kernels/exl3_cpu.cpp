@@ -531,12 +531,10 @@ public:
         batch_done_.v.store(false, std::memory_order_relaxed);
 
         uint64_t next_g = batch_gen_.v.load(std::memory_order_relaxed) + 1;
-        if (sleeping_.v.load(std::memory_order_acquire) > 0) {
+        batch_gen_.v.store(next_g, std::memory_order_seq_cst);
+        if (sleeping_.v.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            batch_gen_.v.store(next_g, std::memory_order_release);
             cv_.notify_all();
-        } else {
-            batch_gen_.v.store(next_g, std::memory_order_release);
         }
     }
 
@@ -574,7 +572,7 @@ private:
                 g = batch_gen_.v.load(std::memory_order_acquire);
             }
             if (g == seen) {
-                sleeping_.v.fetch_add(1, std::memory_order_acq_rel);
+                sleeping_.v.fetch_add(1, std::memory_order_seq_cst);
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&]() {
                     return batch_gen_.v.load(std::memory_order_acquire) != seen || stop_.v.load(std::memory_order_acquire);

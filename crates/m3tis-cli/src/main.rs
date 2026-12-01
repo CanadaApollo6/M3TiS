@@ -1251,15 +1251,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             let mut out_toks = Vec::with_capacity(max_tokens);
             let mut next_tok = first_tok;
             out_toks.push(next_tok);
-            while out_toks.len() < max_tokens && !model.cfg.eos_tokens.contains(&next_tok) {
-                let logits = model.forward(&mut state, &[next_tok], fwd_opts)?;
-                let (best_id, _) = logits
-                    .iter()
-                    .enumerate()
-                    .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-                        if v > bv { (i, v) } else { (bi, bv) }
-                    });
-                next_tok = best_id as i32;
+            while out_toks.len() < max_tokens
+                && state.pos + 1 < state.max_ctx
+                && !model.cfg.eos_tokens.contains(&next_tok)
+            {
+                next_tok = model.forward_greedy_id(&mut state, next_tok, fwd_opts)?;
                 out_toks.push(next_tok);
             }
             (out_toks, Default::default())

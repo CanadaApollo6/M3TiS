@@ -8,6 +8,33 @@ use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[inline]
+fn fast_mix_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+pub fn fast_digest_bytes(mut h: u64, data: &[u8]) -> u64 {
+    h = fast_mix_u64(h ^ (data.len() as u64));
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = h.rotate_left(13).wrapping_mul(0x9e3779b97f4a7c15) ^ w;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = h.rotate_left(13).wrapping_mul(0x9e3779b97f4a7c15) ^ u64::from_le_bytes(tail);
+    }
+    fast_mix_u64(h)
+}
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -39,6 +66,9 @@ pub struct SafetensorsIndex {
     pub shards: Vec<PathBuf>,
     files: Vec<File>,
     pub tensors: HashMap<String, TensorLoc>,
+    header_digest: u64,
+    track_digest: bool,
+    read_digest: AtomicU64,
 }
 
 impl SafetensorsIndex {
@@ -80,6 +110,7 @@ impl SafetensorsIndex {
     fn open_files(shards: Vec<PathBuf>) -> io::Result<Self> {
         let mut files = Vec::with_capacity(shards.len());
         let mut tensors = HashMap::new();
+        let mut header_digest = 0xcbf29ce484222325u64;
         for (shard_idx, path) in shards.iter().enumerate() {
             let mut f = File::open(path)?;
             let mut len_buf = [0u8; 8];
@@ -90,6 +121,7 @@ impl SafetensorsIndex {
             }
             let mut hdr_bytes = vec![0u8; hdr_len];
             f.read_exact(&mut hdr_bytes)?;
+            header_digest = fast_digest_bytes(header_digest, &hdr_bytes);
             let hdr_str = std::str::from_utf8(&hdr_bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let data_base = 8u64 + hdr_len as u64;
@@ -100,7 +132,29 @@ impl SafetensorsIndex {
             shards,
             files,
             tensors,
+            header_digest,
+            track_digest: false,
+            read_digest: AtomicU64::new(header_digest),
         })
+    }
+
+    pub fn enable_content_digest(&mut self) {
+        self.track_digest = true;
+    }
+
+    pub fn content_digest(&self) -> u64 {
+        fast_mix_u64(self.header_digest ^ self.read_digest.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn record_read(&self, name: &str, byte_offset: usize, data: &[u8]) {
+        if self.track_digest {
+            let mut h = fast_digest_bytes(0x517cc1b727220a95 ^ (byte_offset as u64), name.as_bytes());
+            h = fast_digest_bytes(h, data);
+            let prev = self.read_digest.load(Ordering::Relaxed);
+            self.read_digest
+                .store(fast_mix_u64(prev.rotate_left(7) ^ h), Ordering::Relaxed);
+        }
     }
 
     pub fn get(&self, name: &str) -> io::Result<&TensorLoc> {
@@ -117,7 +171,9 @@ impl SafetensorsIndex {
                 format!("size mismatch for {name}: dst={} tensor={}", dst.len(), loc.nbytes),
             ));
         }
-        self.files[loc.shard_idx].read_exact_at(dst, loc.file_offset)
+        self.files[loc.shard_idx].read_exact_at(dst, loc.file_offset)?;
+        self.record_read(name, 0, dst);
+        Ok(())
     }
 
     pub fn read_range(&self, name: &str, byte_offset: usize, dst: &mut [u8]) -> io::Result<()> {
@@ -132,13 +188,16 @@ impl SafetensorsIndex {
                 ),
             ));
         }
-        self.files[loc.shard_idx].read_exact_at(dst, loc.file_offset + byte_offset as u64)
+        self.files[loc.shard_idx].read_exact_at(dst, loc.file_offset + byte_offset as u64)?;
+        self.record_read(name, byte_offset, dst);
+        Ok(())
     }
 
     pub fn read_vec(&self, name: &str) -> io::Result<Vec<u8>> {
         let loc = self.get(name)?;
         let mut out = vec![0u8; loc.nbytes];
         self.files[loc.shard_idx].read_exact_at(&mut out, loc.file_offset)?;
+        self.record_read(name, 0, &out);
         Ok(out)
     }
 
