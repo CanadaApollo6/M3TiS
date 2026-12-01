@@ -503,11 +503,12 @@ __global__ void __launch_bounds__(128) m3tis_linear_q4_tc(
     }
 }
 
-// Coalesced Double-Buffered cp.async Swapped-Operand Ampere sm_86 BF16 Tensor Core Q4 GEMM (`rows = 1..8`, `K % 512 == 0`):
+// Coalesced Double-Buffered cp.async Swapped-Operand Ampere sm_86 BF16 Tensor Core Q4 GEMM (`rows = 1..8`, `K % 256 == 0`):
 // - Cooperative 128-byte gap-free `cp.async.cg` weight loads (256B/row = 512 weights/chunk, L1-bypassed so streaming weights
 //   never evict activations) + 32-byte coalesced scale loads (`cp.async.ca`) + L1-cached `X` staging (`cp.async.ca`).
 // - 4 warps split each 512-K chunk into 4 disjoint 128-K slices (zero `__shfl_sync`!) and reduce in aliased SMEM at epilogue.
-// - Swapped MMA operands: W[16, 16] on A, X[8, 16] on B -> 1 MMA per 16 output rows x 8 tokens, 550-730 GB/s on RTX 3090!
+// - Handles `K % 512 == 256` (e.g. `K = 2304`, `6912`) via one coalesced 256-K tail stage across warps 0..1.
+// - Swapped MMA operands: W[16, 16] on A, X[8, 16] on B -> 1 MMA per 16 output rows x 8 tokens, 550-750 GB/s on RTX 3090!
 // Launch: grid((N + 15) / 16, 1, 1), block(128, 1, 1)
 __global__ void __launch_bounds__(128) m3tis_linear_q4_tc_m8(
     const __nv_bfloat16* __restrict__ x,
@@ -651,6 +652,97 @@ __global__ void __launch_bounds__(128) m3tis_linear_q4_tc_m8(
             }
             __syncthreads();
         }
+    }
+
+    // Optional 256-K tail when `K % 512 == 256` (e.g., Inkling-2-Mini `K = 2304`, DFlash2 `K = 6912`).
+    if ((K & 256) != 0) {
+        if (q_ptr_row) {
+            const uint32_t* qp = q_ptr_row + (size_t)n_chunks * 64 + qc;
+            m3tis_lin::cp_async_cg_16(&smem.pipe.sh_q[0][qr][qc], qp);
+            if ((tid & 7) < 4) {
+                m3tis_lin::cp_async_ca_4(
+                    &smem.pipe.sh_s[0][qr][tid & 7],
+                    s_ptr_row + (size_t)n_chunks * 8 + (tid & 7)
+                );
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&smem.pipe.sh_q[0][qr][qc]) = make_uint4(0u, 0u, 0u, 0u);
+            if ((tid & 7) < 4) {
+                smem.pipe.sh_s[0][qr][tid & 7] = __halves2half2(__float2half(0.0f), __float2half(0.0f));
+            }
+        }
+        if (xr_base < rows) {
+            const __nv_bfloat16* xp = x + (size_t)xr_base * (size_t)x_stride + (size_t)n_chunks * 512 + xc_base;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                m3tis_lin::cp_async_ca_16(&smem.pipe.sh_x[0][xr_base][p * 128 + xc_base], xp + p * 128);
+            }
+        } else {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                *reinterpret_cast<uint4*>(&smem.pipe.sh_x[0][xr_base][p * 128 + xc_base]) =
+                    make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        if (warp < 2) {
+            const half2 s0a = smem.pipe.sh_s[0][g][w_g0];
+            const half2 s0b = smem.pipe.sh_s[0][g][w_g0 + 1];
+            const half2 s1a = smem.pipe.sh_s[0][g + 8][w_g0];
+            const half2 s1b = smem.pipe.sh_s[0][g + 8][w_g0 + 1];
+            const float sc0_a = __low2float(s0a), zr0_a = __high2float(s0a);
+            const float sc0_b = __low2float(s0b), zr0_b = __high2float(s0b);
+            const float sc1_a = __low2float(s1a), zr1_a = __high2float(s1a);
+            const float sc1_b = __low2float(s1b), zr1_b = __high2float(s1b);
+
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const uint32_t q0lo = smem.pipe.sh_q[0][g][w_u0 + ks * 2];
+                const uint32_t q0hi = smem.pipe.sh_q[0][g][w_u0 + ks * 2 + 1];
+                const uint32_t q1lo = smem.pipe.sh_q[0][g + 8][w_u0 + ks * 2];
+                const uint32_t q1hi = smem.pipe.sh_q[0][g + 8][w_u0 + ks * 2 + 1];
+                const float sc0 = (ks < 4) ? sc0_a : sc0_b;
+                const float zr0 = (ks < 4) ? zr0_a : zr0_b;
+                const float sc1 = (ks < 4) ? sc1_a : sc1_b;
+                const float zr1 = (ks < 4) ? zr1_a : zr1_b;
+
+                const __nv_bfloat162 h00 = __floats2bfloat162_rn(
+                    fmaf((float)((q0lo >> shft) & 0xFu), sc0, zr0),
+                    fmaf((float)((q0lo >> (shft + 4)) & 0xFu), sc0, zr0)
+                );
+                const __nv_bfloat162 h10 = __floats2bfloat162_rn(
+                    fmaf((float)((q1lo >> shft) & 0xFu), sc1, zr1),
+                    fmaf((float)((q1lo >> (shft + 4)) & 0xFu), sc1, zr1)
+                );
+                const __nv_bfloat162 h01 = __floats2bfloat162_rn(
+                    fmaf((float)((q0hi >> shft) & 0xFu), sc0, zr0),
+                    fmaf((float)((q0hi >> (shft + 4)) & 0xFu), sc0, zr0)
+                );
+                const __nv_bfloat162 h11 = __floats2bfloat162_rn(
+                    fmaf((float)((q1hi >> shft) & 0xFu), sc1, zr1),
+                    fmaf((float)((q1hi >> (shft + 4)) & 0xFu), sc1, zr1)
+                );
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&h00);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h10);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h01);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h11);
+
+                const int xk = w_k0 + ks * 16 + 2 * t;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[0][g][xk]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[0][g][xk + 8]);
+
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+            }
+        }
+        __syncthreads();
     }
 
     smem.sh_red[warp][2 * t][g]         = acc[0];

@@ -753,10 +753,12 @@ __global__ void __launch_bounds__(256) m3tis_sconv_commit_history(
     const __nv_bfloat16* __restrict__ hist, // [11, C]
     __nv_bfloat16* __restrict__ conv_state, // [3, C]
     int32_t n_acc,
-    int32_t C
+    int32_t C,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= 3 * C) return;
+    if (ctrl_ptr != nullptr) n_acc = ctrl_ptr[0];
     conv_state[idx] = hist[(size_t)n_acc * (size_t)C + (size_t)idx];
 }
 

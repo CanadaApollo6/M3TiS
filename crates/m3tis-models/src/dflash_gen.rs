@@ -40,9 +40,32 @@ pub struct DFlashGenConfig {
     pub target_layer_ids: Vec<usize>,
     pub conv_group_size: usize,
     pub selector_rank: usize,
+    pub final_logit_softcapping: Option<f32>,
+    pub selector_softcap_after_correction: bool,
     pub layer_sliding_windows: Vec<usize>, // 0 = full attention
     pub layer_is_causal: Vec<bool>,        // per-layer block causality (z-lab/dflash semantics)
     pub is_dflash2: bool,
+}
+
+/// Returns true if `dir/config.json` describes a standalone DFlash v1 / DFlash2 draft model.
+pub fn is_dflash_dir(dir: &Path) -> bool {
+    let Ok(raw) = fs::read(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(root) = parse_json(&raw) else {
+        return false;
+    };
+    if root.get("dflash_config").is_some_and(|v| !matches!(v, JsonVal::Null)) {
+        return true;
+    }
+    root.get("architectures")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| {
+            arr.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.contains("DFlash"))
+            })
+        })
 }
 
 impl DFlashGenConfig {
@@ -75,6 +98,18 @@ impl DFlashGenConfig {
         let mask_token_id = dfc.get_i64("mask_token_id").unwrap_or(248_077) as i32;
         let conv_group_size = get_u(dfc, "conv_group_size", 16);
         let selector_rank = get_u(dfc, "selector_rank", 256);
+        let final_logit_softcapping = dfc
+            .get_f64("final_logit_softcapping")
+            .or_else(|| root.get_f64("final_logit_softcapping"))
+            .map(|v| v as f32)
+            .filter(|&v| v > 0.0);
+        let selector_softcap_after_correction = match dfc.get_str("selector_softcap_mode") {
+            Some("after_correction") => true,
+            Some("before_correction") | None => false,
+            Some(other) => {
+                return Err(format!("unsupported dflash selector_softcap_mode '{other}'").into());
+            }
+        };
 
         let target_layer_ids: Vec<usize> = dfc
             .get("target_layer_ids")
@@ -136,6 +171,8 @@ impl DFlashGenConfig {
             target_layer_ids,
             conv_group_size,
             selector_rank,
+            final_logit_softcapping,
+            selector_softcap_after_correction,
             layer_sliding_windows,
             layer_is_causal,
             is_dflash2,
@@ -287,6 +324,7 @@ pub struct DFlashGenDrafter {
     selector: Option<DfSelector>,
     pub mask_embedding_bf16: Option<Vec<u16>>,
     pub from_pos: i64,
+    valid_vocab_size: usize,
     max_ingest: usize,
     min_ring_cap: usize,
     graphs_enabled: bool,
@@ -327,7 +365,7 @@ pub struct DFlashGenDrafter {
     h_top_vals: PinnedHostBuf, // [M - 1, 16] f32
     d_propose_ctrl: DeviceBuf, // [4] i64: [pos, from_pos, 0, 0]
     h_propose_ctrl: PinnedHostBuf,
-    propose_graphs: HashMap<usize, CudaGraphExec>,
+    propose_graphs: HashMap<(usize, bool), CudaGraphExec>,
     pub vram_bytes: usize,
     pub load_secs: f64,
 }
@@ -668,6 +706,7 @@ impl DFlashGenDrafter {
         drop(alloc_d);
         stream.synchronize()?;
 
+        let valid_vocab_size = cfg.vocab_size;
         Ok(Self {
             cfg,
             kernels,
@@ -678,6 +717,7 @@ impl DFlashGenDrafter {
             selector,
             mask_embedding_bf16,
             from_pos: 0,
+            valid_vocab_size,
             max_ingest: mi,
             min_ring_cap,
             graphs_enabled,
@@ -720,6 +760,14 @@ impl DFlashGenDrafter {
             vram_bytes: vram,
             load_secs: t0.elapsed().as_secs_f64(),
         })
+    }
+
+    pub fn set_valid_vocab_size(&mut self, valid_vocab: usize) {
+        let clamped = valid_vocab.clamp(1, self.cfg.vocab_size);
+        if clamped != self.valid_vocab_size {
+            self.valid_vocab_size = clamped;
+            self.propose_graphs.clear();
+        }
     }
 
     pub fn reset(&mut self, from_pos: i64) {
@@ -950,10 +998,11 @@ impl DFlashGenDrafter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_propose_body<H>(
+    fn launch_propose_body<H, P>(
         &self,
         stream: &Stream,
         lin: &LinearKernels,
+        prepare_x: &mut Option<P>,
         apply_lm_head: &mut H,
         block: usize,
         n_draft: usize,
@@ -962,6 +1011,7 @@ impl DFlashGenDrafter {
     ) -> Result<(), Box<dyn Error>>
     where
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+        P: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>,
     {
         let d = self.cfg.hidden_size;
         let ff = self.cfg.intermediate_size;
@@ -973,6 +1023,10 @@ impl DFlashGenDrafter {
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
         let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+
+        if let Some(prep) = prepare_x.as_mut() {
+            prep(stream, self.y.ptr(), self.x.ptr(), block, self.mask_embedding_bf16.is_some())?;
+        }
 
         for lw in &self.layers {
             self.kernels.rmsnorm(stream, self.x.ptr(), lw.in_norm.ptr(), self.y.ptr(), block, d, eps)?;
@@ -1077,7 +1131,7 @@ impl DFlashGenDrafter {
         self.kernels.top16_f32(
             stream,
             self.logits.ptr(),
-            self.cfg.vocab_size,
+            self.valid_vocab_size,
             n_draft,
             self.pv.ptr(),
             self.pi.ptr(),
@@ -1102,27 +1156,28 @@ impl DFlashGenDrafter {
         Ok(())
     }
 
-    /// Propose up to `max_drafts` (`<= block_size - 1`) speculative draft tokens following `anchor` at `pos`.
     #[allow(clippy::too_many_arguments)]
-    pub fn propose<G, H>(
+    fn run_propose_gpu<G, H, P>(
         &mut self,
         stream: &Stream,
         lin: &LinearKernels,
         mut gather_bf16: G,
+        mut prepare_x: Option<P>,
         mut apply_lm_head: H,
         anchor: i32,
         pos: usize,
         max_drafts: usize,
-        conf_threshold: f64,
-    ) -> Result<Vec<i32>, Box<dyn Error>>
+    ) -> Result<usize, Box<dyn Error>>
     where
         G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+        P: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>,
     {
         let block_cap = self.cfg.block_size;
         let n_draft = max_drafts.min(block_cap.saturating_sub(1)).max(1);
         let block = (n_draft + 1).min(block_cap);
         let d = self.cfg.hidden_size;
+        let has_prep = prepare_x.is_some();
 
         // 1. Build block input embeddings `[anchor, mask, mask, ..., mask]` (full `block` rows for in-distribution attn!)
         let mut block_toks = vec![self.cfg.mask_token_id; block];
@@ -1131,11 +1186,12 @@ impl DFlashGenDrafter {
             std::slice::from_raw_parts_mut(self.h_emb.as_mut_ptr() as *mut u16, block * d)
         };
         gather_bf16(&block_toks, self.mask_embedding_bf16.as_deref(), emb_slice);
+        let upload_dst = if has_prep { self.y.ptr() } else { self.x.ptr() };
         unsafe {
-            stream.htod_async(self.x.ptr(), self.h_emb.as_ptr(), block * d * 2)?;
+            stream.htod_async(upload_dst, self.h_emb.as_ptr(), block * d * 2)?;
         }
 
-        // 2. Run all Qwen3 block-diffusion layers + final norm + lm_head + top16 (captured in 1 CUDA Graph!)
+        // 2. Run optional GPU input transform + all block-diffusion layers + final norm + lm_head + top16 (1 CUDA Graph!)
         if self.graphs_enabled {
             unsafe {
                 let p = self.h_propose_ctrl.as_mut_ptr() as *mut i64;
@@ -1143,21 +1199,22 @@ impl DFlashGenDrafter {
                 *p.add(1) = self.from_pos;
                 stream.htod_async(self.d_propose_ctrl.ptr(), self.h_propose_ctrl.as_ptr(), 16)?;
             }
-            if !self.propose_graphs.contains_key(&n_draft) {
+            let gkey = (n_draft, has_prep);
+            if !self.propose_graphs.contains_key(&gkey) {
                 let ctrl_ptr = self.d_propose_ctrl.ptr();
                 stream.begin_capture()?;
                 if let Err(e) = self.launch_propose_body(
-                    stream, lin, &mut apply_lm_head, block, n_draft, pos, ctrl_ptr,
+                    stream, lin, &mut prepare_x, &mut apply_lm_head, block, n_draft, pos, ctrl_ptr,
                 ) {
                     stream.abort_capture();
                     return Err(e);
                 }
                 let exec = stream.end_capture_instantiate()?;
-                self.propose_graphs.insert(n_draft, exec);
+                self.propose_graphs.insert(gkey, exec);
             }
-            self.propose_graphs[&n_draft].launch(stream)?;
+            self.propose_graphs[&gkey].launch(stream)?;
         } else {
-            self.launch_propose_body(stream, lin, &mut apply_lm_head, block, n_draft, pos, 0)?;
+            self.launch_propose_body(stream, lin, &mut prepare_x, &mut apply_lm_head, block, n_draft, pos, 0)?;
         }
 
         if let Some(ref mut sel) = self.selector {
@@ -1170,19 +1227,115 @@ impl DFlashGenDrafter {
             stream.dtoh_async(self.h_top_vals.as_mut_ptr(), self.d_top_vals.ptr(), n_draft * TOPK * 4)?;
         }
         stream.synchronize()?;
+        Ok(n_draft)
+    }
+
+    /// Propose up to `max_drafts` (`<= block_size - 1`) speculative draft tokens following `anchor` at `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose<G, H>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        gather_bf16: G,
+        apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+    ) -> Result<Vec<i32>, Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+    {
+        type NoPrep = fn(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>;
+        let n_draft = self.run_propose_gpu::<G, H, NoPrep>(
+            stream, lin, gather_bf16, None, apply_lm_head, anchor, pos, max_drafts,
+        )?;
+        let (drafts, _) = self.select_draft_path(anchor, n_draft, conf_threshold, 0.0, 1.0, None);
+        Ok(drafts)
+    }
+
+    /// Propose greedy (`rng_state = None`) or stochastic (`rng_state = Some(...)`) speculative draft tokens
+    /// with an in-graph GPU input preparation hook (`prepare_x(stream, src_y, dst_x, block, has_mask_ov)`),
+    /// e.g. Inkling-2's target `embed_norm` RMSNorm. Captured CUDA graphs replay the first callback's kernels
+    /// and device pointers for a given draft count, so the transform and its pointers must remain fixed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_with_x_prep<G, H, P>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        gather_bf16: G,
+        prepare_x: P,
+        apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        temperature: f32,
+        top_p: f32,
+        rng_state: Option<&mut u64>,
+    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f32)>>), Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+        P: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>,
+    {
+        let n_draft = self.run_propose_gpu(
+            stream, lin, gather_bf16, Some(prepare_x), apply_lm_head, anchor, pos, max_drafts,
+        )?;
+        Ok(self.select_draft_path(anchor, n_draft, conf_threshold, temperature, top_p, rng_state))
+    }
+
+    fn select_draft_path(
+        &mut self,
+        anchor: i32,
+        n_draft: usize,
+        conf_threshold: f64,
+        temperature: f32,
+        top_p: f32,
+        mut rng_state: Option<&mut u64>,
+    ) -> (Vec<i32>, Vec<Vec<(usize, f32)>>) {
+        #[inline]
+        fn softcap(v: f32, cap: Option<f32>) -> f32 {
+            if !v.is_finite() {
+                return v;
+            }
+            match cap {
+                Some(c) if c > 0.0 => c * (v / c).tanh(),
+                _ => v,
+            }
+        }
+        #[inline]
+        fn next_u01(rng: &mut u64) -> f32 {
+            let mut x = *rng;
+            if x == 0 {
+                x = 0x9E37_79B9_7F4A_7C15u64;
+            }
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *rng = x;
+            (((x.wrapping_mul(0x2545_F491_4F6C_DD1Du64) >> 11) as f64)
+                * (1.0 / ((1u64 << 53) as f64))) as f32
+        }
 
         let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * TOPK];
         let vals_slice = &self.h_top_vals.as_f32_mut()[..n_draft * TOPK];
+        let valid_vocab = self.valid_vocab_size;
+        let cap = self.cfg.final_logit_softcapping;
+        let after_corr = self.cfg.selector_softcap_after_correction;
+        let stochastic = rng_state.is_some() && temperature > 1e-5;
         let mut drafts = Vec::with_capacity(n_draft);
+        let mut dists = Vec::with_capacity(if stochastic { n_draft } else { 0 });
 
         if let Some(ref mut sel) = self.selector {
-            // DFlash2 sequential bigram codebook selector (~5 us on CPU!)
             let rank = sel.rank;
+            let book_vocab = (sel.pred_book.len() / rank).max(1);
             let g_slice = &sel.h_g.as_f32_mut()[..n_draft * rank];
-            let mut prev = (anchor.max(0) as usize).min(self.cfg.vocab_size - 1);
+            let mut prev = (anchor.max(0) as usize).min(book_vocab - 1);
             let mut cum_prob = 1.0f64;
             let mut pg = vec![0.0f32; rank];
-            let mut scores = [0.0f32; TOPK];
+            let mut scores = [f32::NEG_INFINITY; TOPK];
 
             #[inline]
             fn bf(u: u16) -> f32 {
@@ -1199,51 +1352,235 @@ impl DFlashGenDrafter {
                 let c_vals = &vals_slice[t * TOPK..(t + 1) * TOPK];
                 let mut best = 0usize;
                 for m in 0..TOPK {
-                    let cid = (c_ids[m].max(0) as usize).min(self.cfg.vocab_size - 1);
+                    if c_ids[m] < 0 || (c_ids[m] as usize) >= valid_vocab || !c_vals[m].is_finite() {
+                        scores[m] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let cid = (c_ids[m] as usize).min(book_vocab - 1);
                     let s_row = &sel.succ_book[cid * rank..(cid + 1) * rank];
                     let mut dot = 0.0f32;
                     for j in 0..rank {
                         dot += pg[j] * bf(s_row[j]);
                     }
-                    scores[m] = c_vals[m] + dot;
+                    let unary = if after_corr { c_vals[m] } else { softcap(c_vals[m], cap) };
+                    let raw = unary + dot;
+                    scores[m] = if after_corr { softcap(raw, cap) } else { raw };
                     if scores[m] > scores[best] {
                         best = m;
                     }
                 }
                 let mut z = 0.0f64;
                 for &sc in &scores {
-                    z += ((sc - scores[best]) as f64).exp();
+                    if sc.is_finite() {
+                        z += ((sc - scores[best]) as f64).exp();
+                    }
                 }
-                let prob = 1.0 / z;
+                let prob = 1.0 / z.max(1.0);
                 if t > 0 && conf_threshold > 0.0 && cum_prob * prob < conf_threshold {
                     break;
                 }
                 cum_prob *= prob;
-                let chosen = c_ids[best];
+                let chosen = if stochastic {
+                    let inv_t = 1.0f32 / temperature.max(1e-5);
+                    let mut pairs: Vec<(usize, f32)> = (0..TOPK)
+                        .filter(|&m| c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && scores[m].is_finite())
+                        .map(|m| (c_ids[m] as usize, ((scores[m] - scores[best]) * inv_t).exp()))
+                        .collect();
+                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let sum: f32 = pairs.iter().map(|&(_, p)| p).sum();
+                    let inv_sum = 1.0f32 / sum.max(1e-20);
+                    let mut cum = 0.0f32;
+                    let mut kept = Vec::with_capacity(TOPK);
+                    for (id, p) in pairs {
+                        let pn = p * inv_sum;
+                        kept.push((id, pn));
+                        cum += pn;
+                        if cum >= top_p {
+                            break;
+                        }
+                    }
+                    let renorm = 1.0f32 / cum.max(1e-20);
+                    for &mut (_, ref mut pn) in &mut kept {
+                        *pn *= renorm;
+                    }
+                    let u = next_u01(rng_state.as_deref_mut().unwrap());
+                    let mut acc = 0.0f32;
+                    let mut picked = kept.last().map_or(c_ids[best].max(0), |&(id, _)| id as i32);
+                    for &(id, pn) in &kept {
+                        acc += pn;
+                        if acc >= u {
+                            picked = id as i32;
+                            break;
+                        }
+                    }
+                    dists.push(kept);
+                    picked
+                } else {
+                    c_ids[best]
+                };
                 drafts.push(chosen);
-                prev = (chosen.max(0) as usize).min(self.cfg.vocab_size - 1);
+                prev = (chosen.max(0) as usize).min(book_vocab - 1);
             }
         } else {
-            // DFlash v1 parallel greedy argmax (with optional top-16 confidence truncation)
             let mut cum_prob = 1.0f64;
             for t in 0..n_draft {
                 let c_ids = &ids_slice[t * TOPK..(t + 1) * TOPK];
                 let c_vals = &vals_slice[t * TOPK..(t + 1) * TOPK];
-                if conf_threshold > 0.0 {
-                    let max_v = c_vals[0];
-                    let mut z = 0.0f64;
-                    for &v in c_vals {
-                        z += ((v - max_v) as f64).exp();
+                let mut scores = [f32::NEG_INFINITY; TOPK];
+                let mut best = 0usize;
+                for m in 0..TOPK {
+                    if c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && c_vals[m].is_finite() {
+                        scores[m] = softcap(c_vals[m], cap);
+                        if scores[m] > scores[best] {
+                            best = m;
+                        }
                     }
-                    let prob = 1.0 / z;
+                }
+                if conf_threshold > 0.0 {
+                    let max_v = scores[best];
+                    let mut z = 0.0f64;
+                    for &v in &scores {
+                        if v.is_finite() {
+                            z += ((v - max_v) as f64).exp();
+                        }
+                    }
+                    let prob = 1.0 / z.max(1.0);
                     if t > 0 && cum_prob * prob < conf_threshold {
                         break;
                     }
                     cum_prob *= prob;
                 }
-                drafts.push(c_ids[0]);
+                let chosen = if stochastic {
+                    let inv_t = 1.0f32 / temperature.max(1e-5);
+                    let max_v = scores[best];
+                    let mut pairs: Vec<(usize, f32)> = (0..TOPK)
+                        .filter(|&m| c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && scores[m].is_finite())
+                        .map(|m| (c_ids[m] as usize, ((scores[m] - max_v) * inv_t).exp()))
+                        .collect();
+                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let sum: f32 = pairs.iter().map(|&(_, p)| p).sum();
+                    let inv_sum = 1.0f32 / sum.max(1e-20);
+                    let mut cum = 0.0f32;
+                    let mut kept = Vec::with_capacity(TOPK);
+                    for (id, p) in pairs {
+                        let pn = p * inv_sum;
+                        kept.push((id, pn));
+                        cum += pn;
+                        if cum >= top_p {
+                            break;
+                        }
+                    }
+                    let renorm = 1.0f32 / cum.max(1e-20);
+                    for &mut (_, ref mut pn) in &mut kept {
+                        *pn *= renorm;
+                    }
+                    let u = next_u01(rng_state.as_deref_mut().unwrap());
+                    let mut acc = 0.0f32;
+                    let mut picked = kept.last().map_or(c_ids[best].max(0), |&(id, _)| id as i32);
+                    for &(id, pn) in &kept {
+                        acc += pn;
+                        if acc >= u {
+                            picked = id as i32;
+                            break;
+                        }
+                    }
+                    dists.push(kept);
+                    picked
+                } else {
+                    c_ids[best]
+                };
+                drafts.push(chosen);
             }
         }
-        Ok(drafts)
+        (drafts, dists)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_inkling2_dflash2_config_fixture() {
+        let dir = std::env::temp_dir().join(format!("m3tis_dfg_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (mode, expect_after) in [("after_correction", true), ("before_correction", false)] {
+            let cfg_json = format!(
+                r#"{{
+                    "architectures": ["DFlashDraftModel"],
+                    "num_hidden_layers": 5,
+                    "hidden_size": 2304,
+                    "intermediate_size": 6912,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 201024,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 10000000.0,
+                    "sliding_window": 2048,
+                    "layer_types": [
+                        "sliding_attention",
+                        "sliding_attention",
+                        "sliding_attention",
+                        "sliding_attention",
+                        "sliding_attention"
+                    ],
+                    "dflash_config": {{
+                        "block_size": 8,
+                        "mask_token_id": 200056,
+                        "conv_group_size": 16,
+                        "selector_rank": 256,
+                        "final_logit_softcapping": 30.0,
+                        "selector_softcap_mode": "{mode}",
+                        "target_layer_ids": [5, 23, 41, 48]
+                    }}
+                }}"#
+            );
+            std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+            assert!(is_dflash_dir(&dir));
+            let cfg = DFlashGenConfig::from_dir(&dir).expect("parse fixture config");
+            assert_eq!(cfg.num_layers, 5);
+            assert_eq!(cfg.hidden_size, 2304);
+            assert_eq!(cfg.intermediate_size, 6912);
+            assert_eq!(cfg.num_attention_heads, 32);
+            assert_eq!(cfg.num_key_value_heads, 8);
+            assert_eq!(cfg.head_dim, 128);
+            assert_eq!(cfg.vocab_size, 201_024);
+            assert_eq!(cfg.block_size, 8);
+            assert_eq!(cfg.mask_token_id, 200_056);
+            assert_eq!(cfg.conv_group_size, 16);
+            assert_eq!(cfg.selector_rank, 256);
+            assert_eq!(cfg.target_layer_ids, vec![5, 23, 41, 48]);
+            assert_eq!(cfg.final_logit_softcapping, Some(30.0));
+            assert_eq!(cfg.selector_softcap_after_correction, expect_after);
+            assert_eq!(cfg.layer_sliding_windows, vec![2048; 5]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_inkling2_dflash2_config_if_present() {
+        let dir = Path::new("/home/riels/models/Inkling-2-Mini-DFlash2");
+        if !dir.join("config.json").is_file() {
+            return;
+        }
+        assert!(is_dflash_dir(dir));
+        let cfg = DFlashGenConfig::from_dir(dir).expect("parse Inkling-2-Mini-DFlash2 config");
+        assert_eq!(cfg.num_layers, 5);
+        assert_eq!(cfg.hidden_size, 2304);
+        assert_eq!(cfg.intermediate_size, 6912);
+        assert_eq!(cfg.num_attention_heads, 32);
+        assert_eq!(cfg.num_key_value_heads, 8);
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.vocab_size, 201_024);
+        assert_eq!(cfg.block_size, 8);
+        assert_eq!(cfg.mask_token_id, 200_056);
+        assert_eq!(cfg.conv_group_size, 16);
+        assert_eq!(cfg.selector_rank, 256);
+        assert_eq!(cfg.target_layer_ids, vec![5, 23, 41, 48]);
+        assert_eq!(cfg.final_logit_softcapping, Some(30.0));
+        assert!(cfg.selector_softcap_after_correction);
+        assert_eq!(cfg.layer_sliding_windows, vec![2048; 5]);
     }
 }

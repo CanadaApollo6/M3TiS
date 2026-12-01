@@ -92,10 +92,10 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "inkling-2-mini",
         aliases: &["inkling-2-mini", "inkling2-mini", "inkling2", "inkling"],
-        display_name: "Inkling-2-Mini (Pi-Adapted Looped MoE + MTP)",
+        display_name: "Inkling-2-Mini (Pi-Adapted Looped MoE + DFlash2)",
         hf_repo: "thinkingmachines/Inkling-2-Mini",
         hf_revision: None,
-        drafter_hf_repo: None,
+        drafter_hf_repo: Some("incoai/Inkling-2-Mini-DFlash2"),
         default_lora_hf_repo: Some("harness-hub/Inkling-2-Mini-pi-adapted"),
         default_preset: "exact",
         default_max_ctx: 65_536,
@@ -757,6 +757,13 @@ mod tests {
                 .unwrap()
                 .id,
             "glm-5.3-flash"
+        );
+        let i2m = lookup_catalog("inkling-2-mini").unwrap();
+        assert_eq!(i2m.id, "inkling-2-mini");
+        assert_eq!(i2m.drafter_hf_repo, Some("incoai/Inkling-2-Mini-DFlash2"));
+        assert_eq!(
+            i2m.default_lora_hf_repo,
+            Some("harness-hub/Inkling-2-Mini-pi-adapted")
         );
         let q38 = lookup_catalog("qwen3.8-27b").unwrap();
         assert_eq!(q38.id, "qwen3.8-27b");

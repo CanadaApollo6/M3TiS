@@ -576,18 +576,31 @@ impl Inkling2DSparkKernels {
     pub fn sconv_commit_history(
         &self,
         stream: &Stream,
+        hist: CuDevicePtr,
+        conv_state: CuDevicePtr,
+        n_acc: usize,
+        c: usize,
+    ) -> Result<()> {
+        self.sconv_commit_history_ctrl(stream, hist, conv_state, n_acc, c, 0)
+    }
+
+    pub fn sconv_commit_history_ctrl(
+        &self,
+        stream: &Stream,
         mut hist: CuDevicePtr,
         mut conv_state: CuDevicePtr,
         n_acc: usize,
         c: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         let mut na_i = n_acc as i32;
         let mut c_i = c as i32;
-        let mut args: [*mut c_void; 4] = [
+        let mut args: [*mut c_void; 5] = [
             &mut hist as *mut _ as *mut c_void,
             &mut conv_state as *mut _ as *mut c_void,
             &mut na_i as *mut _ as *mut c_void,
             &mut c_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         let gx = ((3 * c + 255) / 256) as u32;
         unsafe {
@@ -932,5 +945,55 @@ mod tests {
         assert_eq!(&h_step_in[..rank], &st_in[..]);
         assert_eq!(&h_step_in[rank..], &w1_u16[pick_tok as usize * rank..(pick_tok as usize + 1) * rank]);
         println!("[RTX 3090 DSpark MarkovGate + SoftcapArgmax + MappedStepIn] EXACT match (winner={got_id})");
+    }
+
+    #[test]
+    fn gpu_sconv_commit_history_ctrl_graph_parity() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let k = Inkling2DSparkKernels::load(&ctx).unwrap();
+
+        let (c_dim, max_k) = (512usize, 8usize);
+        // History layout produced by sconv_save_history: [prev_state(3 rows), x_in(max_k rows)] = 11 rows.
+        let hist: Vec<u16> = (0..(3 + max_k) * c_dim)
+            .map(|i| ((i * 53 + 19) & 0xFFFF) as u16)
+            .collect();
+        let d_hist = ctx.alloc_device(hist.len() * 2).unwrap();
+        let d_st_g = ctx.alloc_device(3 * c_dim * 2).unwrap();
+        let d_st_e = ctx.alloc_device(3 * c_dim * 2).unwrap();
+        let d_ctrl = ctx.alloc_device(16).unwrap();
+        unsafe {
+            stream.htod_async(d_hist.ptr(), hist.as_ptr() as *const u8, hist.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        stream.begin_capture().unwrap();
+        k.sconv_commit_history_ctrl(&stream, d_hist.ptr(), d_st_g.ptr(), 0, c_dim, d_ctrl.ptr())
+            .unwrap();
+        let exec = stream.end_capture_instantiate().unwrap();
+
+        let st_words = (3 * c_dim * 2) / 4;
+        for n_acc in [0usize, 1, 2, 3, 5, 8] {
+            let ctrl = [n_acc as i32, 0, 0, 0];
+            unsafe {
+                stream.htod_async(d_ctrl.ptr(), ctrl.as_ptr() as *const u8, 16).unwrap();
+            }
+            stream.memset_d32_async(d_st_g.ptr(), 0, st_words).unwrap();
+            stream.memset_d32_async(d_st_e.ptr(), 0, st_words).unwrap();
+            exec.launch(&stream).unwrap();
+            k.sconv_commit_history(&stream, d_hist.ptr(), d_st_e.ptr(), n_acc, c_dim).unwrap();
+            let mut h_g = vec![0u16; 3 * c_dim];
+            let mut h_e = vec![0u16; 3 * c_dim];
+            unsafe {
+                stream.dtoh_async(h_g.as_mut_ptr() as *mut u8, d_st_g.ptr(), h_g.len() * 2).unwrap();
+                stream.dtoh_async(h_e.as_mut_ptr() as *mut u8, d_st_e.ptr(), h_e.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let expected = &hist[n_acc * c_dim..(n_acc + 3) * c_dim];
+            assert_eq!(h_e.as_slice(), expected, "sconv_commit_history mismatch vs reference for n_acc={n_acc}");
+            assert_eq!(h_g.as_slice(), expected, "sconv_commit_history_ctrl mismatch vs reference for n_acc={n_acc}");
+        }
     }
 }

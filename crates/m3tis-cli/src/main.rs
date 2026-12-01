@@ -1000,6 +1000,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         None
     } else if !drafter_str.is_empty() {
         Some(PathBuf::from(drafter_str))
+    } else if arch == ModelArch::Inkling2Loop {
+        registry::lookup_catalog_by_dir(&ckpt_dir)
+            .and_then(|c| c.drafter_hf_repo)
+            .and_then(registry::find_local_repo_dir)
+            .or_else(|| ckpt_dir.join("mtp.safetensors").exists().then(|| ckpt_dir.clone()))
     } else if ckpt_dir.join("mtp.safetensors").exists() {
         Some(ckpt_dir.clone())
     } else {
@@ -1092,8 +1097,6 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let (free1, _) = ctx.mem_info()?;
         let eff_max_drafts = if has_flag(args, "--max-drafts") {
             max_drafts
-        } else if engine.arch() == ModelArch::Inkling2Loop && engine.has_drafter() {
-            5
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -1103,6 +1106,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         };
         let eff_draft_conf = if has_flag(args, "--draft-conf") || fwd_opts.residency_bias > 0.0 {
             draft_conf
+        } else if engine.arch() == ModelArch::Inkling2Loop && engine.has_drafter() {
+            0.45
         } else if ls.prewarm_ram_loaded > 0 {
             0.85
         } else {
@@ -1508,11 +1513,12 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
     let no_drafter = has_flag(args, "--no-drafter");
     let no_lora = has_flag(args, "--no-lora");
+    let drafter_str: String = parse_flag(args, "--drafter", String::new());
     let lora_str: String = parse_flag(args, "--lora", String::new());
     let resolved = registry::resolve_model_target(
         args,
         auto_pull,
-        !no_drafter,
+        !no_drafter && drafter_str.is_empty(),
         !no_lora && lora_str.is_empty(),
     )?;
     let ckpt_dir = resolved.ckpt_dir;
@@ -1563,7 +1569,6 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else {
         cat.map_or(false, |c| c.default_thinking)
     };
-    let drafter_str: String = parse_flag(args, "--drafter", String::new());
     let drafter_dir = if no_drafter {
         None
     } else if !drafter_str.is_empty() {
@@ -1661,9 +1666,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
 
     let eff_max_drafts = if has_flag(args, "--max-drafts") {
         max_drafts
-    } else if engine.arch() == ModelArch::Inkling2Loop {
-        5
-    } else if engine.arch() == ModelArch::Qwen35Dense {
+    } else if engine.arch() == ModelArch::Inkling2Loop || engine.arch() == ModelArch::Qwen35Dense {
         7
     } else if engine.arch() == ModelArch::Qwen35Moe {
         if ls.prewarm_ram_loaded == 0 { 5 } else { 7 }
@@ -1672,6 +1675,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let eff_draft_conf = if has_flag(args, "--draft-conf") {
         draft_conf
+    } else if engine.arch() == ModelArch::Inkling2Loop {
+        0.45
     } else if engine.arch() == ModelArch::Qwen35Dense {
         0.0
     } else if engine.arch() == ModelArch::Qwen35Moe {

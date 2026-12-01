@@ -1,8 +1,20 @@
 //! Clean-room Rust host wrappers for native `sm_86` NVFP4 & MXFP8 MoE kernels (`nvfp4_moe.cu`).
 
-use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
+use crate::{CuDevicePtr, CudaContext, CudaError, CudaFunction, CudaModule, Result, Stream};
 use std::ffi::c_void;
 use std::sync::Arc;
+
+#[inline]
+fn check_mult32(op: &'static str, name: &str, val: usize) -> Result<()> {
+    if val % 32 != 0 {
+        return Err(CudaError {
+            op,
+            code: 1,
+            msg: format!("{op} requires {name} % 32 == 0 (got {val})"),
+        });
+    }
+    Ok(())
+}
 
 const NVFP4_MOE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nvfp4_moe.cubin"));
 
@@ -125,6 +137,7 @@ impl Nvfp4MoeKernels {
         if rows == 0 {
             return Ok(());
         }
+        check_mult32("nvfp4_gate_up_situ", "K", hidden)?;
         let mut r_i = rows as i32;
         let mut tk_i = top_k as i32;
         let mut i_i = inter as i32;
@@ -144,7 +157,7 @@ impl Nvfp4MoeKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
         ];
-        let gx = ((inter + 3) / 4) as u32;
+        let gx = ((inter + 15) / 16) as u32;
         let gy = (rows * top_k) as u32;
         unsafe {
             self.nvfp4_gate_up_situ
@@ -170,6 +183,7 @@ impl Nvfp4MoeKernels {
         if rows == 0 {
             return Ok(());
         }
+        check_mult32("nvfp4_down_reduce", "I", inter)?;
         let mut r_i = rows as i32;
         let mut tk_i = top_k as i32;
         let mut d_i = hidden as i32;
@@ -214,6 +228,7 @@ impl Nvfp4MoeKernels {
         if rows == 0 {
             return Ok(());
         }
+        check_mult32("mxfp8_gate_up_situ", "K", hidden)?;
         let mut r_i = rows as i32;
         let mut tk_i = top_k as i32;
         let mut i_i = inter as i32;
@@ -232,7 +247,7 @@ impl Nvfp4MoeKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
         ];
-        let gx = ((inter + 3) / 4) as u32;
+        let gx = ((inter + 15) / 16) as u32;
         let gy = (rows * top_k) as u32;
         unsafe {
             self.mxfp8_gate_up_situ
@@ -257,6 +272,7 @@ impl Nvfp4MoeKernels {
         if rows == 0 {
             return Ok(());
         }
+        check_mult32("mxfp8_down_reduce", "I", inter)?;
         let mut r_i = rows as i32;
         let mut tk_i = top_k as i32;
         let mut d_i = hidden as i32;
@@ -486,6 +502,7 @@ impl Nvfp4MoeKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
     ) -> Result<()> {
+        check_mult32("nvfp4_gate_up_situ_batched", "K", k)?;
         let mut i_i = inter as i32;
         let mut k_i = k as i32;
         let mut args: [*mut c_void; 14] = [
@@ -504,7 +521,7 @@ impl Nvfp4MoeKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
         ];
-        let gx = ((inter + 3) / 4) as u32;
+        let gx = ((inter + 15) / 16) as u32;
         unsafe {
             self.nvfp4_gate_up_situ_batched.launch(
                 (gx, max_active as u32, 1),
@@ -532,6 +549,7 @@ impl Nvfp4MoeKernels {
         d: usize,
         inter: usize,
     ) -> Result<()> {
+        check_mult32("nvfp4_down_batched", "I", inter)?;
         let mut d_i = d as i32;
         let mut i_i = inter as i32;
         let mut args: [*mut c_void; 10] = [
@@ -546,7 +564,7 @@ impl Nvfp4MoeKernels {
             &mut d_i as *mut _ as *mut c_void,
             &mut i_i as *mut _ as *mut c_void,
         ];
-        let gx = ((d + 3) / 4) as u32;
+        let gx = ((d + 15) / 16) as u32;
         unsafe {
             self.nvfp4_down_batched.launch(
                 (gx, max_active as u32, 1),
@@ -577,6 +595,7 @@ impl Nvfp4MoeKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
     ) -> Result<()> {
+        check_mult32("mxfp8_gate_up_situ_batched", "K", k)?;
         let mut i_i = inter as i32;
         let mut k_i = k as i32;
         let mut args: [*mut c_void; 13] = [
@@ -594,7 +613,7 @@ impl Nvfp4MoeKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
         ];
-        let gx = ((inter + 3) / 4) as u32;
+        let gx = ((inter + 15) / 16) as u32;
         unsafe {
             self.mxfp8_gate_up_situ_batched.launch(
                 (gx, max_active as u32, 1),
@@ -621,6 +640,7 @@ impl Nvfp4MoeKernels {
         d: usize,
         inter: usize,
     ) -> Result<()> {
+        check_mult32("mxfp8_down_batched", "I", inter)?;
         let mut d_i = d as i32;
         let mut i_i = inter as i32;
         let mut args: [*mut c_void; 9] = [
@@ -634,7 +654,7 @@ impl Nvfp4MoeKernels {
             &mut d_i as *mut _ as *mut c_void,
             &mut i_i as *mut _ as *mut c_void,
         ];
-        let gx = ((d + 3) / 4) as u32;
+        let gx = ((d + 15) / 16) as u32;
         unsafe {
             self.mxfp8_down_batched.launch(
                 (gx, max_active as u32, 1),
@@ -1262,6 +1282,7 @@ mod tests {
         let c_nvb = cos_sim(&nvb_gpu, &nv_ref);
         println!("[RTX 3090 NVFP4 MoE batched] cos_sim={c_nvb:.8}");
         assert!(c_nvb > 0.9999, "NVFP4 batched cos too low: {c_nvb}");
+        assert_eq!(h_nvb, h_nv, "NVFP4 batched must match serial down_reduce bit-for-bit!");
 
         moe.mxfp8_gate_up_situ_batched(
             &stream, d_x.ptr(), d_ue.ptr(), d_eo.ptr(), d_na.ptr(), d_st.ptr(), d_srw.ptr(),
@@ -1281,6 +1302,11 @@ mod tests {
         let c_mxb = cos_sim(&mxb_gpu, &mx_ref);
         println!("[RTX 3090 MXFP8 MoE batched] cos_sim={c_mxb:.8}");
         assert!(c_mxb > 0.9999, "MXFP8 batched cos too low: {c_mxb}");
+        assert_eq!(h_mxb, h_mx, "MXFP8 batched must match serial down_reduce bit-for-bit!");
+        assert!(
+            moe.nvfp4_gate_up_situ(&stream, d_x.ptr(), d_ids.ptr(), d_rw.ptr(), d_w13_u8.ptr(), d_w13_sc.ptr(), d_w13_gs.ptr(), d_mid.ptr(), 1, top_k, inter, 48, gate_cap, up_cap).is_err(),
+            "non-multiple-of-32 K must return Err"
+        );
 
         // 5. Test on-GPU MXFP8 -> NVFP4 requantizer parity!
         let d_rq_u8 = ctx.alloc_device(2 * inter * (d / 2)).unwrap();

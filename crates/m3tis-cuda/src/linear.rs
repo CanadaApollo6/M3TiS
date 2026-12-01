@@ -211,7 +211,7 @@ impl LinearKernels {
         ];
         // Dispatch Ampere sm_86 Tensor Core / coalesced GEMV Q4 kernels:
         // - rows >= 32: 64x128 8-warp native BF16 TC tile (`linear_q4_tc64`)
-        // - rows == 1..=8 && K % 512 == 0: coalesced cp.async 16-row swapped-operand TC (`linear_q4_tc_m8`),
+        // - rows == 1..=8 && K % 256 == 0: coalesced cp.async 16-row swapped-operand TC (`linear_q4_tc_m8`),
         //   keeping rows=1 serial decode and rows=2..=8 speculative verify bit-exact in rounding and reduction order!
         // - rows >= 9 || (rows >= 2 && N >= 256): 16x64 coalesced K=128 BF16 TC tile (`linear_q4_tc`)
         // - fallback: 16-group 128-bit warp GEMV (`linear_q4`, scalar-safe on misaligned X)
@@ -223,7 +223,7 @@ impl LinearKernels {
                 self.linear_q4_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if rows <= 8 && w.k % 512 == 0 && x_aligned16 && (q_ptr & 15) == 0 {
+        } else if rows <= 8 && w.k % 256 == 0 && x_aligned16 && (q_ptr & 15) == 0 {
             let gx = ((n_slice + 15) / 16) as u32;
             unsafe {
                 self.linear_q4_tc_m8
@@ -1232,6 +1232,80 @@ mod tests {
                     "Q3 row_slice mismatch at ({r}, {c})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpu_q4_tc_m8_k_mod_256_tail_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).expect("load linear_q4.cubin");
+
+        for &(rows, n, k) in &[(8usize, 512usize, 2304usize), (5usize, 130usize, 256usize)] {
+            let x_bf16: Vec<u16> = (0..rows * k)
+                .map(|i| f32_to_bf16((((i * 31 + 17) % 251) as f32 - 125.0) * 0.008))
+                .collect();
+            let w_bf16: Vec<u16> = (0..n * k)
+                .map(|i| f32_to_bf16((((i * 47 + 13) % 241) as f32 - 120.0) * 0.007))
+                .collect();
+            let d_x = ctx.alloc_device(16 * k * 2).unwrap();
+            let d_w = ctx.alloc_device(w_bf16.len() * 2).unwrap();
+            let mut x_pad = vec![0u16; 16 * k];
+            x_pad[..rows * k].copy_from_slice(&x_bf16);
+            unsafe {
+                stream.htod_async(d_x.ptr(), x_pad.as_ptr() as *const u8, x_pad.len() * 2).unwrap();
+                stream.htod_async(d_w.ptr(), w_bf16.as_ptr() as *const u8, w_bf16.len() * 2).unwrap();
+            }
+            let w_q4 = lin.pack_bf16_to_q4(&ctx, &stream, d_w.ptr(), n, k).unwrap();
+            let d_y_m8 = ctx.alloc_device(rows * n * 4).unwrap();
+            let d_y_m1 = ctx.alloc_device(n * 4).unwrap();
+            let d_y_tc16 = ctx.alloc_device(16 * n * 4).unwrap();
+            let d_y_ref = ctx.alloc_device(rows * n * 4).unwrap();
+            lin.linear_q4(&stream, d_x.ptr(), k, &w_q4, d_y_m8.ptr(), n, rows, true).unwrap();
+            lin.linear_q4(&stream, d_x.ptr(), k, &w_q4, d_y_m1.ptr(), n, 1, true).unwrap();
+            lin.linear_q4(&stream, d_x.ptr(), k, &w_q4, d_y_tc16.ptr(), n, 16, true).unwrap();
+            lin.linear_bf16(&stream, d_x.ptr(), k, d_w.ptr(), d_y_ref.ptr(), n, rows, n, k, true).unwrap();
+            let mut h_m8 = vec![0.0f32; rows * n];
+            let mut h_m1 = vec![0.0f32; n];
+            let mut h_tc16 = vec![0.0f32; 16 * n];
+            let mut h_ref = vec![0.0f32; rows * n];
+            unsafe {
+                stream.dtoh_async(h_m8.as_mut_ptr() as *mut u8, d_y_m8.ptr(), h_m8.len() * 4).unwrap();
+                stream.dtoh_async(h_m1.as_mut_ptr() as *mut u8, d_y_m1.ptr(), h_m1.len() * 4).unwrap();
+                stream.dtoh_async(h_tc16.as_mut_ptr() as *mut u8, d_y_tc16.ptr(), h_tc16.len() * 4).unwrap();
+                stream.dtoh_async(h_ref.as_mut_ptr() as *mut u8, d_y_ref.ptr(), h_ref.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            // Serial m=1 and batched m=rows must be 100% bit-exact on row 0
+            for c in 0..n {
+                assert_eq!(
+                    h_m1[c].to_bits(),
+                    h_m8[c].to_bits(),
+                    "K={k} m=1 vs m={rows} bit mismatch at col {c}"
+                );
+            }
+            // Exact match against m3tis_linear_q4_tc (rows=16) on the exact same Q4 weights!
+            let mut max_err = 0.0f32;
+            for i in 0..rows * n {
+                max_err = max_err.max((h_m8[i] - h_tc16[i]).abs());
+            }
+            assert!(
+                max_err < 1e-4,
+                "K={k} Q4 tc_m8 vs tc16 max_err too high: {max_err} (m8[0]={} tc16[0]={} ref[0]={})",
+                h_m8[0], h_tc16[0], h_ref[0]
+            );
+            // High cosine vs BF16 reference (Q4 quantization noise only)
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&a, &b) in h_m8.iter().zip(h_ref.iter()) {
+                dot += (a as f64) * (b as f64);
+                na += (a as f64) * (a as f64);
+                nb += (b as f64) * (b as f64);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            println!("[RTX 3090 Q4 tc_m8 K={k} rows={rows} N={n}] max_err_vs_tc16={max_err:.2e} cos_vs_bf16={cos:.6}");
+            assert!(cos > 0.98, "K={k} Q4 m8 vs BF16 cosine too low: {cos}");
         }
     }
 }

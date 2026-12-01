@@ -14,19 +14,21 @@
 //!   100% VRAM-resident on a single RTX 3090 with zero CPU/NVMe streaming!
 //! - Zero-overhead load-time PEFT LoRA GPU fusion (`harness-hub/Inkling-2-Mini-pi-adapted` default).
 
+use crate::dflash_gen::{is_dflash_dir, DFlashGenDrafter};
 use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch};
 use crate::glm53::{GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
 use m3tis_cache::PoolStats;
+use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels;
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
-use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
+use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
 use m3tis_format::safetensors::SafetensorsIndex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -478,12 +480,97 @@ struct Scratch {
     embed_tmp: DeviceBuf,       // [max_rows, D] BF16
 }
 
+enum PrefixDraftSnapshot {
+    DSpark(DraftKvSnapshot),
+    DFlash { ctx_log: Vec<u16>, ctx_log_start: usize },
+}
+
 struct PrefixSnapshot {
     tokens: Vec<i32>,
     // Packed host copy of all 48 visits' active KV + sconv states (for instant multi-turn reuse!)
     visit_kv: Vec<TieredKvSnapshot>,
     visit_sconv: Vec<Vec<u8>>,
-    draft_kv: Option<DraftKvSnapshot>,
+    draft_kv: Option<PrefixDraftSnapshot>,
+}
+
+struct Inkling2DFlashRuntime {
+    drafter: DFlashGenDrafter,
+    taps_buf: DeviceBuf, // [max_rows, n_taps, D] BF16
+    ctx_log: Vec<u16>,
+    ctx_log_start: usize,
+    ctx_log_cap: Option<usize>, // Some(max_sliding_window) when all layers are SWA; bounds host RAM!
+}
+
+impl Inkling2DFlashRuntime {
+    fn trim_ctx_log(&mut self, exact: bool) {
+        let Some(cap) = self.ctx_log_cap else {
+            return;
+        };
+        let d = self.drafter.cfg.hidden_size;
+        let rows = self.ctx_log.len() / d;
+        let limit = if exact { cap } else { cap.saturating_mul(2) };
+        if rows > limit {
+            let drop_rows = rows - cap;
+            self.ctx_log.drain(..drop_rows * d);
+            self.ctx_log_start += drop_rows;
+        }
+    }
+}
+
+enum Inkling2Drafter {
+    DSpark(Inkling2DSparkDrafter),
+    DFlash(Inkling2DFlashRuntime),
+}
+
+impl Inkling2Drafter {
+    fn vram_bytes(&self) -> usize {
+        match self {
+            Self::DSpark(dr) => dr.vram_bytes(),
+            Self::DFlash(rt) => rt.drafter.vram_bytes + rt.taps_buf.len(),
+        }
+    }
+
+    fn block_size(&self) -> usize {
+        match self {
+            Self::DSpark(dr) => dr.cfg.block_size,
+            Self::DFlash(rt) => rt.drafter.cfg.block_size,
+        }
+    }
+
+    fn target_layer_ids(&self) -> &[usize] {
+        match self {
+            Self::DSpark(dr) => &dr.cfg.target_layer_ids,
+            Self::DFlash(rt) => &rt.drafter.cfg.target_layer_ids,
+        }
+    }
+
+    fn taps_ptr(&self) -> CuDevicePtr {
+        match self {
+            Self::DSpark(dr) => dr.taps_buf.ptr(),
+            Self::DFlash(rt) => rt.taps_buf.ptr(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::DSpark(dr) => dr.reset(),
+            Self::DFlash(rt) => {
+                rt.drafter.reset(0);
+                rt.ctx_log.clear();
+                rt.ctx_log_start = 0;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct InklingGraphKey {
+    rows: usize,
+    capture_taps: bool,
+    save_sconv_hist: bool,
+    logits_mode: u8,
+    with_argmax: bool,
+    attn_regime: u8, // 0 = short (cold=0, pos0<=256), 1 = long (cold=0, pos0>256), 2 = tiered (cold>0)
 }
 
 pub struct Inkling2LoopEngine {
@@ -494,7 +581,11 @@ pub struct Inkling2LoopEngine {
     moe: Nvfp4MoeKernels,
     ops: Inkling2OpsKernels,
     tkv: TieredKvKernels,
+    dspark_util: Option<Inkling2DSparkKernels>,
     visits: Vec<(usize, usize)>,
+    first_global_visit: Option<usize>,
+    any_pinned: bool,
+    graphs_enabled: bool,
     // Host-resident token embeddings (0 VRAM!)
     embed_host: Vec<u16>,
     embed_norm: DeviceBuf,
@@ -508,8 +599,20 @@ pub struct Inkling2LoopEngine {
     layers: Vec<Inkling2Layer>,
     caches: Vec<VisitCache>,
     sconv_hists: Vec<VisitSconvHist>,
-    drafter: Option<Inkling2DSparkDrafter>,
+    drafter: Option<Inkling2Drafter>,
     scratch: Scratch,
+    // CUDA Driver Graph controls + async pinned host staging
+    h_emb_stage: PinnedHostBuf,
+    d_step_ctrl: DeviceBuf,      // [8] i32: [pos0, cold_len, hot_start, n_sink, 0, 0, 0, 0]
+    h_step_ctrl: PinnedHostBuf,
+    step_copy_done: Event,
+    step_copy_pending: bool,
+    d_commit_ctrl: DeviceBuf,    // [4] i32: [n_acc, 0, 0, 0]
+    h_commit_ctrl: PinnedHostBuf,
+    commit_copy_done: Event,
+    commit_copy_pending: bool,
+    forward_graphs: HashMap<InklingGraphKey, CudaGraphExec>,
+    commit_graph: Option<CudaGraphExec>,
     max_ctx: usize,
     cur_pos: usize,
     cached_tokens: Vec<i32>,
@@ -655,11 +758,22 @@ impl Inkling2LoopEngine {
         }
         let (free_for_layers, _) = ctx.mem_info()?;
         let dense_per_layer_est = if opts.pack_dense_q4 { 20usize } else { 70usize } * 1024 * 1024;
-        let has_mtp_file = opts
-            .drafter_dir
-            .as_deref()
-            .is_some_and(|d| d.join("mtp.safetensors").exists());
-        let mtp_est = if has_mtp_file {
+        let has_dflash_dir = opts.drafter_dir.as_deref().is_some_and(is_dflash_dir);
+        let has_mtp_file = !has_dflash_dir
+            && opts
+                .drafter_dir
+                .as_deref()
+                .is_some_and(|d| d.join("mtp.safetensors").exists());
+        let mtp_est = if has_dflash_dir {
+            (if opts.pack_drafter_q3 {
+                260usize
+            } else if opts.pack_drafter_q4 {
+                320usize
+            } else {
+                820usize
+            }) * 1024
+                * 1024
+        } else if has_mtp_file {
             (if opts.pack_drafter_q4 { 250usize } else { 650usize }) * 1024 * 1024
         } else {
             0
@@ -1082,8 +1196,15 @@ impl Inkling2LoopEngine {
         drop(d_mx_stage_w);
         drop(d_mx_stage_s);
 
-        // 5. Detect optional native `mtp.safetensors` DSpark + Markov drafter & size KV caches!
-        let mtp_dir = opts.drafter_dir.as_deref().filter(|d| d.join("mtp.safetensors").exists());
+        // 5. Detect optional drafter (DFlash2 standalone OR native `mtp.safetensors` DSpark) & size KV caches!
+        let dflash_dir = opts.drafter_dir.as_deref().filter(|d| is_dflash_dir(d));
+        let mtp_dir = if dflash_dir.is_none() {
+            opts.drafter_dir
+                .as_deref()
+                .filter(|d| d.join("mtp.safetensors").exists())
+        } else {
+            None
+        };
         let mtp_cfg = match mtp_dir {
             Some(dir) => Inkling2DSparkConfig::from_config_json(
                 dir,
@@ -1092,9 +1213,11 @@ impl Inkling2LoopEngine {
             )?,
             None => None,
         };
+        let has_dflash = dflash_dir.is_some();
         let has_mtp = mtp_cfg.is_some();
 
         let visits = cfg.visits();
+        let first_global_visit = visits.iter().position(|&(l, _)| !cfg.is_local[l]);
         let max_rows = opts.max_chunk_rows.clamp(64, 512);
         let swa_kv_cap = (cfg.sliding_window + max_rows).max(2048);
         let (free_before_kv, _) = ctx.mem_info()?;
@@ -1103,17 +1226,26 @@ impl Inkling2LoopEngine {
         let kv_dim = cfg.nh_kv * cfg.head_dim;
         let swa_bytes_total = n_local_visits * 2 * swa_kv_cap * kv_dim * 2;
         let sconv_bytes_total = visits.len() * 3 * (2 * kv_dim + 2 * cfg.hidden) * 2;
-        let mtp_fixed_reserve = if has_mtp {
+        let drafter_fixed_reserve = if has_dflash {
+            let weights_est = if opts.pack_drafter_q3 {
+                230usize
+            } else if opts.pack_drafter_q4 {
+                290usize
+            } else {
+                780usize
+            };
+            (weights_est + 50) * 1024 * 1024
+        } else if has_mtp {
             let weights_est = if opts.pack_drafter_q4 { 210usize } else { 580usize };
             let head_est = if opts.pack_head_q4 { 32usize } else { 105usize };
             (weights_est + head_est + 60) * 1024 * 1024
         } else {
             0
         };
-        // Reserve activation scratch + optional MTP fixed footprint + safety headroom
+        // Reserve activation scratch + optional drafter fixed footprint + safety headroom
         let scratch_and_headroom =
-            220usize * 1024 * 1024 + swa_bytes_total + sconv_bytes_total + mtp_fixed_reserve;
-        // 8 global target visits + 1 global draft layer (when MTP active)
+            220usize * 1024 * 1024 + swa_bytes_total + sconv_bytes_total + drafter_fixed_reserve;
+        // 8 global target visits (+1 global draft layer only for native MTP DSpark; DFlash2 uses sliding_window=2048!)
         let n_global_all = n_global_visits + usize::from(has_mtp);
         let avail_for_global = free_before_kv.saturating_sub(scratch_and_headroom);
         let max_fitting_ctx = if tiered_kv.cold_fmt != ColdKvFormat::Bf16 {
@@ -1157,32 +1289,90 @@ impl Inkling2LoopEngine {
             );
         }
 
-        // Load optional native `mtp.safetensors` DSpark + Markov drafter BEFORE releasing model idx page cache
-        let drafter = match (mtp_dir, mtp_cfg) {
-            (Some(dir), Some(dcfg)) => {
-                let dr = Inkling2DSparkDrafter::load(
-                    ctx,
-                    &stream,
-                    &lin,
-                    dir,
-                    dcfg,
-                    &idx,
-                    "model.llm.unembed.weight",
-                    max_ctx,
-                    max_rows,
-                    opts.pack_drafter_q4,
-                    opts.pack_head_q4,
-                    tiered_kv,
-                )?;
-                println!(
-                    "[inkling2] loaded native MTP DSpark+Markov drafter ({:.1} MiB VRAM, block_size={}, targets={:?}, markov_w1 host-RAM)",
-                    dr.vram_bytes() as f64 / (1024.0 * 1024.0),
-                    dr.cfg.block_size,
-                    dr.cfg.target_layer_ids,
-                );
-                Some(dr)
+        // Load optional drafter (DFlash2 preferred over native `mtp.safetensors` DSpark) BEFORE releasing idx page cache
+        let (drafter, dspark_util) = if let Some(dir) = dflash_dir {
+            let mut dr = DFlashGenDrafter::load(
+                ctx,
+                &stream,
+                &lin,
+                dir,
+                opts.pack_drafter_q4,
+                opts.pack_drafter_q3,
+                max_ctx,
+                max_rows,
+            )?;
+            if dr.cfg.hidden_size != cfg.hidden {
+                return Err(format!(
+                    "DFlash2 hidden_size={} does not match Inkling-2 hidden_size={}",
+                    dr.cfg.hidden_size, cfg.hidden
+                )
+                .into());
             }
-            _ => None,
+            if dr.cfg.target_layer_ids.iter().any(|&id| id > visits.len()) {
+                return Err(format!(
+                    "DFlash2 target_layer_ids {:?} exceeds Inkling-2 visits={}",
+                    dr.cfg.target_layer_ids,
+                    visits.len()
+                )
+                .into());
+            }
+            if dr.cfg.vocab_size < cfg.unpadded_vocab_size {
+                return Err(format!(
+                    "DFlash2 vocab_size={} is smaller than Inkling-2 unpadded_vocab_size={}",
+                    dr.cfg.vocab_size, cfg.unpadded_vocab_size
+                )
+                .into());
+            }
+            dr.set_valid_vocab_size(cfg.unpadded_vocab_size);
+            let has_full = dr.cfg.layer_sliding_windows.iter().any(|&w| w == 0);
+            let max_win = dr.cfg.layer_sliding_windows.iter().copied().max().unwrap_or(0);
+            let ctx_log_cap = if !has_full && max_win > 0 { Some(max_win) } else { None };
+            let taps_buf = ctx.alloc_device(max_rows * dr.cfg.target_layer_ids.len() * cfg.hidden * 2)?;
+            let util = Inkling2DSparkKernels::load(ctx)?;
+            println!(
+                "[inkling2] loaded DFlash2 drafter ({:.1} MiB VRAM, layers={}, block={}, targets={:?}, softcap={:?}/{})",
+                (dr.vram_bytes + taps_buf.len()) as f64 / (1024.0 * 1024.0),
+                dr.cfg.num_layers,
+                dr.cfg.block_size,
+                dr.cfg.target_layer_ids,
+                dr.cfg.final_logit_softcapping,
+                if dr.cfg.selector_softcap_after_correction { "after" } else { "before" },
+            );
+            (
+                Some(Inkling2Drafter::DFlash(Inkling2DFlashRuntime {
+                    drafter: dr,
+                    taps_buf,
+                    ctx_log: Vec::new(),
+                    ctx_log_start: 0,
+                    ctx_log_cap,
+                })),
+                Some(util),
+            )
+        } else if let (Some(dir), Some(dcfg)) = (mtp_dir, mtp_cfg) {
+            let dr = Inkling2DSparkDrafter::load(
+                ctx,
+                &stream,
+                &lin,
+                dir,
+                dcfg,
+                &idx,
+                "model.llm.unembed.weight",
+                max_ctx,
+                max_rows,
+                opts.pack_drafter_q4,
+                opts.pack_head_q4,
+                tiered_kv,
+            )?;
+            let util = Inkling2DSparkKernels::load(ctx)?;
+            println!(
+                "[inkling2] loaded native MTP DSpark+Markov drafter ({:.1} MiB VRAM, block_size={}, targets={:?}, markov_w1 host-RAM)",
+                dr.vram_bytes() as f64 / (1024.0 * 1024.0),
+                dr.cfg.block_size,
+                dr.cfg.target_layer_ids,
+            );
+            (Some(Inkling2Drafter::DSpark(dr)), Some(util))
+        } else {
+            (None, None)
         };
         idx.release_page_cache();
 
@@ -1336,6 +1526,20 @@ impl Inkling2LoopEngine {
             prewarm_secs: 0.0,
         };
 
+        let any_pinned = layers.iter().any(|l| l.experts.is_pinned());
+        let graphs_enabled = std::env::var_os("M3TIS_NO_GRAPH").is_none();
+        let h_emb_stage = ctx.alloc_pinned(max_rows * d * 2)?;
+        let d_step_ctrl = ctx.alloc_device(8 * 4)?;
+        let mut h_step_ctrl = ctx.alloc_pinned(8 * 4)?;
+        h_step_ctrl.as_mut_slice().fill(0);
+        stream.memset_d32_async(d_step_ctrl.ptr(), 0, 8)?;
+        let d_commit_ctrl = ctx.alloc_device(4 * 4)?;
+        let mut h_commit_ctrl = ctx.alloc_pinned(4 * 4)?;
+        h_commit_ctrl.as_mut_slice().fill(0);
+        stream.memset_d32_async(d_commit_ctrl.ptr(), 0, 4)?;
+        let step_copy_done = ctx.event()?;
+        let commit_copy_done = ctx.event()?;
+
         let mut engine = Self {
             _ctx: Arc::clone(ctx),
             stream,
@@ -1344,7 +1548,11 @@ impl Inkling2LoopEngine {
             moe,
             ops,
             tkv,
+            dspark_util,
             visits,
+            first_global_visit,
+            any_pinned,
+            graphs_enabled,
             embed_host,
             embed_norm,
             final_norm,
@@ -1358,6 +1566,17 @@ impl Inkling2LoopEngine {
             sconv_hists,
             drafter,
             scratch,
+            h_emb_stage,
+            d_step_ctrl,
+            h_step_ctrl,
+            step_copy_done,
+            step_copy_pending: false,
+            d_commit_ctrl,
+            h_commit_ctrl,
+            commit_copy_done,
+            commit_copy_pending: false,
+            forward_graphs: HashMap::new(),
+            commit_graph: None,
             max_ctx,
             cur_pos: 0,
             cached_tokens: Vec::new(),
@@ -1383,6 +1602,8 @@ impl Inkling2LoopEngine {
             dr.reset();
         }
         self.stream.synchronize()?;
+        self.step_copy_pending = false;
+        self.commit_copy_pending = false;
         self.cur_pos = 0;
         self.cached_tokens.clear();
         Ok(())
@@ -1395,11 +1616,56 @@ impl Inkling2LoopEngine {
         Ok(())
     }
 
+    fn ingest_drafter_context(
+        &mut self,
+        rows: usize,
+        pos0: usize,
+        update_f_rnn: bool,
+        async_decode: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        match self.drafter.as_mut() {
+            Some(Inkling2Drafter::DSpark(dr)) => {
+                dr.ingest_context(&self.stream, &self.lin, rows, pos0, update_f_rnn)?;
+            }
+            Some(Inkling2Drafter::DFlash(rt)) => {
+                let save_log = self.prefix_slots > 0;
+                if async_decode {
+                    rt.drafter.ingest_taps_async(
+                        &self.stream,
+                        &self.lin,
+                        rt.taps_buf.ptr(),
+                        rows,
+                        pos0,
+                        if save_log { Some(&mut rt.ctx_log) } else { None },
+                    )?;
+                } else {
+                    rt.drafter.ingest_taps(
+                        &self.stream,
+                        &self.lin,
+                        rt.taps_buf.ptr(),
+                        rows,
+                        pos0,
+                        if save_log { Some(&mut rt.ctx_log) } else { None },
+                    )?;
+                }
+                if save_log {
+                    rt.trim_ctx_log(false);
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     fn save_prefix_snapshot(&mut self) -> Result<(), Box<dyn Error>> {
         if self.prefix_slots == 0 || self.cur_pos < 32 {
             return Ok(());
         }
         self.stream.synchronize()?;
+        if let Some(Inkling2Drafter::DFlash(rt)) = self.drafter.as_mut() {
+            rt.drafter.flush_ctx_log(&mut rt.ctx_log);
+            rt.trim_ctx_log(true);
+        }
         let mut visit_kv = Vec::with_capacity(self.caches.len());
         let mut visit_sconv = Vec::with_capacity(self.caches.len());
 
@@ -1419,7 +1685,13 @@ impl Inkling2LoopEngine {
             visit_sconv.push(sc);
         }
         let draft_kv = match self.drafter.as_ref() {
-            Some(dr) => Some(dr.snapshot_kv(&self.stream, self.cur_pos)?),
+            Some(Inkling2Drafter::DSpark(dr)) => {
+                Some(PrefixDraftSnapshot::DSpark(dr.snapshot_kv(&self.stream, self.cur_pos)?))
+            }
+            Some(Inkling2Drafter::DFlash(rt)) => Some(PrefixDraftSnapshot::DFlash {
+                ctx_log: rt.ctx_log.clone(),
+                ctx_log_start: rt.ctx_log_start,
+            }),
             None => None,
         };
         self.stream.synchronize()?;
@@ -1469,8 +1741,34 @@ impl Inkling2LoopEngine {
                 }
             }
         }
-        if let (Some(dr), Some(dkv)) = (self.drafter.as_mut(), snap.draft_kv.as_ref()) {
-            dr.restore_kv(&self.stream, dkv)?;
+        match (self.drafter.as_mut(), snap.draft_kv.as_ref()) {
+            (Some(Inkling2Drafter::DSpark(dr)), Some(PrefixDraftSnapshot::DSpark(dkv))) => {
+                dr.restore_kv(&self.stream, dkv)?;
+            }
+            (Some(Inkling2Drafter::DFlash(rt)), Some(PrefixDraftSnapshot::DFlash { ctx_log, ctx_log_start })) => {
+                let d = rt.drafter.cfg.hidden_size;
+                let total_rows = ctx_log.len() / d;
+                let (start_idx, start_pos) = if let Some(cap) = rt.ctx_log_cap {
+                    if total_rows > cap {
+                        let s = total_rows - cap;
+                        (s, *ctx_log_start + s)
+                    } else {
+                        (0, *ctx_log_start)
+                    }
+                } else {
+                    (0, *ctx_log_start)
+                };
+                rt.drafter.reset(start_pos as i64);
+                rt.drafter.ingest_saved_ctx_host(
+                    &self.stream,
+                    &self.lin,
+                    &ctx_log[start_idx * d..],
+                    start_pos,
+                )?;
+                rt.ctx_log = ctx_log[start_idx * d..].to_vec();
+                rt.ctx_log_start = start_pos;
+            }
+            _ => {}
         }
         self.stream.synchronize()?;
         self.cur_pos = best_len;
@@ -1478,15 +1776,47 @@ impl Inkling2LoopEngine {
         Ok(best_len)
     }
 
-    fn commit_sconv_history(&self, n_acc: usize) -> Result<(), Box<dyn Error>> {
-        let dr = self.drafter.as_ref().ok_or("commit_sconv_history requires drafter")?;
+    fn commit_sconv_history(&mut self, n_acc: usize) -> Result<(), Box<dyn Error>> {
+        let util = self.dspark_util.as_ref().ok_or("commit_sconv_history requires drafter")?;
         let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
         let d = self.cfg.hidden;
-        for (c, h) in self.caches.iter().zip(self.sconv_hists.iter()) {
-            dr.dspark.sconv_commit_history(&self.stream, h.k_hist.ptr(), c.k_conv.ptr(), n_acc, kv_dim)?;
-            dr.dspark.sconv_commit_history(&self.stream, h.v_hist.ptr(), c.v_conv.ptr(), n_acc, kv_dim)?;
-            dr.dspark.sconv_commit_history(&self.stream, h.attn_hist.ptr(), c.attn_conv.ptr(), n_acc, d)?;
-            dr.dspark.sconv_commit_history(&self.stream, h.mlp_hist.ptr(), c.mlp_conv.ptr(), n_acc, d)?;
+        if self.graphs_enabled {
+            if self.commit_copy_pending {
+                self.commit_copy_done.synchronize()?;
+                self.commit_copy_pending = false;
+            }
+            self.h_commit_ctrl.as_i32_mut()[0] = n_acc as i32;
+            unsafe {
+                self.stream.htod_async(self.d_commit_ctrl.ptr(), self.h_commit_ctrl.as_ptr(), 4)?;
+            }
+            self.commit_copy_done.record(&self.stream)?;
+            self.commit_copy_pending = true;
+            if self.commit_graph.is_none() {
+                let ctrl_ptr = self.d_commit_ctrl.ptr();
+                self.stream.begin_capture()?;
+                let cap_res: Result<(), Box<dyn Error>> = (|| {
+                    for (c, h) in self.caches.iter().zip(self.sconv_hists.iter()) {
+                        util.sconv_commit_history_ctrl(&self.stream, h.k_hist.ptr(), c.k_conv.ptr(), n_acc, kv_dim, ctrl_ptr)?;
+                        util.sconv_commit_history_ctrl(&self.stream, h.v_hist.ptr(), c.v_conv.ptr(), n_acc, kv_dim, ctrl_ptr)?;
+                        util.sconv_commit_history_ctrl(&self.stream, h.attn_hist.ptr(), c.attn_conv.ptr(), n_acc, d, ctrl_ptr)?;
+                        util.sconv_commit_history_ctrl(&self.stream, h.mlp_hist.ptr(), c.mlp_conv.ptr(), n_acc, d, ctrl_ptr)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = cap_res {
+                    self.stream.abort_capture();
+                    return Err(e);
+                }
+                self.commit_graph = Some(self.stream.end_capture_instantiate()?);
+            }
+            self.commit_graph.as_ref().unwrap().launch(&self.stream)?;
+        } else {
+            for (c, h) in self.caches.iter().zip(self.sconv_hists.iter()) {
+                util.sconv_commit_history(&self.stream, h.k_hist.ptr(), c.k_conv.ptr(), n_acc, kv_dim)?;
+                util.sconv_commit_history(&self.stream, h.v_hist.ptr(), c.v_conv.ptr(), n_acc, kv_dim)?;
+                util.sconv_commit_history(&self.stream, h.attn_hist.ptr(), c.attn_conv.ptr(), n_acc, d)?;
+                util.sconv_commit_history(&self.stream, h.mlp_hist.ptr(), c.mlp_conv.ptr(), n_acc, d)?;
+            }
         }
         Ok(())
     }
@@ -1507,9 +1837,7 @@ impl Inkling2LoopEngine {
         let out = self.forward_chunk_internal(tokens, capture_taps, false, mode)?;
         let committed_pos = self.cur_pos;
         self.maybe_evict_tiered_kv(committed_pos)?;
-        if let Some(dr) = self.drafter.as_mut() {
-            dr.ingest_context(&self.stream, &self.lin, tokens.len(), pos0, compute_logits)?;
-        }
+        self.ingest_drafter_context(tokens.len(), pos0, compute_logits, false)?;
         Ok(out)
     }
 
@@ -1527,17 +1855,7 @@ impl Inkling2LoopEngine {
         let out_rows = if all_rows { tokens.len() } else { 1usize };
         let pos0 = self.cur_pos;
         let capture_taps = self.drafter.is_some();
-        self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, mode)?;
-        let vocab = self.cfg.unpadded_vocab_size;
-        self.ops.argmax_f32(
-            &self.stream,
-            self.scratch.logits_f32.ptr(),
-            self.scratch.argmax_part_val.ptr(),
-            self.scratch.argmax_part_idx.ptr(),
-            self.scratch.d_argmax.ptr(),
-            out_rows,
-            vocab,
-        )?;
+        self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, mode, true)?;
         unsafe {
             self.stream.dtoh_async(
                 self.scratch.h_argmax.as_mut_ptr(),
@@ -1548,9 +1866,7 @@ impl Inkling2LoopEngine {
         if !save_sconv_hist {
             let committed_pos = self.cur_pos;
             self.maybe_evict_tiered_kv(committed_pos)?;
-            if let Some(dr) = self.drafter.as_mut() {
-                dr.ingest_context(&self.stream, &self.lin, tokens.len(), pos0, false)?;
-            }
+            self.ingest_drafter_context(tokens.len(), pos0, false, true)?;
         }
         self.stream.synchronize()?;
         Ok(self.scratch.h_argmax.as_i32_mut()[..out_rows].to_vec())
@@ -1563,7 +1879,7 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
-        let out_rows = match self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, logits_mode)? {
+        let out_rows = match self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, logits_mode, false)? {
             Some(r) => r,
             None => return Ok(None),
         };
@@ -1586,6 +1902,7 @@ impl Inkling2LoopEngine {
         capture_taps: bool,
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
+        run_argmax: bool,
     ) -> Result<Option<usize>, Box<dyn Error>> {
         let rows = tokens.len();
         assert!(rows > 0 && rows <= self.scratch.max_rows);
@@ -1600,6 +1917,130 @@ impl Inkling2LoopEngine {
         }
 
         let d = self.cfg.hidden;
+        if self.step_copy_pending {
+            self.step_copy_done.synchronize()?;
+            self.step_copy_pending = false;
+        }
+        // 1. Gather embeddings into pinned staging buffer -> async H2D (zero pageable stall!)
+        let emb_dst = unsafe {
+            std::slice::from_raw_parts_mut(self.h_emb_stage.as_mut_ptr() as *mut u16, rows * d)
+        };
+        for (r, &tid) in tokens.iter().enumerate() {
+            let tid_u = (tid.max(0) as usize).min(self.cfg.vocab_size - 1);
+            let src = &self.embed_host[tid_u * d..(tid_u + 1) * d];
+            emb_dst[r * d..(r + 1) * d].copy_from_slice(src);
+        }
+        unsafe {
+            self.stream.htod_async(
+                self.scratch.embed_tmp.ptr(),
+                self.h_emb_stage.as_ptr(),
+                rows * d * 2,
+            )?;
+        }
+
+        let (cold_len, hot_start, n_sink, tiered_active) = match self.first_global_visit {
+            Some(vi) => {
+                let kv = &self.caches[vi].kv;
+                (kv.cold_len(), kv.hot_start(), kv.cfg.n_sink, kv.is_tiered())
+            }
+            None => (0, 0, 0, false),
+        };
+        let attn_regime: u8 = if cold_len > 0 {
+            2
+        } else if rows <= 8 && pos0 > 256 {
+            1
+        } else {
+            0
+        };
+        let can_graph = self.graphs_enabled
+            && !self.any_pinned
+            && rows <= 8
+            && (!tiered_active || pos0 >= n_sink);
+
+        if can_graph {
+            let ctrl = self.h_step_ctrl.as_i32_mut();
+            ctrl[0] = pos0 as i32;
+            ctrl[1] = cold_len as i32;
+            ctrl[2] = hot_start as i32;
+            ctrl[3] = n_sink as i32;
+            unsafe {
+                self.stream.htod_async(self.d_step_ctrl.ptr(), self.h_step_ctrl.as_ptr(), 32)?;
+            }
+            self.step_copy_done.record(&self.stream)?;
+            self.step_copy_pending = true;
+
+            let gkey = InklingGraphKey {
+                rows,
+                capture_taps,
+                save_sconv_hist,
+                logits_mode: match logits_mode {
+                    LogitsMode::None => 0,
+                    LogitsMode::LastOnly => 1,
+                    LogitsMode::AllRows => 2,
+                },
+                with_argmax: run_argmax,
+                attn_regime,
+            };
+            if !self.forward_graphs.contains_key(&gkey) {
+                let ctrl_ptr = self.d_step_ctrl.ptr();
+                self.stream.begin_capture()?;
+                let cap_res = self.launch_forward_body(
+                    rows,
+                    pos0,
+                    capture_taps,
+                    save_sconv_hist,
+                    logits_mode,
+                    run_argmax,
+                    attn_regime,
+                    ctrl_ptr,
+                );
+                if let Err(e) = cap_res {
+                    self.stream.abort_capture();
+                    return Err(e);
+                }
+                let exec = self.stream.end_capture_instantiate()?;
+                self.forward_graphs.insert(gkey, exec);
+            }
+            self.forward_graphs[&gkey].launch(&self.stream)?;
+        } else {
+            self.step_copy_done.record(&self.stream)?;
+            self.step_copy_pending = true;
+            self.launch_forward_body(
+                rows,
+                pos0,
+                capture_taps,
+                save_sconv_hist,
+                logits_mode,
+                run_argmax,
+                attn_regime,
+                0,
+            )?;
+        }
+
+        if !save_sconv_hist {
+            self.cur_pos += rows;
+            self.cached_tokens.extend_from_slice(tokens);
+        }
+        Ok(match logits_mode {
+            LogitsMode::None => None,
+            LogitsMode::LastOnly => Some(1),
+            LogitsMode::AllRows => Some(rows),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_forward_body(
+        &self,
+        rows: usize,
+        pos0: usize,
+        capture_taps: bool,
+        save_sconv_hist: bool,
+        logits_mode: LogitsMode,
+        run_argmax: bool,
+        attn_regime: u8,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<(), Box<dyn Error>> {
+        let d = self.cfg.hidden;
         let q_dim = self.cfg.nh_q * self.cfg.head_dim;
         let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
         let r_dim = self.cfg.nh_q * self.cfg.d_rel;
@@ -1608,20 +2049,6 @@ impl Inkling2LoopEngine {
         let f32_stream_bytes = rows * d * 4;
         let bf16_stream_bytes = rows * d * 2;
 
-        // 1. Gather embeddings on CPU -> upload -> RMSNorm into `stack[0]`
-        let mut emb_cpu = vec![0u16; rows * d];
-        for (r, &tid) in tokens.iter().enumerate() {
-            let tid_u = (tid.max(0) as usize).min(self.cfg.vocab_size - 1);
-            let src = &self.embed_host[tid_u * d..(tid_u + 1) * d];
-            emb_cpu[r * d..(r + 1) * d].copy_from_slice(src);
-        }
-        unsafe {
-            self.stream.htod_async(
-                self.scratch.embed_tmp.ptr(),
-                emb_cpu.as_ptr() as *const u8,
-                emb_cpu.len() * 2,
-            )?;
-        }
         self.ops.rmsnorm_bf16(
             &self.stream,
             self.scratch.embed_tmp.ptr(),
@@ -1676,14 +2103,15 @@ impl Inkling2LoopEngine {
 
             // Capture target hidden-state taps BEFORE running target layer visits `[5, 23, 41]`!
             if capture_taps {
-                if let Some(dr) = self.drafter.as_ref() {
-                    if let Some(tap_idx) = dr.cfg.target_layer_ids.iter().position(|&id| id == visit_idx) {
-                        dr.dspark.store_tap(
+                if let (Some(dr), Some(util)) = (self.drafter.as_ref(), self.dspark_util.as_ref()) {
+                    let tids = dr.target_layer_ids();
+                    if let Some(tap_idx) = tids.iter().position(|&id| id == visit_idx) {
+                        util.store_tap(
                             &self.stream,
                             partial_ptr,
-                            dr.taps_buf.ptr(),
+                            dr.taps_ptr(),
                             rows,
-                            dr.cfg.target_layer_ids.len(),
+                            tids.len(),
                             tap_idx,
                             d,
                         )?;
@@ -1856,7 +2284,7 @@ impl Inkling2LoopEngine {
             layer.wk.forward(&self.lin, &self.stream, x_k_ptr, d, self.scratch.k_buf.ptr(), kv_dim, rows, false)?;
             layer.wv.forward(&self.lin, &self.stream, x_v_ptr, d, self.scratch.v_buf.ptr(), kv_dim, rows, false)?;
 
-            self.ops.q_r_clip_logscale(
+            self.ops.q_r_clip_logscale_ctrl(
                 &self.stream,
                 self.scratch.q_buf.ptr(),
                 self.scratch.r_buf.ptr(),
@@ -1872,14 +2300,15 @@ impl Inkling2LoopEngine {
                 !layer.is_local,
                 self.cfg.log_n_floor,
                 self.cfg.log_alpha,
+                ctrl_ptr,
             )?;
 
             let update_sconv = !save_sconv_hist;
             if save_sconv_hist {
-                let dr = self.drafter.as_ref().unwrap();
+                let util = self.dspark_util.as_ref().unwrap();
                 let sh = &self.sconv_hists[visit_idx];
-                dr.dspark.sconv_save_history(&self.stream, cache.k_conv.ptr(), self.scratch.k_buf.ptr(), sh.k_hist.ptr(), rows, kv_dim)?;
-                dr.dspark.sconv_save_history(&self.stream, cache.v_conv.ptr(), self.scratch.v_buf.ptr(), sh.v_hist.ptr(), rows, kv_dim)?;
+                util.sconv_save_history(&self.stream, cache.k_conv.ptr(), self.scratch.k_buf.ptr(), sh.k_hist.ptr(), rows, kv_dim)?;
+                util.sconv_save_history(&self.stream, cache.v_conv.ptr(), self.scratch.v_buf.ptr(), sh.v_hist.ptr(), rows, kv_dim)?;
             }
             match (&layer.k_sconv, &layer.v_sconv) {
                 (ShortConvWeight::Static { w: kw }, ShortConvWeight::Static { w: vw }) => {
@@ -1921,7 +2350,7 @@ impl Inkling2LoopEngine {
             }
 
             // Note: convolved K is in `kv_conv_tmp`, convolved V is in `k_buf`!
-            self.ops.kv_norm_store(
+            self.ops.kv_norm_store_ctrl(
                 &self.stream,
                 self.scratch.kv_conv_tmp.ptr(),
                 self.scratch.k_buf.ptr(),
@@ -1934,19 +2363,20 @@ impl Inkling2LoopEngine {
                 cache.kv.hot_cap,
                 self.cfg.qk_clip,
                 self.cfg.rms_eps,
+                ctrl_ptr,
             )?;
-            cache.kv.on_kv_written(&self.tkv, &self.stream, pos0, rows)?;
+            if ctrl_ptr == 0 {
+                cache.kv.on_kv_written(&self.tkv, &self.stream, pos0, rows)?;
+            }
 
             let win = if layer.is_local { self.cfg.sliding_window } else { 0 };
-            if !layer.is_local && cache.kv.cold_len() > 0 {
+            if !layer.is_local && (attn_regime == 2 || (ctrl_ptr == 0 && cache.kv.cold_len() > 0)) {
                 let hot_start = cache.kv.hot_start();
                 if rows <= 8 {
-                    let hot_len = (pos0 + rows).saturating_sub(hot_start);
-                    let n_hot_splits = ((hot_len + 511) / 512).clamp(1, 4);
-                    let n_cold_splits = (16 - n_hot_splits)
-                        .min(((cache.kv.cold_len() + 255) / 256).max(1));
-                    let total_splits = n_cold_splits + n_hot_splits;
-                    cache.kv.attend_cold_splitk(
+                    let n_hot_splits = 4usize;
+                    let n_cold_splits = 12usize;
+                    let total_splits = 16usize;
+                    cache.kv.attend_cold_splitk_ctrl(
                         &self.tkv,
                         &self.stream,
                         self.scratch.q_buf.ptr(),
@@ -1959,8 +2389,9 @@ impl Inkling2LoopEngine {
                         n_cold_splits,
                         total_splits,
                         attn_scale,
+                        ctrl_ptr,
                     )?;
-                    self.ops.attn_rel_sink_splitk_part(
+                    self.ops.attn_rel_sink_splitk_part_ctrl(
                         &self.stream,
                         self.scratch.q_buf.ptr(),
                         self.scratch.r_buf.ptr(),
@@ -1979,9 +2410,10 @@ impl Inkling2LoopEngine {
                         self.cfg.rel_extent,
                         n_hot_splits,
                         attn_scale,
-                        hot_start,
+                        if ctrl_ptr != 0 { -1 } else { hot_start as i32 },
                         n_cold_splits,
                         total_splits,
+                        ctrl_ptr,
                     )?;
                     self.ops.attn_rel_sink_splitk_reduce(
                         &self.stream,
@@ -2075,9 +2507,8 @@ impl Inkling2LoopEngine {
                         co,
                     )?;
                 }
-            } else if !layer.is_local && rows <= 8 && pos0 > 256 {
-                let n_splits = ((pos0 + rows + 255) / 256).clamp(2, 16);
-                self.ops.attn_rel_sink_splitk(
+            } else if !layer.is_local && rows <= 8 && attn_regime == 1 {
+                self.ops.attn_rel_sink_splitk_ctrl(
                     &self.stream,
                     self.scratch.q_buf.ptr(),
                     self.scratch.r_buf.ptr(),
@@ -2097,11 +2528,12 @@ impl Inkling2LoopEngine {
                     cache.kv.hot_cap,
                     win,
                     self.cfg.rel_extent,
-                    n_splits,
+                    16,
                     attn_scale,
+                    ctrl_ptr,
                 )?;
             } else {
-                self.ops.attn_rel_sink(
+                self.ops.attn_rel_sink_ctrl(
                     &self.stream,
                     self.scratch.q_buf.ptr(),
                     self.scratch.r_buf.ptr(),
@@ -2119,6 +2551,7 @@ impl Inkling2LoopEngine {
                     win,
                     self.cfg.rel_extent,
                     attn_scale,
+                    ctrl_ptr,
                 )?;
             }
 
@@ -2127,9 +2560,9 @@ impl Inkling2LoopEngine {
                 self.scratch.o_proj.ptr(), d, rows, false,
             )?;
             if save_sconv_hist {
-                let dr = self.drafter.as_ref().unwrap();
+                let util = self.dspark_util.as_ref().unwrap();
                 let sh = &self.sconv_hists[visit_idx];
-                dr.dspark.sconv_save_history(&self.stream, cache.attn_conv.ptr(), self.scratch.o_proj.ptr(), sh.attn_hist.ptr(), rows, d)?;
+                util.sconv_save_history(&self.stream, cache.attn_conv.ptr(), self.scratch.o_proj.ptr(), sh.attn_hist.ptr(), rows, d)?;
             }
             self.ops.sconv_static_bf16(
                 &self.stream,
@@ -2529,9 +2962,9 @@ impl Inkling2LoopEngine {
 
             // --- E. Post-MLP ShortConv + Residual Update ---
             if save_sconv_hist {
-                let dr = self.drafter.as_ref().unwrap();
+                let util = self.dspark_util.as_ref().unwrap();
                 let sh = &self.sconv_hists[visit_idx];
-                dr.dspark.sconv_save_history(&self.stream, cache.mlp_conv.ptr(), self.scratch.moe_out.ptr(), sh.mlp_hist.ptr(), rows, d)?;
+                util.sconv_save_history(&self.stream, cache.mlp_conv.ptr(), self.scratch.moe_out.ptr(), sh.mlp_hist.ptr(), rows, d)?;
             }
             self.ops.sconv_static_bf16(
                 &self.stream,
@@ -2566,16 +2999,11 @@ impl Inkling2LoopEngine {
             }
         }
 
-        if !save_sconv_hist {
-            self.cur_pos += rows;
-            self.cached_tokens.extend_from_slice(tokens);
-        }
-
         if logits_mode == LogitsMode::None && !capture_taps {
-            return Ok(None);
+            return Ok(());
         }
 
-        // 3. Final AttnRes + Final RMSNorm (needed for logits AND/OR final MTP tap `visit == 48`!)
+        // 3. Final AttnRes + Final RMSNorm (needed for logits AND/OR final tap `visit == 48`!)
         let final_partial = self.scratch.stack.at(num_blocks * stack_stride_bytes);
         self.ops.attn_res(
             &self.stream,
@@ -2595,15 +3023,16 @@ impl Inkling2LoopEngine {
         )?;
 
         if capture_taps {
-            if let Some(dr) = self.drafter.as_ref() {
+            if let (Some(dr), Some(util)) = (self.drafter.as_ref(), self.dspark_util.as_ref()) {
                 let final_visit = self.visits.len();
-                if let Some(tap_idx) = dr.cfg.target_layer_ids.iter().position(|&id| id == final_visit) {
-                    dr.dspark.store_tap(
+                let tids = dr.target_layer_ids();
+                if let Some(tap_idx) = tids.iter().position(|&id| id == final_visit) {
+                    util.store_tap(
                         &self.stream,
                         self.scratch.mlp_in.ptr(),
-                        dr.taps_buf.ptr(),
+                        dr.taps_ptr(),
                         rows,
-                        dr.cfg.target_layer_ids.len(),
+                        tids.len(),
                         tap_idx,
                         d,
                     )?;
@@ -2612,7 +3041,7 @@ impl Inkling2LoopEngine {
         }
 
         let out_rows = match logits_mode {
-            LogitsMode::None => return Ok(None),
+            LogitsMode::None => return Ok(()),
             LogitsMode::LastOnly => 1usize,
             LogitsMode::AllRows => rows,
         };
@@ -2638,7 +3067,18 @@ impl Inkling2LoopEngine {
             out_rows * vocab,
             self.cfg.final_logit_softcap,
         )?;
-        Ok(Some(out_rows))
+        if run_argmax {
+            self.ops.argmax_f32(
+                &self.stream,
+                self.scratch.logits_f32.ptr(),
+                self.scratch.argmax_part_val.ptr(),
+                self.scratch.argmax_part_idx.ptr(),
+                self.scratch.d_argmax.ptr(),
+                out_rows,
+                vocab,
+            )?;
+        }
+        Ok(())
     }
 
     fn run_grouped_moe_prefill(&self, layer_idx: usize, rows: usize) -> Result<(), Box<dyn Error>> {
@@ -2993,13 +3433,13 @@ impl InferenceEngine for Inkling2LoopEngine {
                     finish_reason = "stop";
                 } else {
                     let mut anchor_tok = next_tok;
-                    let dspark_bs = self.drafter.as_ref().map_or(1, |d| d.cfg.block_size);
+                    let draft_bs = self.drafter.as_ref().map_or(1, Inkling2Drafter::block_size);
                     while generated.len() < req.max_tokens && self.cur_pos < self.max_ctx {
                         let rem_tokens = req.max_tokens - generated.len();
                         let rem_ctx = self.max_ctx - self.cur_pos;
                         let max_verify = rem_tokens.min(rem_ctx).min(8);
-                        if max_verify <= 1 || rem_ctx < dspark_bs {
-                            // Final single token or near context boundary (avoid wrapping full DSpark block onto prefix slots 0..)
+                        if max_verify <= 1 || rem_ctx < draft_bs {
+                            // Final single token or near context boundary (avoid wrapping full draft block onto prefix slots 0..)
                             let t = if is_greedy {
                                 self.forward_chunk_argmax(&[anchor_tok], false, false)?[0]
                             } else {
@@ -3021,57 +3461,121 @@ impl InferenceEngine for Inkling2LoopEngine {
                             continue;
                         }
 
-                        // 1. Draft `k_draft` tokens with native DSpark + Markov RNN head
+                        // 1. Draft `k_draft` tokens with DFlash2 OR native DSpark + Markov RNN head
                         let t_dr = Instant::now();
                         let pos0 = self.cur_pos;
-                        let k_draft = (max_verify - 1).min(req.max_drafts).min(7);
+                        let k_draft = (max_verify - 1).min(req.max_drafts).min(draft_bs.saturating_sub(1)).min(7);
                         let mut draft_dists: Vec<Vec<(usize, f32)>> = Vec::new();
-                        let drafted = {
-                            let dr = self.drafter.as_mut().unwrap();
-                            let d_hidden = self.cfg.hidden;
-                            let lm_head = &self.lm_head;
-                            let lin = &self.lin;
-                            let stream = &self.stream;
-                            let lm_head_bf16 = |x_ptr: CuDevicePtr, out_ptr: CuDevicePtr, rows: usize| -> Result<(), Box<dyn Error>> {
-                                lm_head.forward(lin, stream, x_ptr, d_hidden, out_ptr, vocab, rows, false)?;
-                                Ok(())
-                            };
-                            if is_greedy {
-                                dr.propose::<_, fn(&[f32]) -> i32>(
-                                    &self.stream,
-                                    &self.lin,
-                                    &self.ops,
-                                    anchor_tok,
-                                    pos0,
-                                    k_draft,
-                                    &self.embed_host,
-                                    self.cfg.vocab_size,
-                                    self.embed_norm.ptr(),
-                                    lm_head_bf16,
-                                    None,
-                                )?
-                            } else {
-                                let temp = req.temperature;
-                                let top_p = req.top_p;
-                                let sampler = |step_logits: &[f32]| -> i32 {
-                                    let dist = build_top_p_dist(step_logits, temp, top_p);
-                                    let tok = sample_dist(&dist, &mut rng_state);
-                                    draft_dists.push(dist);
-                                    tok
+                        let drafted = match self.drafter.as_mut().unwrap() {
+                            Inkling2Drafter::DFlash(rt) => {
+                                let d_hidden = self.cfg.hidden;
+                                let rms_eps = self.cfg.rms_eps;
+                                let embed_vocab = self.cfg.vocab_size;
+                                let embed_host = &self.embed_host;
+                                let embed_norm_ptr = self.embed_norm.ptr();
+                                let mask_id = rt.drafter.cfg.mask_token_id;
+                                let ops = &self.ops;
+                                let lm_head = &self.lm_head;
+                                let lin = &self.lin;
+                                let stream = &self.stream;
+                                let conf = req.conf_threshold;
+                                let gather_fn = |toks: &[i32], mask_ov: Option<&[u16]>, dst: &mut [u16]| {
+                                    gather_raw_bf16(
+                                        embed_host,
+                                        embed_vocab,
+                                        d_hidden,
+                                        toks,
+                                        mask_id,
+                                        mask_ov,
+                                        dst,
+                                    );
                                 };
-                                dr.propose(
-                                    &self.stream,
-                                    &self.lin,
-                                    &self.ops,
+                                // Run the target's exact 256-thread GPU `rmsnorm_bf16` inside the draft CUDA Graph!
+                                let prep_x_fn = |s: &Stream, src_y: CuDevicePtr, dst_x: CuDevicePtr, block: usize, has_mask_ov: bool| -> Result<(), Box<dyn Error>> {
+                                    if !has_mask_ov {
+                                        ops.rmsnorm_bf16(s, src_y, embed_norm_ptr, dst_x, block, d_hidden, rms_eps)?;
+                                    } else {
+                                        ops.rmsnorm_bf16(s, src_y, embed_norm_ptr, dst_x, 1, d_hidden, rms_eps)?;
+                                        if block > 1 {
+                                            let row_bytes = d_hidden * 2;
+                                            s.dtod_async(
+                                                dst_x + row_bytes as u64,
+                                                src_y + row_bytes as u64,
+                                                (block - 1) * row_bytes,
+                                            )?;
+                                        }
+                                    }
+                                    Ok(())
+                                };
+                                // Raw un-softcapped F32 logits (`vocab = unpadded_vocab_size`); DFlash2 applies
+                                // `final_logit_softcapping = 30.0` per `selector_softcap_mode` ("after_correction").
+                                let lm_head_f32 = |s: &Stream, hn_ptr: CuDevicePtr, logits_ptr: CuDevicePtr, rows: usize| -> Result<(), Box<dyn Error>> {
+                                    lm_head.forward(lin, s, hn_ptr, d_hidden, logits_ptr, vocab, rows, true)?;
+                                    Ok(())
+                                };
+                                let (toks, dists) = rt.drafter.propose_with_x_prep(
+                                    stream,
+                                    lin,
+                                    gather_fn,
+                                    prep_x_fn,
+                                    lm_head_f32,
                                     anchor_tok,
                                     pos0,
                                     k_draft,
-                                    &self.embed_host,
-                                    self.cfg.vocab_size,
-                                    self.embed_norm.ptr(),
-                                    lm_head_bf16,
-                                    Some(sampler),
-                                )?
+                                    conf,
+                                    if is_greedy { 0.0 } else { req.temperature },
+                                    if is_greedy { 1.0 } else { req.top_p },
+                                    if is_greedy { None } else { Some(&mut rng_state) },
+                                )?;
+                                draft_dists = dists;
+                                toks
+                            }
+                            Inkling2Drafter::DSpark(dr) => {
+                                let d_hidden = self.cfg.hidden;
+                                let lm_head = &self.lm_head;
+                                let lin = &self.lin;
+                                let stream = &self.stream;
+                                let lm_head_bf16 = |x_ptr: CuDevicePtr, out_ptr: CuDevicePtr, rows: usize| -> Result<(), Box<dyn Error>> {
+                                    lm_head.forward(lin, stream, x_ptr, d_hidden, out_ptr, vocab, rows, false)?;
+                                    Ok(())
+                                };
+                                if is_greedy {
+                                    dr.propose::<_, fn(&[f32]) -> i32>(
+                                        &self.stream,
+                                        &self.lin,
+                                        &self.ops,
+                                        anchor_tok,
+                                        pos0,
+                                        k_draft,
+                                        &self.embed_host,
+                                        self.cfg.vocab_size,
+                                        self.embed_norm.ptr(),
+                                        lm_head_bf16,
+                                        None,
+                                    )?
+                                } else {
+                                    let temp = req.temperature;
+                                    let top_p = req.top_p;
+                                    let sampler = |step_logits: &[f32]| -> i32 {
+                                        let dist = build_top_p_dist(step_logits, temp, top_p);
+                                        let tok = sample_dist(&dist, &mut rng_state);
+                                        draft_dists.push(dist);
+                                        tok
+                                    };
+                                    dr.propose(
+                                        &self.stream,
+                                        &self.lin,
+                                        &self.ops,
+                                        anchor_tok,
+                                        pos0,
+                                        k_draft,
+                                        &self.embed_host,
+                                        self.cfg.vocab_size,
+                                        self.embed_norm.ptr(),
+                                        lm_head_bf16,
+                                        Some(sampler),
+                                    )?
+                                }
                             }
                         };
                         spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
@@ -3187,9 +3691,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                         self.cur_pos = pos0 + n_commit;
                         self.maybe_evict_tiered_kv(self.cur_pos)?;
                         self.cached_tokens.extend_from_slice(&verify_tokens[..n_commit]);
-                        if let Some(dr) = self.drafter.as_mut() {
-                            dr.ingest_context(&self.stream, &self.lin, n_commit, pos0, true)?;
-                        }
+                        self.ingest_drafter_context(n_commit, pos0, true, true)?;
                         spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
 
                         if stopped {
@@ -3242,6 +3744,29 @@ impl InferenceEngine for Inkling2LoopEngine {
 // ============================================================================
 // Loading & Sampling Helpers
 // ============================================================================
+
+/// Gather raw BF16 token embeddings from host table (or pre-normalized mask override) for DFlash2.
+fn gather_raw_bf16(
+    embed_host: &[u16],
+    vocab_size: usize,
+    d: usize,
+    toks: &[i32],
+    mask_id: i32,
+    mask_ov: Option<&[u16]>,
+    dst: &mut [u16],
+) {
+    for (r, &tid) in toks.iter().enumerate() {
+        let out = &mut dst[r * d..(r + 1) * d];
+        if tid == mask_id {
+            if let Some(m) = mask_ov {
+                out.copy_from_slice(&m[..d]);
+                continue;
+            }
+        }
+        let tid_u = (tid.max(0) as usize).min(vocab_size - 1);
+        out.copy_from_slice(&embed_host[tid_u * d..(tid_u + 1) * d]);
+    }
+}
 
 fn upload_raw(
     ctx: &Arc<CudaContext>,

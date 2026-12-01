@@ -297,12 +297,14 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_q_r_clip_logscale(
     float rel_clip,
     int32_t apply_log_scale,
     float log_n_floor,
-    float log_alpha
+    float log_alpha,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     if (t >= rows || h >= nh_q) return;
     const int lane = threadIdx.x;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
 
     float tau = 1.0f;
     if (apply_log_scale) {
@@ -471,12 +473,14 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_kv_norm_store(
     int32_t pos0,
     int32_t kv_cap,
     float qk_clip,
-    float eps
+    float eps,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     if (t >= rows || h >= nh_kv) return;
     const int lane = threadIdx.x;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
 
     const size_t src_off = ((size_t)t * (size_t)nh_kv + (size_t)h) * (size_t)head_dim;
     const int slot = (pos0 + t) % kv_cap;
@@ -540,8 +544,13 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_attn_rel_sink(
     int32_t kv_start_override,        // 0 normally; hot_start when tiered cold KV active
     const float* __restrict__ init_m, // nullptr normally; [rows, nh_q] from cold+sink prefill
     const float* __restrict__ init_l, // nullptr normally; [rows, nh_q]
-    const float* __restrict__ init_o  // nullptr normally; [rows, nh_q, 128]
+    const float* __restrict__ init_o, // nullptr normally; [rows, nh_q, 128]
+    const int32_t* __restrict__ ctrl_ptr
 ) {
+    if (ctrl_ptr != nullptr) {
+        pos0 = ctrl_ptr[0];
+        if (kv_start_override < 0) kv_start_override = ctrl_ptr[2];
+    }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int t = blockIdx.x * 8 + warp;
@@ -707,12 +716,17 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_attn_splitk_part(
     float scale,
     int32_t kv_start_override,
     int32_t split_offset,
-    int32_t total_splits
+    int32_t total_splits,
+    const int32_t* __restrict__ ctrl_ptr
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
     const int t = blockIdx.z;
     if (t >= rows || h >= nh_q || sp >= n_splits) return;
+    if (ctrl_ptr != nullptr) {
+        pos0 = ctrl_ptr[0];
+        if (kv_start_override < 0) kv_start_override = ctrl_ptr[2];
+    }
     const int lane = threadIdx.x;
     const int h_kv = h / (nh_q / nh_kv);
     const int q_pos = pos0 + t;

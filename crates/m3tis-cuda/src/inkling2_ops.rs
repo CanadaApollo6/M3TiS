@@ -208,6 +208,31 @@ impl Inkling2OpsKernels {
     pub fn q_r_clip_logscale(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        r: CuDevicePtr,
+        q_scale: CuDevicePtr,
+        r_scale: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        head_dim: usize,
+        d_rel: usize,
+        pos0: usize,
+        qk_clip: f32,
+        rel_clip: f32,
+        apply_log_scale: bool,
+        log_n_floor: f32,
+        log_alpha: f32,
+    ) -> Result<()> {
+        self.q_r_clip_logscale_ctrl(
+            stream, q, r, q_scale, r_scale, rows, nh_q, head_dim, d_rel,
+            pos0, qk_clip, rel_clip, apply_log_scale, log_n_floor, log_alpha, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q_r_clip_logscale_ctrl(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut r: CuDevicePtr,
         mut q_scale: CuDevicePtr,
@@ -222,6 +247,7 @@ impl Inkling2OpsKernels {
         apply_log_scale: bool,
         mut log_n_floor: f32,
         mut log_alpha: f32,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -232,7 +258,7 @@ impl Inkling2OpsKernels {
         let mut dr_i = d_rel as i32;
         let mut p0_i = pos0 as i32;
         let mut ls_i: i32 = if apply_log_scale { 1 } else { 0 };
-        let mut args: [*mut c_void; 14] = [
+        let mut args: [*mut c_void; 15] = [
             &mut q as *mut _ as *mut c_void,
             &mut r as *mut _ as *mut c_void,
             &mut q_scale as *mut _ as *mut c_void,
@@ -247,6 +273,7 @@ impl Inkling2OpsKernels {
             &mut ls_i as *mut _ as *mut c_void,
             &mut log_n_floor as *mut _ as *mut c_void,
             &mut log_alpha as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe {
             self.q_r_clip_logscale
@@ -334,6 +361,27 @@ impl Inkling2OpsKernels {
     pub fn kv_norm_store(
         &self,
         stream: &Stream,
+        k_in: CuDevicePtr,
+        v_in: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rows: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        pos0: usize,
+        kv_cap: usize,
+        qk_clip: f32,
+        eps: f32,
+    ) -> Result<()> {
+        self.kv_norm_store_ctrl(
+            stream, k_in, v_in, k_cache, v_cache, rows, nh_kv, head_dim, pos0, kv_cap, qk_clip, eps, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_norm_store_ctrl(
+        &self,
+        stream: &Stream,
         mut k_in: CuDevicePtr,
         mut v_in: CuDevicePtr,
         mut k_cache: CuDevicePtr,
@@ -345,6 +393,7 @@ impl Inkling2OpsKernels {
         kv_cap: usize,
         mut qk_clip: f32,
         mut eps: f32,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -354,7 +403,7 @@ impl Inkling2OpsKernels {
         let mut hd_i = head_dim as i32;
         let mut p0_i = pos0 as i32;
         let mut cap_i = kv_cap as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut args: [*mut c_void; 12] = [
             &mut k_in as *mut _ as *mut c_void,
             &mut v_in as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -366,6 +415,7 @@ impl Inkling2OpsKernels {
             &mut cap_i as *mut _ as *mut c_void,
             &mut qk_clip as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe {
             self.kv_norm_store
@@ -394,15 +444,76 @@ impl Inkling2OpsKernels {
         rel_extent: usize,
         scale: f32,
     ) -> Result<()> {
-        self.attn_rel_sink_with_init(
+        self.attn_rel_sink_with_init_ctrl(
             stream, q, r_in, gate, sinks, k_cache, v_cache, rel_proj_t, out,
             rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, scale,
-            0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_ctrl(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        r_in: CuDevicePtr,
+        gate: CuDevicePtr,
+        sinks: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rel_proj_t: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.attn_rel_sink_with_init_ctrl(
+            stream, q, r_in, gate, sinks, k_cache, v_cache, rel_proj_t, out,
+            rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, scale,
+            0, 0, 0, 0, ctrl_ptr,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn attn_rel_sink_with_init(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        r_in: CuDevicePtr,
+        gate: CuDevicePtr,
+        sinks: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rel_proj_t: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        scale: f32,
+        kv_start_override: usize,
+        init_m: CuDevicePtr,
+        init_l: CuDevicePtr,
+        init_o: CuDevicePtr,
+    ) -> Result<()> {
+        self.attn_rel_sink_with_init_ctrl(
+            stream, q, r_in, gate, sinks, k_cache, v_cache, rel_proj_t, out,
+            rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, scale,
+            kv_start_override as i32, init_m, init_l, init_o, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_with_init_ctrl(
         &self,
         stream: &Stream,
         mut q: CuDevicePtr,
@@ -421,10 +532,11 @@ impl Inkling2OpsKernels {
         window_size: usize,
         rel_extent: usize,
         mut scale: f32,
-        kv_start_override: usize,
+        mut kv_start_override: i32,
         mut init_m: CuDevicePtr,
         mut init_l: CuDevicePtr,
         mut init_o: CuDevicePtr,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -436,8 +548,7 @@ impl Inkling2OpsKernels {
         let mut cap_i = kv_cap as i32;
         let mut win_i = window_size as i32;
         let mut rel_i = rel_extent as i32;
-        let mut kso_i = kv_start_override as i32;
-        let mut args: [*mut c_void; 20] = [
+        let mut args: [*mut c_void; 21] = [
             &mut q as *mut _ as *mut c_void,
             &mut r_in as *mut _ as *mut c_void,
             &mut gate as *mut _ as *mut c_void,
@@ -454,10 +565,11 @@ impl Inkling2OpsKernels {
             &mut win_i as *mut _ as *mut c_void,
             &mut rel_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
-            &mut kso_i as *mut _ as *mut c_void,
+            &mut kv_start_override as *mut _ as *mut c_void,
             &mut init_m as *mut _ as *mut c_void,
             &mut init_l as *mut _ as *mut c_void,
             &mut init_o as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         let gx = ((rows + 7) / 8) as u32;
         unsafe {
@@ -491,16 +603,81 @@ impl Inkling2OpsKernels {
         n_splits: usize,
         scale: f32,
     ) -> Result<()> {
-        self.attn_rel_sink_splitk_part(
+        self.attn_rel_sink_splitk_ctrl(
+            stream, q, r_in, gate, sinks, k_cache, v_cache, rel_proj_t,
+            part_m, part_l, part_o, out,
+            rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, n_splits, scale, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_splitk_ctrl(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        r_in: CuDevicePtr,
+        gate: CuDevicePtr,
+        sinks: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rel_proj_t: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        n_splits: usize,
+        scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.attn_rel_sink_splitk_part_ctrl(
             stream, q, r_in, k_cache, v_cache, rel_proj_t, part_m, part_l, part_o,
             rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, n_splits, scale,
-            0, 0, n_splits,
+            0, 0, n_splits, ctrl_ptr,
         )?;
         self.attn_rel_sink_splitk_reduce(stream, part_m, part_l, part_o, gate, sinks, out, rows, nh_q, n_splits)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn attn_rel_sink_splitk_part(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        r_in: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rel_proj_t: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        pos0: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        n_splits: usize,
+        scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        self.attn_rel_sink_splitk_part_ctrl(
+            stream, q, r_in, k_cache, v_cache, rel_proj_t, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, pos0, kv_cap, window_size, rel_extent, n_splits, scale,
+            kv_start_override as i32, split_offset, total_splits, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rel_sink_splitk_part_ctrl(
         &self,
         stream: &Stream,
         mut q: CuDevicePtr,
@@ -520,9 +697,10 @@ impl Inkling2OpsKernels {
         rel_extent: usize,
         n_splits: usize,
         mut scale: f32,
-        kv_start_override: usize,
+        mut kv_start_override: i32,
         split_offset: usize,
         total_splits: usize,
+        mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 || n_splits == 0 {
             return Ok(());
@@ -535,10 +713,9 @@ impl Inkling2OpsKernels {
         let mut win_i = window_size as i32;
         let mut rel_i = rel_extent as i32;
         let mut ns_i = n_splits as i32;
-        let mut kso_i = kv_start_override as i32;
         let mut so_i = split_offset as i32;
         let mut ts_i = total_splits as i32;
-        let mut args1: [*mut c_void; 20] = [
+        let mut args1: [*mut c_void; 21] = [
             &mut q as *mut _ as *mut c_void,
             &mut r_in as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -556,9 +733,10 @@ impl Inkling2OpsKernels {
             &mut rel_i as *mut _ as *mut c_void,
             &mut ns_i as *mut _ as *mut c_void,
             &mut scale as *mut _ as *mut c_void,
-            &mut kso_i as *mut _ as *mut c_void,
+            &mut kv_start_override as *mut _ as *mut c_void,
             &mut so_i as *mut _ as *mut c_void,
             &mut ts_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attn_splitk_part.launch(
@@ -1104,5 +1282,150 @@ mod tests {
         }
         stream.synchronize().unwrap();
         assert_eq!(h_out, expected);
+    }
+
+    #[test]
+    fn gpu_inkling2_ctrl_graph_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).expect("load inkling2_ops.cubin");
+
+        let (rows, nh_q, nh_kv, hd, d_rel, kv_cap, rel_ext) = (4usize, 6usize, 2usize, 128usize, 16usize, 64usize, 16usize);
+        let scale = (hd as f32).powf(-0.5);
+        let n_splits = 4usize;
+
+        let q0: Vec<u16> = (0..rows * nh_q * hd).map(|i| f32_to_bf16((((i * 23 + 5) % 131) as f32 - 65.0) * 0.04)).collect();
+        let r0: Vec<u16> = (0..rows * nh_q * d_rel).map(|i| f32_to_bf16((((i * 31 + 7) % 113) as f32 - 56.0) * 0.05)).collect();
+        let qs_w: Vec<u16> = (0..nh_q * hd).map(|i| f32_to_bf16(0.9 + ((i % 13) as f32) * 0.02)).collect();
+        let rs_w: Vec<u16> = (0..nh_q * d_rel).map(|i| f32_to_bf16(0.85 + ((i % 11) as f32) * 0.02)).collect();
+        let k_in: Vec<u16> = (0..rows * nh_kv * hd).map(|i| f32_to_bf16((((i * 41 + 11) % 127) as f32 - 63.0) * 0.04)).collect();
+        let v_in: Vec<u16> = (0..rows * nh_kv * hd).map(|i| f32_to_bf16((((i * 47 + 13) % 139) as f32 - 69.0) * 0.04)).collect();
+        let kc_init: Vec<u16> = (0..kv_cap * nh_kv * hd).map(|i| f32_to_bf16((((i * 29 + 3) % 109) as f32 - 54.0) * 0.04)).collect();
+        let vc_init: Vec<u16> = (0..kv_cap * nh_kv * hd).map(|i| f32_to_bf16((((i * 37 + 9) % 103) as f32 - 51.0) * 0.04)).collect();
+        let gate: Vec<u16> = (0..rows * nh_q * hd).map(|i| f32_to_bf16((((i * 19 + 3) % 97) as f32 - 48.0) * 0.04)).collect();
+        let sinks: Vec<u16> = (0..rows * nh_q).map(|i| f32_to_bf16(((i % 15) as f32 - 7.0) * 0.25)).collect();
+        let rp: Vec<u16> = (0..rel_ext * d_rel).map(|i| f32_to_bf16((((i * 17 + 2) % 83) as f32 - 41.0) * 0.03)).collect();
+
+        let d_q_g = ctx.alloc_device(q0.len() * 2).unwrap();
+        let d_r_g = ctx.alloc_device(r0.len() * 2).unwrap();
+        let d_q_e = ctx.alloc_device(q0.len() * 2).unwrap();
+        let d_r_e = ctx.alloc_device(r0.len() * 2).unwrap();
+        let d_qsw = ctx.alloc_device(qs_w.len() * 2).unwrap();
+        let d_rsw = ctx.alloc_device(rs_w.len() * 2).unwrap();
+        let d_kin = ctx.alloc_device(k_in.len() * 2).unwrap();
+        let d_vin = ctx.alloc_device(v_in.len() * 2).unwrap();
+        let d_kc_g = ctx.alloc_device(kc_init.len() * 2).unwrap();
+        let d_vc_g = ctx.alloc_device(vc_init.len() * 2).unwrap();
+        let d_kc_e = ctx.alloc_device(kc_init.len() * 2).unwrap();
+        let d_vc_e = ctx.alloc_device(vc_init.len() * 2).unwrap();
+        let d_gate = ctx.alloc_device(gate.len() * 2).unwrap();
+        let d_sinks = ctx.alloc_device(sinks.len() * 2).unwrap();
+        let d_rp = ctx.alloc_device(rp.len() * 2).unwrap();
+        let d_o_g = ctx.alloc_device(q0.len() * 2).unwrap();
+        let d_o_e = ctx.alloc_device(q0.len() * 2).unwrap();
+        let d_osk_g = ctx.alloc_device(q0.len() * 2).unwrap();
+        let d_osk_e = ctx.alloc_device(q0.len() * 2).unwrap();
+        let d_pm_g = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_pl_g = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_po_g = ctx.alloc_device(rows * nh_q * n_splits * hd * 4).unwrap();
+        let d_pm_e = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_pl_e = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_po_e = ctx.alloc_device(rows * nh_q * n_splits * hd * 4).unwrap();
+        let d_ctrl = ctx.alloc_device(16).unwrap();
+
+        unsafe {
+            stream.htod_async(d_qsw.ptr(), qs_w.as_ptr() as *const u8, qs_w.len() * 2).unwrap();
+            stream.htod_async(d_rsw.ptr(), rs_w.as_ptr() as *const u8, rs_w.len() * 2).unwrap();
+            stream.htod_async(d_kin.ptr(), k_in.as_ptr() as *const u8, k_in.len() * 2).unwrap();
+            stream.htod_async(d_vin.ptr(), v_in.as_ptr() as *const u8, v_in.len() * 2).unwrap();
+            stream.htod_async(d_gate.ptr(), gate.as_ptr() as *const u8, gate.len() * 2).unwrap();
+            stream.htod_async(d_sinks.ptr(), sinks.as_ptr() as *const u8, sinks.len() * 2).unwrap();
+            stream.htod_async(d_rp.ptr(), rp.as_ptr() as *const u8, rp.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // Capture a single CUDA Driver Graph using ctrl_ptr for all dynamic-position ops!
+        stream.begin_capture().unwrap();
+        ops.q_r_clip_logscale_ctrl(
+            &stream, d_q_g.ptr(), d_r_g.ptr(), d_qsw.ptr(), d_rsw.ptr(),
+            rows, nh_q, hd, d_rel, 0, 8.0, 4.0, true, 16.0, 0.25, d_ctrl.ptr(),
+        ).unwrap();
+        ops.kv_norm_store_ctrl(
+            &stream, d_kin.ptr(), d_vin.ptr(), d_kc_g.ptr(), d_vc_g.ptr(),
+            rows, nh_kv, hd, 0, kv_cap, 8.0, 1e-6, d_ctrl.ptr(),
+        ).unwrap();
+        ops.attn_rel_sink_with_init_ctrl(
+            &stream, d_q_g.ptr(), d_r_g.ptr(), d_gate.ptr(), d_sinks.ptr(),
+            d_kc_g.ptr(), d_vc_g.ptr(), d_rp.ptr(), d_o_g.ptr(),
+            rows, nh_q, nh_kv, 0, kv_cap, 0, rel_ext, scale,
+            -1, 0, 0, 0, d_ctrl.ptr(),
+        ).unwrap();
+        ops.attn_rel_sink_splitk_part_ctrl(
+            &stream, d_q_g.ptr(), d_r_g.ptr(), d_kc_g.ptr(), d_vc_g.ptr(), d_rp.ptr(),
+            d_pm_g.ptr(), d_pl_g.ptr(), d_po_g.ptr(),
+            rows, nh_q, nh_kv, 0, kv_cap, 0, rel_ext, n_splits, scale,
+            -1, 0, n_splits, d_ctrl.ptr(),
+        ).unwrap();
+        ops.attn_rel_sink_splitk_reduce(
+            &stream, d_pm_g.ptr(), d_pl_g.ptr(), d_po_g.ptr(), d_gate.ptr(), d_sinks.ptr(),
+            d_osk_g.ptr(), rows, nh_q, n_splits,
+        ).unwrap();
+        let exec = stream.end_capture_instantiate().unwrap();
+
+        // Replay the same captured graph at two different (pos0, hot_start) regimes and verify bit-exact parity!
+        for &(pos0, hot_start) in &[(18usize, 0usize), (44usize, 12usize)] {
+            let ctrl = [pos0 as i32, 0i32, hot_start as i32, 0i32];
+            unsafe {
+                stream.htod_async(d_ctrl.ptr(), ctrl.as_ptr() as *const u8, 16).unwrap();
+                stream.htod_async(d_q_g.ptr(), q0.as_ptr() as *const u8, q0.len() * 2).unwrap();
+                stream.htod_async(d_r_g.ptr(), r0.as_ptr() as *const u8, r0.len() * 2).unwrap();
+                stream.htod_async(d_kc_g.ptr(), kc_init.as_ptr() as *const u8, kc_init.len() * 2).unwrap();
+                stream.htod_async(d_vc_g.ptr(), vc_init.as_ptr() as *const u8, vc_init.len() * 2).unwrap();
+                stream.htod_async(d_q_e.ptr(), q0.as_ptr() as *const u8, q0.len() * 2).unwrap();
+                stream.htod_async(d_r_e.ptr(), r0.as_ptr() as *const u8, r0.len() * 2).unwrap();
+                stream.htod_async(d_kc_e.ptr(), kc_init.as_ptr() as *const u8, kc_init.len() * 2).unwrap();
+                stream.htod_async(d_vc_e.ptr(), vc_init.as_ptr() as *const u8, vc_init.len() * 2).unwrap();
+            }
+            exec.launch(&stream).unwrap();
+
+            ops.q_r_clip_logscale(
+                &stream, d_q_e.ptr(), d_r_e.ptr(), d_qsw.ptr(), d_rsw.ptr(),
+                rows, nh_q, hd, d_rel, pos0, 8.0, 4.0, true, 16.0, 0.25,
+            ).unwrap();
+            ops.kv_norm_store(
+                &stream, d_kin.ptr(), d_vin.ptr(), d_kc_e.ptr(), d_vc_e.ptr(),
+                rows, nh_kv, hd, pos0, kv_cap, 8.0, 1e-6,
+            ).unwrap();
+            ops.attn_rel_sink_with_init(
+                &stream, d_q_e.ptr(), d_r_e.ptr(), d_gate.ptr(), d_sinks.ptr(),
+                d_kc_e.ptr(), d_vc_e.ptr(), d_rp.ptr(), d_o_e.ptr(),
+                rows, nh_q, nh_kv, pos0, kv_cap, 0, rel_ext, scale,
+                hot_start, 0, 0, 0,
+            ).unwrap();
+            ops.attn_rel_sink_splitk_part(
+                &stream, d_q_e.ptr(), d_r_e.ptr(), d_kc_e.ptr(), d_vc_e.ptr(), d_rp.ptr(),
+                d_pm_e.ptr(), d_pl_e.ptr(), d_po_e.ptr(),
+                rows, nh_q, nh_kv, pos0, kv_cap, 0, rel_ext, n_splits, scale,
+                hot_start, 0, n_splits,
+            ).unwrap();
+            ops.attn_rel_sink_splitk_reduce(
+                &stream, d_pm_e.ptr(), d_pl_e.ptr(), d_po_e.ptr(), d_gate.ptr(), d_sinks.ptr(),
+                d_osk_e.ptr(), rows, nh_q, n_splits,
+            ).unwrap();
+
+            let mut ho_g = vec![0u16; q0.len()];
+            let mut ho_e = vec![0u16; q0.len()];
+            let mut hosk_g = vec![0u16; q0.len()];
+            let mut hosk_e = vec![0u16; q0.len()];
+            unsafe {
+                stream.dtoh_async(ho_g.as_mut_ptr() as *mut u8, d_o_g.ptr(), ho_g.len() * 2).unwrap();
+                stream.dtoh_async(ho_e.as_mut_ptr() as *mut u8, d_o_e.ptr(), ho_e.len() * 2).unwrap();
+                stream.dtoh_async(hosk_g.as_mut_ptr() as *mut u8, d_osk_g.ptr(), hosk_g.len() * 2).unwrap();
+                stream.dtoh_async(hosk_e.as_mut_ptr() as *mut u8, d_osk_e.ptr(), hosk_e.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(ho_g, ho_e, "attn_rel_sink_with_init_ctrl mismatch at pos0={pos0} hot_start={hot_start}");
+            assert_eq!(hosk_g, hosk_e, "attn_rel_sink_splitk_part_ctrl mismatch at pos0={pos0} hot_start={hot_start}");
+        }
     }
 }
