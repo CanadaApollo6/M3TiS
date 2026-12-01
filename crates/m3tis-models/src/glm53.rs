@@ -2035,26 +2035,9 @@ impl Glm53Model {
                 }
                 let tr_start = Instant::now();
                 let td0 = Instant::now();
-                let remain_gen = max_tokens.saturating_sub(generated.len());
-                let copy_d = cur_k
-                    .min(DF_BLOCK - 1)
-                    .min(st.max_verify.saturating_sub(1))
-                    .min(st.max_ctx.saturating_sub(1 + st.pos))
-                    .min(remain_gen.saturating_sub(1));
-                let copied = if st.ngram_copy_enabled {
-                    crate::propose_ngram_copy(&st.live_tokens, anchor, copy_d)
-                } else {
-                    None
-                };
-                let tree: DraftTree = if let Some(primary) = copied {
-                    let fpos = primary.len();
-                    DraftTree {
-                        row_cum_probs: vec![1.0f32; 1 + fpos],
-                        primary,
-                        fork_pos: fpos,
-                        branch_b: Vec::new(),
-                    }
-                } else {
+                // Always draft with DFlash2 when loaded: on 320B 3-tier streaming, DFlash2 (~2.8 ms/rd)
+                // outperforms blind 6-gram prompt copy (98.9% vs 86% edit accept -> avoids ~96 ms wasted verify rounds).
+                let tree: DraftTree = {
                     let dr = self.drafter.as_mut().unwrap();
                     let lin = &self.lin;
                     let glm = &self.glm;
@@ -3812,30 +3795,11 @@ impl Glm53Model {
                 anchor = next_tok;
                 continue;
             }
-            // 1. Propose 1- or 2-branch speculative tree: try exact 6-gram prompt/history copy first (<5 us CPU!),
-            //    falling back to ONE DFlash2 GPU pass (~2-4 ms!) on novel spans.
+            // 1. Propose 1- or 2-branch speculative tree in ONE DFlash2 GPU pass (~2.8 ms/rd).
+            //    (6-gram prompt copy stays enabled for resident self-speculation without DFlash2.)
             let tr_start = Instant::now();
             let td0 = Instant::now();
-            let remain_gen = max_tokens.saturating_sub(generated.len());
-            let copy_d = cur_k
-                .min(DF_BLOCK - 1)
-                .min(st.max_verify.saturating_sub(1))
-                .min(st.max_ctx.saturating_sub(1 + st.pos))
-                .min(remain_gen.saturating_sub(1));
-            let copied = if st.ngram_copy_enabled {
-                crate::propose_ngram_copy(&st.live_tokens, anchor, copy_d)
-            } else {
-                None
-            };
-            let tree: DraftTree = if let Some(primary) = copied {
-                let fpos = primary.len();
-                DraftTree {
-                    row_cum_probs: vec![1.0f32; 1 + fpos],
-                    primary,
-                    fork_pos: fpos,
-                    branch_b: Vec::new(),
-                }
-            } else {
+            let tree: DraftTree = {
                 let dr = self.drafter.as_mut().ok_or("DFlash2 drafter not loaded")?;
                 let lin = &self.lin;
                 let glm = &self.glm;
