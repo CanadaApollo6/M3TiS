@@ -564,8 +564,13 @@ __global__ void __launch_bounds__(1024) m3tis_kda_chain_save(
     float* __restrict__ b_save,         // [rows, H] f32
     __nv_bfloat16* __restrict__ p_save, // nullable [rows, 3*H*128] bf16 (fused conv save!)
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl    // nullable [pos, tree_trunk_len, tree_b_start]
 ) {
+    if (ctrl) {
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     constexpr int DK = 128, DV = 128, TAPS = 4;
     const int C = 3 * H * DK;
     const int h = blockIdx.x;
@@ -1091,8 +1096,10 @@ __global__ void m3tis_mla_write_kv(
     int32_t pos,
     int32_t capacity,
     int32_t rows,
-    int32_t lw
+    int32_t lw,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos = ctrl[0];
     const int r = blockIdx.x;
     const int d = blockIdx.y * blockDim.x + threadIdx.x;
     if (r >= rows || d >= lw) return;
@@ -1116,8 +1123,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_dense(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     const int r = blockIdx.x;
     const int t = threadIdx.x;
     const int warp = t >> 5;
@@ -1350,8 +1363,10 @@ __global__ void __launch_bounds__(32) m3tis_dsa_index_write(
     __nv_bfloat16* __restrict__ ig_cache,    // [max_ctx, 128]
     int32_t pos,
     int32_t capacity,
-    float eps
+    float eps,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos = ctrl[0];
     constexpr int D = 128;
     const int r = blockIdx.x;
     const int slot = (pos + r) % capacity;
@@ -1397,8 +1412,10 @@ __global__ void __launch_bounds__(32) m3tis_dsa_pool_keys(
     int32_t pos,
     int32_t rows,
     int32_t ik_cap,
-    int32_t pk_cap
+    int32_t pk_cap,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos = ctrl[0];
     constexpr int D = 128;
     const int p = (pos / 4) + blockIdx.x;
     if (4 * p + 3 > pos + rows - 1) return;
@@ -1446,8 +1463,10 @@ __global__ void __launch_bounds__(256) m3tis_dsa_score_pools(
     int32_t heads,
     float qscale,
     float wscale,
-    int32_t rows
+    int32_t rows,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos = ctrl[0];
     constexpr int D = 128;
     const int r0 = blockIdx.x * 4;
     if (r0 >= rows) return;
@@ -1517,8 +1536,10 @@ __global__ void __launch_bounds__(128) m3tis_dsa_score_pools_tc(
     int32_t heads,
     float qscale,
     float wscale,
-    int32_t rows
+    int32_t rows,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos = ctrl[0];
     (void)heads;
     const int r = blockIdx.x;
     const int p_blk = blockIdx.y * 32;
@@ -1675,8 +1696,14 @@ __global__ void __launch_bounds__(256) m3tis_dsa_select_tokens(
     int32_t topk_pools,               // e.g. 512 (<= 1024)
     int32_t width,                    // e.g. 4*K + 16
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     __shared__ int hist[256];
     __shared__ int wsum[2][8];
     __shared__ uint32_t sh_prefix;
@@ -1800,8 +1827,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_sparse(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     const int r = blockIdx.x;
     const int t = threadIdx.x;
     const int warp = t >> 5;
@@ -1968,8 +2001,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_dense_tc(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     (void)lw;
     const int r = blockIdx.x;
     const int h0 = blockIdx.y * 16;
@@ -2173,8 +2212,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_sparse_tc(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     (void)lw;
     const int r = blockIdx.x;
     const int h0 = blockIdx.y * 16;
@@ -2382,8 +2427,10 @@ __global__ void __launch_bounds__(64) m3tis_mla_write_kv_q8(
     int32_t pos,
     int32_t capacity,
     int32_t rows,
-    int32_t lw
+    int32_t lw,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos = ctrl[0];
     const int r = blockIdx.x;
     if (r >= rows) return;
     const int tid = threadIdx.x;
@@ -2456,8 +2503,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_dense_q8(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     (void)lw;
     const int r = blockIdx.x;
     const int t = threadIdx.x;
@@ -2578,8 +2631,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_sparse_q8(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     (void)lw;
     const int r = blockIdx.x;
     const int t = threadIdx.x;
@@ -2699,8 +2758,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_dense_tc_q8(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     (void)lw;
     const int r = blockIdx.x;
     const int h0 = blockIdx.y * 16;
@@ -2912,8 +2977,14 @@ __global__ void __launch_bounds__(256) m3tis_mla_attend_sparse_tc_q8(
     int32_t lw,
     float scale,
     int32_t tree_trunk_len,
-    int32_t tree_b_start
+    int32_t tree_b_start,
+    const int32_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        pos = ctrl[0];
+        tree_trunk_len = ctrl[1];
+        tree_b_start = ctrl[2];
+    }
     (void)lw;
     const int r = blockIdx.x;
     const int h0 = blockIdx.y * 16;

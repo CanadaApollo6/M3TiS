@@ -170,4 +170,29 @@ impl Exl3ScaleBank {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect()
     }
+
+    /// Mutable byte slice for one expert's host-resident scale tensor (`idx` in `0..NUM_SCALES`).
+    /// Invalidates any active VRAM mirror for `global_key` so subsequent syncs re-upload fresh bytes.
+    /// Forms the mutable slice strictly over `global_key`'s byte range without aliasing other experts.
+    ///
+    /// # Safety
+    /// Caller must ensure no asynchronous GPU transfer (`sync_slot_async` / `pf_copy_slot_async`)
+    /// or host CPU job (`ram_scale_ptr`) is concurrently reading `global_key`'s pinned scale bytes.
+    pub unsafe fn ram_scale_mut(&mut self, idx: usize, global_key: usize) -> &mut [u8] {
+        let stride = self.strides[idx];
+        let off = global_key
+            .checked_mul(stride)
+            .expect("scale offset overflow");
+        assert!(
+            off.checked_add(stride)
+                .is_some_and(|end| end <= self.ram[idx].len()),
+            "scale index out of bounds: idx={idx}, global_key={global_key}"
+        );
+        for owner in &mut self.slot_owner {
+            if *owner == global_key as i32 {
+                *owner = -1;
+            }
+        }
+        unsafe { std::slice::from_raw_parts_mut(self.ram[idx].as_mut_ptr().add(off), stride) }
+    }
 }

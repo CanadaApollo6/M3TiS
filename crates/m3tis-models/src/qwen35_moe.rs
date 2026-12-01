@@ -4222,7 +4222,7 @@ impl Qwen35MoeModel {
                     .min(max_room.saturating_sub(1))
                     .min(remain_gen.saturating_sub(1));
                 let drafts = if let Some(copied) =
-                    propose_ngram_copy(&st.live_tokens, cur_tok, copy_d)
+                    crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d)
                 {
                     copied
                 } else {
@@ -4414,28 +4414,6 @@ fn xorshift64(state: &mut u64) -> u64 {
     x ^= x << 17;
     *state = x;
     x
-}
-
-/// Exact 6-gram suffix lookup over recent prompt + generated history (`live_tokens` + `cur_tok`).
-/// Returns `Some(drafts)` (up to `want_d` tokens) on an exact match with >= 2 continuation tokens,
-/// avoiding a GPU drafter pass entirely during code edits, quotes, and repetitive spans.
-fn propose_ngram_copy(history: &[i32], cur_tok: i32, want_d: usize) -> Option<Vec<i32>> {
-    const NGRAM: usize = 6;
-    if want_d < 2 || history.len() < NGRAM + 2 {
-        return None;
-    }
-    let tail = &history[history.len() - (NGRAM - 1)..];
-    let end_limit = history.len() - 2; // need at least 2 continuation tokens after match
-    let scan_lo = end_limit.saturating_sub(16_384).max(NGRAM - 1);
-    for j in (scan_lo..end_limit).rev() {
-        if history[j] == cur_tok && &history[j + 1 - NGRAM..j] == tail {
-            let take = want_d.min(history.len() - (j + 1));
-            if take >= 2 {
-                return Some(history[j + 1..j + 1 + take].to_vec());
-            }
-        }
-    }
-    None
 }
 
 fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {

@@ -117,6 +117,7 @@ __device__ void take_best(
 extern "C" {
 
 // Ingest N context rows' K and V into layer's ring buffer at slots (pos0 + r) % WIN.
+// When `ctrl != nullptr`, reads `pos0 = ctrl[0]` for replay inside CUDA Driver Graphs.
 // Launch: grid(N, KVH=8, 1), block(64, 1, 1)
 __global__ void m3tis_df_ctx_kv(
     const __nv_bfloat16* __restrict__ k_in, // [N, KVW]
@@ -126,8 +127,10 @@ __global__ void m3tis_df_ctx_kv(
     __nv_bfloat16* __restrict__ ring_v,     // [WIN, KVW] for this layer
     int64_t pos0,
     float eps,
-    float theta
+    float theta,
+    const int64_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos0 = ctrl[0];
     __shared__ float red[2];
     const int r = blockIdx.x;
     const int kh = blockIdx.y;
@@ -150,6 +153,7 @@ __global__ void m3tis_df_ctx_kv(
 }
 
 // Norm + RoPE block Q[M, 32*128] and K[M, 8*128] in-place (or to out) at positions pos0 + r.
+// When `ctrl != nullptr`, reads `pos0 = ctrl[0]` for replay inside CUDA Driver Graphs.
 // Launch: grid(M, QH + KVH = 40, 1), block(64, 1, 1)
 __global__ void m3tis_df_block_qk_rope(
     const __nv_bfloat16* __restrict__ q_in,
@@ -160,8 +164,10 @@ __global__ void m3tis_df_block_qk_rope(
     float eps,
     float theta,
     __nv_bfloat16* __restrict__ q_out,
-    __nv_bfloat16* __restrict__ k_out
+    __nv_bfloat16* __restrict__ k_out,
+    const int64_t* __restrict__ ctrl
 ) {
+    if (ctrl) pos0 = ctrl[0];
     __shared__ float red[2];
     const int r = blockIdx.x;
     const int h = blockIdx.y;
@@ -218,6 +224,7 @@ __global__ void m3tis_df_conv(
 }
 
 // Chunked GQA sliding-window + bidirectional 8-token block attention (Part 1).
+// When `ctrl != nullptr`, reads `start_pos = ctrl[0]` and `from_pos = ctrl[1]` for CUDA Graphs.
 // Launch: grid(KVH=8, CH=16, 1), block(256, 1, 1) (8 warps = 8 block rows j=0..7)
 __global__ void __launch_bounds__(256) m3tis_df_attn_part(
     const __nv_bfloat16* __restrict__ q,      // [BLOCK, 32, 128]
@@ -230,8 +237,13 @@ __global__ void __launch_bounds__(256) m3tis_df_attn_part(
     float scale,
     float* __restrict__ pm,                   // [BLOCK, 32, CH]
     float* __restrict__ pl,                   // [BLOCK, 32, CH]
-    float* __restrict__ pacc                  // [BLOCK, 32, CH, 128]
+    float* __restrict__ pacc,                 // [BLOCK, 32, CH, 128]
+    const int64_t* __restrict__ ctrl
 ) {
+    if (ctrl) {
+        start_pos = ctrl[0];
+        from_pos = ctrl[1];
+    }
     const int kh = blockIdx.x;
     const int c = blockIdx.y;
     const int j = threadIdx.x >> 5;  // 0..7 block row

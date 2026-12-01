@@ -9,11 +9,13 @@
 //! - Keeps `predecessor_codebook` & `successor_codebook` (`[154880, 256]` BF16) in Host RAM (`0` VRAM).
 //! - Packs drafter linears to Q4 (`gs=64`) on GPU -> only ~650 MiB total VRAM!
 
+use crate::StagingFence;
 use m3tis_cuda::dflash2::DFlash2Kernels;
 use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
-use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
+use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
 use m3tis_format::safetensors::SafetensorsIndex;
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -193,6 +195,18 @@ pub struct DFlash2Drafter {
     h_top_ids: PinnedHostBuf,  // [7, 16] i32
     h_top_vals: PinnedHostBuf, // [7, 16] f32
     h_g: PinnedHostBuf,        // [7, 256] f32
+    // CUDA Driver Graph replay (collapses 17 ingest launches and 85 fixed-shape propose layer launches to 1 call each!)
+    graphs_enabled: bool,
+    h_ingest_ctrl: PinnedHostBuf, // [2] i64: [pos0, 0]
+    d_ingest_ctrl: DeviceBuf,     // [2] i64
+    ingest_ctrl_ev: Event,
+    ingest_ctrl_fence: StagingFence,
+    ingest_graphs: HashMap<(usize, CuDevicePtr), CudaGraphExec>,
+    h_propose_ctrl: PinnedHostBuf, // [2] i64: [pos, from_pos]
+    d_propose_ctrl: DeviceBuf,     // [2] i64
+    propose_ctrl_ev: Event,
+    propose_ctrl_fence: StagingFence,
+    propose_layers_graph: Option<CudaGraphExec>,
     pub vram_bytes: usize,
     pub load_secs: f64,
     pub content_digest: u64,
@@ -378,6 +392,13 @@ impl DFlash2Drafter {
         let h_top_ids = ctx.alloc_pinned(n_draft * DF_TOPK * 4)?;
         let h_top_vals = ctx.alloc_pinned(n_draft * DF_TOPK * 4)?;
         let h_g = ctx.alloc_pinned(n_draft * DF_RANK * 4)?;
+        let graphs_enabled = std::env::var_os("M3TIS_NO_GRAPH").is_none();
+        let h_ingest_ctrl = ctx.alloc_pinned(16)?;
+        let d_ingest_ctrl = ctx.alloc_device(16)?;
+        let ingest_ctrl_ev = ctx.event()?;
+        let h_propose_ctrl = ctx.alloc_pinned(16)?;
+        let d_propose_ctrl = ctx.alloc_device(16)?;
+        let propose_ctrl_ev = ctx.event()?;
 
         let vram_bytes = w_vram
             + ring_k.len()
@@ -406,7 +427,9 @@ impl DFlash2Drafter {
             + pv.len()
             + pi.len()
             + d_top_ids.len()
-            + d_top_vals.len();
+            + d_top_vals.len()
+            + d_ingest_ctrl.len()
+            + d_propose_ctrl.len();
 
         let mut dr = Self {
             kernels,
@@ -450,6 +473,17 @@ impl DFlash2Drafter {
             h_top_ids,
             h_top_vals,
             h_g,
+            graphs_enabled,
+            h_ingest_ctrl,
+            d_ingest_ctrl,
+            ingest_ctrl_ev,
+            ingest_ctrl_fence: StagingFence::Idle,
+            ingest_graphs: HashMap::new(),
+            h_propose_ctrl,
+            d_propose_ctrl,
+            propose_ctrl_ev,
+            propose_ctrl_fence: StagingFence::Idle,
+            propose_layers_graph: None,
             vram_bytes,
             load_secs: t0.elapsed().as_secs_f64(),
             content_digest: st.content_digest(),
@@ -492,7 +526,7 @@ impl DFlash2Drafter {
     /// into all 5 drafter sliding-window KV rings.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest(
-        &self,
+        &mut self,
         stream: &Stream,
         lin: &LinearKernels,
         glm: &GlmOpsKernels,
@@ -509,60 +543,86 @@ impl DFlash2Drafter {
         while off < rows {
             let n = (rows - off).min(self.max_ingest);
             let src = taps_ptr + (off * tap_row_bytes) as u64;
-            self.fc.apply(lin, stream, src, 5 * DF_D, self.c1.ptr(), DF_D, n, false)?;
-            glm.rmsnorm_bf16(stream, self.c1.ptr(), DF_D, self.hnorm.ptr(), self.ctx.ptr(), DF_D, n, DF_D, DF_EPS)?;
-            for (li, lw) in self.layers.iter().enumerate() {
-                lw.k_proj.apply(lin, stream, self.ctx.ptr(), DF_D, self.ck.ptr(), DF_KVW, n, false)?;
-                lw.v_proj.apply(lin, stream, self.ctx.ptr(), DF_D, self.cv.ptr(), DF_KVW, n, false)?;
-                self.kernels.ctx_kv(
-                    stream,
-                    self.ck.ptr(),
-                    self.cv.ptr(),
-                    lw.k_norm.ptr(),
-                    self.ring_k.at(li * layer_ring_bytes),
-                    self.ring_v.at(li * layer_ring_bytes),
-                    (pos0 + off) as i64,
-                    DF_EPS,
-                    DF_THETA,
-                    n,
-                )?;
+            let cur_pos = (pos0 + off) as i64;
+            let gkey = (n, src);
+            let can_graph = self.graphs_enabled
+                && n <= DF_WIN
+                && (self.ingest_graphs.contains_key(&gkey) || self.ingest_graphs.len() < 64);
+            if can_graph {
+                self.ingest_ctrl_fence.wait_idle(&self.ingest_ctrl_ev)?;
+                unsafe {
+                    *(self.h_ingest_ctrl.as_mut_ptr() as *mut i64) = cur_pos;
+                    stream.htod_async(self.d_ingest_ctrl.ptr(), self.h_ingest_ctrl.as_ptr(), 8)?;
+                }
+                self.ingest_ctrl_fence
+                    .record_after_enqueue(stream, &self.ingest_ctrl_ev, Ok(()))?;
+                if !self.ingest_graphs.contains_key(&gkey) {
+                    let ctrl_ptr = self.d_ingest_ctrl.ptr();
+                    stream.begin_capture()?;
+                    let cap_res: m3tis_cuda::Result<()> = (|| {
+                        self.fc.apply(lin, stream, src, 5 * DF_D, self.c1.ptr(), DF_D, n, false)?;
+                        glm.rmsnorm_bf16(stream, self.c1.ptr(), DF_D, self.hnorm.ptr(), self.ctx.ptr(), DF_D, n, DF_D, DF_EPS)?;
+                        for (li, lw) in self.layers.iter().enumerate() {
+                            lw.k_proj.apply(lin, stream, self.ctx.ptr(), DF_D, self.ck.ptr(), DF_KVW, n, false)?;
+                            lw.v_proj.apply(lin, stream, self.ctx.ptr(), DF_D, self.cv.ptr(), DF_KVW, n, false)?;
+                            self.kernels.ctx_kv_ctrl(
+                                stream,
+                                self.ck.ptr(),
+                                self.cv.ptr(),
+                                lw.k_norm.ptr(),
+                                self.ring_k.at(li * layer_ring_bytes),
+                                self.ring_v.at(li * layer_ring_bytes),
+                                cur_pos,
+                                DF_EPS,
+                                DF_THETA,
+                                n,
+                                ctrl_ptr,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = cap_res {
+                        stream.abort_capture();
+                        return Err(e);
+                    }
+                    let exec = stream.end_capture_instantiate()?;
+                    self.ingest_graphs.insert(gkey, exec);
+                }
+                self.ingest_graphs[&gkey].launch(stream)?;
+            } else {
+                self.fc.apply(lin, stream, src, 5 * DF_D, self.c1.ptr(), DF_D, n, false)?;
+                glm.rmsnorm_bf16(stream, self.c1.ptr(), DF_D, self.hnorm.ptr(), self.ctx.ptr(), DF_D, n, DF_D, DF_EPS)?;
+                for (li, lw) in self.layers.iter().enumerate() {
+                    lw.k_proj.apply(lin, stream, self.ctx.ptr(), DF_D, self.ck.ptr(), DF_KVW, n, false)?;
+                    lw.v_proj.apply(lin, stream, self.ctx.ptr(), DF_D, self.cv.ptr(), DF_KVW, n, false)?;
+                    self.kernels.ctx_kv(
+                        stream,
+                        self.ck.ptr(),
+                        self.cv.ptr(),
+                        lw.k_norm.ptr(),
+                        self.ring_k.at(li * layer_ring_bytes),
+                        self.ring_v.at(li * layer_ring_bytes),
+                        cur_pos,
+                        DF_EPS,
+                        DF_THETA,
+                        n,
+                    )?;
+                }
             }
             off += n;
         }
         Ok(())
     }
 
-    /// Propose up to `max_drafts` (`1..=7`) candidate tokens starting after `anchor` at `pos`,
-    /// stopping early if cumulative selector confidence drops below `conf_threshold` (`0.0` = always propose `max_drafts`).
     #[allow(clippy::too_many_arguments)]
-    pub fn propose<F>(
-        &mut self,
+    fn launch_propose_layers(
+        &self,
         stream: &Stream,
         lin: &LinearKernels,
         glm: &GlmOpsKernels,
-        embed_host: &[u8],
-        apply_lm_head: F,
-        anchor: i32,
         pos: usize,
-        max_drafts: usize,
-        conf_threshold: f64,
-    ) -> Result<(Vec<i32>, Vec<f32>), Box<dyn Error>>
-    where
-        F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
-    {
-        let max_d = max_drafts.clamp(1, DF_BLOCK - 1);
-        let row_bytes = DF_D * 2;
-        let emb_dst = self.h_emb.as_mut_slice();
-        for t in 0..DF_BLOCK {
-            let tok = if t == 0 { anchor } else { DF_MASK_TOKEN } as usize;
-            let s_off = tok * row_bytes;
-            let d_off = t * row_bytes;
-            emb_dst[d_off..d_off + row_bytes].copy_from_slice(&embed_host[s_off..s_off + row_bytes]);
-        }
-        unsafe {
-            stream.htod_async(self.x.ptr(), self.h_emb.as_ptr(), DF_BLOCK * row_bytes)?;
-        }
-
+        ctrl_ptr: CuDevicePtr,
+    ) -> m3tis_cuda::Result<()> {
         let layer_ring_bytes = DF_WIN * DF_KVW * 2;
         for (li, lw) in self.layers.iter().enumerate() {
             // 1. Attention wrapped in dynamic 2-tap conv
@@ -572,7 +632,7 @@ impl DFlash2Drafter {
             lw.q_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.q.ptr(), DF_D, DF_BLOCK, false)?;
             lw.k_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.kb.ptr(), DF_KVW, DF_BLOCK, false)?;
             lw.v_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.vb.ptr(), DF_KVW, DF_BLOCK, false)?;
-            self.kernels.block_qk_rope(
+            self.kernels.block_qk_rope_ctrl(
                 stream,
                 self.q.ptr(),
                 self.kb.ptr(),
@@ -584,8 +644,9 @@ impl DFlash2Drafter {
                 self.q.ptr(),
                 self.kb.ptr(),
                 DF_BLOCK,
+                ctrl_ptr,
             )?;
-            self.kernels.attn(
+            self.kernels.attn_ctrl(
                 stream,
                 self.q.ptr(),
                 self.kb.ptr(),
@@ -599,6 +660,7 @@ impl DFlash2Drafter {
                 self.pl.ptr(),
                 self.pacc.ptr(),
                 self.att.ptr(),
+                ctrl_ptr,
             )?;
             lw.o_proj.apply(lin, stream, self.att.ptr(), DF_D, self.a_buf.ptr(), DF_D, DF_BLOCK, false)?;
             self.kernels.conv(
@@ -630,9 +692,22 @@ impl DFlash2Drafter {
                 DF_BLOCK,
             )?;
         }
+        Ok(())
+    }
 
-        // 3. Final norm + shared target lm_head + top-16 + selector hidden projection (only rows 1..=max_d!)
-        let n_draft = max_d;
+    #[allow(clippy::too_many_arguments)]
+    fn launch_propose_head<F>(
+        &self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        glm: &GlmOpsKernels,
+        apply_lm_head: F,
+        n_draft: usize,
+    ) -> m3tis_cuda::Result<()>
+    where
+        F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
+    {
+        // 3. Final norm + shared target lm_head + top-16 + selector hidden projection (only rows 1..=n_draft!)
         glm.rmsnorm_bf16(stream, self.x.ptr(), DF_D, self.norm.ptr(), self.hn.ptr(), DF_D, 1 + n_draft, DF_D, DF_EPS)?;
         let hn_drafts = self.hn.at(DF_D * 2); // rows 1..8
         apply_lm_head(stream, hn_drafts, self.logits.ptr(), n_draft)?;
@@ -658,12 +733,96 @@ impl DFlash2Drafter {
             DF_D,
             true,
         )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_propose_gpu<F>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        glm: &GlmOpsKernels,
+        embed_host: &[u8],
+        apply_lm_head: F,
+        anchor: i32,
+        pos: usize,
+        n_draft: usize,
+    ) -> Result<(), Box<dyn Error>>
+    where
+        F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
+    {
+        self.propose_ctrl_fence.wait_idle(&self.propose_ctrl_ev)?;
+        let row_bytes = DF_D * 2;
+        let emb_dst = self.h_emb.as_mut_slice();
+        for t in 0..DF_BLOCK {
+            let tok = if t == 0 { anchor } else { DF_MASK_TOKEN } as usize;
+            let s_off = tok * row_bytes;
+            let d_off = t * row_bytes;
+            emb_dst[d_off..d_off + row_bytes].copy_from_slice(&embed_host[s_off..s_off + row_bytes]);
+        }
+        unsafe {
+            stream.htod_async(self.x.ptr(), self.h_emb.as_ptr(), DF_BLOCK * row_bytes)?;
+        }
+
+        if self.graphs_enabled {
+            let ctrl_res = unsafe {
+                let p = self.h_propose_ctrl.as_mut_ptr() as *mut i64;
+                *p = pos as i64;
+                *p.add(1) = self.from_pos;
+                stream.htod_async(self.d_propose_ctrl.ptr(), self.h_propose_ctrl.as_ptr(), 16)
+            };
+            self.propose_ctrl_fence
+                .record_after_enqueue(stream, &self.propose_ctrl_ev, ctrl_res)?;
+            if self.propose_layers_graph.is_none() {
+                let ctrl_ptr = self.d_propose_ctrl.ptr();
+                stream.begin_capture()?;
+                if let Err(e) = self.launch_propose_layers(stream, lin, glm, pos, ctrl_ptr) {
+                    stream.abort_capture();
+                    return Err(e.into());
+                }
+                let exec = stream.end_capture_instantiate()?;
+                self.propose_layers_graph = Some(exec);
+            }
+            self.propose_layers_graph.as_ref().unwrap().launch(stream)?;
+        } else {
+            self.propose_ctrl_fence
+                .record_after_enqueue(stream, &self.propose_ctrl_ev, Ok(()))?;
+            self.launch_propose_layers(stream, lin, glm, pos, 0)?;
+        }
+        // Always run final norm + per-call FnOnce lm_head + top16 + hproj outside capture
+        self.launch_propose_head(stream, lin, glm, apply_lm_head, n_draft)?;
+
         unsafe {
             stream.dtoh_async(self.h_top_ids.as_mut_ptr(), self.d_top_ids.ptr(), n_draft * DF_TOPK * 4)?;
             stream.dtoh_async(self.h_top_vals.as_mut_ptr(), self.d_top_vals.ptr(), n_draft * DF_TOPK * 4)?;
             stream.dtoh_async(self.h_g.as_mut_ptr(), self.g_dev.ptr(), n_draft * DF_RANK * 4)?;
         }
         stream.synchronize()?;
+        self.propose_ctrl_fence = StagingFence::Idle;
+        Ok(())
+    }
+
+    /// Propose up to `max_drafts` (`1..=7`) candidate tokens starting after `anchor` at `pos`,
+    /// stopping early if cumulative selector confidence drops below `conf_threshold` (`0.0` = always propose `max_drafts`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose<F>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        glm: &GlmOpsKernels,
+        embed_host: &[u8],
+        apply_lm_head: F,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+    ) -> Result<(Vec<i32>, Vec<f32>), Box<dyn Error>>
+    where
+        F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
+    {
+        let max_d = max_drafts.clamp(1, DF_BLOCK - 1);
+        let n_draft = max_d;
+        self.run_propose_gpu(stream, lin, glm, embed_host, apply_lm_head, anchor, pos, n_draft)?;
 
         // 4. Sequential codebook candidate selector on host (~5 us!)
         let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * DF_TOPK];
@@ -744,116 +903,8 @@ impl DFlash2Drafter {
         F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
     {
         let max_d = max_drafts.clamp(1, DF_BLOCK - 1);
-        let row_bytes = DF_D * 2;
-        let emb_dst = self.h_emb.as_mut_slice();
-        for t in 0..DF_BLOCK {
-            let tok = if t == 0 { anchor } else { DF_MASK_TOKEN } as usize;
-            let s_off = tok * row_bytes;
-            let d_off = t * row_bytes;
-            emb_dst[d_off..d_off + row_bytes].copy_from_slice(&embed_host[s_off..s_off + row_bytes]);
-        }
-        unsafe {
-            stream.htod_async(self.x.ptr(), self.h_emb.as_ptr(), DF_BLOCK * row_bytes)?;
-        }
-
-        let layer_ring_bytes = DF_WIN * DF_KVW * 2;
-        for (li, lw) in self.layers.iter().enumerate() {
-            glm.rmsnorm_bf16(stream, self.x.ptr(), DF_D, lw.in_norm.ptr(), self.y.ptr(), DF_D, DF_BLOCK, DF_D, DF_EPS)?;
-            lw.a_proj.apply(lin, stream, self.y.ptr(), DF_D, self.dyn_w.ptr(), DF_KVW, DF_BLOCK, false)?;
-            self.kernels.conv(stream, self.y.ptr(), self.dyn_w.ptr(), 0, lw.a_base.ptr(), self.y2.ptr(), false, DF_BLOCK)?;
-            lw.q_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.q.ptr(), DF_D, DF_BLOCK, false)?;
-            lw.k_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.kb.ptr(), DF_KVW, DF_BLOCK, false)?;
-            lw.v_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.vb.ptr(), DF_KVW, DF_BLOCK, false)?;
-            self.kernels.block_qk_rope(
-                stream,
-                self.q.ptr(),
-                self.kb.ptr(),
-                lw.q_norm.ptr(),
-                lw.k_norm.ptr(),
-                pos as i64,
-                DF_EPS,
-                DF_THETA,
-                self.q.ptr(),
-                self.kb.ptr(),
-                DF_BLOCK,
-            )?;
-            self.kernels.attn(
-                stream,
-                self.q.ptr(),
-                self.kb.ptr(),
-                self.vb.ptr(),
-                self.ring_k.at(li * layer_ring_bytes),
-                self.ring_v.at(li * layer_ring_bytes),
-                pos as i64,
-                self.from_pos,
-                DF_SCALE,
-                self.pm.ptr(),
-                self.pl.ptr(),
-                self.pacc.ptr(),
-                self.att.ptr(),
-            )?;
-            lw.o_proj.apply(lin, stream, self.att.ptr(), DF_D, self.a_buf.ptr(), DF_D, DF_BLOCK, false)?;
-            self.kernels.conv(
-                stream,
-                self.a_buf.ptr(),
-                self.dyn_w.ptr(),
-                1,
-                lw.a_base.at(2 * DF_D * 2),
-                self.x.ptr(),
-                true,
-                DF_BLOCK,
-            )?;
-
-            glm.rmsnorm_bf16(stream, self.x.ptr(), DF_D, lw.post_norm.ptr(), self.y.ptr(), DF_D, DF_BLOCK, DF_D, DF_EPS)?;
-            lw.m_proj.apply(lin, stream, self.y.ptr(), DF_D, self.dyn_w.ptr(), DF_KVW, DF_BLOCK, false)?;
-            self.kernels.conv(stream, self.y.ptr(), self.dyn_w.ptr(), 0, lw.m_base.ptr(), self.y2.ptr(), false, DF_BLOCK)?;
-            lw.gate_up_proj.apply(lin, stream, self.y2.ptr(), DF_D, self.mlp_gu.ptr(), 2 * DF_FF, DF_BLOCK, false)?;
-            lin.swiglu_split_bf16(stream, self.mlp_gu.ptr(), self.mlp_act.ptr(), DF_BLOCK, DF_FF, 0.0)?;
-            lw.down_proj.apply(lin, stream, self.mlp_act.ptr(), DF_FF, self.a_buf.ptr(), DF_D, DF_BLOCK, false)?;
-            self.kernels.conv(
-                stream,
-                self.a_buf.ptr(),
-                self.dyn_w.ptr(),
-                1,
-                lw.m_base.at(2 * DF_D * 2),
-                self.x.ptr(),
-                true,
-                DF_BLOCK,
-            )?;
-        }
-
         let n_draft = max_d;
-        glm.rmsnorm_bf16(stream, self.x.ptr(), DF_D, self.norm.ptr(), self.hn.ptr(), DF_D, 1 + n_draft, DF_D, DF_EPS)?;
-        let hn_drafts = self.hn.at(DF_D * 2);
-        apply_lm_head(stream, hn_drafts, self.logits.ptr(), n_draft)?;
-        self.kernels.top16_f32(
-            stream,
-            self.logits.ptr(),
-            DF_VOCAB,
-            n_draft,
-            self.pv.ptr(),
-            self.pi.ptr(),
-            self.d_top_ids.ptr(),
-            self.d_top_vals.ptr(),
-        )?;
-        lin.linear_bf16(
-            stream,
-            hn_drafts,
-            DF_D,
-            self.hproj.ptr(),
-            self.g_dev.ptr(),
-            DF_RANK,
-            n_draft,
-            DF_RANK,
-            DF_D,
-            true,
-        )?;
-        unsafe {
-            stream.dtoh_async(self.h_top_ids.as_mut_ptr(), self.d_top_ids.ptr(), n_draft * DF_TOPK * 4)?;
-            stream.dtoh_async(self.h_top_vals.as_mut_ptr(), self.d_top_vals.ptr(), n_draft * DF_TOPK * 4)?;
-            stream.dtoh_async(self.h_g.as_mut_ptr(), self.g_dev.ptr(), n_draft * DF_RANK * 4)?;
-        }
-        stream.synchronize()?;
+        self.run_propose_gpu(stream, lin, glm, embed_host, apply_lm_head, anchor, pos, n_draft)?;
 
         let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * DF_TOPK];
         let vals_slice = &self.h_top_vals.as_f32_mut()[..n_draft * DF_TOPK];
@@ -962,5 +1013,292 @@ impl DFlash2Drafter {
             fork_pos,
             branch_b,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_to_bf16(x: f32) -> u16 {
+        let bits = x.to_bits();
+        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        (round >> 16) as u16
+    }
+
+    fn make_bf16_vec(len: usize, seed: &mut u64, scale: f32, bias: f32) -> Vec<u16> {
+        (0..len)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = (((*seed >> 33) as i32) as f32 / (i32::MAX as f32)) * scale + bias;
+                f32_to_bf16(v)
+            })
+            .collect()
+    }
+
+    fn upload_u16(ctx: &Arc<CudaContext>, stream: &Stream, data: &[u16]) -> DeviceBuf {
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+        let buf = ctx.alloc_device(bytes.len()).unwrap();
+        unsafe { stream.htod_async(buf.ptr(), bytes.as_ptr(), bytes.len()).unwrap() };
+        stream.synchronize().unwrap();
+        buf
+    }
+
+    fn make_q4_linear(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        lin: &LinearKernels,
+        d_stage: &DeviceBuf,
+        n: usize,
+        k: usize,
+        seed: &mut u64,
+        scale: f32,
+    ) -> DfLinear {
+        let w = make_bf16_vec(n * k, seed, scale, 0.0);
+        let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) };
+        unsafe { stream.htod_async(d_stage.ptr(), bytes.as_ptr(), bytes.len()).unwrap() };
+        let q4 = lin.pack_bf16_to_q4(ctx, stream, d_stage.ptr(), n, k).unwrap();
+        stream.synchronize().unwrap();
+        DfLinear::Q4(q4)
+    }
+
+    fn build_synthetic_drafter(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        lin: &LinearKernels,
+        graphs_enabled: bool,
+        max_ingest: usize,
+    ) -> DFlash2Drafter {
+        let mut seed = 0x51a7_d1a2_9933_u64;
+        let kernels = DFlash2Kernels::load(ctx).unwrap();
+        let max_stage = (DF_D * (5 * DF_D)).max(2 * DF_FF * DF_D) * 2;
+        let d_stage = ctx.alloc_device(max_stage).unwrap();
+
+        let fc = make_q4_linear(ctx, stream, lin, &d_stage, DF_D, 5 * DF_D, &mut seed, 0.02);
+        let hnorm = upload_u16(ctx, stream, &make_bf16_vec(DF_D, &mut seed, 0.05, 1.0));
+        let norm = upload_u16(ctx, stream, &make_bf16_vec(DF_D, &mut seed, 0.05, 1.0));
+        let hproj = upload_u16(ctx, stream, &make_bf16_vec(DF_RANK * DF_D, &mut seed, 0.02, 0.0));
+
+        let num_layers = 2usize;
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            layers.push(DfLayer {
+                in_norm: upload_u16(ctx, stream, &make_bf16_vec(DF_D, &mut seed, 0.05, 1.0)),
+                post_norm: upload_u16(ctx, stream, &make_bf16_vec(DF_D, &mut seed, 0.05, 1.0)),
+                q_norm: upload_u16(ctx, stream, &make_bf16_vec(128, &mut seed, 0.05, 1.0)),
+                k_norm: upload_u16(ctx, stream, &make_bf16_vec(128, &mut seed, 0.05, 1.0)),
+                a_base: upload_u16(ctx, stream, &make_bf16_vec(4 * DF_D, &mut seed, 0.05, 0.5)),
+                m_base: upload_u16(ctx, stream, &make_bf16_vec(4 * DF_D, &mut seed, 0.05, 0.5)),
+                a_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_KVW, DF_D, &mut seed, 0.02),
+                m_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_KVW, DF_D, &mut seed, 0.02),
+                q_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_D, DF_D, &mut seed, 0.02),
+                k_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_KVW, DF_D, &mut seed, 0.02),
+                v_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_KVW, DF_D, &mut seed, 0.02),
+                o_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_D, DF_D, &mut seed, 0.02),
+                gate_up_proj: make_q4_linear(ctx, stream, lin, &d_stage, 2 * DF_FF, DF_D, &mut seed, 0.015),
+                down_proj: make_q4_linear(ctx, stream, lin, &d_stage, DF_D, DF_FF, &mut seed, 0.015),
+            });
+        }
+        drop(d_stage);
+
+        let mut pred_book = vec![0u16; DF_VOCAB * DF_RANK];
+        let mut succ_book = vec![0u16; DF_VOCAB * DF_RANK];
+        let active_pred = make_bf16_vec(256 * DF_RANK, &mut seed, 0.08, 0.0);
+        let active_succ = make_bf16_vec(256 * DF_RANK, &mut seed, 0.08, 0.0);
+        pred_book[..active_pred.len()].copy_from_slice(&active_pred);
+        succ_book[..active_succ.len()].copy_from_slice(&active_succ);
+
+        let ring_bytes = num_layers * DF_WIN * DF_KVW * 2;
+        let ring_k = ctx.alloc_device(ring_bytes).unwrap();
+        let ring_v = ctx.alloc_device(ring_bytes).unwrap();
+        let n_draft = DF_BLOCK - 1;
+
+        let mut dr = DFlash2Drafter {
+            kernels,
+            fc,
+            hnorm,
+            norm,
+            hproj,
+            layers,
+            pred_book,
+            succ_book,
+            ring_k,
+            ring_v,
+            from_pos: 0,
+            max_ingest,
+            c1: ctx.alloc_device(max_ingest * DF_D * 2).unwrap(),
+            ctx: ctx.alloc_device(max_ingest * DF_D * 2).unwrap(),
+            ck: ctx.alloc_device(max_ingest * DF_KVW * 2).unwrap(),
+            cv: ctx.alloc_device(max_ingest * DF_KVW * 2).unwrap(),
+            h_emb: ctx.alloc_pinned(DF_BLOCK * DF_D * 2).unwrap(),
+            x: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            y: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            y2: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            dyn_w: ctx.alloc_device(DF_BLOCK * DF_KVW * 2).unwrap(),
+            q: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            kb: ctx.alloc_device(DF_BLOCK * DF_KVW * 2).unwrap(),
+            vb: ctx.alloc_device(DF_BLOCK * DF_KVW * 2).unwrap(),
+            att: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            a_buf: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            mlp_gu: ctx.alloc_device(DF_BLOCK * 2 * DF_FF * 2).unwrap(),
+            mlp_act: ctx.alloc_device(DF_BLOCK * DF_FF * 2).unwrap(),
+            hn: ctx.alloc_device(DF_BLOCK * DF_D * 2).unwrap(),
+            g_dev: ctx.alloc_device(n_draft * DF_RANK * 4).unwrap(),
+            logits: ctx.alloc_device(n_draft * DF_VOCAB * 4).unwrap(),
+            pm: ctx.alloc_device(DF_BLOCK * 32 * 16 * 4).unwrap(),
+            pl: ctx.alloc_device(DF_BLOCK * 32 * 16 * 4).unwrap(),
+            pacc: ctx.alloc_device(DF_BLOCK * 32 * 16 * 128 * 4).unwrap(),
+            pv: ctx.alloc_device(n_draft * 64 * DF_TOPK * 4).unwrap(),
+            pi: ctx.alloc_device(n_draft * 64 * DF_TOPK * 4).unwrap(),
+            d_top_ids: ctx.alloc_device(n_draft * DF_TOPK * 4).unwrap(),
+            d_top_vals: ctx.alloc_device(n_draft * DF_TOPK * 4).unwrap(),
+            h_top_ids: ctx.alloc_pinned(n_draft * DF_TOPK * 4).unwrap(),
+            h_top_vals: ctx.alloc_pinned(n_draft * DF_TOPK * 4).unwrap(),
+            h_g: ctx.alloc_pinned(n_draft * DF_RANK * 4).unwrap(),
+            graphs_enabled,
+            h_ingest_ctrl: ctx.alloc_pinned(16).unwrap(),
+            d_ingest_ctrl: ctx.alloc_device(16).unwrap(),
+            ingest_ctrl_ev: ctx.event().unwrap(),
+            ingest_ctrl_fence: StagingFence::Idle,
+            ingest_graphs: HashMap::new(),
+            h_propose_ctrl: ctx.alloc_pinned(16).unwrap(),
+            d_propose_ctrl: ctx.alloc_device(16).unwrap(),
+            propose_ctrl_ev: ctx.event().unwrap(),
+            propose_ctrl_fence: StagingFence::Idle,
+            propose_layers_graph: None,
+            vram_bytes: 0,
+            load_secs: 0.0,
+            content_digest: 0,
+            pack_mode: 4,
+        };
+        dr.reset(stream).unwrap();
+        stream.synchronize().unwrap();
+        dr
+    }
+
+    #[test]
+    fn gpu_dflash2_production_ingest_propose_tree_graph_matches_eager() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        let glm = GlmOpsKernels::load(&ctx).unwrap();
+
+        let mut eager = build_synthetic_drafter(&ctx, &stream, &lin, false, 16);
+        let mut graph = build_synthetic_drafter(&ctx, &stream, &lin, true, 16);
+
+        // Synthetic tap batches: 12 rows (> DF_BLOCK, exercising prefill-size graph capture) and 5 rows
+        let mut seed = 0x9988_7766_5544_u64;
+        let taps_12 = upload_u16(&ctx, &stream, &make_bf16_vec(12 * 5 * DF_D, &mut seed, 0.25, 0.0));
+        let taps_5 = upload_u16(&ctx, &stream, &make_bf16_vec(5 * 5 * DF_D, &mut seed, 0.25, 0.0));
+        stream.synchronize().unwrap();
+
+        // 1. Consecutive ingests WITHOUT manual sync between them (capture + cache hit on both n=12 and n=5)
+        for dr in [&mut eager, &mut graph] {
+            dr.ingest(&stream, &lin, &glm, taps_12.ptr(), 0, 12).unwrap();
+            dr.ingest(&stream, &lin, &glm, taps_5.ptr(), 12, 5).unwrap();
+            dr.ingest(&stream, &lin, &glm, taps_12.ptr(), 17, 12).unwrap();
+            dr.ingest(&stream, &lin, &glm, taps_5.ptr(), 29, 5).unwrap();
+        }
+        assert_eq!(graph.ingest_graphs.len(), 2, "expected cached ingest graphs for n=12 and n=5");
+
+        let (rk_e, rv_e, _) = eager.snapshot_rings(&stream).unwrap();
+        let (rk_g, rv_g, _) = graph.snapshot_rings(&stream).unwrap();
+        assert_eq!(rk_e, rk_g, "DFlash2 production ingest ring_k mismatch");
+        assert_eq!(rv_e, rv_g, "DFlash2 production ingest ring_v mismatch");
+        assert!(rk_g.iter().any(|&b| b != 0), "ring_k unexpectedly all zero");
+
+        // Synthetic host embeddings covering anchors 0..8 and DF_MASK_TOKEN
+        let row_bytes = DF_D * 2;
+        let mut embed_host = vec![0u8; (DF_MASK_TOKEN as usize + 1) * row_bytes];
+        for tok in [0usize, 1, 2, 3, DF_MASK_TOKEN as usize] {
+            let row = make_bf16_vec(DF_D, &mut seed, 0.4, 0.0);
+            let src = unsafe { std::slice::from_raw_parts(row.as_ptr() as *const u8, row_bytes) };
+            embed_host[tok * row_bytes..(tok + 1) * row_bytes].copy_from_slice(src);
+        }
+
+        // Three distinct active-256-column lm_heads: head1, head2 (proving FnOnce fresh callback works on cache hit!),
+        // and head_tie (symmetric +-v rows guaranteeing a genuine high-EV 2-way tie -> non-empty branch_b!)
+        let head1_w = upload_u16(&ctx, &stream, &make_bf16_vec(256 * DF_D, &mut seed, 0.08, 0.0));
+        let head2_w = upload_u16(&ctx, &stream, &make_bf16_vec(256 * DF_D, &mut seed, 0.08, 0.0));
+        let mut head_tie_h = make_bf16_vec(256 * DF_D, &mut seed, 0.005, 0.0);
+        let dir_v = make_bf16_vec(DF_D, &mut seed, 0.5, 0.0);
+        for j in 0..DF_D {
+            let f = f32::from_bits((dir_v[j] as u32) << 16);
+            head_tie_h[5 * DF_D + j] = f32_to_bf16(f);
+            head_tie_h[7 * DF_D + j] = f32_to_bf16(f);
+            head_tie_h[6 * DF_D + j] = f32_to_bf16(-f);
+            head_tie_h[8 * DF_D + j] = f32_to_bf16(-f);
+        }
+        let head_tie_w = upload_u16(&ctx, &stream, &head_tie_h);
+        stream.synchronize().unwrap();
+
+        let neg_big_bits = (-1.0e9f32).to_bits();
+        let make_head = |w_ptr: CuDevicePtr, tag: String| {
+            let lin_ref = &lin;
+            move |s: &Stream, hn: CuDevicePtr, logits: CuDevicePtr, n_draft: usize| -> m3tis_cuda::Result<()> {
+                // Consume owned `tag` to prove `FnOnce` contract is preserved
+                let _consumed = tag;
+                s.memset_d32_async(logits, neg_big_bits, n_draft * DF_VOCAB)?;
+                lin_ref.linear_bf16(s, hn, DF_D, w_ptr, logits, DF_VOCAB, n_draft, 256, DF_D, true)
+            }
+        };
+
+        // 2a. First propose (captures single propose_layers_graph)
+        let (d1_e, p1_e) = eager
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head1_w.ptr(), "e1".into()), 1, 34, 5, 0.0)
+            .unwrap();
+        let (d1_g, p1_g) = graph
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head1_w.ptr(), "g1".into()), 1, 34, 5, 0.0)
+            .unwrap();
+        assert!(graph.propose_layers_graph.is_some());
+        assert_eq!(d1_e, d1_g, "propose call 1 drafts mismatch");
+        assert_eq!(p1_e, p1_g, "propose call 1 probs mismatch");
+
+        // 2b. Same-size replay with DIFFERENT anchor and advancing pos (cache hit!)
+        let (d2_e, p2_e) = eager
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head1_w.ptr(), "e2".into()), 2, 37, 5, 0.0)
+            .unwrap();
+        let (d2_g, p2_g) = graph
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head1_w.ptr(), "g2".into()), 2, 37, 5, 0.0)
+            .unwrap();
+        assert_eq!(d2_e, d2_g, "propose replay (new anchor/pos) drafts mismatch");
+        assert_eq!(p2_e, p2_g, "propose replay (new anchor/pos) probs mismatch");
+        assert_ne!(d1_g, d2_g, "new anchor/pos produced identical drafts (stale capture?)");
+
+        // 2c. Same-size replay with DIFFERENT FnOnce lm_head callback (proves per-call head is never stale!)
+        let (d3_e, p3_e) = eager
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head2_w.ptr(), "e3".into()), 2, 37, 5, 0.0)
+            .unwrap();
+        let (d3_g, p3_g) = graph
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head2_w.ptr(), "g3".into()), 2, 37, 5, 0.0)
+            .unwrap();
+        assert_eq!(d3_e, d3_g, "propose replay (swapped head) drafts mismatch");
+        assert_eq!(p3_e, p3_g, "propose replay (swapped head) probs mismatch");
+        assert_ne!(d2_g, d3_g, "swapped lm_head produced identical drafts (head captured statically?)");
+
+        // 2d. Replay with changed from_pos and different n_draft (still reuses the single propose_layers_graph!)
+        eager.from_pos = 10;
+        graph.from_pos = 10;
+        let (d4_e, p4_e) = eager
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head1_w.ptr(), "e4".into()), 3, 41, 7, 0.0)
+            .unwrap();
+        let (d4_g, p4_g) = graph
+            .propose(&stream, &lin, &glm, &embed_host, make_head(head1_w.ptr(), "g4".into()), 3, 41, 7, 0.0)
+            .unwrap();
+        assert_eq!(d4_e, d4_g, "propose replay (from_pos=10, n_draft=7) drafts mismatch");
+        assert_eq!(p4_e, p4_g, "propose replay (from_pos=10, n_draft=7) probs mismatch");
+
+        // 3. Production propose_tree replay (verifies non-empty branch_b matches eager bit-for-bit)
+        let t_e = eager
+            .propose_tree(&stream, &lin, &glm, &embed_host, make_head(head_tie_w.ptr(), "te".into()), 1, 42, 5, 0.0, 12)
+            .unwrap();
+        let t_g = graph
+            .propose_tree(&stream, &lin, &glm, &embed_host, make_head(head_tie_w.ptr(), "tg".into()), 1, 42, 5, 0.0, 12)
+            .unwrap();
+        assert!(!t_g.branch_b.is_empty(), "expected synthetic tie head to emit non-empty branch_b");
+        assert_eq!(t_e.primary, t_g.primary, "propose_tree primary mismatch");
+        assert_eq!(t_e.row_cum_probs, t_g.row_cum_probs, "propose_tree row_cum_probs mismatch");
+        assert_eq!(t_e.fork_pos, t_g.fork_pos, "propose_tree fork_pos mismatch");
+        assert_eq!(t_e.branch_b, t_g.branch_b, "propose_tree branch_b mismatch");
     }
 }

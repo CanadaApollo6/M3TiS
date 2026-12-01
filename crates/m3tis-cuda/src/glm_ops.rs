@@ -401,6 +401,42 @@ impl GlmOpsKernels {
         &self,
         stream: &Stream,
         heads: usize,
+        p: CuDevicePtr,
+        p_stride: usize,
+        b_off: usize,
+        a: CuDevicePtr,
+        g: CuDevicePtr,
+        cs: CuDevicePtr,
+        cw: CuDevicePtr,
+        state_in: CuDevicePtr,
+        a_log: CuDevicePtr,
+        dt_bias: CuDevicePtr,
+        norm_w: CuDevicePtr,
+        eps: f32,
+        lower: f32,
+        rows: usize,
+        out: CuDevicePtr,
+        state_out: CuDevicePtr,
+        k_save: CuDevicePtr,
+        v_save: CuDevicePtr,
+        g_save: CuDevicePtr,
+        b_save: CuDevicePtr,
+        p_save: CuDevicePtr,
+        tree_trunk_len: usize,
+        tree_b_start: usize,
+    ) -> Result<()> {
+        self.kda_chain_save_ctrl(
+            stream, heads, p, p_stride, b_off, a, g, cs, cw, state_in, a_log, dt_bias, norm_w,
+            eps, lower, rows, out, state_out, k_save, v_save, g_save, b_save, p_save,
+            tree_trunk_len, tree_b_start, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_chain_save_ctrl(
+        &self,
+        stream: &Stream,
+        heads: usize,
         mut p: CuDevicePtr,
         p_stride: usize,
         b_off: usize,
@@ -424,6 +460,7 @@ impl GlmOpsKernels {
         mut p_save: CuDevicePtr,
         tree_trunk_len: usize,
         tree_b_start: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut h_i = heads as i32;
         let mut ps_i = p_stride as i32;
@@ -431,7 +468,7 @@ impl GlmOpsKernels {
         let mut r_i = rows as i32;
         let mut tt_i = tree_trunk_len as i32;
         let mut tb_i = tree_b_start as i32;
-        let mut args: [*mut c_void; 24] = [
+        let mut args: [*mut c_void; 25] = [
             &mut h_i as *mut _ as *mut c_void,
             &mut p as *mut _ as *mut c_void,
             &mut ps_i as *mut _ as *mut c_void,
@@ -456,6 +493,7 @@ impl GlmOpsKernels {
             &mut p_save as *mut _ as *mut c_void,
             &mut tt_i as *mut _ as *mut c_void,
             &mut tb_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         unsafe {
             self.kda_chain_save
@@ -701,24 +739,40 @@ impl GlmOpsKernels {
     pub fn mla_write_kv(
         &self,
         stream: &Stream,
+        lat: CuDevicePtr,
+        kv_cache: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        rows: usize,
+        lw: usize,
+    ) -> Result<()> {
+        self.mla_write_kv_ctrl(stream, lat, kv_cache, pos, capacity, rows, lw, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_write_kv_ctrl(
+        &self,
+        stream: &Stream,
         mut lat: CuDevicePtr,
         mut kv_cache: CuDevicePtr,
         pos: usize,
         capacity: usize,
         rows: usize,
         lw: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut pos_i = pos as i32;
         let mut cap_i = capacity as i32;
         let mut r_i = rows as i32;
         let mut lw_i = lw as i32;
-        let mut args: [*mut c_void; 6] = [
+        let mut args: [*mut c_void; 7] = [
             &mut lat as *mut _ as *mut c_void,
             &mut kv_cache as *mut _ as *mut c_void,
             &mut pos_i as *mut _ as *mut c_void,
             &mut cap_i as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut lw_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         unsafe {
             self.mla_write_kv.launch(
@@ -735,6 +789,21 @@ impl GlmOpsKernels {
     pub fn mla_write_kv_q8(
         &self,
         stream: &Stream,
+        lat: CuDevicePtr,
+        kv_q8: CuDevicePtr,
+        kv_sc: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        rows: usize,
+        lw: usize,
+    ) -> Result<()> {
+        self.mla_write_kv_q8_ctrl(stream, lat, kv_q8, kv_sc, pos, capacity, rows, lw, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_write_kv_q8_ctrl(
+        &self,
+        stream: &Stream,
         mut lat: CuDevicePtr,
         mut kv_q8: CuDevicePtr,
         mut kv_sc: CuDevicePtr,
@@ -742,12 +811,13 @@ impl GlmOpsKernels {
         capacity: usize,
         rows: usize,
         lw: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut pos_i = pos as i32;
         let mut cap_i = capacity as i32;
         let mut r_i = rows as i32;
         let mut lw_i = lw as i32;
-        let mut args: [*mut c_void; 7] = [
+        let mut args: [*mut c_void; 8] = [
             &mut lat as *mut _ as *mut c_void,
             &mut kv_q8 as *mut _ as *mut c_void,
             &mut kv_sc as *mut _ as *mut c_void,
@@ -755,6 +825,7 @@ impl GlmOpsKernels {
             &mut cap_i as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut lw_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         unsafe {
             self.mla_write_kv_q8
@@ -764,6 +835,29 @@ impl GlmOpsKernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn mla_attend_dense(
+        &self,
+        stream: &Stream,
+        qa: CuDevicePtr,
+        kv_cache: CuDevicePtr,
+        ol: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        window: usize,
+        rows: usize,
+        heads: usize,
+        lw: usize,
+        scale: f32,
+        tree_trunk_len: usize,
+        tree_b_start: usize,
+    ) -> Result<()> {
+        self.mla_attend_dense_ctrl(
+            stream, qa, kv_cache, ol, pos, capacity, window, rows, heads, lw, scale,
+            tree_trunk_len, tree_b_start, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attend_dense_ctrl(
         &self,
         stream: &Stream,
         mut qa: CuDevicePtr,
@@ -778,6 +872,7 @@ impl GlmOpsKernels {
         mut scale: f32,
         tree_trunk_len: usize,
         tree_b_start: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         assert!(lw <= 512, "mla_attend_dense expects lw <= 512 (got {lw})");
         let mut pos_i = pos as i32;
@@ -788,7 +883,7 @@ impl GlmOpsKernels {
         let mut lw_i = lw as i32;
         let mut tt_i = tree_trunk_len as i32;
         let mut tb_i = tree_b_start as i32;
-        let mut args: [*mut c_void; 12] = [
+        let mut args: [*mut c_void; 13] = [
             &mut qa as *mut _ as *mut c_void,
             &mut kv_cache as *mut _ as *mut c_void,
             &mut ol as *mut _ as *mut c_void,
@@ -801,6 +896,7 @@ impl GlmOpsKernels {
             &mut scale as *mut _ as *mut c_void,
             &mut tt_i as *mut _ as *mut c_void,
             &mut tb_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         if lw == 512 && heads % 16 == 0 && rows >= 16 {
             let gy = (heads / 16) as u32;
@@ -826,6 +922,30 @@ impl GlmOpsKernels {
     pub fn mla_attend_dense_q8(
         &self,
         stream: &Stream,
+        qa: CuDevicePtr,
+        kv_q8: CuDevicePtr,
+        kv_sc: CuDevicePtr,
+        ol: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        window: usize,
+        rows: usize,
+        heads: usize,
+        lw: usize,
+        scale: f32,
+        tree_trunk_len: usize,
+        tree_b_start: usize,
+    ) -> Result<()> {
+        self.mla_attend_dense_q8_ctrl(
+            stream, qa, kv_q8, kv_sc, ol, pos, capacity, window, rows, heads, lw, scale,
+            tree_trunk_len, tree_b_start, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attend_dense_q8_ctrl(
+        &self,
+        stream: &Stream,
         mut qa: CuDevicePtr,
         mut kv_q8: CuDevicePtr,
         mut kv_sc: CuDevicePtr,
@@ -839,6 +959,7 @@ impl GlmOpsKernels {
         mut scale: f32,
         tree_trunk_len: usize,
         tree_b_start: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         assert!(lw == 512 && heads % 8 == 0, "mla_attend_dense_q8 expects lw==512, heads%8==0");
         let mut pos_i = pos as i32;
@@ -849,7 +970,7 @@ impl GlmOpsKernels {
         let mut lw_i = lw as i32;
         let mut tt_i = tree_trunk_len as i32;
         let mut tb_i = tree_b_start as i32;
-        let mut args: [*mut c_void; 13] = [
+        let mut args: [*mut c_void; 14] = [
             &mut qa as *mut _ as *mut c_void,
             &mut kv_q8 as *mut _ as *mut c_void,
             &mut kv_sc as *mut _ as *mut c_void,
@@ -863,6 +984,7 @@ impl GlmOpsKernels {
             &mut scale as *mut _ as *mut c_void,
             &mut tt_i as *mut _ as *mut c_void,
             &mut tb_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         if heads % 16 == 0 && rows >= 16 {
             let gy = (heads / 16) as u32;
@@ -919,6 +1041,24 @@ impl GlmOpsKernels {
     pub fn dsa_index_write(
         &self,
         stream: &Stream,
+        k_raw: CuDevicePtr,
+        g_raw: CuDevicePtr,
+        ln_w: CuDevicePtr,
+        ln_b: CuDevicePtr,
+        ik_cache: CuDevicePtr,
+        ig_cache: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        eps: f32,
+        rows: usize,
+    ) -> Result<()> {
+        self.dsa_index_write_ctrl(stream, k_raw, g_raw, ln_w, ln_b, ik_cache, ig_cache, pos, capacity, eps, rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_index_write_ctrl(
+        &self,
+        stream: &Stream,
         mut k_raw: CuDevicePtr,
         mut g_raw: CuDevicePtr,
         mut ln_w: CuDevicePtr,
@@ -929,10 +1069,11 @@ impl GlmOpsKernels {
         capacity: usize,
         mut eps: f32,
         rows: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut pos_i = pos as i32;
         let mut cap_i = capacity as i32;
-        let mut args: [*mut c_void; 9] = [
+        let mut args: [*mut c_void; 10] = [
             &mut k_raw as *mut _ as *mut c_void,
             &mut g_raw as *mut _ as *mut c_void,
             &mut ln_w as *mut _ as *mut c_void,
@@ -942,6 +1083,7 @@ impl GlmOpsKernels {
             &mut pos_i as *mut _ as *mut c_void,
             &mut cap_i as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         unsafe {
             self.dsa_index_write
@@ -953,6 +1095,22 @@ impl GlmOpsKernels {
     pub fn dsa_pool_keys(
         &self,
         stream: &Stream,
+        ik_cache: CuDevicePtr,
+        ig_cache: CuDevicePtr,
+        ape: CuDevicePtr,
+        pk_cache: CuDevicePtr,
+        pos: usize,
+        rows: usize,
+        ik_cap: usize,
+        pk_cap: usize,
+    ) -> Result<()> {
+        self.dsa_pool_keys_ctrl(stream, ik_cache, ig_cache, ape, pk_cache, pos, rows, ik_cap, pk_cap, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_pool_keys_ctrl(
+        &self,
+        stream: &Stream,
         mut ik_cache: CuDevicePtr,
         mut ig_cache: CuDevicePtr,
         mut ape: CuDevicePtr,
@@ -961,12 +1119,13 @@ impl GlmOpsKernels {
         rows: usize,
         ik_cap: usize,
         pk_cap: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut pos_i = pos as i32;
         let mut r_i = rows as i32;
         let mut ik_i = ik_cap as i32;
         let mut pk_i = pk_cap as i32;
-        let mut args: [*mut c_void; 8] = [
+        let mut args: [*mut c_void; 9] = [
             &mut ik_cache as *mut _ as *mut c_void,
             &mut ig_cache as *mut _ as *mut c_void,
             &mut ape as *mut _ as *mut c_void,
@@ -975,6 +1134,7 @@ impl GlmOpsKernels {
             &mut r_i as *mut _ as *mut c_void,
             &mut ik_i as *mut _ as *mut c_void,
             &mut pk_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         let grid_x = (rows / 4 + 2) as u32;
         unsafe {
@@ -985,6 +1145,27 @@ impl GlmOpsKernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn dsa_score_pools(
+        &self,
+        stream: &Stream,
+        qi: CuDevicePtr,
+        w_raw: CuDevicePtr,
+        pk_cache: CuDevicePtr,
+        scores: CuDevicePtr,
+        pos: usize,
+        np_stride: usize,
+        pk_cap: usize,
+        heads: usize,
+        qscale: f32,
+        wscale: f32,
+        rows: usize,
+    ) -> Result<()> {
+        self.dsa_score_pools_ctrl(
+            stream, qi, w_raw, pk_cache, scores, pos, np_stride, pk_cap, heads, qscale, wscale, rows, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_score_pools_ctrl(
         &self,
         stream: &Stream,
         mut qi: CuDevicePtr,
@@ -998,13 +1179,14 @@ impl GlmOpsKernels {
         mut qscale: f32,
         mut wscale: f32,
         rows: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut pos_i = pos as i32;
         let mut np_i = np_stride as i32;
         let mut pk_i = pk_cap as i32;
         let mut h_i = heads as i32;
         let mut r_i = rows as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut args: [*mut c_void; 12] = [
             &mut qi as *mut _ as *mut c_void,
             &mut w_raw as *mut _ as *mut c_void,
             &mut pk_cache as *mut _ as *mut c_void,
@@ -1016,6 +1198,7 @@ impl GlmOpsKernels {
             &mut qscale as *mut _ as *mut c_void,
             &mut wscale as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         if heads == 32 && np_stride >= 32 {
             let grid_x = rows.max(1) as u32;
@@ -1038,6 +1221,27 @@ impl GlmOpsKernels {
     pub fn dsa_select_tokens(
         &self,
         stream: &Stream,
+        scores: CuDevicePtr,
+        tokens: CuDevicePtr,
+        counts: CuDevicePtr,
+        pos: usize,
+        np_stride: usize,
+        topk_pools: usize,
+        width: usize,
+        rows: usize,
+        tree_trunk_len: usize,
+        tree_b_start: usize,
+    ) -> Result<()> {
+        self.dsa_select_tokens_ctrl(
+            stream, scores, tokens, counts, pos, np_stride, topk_pools, width, rows,
+            tree_trunk_len, tree_b_start, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_select_tokens_ctrl(
+        &self,
+        stream: &Stream,
         mut scores: CuDevicePtr,
         mut tokens: CuDevicePtr,
         mut counts: CuDevicePtr,
@@ -1048,6 +1252,7 @@ impl GlmOpsKernels {
         rows: usize,
         tree_trunk_len: usize,
         tree_b_start: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         let mut pos_i = pos as i32;
         let mut np_i = np_stride as i32;
@@ -1055,7 +1260,7 @@ impl GlmOpsKernels {
         let mut w_i = width as i32;
         let mut tt_i = tree_trunk_len as i32;
         let mut tb_i = tree_b_start as i32;
-        let mut args: [*mut c_void; 9] = [
+        let mut args: [*mut c_void; 10] = [
             &mut scores as *mut _ as *mut c_void,
             &mut tokens as *mut _ as *mut c_void,
             &mut counts as *mut _ as *mut c_void,
@@ -1065,6 +1270,7 @@ impl GlmOpsKernels {
             &mut w_i as *mut _ as *mut c_void,
             &mut tt_i as *mut _ as *mut c_void,
             &mut tb_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         unsafe {
             self.dsa_select_tokens
@@ -1074,6 +1280,31 @@ impl GlmOpsKernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn mla_attend_sparse(
+        &self,
+        stream: &Stream,
+        qa: CuDevicePtr,
+        kv_cache: CuDevicePtr,
+        tokens: CuDevicePtr,
+        counts: CuDevicePtr,
+        ol: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        width: usize,
+        rows: usize,
+        heads: usize,
+        lw: usize,
+        scale: f32,
+        tree_trunk_len: usize,
+        tree_b_start: usize,
+    ) -> Result<()> {
+        self.mla_attend_sparse_ctrl(
+            stream, qa, kv_cache, tokens, counts, ol, pos, capacity, width, rows, heads, lw,
+            scale, tree_trunk_len, tree_b_start, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attend_sparse_ctrl(
         &self,
         stream: &Stream,
         mut qa: CuDevicePtr,
@@ -1090,6 +1321,7 @@ impl GlmOpsKernels {
         mut scale: f32,
         tree_trunk_len: usize,
         tree_b_start: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         assert!(lw <= 512, "mla_attend_sparse expects lw <= 512 (got {lw})");
         let mut pos_i = pos as i32;
@@ -1100,7 +1332,7 @@ impl GlmOpsKernels {
         let mut lw_i = lw as i32;
         let mut tt_i = tree_trunk_len as i32;
         let mut tb_i = tree_b_start as i32;
-        let mut args: [*mut c_void; 14] = [
+        let mut args: [*mut c_void; 15] = [
             &mut qa as *mut _ as *mut c_void,
             &mut kv_cache as *mut _ as *mut c_void,
             &mut tokens as *mut _ as *mut c_void,
@@ -1115,6 +1347,7 @@ impl GlmOpsKernels {
             &mut scale as *mut _ as *mut c_void,
             &mut tt_i as *mut _ as *mut c_void,
             &mut tb_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         if lw == 512 && heads % 16 == 0 && rows >= 16 {
             let gy = (heads / 16) as u32;
@@ -1140,6 +1373,32 @@ impl GlmOpsKernels {
     pub fn mla_attend_sparse_q8(
         &self,
         stream: &Stream,
+        qa: CuDevicePtr,
+        kv_q8: CuDevicePtr,
+        kv_sc: CuDevicePtr,
+        tokens: CuDevicePtr,
+        counts: CuDevicePtr,
+        ol: CuDevicePtr,
+        pos: usize,
+        capacity: usize,
+        width: usize,
+        rows: usize,
+        heads: usize,
+        lw: usize,
+        scale: f32,
+        tree_trunk_len: usize,
+        tree_b_start: usize,
+    ) -> Result<()> {
+        self.mla_attend_sparse_q8_ctrl(
+            stream, qa, kv_q8, kv_sc, tokens, counts, ol, pos, capacity, width, rows, heads, lw,
+            scale, tree_trunk_len, tree_b_start, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attend_sparse_q8_ctrl(
+        &self,
+        stream: &Stream,
         mut qa: CuDevicePtr,
         mut kv_q8: CuDevicePtr,
         mut kv_sc: CuDevicePtr,
@@ -1155,6 +1414,7 @@ impl GlmOpsKernels {
         mut scale: f32,
         tree_trunk_len: usize,
         tree_b_start: usize,
+        mut ctrl: CuDevicePtr,
     ) -> Result<()> {
         assert!(lw == 512 && heads % 8 == 0, "mla_attend_sparse_q8 expects lw==512, heads%8==0");
         let mut pos_i = pos as i32;
@@ -1165,7 +1425,7 @@ impl GlmOpsKernels {
         let mut lw_i = lw as i32;
         let mut tt_i = tree_trunk_len as i32;
         let mut tb_i = tree_b_start as i32;
-        let mut args: [*mut c_void; 15] = [
+        let mut args: [*mut c_void; 16] = [
             &mut qa as *mut _ as *mut c_void,
             &mut kv_q8 as *mut _ as *mut c_void,
             &mut kv_sc as *mut _ as *mut c_void,
@@ -1181,6 +1441,7 @@ impl GlmOpsKernels {
             &mut scale as *mut _ as *mut c_void,
             &mut tt_i as *mut _ as *mut c_void,
             &mut tb_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
         ];
         if heads % 16 == 0 && rows >= 16 {
             let gy = (heads / 16) as u32;
@@ -2396,5 +2657,306 @@ mod tests {
             "Compacted Branch B KV not bit-exact!"
         );
         println!("[RTX 3090 2-Branch Speculative Tree] KDA+replay+conv=BIT-EXACT, MLA Branch B cos={cos_mla_b:.8}, KV compact=BIT-EXACT");
+    }
+
+    #[test]
+    fn gpu_glm_graph_replay_matches_eager_dense_sparse_and_tree() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let stream = ctx.stream().expect("stream");
+        let ops = GlmOpsKernels::load(&ctx).expect("load glm_ops.cubin");
+
+        let rows = 8usize;
+        let mla_h = 16usize;
+        let lw = 512usize;
+        let cap = 2560usize;
+        let dsa_h = 32usize;
+        let dsa_d = 128usize;
+        let ik_cap = 32usize;
+        let pk_cap = cap / 4; // 640
+        let topk_pools = 512usize;
+        let width = 4 * topk_pools + 16;
+        let scale = 1.0f32 / 16.0f32;
+        let qscale = (dsa_d as f32).powf(-0.5);
+        let wscale = (dsa_h as f32).powf(-0.5);
+
+        let mut seed = 0x51a7_2026u64;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * 0.4
+        };
+        let to_bf = |v: f32| -> u16 {
+            let b = v.to_bits();
+            let lsb = (b >> 16) & 1;
+            ((b.wrapping_add(0x7fff + lsb)) >> 16) as u16
+        };
+        let mk_bf = |n: usize, next_f: &mut dyn FnMut() -> f32| -> Vec<u16> {
+            (0..n).map(|_| to_bf(next_f())).collect()
+        };
+
+        let qa_h = mk_bf(rows * mla_h * lw, &mut next_f);
+        let lat_h = mk_bf(rows * lw, &mut next_f);
+        let k_raw_h = mk_bf(rows * dsa_d, &mut next_f);
+        let g_raw_h: Vec<f32> = (0..rows * dsa_d).map(|_| next_f()).collect();
+        let ln_w_h = mk_bf(dsa_d, &mut next_f);
+        let ln_b_h = mk_bf(dsa_d, &mut next_f);
+        let ape_h = mk_bf(4 * dsa_d, &mut next_f);
+        let qi_h = mk_bf(rows * dsa_h * dsa_d, &mut next_f);
+        let w_raw_h = mk_bf(rows * dsa_h, &mut next_f);
+
+        // Pre-populate KV + pk history so sparse DSA (>2051) has non-trivial entries
+        let init_kv_q8: Vec<u8> = (0..cap * lw).map(|i| (((i * 31) & 0x7f) as i8 - 64) as u8).collect();
+        let init_kv_sc: Vec<f32> = (0..cap).map(|i| 0.01 + (i % 13) as f32 * 0.002).collect();
+        let init_pk = mk_bf(pk_cap * dsa_d, &mut next_f);
+
+        let upload = |bytes: &[u8]| -> crate::DeviceBuf {
+            let b = ctx.alloc_device(bytes.len()).unwrap();
+            unsafe { stream.htod_async(b.ptr(), bytes.as_ptr(), bytes.len()).unwrap() };
+            b
+        };
+        let as_u8 = |s: &[u16]| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) };
+        let f32_u8 = |s: &[f32]| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
+
+        let d_qa = upload(as_u8(&qa_h));
+        let d_lat = upload(as_u8(&lat_h));
+        let d_k_raw = upload(as_u8(&k_raw_h));
+        let d_g_raw = upload(f32_u8(&g_raw_h));
+        let d_ln_w = upload(as_u8(&ln_w_h));
+        let d_ln_b = upload(as_u8(&ln_b_h));
+        let d_ape = upload(as_u8(&ape_h));
+        let d_qi = upload(as_u8(&qi_h));
+        let d_w_raw = upload(as_u8(&w_raw_h));
+
+        let d_kv_e = upload(&init_kv_q8);
+        let d_sc_e = upload(f32_u8(&init_kv_sc));
+        let d_kv_g = upload(&init_kv_q8);
+        let d_sc_g = upload(f32_u8(&init_kv_sc));
+
+        let d_ik_e = ctx.alloc_device(ik_cap * dsa_d * 2).unwrap();
+        let d_ig_e = ctx.alloc_device(ik_cap * dsa_d * 2).unwrap();
+        let d_pk_e = upload(as_u8(&init_pk));
+        let d_ik_g = ctx.alloc_device(ik_cap * dsa_d * 2).unwrap();
+        let d_ig_g = ctx.alloc_device(ik_cap * dsa_d * 2).unwrap();
+        let d_pk_g = upload(as_u8(&init_pk));
+        stream.memset_d32_async(d_ik_e.ptr(), 0, d_ik_e.len() / 4).unwrap();
+        stream.memset_d32_async(d_ig_e.ptr(), 0, d_ig_e.len() / 4).unwrap();
+        stream.memset_d32_async(d_ik_g.ptr(), 0, d_ik_g.len() / 4).unwrap();
+        stream.memset_d32_async(d_ig_g.ptr(), 0, d_ig_g.len() / 4).unwrap();
+
+        let d_scores_e = ctx.alloc_device(rows * pk_cap * 4).unwrap();
+        let d_tokens_e = ctx.alloc_device(rows * width * 4).unwrap();
+        let d_counts_e = ctx.alloc_device(rows * 4).unwrap();
+        let d_ol_e = ctx.alloc_device(rows * mla_h * lw * 2).unwrap();
+
+        let d_scores_g = ctx.alloc_device(rows * pk_cap * 4).unwrap();
+        let d_tokens_g = ctx.alloc_device(rows * width * 4).unwrap();
+        let d_counts_g = ctx.alloc_device(rows * 4).unwrap();
+        let d_ol_g = ctx.alloc_device(rows * mla_h * lw * 2).unwrap();
+
+        let mut h_ctrl = ctx.alloc_pinned(16).unwrap();
+        let d_ctrl = ctx.alloc_device(16).unwrap();
+        stream.synchronize().unwrap();
+
+        // Capture dense Q8 graph (for pos + rows <= 2051)
+        stream.begin_capture().unwrap();
+        ops.mla_write_kv_q8_ctrl(&stream, d_lat.ptr(), d_kv_g.ptr(), d_sc_g.ptr(), 0, cap, rows, lw, d_ctrl.ptr()).unwrap();
+        ops.dsa_index_write_ctrl(&stream, d_k_raw.ptr(), d_g_raw.ptr(), d_ln_w.ptr(), d_ln_b.ptr(), d_ik_g.ptr(), d_ig_g.ptr(), 0, ik_cap, 1e-6, rows, d_ctrl.ptr()).unwrap();
+        ops.dsa_pool_keys_ctrl(&stream, d_ik_g.ptr(), d_ig_g.ptr(), d_ape.ptr(), d_pk_g.ptr(), 0, rows, ik_cap, pk_cap, d_ctrl.ptr()).unwrap();
+        ops.mla_attend_dense_q8_ctrl(&stream, d_qa.ptr(), d_kv_g.ptr(), d_sc_g.ptr(), d_ol_g.ptr(), 0, cap, cap, rows, mla_h, lw, scale, 0, 0, d_ctrl.ptr()).unwrap();
+        let dense_graph = stream.end_capture_instantiate().unwrap();
+
+        // Capture sparse DSA + Q8 graph with bucketed np_stride = pk_cap (640)
+        let np_bucket = pk_cap;
+        stream.begin_capture().unwrap();
+        ops.mla_write_kv_q8_ctrl(&stream, d_lat.ptr(), d_kv_g.ptr(), d_sc_g.ptr(), 0, cap, rows, lw, d_ctrl.ptr()).unwrap();
+        ops.dsa_index_write_ctrl(&stream, d_k_raw.ptr(), d_g_raw.ptr(), d_ln_w.ptr(), d_ln_b.ptr(), d_ik_g.ptr(), d_ig_g.ptr(), 0, ik_cap, 1e-6, rows, d_ctrl.ptr()).unwrap();
+        ops.dsa_pool_keys_ctrl(&stream, d_ik_g.ptr(), d_ig_g.ptr(), d_ape.ptr(), d_pk_g.ptr(), 0, rows, ik_cap, pk_cap, d_ctrl.ptr()).unwrap();
+        ops.dsa_score_pools_ctrl(&stream, d_qi.ptr(), d_w_raw.ptr(), d_pk_g.ptr(), d_scores_g.ptr(), 0, np_bucket, pk_cap, dsa_h, qscale, wscale, rows, d_ctrl.ptr()).unwrap();
+        ops.dsa_select_tokens_ctrl(&stream, d_scores_g.ptr(), d_tokens_g.ptr(), d_counts_g.ptr(), 0, np_bucket, topk_pools, width, rows, 0, 0, d_ctrl.ptr()).unwrap();
+        ops.mla_attend_sparse_q8_ctrl(&stream, d_qa.ptr(), d_kv_g.ptr(), d_sc_g.ptr(), d_tokens_g.ptr(), d_counts_g.ptr(), d_ol_g.ptr(), 0, cap, width, rows, mla_h, lw, scale, 0, 0, d_ctrl.ptr()).unwrap();
+        let sparse_graph = stream.end_capture_instantiate().unwrap();
+
+        let mut out_e = vec![0u16; rows * mla_h * lw];
+        let mut out_g = vec![0u16; rows * mla_h * lw];
+
+        // 1. Replay dense graph at linear and 2-branch tree positions
+        for &(pos, tt, tb) in &[(12usize, 0usize, 0usize), (64, 3, 6), (2040, 2, 5)] {
+            ops.mla_write_kv_q8(&stream, d_lat.ptr(), d_kv_e.ptr(), d_sc_e.ptr(), pos, cap, rows, lw).unwrap();
+            ops.dsa_index_write(&stream, d_k_raw.ptr(), d_g_raw.ptr(), d_ln_w.ptr(), d_ln_b.ptr(), d_ik_e.ptr(), d_ig_e.ptr(), pos, ik_cap, 1e-6, rows).unwrap();
+            ops.dsa_pool_keys(&stream, d_ik_e.ptr(), d_ig_e.ptr(), d_ape.ptr(), d_pk_e.ptr(), pos, rows, ik_cap, pk_cap).unwrap();
+            ops.mla_attend_dense_q8(&stream, d_qa.ptr(), d_kv_e.ptr(), d_sc_e.ptr(), d_ol_e.ptr(), pos, cap, cap, rows, mla_h, lw, scale, tt, tb).unwrap();
+
+            unsafe {
+                let p = h_ctrl.as_i32_mut();
+                p[0] = pos as i32;
+                p[1] = tt as i32;
+                p[2] = tb as i32;
+                p[3] = 0;
+                stream.htod_async(d_ctrl.ptr(), h_ctrl.as_ptr(), 16).unwrap();
+            }
+            dense_graph.launch(&stream).unwrap();
+
+            unsafe {
+                stream.dtoh_async(out_e.as_mut_ptr() as *mut u8, d_ol_e.ptr(), out_e.len() * 2).unwrap();
+                stream.dtoh_async(out_g.as_mut_ptr() as *mut u8, d_ol_g.ptr(), out_g.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(out_e, out_g, "GLM dense graph replay diverged at pos={pos} tt={tt} tb={tb}");
+        }
+
+        // 2. Replay sparse DSA graph across advancing positions > 2051 (both linear and 2-branch tree)
+        for &(pos, tt, tb) in &[(2056usize, 0usize, 0usize), (2180, 3, 6), (2420, 0, 0)] {
+            let np_vis = ((pos + rows) / 4).min(pk_cap).max(topk_pools + 1);
+            ops.mla_write_kv_q8(&stream, d_lat.ptr(), d_kv_e.ptr(), d_sc_e.ptr(), pos, cap, rows, lw).unwrap();
+            ops.dsa_index_write(&stream, d_k_raw.ptr(), d_g_raw.ptr(), d_ln_w.ptr(), d_ln_b.ptr(), d_ik_e.ptr(), d_ig_e.ptr(), pos, ik_cap, 1e-6, rows).unwrap();
+            ops.dsa_pool_keys(&stream, d_ik_e.ptr(), d_ig_e.ptr(), d_ape.ptr(), d_pk_e.ptr(), pos, rows, ik_cap, pk_cap).unwrap();
+            ops.dsa_score_pools(&stream, d_qi.ptr(), d_w_raw.ptr(), d_pk_e.ptr(), d_scores_e.ptr(), pos, np_vis, pk_cap, dsa_h, qscale, wscale, rows).unwrap();
+            ops.dsa_select_tokens(&stream, d_scores_e.ptr(), d_tokens_e.ptr(), d_counts_e.ptr(), pos, np_vis, topk_pools, width, rows, tt, tb).unwrap();
+            ops.mla_attend_sparse_q8(&stream, d_qa.ptr(), d_kv_e.ptr(), d_sc_e.ptr(), d_tokens_e.ptr(), d_counts_e.ptr(), d_ol_e.ptr(), pos, cap, width, rows, mla_h, lw, scale, tt, tb).unwrap();
+
+            unsafe {
+                let p = h_ctrl.as_i32_mut();
+                p[0] = pos as i32;
+                p[1] = tt as i32;
+                p[2] = tb as i32;
+                p[3] = 0;
+                stream.htod_async(d_ctrl.ptr(), h_ctrl.as_ptr(), 16).unwrap();
+            }
+            sparse_graph.launch(&stream).unwrap();
+
+            unsafe {
+                stream.dtoh_async(out_e.as_mut_ptr() as *mut u8, d_ol_e.ptr(), out_e.len() * 2).unwrap();
+                stream.dtoh_async(out_g.as_mut_ptr() as *mut u8, d_ol_g.ptr(), out_g.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(out_e, out_g, "GLM sparse DSA graph replay diverged at pos={pos} tt={tt} tb={tb}");
+        }
+
+        // 3. KDA chain_save_ctrl graph replay across linear and 2-branch tree geometries via ctrl
+        let kda_heads = 2usize;
+        let dk = 128usize;
+        let kda_c = 3 * kda_heads * dk;
+        let p_stride = kda_c + 2 * dk + kda_heads;
+        let b_off = kda_c + 2 * dk;
+        let p_h = mk_bf(rows * p_stride, &mut next_f);
+        let a_h = mk_bf(rows * kda_heads * dk, &mut next_f);
+        let g_h = mk_bf(rows * kda_heads * dk, &mut next_f);
+        let cs_h = mk_bf(3 * kda_c, &mut next_f);
+        let cw_h: Vec<f32> = (0..kda_c * 4).map(|_| next_f() * 0.2).collect();
+        let st_in_h: Vec<f32> = (0..kda_heads * dk * dk).map(|_| next_f() * 0.05).collect();
+        let a_log_h: Vec<f32> = (0..kda_heads).map(|i| -1.0 - i as f32 * 0.25).collect();
+        let dt_bias_h: Vec<f32> = (0..kda_heads * dk).map(|_| next_f() * 0.1).collect();
+        let nw_h = mk_bf(dk, &mut next_f);
+
+        let d_p = upload(as_u8(&p_h));
+        let d_a = upload(as_u8(&a_h));
+        let d_g = upload(as_u8(&g_h));
+        let d_cs = upload(as_u8(&cs_h));
+        let d_cw = upload(f32_u8(&cw_h));
+        let d_st_in = upload(f32_u8(&st_in_h));
+        let d_a_log = upload(f32_u8(&a_log_h));
+        let d_dt_bias = upload(f32_u8(&dt_bias_h));
+        let d_nw = upload(as_u8(&nw_h));
+
+        let d_kda_out_e = ctx.alloc_device(rows * kda_heads * dk * 2).unwrap();
+        let d_st_out_e = ctx.alloc_device(kda_heads * dk * dk * 4).unwrap();
+        let d_ks_e = ctx.alloc_device(rows * kda_heads * dk * 4).unwrap();
+        let d_vs_e = ctx.alloc_device(rows * kda_heads * dk * 2).unwrap();
+        let d_gs_e = ctx.alloc_device(rows * kda_heads * dk * 4).unwrap();
+        let d_bs_e = ctx.alloc_device(rows * kda_heads * 4).unwrap();
+        let d_ps_e = ctx.alloc_device(rows * kda_c * 2).unwrap();
+
+        let d_kda_out_g = ctx.alloc_device(rows * kda_heads * dk * 2).unwrap();
+        let d_st_out_g = ctx.alloc_device(kda_heads * dk * dk * 4).unwrap();
+        let d_ks_g = ctx.alloc_device(rows * kda_heads * dk * 4).unwrap();
+        let d_vs_g = ctx.alloc_device(rows * kda_heads * dk * 2).unwrap();
+        let d_gs_g = ctx.alloc_device(rows * kda_heads * dk * 4).unwrap();
+        let d_bs_g = ctx.alloc_device(rows * kda_heads * 4).unwrap();
+        let d_ps_g = ctx.alloc_device(rows * kda_c * 2).unwrap();
+        stream.synchronize().unwrap();
+
+        stream.begin_capture().unwrap();
+        ops.kda_chain_save_ctrl(
+            &stream,
+            kda_heads,
+            d_p.ptr(),
+            p_stride,
+            b_off,
+            d_a.ptr(),
+            d_g.ptr(),
+            d_cs.ptr(),
+            d_cw.ptr(),
+            d_st_in.ptr(),
+            d_a_log.ptr(),
+            d_dt_bias.ptr(),
+            d_nw.ptr(),
+            1e-5,
+            -5.0,
+            rows,
+            d_kda_out_g.ptr(),
+            d_st_out_g.ptr(),
+            d_ks_g.ptr(),
+            d_vs_g.ptr(),
+            d_gs_g.ptr(),
+            d_bs_g.ptr(),
+            d_ps_g.ptr(),
+            0,
+            0,
+            d_ctrl.ptr(),
+        )
+        .unwrap();
+        let kda_graph = stream.end_capture_instantiate().unwrap();
+
+        let mut kda_out_e = vec![0u16; rows * kda_heads * dk];
+        let mut kda_out_g = vec![0u16; rows * kda_heads * dk];
+        let mut st_out_e = vec![0u32; kda_heads * dk * dk];
+        let mut st_out_g = vec![0u32; kda_heads * dk * dk];
+        for &(tt, tb) in &[(0usize, 0usize), (3, 6), (2, 5)] {
+            ops.kda_chain_save(
+                &stream,
+                kda_heads,
+                d_p.ptr(),
+                p_stride,
+                b_off,
+                d_a.ptr(),
+                d_g.ptr(),
+                d_cs.ptr(),
+                d_cw.ptr(),
+                d_st_in.ptr(),
+                d_a_log.ptr(),
+                d_dt_bias.ptr(),
+                d_nw.ptr(),
+                1e-5,
+                -5.0,
+                rows,
+                d_kda_out_e.ptr(),
+                d_st_out_e.ptr(),
+                d_ks_e.ptr(),
+                d_vs_e.ptr(),
+                d_gs_e.ptr(),
+                d_bs_e.ptr(),
+                d_ps_e.ptr(),
+                tt,
+                tb,
+            )
+            .unwrap();
+            unsafe {
+                let p = h_ctrl.as_i32_mut();
+                p[0] = 0;
+                p[1] = tt as i32;
+                p[2] = tb as i32;
+                p[3] = 0;
+                stream.htod_async(d_ctrl.ptr(), h_ctrl.as_ptr(), 16).unwrap();
+            }
+            kda_graph.launch(&stream).unwrap();
+            unsafe {
+                stream.dtoh_async(kda_out_e.as_mut_ptr() as *mut u8, d_kda_out_e.ptr(), kda_out_e.len() * 2).unwrap();
+                stream.dtoh_async(kda_out_g.as_mut_ptr() as *mut u8, d_kda_out_g.ptr(), kda_out_g.len() * 2).unwrap();
+                stream.dtoh_async(st_out_e.as_mut_ptr() as *mut u8, d_st_out_e.ptr(), st_out_e.len() * 4).unwrap();
+                stream.dtoh_async(st_out_g.as_mut_ptr() as *mut u8, d_st_out_g.ptr(), st_out_g.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(kda_out_e, kda_out_g, "KDA graph output diverged for tt={tt} tb={tb}");
+            assert_eq!(st_out_e, st_out_g, "KDA graph state diverged for tt={tt} tb={tb}");
+        }
     }
 }
