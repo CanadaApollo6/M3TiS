@@ -9,9 +9,9 @@
 
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
-    format_glm53_messages, format_inkling2_messages, format_qwen35_messages, parse_openai_tools,
-    parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall,
-    RichChatMessage, StreamDelta, ToolCallMsg,
+    format_glm53_messages, format_inkling2_messages, format_qwen35_messages,
+    format_qwen38_messages, parse_openai_tools, parse_tool_call_args_kv, Glm53StreamParser,
+    Inkling2StreamParser, ParsedToolCall, RichChatMessage, StreamDelta, ToolCallMsg,
 };
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
@@ -875,6 +875,9 @@ fn handle_chat_completions(
             format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
         }
         ChatTemplateKind::ChatMl => format_qwen35_messages(&messages, &tools, enable_thinking),
+        ChatTemplateKind::ChatMlQwen38 => {
+            format_qwen38_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
+        }
         ChatTemplateKind::Inkling2 => {
             format_inkling2_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
         }

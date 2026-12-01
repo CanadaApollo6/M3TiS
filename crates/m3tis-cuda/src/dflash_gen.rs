@@ -762,4 +762,56 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gpu_dflash2_qwen38_27b_conv_dim5120_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let k = DFlashGenKernels::load(&ctx).expect("load dflash_gen.cubin");
+        let mut seed = 0xD7A5_5120_27B0_0001u64;
+
+        // Exact Qwen3.8-27B-DFlash2 2-tap grouped conv dims: D=5120, group_size=16 -> 320 groups, block_size=8
+        let (rows, dim, gs, bs) = (8usize, 5120usize, 16usize, 8usize);
+        let groups = dim / gs;
+        let z_bf: Vec<u16> = (0..rows * dim).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.5)).collect();
+        let dyn_bf: Vec<u16> = (0..rows * 4 * groups).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.2)).collect();
+        let base_bf: Vec<u16> = (0..2 * dim).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.2)).collect();
+        let init_bf: Vec<u16> = (0..rows * dim).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.3)).collect();
+        let d_z = ctx.alloc_device(z_bf.len() * 2).unwrap();
+        let d_dyn = ctx.alloc_device(dyn_bf.len() * 2).unwrap();
+        let d_base = ctx.alloc_device(base_bf.len() * 2).unwrap();
+        let d_out = ctx.alloc_device(rows * dim * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_z.ptr(), z_bf.as_ptr() as *const u8, z_bf.len() * 2).unwrap();
+            stream.htod_async(d_dyn.ptr(), dyn_bf.as_ptr() as *const u8, dyn_bf.len() * 2).unwrap();
+            stream.htod_async(d_base.ptr(), base_bf.as_ptr() as *const u8, base_bf.len() * 2).unwrap();
+            stream.htod_async(d_out.ptr(), init_bf.as_ptr() as *const u8, init_bf.len() * 2).unwrap();
+        }
+        k.conv(&stream, d_z.ptr(), d_dyn.ptr(), 0, d_base.ptr(), d_out.ptr(), rows, dim, gs, bs, true)
+            .unwrap();
+        let mut got_bf = vec![0u16; rows * dim];
+        unsafe {
+            stream.dtoh_async(got_bf.as_mut_ptr() as *mut u8, d_out.ptr(), got_bf.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let mut ref_f = vec![0.0f32; rows * dim];
+        for r in 0..rows {
+            let t = r % bs;
+            for c in 0..dim {
+                let g = c / gs;
+                let dr_off = r * 4 * groups;
+                let mut y = (bf16_to_f32(base_bf[c]) + bf16_to_f32(dyn_bf[dr_off + g]))
+                    * bf16_to_f32(z_bf[r * dim + c]);
+                if t > 0 {
+                    y += (bf16_to_f32(base_bf[dim + c]) + bf16_to_f32(dyn_bf[dr_off + groups + g]))
+                        * bf16_to_f32(z_bf[(r - 1) * dim + c]);
+                }
+                ref_f[r * dim + c] = bf16_to_f32(init_bf[r * dim + c]) + y;
+            }
+        }
+        let got_f: Vec<f32> = got_bf.iter().map(|&u| bf16_to_f32(u)).collect();
+        let cs = cos_sim(&got_f, &ref_f);
+        assert!(cs > 0.9999, "Qwen3.8-27B DFlash2 conv D=5120 cos_sim={cs}");
+    }
 }

@@ -19,7 +19,9 @@ use m3tis_cache::{EvictionPolicy, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
-use m3tis_format::chat::{format_inkling2_messages, format_qwen35_messages, RichChatMessage};
+use m3tis_format::chat::{
+    format_inkling2_messages, format_qwen35_messages, format_qwen38_messages, RichChatMessage,
+};
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
@@ -89,9 +91,9 @@ fn print_usage() {
     );
     eprintln!("Usage:");
     eprintln!("  m3tis models");
-    eprintln!("  m3tis pull <model|owner/repo> [--no-drafter] [--force]");
+    eprintln!("  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force]");
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [...]");
-    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--ram-gib 28] [--thinking | --no-thinking]");
@@ -945,6 +947,18 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 &[],
                 thinking,
             ),
+            ChatTemplateKind::ChatMlQwen38 => format_qwen38_messages(
+                &[RichChatMessage {
+                    role: "user".to_string(),
+                    content: prompt_text.clone(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                &[],
+                thinking,
+                None,
+            ),
             ChatTemplateKind::Inkling2 => format_inkling2_messages(
                 &[RichChatMessage {
                     role: "user".to_string(),
@@ -1046,7 +1060,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let ctx = CudaContext::new(0)?;
     let (free0, tot0) = ctx.mem_info()?;
     println!(
-        "[m3tis forward-check] GPU={} | start VRAM {:.2}/{:.2} GiB free | dense={} q4_head={} drafter={}{} adapt={} cpu_hyb={}/{} prewarm={}/{} ram={:.1}G spec={} la={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} tail_row={}",
+        "[m3tis forward-check] GPU={} | start VRAM {:.2}/{:.2} GiB free | dense={} q4_head={} drafter={}{} lora={} adapt={} cpu_hyb={}/{} prewarm={}/{} ram={:.1}G spec={} la={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} tail_row={}",
         ctx.name,
         free0 as f64 / (1u64 << 30) as f64,
         tot0 as f64 / (1u64 << 30) as f64,
@@ -1054,6 +1068,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         load_opts.pack_head_q4,
         load_opts.drafter_dir.is_some(),
         if load_opts.pack_drafter_q3 { "(q3)" } else { "" },
+        load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
         fwd_opts.cpu_hybrid_max,
         fwd_opts.cpu_hybrid_always,
@@ -1403,14 +1418,28 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     })
 }
 
+fn parse_optional_revision(args: &[String]) -> Result<Option<&str>, Box<dyn std::error::Error>> {
+    let Some(pos) = args.iter().position(|a| a == "--revision") else {
+        return Ok(None);
+    };
+    let val = args
+        .get(pos + 1)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or("--revision requires a non-empty branch, tag, or commit name")?;
+    Ok(Some(val))
+}
+
 fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let target = args
         .first()
-        .ok_or("usage: m3tis pull <model|owner/repo> [--no-drafter] [--no-lora] [--force]")?;
+        .ok_or("usage: m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force]")?;
+    let revision = parse_optional_revision(args)?;
     let include_drafter = !has_flag(args, "--no-drafter");
     let include_lora = !has_flag(args, "--no-lora");
     let force = has_flag(args, "--force");
-    let res = registry::pull_target(target, include_drafter, include_lora, force)?;
+    let res = registry::pull_target(target, revision, include_drafter, include_lora, force)?;
     println!("[m3tis pull] ready: {}", res.model_dir.display());
     if let Some(dr) = res.drafter_dir {
         println!("[m3tis pull] drafter: {}", dr.display());
@@ -1420,6 +1449,10 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(cat) = res.catalog {
         println!("[m3tis pull] next: m3tis serve {}", cat.id);
+    } else if res.model_dir.join("adapter_config.json").is_file() {
+        println!("[m3tis pull] use with: --lora {}", res.model_dir.display());
+    } else {
+        println!("[m3tis pull] next: m3tis serve {}", res.model_dir.display());
     }
     Ok(())
 }
@@ -1630,6 +1663,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         max_drafts
     } else if engine.arch() == ModelArch::Inkling2Loop {
         5
+    } else if engine.arch() == ModelArch::Qwen35Dense {
+        7
     } else if engine.arch() == ModelArch::Qwen35Moe {
         if ls.prewarm_ram_loaded == 0 { 5 } else { 7 }
     } else {
@@ -1637,6 +1672,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let eff_draft_conf = if has_flag(args, "--draft-conf") {
         draft_conf
+    } else if engine.arch() == ModelArch::Qwen35Dense {
+        0.0
     } else if engine.arch() == ModelArch::Qwen35Moe {
         if fwd_opts.residency_bias > 0.0 {
             draft_conf

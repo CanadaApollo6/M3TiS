@@ -1,16 +1,16 @@
-//! Clean-room runtime-parameterized DFlash v1 (`35B`, `397B`) and DFlash2 (`122B`) speculative drafter
+//! Clean-room runtime-parameterized DFlash v1 (`35B`, `397B`) and DFlash2 (`27B`, `122B`) speculative drafter
 //! (algorithm after z-lab/dflash, MIT).
 //!
 //! Dynamically parameterized from `config.json`:
-//! - Arbitrary `hidden_size` (`2048`/`3072`/`4096`), `intermediate_size`, `num_hidden_layers` (`6`)
-//! - Supports `Q_DIM != D` (e.g. `QH=32, HD=128 -> Q_DIM=4096` with `D=2048` on 35B or `D=3072` on 122B!)
+//! - Arbitrary `hidden_size` (`2048`/`3072`/`4096`/`5120`), `intermediate_size`, `num_hidden_layers` (`5`/`6`)
+//! - Supports `Q_DIM != D` (e.g. `QH=32, HD=128 -> Q_DIM=4096` with `D=2048`/`3072`/`5120`!)
 //! - Per-layer `sliding_attention` (`win=4096` or `2048`) and `full_attention` KV rings
-//! - Auto-detects DFlash2 dynamic 2-tap grouped convs + host-RAM bigram candidate selector (`122B-DFlash2`)
+//! - Auto-detects DFlash2 dynamic 2-tap grouped convs + host-RAM bigram candidate selector (`27B-DFlash2`, `122B-DFlash2`)
 //! - Auto-loads optional `mask_embedding.safetensors` for exact mask-token embeddings
 //! - Shares target's `embed_tokens` and `lm_head` (zero duplicate embedding/head VRAM!)
 
 use m3tis_cuda::dflash_gen::DFlashGenKernels;
-use m3tis_cuda::linear::{LinearKernels, Q4Weight};
+use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
@@ -160,6 +160,7 @@ impl DFlashGenConfig {
 
 enum DfLinear {
     Q4(Q4Weight),
+    Q3(Q3Weight),
     Bf16 { buf: DeviceBuf, n: usize, k: usize },
 }
 
@@ -167,6 +168,7 @@ impl DfLinear {
     fn vram_bytes(&self) -> usize {
         match self {
             DfLinear::Q4(q) => q.vram_bytes(),
+            DfLinear::Q3(q) => q.vram_bytes(),
             DfLinear::Bf16 { buf, .. } => buf.len(),
         }
     }
@@ -186,6 +188,9 @@ impl DfLinear {
         match self {
             DfLinear::Q4(q) => {
                 lin.linear_q4(stream, x_ptr, x_stride, q, out_ptr, out_stride, rows, out_f32)
+            }
+            DfLinear::Q3(q) => {
+                lin.linear_q3(stream, x_ptr, x_stride, q, out_ptr, out_stride, rows, out_f32)
             }
             DfLinear::Bf16 { buf, n, k } => lin.linear_bf16(
                 stream,
@@ -218,6 +223,9 @@ impl DfLinear {
     ) -> m3tis_cuda::Result<()> {
         match self {
             DfLinear::Q4(q) => lin.linear_q4_row_slice(
+                stream, x_ptr, x_stride, q, row_off, n_slice, out_ptr, out_stride, rows, out_f32,
+            ),
+            DfLinear::Q3(q) => lin.linear_q3_row_slice(
                 stream, x_ptr, x_stride, q, row_off, n_slice, out_ptr, out_stride, rows, out_f32,
             ),
             DfLinear::Bf16 { buf, k, .. } => lin.linear_bf16(
@@ -366,6 +374,7 @@ fn load_linear(
     st: &SafetensorsIndex,
     name: &str,
     pack_q4: bool,
+    pack_q3: bool,
 ) -> Result<DfLinear, Box<dyn Error>> {
     let loc = st.get(name)?;
     let n = loc.shape[0];
@@ -376,7 +385,11 @@ fn load_linear(
     unsafe {
         stream.htod_async(d_bf16.ptr(), bf16.as_ptr() as *const u8, bf16.len() * 2)?;
     }
-    if pack_q4 && k % 64 == 0 {
+    if pack_q3 && k % 64 == 0 {
+        let q3 = lin.pack_bf16_to_q3(ctx, stream, d_bf16.ptr(), n, k)?;
+        stream.synchronize()?;
+        Ok(DfLinear::Q3(q3))
+    } else if pack_q4 && k % 64 == 0 {
         let q4 = lin.pack_bf16_to_q4(ctx, stream, d_bf16.ptr(), n, k)?;
         stream.synchronize()?;
         Ok(DfLinear::Q4(q4))
@@ -393,6 +406,7 @@ fn load_fused_stacked(
     st: &SafetensorsIndex,
     names: &[&str],
     pack_q4: bool,
+    pack_q3: bool,
 ) -> Result<DfLinear, Box<dyn Error>> {
     let mut n = 0usize;
     let mut k = 0usize;
@@ -412,7 +426,11 @@ fn load_fused_stacked(
     unsafe {
         stream.htod_async(d_bf16.ptr(), fused.as_ptr() as *const u8, fused.len() * 2)?;
     }
-    if pack_q4 && k % 64 == 0 {
+    if pack_q3 && k % 64 == 0 {
+        let q3 = lin.pack_bf16_to_q3(ctx, stream, d_bf16.ptr(), n, k)?;
+        stream.synchronize()?;
+        Ok(DfLinear::Q3(q3))
+    } else if pack_q4 && k % 64 == 0 {
         let q4 = lin.pack_bf16_to_q4(ctx, stream, d_bf16.ptr(), n, k)?;
         stream.synchronize()?;
         Ok(DfLinear::Q4(q4))
@@ -423,12 +441,14 @@ fn load_fused_stacked(
 }
 
 impl DFlashGenDrafter {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
         lin: &LinearKernels,
         drafter_dir: &Path,
         pack_q4: bool,
+        pack_q3: bool,
         max_ctx: usize,
         max_ingest: usize,
     ) -> Result<Self, Box<dyn Error>> {
@@ -470,7 +490,7 @@ impl DFlashGenDrafter {
         };
 
         let mut vram = 0usize;
-        let fc = load_linear(ctx, stream, lin, &st, "fc.weight", pack_q4)?;
+        let fc = load_linear(ctx, stream, lin, &st, "fc.weight", pack_q4, pack_q3)?;
         let hnorm = load_bf16_buf(ctx, stream, &st, "hidden_norm.weight")?;
         let norm = load_bf16_buf(ctx, stream, &st, "norm.weight")?;
         vram += fc.vram_bytes() + hnorm.len() + norm.len();
@@ -488,10 +508,10 @@ impl DFlashGenDrafter {
                 let a_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.attention_conv.base_kernel"))?;
                 let m_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.mlp_conv.base_kernel"))?;
                 let a_proj = load_linear(
-                    ctx, stream, lin, &st, &format!("{lp}.attention_conv.kernel_projection.weight"), pack_q4,
+                    ctx, stream, lin, &st, &format!("{lp}.attention_conv.kernel_projection.weight"), pack_q4, pack_q3,
                 )?;
                 let m_proj = load_linear(
-                    ctx, stream, lin, &st, &format!("{lp}.mlp_conv.kernel_projection.weight"), pack_q4,
+                    ctx, stream, lin, &st, &format!("{lp}.mlp_conv.kernel_projection.weight"), pack_q4, pack_q3,
                 )?;
                 vram += a_base.len() + m_base.len() + a_proj.vram_bytes() + m_proj.vram_bytes();
                 Some(DfConvWeights {
@@ -515,8 +535,9 @@ impl DFlashGenDrafter {
                     &format!("{lp}.self_attn.v_proj.weight"),
                 ],
                 pack_q4,
+                pack_q3,
             )?;
-            let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4)?;
+            let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4, pack_q3)?;
             let gate_up_proj = load_fused_stacked(
                 ctx,
                 stream,
@@ -527,8 +548,9 @@ impl DFlashGenDrafter {
                     &format!("{lp}.mlp.up_proj.weight"),
                 ],
                 pack_q4,
+                pack_q3,
             )?;
-            let down_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4)?;
+            let down_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4, pack_q3)?;
 
             let sliding_win = cfg.layer_sliding_windows[l];
             let is_causal = cfg.layer_is_causal[l];

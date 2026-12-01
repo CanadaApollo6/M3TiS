@@ -12,6 +12,7 @@ pub struct CatalogEntry {
     pub aliases: &'static [&'static str],
     pub display_name: &'static str,
     pub hf_repo: &'static str,
+    pub hf_revision: Option<&'static str>,
     pub drafter_hf_repo: Option<&'static str>,
     pub default_lora_hf_repo: Option<&'static str>,
     pub default_preset: &'static str,
@@ -29,6 +30,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         aliases: &["glm-5.3-flash", "glm53", "glm"],
         display_name: "GLM-5.3-Flash (M3TiS 320B)",
         hf_repo: "CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2",
+        hf_revision: None,
         drafter_hf_repo: Some("incoai/GLM-5.3-Flash-DFlash2"),
         default_lora_hf_repo: None,
         default_preset: "warp",
@@ -44,6 +46,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         aliases: &["ornith-1.5-35b", "ornith-35b", "qwen3.5-35b", "35b"],
         display_name: "Ornith-1.5-35B-A3B (M3TiS Qwen3.5-MoE)",
         hf_repo: "JRamirez-UAB/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB",
+        hf_revision: None,
         drafter_hf_repo: Some("ornith-ai/Ornith-1.5-35B-A3B-DFlash"),
         default_lora_hf_repo: None,
         default_preset: "exact",
@@ -59,6 +62,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         aliases: &["ornith-1.5-122b", "ornith-122b", "qwen3.5-122b", "122b"],
         display_name: "Ornith-1.5-122B (M3TiS Qwen3.5-MoE)",
         hf_repo: "davetha/Ornith-1.5-122B-EXL3-3bpw-mixed",
+        hf_revision: None,
         drafter_hf_repo: Some("incoai/Ornith-1.5-122B-DFlash2"),
         default_lora_hf_repo: None,
         default_preset: "warp",
@@ -74,6 +78,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         aliases: &["ornith-1.5-397b", "ornith-397b", "qwen3.5-397b", "397b"],
         display_name: "Ornith-1.5-397B (M3TiS Qwen3.5-MoE)",
         hf_repo: "emwesoft/Ornith-1.5-397B-EXL3-HQ-35bpw",
+        hf_revision: None,
         drafter_hf_repo: Some("ornith-ai/Ornith-1.5-397B-DFlash"),
         default_lora_hf_repo: None,
         default_preset: "warp",
@@ -89,6 +94,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         aliases: &["inkling-2-mini", "inkling2-mini", "inkling2", "inkling"],
         display_name: "Inkling-2-Mini (Pi-Adapted Looped MoE + MTP)",
         hf_repo: "thinkingmachines/Inkling-2-Mini",
+        hf_revision: None,
         drafter_hf_repo: None,
         default_lora_hf_repo: Some("harness-hub/Inkling-2-Mini-pi-adapted"),
         default_preset: "exact",
@@ -99,15 +105,72 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         max_output_tokens: 32_768,
     },
+    CatalogEntry {
+        id: "qwen3.8-27b",
+        aliases: &["qwen3.8-27b", "qwen38-27b", "qwen38", "qwen3.8", "27b"],
+        display_name: "Qwen3.8-27B (Pi-Adapted Dense Hybrid + DFlash2)",
+        hf_repo: "turboderp/Qwen3.8-27B-exl3",
+        hf_revision: Some("4.00bpw"),
+        drafter_hf_repo: Some("incoai/Qwen3.8-27B-DFlash2"),
+        default_lora_hf_repo: Some("harness-hub/Qwen3.8-27B-pi-adapted"),
+        default_preset: "exact",
+        default_max_ctx: 65_536,
+        default_prefill_batch: 0,
+        default_kv_int8: false,
+        default_ram_gib: 0.0,
+        default_thinking: true,
+        max_output_tokens: 32_768,
+    },
 ];
 
+/// Split `hf:owner/repo@rev` or `owner/repo@rev` into `(repo, Option<revision>)`.
+pub fn parse_hf_repo_spec(spec: &str) -> (&str, Option<&str>) {
+    let trimmed = spec.trim();
+    let trimmed = trimmed.strip_prefix("hf:").unwrap_or(trimmed);
+    if let Some((repo, rev)) = trimmed.rsplit_once('@') {
+        if repo.contains('/') && !rev.trim().is_empty() {
+            return (repo, Some(rev.trim()));
+        }
+    }
+    (trimmed, None)
+}
+
+/// Reversible case-preserving encoding for revision names used in local cache directory names.
+fn encode_revision_segment(rev: &str) -> String {
+    let mut out = String::with_capacity(rev.len());
+    for &b in rev.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn revision_dir_name(base: &str, revision: Option<&str>) -> String {
+    match revision.map(str::trim).filter(|r| !r.is_empty() && *r != "main") {
+        Some(rev) => format!("{base}@{}", encode_revision_segment(rev)),
+        None => base.to_owned(),
+    }
+}
+
+pub fn lookup_catalog_exact(hf_repo: &str, revision: Option<&str>) -> Option<&'static CatalogEntry> {
+    let eff_rev = revision.map(str::trim).filter(|r| !r.is_empty() && *r != "main");
+    CATALOG.iter().find(|entry| {
+        entry.hf_repo.eq_ignore_ascii_case(hf_repo) && entry.hf_revision == eff_rev
+    })
+}
+
 pub fn lookup_catalog(name: &str) -> Option<&'static CatalogEntry> {
-    let trimmed = name.trim().strip_prefix("hf:").unwrap_or(name.trim());
+    let (trimmed, opt_rev) = parse_hf_repo_spec(name);
     let lower = trimmed.to_ascii_lowercase();
     for entry in CATALOG {
-        if entry.id == lower
-            || entry.hf_repo.eq_ignore_ascii_case(trimmed)
-            || entry.aliases.iter().any(|a| *a == lower)
+        if entry.id == lower || entry.aliases.iter().any(|a| *a == lower) {
+            return Some(entry);
+        }
+        if entry.hf_repo.eq_ignore_ascii_case(trimmed)
+            && (opt_rev.is_none() || entry.hf_revision == opt_rev)
         {
             return Some(entry);
         }
@@ -120,11 +183,24 @@ pub fn lookup_catalog_by_dir(dir: &Path) -> Option<&'static CatalogEntry> {
     for entry in CATALOG {
         let repo_tail = repo_tail_name(entry.hf_repo);
         let flat = entry.hf_repo.replace('/', "--");
-        if fname.eq_ignore_ascii_case(repo_tail)
-            || fname.eq_ignore_ascii_case(&flat)
-            || fname.eq_ignore_ascii_case(entry.id)
-        {
+        if fname.eq_ignore_ascii_case(entry.id) {
             return Some(entry);
+        }
+        match entry.hf_revision {
+            Some(rev) => {
+                // Compare encoded revision suffix case-sensitively so `4.00BPW` does not match `4.00bpw`.
+                let rev_suffix = format!("@{}", encode_revision_segment(rev));
+                if let Some(stem) = fname.strip_suffix(&rev_suffix) {
+                    if stem.eq_ignore_ascii_case(repo_tail) || stem.eq_ignore_ascii_case(&flat) {
+                        return Some(entry);
+                    }
+                }
+            }
+            None => {
+                if fname.eq_ignore_ascii_case(repo_tail) || fname.eq_ignore_ascii_case(&flat) {
+                    return Some(entry);
+                }
+            }
         }
     }
     None
@@ -158,10 +234,49 @@ pub fn default_prefix_cache_dir() -> PathBuf {
     home_dir().join(".cache/m3tis/prefix-cache")
 }
 
-/// Candidate directories where a Hugging Face model repo may already exist locally.
-pub fn local_repo_candidates(hf_repo: &str) -> Vec<PathBuf> {
+/// Reserve short directory names (bare repo tail, `<repo>@<revision>`, and catalog id) for
+/// catalog-registered `(owner/repo, revision)` entries so forks (`fork/Qwen3.8-27B-exl3@4.00bpw`)
+/// use `owner--repo[@rev]` in both lookup and download and cannot alias an official checkpoint.
+fn repo_uses_flat_dir(hf_repo: &str, revision: Option<&str>) -> bool {
+    let tail = repo_tail_name(hf_repo);
+    let short_dir = revision_dir_name(tail, revision);
+    let eff_rev = revision.map(str::trim).filter(|r| !r.is_empty() && *r != "main");
+    for entry in CATALOG {
+        if short_dir.eq_ignore_ascii_case(entry.id)
+            && !(entry.hf_repo.eq_ignore_ascii_case(hf_repo) && entry.hf_revision == eff_rev)
+        {
+            return true;
+        }
+        for (known, known_rev) in [
+            (Some(entry.hf_repo), entry.hf_revision),
+            (entry.drafter_hf_repo, None),
+            (entry.default_lora_hf_repo, None),
+        ] {
+            let Some(known_repo) = known else { continue };
+            let known_tail = repo_tail_name(known_repo);
+            let known_dir = revision_dir_name(known_tail, known_rev);
+            let same_entry = known_repo.eq_ignore_ascii_case(hf_repo) && known_rev == eff_rev;
+            if !same_entry
+                && (short_dir.eq_ignore_ascii_case(&known_dir)
+                    || (known_tail.eq_ignore_ascii_case(tail) && !known_repo.eq_ignore_ascii_case(hf_repo)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Candidate directories where a Hugging Face model repo (and optional branch/revision) may already exist locally.
+/// When a non-default revision is pinned, ONLY revision-specific directories are returned so a pinned pull/lookup
+/// can never silently reuse or overwrite an unversioned checkout of another revision.
+pub fn local_repo_candidates_rev(hf_repo: &str, revision: Option<&str>) -> Vec<PathBuf> {
     let tail = repo_tail_name(hf_repo);
     let flat = hf_repo.replace('/', "--");
+    let tail_rev = revision_dir_name(tail, revision);
+    let flat_rev = revision_dir_name(&flat, revision);
+    let force_flat = repo_uses_flat_dir(hf_repo, revision);
+
     let mut roots = Vec::new();
     if let Ok(d) = env::var("M3TIS_MODELS_DIR") {
         if !d.trim().is_empty() {
@@ -172,20 +287,26 @@ pub fn local_repo_candidates(hf_repo: &str) -> Vec<PathBuf> {
     roots.push(home_dir().join(".cache/m3tis/models"));
 
     let mut out = Vec::new();
-    for root in roots {
-        out.push(root.join(tail));
-        out.push(root.join(&flat));
+    for root in &roots {
+        if !force_flat {
+            out.push(root.join(&tail_rev));
+        }
+        out.push(root.join(&flat_rev));
     }
     out
 }
 
-pub fn find_local_repo_dir(hf_repo: &str) -> Option<PathBuf> {
-    for cand in local_repo_candidates(hf_repo) {
+pub fn find_local_repo_dir_rev(hf_repo: &str, revision: Option<&str>) -> Option<PathBuf> {
+    for cand in local_repo_candidates_rev(hf_repo, revision) {
         if cand.is_dir() && dir_looks_populated(&cand) {
             return Some(cand);
         }
     }
     None
+}
+
+pub fn find_local_repo_dir(hf_repo: &str) -> Option<PathBuf> {
+    find_local_repo_dir_rev(hf_repo, None)
 }
 
 fn dir_looks_populated(dir: &Path) -> bool {
@@ -203,11 +324,24 @@ fn dir_looks_populated(dir: &Path) -> bool {
     false
 }
 
-pub fn default_download_dir(hf_repo: &str) -> PathBuf {
-    default_models_root().join(repo_tail_name(hf_repo))
+pub fn default_download_dir_rev(hf_repo: &str, revision: Option<&str>) -> PathBuf {
+    let base = if repo_uses_flat_dir(hf_repo, revision) {
+        hf_repo.replace('/', "--")
+    } else {
+        repo_tail_name(hf_repo).to_owned()
+    };
+    default_models_root().join(revision_dir_name(&base, revision))
 }
 
-fn hf_download_repo(hf_repo: &str, dest: &Path) -> Result<(), Box<dyn Error>> {
+pub fn default_download_dir(hf_repo: &str) -> PathBuf {
+    default_download_dir_rev(hf_repo, None)
+}
+
+fn hf_download_repo(
+    hf_repo: &str,
+    revision: Option<&str>,
+    dest: &Path,
+) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(dest)?;
     let (program, prefix_args): (&str, &[&str]) = if command_exists("hf") {
         ("hf", &[])
@@ -220,10 +354,18 @@ fn hf_download_repo(hf_repo: &str, dest: &Path) -> Result<(), Box<dyn Error>> {
         );
     };
 
-    println!("[m3tis pull] downloading {hf_repo} -> {}", dest.display());
+    let rev = revision.map(str::trim).filter(|r| !r.is_empty());
+    if let Some(r) = rev {
+        println!("[m3tis pull] downloading {hf_repo}@{r} -> {}", dest.display());
+    } else {
+        println!("[m3tis pull] downloading {hf_repo} -> {}", dest.display());
+    }
     let mut cmd = Command::new(program);
-    cmd.args(prefix_args)
-        .args(["download", hf_repo, "--local-dir"])
+    cmd.args(prefix_args).args(["download", hf_repo]);
+    if let Some(r) = rev {
+        cmd.args(["--revision", r]);
+    }
+    cmd.arg("--local-dir")
         .arg(dest)
         .env("HF_XET_HIGH_PERFORMANCE", "1");
     let status = cmd.status()?;
@@ -247,37 +389,57 @@ pub struct PullResult {
     pub catalog: Option<&'static CatalogEntry>,
 }
 
-/// Pull a catalog alias (`glm-5.3-flash`) or explicit HF repo (`owner/repo`, `hf:owner/repo`).
+/// Resolve `(hf_repo, effective_revision, exact_catalog_entry)` for a model target + optional `--revision` override.
+/// Shared by `pull`, `run`, and `serve` so a bare known repo (`turboderp/Qwen3.8-27B-exl3`) preserves its
+/// catalog revision pin (`4.00bpw`) unless overridden via `@rev` or `--revision`.
+pub fn resolve_pull_spec<'a>(
+    target: &'a str,
+    revision_override: Option<&'a str>,
+) -> Result<(String, Option<&'a str>, Option<&'static CatalogEntry>), Box<dyn Error>> {
+    let (spec_repo, spec_rev) = parse_hf_repo_spec(target);
+    let base_entry = lookup_catalog(spec_repo);
+    let hf_repo = base_entry
+        .map(|c| c.hf_repo.to_owned())
+        .unwrap_or_else(|| spec_repo.to_owned());
+    if !hf_repo.contains('/') {
+        return Err(format!(
+            "unknown model alias '{target}'. Run 'm3tis models' to list aliases, or pass 'owner/repo[@rev]'."
+        )
+        .into());
+    }
+    let effective_rev = revision_override
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .or(spec_rev)
+        .or_else(|| base_entry.and_then(|c| c.hf_revision));
+    let catalog = lookup_catalog_exact(&hf_repo, effective_rev);
+    Ok((hf_repo, effective_rev, catalog))
+}
+
+/// Pull a catalog alias (`qwen3.8-27b`, `glm-5.3-flash`) or explicit HF repo (`owner/repo[@rev]`).
 pub fn pull_target(
     target: &str,
+    revision_override: Option<&str>,
     include_drafter: bool,
     include_lora: bool,
     force: bool,
 ) -> Result<PullResult, Box<dyn Error>> {
-    let catalog = lookup_catalog(target);
-    let hf_repo = catalog
-        .map(|c| c.hf_repo.to_owned())
-        .unwrap_or_else(|| target.trim().strip_prefix("hf:").unwrap_or(target.trim()).to_owned());
-
-    if !hf_repo.contains('/') {
-        return Err(format!(
-            "unknown model alias '{target}'. Run 'm3tis models' to list aliases, or pass 'owner/repo'."
-        )
-        .into());
-    }
+    let (hf_repo, revision, catalog) = resolve_pull_spec(target, revision_override)?;
 
     let model_dir = if !force {
-        if let Some(existing) = find_local_repo_dir(&hf_repo) {
+        if let Some(existing) = find_local_repo_dir_rev(&hf_repo, revision) {
             println!("[m3tis pull] model already local at {}", existing.display());
             existing
         } else {
-            let dest = default_download_dir(&hf_repo);
-            hf_download_repo(&hf_repo, &dest)?;
+            let dest = default_download_dir_rev(&hf_repo, revision);
+            hf_download_repo(&hf_repo, revision, &dest)?;
             dest
         }
     } else {
-        let dest = find_local_repo_dir(&hf_repo).unwrap_or_else(|| default_download_dir(&hf_repo));
-        hf_download_repo(&hf_repo, &dest)?;
+        // `find_local_repo_dir_rev` is revision-strict, so refreshing an existing local hit updates it in place.
+        let dest = find_local_repo_dir_rev(&hf_repo, revision)
+            .unwrap_or_else(|| default_download_dir_rev(&hf_repo, revision));
+        hf_download_repo(&hf_repo, revision, &dest)?;
         dest
     };
 
@@ -289,12 +451,12 @@ pub fn pull_target(
                     existing
                 } else {
                     let dest = default_download_dir(dr_repo);
-                    hf_download_repo(dr_repo, &dest)?;
+                    hf_download_repo(dr_repo, None, &dest)?;
                     dest
                 }
             } else {
                 let dest = find_local_repo_dir(dr_repo).unwrap_or_else(|| default_download_dir(dr_repo));
-                hf_download_repo(dr_repo, &dest)?;
+                hf_download_repo(dr_repo, None, &dest)?;
                 dest
             };
             Some(dr_path)
@@ -313,12 +475,12 @@ pub fn pull_target(
                     existing
                 } else {
                     let dest = default_download_dir(lr_repo);
-                    hf_download_repo(lr_repo, &dest)?;
+                    hf_download_repo(lr_repo, None, &dest)?;
                     dest
                 }
             } else {
                 let dest = find_local_repo_dir(lr_repo).unwrap_or_else(|| default_download_dir(lr_repo));
-                hf_download_repo(lr_repo, &dest)?;
+                hf_download_repo(lr_repo, None, &dest)?;
                 dest
             };
             Some(lr_path)
@@ -337,25 +499,29 @@ pub fn pull_target(
     })
 }
 
-/// Resolve an explicit `--lora <dir|hf_repo>` argument into a local directory (pulling if `auto_pull`).
+/// Resolve an explicit `--lora <dir|hf_repo[@rev]>` argument into a local directory (pulling if `auto_pull`).
 pub fn resolve_lora_spec(spec: &str, auto_pull: bool) -> Result<PathBuf, Box<dyn Error>> {
     let trimmed = spec.trim();
     let as_path = PathBuf::from(trimmed);
     if as_path.is_dir() {
         return Ok(as_path);
     }
-    let hf_repo = trimmed.strip_prefix("hf:").unwrap_or(trimmed);
+    let (hf_repo, rev) = parse_hf_repo_spec(trimmed);
     if hf_repo.contains('/') {
-        if let Some(dir) = find_local_repo_dir(hf_repo) {
+        if let Some(dir) = find_local_repo_dir_rev(hf_repo, rev) {
             return Ok(dir);
         }
         if auto_pull {
-            let dest = default_download_dir(hf_repo);
-            hf_download_repo(hf_repo, &dest)?;
+            let dest = default_download_dir_rev(hf_repo, rev);
+            hf_download_repo(hf_repo, rev, &dest)?;
             return Ok(dest);
         }
+        let full_spec = match rev {
+            Some(r) => format!("{hf_repo}@{r}"),
+            None => hf_repo.to_owned(),
+        };
         return Err(format!(
-            "LoRA repo '{hf_repo}' not downloaded locally. Run 'm3tis pull {hf_repo}' or pass a local directory."
+            "LoRA repo '{full_spec}' not downloaded locally. Run 'm3tis pull {full_spec}' or pass a local directory."
         )
         .into());
     }
@@ -403,15 +569,15 @@ pub fn resolve_model_target(
             None
         };
         (as_path, cat, dr, lr)
-    } else if let Some(cat) = lookup_catalog(raw) {
-        if let Some(dir) = find_local_repo_dir(cat.hf_repo) {
+    } else if let Ok((hf_repo, rev, maybe_cat)) = resolve_pull_spec(raw, None) {
+        if let Some(dir) = find_local_repo_dir_rev(&hf_repo, rev) {
             let dr = if allow_auto_drafter {
-                match cat.drafter_hf_repo {
+                match maybe_cat.and_then(|c| c.drafter_hf_repo) {
                     Some(dr_repo) => match find_local_repo_dir(dr_repo) {
                         Some(p) => Some(p),
                         None if auto_pull => {
                             let dest = default_download_dir(dr_repo);
-                            hf_download_repo(dr_repo, &dest)?;
+                            hf_download_repo(dr_repo, None, &dest)?;
                             Some(dest)
                         }
                         None => None,
@@ -422,12 +588,12 @@ pub fn resolve_model_target(
                 None
             };
             let lr = if allow_auto_lora {
-                match cat.default_lora_hf_repo {
+                match maybe_cat.and_then(|c| c.default_lora_hf_repo) {
                     Some(lr_repo) => match find_local_repo_dir(lr_repo) {
                         Some(p) => Some(p),
                         None if auto_pull => {
                             let dest = default_download_dir(lr_repo);
-                            hf_download_repo(lr_repo, &dest)?;
+                            hf_download_repo(lr_repo, None, &dest)?;
                             Some(dest)
                         }
                         None => None,
@@ -437,27 +603,19 @@ pub fn resolve_model_target(
             } else {
                 None
             };
-            (dir, Some(cat), dr, lr)
+            (dir, maybe_cat, dr, lr)
         } else if auto_pull {
-            let pulled = pull_target(cat.id, allow_auto_drafter, allow_auto_lora, false)?;
+            let pulled = pull_target(raw, None, allow_auto_drafter, allow_auto_lora, false)?;
             (pulled.model_dir, pulled.catalog, pulled.drafter_dir, pulled.lora_dir)
-        } else {
+        } else if let Some(cat) = maybe_cat {
             return Err(format!(
                 "model '{}' ({}) is not downloaded yet. Run 'm3tis pull {}' first, or use 'm3tis run {}'.",
                 cat.id, cat.hf_repo, cat.id, cat.id
             )
             .into());
-        }
-    } else if raw.starts_with("hf:") || raw.contains('/') {
-        let hf_repo = raw.strip_prefix("hf:").unwrap_or(raw);
-        if let Some(dir) = find_local_repo_dir(hf_repo) {
-            (dir, None, None, None)
-        } else if auto_pull {
-            let pulled = pull_target(hf_repo, allow_auto_drafter, allow_auto_lora, false)?;
-            (pulled.model_dir, pulled.catalog, pulled.drafter_dir, pulled.lora_dir)
         } else {
             return Err(format!(
-                "repo '{hf_repo}' is not downloaded yet. Run 'm3tis pull {hf_repo}' first, or use 'm3tis run {hf_repo}'."
+                "repo '{hf_repo}' is not downloaded yet. Run 'm3tis pull {raw}' first, or use 'm3tis run {raw}'."
             )
             .into());
         }
@@ -473,10 +631,11 @@ pub fn resolve_model_target(
         None => match discover_pack_in_dir(&ckpt_dir) {
             Ok(p) => p,
             Err(e) => {
-                // Native safetensors models (e.g. Inkling-2-Mini NVFP4/MXFP8) do not require a `.m3tis` pack.
+                // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3.8-27B EXL3) do not require a `.m3tis` pack.
                 if matches!(
                     m3tis_models::engine::detect_model_arch(&ckpt_dir),
-                    Ok(m3tis_models::engine::ModelArch::Inkling2Loop)
+                    Ok(m3tis_models::engine::ModelArch::Inkling2Loop
+                        | m3tis_models::engine::ModelArch::Qwen35Dense)
                 ) {
                     PathBuf::new()
                 } else {
@@ -547,7 +706,7 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
 pub fn print_models_catalog() {
     println!("M3TiS Model Catalog:");
     for entry in CATALOG {
-        let local_m = find_local_repo_dir(entry.hf_repo);
+        let local_m = find_local_repo_dir_rev(entry.hf_repo, entry.hf_revision);
         let local_d = entry.drafter_hf_repo.and_then(find_local_repo_dir);
         let local_l = entry.default_lora_hf_repo.and_then(find_local_repo_dir);
         let status = match &local_m {
@@ -565,7 +724,11 @@ pub fn print_models_catalog() {
             (None, _) => "none".to_owned(),
         };
         println!("  {}  [{}]", entry.id, entry.display_name);
-        println!("    HF repo : {}", entry.hf_repo);
+        if let Some(rev) = entry.hf_revision {
+            println!("    HF repo : {}@{rev}", entry.hf_repo);
+        } else {
+            println!("    HF repo : {}", entry.hf_repo);
+        }
         println!("    Status  : {status}");
         println!("    Drafter : {dr_status}");
         if entry.default_lora_hf_repo.is_some() {
@@ -595,6 +758,96 @@ mod tests {
                 .id,
             "glm-5.3-flash"
         );
+        let q38 = lookup_catalog("qwen3.8-27b").unwrap();
+        assert_eq!(q38.id, "qwen3.8-27b");
+        assert_eq!(q38.hf_repo, "turboderp/Qwen3.8-27B-exl3");
+        assert_eq!(q38.hf_revision, Some("4.00bpw"));
+        assert_eq!(q38.drafter_hf_repo, Some("incoai/Qwen3.8-27B-DFlash2"));
+        assert_eq!(
+            q38.default_lora_hf_repo,
+            Some("harness-hub/Qwen3.8-27B-pi-adapted")
+        );
+        assert_eq!(lookup_catalog("27b").unwrap().id, "qwen3.8-27b");
+        assert_eq!(
+            lookup_catalog("turboderp/Qwen3.8-27B-exl3@4.00bpw")
+                .unwrap()
+                .id,
+            "qwen3.8-27b"
+        );
+        assert!(lookup_catalog("turboderp/Qwen3.8-27B-exl3@5.00bpw").is_none());
+        assert_eq!(
+            lookup_catalog_by_dir(Path::new("/home/riels/models/Qwen3.8-27B-exl3@4.00bpw"))
+                .unwrap()
+                .id,
+            "qwen3.8-27b"
+        );
+        assert!(lookup_catalog_by_dir(Path::new("/home/riels/models/Qwen3.8-27B-exl3-4.00bpw")).is_none());
+        assert_eq!(
+            parse_hf_repo_spec("hf:turboderp/Qwen3.8-27B-exl3@4.00bpw"),
+            ("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw"))
+        );
+        assert_eq!(
+            parse_hf_repo_spec("qwen3.8-27b"),
+            ("qwen3.8-27b", None)
+        );
+        // S1: pinned revisions never match unversioned directories
+        let cands = local_repo_candidates_rev("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw"));
+        assert!(cands.iter().all(|p| p.file_name().unwrap().to_str().unwrap().ends_with("@4.00bpw")));
+        // S4 + S11: effective repo + revision resolved consistently for bare repos, @rev, and --revision
+        let (r0, rev0, cat0) = resolve_pull_spec("turboderp/Qwen3.8-27B-exl3", None).unwrap();
+        assert_eq!((r0.as_str(), rev0, cat0.map(|c| c.id)), ("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw"), Some("qwen3.8-27b")));
+        let (r1, rev1, cat1) = resolve_pull_spec("turboderp/Qwen3.8-27B-exl3@5.00bpw", Some("4.00bpw")).unwrap();
+        assert_eq!((r1.as_str(), rev1, cat1.map(|c| c.id)), ("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw"), Some("qwen3.8-27b")));
+        let (r2, rev2, cat2) = resolve_pull_spec("qwen3.8-27b", Some("5.00bpw")).unwrap();
+        assert_eq!((r2.as_str(), rev2, cat2.map(|c| c.id)), ("turboderp/Qwen3.8-27B-exl3", Some("5.00bpw"), None));
+        // S13: pinned LoRA miss error preserves `@rev`
+        let err = resolve_lora_spec("harness-hub/Qwen3.8-27B-pi-adapted@deadbeef0000", false).unwrap_err();
+        assert!(err.to_string().contains("m3tis pull harness-hub/Qwen3.8-27B-pi-adapted@deadbeef0000"));
+        // S15: directory revision suffix comparison is case-sensitive
+        assert!(lookup_catalog_by_dir(Path::new("/home/riels/models/Qwen3.8-27B-exl3@4.00BPW")).is_none());
+        // S18: same-named fork uses `owner--repo@<rev>` in both lookup and download, never aliasing official dir
+        let fork_cands = local_repo_candidates_rev("review-fork/Qwen3.8-27B-exl3", Some("4.00bpw"));
+        assert!(fork_cands.iter().all(|p| p.file_name().unwrap().to_str().unwrap() == "review-fork--Qwen3.8-27B-exl3@4.00bpw"));
+        assert_eq!(
+            default_download_dir_rev("review-fork/Qwen3.8-27B-exl3", Some("4.00bpw"))
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "review-fork--Qwen3.8-27B-exl3@4.00bpw"
+        );
+        assert_eq!(
+            default_download_dir_rev("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw"))
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Qwen3.8-27B-exl3@4.00bpw"
+        );
+        // S19: `@` revision delimiter keeps quant-suffixed repos completely disjoint from pinned revisions
+        let official_cands = local_repo_candidates_rev("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw"));
+        let baked_official = local_repo_candidates_rev("turboderp/Qwen3.8-27B-exl3-4.00bpw", Some("main"));
+        let baked_fork = local_repo_candidates_rev("review-fork/Qwen3.8-27B-exl3-4.00bpw", None);
+        assert!(baked_official.iter().all(|p| !official_cands.contains(p)));
+        assert!(baked_fork.iter().all(|p| !official_cands.contains(p) && !fork_cands.contains(p)));
+        assert_ne!(
+            default_download_dir_rev("review-fork/Qwen3.8-27B-exl3", Some("4.00bpw")),
+            default_download_dir_rev("review-fork/Qwen3.8-27B-exl3-4.00bpw", None)
+        );
+        assert_ne!(
+            default_download_dir_rev("turboderp/Qwen3.8-27B-exl3", Some("4.00bpw")),
+            default_download_dir_rev("turboderp/Qwen3.8-27B-exl3-4.00bpw", Some("main"))
+        );
+        // S6: reversible case-preserving revision encoding avoids collisions
+        assert_ne!(
+            revision_dir_name("repo", Some("feature/foo")),
+            revision_dir_name("repo", Some("feature-foo"))
+        );
+        assert_ne!(
+            revision_dir_name("repo", Some("Main")),
+            revision_dir_name("repo", Some("main"))
+        );
+        assert_eq!(revision_dir_name("Qwen3.8-27B-exl3", Some("4.00bpw")), "Qwen3.8-27B-exl3@4.00bpw");
         assert!(lookup_catalog("nonexistent-model").is_none());
     }
 }

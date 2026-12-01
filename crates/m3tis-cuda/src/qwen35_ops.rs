@@ -1831,4 +1831,131 @@ mod tests {
         stream.synchronize().unwrap();
         assert_eq!(h_out.as_i32_mut(), &exp_final);
     }
+
+    #[test]
+    fn gpu_qwen38_27b_shapes_gdn_and_gqa_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 0x3827_BEEF_CAFE_1234u64;
+
+        // 1. GatedDeltaNet with Qwen3.8-27B exact head counts: nh_k=16, nh_v=48 (groups=3), kd=vd=128
+        let (rows, nh_k, nh_v) = (4usize, 16usize, 48usize);
+        let c_dim = nh_k * 128 * 2 + nh_v * 128; // 10240
+        let qkv_f32: Vec<f32> = (0..rows * c_dim).map(|_| lcg(&mut seed) * 0.25).collect();
+        let qkv_bf: Vec<u16> = qkv_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+        let a_vec: Vec<f32> = (0..rows * nh_v).map(|_| lcg(&mut seed) * 0.4).collect();
+        let b_vec: Vec<f32> = (0..rows * nh_v).map(|_| lcg(&mut seed) * 0.4).collect();
+        let a_log: Vec<f32> = (0..nh_v).map(|i| -1.5 + (i as f32) * 0.03).collect();
+        let dt_bias: Vec<f32> = (0..nh_v).map(|i| 0.1 - (i as f32) * 0.005).collect();
+
+        let d_qkv = ctx.alloc_device(qkv_bf.len() * 2).unwrap();
+        let d_a = ctx.alloc_device(a_vec.len() * 4).unwrap();
+        let d_b = ctx.alloc_device(b_vec.len() * 4).unwrap();
+        let d_alog = ctx.alloc_device(a_log.len() * 4).unwrap();
+        let d_dt = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+        let d_state_a = ctx.alloc_device(nh_v * 128 * 128 * 4).unwrap();
+        let d_state_b = ctx.alloc_device(nh_v * 128 * 128 * 4).unwrap();
+        let d_out_batch = ctx.alloc_device(rows * nh_v * 128 * 4).unwrap();
+        let d_out_seq = ctx.alloc_device(rows * nh_v * 128 * 4).unwrap();
+        stream.memset_d32_async(d_state_a.ptr(), 0, nh_v * 128 * 128).unwrap();
+        stream.memset_d32_async(d_state_b.ptr(), 0, nh_v * 128 * 128).unwrap();
+        unsafe {
+            stream.htod_async(d_qkv.ptr(), qkv_bf.as_ptr() as *const u8, qkv_bf.len() * 2).unwrap();
+            stream.htod_async(d_a.ptr(), a_vec.as_ptr() as *const u8, a_vec.len() * 4).unwrap();
+            stream.htod_async(d_b.ptr(), b_vec.as_ptr() as *const u8, b_vec.len() * 4).unwrap();
+            stream.htod_async(d_alog.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+            stream.htod_async(d_dt.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+        }
+        // Multi-row vs sequential 1-row recurrence must agree tightly across all 48 V-heads (3 V-heads per K-head)
+        ops.gdn_step(
+            &stream, d_qkv.ptr(), d_a.ptr(), d_b.ptr(), d_alog.ptr(), d_dt.ptr(),
+            d_state_a.ptr(), d_state_a.ptr(), d_out_batch.ptr(), rows, nh_k, nh_v,
+        ).unwrap();
+        for r in 0..rows {
+            ops.gdn_step(
+                &stream,
+                d_qkv.at(r * c_dim * 2),
+                d_a.at(r * nh_v * 4),
+                d_b.at(r * nh_v * 4),
+                d_alog.ptr(),
+                d_dt.ptr(),
+                d_state_b.ptr(),
+                d_state_b.ptr(),
+                d_out_seq.at(r * nh_v * 128 * 4),
+                1,
+                nh_k,
+                nh_v,
+            ).unwrap();
+        }
+        let mut h_batch = vec![0.0f32; rows * nh_v * 128];
+        let mut h_seq = vec![0.0f32; rows * nh_v * 128];
+        unsafe {
+            stream.dtoh_async(h_batch.as_mut_ptr() as *mut u8, d_out_batch.ptr(), h_batch.len() * 4).unwrap();
+            stream.dtoh_async(h_seq.as_mut_ptr() as *mut u8, d_out_seq.ptr(), h_seq.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let max_gdn_diff = h_batch
+            .iter()
+            .zip(h_seq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_gdn_diff < 1e-5, "Qwen3.8-27B GDN (16/48) batch vs seq diff={max_gdn_diff}");
+
+        // 2. Full Gated GQA with Qwen3.8-27B exact head counts: nh_q=24, nh_kv=4 (groups=6), head_dim=256, rotary_dim=64
+        let (nh_q, nh_kv, max_seq) = (24usize, 4usize, 32usize);
+        let qg_dim = nh_q * 512;
+        let kv_dim = nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+        let qkv_raw: Vec<u16> = (0..rows * qkv_stride)
+            .map(|_| f32_to_bf16(lcg(&mut seed) * 0.5))
+            .collect();
+        let qn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(0.05)).collect();
+        let kn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(-0.03)).collect();
+        let d_qkv_raw = ctx.alloc_device(qkv_raw.len() * 2).unwrap();
+        let d_qn = ctx.alloc_device(256 * 2).unwrap();
+        let d_kn = ctx.alloc_device(256 * 2).unwrap();
+        let d_q_rot = ctx.alloc_device(rows * nh_q * 256 * 2).unwrap();
+        let d_kc = ctx.alloc_device(max_seq * nh_kv * 256 * 2).unwrap();
+        let d_vc = ctx.alloc_device(max_seq * nh_kv * 256 * 2).unwrap();
+        let d_pm = ctx.alloc_device(rows * nh_q * 4 * 4).unwrap();
+        let d_pl = ctx.alloc_device(rows * nh_q * 4 * 4).unwrap();
+        let d_po = ctx.alloc_device(rows * nh_q * 4 * 256 * 4).unwrap();
+        let d_out_s1 = ctx.alloc_device(rows * nh_q * 256 * 2).unwrap();
+        let d_out_s4 = ctx.alloc_device(rows * nh_q * 256 * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_qkv_raw.ptr(), qkv_raw.as_ptr() as *const u8, qkv_raw.len() * 2).unwrap();
+            stream.htod_async(d_qn.ptr(), qn_w.as_ptr() as *const u8, 256 * 2).unwrap();
+            stream.htod_async(d_kn.ptr(), kn_w.as_ptr() as *const u8, 256 * 2).unwrap();
+        }
+        ops.qkv_prep_rope_kv_strided(
+            &stream, d_qkv_raw.ptr(), d_qkv_raw.at(qg_dim * 2), d_qkv_raw.at((qg_dim + kv_dim) * 2),
+            d_qn.ptr(), d_kn.ptr(), d_q_rot.ptr(), d_kc.ptr(), d_vc.ptr(),
+            rows, nh_q, nh_kv, 64, 0, max_seq, 10_000_000.0, 1e-6, qkv_stride, qkv_stride,
+        ).unwrap();
+        let scale = 1.0f32 / (256.0f32).sqrt();
+        ops.gqa_attend_split_gated_strided(
+            &stream, d_q_rot.ptr(), d_qkv_raw.ptr(), d_kc.ptr(), d_vc.ptr(),
+            d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_out_s1.ptr(),
+            rows, nh_q, nh_kv, 1, 0, max_seq, scale, qkv_stride,
+        ).unwrap();
+        ops.gqa_attend_split_gated_strided(
+            &stream, d_q_rot.ptr(), d_qkv_raw.ptr(), d_kc.ptr(), d_vc.ptr(),
+            d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_out_s4.ptr(),
+            rows, nh_q, nh_kv, 4, 0, max_seq, scale, qkv_stride,
+        ).unwrap();
+        let mut h_s1 = vec![0u16; rows * nh_q * 256];
+        let mut h_s4 = vec![0u16; rows * nh_q * 256];
+        unsafe {
+            stream.dtoh_async(h_s1.as_mut_ptr() as *mut u8, d_out_s1.ptr(), h_s1.len() * 2).unwrap();
+            stream.dtoh_async(h_s4.as_mut_ptr() as *mut u8, d_out_s4.ptr(), h_s4.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let max_gqa_diff = h_s1
+            .iter()
+            .zip(h_s4.iter())
+            .map(|(&a, &b)| (bf16_to_f32(a) - bf16_to_f32(b)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_gqa_diff < 2e-2, "Qwen3.8-27B GQA (24/4) split1 vs split4 diff={max_gqa_diff}");
+    }
 }

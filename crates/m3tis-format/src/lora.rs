@@ -372,6 +372,68 @@ mod tests {
         assert!(a.iter().any(|s| s == "model.language_model.layers.5.self_attn.q_proj.linear"));
         let b = canonical_aliases("model.language_model.layers.3.self_attn.k_proj");
         assert!(b.iter().any(|s| s == "model.layers.3.self_attn.k_proj"));
+        assert_eq!(
+            strip_lora_suffix(
+                "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight",
+                "lora_A",
+            )
+            .as_deref(),
+            Some("model.language_model.layers.3.self_attn.q_proj")
+        );
+        assert_eq!(
+            strip_lora_suffix(
+                "base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_B.weight",
+                "lora_B",
+            )
+            .as_deref(),
+            Some("model.language_model.layers.0.mlp.gate_proj")
+        );
+    }
+
+    #[test]
+    fn open_qwen38_27b_pi_adapter_if_present() {
+        let root = Path::new("/home/riels/models/Qwen3.8-27B-pi-adapted");
+        if !root.join("adapter_config.json").is_file() {
+            return;
+        }
+        let adapter = PeftLoraAdapter::open(root).expect("open Qwen3.8-27B Pi LoRA");
+        assert_eq!(adapter.len(), 256);
+        assert_eq!(adapter.default_rank, 32);
+        assert!((adapter.default_alpha - 64.0).abs() < 1e-6);
+
+        let mut matched = HashSet::new();
+        for l in 0..64 {
+            for (proj, n, k) in [
+                ("mlp.gate_proj", 17_408usize, 5_120usize),
+                ("mlp.up_proj", 17_408, 5_120),
+                ("mlp.down_proj", 5_120, 17_408),
+            ] {
+                let wname = format!("model.language_model.layers.{l}.{proj}.weight");
+                let pair = adapter
+                    .find_for_weight(&wname)
+                    .unwrap_or_else(|| panic!("missing LoRA match for {wname}"));
+                assert_eq!((pair.out_features, pair.in_features, pair.rank), (n, k, 32));
+                assert!((pair.scale - 2.0).abs() < 1e-6);
+                matched.insert(pair.module_key.clone());
+            }
+            if (l + 1) % 4 == 0 {
+                for (proj, n, k) in [
+                    ("self_attn.q_proj", 12_288usize, 5_120usize),
+                    ("self_attn.k_proj", 1_024, 5_120),
+                    ("self_attn.v_proj", 1_024, 5_120),
+                    ("self_attn.o_proj", 5_120, 6_144),
+                ] {
+                    let wname = format!("model.language_model.layers.{l}.{proj}.weight");
+                    let pair = adapter
+                        .find_for_weight(&wname)
+                        .unwrap_or_else(|| panic!("missing LoRA match for {wname}"));
+                    assert_eq!((pair.out_features, pair.in_features, pair.rank), (n, k, 32));
+                    assert!((pair.scale - 2.0).abs() < 1e-6);
+                    matched.insert(pair.module_key.clone());
+                }
+            }
+        }
+        assert!(adapter.unmatched_keys(&matched).is_empty());
     }
 
     #[test]

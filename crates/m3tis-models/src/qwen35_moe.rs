@@ -1,14 +1,15 @@
-//! Clean-room M3TiS Qwen3.5-MoE (`Ornith-1.5-35B-A3B`, `122B`, `397B`) engine on `sm_86`.
+//! Clean-room M3TiS Qwen3.5 / Qwen3.8 (`Qwen3.8-27B` Dense, `Ornith-1.5-35B-A3B`, `122B`, `397B` MoE) engine on `sm_86`.
 //!
 //! Dynamically parameterized from `config.json` (`text_config`) — zero hardcoded model dimensions:
 //! - Hybrid 3:1 GatedDeltaNet (`linear_attention`) + Gated GQA (`full_attention`, partial RoPE)
-//! - EXL3 `mul1` (or `mcg`) routed MoE experts via `TieredExpertPool` + `Exl3ScaleBank`
-//!   - 100% VRAM-resident fast path (zero CPU-GPU router syncs!) when all experts fit in VRAM (`35B`)
-//!   - 2-tier/3-tier streaming decode + Expert-Major flat-tile prefill for larger models (`122B`, `397B`)
-//! - On-GPU chunked EXL3->BF16->Q4 (`gs=64`) weight reconstruction for dense/attention/shared/`lm_head`
+//! - Dense SwiGLU MLP (`qwen3_5`, e.g. `Qwen3.8-27B`) OR EXL3 `mul1`/`mcg` routed MoE (`qwen3_5_moe`)
+//!   - 100% VRAM-resident CUDA Driver Graph fast path for Dense (`27B`) and small MoE (`35B`)
+//!   - 2-tier/3-tier streaming decode + Expert-Major flat-tile prefill for larger MoE (`122B`, `397B`)
+//! - On-GPU chunked EXL3->BF16 -> optional PEFT LoRA GPU fusion -> Q4/Q3 (`gs=64`) weight packing
+//! - Shared Tiered WHT-Q4 / INT8 / BF16 KV cache (`head_dim = 256`) for 64K-128K context on 24 GB GPUs
 //! - Host-RAM `embed_tokens` supporting BF16, F16, grouped INT4 (`vllm-quantpack`), and INT8
 //! - Exact multi-slot in-RAM prefix cache (system boundary + prompt + turn continuation)
-//! - Zero-copy speculative verification hooks (`forward_verify` + `commit_verify`) for DFlash v1 / DFlash2
+//! - Zero-copy speculative verification hooks (`forward_chunk` + `commit_verify`) for DFlash v1 / DFlash2
 
 use crate::dflash_gen::DFlashGenDrafter;
 use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, ModelArch, LoadOptions};
@@ -16,15 +17,16 @@ use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{PoolStats, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
-use m3tis_cuda::linear::{LinearKernels, Q4Weight};
+use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
+use m3tis_format::lora::PeftLoraAdapter;
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_format::PackCatalog;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -39,8 +41,10 @@ pub enum LayerKind {
 
 #[derive(Debug, Clone)]
 pub struct Qwen35MoeConfig {
+    pub is_dense: bool,
     pub num_hidden_layers: usize,
     pub hidden_size: usize,
+    pub intermediate_size: usize,
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
@@ -82,18 +86,54 @@ impl Qwen35MoeConfig {
                 .unwrap_or(def)
         };
 
-        let num_hidden_layers = get_u("num_hidden_layers", 40);
-        let hidden_size = get_u("hidden_size", 2048);
-        let num_experts = get_u("num_experts", 256);
-        let num_experts_per_tok = get_u("num_experts_per_tok", 8);
-        let moe_intermediate_size = get_u("moe_intermediate_size", 512);
-        let shared_expert_intermediate_size =
-            get_u("shared_expert_intermediate_size", moe_intermediate_size);
-        let num_attention_heads = get_u("num_attention_heads", 16);
-        let num_key_value_heads = get_u("num_key_value_heads", 2);
+        let prefix = if st
+            .tensors
+            .contains_key("model.language_model.layers.0.input_layernorm.weight")
+        {
+            "model.language_model.".to_string()
+        } else {
+            "model.".to_string()
+        };
+
+        let cfg_str = std::str::from_utf8(&cfg_raw)?;
+        let arch = crate::engine::detect_model_arch_from_json(cfg_str)?;
+        let is_dense = match arch {
+            ModelArch::Qwen35Dense => true,
+            ModelArch::Qwen35Moe => false,
+            other => {
+                return Err(format!(
+                    "Qwen35MoeModel cannot load architecture '{}' from {}",
+                    other.as_str(),
+                    ckpt_dir.display()
+                )
+                .into());
+            }
+        };
+
+        let num_hidden_layers = get_u("num_hidden_layers", if is_dense { 64 } else { 40 });
+        let hidden_size = get_u("hidden_size", if is_dense { 5120 } else { 2048 });
+        let intermediate_size = if is_dense {
+            get_u("intermediate_size", 17_408)
+        } else {
+            0
+        };
+        let num_experts = if is_dense { 0 } else { get_u("num_experts", 256) };
+        let num_experts_per_tok = if is_dense { 0 } else { get_u("num_experts_per_tok", 8) };
+        let moe_intermediate_size = if is_dense {
+            0
+        } else {
+            get_u("moe_intermediate_size", 512)
+        };
+        let shared_expert_intermediate_size = if is_dense {
+            0
+        } else {
+            get_u("shared_expert_intermediate_size", moe_intermediate_size)
+        };
+        let num_attention_heads = get_u("num_attention_heads", if is_dense { 24 } else { 16 });
+        let num_key_value_heads = get_u("num_key_value_heads", if is_dense { 4 } else { 2 });
         let head_dim = get_u("head_dim", 256);
         let linear_num_key_heads = get_u("linear_num_key_heads", 16);
-        let linear_num_value_heads = get_u("linear_num_value_heads", 32);
+        let linear_num_value_heads = get_u("linear_num_value_heads", if is_dense { 48 } else { 32 });
         let linear_key_head_dim = get_u("linear_key_head_dim", 128);
         let linear_value_head_dim = get_u("linear_value_head_dim", 128);
         let linear_conv_kernel_dim = get_u("linear_conv_kernel_dim", 4);
@@ -155,18 +195,12 @@ impl Qwen35MoeConfig {
             }
         }
 
-        let prefix = if st
-            .tensors
-            .contains_key("model.language_model.layers.0.input_layernorm.weight")
-        {
-            "model.language_model.".to_string()
-        } else {
-            "model.".to_string()
-        };
-
         let codebook = if st
             .tensors
             .contains_key(&format!("{prefix}layers.0.mlp.experts.0.gate_proj.mul1"))
+            || st
+                .tensors
+                .contains_key(&format!("{prefix}layers.0.mlp.gate_proj.mul1"))
         {
             Codebook::Mul1
         } else {
@@ -182,8 +216,10 @@ impl Qwen35MoeConfig {
         }
 
         Ok(Self {
+            is_dense,
             num_hidden_layers,
             hidden_size,
+            intermediate_size,
             num_experts,
             num_experts_per_tok,
             moe_intermediate_size,
@@ -208,6 +244,24 @@ impl Qwen35MoeConfig {
     }
 
     #[inline]
+    pub fn arch(&self) -> ModelArch {
+        if self.is_dense {
+            ModelArch::Qwen35Dense
+        } else {
+            ModelArch::Qwen35Moe
+        }
+    }
+
+    #[inline]
+    pub fn ffn_scratch_inter(&self) -> usize {
+        if self.is_dense {
+            self.intermediate_size
+        } else {
+            self.shared_expert_intermediate_size
+        }
+    }
+
+    #[inline]
     pub fn linear_key_dim(&self) -> usize {
         self.linear_num_key_heads * self.linear_key_head_dim
     }
@@ -228,9 +282,17 @@ impl Qwen35MoeConfig {
     }
 }
 
-/// Dense projection stored on GPU either in affine Q4 (`gs=64`, 4.5 bpw) or full BF16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightPack {
+    Bf16,
+    Q4,
+    Q3,
+}
+
+/// Dense projection stored on GPU in affine Q4 (`gs=64`), affine Q3 (`gs=64`), or full BF16.
 enum DenseWeight {
     Q4(Q4Weight),
+    Q3(Q3Weight),
     Bf16 { buf: DeviceBuf, n: usize, k: usize },
 }
 
@@ -238,6 +300,7 @@ impl DenseWeight {
     fn vram_bytes(&self) -> usize {
         match self {
             DenseWeight::Q4(w) => w.vram_bytes(),
+            DenseWeight::Q3(w) => w.vram_bytes(),
             DenseWeight::Bf16 { buf, .. } => buf.len(),
         }
     }
@@ -257,6 +320,9 @@ impl DenseWeight {
         match self {
             DenseWeight::Q4(w) => {
                 lin.linear_q4(stream, x_ptr, x_stride, w, out_ptr, out_stride, rows, out_f32)?;
+            }
+            DenseWeight::Q3(w) => {
+                lin.linear_q3(stream, x_ptr, x_stride, w, out_ptr, out_stride, rows, out_f32)?;
             }
             DenseWeight::Bf16 { buf, n, k } => {
                 lin.linear_bf16(stream, x_ptr, x_stride, buf.ptr(), out_ptr, out_stride, rows, *n, *k, out_f32)?;
@@ -282,7 +348,7 @@ impl DenseWeight {
                             assert_eq!(w.k, k);
                             w.n
                         }
-                        _ => panic!("cannot stack mixed Q4/BF16 DenseWeight"),
+                        _ => panic!("cannot stack mixed Q4/Q3/BF16 DenseWeight"),
                     })
                     .sum();
                 let qdata = ctx.alloc_device(total_n * (k / 8) * 4)?;
@@ -298,6 +364,31 @@ impl DenseWeight {
                 stream.synchronize()?;
                 Ok(DenseWeight::Q4(Q4Weight { qdata, scales, n: total_n, k }))
             }
+            DenseWeight::Q3(w0) => {
+                let k = w0.k;
+                let total_n: usize = parts
+                    .iter()
+                    .map(|p| match p {
+                        DenseWeight::Q3(w) => {
+                            assert_eq!(w.k, k);
+                            w.n
+                        }
+                        _ => panic!("cannot stack mixed Q3/Q4/BF16 DenseWeight"),
+                    })
+                    .sum();
+                let qdata = ctx.alloc_device(total_n * (k / 64) * 6 * 4)?;
+                let scales = ctx.alloc_device(total_n * (k / 64) * 4)?;
+                let mut n_off = 0usize;
+                for p in parts {
+                    if let DenseWeight::Q3(w) = p {
+                        stream.dtod_async(qdata.at(n_off * (k / 64) * 6 * 4), w.qdata.ptr(), w.qdata.len())?;
+                        stream.dtod_async(scales.at(n_off * (k / 64) * 4), w.scales.ptr(), w.scales.len())?;
+                        n_off += w.n;
+                    }
+                }
+                stream.synchronize()?;
+                Ok(DenseWeight::Q3(Q3Weight { qdata, scales, n: total_n, k }))
+            }
             DenseWeight::Bf16 { k: k0, .. } => {
                 let k = *k0;
                 let total_n: usize = parts
@@ -307,7 +398,7 @@ impl DenseWeight {
                             assert_eq!(*kp, k);
                             *n
                         }
-                        _ => panic!("cannot stack mixed BF16/Q4 DenseWeight"),
+                        _ => panic!("cannot stack mixed BF16/Q4/Q3 DenseWeight"),
                     })
                     .sum();
                 let buf = ctx.alloc_device(total_n * k * 2)?;
@@ -515,13 +606,23 @@ enum LayerAttn {
     Full(FullAttnWeights),
 }
 
+enum LayerFfn {
+    Dense {
+        gate_up_proj: DenseWeight, // stacked [2 * intermediate_size, D]
+        down_proj: DenseWeight,    // [D, intermediate_size]
+    },
+    Moe {
+        router_shgate_w: DeviceBuf,    // stacked [E + 1, D] BF16 (first E = router, last 1 = shared gate)
+        shared_gu_proj: DenseWeight,   // stacked [2 * shared_inter, D]
+        shared_down_proj: DenseWeight, // [D, shared_inter]
+    },
+}
+
 struct Qwen35Layer {
     input_layernorm: DeviceBuf,          // [D] BF16
     post_attention_layernorm: DeviceBuf, // [D] BF16
     attn: LayerAttn,
-    router_shgate_w: DeviceBuf,          // stacked [E + 1, D] BF16 (first E = router, last 1 = shared gate)
-    shared_gu_proj: DenseWeight,         // stacked [2 * shared_inter, D]
-    shared_down_proj: DenseWeight,       // [D, shared_inter]
+    ffn: LayerFfn,
 }
 
 /// Reusable on-GPU EXL3 -> BF16 dequant workspace used only during checkpoint load.
@@ -529,6 +630,12 @@ struct DequantScratch {
     tmp_f32: DeviceBuf,
     out_bf16: DeviceBuf,
     chunk_n: usize,
+}
+
+/// Reusable on-GPU FP32 LoRA `(A, B)` staging buffers used only during checkpoint load.
+struct LoraScratch {
+    d_a: DeviceBuf,
+    d_b: DeviceBuf,
 }
 
 fn bytes_to_f32_vec(raw: &[u8], dtype: &str) -> Result<Vec<f32>, Box<dyn Error>> {
@@ -629,13 +736,50 @@ fn load_dense_weight(
     exl3: &Exl3MoeKernels,
     linear: &LinearKernels,
     deq: &DequantScratch,
+    lora: Option<(&PeftLoraAdapter, &LoraScratch)>,
+    matched_lora: &mut HashSet<String>,
     base_name: &str,
     expect_n: usize,
     expect_k: usize,
-    pack_q4: bool,
+    pack: WeightPack,
 ) -> Result<DenseWeight, Box<dyn Error>> {
+    // Stage matching PEFT LoRA `(A [r, K], B [N, r])` on GPU once so chunked EXL3 or BF16 load can merge in-place.
+    let staged_lora: Option<(usize, f32, CuDevicePtr, CuDevicePtr, String)> =
+        if let Some((adapter, ls)) = lora {
+            if let Some(pair) = adapter.find_for_weight(base_name) {
+                if pair.out_features != expect_n || pair.in_features != expect_k {
+                    return Err(format!(
+                        "LoRA shape mismatch for {base_name}: adapter=({}, {}), base=({expect_n}, {expect_k})",
+                        pair.out_features, pair.in_features
+                    )
+                    .into());
+                }
+                let (a_f32, b_f32) = adapter.read_ab_f32(pair)?;
+                let a_bytes = a_f32.len() * 4;
+                let b_bytes = b_f32.len() * 4;
+                if a_bytes > ls.d_a.len() || b_bytes > ls.d_b.len() {
+                    return Err(format!(
+                        "LoRA staging overflow for {base_name}: A={a_bytes}B (cap {}), B={b_bytes}B (cap {})",
+                        ls.d_a.len(),
+                        ls.d_b.len()
+                    )
+                    .into());
+                }
+                unsafe {
+                    stream.htod_async(ls.d_a.ptr(), a_f32.as_ptr() as *const u8, a_bytes)?;
+                    stream.htod_async(ls.d_b.ptr(), b_f32.as_ptr() as *const u8, b_bytes)?;
+                }
+                stream.synchronize()?;
+                Some((pair.rank, pair.scale, ls.d_a.ptr(), ls.d_b.ptr(), pair.module_key.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     let tr_name = format!("{base_name}.trellis");
-    if let Ok(tr_loc) = st.get(&tr_name) {
+    let weight = if let Ok(tr_loc) = st.get(&tr_name) {
         let suh_name = format!("{base_name}.suh");
         let svh_name = format!("{base_name}.svh");
         let mul1_name = format!("{base_name}.mul1");
@@ -668,70 +812,149 @@ fn load_dense_weight(
             stream.htod_async(d_tr.ptr(), tr_raw.as_ptr(), tr_raw.len())?;
         }
 
-        if pack_q4 {
-            let qdata = ctx.alloc_device(n_dim * (k_dim / 8) * 4)?;
-            let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
-            let mut n0 = 0usize;
-            while n0 < n_dim {
-                let nc = (n_dim - n0).min(deq.chunk_n);
-                exl3.dequant_to_bf16_chunk(
-                    stream,
-                    d_tr.ptr(),
-                    d_suh.ptr(),
-                    d_svh.ptr(),
-                    deq.tmp_f32.ptr(),
-                    deq.out_bf16.ptr(),
-                    k_dim,
-                    n_dim,
-                    n0,
-                    nc,
-                    k2,
-                    cb,
-                )?;
-                linear.pack_bf16_to_q4_into(
-                    stream,
-                    deq.out_bf16.ptr(),
-                    qdata.at(n0 * (k_dim / 8) * 4),
-                    scales.at(n0 * (k_dim / 64) * 4),
-                    nc,
-                    k_dim,
-                )?;
-                n0 += nc;
+        let eff_pack = if k_dim % 64 == 0 { pack } else { WeightPack::Bf16 };
+        match eff_pack {
+            WeightPack::Q4 => {
+                let qdata = ctx.alloc_device(n_dim * (k_dim / 8) * 4)?;
+                let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    let nc = (n_dim - n0).min(deq.chunk_n);
+                    exl3.dequant_to_bf16_chunk(
+                        stream,
+                        d_tr.ptr(),
+                        d_suh.ptr(),
+                        d_svh.ptr(),
+                        deq.tmp_f32.ptr(),
+                        deq.out_bf16.ptr(),
+                        k_dim,
+                        n_dim,
+                        n0,
+                        nc,
+                        k2,
+                        cb,
+                    )?;
+                    if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+                        linear.lora_merge_bf16(
+                            stream,
+                            deq.out_bf16.ptr(),
+                            *d_a,
+                            *d_b + (n0 * *rank * 4) as u64,
+                            nc,
+                            k_dim,
+                            *rank,
+                            *scale,
+                        )?;
+                    }
+                    linear.pack_bf16_to_q4_into(
+                        stream,
+                        deq.out_bf16.ptr(),
+                        qdata.at(n0 * (k_dim / 8) * 4),
+                        scales.at(n0 * (k_dim / 64) * 4),
+                        nc,
+                        k_dim,
+                    )?;
+                    n0 += nc;
+                }
+                stream.synchronize()?;
+                DenseWeight::Q4(Q4Weight {
+                    qdata,
+                    scales,
+                    n: n_dim,
+                    k: k_dim,
+                })
             }
-            stream.synchronize()?;
-            Ok(DenseWeight::Q4(Q4Weight {
-                qdata,
-                scales,
-                n: n_dim,
-                k: k_dim,
-            }))
-        } else {
-            let buf = ctx.alloc_device(n_dim * k_dim * 2)?;
-            let mut n0 = 0usize;
-            while n0 < n_dim {
-                let nc = (n_dim - n0).min(deq.chunk_n);
-                exl3.dequant_to_bf16_chunk(
-                    stream,
-                    d_tr.ptr(),
-                    d_suh.ptr(),
-                    d_svh.ptr(),
-                    deq.tmp_f32.ptr(),
-                    buf.at(n0 * k_dim * 2),
-                    k_dim,
-                    n_dim,
-                    n0,
-                    nc,
-                    k2,
-                    cb,
-                )?;
-                n0 += nc;
+            WeightPack::Q3 => {
+                let qdata = ctx.alloc_device(n_dim * (k_dim / 64) * 6 * 4)?;
+                let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    let nc = (n_dim - n0).min(deq.chunk_n);
+                    exl3.dequant_to_bf16_chunk(
+                        stream,
+                        d_tr.ptr(),
+                        d_suh.ptr(),
+                        d_svh.ptr(),
+                        deq.tmp_f32.ptr(),
+                        deq.out_bf16.ptr(),
+                        k_dim,
+                        n_dim,
+                        n0,
+                        nc,
+                        k2,
+                        cb,
+                    )?;
+                    if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+                        linear.lora_merge_bf16(
+                            stream,
+                            deq.out_bf16.ptr(),
+                            *d_a,
+                            *d_b + (n0 * *rank * 4) as u64,
+                            nc,
+                            k_dim,
+                            *rank,
+                            *scale,
+                        )?;
+                    }
+                    linear.pack_bf16_to_q3_into(
+                        stream,
+                        deq.out_bf16.ptr(),
+                        qdata.at(n0 * (k_dim / 64) * 6 * 4),
+                        scales.at(n0 * (k_dim / 64) * 4),
+                        nc,
+                        k_dim,
+                    )?;
+                    n0 += nc;
+                }
+                stream.synchronize()?;
+                DenseWeight::Q3(Q3Weight {
+                    qdata,
+                    scales,
+                    n: n_dim,
+                    k: k_dim,
+                })
             }
-            stream.synchronize()?;
-            Ok(DenseWeight::Bf16 {
-                buf,
-                n: n_dim,
-                k: k_dim,
-            })
+            WeightPack::Bf16 => {
+                let buf = ctx.alloc_device(n_dim * k_dim * 2)?;
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    let nc = (n_dim - n0).min(deq.chunk_n);
+                    let dst = buf.at(n0 * k_dim * 2);
+                    exl3.dequant_to_bf16_chunk(
+                        stream,
+                        d_tr.ptr(),
+                        d_suh.ptr(),
+                        d_svh.ptr(),
+                        deq.tmp_f32.ptr(),
+                        dst,
+                        k_dim,
+                        n_dim,
+                        n0,
+                        nc,
+                        k2,
+                        cb,
+                    )?;
+                    if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+                        linear.lora_merge_bf16(
+                            stream,
+                            dst,
+                            *d_a,
+                            *d_b + (n0 * *rank * 4) as u64,
+                            nc,
+                            k_dim,
+                            *rank,
+                            *scale,
+                        )?;
+                    }
+                    n0 += nc;
+                }
+                stream.synchronize()?;
+                DenseWeight::Bf16 {
+                    buf,
+                    n: n_dim,
+                    k: k_dim,
+                }
+            }
         }
     } else {
         let w_name = format!("{base_name}.weight");
@@ -750,19 +973,35 @@ fn load_dense_weight(
         unsafe {
             stream.htod_async(d_bf16.ptr(), bf16.as_ptr() as *const u8, bf16.len() * 2)?;
         }
-        if pack_q4 && k_dim % 64 == 0 {
-            let q4 = linear.pack_bf16_to_q4(ctx, stream, d_bf16.ptr(), n_dim, k_dim)?;
-            stream.synchronize()?;
-            Ok(DenseWeight::Q4(q4))
-        } else {
-            stream.synchronize()?;
-            Ok(DenseWeight::Bf16 {
-                buf: d_bf16,
-                n: n_dim,
-                k: k_dim,
-            })
+        if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+            linear.lora_merge_bf16(stream, d_bf16.ptr(), *d_a, *d_b, n_dim, k_dim, *rank, *scale)?;
         }
+        let eff_pack = if k_dim % 64 == 0 { pack } else { WeightPack::Bf16 };
+        match eff_pack {
+            WeightPack::Q4 => {
+                let q4 = linear.pack_bf16_to_q4(ctx, stream, d_bf16.ptr(), n_dim, k_dim)?;
+                stream.synchronize()?;
+                DenseWeight::Q4(q4)
+            }
+            WeightPack::Q3 => {
+                let q3 = linear.pack_bf16_to_q3(ctx, stream, d_bf16.ptr(), n_dim, k_dim)?;
+                stream.synchronize()?;
+                DenseWeight::Q3(q3)
+            }
+            WeightPack::Bf16 => {
+                stream.synchronize()?;
+                DenseWeight::Bf16 {
+                    buf: d_bf16,
+                    n: n_dim,
+                    k: k_dim,
+                }
+            }
+        }
+    };
+    if let Some((_, _, _, _, mod_key)) = staged_lora {
+        matched_lora.insert(mod_key);
     }
+    Ok(weight)
 }
 
 /// Snapshot of Qwen3.5-MoE recurrent + full-attention KV state at an exact prefix token boundary.
@@ -774,6 +1013,36 @@ struct PrefixSnapshot {
     drafter_ctx: Vec<u16>,     // tail [saved_rows * D] BF16 fused ctx for instant drafter restore
     drafter_from_pos: usize,
     last_logits: Option<Vec<f32>>,
+}
+
+/// MoE-only activation & routing scratch (allocated only for `qwen3_5_moe`; `None` for dense `qwen3_5`).
+struct MoeState {
+    router_logits: DeviceBuf,        // [max_chunk, E + 1] f32 (last col = shared gate logit when stacked)
+    d_picks: DeviceBuf,              // [max_chunk, top_k] i32
+    d_mapped: DeviceBuf,             // [max_chunk, top_k] i32
+    d_wts: DeviceBuf,                // [max_chunk, top_k] f32
+    d_wts_tmp: DeviceBuf,            // [VERIFY_MAX_ROWS, top_k] f32 (split-wave Wave 1/2 weights)
+    h_picks: PinnedHostBuf,          // [max_chunk, top_k] i32
+    h_wts: PinnedHostBuf,            // [max_chunk, top_k] f32
+    h_w1_mapped: PinnedHostBuf,      // [VERIFY_MAX_ROWS, top_k] i32
+    h_w2_mapped: PinnedHostBuf,      // [VERIFY_MAX_ROWS, top_k] i32
+    h_w1_wts: PinnedHostBuf,         // [VERIFY_MAX_ROWS, top_k] f32
+    h_w2_wts: PinnedHostBuf,         // [VERIFY_MAX_ROWS, top_k] f32
+    h_st_mapped: [PinnedHostBuf; 2], // [2][VERIFY_MAX_ROWS, top_k] i32 (ping-pong zero-evict RAM stream)
+    h_st_wts: [PinnedHostBuf; 2],    // [2][VERIFY_MAX_ROWS, top_k] f32
+    stage_buf: usize,
+    skipped_cold: Vec<usize>,
+    sh_out_f32: DeviceBuf,           // [max_chunk, D] f32
+    sh_gate_logit: DeviceBuf,        // [max_chunk] f32
+    routed_out_f32: DeviceBuf,       // [max_chunk, D] f32
+    exl3_sc: Exl3MoeScratch,         // decode/verify (<= 16 rows)
+    pf_sc: Exl3PrefillScratch,       // prefill (> 16 rows)
+    pf_x_dev: Option<DeviceBuf>,          // [pf_macro_batch, D] f32
+    pf_normed_dev: Option<DeviceBuf>,     // [pf_macro_batch, D] bf16
+    d_macro_picks: Option<DeviceBuf>,     // [pf_macro_batch, top_k] i32
+    d_macro_wts: Option<DeviceBuf>,       // [pf_macro_batch, top_k] f32
+    h_macro_picks: Option<PinnedHostBuf>, // [pf_macro_batch, top_k] i32
+    h_macro_wts: Option<PinnedHostBuf>,   // [pf_macro_batch, top_k] f32
 }
 
 pub struct Qwen35MoeState {
@@ -811,37 +1080,12 @@ pub struct Qwen35MoeState {
     cold_init_m: Option<DeviceBuf>, // [max_chunk, nh_q] f32 (only when tiered KV active)
     cold_init_l: Option<DeviceBuf>, // [max_chunk, nh_q] f32
     cold_init_o: Option<DeviceBuf>, // [max_chunk, nh_q, 256] f32
-    // MoE scratch
-    router_logits: DeviceBuf,      // [max_chunk, E + 1] f32 (last col = shared gate logit when stacked)
-    d_picks: DeviceBuf,            // [max_chunk, top_k] i32
-    d_mapped: DeviceBuf,           // [max_chunk, top_k] i32
-    d_wts: DeviceBuf,              // [max_chunk, top_k] f32
-    d_wts_tmp: DeviceBuf,          // [VERIFY_MAX_ROWS, top_k] f32 (split-wave Wave 1/2 weights)
-    h_picks: PinnedHostBuf,        // [max_chunk, top_k] i32
-    h_wts: PinnedHostBuf,          // [max_chunk, top_k] f32
-    h_w1_mapped: PinnedHostBuf,    // [VERIFY_MAX_ROWS, top_k] i32
-    h_w2_mapped: PinnedHostBuf,    // [VERIFY_MAX_ROWS, top_k] i32
-    h_w1_wts: PinnedHostBuf,       // [VERIFY_MAX_ROWS, top_k] f32
-    h_w2_wts: PinnedHostBuf,       // [VERIFY_MAX_ROWS, top_k] f32
-    h_st_mapped: [PinnedHostBuf; 2], // [2][VERIFY_MAX_ROWS, top_k] i32 (ping-pong zero-evict RAM stream)
-    h_st_wts: [PinnedHostBuf; 2],    // [2][VERIFY_MAX_ROWS, top_k] f32
-    stage_buf: usize,
-    skipped_cold: Vec<usize>,
-    sh_gu: DeviceBuf,              // [max_chunk, 2 * shared_inter] bf16 (stacked gate + up)
-    sh_act: DeviceBuf,             // [max_chunk, shared_inter] bf16
-    sh_out_f32: DeviceBuf,         // [max_chunk, D] f32
-    sh_gate_logit: DeviceBuf,      // [max_chunk] f32
-    routed_out_f32: DeviceBuf,     // [max_chunk, D] f32
-    exl3_sc: Exl3MoeScratch,       // decode/verify (<= 16 rows)
-    pf_sc: Exl3PrefillScratch,     // prefill (> 16 rows)
-    // Layer-by-Layer Macro-Batch Prefill scratch (`pf_macro_batch == 0` disables macro-batch)
+    // FFN activation scratch (dense MLP or MoE shared expert)
+    sh_gu: DeviceBuf,  // [max_chunk, 2 * ffn_inter] bf16 (stacked gate + up)
+    sh_act: DeviceBuf, // [max_chunk, ffn_inter] bf16
+    // Layer-by-Layer Macro-Batch Prefill (`0` disables macro-batch; always `0` for dense)
     pf_macro_batch: usize,
-    pf_x_dev: Option<DeviceBuf>,          // [pf_macro_batch, D] f32
-    pf_normed_dev: Option<DeviceBuf>,     // [pf_macro_batch, D] bf16
-    d_macro_picks: Option<DeviceBuf>,     // [pf_macro_batch, top_k] i32
-    d_macro_wts: Option<DeviceBuf>,       // [pf_macro_batch, top_k] f32
-    h_macro_picks: Option<PinnedHostBuf>, // [pf_macro_batch, top_k] i32
-    h_macro_wts: Option<PinnedHostBuf>,   // [pf_macro_batch, top_k] f32
+    moe: Option<MoeState>,
     // Logits & GPU greedy argmax scratch (sized for up to 16 verify rows)
     d_logits: DeviceBuf,        // [16, vocab] f32
     h_logits: PinnedHostBuf,    // [16, vocab] f32
@@ -889,8 +1133,7 @@ impl Qwen35MoeState {
         let nh_v = cfg.linear_num_value_heads;
         let nh_q = cfg.num_attention_heads;
         let nh_kv = cfg.num_key_value_heads;
-        let top_k = cfg.num_experts_per_tok;
-        let sh_i = cfg.shared_expert_intermediate_size;
+        let ffn_i = cfg.ffn_scratch_inter();
         let mc = max_chunk.max(VERIFY_MAX_ROWS);
 
         let n_lin = cfg.layer_types.iter().filter(|&&t| t == LayerKind::LinearAttention).count();
@@ -929,7 +1172,8 @@ impl Qwen35MoeState {
         }
         if tiered_kv.is_active_for(max_ctx) {
             println!(
-                "[qwen35-moe] tiered KV enabled on {n_full} full-attn layers: sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={max_ctx})",
+                "[{}] tiered KV enabled on {n_full} full-attn layers: sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={max_ctx})",
+                cfg.arch().as_str(),
                 tiered_kv.n_sink,
                 tiered_kv.hot_window,
                 tiered_kv.cold_fmt.as_str(),
@@ -966,49 +1210,90 @@ impl Qwen35MoeState {
             (None, None, None)
         };
 
-        let router_logits = alloc_d(mc * (cfg.num_experts + 1) * 4)?;
-        let d_picks = alloc_d(mc * top_k * 4)?;
-        let d_mapped = alloc_d(mc * top_k * 4)?;
-        let d_wts = alloc_d(mc * top_k * 4)?;
-        let d_wts_tmp = alloc_d(VERIFY_MAX_ROWS * top_k * 4)?;
-        let h_picks = ctx.alloc_pinned(mc * top_k * 4)?;
-        let h_wts = ctx.alloc_pinned(mc * top_k * 4)?;
-        let h_w1_mapped = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-        let h_w2_mapped = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-        let h_w1_wts = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-        let h_w2_wts = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-        let h_st_mapped = [
-            ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
-            ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
-        ];
-        let h_st_wts = [
-            ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
-            ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
-        ];
-        let sh_gu = alloc_d(mc * 2 * sh_i * 2)?;
-        let sh_act = alloc_d(mc * sh_i * 2)?;
-        let sh_out_f32 = alloc_d(mc * d * 4)?;
-        let sh_gate_logit = alloc_d(mc * 4)?;
-        let routed_out_f32 = alloc_d(mc * d * 4)?;
+        let sh_gu = alloc_d(mc * 2 * ffn_i * 2)?;
+        let sh_act = alloc_d(mc * ffn_i * 2)?;
 
-        let exl3_sc = Exl3MoeScratch::alloc(ctx, VERIFY_MAX_ROWS, top_k, d, cfg.moe_intermediate_size, 4)?;
-        stream.memset_d32_async(exl3_sc.slot_y.ptr(), 0, exl3_sc.slot_y.len() / 4)?;
-        let max_pairs = pf_max_pairs.max(mc * top_k);
-        let max_tiles = max_pairs + cfg.num_experts;
-        let pf_sc = Exl3PrefillScratch::alloc(ctx, max_pairs, max_tiles, d, cfg.moe_intermediate_size)?;
-        let (pf_x_dev, pf_normed_dev, d_macro_picks, d_macro_wts, h_macro_picks, h_macro_wts) =
-            if pf_macro_batch > 0 {
-                (
-                    Some(alloc_d(pf_macro_batch * d * 4)?),
-                    Some(alloc_d(pf_macro_batch * d * 2)?),
-                    Some(alloc_d(pf_macro_batch * top_k * 4)?),
-                    Some(alloc_d(pf_macro_batch * top_k * 4)?),
-                    Some(ctx.alloc_pinned(pf_macro_batch * top_k * 4)?),
-                    Some(ctx.alloc_pinned(pf_macro_batch * top_k * 4)?),
-                )
-            } else {
-                (None, None, None, None, None, None)
-            };
+        let mut moe_extra_vram = 0usize;
+        let moe = if cfg.is_dense {
+            None
+        } else {
+            let top_k = cfg.num_experts_per_tok;
+            let router_logits = alloc_d(mc * (cfg.num_experts + 1) * 4)?;
+            let d_picks = alloc_d(mc * top_k * 4)?;
+            let d_mapped = alloc_d(mc * top_k * 4)?;
+            let d_wts = alloc_d(mc * top_k * 4)?;
+            let d_wts_tmp = alloc_d(VERIFY_MAX_ROWS * top_k * 4)?;
+            let h_picks = ctx.alloc_pinned(mc * top_k * 4)?;
+            let h_wts = ctx.alloc_pinned(mc * top_k * 4)?;
+            let h_w1_mapped = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
+            let h_w2_mapped = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
+            let h_w1_wts = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
+            let h_w2_wts = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
+            let h_st_mapped = [
+                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
+                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
+            ];
+            let h_st_wts = [
+                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
+                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
+            ];
+            let sh_out_f32 = alloc_d(mc * d * 4)?;
+            let sh_gate_logit = alloc_d(mc * 4)?;
+            let routed_out_f32 = alloc_d(mc * d * 4)?;
+            let exl3_sc = Exl3MoeScratch::alloc(ctx, VERIFY_MAX_ROWS, top_k, d, cfg.moe_intermediate_size, 4)?;
+            stream.memset_d32_async(exl3_sc.slot_y.ptr(), 0, exl3_sc.slot_y.len() / 4)?;
+            let max_pairs = pf_max_pairs.max(mc * top_k);
+            let max_tiles = max_pairs + cfg.num_experts;
+            let pf_sc = Exl3PrefillScratch::alloc(ctx, max_pairs, max_tiles, d, cfg.moe_intermediate_size)?;
+            moe_extra_vram += pf_sc.vram_bytes
+                + exl3_sc.z.len()
+                + exl3_sc.slot_y.len()
+                + exl3_sc.xg.len()
+                + exl3_sc.xu.len()
+                + exl3_sc.xd.len();
+            let (pf_x_dev, pf_normed_dev, d_macro_picks, d_macro_wts, h_macro_picks, h_macro_wts) =
+                if pf_macro_batch > 0 {
+                    (
+                        Some(alloc_d(pf_macro_batch * d * 4)?),
+                        Some(alloc_d(pf_macro_batch * d * 2)?),
+                        Some(alloc_d(pf_macro_batch * top_k * 4)?),
+                        Some(alloc_d(pf_macro_batch * top_k * 4)?),
+                        Some(ctx.alloc_pinned(pf_macro_batch * top_k * 4)?),
+                        Some(ctx.alloc_pinned(pf_macro_batch * top_k * 4)?),
+                    )
+                } else {
+                    (None, None, None, None, None, None)
+                };
+            Some(MoeState {
+                router_logits,
+                d_picks,
+                d_mapped,
+                d_wts,
+                d_wts_tmp,
+                h_picks,
+                h_wts,
+                h_w1_mapped,
+                h_w2_mapped,
+                h_w1_wts,
+                h_w2_wts,
+                h_st_mapped,
+                h_st_wts,
+                stage_buf: 0,
+                skipped_cold: Vec::new(),
+                sh_out_f32,
+                sh_gate_logit,
+                routed_out_f32,
+                exl3_sc,
+                pf_sc,
+                pf_x_dev,
+                pf_normed_dev,
+                d_macro_picks,
+                d_macro_wts,
+                h_macro_picks,
+                h_macro_wts,
+            })
+        };
+
         let d_logits = alloc_d(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let h_logits = ctx.alloc_pinned(VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let argmax_part_val = alloc_d(VERIFY_MAX_ROWS * 32 * 4)?;
@@ -1029,7 +1314,7 @@ impl Qwen35MoeState {
             None
         };
         drop(alloc_d);
-        vram += kv_vram + pf_sc.vram_bytes + exl3_sc.z.len() + exl3_sc.slot_y.len() + exl3_sc.xg.len() + exl3_sc.xu.len() + exl3_sc.xd.len();
+        vram += kv_vram + moe_extra_vram;
         stream.synchronize()?;
 
         Ok(Self {
@@ -1061,35 +1346,10 @@ impl Qwen35MoeState {
             cold_init_m,
             cold_init_l,
             cold_init_o,
-            router_logits,
-            d_picks,
-            d_mapped,
-            d_wts,
-            d_wts_tmp,
-            h_picks,
-            h_wts,
-            h_w1_mapped,
-            h_w2_mapped,
-            h_w1_wts,
-            h_w2_wts,
-            h_st_mapped,
-            h_st_wts,
-            stage_buf: 0,
-            skipped_cold: Vec::new(),
             sh_gu,
             sh_act,
-            sh_out_f32,
-            sh_gate_logit,
-            routed_out_f32,
-            exl3_sc,
-            pf_sc,
-            pf_macro_batch,
-            pf_x_dev,
-            pf_normed_dev,
-            d_macro_picks,
-            d_macro_wts,
-            h_macro_picks,
-            h_macro_wts,
+            pf_macro_batch: if cfg.is_dense { 0 } else { pf_macro_batch },
+            moe,
             d_logits,
             h_logits,
             argmax_part_val,
@@ -1235,15 +1495,19 @@ struct Qwen35Prof {
     lm_head_secs: f64,
 }
 
+pub struct MoeRuntime {
+    pub pool: TieredExpertPool,
+    scales: Exl3ScaleBank,
+    exl3_ptr_tables: [DeviceBuf; 3],
+}
+
 pub struct Qwen35MoeModel {
     pub cfg: Qwen35MoeConfig,
     embed: EmbedTable,
     layers: Vec<Qwen35Layer>,
     final_norm: DeviceBuf,
     lm_head: DenseWeight,
-    pub pool: TieredExpertPool,
-    scales: Exl3ScaleBank,
-    exl3_ptr_tables: [DeviceBuf; 3],
+    pub moe: Option<MoeRuntime>,
     pub all_experts_in_vram: bool,
     pub all_experts_in_vram_plus_ram: bool,
     pub drafter: Option<DFlashGenDrafter>,
@@ -1254,8 +1518,10 @@ pub struct Qwen35MoeModel {
     remap: RouterRemapKernels,
     compute_stream: Stream,
     graphs_enabled: bool,
+    use_ngram_copy: bool,
     prof_enabled: bool,
     prof: Qwen35Prof,
+    pub lora_applied: usize,
     pub load_summary: LoadSummary,
 }
 
@@ -1276,13 +1542,50 @@ impl Qwen35MoeModel {
         let tkv = TieredKvKernels::load(ctx)?;
         let remap = RouterRemapKernels::load(ctx)?;
 
-        // Temporary on-GPU EXL3->BF16 dequant scratch (dropped before TieredExpertPool allocation)
+        let weight_pack = if opts.pack_dense_q3 {
+            WeightPack::Q3
+        } else if opts.pack_dense_q4 {
+            WeightPack::Q4
+        } else {
+            WeightPack::Bf16
+        };
+        let head_pack = if opts.pack_head_q4 {
+            WeightPack::Q4
+        } else {
+            WeightPack::Bf16
+        };
+
+        // Optional load-time PEFT LoRA adapter (e.g. harness-hub/Qwen3.8-27B-pi-adapted)
+        let lora_adapter: Option<PeftLoraAdapter> = match &opts.lora_dir {
+            Some(dir) => {
+                let adapter = PeftLoraAdapter::open(dir)?;
+                if adapter.fan_in_fan_out {
+                    return Err("LoRA adapters with fan_in_fan_out=true are not supported".into());
+                }
+                Some(adapter)
+            }
+            None => None,
+        };
+        let lora_scratch: Option<LoraScratch> = match &lora_adapter {
+            Some(ad) => {
+                let (max_a, max_b) = ad.max_ab_elems();
+                Some(LoraScratch {
+                    d_a: ctx.alloc_device((max_a * 4).max(4))?,
+                    d_b: ctx.alloc_device((max_b * 4).max(4))?,
+                })
+            }
+            None => None,
+        };
+        let lora_ref = lora_adapter.as_ref().zip(lora_scratch.as_ref());
+        let mut matched_lora: HashSet<String> = HashSet::new();
+
+        // Temporary on-GPU EXL3->BF16 dequant scratch (dropped before drafter/KV/pool allocation)
         let k_max = cfg
             .hidden_size
             .max(cfg.linear_val_dim())
             .max(cfg.num_attention_heads * cfg.head_dim)
-            .max(cfg.shared_expert_intermediate_size);
-        let deq_chunk = 4096usize;
+            .max(cfg.ffn_scratch_inter());
+        let deq_chunk = if k_max > 8192 { 2048usize } else { 4096usize };
         let deq = DequantScratch {
             tmp_f32: ctx.alloc_device(k_max * deq_chunk * 4)?,
             out_bf16: ctx.alloc_device(deq_chunk * k_max * 2)?,
@@ -1302,6 +1605,7 @@ impl Qwen35MoeModel {
         let nh_q = cfg.num_attention_heads;
         let nh_kv = cfg.num_key_value_heads;
         let sh_i = cfg.shared_expert_intermediate_size;
+        let dense_i = cfg.intermediate_size;
 
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("{pfx}layers.{l}");
@@ -1313,12 +1617,12 @@ impl Qwen35MoeModel {
             let attn = match cfg.layer_types[l] {
                 LayerKind::LinearAttention => {
                     let in_proj_qkv = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.linear_attn.in_proj_qkv"), c_dim, d, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.linear_attn.in_proj_qkv"), c_dim, d, weight_pack,
                     )?;
                     let in_proj_z = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.linear_attn.in_proj_z"), val_dim, d, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.linear_attn.in_proj_z"), val_dim, d, weight_pack,
                     )?;
                     let in_proj_qkvz = DenseWeight::stack_rows(ctx, &compute_stream, &[in_proj_qkv, in_proj_z])?;
                     let in_proj_ab = upload_stacked_bf16_tensors(
@@ -1335,8 +1639,8 @@ impl Qwen35MoeModel {
                     let dt_bias = upload_f32_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.dt_bias"))?;
                     let norm_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.linear_attn.norm.weight"))?;
                     let out_proj = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.linear_attn.out_proj"), d, val_dim, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.linear_attn.out_proj"), d, val_dim, weight_pack,
                     )?;
                     dense_vram_bytes += in_proj_qkvz.vram_bytes()
                         + in_proj_ab.len()
@@ -1360,21 +1664,21 @@ impl Qwen35MoeModel {
                 }
                 LayerKind::FullAttention => {
                     let q_proj = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.self_attn.q_proj"), nh_q * 2 * cfg.head_dim, d, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.self_attn.q_proj"), nh_q * 2 * cfg.head_dim, d, weight_pack,
                     )?;
                     let k_proj = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.self_attn.k_proj"), nh_kv * cfg.head_dim, d, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.self_attn.k_proj"), nh_kv * cfg.head_dim, d, weight_pack,
                     )?;
                     let v_proj = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.self_attn.v_proj"), nh_kv * cfg.head_dim, d, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.self_attn.v_proj"), nh_kv * cfg.head_dim, d, weight_pack,
                     )?;
                     let qkv_proj = DenseWeight::stack_rows(ctx, &compute_stream, &[q_proj, k_proj, v_proj])?;
                     let o_proj = load_dense_weight(
-                        ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                        &format!("{lp}.self_attn.o_proj"), d, nh_q * cfg.head_dim, opts.pack_dense_q4,
+                        ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                        &format!("{lp}.self_attn.o_proj"), d, nh_q * cfg.head_dim, weight_pack,
                     )?;
                     let q_norm_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.self_attn.q_norm.weight"))?;
                     let k_norm_w = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{lp}.self_attn.k_norm.weight"))?;
@@ -1394,86 +1698,140 @@ impl Qwen35MoeModel {
                 }
             };
 
-            let router_shgate_w = upload_stacked_bf16_tensors(
-                ctx,
-                &compute_stream,
-                &st,
-                &[
-                    &format!("{lp}.mlp.gate.weight"),
-                    &format!("{lp}.mlp.shared_expert_gate.weight"),
-                ],
-            )?;
-            let shared_gate_proj = load_dense_weight(
-                ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                &format!("{lp}.mlp.shared_expert.gate_proj"), sh_i, d, opts.pack_dense_q4,
-            )?;
-            let shared_up_proj = load_dense_weight(
-                ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                &format!("{lp}.mlp.shared_expert.up_proj"), sh_i, d, opts.pack_dense_q4,
-            )?;
-            let shared_gu_proj = DenseWeight::stack_rows(ctx, &compute_stream, &[shared_gate_proj, shared_up_proj])?;
-            let shared_down_proj = load_dense_weight(
-                ctx, &compute_stream, &st, &exl3, &linear, &deq,
-                &format!("{lp}.mlp.shared_expert.down_proj"), d, sh_i, opts.pack_dense_q4,
-            )?;
-            dense_vram_bytes += router_shgate_w.len()
-                + shared_gu_proj.vram_bytes()
-                + shared_down_proj.vram_bytes();
+            let ffn = if cfg.is_dense {
+                let gate_proj = load_dense_weight(
+                    ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                    &format!("{lp}.mlp.gate_proj"), dense_i, d, weight_pack,
+                )?;
+                let up_proj = load_dense_weight(
+                    ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                    &format!("{lp}.mlp.up_proj"), dense_i, d, weight_pack,
+                )?;
+                let gate_up_proj = DenseWeight::stack_rows(ctx, &compute_stream, &[gate_proj, up_proj])?;
+                let down_proj = load_dense_weight(
+                    ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                    &format!("{lp}.mlp.down_proj"), d, dense_i, weight_pack,
+                )?;
+                dense_vram_bytes += gate_up_proj.vram_bytes() + down_proj.vram_bytes();
+                LayerFfn::Dense {
+                    gate_up_proj,
+                    down_proj,
+                }
+            } else {
+                let router_shgate_w = upload_stacked_bf16_tensors(
+                    ctx,
+                    &compute_stream,
+                    &st,
+                    &[
+                        &format!("{lp}.mlp.gate.weight"),
+                        &format!("{lp}.mlp.shared_expert_gate.weight"),
+                    ],
+                )?;
+                let shared_gate_proj = load_dense_weight(
+                    ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                    &format!("{lp}.mlp.shared_expert.gate_proj"), sh_i, d, weight_pack,
+                )?;
+                let shared_up_proj = load_dense_weight(
+                    ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                    &format!("{lp}.mlp.shared_expert.up_proj"), sh_i, d, weight_pack,
+                )?;
+                let shared_gu_proj = DenseWeight::stack_rows(ctx, &compute_stream, &[shared_gate_proj, shared_up_proj])?;
+                let shared_down_proj = load_dense_weight(
+                    ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+                    &format!("{lp}.mlp.shared_expert.down_proj"), d, sh_i, weight_pack,
+                )?;
+                dense_vram_bytes += router_shgate_w.len()
+                    + shared_gu_proj.vram_bytes()
+                    + shared_down_proj.vram_bytes();
+                LayerFfn::Moe {
+                    router_shgate_w,
+                    shared_gu_proj,
+                    shared_down_proj,
+                }
+            };
 
             layers.push(Qwen35Layer {
                 input_layernorm,
                 post_attention_layernorm,
                 attn,
-                router_shgate_w,
-                shared_gu_proj,
-                shared_down_proj,
+                ffn,
             });
         }
 
         let final_norm = upload_bf16_tensor(ctx, &compute_stream, &st, &format!("{pfx}norm.weight"))?;
         let lm_head = load_dense_weight(
-            ctx, &compute_stream, &st, &exl3, &linear, &deq,
-            "lm_head", cfg.vocab_size, d, opts.pack_head_q4,
+            ctx, &compute_stream, &st, &exl3, &linear, &deq, lora_ref, &mut matched_lora,
+            "lm_head", cfg.vocab_size, d, head_pack,
         )?;
         dense_vram_bytes += final_norm.len() + lm_head.vram_bytes();
         drop(deq);
-
-        // Inspect pack catalog early so we can size macro-batch prefill & VRAM/RAM tiers cleanly
-        let catalog = PackCatalog::open(pack_path)?;
-        let total_experts = catalog.total_experts();
-        if catalog.layers != cfg.num_hidden_layers || catalog.experts_per_layer != cfg.num_experts {
-            return Err(format!(
-                "pack catalog mismatch: pack={}x{} vs config={}x{}",
-                catalog.layers, catalog.experts_per_layer, cfg.num_hidden_layers, cfg.num_experts
-            )
-            .into());
+        let lora_applied = matched_lora.len();
+        if let Some(adapter) = lora_adapter {
+            let unmatched = adapter.unmatched_keys(&matched_lora);
+            if !unmatched.is_empty() {
+                let preview: Vec<&str> = unmatched.iter().take(6).map(String::as_str).collect();
+                return Err(format!(
+                    "PEFT LoRA adapter {} had {} unmatched target module(s) (first: {:?})",
+                    adapter.dir.display(),
+                    unmatched.len(),
+                    preview
+                )
+                .into());
+            }
+            println!(
+                "[{}] fused PEFT LoRA ({lora_applied} modules, rank={}, alpha={}) from {}",
+                cfg.arch().as_str(),
+                adapter.default_rank,
+                adapter.default_alpha,
+                adapter.dir.display(),
+            );
         }
-        let pack_gib = catalog.file_bytes as f64 / (1u64 << 30) as f64;
-        let (free_vram_pre, _) = ctx.mem_info()?;
-        let fits_all_vram_est =
-            (free_vram_pre as f64 / (1u64 << 30) as f64) > pack_gib + 1.5 && opts.vram_gib.is_none();
+        drop(lora_scratch);
 
-        // Layer-by-Layer Macro-Batch Prefill streams each layer's RAM/NVMe experts ONCE per macro-batch
-        // (up to 8192 tokens) while using 256-token sub-chunks for attention/shared MLP so net VRAM stays ~0!
-        let pf_macro_batch = if opts.prefill_batch > 0 {
-            opts.prefill_batch.clamp(256, 8192).min(opts.max_ctx)
+        // Size prefill chunking & optional MoE pack catalog
+        let (moe_catalog_info, pf_macro_batch, chunk_rows, pf_max_pairs) = if cfg.is_dense {
+            let cr = opts
+                .max_chunk_rows
+                .clamp(VERIFY_MAX_ROWS, 256)
+                .min(opts.max_ctx)
+                .max(VERIFY_MAX_ROWS);
+            (None, 0usize, cr, 0usize)
         } else {
-            0
-        };
-        let chunk_rows = if pf_macro_batch > 0 {
-            256usize.min(opts.max_ctx).max(VERIFY_MAX_ROWS)
-        } else if opts.max_chunk_rows >= 256 {
-            opts.max_chunk_rows.max(512).clamp(16, 1024).min(opts.max_ctx)
-        } else {
-            opts.max_chunk_rows.clamp(16, 1024).min(opts.max_ctx)
-        };
-        let pf_max_pairs = if fits_all_vram_est {
-            4096usize.max(chunk_rows * cfg.num_experts_per_tok)
-        } else {
-            2048usize.max(chunk_rows * cfg.num_experts_per_tok)
+            let catalog = PackCatalog::open(pack_path)?;
+            let total_experts = catalog.total_experts();
+            if catalog.layers != cfg.num_hidden_layers || catalog.experts_per_layer != cfg.num_experts {
+                return Err(format!(
+                    "pack catalog mismatch: pack={}x{} vs config={}x{}",
+                    catalog.layers, catalog.experts_per_layer, cfg.num_hidden_layers, cfg.num_experts
+                )
+                .into());
+            }
+            let pack_gib = catalog.file_bytes as f64 / (1u64 << 30) as f64;
+            let (free_vram_pre, _) = ctx.mem_info()?;
+            let fits_all_vram_est =
+                (free_vram_pre as f64 / (1u64 << 30) as f64) > pack_gib + 1.5 && opts.vram_gib.is_none();
+
+            let pf_mb = if opts.prefill_batch > 0 {
+                opts.prefill_batch.clamp(256, 8192).min(opts.max_ctx)
+            } else {
+                0
+            };
+            let cr = if pf_mb > 0 {
+                256usize.min(opts.max_ctx).max(VERIFY_MAX_ROWS)
+            } else if opts.max_chunk_rows >= 256 {
+                opts.max_chunk_rows.max(512).clamp(16, 1024).min(opts.max_ctx)
+            } else {
+                opts.max_chunk_rows.clamp(16, 1024).min(opts.max_ctx)
+            };
+            let pmp = if fits_all_vram_est {
+                4096usize.max(cr * cfg.num_experts_per_tok)
+            } else {
+                2048usize.max(cr * cfg.num_experts_per_tok)
+            };
+            (Some((total_experts, pack_gib)), pf_mb, cr, pmp)
         };
 
-        // Optional DFlash v1 (35B/397B) or DFlash2 (122B) speculative drafter
+        // Optional DFlash v1 (35B/397B) or DFlash2 (27B/122B) speculative drafter
         let drafter = match &opts.drafter_dir {
             Some(dr_dir) => {
                 let dr = DFlashGenDrafter::load(
@@ -1482,6 +1840,7 @@ impl Qwen35MoeModel {
                     &linear,
                     dr_dir,
                     opts.pack_drafter_q4,
+                    opts.pack_drafter_q3,
                     opts.max_ctx,
                     chunk_rows.min(128),
                 )?;
@@ -1544,75 +1903,113 @@ impl Qwen35MoeModel {
             opts.prefix_cache_slots,
         )?;
 
-        let (free_vram, _tot_vram) = ctx.mem_info()?;
-        let scale_bytes_per_exp = (3 * d + 3 * cfg.moe_intermediate_size) * 2;
-        let max_scale_vram = total_experts * scale_bytes_per_exp;
-        let headroom = (0.35 * (1u64 << 30) as f64) as usize + max_scale_vram.min(256 << 20);
-        let avail_vram_gib = free_vram.saturating_sub(headroom) as f64 / (1u64 << 30) as f64;
-        let vram_gib = match opts.vram_gib {
-            Some(v) => v.min(avail_vram_gib.max(0.5)),
-            None => avail_vram_gib.min(pack_gib + 0.15).max(0.5),
-        };
-        let fits_all_vram = avail_vram_gib >= pack_gib + 0.12 && opts.vram_gib.is_none();
-        // If 100% of experts fit in VRAM, keep pinned RAM bounce buffer tiny (0.5 GiB instead of 10+ GiB!)
-        let ram_gib = if fits_all_vram { opts.ram_gib.min(0.6) } else { opts.ram_gib };
+        let (moe, all_experts_in_vram, all_experts_in_vram_plus_ram, load_summary) =
+            if let Some((total_experts, pack_gib)) = moe_catalog_info {
+                let (free_vram, _tot_vram) = ctx.mem_info()?;
+                let scale_bytes_per_exp = (3 * d + 3 * cfg.moe_intermediate_size) * 2;
+                let max_scale_vram = total_experts * scale_bytes_per_exp;
+                let headroom = (0.35 * (1u64 << 30) as f64) as usize + max_scale_vram.min(256 << 20);
+                let avail_vram_gib = free_vram.saturating_sub(headroom) as f64 / (1u64 << 30) as f64;
+                let vram_gib = match opts.vram_gib {
+                    Some(v) => v.min(avail_vram_gib.max(0.5)),
+                    None => avail_vram_gib.min(pack_gib + 0.15).max(0.5),
+                };
+                let fits_all_vram = avail_vram_gib >= pack_gib + 0.12 && opts.vram_gib.is_none();
+                // If 100% of experts fit in VRAM, keep pinned RAM bounce buffer tiny (0.5 GiB instead of 10+ GiB!)
+                let ram_gib = if fits_all_vram { opts.ram_gib.min(0.6) } else { opts.ram_gib };
 
-        let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
-        let vram_slots = pool.vram_slots();
-        let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, cfg.moe_intermediate_size)?;
-        for l in 0..cfg.num_hidden_layers {
-            for e in 0..cfg.num_experts {
-                let key = l * cfg.num_experts + e;
-                scales.load_expert_from_safetensors(&st, pfx, l, e, key)?;
-            }
-        }
-        drop(st);
+                let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
+                let vram_slots = pool.vram_slots();
+                let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, cfg.moe_intermediate_size)?;
+                for l in 0..cfg.num_hidden_layers {
+                    for e in 0..cfg.num_experts {
+                        let key = l * cfg.num_experts + e;
+                        scales.load_expert_from_safetensors(&st, pfx, l, e, key)?;
+                    }
+                }
+                drop(st);
 
-        let (exl3_ptr_tables, _uniform_k2) = pool.build_exl3_slot_tables(ctx, &compute_stream, 6)?;
-        compute_stream.synchronize()?;
+                let (exl3_ptr_tables, _uniform_k2) = pool.build_exl3_slot_tables(ctx, &compute_stream, 6)?;
+                compute_stream.synchronize()?;
 
-        let (vram_hot_slots_pre, vram_cold_slots_pre) = pool.vram_hot_cold_slots();
-        let (ram_hot_slots_pre, ram_cold_slots_pre) = pool.ram_hot_cold_slots();
-        let ram_slots_total = ram_hot_slots_pre + ram_cold_slots_pre;
-        let fits_vram_plus_ram = vram_slots + ram_slots_total >= total_experts;
-        let do_prewarm_vram = opts.prewarm_vram || vram_slots >= total_experts || fits_vram_plus_ram;
-        let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && vram_slots < total_experts;
-        let _ = (vram_hot_slots_pre, vram_cold_slots_pre);
-        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
-            pool.prewarm_vram(&compute_stream, &mut scales, true, do_prewarm_ram)?
-        } else {
-            (0, 0, 0.0)
-        };
+                let (_vram_hot_slots_pre, _vram_cold_slots_pre) = pool.vram_hot_cold_slots();
+                let (ram_hot_slots_pre, ram_cold_slots_pre) = pool.ram_hot_cold_slots();
+                let ram_slots_total = ram_hot_slots_pre + ram_cold_slots_pre;
+                let fits_vram_plus_ram = vram_slots + ram_slots_total >= total_experts;
+                let do_prewarm_vram = opts.prewarm_vram || vram_slots >= total_experts || fits_vram_plus_ram;
+                let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && vram_slots < total_experts;
+                let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
+                    pool.prewarm_vram(&compute_stream, &mut scales, true, do_prewarm_ram)?
+                } else {
+                    (0, 0, 0.0)
+                };
 
-        let all_experts_in_vram =
-            vram_slots >= total_experts && prewarm_loaded == total_experts;
-        let all_experts_in_vram_plus_ram =
-            !all_experts_in_vram && (prewarm_loaded + prewarm_ram_loaded == total_experts);
+                let all_vram = vram_slots >= total_experts && prewarm_loaded == total_experts;
+                let all_vram_ram = !all_vram && (prewarm_loaded + prewarm_ram_loaded == total_experts);
 
-        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
-        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
-        let load_summary = LoadSummary {
-            load_secs: t0.elapsed().as_secs_f64(),
-            dense_vram_mib: dense_vram_bytes as f64 / (1024.0 * 1024.0),
-            drafter_vram_mib,
-            state_vram_mib: state.state_vram_bytes as f64 / (1024.0 * 1024.0),
-            expert_vram_mib: pool.expert_vram_bytes() as f64 / (1024.0 * 1024.0),
-            vram_slots,
-            vram_hot_slots,
-            vram_cold_slots,
-            ram_slots: ram_hot_slots + ram_cold_slots,
-            ram_hot_slots,
-            ram_cold_slots,
-            direct_io: pool.is_direct(),
-            fixed_io: pool.is_registered_bufs(),
-            prewarm_loaded,
-            prewarm_ram_loaded,
-            prewarm_secs,
-        };
+                let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+                let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+                let summary = LoadSummary {
+                    load_secs: t0.elapsed().as_secs_f64(),
+                    dense_vram_mib: dense_vram_bytes as f64 / (1024.0 * 1024.0),
+                    drafter_vram_mib,
+                    state_vram_mib: state.state_vram_bytes as f64 / (1024.0 * 1024.0),
+                    expert_vram_mib: pool.expert_vram_bytes() as f64 / (1024.0 * 1024.0),
+                    vram_slots,
+                    vram_hot_slots,
+                    vram_cold_slots,
+                    ram_slots: ram_hot_slots + ram_cold_slots,
+                    ram_hot_slots,
+                    ram_cold_slots,
+                    direct_io: pool.is_direct(),
+                    fixed_io: pool.is_registered_bufs(),
+                    prewarm_loaded,
+                    prewarm_ram_loaded,
+                    prewarm_secs,
+                };
+                (
+                    Some(MoeRuntime {
+                        pool,
+                        scales,
+                        exl3_ptr_tables,
+                    }),
+                    all_vram,
+                    all_vram_ram,
+                    summary,
+                )
+            } else {
+                drop(st);
+                let summary = LoadSummary {
+                    load_secs: t0.elapsed().as_secs_f64(),
+                    dense_vram_mib: dense_vram_bytes as f64 / (1024.0 * 1024.0),
+                    drafter_vram_mib,
+                    state_vram_mib: state.state_vram_bytes as f64 / (1024.0 * 1024.0),
+                    expert_vram_mib: 0.0,
+                    vram_slots: 0,
+                    vram_hot_slots: 0,
+                    vram_cold_slots: 0,
+                    ram_slots: 0,
+                    ram_hot_slots: 0,
+                    ram_cold_slots: 0,
+                    direct_io: false,
+                    fixed_io: false,
+                    prewarm_loaded: 0,
+                    prewarm_ram_loaded: 0,
+                    prewarm_secs: 0.0,
+                };
+                (None, true, false, summary)
+            };
 
         let prof_enabled = std::env::var_os("M3TIS_PROF").is_some();
         let graphs_enabled =
-            all_experts_in_vram && !prof_enabled && std::env::var_os("M3TIS_NO_GRAPH").is_none();
+            (cfg.is_dense || all_experts_in_vram) && !prof_enabled && std::env::var_os("M3TIS_NO_GRAPH").is_none();
+        // On dense Qwen3.8-27B + DFlash2, pure DFlash2 reaches 92% acceptance (7.40 tok/rd) on code-edit
+        // whereas blind 6-gram copy overrides DFlash2 across edit boundaries (75% acc, -12% tok/s).
+        let use_ngram_copy = if cfg.is_dense {
+            std::env::var_os("M3TIS_NGRAM_COPY").is_some()
+        } else {
+            std::env::var_os("M3TIS_NO_NGRAM_COPY").is_none()
+        };
         Ok((
             Self {
                 cfg,
@@ -1620,9 +2017,7 @@ impl Qwen35MoeModel {
                 layers,
                 final_norm,
                 lm_head,
-                pool,
-                scales,
-                exl3_ptr_tables,
+                moe,
                 all_experts_in_vram,
                 all_experts_in_vram_plus_ram,
                 drafter,
@@ -1633,61 +2028,63 @@ impl Qwen35MoeModel {
                 remap,
                 compute_stream,
                 graphs_enabled,
+                use_ngram_copy,
                 prof_enabled,
                 prof: Qwen35Prof::default(),
+                lora_applied,
                 load_summary,
             },
             state,
         ))
     }
 
-    fn vram_view(&self) -> Exl3ExpertsView {
+    fn vram_view_for(mr: &MoeRuntime, cfg: &Qwen35MoeConfig) -> Exl3ExpertsView {
         Exl3ExpertsView {
-            gt_ptrs: self.exl3_ptr_tables[0].ptr(),
-            ut_ptrs: self.exl3_ptr_tables[1].ptr(),
-            dt_ptrs: self.exl3_ptr_tables[2].ptr(),
-            k2_g: self.pool.vram_k2_ptr(0),
-            k2_u: self.pool.vram_k2_ptr(1),
-            k2_d: self.pool.vram_k2_ptr(2),
-            suh_g: self.scales.vram_ptr(0),
-            suh_u: self.scales.vram_ptr(1),
-            svh_g: self.scales.vram_ptr(2),
-            svh_u: self.scales.vram_ptr(3),
-            suh_d: self.scales.vram_ptr(4),
-            svh_d: self.scales.vram_ptr(5),
-            experts: self.pool.vram_slots(),
-            dims: self.cfg.hidden_size,
-            inter: self.cfg.moe_intermediate_size,
+            gt_ptrs: mr.exl3_ptr_tables[0].ptr(),
+            ut_ptrs: mr.exl3_ptr_tables[1].ptr(),
+            dt_ptrs: mr.exl3_ptr_tables[2].ptr(),
+            k2_g: mr.pool.vram_k2_ptr(0),
+            k2_u: mr.pool.vram_k2_ptr(1),
+            k2_d: mr.pool.vram_k2_ptr(2),
+            suh_g: mr.scales.vram_ptr(0),
+            suh_u: mr.scales.vram_ptr(1),
+            svh_g: mr.scales.vram_ptr(2),
+            svh_u: mr.scales.vram_ptr(3),
+            suh_d: mr.scales.vram_ptr(4),
+            svh_d: mr.scales.vram_ptr(5),
+            experts: mr.pool.vram_slots(),
+            dims: cfg.hidden_size,
+            inter: cfg.moe_intermediate_size,
             swiglu_limit: 0.0,
             act_mode: 1,
-            codebook: self.cfg.codebook,
+            codebook: cfg.codebook,
         }
     }
 
-    fn stage_view(&self) -> Exl3ExpertsView {
+    fn stage_view_for(mr: &MoeRuntime, cfg: &Qwen35MoeConfig) -> Exl3ExpertsView {
         Exl3ExpertsView {
-            gt_ptrs: self.pool.pf_stage_ptr_table(0),
-            ut_ptrs: self.pool.pf_stage_ptr_table(1),
-            dt_ptrs: self.pool.pf_stage_ptr_table(2),
-            k2_g: self.pool.pf_stage_k2_ptr(0),
-            k2_u: self.pool.pf_stage_k2_ptr(1),
-            k2_d: self.pool.pf_stage_k2_ptr(2),
-            suh_g: self.scales.pf_vram_ptr(0),
-            suh_u: self.scales.pf_vram_ptr(1),
-            svh_g: self.scales.pf_vram_ptr(2),
-            svh_u: self.scales.pf_vram_ptr(3),
-            suh_d: self.scales.pf_vram_ptr(4),
-            svh_d: self.scales.pf_vram_ptr(5),
+            gt_ptrs: mr.pool.pf_stage_ptr_table(0),
+            ut_ptrs: mr.pool.pf_stage_ptr_table(1),
+            dt_ptrs: mr.pool.pf_stage_ptr_table(2),
+            k2_g: mr.pool.pf_stage_k2_ptr(0),
+            k2_u: mr.pool.pf_stage_k2_ptr(1),
+            k2_d: mr.pool.pf_stage_k2_ptr(2),
+            suh_g: mr.scales.pf_vram_ptr(0),
+            suh_u: mr.scales.pf_vram_ptr(1),
+            svh_g: mr.scales.pf_vram_ptr(2),
+            svh_u: mr.scales.pf_vram_ptr(3),
+            suh_d: mr.scales.pf_vram_ptr(4),
+            svh_d: mr.scales.pf_vram_ptr(5),
             experts: PF_SCALE_SLOTS,
-            dims: self.cfg.hidden_size,
-            inter: self.cfg.moe_intermediate_size,
+            dims: cfg.hidden_size,
+            inter: cfg.moe_intermediate_size,
             swiglu_limit: 0.0,
             act_mode: 1,
-            codebook: self.cfg.codebook,
+            codebook: cfg.codebook,
         }
     }
 
-    /// Execute shared expert MLP + optional scalar gate for layer `l` on `m` tokens (`normed_ptr[m, D]` -> `sh_out_f32`).
+    /// Execute shared expert MLP + optional scalar gate for MoE layer `l` on `m` tokens (`normed_ptr[m, D]` -> `sh_out_f32`).
     fn run_layer_shared_mlp_ptr(
         &self,
         st: &Qwen35MoeState,
@@ -1699,8 +2096,16 @@ impl Qwen35MoeModel {
         let d = self.cfg.hidden_size;
         let sh_i = self.cfg.shared_expert_intermediate_size;
         let e_cnt = self.cfg.num_experts;
-        let layer = &self.layers[l];
-        layer.shared_gu_proj.forward(
+        let ms = st.moe.as_ref().expect("MoE state required for shared MLP");
+        let LayerFfn::Moe {
+            router_shgate_w,
+            shared_gu_proj,
+            shared_down_proj,
+        } = &self.layers[l].ffn
+        else {
+            unreachable!("run_layer_shared_mlp_ptr called on dense layer");
+        };
+        shared_gu_proj.forward(
             &self.linear, &self.compute_stream, normed_ptr, d, st.sh_gu.ptr(), 2 * sh_i, m, false,
         )?;
         self.linear.swiglu_split_bf16(
@@ -1711,16 +2116,16 @@ impl Qwen35MoeModel {
             sh_i,
             0.0,
         )?;
-        layer.shared_down_proj.forward(
-            &self.linear, &self.compute_stream, st.sh_act.ptr(), sh_i, st.sh_out_f32.ptr(), d, m, true,
+        shared_down_proj.forward(
+            &self.linear, &self.compute_stream, st.sh_act.ptr(), sh_i, ms.sh_out_f32.ptr(), d, m, true,
         )?;
         if !skip_sh_gate {
             self.linear.linear_bf16(
                 &self.compute_stream,
                 normed_ptr,
                 d,
-                layer.router_shgate_w.at(e_cnt * d * 2),
-                st.sh_gate_logit.ptr(),
+                router_shgate_w.at(e_cnt * d * 2),
+                ms.sh_gate_logit.ptr(),
                 1,
                 m,
                 1,
@@ -1887,9 +2292,15 @@ impl Qwen35MoeModel {
         let d = self.cfg.hidden_size;
         let e_cnt = self.cfg.num_experts;
         let top_k = self.cfg.num_experts_per_tok;
-        let vram_slots = self.pool.vram_slots();
         let layer_base = l * e_cnt;
-        let layer_map_ptr = self.pool.dev_map_ptr() + (layer_base * 4) as u64;
+        let (vram_slots, layer_map_ptr) = {
+            let mr = self.moe.as_ref().expect("MoE runtime required");
+            (mr.pool.vram_slots(), mr.pool.dev_map_ptr() + (layer_base * 4) as u64)
+        };
+        let router_shgate_ptr = match &self.layers[l].ffn {
+            LayerFfn::Moe { router_shgate_w, .. } => router_shgate_w.ptr(),
+            LayerFfn::Dense { .. } => unreachable!("run_layer_moe_block called on dense layer"),
+        };
         let do_prof = self.prof_enabled && m <= VERIFY_MAX_ROWS;
 
         // Fast Path A: 100% VRAM-resident small batch / decode (ZERO CPU-GPU sync!)
@@ -1907,14 +2318,15 @@ impl Qwen35MoeModel {
                 self.prof.shared_mlp_secs += t.elapsed().as_secs_f64();
             }
             let t_moe = if do_prof { Some(Instant::now()) } else { None };
-            let view = self.vram_view();
+            let view = Self::vram_view_for(self.moe.as_ref().unwrap(), &self.cfg);
+            let ms = st.moe.as_ref().expect("MoE state required");
             if can_fuse_route {
                 self.linear.linear_bf16(
                     &self.compute_stream,
                     st.normed.ptr(),
                     d,
-                    self.layers[l].router_shgate_w.ptr(),
-                    st.router_logits.ptr(),
+                    router_shgate_ptr,
+                    ms.router_logits.ptr(),
                     e_cnt + 1,
                     m,
                     e_cnt + 1,
@@ -1923,15 +2335,15 @@ impl Qwen35MoeModel {
                 )?;
                 self.ops.route_remap_group(
                     &self.compute_stream,
-                    st.router_logits.ptr(),
+                    ms.router_logits.ptr(),
                     e_cnt + 1,
                     layer_map_ptr,
-                    st.d_mapped.ptr(),
-                    st.d_wts.ptr(),
-                    st.exl3_sc.uids.ptr(),
-                    st.exl3_sc.ucount.ptr(),
-                    st.exl3_sc.members.ptr(),
-                    st.sh_gate_logit.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts.ptr(),
+                    ms.exl3_sc.uids.ptr(),
+                    ms.exl3_sc.ucount.ptr(),
+                    ms.exl3_sc.members.ptr(),
+                    ms.sh_gate_logit.ptr(),
                     m,
                     e_cnt,
                     top_k,
@@ -1940,13 +2352,13 @@ impl Qwen35MoeModel {
                 self.exl3.run_moe_ext_pregrouped(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -1958,8 +2370,8 @@ impl Qwen35MoeModel {
                     &self.compute_stream,
                     st.normed.ptr(),
                     d,
-                    self.layers[l].router_shgate_w.ptr(),
-                    st.router_logits.ptr(),
+                    router_shgate_ptr,
+                    ms.router_logits.ptr(),
                     e_cnt,
                     m,
                     e_cnt,
@@ -1968,17 +2380,17 @@ impl Qwen35MoeModel {
                 )?;
                 self.ops.softmax_topk(
                     &self.compute_stream,
-                    st.router_logits.ptr(),
-                    st.d_picks.ptr(),
-                    st.d_wts.ptr(),
+                    ms.router_logits.ptr(),
+                    ms.d_picks.ptr(),
+                    ms.d_wts.ptr(),
                     m,
                     e_cnt,
                     top_k,
                 )?;
                 self.remap.remap_i32(
                     &self.compute_stream,
-                    st.d_picks.ptr(),
-                    st.d_mapped.ptr(),
+                    ms.d_picks.ptr(),
+                    ms.d_mapped.ptr(),
                     layer_map_ptr,
                     (m * top_k) as i32,
                     e_cnt as i32,
@@ -1988,13 +2400,13 @@ impl Qwen35MoeModel {
                 self.exl3.run_moe_ext(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -2016,54 +2428,57 @@ impl Qwen35MoeModel {
         } else {
             None
         };
-        self.linear.linear_bf16(
-            &self.compute_stream,
-            st.normed.ptr(),
-            d,
-            self.layers[l].router_shgate_w.ptr(),
-            st.router_logits.ptr(),
-            e_cnt,
-            m,
-            e_cnt,
-            d,
-            true,
-        )?;
-        let use_biased = m <= VERIFY_MAX_ROWS
-            && !self.all_experts_in_vram
-            && (fwd_opts.residency_bias > 0.0 || fwd_opts.dyn_topk_mass > 0.0);
-        if use_biased {
-            self.ops.softmax_topk_biased(
-                &self.compute_stream,
-                st.router_logits.ptr(),
-                layer_map_ptr,
-                st.d_picks.ptr(),
-                st.d_wts.ptr(),
-                m,
-                e_cnt,
-                top_k,
-                fwd_opts.residency_bias,
-                fwd_opts.residency_strict_k,
-                fwd_opts.dyn_topk_mass,
-                fwd_opts.dyn_topk_min_k,
-            )?;
-        } else {
-            self.ops.softmax_topk(
-                &self.compute_stream,
-                st.router_logits.ptr(),
-                st.d_picks.ptr(),
-                st.d_wts.ptr(),
-                m,
-                e_cnt,
-                top_k,
-            )?;
-        }
-
         let p_cnt = m * top_k;
-        unsafe {
-            self.compute_stream
-                .dtoh_async(st.h_picks.as_mut_ptr(), st.d_picks.ptr(), p_cnt * 4)?;
-            self.compute_stream
-                .dtoh_async(st.h_wts.as_mut_ptr(), st.d_wts.ptr(), p_cnt * 4)?;
+        {
+            let ms = st.moe.as_mut().expect("MoE state required");
+            self.linear.linear_bf16(
+                &self.compute_stream,
+                st.normed.ptr(),
+                d,
+                router_shgate_ptr,
+                ms.router_logits.ptr(),
+                e_cnt,
+                m,
+                e_cnt,
+                d,
+                true,
+            )?;
+            let use_biased = m <= VERIFY_MAX_ROWS
+                && !self.all_experts_in_vram
+                && (fwd_opts.residency_bias > 0.0 || fwd_opts.dyn_topk_mass > 0.0);
+            if use_biased {
+                self.ops.softmax_topk_biased(
+                    &self.compute_stream,
+                    ms.router_logits.ptr(),
+                    layer_map_ptr,
+                    ms.d_picks.ptr(),
+                    ms.d_wts.ptr(),
+                    m,
+                    e_cnt,
+                    top_k,
+                    fwd_opts.residency_bias,
+                    fwd_opts.residency_strict_k,
+                    fwd_opts.dyn_topk_mass,
+                    fwd_opts.dyn_topk_min_k,
+                )?;
+            } else {
+                self.ops.softmax_topk(
+                    &self.compute_stream,
+                    ms.router_logits.ptr(),
+                    ms.d_picks.ptr(),
+                    ms.d_wts.ptr(),
+                    m,
+                    e_cnt,
+                    top_k,
+                )?;
+            }
+
+            unsafe {
+                self.compute_stream
+                    .dtoh_async(ms.h_picks.as_mut_ptr(), ms.d_picks.ptr(), p_cnt * 4)?;
+                self.compute_stream
+                    .dtoh_async(ms.h_wts.as_mut_ptr(), ms.d_wts.ptr(), p_cnt * 4)?;
+            }
         }
         self.compute_stream.synchronize()?;
 
@@ -2076,7 +2491,8 @@ impl Qwen35MoeModel {
             // - Cold 1-hit tail experts stream straight through `pf_stage` (zero VRAM eviction & zero DtoH!).
             let mut active_keys: Vec<usize> = Vec::with_capacity(p_cnt);
             {
-                let picks = &st.h_picks.as_i32_mut()[..p_cnt];
+                let ms = st.moe.as_mut().unwrap();
+                let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
                 for &pe in picks {
                     if pe >= 0 && (pe as usize) < e_cnt {
                         let key = layer_base + pe as usize;
@@ -2086,30 +2502,35 @@ impl Qwen35MoeModel {
                     }
                 }
             }
-            let (vram_hits, ram_misses) = self.pool.prepare_exclusive_demand(
-                &self.compute_stream,
-                &active_keys,
-                &mut self.scales,
-            )?;
+            let (vram_hits, ram_misses) = {
+                let mr = self.moe.as_mut().unwrap();
+                mr.pool.prepare_exclusive_demand(
+                    &self.compute_stream,
+                    &active_keys,
+                    &mut mr.scales,
+                )?
+            };
 
             // Launch shared_expert MLP immediately (overlaps with PCIe!)
             self.run_layer_shared_mlp(st, l, m)?;
 
-            let view = self.vram_view();
+            let mr = self.moe.as_mut().unwrap();
+            let ms = st.moe.as_mut().unwrap();
+            let view = Self::vram_view_for(mr, &self.cfg);
             let mut has_accum = false;
             let skip_v = vram_slots as i32;
             if !vram_hits.is_empty() {
                 {
-                    let picks = &st.h_picks.as_i32_mut()[..p_cnt];
-                    let wts = &st.h_wts.as_f32_mut()[..p_cnt];
-                    let w1_p = &mut st.h_w1_mapped.as_i32_mut()[..p_cnt];
-                    let w1_w = &mut st.h_w1_wts.as_f32_mut()[..p_cnt];
+                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+                    let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
+                    let w1_p = &mut ms.h_w1_mapped.as_i32_mut()[..p_cnt];
+                    let w1_w = &mut ms.h_w1_wts.as_f32_mut()[..p_cnt];
                     for idx_s in 0..p_cnt {
                         let pe = picks[idx_s];
                         let w = wts[idx_s];
                         if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
                             let key = layer_base + pe as usize;
-                            if let Some(vslot) = self.pool.vram_cache.peek(key) {
+                            if let Some(vslot) = mr.pool.vram_cache.peek(key) {
                                 w1_p[idx_s] = vslot as i32;
                                 w1_w[idx_s] = w;
                             } else {
@@ -2124,20 +2545,20 @@ impl Qwen35MoeModel {
                 }
                 unsafe {
                     self.compute_stream
-                        .htod_async(st.d_mapped.ptr(), st.h_w1_mapped.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_mapped.ptr(), ms.h_w1_mapped.as_ptr(), p_cnt * 4)?;
                     self.compute_stream
-                        .htod_async(st.d_wts_tmp.ptr(), st.h_w1_wts.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w1_wts.as_ptr(), p_cnt * 4)?;
                 }
                 self.exl3.run_moe_ext(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts_tmp.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts_tmp.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -2147,27 +2568,27 @@ impl Qwen35MoeModel {
                 has_accum = true;
             }
 
-            let (promoted, stream_keys) = self.pool.finish_exclusive_promote(
+            let (promoted, stream_keys) = mr.pool.finish_exclusive_promote(
                 &self.compute_stream,
                 &ram_misses,
                 12,
                 1,
-                &mut self.scales,
+                &mut mr.scales,
             )?;
 
             if !promoted.is_empty() {
                 {
-                    let picks = &st.h_picks.as_i32_mut()[..p_cnt];
-                    let wts = &st.h_wts.as_f32_mut()[..p_cnt];
-                    let w2_p = &mut st.h_w2_mapped.as_i32_mut()[..p_cnt];
-                    let w2_w = &mut st.h_w2_wts.as_f32_mut()[..p_cnt];
+                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+                    let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
+                    let w2_p = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
+                    let w2_w = &mut ms.h_w2_wts.as_f32_mut()[..p_cnt];
                     for idx_s in 0..p_cnt {
                         let pe = picks[idx_s];
                         let w = wts[idx_s];
                         if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
                             let key = layer_base + pe as usize;
                             if promoted.contains(&key) {
-                                w2_p[idx_s] = self.pool.vram_cache.peek(key).map(|s| s as i32).unwrap_or(skip_v);
+                                w2_p[idx_s] = mr.pool.vram_cache.peek(key).map(|s| s as i32).unwrap_or(skip_v);
                                 w2_w[idx_s] = w;
                                 continue;
                             }
@@ -2178,20 +2599,20 @@ impl Qwen35MoeModel {
                 }
                 unsafe {
                     self.compute_stream
-                        .htod_async(st.d_mapped.ptr(), st.h_w2_mapped.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_mapped.ptr(), ms.h_w2_mapped.as_ptr(), p_cnt * 4)?;
                     self.compute_stream
-                        .htod_async(st.d_wts_tmp.ptr(), st.h_w2_wts.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w2_wts.as_ptr(), p_cnt * 4)?;
                 }
                 self.exl3.run_moe_ext(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts_tmp.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts_tmp.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -2200,30 +2621,30 @@ impl Qwen35MoeModel {
                 )?;
                 has_accum = true;
             }
-            self.pool.mark_compute_done(&self.compute_stream)?;
+            mr.pool.mark_compute_done(&self.compute_stream)?;
 
             if !stream_keys.is_empty() {
-                let stage_view = self.stage_view();
+                let stage_view = Self::stage_view_for(mr, &self.cfg);
                 let skip_s = PF_SCALE_SLOTS as i32;
                 for (chunk_idx, chunk) in stream_keys.chunks(8).enumerate() {
                     if chunk_idx >= 2 {
                         self.compute_stream.synchronize()?;
                     }
-                    let buf = st.stage_buf & 1;
-                    st.stage_buf ^= 1;
-                    self.pool.pf_stage_htod_wave(
+                    let buf = ms.stage_buf & 1;
+                    ms.stage_buf ^= 1;
+                    mr.pool.pf_stage_htod_wave(
                         &self.compute_stream,
                         buf,
                         chunk,
                         true,
-                        &self.scales,
+                        &mr.scales,
                     )?;
                     let slot_base = buf * 8;
                     {
-                        let picks = &st.h_picks.as_i32_mut()[..p_cnt];
-                        let wts = &st.h_wts.as_f32_mut()[..p_cnt];
-                        let sp = &mut st.h_st_mapped[buf].as_i32_mut()[..p_cnt];
-                        let sw = &mut st.h_st_wts[buf].as_f32_mut()[..p_cnt];
+                        let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+                        let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
+                        let sp = &mut ms.h_st_mapped[buf].as_i32_mut()[..p_cnt];
+                        let sw = &mut ms.h_st_wts[buf].as_f32_mut()[..p_cnt];
                         for idx_s in 0..p_cnt {
                             let pe = picks[idx_s];
                             let w = wts[idx_s];
@@ -2241,39 +2662,39 @@ impl Qwen35MoeModel {
                     }
                     unsafe {
                         self.compute_stream.htod_async(
-                            st.d_mapped.ptr(),
-                            st.h_st_mapped[buf].as_ptr(),
+                            ms.d_mapped.ptr(),
+                            ms.h_st_mapped[buf].as_ptr(),
                             p_cnt * 4,
                         )?;
                         self.compute_stream.htod_async(
-                            st.d_wts_tmp.ptr(),
-                            st.h_st_wts[buf].as_ptr(),
+                            ms.d_wts_tmp.ptr(),
+                            ms.h_st_wts[buf].as_ptr(),
                             p_cnt * 4,
                         )?;
                     }
                     self.exl3.run_moe_ext(
                         &self.compute_stream,
                         &stage_view,
-                        &st.exl3_sc,
+                        &ms.exl3_sc,
                         st.normed.ptr(),
                         d,
                         InputDType::Bf16,
-                        st.d_mapped.ptr(),
-                        st.d_wts_tmp.ptr(),
-                        st.routed_out_f32.ptr(),
+                        ms.d_mapped.ptr(),
+                        ms.d_wts_tmp.ptr(),
+                        ms.routed_out_f32.ptr(),
                         m,
                         top_k,
                         true,
                         chunk.len(),
                         has_accum,
                     )?;
-                    self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                    mr.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
                     has_accum = true;
                 }
             }
             if !has_accum {
                 self.compute_stream
-                    .memset_d32_async(st.routed_out_f32.ptr(), 0, m * d)?;
+                    .memset_d32_async(ms.routed_out_f32.ptr(), 0, m * d)?;
             }
             if let Some(t) = t_moe {
                 self.compute_stream.synchronize()?;
@@ -2286,8 +2707,9 @@ impl Qwen35MoeModel {
             // Tiered Split-Wave Resident-First Async MoE (122B / 397B, 100% bit-exact!):
             // Overlaps shared_expert MLP + Wave-1 VRAM-resident EXL3 compute with PCIe HtoD / NVMe reads!
             let mut active_keys: Vec<usize> = Vec::with_capacity(p_cnt);
-            {
-                let picks = &st.h_picks.as_i32_mut()[..p_cnt];
+            let (hit_len, miss_len) = {
+                let ms = st.moe.as_mut().unwrap();
+                let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
                 for &pe in picks {
                     if pe >= 0 && (pe as usize) < e_cnt {
                         let key = layer_base + pe as usize;
@@ -2296,35 +2718,38 @@ impl Qwen35MoeModel {
                         }
                     }
                 }
-            }
-            let (hit_len, miss_len) = self.pool.prepare_split_demand(
-                &self.compute_stream,
-                &active_keys,
-                &[],
-                false,
-                true,
-                &mut self.scales,
-                &mut st.skipped_cold,
-            )?;
+                let mr = self.moe.as_mut().unwrap();
+                mr.pool.prepare_split_demand(
+                    &self.compute_stream,
+                    &active_keys,
+                    &[],
+                    false,
+                    true,
+                    &mut mr.scales,
+                    &mut ms.skipped_cold,
+                )?
+            };
 
             // Launch shared_expert MLP immediately on compute_stream (overlaps with PCIe HtoD!)
             self.run_layer_shared_mlp(st, l, m)?;
 
-            let view = self.vram_view();
+            let mr = self.moe.as_mut().unwrap();
+            let ms = st.moe.as_mut().unwrap();
+            let view = Self::vram_view_for(mr, &self.cfg);
             if hit_len > 0 && miss_len > 0 {
                 let skip_v = vram_slots as i32;
                 {
-                    let picks = &st.h_picks.as_i32_mut()[..p_cnt];
-                    let wts = &st.h_wts.as_f32_mut()[..p_cnt];
-                    let w1_p = &mut st.h_w1_mapped.as_i32_mut()[..p_cnt];
-                    let w1_w = &mut st.h_w1_wts.as_f32_mut()[..p_cnt];
-                    let w2_w = &mut st.h_w2_wts.as_f32_mut()[..p_cnt];
+                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+                    let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
+                    let w1_p = &mut ms.h_w1_mapped.as_i32_mut()[..p_cnt];
+                    let w1_w = &mut ms.h_w1_wts.as_f32_mut()[..p_cnt];
+                    let w2_w = &mut ms.h_w2_wts.as_f32_mut()[..p_cnt];
                     for idx_s in 0..p_cnt {
                         let pe = picks[idx_s];
                         let w = wts[idx_s];
                         if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
                             let key = layer_base + pe as usize;
-                            if let Some(vslot) = self.pool.vram_cache.peek(key) {
+                            if let Some(vslot) = mr.pool.vram_cache.peek(key) {
                                 w1_p[idx_s] = vslot as i32;
                                 w1_w[idx_s] = w;
                                 w2_w[idx_s] = 0.0;
@@ -2343,20 +2768,20 @@ impl Qwen35MoeModel {
                 // Wave 1: Resident VRAM experts run IMMEDIATELY alongside PCIe HtoD!
                 unsafe {
                     self.compute_stream
-                        .htod_async(st.d_mapped.ptr(), st.h_w1_mapped.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_mapped.ptr(), ms.h_w1_mapped.as_ptr(), p_cnt * 4)?;
                     self.compute_stream
-                        .htod_async(st.d_wts_tmp.ptr(), st.h_w1_wts.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w1_wts.as_ptr(), p_cnt * 4)?;
                 }
                 self.exl3.run_moe_ext(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts_tmp.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts_tmp.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -2364,16 +2789,16 @@ impl Qwen35MoeModel {
                     false,
                 )?;
                 // Stream missing Tier-2 RAM / NVMe experts on copy_stream CONCURRENTLY with shared_mlp + Wave 1!
-                self.pool.finish_split_demand(&self.compute_stream, &mut self.scales)?;
+                mr.pool.finish_split_demand(&self.compute_stream, &mut mr.scales)?;
                 // Wave 2: Accumulate newly arrived experts directly into routed_out_f32!
                 {
-                    let picks = &st.h_picks.as_i32_mut()[..p_cnt];
-                    let w2_w = &st.h_w2_wts.as_f32_mut()[..p_cnt];
-                    let w2_p = &mut st.h_w2_mapped.as_i32_mut()[..p_cnt];
+                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+                    let w2_w = &ms.h_w2_wts.as_f32_mut()[..p_cnt];
+                    let w2_p = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
                     for idx_s in 0..p_cnt {
                         if w2_w[idx_s] != 0.0 {
                             let key = layer_base + picks[idx_s] as usize;
-                            w2_p[idx_s] = self
+                            w2_p[idx_s] = mr
                                 .pool
                                 .vram_cache
                                 .peek(key)
@@ -2386,20 +2811,20 @@ impl Qwen35MoeModel {
                 }
                 unsafe {
                     self.compute_stream
-                        .htod_async(st.d_mapped.ptr(), st.h_w2_mapped.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_mapped.ptr(), ms.h_w2_mapped.as_ptr(), p_cnt * 4)?;
                     self.compute_stream
-                        .htod_async(st.d_wts_tmp.ptr(), st.h_w2_wts.as_ptr(), p_cnt * 4)?;
+                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w2_wts.as_ptr(), p_cnt * 4)?;
                 }
                 self.exl3.run_moe_ext(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts_tmp.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts_tmp.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -2409,12 +2834,12 @@ impl Qwen35MoeModel {
             } else {
                 if miss_len > 0 {
                     // Shared MLP runs on compute_stream concurrently while misses stream in!
-                    self.pool.finish_split_demand(&self.compute_stream, &mut self.scales)?;
+                    mr.pool.finish_split_demand(&self.compute_stream, &mut mr.scales)?;
                 }
                 self.remap.remap_i32(
                     &self.compute_stream,
-                    st.d_picks.ptr(),
-                    st.d_mapped.ptr(),
+                    ms.d_picks.ptr(),
+                    ms.d_mapped.ptr(),
                     layer_map_ptr,
                     p_cnt as i32,
                     e_cnt as i32,
@@ -2424,13 +2849,13 @@ impl Qwen35MoeModel {
                 self.exl3.run_moe_ext(
                     &self.compute_stream,
                     &view,
-                    &st.exl3_sc,
+                    &ms.exl3_sc,
                     st.normed.ptr(),
                     d,
                     InputDType::Bf16,
-                    st.d_mapped.ptr(),
-                    st.d_wts.ptr(),
-                    st.routed_out_f32.ptr(),
+                    ms.d_mapped.ptr(),
+                    ms.d_wts.ptr(),
+                    ms.routed_out_f32.ptr(),
                     m,
                     top_k,
                     true,
@@ -2438,7 +2863,7 @@ impl Qwen35MoeModel {
                     false,
                 )?;
             }
-            self.pool.mark_compute_done(&self.compute_stream)?;
+            mr.pool.mark_compute_done(&self.compute_stream)?;
             if let Some(t) = t_moe {
                 self.compute_stream.synchronize()?;
                 self.prof.moe_secs += t.elapsed().as_secs_f64();
@@ -2449,10 +2874,13 @@ impl Qwen35MoeModel {
         // Prefill path (m > 16): run shared expert MLP then Expert-Major Flat-Tile Streaming Prefill
         self.run_layer_shared_mlp(st, l, m)?;
 
+        let mr = self.moe.as_mut().unwrap();
+        let ms = st.moe.as_mut().unwrap();
+
         // Expert-Major Flat-Tile Streaming Prefill Path (m > 16):
         // Zero Tier-1 VRAM eviction and full M=16 Ampere Tensor Core utilization!
-        let picks = &st.h_picks.as_i32_mut()[..p_cnt];
-        let wts = &st.h_wts.as_f32_mut()[..p_cnt];
+        let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+        let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
         let mut by_exp: HashMap<usize, Vec<(i32, f32)>> = HashMap::new();
         for r in 0..m {
             for k in 0..top_k {
@@ -2464,15 +2892,15 @@ impl Qwen35MoeModel {
             }
         }
         self.compute_stream
-            .memset_d32_async(st.routed_out_f32.ptr(), 0, m * d)?;
+            .memset_d32_async(ms.routed_out_f32.ptr(), 0, m * d)?;
 
         let mut vram_exps: Vec<(usize, usize)> = Vec::new();
         let mut miss_exps: Vec<usize> = Vec::new();
         for (&key, list) in &by_exp {
-            if key < self.pool.zipf_hits.len() {
-                self.pool.zipf_hits[key] += list.len() as u64;
+            if key < mr.pool.zipf_hits.len() {
+                mr.pool.zipf_hits[key] += list.len() as u64;
             }
-            if let Some(vslot) = self.pool.vram_cache.peek(key) {
+            if let Some(vslot) = mr.pool.vram_cache.peek(key) {
                 vram_exps.push((key, vslot));
             } else {
                 miss_exps.push(key);
@@ -2509,19 +2937,19 @@ impl Qwen35MoeModel {
                 }
             }
             if !self.all_experts_in_vram {
-                self.pool
-                    .pf_sync_vram_scales(&self.compute_stream, &vram_keys, &mut self.scales)?;
+                mr.pool
+                    .pf_sync_vram_scales(&self.compute_stream, &vram_keys, &mut mr.scales)?;
             }
-            self.pool.record_pf_vram_hits(vram_exps.len());
-            let vram_view = self.vram_view();
+            mr.pool.record_pf_vram_hits(vram_exps.len());
+            let vram_view = Self::vram_view_for(mr, &self.cfg);
             self.exl3.run_prefill_wave(
                 &self.compute_stream,
                 &vram_view,
-                &mut st.pf_sc,
+                &mut ms.pf_sc,
                 wave_idx,
                 st.normed.ptr(),
                 d,
-                st.routed_out_f32.ptr(),
+                ms.routed_out_f32.ptr(),
                 &p_row,
                 &p_slot,
                 &p_wt,
@@ -2537,28 +2965,28 @@ impl Qwen35MoeModel {
             let mut ram_exps: Vec<usize> = Vec::new();
             let mut disk_exps: Vec<usize> = Vec::new();
             for key in miss_exps {
-                if self.pool.ram_cache.peek(key).is_some() {
+                if mr.pool.ram_cache.peek(key).is_some() {
                     ram_exps.push(key);
                 } else {
                     disk_exps.push(key);
                 }
             }
-            self.pool.pf_begin(&self.compute_stream)?;
-            let stage_view = self.stage_view();
+            mr.pool.pf_begin(&self.compute_stream)?;
+            let stage_view = Self::stage_view_for(mr, &self.cfg);
             let mut stage_idx = 0usize;
             for (from_ram, group) in [(true, &ram_exps), (false, &disk_exps)] {
                 for chunk in group.chunks(8) {
                     let buf = stage_idx & 1;
                     if !from_ram {
-                        self.pool.pf_submit_nvme_wave(buf, chunk)?;
-                        self.pool.pf_reap_nvme_wave()?;
+                        mr.pool.pf_submit_nvme_wave(buf, chunk)?;
+                        mr.pool.pf_reap_nvme_wave()?;
                     }
-                    self.pool.pf_stage_htod_wave(
+                    mr.pool.pf_stage_htod_wave(
                         &self.compute_stream,
                         buf,
                         chunk,
                         from_ram,
-                        &self.scales,
+                        &mr.scales,
                     )?;
                     let slot_base = buf * 8;
                     let mut p_row = Vec::new();
@@ -2588,11 +3016,11 @@ impl Qwen35MoeModel {
                     self.exl3.run_prefill_wave(
                         &self.compute_stream,
                         &stage_view,
-                        &mut st.pf_sc,
+                        &mut ms.pf_sc,
                         wave_idx,
                         st.normed.ptr(),
                         d,
-                        st.routed_out_f32.ptr(),
+                        ms.routed_out_f32.ptr(),
                         &p_row,
                         &p_slot,
                         &p_wt,
@@ -2600,12 +3028,12 @@ impl Qwen35MoeModel {
                         &t_off,
                         &t_cnt,
                     )?;
-                    self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                    mr.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
                     wave_idx += 1;
                     stage_idx += 1;
                 }
             }
-            self.pool.pf_end()?;
+            mr.pool.pf_end()?;
         }
         Ok(())
     }
@@ -2969,9 +3397,10 @@ impl Qwen35MoeModel {
         let has_cold = cold_len > 0;
         let can_graph = self.graphs_enabled
             && m <= VERIFY_MAX_ROWS
-            && self.cfg.num_experts <= 512
-            && self.cfg.num_experts_per_tok <= 16
-            && m * self.cfg.num_experts_per_tok <= 256
+            && (self.cfg.is_dense
+                || (self.cfg.num_experts <= 512
+                    && self.cfg.num_experts_per_tok <= 16
+                    && m * self.cfg.num_experts_per_tok <= 256))
             && (!tiered_active || pos0 >= n_sink);
 
         if can_graph {
@@ -3239,19 +3668,75 @@ impl Qwen35MoeModel {
                 true,
             )?;
 
-            // 2d+2e. Shared expert MLP + Routed MoE experts (overlapped on tiered 122B/397B!)
-            self.run_layer_moe_block(st, l, m, fwd_opts)?;
-
-            // 2f. Fused MoE residual add: x += routed + sigmoid(gate_logit) * shared
-            self.ops.moe_residual_add(
-                &self.compute_stream,
-                st.x_f32.ptr(),
-                st.routed_out_f32.ptr(),
-                st.sh_out_f32.ptr(),
-                st.sh_gate_logit.ptr(),
-                m,
-                d,
-            )?;
+            // 2d+2e+2f. Dense SwiGLU MLP or Shared + Routed MoE + residual add
+            match &self.layers[l].ffn {
+                LayerFfn::Dense { .. } => {
+                    let t_ffn = if do_prof {
+                        self.compute_stream.synchronize()?;
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    let inter = self.cfg.intermediate_size;
+                    if let LayerFfn::Dense {
+                        gate_up_proj,
+                        down_proj,
+                    } = &self.layers[l].ffn
+                    {
+                        gate_up_proj.forward(
+                            &self.linear,
+                            &self.compute_stream,
+                            st.normed.ptr(),
+                            d,
+                            st.sh_gu.ptr(),
+                            2 * inter,
+                            m,
+                            false,
+                        )?;
+                        self.linear.swiglu_split_bf16(
+                            &self.compute_stream,
+                            st.sh_gu.ptr(),
+                            st.sh_act.ptr(),
+                            m,
+                            inter,
+                            0.0,
+                        )?;
+                        down_proj.forward(
+                            &self.linear,
+                            &self.compute_stream,
+                            st.sh_act.ptr(),
+                            inter,
+                            st.sub_out_f32.ptr(),
+                            d,
+                            m,
+                            true,
+                        )?;
+                    }
+                    self.ops.residual_add_f32(
+                        &self.compute_stream,
+                        st.x_f32.ptr(),
+                        st.sub_out_f32.ptr(),
+                        m * d,
+                    )?;
+                    if let Some(t) = t_ffn {
+                        self.compute_stream.synchronize()?;
+                        self.prof.shared_mlp_secs += t.elapsed().as_secs_f64();
+                    }
+                }
+                LayerFfn::Moe { .. } => {
+                    self.run_layer_moe_block(st, l, m, fwd_opts)?;
+                    let ms = st.moe.as_ref().expect("MoE state required");
+                    self.ops.moe_residual_add(
+                        &self.compute_stream,
+                        st.x_f32.ptr(),
+                        ms.routed_out_f32.ptr(),
+                        ms.sh_out_f32.ptr(),
+                        ms.sh_gate_logit.ptr(),
+                        m,
+                        d,
+                    )?;
+                }
+            }
 
             // 2g. Optional DFlash / DFlash2 target hidden-state tap capture
             if capture_taps {
@@ -3338,7 +3823,7 @@ impl Qwen35MoeModel {
         capture_taps: bool,
     ) -> Result<(), Box<dyn Error>> {
         let n = tokens.len();
-        assert!(n > 0 && n <= st.pf_macro_batch);
+        assert!(n > 0 && n <= st.pf_macro_batch && !self.cfg.is_dense);
         let d = self.cfg.hidden_size;
         let e_cnt = self.cfg.num_experts;
         let top_k = self.cfg.num_experts_per_tok;
@@ -3352,10 +3837,15 @@ impl Qwen35MoeModel {
         let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
         let sub_chunk = st.max_chunk;
 
-        let pf_x_ptr = st.pf_x_dev.as_ref().expect("pf_x_dev allocated").ptr();
-        let pf_normed_ptr = st.pf_normed_dev.as_ref().expect("pf_normed_dev allocated").ptr();
-        let d_mpicks_ptr = st.d_macro_picks.as_ref().expect("d_macro_picks allocated").ptr();
-        let d_mwts_ptr = st.d_macro_wts.as_ref().expect("d_macro_wts allocated").ptr();
+        let (pf_x_ptr, pf_normed_ptr, d_mpicks_ptr, d_mwts_ptr) = {
+            let ms = st.moe.as_ref().expect("MoE state required for macro prefill");
+            (
+                ms.pf_x_dev.as_ref().expect("pf_x_dev allocated").ptr(),
+                ms.pf_normed_dev.as_ref().expect("pf_normed_dev allocated").ptr(),
+                ms.d_macro_picks.as_ref().expect("d_macro_picks allocated").ptr(),
+                ms.d_macro_wts.as_ref().expect("d_macro_wts allocated").ptr(),
+            )
+        };
 
         // 1. Gather embeddings for all `N` tokens -> GPU `pf_x_dev[N, D]` (FP32)
         {
@@ -3536,37 +4026,44 @@ impl Qwen35MoeModel {
 
                 // 2d. Shared expert MLP + fold `sigmoid(gate) * shared` directly into `pf_x_dev[s..s+m, D]`
                 self.run_layer_shared_mlp_ptr(st, l, normed_slice, m, false)?;
-                self.ops.shared_residual_add(
-                    &self.compute_stream,
-                    x_slice,
-                    st.sh_out_f32.ptr(),
-                    st.sh_gate_logit.ptr(),
-                    m,
-                    d,
-                )?;
+                let router_shgate_ptr = match &self.layers[l].ffn {
+                    LayerFfn::Moe { router_shgate_w, .. } => router_shgate_w.ptr(),
+                    LayerFfn::Dense { .. } => unreachable!("macro prefill called on dense layer"),
+                };
+                {
+                    let ms = st.moe.as_ref().unwrap();
+                    self.ops.shared_residual_add(
+                        &self.compute_stream,
+                        x_slice,
+                        ms.sh_out_f32.ptr(),
+                        ms.sh_gate_logit.ptr(),
+                        m,
+                        d,
+                    )?;
 
-                // 2e. Router logits + FP32 Softmax Top-K directly into `d_macro_picks/wts[s..s+m]`
-                self.linear.linear_bf16(
-                    &self.compute_stream,
-                    normed_slice,
-                    d,
-                    self.layers[l].router_shgate_w.ptr(),
-                    st.router_logits.ptr(),
-                    e_cnt,
-                    m,
-                    e_cnt,
-                    d,
-                    true,
-                )?;
-                self.ops.softmax_topk(
-                    &self.compute_stream,
-                    st.router_logits.ptr(),
-                    picks_slice,
-                    wts_slice,
-                    m,
-                    e_cnt,
-                    top_k,
-                )?;
+                    // 2e. Router logits + FP32 Softmax Top-K directly into `d_macro_picks/wts[s..s+m]`
+                    self.linear.linear_bf16(
+                        &self.compute_stream,
+                        normed_slice,
+                        d,
+                        router_shgate_ptr,
+                        ms.router_logits.ptr(),
+                        e_cnt,
+                        m,
+                        e_cnt,
+                        d,
+                        true,
+                    )?;
+                    self.ops.softmax_topk(
+                        &self.compute_stream,
+                        ms.router_logits.ptr(),
+                        picks_slice,
+                        wts_slice,
+                        m,
+                        e_cnt,
+                        top_k,
+                    )?;
+                }
 
                 s += m;
             }
@@ -3574,8 +4071,9 @@ impl Qwen35MoeModel {
             // Copy all `N * top_k` router assignments to pinned host RAM (ONE sync per layer!)
             let p_cnt = n * top_k;
             {
-                let h_picks = st.h_macro_picks.as_mut().expect("h_macro_picks allocated");
-                let h_wts = st.h_macro_wts.as_mut().expect("h_macro_wts allocated");
+                let ms = st.moe.as_mut().unwrap();
+                let h_picks = ms.h_macro_picks.as_mut().expect("h_macro_picks allocated");
+                let h_wts = ms.h_macro_wts.as_mut().expect("h_macro_wts allocated");
                 unsafe {
                     self.compute_stream
                         .dtoh_async(h_picks.as_mut_ptr(), d_mpicks_ptr, p_cnt * 4)?;
@@ -3598,8 +4096,9 @@ impl Qwen35MoeModel {
                 v.clear();
             }
             {
-                let picks = &st.h_macro_picks.as_mut().unwrap().as_i32_mut()[..p_cnt];
-                let wts = &st.h_macro_wts.as_mut().unwrap().as_f32_mut()[..p_cnt];
+                let ms = st.moe.as_mut().unwrap();
+                let picks = &ms.h_macro_picks.as_mut().unwrap().as_i32_mut()[..p_cnt];
+                let wts = &ms.h_macro_wts.as_mut().unwrap().as_f32_mut()[..p_cnt];
                 for r in 0..n {
                     for k in 0..top_k {
                         let pe = picks[r * top_k + k];
@@ -3614,21 +4113,24 @@ impl Qwen35MoeModel {
             vram_exps.clear();
             ram_exps.clear();
             disk_exps.clear();
-            for pe in 0..e_cnt {
-                let cnt = by_exp[pe].len();
-                if cnt == 0 {
-                    continue;
-                }
-                let key = layer_base + pe;
-                if key < self.pool.zipf_hits.len() {
-                    self.pool.zipf_hits[key] += cnt as u64;
-                }
-                if let Some(vslot) = self.pool.vram_cache.peek(key) {
-                    vram_exps.push((pe, key, vslot));
-                } else if self.pool.ram_cache.peek(key).is_some() {
-                    ram_exps.push((pe, key));
-                } else {
-                    disk_exps.push((pe, key));
+            {
+                let mr = self.moe.as_mut().unwrap();
+                for pe in 0..e_cnt {
+                    let cnt = by_exp[pe].len();
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let key = layer_base + pe;
+                    if key < mr.pool.zipf_hits.len() {
+                        mr.pool.zipf_hits[key] += cnt as u64;
+                    }
+                    if let Some(vslot) = mr.pool.vram_cache.peek(key) {
+                        vram_exps.push((pe, key, vslot));
+                    } else if mr.pool.ram_cache.peek(key).is_some() {
+                        ram_exps.push((pe, key));
+                    } else {
+                        disk_exps.push((pe, key));
+                    }
                 }
             }
 
@@ -3637,21 +4139,25 @@ impl Qwen35MoeModel {
             // Wave 0: All VRAM-resident experts (sub-waved cleanly across `pf_sc.max_pairs`)
             let t_w0 = if do_prof { Some(Instant::now()) } else { None };
             if !vram_exps.is_empty() {
-                if !self.all_experts_in_vram {
-                    let vram_keys: Vec<(usize, usize)> =
-                        vram_exps.iter().map(|&(_, key, vslot)| (key, vslot)).collect();
-                    self.pool
-                        .pf_sync_vram_scales(&self.compute_stream, &vram_keys, &mut self.scales)?;
-                }
-                self.pool.record_pf_vram_hits(vram_exps.len());
-                let vram_view = self.vram_view();
+                let vram_view = {
+                    let mr = self.moe.as_mut().unwrap();
+                    if !self.all_experts_in_vram {
+                        let vram_keys: Vec<(usize, usize)> =
+                            vram_exps.iter().map(|&(_, key, vslot)| (key, vslot)).collect();
+                        mr.pool
+                            .pf_sync_vram_scales(&self.compute_stream, &vram_keys, &mut mr.scales)?;
+                    }
+                    mr.pool.record_pf_vram_hits(vram_exps.len());
+                    Self::vram_view_for(mr, &self.cfg)
+                };
                 let items: Vec<(i32, &[(i32, f32)])> = vram_exps
                     .iter()
                     .map(|&(pe, _, vslot)| (vslot as i32, by_exp[pe].as_slice()))
                     .collect();
+                let ms = st.moe.as_mut().unwrap();
                 self.run_prefill_exps_subwaved(
                     &vram_view,
-                    &mut st.pf_sc,
+                    &mut ms.pf_sc,
                     &mut wave_idx,
                     pf_normed_ptr,
                     pf_x_ptr,
@@ -3666,60 +4172,75 @@ impl Qwen35MoeModel {
             // Waves 1..K: Double-buffered 8-slot `pf_stage` streaming for Tier-2 RAM hits, then Tier-3 NVMe misses
             let t_wr = if do_prof { Some(Instant::now()) } else { None };
             if !ram_exps.is_empty() || !disk_exps.is_empty() {
-                self.pool.pf_begin(&self.compute_stream)?;
-                let stage_view = self.stage_view();
+                let stage_view = {
+                    let mr = self.moe.as_mut().unwrap();
+                    mr.pool.pf_begin(&self.compute_stream)?;
+                    Self::stage_view_for(mr, &self.cfg)
+                };
                 let mut stage_idx = 0usize;
 
                 // Tier-2 RAM hits (zero NVMe, overlapped copy_stream HtoD + compute_stream Tensor Cores!)
                 for chunk in ram_exps.chunks(8) {
                     let buf = stage_idx & 1;
                     let keys: Vec<usize> = chunk.iter().map(|&(_, k)| k).collect();
-                    self.pool.pf_stage_htod_wave(
-                        &self.compute_stream,
-                        buf,
-                        &keys,
-                        true,
-                        &self.scales,
-                    )?;
+                    {
+                        let mr = self.moe.as_mut().unwrap();
+                        mr.pool.pf_stage_htod_wave(
+                            &self.compute_stream,
+                            buf,
+                            &keys,
+                            true,
+                            &mr.scales,
+                        )?;
+                    }
                     let slot_base = buf * 8;
                     let items: Vec<(i32, &[(i32, f32)])> = chunk
                         .iter()
                         .enumerate()
                         .map(|(i, &(pe, _))| ((slot_base + i) as i32, by_exp[pe].as_slice()))
                         .collect();
-                    self.run_prefill_exps_subwaved(
-                        &stage_view,
-                        &mut st.pf_sc,
-                        &mut wave_idx,
-                        pf_normed_ptr,
-                        pf_x_ptr,
-                        &items,
-                    )?;
-                    self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                    {
+                        let ms = st.moe.as_mut().unwrap();
+                        self.run_prefill_exps_subwaved(
+                            &stage_view,
+                            &mut ms.pf_sc,
+                            &mut wave_idx,
+                            pf_normed_ptr,
+                            pf_x_ptr,
+                            &items,
+                        )?;
+                    }
+                    self.moe.as_mut().unwrap().pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
                     stage_idx += 1;
                 }
 
                 // Tier-3 NVMe misses (sequential file-offset order + double-buffered NVMe read-ahead overlap!)
                 if !disk_exps.is_empty() {
-                    disk_exps.sort_unstable_by_key(|&(_, k)| self.pool.catalog.entries[k].components[0].offset);
+                    {
+                        let mr = self.moe.as_ref().unwrap();
+                        disk_exps.sort_unstable_by_key(|&(_, k)| mr.pool.catalog.entries[k].components[0].offset);
+                    }
                     let disk_chunks: Vec<&[(usize, usize)]> = disk_exps.chunks(8).collect();
                     let first_keys: Vec<usize> = disk_chunks[0].iter().map(|&(_, k)| k).collect();
-                    self.pool.pf_submit_nvme_wave(stage_idx & 1, &first_keys)?;
+                    self.moe.as_mut().unwrap().pool.pf_submit_nvme_wave(stage_idx & 1, &first_keys)?;
                     for (ci, chunk) in disk_chunks.iter().enumerate() {
                         let buf = stage_idx & 1;
                         let keys: Vec<usize> = chunk.iter().map(|&(_, k)| k).collect();
-                        self.pool.pf_reap_nvme_wave()?;
-                        self.pool.pf_stage_htod_wave(
-                            &self.compute_stream,
-                            buf,
-                            &keys,
-                            false,
-                            &self.scales,
-                        )?;
-                        if ci + 1 < disk_chunks.len() {
-                            let next_keys: Vec<usize> =
-                                disk_chunks[ci + 1].iter().map(|&(_, k)| k).collect();
-                            self.pool.pf_submit_nvme_wave((stage_idx + 1) & 1, &next_keys)?;
+                        {
+                            let mr = self.moe.as_mut().unwrap();
+                            mr.pool.pf_reap_nvme_wave()?;
+                            mr.pool.pf_stage_htod_wave(
+                                &self.compute_stream,
+                                buf,
+                                &keys,
+                                false,
+                                &mr.scales,
+                            )?;
+                            if ci + 1 < disk_chunks.len() {
+                                let next_keys: Vec<usize> =
+                                    disk_chunks[ci + 1].iter().map(|&(_, k)| k).collect();
+                                mr.pool.pf_submit_nvme_wave((stage_idx + 1) & 1, &next_keys)?;
+                            }
                         }
                         let slot_base = buf * 8;
                         let items: Vec<(i32, &[(i32, f32)])> = chunk
@@ -3727,19 +4248,22 @@ impl Qwen35MoeModel {
                             .enumerate()
                             .map(|(i, &(pe, _))| ((slot_base + i) as i32, by_exp[pe].as_slice()))
                             .collect();
-                        self.run_prefill_exps_subwaved(
-                            &stage_view,
-                            &mut st.pf_sc,
-                            &mut wave_idx,
-                            pf_normed_ptr,
-                            pf_x_ptr,
-                            &items,
-                        )?;
-                        self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                        {
+                            let ms = st.moe.as_mut().unwrap();
+                            self.run_prefill_exps_subwaved(
+                                &stage_view,
+                                &mut ms.pf_sc,
+                                &mut wave_idx,
+                                pf_normed_ptr,
+                                pf_x_ptr,
+                                &items,
+                            )?;
+                        }
+                        self.moe.as_mut().unwrap().pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
                         stage_idx += 1;
                     }
                 }
-                self.pool.pf_end()?;
+                self.moe.as_mut().unwrap().pool.pf_end()?;
             }
             if let Some(t) = t_wr {
                 self.compute_stream.synchronize()?;
@@ -4221,8 +4745,10 @@ impl Qwen35MoeModel {
                     .min(7)
                     .min(max_room.saturating_sub(1))
                     .min(remain_gen.saturating_sub(1));
-                let drafts = if let Some(copied) =
-                    crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d)
+                let drafts = if let Some(copied) = self
+                    .use_ngram_copy
+                    .then(|| crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d))
+                    .flatten()
                 {
                     copied
                 } else {
@@ -4491,11 +5017,11 @@ impl Qwen35MoeEngine {
 
 impl InferenceEngine for Qwen35MoeEngine {
     fn arch(&self) -> ModelArch {
-        ModelArch::Qwen35Moe
+        self.model.cfg.arch()
     }
 
     fn chat_template(&self) -> ChatTemplateKind {
-        ChatTemplateKind::ChatMl
+        self.model.cfg.arch().default_chat_template()
     }
 
     fn load_summary(&self) -> &LoadSummary {
@@ -4511,23 +5037,32 @@ impl InferenceEngine for Qwen35MoeEngine {
     }
 
     fn pool_stats(&self) -> PoolStats {
-        self.model.pool.stats
+        self.model
+            .moe
+            .as_ref()
+            .map_or_else(PoolStats::default, |m| m.pool.stats)
     }
 
     fn expert_hits(&self) -> &[u64] {
-        &self.model.pool.zipf_hits
+        self.model.moe.as_ref().map_or(&[], |m| &m.pool.zipf_hits)
     }
 
     fn health(&self) -> EngineHealth {
         let ls = &self.model.load_summary;
+        let (vram_am_pinned, ram_am_pinned) = self.model.moe.as_ref().map_or((0, 0), |m| {
+            (
+                m.pool.vram_cache.protected_count(),
+                m.pool.ram_cache.protected_count(),
+            )
+        });
         EngineHealth {
             arch: self.arch().as_str(),
             drafter: self.model.drafter.is_some(),
             max_ctx: self.state.max_ctx,
             vram_slots: ls.vram_slots,
             ram_slots: ls.ram_slots,
-            vram_am_pinned: self.model.pool.vram_cache.protected_count(),
-            ram_am_pinned: self.model.pool.ram_cache.protected_count(),
+            vram_am_pinned,
+            ram_am_pinned,
         }
     }
 

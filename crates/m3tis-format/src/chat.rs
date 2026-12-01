@@ -341,9 +341,44 @@ pub fn format_qwen35_messages(
     tools: &[ToolSpec],
     enable_thinking: bool,
 ) -> String {
+    format_qwen_chatml_messages(messages, tools, enable_thinking, "")
+}
+
+/// Format OpenAI chat messages + optional tools using Qwen3.8-27B's native `chat_template.jinja`,
+/// emitting the checkpoint's `reasoning_effort` system instruction (`xhigh` default, `medium`, `low`)
+/// when thinking is enabled.
+pub fn format_qwen38_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let reasoning_instructions = if enable_thinking {
+        let eff = reasoning_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("xhigh")
+            .to_ascii_lowercase();
+        match eff.as_str() {
+            "low" | "minimal" => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+            "medium" => "",
+            _ => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+        }
+    } else {
+        ""
+    };
+    format_qwen_chatml_messages(messages, tools, enable_thinking, reasoning_instructions)
+}
+
+fn format_qwen_chatml_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_instructions: &str,
+) -> String {
     let mut s = String::with_capacity(512);
 
-    // Collect leading system/developer content (Qwen3.5 template expects system at the start)
+    // Collect leading system/developer content (Qwen3.5/3.8 template expects system at the start)
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut non_sys_start = 0usize;
     while non_sys_start < messages.len()
@@ -358,7 +393,12 @@ pub fn format_qwen35_messages(
     let sys_text = sys_parts.join("\n\n");
 
     if !tools.is_empty() {
-        s.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        s.push_str("<|im_start|>system\n");
+        if !reasoning_instructions.is_empty() {
+            s.push_str(reasoning_instructions);
+            s.push_str("\n\n");
+        }
+        s.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
         for t in tools {
             if !t.defer_loading {
                 s.push_str("\n{\"type\": \"function\", \"function\": ");
@@ -374,7 +414,15 @@ pub fn format_qwen35_messages(
         s.push_str("<|im_end|>\n");
     } else if !sys_text.is_empty() {
         s.push_str("<|im_start|>system\n");
+        if !reasoning_instructions.is_empty() {
+            s.push_str(reasoning_instructions);
+            s.push_str("\n\n");
+        }
         s.push_str(&sys_text);
+        s.push_str("<|im_end|>\n");
+    } else if !reasoning_instructions.is_empty() {
+        s.push_str("<|im_start|>system\n");
+        s.push_str(reasoning_instructions);
         s.push_str("<|im_end|>\n");
     }
 
@@ -1472,5 +1520,48 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");
         assert_eq!(calls[0].arguments_json, r#"{"path":"Cargo.toml","offset":5}"#);
+    }
+
+    #[test]
+    fn qwen38_template_emits_reasoning_effort_system_instructions() {
+        let user_only = vec![RichChatMessage {
+            role: "user".into(),
+            content: "Hello".into(),
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let p_xhigh = format_qwen38_messages(&user_only, &[], true, None);
+        let p_med = format_qwen38_messages(&user_only, &[], true, Some("medium"));
+        let p_low = format_qwen38_messages(&user_only, &[], true, Some("low"));
+        let p_off = format_qwen38_messages(&user_only, &[], false, Some("xhigh"));
+        assert!(p_xhigh.starts_with("<|im_start|>system\nReasoning effort is set to xhigh."));
+        assert!(p_xhigh.ends_with("<|im_start|>assistant\n<think>\n"));
+        assert!(p_med.starts_with("<|im_start|>user\nHello<|im_end|>\n"));
+        assert!(p_low.starts_with("<|im_start|>system\nReasoning effort is set to low."));
+        assert!(p_off.starts_with("<|im_start|>user\nHello<|im_end|>\n"));
+        assert!(p_off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        assert_ne!(p_xhigh, p_med);
+        assert_ne!(p_xhigh, p_low);
+        assert_ne!(p_med, p_low);
+
+        // With existing system prompt + tools: reasoning_instructions precedes `# Tools` and system text follows
+        let with_sys = vec![
+            RichChatMessage {
+                role: "system".into(),
+                content: "Be concise.".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            user_only[0].clone(),
+        ];
+        let p_sys = format_qwen38_messages(&with_sys, &[], true, Some("low"));
+        assert!(p_sys.starts_with("<|im_start|>system\nReasoning effort is set to low."));
+        assert!(p_sys.contains("\n\nBe concise.<|im_end|>\n"));
+        let p_tools = format_qwen38_messages(&with_sys, &sample_tools(), true, Some("xhigh"));
+        assert!(p_tools.starts_with("<|im_start|>system\nReasoning effort is set to xhigh."));
+        assert!(p_tools.contains("\n\n# Tools\n"));
+        assert!(p_tools.contains("</IMPORTANT>\n\nBe concise.<|im_end|>\n"));
     }
 }
