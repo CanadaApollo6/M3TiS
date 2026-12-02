@@ -31,6 +31,11 @@ pub struct Qwen35Ops {
     copy_tap_f32_to_bf16: CudaFunction,
     argmax_part_f32: CudaFunction,
     argmax_reduce_f32: CudaFunction,
+    conv1d_silu_batched: CudaFunction,
+    gdn_step_batched: CudaFunction,
+    qkv_prep_rope_kv_batched: CudaFunction,
+    gqa_split_part_shared_prefix: CudaFunction,
+    gqa_suffix_part_batched: CudaFunction,
 }
 
 impl Qwen35Ops {
@@ -60,6 +65,11 @@ impl Qwen35Ops {
             copy_tap_f32_to_bf16: module.function("m3tis_qwen35_copy_tap_f32_to_bf16")?,
             argmax_part_f32: module.function("m3tis_qwen35_argmax_part_f32")?,
             argmax_reduce_f32: module.function("m3tis_qwen35_argmax_reduce_f32")?,
+            conv1d_silu_batched: module.function("m3tis_qwen35_conv1d_silu_batched")?,
+            gdn_step_batched: module.function("m3tis_qwen35_gdn_step_batched")?,
+            qkv_prep_rope_kv_batched: module.function("m3tis_qwen35_qkv_prep_rope_kv_batched")?,
+            gqa_split_part_shared_prefix: module.function("m3tis_qwen35_gqa_split_part_shared_prefix")?,
+            gqa_suffix_part_batched: module.function("m3tis_qwen35_gqa_suffix_part_batched")?,
             _module: module,
         })
     }
@@ -1291,6 +1301,280 @@ impl Qwen35Ops {
                 .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_silu_batched(
+        &self,
+        stream: &Stream,
+        mut qkv_raw: CuDevicePtr,
+        mut w_bf16: CuDevicePtr,
+        mut conv_states: CuDevicePtr,
+        mut out_qkv: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        in_stride: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut c_i = channels as i32;
+        let mut is_i = in_stride as i32;
+        let mut args: [*mut c_void; 8] = [
+            &mut qkv_raw as *mut _ as *mut c_void,
+            &mut w_bf16 as *mut _ as *mut c_void,
+            &mut conv_states as *mut _ as *mut c_void,
+            &mut out_qkv as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut is_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((channels + 255) / 256) as u32;
+        unsafe {
+            self.conv1d_silu_batched
+                .launch((gx, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_batched(
+        &self,
+        stream: &Stream,
+        mut qkv_conv: CuDevicePtr,
+        mut a_f32: CuDevicePtr,
+        mut b_f32: CuDevicePtr,
+        mut a_log: CuDevicePtr,
+        mut dt_bias: CuDevicePtr,
+        mut s_all: CuDevicePtr,
+        mut out_f32: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        batch: usize,
+        nh_k: usize,
+        nh_v: usize,
+        ab_stride: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        assert!(nh_v % nh_k == 0);
+        let mut b_i = batch as i32;
+        let mut nk_i = nh_k as i32;
+        let mut nv_i = nh_v as i32;
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 12] = [
+            &mut qkv_conv as *mut _ as *mut c_void,
+            &mut a_f32 as *mut _ as *mut c_void,
+            &mut b_f32 as *mut _ as *mut c_void,
+            &mut a_log as *mut _ as *mut c_void,
+            &mut dt_bias as *mut _ as *mut c_void,
+            &mut s_all as *mut _ as *mut c_void,
+            &mut out_f32 as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gdn_step_batched
+                .launch((nh_v as u32, 4, batch as u32), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_batched(
+        &self,
+        stream: &Stream,
+        mut qg_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_norm_w: CuDevicePtr,
+        mut k_norm_w: CuDevicePtr,
+        mut q_out: CuDevicePtr,
+        mut branch_k: CuDevicePtr,
+        mut branch_v: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_rope_pos: CuDevicePtr,
+        mut row_suffix_idx: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        suffix_cap: usize,
+        mut rope_theta: f32,
+        mut eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut sc_i = suffix_cap as i32;
+        let mut qgs_i = qg_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut args: [*mut c_void; 20] = [
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut q_norm_w as *mut _ as *mut c_void,
+            &mut k_norm_w as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut branch_k as *mut _ as *mut c_void,
+            &mut branch_v as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut row_rope_pos as *mut _ as *mut c_void,
+            &mut row_suffix_idx as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut rd_i as *mut _ as *mut c_void,
+            &mut sc_i as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_rope_kv_batched.launch(
+                (batch as u32, (nh_q + nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_part_shared_prefix(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        kv_start: usize,
+        prefix_len: usize,
+        max_seq: usize,
+        mut scale: f32,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if batch == 0 || splits == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut sp_i = splits as i32;
+        let mut ks_i = kv_start as i32;
+        let mut pl_i = prefix_len as i32;
+        let mut ms_i = max_seq as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args: [*mut c_void; 16] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut sp_i as *mut _ as *mut c_void,
+            &mut ks_i as *mut _ as *mut c_void,
+            &mut pl_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+        ];
+        let q_groups = ((nh_q + 7) / 8) as u32;
+        let r_tiles = ((batch + 3) / 4) as u32;
+        unsafe {
+            self.gqa_split_part_shared_prefix.launch(
+                (splits as u32, q_groups, r_tiles),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_suffix_part_batched(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut branch_k: CuDevicePtr,
+        mut branch_v: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_suffix_len: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        suffix_cap: usize,
+        splits: usize,
+        mut scale: f32,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if batch == 0 || splits == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut sc_i = suffix_cap as i32;
+        let mut sp_i = splits as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args: [*mut c_void; 16] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut branch_k as *mut _ as *mut c_void,
+            &mut branch_v as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut row_suffix_len as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut sc_i as *mut _ as *mut c_void,
+            &mut sp_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+        ];
+        let q_groups = ((nh_q + 7) / 8) as u32;
+        unsafe {
+            self.gqa_suffix_part_batched.launch(
+                (splits as u32, q_groups, batch as u32),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2162,5 +2446,287 @@ mod tests {
             }
         }
         assert!(max_err < 1.5e-2, "3D interleaved M-RoPE max_err={max_err}");
+    }
+
+    #[test]
+    fn gpu_qwen35_shared_prefix_batched_decode_parity() {
+        use crate::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer};
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let tkv_k = TieredKvKernels::load(&ctx).unwrap();
+
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+
+        // 1. Batched Conv1D + GDN parity with compacted indirect slot_map = [0, 2, 3] (slot 1 skipped!)
+        let (max_slots, batch, nh_k, nh_v, steps) = (4usize, 3usize, 2usize, 4usize, 4usize);
+        let c_dim = 2 * nh_k * 128 + nh_v * 128;
+        let in_stride = c_dim + 64;
+        let ab_stride = nh_v + 4;
+        let slot_map: [i32; 3] = [0, 2, 3];
+
+        let conv_w: Vec<u16> = (0..c_dim * 4).map(|_| f32_to_bf16(lcg(&mut seed) * 0.25)).collect();
+        let init_cs: Vec<u16> = (0..3 * c_dim).map(|_| f32_to_bf16(lcg(&mut seed) * 0.3)).collect();
+        let a_log: Vec<f32> = (0..nh_v).map(|_| lcg(&mut seed) * 0.2).collect();
+        let dt_bias: Vec<f32> = (0..nh_v).map(|_| lcg(&mut seed) * 0.1).collect();
+        let init_s: Vec<f32> = (0..nh_v * 128 * 128).map(|_| lcg(&mut seed) * 0.05).collect();
+
+        let d_cw = ctx.alloc_device(conv_w.len() * 2).unwrap();
+        let d_alog = ctx.alloc_device(a_log.len() * 4).unwrap();
+        let d_dt = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+        let d_smap = ctx.alloc_device(slot_map.len() * 4).unwrap();
+        let d_cs_all = ctx.alloc_device(max_slots * 3 * c_dim * 2).unwrap();
+        let d_s_all = ctx.alloc_device(max_slots * nh_v * 128 * 128 * 4).unwrap();
+        let mut d_cs_ref = Vec::new();
+        let mut d_s_ref = Vec::new();
+        unsafe {
+            stream.htod_async(d_cw.ptr(), conv_w.as_ptr() as *const u8, conv_w.len() * 2).unwrap();
+            stream.htod_async(d_alog.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+            stream.htod_async(d_dt.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+            stream.htod_async(d_smap.ptr(), slot_map.as_ptr() as *const u8, slot_map.len() * 4).unwrap();
+        }
+        for s in 0..max_slots {
+            unsafe {
+                stream.htod_async(d_cs_all.at(s * 3 * c_dim * 2), init_cs.as_ptr() as *const u8, init_cs.len() * 2).unwrap();
+                stream.htod_async(d_s_all.at(s * nh_v * 128 * 128 * 4), init_s.as_ptr() as *const u8, init_s.len() * 4).unwrap();
+            }
+        }
+        for _ in 0..batch {
+            let cs = ctx.alloc_device(init_cs.len() * 2).unwrap();
+            let st = ctx.alloc_device(init_s.len() * 4).unwrap();
+            unsafe {
+                stream.htod_async(cs.ptr(), init_cs.as_ptr() as *const u8, init_cs.len() * 2).unwrap();
+                stream.htod_async(st.ptr(), init_s.as_ptr() as *const u8, init_s.len() * 4).unwrap();
+            }
+            d_cs_ref.push(cs);
+            d_s_ref.push(st);
+        }
+
+        let d_raw = ctx.alloc_device(batch * in_stride * 2).unwrap();
+        let d_a = ctx.alloc_device(batch * ab_stride * 4).unwrap();
+        let d_b = ctx.alloc_device(batch * ab_stride * 4).unwrap();
+        let d_conv_bat = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_conv_ref = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_gdn_bat = ctx.alloc_device(batch * nh_v * 128 * 4).unwrap();
+        let d_gdn_ref = ctx.alloc_device(batch * nh_v * 128 * 4).unwrap();
+
+        for _step in 0..steps {
+            let raw: Vec<u16> = (0..batch * in_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.4)).collect();
+            let a_v: Vec<f32> = (0..batch * ab_stride).map(|_| lcg(&mut seed) * 0.5).collect();
+            let b_v: Vec<f32> = (0..batch * ab_stride).map(|_| lcg(&mut seed) * 0.5).collect();
+            unsafe {
+                stream.htod_async(d_raw.ptr(), raw.as_ptr() as *const u8, raw.len() * 2).unwrap();
+                stream.htod_async(d_a.ptr(), a_v.as_ptr() as *const u8, a_v.len() * 4).unwrap();
+                stream.htod_async(d_b.ptr(), b_v.as_ptr() as *const u8, b_v.len() * 4).unwrap();
+            }
+            ops.conv1d_silu_batched(
+                &stream, d_raw.ptr(), d_cw.ptr(), d_cs_all.ptr(), d_conv_bat.ptr(), d_smap.ptr(),
+                batch, c_dim, in_stride,
+            ).unwrap();
+            ops.gdn_step_batched(
+                &stream, d_conv_bat.ptr(), d_a.ptr(), d_b.ptr(), d_alog.ptr(), d_dt.ptr(),
+                d_s_all.ptr(), d_gdn_bat.ptr(), d_smap.ptr(), batch, nh_k, nh_v, ab_stride,
+            ).unwrap();
+
+            for r in 0..batch {
+                ops.conv1d_silu_strided(
+                    &stream, d_raw.at(r * in_stride * 2), d_cw.ptr(), d_cs_ref[r].ptr(),
+                    d_conv_ref.at(r * c_dim * 2), 1, c_dim, in_stride, true,
+                ).unwrap();
+                ops.gdn_step_strided(
+                    &stream, d_conv_ref.at(r * c_dim * 2), d_a.at(r * ab_stride * 4), d_b.at(r * ab_stride * 4),
+                    d_alog.ptr(), d_dt.ptr(), d_s_ref[r].ptr(), d_s_ref[r].ptr(),
+                    d_gdn_ref.at(r * nh_v * 128 * 4), 1, nh_k, nh_v, ab_stride,
+                ).unwrap();
+            }
+            let mut hb_c = vec![0u16; batch * c_dim];
+            let mut hr_c = vec![0u16; batch * c_dim];
+            let mut hb_g = vec![0.0f32; batch * nh_v * 128];
+            let mut hr_g = vec![0.0f32; batch * nh_v * 128];
+            unsafe {
+                stream.dtoh_async(hb_c.as_mut_ptr() as *mut u8, d_conv_bat.ptr(), hb_c.len() * 2).unwrap();
+                stream.dtoh_async(hr_c.as_mut_ptr() as *mut u8, d_conv_ref.ptr(), hr_c.len() * 2).unwrap();
+                stream.dtoh_async(hb_g.as_mut_ptr() as *mut u8, d_gdn_bat.ptr(), hb_g.len() * 4).unwrap();
+                stream.dtoh_async(hr_g.as_mut_ptr() as *mut u8, d_gdn_ref.ptr(), hr_g.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(hb_c, hr_c, "conv1d_silu_batched mismatch vs single-seq");
+            let max_gdn_diff = hb_g.iter().zip(hr_g.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_gdn_diff < 1e-6, "gdn_step_batched max_diff={max_gdn_diff}");
+        }
+        // Verify untouched slot 1 still holds init_cs and init_s bit-for-bit!
+        let mut h_slot1_cs = vec![0u16; init_cs.len()];
+        let mut h_slot1_s = vec![0.0f32; init_s.len()];
+        unsafe {
+            stream.dtoh_async(h_slot1_cs.as_mut_ptr() as *mut u8, d_cs_all.at(3 * c_dim * 2), h_slot1_cs.len() * 2).unwrap();
+            stream.dtoh_async(h_slot1_s.as_mut_ptr() as *mut u8, d_s_all.at(nh_v * 128 * 128 * 4), h_slot1_s.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(h_slot1_cs, init_cs, "inactive slot 1 conv state was mutated");
+        assert_eq!(h_slot1_s, init_s, "inactive slot 1 GDN state was mutated");
+
+        // 2. Batched QKV RoPE + Shared-Prefix Attention (with WHT-Q4 TieredKvLayer cold+sink+hot) + Private Suffix
+        let (nh_q, nh_kv, rotary_dim, prefix_len, suffix_cap) = (8usize, 2usize, 64usize, 160usize, 16usize);
+        let qg_dim = nh_q * 512;
+        let kv_dim = nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+        let rope_delta = 7i32;
+        let scale = 1.0f32 / (256.0f32).sqrt();
+
+        // Trigger WHT-Q4 eviction on prefix_len=160 (n_sink=8, hot_window=64, flush_block=32 -> cold_end=72).
+        let tkv_cfg = TieredKvConfig {
+            cold_fmt: ColdKvFormat::WhtQ4,
+            n_sink: 8,
+            hot_window: 64,
+            flush_block: 32,
+        };
+        let mut shared_kv = TieredKvLayer::alloc(&ctx, tkv_cfg, 256, nh_kv, 256, 32).unwrap();
+        assert!(shared_kv.is_tiered());
+
+        let qn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.1)).collect();
+        let kn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.1)).collect();
+        let d_qn = ctx.alloc_device(256 * 2).unwrap();
+        let d_kn = ctx.alloc_device(256 * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_qn.ptr(), qn_w.as_ptr() as *const u8, 256 * 2).unwrap();
+            stream.htod_async(d_kn.ptr(), kn_w.as_ptr() as *const u8, 256 * 2).unwrap();
+        }
+        // Populate shared prefix KV in chunks of 32 and evict into WHT-Q4 cold archive
+        let d_pref_raw = ctx.alloc_device(32 * qkv_stride * 2).unwrap();
+        let d_pref_q = ctx.alloc_device(32 * nh_q * 256 * 2).unwrap();
+        let mut pref_chunks = Vec::new();
+        for c0 in (0..prefix_len).step_by(32) {
+            let chunk: Vec<u16> = (0..32 * qkv_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.35)).collect();
+            unsafe {
+                stream.htod_async(d_pref_raw.ptr(), chunk.as_ptr() as *const u8, chunk.len() * 2).unwrap();
+            }
+            ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                &stream,
+                d_pref_raw.ptr(), d_pref_raw.at(qg_dim * 2), d_pref_raw.at((qg_dim + kv_dim) * 2),
+                d_qn.ptr(), d_kn.ptr(), d_pref_q.ptr(), shared_kv.hot_k_ptr(), shared_kv.hot_v_ptr(),
+                32, nh_q, nh_kv, rotary_dim, c0, shared_kv.hot_cap, 10_000_000.0, 1e-6, qkv_stride, qkv_stride, 0, rope_delta,
+            ).unwrap();
+            shared_kv.on_kv_written(&tkv_k, &stream, c0, 32).unwrap();
+            shared_kv.maybe_evict(&tkv_k, &stream, c0 + 32).unwrap();
+            pref_chunks.push(chunk);
+        }
+        assert!(shared_kv.cold_len() > 0, "expected WHT-Q4 cold eviction on shared prefix");
+
+        // Build per-branch independent TieredKvLayers with identical prefix for B=1 reference!
+        let mut ref_kvs = Vec::new();
+        for _ in 0..batch {
+            let mut kv = TieredKvLayer::alloc(&ctx, tkv_cfg, 256, nh_kv, 256, 32).unwrap();
+            for (ci, chunk) in pref_chunks.iter().enumerate() {
+                let c0 = ci * 32;
+                unsafe {
+                    stream.htod_async(d_pref_raw.ptr(), chunk.as_ptr() as *const u8, chunk.len() * 2).unwrap();
+                }
+                ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                    &stream,
+                    d_pref_raw.ptr(), d_pref_raw.at(qg_dim * 2), d_pref_raw.at((qg_dim + kv_dim) * 2),
+                    d_qn.ptr(), d_kn.ptr(), d_pref_q.ptr(), kv.hot_k_ptr(), kv.hot_v_ptr(),
+                    32, nh_q, nh_kv, rotary_dim, c0, kv.hot_cap, 10_000_000.0, 1e-6, qkv_stride, qkv_stride, 0, rope_delta,
+                ).unwrap();
+                kv.on_kv_written(&tkv_k, &stream, c0, 32).unwrap();
+                kv.maybe_evict(&tkv_k, &stream, c0 + 32).unwrap();
+            }
+            ref_kvs.push(kv);
+        }
+
+        let d_bk = ctx.alloc_device(max_slots * suffix_cap * nh_kv * 256 * 2).unwrap();
+        let d_bv = ctx.alloc_device(max_slots * suffix_cap * nh_kv * 256 * 2).unwrap();
+        let d_rpos = ctx.alloc_device(batch * 4).unwrap();
+        let d_sidx = ctx.alloc_device(batch * 4).unwrap();
+        let d_slen = ctx.alloc_device(batch * 4).unwrap();
+        let d_qkv_step = ctx.alloc_device(batch * qkv_stride * 2).unwrap();
+        let d_q_bat = ctx.alloc_device(batch * nh_q * 256 * 2).unwrap();
+        let d_q_ref = ctx.alloc_device(nh_q * 256 * 2).unwrap();
+        let total_splits = 16usize;
+        let d_pm = ctx.alloc_device(batch * nh_q * total_splits * 4).unwrap();
+        let d_pl = ctx.alloc_device(batch * nh_q * total_splits * 4).unwrap();
+        let d_po = ctx.alloc_device(batch * nh_q * total_splits * 256 * 4).unwrap();
+        let d_out_bat = ctx.alloc_device(batch * nh_q * 256 * 2).unwrap();
+        let d_out_ref = ctx.alloc_device(batch * nh_q * 256 * 2).unwrap();
+
+        for step in 0..5usize {
+            let qkv_step: Vec<u16> = (0..batch * qkv_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.35)).collect();
+            let pos = prefix_len + step;
+            let rope_pos = [(pos as i32) + rope_delta; 3];
+            let sidx = [step as i32; 3];
+            let slen = [(step + 1) as i32; 3];
+            unsafe {
+                stream.htod_async(d_qkv_step.ptr(), qkv_step.as_ptr() as *const u8, qkv_step.len() * 2).unwrap();
+                stream.htod_async(d_rpos.ptr(), rope_pos.as_ptr() as *const u8, rope_pos.len() * 4).unwrap();
+                stream.htod_async(d_sidx.ptr(), sidx.as_ptr() as *const u8, sidx.len() * 4).unwrap();
+                stream.htod_async(d_slen.ptr(), slen.as_ptr() as *const u8, slen.len() * 4).unwrap();
+            }
+            // Batched path: Q/K prep -> cold (6 splits) + shared hot prefix (6 splits) + suffix (4 splits) -> reduce
+            ops.qkv_prep_rope_kv_batched(
+                &stream,
+                d_qkv_step.ptr(), d_qkv_step.at(qg_dim * 2), d_qkv_step.at((qg_dim + kv_dim) * 2),
+                d_qn.ptr(), d_kn.ptr(), d_q_bat.ptr(), d_bk.ptr(), d_bv.ptr(),
+                d_smap.ptr(), d_rpos.ptr(), d_sidx.ptr(),
+                batch, nh_q, nh_kv, rotary_dim, suffix_cap, 10_000_000.0, 1e-6, qkv_stride, qkv_stride,
+            ).unwrap();
+            shared_kv.attend_cold_splitk(
+                &tkv_k, &stream, d_q_bat.ptr(), nh_q * 256,
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+                batch, nh_q, 6, total_splits, scale,
+            ).unwrap();
+            ops.gqa_split_part_shared_prefix(
+                &stream, d_q_bat.ptr(), shared_kv.hot_k_ptr(), shared_kv.hot_v_ptr(),
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+                batch, nh_q, nh_kv, 6, shared_kv.hot_start(), prefix_len, shared_kv.hot_cap,
+                scale, 6, total_splits,
+            ).unwrap();
+            ops.gqa_suffix_part_batched(
+                &stream, d_q_bat.ptr(), d_bk.ptr(), d_bv.ptr(),
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_smap.ptr(), d_slen.ptr(),
+                batch, nh_q, nh_kv, suffix_cap, 4, scale, 12, total_splits,
+            ).unwrap();
+            ops.gqa_split_reduce_gated_strided(
+                &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_qkv_step.ptr(), d_out_bat.ptr(),
+                batch, nh_q, total_splits, qkv_stride,
+            ).unwrap();
+
+            // Reference B=1 path per branch
+            for r in 0..batch {
+                let kv = &ref_kvs[r];
+                let r_off = r * qkv_stride * 2;
+                ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                    &stream,
+                    d_qkv_step.at(r_off), d_qkv_step.at(r_off + qg_dim * 2), d_qkv_step.at(r_off + (qg_dim + kv_dim) * 2),
+                    d_qn.ptr(), d_kn.ptr(), d_q_ref.ptr(), kv.hot_k_ptr(), kv.hot_v_ptr(),
+                    1, nh_q, nh_kv, rotary_dim, pos, kv.hot_cap, 10_000_000.0, 1e-6, qkv_stride, qkv_stride, 0, rope_delta,
+                ).unwrap();
+                kv.attend_cold_splitk(
+                    &tkv_k, &stream, d_q_ref.ptr(), nh_q * 256,
+                    d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+                    1, nh_q, 6, 12, scale,
+                ).unwrap();
+                ops.gqa_split_part(
+                    &stream, d_q_ref.ptr(), kv.hot_k_ptr(), kv.hot_v_ptr(),
+                    d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+                    1, nh_q, nh_kv, 6, pos, kv.hot_cap, scale, kv.hot_start(), 6, 12,
+                ).unwrap();
+                ops.gqa_split_reduce_gated_strided(
+                    &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_qkv_step.at(r_off),
+                    d_out_ref.at(r * nh_q * 256 * 2), 1, nh_q, 12, qkv_stride,
+                ).unwrap();
+            }
+            let mut hb = vec![0u16; batch * nh_q * 256];
+            let mut hr = vec![0u16; batch * nh_q * 256];
+            unsafe {
+                stream.dtoh_async(hb.as_mut_ptr() as *mut u8, d_out_bat.ptr(), hb.len() * 2).unwrap();
+                stream.dtoh_async(hr.as_mut_ptr() as *mut u8, d_out_ref.ptr(), hr.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let fb: Vec<f32> = hb.iter().map(|&x| bf16_to_f32(x)).collect();
+            let fr: Vec<f32> = hr.iter().map(|&x| bf16_to_f32(x)).collect();
+            let cs = cos_sim(&fb, &fr);
+            let max_d = fb.iter().zip(fr.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(cs > 0.99999 && max_d < 5e-3, "step={step} batched tiered shared-prefix cos={cs} max_d={max_d}");
+        }
     }
 }

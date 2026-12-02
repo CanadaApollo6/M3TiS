@@ -31,7 +31,8 @@ use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
 use m3tis_format::PackCatalog;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
 use m3tis_models::engine::{
-    detect_model_arch, open_engine, ChatTemplateKind, GenerateRequest, LoadOptions, ModelArch,
+    derive_branch_seed, detect_model_arch, open_engine, BatchSeqSpec, ChatTemplateKind,
+    GenerateRequest, LoadOptions, ModelArch, SharedPrefixBatchRequest, MAX_SHARED_PREFIX_BATCH,
 };
 use m3tis_models::glm53::{ForwardOpts, Glm53LoadOptions, Glm53Model};
 use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout};
@@ -112,7 +113,7 @@ fn print_usage() {
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
-    eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--warm-runs 1] [--save-zipf <path>]");
+    eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
     eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30]");
 }
 
@@ -140,6 +141,130 @@ fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> 
         }
     }
     default
+}
+
+const KNOWN_CLI_FLAGS: &[&str] = &[
+    "--adaptive-draft",
+    "--auto-pull",
+    "--batch",
+    "--bf16-dense",
+    "--bf16-drafter",
+    "--bf16-head",
+    "--chunk-rows",
+    "--codebook",
+    "--cold-pack",
+    "--context",
+    "--cpu-hybrid",
+    "--cpu-hybrid-always",
+    "--decode-text",
+    "--dense-q3",
+    "--dense-q3-moe",
+    "--draft-conf",
+    "--drafter",
+    "--drafter-q3",
+    "--dyn-mass",
+    "--dyn-min-k",
+    "--dyn-topk",
+    "--dyn-topk-min",
+    "--fixed",
+    "--force",
+    "--gb",
+    "--gpu-ms",
+    "--host",
+    "--hot-frac",
+    "--image",
+    "--iters",
+    "--kv-int8",
+    "--kv-sink",
+    "--kv-tier",
+    "--kv-window",
+    "--lookahead",
+    "--lora",
+    "--max-ctx",
+    "--max-drafts",
+    "--max-tokens",
+    "--model",
+    "--model-name",
+    "--models-json",
+    "--no-adaptive-draft",
+    "--no-dense-q3",
+    "--no-drafter",
+    "--no-drafter-q3",
+    "--no-kv-int8",
+    "--no-lora",
+    "--no-prefix-cache-dir",
+    "--no-prewarm",
+    "--no-prewarm-ram",
+    "--no-thinking",
+    "--no-tree",
+    "--no-tree-verify",
+    "--nvme-mass",
+    "--nvme-prune-prob",
+    "--nvme-prune-row",
+    "--nvme-strict-k",
+    "--nvme-tail-row",
+    "--policy",
+    "--port",
+    "--prefill-batch",
+    "--prefix-cache-dir",
+    "--prefix-cache-max-gib",
+    "--prefix-cache-slots",
+    "--preset",
+    "--prompt",
+    "--prompt-file",
+    "--prewarm",
+    "--prewarm-ram",
+    "--qd",
+    "--ram-gib",
+    "--requant-cold-2b",
+    "--residency-bias",
+    "--residency-strict-k",
+    "--revision",
+    "--rounds",
+    "--save-zipf",
+    "--self-spec",
+    "--self-spec-conf",
+    "--spec",
+    "--sqpoll",
+    "--suffixes",
+    "--temp",
+    "--thinking",
+    "--tokens",
+    "--tree-verify",
+    "--url",
+    "--vram-gib",
+    "--warm-runs",
+    "--zero-stall",
+    "--zero-stall-mass",
+    "--zipf",
+];
+
+fn is_known_cli_flag(s: &str) -> bool {
+    KNOWN_CLI_FLAGS.contains(&s)
+}
+
+fn parse_flag_checked<T: std::str::FromStr>(
+    args: &[String],
+    name: &str,
+    default: T,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    T::Err: std::fmt::Display,
+{
+    for i in 0..args.len() {
+        if args[i] == name {
+            let raw = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {name}"))?;
+            if is_known_cli_flag(raw) {
+                return Err(format!("missing value for {name} (got option '{raw}')").into());
+            }
+            return raw
+                .parse::<T>()
+                .map_err(|e| format!("invalid value '{raw}' for {name}: {e}").into());
+        }
+    }
+    Ok(default)
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -1008,6 +1133,31 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     };
     let max_tokens: usize = parse_flag(args, "--max-tokens", 32);
     let max_ctx: usize = parse_flag(args, "--max-ctx", 2048);
+    let batch_size: usize = parse_flag_checked(args, "--batch", 1)?;
+    if batch_size == 0 || batch_size > MAX_SHARED_PREFIX_BATCH {
+        return Err(format!("--batch must be in 1..={MAX_SHARED_PREFIX_BATCH} (got {batch_size})").into());
+    }
+    let temperature: f32 = parse_flag_checked(args, "--temp", 0.0)?;
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err(format!("--temp must be a finite number >= 0 (got {temperature})").into());
+    }
+    let suffixes_raw: String = parse_flag_checked(args, "--suffixes", String::new())?;
+    let suffix_token_lists: Vec<Vec<i32>> = if suffixes_raw.is_empty() {
+        vec![Vec::new(); batch_size]
+    } else {
+        let tok = tokenizer
+            .as_ref()
+            .ok_or("--suffixes requires a tokenizer (pass --prompt or --decode-text)")?;
+        let parts: Vec<&str> = suffixes_raw.split('|').collect();
+        if parts.len() != batch_size {
+            return Err(format!(
+                "--suffixes provided {} entries, expected --batch={batch_size}",
+                parts.len()
+            )
+            .into());
+        }
+        parts.iter().map(|s| tok.encode(s)).collect()
+    };
     let prefill_batch: usize = parse_flag(args, "--prefill-batch", 2048);
     let chunk_rows: usize = parse_flag(
         args,
@@ -1056,6 +1206,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         Some(PathBuf::from(pfx_dir_str))
     };
+    let prefix_cache_slots: usize = parse_flag(args, "--prefix-cache-slots", 4);
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
 
     let bf16_dense = has_flag(args, "--bf16-dense");
@@ -1085,6 +1236,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         sqpoll: has_flag(args, "--sqpoll"),
         drafter_dir,
         lora_dir,
+        prefix_cache_slots,
         prefix_cache_dir: prefix_cache_dir.clone(),
         prefix_cache_max_gib,
         prewarm_vram: tuning.prewarm_vram,
@@ -1121,11 +1273,15 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         fwd_opts.nvme_tail_row
     );
 
-    if arch != ModelArch::Glm5Next {
+    if arch != ModelArch::Glm5Next
+        || batch_size > 1
+        || !suffixes_raw.is_empty()
+        || temperature > 1e-5
+    {
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
-        let eff_max_drafts = if has_flag(args, "--max-drafts") {
+        let eff_max_drafts = if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
             max_drafts
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
@@ -1134,7 +1290,10 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         } else {
             0
         };
-        let eff_draft_conf = if has_flag(args, "--draft-conf") || fwd_opts.residency_bias > 0.0 {
+        let eff_draft_conf = if has_flag(args, "--draft-conf")
+            || fwd_opts.residency_bias > 0.0
+            || engine.arch() == ModelArch::Glm5Next
+        {
             draft_conf
         } else if engine.arch() == ModelArch::Inkling2Loop && engine.has_drafter() {
             0.45
@@ -1246,54 +1405,133 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         for run_idx in 0..warm_runs {
             let tag = if run_idx == 0 { "cold" } else { "warm" };
             let pre_stats = engine.pool_stats();
-            let req = GenerateRequest {
-                prompt_tokens: &prompt_tokens,
-                vision_spans: &vision_spans,
-                max_tokens,
-                max_drafts: eff_max_drafts,
-                conf_threshold: eff_draft_conf,
-                temperature: 0.0,
-                top_p: 1.0,
-                seed: 42,
-                fwd_opts,
-            };
-            let res = engine.generate_stream(&req, &mut |_| true)?;
-            let post_stats = engine.pool_stats();
-            let dec_steps = res.generated_tokens.len().saturating_sub(1);
-            let v_hits = post_stats.vram_hits - pre_stats.vram_hits;
-            let v_miss = post_stats.vram_misses - pre_stats.vram_misses;
-            let r_hits = post_stats.ram_hits - pre_stats.ram_hits;
-            let d_miss = post_stats.disk_misses - pre_stats.disk_misses;
-            let spec_note = if res.spec_stats.rounds > 0 {
-                let tok_rd = dec_steps as f64 / res.spec_stats.rounds as f64;
-                let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
-                format!(
-                    " | DFlash={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
-                    res.spec_stats.rounds,
-                    res.spec_stats.draft_secs,
-                    res.spec_stats.verify_secs,
-                    res.spec_stats.commit_secs,
-                )
+            let top_p = if temperature > 1e-5 { 0.95 } else { 1.0 };
+            if batch_size > 1 || !suffixes_raw.is_empty() {
+                let (free_pre_b, _) = ctx.mem_info()?;
+                let seqs: Vec<BatchSeqSpec<'_>> = (0..batch_size)
+                    .map(|i| BatchSeqSpec {
+                        suffix_tokens: &suffix_token_lists[i],
+                        max_tokens,
+                        temperature,
+                        top_p,
+                        seed: derive_branch_seed(42, i),
+                    })
+                    .collect();
+                let breq = SharedPrefixBatchRequest {
+                    shared_prefix_tokens: &prompt_tokens,
+                    shared_vision_spans: &vision_spans,
+                    seqs: &seqs,
+                    max_drafts: eff_max_drafts,
+                    conf_threshold: eff_draft_conf,
+                    fwd_opts,
+                };
+                let bres = engine.generate_batch_shared_prefix(&breq, &mut |_| true)?;
+                let (free_post_b, _) = ctx.mem_info()?;
+                let post_stats = engine.pool_stats();
+                let v_hits = post_stats.vram_hits - pre_stats.vram_hits;
+                let v_miss = post_stats.vram_misses - pre_stats.vram_misses;
+                let r_hits = post_stats.ram_hits - pre_stats.ram_hits;
+                let d_miss = post_stats.disk_misses - pre_stats.disk_misses;
+                let tot_gen: usize = bres.seqs.iter().map(|s| s.generated_tokens.len()).sum();
+                let tot_dec_steps: usize = bres.seqs.iter().map(|s| s.executed_steps).sum();
+                let agg_tps = if bres.decode_secs > 0.0 {
+                    tot_dec_steps as f64 / bres.decode_secs
+                } else {
+                    0.0
+                };
+                let per_seq_tps = agg_tps / batch_size as f64;
+                let pf_tps = if bres.prefill_secs > 0.0 {
+                    bres.prefill_tokens as f64 / bres.prefill_secs
+                } else {
+                    0.0
+                };
+                let vram_delta_mib = (free_post_b as f64 - free_pre_b as f64) / (1024.0 * 1024.0);
+                println!(
+                    "[run #{run_idx} {tag} batch={batch_size} native={} waves={}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} steps ({} gen) in {:.2}s ({:.2} agg tok/s, {:.2} tok/s/seq) | VRAM delta={:+.1} MiB | VRAM={}/{} RAM={} NVMe={}",
+                    bres.native_batched,
+                    bres.wave_count,
+                    bres.prefill_tokens,
+                    pf_tps,
+                    bres.prefix_cached_tokens,
+                    tot_dec_steps,
+                    tot_gen,
+                    bres.decode_secs,
+                    agg_tps,
+                    per_seq_tps,
+                    vram_delta_mib,
+                    v_hits,
+                    v_hits + v_miss,
+                    r_hits,
+                    d_miss,
+                );
+                for (bi, s) in bres.seqs.iter().enumerate() {
+                    println!("[tokens #{run_idx}.{bi} finish={}] {:?}", s.finish_reason, s.generated_tokens);
+                    if let Some(tok) = &tokenizer {
+                        println!("[text #{run_idx}.{bi}] {}", tok.decode(&s.generated_tokens, false));
+                    }
+                }
             } else {
-                String::new()
-            };
-            println!(
-                "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} tok in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
-                res.prompt_tokens,
-                res.prompt_tokens as f64 / res.prefill_secs.max(1e-6),
-                res.prefix_cached_tokens,
-                dec_steps,
-                res.decode_secs,
-                dec_steps as f64 / res.decode_secs.max(1e-6),
-                res.finish_reason,
-                v_hits,
-                v_hits + v_miss,
-                r_hits,
-                d_miss,
-            );
-            println!("[tokens #{run_idx}] {:?}", res.generated_tokens);
-            if let Some(tok) = &tokenizer {
-                println!("[text #{run_idx}] {}", tok.decode(&res.generated_tokens, false));
+                let req = GenerateRequest {
+                    prompt_tokens: &prompt_tokens,
+                    vision_spans: &vision_spans,
+                    max_tokens,
+                    max_drafts: eff_max_drafts,
+                    conf_threshold: eff_draft_conf,
+                    temperature,
+                    top_p,
+                    seed: 42,
+                    fwd_opts,
+                };
+                let res = engine.generate_stream(&req, &mut |_| true)?;
+                let post_stats = engine.pool_stats();
+                let dec_steps = res.decode_steps;
+                let v_hits = post_stats.vram_hits - pre_stats.vram_hits;
+                let v_miss = post_stats.vram_misses - pre_stats.vram_misses;
+                let r_hits = post_stats.ram_hits - pre_stats.ram_hits;
+                let d_miss = post_stats.disk_misses - pre_stats.disk_misses;
+                let spec_note = if res.spec_stats.rounds > 0 {
+                    let tok_rd = (res.spec_stats.rounds + res.spec_stats.total_accepted) as f64
+                        / res.spec_stats.rounds as f64;
+                    let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
+                    format!(
+                        " | DFlash={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
+                        res.spec_stats.rounds,
+                        res.spec_stats.draft_secs,
+                        res.spec_stats.verify_secs,
+                        res.spec_stats.commit_secs,
+                    )
+                } else {
+                    String::new()
+                };
+                let pf_toks = if max_tokens == 0 { 0 } else { res.prompt_tokens };
+                let pf_tps = if res.prefill_secs > 0.0 {
+                    pf_toks as f64 / res.prefill_secs
+                } else {
+                    0.0
+                };
+                let dec_tps = if res.decode_secs > 0.0 {
+                    dec_steps as f64 / res.decode_secs
+                } else {
+                    0.0
+                };
+                println!(
+                    "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} tok in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
+                    pf_toks,
+                    pf_tps,
+                    res.prefix_cached_tokens,
+                    dec_steps,
+                    res.decode_secs,
+                    dec_tps,
+                    res.finish_reason,
+                    v_hits,
+                    v_hits + v_miss,
+                    r_hits,
+                    d_miss,
+                );
+                println!("[tokens #{run_idx}] {:?}", res.generated_tokens);
+                if let Some(tok) = &tokenizer {
+                    println!("[text #{run_idx}] {}", tok.decode(&res.generated_tokens, false));
+                }
             }
         }
         if !save_zipf.is_empty() {
@@ -1409,7 +1647,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let d_gb = (post_stats.disk_bytes - pre_stats.disk_bytes) as f64 / 1e9;
 
         if spec_stats.rounds > 0 {
-            let avg_tok_round = dec_steps as f64 / spec_stats.rounds as f64;
+            let avg_tok_round = (spec_stats.rounds + spec_stats.total_accepted) as f64
+                / spec_stats.rounds as f64;
             let acc_pct = 100.0 * spec_stats.total_accepted as f64 / spec_stats.total_drafted.max(1) as f64;
             let tag_spec = if model.drafter.is_some() { "DFlash2" } else { "SelfSpec" };
             let tree_note = if spec_stats.tree_b_wins > 0 {
@@ -1812,4 +2051,26 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         default_thinking,
     };
     server::run_server(engine.as_mut(), &tokenizer, &srv_cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_flag_checked_rejects_missing_and_tuning_flag_values() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        for bad_opt in ["--thinking", "--dense-q3", "--no-tree-verify", "--no-adaptive-draft"] {
+            let err = parse_flag_checked::<String>(&s(&["--prompt", "hi", "--suffixes", bad_opt]), "--suffixes", String::new())
+                .unwrap_err();
+            assert!(err.to_string().contains("missing value"), "expected missing value for {bad_opt}, got: {err}");
+        }
+        assert!(parse_flag_checked::<String>(&s(&["--suffixes"]), "--suffixes", String::new()).is_err());
+        assert!(parse_flag_checked::<usize>(&s(&["--batch", "-1"]), "--batch", 1).is_err());
+        assert!(parse_flag_checked::<usize>(&s(&["--batch", "bogus"]), "--batch", 1).is_err());
+        assert_eq!(
+            parse_flag_checked::<String>(&s(&["--suffixes", "France?|Japan?"]), "--suffixes", String::new()).unwrap(),
+            "France?|Japan?"
+        );
+    }
 }

@@ -17,9 +17,14 @@ use m3tis_format::chat::{
 use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
-use m3tis_models::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine};
-use m3tis_models::glm53::{ForwardOpts, GenerateResult};
+use m3tis_models::engine::{
+    aggregate_batch_metrics, derive_branch_seed, BatchEvent, BatchSeqResult, BatchSeqSpec,
+    ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, SharedPrefixBatchRequest,
+    SharedPrefixBatchResult, MAX_SHARED_PREFIX_BATCH,
+};
+use m3tis_models::glm53::{ForwardOpts, SpecDecodeStats};
 use m3tis_models::vision::{VisionEmbedSpan, VisionImageLayout, VisionSpec};
+use std::collections::VecDeque;
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -46,6 +51,9 @@ const CONN_QUEUE_CAP: usize = 32;
 const JOB_QUEUE_CAP: usize = MAX_INFLIGHT_GEN;
 const TOKEN_CHANNEL_CAP: usize = 256;
 const GPU_TOKEN_SEND_DEADLINE: Duration = Duration::from_secs(2);
+const COALESCE_WAIT: Duration = Duration::from_millis(5);
+const MIN_SHARED_PREFIX_FOR_DIVERGENT: usize = 16;
+const MAX_COALESCE_SUFFIX_LEN: usize = 64;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_LINES: usize = 128;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -90,12 +98,20 @@ impl Drop for GenPermit<'_> {
 }
 
 struct InferDone {
-    res: GenerateResult,
+    choices: Vec<BatchSeqResult>,
+    prompt_tokens: usize,
+    prefill_tokens: usize,
+    prefix_cached_tokens: usize,
+    prefill_secs: f64,
+    decode_secs: f64,
+    spec_stats: SpecDecodeStats,
+    native_batched: bool,
+    batch_size: usize,
     pre_stats: PoolStats,
     post_stats: PoolStats,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlannedImageSpan {
     pub image_idx: usize,
     pub token_start: usize,
@@ -134,10 +150,87 @@ pub(crate) fn tokenize_prompt_segments(
     (tokens, spans)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageSpanFingerprint {
+    token_start: usize,
+    token_len: usize,
+    sha256: [u8; 32],
+}
+
+trait CoalesceCandidate {
+    fn prompt_tokens(&self) -> &[i32];
+    fn seq_count(&self) -> usize;
+    fn image_fingerprints(&self) -> &[ImageSpanFingerprint];
+}
+
+struct CoalescedBatch<T> {
+    jobs: Vec<T>,
+    shared_prefix_len: usize,
+    total_seqs: usize,
+}
+
+fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn coalesce_batch_jobs<T: CoalesceCandidate>(
+    first: T,
+    pending: &mut VecDeque<T>,
+    max_batch: usize,
+) -> CoalescedBatch<T> {
+    let mut shared_prefix_len = first.prompt_tokens().len();
+    let mut total_seqs = first.seq_count();
+    let mut chosen = Vec::with_capacity(max_batch);
+    chosen.push(first);
+
+    let mut remaining = VecDeque::with_capacity(pending.len());
+    while let Some(cand) = pending.pop_front() {
+        let can_fit = total_seqs + cand.seq_count() <= max_batch;
+        let cand_lcp = common_prefix_len(chosen[0].prompt_tokens(), cand.prompt_tokens());
+        let new_shared = shared_prefix_len.min(cand_lcp);
+
+        let compatible = if can_fit && new_shared >= 1 {
+            let any_divergent = chosen
+                .iter()
+                .any(|j| j.prompt_tokens().len() > new_shared)
+                || cand.prompt_tokens().len() > new_shared;
+            let prefix_ok = !any_divergent || new_shared >= MIN_SHARED_PREFIX_FOR_DIVERGENT;
+            let suffix_ok = chosen
+                .iter()
+                .all(|j| j.prompt_tokens().len() - new_shared <= MAX_COALESCE_SUFFIX_LEN)
+                && cand.prompt_tokens().len() - new_shared <= MAX_COALESCE_SUFFIX_LEN;
+            let imgs0 = chosen[0].image_fingerprints();
+            let imgs_ok = cand.image_fingerprints() == imgs0
+                && imgs0
+                    .iter()
+                    .all(|fp| fp.token_start + fp.token_len <= new_shared);
+            prefix_ok && suffix_ok && imgs_ok
+        } else {
+            false
+        };
+
+        if compatible {
+            shared_prefix_len = new_shared;
+            total_seqs += cand.seq_count();
+            chosen.push(cand);
+        } else {
+            remaining.push_back(cand);
+        }
+    }
+    *pending = remaining;
+    CoalescedBatch {
+        jobs: chosen,
+        shared_prefix_len,
+        total_seqs,
+    }
+}
+
 struct EngineJob {
     prompt_tokens: Vec<i32>,
     images: Vec<DecodedImage>,
     image_spans: Vec<PlannedImageSpan>,
+    image_fps: Vec<ImageSpanFingerprint>,
+    n: usize,
     max_tokens: usize,
     max_drafts: usize,
     conf_threshold: f64,
@@ -145,9 +238,41 @@ struct EngineJob {
     top_p: f32,
     seed: u64,
     fwd_opts: ForwardOpts,
-    cancel: Arc<AtomicBool>,
-    tok_tx: SyncSender<i32>,
-    done_tx: SyncSender<Result<InferDone, String>>,
+    choice_cancels: Vec<Arc<AtomicBool>>,
+    tok_tx: Option<SyncSender<(usize, i32)>>,
+    done_tx: Option<SyncSender<Result<InferDone, String>>>,
+}
+
+impl CoalesceCandidate for EngineJob {
+    fn prompt_tokens(&self) -> &[i32] {
+        &self.prompt_tokens
+    }
+    fn seq_count(&self) -> usize {
+        self.n
+    }
+    fn image_fingerprints(&self) -> &[ImageSpanFingerprint] {
+        &self.image_fps
+    }
+}
+
+fn parse_n_param(req: &JsonVal) -> Result<usize, String> {
+    let Some(v) = req.get("n") else {
+        return Ok(1);
+    };
+    match v {
+        JsonVal::Null => Ok(1),
+        JsonVal::Num(x) => {
+            if !x.is_finite() || x.fract() != 0.0 || *x < 1.0 || *x > MAX_SHARED_PREFIX_BATCH as f64 {
+                return Err(format!(
+                    "parameter 'n' must be an integer in 1..={MAX_SHARED_PREFIX_BATCH}"
+                ));
+            }
+            Ok(*x as usize)
+        }
+        _ => Err(format!(
+            "parameter 'n' must be an integer in 1..={MAX_SHARED_PREFIX_BATCH}"
+        )),
+    }
 }
 
 /// Incremental stop-sequence matcher that holds back the longest suffix matching any stop prefix
@@ -309,108 +434,448 @@ pub fn run_server(
             }
         });
 
-        // Dedicated single GPU/CUDA owner loop on the thread that created the CUDA context
-        while let Ok(job) = job_rx.recv() {
-            let pre_stats = engine.pool_stats();
-            let cancel = &job.cancel;
-            let tok_tx = job.tok_tx;
-            let mut send_timed_out = false;
-
-            let encoded_res = if job.images.is_empty() {
-                Ok(Vec::new())
+        // Dedicated single GPU/CUDA owner loop on the thread that created the CUDA context.
+        // Coalesces concurrent shared-prefix requests into a single lockstep GPU batch while
+        // keeping single-user (`active_gen == 1`, `n == 1`) requests on the 0ms-overhead B=1 fast path.
+        let mut pending: VecDeque<EngineJob> = VecDeque::new();
+        loop {
+            let first = if let Some(j) = pending.pop_front() {
+                j
             } else {
-                let t_vis = Instant::now();
-                let enc = engine.encode_images(&job.images);
-                if let Ok(ref imgs) = enc {
-                    let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
-                    println!(
-                        "[vision] encoded {} image(s) -> {} tokens in {:.1} ms",
-                        imgs.len(),
-                        n_toks,
-                        t_vis.elapsed().as_secs_f64() * 1e3
-                    );
+                match job_rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => break,
                 }
-                enc
             };
-
-            let res = match encoded_res {
-                Ok(encoded) => {
-                    let vision_spans: Vec<VisionEmbedSpan<'_>> = job
-                        .image_spans
-                        .iter()
-                        .map(|sp| {
-                            let img = &encoded[sp.image_idx];
-                            VisionEmbedSpan {
-                                token_start: sp.token_start,
-                                token_len: sp.token_len,
-                                grid_thw: img.grid_thw,
-                                embeds_bf16: &img.embeds_bf16,
-                                content_sha256: img.content_sha256,
-                            }
-                        })
-                        .collect();
-                    let gen_req = GenerateRequest {
-                        prompt_tokens: &job.prompt_tokens,
-                        vision_spans: &vision_spans,
-                        max_tokens: job.max_tokens,
-                        max_drafts: job.max_drafts,
-                        conf_threshold: job.conf_threshold,
-                        temperature: job.temperature,
-                        top_p: job.top_p,
-                        seed: job.seed,
-                        fwd_opts: job.fwd_opts,
-                    };
-                    engine.generate_stream(&gen_req, &mut |tok_id| {
-                        if cancel.load(Ordering::Acquire) {
-                            return false;
-                        }
-                        match tok_tx.try_send(tok_id) {
-                            Ok(()) => true,
-                            Err(TrySendError::Disconnected(_)) => false,
-                            Err(TrySendError::Full(mut pending)) => {
-                                let deadline = Instant::now() + GPU_TOKEN_SEND_DEADLINE;
-                                loop {
-                                    if cancel.load(Ordering::Acquire) {
-                                        return false;
-                                    }
-                                    if Instant::now() >= deadline {
-                                        send_timed_out = true;
-                                        return false;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(1));
-                                    match tok_tx.try_send(pending) {
-                                        Ok(()) => return true,
-                                        Err(TrySendError::Disconnected(_)) => return false,
-                                        Err(TrySendError::Full(v)) => pending = v,
-                                    }
-                                }
-                            }
-                        }
-                    })
-                }
-                Err(e) => Err(e),
-            };
-            drop(tok_tx);
-            let post_stats = engine.pool_stats();
-            if let Ok(mut h) = meta.health.lock() {
-                *h = engine.health();
+            while let Ok(j) = job_rx.try_recv() {
+                pending.push_back(j);
             }
-            let payload = if send_timed_out {
-                Err("stream consumer timed out".to_owned())
-            } else {
-                match res {
-                    Ok(r) => Ok(InferDone {
-                        res: r,
-                        pre_stats,
-                        post_stats,
-                    }),
-                    Err(e) => Err(e.to_string()),
+            if first.n < MAX_SHARED_PREFIX_BATCH {
+                let deadline = Instant::now() + COALESCE_WAIT;
+                while meta.active_gen.load(Ordering::Acquire) > 1 + pending.len() {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match job_rx.recv_timeout(rem) {
+                        Ok(j) => {
+                            pending.push_back(j);
+                            while let Ok(more) = job_rx.try_recv() {
+                                pending.push_back(more);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                        | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
-            };
-            let _ = job.done_tx.send(payload);
+            }
+
+            let batch = coalesce_batch_jobs(first, &mut pending, MAX_SHARED_PREFIX_BATCH);
+
+            if batch.total_seqs == 1 {
+                let pre_stats = engine.pool_stats();
+                let mut job = batch.jobs.into_iter().next().unwrap();
+                let cancel = &job.choice_cancels[0];
+                let tok_tx = job.tok_tx.take().unwrap();
+                let done_tx = job.done_tx.take().unwrap();
+                let mut send_timed_out = false;
+
+                let encoded_res = if job.images.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    let t_vis = Instant::now();
+                    let enc = engine.encode_images(&job.images);
+                    if let Ok(ref imgs) = enc {
+                        let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
+                        println!(
+                            "[vision] encoded {} image(s) -> {} tokens in {:.1} ms",
+                            imgs.len(),
+                            n_toks,
+                            t_vis.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    enc
+                };
+
+                let res = match encoded_res {
+                    Ok(encoded) => {
+                        let vision_spans: Vec<VisionEmbedSpan<'_>> = job
+                            .image_spans
+                            .iter()
+                            .map(|sp| {
+                                let img = &encoded[sp.image_idx];
+                                VisionEmbedSpan {
+                                    token_start: sp.token_start,
+                                    token_len: sp.token_len,
+                                    grid_thw: img.grid_thw,
+                                    embeds_bf16: &img.embeds_bf16,
+                                    content_sha256: img.content_sha256,
+                                }
+                            })
+                            .collect();
+                        let gen_req = GenerateRequest {
+                            prompt_tokens: &job.prompt_tokens,
+                            vision_spans: &vision_spans,
+                            max_tokens: job.max_tokens,
+                            max_drafts: job.max_drafts,
+                            conf_threshold: job.conf_threshold,
+                            temperature: job.temperature,
+                            top_p: job.top_p,
+                            seed: job.seed,
+                            fwd_opts: job.fwd_opts,
+                        };
+                        engine.generate_stream(&gen_req, &mut |tok_id| {
+                            send_tok_with_backpressure(
+                                &tok_tx,
+                                cancel,
+                                (0, tok_id),
+                                &mut send_timed_out,
+                            )
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
+                drop(tok_tx);
+                let post_stats = engine.pool_stats();
+                if let Ok(mut h) = meta.health.lock() {
+                    *h = engine.health();
+                }
+                let payload = if send_timed_out {
+                    Err("stream consumer timed out".to_owned())
+                } else {
+                    match res {
+                        Ok(r) => {
+                            let pf_toks = if job.max_tokens == 0 { 0 } else { r.prompt_tokens };
+                            Ok(InferDone {
+                                choices: vec![BatchSeqResult {
+                                    executed_steps: r.decode_steps,
+                                    generated_tokens: r.generated_tokens,
+                                    finish_reason: r.finish_reason,
+                                    prompt_tokens: r.prompt_tokens,
+                                    prefix_cached_tokens: r.prefix_cached_tokens,
+                                    shared_prefill_tokens: 0,
+                                    shared_prefill_secs: 0.0,
+                                    shared_prefill_cached_tokens: None,
+                                    shared_prefill_pool_delta: PoolStats::default(),
+                                    wave_prefill_tokens: 0,
+                                    wave_prefill_secs: 0.0,
+                                    scalar_prefill_tokens: pf_toks,
+                                    scalar_prefill_secs: r.prefill_secs,
+                                    decode_secs: r.decode_secs,
+                                    spec_stats: r.spec_stats,
+                                    wave_id: 1,
+                                    pool_stats_start: pre_stats,
+                                    pool_stats: post_stats,
+                                    native_batched: false,
+                                }],
+                                prompt_tokens: r.prompt_tokens,
+                                prefill_tokens: pf_toks,
+                                prefix_cached_tokens: r.prefix_cached_tokens,
+                                prefill_secs: r.prefill_secs,
+                                decode_secs: r.decode_secs,
+                                spec_stats: r.spec_stats,
+                                native_batched: false,
+                                batch_size: 1,
+                                pre_stats,
+                                post_stats,
+                            })
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                };
+                let _ = done_tx.send(payload);
+            } else {
+                let mut jobs = batch.jobs;
+                let shared_prefix_len = batch.shared_prefix_len;
+                let total_seqs = batch.total_seqs;
+                let encoded_res = if jobs[0].images.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    let t_vis = Instant::now();
+                    let enc = engine.encode_images(&jobs[0].images);
+                    if let Ok(ref imgs) = enc {
+                        let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
+                        println!(
+                            "[vision] encoded {} shared image(s) -> {} tokens in {:.1} ms (batch={total_seqs})",
+                            imgs.len(),
+                            n_toks,
+                            t_vis.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    enc
+                };
+
+                let mut seq_owner: Vec<(usize, usize)> = Vec::with_capacity(total_seqs);
+                let mut sinks: Vec<BatchJobSink> = Vec::with_capacity(jobs.len());
+                for (ji, job) in jobs.iter_mut().enumerate() {
+                    for ci in 0..job.n {
+                        seq_owner.push((ji, ci));
+                    }
+                    sinks.push(BatchJobSink {
+                        prompt_tokens: job.prompt_tokens.len(),
+                        n: job.n,
+                        choice_cancels: job.choice_cancels.clone(),
+                        tok_tx: job.tok_tx.take(),
+                        done_tx: job.done_tx.take(),
+                        choices: vec![None; job.n],
+                        remaining: job.n,
+                        timed_out: false,
+                    });
+                }
+                let mut dispatcher = CoalescedBatchDispatcher {
+                    sinks,
+                    seq_owner,
+                    total_seqs,
+                };
+
+                let batch_res = match encoded_res {
+                    Ok(encoded) => {
+                        let shared_vision_spans: Vec<VisionEmbedSpan<'_>> = jobs[0]
+                            .image_spans
+                            .iter()
+                            .map(|sp| {
+                                let img = &encoded[sp.image_idx];
+                                VisionEmbedSpan {
+                                    token_start: sp.token_start,
+                                    token_len: sp.token_len,
+                                    grid_thw: img.grid_thw,
+                                    embeds_bf16: &img.embeds_bf16,
+                                    content_sha256: img.content_sha256,
+                                }
+                            })
+                            .collect();
+                        let mut seqs: Vec<BatchSeqSpec<'_>> = Vec::with_capacity(total_seqs);
+                        for job in &jobs {
+                            let suffix = &job.prompt_tokens[shared_prefix_len..];
+                            for ci in 0..job.n {
+                                seqs.push(BatchSeqSpec {
+                                    suffix_tokens: suffix,
+                                    max_tokens: job.max_tokens,
+                                    temperature: job.temperature,
+                                    top_p: job.top_p,
+                                    seed: derive_branch_seed(job.seed, ci),
+                                });
+                            }
+                        }
+                        let breq = SharedPrefixBatchRequest {
+                            shared_prefix_tokens: &jobs[0].prompt_tokens[..shared_prefix_len],
+                            shared_vision_spans: &shared_vision_spans,
+                            seqs: &seqs,
+                            max_drafts: jobs[0].max_drafts,
+                            conf_threshold: jobs[0].conf_threshold,
+                            fwd_opts: jobs[0].fwd_opts,
+                        };
+                        engine.generate_batch_shared_prefix(&breq, &mut |ev| {
+                            dispatcher.on_event(ev)
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
+
+                if let Ok(mut h) = meta.health.lock() {
+                    *h = engine.health();
+                }
+
+                match batch_res {
+                    Ok(res) => dispatcher.finish_ok(res),
+                    Err(e) => dispatcher.finish_err(e.to_string()),
+                }
+            }
         }
     });
     Ok(())
+}
+
+struct BatchJobSink {
+    prompt_tokens: usize,
+    n: usize,
+    choice_cancels: Vec<Arc<AtomicBool>>,
+    tok_tx: Option<SyncSender<(usize, i32)>>,
+    done_tx: Option<SyncSender<Result<InferDone, String>>>,
+    choices: Vec<Option<BatchSeqResult>>,
+    remaining: usize,
+    timed_out: bool,
+}
+
+struct CoalescedBatchDispatcher {
+    sinks: Vec<BatchJobSink>,
+    seq_owner: Vec<(usize, usize)>,
+    total_seqs: usize,
+}
+
+impl CoalescedBatchDispatcher {
+    fn on_event(&mut self, ev: BatchEvent<'_>) -> bool {
+        let multi_job = self.sinks.len() > 1;
+        match ev {
+            BatchEvent::Token { seq_idx, token } => {
+                let (ji, ci) = self.seq_owner[seq_idx];
+                let sink = &mut self.sinks[ji];
+                if sink.timed_out {
+                    return false;
+                }
+                let Some(ref tok_tx) = sink.tok_tx else {
+                    return false;
+                };
+                if multi_job {
+                    let ok = send_tok_nonblocking(
+                        tok_tx,
+                        &sink.choice_cancels[ci],
+                        (ci, token),
+                        &mut sink.timed_out,
+                    );
+                    if sink.timed_out {
+                        // Drop only the stalled client without sleeping on the GPU owner thread.
+                        cancel_all(&sink.choice_cancels);
+                        sink.tok_tx = None;
+                        if let Some(done_tx) = sink.done_tx.take() {
+                            let _ = done_tx.send(Err("stream consumer too slow".to_owned()));
+                        }
+                        return false;
+                    }
+                    ok
+                } else {
+                    send_tok_with_backpressure(
+                        tok_tx,
+                        &sink.choice_cancels[ci],
+                        (ci, token),
+                        &mut sink.timed_out,
+                    )
+                }
+            }
+            BatchEvent::BranchDone { seq_idx, result } => {
+                let (ji, ci) = self.seq_owner[seq_idx];
+                let sink = &mut self.sinks[ji];
+                if ci < sink.choices.len() && sink.choices[ci].is_none() {
+                    sink.choices[ci] = Some(result.clone());
+                    sink.remaining = sink.remaining.saturating_sub(1);
+                }
+                if multi_job && sink.remaining == 0 {
+                    // Complete this HTTP request immediately without waiting for longer coalesced jobs.
+                    sink.tok_tx = None;
+                    if let Some(done_tx) = sink.done_tx.take() {
+                        let payload = if sink.timed_out {
+                            Err("stream consumer too slow".to_owned())
+                        } else {
+                            let choices: Vec<BatchSeqResult> = sink
+                                .choices
+                                .iter_mut()
+                                .filter_map(Option::take)
+                                .collect();
+                            let agg = aggregate_batch_metrics(&choices);
+                            Ok(InferDone {
+                                prompt_tokens: sink.prompt_tokens,
+                                prefill_tokens: agg.prefill_tokens,
+                                choices,
+                                prefix_cached_tokens: agg.prefix_cached_tokens,
+                                prefill_secs: agg.prefill_secs,
+                                decode_secs: agg.decode_secs,
+                                spec_stats: agg.spec_stats,
+                                native_batched: agg.native_batched,
+                                batch_size: self.total_seqs,
+                                pre_stats: PoolStats::default(),
+                                post_stats: agg.pool_delta,
+                            })
+                        };
+                        let _ = done_tx.send(payload);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn finish_ok(self, res: SharedPrefixBatchResult) {
+        let mut seq_iter = res.seqs.into_iter();
+        for mut sink in self.sinks {
+            let job_choices: Vec<BatchSeqResult> = seq_iter.by_ref().take(sink.n).collect();
+            sink.tok_tx = None;
+            let Some(done_tx) = sink.done_tx.take() else {
+                continue;
+            };
+            let payload = if sink.timed_out {
+                Err("stream consumer timed out".to_owned())
+            } else {
+                let agg = aggregate_batch_metrics(&job_choices);
+                Ok(InferDone {
+                    prompt_tokens: sink.prompt_tokens,
+                    prefill_tokens: agg.prefill_tokens,
+                    choices: job_choices,
+                    prefix_cached_tokens: agg.prefix_cached_tokens,
+                    prefill_secs: agg.prefill_secs,
+                    decode_secs: agg.decode_secs,
+                    spec_stats: agg.spec_stats,
+                    native_batched: agg.native_batched,
+                    batch_size: self.total_seqs,
+                    pre_stats: PoolStats::default(),
+                    post_stats: agg.pool_delta,
+                })
+            };
+            let _ = done_tx.send(payload);
+        }
+    }
+
+    fn finish_err(self, msg: String) {
+        for mut sink in self.sinks {
+            sink.tok_tx = None;
+            if let Some(done_tx) = sink.done_tx.take() {
+                let _ = done_tx.send(Err(msg.clone()));
+            }
+        }
+    }
+}
+
+fn send_tok_nonblocking(
+    tok_tx: &SyncSender<(usize, i32)>,
+    cancel: &AtomicBool,
+    item: (usize, i32),
+    send_timed_out: &mut bool,
+) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    match tok_tx.try_send(item) {
+        Ok(()) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+        Err(TrySendError::Full(_)) => {
+            *send_timed_out = true;
+            false
+        }
+    }
+}
+
+fn send_tok_with_backpressure(
+    tok_tx: &SyncSender<(usize, i32)>,
+    cancel: &AtomicBool,
+    item: (usize, i32),
+    send_timed_out: &mut bool,
+) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    match tok_tx.try_send(item) {
+        Ok(()) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+        Err(TrySendError::Full(mut pending)) => {
+            let deadline = Instant::now() + GPU_TOKEN_SEND_DEADLINE;
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return false;
+                }
+                if Instant::now() >= deadline {
+                    *send_timed_out = true;
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                match tok_tx.try_send(pending) {
+                    Ok(()) => return true,
+                    Err(TrySendError::Disconnected(_)) => return false,
+                    Err(TrySendError::Full(v)) => pending = v,
+                }
+            }
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -809,27 +1274,36 @@ fn parse_chat_messages(req: &JsonVal) -> Result<(Vec<RichChatMessage>, Vec<Strin
     Ok((msgs, image_urls))
 }
 
-fn format_sse_delta(req_id: &str, created: u64, model: &str, delta: &StreamDelta) -> String {
+fn format_sse_delta(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    choice_idx: usize,
+    delta: &StreamDelta,
+) -> String {
     match delta {
         StreamDelta::Reasoning(text) => format!(
-            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":{},\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
             json_quote(req_id),
             created,
             json_quote(model),
+            choice_idx,
             json_quote(text),
         ),
         StreamDelta::Content(text) => format!(
-            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":{},\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
             json_quote(req_id),
             created,
             json_quote(model),
+            choice_idx,
             json_quote(text),
         ),
         StreamDelta::ToolCall(tc) => format!(
-            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":{},\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
             json_quote(req_id),
             created,
             json_quote(model),
+            choice_idx,
             tc.index,
             json_quote(&tc.id),
             json_quote(&tc.name),
@@ -862,6 +1336,7 @@ fn submit_engine_job(
     prompt_tokens: Vec<i32>,
     images: Vec<DecodedImage>,
     image_spans: Vec<PlannedImageSpan>,
+    n: usize,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
@@ -869,19 +1344,30 @@ fn submit_engine_job(
     cfg: &ServerConfig,
 ) -> Result<
     Option<(
-        Arc<AtomicBool>,
-        mpsc::Receiver<i32>,
+        Vec<Arc<AtomicBool>>,
+        mpsc::Receiver<(usize, i32)>,
         mpsc::Receiver<Result<InferDone, String>>,
     )>,
     Box<dyn Error>,
 > {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tok_tx, tok_rx) = mpsc::sync_channel::<i32>(TOKEN_CHANNEL_CAP);
+    let image_fps: Vec<ImageSpanFingerprint> = image_spans
+        .iter()
+        .map(|sp| ImageSpanFingerprint {
+            token_start: sp.token_start,
+            token_len: sp.token_len,
+            sha256: images[sp.image_idx].content_sha256(),
+        })
+        .collect();
+    let choice_cancels: Vec<Arc<AtomicBool>> =
+        (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect();
+    let (tok_tx, tok_rx) = mpsc::sync_channel::<(usize, i32)>(TOKEN_CHANNEL_CAP * n.max(1));
     let (done_tx, done_rx) = mpsc::sync_channel::<Result<InferDone, String>>(1);
     let job = EngineJob {
         prompt_tokens,
         images,
         image_spans,
+        image_fps,
+        n,
         max_tokens,
         max_drafts: cfg.max_drafts,
         conf_threshold: cfg.draft_conf,
@@ -889,12 +1375,12 @@ fn submit_engine_job(
         top_p,
         seed,
         fwd_opts: cfg.fwd_opts,
-        cancel: Arc::clone(&cancel),
-        tok_tx,
-        done_tx,
+        choice_cancels: choice_cancels.clone(),
+        tok_tx: Some(tok_tx),
+        done_tx: Some(done_tx),
     };
     match job_tx.try_send(job) {
-        Ok(()) => Ok(Some((cancel, tok_rx, done_rx))),
+        Ok(()) => Ok(Some((choice_cancels, tok_rx, done_rx))),
         Err(TrySendError::Full(_)) => {
             write_response(
                 stream,
@@ -906,6 +1392,26 @@ fn submit_engine_job(
             Ok(None)
         }
         Err(TrySendError::Disconnected(_)) => Err("engine worker stopped".into()),
+    }
+}
+
+fn write_server_error(stream: &mut TcpStream, msg: &str) {
+    let body = format!(
+        r#"{{"error":{{"message":{},"type":"server_error"}}}}"#,
+        json_quote(msg)
+    );
+    let _ = write_response(
+        stream,
+        500,
+        "Internal Server Error",
+        "application/json",
+        body.as_bytes(),
+    );
+}
+
+fn cancel_all(flags: &[Arc<AtomicBool>]) {
+    for f in flags {
+        f.store(true, Ordering::Release);
     }
 }
 
@@ -940,6 +1446,17 @@ fn handle_chat_completions(
     };
 
     let req_model = req.get_str("model").unwrap_or(&cfg.model_name).to_owned();
+    let n_choices = match parse_n_param(&req) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+            return Ok(());
+        }
+    };
     let max_cap = meta.max_ctx.min(32768) as i64;
     let max_tokens = req
         .get_i64("max_completion_tokens")
@@ -1059,12 +1576,13 @@ fn handle_chat_completions(
     let call_prefix = format!("call_m3tis_{req_seq}");
     let created = unix_now();
 
-    let Some((cancel, tok_rx, done_rx)) = submit_engine_job(
+    let Some((choice_cancels, tok_rx, done_rx)) = submit_engine_job(
         stream,
         job_tx,
         prompt_tokens,
         decoded_images,
         image_spans,
+        n_choices,
         max_tokens,
         temperature,
         top_p,
@@ -1075,42 +1593,70 @@ fn handle_chat_completions(
         return Ok(());
     };
 
-    let mut matcher = StopMatcher::new(stop_seqs);
-
     if do_stream {
         if write_sse_headers(stream).is_err() {
-            cancel.store(true, Ordering::Release);
+            cancel_all(&choice_cancels);
             drop(tok_rx);
             return Ok(());
         }
-        let init_chunk = format!(
-            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
-            json_quote(&req_id),
-            created,
-            json_quote(&req_model)
-        );
-        if stream.write_all(init_chunk.as_bytes()).is_err() || stream.flush().is_err() {
-            cancel.store(true, Ordering::Release);
-            drop(tok_rx);
-            return Ok(());
+        for c in 0..n_choices {
+            let init_chunk = format!(
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":{},\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
+                json_quote(&req_id),
+                created,
+                json_quote(&req_model),
+                c,
+            );
+            if stream.write_all(init_chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                cancel_all(&choice_cancels);
+                drop(tok_rx);
+                return Ok(());
+            }
         }
 
-        let mut dec = StreamDecoder::new();
-        let mut glm_parser = (!is_inkling2).then(|| Glm53StreamParser::new(enable_thinking, &tools, &call_prefix));
-        let mut ink_parser = is_inkling2.then(|| Inkling2StreamParser::new(&call_prefix));
+        struct SseChoiceState {
+            dec: StreamDecoder,
+            matcher: StopMatcher,
+            glm_parser: Option<Glm53StreamParser>,
+            ink_parser: Option<Inkling2StreamParser>,
+            consumed_toks: usize,
+            stopped: bool,
+        }
+        let mut states: Vec<SseChoiceState> = (0..n_choices)
+            .map(|c| {
+                let cp = if n_choices == 1 {
+                    call_prefix.clone()
+                } else {
+                    format!("{call_prefix}_{c}")
+                };
+                SseChoiceState {
+                    dec: StreamDecoder::new(),
+                    matcher: StopMatcher::new(stop_seqs.clone()),
+                    glm_parser: (!is_inkling2)
+                        .then(|| Glm53StreamParser::new(enable_thinking, &tools, &cp)),
+                    ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(&cp)),
+                    consumed_toks: 0,
+                    stopped: false,
+                }
+            })
+            .collect();
         let mut write_failed = false;
 
-        let mut emit_text = |text: &str, stream: &mut TcpStream| -> bool {
+        let emit_choice_text = |st: &mut SseChoiceState,
+                                choice_idx: usize,
+                                text: &str,
+                                stream: &mut TcpStream|
+         -> bool {
             if text.is_empty() {
                 return true;
             }
-            let deltas = if let Some(ref mut p) = ink_parser {
+            let deltas = if let Some(ref mut p) = st.ink_parser {
                 p.push(text)
             } else {
-                glm_parser.as_mut().unwrap().push(text)
+                st.glm_parser.as_mut().unwrap().push(text)
             };
             for delta in deltas {
-                let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
+                let chunk = format_sse_delta(&req_id, created, &req_model, choice_idx, &delta);
                 if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
                     return false;
                 }
@@ -1118,22 +1664,29 @@ fn handle_chat_completions(
             true
         };
 
-        let mut consumed_toks = 0usize;
-        for tok_id in &tok_rx {
-            consumed_toks += 1;
-            let piece = dec.push(tokenizer, tok_id, skip_special_decode);
+        let mut active_choices = n_choices;
+        for (c, tok_id) in &tok_rx {
+            if c >= n_choices || states[c].stopped {
+                continue;
+            }
+            states[c].consumed_toks += 1;
+            let piece = states[c].dec.push(tokenizer, tok_id, skip_special_decode);
             if piece.is_empty() {
                 continue;
             }
-            let (ready, hit_stop) = matcher.push(&piece);
-            if !emit_text(&ready, stream) {
+            let (ready, hit_stop) = states[c].matcher.push(&piece);
+            if !emit_choice_text(&mut states[c], c, &ready, stream) {
                 write_failed = true;
-                cancel.store(true, Ordering::Release);
+                cancel_all(&choice_cancels);
                 break;
             }
             if hit_stop {
-                cancel.store(true, Ordering::Release);
-                break;
+                states[c].stopped = true;
+                choice_cancels[c].store(true, Ordering::Release);
+                active_choices = active_choices.saturating_sub(1);
+                if active_choices == 0 {
+                    break;
+                }
             }
         }
         drop(tok_rx);
@@ -1153,169 +1706,244 @@ fn handle_chat_completions(
             }
             Err(_) => return Err("engine worker disconnected".into()),
         };
-        let res = &done.res;
 
         if !write_failed {
-            let tail_piece = dec.flush();
-            if !tail_piece.is_empty() && !matcher.matched() {
-                let (ready, _) = matcher.push(&tail_piece);
-                let _ = emit_text(&ready, stream);
+            let mut fin_choices_json = String::from("[");
+            let mut total_comp_toks = 0usize;
+            for (c, st) in states.iter_mut().enumerate() {
+                let tail_piece = st.dec.flush();
+                if !tail_piece.is_empty() && !st.matcher.matched() {
+                    let (ready, _) = st.matcher.push(&tail_piece);
+                    let _ = emit_choice_text(st, c, &ready, stream);
+                }
+                let tail = st.matcher.finish();
+                if !tail.is_empty() {
+                    let _ = emit_choice_text(st, c, &tail, stream);
+                }
+                let fin_deltas = if let Some(ref mut p) = st.ink_parser {
+                    p.finish()
+                } else {
+                    st.glm_parser.as_mut().unwrap().finish()
+                };
+                for delta in fin_deltas {
+                    let chunk = format_sse_delta(&req_id, created, &req_model, c, &delta);
+                    let _ = stream.write_all(chunk.as_bytes());
+                }
+                let n_calls = if let Some(ref p) = st.ink_parser {
+                    p.tool_call_count()
+                } else {
+                    st.glm_parser.as_ref().unwrap().tool_call_count()
+                };
+                let eng_fr = done
+                    .choices
+                    .get(c)
+                    .map(|ch| ch.finish_reason)
+                    .unwrap_or("stop");
+                let finish_reason = if n_calls > 0 {
+                    "tool_calls"
+                } else if st.matcher.matched() {
+                    "stop"
+                } else {
+                    eng_fr
+                };
+                total_comp_toks += st.consumed_toks;
+                if c > 0 {
+                    fin_choices_json.push(',');
+                }
+                fin_choices_json.push_str(&format!(
+                    "{{\"index\":{c},\"delta\":{{}},\"finish_reason\":{}}}",
+                    json_quote(finish_reason)
+                ));
             }
-            let tail = matcher.finish();
-            if !tail.is_empty() {
-                let _ = emit_text(&tail, stream);
-            }
-            let fin_deltas = if let Some(ref mut p) = ink_parser {
-                p.finish()
-            } else {
-                glm_parser.as_mut().unwrap().finish()
-            };
-            for delta in fin_deltas {
-                let chunk = format_sse_delta(&req_id, created, &req_model, &delta);
-                let _ = stream.write_all(chunk.as_bytes());
-            }
-            let n_calls = if let Some(ref p) = ink_parser {
-                p.tool_call_count()
-            } else {
-                glm_parser.as_ref().unwrap().tool_call_count()
-            };
-            let finish_reason = if n_calls > 0 {
-                "tool_calls"
-            } else if matcher.matched() {
-                "stop"
-            } else {
-                res.finish_reason
-            };
-            let comp_toks = consumed_toks;
+            fin_choices_json.push(']');
             let done_chunk = format!(
-                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
                 json_quote(&req_id),
                 created,
                 json_quote(&req_model),
-                json_quote(finish_reason),
-                res.prompt_tokens,
-                res.prefix_cached_tokens,
-                comp_toks,
-                res.prompt_tokens + comp_toks
+                fin_choices_json,
+                done.prompt_tokens,
+                done.prefix_cached_tokens,
+                total_comp_toks,
+                done.prompt_tokens + total_comp_toks
             );
             let _ = stream.write_all(done_chunk.as_bytes());
             let _ = stream.flush();
         }
-        log_request_stats(&req_id, true, res, &done.pre_stats, &done.post_stats);
+        log_request_stats(&req_id, true, &done);
     } else {
-        let mut dec = StreamDecoder::new();
-        let mut full_text = String::new();
-        let mut consumed_toks = 0usize;
-        for tok_id in &tok_rx {
-            consumed_toks += 1;
-            let piece = dec.push(tokenizer, tok_id, skip_special_decode);
+        struct JsonChoiceAccum {
+            dec: StreamDecoder,
+            matcher: StopMatcher,
+            full_text: String,
+            consumed_toks: usize,
+            stopped: bool,
+        }
+        let mut accs: Vec<JsonChoiceAccum> = (0..n_choices)
+            .map(|_| JsonChoiceAccum {
+                dec: StreamDecoder::new(),
+                matcher: StopMatcher::new(stop_seqs.clone()),
+                full_text: String::new(),
+                consumed_toks: 0,
+                stopped: false,
+            })
+            .collect();
+        let mut active_choices = n_choices;
+        for (c, tok_id) in &tok_rx {
+            if c >= n_choices || accs[c].stopped {
+                continue;
+            }
+            accs[c].consumed_toks += 1;
+            let piece = accs[c].dec.push(tokenizer, tok_id, skip_special_decode);
             if piece.is_empty() {
                 continue;
             }
-            let (ready, hit_stop) = matcher.push(&piece);
-            full_text.push_str(&ready);
+            let (ready, hit_stop) = accs[c].matcher.push(&piece);
+            accs[c].full_text.push_str(&ready);
             if hit_stop {
-                cancel.store(true, Ordering::Release);
-                break;
+                accs[c].stopped = true;
+                choice_cancels[c].store(true, Ordering::Release);
+                active_choices = active_choices.saturating_sub(1);
+                if active_choices == 0 {
+                    break;
+                }
             }
         }
         drop(tok_rx);
 
         let done = match done_rx.recv() {
             Ok(Ok(d)) => d,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => return Err("engine worker disconnected".into()),
-        };
-        let res = &done.res;
-
-        let tail_piece = dec.flush();
-        if !tail_piece.is_empty() && !matcher.matched() {
-            let (ready, _) = matcher.push(&tail_piece);
-            full_text.push_str(&ready);
-        }
-        full_text.push_str(&matcher.finish());
-
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls = Vec::new();
-        let deltas: Vec<StreamDelta> = if is_inkling2 {
-            let mut p = Inkling2StreamParser::new(&call_prefix);
-            let mut d = p.push(&full_text);
-            d.extend(p.finish());
-            d
-        } else {
-            let mut p = Glm53StreamParser::new(enable_thinking, &tools, &call_prefix);
-            let mut d = p.push(&full_text);
-            d.extend(p.finish());
-            d
-        };
-        for delta in deltas {
-            match delta {
-                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
-                StreamDelta::Content(s) => content.push_str(&s),
-                StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+            Ok(Err(e)) => {
+                write_server_error(stream, &e);
+                return Ok(());
             }
-        }
+            Err(_) => {
+                write_server_error(stream, "engine worker disconnected");
+                return Ok(());
+            }
+        };
 
-        let comp_toks = consumed_toks;
-        let gen_toks = res.generated_tokens.len();
-        let pf_tps = res.prompt_tokens as f64 / res.prefill_secs.max(1e-6);
-        let dec_tps = gen_toks.saturating_sub(1) as f64 / res.decode_secs.max(1e-6);
+        let mut choices_json = String::from("[");
+        let mut total_comp_toks = 0usize;
+        for (c, acc) in accs.iter_mut().enumerate() {
+            let tail_piece = acc.dec.flush();
+            if !tail_piece.is_empty() && !acc.matcher.matched() {
+                let (ready, _) = acc.matcher.push(&tail_piece);
+                acc.full_text.push_str(&ready);
+            }
+            acc.full_text.push_str(&acc.matcher.finish());
+
+            let cp = if n_choices == 1 {
+                call_prefix.clone()
+            } else {
+                format!("{call_prefix}_{c}")
+            };
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let mut tool_calls = Vec::new();
+            let deltas: Vec<StreamDelta> = if is_inkling2 {
+                let mut p = Inkling2StreamParser::new(&cp);
+                let mut d = p.push(&acc.full_text);
+                d.extend(p.finish());
+                d
+            } else {
+                let mut p = Glm53StreamParser::new(enable_thinking, &tools, &cp);
+                let mut d = p.push(&acc.full_text);
+                d.extend(p.finish());
+                d
+            };
+            for delta in deltas {
+                match delta {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+                }
+            }
+
+            let reasoning_trimmed = reasoning.trim();
+            let reasoning_field = if !reasoning_trimmed.is_empty() {
+                format!(",\"reasoning_content\":{}", json_quote(reasoning_trimmed))
+            } else {
+                String::new()
+            };
+            let content_json = if content.is_empty() && !tool_calls.is_empty() {
+                "null".to_owned()
+            } else {
+                json_quote(&content)
+            };
+            let tool_calls_field = if !tool_calls.is_empty() {
+                format!(",\"tool_calls\":{}", format_tool_calls_json(&tool_calls))
+            } else {
+                String::new()
+            };
+            let eng_fr = done
+                .choices
+                .get(c)
+                .map(|ch| ch.finish_reason)
+                .unwrap_or("stop");
+            let finish_reason = if !tool_calls.is_empty() {
+                "tool_calls"
+            } else if acc.matcher.matched() {
+                "stop"
+            } else {
+                eng_fr
+            };
+            total_comp_toks += acc.consumed_toks;
+            if c > 0 {
+                choices_json.push(',');
+            }
+            choices_json.push_str(&format!(
+                "{{\"index\":{c},\"message\":{{\"role\":\"assistant\",\"content\":{}{}{}}},\"finish_reason\":{}}}",
+                content_json,
+                reasoning_field,
+                tool_calls_field,
+                json_quote(finish_reason),
+            ));
+        }
+        choices_json.push(']');
+
+        let dec_toks = decoded_gen_tokens(&done.choices);
+        let pf_tps = if done.prefill_secs > 0.0 {
+            done.prefill_tokens as f64 / done.prefill_secs
+        } else {
+            0.0
+        };
+        let dec_tps = if done.decode_secs > 0.0 {
+            dec_toks as f64 / done.decode_secs
+        } else {
+            0.0
+        };
         let vh = done.post_stats.vram_hits - done.pre_stats.vram_hits;
         let vm = done.post_stats.vram_misses - done.pre_stats.vram_misses;
         let vhit_pct = 100.0 * vh as f64 / (vh + vm).max(1) as f64;
-        let tok_rd = if res.spec_stats.rounds > 0 {
-            gen_toks.saturating_sub(1) as f64 / res.spec_stats.rounds as f64
+        let tok_rd = if done.spec_stats.rounds > 0 {
+            (done.spec_stats.rounds + done.spec_stats.total_accepted) as f64
+                / done.spec_stats.rounds as f64
         } else {
             1.0
         };
 
-        let reasoning_trimmed = reasoning.trim();
-        let reasoning_field = if !reasoning_trimmed.is_empty() {
-            format!(",\"reasoning_content\":{}", json_quote(reasoning_trimmed))
-        } else {
-            String::new()
-        };
-        let content_json = if content.is_empty() && !tool_calls.is_empty() {
-            "null".to_owned()
-        } else {
-            json_quote(&content)
-        };
-        let tool_calls_field = if !tool_calls.is_empty() {
-            format!(",\"tool_calls\":{}", format_tool_calls_json(&tool_calls))
-        } else {
-            String::new()
-        };
-        let finish_reason = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else if matcher.matched() {
-            "stop"
-        } else {
-            res.finish_reason
-        };
-
         let resp = format!(
-            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{}}}}}",
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{},\"batch_size\":{},\"native_batched\":{}}}}}",
             json_quote(&req_id),
             created,
             json_quote(&req_model),
-            content_json,
-            reasoning_field,
-            tool_calls_field,
-            json_quote(finish_reason),
-            res.prompt_tokens,
-            res.prefix_cached_tokens,
-            comp_toks,
-            res.prompt_tokens + comp_toks,
-            res.prefill_secs,
+            choices_json,
+            done.prompt_tokens,
+            done.prefix_cached_tokens,
+            total_comp_toks,
+            done.prompt_tokens + total_comp_toks,
+            done.prefill_secs,
             pf_tps,
             dec_tps,
             vhit_pct,
             tok_rd,
-            res.prefix_cached_tokens
+            done.prefix_cached_tokens,
+            done.batch_size,
+            done.native_batched,
         );
         write_response(stream, 200, "OK", "application/json", resp.as_bytes())?;
-        log_request_stats(&req_id, false, res, &done.pre_stats, &done.post_stats);
+        log_request_stats(&req_id, false, &done);
     }
     Ok(())
 }
@@ -1354,6 +1982,17 @@ fn handle_completions(
             return Ok(());
         }
     };
+    let n_choices = match parse_n_param(&req) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+            return Ok(());
+        }
+    };
     let req_model = req.get_str("model").unwrap_or(&cfg.model_name).to_owned();
     let max_tokens = req
         .get_i64("max_tokens")
@@ -1375,12 +2014,13 @@ fn handle_completions(
     }
     let req_id = format!("cmpl-m3tis-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
 
-    let Some((cancel, tok_rx, done_rx)) = submit_engine_job(
+    let Some((choice_cancels, tok_rx, done_rx)) = submit_engine_job(
         stream,
         job_tx,
         prompt_tokens,
         Vec::new(),
         Vec::new(),
+        n_choices,
         max_tokens,
         temperature,
         top_p,
@@ -1391,93 +2031,153 @@ fn handle_completions(
         return Ok(());
     };
 
-    let mut dec = StreamDecoder::new();
-    let mut matcher = StopMatcher::new(stop_seqs);
-    let mut text = String::new();
-    let mut consumed_toks = 0usize;
-    for tok_id in &tok_rx {
-        consumed_toks += 1;
-        let piece = dec.push(tokenizer, tok_id, true);
+    struct CmplChoiceAccum {
+        dec: StreamDecoder,
+        matcher: StopMatcher,
+        text: String,
+        consumed_toks: usize,
+        stopped: bool,
+    }
+    let mut accs: Vec<CmplChoiceAccum> = (0..n_choices)
+        .map(|_| CmplChoiceAccum {
+            dec: StreamDecoder::new(),
+            matcher: StopMatcher::new(stop_seqs.clone()),
+            text: String::new(),
+            consumed_toks: 0,
+            stopped: false,
+        })
+        .collect();
+    let mut active_choices = n_choices;
+    for (c, tok_id) in &tok_rx {
+        if c >= n_choices || accs[c].stopped {
+            continue;
+        }
+        accs[c].consumed_toks += 1;
+        let piece = accs[c].dec.push(tokenizer, tok_id, true);
         if piece.is_empty() {
             continue;
         }
-        let (ready, hit_stop) = matcher.push(&piece);
-        text.push_str(&ready);
+        let (ready, hit_stop) = accs[c].matcher.push(&piece);
+        accs[c].text.push_str(&ready);
         if hit_stop {
-            cancel.store(true, Ordering::Release);
-            break;
+            accs[c].stopped = true;
+            choice_cancels[c].store(true, Ordering::Release);
+            active_choices = active_choices.saturating_sub(1);
+            if active_choices == 0 {
+                break;
+            }
         }
     }
     drop(tok_rx);
 
     let done = match done_rx.recv() {
         Ok(Ok(d)) => d,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("engine worker disconnected".into()),
+        Ok(Err(e)) => {
+            write_server_error(stream, &e);
+            return Ok(());
+        }
+        Err(_) => {
+            write_server_error(stream, "engine worker disconnected");
+            return Ok(());
+        }
     };
-    let res = &done.res;
 
-    let tail_piece = dec.flush();
-    if !tail_piece.is_empty() && !matcher.matched() {
-        let (ready, _) = matcher.push(&tail_piece);
-        text.push_str(&ready);
+    let mut choices_json = String::from("[");
+    let mut total_comp_toks = 0usize;
+    for (c, acc) in accs.iter_mut().enumerate() {
+        let tail_piece = acc.dec.flush();
+        if !tail_piece.is_empty() && !acc.matcher.matched() {
+            let (ready, _) = acc.matcher.push(&tail_piece);
+            acc.text.push_str(&ready);
+        }
+        acc.text.push_str(&acc.matcher.finish());
+        let eng_fr = done
+            .choices
+            .get(c)
+            .map(|ch| ch.finish_reason)
+            .unwrap_or("stop");
+        let finish_reason = if acc.matcher.matched() {
+            "stop"
+        } else {
+            eng_fr
+        };
+        total_comp_toks += acc.consumed_toks;
+        if c > 0 {
+            choices_json.push(',');
+        }
+        choices_json.push_str(&format!(
+            "{{\"index\":{c},\"text\":{},\"finish_reason\":{}}}",
+            json_quote(&acc.text),
+            json_quote(finish_reason),
+        ));
     }
-    text.push_str(&matcher.finish());
+    choices_json.push(']');
 
-    let comp_toks = consumed_toks;
-    let finish_reason = if matcher.matched() {
-        "stop"
-    } else {
-        res.finish_reason
-    };
     let resp = format!(
-        "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
         json_quote(&req_id),
         unix_now(),
         json_quote(&req_model),
-        json_quote(&text),
-        json_quote(finish_reason),
-        res.prompt_tokens,
-        comp_toks,
-        res.prompt_tokens + comp_toks
+        choices_json,
+        done.prompt_tokens,
+        total_comp_toks,
+        done.prompt_tokens + total_comp_toks
     );
     write_response(stream, 200, "OK", "application/json", resp.as_bytes())?;
-    log_request_stats(&req_id, false, res, &done.pre_stats, &done.post_stats);
+    log_request_stats(&req_id, false, &done);
     Ok(())
 }
 
-fn log_request_stats(
-    req_id: &str,
-    streamed: bool,
-    res: &m3tis_models::glm53::GenerateResult,
-    pre: &m3tis_cache::PoolStats,
-    post: &m3tis_cache::PoolStats,
-) {
-    let steps = res.generated_tokens.len().saturating_sub(1);
-    let pf_tps = res.prompt_tokens as f64 / res.prefill_secs.max(1e-6);
-    let dec_tps = steps as f64 / res.decode_secs.max(1e-6);
-    let vh = post.vram_hits - pre.vram_hits;
-    let vm = post.vram_misses - pre.vram_misses;
-    let dm = post.disk_misses - pre.disk_misses;
+fn decoded_gen_tokens(choices: &[m3tis_models::engine::BatchSeqResult]) -> usize {
+    choices
+        .iter()
+        .map(|ch| ch.generated_tokens.len().min(ch.executed_steps))
+        .sum()
+}
+
+fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
+    let gen_toks: usize = done.choices.iter().map(|c| c.generated_tokens.len()).sum();
+    let dec_toks = decoded_gen_tokens(&done.choices);
+    let pf_tps = if done.prefill_secs > 0.0 {
+        done.prefill_tokens as f64 / done.prefill_secs
+    } else {
+        0.0
+    };
+    let dec_tps = if done.decode_secs > 0.0 {
+        dec_toks as f64 / done.decode_secs
+    } else {
+        0.0
+    };
+    let vh = done.post_stats.vram_hits - done.pre_stats.vram_hits;
+    let vm = done.post_stats.vram_misses - done.pre_stats.vram_misses;
+    let dm = done.post_stats.disk_misses - done.pre_stats.disk_misses;
     let vhit_pct = 100.0 * vh as f64 / (vh + vm).max(1) as f64;
-    let dgb = (post.disk_bytes - pre.disk_bytes) as f64 / 1e9;
-    let spec_info = if res.spec_stats.rounds > 0 {
+    let dgb = (done.post_stats.disk_bytes - done.pre_stats.disk_bytes) as f64 / 1e9;
+    let spec_info = if done.spec_stats.rounds > 0 {
         format!(
             " | dflash={:.2} tok/rd ({}/{})",
-            steps as f64 / res.spec_stats.rounds as f64,
-            res.spec_stats.total_accepted,
-            res.spec_stats.total_drafted
+            (done.spec_stats.rounds + done.spec_stats.total_accepted) as f64
+                / done.spec_stats.rounds as f64,
+            done.spec_stats.total_accepted,
+            done.spec_stats.total_drafted
+        )
+    } else if done.batch_size > 1 {
+        format!(
+            " | batch={} (n={}, native={})",
+            done.batch_size,
+            done.choices.len(),
+            done.native_batched
         )
     } else {
         String::new()
     };
     println!(
         "[serve {req_id} stream={streamed}] prompt={} (cached={} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% disk_miss={dm} ({dgb:.2} GB)",
-        res.prompt_tokens,
-        res.prefix_cached_tokens,
-        res.prefill_secs,
+        done.prompt_tokens,
+        done.prefix_cached_tokens,
+        done.prefill_secs,
         pf_tps,
-        res.generated_tokens.len(),
+        gen_toks,
         dec_tps,
         vhit_pct
     );
@@ -1561,7 +2261,7 @@ mod tests {
             name: "bash".into(),
             arguments_json: r#"{"command":"ls"}"#.into(),
         };
-        let sse = format_sse_delta("chatcmpl-1", 100, "glm-5.3-flash", &StreamDelta::ToolCall(tc));
+        let sse = format_sse_delta("chatcmpl-1", 100, "glm-5.3-flash", 0, &StreamDelta::ToolCall(tc));
         assert!(sse.starts_with("data: "));
         let json_part = sse.strip_prefix("data: ").unwrap().trim();
         let parsed = parse_json(json_part.as_bytes()).unwrap();
@@ -1762,5 +2462,516 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_ctx.contains("max_ctx"), "unexpected error: {err_ctx}");
+    }
+
+    #[test]
+    fn parse_n_param_and_multi_choice_sse_index() {
+        assert_eq!(parse_n_param(&parse_json(br#"{}"#).unwrap()).unwrap(), 1);
+        assert_eq!(parse_n_param(&parse_json(br#"{"n":null}"#).unwrap()).unwrap(), 1);
+        assert_eq!(parse_n_param(&parse_json(br#"{"n":1}"#).unwrap()).unwrap(), 1);
+        assert_eq!(parse_n_param(&parse_json(br#"{"n":8}"#).unwrap()).unwrap(), 8);
+        assert!(parse_n_param(&parse_json(br#"{"n":0}"#).unwrap()).is_err());
+        assert!(parse_n_param(&parse_json(br#"{"n":9}"#).unwrap()).is_err());
+        assert!(parse_n_param(&parse_json(br#"{"n":2.5}"#).unwrap()).is_err());
+        assert!(parse_n_param(&parse_json(br#"{"n":"4"}"#).unwrap()).is_err());
+
+        let sse = format_sse_delta(
+            "chatcmpl-9",
+            123,
+            "test-model",
+            3,
+            &StreamDelta::Content("hello".into()),
+        );
+        let parsed = parse_json(sse.strip_prefix("data: ").unwrap().trim().as_bytes()).unwrap();
+        let ch0 = &parsed.get("choices").unwrap().as_arr().unwrap()[0];
+        assert_eq!(ch0.get_i64("index"), Some(3));
+        assert_eq!(ch0.get("delta").unwrap().get_str("content"), Some("hello"));
+    }
+
+    #[test]
+    fn coalesce_batch_jobs_handles_identical_divergent_images_and_fifo() {
+        #[derive(Debug, Clone)]
+        struct FakeJob {
+            id: usize,
+            tokens: Vec<i32>,
+            n: usize,
+            fps: Vec<ImageSpanFingerprint>,
+        }
+        impl CoalesceCandidate for FakeJob {
+            fn prompt_tokens(&self) -> &[i32] {
+                &self.tokens
+            }
+            fn seq_count(&self) -> usize {
+                self.n
+            }
+            fn image_fingerprints(&self) -> &[ImageSpanFingerprint] {
+                &self.fps
+            }
+        }
+
+        // 1. Short identical prompts coalesce even when len < 16
+        let f1 = FakeJob { id: 0, tokens: vec![1, 2, 3], n: 2, fps: vec![] };
+        let mut q = VecDeque::from(vec![
+            FakeJob { id: 1, tokens: vec![1, 2, 3], n: 3, fps: vec![] },
+            FakeJob { id: 2, tokens: vec![9, 9, 9], n: 1, fps: vec![] },
+            FakeJob { id: 3, tokens: vec![1, 2, 3], n: 4, fps: vec![] }, // 2+3+4=9 > 8, must stay queued!
+        ]);
+        let b = coalesce_batch_jobs(f1, &mut q, 8);
+        assert_eq!(b.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(b.shared_prefix_len, 3);
+        assert_eq!(b.total_seqs, 5);
+        // Non-matching & overflow jobs preserve strict FIFO order!
+        assert_eq!(q.iter().map(|j| j.id).collect::<Vec<_>>(), vec![2, 3]);
+
+        // 2. Shared prefix (>=16) + short divergent suffixes (<=64) coalesce, while long suffix (>64) does not
+        let pfx: Vec<i32> = (0..24).collect();
+        let mut t0 = pfx.clone();
+        t0.extend_from_slice(&[100, 101]);
+        let mut t1 = pfx.clone();
+        t1.extend_from_slice(&[200, 201, 202]);
+        let mut t_long = pfx.clone();
+        t_long.extend((0..70).map(|x| 500 + x));
+        let mut t_short_lcp: Vec<i32> = (0..10).collect();
+        t_short_lcp.extend_from_slice(&[999, 998]);
+
+        let mut q2 = VecDeque::from(vec![
+            FakeJob { id: 10, tokens: t1, n: 1, fps: vec![] },
+            FakeJob { id: 11, tokens: t_long, n: 1, fps: vec![] },
+            FakeJob { id: 12, tokens: t_short_lcp, n: 1, fps: vec![] },
+        ]);
+        let b2 = coalesce_batch_jobs(FakeJob { id: 9, tokens: t0, n: 1, fps: vec![] }, &mut q2, 8);
+        assert_eq!(b2.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), vec![9, 10]);
+        assert_eq!(b2.shared_prefix_len, 24);
+        assert_eq!(q2.iter().map(|j| j.id).collect::<Vec<_>>(), vec![11, 12]);
+
+        // 3. Multimodal images: matching SHA-256 inside shared prefix coalesces; mismatched SHA-256 or split span rejects!
+        let fp_a = ImageSpanFingerprint { token_start: 4, token_len: 10, sha256: [1u8; 32] };
+        let fp_b = ImageSpanFingerprint { token_start: 4, token_len: 10, sha256: [2u8; 32] };
+        let mut im0: Vec<i32> = (0..20).collect();
+        im0.push(777);
+        let mut im_same = (0..20).collect::<Vec<_>>();
+        im_same.push(888);
+        let mut im_split: Vec<i32> = (0..10).collect(); // diverges inside image span 4..14!
+        im_split.extend_from_slice(&[999; 11]);
+
+        let mut q3 = VecDeque::from(vec![
+            FakeJob { id: 21, tokens: im_same.clone(), n: 1, fps: vec![fp_a] },
+            FakeJob { id: 22, tokens: im_same, n: 1, fps: vec![fp_b] },
+            FakeJob { id: 23, tokens: im_split, n: 1, fps: vec![fp_a] },
+        ]);
+        let b3 = coalesce_batch_jobs(FakeJob { id: 20, tokens: im0, n: 1, fps: vec![fp_a] }, &mut q3, 8);
+        assert_eq!(b3.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), vec![20, 21]);
+        assert_eq!(b3.shared_prefix_len, 20);
+        assert_eq!(q3.iter().map(|j| j.id).collect::<Vec<_>>(), vec![22, 23]);
+    }
+
+    #[test]
+    fn coalesced_early_completion_error_isolation_and_per_job_cached_tokens() {
+        let (tok_tx0, tok_rx0) = mpsc::sync_channel(8);
+        let (done_tx0, done_rx0) = mpsc::sync_channel(1);
+        let (tok_tx1, tok_rx1) = mpsc::sync_channel(8);
+        let (done_tx1, done_rx1) = mpsc::sync_channel(1);
+
+        let mut disp = CoalescedBatchDispatcher {
+            sinks: vec![
+                BatchJobSink {
+                    prompt_tokens: 20,
+                    n: 1,
+                    choice_cancels: vec![Arc::new(AtomicBool::new(false))],
+                    tok_tx: Some(tok_tx0),
+                    done_tx: Some(done_tx0),
+                    choices: vec![None],
+                    remaining: 1,
+                    timed_out: false,
+                },
+                BatchJobSink {
+                    prompt_tokens: 30,
+                    n: 1,
+                    choice_cancels: vec![Arc::new(AtomicBool::new(false))],
+                    tok_tx: Some(tok_tx1),
+                    done_tx: Some(done_tx1),
+                    choices: vec![None],
+                    remaining: 1,
+                    timed_out: false,
+                },
+            ],
+            seq_owner: vec![(0, 0), (1, 0)],
+            total_seqs: 2,
+        };
+
+        assert!(disp.on_event(BatchEvent::Token { seq_idx: 0, token: 111 }));
+        assert!(disp.on_event(BatchEvent::Token { seq_idx: 1, token: 222 }));
+        let mut pstart0 = PoolStats::default();
+        pstart0.vram_hits = 100;
+        let mut pstats0 = PoolStats::default();
+        pstats0.vram_hits = 177;
+        let res0 = BatchSeqResult {
+            generated_tokens: vec![111],
+            finish_reason: "length",
+            prompt_tokens: 20,
+            prefix_cached_tokens: 15,
+            executed_steps: 0,
+            shared_prefill_tokens: 0,
+            shared_prefill_secs: 0.0,
+            shared_prefill_cached_tokens: None,
+            shared_prefill_pool_delta: PoolStats::default(),
+            wave_prefill_tokens: 0,
+            wave_prefill_secs: 0.0,
+            scalar_prefill_tokens: 20,
+            scalar_prefill_secs: 0.01,
+            decode_secs: 0.042,
+            spec_stats: SpecDecodeStats::default(),
+            wave_id: 1,
+            pool_stats_start: pstart0,
+            pool_stats: pstats0,
+            native_batched: false,
+        };
+        assert!(disp.on_event(BatchEvent::BranchDone {
+            seq_idx: 0,
+            result: &res0,
+        }));
+
+        // Job 0 finishes IMMEDIATELY before Job 1 completes or fails, with wave-isolated pool delta & decode_secs!
+        assert_eq!(tok_rx0.iter().collect::<Vec<_>>(), vec![(0, 111)]);
+        let done0 = done_rx0
+            .try_recv()
+            .expect("job 0 must complete before job 1")
+            .expect("job 0 must succeed");
+        assert_eq!(done0.prefix_cached_tokens, 15);
+        assert_eq!(done0.post_stats.vram_hits - done0.pre_stats.vram_hits, 77);
+        assert!((done0.decode_secs - 0.042).abs() < 1e-9);
+        assert_eq!(done0.choices[0].generated_tokens, vec![111]);
+        assert!(done_rx1.try_recv().is_err(), "job 1 should still be running");
+
+        // A later error in the batch fails ONLY Job 1, never the already-completed Job 0!
+        disp.finish_err("simulated batch failure".to_owned());
+        assert_eq!(tok_rx1.iter().collect::<Vec<_>>(), vec![(0, 222)]);
+        let err1 = done_rx1
+            .try_recv()
+            .expect("job 1 must receive terminal result")
+            .err()
+            .expect("job 1 must fail");
+        assert!(err1.contains("simulated batch failure"));
+    }
+
+    #[test]
+    fn coalesced_slow_consumer_does_not_stall_healthy_peer() {
+        let (tok_tx0, _tok_rx0_unread) = mpsc::sync_channel(1);
+        let (done_tx0, done_rx0) = mpsc::sync_channel(1);
+        let (tok_tx1, tok_rx1) = mpsc::sync_channel(8);
+        let (done_tx1, done_rx1) = mpsc::sync_channel(1);
+        let cancel0 = Arc::new(AtomicBool::new(false));
+
+        let mut disp = CoalescedBatchDispatcher {
+            sinks: vec![
+                BatchJobSink {
+                    prompt_tokens: 16,
+                    n: 1,
+                    choice_cancels: vec![Arc::clone(&cancel0)],
+                    tok_tx: Some(tok_tx0),
+                    done_tx: Some(done_tx0),
+                    choices: vec![None],
+                    remaining: 1,
+                    timed_out: false,
+                },
+                BatchJobSink {
+                    prompt_tokens: 16,
+                    n: 1,
+                    choice_cancels: vec![Arc::new(AtomicBool::new(false))],
+                    tok_tx: Some(tok_tx1),
+                    done_tx: Some(done_tx1),
+                    choices: vec![None],
+                    remaining: 1,
+                    timed_out: false,
+                },
+            ],
+            seq_owner: vec![(0, 0), (1, 0)],
+            total_seqs: 2,
+        };
+
+        // First token fills Job 0's 1-slot buffer; second token must fail immediately without sleeping!
+        assert!(disp.on_event(BatchEvent::Token { seq_idx: 0, token: 10 }));
+        let t0 = Instant::now();
+        assert!(!disp.on_event(BatchEvent::Token { seq_idx: 0, token: 11 }));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "slow consumer blocked GPU callback for {:?}",
+            t0.elapsed()
+        );
+        assert!(cancel0.load(Ordering::Acquire));
+        let err0 = done_rx0.try_recv().unwrap().err().expect("job 0 must fail");
+        assert!(err0.contains("too slow"), "unexpected error: {err0}");
+
+        // Healthy peer Job 1 continues unaffected and reports its own cached token count!
+        assert!(disp.on_event(BatchEvent::Token { seq_idx: 1, token: 99 }));
+        let res1 = BatchSeqResult {
+            generated_tokens: vec![99],
+            finish_reason: "stop",
+            prompt_tokens: 16,
+            prefix_cached_tokens: 12,
+            executed_steps: 1,
+            shared_prefill_tokens: 16,
+            shared_prefill_secs: 0.01,
+            shared_prefill_cached_tokens: Some(12),
+            shared_prefill_pool_delta: PoolStats::default(),
+            wave_prefill_tokens: 0,
+            wave_prefill_secs: 0.0,
+            scalar_prefill_tokens: 0,
+            scalar_prefill_secs: 0.0,
+            decode_secs: 0.005,
+            spec_stats: SpecDecodeStats::default(),
+            wave_id: 1,
+            pool_stats_start: PoolStats::default(),
+            pool_stats: PoolStats::default(),
+            native_batched: true,
+        };
+        assert!(disp.on_event(BatchEvent::BranchDone {
+            seq_idx: 1,
+            result: &res1,
+        }));
+        assert_eq!(tok_rx1.iter().collect::<Vec<_>>(), vec![(0, 99)]);
+        let done1 = done_rx1.try_recv().unwrap().unwrap();
+        assert_eq!(done1.prefix_cached_tokens, 12);
+        assert_eq!(done1.choices[0].generated_tokens, vec![99]);
+    }
+
+    #[test]
+    fn standalone_and_coalesced_mixed_batch_report_identical_metrics() {
+        let mut pf_delta = PoolStats::default();
+        pf_delta.vram_hits = 120;
+        let mut s_native = PoolStats::default();
+        s_native.vram_hits = 120;
+        let mut e_native = PoolStats::default();
+        e_native.vram_hits = 170;
+        let mut s_scalar = PoolStats::default();
+        s_scalar.vram_hits = 170;
+        let mut e_scalar = PoolStats::default();
+        e_scalar.vram_hits = 200;
+
+        let native_choice = BatchSeqResult {
+            generated_tokens: vec![1],
+            finish_reason: "length",
+            prompt_tokens: 80,
+            prefix_cached_tokens: 0,
+            executed_steps: 65,
+            shared_prefill_tokens: 16,
+            shared_prefill_secs: 0.1,
+            shared_prefill_cached_tokens: Some(0),
+            shared_prefill_pool_delta: pf_delta,
+            wave_prefill_tokens: 16,
+            wave_prefill_secs: 0.05,
+            scalar_prefill_tokens: 0,
+            scalar_prefill_secs: 0.0,
+            decode_secs: 0.5,
+            spec_stats: SpecDecodeStats::default(),
+            wave_id: 1,
+            pool_stats_start: s_native,
+            pool_stats: e_native,
+            native_batched: true,
+        };
+        let scalar_choice = BatchSeqResult {
+            generated_tokens: vec![2, 3],
+            finish_reason: "stop",
+            prompt_tokens: 80,
+            prefix_cached_tokens: 0,
+            executed_steps: 2,
+            shared_prefill_tokens: 16,
+            shared_prefill_secs: 0.1,
+            shared_prefill_cached_tokens: Some(0),
+            shared_prefill_pool_delta: pf_delta,
+            wave_prefill_tokens: 0,
+            wave_prefill_secs: 0.0,
+            scalar_prefill_tokens: 80,
+            scalar_prefill_secs: 0.3,
+            decode_secs: 1.0,
+            spec_stats: SpecDecodeStats {
+                rounds: 2,
+                total_drafted: 8,
+                total_accepted: 5,
+                ..SpecDecodeStats::default()
+            },
+            wave_id: 2,
+            pool_stats_start: s_scalar,
+            pool_stats: e_scalar,
+            native_batched: false,
+        };
+
+        // Test BOTH orders (native-first and scalar-first) in standalone `n=2` (`finish_ok`)
+        // AND coalesced (`BranchDone` early completion) paths.
+        for choices in [
+            vec![native_choice.clone(), scalar_choice.clone()],
+            vec![scalar_choice.clone(), native_choice.clone()],
+        ] {
+            // Standalone `n=2` job -> completes via `finish_ok`
+            let (tok_tx, _tok_rx) = mpsc::sync_channel(8);
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            let disp_single = CoalescedBatchDispatcher {
+                sinks: vec![BatchJobSink {
+                    prompt_tokens: 80,
+                    n: 2,
+                    choice_cancels: vec![
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(AtomicBool::new(false)),
+                    ],
+                    tok_tx: Some(tok_tx),
+                    done_tx: Some(done_tx),
+                    choices: vec![None, None],
+                    remaining: 2,
+                    timed_out: false,
+                }],
+                seq_owner: vec![(0, 0), (0, 1)],
+                total_seqs: 2,
+            };
+            let batch_res = SharedPrefixBatchResult {
+                seqs: choices.clone(),
+                shared_prefix_tokens: 16,
+                prefill_tokens: 999,
+                prefix_cached_tokens: 0,
+                prefill_secs: 999.0, // ignored: dispatcher derives from per-choice metrics
+                decode_secs: 999.0,
+                native_batched: false,
+                wave_count: 2,
+            };
+            disp_single.finish_ok(batch_res);
+            let done_single = done_rx.try_recv().unwrap().unwrap();
+
+            // Coalesced batch: Job 0 (`n=2`) + Peer Job 1 (`n=1`) -> Job 0 completes early via `BranchDone`
+            let (tok_tx0, _tok_rx0) = mpsc::sync_channel(8);
+            let (done_tx0, done_rx0) = mpsc::sync_channel(1);
+            let (tok_tx1, _tok_rx1) = mpsc::sync_channel(8);
+            let (done_tx1, _done_rx1) = mpsc::sync_channel(1);
+            let mut disp_coal = CoalescedBatchDispatcher {
+                sinks: vec![
+                    BatchJobSink {
+                        prompt_tokens: 80,
+                        n: 2,
+                        choice_cancels: vec![
+                            Arc::new(AtomicBool::new(false)),
+                            Arc::new(AtomicBool::new(false)),
+                        ],
+                        tok_tx: Some(tok_tx0),
+                        done_tx: Some(done_tx0),
+                        choices: vec![None, None],
+                        remaining: 2,
+                        timed_out: false,
+                    },
+                    BatchJobSink {
+                        prompt_tokens: 80,
+                        n: 1,
+                        choice_cancels: vec![Arc::new(AtomicBool::new(false))],
+                        tok_tx: Some(tok_tx1),
+                        done_tx: Some(done_tx1),
+                        choices: vec![None],
+                        remaining: 1,
+                        timed_out: false,
+                    },
+                ],
+                seq_owner: vec![(0, 0), (0, 1), (1, 0)],
+                total_seqs: 3,
+            };
+            assert!(disp_coal.on_event(BatchEvent::BranchDone {
+                seq_idx: 0,
+                result: &choices[0],
+            }));
+            assert!(disp_coal.on_event(BatchEvent::BranchDone {
+                seq_idx: 1,
+                result: &choices[1],
+            }));
+            let done_coal = done_rx0.try_recv().unwrap().unwrap();
+
+            for d in [&done_single, &done_coal] {
+                assert_eq!(d.prompt_tokens, 80);
+                assert_eq!(d.prefill_tokens, 112); // 16 shared + 16 wave restore + 80 scalar
+                assert!((d.prefill_secs - 0.45).abs() < 1e-9, "got {}", d.prefill_secs);
+                assert!((d.decode_secs - 1.5).abs() < 1e-9, "got {}", d.decode_secs);
+                assert_eq!(d.prefix_cached_tokens, 0);
+                assert!(d.native_batched);
+                assert_eq!(d.post_stats.vram_hits - d.pre_stats.vram_hits, 200);
+                assert_eq!(d.spec_stats.rounds, 2);
+                assert_eq!(d.spec_stats.total_accepted, 5);
+            }
+        }
+
+        // Divergent native-only job preserves full usage `prompt_tokens=80` while using `prefill_tokens=16`!
+        let mut native_no_restore = native_choice;
+        native_no_restore.wave_prefill_tokens = 0;
+        native_no_restore.wave_prefill_secs = 0.0;
+        let (tok_tx, _tok_rx) = mpsc::sync_channel(8);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let disp_div = CoalescedBatchDispatcher {
+            sinks: vec![BatchJobSink {
+                prompt_tokens: 80,
+                n: 1,
+                choice_cancels: vec![Arc::new(AtomicBool::new(false))],
+                tok_tx: Some(tok_tx),
+                done_tx: Some(done_tx),
+                choices: vec![None],
+                remaining: 1,
+                timed_out: false,
+            }],
+            seq_owner: vec![(0, 0)],
+            total_seqs: 1,
+        };
+        disp_div.finish_ok(SharedPrefixBatchResult {
+            seqs: vec![native_no_restore],
+            shared_prefix_tokens: 16,
+            prefill_tokens: 16,
+            prefix_cached_tokens: 0,
+            prefill_secs: 0.1,
+            decode_secs: 0.5,
+            native_batched: true,
+            wave_count: 1,
+        });
+        let done_div = done_rx.try_recv().unwrap().unwrap();
+        assert_eq!(done_div.prompt_tokens, 80);
+        assert_eq!(done_div.prefill_tokens, 16);
+    }
+
+    #[test]
+    fn write_server_error_emits_http_500_json_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        write_server_error(&mut server_stream, "simulated GPU error");
+        drop(server_stream);
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+        assert!(resp.contains(r#""message":"simulated GPU error""#));
+        assert!(resp.contains(r#""type":"server_error""#));
+    }
+
+    #[test]
+    fn decoded_gen_tokens_excludes_suffix_prefill_steps_and_zero_step_prefill_tokens() {
+        let mk = |gen_len: usize, steps: usize| BatchSeqResult {
+            generated_tokens: vec![7; gen_len],
+            finish_reason: "length",
+            prompt_tokens: 80,
+            prefix_cached_tokens: 0,
+            executed_steps: steps,
+            shared_prefill_tokens: 16,
+            shared_prefill_secs: 0.1,
+            shared_prefill_cached_tokens: Some(0),
+            shared_prefill_pool_delta: PoolStats::default(),
+            wave_prefill_tokens: 0,
+            wave_prefill_secs: 0.0,
+            scalar_prefill_tokens: 0,
+            scalar_prefill_secs: 0.0,
+            decode_secs: 0.5,
+            spec_stats: SpecDecodeStats::default(),
+            wave_id: 1,
+            pool_stats_start: PoolStats::default(),
+            pool_stats: PoolStats::default(),
+            native_batched: true,
+        };
+        // 64-token divergent suffix + 1 generated token (64 executed steps) counts as 1 gen token.
+        assert_eq!(decoded_gen_tokens(&[mk(1, 64)]), 1);
+        // 64-token divergent suffix + immediate EOS (0 generated tokens) counts as 0.
+        assert_eq!(decoded_gen_tokens(&[mk(0, 64)]), 0);
+        // Scalar max_tokens == 1 (1 token from prefill, 0 decode steps) counts as 0.
+        assert_eq!(decoded_gen_tokens(&[mk(1, 0)]), 0);
+        // Normal 128-token generation (1 from prefill + 127 decode steps) counts as 127.
+        assert_eq!(decoded_gen_tokens(&[mk(128, 127), mk(128, 127)]), 254);
     }
 }

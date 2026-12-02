@@ -25,6 +25,12 @@ pub struct Inkling2OpsKernels {
     transpose_bf16: CudaFunction,
     argmax_part_f32: CudaFunction,
     argmax_reduce_f32: CudaFunction,
+    q_r_clip_logscale_batched: CudaFunction,
+    sconv_static_batched: CudaFunction,
+    sconv_dynamic_batched: CudaFunction,
+    kv_norm_store_batched: CudaFunction,
+    attn_splitk_shared_prefix: CudaFunction,
+    attn_splitk_branch_suffix: CudaFunction,
 }
 
 impl Inkling2OpsKernels {
@@ -48,6 +54,12 @@ impl Inkling2OpsKernels {
             transpose_bf16: module.function("m3tis_inkling2_transpose_bf16")?,
             argmax_part_f32: module.function("m3tis_inkling2_argmax_part_f32")?,
             argmax_reduce_f32: module.function("m3tis_inkling2_argmax_reduce_f32")?,
+            q_r_clip_logscale_batched: module.function("m3tis_inkling2_q_r_clip_logscale_batched")?,
+            sconv_static_batched: module.function("m3tis_inkling2_sconv_static_batched")?,
+            sconv_dynamic_batched: module.function("m3tis_inkling2_sconv_dynamic_batched")?,
+            kv_norm_store_batched: module.function("m3tis_inkling2_kv_norm_store_batched")?,
+            attn_splitk_shared_prefix: module.function("m3tis_inkling2_attn_splitk_shared_prefix")?,
+            attn_splitk_branch_suffix: module.function("m3tis_inkling2_attn_splitk_branch_suffix")?,
             _module: module,
         })
     }
@@ -935,6 +947,332 @@ impl Inkling2OpsKernels {
                 .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q_r_clip_logscale_batched(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut r: CuDevicePtr,
+        mut q_scale: CuDevicePtr,
+        mut r_scale: CuDevicePtr,
+        mut row_pos: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        head_dim: usize,
+        d_rel: usize,
+        mut qk_clip: f32,
+        mut rel_clip: f32,
+        apply_log_scale: bool,
+        mut log_n_floor: f32,
+        mut log_alpha: f32,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut h_i = nh_q as i32;
+        let mut hd_i = head_dim as i32;
+        let mut dr_i = d_rel as i32;
+        let mut ls_i: i32 = if apply_log_scale { 1 } else { 0 };
+        let mut args: [*mut c_void; 14] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut q_scale as *mut _ as *mut c_void,
+            &mut r_scale as *mut _ as *mut c_void,
+            &mut row_pos as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut dr_i as *mut _ as *mut c_void,
+            &mut qk_clip as *mut _ as *mut c_void,
+            &mut rel_clip as *mut _ as *mut c_void,
+            &mut ls_i as *mut _ as *mut c_void,
+            &mut log_n_floor as *mut _ as *mut c_void,
+            &mut log_alpha as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.q_r_clip_logscale_batched.launch(
+                (batch as u32, nh_q as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sconv_static_batched(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut weight: CuDevicePtr,
+        mut conv_states: CuDevicePtr,
+        mut out: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        batch: usize,
+        c: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut c_i = c as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut weight as *mut _ as *mut c_void,
+            &mut conv_states as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((c + 255) / 256) as u32;
+        unsafe {
+            self.sconv_static_batched
+                .launch((gx, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sconv_dynamic_batched(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut static_w: CuDevicePtr,
+        mut dyn_w: CuDevicePtr,
+        mut conv_states: CuDevicePtr,
+        mut out: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        batch: usize,
+        c: usize,
+        nh_kv: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut c_i = c as i32;
+        let mut nh_i = nh_kv as i32;
+        let mut hd_i = head_dim as i32;
+        let mut args: [*mut c_void; 10] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut static_w as *mut _ as *mut c_void,
+            &mut dyn_w as *mut _ as *mut c_void,
+            &mut conv_states as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut nh_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((c + 255) / 256) as u32;
+        unsafe {
+            self.sconv_dynamic_batched
+                .launch((gx, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_norm_store_batched(
+        &self,
+        stream: &Stream,
+        mut k_in: CuDevicePtr,
+        mut v_in: CuDevicePtr,
+        mut branch_k: CuDevicePtr,
+        mut branch_v: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_suffix_idx: CuDevicePtr,
+        batch: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        suffix_cap: usize,
+        mut qk_clip: f32,
+        mut eps: f32,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut h_i = nh_kv as i32;
+        let mut hd_i = head_dim as i32;
+        let mut sc_i = suffix_cap as i32;
+        let mut args: [*mut c_void; 12] = [
+            &mut k_in as *mut _ as *mut c_void,
+            &mut v_in as *mut _ as *mut c_void,
+            &mut branch_k as *mut _ as *mut c_void,
+            &mut branch_v as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut row_suffix_idx as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut sc_i as *mut _ as *mut c_void,
+            &mut qk_clip as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.kv_norm_store_batched.launch(
+                (batch as u32, nh_kv as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_splitk_shared_prefix(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut r_in: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        mut rel_proj_t: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut row_pos: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        prefix_len: usize,
+        kv_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        n_splits: usize,
+        mut scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if batch == 0 || n_splits == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut hq_i = nh_q as i32;
+        let mut hkv_i = nh_kv as i32;
+        let mut pl_i = prefix_len as i32;
+        let mut cap_i = kv_cap as i32;
+        let mut win_i = window_size as i32;
+        let mut rel_i = rel_extent as i32;
+        let mut ns_i = n_splits as i32;
+        let mut kso_i = kv_start_override as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args: [*mut c_void; 21] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut r_in as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_proj_t as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut row_pos as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut pl_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut win_i as *mut _ as *mut c_void,
+            &mut rel_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut kso_i as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attn_splitk_shared_prefix.launch(
+                (n_splits as u32, nh_q as u32, batch as u32),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_splitk_branch_suffix(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut r_in: CuDevicePtr,
+        mut branch_k: CuDevicePtr,
+        mut branch_v: CuDevicePtr,
+        mut rel_proj_t: CuDevicePtr,
+        mut part_m: CuDevicePtr,
+        mut part_l: CuDevicePtr,
+        mut part_o: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_pos: CuDevicePtr,
+        mut row_suffix_len: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        prefix_len: usize,
+        suffix_cap: usize,
+        window_size: usize,
+        rel_extent: usize,
+        n_splits: usize,
+        mut scale: f32,
+        split_offset: usize,
+        total_splits: usize,
+    ) -> Result<()> {
+        if batch == 0 || n_splits == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut hq_i = nh_q as i32;
+        let mut hkv_i = nh_kv as i32;
+        let mut pl_i = prefix_len as i32;
+        let mut sc_i = suffix_cap as i32;
+        let mut win_i = window_size as i32;
+        let mut rel_i = rel_extent as i32;
+        let mut ns_i = n_splits as i32;
+        let mut so_i = split_offset as i32;
+        let mut ts_i = total_splits as i32;
+        let mut args: [*mut c_void; 22] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut r_in as *mut _ as *mut c_void,
+            &mut branch_k as *mut _ as *mut c_void,
+            &mut branch_v as *mut _ as *mut c_void,
+            &mut rel_proj_t as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut part_o as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut row_pos as *mut _ as *mut c_void,
+            &mut row_suffix_len as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut pl_i as *mut _ as *mut c_void,
+            &mut sc_i as *mut _ as *mut c_void,
+            &mut win_i as *mut _ as *mut c_void,
+            &mut rel_i as *mut _ as *mut c_void,
+            &mut ns_i as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut so_i as *mut _ as *mut c_void,
+            &mut ts_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attn_splitk_branch_suffix.launch(
+                (n_splits as u32, nh_q as u32, batch as u32),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1426,6 +1764,305 @@ mod tests {
             stream.synchronize().unwrap();
             assert_eq!(ho_g, ho_e, "attn_rel_sink_with_init_ctrl mismatch at pos0={pos0} hot_start={hot_start}");
             assert_eq!(hosk_g, hosk_e, "attn_rel_sink_splitk_part_ctrl mismatch at pos0={pos0} hot_start={hot_start}");
+        }
+    }
+
+    #[test]
+    fn gpu_inkling2_shared_prefix_batched_decode_parity() {
+        use crate::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer};
+
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).expect("load inkling2_ops.cubin");
+        let tkv_k = TieredKvKernels::load(&ctx).unwrap();
+
+        let (max_slots, batch, nh_q, nh_kv, hd, d_rel) = (4usize, 3usize, 6usize, 2usize, 128usize, 16usize);
+        let c_dim = nh_kv * hd;
+        let slot_map: [i32; 3] = [0, 2, 3];
+        let d_smap = ctx.alloc_device(slot_map.len() * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_smap.ptr(), slot_map.as_ptr() as *const u8, slot_map.len() * 4).unwrap();
+        }
+
+        // 1. Batched q_r_clip_logscale + static/dynamic sconv parity with indirect slot_map=[0, 2, 3]
+        let sw: Vec<u16> = (0..c_dim * 4).map(|i| f32_to_bf16((((i * 23 + 1) % 97) as f32 - 48.0) * 0.02)).collect();
+        let dsw: Vec<u16> = (0..4 * c_dim).map(|i| f32_to_bf16((((i * 31 + 5) % 89) as f32 - 44.0) * 0.02)).collect();
+        let init_cs: Vec<u16> = (0..3 * c_dim).map(|i| f32_to_bf16((((i * 13 + 3) % 73) as f32 - 36.0) * 0.03)).collect();
+        let qs_w: Vec<u16> = (0..nh_q * hd).map(|i| f32_to_bf16(0.9 + ((i % 13) as f32) * 0.02)).collect();
+        let rs_w: Vec<u16> = (0..nh_q * d_rel).map(|i| f32_to_bf16(0.85 + ((i % 11) as f32) * 0.02)).collect();
+
+        let d_sw = ctx.alloc_device(sw.len() * 2).unwrap();
+        let d_dsw = ctx.alloc_device(dsw.len() * 2).unwrap();
+        let d_qsw = ctx.alloc_device(qs_w.len() * 2).unwrap();
+        let d_rsw = ctx.alloc_device(rs_w.len() * 2).unwrap();
+        let d_cs_st = ctx.alloc_device(max_slots * 3 * c_dim * 2).unwrap();
+        let d_cs_dy = ctx.alloc_device(max_slots * 3 * c_dim * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_sw.ptr(), sw.as_ptr() as *const u8, sw.len() * 2).unwrap();
+            stream.htod_async(d_dsw.ptr(), dsw.as_ptr() as *const u8, dsw.len() * 2).unwrap();
+            stream.htod_async(d_qsw.ptr(), qs_w.as_ptr() as *const u8, qs_w.len() * 2).unwrap();
+            stream.htod_async(d_rsw.ptr(), rs_w.as_ptr() as *const u8, rs_w.len() * 2).unwrap();
+        }
+        for s in 0..max_slots {
+            unsafe {
+                stream.htod_async(d_cs_st.at(s * 3 * c_dim * 2), init_cs.as_ptr() as *const u8, init_cs.len() * 2).unwrap();
+                stream.htod_async(d_cs_dy.at(s * 3 * c_dim * 2), init_cs.as_ptr() as *const u8, init_cs.len() * 2).unwrap();
+            }
+        }
+        let mut ref_cs_st = Vec::new();
+        let mut ref_cs_dy = Vec::new();
+        for _ in 0..batch {
+            let cs1 = ctx.alloc_device(init_cs.len() * 2).unwrap();
+            let cs2 = ctx.alloc_device(init_cs.len() * 2).unwrap();
+            unsafe {
+                stream.htod_async(cs1.ptr(), init_cs.as_ptr() as *const u8, init_cs.len() * 2).unwrap();
+                stream.htod_async(cs2.ptr(), init_cs.as_ptr() as *const u8, init_cs.len() * 2).unwrap();
+            }
+            ref_cs_st.push(cs1);
+            ref_cs_dy.push(cs2);
+        }
+
+        let d_x = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_dynw = ctx.alloc_device(batch * nh_kv * 4 * 2).unwrap();
+        let d_ost_b = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_ost_r = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_ody_b = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_ody_r = ctx.alloc_device(batch * c_dim * 2).unwrap();
+        let d_qb = ctx.alloc_device(batch * nh_q * hd * 2).unwrap();
+        let d_rb = ctx.alloc_device(batch * nh_q * d_rel * 2).unwrap();
+        let d_qr = ctx.alloc_device(batch * nh_q * hd * 2).unwrap();
+        let d_rr = ctx.alloc_device(batch * nh_q * d_rel * 2).unwrap();
+        let d_rpos = ctx.alloc_device(batch * 4).unwrap();
+
+        for step in 0..3usize {
+            let xv: Vec<u16> = (0..batch * c_dim).map(|i| f32_to_bf16((((i * 37 + step * 19 + 9) % 199) as f32 - 99.0) * 0.03)).collect();
+            let dw: Vec<u16> = (0..batch * nh_kv * 4).map(|i| f32_to_bf16((((i * 17 + step * 7 + 3) % 79) as f32 - 39.0) * 0.02)).collect();
+            let qv: Vec<u16> = (0..batch * nh_q * hd).map(|i| f32_to_bf16((((i * 23 + step * 11 + 5) % 131) as f32 - 65.0) * 0.04)).collect();
+            let rv: Vec<u16> = (0..batch * nh_q * d_rel).map(|i| f32_to_bf16((((i * 31 + step * 13 + 7) % 113) as f32 - 56.0) * 0.05)).collect();
+            let rpos = [15i32 + step as i32, 32i32 + step as i32, 88i32 + step as i32];
+            unsafe {
+                stream.htod_async(d_x.ptr(), xv.as_ptr() as *const u8, xv.len() * 2).unwrap();
+                stream.htod_async(d_dynw.ptr(), dw.as_ptr() as *const u8, dw.len() * 2).unwrap();
+                stream.htod_async(d_qb.ptr(), qv.as_ptr() as *const u8, qv.len() * 2).unwrap();
+                stream.htod_async(d_rb.ptr(), rv.as_ptr() as *const u8, rv.len() * 2).unwrap();
+                stream.htod_async(d_qr.ptr(), qv.as_ptr() as *const u8, qv.len() * 2).unwrap();
+                stream.htod_async(d_rr.ptr(), rv.as_ptr() as *const u8, rv.len() * 2).unwrap();
+                stream.htod_async(d_rpos.ptr(), rpos.as_ptr() as *const u8, rpos.len() * 4).unwrap();
+            }
+            ops.sconv_static_batched(&stream, d_x.ptr(), d_sw.ptr(), d_cs_st.ptr(), d_ost_b.ptr(), d_smap.ptr(), batch, c_dim).unwrap();
+            ops.sconv_dynamic_batched(&stream, d_x.ptr(), d_dsw.ptr(), d_dynw.ptr(), d_cs_dy.ptr(), d_ody_b.ptr(), d_smap.ptr(), batch, c_dim, nh_kv, hd).unwrap();
+            ops.q_r_clip_logscale_batched(&stream, d_qb.ptr(), d_rb.ptr(), d_qsw.ptr(), d_rsw.ptr(), d_rpos.ptr(), batch, nh_q, hd, d_rel, 8.0, 4.0, true, 16.0, 0.25).unwrap();
+            for r in 0..batch {
+                ops.sconv_static_bf16(&stream, d_x.at(r * c_dim * 2), d_sw.ptr(), ref_cs_st[r].ptr(), d_ost_r.at(r * c_dim * 2), 1, c_dim, true).unwrap();
+                ops.sconv_dynamic_bf16(&stream, d_x.at(r * c_dim * 2), d_dsw.ptr(), d_dynw.at(r * nh_kv * 4 * 2), ref_cs_dy[r].ptr(), d_ody_r.at(r * c_dim * 2), 1, c_dim, nh_kv, hd, true).unwrap();
+                ops.q_r_clip_logscale(&stream, d_qr.at(r * nh_q * hd * 2), d_rr.at(r * nh_q * d_rel * 2), d_qsw.ptr(), d_rsw.ptr(), 1, nh_q, hd, d_rel, rpos[r] as usize, 8.0, 4.0, true, 16.0, 0.25).unwrap();
+            }
+            let mut h1 = vec![0u16; batch * c_dim];
+            let mut h2 = vec![0u16; batch * c_dim];
+            let mut h3 = vec![0u16; batch * c_dim];
+            let mut h4 = vec![0u16; batch * c_dim];
+            let mut hqb = vec![0u16; batch * nh_q * hd];
+            let mut hqr = vec![0u16; batch * nh_q * hd];
+            let mut hrb = vec![0u16; batch * nh_q * d_rel];
+            let mut hrr = vec![0u16; batch * nh_q * d_rel];
+            unsafe {
+                stream.dtoh_async(h1.as_mut_ptr() as *mut u8, d_ost_b.ptr(), h1.len() * 2).unwrap();
+                stream.dtoh_async(h2.as_mut_ptr() as *mut u8, d_ost_r.ptr(), h2.len() * 2).unwrap();
+                stream.dtoh_async(h3.as_mut_ptr() as *mut u8, d_ody_b.ptr(), h3.len() * 2).unwrap();
+                stream.dtoh_async(h4.as_mut_ptr() as *mut u8, d_ody_r.ptr(), h4.len() * 2).unwrap();
+                stream.dtoh_async(hqb.as_mut_ptr() as *mut u8, d_qb.ptr(), hqb.len() * 2).unwrap();
+                stream.dtoh_async(hqr.as_mut_ptr() as *mut u8, d_qr.ptr(), hqr.len() * 2).unwrap();
+                stream.dtoh_async(hrb.as_mut_ptr() as *mut u8, d_rb.ptr(), hrb.len() * 2).unwrap();
+                stream.dtoh_async(hrr.as_mut_ptr() as *mut u8, d_rr.ptr(), hrr.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(h1, h2, "sconv_static_batched mismatch");
+            assert_eq!(h3, h4, "sconv_dynamic_batched mismatch");
+            assert_eq!(hqb, hqr, "q_r_clip_logscale_batched Q mismatch");
+            assert_eq!(hrb, hrr, "q_r_clip_logscale_batched R mismatch");
+        }
+
+        // 2. Global Layer with WHT-Q4 TieredKvLayer cold+sink+hot prefix + private branch suffix
+        // Note: hot_window == rel_extent (64) guarantees all cold+sink tokens have dist >= rel_extent (zero rel bias)!
+        let (prefix_len, rel_ext, suffix_cap) = (160usize, 64usize, 16usize);
+        let scale = (hd as f32).powf(-0.5);
+        let tkv_cfg = TieredKvConfig {
+            cold_fmt: ColdKvFormat::WhtQ4,
+            n_sink: 8,
+            hot_window: rel_ext,
+            flush_block: 32,
+        };
+        let mut shared_kv = TieredKvLayer::alloc(&ctx, tkv_cfg, 256, nh_kv, hd, 32).unwrap();
+        let mut ref_kvs: Vec<TieredKvLayer> = (0..batch)
+            .map(|_| TieredKvLayer::alloc(&ctx, tkv_cfg, 256, nh_kv, hd, 32).unwrap())
+            .collect();
+        let rp: Vec<u16> = (0..rel_ext * d_rel).map(|i| f32_to_bf16((((i * 17 + 2) % 83) as f32 - 41.0) * 0.03)).collect();
+        let d_rp = ctx.alloc_device(rp.len() * 2).unwrap();
+        unsafe { stream.htod_async(d_rp.ptr(), rp.as_ptr() as *const u8, rp.len() * 2).unwrap(); }
+
+        let d_kin = ctx.alloc_device(32 * nh_kv * hd * 2).unwrap();
+        let d_vin = ctx.alloc_device(32 * nh_kv * hd * 2).unwrap();
+        for c0 in (0..prefix_len).step_by(32) {
+            let kk: Vec<u16> = (0..32 * nh_kv * hd).map(|i| f32_to_bf16((((i * 41 + c0 * 7 + 11) % 127) as f32 - 63.0) * 0.04)).collect();
+            let vv: Vec<u16> = (0..32 * nh_kv * hd).map(|i| f32_to_bf16((((i * 47 + c0 * 5 + 13) % 139) as f32 - 69.0) * 0.04)).collect();
+            unsafe {
+                stream.htod_async(d_kin.ptr(), kk.as_ptr() as *const u8, kk.len() * 2).unwrap();
+                stream.htod_async(d_vin.ptr(), vv.as_ptr() as *const u8, vv.len() * 2).unwrap();
+            }
+            ops.kv_norm_store(&stream, d_kin.ptr(), d_vin.ptr(), shared_kv.hot_k_ptr(), shared_kv.hot_v_ptr(), 32, nh_kv, hd, c0, shared_kv.hot_cap, 8.0, 1e-6).unwrap();
+            shared_kv.on_kv_written(&tkv_k, &stream, c0, 32).unwrap();
+            shared_kv.maybe_evict(&tkv_k, &stream, c0 + 32).unwrap();
+            for kv in &mut ref_kvs {
+                ops.kv_norm_store(&stream, d_kin.ptr(), d_vin.ptr(), kv.hot_k_ptr(), kv.hot_v_ptr(), 32, nh_kv, hd, c0, kv.hot_cap, 8.0, 1e-6).unwrap();
+                kv.on_kv_written(&tkv_k, &stream, c0, 32).unwrap();
+                kv.maybe_evict(&tkv_k, &stream, c0 + 32).unwrap();
+            }
+        }
+        assert!(shared_kv.cold_len() > 0);
+
+        let d_bk = ctx.alloc_device(max_slots * suffix_cap * nh_kv * hd * 2).unwrap();
+        let d_bv = ctx.alloc_device(max_slots * suffix_cap * nh_kv * hd * 2).unwrap();
+        let d_sidx = ctx.alloc_device(batch * 4).unwrap();
+        let d_slen = ctx.alloc_device(batch * 4).unwrap();
+        let d_gate = ctx.alloc_device(batch * nh_q * hd * 2).unwrap();
+        let d_sinks = ctx.alloc_device(batch * nh_q * 2).unwrap();
+        let total_splits = 16usize;
+        let d_pm = ctx.alloc_device(batch * nh_q * total_splits * 4).unwrap();
+        let d_pl = ctx.alloc_device(batch * nh_q * total_splits * 4).unwrap();
+        let d_po = ctx.alloc_device(batch * nh_q * total_splits * hd * 4).unwrap();
+        let d_ob = ctx.alloc_device(batch * nh_q * hd * 2).unwrap();
+        let d_or = ctx.alloc_device(batch * nh_q * hd * 2).unwrap();
+
+        for step in 0..4usize {
+            let pos = prefix_len + step;
+            let rpos = [pos as i32; 3];
+            let sidx = [step as i32; 3];
+            let slen = [(step + 1) as i32; 3];
+            let qv: Vec<u16> = (0..batch * nh_q * hd).map(|i| f32_to_bf16((((i * 23 + step * 17 + 5) % 131) as f32 - 65.0) * 0.04)).collect();
+            let rv: Vec<u16> = (0..batch * nh_q * d_rel).map(|i| f32_to_bf16((((i * 31 + step * 13 + 7) % 113) as f32 - 56.0) * 0.05)).collect();
+            let kv_s: Vec<u16> = (0..batch * nh_kv * hd).map(|i| f32_to_bf16((((i * 41 + step * 19 + 3) % 127) as f32 - 63.0) * 0.04)).collect();
+            let vv_s: Vec<u16> = (0..batch * nh_kv * hd).map(|i| f32_to_bf16((((i * 47 + step * 29 + 9) % 139) as f32 - 69.0) * 0.04)).collect();
+            let gv: Vec<u16> = (0..batch * nh_q * hd).map(|i| f32_to_bf16((((i * 19 + step * 3 + 3) % 97) as f32 - 48.0) * 0.04)).collect();
+            let sv: Vec<u16> = (0..batch * nh_q).map(|i| f32_to_bf16((((i + step) % 15) as f32 - 7.0) * 0.25)).collect();
+            unsafe {
+                stream.htod_async(d_qb.ptr(), qv.as_ptr() as *const u8, qv.len() * 2).unwrap();
+                stream.htod_async(d_rb.ptr(), rv.as_ptr() as *const u8, rv.len() * 2).unwrap();
+                stream.htod_async(d_kin.ptr(), kv_s.as_ptr() as *const u8, kv_s.len() * 2).unwrap();
+                stream.htod_async(d_vin.ptr(), vv_s.as_ptr() as *const u8, vv_s.len() * 2).unwrap();
+                stream.htod_async(d_gate.ptr(), gv.as_ptr() as *const u8, gv.len() * 2).unwrap();
+                stream.htod_async(d_sinks.ptr(), sv.as_ptr() as *const u8, sv.len() * 2).unwrap();
+                stream.htod_async(d_rpos.ptr(), rpos.as_ptr() as *const u8, rpos.len() * 4).unwrap();
+                stream.htod_async(d_sidx.ptr(), sidx.as_ptr() as *const u8, sidx.len() * 4).unwrap();
+                stream.htod_async(d_slen.ptr(), slen.as_ptr() as *const u8, slen.len() * 4).unwrap();
+            }
+            ops.kv_norm_store_batched(&stream, d_kin.ptr(), d_vin.ptr(), d_bk.ptr(), d_bv.ptr(), d_smap.ptr(), d_sidx.ptr(), batch, nh_kv, hd, suffix_cap, 8.0, 1e-6).unwrap();
+            shared_kv.attend_cold_splitk(&tkv_k, &stream, d_qb.ptr(), nh_q * hd, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), batch, nh_q, 6, total_splits, scale).unwrap();
+            ops.attn_splitk_shared_prefix(
+                &stream, d_qb.ptr(), d_rb.ptr(), shared_kv.hot_k_ptr(), shared_kv.hot_v_ptr(), d_rp.ptr(),
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_rpos.ptr(),
+                batch, nh_q, nh_kv, prefix_len, shared_kv.hot_cap, 0, rel_ext, 6, scale, shared_kv.hot_start(), 6, total_splits,
+            ).unwrap();
+            ops.attn_splitk_branch_suffix(
+                &stream, d_qb.ptr(), d_rb.ptr(), d_bk.ptr(), d_bv.ptr(), d_rp.ptr(),
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_smap.ptr(), d_rpos.ptr(), d_slen.ptr(),
+                batch, nh_q, nh_kv, prefix_len, suffix_cap, 0, rel_ext, 4, scale, 12, total_splits,
+            ).unwrap();
+            ops.attn_rel_sink_splitk_reduce(&stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_gate.ptr(), d_sinks.ptr(), d_ob.ptr(), batch, nh_q, total_splits).unwrap();
+
+            for r in 0..batch {
+                let kv = &ref_kvs[r];
+                ops.kv_norm_store(&stream, d_kin.at(r * nh_kv * hd * 2), d_vin.at(r * nh_kv * hd * 2), kv.hot_k_ptr(), kv.hot_v_ptr(), 1, nh_kv, hd, pos, kv.hot_cap, 8.0, 1e-6).unwrap();
+                kv.attend_cold_splitk(&tkv_k, &stream, d_qb.at(r * nh_q * hd * 2), nh_q * hd, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), 1, nh_q, 6, 12, scale).unwrap();
+                ops.attn_rel_sink_splitk_part(&stream, d_qb.at(r * nh_q * hd * 2), d_rb.at(r * nh_q * d_rel * 2), kv.hot_k_ptr(), kv.hot_v_ptr(), d_rp.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(), 1, nh_q, nh_kv, pos, kv.hot_cap, 0, rel_ext, 6, scale, kv.hot_start(), 6, 12).unwrap();
+                ops.attn_rel_sink_splitk_reduce(&stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_gate.at(r * nh_q * hd * 2), d_sinks.at(r * nh_q * 2), d_or.at(r * nh_q * hd * 2), 1, nh_q, 12).unwrap();
+            }
+            let mut hb = vec![0u16; batch * nh_q * hd];
+            let mut hr = vec![0u16; batch * nh_q * hd];
+            unsafe {
+                stream.dtoh_async(hb.as_mut_ptr() as *mut u8, d_ob.ptr(), hb.len() * 2).unwrap();
+                stream.dtoh_async(hr.as_mut_ptr() as *mut u8, d_or.ptr(), hr.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let fb: Vec<f32> = hb.iter().map(|&x| bf16_to_f32(x)).collect();
+            let fr: Vec<f32> = hr.iter().map(|&x| bf16_to_f32(x)).collect();
+            let cs = cos_sim(&fb, &fr);
+            let max_d = fb.iter().zip(fr.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(cs > 0.99999 && max_d < 5e-3, "inkling2 global tiered batched step={step} cos={cs} max_d={max_d}");
+        }
+
+        // 3. Local SWA circular window wrap-around (window_size=16, prefix_len=12, suffix_cap=16, 22 steps -> full wrap!)
+        let (swa_win, swa_pref, swa_cap) = (16usize, 12usize, 16usize);
+        let d_lkp = ctx.alloc_device(swa_win * nh_kv * hd * 2).unwrap();
+        let d_lvp = ctx.alloc_device(swa_win * nh_kv * hd * 2).unwrap();
+        let mut ref_lk = Vec::new();
+        let mut ref_lv = Vec::new();
+        let pref_k: Vec<u16> = (0..swa_pref * nh_kv * hd).map(|i| f32_to_bf16((((i * 29 + 3) % 109) as f32 - 54.0) * 0.04)).collect();
+        let pref_v: Vec<u16> = (0..swa_pref * nh_kv * hd).map(|i| f32_to_bf16((((i * 37 + 9) % 103) as f32 - 51.0) * 0.04)).collect();
+        unsafe {
+            stream.htod_async(d_kin.ptr(), pref_k.as_ptr() as *const u8, pref_k.len() * 2).unwrap();
+            stream.htod_async(d_vin.ptr(), pref_v.as_ptr() as *const u8, pref_v.len() * 2).unwrap();
+        }
+        ops.kv_norm_store(&stream, d_kin.ptr(), d_vin.ptr(), d_lkp.ptr(), d_lvp.ptr(), swa_pref, nh_kv, hd, 0, swa_win, 8.0, 1e-6).unwrap();
+        for _ in 0..batch {
+            let lk = ctx.alloc_device(swa_win * nh_kv * hd * 2).unwrap();
+            let lv = ctx.alloc_device(swa_win * nh_kv * hd * 2).unwrap();
+            ops.kv_norm_store(&stream, d_kin.ptr(), d_vin.ptr(), lk.ptr(), lv.ptr(), swa_pref, nh_kv, hd, 0, swa_win, 8.0, 1e-6).unwrap();
+            ref_lk.push(lk);
+            ref_lv.push(lv);
+        }
+        let d_lbk = ctx.alloc_device(max_slots * swa_cap * nh_kv * hd * 2).unwrap();
+        let d_lbv = ctx.alloc_device(max_slots * swa_cap * nh_kv * hd * 2).unwrap();
+        for step in 0..22usize {
+            let pos = swa_pref + step;
+            let rpos = [pos as i32; 3];
+            let sidx = [step as i32; 3];
+            let slen = [(step + 1) as i32; 3];
+            let qv: Vec<u16> = (0..batch * nh_q * hd).map(|i| f32_to_bf16((((i * 19 + step * 7 + 5) % 131) as f32 - 65.0) * 0.04)).collect();
+            let rv: Vec<u16> = (0..batch * nh_q * d_rel).map(|i| f32_to_bf16((((i * 29 + step * 11 + 3) % 113) as f32 - 56.0) * 0.05)).collect();
+            let kv_s: Vec<u16> = (0..batch * nh_kv * hd).map(|i| f32_to_bf16((((i * 31 + step * 13 + 7) % 127) as f32 - 63.0) * 0.04)).collect();
+            let vv_s: Vec<u16> = (0..batch * nh_kv * hd).map(|i| f32_to_bf16((((i * 43 + step * 17 + 1) % 139) as f32 - 69.0) * 0.04)).collect();
+            let gv: Vec<u16> = (0..batch * nh_q * hd).map(|i| f32_to_bf16((((i * 13 + step * 5 + 3) % 97) as f32 - 48.0) * 0.04)).collect();
+            let sv: Vec<u16> = (0..batch * nh_q).map(|i| f32_to_bf16((((i + step) % 15) as f32 - 7.0) * 0.25)).collect();
+            unsafe {
+                stream.htod_async(d_qb.ptr(), qv.as_ptr() as *const u8, qv.len() * 2).unwrap();
+                stream.htod_async(d_rb.ptr(), rv.as_ptr() as *const u8, rv.len() * 2).unwrap();
+                stream.htod_async(d_kin.ptr(), kv_s.as_ptr() as *const u8, kv_s.len() * 2).unwrap();
+                stream.htod_async(d_vin.ptr(), vv_s.as_ptr() as *const u8, vv_s.len() * 2).unwrap();
+                stream.htod_async(d_gate.ptr(), gv.as_ptr() as *const u8, gv.len() * 2).unwrap();
+                stream.htod_async(d_sinks.ptr(), sv.as_ptr() as *const u8, sv.len() * 2).unwrap();
+                stream.htod_async(d_rpos.ptr(), rpos.as_ptr() as *const u8, rpos.len() * 4).unwrap();
+                stream.htod_async(d_sidx.ptr(), sidx.as_ptr() as *const u8, sidx.len() * 4).unwrap();
+                stream.htod_async(d_slen.ptr(), slen.as_ptr() as *const u8, slen.len() * 4).unwrap();
+            }
+            ops.kv_norm_store_batched(&stream, d_kin.ptr(), d_vin.ptr(), d_lbk.ptr(), d_lbv.ptr(), d_smap.ptr(), d_sidx.ptr(), batch, nh_kv, hd, swa_cap, 8.0, 1e-6).unwrap();
+            ops.attn_splitk_shared_prefix(
+                &stream, d_qb.ptr(), d_rb.ptr(), d_lkp.ptr(), d_lvp.ptr(), d_rp.ptr(),
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_rpos.ptr(),
+                batch, nh_q, nh_kv, swa_pref, swa_win, swa_win, rel_ext, 4, scale, 0, 0, 8,
+            ).unwrap();
+            ops.attn_splitk_branch_suffix(
+                &stream, d_qb.ptr(), d_rb.ptr(), d_lbk.ptr(), d_lbv.ptr(), d_rp.ptr(),
+                d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_smap.ptr(), d_rpos.ptr(), d_slen.ptr(),
+                batch, nh_q, nh_kv, swa_pref, swa_cap, swa_win, rel_ext, 4, scale, 4, 8,
+            ).unwrap();
+            ops.attn_rel_sink_splitk_reduce(&stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_gate.ptr(), d_sinks.ptr(), d_ob.ptr(), batch, nh_q, 8).unwrap();
+
+            for r in 0..batch {
+                ops.kv_norm_store(&stream, d_kin.at(r * nh_kv * hd * 2), d_vin.at(r * nh_kv * hd * 2), ref_lk[r].ptr(), ref_lv[r].ptr(), 1, nh_kv, hd, pos, swa_win, 8.0, 1e-6).unwrap();
+                ops.attn_rel_sink_splitk(&stream, d_qb.at(r * nh_q * hd * 2), d_rb.at(r * nh_q * d_rel * 2), d_gate.at(r * nh_q * hd * 2), d_sinks.at(r * nh_q * 2), ref_lk[r].ptr(), ref_lv[r].ptr(), d_rp.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_or.at(r * nh_q * hd * 2), 1, nh_q, nh_kv, pos, swa_win, swa_win, rel_ext, 4, scale).unwrap();
+            }
+            let mut hb = vec![0u16; batch * nh_q * hd];
+            let mut hr = vec![0u16; batch * nh_q * hd];
+            unsafe {
+                stream.dtoh_async(hb.as_mut_ptr() as *mut u8, d_ob.ptr(), hb.len() * 2).unwrap();
+                stream.dtoh_async(hr.as_mut_ptr() as *mut u8, d_or.ptr(), hr.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let fb: Vec<f32> = hb.iter().map(|&x| bf16_to_f32(x)).collect();
+            let fr: Vec<f32> = hr.iter().map(|&x| bf16_to_f32(x)).collect();
+            let cs = cos_sim(&fb, &fr);
+            let max_d = fb.iter().zip(fr.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(cs > 0.99999 && max_d < 5e-3, "inkling2 local SWA wrap step={step} cos={cs} max_d={max_d}");
         }
     }
 }

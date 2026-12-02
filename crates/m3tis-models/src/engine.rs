@@ -4,7 +4,10 @@
 //! GPU forward pass, KV/recurrent state, and speculative drafter while exposing one uniform
 //! interface to the OpenAI/SSE HTTP server and CLI.
 
-use crate::glm53::{ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary};
+use crate::glm53::{
+    ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary,
+    SpecDecodeStats,
+};
 use crate::inkling2::Inkling2LoopEngine;
 use crate::qwen35_moe::Qwen35MoeEngine;
 use crate::vision::{EncodedImage, VisionEmbedSpan, VisionSpec};
@@ -80,6 +83,9 @@ pub struct EngineHealth {
     pub ram_am_pinned: usize,
 }
 
+/// Maximum concurrent sequences per native GPU shared-prefix batch wave.
+pub const MAX_SHARED_PREFIX_BATCH: usize = 8;
+
 /// Model-agnostic streaming generation request.
 #[derive(Debug, Clone, Copy)]
 pub struct GenerateRequest<'a> {
@@ -92,6 +98,340 @@ pub struct GenerateRequest<'a> {
     pub top_p: f32,
     pub seed: u64,
     pub fwd_opts: ForwardOpts,
+}
+
+/// Per-branch specification inside a [`SharedPrefixBatchRequest`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchSeqSpec<'a> {
+    /// Optional divergent prompt suffix appended after `shared_prefix_tokens`.
+    pub suffix_tokens: &'a [i32],
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+/// Model-agnostic shared-prefix batched decode request (`1..=MAX_SHARED_PREFIX_BATCH` branches).
+#[derive(Debug, Clone, Copy)]
+pub struct SharedPrefixBatchRequest<'a> {
+    pub shared_prefix_tokens: &'a [i32],
+    pub shared_vision_spans: &'a [VisionEmbedSpan<'a>],
+    pub seqs: &'a [BatchSeqSpec<'a>],
+    pub max_drafts: usize,
+    pub conf_threshold: f64,
+    pub fwd_opts: ForwardOpts,
+}
+
+/// Per-branch completion result inside [`SharedPrefixBatchResult`].
+#[derive(Debug, Clone)]
+pub struct BatchSeqResult {
+    pub generated_tokens: Vec<i32>,
+    pub finish_reason: &'static str,
+    pub prompt_tokens: usize,
+    pub prefix_cached_tokens: usize,
+    pub executed_steps: usize,
+    /// Prompt tokens processed by the batch-wide shared prefill (`0` when no shared prefill ran).
+    pub shared_prefill_tokens: usize,
+    /// Duration of the batch-wide shared prefill (`0.0` when no shared prefill ran).
+    pub shared_prefill_secs: f64,
+    /// Original shared-prefill cache hit count (`Some(...)` when shared prefill ran, `None` otherwise).
+    pub shared_prefill_cached_tokens: Option<usize>,
+    /// Expert-pool counter delta attributable to the batch-wide shared prefill.
+    pub shared_prefill_pool_delta: PoolStats,
+    /// Prompt tokens processed by a per-wave prefix restoration before this wave (`0` if none ran).
+    pub wave_prefill_tokens: usize,
+    /// Duration of any per-wave prefix restoration run before this wave (`0.0` if live state was
+    /// already at the shared prefix). Deduplicated via `max` within `wave_id`, summed across waves.
+    pub wave_prefill_secs: f64,
+    /// Prompt tokens processed by this branch's own scalar prefill (`0` for native branches or `max_tokens == 0`).
+    pub scalar_prefill_tokens: usize,
+    /// Duration of this branch's own scalar prefill (`0.0` for native batched branches).
+    pub scalar_prefill_secs: f64,
+    /// Duration of this branch's decode phase only (excludes any scalar prefill).
+    pub decode_secs: f64,
+    /// Speculative decoding counters for scalar/fallback branches (`Default` for native batched).
+    pub spec_stats: SpecDecodeStats,
+    pub wave_id: usize,
+    pub pool_stats_start: PoolStats,
+    pub pool_stats: PoolStats,
+    pub native_batched: bool,
+}
+
+/// Order-independent aggregate timing, cache, and expert-pool metrics derived from a slice of
+/// [`BatchSeqResult`]s (shared by both engine batch summaries and single/coalesced HTTP responses).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AggregatedBatchMetrics {
+    pub prefill_tokens: usize,
+    pub prefill_secs: f64,
+    pub decode_secs: f64,
+    pub prefix_cached_tokens: usize,
+    pub native_batched: bool,
+    pub pool_delta: PoolStats,
+    pub spec_stats: SpecDecodeStats,
+}
+
+/// Saturating field-wise counter difference `end - start` for [`PoolStats`].
+pub fn pool_stats_delta(end: PoolStats, start: PoolStats) -> PoolStats {
+    PoolStats {
+        vram_hits: end.vram_hits.saturating_sub(start.vram_hits),
+        vram_misses: end.vram_misses.saturating_sub(start.vram_misses),
+        ram_hits: end.ram_hits.saturating_sub(start.ram_hits),
+        cpu_hits: end.cpu_hits.saturating_sub(start.cpu_hits),
+        disk_misses: end.disk_misses.saturating_sub(start.disk_misses),
+        nvme_tail_skipped: end.nvme_tail_skipped.saturating_sub(start.nvme_tail_skipped),
+        spec_submitted: end.spec_submitted.saturating_sub(start.spec_submitted),
+        spec_hits: end.spec_hits.saturating_sub(start.spec_hits),
+        spec_ready_early: end.spec_ready_early.saturating_sub(start.spec_ready_early),
+        htod_bytes: end.htod_bytes.saturating_sub(start.htod_bytes),
+        disk_bytes: end.disk_bytes.saturating_sub(start.disk_bytes),
+    }
+}
+
+fn pool_stats_max(a: PoolStats, b: PoolStats) -> PoolStats {
+    PoolStats {
+        vram_hits: a.vram_hits.max(b.vram_hits),
+        vram_misses: a.vram_misses.max(b.vram_misses),
+        ram_hits: a.ram_hits.max(b.ram_hits),
+        cpu_hits: a.cpu_hits.max(b.cpu_hits),
+        disk_misses: a.disk_misses.max(b.disk_misses),
+        nvme_tail_skipped: a.nvme_tail_skipped.max(b.nvme_tail_skipped),
+        spec_submitted: a.spec_submitted.max(b.spec_submitted),
+        spec_hits: a.spec_hits.max(b.spec_hits),
+        spec_ready_early: a.spec_ready_early.max(b.spec_ready_early),
+        htod_bytes: a.htod_bytes.max(b.htod_bytes),
+        disk_bytes: a.disk_bytes.max(b.disk_bytes),
+    }
+}
+
+fn pool_stats_add(a: PoolStats, b: PoolStats) -> PoolStats {
+    PoolStats {
+        vram_hits: a.vram_hits.saturating_add(b.vram_hits),
+        vram_misses: a.vram_misses.saturating_add(b.vram_misses),
+        ram_hits: a.ram_hits.saturating_add(b.ram_hits),
+        cpu_hits: a.cpu_hits.saturating_add(b.cpu_hits),
+        disk_misses: a.disk_misses.saturating_add(b.disk_misses),
+        nvme_tail_skipped: a.nvme_tail_skipped.saturating_add(b.nvme_tail_skipped),
+        spec_submitted: a.spec_submitted.saturating_add(b.spec_submitted),
+        spec_hits: a.spec_hits.saturating_add(b.spec_hits),
+        spec_ready_early: a.spec_ready_early.saturating_add(b.spec_ready_early),
+        htod_bytes: a.htod_bytes.saturating_add(b.htod_bytes),
+        disk_bytes: a.disk_bytes.saturating_add(b.disk_bytes),
+    }
+}
+
+/// Compute order-independent batch metrics for a set of branch results.
+///
+/// - Shared prefill time and shared prefill pool delta are counted at most once.
+/// - Distinct scalar prefill durations are summed across scalar branches.
+/// - Decode time and decode pool deltas are aggregated once per distinct `wave_id` (concurrent
+///   branches in the same wave take `max`; sequential waves sum).
+/// - `prefix_cached_tokens` uses the original shared-prefill cached count whenever a shared
+///   prefill ran (so cold requests never report an internal post-prefill self-cache hit), and
+///   otherwise uses the first branch's own scalar `prefix_cached_tokens`.
+pub fn aggregate_batch_metrics(choices: &[BatchSeqResult]) -> AggregatedBatchMetrics {
+    let mut seen_waves: Vec<usize> = Vec::with_capacity(choices.len());
+    let mut shared_pf_tokens = 0usize;
+    let mut shared_pf_secs = 0.0f64;
+    let mut scalar_pf_tokens = 0usize;
+    let mut scalar_pf_sum = 0.0f64;
+    let mut shared_pf_delta = PoolStats::default();
+    let mut shared_pf_cached: Option<usize> = None;
+    let mut any_native = false;
+    let mut spec_stats = SpecDecodeStats::default();
+
+    for c in choices {
+        if !seen_waves.contains(&c.wave_id) {
+            seen_waves.push(c.wave_id);
+        }
+        shared_pf_tokens = shared_pf_tokens.max(c.shared_prefill_tokens);
+        shared_pf_secs = shared_pf_secs.max(c.shared_prefill_secs);
+        scalar_pf_tokens = scalar_pf_tokens.saturating_add(c.scalar_prefill_tokens);
+        scalar_pf_sum += c.scalar_prefill_secs;
+        shared_pf_delta = pool_stats_max(shared_pf_delta, c.shared_prefill_pool_delta);
+        if shared_pf_cached.is_none() {
+            shared_pf_cached = c.shared_prefill_cached_tokens;
+        }
+        if c.native_batched {
+            any_native = true;
+        }
+        spec_stats.rounds = spec_stats.rounds.saturating_add(c.spec_stats.rounds);
+        spec_stats.total_drafted = spec_stats
+            .total_drafted
+            .saturating_add(c.spec_stats.total_drafted);
+        spec_stats.total_accepted = spec_stats
+            .total_accepted
+            .saturating_add(c.spec_stats.total_accepted);
+        spec_stats.tree_b_wins = spec_stats
+            .tree_b_wins
+            .saturating_add(c.spec_stats.tree_b_wins);
+        spec_stats.tree_b_accepted = spec_stats
+            .tree_b_accepted
+            .saturating_add(c.spec_stats.tree_b_accepted);
+        spec_stats.draft_secs += c.spec_stats.draft_secs;
+        spec_stats.verify_secs += c.spec_stats.verify_secs;
+        spec_stats.commit_secs += c.spec_stats.commit_secs;
+    }
+
+    let mut total_wave_pf_tokens = 0usize;
+    let mut total_wave_pf_secs = 0.0f64;
+    let mut total_decode_secs = 0.0f64;
+    let mut total_delta = shared_pf_delta;
+    for wid in seen_waves {
+        let mut wave_pf_toks = 0usize;
+        let mut wave_pf = 0.0f64;
+        let mut wave_secs = 0.0f64;
+        let mut start = PoolStats::default();
+        let mut end = PoolStats::default();
+        let mut first = true;
+        for c in choices.iter().filter(|c| c.wave_id == wid) {
+            wave_pf_toks = wave_pf_toks.max(c.wave_prefill_tokens);
+            wave_pf = wave_pf.max(c.wave_prefill_secs);
+            wave_secs = wave_secs.max(c.decode_secs);
+            if first {
+                start = c.pool_stats_start;
+                end = c.pool_stats;
+                first = false;
+            } else {
+                end = pool_stats_max(end, c.pool_stats);
+            }
+        }
+        total_wave_pf_tokens = total_wave_pf_tokens.saturating_add(wave_pf_toks);
+        total_wave_pf_secs += wave_pf;
+        total_decode_secs += wave_secs;
+        total_delta = pool_stats_add(total_delta, pool_stats_delta(end, start));
+    }
+
+    let prefix_cached_tokens = shared_pf_cached.unwrap_or_else(|| {
+        choices
+            .iter()
+            .filter(|c| c.scalar_prefill_tokens > 0)
+            .min_by_key(|c| c.wave_id)
+            .or_else(|| choices.iter().min_by_key(|c| c.wave_id))
+            .map_or(0, |c| c.prefix_cached_tokens)
+    });
+    AggregatedBatchMetrics {
+        prefill_tokens: shared_pf_tokens
+            .saturating_add(total_wave_pf_tokens)
+            .saturating_add(scalar_pf_tokens),
+        prefill_secs: shared_pf_secs + total_wave_pf_secs + scalar_pf_sum,
+        decode_secs: total_decode_secs,
+        prefix_cached_tokens,
+        native_batched: any_native,
+        pool_delta: total_delta,
+        spec_stats,
+    }
+}
+
+/// Outcome of attempting to allocate a batched wave workspace with OOM backoff.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaveAllocOutcome<W> {
+    Allocated { ws: W, wave_b: usize },
+    FallbackScalar,
+}
+
+/// Returns true when `err` represents a CUDA device out-of-memory error (`CUDA_ERROR_OUT_OF_MEMORY == 2`).
+pub fn is_cuda_oom_error(err: &(dyn Error + 'static)) -> bool {
+    if let Some(ce) = err.downcast_ref::<m3tis_cuda::CudaError>() {
+        return ce.code == 2;
+    }
+    let msg = err.to_string();
+    msg.contains("CUDA_ERROR_OUT_OF_MEMORY") || msg.contains("out of memory")
+}
+
+/// Attempt to allocate a wave workspace starting at `initial_wave_b`, halving the wave size on
+/// CUDA OOM and returning [`WaveAllocOutcome::FallbackScalar`] if even `wave_b == 1` OOMs.
+/// Non-OOM errors propagate immediately.
+pub fn alloc_wave_with_oom_backoff<W, F>(
+    initial_wave_b: usize,
+    mut try_alloc: F,
+) -> Result<WaveAllocOutcome<W>, Box<dyn Error>>
+where
+    F: FnMut(usize) -> Result<W, Box<dyn Error>>,
+{
+    let mut wb = initial_wave_b.max(1);
+    loop {
+        match try_alloc(wb) {
+            Ok(ws) => return Ok(WaveAllocOutcome::Allocated { ws, wave_b: wb }),
+            Err(e) => {
+                if !is_cuda_oom_error(&*e) {
+                    return Err(e);
+                }
+                if wb > 1 {
+                    wb = (wb / 2).max(1);
+                } else {
+                    return Ok(WaveAllocOutcome::FallbackScalar);
+                }
+            }
+        }
+    }
+}
+
+/// Per-branch lifecycle events emitted during [`InferenceEngine::generate_batch_shared_prefix`].
+pub enum BatchEvent<'a> {
+    /// One generated token for branch `seq_idx`. Return `false` to cancel this branch immediately.
+    Token { seq_idx: usize, token: i32 },
+    /// Branch `seq_idx` finished (stop token, max_tokens, context limit, or cancellation).
+    /// Emitted once per branch immediately upon completion so callers can finish short requests
+    /// without waiting for longer coalesced requests.
+    BranchDone {
+        seq_idx: usize,
+        result: &'a BatchSeqResult,
+    },
+}
+
+/// Compute the worst-case number of per-branch suffix KV rows a branch can write, using saturating
+/// arithmetic so extreme `max_tokens` (including `usize::MAX`) can never wrap.
+pub fn branch_max_suffix_steps(
+    prefix_len: usize,
+    suffix_len: usize,
+    max_tokens: usize,
+    generated_len: usize,
+    max_ctx: usize,
+) -> usize {
+    let rem_decode = if suffix_len == 0 {
+        max_tokens.saturating_sub(generated_len)
+    } else {
+        max_tokens.saturating_sub(generated_len).saturating_sub(1)
+    };
+    suffix_len
+        .saturating_add(rem_decode)
+        .min(max_ctx.saturating_sub(prefix_len))
+        .max(1)
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Derive a deterministic per-branch RNG seed that never aliases across choices (`0..MAX_SHARED_PREFIX_BATCH`)
+/// on Qwen (`seed==0 -> GOLDEN`), GLM (`seed==0 -> GOLDEN`), or Inkling (`seed^GOLDEN==0 -> GOLDEN`).
+pub fn derive_branch_seed(base_seed: u64, branch_idx: usize) -> u64 {
+    if branch_idx == 0 {
+        return base_seed;
+    }
+    const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+    let salt = (branch_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let mut s = splitmix64(base_seed ^ salt);
+    while s == 0 || s == GOLDEN || s == base_seed {
+        s = splitmix64(s ^ salt);
+    }
+    s
+}
+
+/// Aggregate result from [`InferenceEngine::generate_batch_shared_prefix`].
+#[derive(Debug, Clone)]
+pub struct SharedPrefixBatchResult {
+    pub seqs: Vec<BatchSeqResult>,
+    pub shared_prefix_tokens: usize,
+    pub prefill_tokens: usize,
+    pub prefix_cached_tokens: usize,
+    pub prefill_secs: f64,
+    pub decode_secs: f64,
+    pub native_batched: bool,
+    pub wave_count: usize,
 }
 
 /// Common runtime boundary implemented by every M3TiS model backend.
@@ -124,6 +464,129 @@ pub trait InferenceEngine {
         req: &GenerateRequest<'_>,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>>;
+
+    /// Generate multiple sequences sharing `req.shared_prefix_tokens` (+ optional `shared_vision_spans`).
+    ///
+    /// Engines supporting native lockstep GPU batching (`Qwen35MoeEngine`, `Inkling2LoopEngine`)
+    /// override this to prefill the shared prefix once and decode all active branches in parallel
+    /// without mutating the live prefix state. Other engines fall back cleanly to prefix-cached
+    /// sequential generation.
+    fn generate_batch_shared_prefix(
+        &mut self,
+        req: &SharedPrefixBatchRequest<'_>,
+        on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool,
+    ) -> Result<SharedPrefixBatchResult, Box<dyn Error>> {
+        if req.seqs.is_empty() {
+            return Err("empty shared-prefix batch request".into());
+        }
+        if req.shared_prefix_tokens.is_empty() {
+            return Err("empty shared_prefix_tokens".into());
+        }
+        for (i, sp) in req.shared_vision_spans.iter().enumerate() {
+            let end = sp
+                .token_start
+                .checked_add(sp.token_len)
+                .ok_or_else(|| format!("shared vision span {i} range overflow"))?;
+            if sp.token_len == 0 || end > req.shared_prefix_tokens.len() {
+                return Err(format!(
+                    "shared vision span {i} ({}..{}) exceeds shared prefix length {}",
+                    sp.token_start,
+                    end,
+                    req.shared_prefix_tokens.len()
+                )
+                .into());
+            }
+        }
+        let max_ctx = self.max_ctx();
+        for (idx, spec) in req.seqs.iter().enumerate() {
+            let full_len = req
+                .shared_prefix_tokens
+                .len()
+                .checked_add(spec.suffix_tokens.len())
+                .ok_or_else(|| format!("branch {idx} prompt length overflow"))?;
+            if full_len > max_ctx {
+                return Err(format!(
+                    "branch {idx} prompt length {full_len} > max_ctx {max_ctx}"
+                )
+                .into());
+            }
+        }
+        let mut results = Vec::with_capacity(req.seqs.len());
+        let mut executed_waves = 0usize;
+        for (idx, spec) in req.seqs.iter().enumerate() {
+            let owned_prompt: Vec<i32>;
+            let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                req.shared_prefix_tokens
+            } else {
+                owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                &owned_prompt
+            };
+            let gen_req = GenerateRequest {
+                prompt_tokens: prompt_slice,
+                vision_spans: req.shared_vision_spans,
+                max_tokens: spec.max_tokens,
+                max_drafts: req.max_drafts,
+                conf_threshold: req.conf_threshold,
+                temperature: spec.temperature,
+                top_p: spec.top_p,
+                seed: spec.seed,
+                fwd_opts: req.fwd_opts,
+            };
+            let pool_start = self.pool_stats();
+            let res = self.generate_stream(&gen_req, &mut |tok| {
+                on_event(BatchEvent::Token {
+                    seq_idx: idx,
+                    token: tok,
+                })
+            })?;
+            if spec.max_tokens > 0 {
+                executed_waves += 1;
+            }
+            let seq_res = BatchSeqResult {
+                generated_tokens: res.generated_tokens,
+                finish_reason: res.finish_reason,
+                prompt_tokens: res.prompt_tokens,
+                prefix_cached_tokens: res.prefix_cached_tokens,
+                executed_steps: res.decode_steps,
+                shared_prefill_tokens: 0,
+                shared_prefill_secs: 0.0,
+                shared_prefill_cached_tokens: None,
+                shared_prefill_pool_delta: PoolStats::default(),
+                wave_prefill_tokens: 0,
+                wave_prefill_secs: 0.0,
+                scalar_prefill_tokens: if spec.max_tokens == 0 {
+                    0
+                } else {
+                    res.prompt_tokens
+                },
+                scalar_prefill_secs: res.prefill_secs,
+                decode_secs: res.decode_secs,
+                spec_stats: res.spec_stats,
+                wave_id: idx + 1,
+                pool_stats_start: pool_start,
+                pool_stats: self.pool_stats(),
+                native_batched: false,
+            };
+            let _ = on_event(BatchEvent::BranchDone {
+                seq_idx: idx,
+                result: &seq_res,
+            });
+            results.push(seq_res);
+        }
+        let agg = aggregate_batch_metrics(&results);
+        Ok(SharedPrefixBatchResult {
+            seqs: results,
+            shared_prefix_tokens: req.shared_prefix_tokens.len(),
+            prefill_tokens: agg.prefill_tokens,
+            prefix_cached_tokens: agg
+                .prefix_cached_tokens
+                .min(req.shared_prefix_tokens.len()),
+            prefill_secs: agg.prefill_secs,
+            decode_secs: agg.decode_secs,
+            native_batched: agg.native_batched,
+            wave_count: executed_waves,
+        })
+    }
 }
 
 /// GLM-5.3-Flash engine owning both `Glm53Model` weights/caches and `Glm53State` KV/KDA/DSA state.
@@ -318,5 +781,424 @@ mod tests {
             ModelArch::Inkling2Loop
         );
         assert!(detect_model_arch_from_json(r#"{"model_type":"unknown_arch"}"#).is_err());
+    }
+
+    #[test]
+    fn branch_max_suffix_steps_saturates_extreme_max_tokens() {
+        // Must never wrap in release mode when `max_tokens == usize::MAX` + non-empty suffix
+        assert_eq!(branch_max_suffix_steps(100, 5, usize::MAX, 0, 4096), 3996);
+        assert_eq!(branch_max_suffix_steps(100, 0, usize::MAX, 1, 4096), 3996);
+        // Exact counts for short runs
+        assert_eq!(branch_max_suffix_steps(100, 0, 1, 1, 4096), 1);
+        assert_eq!(branch_max_suffix_steps(100, 0, 10, 1, 4096), 9);
+        assert_eq!(branch_max_suffix_steps(100, 3, 1, 0, 4096), 3);
+        assert_eq!(branch_max_suffix_steps(100, 3, 10, 0, 4096), 12);
+    }
+
+    #[test]
+    fn derive_branch_seed_avoids_rng_aliasing_across_all_engines() {
+        const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+        let qwen_glm_eff = |s: u64| if s == 0 { GOLDEN } else { s };
+        let inkling_eff = |s: u64| {
+            let x = s ^ GOLDEN;
+            if x == 0 { GOLDEN } else { x }
+        };
+        for base in [0u64, 1, 42, GOLDEN, u64::MAX] {
+            let seeds: Vec<u64> = (0..MAX_SHARED_PREFIX_BATCH)
+                .map(|i| derive_branch_seed(base, i))
+                .collect();
+            assert_eq!(seeds[0], base);
+            let mut qset = std::collections::HashSet::new();
+            let mut iset = std::collections::HashSet::new();
+            for &s in &seeds {
+                assert!(qset.insert(qwen_glm_eff(s)), "Qwen/GLM RNG alias for base={base}: {seeds:?}");
+                assert!(iset.insert(inkling_eff(s)), "Inkling RNG alias for base={base}: {seeds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn alloc_wave_with_oom_backoff_shrinks_falls_back_and_propagates_non_oom() {
+        let oom_err = || -> Box<dyn Error> {
+            Box::new(m3tis_cuda::CudaError {
+                op: "cuMemAlloc",
+                code: 2,
+                msg: "CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+            })
+        };
+        let other_err = || -> Box<dyn Error> {
+            Box::new(m3tis_cuda::CudaError {
+                op: "cuStreamSynchronize",
+                code: 700,
+                msg: "CUDA_ERROR_ILLEGAL_ADDRESS".to_owned(),
+            })
+        };
+
+        // 1. Shrinks 8 -> 4 -> 2 and succeeds once wave_b <= 2, emitting tokens only after alloc
+        let mut attempts = Vec::new();
+        let outcome = alloc_wave_with_oom_backoff(8, |wb| {
+            attempts.push(wb);
+            if wb > 2 { Err(oom_err()) } else { Ok(wb * 10) }
+        })
+        .unwrap();
+        assert_eq!(attempts, vec![8, 4, 2]);
+        assert_eq!(outcome, WaveAllocOutcome::Allocated { ws: 20, wave_b: 2 });
+
+        // 2. Falls back to scalar cleanly when even wave_b == 1 OOMs
+        let mut attempts2 = Vec::new();
+        let outcome2: WaveAllocOutcome<usize> = alloc_wave_with_oom_backoff(4, |wb| {
+            attempts2.push(wb);
+            Err(oom_err())
+        })
+        .unwrap();
+        assert_eq!(attempts2, vec![4, 2, 1]);
+        assert_eq!(outcome2, WaveAllocOutcome::FallbackScalar);
+
+        // 3. Non-OOM CUDA error propagates immediately without retry
+        let mut attempts3 = Vec::new();
+        let res3: Result<WaveAllocOutcome<usize>, _> = alloc_wave_with_oom_backoff(4, |wb| {
+            attempts3.push(wb);
+            Err(other_err())
+        });
+        assert_eq!(attempts3, vec![4]);
+        assert!(res3.is_err());
+
+        // 4. Full-capacity (>512 rows) upfront reservation with deferred first tokens guarantees
+        //    zero mid-stream growth and exactly one complete token stream per branch on OOM backoff.
+        let need_rows = 1024usize;
+        let max_vram_rows = 2048usize; // fits wave_b=2 * 1024 rows, OOMs wave_b=4 * 1024 rows
+        let mut emitted: Vec<Vec<i32>> = vec![Vec::new(); 4];
+        let mut cursor = 0usize;
+        while cursor < 4 {
+            let rem = 4 - cursor;
+            let outcome = alloc_wave_with_oom_backoff(rem, |wb| {
+                if wb * need_rows > max_vram_rows {
+                    Err(oom_err())
+                } else {
+                    Ok(wb * need_rows)
+                }
+            })
+            .unwrap();
+            match outcome {
+                WaveAllocOutcome::Allocated { ws: reserved_rows, wave_b } => {
+                    assert_eq!(reserved_rows, wave_b * need_rows);
+                    for bi in cursor..cursor + wave_b {
+                        // Deferred first token + full >512 decode with zero mid-stream realloc!
+                        emitted[bi].push(100 + bi as i32);
+                        emitted[bi].push(200 + bi as i32);
+                    }
+                    cursor += wave_b;
+                }
+                WaveAllocOutcome::FallbackScalar => {
+                    emitted[cursor].push(100 + cursor as i32);
+                    emitted[cursor].push(200 + cursor as i32);
+                    cursor += 1;
+                }
+            }
+        }
+        assert_eq!(
+            emitted,
+            vec![vec![100, 200], vec![101, 201], vec![102, 202], vec![103, 203]]
+        );
+    }
+
+    #[test]
+    fn aggregate_batch_metrics_is_order_independent_and_preserves_cold_shared_prefill() {
+        let mut pf_delta = PoolStats::default();
+        pf_delta.vram_hits = 120;
+        let mut s_wave = PoolStats::default();
+        s_wave.vram_hits = 120;
+        let mut e_native = PoolStats::default();
+        e_native.vram_hits = 170;
+        let mut s_scalar = PoolStats::default();
+        s_scalar.vram_hits = 170;
+        let mut e_scalar = PoolStats::default();
+        e_scalar.vram_hits = 200;
+
+        let native_choice = BatchSeqResult {
+            generated_tokens: vec![1],
+            finish_reason: "length",
+            prompt_tokens: 80,
+            prefix_cached_tokens: 0,
+            executed_steps: 74,
+            shared_prefill_tokens: 16,
+            shared_prefill_secs: 0.1,
+            shared_prefill_cached_tokens: Some(0),
+            shared_prefill_pool_delta: pf_delta,
+            wave_prefill_tokens: 16,
+            wave_prefill_secs: 0.05,
+            scalar_prefill_tokens: 0,
+            scalar_prefill_secs: 0.0,
+            decode_secs: 0.5,
+            spec_stats: SpecDecodeStats::default(),
+            wave_id: 1,
+            pool_stats_start: s_wave,
+            pool_stats: e_native,
+            native_batched: true,
+        };
+        let scalar_fallback_choice = BatchSeqResult {
+            generated_tokens: vec![2],
+            finish_reason: "stop",
+            prompt_tokens: 80,
+            // Internal self-cache hit after shared prefill must NOT leak as cold cached_tokens!
+            prefix_cached_tokens: 80,
+            executed_steps: 20,
+            shared_prefill_tokens: 16,
+            shared_prefill_secs: 0.1,
+            shared_prefill_cached_tokens: Some(0),
+            shared_prefill_pool_delta: pf_delta,
+            wave_prefill_tokens: 0,
+            wave_prefill_secs: 0.0,
+            scalar_prefill_tokens: 80,
+            scalar_prefill_secs: 0.3,
+            decode_secs: 1.0,
+            spec_stats: SpecDecodeStats {
+                rounds: 4,
+                total_drafted: 16,
+                total_accepted: 12,
+                ..SpecDecodeStats::default()
+            },
+            wave_id: 2,
+            pool_stats_start: s_scalar,
+            pool_stats: e_scalar,
+            native_batched: false,
+        };
+
+        let native_first = aggregate_batch_metrics(&[
+            native_choice.clone(),
+            scalar_fallback_choice.clone(),
+        ]);
+        let scalar_first = aggregate_batch_metrics(&[
+            scalar_fallback_choice.clone(),
+            native_choice.clone(),
+        ]);
+
+        for agg in [native_first, scalar_first] {
+            // 16 shared + 16 wave restore + 80 scalar = 112 timed prefill tokens matching 0.45s
+            assert_eq!(agg.prefill_tokens, 112);
+            assert!((agg.prefill_secs - 0.45).abs() < 1e-9, "expected 100ms + 50ms + 300ms = 450ms, got {}", agg.prefill_secs);
+            assert!((agg.decode_secs - 1.5).abs() < 1e-9, "expected 0.5s + 1.0s = 1.5s, got {}", agg.decode_secs);
+            assert_eq!(agg.prefix_cached_tokens, 0, "cold shared prefill must stay 0");
+            assert!(agg.native_batched, "mixed native+scalar must report native_batched=true");
+            assert_eq!(agg.pool_delta.vram_hits, 200, "expected 120 + 50 + 30 = 200");
+            assert_eq!(agg.spec_stats.rounds, 4);
+            assert_eq!(agg.spec_stats.total_accepted, 12);
+        }
+
+        // Native-only divergent batch counts shared + wave restore once (deduped across same wave).
+        let native_only = aggregate_batch_metrics(&[native_choice.clone(), native_choice]);
+        assert_eq!(native_only.prefill_tokens, 32);
+        assert!((native_only.prefill_secs - 0.15).abs() < 1e-9);
+        assert!((native_only.decode_secs - 0.5).abs() < 1e-9);
+
+        // Two scalar passes (no shared prefill, e.g. n=2 with cache off) sum BOTH token counts & durations!
+        let mut scalar_only = scalar_fallback_choice.clone();
+        scalar_only.shared_prefill_tokens = 0;
+        scalar_only.shared_prefill_secs = 0.0;
+        scalar_only.shared_prefill_cached_tokens = None;
+        scalar_only.shared_prefill_pool_delta = PoolStats::default();
+        scalar_only.prefix_cached_tokens = 0;
+        let two_scalar = aggregate_batch_metrics(&[scalar_only.clone(), scalar_only.clone()]);
+        assert_eq!(two_scalar.prefill_tokens, 160, "expected 80 + 80 = 160 scalar prefill tokens");
+        assert!((two_scalar.prefill_secs - 0.6).abs() < 1e-9);
+
+        // Leading zero-token scalar no-op branch must not hide a real cache hit on the next scalar branch,
+        // and scalar cache metrics must be invariant to choice order (selecting lowest wave_id).
+        let mut zero_noop = scalar_only.clone();
+        zero_noop.wave_id = 1;
+        zero_noop.scalar_prefill_tokens = 0;
+        zero_noop.scalar_prefill_secs = 0.0;
+        zero_noop.decode_secs = 0.0;
+        zero_noop.prefix_cached_tokens = 0;
+        let mut warm_scalar = scalar_only.clone();
+        warm_scalar.wave_id = 2;
+        warm_scalar.prefix_cached_tokens = 64;
+        assert_eq!(
+            aggregate_batch_metrics(&[zero_noop.clone(), warm_scalar.clone()]).prefix_cached_tokens,
+            64
+        );
+        assert_eq!(
+            aggregate_batch_metrics(&[warm_scalar.clone(), zero_noop]).prefix_cached_tokens,
+            64
+        );
+        let mut cold_wave1 = scalar_only;
+        cold_wave1.wave_id = 1;
+        cold_wave1.prefix_cached_tokens = 0;
+        assert_eq!(
+            aggregate_batch_metrics(&[cold_wave1.clone(), warm_scalar.clone()]).prefix_cached_tokens,
+            0
+        );
+        assert_eq!(
+            aggregate_batch_metrics(&[warm_scalar, cold_wave1]).prefix_cached_tokens,
+            0
+        );
+
+        // Coalesced peer that ONLY took dynamic scalar fallback still reports cold cached=0, shared pf delta, and spec stats!
+        let peer_only_scalar = aggregate_batch_metrics(&[scalar_fallback_choice]);
+        assert_eq!(peer_only_scalar.prefill_tokens, 96, "expected 16 shared + 80 scalar");
+        assert_eq!(peer_only_scalar.prefix_cached_tokens, 0);
+        assert!((peer_only_scalar.prefill_secs - 0.4).abs() < 1e-9);
+        assert!((peer_only_scalar.decode_secs - 1.0).abs() < 1e-9);
+        assert_eq!(peer_only_scalar.pool_delta.vram_hits, 150, "expected 120 shared + 30 scalar = 150");
+        assert_eq!(peer_only_scalar.spec_stats.rounds, 4);
+        assert_eq!(peer_only_scalar.spec_stats.total_accepted, 12);
+        assert!(!peer_only_scalar.native_batched);
+    }
+
+    #[test]
+    fn default_batch_fallback_validates_all_prompt_lengths_before_callbacks() {
+        struct MockEngine {
+            max_ctx: usize,
+            summary: LoadSummary,
+            calls: usize,
+        }
+        impl InferenceEngine for MockEngine {
+            fn arch(&self) -> ModelArch {
+                ModelArch::Glm5Next
+            }
+            fn chat_template(&self) -> ChatTemplateKind {
+                ChatTemplateKind::Glm5
+            }
+            fn load_summary(&self) -> &LoadSummary {
+                &self.summary
+            }
+            fn max_ctx(&self) -> usize {
+                self.max_ctx
+            }
+            fn has_drafter(&self) -> bool {
+                false
+            }
+            fn pool_stats(&self) -> PoolStats {
+                PoolStats::default()
+            }
+            fn expert_hits(&self) -> &[u64] {
+                &[]
+            }
+            fn health(&self) -> EngineHealth {
+                EngineHealth {
+                    arch: "glm5_next",
+                    drafter: false,
+                    vision: false,
+                    max_ctx: self.max_ctx,
+                    vram_slots: 0,
+                    ram_slots: 0,
+                    vram_am_pinned: 0,
+                    ram_am_pinned: 0,
+                }
+            }
+            fn think_token_ids(&self) -> Option<(i32, i32)> {
+                None
+            }
+            fn generate_stream(
+                &mut self,
+                req: &GenerateRequest<'_>,
+                on_token: &mut dyn FnMut(i32) -> bool,
+            ) -> Result<GenerateResult, Box<dyn Error>> {
+                self.calls += 1;
+                let mut generated = Vec::new();
+                if req.max_tokens > 0 {
+                    generated.push(42);
+                    let _ = on_token(42);
+                }
+                Ok(GenerateResult {
+                    prompt_tokens: req.prompt_tokens.len(),
+                    generated_tokens: generated,
+                    finish_reason: "length",
+                    ..GenerateResult::default()
+                })
+            }
+        }
+
+        let summary = LoadSummary {
+            load_secs: 0.0,
+            dense_vram_mib: 0.0,
+            drafter_vram_mib: 0.0,
+            state_vram_mib: 0.0,
+            expert_vram_mib: 0.0,
+            vram_slots: 0,
+            vram_hot_slots: 0,
+            vram_cold_slots: 0,
+            ram_slots: 0,
+            ram_hot_slots: 0,
+            ram_cold_slots: 0,
+            direct_io: false,
+            fixed_io: false,
+            prewarm_loaded: 0,
+            prewarm_ram_loaded: 0,
+            prewarm_secs: 0.0,
+        };
+        let mut eng = MockEngine {
+            max_ctx: 8,
+            summary,
+            calls: 0,
+        };
+        let prefix = [1, 2, 3, 4];
+        let ok_suffix = [5, 6, 7, 8]; // total 8 == max_ctx
+        let over_suffix = [5, 6, 7, 8, 9]; // total 9 > max_ctx
+
+        // 1. Oversized later branch (even with max_tokens == 0) must fail before branch 0 streams.
+        let mut events = 0usize;
+        let err = eng
+            .generate_batch_shared_prefix(
+                &SharedPrefixBatchRequest {
+                    shared_prefix_tokens: &prefix,
+                    shared_vision_spans: &[],
+                    seqs: &[
+                        BatchSeqSpec {
+                            suffix_tokens: &ok_suffix,
+                            max_tokens: 4,
+                            temperature: 0.0,
+                            top_p: 1.0,
+                            seed: 1,
+                        },
+                        BatchSeqSpec {
+                            suffix_tokens: &over_suffix,
+                            max_tokens: 0,
+                            temperature: 0.0,
+                            top_p: 1.0,
+                            seed: 2,
+                        },
+                    ],
+                    max_drafts: 0,
+                    conf_threshold: 0.0,
+                    fwd_opts: ForwardOpts::default(),
+                },
+                &mut |_| {
+                    events += 1;
+                    true
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("max_ctx"), "unexpected error: {err}");
+        assert_eq!(events, 0, "no callbacks may fire before prompt-length validation");
+        assert_eq!(eng.calls, 0);
+
+        // 2. Exact `len == max_ctx` succeeds.
+        let ok = eng
+            .generate_batch_shared_prefix(
+                &SharedPrefixBatchRequest {
+                    shared_prefix_tokens: &prefix,
+                    shared_vision_spans: &[],
+                    seqs: &[BatchSeqSpec {
+                        suffix_tokens: &ok_suffix,
+                        max_tokens: 1,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: 1,
+                    }],
+                    max_drafts: 0,
+                    conf_threshold: 0.0,
+                    fwd_opts: ForwardOpts::default(),
+                },
+                &mut |_| {
+                    events += 1;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(ok.seqs.len(), 1);
+        assert_eq!(ok.seqs[0].prompt_tokens, 8);
+        assert_eq!(eng.calls, 1);
+        assert_eq!(events, 2); // Token + BranchDone
     }
 }

@@ -12,7 +12,12 @@
 //! - Zero-copy speculative verification hooks (`forward_chunk` + `commit_verify`) for DFlash v1 / DFlash2
 
 use crate::dflash_gen::DFlashGenDrafter;
-use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, ModelArch, LoadOptions};
+use crate::engine::{
+    aggregate_batch_metrics, alloc_wave_with_oom_backoff, branch_max_suffix_steps,
+    pool_stats_delta, BatchEvent, BatchSeqResult, BatchSeqSpec, ChatTemplateKind, EngineHealth,
+    GenerateRequest, InferenceEngine, LoadOptions, ModelArch, SharedPrefixBatchRequest,
+    SharedPrefixBatchResult, WaveAllocOutcome, MAX_SHARED_PREFIX_BATCH,
+};
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::vision::qwen3_vl::compute_qwen3_mrope_positions;
 use crate::vision::{
@@ -1399,7 +1404,11 @@ impl Qwen35MoeState {
         })
     }
 
-    pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
+    /// Mark live GPU KV/recurrent state unusable without clearing saved snapshots.
+    ///
+    /// Called before mutating GPU state on snapshot restore and on any post-mutation error in
+    /// prefill or decode so a partial CUDA failure can never leave stale `live_tokens` reusable.
+    pub fn invalidate_live(&mut self) {
         self.pos = 0;
         self.live_tokens.clear();
         self.live_vision.clear();
@@ -1407,6 +1416,10 @@ impl Qwen35MoeState {
         self.live_logits_tokens.clear();
         self.live_logits = None;
         self.drafter_ctx_log.clear();
+    }
+
+    pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
+        self.invalidate_live();
         for cs in &self.conv_states {
             stream.memset_d32_async(cs.ptr(), 0, cs.len() / 4)?;
         }
@@ -1496,6 +1509,7 @@ impl Qwen35MoeState {
         stream: &Stream,
         idx: usize,
     ) -> Result<(Option<Vec<f32>>, Vec<u16>, usize), Box<dyn Error>> {
+        self.invalidate_live();
         let snap = &self.snapshots[idx];
         for (i, cs) in self.conv_states.iter().enumerate() {
             unsafe {
@@ -2526,26 +2540,41 @@ impl Qwen35MoeModel {
         }
         self.compute_stream.synchronize()?;
 
-        if m <= VERIFY_MAX_ROWS && self.all_experts_in_vram_plus_ram {
+        // Small-row split-wave paths lease the full distinct expert union in VRAM/RAM caches.
+        // If a small prefill/verify chunk routes more distinct experts than any cache partition
+        // holds, fall straight through to the unbounded flat-tile streaming prefill path below.
+        let mut small_active_keys: Vec<usize> = Vec::new();
+        let fits_small_cache = if m <= VERIFY_MAX_ROWS {
+            let cache_safe_cap = {
+                let mr = self.moe.as_ref().unwrap();
+                let (vh, vc) = mr.pool.vram_hot_cold_slots();
+                let (rh, rc) = mr.pool.ram_hot_cold_slots();
+                min_split_cache_partition_cap(vh, vc).min(min_split_cache_partition_cap(rh, rc))
+            };
+            let ms = st.moe.as_mut().unwrap();
+            let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+            small_active_keys.reserve(p_cnt);
+            for &pe in picks {
+                if pe >= 0 && (pe as usize) < e_cnt {
+                    let key = layer_base + pe as usize;
+                    if !small_active_keys.contains(&key) {
+                        small_active_keys.push(key);
+                    }
+                }
+            }
+            small_active_keys.len() <= cache_safe_cap
+        } else {
+            false
+        };
+
+        if fits_small_cache && self.all_experts_in_vram_plus_ram {
             // Fast Path B (122B Exclusive Zero-NVMe Split-Wave + Zero-Eviction Stage-Stream!):
             // 100% of experts live in `VRAM ∪ RAM` (`NVMe = 0` forever!).
             // - Hot VRAM hits run immediately alongside `shared_expert` MLP.
             // - Only genuinely repeated hot RAM experts (`hits >= 2`, up to 4/layer) promote via
             //   exclusive `DtoH(victim -> free_ram_slot) + HtoD(ram -> vram)` swap.
             // - Cold 1-hit tail experts stream straight through `pf_stage` (zero VRAM eviction & zero DtoH!).
-            let mut active_keys: Vec<usize> = Vec::with_capacity(p_cnt);
-            {
-                let ms = st.moe.as_mut().unwrap();
-                let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                for &pe in picks {
-                    if pe >= 0 && (pe as usize) < e_cnt {
-                        let key = layer_base + pe as usize;
-                        if !active_keys.contains(&key) {
-                            active_keys.push(key);
-                        }
-                    }
-                }
-            }
+            let active_keys = small_active_keys;
             let (vram_hits, ram_misses) = {
                 let mr = self.moe.as_mut().unwrap();
                 mr.pool.prepare_exclusive_demand(
@@ -2747,21 +2776,12 @@ impl Qwen35MoeModel {
             return Ok(());
         }
 
-        if m <= VERIFY_MAX_ROWS {
+        if fits_small_cache {
             // Tiered Split-Wave Resident-First Async MoE (122B / 397B, 100% bit-exact!):
             // Overlaps shared_expert MLP + Wave-1 VRAM-resident EXL3 compute with PCIe HtoD / NVMe reads!
-            let mut active_keys: Vec<usize> = Vec::with_capacity(p_cnt);
+            let active_keys = small_active_keys;
             let (hit_len, miss_len) = {
                 let ms = st.moe.as_mut().unwrap();
-                let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                for &pe in picks {
-                    if pe >= 0 && (pe as usize) < e_cnt {
-                        let key = layer_base + pe as usize;
-                        if !active_keys.contains(&key) {
-                            active_keys.push(key);
-                        }
-                    }
-                }
                 let mr = self.moe.as_mut().unwrap();
                 mr.pool.prepare_split_demand(
                     &self.compute_stream,
@@ -3078,6 +3098,11 @@ impl Qwen35MoeModel {
                 }
             }
             mr.pool.pf_end()?;
+        }
+        mr.pool.mark_compute_done(&self.compute_stream)?;
+        if let Some(t) = t_moe {
+            self.compute_stream.synchronize()?;
+            self.prof.moe_secs += t.elapsed().as_secs_f64();
         }
         Ok(())
     }
@@ -4633,236 +4658,261 @@ impl Qwen35MoeModel {
         }
         validate_vision_spans(prompt_tokens.len(), self.cfg.hidden_size, vision_spans)?;
 
-        // Check if current live state or any saved snapshot is an exact, vision-compatible prefix of `prompt_tokens`
-        let mut best_cached = 0usize;
-        let mut best_snap: Option<usize> = None;
-        let mut live_exact = false;
+        // Wrap all post-validation mutations so ANY CUDA error (snapshot restore, drafter ingest,
+        // mid-prefill chunk failure, synchronize, or snapshot save) invalidates live state before
+        // returning, preventing partially updated GPU KV/GDN/conv state from ever being reused.
+        let res = (|| -> Result<(Vec<f32>, usize), Box<dyn Error>> {
+            // Check if current live state or any saved snapshot is an exact, vision-compatible prefix of `prompt_tokens`
+            let mut best_cached = 0usize;
+            let mut best_snap: Option<usize> = None;
+            let mut live_exact = false;
 
-        if !st.live_tokens.is_empty()
-            && st.live_tokens.len() <= prompt_tokens.len()
-            && prompt_tokens.starts_with(&st.live_tokens)
-            && vision_prefix_compatible(st.live_tokens.len(), &st.live_vision, vision_spans)
-        {
-            best_cached = st.live_tokens.len();
-            live_exact = true;
-        }
-        for (idx, snap) in st.snapshots.iter().enumerate() {
-            if snap.tokens.len() > best_cached
-                && snap.tokens.len() <= prompt_tokens.len()
-                && prompt_tokens.starts_with(&snap.tokens)
-                && vision_prefix_compatible(snap.tokens.len(), &snap.vision_spans, vision_spans)
+            if st.prefix_cache_slots > 0
+                && !st.live_tokens.is_empty()
+                && st.live_tokens.len() <= prompt_tokens.len()
+                && prompt_tokens.starts_with(&st.live_tokens)
+                && vision_prefix_compatible(st.live_tokens.len(), &st.live_vision, vision_spans)
             {
-                best_cached = snap.tokens.len();
-                best_snap = Some(idx);
-                live_exact = false;
+                best_cached = st.live_tokens.len();
+                live_exact = true;
             }
-        }
-
-        let mut restored_logits = None;
-        if let Some(si) = best_snap {
-            let (rl, dr_ctx, dr_from) = st.restore_snapshot(&self.compute_stream, si)?;
-            restored_logits = rl;
-            if let Some(ref mut dr) = self.drafter {
-                dr.reset(dr_from as i64);
-                if !dr_ctx.is_empty() {
-                    dr.ingest_saved_ctx_host(&self.compute_stream, &self.linear, &dr_ctx, dr_from)?;
+            for (idx, snap) in st.snapshots.iter().enumerate() {
+                if snap.tokens.len() > best_cached
+                    && snap.tokens.len() <= prompt_tokens.len()
+                    && prompt_tokens.starts_with(&snap.tokens)
+                    && vision_prefix_compatible(snap.tokens.len(), &snap.vision_spans, vision_spans)
+                {
+                    best_cached = snap.tokens.len();
+                    best_snap = Some(idx);
+                    live_exact = false;
                 }
             }
-        } else if !live_exact {
-            st.reset(&self.compute_stream)?;
-            if let Some(ref mut dr) = self.drafter {
-                dr.reset(0);
-            }
-            best_cached = 0;
-        }
 
-        if best_cached == prompt_tokens.len() {
-            let live_hit = if live_exact
-                && st.live_logits_tokens == prompt_tokens
-                && vision_prefix_compatible(prompt_tokens.len(), &st.live_vision, vision_spans)
-            {
-                st.live_logits.clone()
-            } else {
-                None
-            };
-            if let Some(logits) = restored_logits
-                .or(live_hit)
-                .or_else(|| {
-                    st.snapshots
-                        .iter()
-                        .find(|s| {
-                            s.tokens == prompt_tokens
-                                && vision_prefix_compatible(prompt_tokens.len(), &s.vision_spans, vision_spans)
-                        })
-                        .and_then(|s| s.last_logits.clone())
-                })
-            {
-                self.compute_stream.synchronize()?;
-                return Ok((logits, best_cached));
-            }
-            st.reset(&self.compute_stream)?;
-            if let Some(ref mut dr) = self.drafter {
-                dr.reset(0);
-            }
-            best_cached = 0;
-        }
-
-        // Compute 3D interleaved M-RoPE positions for the full prompt when multimodal spans are present.
-        let mrope_all: Option<(Vec<i32>, i32)> = if !vision_spans.is_empty() {
-            let merge = match self.vision_spec.as_ref() {
-                Some(VisionSpec::Qwen3Vl(vc)) => vc.spatial_merge_size,
-                _ => 2,
-            };
-            Some(compute_qwen3_mrope_positions(prompt_tokens.len(), vision_spans, merge))
-        } else {
-            None
-        };
-
-        // Detect first `<|im_end|>\n` system-prompt boundary inside `prompt_tokens` so we can snapshot it
-        // once and reuse it on EVERY future conversation with the same system prompt + tools!
-        let mut sys_boundary: Option<usize> = None;
-        if best_cached == 0 {
-            if let Some(im_end_idx) = prompt_tokens.iter().position(|&t| t == 248_046) {
-                let end = (im_end_idx + 1).min(prompt_tokens.len());
-                let splits_vision = vision_spans
-                    .iter()
-                    .any(|sp| sp.token_start < end && end < sp.token_start + sp.token_len);
-                if end >= 32 && end + 8 < prompt_tokens.len() && !splits_vision {
-                    sys_boundary = Some(end);
-                }
-            }
-        }
-
-        // Ephemeral M-RoPE device buffer owned strictly for this multimodal prefill (0 bytes retained idle).
-        let d_mrope_buf: Option<DeviceBuf> = if let Some((ref mp, _)) = mrope_all {
-            let rem_mp = &mp[best_cached * 3..];
-            if !rem_mp.is_empty() {
-                let need = rem_mp.len() * 4;
-                let buf = self.ctx.alloc_device(need.max(4))?;
-                unsafe {
-                    self.compute_stream
-                        .htod_async(buf.ptr(), rem_mp.as_ptr() as *const u8, need)?;
-                }
-                Some(buf)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let has_dr = self.drafter.is_some();
-        let mut off = best_cached;
-        let vocab = self.cfg.vocab_size;
-        let pf_step = if st.pf_macro_batch > 0 {
-            st.pf_macro_batch
-        } else {
-            st.max_chunk
-        };
-        let loop_res: Result<(), Box<dyn Error>> = (|| {
-            while off < prompt_tokens.len() {
-                let mut end = (off + pf_step).min(prompt_tokens.len());
-                let hit_sys_boundary = if let Some(sb) = sys_boundary {
-                    if off < sb && end >= sb {
-                        end = sb;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let is_last = end == prompt_tokens.len();
-                let chunk_len = end - off;
-                let chunk_mrope_ptr: CuDevicePtr = d_mrope_buf
-                    .as_ref()
-                    .map_or(0, |b| b.ptr() + ((off - best_cached) * 3 * 4) as u64);
-                if st.pf_macro_batch > 0 && chunk_len > VERIFY_MAX_ROWS {
-                    self.forward_macro_prefill(
-                        st,
-                        &prompt_tokens[off..end],
-                        off,
-                        is_last,
-                        has_dr,
-                        vision_spans,
-                        chunk_mrope_ptr,
-                    )?;
-                } else {
-                    self.forward_chunk_mm(
-                        st,
-                        &prompt_tokens[off..end],
-                        off,
-                        true,
-                        if is_last { 1 } else { 0 },
-                        false,
-                        has_dr,
-                        ForwardOpts::default(),
-                        vision_spans,
-                        chunk_mrope_ptr,
-                    )?;
-                    if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                        dr.ingest_taps(
+            let mut restored_logits = None;
+            if let Some(si) = best_snap {
+                let (rl, dr_ctx, dr_from) = st.restore_snapshot(&self.compute_stream, si)?;
+                restored_logits = rl;
+                if let Some(ref mut dr) = self.drafter {
+                    dr.reset(dr_from as i64);
+                    if !dr_ctx.is_empty() {
+                        dr.ingest_saved_ctx_host(
                             &self.compute_stream,
                             &self.linear,
-                            taps.ptr(),
-                            chunk_len,
-                            off,
-                            Some(&mut st.drafter_ctx_log),
+                            &dr_ctx,
+                            dr_from,
                         )?;
-                    } else if !is_last {
-                        // Ensure `st.h_embed` / `st.h_step_ctrl` HtoD completes before next chunk overwrites them.
-                        self.compute_stream.synchronize()?;
                     }
                 }
-                st.pos = end;
-                st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);
-                // Record every vision span that has started (with its full length) so even an interrupted
-                // mid-image chunk cannot match a future text-only prefix.
-                st.live_vision = vision_spans
-                    .iter()
-                    .filter(|sp| sp.token_start < end)
-                    .map(VisionSpanKey::from_span)
-                    .collect();
-                if let Some((ref mp, final_delta)) = mrope_all {
-                    if end == prompt_tokens.len() {
-                        st.rope_delta = final_delta;
-                    } else {
-                        let max_p = mp[..end * 3].iter().copied().max().unwrap_or(-1);
-                        st.rope_delta = (max_p + 1) - (end as i32);
-                    }
-                } else {
-                    st.rope_delta = 0;
+            } else if !live_exact {
+                st.reset(&self.compute_stream)?;
+                if let Some(ref mut dr) = self.drafter {
+                    dr.reset(0);
                 }
-                off = end;
+                best_cached = 0;
+            }
 
-                if hit_sys_boundary {
+            if best_cached == prompt_tokens.len() {
+                let live_hit = if live_exact
+                    && st.live_logits_tokens == prompt_tokens
+                    && vision_prefix_compatible(prompt_tokens.len(), &st.live_vision, vision_spans)
+                {
+                    st.live_logits.clone()
+                } else {
+                    None
+                };
+                if let Some(logits) = restored_logits
+                    .or(live_hit)
+                    .or_else(|| {
+                        st.snapshots
+                            .iter()
+                            .find(|s| {
+                                s.tokens == prompt_tokens
+                                    && vision_prefix_compatible(
+                                        prompt_tokens.len(),
+                                        &s.vision_spans,
+                                        vision_spans,
+                                    )
+                            })
+                            .and_then(|s| s.last_logits.clone())
+                    })
+                {
                     self.compute_stream.synchronize()?;
-                    st.save_snapshot(&self.compute_stream, &self.cfg, None)?;
-                    sys_boundary = None;
+                    return Ok((logits, best_cached));
+                }
+                st.reset(&self.compute_stream)?;
+                if let Some(ref mut dr) = self.drafter {
+                    dr.reset(0);
+                }
+                best_cached = 0;
+            }
+
+            // Compute 3D interleaved M-RoPE positions for the full prompt when multimodal spans are present.
+            let mrope_all: Option<(Vec<i32>, i32)> = if !vision_spans.is_empty() {
+                let merge = match self.vision_spec.as_ref() {
+                    Some(VisionSpec::Qwen3Vl(vc)) => vc.spatial_merge_size,
+                    _ => 2,
+                };
+                Some(compute_qwen3_mrope_positions(
+                    prompt_tokens.len(),
+                    vision_spans,
+                    merge,
+                ))
+            } else {
+                None
+            };
+
+            // Detect first `<|im_end|>\n` system-prompt boundary inside `prompt_tokens` so we can snapshot it
+            // once and reuse it on EVERY future conversation with the same system prompt + tools!
+            let mut sys_boundary: Option<usize> = None;
+            if best_cached == 0 {
+                if let Some(im_end_idx) = prompt_tokens.iter().position(|&t| t == 248_046) {
+                    let end = (im_end_idx + 1).min(prompt_tokens.len());
+                    let splits_vision = vision_spans
+                        .iter()
+                        .any(|sp| sp.token_start < end && end < sp.token_start + sp.token_len);
+                    if end >= 32 && end + 8 < prompt_tokens.len() && !splits_vision {
+                        sys_boundary = Some(end);
+                    }
                 }
             }
-            Ok(())
-        })();
-        if let Err(e) = loop_res {
-            let _ = self.compute_stream.synchronize();
+
+            // Ephemeral M-RoPE device buffer owned strictly for this multimodal prefill (0 bytes retained idle).
+            let d_mrope_buf: Option<DeviceBuf> = if let Some((ref mp, _)) = mrope_all {
+                let rem_mp = &mp[best_cached * 3..];
+                if !rem_mp.is_empty() {
+                    let need = rem_mp.len() * 4;
+                    let buf = self.ctx.alloc_device(need.max(4))?;
+                    unsafe {
+                        self.compute_stream
+                            .htod_async(buf.ptr(), rem_mp.as_ptr() as *const u8, need)?;
+                    }
+                    Some(buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let has_dr = self.drafter.is_some();
+            let mut off = best_cached;
+            let vocab = self.cfg.vocab_size;
+            let pf_step = if st.pf_macro_batch > 0 {
+                st.pf_macro_batch
+            } else {
+                st.max_chunk
+            };
+            let loop_res: Result<(), Box<dyn Error>> = (|| {
+                while off < prompt_tokens.len() {
+                    let mut end = (off + pf_step).min(prompt_tokens.len());
+                    let hit_sys_boundary = if let Some(sb) = sys_boundary {
+                        if off < sb && end >= sb {
+                            end = sb;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let is_last = end == prompt_tokens.len();
+                    let chunk_len = end - off;
+                    let chunk_mrope_ptr: CuDevicePtr = d_mrope_buf
+                        .as_ref()
+                        .map_or(0, |b| b.ptr() + ((off - best_cached) * 3 * 4) as u64);
+                    if st.pf_macro_batch > 0 && chunk_len > VERIFY_MAX_ROWS {
+                        self.forward_macro_prefill(
+                            st,
+                            &prompt_tokens[off..end],
+                            off,
+                            is_last,
+                            has_dr,
+                            vision_spans,
+                            chunk_mrope_ptr,
+                        )?;
+                    } else {
+                        self.forward_chunk_mm(
+                            st,
+                            &prompt_tokens[off..end],
+                            off,
+                            true,
+                            if is_last { 1 } else { 0 },
+                            false,
+                            has_dr,
+                            ForwardOpts::default(),
+                            vision_spans,
+                            chunk_mrope_ptr,
+                        )?;
+                        if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                            dr.ingest_taps(
+                                &self.compute_stream,
+                                &self.linear,
+                                taps.ptr(),
+                                chunk_len,
+                                off,
+                                Some(&mut st.drafter_ctx_log),
+                            )?;
+                        } else if !is_last {
+                            // Ensure `st.h_embed` / `st.h_step_ctrl` HtoD completes before next chunk overwrites them.
+                            self.compute_stream.synchronize()?;
+                        }
+                    }
+                    st.pos = end;
+                    st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);
+                    // Record every vision span that has started (with its full length) so even an interrupted
+                    // mid-image chunk cannot match a future text-only prefix.
+                    st.live_vision = vision_spans
+                        .iter()
+                        .filter(|sp| sp.token_start < end)
+                        .map(VisionSpanKey::from_span)
+                        .collect();
+                    if let Some((ref mp, final_delta)) = mrope_all {
+                        if end == prompt_tokens.len() {
+                            st.rope_delta = final_delta;
+                        } else {
+                            let max_p = mp[..end * 3].iter().copied().max().unwrap_or(-1);
+                            st.rope_delta = (max_p + 1) - (end as i32);
+                        }
+                    } else {
+                        st.rope_delta = 0;
+                    }
+                    off = end;
+
+                    if hit_sys_boundary {
+                        self.compute_stream.synchronize()?;
+                        st.save_snapshot(&self.compute_stream, &self.cfg, None)?;
+                        sys_boundary = None;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = loop_res {
+                let _ = self.compute_stream.synchronize();
+                drop(d_mrope_buf);
+                return Err(e);
+            }
+            let sync_res = self.compute_stream.synchronize();
             drop(d_mrope_buf);
-            return Err(e);
+            sync_res?;
+            let first_logits = st.h_logits.as_f32_mut()[..vocab].to_vec();
+            if st.prefix_cache_slots > 0 {
+                st.live_logits_tokens = prompt_tokens.to_vec();
+                st.live_logits = Some(first_logits.clone());
+            } else {
+                st.live_logits_tokens.clear();
+                st.live_logits = None;
+            }
+            // Save end-of-prompt snapshot for repeated queries / multi-turn tool continuation
+            if prompt_tokens.len() >= 16 {
+                st.save_snapshot(&self.compute_stream, &self.cfg, Some(first_logits.clone()))?;
+            }
+            Ok((first_logits, best_cached))
+        })();
+        if res.is_err() {
+            let _ = self.compute_stream.synchronize();
+            st.invalidate_live();
         }
-        self.compute_stream.synchronize()?;
-        drop(d_mrope_buf);
-        let first_logits = st.h_logits.as_f32_mut()[..vocab].to_vec();
-        if st.prefix_cache_slots > 0 {
-            st.live_logits_tokens = prompt_tokens.to_vec();
-            st.live_logits = Some(first_logits.clone());
-        } else {
-            st.live_logits_tokens.clear();
-            st.live_logits = None;
-        }
-        // Save end-of-prompt snapshot for repeated queries / multi-turn tool continuation
-        if prompt_tokens.len() >= 16 {
-            st.save_snapshot(&self.compute_stream, &self.cfg, Some(first_logits.clone()))?;
-        }
-        Ok((first_logits, best_cached))
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4880,6 +4930,30 @@ impl Qwen35MoeModel {
         fwd_opts: ForwardOpts,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>> {
+        if prompt_tokens.is_empty() {
+            return Err("empty prompt_tokens".into());
+        }
+        if prompt_tokens.len() >= st.max_ctx {
+            return Err(format!(
+                "prompt length {} >= max_ctx {}",
+                prompt_tokens.len(),
+                st.max_ctx
+            )
+            .into());
+        }
+        validate_vision_spans(prompt_tokens.len(), self.cfg.hidden_size, vision_spans)?;
+        if max_tokens == 0 {
+            return Ok(GenerateResult {
+                generated_tokens: Vec::new(),
+                decode_steps: 0,
+                finish_reason: "length",
+                prompt_tokens: prompt_tokens.len(),
+                prefix_cached_tokens: 0,
+                prefill_secs: 0.0,
+                decode_secs: 0.0,
+                spec_stats: SpecDecodeStats::default(),
+            });
+        }
         let t_pf = Instant::now();
         let (first_logits, prefix_cached_tokens) = self.prefill_cached(st, prompt_tokens, vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
@@ -4892,6 +4966,7 @@ impl Qwen35MoeModel {
         if self.cfg.is_stop(first_tok) {
             return Ok(GenerateResult {
                 generated_tokens: generated,
+                decode_steps: 0,
                 finish_reason: "stop",
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
@@ -4904,6 +4979,7 @@ impl Qwen35MoeModel {
         if !on_token(first_tok) {
             return Ok(GenerateResult {
                 generated_tokens: generated,
+                decode_steps: 0,
                 finish_reason: "stop",
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
@@ -4918,211 +4994,283 @@ impl Qwen35MoeModel {
         let mut cur_tok = first_tok;
         let vocab = self.cfg.vocab_size;
         let mut spec_stats = SpecDecodeStats::default();
+        let mut decode_steps = 0usize;
         let use_dflash = self.drafter.is_some() && max_drafts > 0 && temperature <= 1e-5;
 
-        if use_dflash {
-            let block_size = self.drafter.as_ref().unwrap().cfg.block_size;
-            let mask_id = self.drafter.as_ref().unwrap().cfg.mask_token_id;
-            let d = self.cfg.hidden_size;
+        let decode_res: Result<(), Box<dyn Error>> = (|| {
+            if use_dflash {
+                let block_size = self.drafter.as_ref().unwrap().cfg.block_size;
+                let mask_id = self.drafter.as_ref().unwrap().cfg.mask_token_id;
+                let d = self.cfg.hidden_size;
 
-            while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
-                let pos0 = st.pos;
-                let max_room = (st.max_ctx - 1 - pos0).min(VERIFY_MAX_ROWS);
-                let remain_gen = max_tokens - generated.len();
-                let want_d = max_drafts
-                    .min(block_size.saturating_sub(1))
-                    .min(max_room.saturating_sub(1))
-                    .min(remain_gen.saturating_sub(1));
+                while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
+                    let pos0 = st.pos;
+                    let max_room = (st.max_ctx - 1 - pos0).min(VERIFY_MAX_ROWS);
+                    let remain_gen = max_tokens - generated.len();
+                    let want_d = max_drafts
+                        .min(block_size.saturating_sub(1))
+                        .min(max_room.saturating_sub(1))
+                        .min(remain_gen.saturating_sub(1));
 
-                if want_d == 0 {
-                    // Final single token
-                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, true, fwd_opts)?;
+                    if want_d == 0 {
+                        // Final single token
+                        st.live_logits_tokens.clear();
+                        st.live_logits = None;
+                        self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, true, fwd_opts)?;
+                        decode_steps += 1;
+                        if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                            dr.ingest_taps(
+                                &self.compute_stream,
+                                &self.linear,
+                                taps.ptr(),
+                                1,
+                                pos0,
+                                Some(&mut st.drafter_ctx_log),
+                            )?;
+                        }
+                        self.compute_stream.synchronize()?;
+                        st.pos += 1;
+                        st.live_tokens.push(cur_tok);
+                        let next_tok = st.h_argmax.as_i32_mut()[0];
+                        if self.cfg.is_stop(next_tok) {
+                            finish_reason = "stop";
+                        } else {
+                            generated.push(next_tok);
+                            if !on_token(next_tok) {
+                                finish_reason = "stop";
+                            }
+                        }
+                        break;
+                    }
+
+                    // 1. Propose `k` speculative tokens: try exact 6-gram prompt/history copy first (<5 us CPU, 0 ms GPU!),
+                    //    up to 7 tokens (stays in fast m8 swapped-operand graph!), falling back to DFlash on novel spans.
+                    let t_dr = Instant::now();
+                    let copy_d = max_drafts
+                        .min(7)
+                        .min(max_room.saturating_sub(1))
+                        .min(remain_gen.saturating_sub(1));
+                    let drafts = if let Some(copied) = self
+                        .use_ngram_copy
+                        .then(|| crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d))
+                        .flatten()
+                    {
+                        copied
+                    } else {
+                        let dr = self.drafter.as_mut().unwrap();
+                        let embed = &self.embed;
+                        let lm_head = &self.lm_head;
+                        let lin = &self.linear;
+                        let stream = &self.compute_stream;
+                        dr.propose(
+                            stream,
+                            lin,
+                            |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                            |s, hn_ptr, logits_ptr, rows| {
+                                lm_head.forward(lin, s, hn_ptr, d, logits_ptr, vocab, rows, true)
+                            },
+                            cur_tok,
+                            pos0,
+                            want_d,
+                            conf_threshold,
+                        )?
+                    };
+                    spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
+                    let k = drafts.len();
+                    let mut verify_toks = Vec::with_capacity(1 + k);
+                    verify_toks.push(cur_tok);
+                    verify_toks.extend_from_slice(&drafts);
+                    let m = verify_toks.len();
+
+                    // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps + GPU greedy argmax
+                    let t_ver = Instant::now();
+                    self.forward_chunk(st, &verify_toks, pos0, false, m, true, true, fwd_opts)?;
+                    self.compute_stream.synchronize()?;
+                    spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
+
+                    // 3. Exact greedy verification loop (reads 32-byte GPU argmax directly; zero 8 MB logit DtoH!)
+                    let argmax_ids = &st.h_argmax.as_i32_mut()[..m];
+                    let mut emitted = Vec::with_capacity(m);
+                    let mut accept_len = 0usize;
+                    let mut hit_stop_tok: Option<i32> = None;
+                    for i in 0..m {
+                        let t_i = argmax_ids[i];
+                        accept_len = i + 1;
+                        if self.cfg.is_stop(t_i) {
+                            hit_stop_tok = Some(t_i);
+                            break;
+                        }
+                        emitted.push(t_i);
+                        if i >= k || t_i != drafts[i] {
+                            break;
+                        }
+                    }
+
+                    // 4. Commit ONLY accepted prefix `[0..accept_len)` to GDN/conv state + drafter KV rings (ZERO sync!)
+                    st.live_logits_tokens.clear();
+                    st.live_logits = None;
+                    let t_com = Instant::now();
+                    self.commit_verify(st, &verify_toks[..accept_len])?;
+                    if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                        dr.ingest_taps_async(
+                            &self.compute_stream,
+                            &self.linear,
+                            taps.ptr(),
+                            accept_len,
+                            pos0,
+                            Some(&mut st.drafter_ctx_log),
+                        )?;
+                    }
+                    spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
+
+                    spec_stats.rounds += 1;
+                    spec_stats.total_drafted += k;
+                    spec_stats.total_accepted += accept_len.saturating_sub(1);
+                    decode_steps += accept_len;
+
+                    // 5. Stream emitted tokens
+                    let mut aborted = false;
+                    for &tok in &emitted {
+                        if generated.len() >= max_tokens {
+                            break;
+                        }
+                        generated.push(tok);
+                        cur_tok = tok;
+                        if !on_token(tok) {
+                            finish_reason = "stop";
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    if aborted {
+                        break;
+                    }
+                    if let Some(eos_tok) = hit_stop_tok {
+                        if eos_tok == 248_046 && st.pos + 1 < st.max_ctx {
+                            let p_eos = st.pos;
+                            let eos_ok = (|| -> Result<(), Box<dyn Error>> {
+                                self.forward_chunk(
+                                    st,
+                                    &[eos_tok],
+                                    p_eos,
+                                    true,
+                                    0,
+                                    false,
+                                    true,
+                                    fwd_opts,
+                                )?;
+                                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                                    dr.ingest_taps(
+                                        &self.compute_stream,
+                                        &self.linear,
+                                        taps.ptr(),
+                                        1,
+                                        p_eos,
+                                        Some(&mut st.drafter_ctx_log),
+                                    )?;
+                                }
+                                self.compute_stream.synchronize()?;
+                                Ok(())
+                            })();
+                            if eos_ok.is_ok() {
+                                decode_steps += 1;
+                                st.pos += 1;
+                                st.live_tokens.push(eos_tok);
+                            } else {
+                                let _ = self.compute_stream.synchronize();
+                                st.invalidate_live();
+                            }
+                        }
+                        finish_reason = "stop";
+                        break;
+                    }
+                }
+                self.compute_stream.synchronize()?;
+                if let Some(ref mut dr) = self.drafter {
+                    dr.flush_ctx_log(&mut st.drafter_ctx_log);
+                }
+            } else {
+                let has_dr = self.drafter.is_some();
+                let greedy = temperature <= 1e-5;
+                while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
+                    let pos0 = st.pos;
+                    st.live_logits_tokens.clear();
+                    st.live_logits = None;
+                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, greedy, has_dr, fwd_opts)?;
+                    decode_steps += 1;
                     if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                         dr.ingest_taps(
-                            &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
+                            &self.compute_stream,
+                            &self.linear,
+                            taps.ptr(),
+                            1,
+                            pos0,
                             Some(&mut st.drafter_ctx_log),
                         )?;
                     }
                     self.compute_stream.synchronize()?;
                     st.pos += 1;
                     st.live_tokens.push(cur_tok);
-                    let next_tok = st.h_argmax.as_i32_mut()[0];
-                    if self.cfg.is_stop(next_tok) {
-                        finish_reason = "stop";
+
+                    let next_tok = if greedy {
+                        st.h_argmax.as_i32_mut()[0]
                     } else {
-                        generated.push(next_tok);
-                        let _ = on_token(next_tok);
-                    }
-                    break;
-                }
-
-                // 1. Propose `k` speculative tokens: try exact 6-gram prompt/history copy first (<5 us CPU, 0 ms GPU!),
-                //    up to 7 tokens (stays in fast m8 swapped-operand graph!), falling back to DFlash on novel spans.
-                let t_dr = Instant::now();
-                let copy_d = max_drafts
-                    .min(7)
-                    .min(max_room.saturating_sub(1))
-                    .min(remain_gen.saturating_sub(1));
-                let drafts = if let Some(copied) = self
-                    .use_ngram_copy
-                    .then(|| crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d))
-                    .flatten()
-                {
-                    copied
-                } else {
-                    let dr = self.drafter.as_mut().unwrap();
-                    let embed = &self.embed;
-                    let lm_head = &self.lm_head;
-                    let lin = &self.linear;
-                    let stream = &self.compute_stream;
-                    dr.propose(
-                        stream,
-                        lin,
-                        |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
-                        |s, hn_ptr, logits_ptr, rows| {
-                            lm_head.forward(lin, s, hn_ptr, d, logits_ptr, vocab, rows, true)
-                        },
-                        cur_tok,
-                        pos0,
-                        want_d,
-                        conf_threshold,
-                    )?
-                };
-                spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
-                let k = drafts.len();
-                let mut verify_toks = Vec::with_capacity(1 + k);
-                verify_toks.push(cur_tok);
-                verify_toks.extend_from_slice(&drafts);
-                let m = verify_toks.len();
-
-                // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps + GPU greedy argmax
-                let t_ver = Instant::now();
-                self.forward_chunk(st, &verify_toks, pos0, false, m, true, true, fwd_opts)?;
-                self.compute_stream.synchronize()?;
-                spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
-
-                // 3. Exact greedy verification loop (reads 32-byte GPU argmax directly; zero 8 MB logit DtoH!)
-                let argmax_ids = &st.h_argmax.as_i32_mut()[..m];
-                let mut emitted = Vec::with_capacity(m);
-                let mut accept_len = 0usize;
-                let mut hit_stop_tok: Option<i32> = None;
-                for i in 0..m {
-                    let t_i = argmax_ids[i];
-                    accept_len = i + 1;
-                    if self.cfg.is_stop(t_i) {
-                        hit_stop_tok = Some(t_i);
-                        break;
-                    }
-                    emitted.push(t_i);
-                    if i >= k || t_i != drafts[i] {
-                        break;
-                    }
-                }
-
-                // 4. Commit ONLY accepted prefix `[0..accept_len)` to GDN/conv state + drafter KV rings (ZERO sync!)
-                let t_com = Instant::now();
-                self.commit_verify(st, &verify_toks[..accept_len])?;
-                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                    dr.ingest_taps_async(
-                        &self.compute_stream,
-                        &self.linear,
-                        taps.ptr(),
-                        accept_len,
-                        pos0,
-                        Some(&mut st.drafter_ctx_log),
-                    )?;
-                }
-                spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
-
-                spec_stats.rounds += 1;
-                spec_stats.total_drafted += k;
-                spec_stats.total_accepted += accept_len.saturating_sub(1);
-
-                // 5. Stream emitted tokens
-                let mut aborted = false;
-                for &tok in &emitted {
-                    if generated.len() >= max_tokens {
-                        break;
-                    }
-                    generated.push(tok);
-                    cur_tok = tok;
-                    if !on_token(tok) {
+                        let logits = &st.h_logits.as_f32_mut()[..vocab];
+                        sample_next_token(logits, temperature, top_p, &mut rng)
+                    };
+                    if self.cfg.is_stop(next_tok) {
+                        if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
+                            let p_eos = st.pos;
+                            let eos_ok = (|| -> Result<(), Box<dyn Error>> {
+                                self.forward_chunk(
+                                    st,
+                                    &[next_tok],
+                                    p_eos,
+                                    true,
+                                    0,
+                                    false,
+                                    has_dr,
+                                    fwd_opts,
+                                )?;
+                                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                                    dr.ingest_taps(
+                                        &self.compute_stream,
+                                        &self.linear,
+                                        taps.ptr(),
+                                        1,
+                                        p_eos,
+                                        Some(&mut st.drafter_ctx_log),
+                                    )?;
+                                }
+                                self.compute_stream.synchronize()?;
+                                Ok(())
+                            })();
+                            if eos_ok.is_ok() {
+                                decode_steps += 1;
+                                st.pos += 1;
+                                st.live_tokens.push(next_tok);
+                            } else {
+                                let _ = self.compute_stream.synchronize();
+                                st.invalidate_live();
+                            }
+                        }
                         finish_reason = "stop";
-                        aborted = true;
+                        break;
+                    }
+                    generated.push(next_tok);
+                    cur_tok = next_tok;
+                    if !on_token(next_tok) {
+                        finish_reason = "stop";
                         break;
                     }
                 }
-                if aborted {
-                    break;
-                }
-                if let Some(eos_tok) = hit_stop_tok {
-                    if eos_tok == 248_046 && st.pos + 1 < st.max_ctx {
-                        let p_eos = st.pos;
-                        let _ = self.forward_chunk(st, &[eos_tok], p_eos, true, 0, false, true, fwd_opts);
-                        if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                            let _ = dr.ingest_taps(
-                                &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
-                                Some(&mut st.drafter_ctx_log),
-                            );
-                        }
-                        let _ = self.compute_stream.synchronize();
-                        st.pos += 1;
-                        st.live_tokens.push(eos_tok);
-                    }
-                    finish_reason = "stop";
-                    break;
-                }
             }
-            self.compute_stream.synchronize()?;
-            if let Some(ref mut dr) = self.drafter {
-                dr.flush_ctx_log(&mut st.drafter_ctx_log);
-            }
-        } else {
-            let has_dr = self.drafter.is_some();
-            let greedy = temperature <= 1e-5;
-            while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
-                let pos0 = st.pos;
-                self.forward_chunk(st, &[cur_tok], pos0, true, 1, greedy, has_dr, fwd_opts)?;
-                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                    dr.ingest_taps(
-                        &self.compute_stream, &self.linear, taps.ptr(), 1, pos0,
-                        Some(&mut st.drafter_ctx_log),
-                    )?;
-                }
-                self.compute_stream.synchronize()?;
-                st.pos += 1;
-                st.live_tokens.push(cur_tok);
-
-                let next_tok = if greedy {
-                    st.h_argmax.as_i32_mut()[0]
-                } else {
-                    let logits = &st.h_logits.as_f32_mut()[..vocab];
-                    sample_next_token(logits, temperature, top_p, &mut rng)
-                };
-                if self.cfg.is_stop(next_tok) {
-                    if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
-                        let p_eos = st.pos;
-                        let _ = self.forward_chunk(st, &[next_tok], p_eos, true, 0, false, has_dr, fwd_opts);
-                        if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                            let _ = dr.ingest_taps(
-                                &self.compute_stream, &self.linear, taps.ptr(), 1, p_eos,
-                                Some(&mut st.drafter_ctx_log),
-                            );
-                        }
-                        let _ = self.compute_stream.synchronize();
-                        st.pos += 1;
-                        st.live_tokens.push(next_tok);
-                    }
-                    finish_reason = "stop";
-                    break;
-                }
-                generated.push(next_tok);
-                cur_tok = next_tok;
-                if !on_token(next_tok) {
-                    finish_reason = "stop";
-                    break;
-                }
-            }
+            Ok(())
+        })();
+        if let Err(e) = decode_res {
+            let _ = self.compute_stream.synchronize();
+            st.invalidate_live();
+            return Err(e);
         }
         let decode_secs = t_dec.elapsed().as_secs_f64();
         if self.prof_enabled && self.prof.calls > 0 {
@@ -5141,12 +5289,1419 @@ impl Qwen35MoeModel {
 
         Ok(GenerateResult {
             generated_tokens: generated,
+            decode_steps,
             finish_reason,
             prompt_tokens: prompt_tokens.len(),
             prefix_cached_tokens,
             prefill_secs,
             decode_secs,
             spec_stats,
+        })
+    }
+
+    fn pool_stats_snapshot(&self) -> PoolStats {
+        self.moe
+            .as_ref()
+            .map_or_else(PoolStats::default, |m| m.pool.stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batch_step(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        ws: &mut Qwen35BatchWorkspace,
+        tokens: &[i32],
+        slot_map: &[i32],
+        row_rope_pos: &[i32],
+        row_suffix_idx: &[i32],
+        row_suffix_len: &[i32],
+        prefix_len: usize,
+        max_suffix_len: usize,
+        compute_logits: bool,
+        all_greedy: bool,
+        fwd_opts: ForwardOpts,
+    ) -> Result<(), Box<dyn Error>> {
+        let b = tokens.len();
+        assert!(b > 0 && b <= ws.wave_b && b <= VERIFY_MAX_ROWS);
+        if max_suffix_len > ws.suffix_cap {
+            return Err(format!(
+                "batched suffix length {max_suffix_len} exceeds workspace capacity {}",
+                ws.suffix_cap
+            )
+            .into());
+        }
+        let d = self.cfg.hidden_size;
+        let c_dim = self.cfg.linear_qkv_dim();
+        let val_dim = self.cfg.linear_val_dim();
+        let nh_k = self.cfg.linear_num_key_heads;
+        let nh_v = self.cfg.linear_num_value_heads;
+        let nh_q = self.cfg.num_attention_heads;
+        let nh_kv = self.cfg.num_key_value_heads;
+        let eps = self.cfg.rms_norm_eps;
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+
+        // 1. Gather embeddings on host and upload x_f32[b, D] + packed metadata `[slot_map, rope_pos, sidx, slen]`
+        {
+            let emb_dst = &mut st.h_embed.as_f32_mut()[..b * d];
+            self.embed.gather_f32(tokens, emb_dst);
+        }
+        {
+            let meta = ws.h_meta.as_i32_mut();
+            let stride = MAX_SHARED_PREFIX_BATCH;
+            meta[..b].copy_from_slice(slot_map);
+            meta[stride..stride + b].copy_from_slice(row_rope_pos);
+            meta[2 * stride..2 * stride + b].copy_from_slice(row_suffix_idx);
+            meta[3 * stride..3 * stride + b].copy_from_slice(row_suffix_len);
+        }
+        unsafe {
+            self.compute_stream
+                .htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), b * d * 4)?;
+            self.compute_stream.htod_async(
+                ws.d_meta.ptr(),
+                ws.h_meta.as_ptr(),
+                4 * MAX_SHARED_PREFIX_BATCH * 4,
+            )?;
+        }
+        let d_slot_map = ws.d_meta.ptr();
+        let d_row_rope_pos = ws.d_meta.at(MAX_SHARED_PREFIX_BATCH * 4);
+        let d_row_suffix_idx = ws.d_meta.at(2 * MAX_SHARED_PREFIX_BATCH * 4);
+        let d_row_suffix_len = ws.d_meta.at(3 * MAX_SHARED_PREFIX_BATCH * 4);
+
+        // 2. All decoder layers (reusing shared read-only prefix KV + per-branch recurrent/suffix state)
+        for l in 0..self.layers.len() {
+            self.ops.rmsnorm(
+                &self.compute_stream,
+                st.x_f32.ptr(),
+                self.layers[l].input_layernorm.ptr(),
+                st.normed.ptr(),
+                b,
+                d,
+                eps,
+                true,
+            )?;
+
+            match &self.layers[l].attn {
+                LayerAttn::Linear(la) => {
+                    let li = la.lin_idx;
+                    let qkvz_stride = c_dim + val_dim;
+                    la.in_proj_qkvz.forward(
+                        &self.linear,
+                        &self.compute_stream,
+                        st.normed.ptr(),
+                        d,
+                        st.qkvz_raw.ptr(),
+                        qkvz_stride,
+                        b,
+                        false,
+                    )?;
+                    self.linear.linear_bf16(
+                        &self.compute_stream,
+                        st.normed.ptr(),
+                        d,
+                        la.in_proj_ab.ptr(),
+                        st.ab_f32.ptr(),
+                        2 * nh_v,
+                        b,
+                        2 * nh_v,
+                        d,
+                        true,
+                    )?;
+                    self.ops.conv1d_silu_batched(
+                        &self.compute_stream,
+                        st.qkvz_raw.ptr(),
+                        la.conv1d_w.ptr(),
+                        ws.conv_states[li].ptr(),
+                        st.qkv_conv.ptr(),
+                        d_slot_map,
+                        b,
+                        c_dim,
+                        qkvz_stride,
+                    )?;
+                    self.ops.gdn_step_batched(
+                        &self.compute_stream,
+                        st.qkv_conv.ptr(),
+                        st.ab_f32.ptr(),
+                        st.ab_f32.at(nh_v * 4),
+                        la.a_log.ptr(),
+                        la.dt_bias.ptr(),
+                        ws.gdn_states[li].ptr(),
+                        st.gdn_out_f32.ptr(),
+                        d_slot_map,
+                        b,
+                        nh_k,
+                        nh_v,
+                        2 * nh_v,
+                    )?;
+                    self.ops.rmsnorm_gated_strided(
+                        &self.compute_stream,
+                        st.gdn_out_f32.ptr(),
+                        st.qkvz_raw.at(c_dim * 2),
+                        la.norm_w.ptr(),
+                        st.attn_out_bf16.ptr(),
+                        b * nh_v,
+                        nh_v,
+                        qkvz_stride,
+                        eps,
+                    )?;
+                    la.out_proj.forward(
+                        &self.linear,
+                        &self.compute_stream,
+                        st.attn_out_bf16.ptr(),
+                        val_dim,
+                        st.sub_out_f32.ptr(),
+                        d,
+                        b,
+                        true,
+                    )?;
+                }
+                LayerAttn::Full(fa) => {
+                    let fi = fa.full_idx;
+                    let qg_dim = nh_q * 512;
+                    let kv_dim = nh_kv * 256;
+                    let qkv_stride = qg_dim + 2 * kv_dim;
+                    fa.qkv_proj.forward(
+                        &self.linear,
+                        &self.compute_stream,
+                        st.normed.ptr(),
+                        d,
+                        st.qkv_full_raw.ptr(),
+                        qkv_stride,
+                        b,
+                        false,
+                    )?;
+                    self.ops.qkv_prep_rope_kv_batched(
+                        &self.compute_stream,
+                        st.qkv_full_raw.ptr(),
+                        st.qkv_full_raw.at(qg_dim * 2),
+                        st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                        fa.q_norm_w.ptr(),
+                        fa.k_norm_w.ptr(),
+                        st.q_rot.ptr(),
+                        ws.suffix_k[fi].ptr(),
+                        ws.suffix_v[fi].ptr(),
+                        d_slot_map,
+                        d_row_rope_pos,
+                        d_row_suffix_idx,
+                        b,
+                        nh_q,
+                        nh_kv,
+                        self.cfg.rotary_dim,
+                        ws.suffix_cap,
+                        self.cfg.rope_theta,
+                        eps,
+                        qkv_stride,
+                        qkv_stride,
+                    )?;
+
+                    // Shared-prefix attention precision invariant:
+                    // `st.kv_caches[fi]` stays read-only at its post-prefill quantization boundary
+                    // (WHT-Q4 cold + BF16 sink/hot) while per-branch suffix tokens live in full BF16
+                    // inside `ws.suffix_k/v`. We intentionally avoid evicting prefix hot rows mid-batch
+                    // so shared prefix state is never mutated or duplicated per branch (yielding equal
+                    // or strictly higher BF16 precision than mid-decode WHT-Q4 eviction).
+                    let kv = &st.kv_caches[fi];
+                    let cold_len = kv.cold_len();
+                    let hot_start = kv.hot_start();
+                    let hot_len = prefix_len.saturating_sub(hot_start);
+                    let max_total = (st.part_slots / b).min(32);
+                    let n_suffix_splits = ((max_suffix_len + 127) / 128).clamp(1, 4).min(max_total.saturating_sub(2).max(1));
+                    let total_splits = if cold_len > 0 {
+                        let n_hot_splits = if hot_len > 0 {
+                            ((hot_len + 255) / 256).clamp(1, 8).min(max_total - n_suffix_splits - 1)
+                        } else {
+                            0
+                        };
+                        let n_cold_splits = (max_total - n_hot_splits - n_suffix_splits)
+                            .min(((cold_len + 255) / 256).max(1))
+                            .max(1);
+                        let tot = n_cold_splits + n_hot_splits + n_suffix_splits;
+                        kv.attend_cold_splitk(
+                            &self.tkv,
+                            &self.compute_stream,
+                            st.q_rot.ptr(),
+                            nh_q * 256,
+                            st.part_m.ptr(),
+                            st.part_l.ptr(),
+                            st.part_o.ptr(),
+                            b,
+                            nh_q,
+                            n_cold_splits,
+                            tot,
+                            scale,
+                        )?;
+                        if n_hot_splits > 0 {
+                            self.ops.gqa_split_part_shared_prefix(
+                                &self.compute_stream,
+                                st.q_rot.ptr(),
+                                kv.hot_k_ptr(),
+                                kv.hot_v_ptr(),
+                                st.part_m.ptr(),
+                                st.part_l.ptr(),
+                                st.part_o.ptr(),
+                                b,
+                                nh_q,
+                                nh_kv,
+                                n_hot_splits,
+                                hot_start,
+                                prefix_len,
+                                kv.hot_cap,
+                                scale,
+                                n_cold_splits,
+                                tot,
+                            )?;
+                        }
+                        self.ops.gqa_suffix_part_batched(
+                            &self.compute_stream,
+                            st.q_rot.ptr(),
+                            ws.suffix_k[fi].ptr(),
+                            ws.suffix_v[fi].ptr(),
+                            st.part_m.ptr(),
+                            st.part_l.ptr(),
+                            st.part_o.ptr(),
+                            d_slot_map,
+                            d_row_suffix_len,
+                            b,
+                            nh_q,
+                            nh_kv,
+                            ws.suffix_cap,
+                            n_suffix_splits,
+                            scale,
+                            n_cold_splits + n_hot_splits,
+                            tot,
+                        )?;
+                        tot
+                    } else {
+                        let q_groups = (nh_q + 7) / 8;
+                        let r_tiles = (b + 3) / 4;
+                        let n_hot_splits = if hot_len >= 128 {
+                            (82 / (r_tiles * q_groups).max(1))
+                                .clamp(1, (max_total - n_suffix_splits).max(1))
+                        } else if hot_len > 0 {
+                            1
+                        } else {
+                            0
+                        };
+                        let tot = n_hot_splits + n_suffix_splits;
+                        if n_hot_splits > 0 {
+                            self.ops.gqa_split_part_shared_prefix(
+                                &self.compute_stream,
+                                st.q_rot.ptr(),
+                                kv.hot_k_ptr(),
+                                kv.hot_v_ptr(),
+                                st.part_m.ptr(),
+                                st.part_l.ptr(),
+                                st.part_o.ptr(),
+                                b,
+                                nh_q,
+                                nh_kv,
+                                n_hot_splits,
+                                0,
+                                prefix_len,
+                                kv.hot_cap,
+                                scale,
+                                0,
+                                tot,
+                            )?;
+                        }
+                        self.ops.gqa_suffix_part_batched(
+                            &self.compute_stream,
+                            st.q_rot.ptr(),
+                            ws.suffix_k[fi].ptr(),
+                            ws.suffix_v[fi].ptr(),
+                            st.part_m.ptr(),
+                            st.part_l.ptr(),
+                            st.part_o.ptr(),
+                            d_slot_map,
+                            d_row_suffix_len,
+                            b,
+                            nh_q,
+                            nh_kv,
+                            ws.suffix_cap,
+                            n_suffix_splits,
+                            scale,
+                            n_hot_splits,
+                            tot,
+                        )?;
+                        tot
+                    };
+                    self.ops.gqa_split_reduce_gated_strided(
+                        &self.compute_stream,
+                        st.part_m.ptr(),
+                        st.part_l.ptr(),
+                        st.part_o.ptr(),
+                        st.qkv_full_raw.ptr(),
+                        st.attn_out_bf16.ptr(),
+                        b,
+                        nh_q,
+                        total_splits,
+                        qkv_stride,
+                    )?;
+                    fa.o_proj.forward(
+                        &self.linear,
+                        &self.compute_stream,
+                        st.attn_out_bf16.ptr(),
+                        nh_q * 256,
+                        st.sub_out_f32.ptr(),
+                        d,
+                        b,
+                        true,
+                    )?;
+                }
+            }
+
+            // Residual add + post-attention RMSNorm + Dense/MoE FFN
+            self.ops
+                .residual_add_f32(&self.compute_stream, st.x_f32.ptr(), st.sub_out_f32.ptr(), b * d)?;
+            self.ops.rmsnorm(
+                &self.compute_stream,
+                st.x_f32.ptr(),
+                self.layers[l].post_attention_layernorm.ptr(),
+                st.normed.ptr(),
+                b,
+                d,
+                eps,
+                true,
+            )?;
+            match &self.layers[l].ffn {
+                LayerFfn::Dense {
+                    gate_up_proj,
+                    down_proj,
+                } => {
+                    let inter = self.cfg.intermediate_size;
+                    gate_up_proj.forward(
+                        &self.linear,
+                        &self.compute_stream,
+                        st.normed.ptr(),
+                        d,
+                        st.sh_gu.ptr(),
+                        2 * inter,
+                        b,
+                        false,
+                    )?;
+                    self.linear.swiglu_split_bf16(
+                        &self.compute_stream,
+                        st.sh_gu.ptr(),
+                        st.sh_act.ptr(),
+                        b,
+                        inter,
+                        0.0,
+                    )?;
+                    down_proj.forward(
+                        &self.linear,
+                        &self.compute_stream,
+                        st.sh_act.ptr(),
+                        inter,
+                        st.sub_out_f32.ptr(),
+                        d,
+                        b,
+                        true,
+                    )?;
+                    self.ops.residual_add_f32(
+                        &self.compute_stream,
+                        st.x_f32.ptr(),
+                        st.sub_out_f32.ptr(),
+                        b * d,
+                    )?;
+                }
+                LayerFfn::Moe { .. } => {
+                    self.run_layer_moe_block(st, l, b, fwd_opts)?;
+                    let ms = st.moe.as_ref().expect("MoE state required");
+                    self.ops.moe_residual_add(
+                        &self.compute_stream,
+                        st.x_f32.ptr(),
+                        ms.routed_out_f32.ptr(),
+                        ms.sh_out_f32.ptr(),
+                        ms.sh_gate_logit.ptr(),
+                        b,
+                        d,
+                    )?;
+                }
+            }
+        }
+
+        // 3. Final norm + lm_head (skipped on pure prompt-suffix steps)
+        if compute_logits {
+            let vocab = self.cfg.vocab_size;
+            self.ops.rmsnorm(
+                &self.compute_stream,
+                st.x_f32.ptr(),
+                self.final_norm.ptr(),
+                st.normed.ptr(),
+                b,
+                d,
+                eps,
+                true,
+            )?;
+            self.lm_head.forward(
+                &self.linear,
+                &self.compute_stream,
+                st.normed.ptr(),
+                d,
+                st.d_logits.ptr(),
+                vocab,
+                b,
+                true,
+            )?;
+            if all_greedy {
+                self.ops.argmax_f32(
+                    &self.compute_stream,
+                    st.d_logits.ptr(),
+                    st.argmax_part_val.ptr(),
+                    st.argmax_part_idx.ptr(),
+                    st.d_argmax.ptr(),
+                    b,
+                    vocab,
+                )?;
+                unsafe {
+                    self.compute_stream
+                        .dtoh_async(st.h_argmax.as_mut_ptr(), st.d_argmax.ptr(), b * 4)?;
+                }
+            } else {
+                unsafe {
+                    self.compute_stream.dtoh_async(
+                        st.h_logits.as_mut_ptr(),
+                        st.d_logits.ptr(),
+                        b * vocab * 4,
+                    )?;
+                }
+            }
+        }
+        self.compute_stream.synchronize()?;
+        Ok(())
+    }
+
+    /// Native lockstep shared-prefix batched decode (`B=2..=8` per wave, 0 MiB retained idle VRAM).
+    ///
+    /// Prefills `req.shared_prefix_tokens` (+ optional `shared_vision_spans`) ONCE via `prefill_cached`,
+    /// forks ephemeral per-branch GDN/Conv1D states and private BF16 suffix KV caches, and leaves
+    /// `st` untouched at `pos == shared_prefix_tokens.len()` during native batched waves.
+    pub fn generate_batch_shared_prefix(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        req: &SharedPrefixBatchRequest<'_>,
+        on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool,
+    ) -> Result<SharedPrefixBatchResult, Box<dyn Error>> {
+        if req.seqs.is_empty() {
+            return Err("empty shared-prefix batch request".into());
+        }
+        if req.shared_prefix_tokens.is_empty() {
+            return Err("empty shared_prefix_tokens".into());
+        }
+        validate_vision_spans(
+            req.shared_prefix_tokens.len(),
+            self.cfg.hidden_size,
+            req.shared_vision_spans,
+        )?;
+        if req.seqs.len() == 1 {
+            let spec = req.seqs[0];
+            let owned_prompt: Vec<i32>;
+            let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                req.shared_prefix_tokens
+            } else {
+                owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                &owned_prompt
+            };
+            let pool_start = self.pool_stats_snapshot();
+            let res = self.generate_stream(
+                st,
+                prompt_slice,
+                req.shared_vision_spans,
+                spec.max_tokens,
+                req.max_drafts,
+                req.conf_threshold,
+                spec.temperature,
+                spec.top_p,
+                spec.seed,
+                req.fwd_opts,
+                &mut |tok| {
+                    on_event(BatchEvent::Token {
+                        seq_idx: 0,
+                        token: tok,
+                    })
+                },
+            )?;
+            let agg_cached = res
+                .prefix_cached_tokens
+                .min(req.shared_prefix_tokens.len());
+            let pf_toks = if spec.max_tokens == 0 {
+                0
+            } else {
+                res.prompt_tokens
+            };
+            let seq_res = BatchSeqResult {
+                executed_steps: res.decode_steps,
+                generated_tokens: res.generated_tokens,
+                finish_reason: res.finish_reason,
+                prompt_tokens: res.prompt_tokens,
+                prefix_cached_tokens: res.prefix_cached_tokens,
+                shared_prefill_tokens: 0,
+                shared_prefill_secs: 0.0,
+                shared_prefill_cached_tokens: None,
+                shared_prefill_pool_delta: PoolStats::default(),
+                wave_prefill_tokens: 0,
+                wave_prefill_secs: 0.0,
+                scalar_prefill_tokens: pf_toks,
+                scalar_prefill_secs: res.prefill_secs,
+                decode_secs: res.decode_secs,
+                spec_stats: res.spec_stats,
+                wave_id: 1,
+                pool_stats_start: pool_start,
+                pool_stats: self.pool_stats_snapshot(),
+                native_batched: false,
+            };
+            let _ = on_event(BatchEvent::BranchDone {
+                seq_idx: 0,
+                result: &seq_res,
+            });
+            return Ok(SharedPrefixBatchResult {
+                seqs: vec![seq_res],
+                shared_prefix_tokens: req.shared_prefix_tokens.len(),
+                prefill_tokens: pf_toks,
+                prefix_cached_tokens: agg_cached,
+                prefill_secs: res.prefill_secs,
+                decode_secs: res.decode_secs,
+                native_batched: false,
+                wave_count: usize::from(spec.max_tokens > 0),
+            });
+        }
+
+        let prefix_len = req.shared_prefix_tokens.len();
+        for (i, spec) in req.seqs.iter().enumerate() {
+            let full_len = prefix_len.saturating_add(spec.suffix_tokens.len());
+            if full_len >= st.max_ctx {
+                return Err(format!(
+                    "batch sequence {i} prompt length {full_len} >= max_ctx {}",
+                    st.max_ctx
+                )
+                .into());
+            }
+        }
+        if req.seqs.iter().all(|s| s.max_tokens == 0) {
+            let pool_now = self.pool_stats_snapshot();
+            let mut seqs = Vec::with_capacity(req.seqs.len());
+            for (idx, spec) in req.seqs.iter().enumerate() {
+                let seq_res = BatchSeqResult {
+                    generated_tokens: Vec::new(),
+                    finish_reason: "length",
+                    prompt_tokens: prefix_len + spec.suffix_tokens.len(),
+                    prefix_cached_tokens: 0,
+                    executed_steps: 0,
+                    shared_prefill_tokens: 0,
+                    shared_prefill_secs: 0.0,
+                    shared_prefill_cached_tokens: None,
+                    shared_prefill_pool_delta: PoolStats::default(),
+                    wave_prefill_tokens: 0,
+                    wave_prefill_secs: 0.0,
+                    scalar_prefill_tokens: 0,
+                    scalar_prefill_secs: 0.0,
+                    decode_secs: 0.0,
+                    spec_stats: SpecDecodeStats::default(),
+                    wave_id: 0,
+                    pool_stats_start: pool_now,
+                    pool_stats: pool_now,
+                    native_batched: false,
+                };
+                let _ = on_event(BatchEvent::BranchDone {
+                    seq_idx: idx,
+                    result: &seq_res,
+                });
+                seqs.push(seq_res);
+            }
+            return Ok(SharedPrefixBatchResult {
+                seqs,
+                shared_prefix_tokens: prefix_len,
+                prefill_tokens: 0,
+                prefix_cached_tokens: 0,
+                prefill_secs: 0.0,
+                decode_secs: 0.0,
+                native_batched: false,
+                wave_count: 0,
+            });
+        }
+
+        let c_dim = self.cfg.linear_qkv_dim();
+        let nh_v = self.cfg.linear_num_value_heads;
+        let nh_kv = self.cfg.num_key_value_heads;
+        let n_lin = st.conv_states.len();
+        let n_full = st.kv_caches.len();
+        let kv_row_bytes = nh_kv * 256 * 2;
+        let fixed_per_slot = n_lin * (3 * c_dim * 2 + nh_v * 128 * 128 * 4);
+        let kv_per_slot_tok = n_full * 2 * kv_row_bytes;
+
+        // Bound lockstep wave width by the tiered expert cache capacity so a wave's worst-case
+        // union of `wave_b * top_k` distinct experts can never exceed any VRAM/RAM cache partition.
+        let (vram_hc, ram_hc) = self.moe.as_ref().map_or((None, None), |mr| {
+            (
+                Some(mr.pool.vram_hot_cold_slots()),
+                Some(mr.pool.ram_hot_cold_slots()),
+            )
+        });
+        let max_cache_wave_b = qwen35_cache_wave_cap(
+            self.all_experts_in_vram,
+            self.cfg.num_experts_per_tok,
+            vram_hc,
+            ram_hc,
+        );
+
+        // Check before running shared prefill whether every branch needing a GPU wave fits in at
+        // least a 1-branch ephemeral workspace at its worst-case growth cap (and that expert cache
+        // capacity supports multi-branch waves). Checking before prefill avoids both wasted prefill
+        // work and self-cached `cached_tokens` inflation on cold prompts.
+        let (free_vram_pre, _) = self.ctx.mem_info()?;
+        let hard_floor_pre = free_vram_pre.saturating_sub(64 << 20);
+        let branch_needs_wave = |spec: &BatchSeqSpec<'_>| -> bool {
+            spec.max_tokens > 0
+                && !(spec.suffix_tokens.is_empty()
+                    && (spec.max_tokens <= 1 || prefix_len + 1 >= st.max_ctx))
+        };
+        let any_needs_wave = req.seqs.iter().any(branch_needs_wave);
+        let single_slot_fits_all = (!any_needs_wave || max_cache_wave_b >= 2)
+            && req.seqs.iter().all(|spec| {
+                if !branch_needs_wave(spec) {
+                    return true;
+                }
+                let init_gen = usize::from(spec.suffix_tokens.is_empty());
+                let need = branch_max_suffix_steps(
+                    prefix_len,
+                    spec.suffix_tokens.len(),
+                    spec.max_tokens,
+                    init_gen,
+                    st.max_ctx,
+                );
+                qwen35_wave_peak_vram_bytes(1, need, fixed_per_slot, kv_per_slot_tok)
+                    <= hard_floor_pre
+            });
+        if !single_slot_fits_all {
+            let mut results = Vec::with_capacity(req.seqs.len());
+            let mut executed_waves = 0usize;
+            for (idx, spec) in req.seqs.iter().enumerate() {
+                let owned_prompt: Vec<i32>;
+                let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                    req.shared_prefix_tokens
+                } else {
+                    owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                    &owned_prompt
+                };
+                let pool_start = self.pool_stats_snapshot();
+                let res = match self.generate_stream(
+                    st,
+                    prompt_slice,
+                    req.shared_vision_spans,
+                    spec.max_tokens,
+                    req.max_drafts,
+                    req.conf_threshold,
+                    spec.temperature,
+                    spec.top_p,
+                    spec.seed,
+                    req.fwd_opts,
+                    &mut |tok| {
+                        on_event(BatchEvent::Token {
+                            seq_idx: idx,
+                            token: tok,
+                        })
+                    },
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        st.invalidate_live();
+                        return Err(e);
+                    }
+                };
+                if spec.max_tokens > 0 {
+                    executed_waves += 1;
+                }
+                let seq_res = BatchSeqResult {
+                    executed_steps: res.decode_steps,
+                    generated_tokens: res.generated_tokens,
+                    finish_reason: res.finish_reason,
+                    prompt_tokens: res.prompt_tokens,
+                    prefix_cached_tokens: res.prefix_cached_tokens,
+                    shared_prefill_tokens: 0,
+                    shared_prefill_secs: 0.0,
+                    shared_prefill_cached_tokens: None,
+                    shared_prefill_pool_delta: PoolStats::default(),
+                    wave_prefill_tokens: 0,
+                    wave_prefill_secs: 0.0,
+                    scalar_prefill_tokens: if spec.max_tokens == 0 {
+                        0
+                    } else {
+                        res.prompt_tokens
+                    },
+                    scalar_prefill_secs: res.prefill_secs,
+                    decode_secs: res.decode_secs,
+                    spec_stats: res.spec_stats,
+                    wave_id: idx + 1,
+                    pool_stats_start: pool_start,
+                    pool_stats: self.pool_stats_snapshot(),
+                    native_batched: false,
+                };
+                let _ = on_event(BatchEvent::BranchDone {
+                    seq_idx: idx,
+                    result: &seq_res,
+                });
+                results.push(seq_res);
+            }
+            let agg = aggregate_batch_metrics(&results);
+            return Ok(SharedPrefixBatchResult {
+                seqs: results,
+                shared_prefix_tokens: prefix_len,
+                prefill_tokens: agg.prefill_tokens,
+                prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+                prefill_secs: agg.prefill_secs,
+                decode_secs: agg.decode_secs,
+                native_batched: agg.native_batched,
+                wave_count: executed_waves,
+            });
+        }
+
+        let prefill_pool_start = self.pool_stats_snapshot();
+        let t_pf = Instant::now();
+        let (first_logits, prefix_cached_tokens) =
+            self.prefill_cached(st, req.shared_prefix_tokens, req.shared_vision_spans)?;
+        let prefill_secs = t_pf.elapsed().as_secs_f64();
+        let shared_prefill_pool_delta =
+            pool_stats_delta(self.pool_stats_snapshot(), prefill_pool_start);
+        let mut rope_delta = st.rope_delta;
+
+        struct BranchState<'a> {
+            orig_idx: usize,
+            spec: BatchSeqSpec<'a>,
+            rng: u64,
+            generated: Vec<i32>,
+            finish_reason: &'static str,
+            suffix_consumed: usize,
+            pending_first_tok: Option<i32>,
+            next_input_tok: i32,
+            pos: usize,
+            suffix_written: usize,
+            executed_steps: usize,
+            done: bool,
+        }
+
+        let mut branches: Vec<BranchState<'_>> = req
+            .seqs
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, &spec)| {
+                let rng = if spec.seed == 0 {
+                    0x9E37_79B9_7F4A_7C15u64
+                } else {
+                    spec.seed
+                };
+                BranchState {
+                    orig_idx,
+                    spec,
+                    rng,
+                    generated: Vec::with_capacity(spec.max_tokens.min(4096)),
+                    finish_reason: "length",
+                    suffix_consumed: 0,
+                    pending_first_tok: None,
+                    next_input_tok: 0,
+                    pos: prefix_len,
+                    suffix_written: 0,
+                    executed_steps: 0,
+                    done: false,
+                }
+            })
+            .collect();
+        let mut finalized: Vec<Option<BatchSeqResult>> = vec![None; req.seqs.len()];
+
+        let finalize_branch = |br: &mut BranchState<'_>,
+                               wave_prefill_tokens: usize,
+                               wave_prefill_secs: f64,
+                               branch_decode_secs: f64,
+                               wave_id: usize,
+                               pool_stats_start: PoolStats,
+                               pool_stats: PoolStats,
+                               native_batched: bool,
+                               finalized: &mut [Option<BatchSeqResult>],
+                               on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool| {
+            let res = BatchSeqResult {
+                generated_tokens: std::mem::take(&mut br.generated),
+                finish_reason: br.finish_reason,
+                prompt_tokens: prefix_len + br.spec.suffix_tokens.len(),
+                prefix_cached_tokens,
+                executed_steps: br.executed_steps,
+                shared_prefill_tokens: prefix_len,
+                shared_prefill_secs: prefill_secs,
+                shared_prefill_cached_tokens: Some(prefix_cached_tokens),
+                shared_prefill_pool_delta,
+                wave_prefill_tokens,
+                wave_prefill_secs,
+                scalar_prefill_tokens: 0,
+                scalar_prefill_secs: 0.0,
+                decode_secs: branch_decode_secs,
+                spec_stats: SpecDecodeStats::default(),
+                wave_id,
+                pool_stats_start,
+                pool_stats,
+                native_batched,
+            };
+            let idx = br.orig_idx;
+            finalized[idx] = Some(res);
+            br.done = true;
+            let _ = on_event(BatchEvent::BranchDone {
+                seq_idx: idx,
+                result: finalized[idx].as_ref().unwrap(),
+            });
+        };
+
+        let pre_wave_stats = self.pool_stats_snapshot();
+        // Complete zero-wave branches (max_tokens==0, immediate EOS, or max_tokens==1 with empty suffix)
+        // right away; defer emitting the first token of multi-token empty-suffix branches until their
+        // wave workspace is admitted so a dynamic low-VRAM fallback can run cleanly with zero duplicates.
+        for br in &mut branches {
+            if br.spec.max_tokens == 0 {
+                br.finish_reason = "length";
+                finalize_branch(br, 0, 0.0, 0.0, 0, pre_wave_stats, pre_wave_stats, false, &mut finalized, on_event);
+                continue;
+            }
+            if br.spec.suffix_tokens.is_empty() {
+                let tok = sample_next_token(
+                    &first_logits,
+                    br.spec.temperature,
+                    br.spec.top_p,
+                    &mut br.rng,
+                );
+                if self.cfg.is_stop(tok) {
+                    br.finish_reason = "stop";
+                    finalize_branch(br, 0, 0.0, 0.0, 0, pre_wave_stats, pre_wave_stats, false, &mut finalized, on_event);
+                } else if br.spec.max_tokens <= 1 || br.pos + 1 >= st.max_ctx {
+                    br.generated.push(tok);
+                    let keep = on_event(BatchEvent::Token {
+                        seq_idx: br.orig_idx,
+                        token: tok,
+                    });
+                    br.finish_reason = if keep { "length" } else { "stop" };
+                    finalize_branch(br, 0, 0.0, 0.0, 0, pre_wave_stats, pre_wave_stats, false, &mut finalized, on_event);
+                } else {
+                    br.pending_first_tok = Some(tok);
+                }
+            }
+        }
+
+        let pending_indices: Vec<usize> = branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.done)
+            .map(|(i, _)| i)
+            .collect();
+
+        let biased_decode_routing = !self.all_experts_in_vram
+            && (req.fwd_opts.residency_bias > 0.0
+                || req.fwd_opts.dyn_topk_mass > 0.0
+                || req.fwd_opts.nvme_mass > 0.0
+                || req.fwd_opts.nvme_prune_prob > 0.0
+                || req.fwd_opts.zero_stall_mass > 0.0);
+
+        let mut wave_count = 0usize;
+        let mut next_metric_wave_id = 0usize;
+        let mut st_at_prefix = true;
+        if !pending_indices.is_empty() {
+            let mut cursor = 0usize;
+            while cursor < pending_indices.len() {
+                let rem = &pending_indices[cursor..];
+                let (free_vram, _) = self.ctx.mem_info()?;
+                let budget = free_vram.saturating_sub(256 << 20);
+                let hard_floor = free_vram.saturating_sub(64 << 20);
+                let max_ctx = st.max_ctx;
+                let calc_wave_max = |wb: usize| -> usize {
+                    rem[..wb]
+                        .iter()
+                        .map(|&bi| {
+                            let br = &branches[bi];
+                            let init_gen =
+                                br.generated.len() + usize::from(br.pending_first_tok.is_some());
+                            branch_max_suffix_steps(
+                                prefix_len,
+                                br.spec.suffix_tokens.len(),
+                                br.spec.max_tokens,
+                                init_gen,
+                                max_ctx,
+                            )
+                        })
+                        .max()
+                        .unwrap_or(1)
+                };
+                let mut wave_b = rem.len().min(max_cache_wave_b);
+                let peak_est = loop {
+                    let needed = calc_wave_max(wave_b);
+                    let est = qwen35_wave_peak_vram_bytes(
+                        wave_b,
+                        needed,
+                        fixed_per_slot,
+                        kv_per_slot_tok,
+                    );
+                    if wave_b == 1 || est <= budget {
+                        break est;
+                    }
+                    wave_b -= 1;
+                };
+
+                // Reserve the admitted wave's FULL suffix KV capacity upfront inside the OOM backoff
+                // loop (halving `wave_b` down to 1, then falling back to zero-extra-VRAM scalar
+                // generation) BEFORE any first token of this wave is emitted -> zero mid-stream
+                // reallocation/growth OOM is possible once a wave starts streaming!
+                let pre_restore_stats = self.pool_stats_snapshot();
+                let mut wave_restore_tokens = 0usize;
+                let mut wave_restore_secs = 0.0f64;
+                let alloc_outcome = if wave_b == 1 && peak_est > hard_floor {
+                    WaveAllocOutcome::FallbackScalar
+                } else {
+                    if !st_at_prefix {
+                        let t_restore = Instant::now();
+                        let _ = self.prefill_cached(
+                            st,
+                            req.shared_prefix_tokens,
+                            req.shared_vision_spans,
+                        )?;
+                        wave_restore_secs = t_restore.elapsed().as_secs_f64();
+                        wave_restore_tokens = prefix_len;
+                        rope_delta = st.rope_delta;
+                        st_at_prefix = true;
+                    }
+                    let ctx_ref = &self.ctx;
+                    let stream_ref = &self.compute_stream;
+                    let st_ref: &Qwen35MoeState = st;
+                    alloc_wave_with_oom_backoff(wave_b, |wb| {
+                        let full_cap = calc_wave_max(wb).max(1);
+                        let res = Qwen35BatchWorkspace::alloc(
+                            ctx_ref,
+                            stream_ref,
+                            st_ref,
+                            wb,
+                            full_cap,
+                            kv_row_bytes,
+                        );
+                        if res.is_err() {
+                            let _ = stream_ref.synchronize();
+                        }
+                        res
+                    })?
+                };
+
+                next_metric_wave_id += 1;
+                let this_wave_id = next_metric_wave_id;
+                let mut ws = match alloc_outcome {
+                    WaveAllocOutcome::Allocated { ws, wave_b: wb } => {
+                        wave_b = wb;
+                        ws
+                    }
+                    WaveAllocOutcome::FallbackScalar => {
+                        let bi = rem[0];
+                        let orig_idx = branches[bi].orig_idx;
+                        let spec = branches[bi].spec;
+                        let owned_prompt: Vec<i32>;
+                        let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                            req.shared_prefix_tokens
+                        } else {
+                            owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                            &owned_prompt
+                        };
+                        wave_count += 1;
+                        let res = match self.generate_stream(
+                            st,
+                            prompt_slice,
+                            req.shared_vision_spans,
+                            spec.max_tokens,
+                            req.max_drafts,
+                            req.conf_threshold,
+                            spec.temperature,
+                            spec.top_p,
+                            spec.seed,
+                            req.fwd_opts,
+                            &mut |tok| {
+                                on_event(BatchEvent::Token {
+                                    seq_idx: orig_idx,
+                                    token: tok,
+                                })
+                            },
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                st.invalidate_live();
+                                return Err(e);
+                            }
+                        };
+                        st_at_prefix = false;
+                        let seq_res = BatchSeqResult {
+                            executed_steps: res.decode_steps,
+                            generated_tokens: res.generated_tokens,
+                            finish_reason: res.finish_reason,
+                            prompt_tokens: res.prompt_tokens,
+                            prefix_cached_tokens,
+                            shared_prefill_tokens: prefix_len,
+                            shared_prefill_secs: prefill_secs,
+                            shared_prefill_cached_tokens: Some(prefix_cached_tokens),
+                            shared_prefill_pool_delta,
+                            wave_prefill_tokens: wave_restore_tokens,
+                            wave_prefill_secs: wave_restore_secs,
+                            scalar_prefill_tokens: if spec.max_tokens == 0 {
+                                0
+                            } else {
+                                res.prompt_tokens
+                            },
+                            scalar_prefill_secs: res.prefill_secs,
+                            decode_secs: res.decode_secs,
+                            spec_stats: res.spec_stats,
+                            wave_id: this_wave_id,
+                            pool_stats_start: pre_restore_stats,
+                            pool_stats: self.pool_stats_snapshot(),
+                            native_batched: false,
+                        };
+                        finalized[orig_idx] = Some(seq_res);
+                        branches[bi].done = true;
+                        let _ = on_event(BatchEvent::BranchDone {
+                            seq_idx: orig_idx,
+                            result: finalized[orig_idx].as_ref().unwrap(),
+                        });
+                        cursor += 1;
+                        continue;
+                    }
+                };
+
+                let wave_slice = &rem[..wave_b];
+                let post_restore_stats = self.pool_stats_snapshot();
+
+                // Emit deferred first tokens ONLY after `ws` is allocated!
+                let mut active: Vec<(i32, usize)> = Vec::with_capacity(wave_b);
+                for (slot, &bi) in wave_slice.iter().enumerate() {
+                    let br = &mut branches[bi];
+                    if let Some(tok) = br.pending_first_tok.take() {
+                        br.generated.push(tok);
+                        let keep = on_event(BatchEvent::Token {
+                            seq_idx: br.orig_idx,
+                            token: tok,
+                        });
+                        if !keep {
+                            br.finish_reason = "stop";
+                            finalize_branch(
+                                br,
+                                wave_restore_tokens,
+                                wave_restore_secs,
+                                0.0,
+                                this_wave_id,
+                                pre_restore_stats,
+                                post_restore_stats,
+                                false,
+                                &mut finalized,
+                                on_event,
+                            );
+                            continue;
+                        }
+                        br.next_input_tok = tok;
+                    }
+                    active.push((slot as i32, bi));
+                }
+
+                if !active.is_empty() {
+                    wave_count += 1;
+                }
+                let t_wave = Instant::now();
+
+                let mut step_toks = Vec::with_capacity(wave_b);
+                let mut step_slots = Vec::with_capacity(wave_b);
+                let mut step_rpos = Vec::with_capacity(wave_b);
+                let mut step_sidx = Vec::with_capacity(wave_b);
+                let mut step_slen = Vec::with_capacity(wave_b);
+                let mut needs_logits_mask = Vec::with_capacity(wave_b);
+                let mut suffix_sub: Vec<(i32, usize)> = Vec::with_capacity(wave_b);
+                let mut decode_sub: Vec<(i32, usize)> = Vec::with_capacity(wave_b);
+                let vocab = self.cfg.vocab_size;
+
+                let wave_res: Result<(), Box<dyn Error>> = (|| {
+                    while !active.is_empty() {
+                        // Use exact routing (`ForwardOpts::default()`) on divergent prompt-suffix
+                        // tokens to match scalar prefill, splitting mixed prompt/decode steps only
+                        // when biased tiered MoE routing is enabled.
+                        suffix_sub.clear();
+                        decode_sub.clear();
+                        for &item in &active {
+                            let br = &branches[item.1];
+                            if br.suffix_consumed < br.spec.suffix_tokens.len() {
+                                suffix_sub.push(item);
+                            } else {
+                                decode_sub.push(item);
+                            }
+                        }
+                        let sub_batches: [(&[(i32, usize)], ForwardOpts); 2] =
+                            if !suffix_sub.is_empty()
+                                && !decode_sub.is_empty()
+                                && biased_decode_routing
+                            {
+                                [
+                                    (&suffix_sub[..], ForwardOpts::default()),
+                                    (&decode_sub[..], req.fwd_opts),
+                                ]
+                            } else if !suffix_sub.is_empty() && decode_sub.is_empty() {
+                                [(&active[..], ForwardOpts::default()), (&[][..], req.fwd_opts)]
+                            } else {
+                                [(&active[..], req.fwd_opts), (&[][..], req.fwd_opts)]
+                            };
+
+                        let mut next_active = Vec::with_capacity(active.len());
+                        for &(sub_rows, step_fwd_opts) in &sub_batches {
+                            if sub_rows.is_empty() {
+                                continue;
+                            }
+                            step_toks.clear();
+                            step_slots.clear();
+                            step_rpos.clear();
+                            step_sidx.clear();
+                            step_slen.clear();
+                            needs_logits_mask.clear();
+
+                            let mut any_needs_logits = false;
+                            let mut all_greedy = true;
+                            let mut sub_max_next_len = 1usize;
+                            for &(slot, bi) in sub_rows {
+                                let br = &branches[bi];
+                                let (in_tok, needs_l) =
+                                    if br.suffix_consumed < br.spec.suffix_tokens.len() {
+                                        (
+                                            br.spec.suffix_tokens[br.suffix_consumed],
+                                            br.suffix_consumed + 1 == br.spec.suffix_tokens.len(),
+                                        )
+                                    } else {
+                                        (br.next_input_tok, true)
+                                    };
+                                if needs_l {
+                                    any_needs_logits = true;
+                                    if br.spec.temperature > 1e-5 {
+                                        all_greedy = false;
+                                    }
+                                }
+                                let next_len = br.suffix_written + 1;
+                                sub_max_next_len = sub_max_next_len.max(next_len);
+                                step_toks.push(in_tok);
+                                step_slots.push(slot);
+                                step_rpos.push((br.pos as i32) + rope_delta);
+                                step_sidx.push(br.suffix_written as i32);
+                                step_slen.push(next_len as i32);
+                                needs_logits_mask.push(needs_l);
+                            }
+
+                            self.forward_batch_step(
+                                st,
+                                &mut ws,
+                                &step_toks,
+                                &step_slots,
+                                &step_rpos,
+                                &step_sidx,
+                                &step_slen,
+                                prefix_len,
+                                sub_max_next_len,
+                                any_needs_logits,
+                                all_greedy,
+                                step_fwd_opts,
+                            )?;
+                            let step_pool_stats = self.pool_stats_snapshot();
+
+                            for (row_i, &(slot, bi)) in sub_rows.iter().enumerate() {
+                                let br = &mut branches[bi];
+                                br.pos += 1;
+                                br.suffix_written += 1;
+                                br.executed_steps += 1;
+                                if br.suffix_consumed < br.spec.suffix_tokens.len() {
+                                    br.suffix_consumed += 1;
+                                }
+                                if !needs_logits_mask[row_i] {
+                                    next_active.push((slot, bi));
+                                    continue;
+                                }
+                                let tok = if all_greedy {
+                                    st.h_argmax.as_i32_mut()[row_i]
+                                } else {
+                                    let logits = &st.h_logits.as_f32_mut()
+                                        [row_i * vocab..(row_i + 1) * vocab];
+                                    sample_next_token(
+                                        logits,
+                                        br.spec.temperature,
+                                        br.spec.top_p,
+                                        &mut br.rng,
+                                    )
+                                };
+                                if self.cfg.is_stop(tok) {
+                                    br.finish_reason = "stop";
+                                    finalize_branch(
+                                        br,
+                                        wave_restore_tokens,
+                                        wave_restore_secs,
+                                        t_wave.elapsed().as_secs_f64(),
+                                        this_wave_id,
+                                        pre_restore_stats,
+                                        step_pool_stats,
+                                        true,
+                                        &mut finalized,
+                                        on_event,
+                                    );
+                                } else {
+                                    br.generated.push(tok);
+                                    let keep = on_event(BatchEvent::Token {
+                                        seq_idx: br.orig_idx,
+                                        token: tok,
+                                    });
+                                    if !keep {
+                                        br.finish_reason = "stop";
+                                        finalize_branch(
+                                            br,
+                                            wave_restore_tokens,
+                                            wave_restore_secs,
+                                            t_wave.elapsed().as_secs_f64(),
+                                            this_wave_id,
+                                            pre_restore_stats,
+                                            step_pool_stats,
+                                            true,
+                                            &mut finalized,
+                                            on_event,
+                                        );
+                                    } else if br.generated.len() >= br.spec.max_tokens
+                                        || br.pos + 1 >= st.max_ctx
+                                    {
+                                        br.finish_reason = "length";
+                                        finalize_branch(
+                                            br,
+                                            wave_restore_tokens,
+                                            wave_restore_secs,
+                                            t_wave.elapsed().as_secs_f64(),
+                                            this_wave_id,
+                                            pre_restore_stats,
+                                            step_pool_stats,
+                                            true,
+                                            &mut finalized,
+                                            on_event,
+                                        );
+                                    } else {
+                                        br.next_input_tok = tok;
+                                        next_active.push((slot, bi));
+                                    }
+                                }
+                            }
+                        }
+                        active = next_active;
+                    }
+                    Ok(())
+                })();
+
+                // Always drain GPU stream before releasing ephemeral workspace buffers!
+                let _ = self.compute_stream.synchronize();
+                drop(ws);
+                wave_res?;
+                cursor += wave_b;
+            }
+        }
+        let seqs: Vec<BatchSeqResult> = finalized
+            .into_iter()
+            .map(|opt| opt.expect("every batch branch must be finalized"))
+            .collect();
+        let agg = aggregate_batch_metrics(&seqs);
+        Ok(SharedPrefixBatchResult {
+            seqs,
+            shared_prefix_tokens: prefix_len,
+            prefill_tokens: agg.prefill_tokens,
+            prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+            prefill_secs: agg.prefill_secs,
+            decode_secs: agg.decode_secs,
+            native_batched: agg.native_batched,
+            wave_count,
+        })
+    }
+}
+
+fn min_split_cache_partition_cap(hot_slots: usize, cold_slots: usize) -> usize {
+    if cold_slots > 0 {
+        hot_slots.min(cold_slots)
+    } else {
+        hot_slots
+    }
+}
+
+/// Maximum lockstep batch wave width whose worst-case distinct expert union (`wave_b * top_k`)
+/// fits inside every active VRAM and RAM expert cache partition.
+fn qwen35_cache_wave_cap(
+    all_experts_in_vram: bool,
+    top_k: usize,
+    vram_hot_cold: Option<(usize, usize)>,
+    ram_hot_cold: Option<(usize, usize)>,
+) -> usize {
+    if all_experts_in_vram || top_k == 0 {
+        return MAX_SHARED_PREFIX_BATCH;
+    }
+    let Some((vh, vc)) = vram_hot_cold else {
+        return MAX_SHARED_PREFIX_BATCH;
+    };
+    let mut cap = min_split_cache_partition_cap(vh, vc);
+    if let Some((rh, rc)) = ram_hot_cold {
+        cap = cap.min(min_split_cache_partition_cap(rh, rc));
+    }
+    (cap / top_k).clamp(1, MAX_SHARED_PREFIX_BATCH)
+}
+
+fn qwen35_wave_peak_vram_bytes(
+    wave_b: usize,
+    wave_max_needed: usize,
+    fixed_per_slot: usize,
+    kv_per_slot_tok: usize,
+) -> usize {
+    let per_slot = fixed_per_slot.saturating_add(wave_max_needed.saturating_mul(kv_per_slot_tok));
+    wave_b.saturating_mul(per_slot).saturating_add(16 << 20)
+}
+
+/// Ephemeral GPU workspace allocated only for the duration of one shared-prefix batch wave (0 MiB idle).
+struct Qwen35BatchWorkspace {
+    wave_b: usize,
+    suffix_cap: usize,
+    conv_states: Vec<DeviceBuf>, // per linear layer: [wave_b, 3, C] BF16
+    gdn_states: Vec<DeviceBuf>,  // per linear layer: [wave_b, nh_v, 128, 128] FP32
+    suffix_k: Vec<DeviceBuf>,    // per full layer: [wave_b, suffix_cap, nh_kv, 256] BF16
+    suffix_v: Vec<DeviceBuf>,    // per full layer: [wave_b, suffix_cap, nh_kv, 256] BF16
+    d_meta: DeviceBuf,           // [4, MAX_SHARED_PREFIX_BATCH] i32
+    h_meta: PinnedHostBuf,       // [4, MAX_SHARED_PREFIX_BATCH] i32
+}
+
+impl Qwen35BatchWorkspace {
+    fn alloc(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        st: &Qwen35MoeState,
+        wave_b: usize,
+        suffix_cap: usize,
+        kv_row_bytes: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut conv_states = Vec::with_capacity(st.conv_states.len());
+        let mut gdn_states = Vec::with_capacity(st.gdn_states.len());
+        for (cs, gs) in st.conv_states.iter().zip(st.gdn_states.iter()) {
+            let cs_bytes = cs.len();
+            let gs_bytes = gs.len();
+            let b_cs = ctx.alloc_device(wave_b * cs_bytes)?;
+            let b_gs = ctx.alloc_device(wave_b * gs_bytes)?;
+            for s in 0..wave_b {
+                stream.dtod_async(b_cs.at(s * cs_bytes), cs.ptr(), cs_bytes)?;
+                stream.dtod_async(b_gs.at(s * gs_bytes), gs.ptr(), gs_bytes)?;
+            }
+            conv_states.push(b_cs);
+            gdn_states.push(b_gs);
+        }
+        let mut suffix_k = Vec::with_capacity(st.kv_caches.len());
+        let mut suffix_v = Vec::with_capacity(st.kv_caches.len());
+        let kv_layer_bytes = wave_b * suffix_cap * kv_row_bytes;
+        for _ in 0..st.kv_caches.len() {
+            suffix_k.push(ctx.alloc_device(kv_layer_bytes.max(4))?);
+            suffix_v.push(ctx.alloc_device(kv_layer_bytes.max(4))?);
+        }
+        let meta_bytes = 4 * MAX_SHARED_PREFIX_BATCH * 4;
+        let d_meta = ctx.alloc_device(meta_bytes)?;
+        let h_meta = ctx.alloc_pinned(meta_bytes)?;
+        stream.synchronize()?;
+        Ok(Self {
+            wave_b,
+            suffix_cap,
+            conv_states,
+            gdn_states,
+            suffix_k,
+            suffix_v,
+            d_meta,
+            h_meta,
         })
     }
 }
@@ -5330,6 +6885,15 @@ impl InferenceEngine for Qwen35MoeEngine {
             on_token,
         )
     }
+
+    fn generate_batch_shared_prefix(
+        &mut self,
+        req: &SharedPrefixBatchRequest<'_>,
+        on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool,
+    ) -> Result<SharedPrefixBatchResult, Box<dyn Error>> {
+        self.model
+            .generate_batch_shared_prefix(&mut self.state, req, on_event)
+    }
 }
 
 fn splice_vision_embeds_f32(
@@ -5374,4 +6938,100 @@ fn splice_vision_embeds_f32(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen35_state_invalidate_live_clears_all_live_metadata() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().expect("create stream");
+        let cfg = Qwen35MoeConfig {
+            is_dense: true,
+            num_hidden_layers: 2,
+            hidden_size: 256,
+            intermediate_size: 256,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            moe_intermediate_size: 0,
+            shared_expert_intermediate_size: 0,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 256,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            rms_norm_eps: 1e-6,
+            vocab_size: 64,
+            rope_theta: 10_000_000.0,
+            rotary_dim: 64,
+            mrope_section: [11, 11, 10],
+            layer_types: vec![LayerKind::LinearAttention, LayerKind::FullAttention],
+            stop_token_ids: vec![248_044],
+            prefix: "model.".to_owned(),
+            codebook: Codebook::Mul1,
+        };
+        let mut st = Qwen35MoeState::alloc(
+            &ctx,
+            &stream,
+            &cfg,
+            32,
+            16,
+            0,
+            0,
+            0,
+            TieredKvConfig::bf16(),
+            2,
+        )
+        .expect("alloc tiny state");
+        stream.synchronize().expect("sync alloc");
+
+        st.pos = 12;
+        st.live_tokens = vec![1, 2, 3, 4];
+        st.live_vision = vec![VisionSpanKey {
+            token_start: 1,
+            token_len: 2,
+            content_sha256: [7u8; 32],
+        }];
+        st.rope_delta = -3;
+        st.live_logits_tokens = vec![1, 2, 3, 4];
+        st.live_logits = Some(vec![0.5; 64]);
+        st.drafter_ctx_log = vec![1u16; 256];
+
+        st.invalidate_live();
+
+        assert_eq!(st.pos, 0);
+        assert!(st.live_tokens.is_empty());
+        assert!(st.live_vision.is_empty());
+        assert_eq!(st.rope_delta, 0);
+        assert!(st.live_logits_tokens.is_empty());
+        assert!(st.live_logits.is_none());
+        assert!(st.drafter_ctx_log.is_empty());
+    }
+
+    #[test]
+    fn qwen35_cache_wave_cap_bounds_uniform_and_split_expert_caches() {
+        // 16 uniform VRAM slots with top_k=8 -> max 2 branches per wave (2*8 <= 16; 3 branches split 2+1).
+        assert_eq!(qwen35_cache_wave_cap(false, 8, Some((16, 0)), Some((64, 0))), 2);
+        // Tight RAM partition also bounds wave width.
+        assert_eq!(qwen35_cache_wave_cap(false, 8, Some((64, 0)), Some((16, 0))), 2);
+        // Mixed-bitwidth split pool bounded by smaller hot/cold partition.
+        assert_eq!(qwen35_cache_wave_cap(false, 8, Some((32, 24)), Some((64, 64))), 3);
+        assert_eq!(qwen35_cache_wave_cap(false, 8, Some((20, 12)), Some((64, 64))), 1);
+        // Resident MoE or dense models use full MAX_SHARED_PREFIX_BATCH.
+        assert_eq!(
+            qwen35_cache_wave_cap(true, 8, Some((16, 0)), Some((16, 0))),
+            MAX_SHARED_PREFIX_BATCH
+        );
+        assert_eq!(
+            qwen35_cache_wave_cap(false, 0, None, None),
+            MAX_SHARED_PREFIX_BATCH
+        );
+    }
 }

@@ -90,6 +90,9 @@ pub fn validate_vision_spans(
 ) -> Result<(), String> {
     let mut prev_end = 0usize;
     for (idx, sp) in spans.iter().enumerate() {
+        if sp.token_len == 0 {
+            return Err(format!("vision span {idx} has zero token_len"));
+        }
         let end = sp
             .token_start
             .checked_add(sp.token_len)
@@ -693,6 +696,16 @@ mod tests {
             },
         ];
         assert!(validate_vision_spans(12, 8, &valid).is_ok());
+
+        // Zero-length span must be rejected (cannot advance M-RoPE positions for zero image tokens)
+        let zero_len = vec![VisionEmbedSpan {
+            token_start: 1,
+            token_len: 0,
+            grid_thw: [1, 4, 4],
+            embeds_bf16: &[],
+            content_sha256: [1u8; 32],
+        }];
+        assert!(validate_vision_spans(12, 8, &zero_len).is_err());
 
         // Short embeds_bf16 slice must be rejected before any CUDA copy
         let short = vec![VisionEmbedSpan {

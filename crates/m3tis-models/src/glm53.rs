@@ -1545,6 +1545,7 @@ pub struct GenerateResult {
     pub prompt_tokens: usize,
     pub prefix_cached_tokens: usize,
     pub generated_tokens: Vec<i32>,
+    pub decode_steps: usize,
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub spec_stats: SpecDecodeStats,
@@ -1962,6 +1963,14 @@ impl Glm53Model {
         if prompt_tokens.is_empty() {
             return Err("empty prompt tokens".into());
         }
+        if prompt_tokens.len() > st.max_ctx {
+            return Err(format!(
+                "prompt length {} > max_ctx {}",
+                prompt_tokens.len(),
+                st.max_ctx
+            )
+            .into());
+        }
         if max_tokens == 0 {
             return Ok(GenerateResult {
                 prompt_tokens: prompt_tokens.len(),
@@ -1986,6 +1995,7 @@ impl Glm53Model {
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
                 generated_tokens: generated,
+                decode_steps: 0,
                 prefill_secs,
                 decode_secs: t_dec.elapsed().as_secs_f64(),
                 spec_stats,
@@ -1998,6 +2008,7 @@ impl Glm53Model {
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
                 generated_tokens: generated,
+                decode_steps: 0,
                 prefill_secs,
                 decode_secs: t_dec.elapsed().as_secs_f64(),
                 spec_stats,
@@ -2010,6 +2021,7 @@ impl Glm53Model {
         let d = self.cfg.hidden;
         let vocab = self.cfg.vocab;
         let mut anchor = first_tok;
+        let mut decode_steps = 0usize;
 
         if use_dflash {
             let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
@@ -2019,6 +2031,7 @@ impl Glm53Model {
                     // Ultra-fast serial step (keeps DFlash2 target KV rings 100% synchronized!)
                     let ts0 = Instant::now();
                     let next_tok = self.forward_greedy_id(st, anchor, opts)?;
+                    decode_steps += 1;
                     ctrl.record_serial(ts0.elapsed().as_secs_f64(), is_probe);
                     committed_tokens.push(anchor);
                     if self.cfg.eos_tokens.contains(&next_tok) {
@@ -2153,6 +2166,7 @@ impl Glm53Model {
                 }
                 committed_tokens.push(anchor);
                 committed_tokens.extend_from_slice(&accepted_toks);
+                decode_steps += keep;
                 spec_stats.commit_secs += tc0.elapsed().as_secs_f64();
                 ctrl.record_round(keep, tr_start.elapsed().as_secs_f64(), is_probe);
 
@@ -2321,6 +2335,7 @@ impl Glm53Model {
                 let tc0 = Instant::now();
                 self.commit_verify(st, rows, keep)?;
                 committed_tokens.extend_from_slice(&verify_toks[..keep]);
+                decode_steps += keep;
                 spec_stats.commit_secs += tc0.elapsed().as_secs_f64();
 
                 if stop_now || generated.len() >= max_tokens {
@@ -2338,6 +2353,7 @@ impl Glm53Model {
                     let logits = self.forward(st, &[anchor], opts)?;
                     sample_logits(&logits, temperature, top_p, &mut seed)
                 };
+                decode_steps += 1;
                 committed_tokens.push(anchor);
                 if self.cfg.eos_tokens.contains(&next_tok) {
                     finish_reason = "stop";
@@ -2367,6 +2383,7 @@ impl Glm53Model {
             prompt_tokens: prompt_tokens.len(),
             prefix_cached_tokens,
             generated_tokens: generated,
+            decode_steps,
             prefill_secs,
             decode_secs,
             spec_stats,

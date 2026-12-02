@@ -1017,4 +1017,445 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_argmax_reduce_f32(
     }
 }
 
+// ============================================================================
+// 10. Shared-Prefix Batched Decode Kernels (`batch = 1..8`, indirect `slot_map`)
+// ============================================================================
+
+// 10a. Batched Q/R L2-clip + optional logarithmic position scaling using per-row `row_pos[r]`.
+// Launch: grid(batch, nh_q, 1), block(32, 1, 1)
+__global__ void __launch_bounds__(32) m3tis_inkling2_q_r_clip_logscale_batched(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ r,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ r_scale,
+    const int32_t* __restrict__ row_pos,
+    int32_t batch,
+    int32_t nh_q,
+    int32_t head_dim,
+    int32_t d_rel,
+    float qk_clip,
+    float rel_clip,
+    int32_t apply_log_scale,
+    float log_n_floor,
+    float log_alpha
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    if (t >= batch || h >= nh_q) return;
+    const int lane = threadIdx.x;
+
+    float tau = 1.0f;
+    if (apply_log_scale) {
+        const float ratio = fmaxf((float)(row_pos[t] + 1) / log_n_floor, 1.0f);
+        tau = 1.0f + log_alpha * logf(ratio);
+    }
+
+    __nv_bfloat16* qh = q + ((size_t)t * (size_t)nh_q + (size_t)h) * (size_t)head_dim;
+    const __nv_bfloat16* qsh = q_scale + (size_t)h * (size_t)head_dim;
+    float qv[4];
+    float q_sq = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) {
+            const float v = __bfloat162float(qh[d]) * __bfloat162float(qsh[d]);
+            qv[i] = v;
+            q_sq = fmaf(v, v, q_sq);
+        } else {
+            qv[i] = 0.0f;
+        }
+    }
+    const float q_norm = sqrtf(warp_sum_f32(q_sq));
+    const float q_clip_f = fminf(1.0f, qk_clip / (q_norm + 1e-6f));
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) {
+            float clipped = __bfloat162float(__float2bfloat16_rn(qv[i] * q_clip_f));
+            qh[d] = __float2bfloat16_rn(clipped * tau);
+        }
+    }
+
+    __nv_bfloat16* rh = r + ((size_t)t * (size_t)nh_q + (size_t)h) * (size_t)d_rel;
+    const __nv_bfloat16* rsh = r_scale + (size_t)h * (size_t)d_rel;
+    float rv = 0.0f;
+    if (lane < d_rel) {
+        rv = __bfloat162float(rh[lane]) * __bfloat162float(rsh[lane]);
+    }
+    const float r_norm = sqrtf(warp_sum_f32(rv * rv));
+    const float r_clip_f = fminf(1.0f, rel_clip / (r_norm + 1e-6f));
+    if (lane < d_rel) {
+        float clipped = __bfloat162float(__float2bfloat16_rn(rv * r_clip_f));
+        rh[lane] = __float2bfloat16_rn(clipped * tau);
+    }
+}
+
+// 10b. Batched 1-token Static Causal Depthwise ShortConv across `batch` independent slots.
+// conv_states: [max_slots, 3, C] BF16; slot_map: [batch] i32.
+// Launch: grid((C + 255) / 256, batch, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_inkling2_sconv_static_batched(
+    const __nv_bfloat16* __restrict__ x,          // [batch, C]
+    const __nv_bfloat16* __restrict__ weight,     // [C, 4]
+    __nv_bfloat16* __restrict__ conv_states,      // [max_slots, 3, C]
+    __nv_bfloat16* __restrict__ out,              // [batch, C]
+    const int32_t* __restrict__ slot_map,         // [batch]
+    int32_t batch,
+    int32_t C
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (c >= C || r >= batch) return;
+    const int slot = slot_map[r];
+    __nv_bfloat16* cs = conv_states + (size_t)slot * 3 * (size_t)C;
+
+    const float w0 = __bfloat162float(weight[(size_t)c * 4 + 0]);
+    const float w1 = __bfloat162float(weight[(size_t)c * 4 + 1]);
+    const float w2 = __bfloat162float(weight[(size_t)c * 4 + 2]);
+    const float w3 = __bfloat162float(weight[(size_t)c * 4 + 3]);
+    const float scale = 0.4472135954999579f; // 1 / sqrt(5)
+
+    const __nv_bfloat16 b0 = cs[0 * (size_t)C + (size_t)c];
+    const __nv_bfloat16 b1 = cs[1 * (size_t)C + (size_t)c];
+    const __nv_bfloat16 b2 = cs[2 * (size_t)C + (size_t)c];
+    const __nv_bfloat16 cur_b = x[(size_t)r * (size_t)C + (size_t)c];
+    const float cur = __bfloat162float(cur_b);
+
+    const float y = fmaf(
+        w0, __bfloat162float(b0),
+        fmaf(w1, __bfloat162float(b1), fmaf(w2, __bfloat162float(b2), fmaf(w3, cur, cur)))
+    );
+    out[(size_t)r * (size_t)C + (size_t)c] = __float2bfloat16_rn(y * scale);
+    cs[0 * (size_t)C + (size_t)c] = b1;
+    cs[1 * (size_t)C + (size_t)c] = b2;
+    cs[2 * (size_t)C + (size_t)c] = cur_b;
+}
+
+// 10c. Batched 1-token Dynamic Causal Depthwise ShortConv across `batch` independent slots.
+// Launch: grid((C + 255) / 256, batch, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_inkling2_sconv_dynamic_batched(
+    const __nv_bfloat16* __restrict__ x,          // [batch, C]
+    const __nv_bfloat16* __restrict__ static_w,   // [4, C]
+    const __nv_bfloat16* __restrict__ dyn_w,      // [batch, nh_kv, 4]
+    __nv_bfloat16* __restrict__ conv_states,      // [max_slots, 3, C]
+    __nv_bfloat16* __restrict__ out,              // [batch, C]
+    const int32_t* __restrict__ slot_map,         // [batch]
+    int32_t batch,
+    int32_t C,
+    int32_t nh_kv,
+    int32_t head_dim
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (c >= C || r >= batch) return;
+    const int h = c / head_dim;
+    const int slot = slot_map[r];
+    __nv_bfloat16* cs = conv_states + (size_t)slot * 3 * (size_t)C;
+
+    const float sw0 = __bfloat162float(static_w[0 * (size_t)C + (size_t)c]);
+    const float sw1 = __bfloat162float(static_w[1 * (size_t)C + (size_t)c]);
+    const float sw2 = __bfloat162float(static_w[2 * (size_t)C + (size_t)c]);
+    const float sw3 = __bfloat162float(static_w[3 * (size_t)C + (size_t)c]);
+    const float scale = 1.0f / 3.0f;
+
+    const __nv_bfloat16 b0 = cs[0 * (size_t)C + (size_t)c];
+    const __nv_bfloat16 b1 = cs[1 * (size_t)C + (size_t)c];
+    const __nv_bfloat16 b2 = cs[2 * (size_t)C + (size_t)c];
+    const __nv_bfloat16 cur_b = x[(size_t)r * (size_t)C + (size_t)c];
+    const float cur = __bfloat162float(cur_b);
+
+    const __nv_bfloat16* dw = dyn_w + ((size_t)r * (size_t)nh_kv + (size_t)h) * 4;
+    const float w0 = sw0 + __bfloat162float(dw[0]);
+    const float w1 = sw1 + __bfloat162float(dw[1]);
+    const float w2 = sw2 + __bfloat162float(dw[2]);
+    const float w3 = sw3 + __bfloat162float(dw[3]);
+
+    const float y = fmaf(
+        w0, cur,
+        fmaf(w1, __bfloat162float(b2), fmaf(w2, __bfloat162float(b1), fmaf(w3, __bfloat162float(b0), cur)))
+    );
+    out[(size_t)r * (size_t)C + (size_t)c] = __float2bfloat16_rn(y * scale);
+    cs[0 * (size_t)C + (size_t)c] = b1;
+    cs[1 * (size_t)C + (size_t)c] = b2;
+    cs[2 * (size_t)C + (size_t)c] = cur_b;
+}
+
+// 10d. Batched K L2-Clip + V Unweighted RMSNorm + Per-Branch Suffix KV Store.
+// branch_k, branch_v: [max_slots, suffix_cap, nh_kv, head_dim] BF16.
+// Launch: grid(batch, nh_kv, 1), block(32, 1, 1)
+__global__ void __launch_bounds__(32) m3tis_inkling2_kv_norm_store_batched(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ branch_k,
+    __nv_bfloat16* __restrict__ branch_v,
+    const int32_t* __restrict__ slot_map,
+    const int32_t* __restrict__ row_suffix_idx,
+    int32_t batch,
+    int32_t nh_kv,
+    int32_t head_dim,
+    int32_t suffix_cap,
+    float qk_clip,
+    float eps
+) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    if (r >= batch || h >= nh_kv) return;
+    const int lane = threadIdx.x;
+
+    const size_t src_off = ((size_t)r * (size_t)nh_kv + (size_t)h) * (size_t)head_dim;
+    const int b_slot = slot_map[r];
+    const int s_slot = row_suffix_idx[r] % suffix_cap;
+    const size_t dst_off = (((size_t)b_slot * (size_t)suffix_cap + (size_t)s_slot) * (size_t)nh_kv + (size_t)h) * (size_t)head_dim;
+
+    float kv[4], vv[4];
+    float k_sq = 0.0f, v_sq = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) {
+            kv[i] = __bfloat162float(k_in[src_off + d]);
+            vv[i] = __bfloat162float(v_in[src_off + d]);
+            k_sq = fmaf(kv[i], kv[i], k_sq);
+            v_sq = fmaf(vv[i], vv[i], v_sq);
+        } else {
+            kv[i] = 0.0f;
+            vv[i] = 0.0f;
+        }
+    }
+    const float k_norm = sqrtf(warp_sum_f32(k_sq));
+    const float k_f = fminf(1.0f, qk_clip / (k_norm + 1e-6f));
+    const float v_f = rsqrtf(warp_sum_f32(v_sq) / (float)head_dim + eps);
+
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) {
+            branch_k[dst_off + d] = __float2bfloat16_rn(kv[i] * k_f);
+            branch_v[dst_off + d] = __float2bfloat16_rn(vv[i] * v_f);
+        }
+    }
+}
+
+// 10e. Split-K Shared-Prefix Relative-Biased Attention over read-only BF16 prefix KV `[kv_start..prefix_len)`.
+// Works uniformly for BOTH global layers (`window_size == 0`) AND local SWA layers (`window_size == 1024`).
+// Launch: grid(n_splits, nh_q, batch), block(32, 1, 1)
+__global__ void __launch_bounds__(32) m3tis_inkling2_attn_splitk_shared_prefix(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ r_in,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ rel_proj_T,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    const int32_t* __restrict__ row_pos,
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t prefix_len,
+    int32_t kv_cap,
+    int32_t window_size,
+    int32_t rel_extent,
+    int32_t n_splits,
+    float scale,
+    int32_t kv_start_override,
+    int32_t split_offset,
+    int32_t total_splits
+) {
+    const int sp = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = blockIdx.z;
+    if (t >= batch || h >= nh_q || sp >= n_splits) return;
+    const int lane = threadIdx.x;
+    const int h_kv = h / (nh_q / nh_kv);
+    const int q_pos = row_pos[t];
+
+    const int kv_start = max(kv_start_override, (window_size > 0) ? max(0, q_pos - window_size + 1) : 0);
+    const int kv_end = min(prefix_len, q_pos + 1);
+    const int kv_len = kv_end - kv_start;
+    const int chunk = (kv_len > 0) ? ((kv_len + n_splits - 1) / n_splits) : 0;
+    const int s_beg = kv_start + sp * chunk;
+    const int s_end = min(kv_end, s_beg + chunk);
+
+    const size_t p_idx = ((size_t)t * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)(split_offset + sp);
+    if (s_beg >= s_end) {
+        if (lane == 0) {
+            part_m[p_idx] = -1e30f;
+            part_l[p_idx] = 0.0f;
+        }
+        for (int i = 0; i < 4; ++i) part_o[p_idx * 128 + lane * 4 + i] = 0.0f;
+        return;
+    }
+
+    const __nv_bfloat16* qh = q + ((size_t)t * (size_t)nh_q + (size_t)h) * 128;
+    float q_reg[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q_reg[i] = __bfloat162float(qh[lane * 4 + i]) * scale;
+
+    __shared__ float sh_r[16];
+    if (lane < 16) {
+        const __nv_bfloat16* rh = r_in + ((size_t)t * (size_t)nh_q + (size_t)h) * 16;
+        sh_r[lane] = __bfloat162float(rh[lane]);
+    }
+    __syncwarp();
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const size_t kv_stride = (size_t)nh_kv * 128;
+    const size_t head_kv_off = (size_t)h_kv * 128;
+
+    for (int kp = s_beg; kp < s_end; ++kp) {
+        const int slot = kp % kv_cap;
+        const size_t off = (size_t)slot * kv_stride + head_kv_off;
+        const __nv_bfloat16* kh = k_cache + off;
+        const __nv_bfloat16* vh = v_cache + off;
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dot = fmaf(q_reg[i], __bfloat162float(kh[lane * 4 + i]), dot);
+        }
+        float score = warp_sum_f32(dot);
+
+        const int dist = q_pos - kp;
+        if (dist >= 0 && dist < rel_extent) {
+            float rb = 0.0f;
+            if (lane < 16) {
+                rb = sh_r[lane] * __bfloat162float(rel_proj_T[(size_t)dist * 16 + lane]);
+            }
+            score += warp_sum_f32(rb);
+        }
+
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        const float beta = expf(score - m_new);
+        l_val = l_val * alpha + beta;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[i] = fmaf(beta, __bfloat162float(vh[lane * 4 + i]), acc[i] * alpha);
+        }
+        m_val = m_new;
+    }
+
+    if (lane == 0) {
+        part_m[p_idx] = m_val;
+        part_l[p_idx] = l_val;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        part_o[p_idx * 128 + lane * 4 + i] = acc[i];
+    }
+}
+
+// 10f. Split-K Per-Branch Private Suffix Relative-Biased Attention over `branch_k/v[slot, 0..row_suffix_len[t])`.
+// Launch: grid(n_splits, nh_q, batch), block(32, 1, 1)
+__global__ void __launch_bounds__(32) m3tis_inkling2_attn_splitk_branch_suffix(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ r_in,
+    const __nv_bfloat16* __restrict__ branch_k,
+    const __nv_bfloat16* __restrict__ branch_v,
+    const __nv_bfloat16* __restrict__ rel_proj_T,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    const int32_t* __restrict__ slot_map,
+    const int32_t* __restrict__ row_pos,
+    const int32_t* __restrict__ row_suffix_len,
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t prefix_len,
+    int32_t suffix_cap,
+    int32_t window_size,
+    int32_t rel_extent,
+    int32_t n_splits,
+    float scale,
+    int32_t split_offset,
+    int32_t total_splits
+) {
+    const int sp = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = blockIdx.z;
+    if (t >= batch || h >= nh_q || sp >= n_splits) return;
+    const int lane = threadIdx.x;
+    const int h_kv = h / (nh_q / nh_kv);
+    const int q_pos = row_pos[t];
+    const int s_len = row_suffix_len[t];
+
+    const int kv_start = max(prefix_len, (window_size > 0) ? max(0, q_pos - window_size + 1) : prefix_len);
+    const int kv_end = min(prefix_len + s_len, q_pos + 1);
+    const int kv_len = kv_end - kv_start;
+    const int chunk = (kv_len > 0) ? ((kv_len + n_splits - 1) / n_splits) : 0;
+    const int s_beg = kv_start + sp * chunk;
+    const int s_end = min(kv_end, s_beg + chunk);
+
+    const size_t p_idx = ((size_t)t * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)(split_offset + sp);
+    if (s_beg >= s_end) {
+        if (lane == 0) {
+            part_m[p_idx] = -1e30f;
+            part_l[p_idx] = 0.0f;
+        }
+        for (int i = 0; i < 4; ++i) part_o[p_idx * 128 + lane * 4 + i] = 0.0f;
+        return;
+    }
+
+    const __nv_bfloat16* qh = q + ((size_t)t * (size_t)nh_q + (size_t)h) * 128;
+    float q_reg[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q_reg[i] = __bfloat162float(qh[lane * 4 + i]) * scale;
+
+    __shared__ float sh_r[16];
+    if (lane < 16) {
+        const __nv_bfloat16* rh = r_in + ((size_t)t * (size_t)nh_q + (size_t)h) * 16;
+        sh_r[lane] = __bfloat162float(rh[lane]);
+    }
+    __syncwarp();
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int b_slot = slot_map[t];
+    const size_t branch_base = (size_t)b_slot * (size_t)suffix_cap;
+    const size_t kv_stride = (size_t)nh_kv * 128;
+    const size_t head_kv_off = (size_t)h_kv * 128;
+
+    for (int kp = s_beg; kp < s_end; ++kp) {
+        const int s_slot = (kp - prefix_len) % suffix_cap;
+        const size_t off = (branch_base + (size_t)s_slot) * kv_stride + head_kv_off;
+        const __nv_bfloat16* kh = branch_k + off;
+        const __nv_bfloat16* vh = branch_v + off;
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dot = fmaf(q_reg[i], __bfloat162float(kh[lane * 4 + i]), dot);
+        }
+        float score = warp_sum_f32(dot);
+
+        const int dist = q_pos - kp;
+        if (dist >= 0 && dist < rel_extent) {
+            float rb = 0.0f;
+            if (lane < 16) {
+                rb = sh_r[lane] * __bfloat162float(rel_proj_T[(size_t)dist * 16 + lane]);
+            }
+            score += warp_sum_f32(rb);
+        }
+
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        const float beta = expf(score - m_new);
+        l_val = l_val * alpha + beta;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[i] = fmaf(beta, __bfloat162float(vh[lane * 4 + i]), acc[i] * alpha);
+        }
+        m_val = m_new;
+    }
+
+    if (lane == 0) {
+        part_m[p_idx] = m_val;
+        part_l[p_idx] = l_val;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        part_o[p_idx * 128 + lane * 4 + i] = acc[i];
+    }
+}
+
 } // extern "C"

@@ -15,7 +15,12 @@
 //! - Zero-overhead load-time PEFT LoRA GPU fusion (`harness-hub/Inkling-2-Mini-pi-adapted` default).
 
 use crate::dflash_gen::{is_dflash_dir, DFlashGenDrafter};
-use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch};
+use crate::engine::{
+    aggregate_batch_metrics, alloc_wave_with_oom_backoff, branch_max_suffix_steps, BatchEvent,
+    BatchSeqResult, BatchSeqSpec, ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine,
+    LoadOptions, ModelArch, SharedPrefixBatchRequest, SharedPrefixBatchResult, WaveAllocOutcome,
+    MAX_SHARED_PREFIX_BATCH,
+};
 use crate::glm53::{GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
 use crate::vision::{
@@ -623,8 +628,11 @@ pub struct Inkling2LoopEngine {
     commit_graph: Option<CudaGraphExec>,
     max_ctx: usize,
     cur_pos: usize,
+    live_state_valid: bool,
     cached_tokens: Vec<i32>,
     cached_vision: Vec<VisionSpanKey>,
+    live_logits_tokens: Vec<i32>,
+    live_logits: Option<Vec<f32>>,
     prefix_slots: usize,
     prefix_cache: Vec<PrefixSnapshot>,
     pub load_summary: LoadSummary,
@@ -791,15 +799,16 @@ impl Inkling2LoopEngine {
         let max_ctx_est = opts.max_ctx.max(2048);
         let max_rows_est = opts.max_chunk_rows.clamp(64, 512);
         let kv_dim_est = cfg.nh_kv * cfg.head_dim;
-        let swa_cap_est = (cfg.sliding_window + max_rows_est).max(2048);
         let visit_sched = cfg.visits();
         let n_global_v = visit_sched.iter().filter(|&&(l, _)| !cfg.is_local[l]).count();
         let n_local_v = visit_sched.len() - n_global_v;
+        let (swa_cap_est, n_full_v_est, n_swa_v_est) =
+            inkling2_shared_kv_plan(max_rows_est, cfg.sliding_window, n_global_v, n_local_v);
         let global_layer_bytes =
             tiered_kv.estimate_layer_vram_bytes(max_ctx_est, cfg.nh_kv, cfg.head_dim, max_rows_est);
-        let n_global_all = n_global_v + usize::from(has_mtp_file);
+        let n_global_all = n_full_v_est + usize::from(has_mtp_file);
         let kv_and_scratch_est = n_global_all * global_layer_bytes
-            + n_local_v * swa_cap_est * kv_dim_est * 4
+            + n_swa_v_est * swa_cap_est * kv_dim_est * 4
             + 512usize * 1024 * 1024;
         let non_expert_reserve = cfg.num_layers * dense_per_layer_est + mtp_est + kv_and_scratch_est;
         let mut expert_vram_budget = free_for_layers.saturating_sub(non_expert_reserve);
@@ -1227,14 +1236,17 @@ impl Inkling2LoopEngine {
         let has_mtp = mtp_cfg.is_some();
 
         let visits = cfg.visits();
-        let first_global_visit = visits.iter().position(|&(l, _)| !cfg.is_local[l]);
+        let first_global_visit = visits
+            .iter()
+            .position(|&(l, _)| !cfg.is_local[l] || cfg.sliding_window == 0);
         let max_rows = opts.max_chunk_rows.clamp(64, 512);
-        let swa_kv_cap = (cfg.sliding_window + max_rows).max(2048);
         let (free_before_kv, _) = ctx.mem_info()?;
         let n_global_visits = visits.iter().filter(|&&(l, _)| !cfg.is_local[l]).count();
         let n_local_visits = visits.len() - n_global_visits;
+        let (swa_kv_cap, n_full_visits, n_swa_visits) =
+            inkling2_shared_kv_plan(max_rows, cfg.sliding_window, n_global_visits, n_local_visits);
         let kv_dim = cfg.nh_kv * cfg.head_dim;
-        let swa_bytes_total = n_local_visits * 2 * swa_kv_cap * kv_dim * 2;
+        let swa_bytes_total = n_swa_visits * 2 * swa_kv_cap * kv_dim * 2;
         let sconv_bytes_total = visits.len() * 3 * (2 * kv_dim + 2 * cfg.hidden) * 2;
         let drafter_fixed_reserve = if has_dflash {
             let weights_est = if opts.pack_drafter_q3 {
@@ -1255,8 +1267,8 @@ impl Inkling2LoopEngine {
         // Reserve activation scratch + optional drafter fixed footprint + safety headroom
         let scratch_and_headroom =
             220usize * 1024 * 1024 + swa_bytes_total + sconv_bytes_total + drafter_fixed_reserve;
-        // 8 global target visits (+1 global draft layer only for native MTP DSpark; DFlash2 uses sliding_window=2048!)
-        let n_global_all = n_global_visits + usize::from(has_mtp);
+        // Full-context visits (global visits, plus local visits when sliding_window == 0) + optional MTP draft layer
+        let n_global_all = n_full_visits + usize::from(has_mtp);
         let avail_for_global = free_before_kv.saturating_sub(scratch_and_headroom);
         let max_fitting_ctx = if tiered_kv.cold_fmt != ColdKvFormat::Bf16 {
             let fixed_per_layer = tiered_kv.estimate_layer_vram_bytes(
@@ -1390,7 +1402,7 @@ impl Inkling2LoopEngine {
         let mut caches = Vec::with_capacity(visits.len());
         let mut sconv_hists = Vec::with_capacity(if drafter.is_some() { visits.len() } else { 0 });
         for &(l, _) in &visits {
-            let kv = if cfg.is_local[l] {
+            let kv = if cfg.is_local[l] && cfg.sliding_window > 0 {
                 TieredKvLayer::alloc(
                     ctx,
                     TieredKvConfig::bf16(),
@@ -1591,8 +1603,11 @@ impl Inkling2LoopEngine {
             commit_graph: None,
             max_ctx,
             cur_pos: 0,
+            live_state_valid: false,
             cached_tokens: Vec::new(),
             cached_vision: Vec::new(),
+            live_logits_tokens: Vec::new(),
+            live_logits: None,
             prefix_slots: opts.prefix_cache_slots,
             prefix_cache: Vec::new(),
             load_summary,
@@ -1604,6 +1619,7 @@ impl Inkling2LoopEngine {
     }
 
     pub fn reset_state(&mut self) -> Result<(), Box<dyn Error>> {
+        self.live_state_valid = false;
         for c in &mut self.caches {
             c.kv.reset();
             self.stream.memset_d32_async(c.k_conv.ptr(), 0, c.k_conv.len() / 4)?;
@@ -1620,6 +1636,9 @@ impl Inkling2LoopEngine {
         self.cur_pos = 0;
         self.cached_tokens.clear();
         self.cached_vision.clear();
+        self.live_logits_tokens.clear();
+        self.live_logits = None;
+        self.live_state_valid = true;
         Ok(())
     }
 
@@ -1672,7 +1691,7 @@ impl Inkling2LoopEngine {
     }
 
     fn save_prefix_snapshot(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.prefix_slots == 0 || self.cur_pos < 32 {
+        if !self.live_state_valid || self.prefix_slots == 0 || self.cur_pos < 32 {
             return Ok(());
         }
         self.stream.synchronize()?;
@@ -1685,7 +1704,11 @@ impl Inkling2LoopEngine {
 
         for (v_idx, c) in self.caches.iter().enumerate() {
             let is_local = self.cfg.is_local[self.visits[v_idx].0];
-            let snap_pos = if is_local { c.kv.hot_cap } else { self.cur_pos };
+            let snap_pos = if is_local && self.cfg.sliding_window > 0 {
+                c.kv.hot_cap
+            } else {
+                self.cur_pos
+            };
             visit_kv.push(c.kv.snapshot(&self.stream, snap_pos)?);
             let sc_bytes = c.k_conv.len() + c.v_conv.len() + c.attn_conv.len() + c.mlp_conv.len();
             let mut sc = vec![0u8; sc_bytes];
@@ -1756,6 +1779,7 @@ impl Inkling2LoopEngine {
         let Some(idx) = best_idx else {
             return Ok(0);
         };
+        self.live_state_valid = false;
         let snap = &self.prefix_cache[idx];
         for (v_idx, c) in self.caches.iter_mut().enumerate() {
             c.kv.restore(&self.stream, &snap.visit_kv[v_idx])?;
@@ -1801,6 +1825,9 @@ impl Inkling2LoopEngine {
         self.cur_pos = best_len;
         self.cached_tokens = snap.tokens.clone();
         self.cached_vision = snap.vision_spans.clone();
+        self.live_logits_tokens.clear();
+        self.live_logits = None;
+        self.live_state_valid = true;
         Ok(best_len)
     }
 
@@ -1871,10 +1898,13 @@ impl Inkling2LoopEngine {
         };
         let capture_taps = self.drafter.is_some();
         let pos0 = self.cur_pos;
+        self.live_state_valid = false;
         let out = self.forward_chunk_internal_mm(tokens, capture_taps, false, mode, vision_spans)?;
         let committed_pos = self.cur_pos;
         self.maybe_evict_tiered_kv(committed_pos)?;
         self.ingest_drafter_context(tokens.len(), pos0, compute_logits, false)?;
+        self.stream.synchronize()?;
+        self.live_state_valid = true;
         Ok(out)
     }
 
@@ -1892,6 +1922,9 @@ impl Inkling2LoopEngine {
         let out_rows = if all_rows { tokens.len() } else { 1usize };
         let pos0 = self.cur_pos;
         let capture_taps = self.drafter.is_some();
+        if !save_sconv_hist {
+            self.live_state_valid = false;
+        }
         self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, &[])?;
         unsafe {
             self.stream.dtoh_async(
@@ -1906,6 +1939,9 @@ impl Inkling2LoopEngine {
             self.ingest_drafter_context(tokens.len(), pos0, false, true)?;
         }
         self.stream.synchronize()?;
+        if !save_sconv_hist {
+            self.live_state_valid = true;
+        }
         Ok(self.scratch.h_argmax.as_i32_mut()[..out_rows].to_vec())
     }
 
@@ -1975,6 +2011,7 @@ impl Inkling2LoopEngine {
         let d = self.cfg.hidden;
         let pos1 = pos0 + rows;
         validate_vision_spans(self.max_ctx, d, vision_spans)?;
+        self.live_state_valid = false;
         if self.step_copy_pending {
             self.step_copy_done.synchronize()?;
             self.step_copy_pending = false;
@@ -2125,6 +2162,8 @@ impl Inkling2LoopEngine {
         if !save_sconv_hist {
             self.cur_pos += rows;
             self.cached_tokens.extend_from_slice(tokens);
+            self.live_logits_tokens.clear();
+            self.live_logits = None;
             // Record every vision span that has started (with its full length) so even an interrupted
             // mid-image chunk cannot match a future text-only prefix.
             for sp in vision_spans {
@@ -2488,7 +2527,7 @@ impl Inkling2LoopEngine {
             }
 
             let win = if layer.is_local { self.cfg.sliding_window } else { 0 };
-            if !layer.is_local && (attn_regime == 2 || (ctrl_ptr == 0 && cache.kv.cold_len() > 0)) {
+            if win == 0 && (attn_regime == 2 || (ctrl_ptr == 0 && cache.kv.cold_len() > 0)) {
                 let hot_start = cache.kv.hot_start();
                 if rows <= 8 {
                     let n_hot_splits = 4usize;
@@ -2625,7 +2664,7 @@ impl Inkling2LoopEngine {
                         co,
                     )?;
                 }
-            } else if !layer.is_local && rows <= 8 && attn_regime == 1 {
+            } else if win == 0 && rows <= 8 && attn_regime == 1 {
                 self.ops.attn_rel_sink_splitk_ctrl(
                     &self.stream,
                     self.scratch.q_buf.ptr(),
@@ -3446,6 +3485,1228 @@ impl Inkling2LoopEngine {
         )?;
         Ok(())
     }
+
+    /// Prefill `prompt` leveraging both live state and in-RAM prefix snapshots, returning `(last_logits, cached_tokens)`.
+    fn prefill_prompt_cached(
+        &mut self,
+        prompt: &[i32],
+        vision_spans: &[VisionEmbedSpan<'_>],
+    ) -> Result<(Vec<f32>, usize), Box<dyn Error>> {
+        if prompt.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if prompt.len() > self.max_ctx {
+            return Err(format!(
+                "prompt length {} > max_ctx {}",
+                prompt.len(),
+                self.max_ctx
+            )
+            .into());
+        }
+        validate_vision_spans(prompt.len(), self.cfg.hidden, vision_spans)?;
+
+        // 1. Exact live hit (e.g. repeated shared-prefix batch or identical prompt with cached logits)
+        if self.prefix_slots > 0
+            && self.live_state_valid
+            && self.cur_pos == prompt.len()
+            && self.cached_tokens == prompt
+            && self.live_logits_tokens == prompt
+            && vision_prefix_compatible(prompt.len(), &self.cached_vision, vision_spans)
+        {
+            if let Some(ref logits) = self.live_logits {
+                return Ok((logits.clone(), prompt.len()));
+            }
+        }
+
+        // 2. Choose the longest valid prefix between current live state and saved snapshots (`n < prompt.len()`)
+        let live_len = if self.prefix_slots > 0
+            && self.live_state_valid
+            && !self.cached_tokens.is_empty()
+            && self.cur_pos == self.cached_tokens.len()
+            && self.cached_tokens.len() < prompt.len()
+            && prompt.starts_with(&self.cached_tokens)
+            && vision_prefix_compatible(self.cached_tokens.len(), &self.cached_vision, vision_spans)
+        {
+            self.cached_tokens.len()
+        } else {
+            0
+        };
+        let best_snap_len = self
+            .prefix_cache
+            .iter()
+            .filter(|snap| {
+                let n = snap.tokens.len();
+                n < prompt.len()
+                    && prompt[..n] == snap.tokens[..]
+                    && vision_prefix_compatible(n, &snap.vision_spans, vision_spans)
+            })
+            .map(|snap| snap.tokens.len())
+            .max()
+            .unwrap_or(0);
+
+        let restored = if live_len >= best_snap_len && live_len > 0 {
+            live_len
+        } else {
+            let r = self.try_restore_prefix(prompt, vision_spans)?;
+            if r == 0 {
+                self.reset_state()?;
+            }
+            r
+        };
+
+        let remaining = &prompt[restored..];
+        let max_rows = self.scratch.max_rows;
+        let last_logits = if remaining.len() > 1 {
+            // Prefill `prompt[restored .. prompt.len() - 1]` and snapshot right before the final token so
+            // repeated or branching prompts reuse the compressed tiered KV prefix cache (`n < prompt.len()`).
+            let body = &remaining[..remaining.len() - 1];
+            let mut off = 0usize;
+            while off < body.len() {
+                let chunk_len = (body.len() - off).min(max_rows);
+                self.forward_chunk_mm(&body[off..off + chunk_len], false, vision_spans)?;
+                off += chunk_len;
+            }
+            let last_body_pos = restored + body.len();
+            let splits_vision = vision_spans
+                .iter()
+                .any(|sp| sp.token_start < last_body_pos && last_body_pos < sp.token_start + sp.token_len);
+            if !splits_vision {
+                let _ = self.save_prefix_snapshot();
+            }
+            self.forward_chunk_mm(&remaining[remaining.len() - 1..], true, vision_spans)?
+        } else {
+            self.forward_chunk_mm(remaining, true, vision_spans)?
+        };
+        let logits = last_logits.ok_or("prefill produced no logits")?;
+        if self.prefix_slots > 0 {
+            self.live_logits_tokens = prompt.to_vec();
+            self.live_logits = Some(logits.clone());
+        }
+        Ok((logits, restored))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batch_step(
+        &mut self,
+        ws: &mut Inkling2BatchWorkspace,
+        tokens: &[i32],
+        slot_map: &[i32],
+        row_pos: &[i32],
+        row_suffix_idx: &[i32],
+        row_suffix_len: &[i32],
+        prefix_len: usize,
+        max_suffix_len: usize,
+        min_pos: usize,
+        compute_logits: bool,
+        all_greedy: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let b = tokens.len();
+        assert!(b > 0 && b <= ws.wave_b && b <= self.scratch.max_rows);
+        let local_need = inkling2_local_suffix_cap(max_suffix_len, self.cfg.sliding_window);
+        if max_suffix_len > ws.global_cap || local_need > ws.local_cap {
+            return Err(format!(
+                "Inkling-2 batched suffix length {max_suffix_len} exceeds workspace caps (global={}, local={}, swa={})",
+                ws.global_cap, ws.local_cap, self.cfg.sliding_window
+            )
+            .into());
+        }
+        let d = self.cfg.hidden;
+        let q_dim = self.cfg.nh_q * self.cfg.head_dim;
+        let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
+        let r_dim = self.cfg.nh_q * self.cfg.d_rel;
+        let stack_stride_elems = (b * d) as i64;
+        let stack_stride_bytes = b * d * 2;
+        let f32_stream_bytes = b * d * 4;
+        let bf16_stream_bytes = b * d * 2;
+        let attn_scale = (self.cfg.head_dim as f32).powf(-0.5);
+
+        if self.step_copy_pending {
+            self.step_copy_done.synchronize()?;
+            self.step_copy_pending = false;
+        }
+        // 1. Gather embeddings into pinned staging buffer + pack metadata `[slot_map, row_pos, sidx, slen]`
+        {
+            let emb_dst = unsafe {
+                std::slice::from_raw_parts_mut(self.h_emb_stage.as_mut_ptr() as *mut u16, b * d)
+            };
+            for (r, &tid) in tokens.iter().enumerate() {
+                let tid_u = (tid.max(0) as usize).min(self.cfg.vocab_size - 1);
+                let src = &self.embed_host[tid_u * d..(tid_u + 1) * d];
+                emb_dst[r * d..(r + 1) * d].copy_from_slice(src);
+            }
+            let meta = ws.h_meta.as_i32_mut();
+            let stride = MAX_SHARED_PREFIX_BATCH;
+            meta[..b].copy_from_slice(slot_map);
+            meta[stride..stride + b].copy_from_slice(row_pos);
+            meta[2 * stride..2 * stride + b].copy_from_slice(row_suffix_idx);
+            meta[3 * stride..3 * stride + b].copy_from_slice(row_suffix_len);
+        }
+        unsafe {
+            self.stream.htod_async(
+                self.scratch.embed_tmp.ptr(),
+                self.h_emb_stage.as_ptr(),
+                b * d * 2,
+            )?;
+            self.stream.htod_async(
+                ws.d_meta.ptr(),
+                ws.h_meta.as_ptr(),
+                4 * MAX_SHARED_PREFIX_BATCH * 4,
+            )?;
+        }
+        let d_slot_map = ws.d_meta.ptr();
+        let d_row_pos = ws.d_meta.at(MAX_SHARED_PREFIX_BATCH * 4);
+        let d_row_suffix_idx = ws.d_meta.at(2 * MAX_SHARED_PREFIX_BATCH * 4);
+        let d_row_suffix_len = ws.d_meta.at(3 * MAX_SHARED_PREFIX_BATCH * 4);
+
+        self.ops.rmsnorm_bf16(
+            &self.stream,
+            self.scratch.embed_tmp.ptr(),
+            self.embed_norm.ptr(),
+            self.scratch.stack.ptr(),
+            b,
+            d,
+            self.cfg.rms_eps,
+        )?;
+
+        let mut num_blocks = 0usize;
+        let mut prelude_blocks = 0usize;
+
+        // 2. All 48 logical layer visits (reusing read-only shared prefix KV + per-branch SConv & suffix KV)
+        for visit_idx in 0..self.visits.len() {
+            let (layer_idx, pass_idx) = self.visits[visit_idx];
+
+            if layer_idx == self.cfg.core_start {
+                if pass_idx == 0 {
+                    prelude_blocks = num_blocks;
+                    self.stream.dtod_async(
+                        self.scratch.prelude_partial.ptr(),
+                        self.scratch.stack.at(num_blocks * stack_stride_bytes),
+                        stack_stride_bytes,
+                    )?;
+                } else {
+                    self.stream.dtod_async(
+                        self.scratch.bank.ptr(),
+                        self.scratch.stack.at((prelude_blocks + 1) * stack_stride_bytes),
+                        stack_stride_bytes,
+                    )?;
+                    self.stream.dtod_async(
+                        self.scratch.bank.at(stack_stride_bytes),
+                        self.scratch.stack.at(num_blocks * stack_stride_bytes),
+                        stack_stride_bytes,
+                    )?;
+                    num_blocks = prelude_blocks;
+                    self.stream.dtod_async(
+                        self.scratch.stack.at(num_blocks * stack_stride_bytes),
+                        self.scratch.prelude_partial.ptr(),
+                        stack_stride_bytes,
+                    )?;
+                }
+            }
+
+            let layer = &self.layers[layer_idx];
+            let cache = &self.caches[visit_idx];
+            let bvisit = &ws.visits[visit_idx];
+            let partial_ptr = self.scratch.stack.at(num_blocks * stack_stride_bytes);
+
+            // --- A. Attention Inputs (AttnRes + optional Cross-Pass Loop Message Blending) ---
+            let (x_q_ptr, x_k_ptr, x_v_ptr);
+            if pass_idx > 0 {
+                let lc = layer_idx - self.cfg.core_start;
+                self.ops.attn_res(
+                    &self.stream,
+                    self.scratch.bank.ptr(),
+                    stack_stride_elems,
+                    self.scratch.bank.at(stack_stride_bytes),
+                    0,
+                    self.message_queries[lc].ptr(),
+                    0,
+                    self.scratch.msg_f32.ptr(),
+                    4,
+                    b,
+                    d,
+                    1,
+                    self.cfg.rms_eps,
+                    self.cfg.rms_eps,
+                )?;
+                let n_dest = if layer.is_local { 1 } else { 3 };
+                self.ops.attn_res(
+                    &self.stream,
+                    self.scratch.stack.ptr(),
+                    stack_stride_elems,
+                    partial_ptr,
+                    0,
+                    self.attn_queries[layer_idx - 1].ptr(),
+                    0,
+                    self.scratch.dest_f32.ptr(),
+                    n_dest,
+                    b,
+                    d,
+                    num_blocks,
+                    self.cfg.rms_eps,
+                    self.cfg.rms_eps,
+                )?;
+                self.ops.pair_rmsnorm_bf16(
+                    &self.stream,
+                    self.scratch.dest_f32.ptr(),
+                    self.scratch.msg_f32.ptr(),
+                    self.scratch.pair_bf16.ptr(),
+                    3,
+                    b,
+                    d,
+                    layer.is_local,
+                    self.cfg.rms_eps,
+                )?;
+                let ctrl = layer.controllers.as_ref().unwrap();
+                for s in 0..3 {
+                    let p_s = self.scratch.pair_bf16.at(s * b * 2 * d * 2);
+                    let gf_s = self.scratch.ctrl_gf_f32.at(s * b * 2 * d * 4);
+                    self.lin.linear_bf16(
+                        &self.stream,
+                        p_s,
+                        2 * d,
+                        ctrl.down[s].ptr(),
+                        self.scratch.ctrl_h_bf16.ptr(),
+                        self.cfg.gate_rank,
+                        b,
+                        self.cfg.gate_rank,
+                        2 * d,
+                        false,
+                    )?;
+                    self.lin.linear_bf16(
+                        &self.stream,
+                        self.scratch.ctrl_h_bf16.ptr(),
+                        self.cfg.gate_rank,
+                        ctrl.gain_forget[s].ptr(),
+                        gf_s,
+                        2 * d,
+                        b,
+                        2 * d,
+                        self.cfg.gate_rank,
+                        true,
+                    )?;
+                }
+                self.ops.blend_rmsnorm_bf16(
+                    &self.stream,
+                    self.scratch.dest_f32.ptr(),
+                    self.scratch.msg_f32.ptr(),
+                    self.scratch.ctrl_gf_f32.ptr(),
+                    layer.attn_norm.ptr(),
+                    self.scratch.x_qkv.ptr(),
+                    3,
+                    b,
+                    d,
+                    layer.is_local,
+                    layer.is_local,
+                    self.cfg.rms_eps,
+                )?;
+                x_q_ptr = self.scratch.x_qkv.at(0);
+                x_k_ptr = self.scratch.x_qkv.at(bf16_stream_bytes);
+                x_v_ptr = self.scratch.x_qkv.at(2 * bf16_stream_bytes);
+            } else if num_blocks == 0 {
+                self.ops.rmsnorm_bf16(
+                    &self.stream,
+                    partial_ptr,
+                    layer.attn_norm.ptr(),
+                    self.scratch.x_qkv.ptr(),
+                    b,
+                    d,
+                    self.cfg.rms_eps,
+                )?;
+                x_q_ptr = self.scratch.x_qkv.ptr();
+                x_k_ptr = x_q_ptr;
+                x_v_ptr = x_q_ptr;
+            } else if layer.is_local {
+                self.ops.attn_res(
+                    &self.stream,
+                    self.scratch.stack.ptr(),
+                    stack_stride_elems,
+                    partial_ptr,
+                    0,
+                    self.attn_queries[layer_idx - 1].ptr(),
+                    layer.attn_norm.ptr(),
+                    self.scratch.x_qkv.ptr(),
+                    1,
+                    b,
+                    d,
+                    num_blocks,
+                    self.cfg.rms_eps,
+                    self.cfg.rms_eps,
+                )?;
+                x_q_ptr = self.scratch.x_qkv.ptr();
+                x_k_ptr = x_q_ptr;
+                x_v_ptr = x_q_ptr;
+            } else {
+                self.ops.attn_res(
+                    &self.stream,
+                    self.scratch.stack.ptr(),
+                    stack_stride_elems,
+                    partial_ptr,
+                    0,
+                    self.attn_queries[layer_idx - 1].ptr(),
+                    layer.attn_norm.ptr(),
+                    self.scratch.x_qkv.ptr(),
+                    3,
+                    b,
+                    d,
+                    num_blocks,
+                    self.cfg.rms_eps,
+                    self.cfg.rms_eps,
+                )?;
+                x_q_ptr = self.scratch.x_qkv.at(0);
+                x_k_ptr = self.scratch.x_qkv.at(bf16_stream_bytes);
+                x_v_ptr = self.scratch.x_qkv.at(2 * bf16_stream_bytes);
+            }
+
+            // --- B. Attention Projections, Batched Clips, Batched K/V ShortConv, Suffix KV Store, Shared-Prefix RelSink GQA ---
+            layer.wq.forward(&self.lin, &self.stream, x_q_ptr, d, self.scratch.q_buf.ptr(), q_dim, b, false)?;
+            layer.wr.forward(&self.lin, &self.stream, x_q_ptr, d, self.scratch.r_buf.ptr(), r_dim, b, false)?;
+            layer.gate_attn.forward(&self.lin, &self.stream, x_q_ptr, d, self.scratch.gate_buf.ptr(), q_dim, b, false)?;
+            self.lin.linear_bf16(
+                &self.stream,
+                x_q_ptr,
+                d,
+                layer.sink_proj.ptr(),
+                self.scratch.sink_buf.ptr(),
+                self.cfg.nh_q,
+                b,
+                self.cfg.nh_q,
+                d,
+                false,
+            )?;
+            layer.wk.forward(&self.lin, &self.stream, x_k_ptr, d, self.scratch.k_buf.ptr(), kv_dim, b, false)?;
+            layer.wv.forward(&self.lin, &self.stream, x_v_ptr, d, self.scratch.v_buf.ptr(), kv_dim, b, false)?;
+
+            self.ops.q_r_clip_logscale_batched(
+                &self.stream,
+                self.scratch.q_buf.ptr(),
+                self.scratch.r_buf.ptr(),
+                layer.q_scale.ptr(),
+                layer.r_scale.ptr(),
+                d_row_pos,
+                b,
+                self.cfg.nh_q,
+                self.cfg.head_dim,
+                self.cfg.d_rel,
+                self.cfg.qk_clip,
+                self.cfg.rel_clip,
+                !layer.is_local,
+                self.cfg.log_n_floor,
+                self.cfg.log_alpha,
+            )?;
+
+            match (&layer.k_sconv, &layer.v_sconv) {
+                (ShortConvWeight::Static { w: kw }, ShortConvWeight::Static { w: vw }) => {
+                    self.ops.sconv_static_batched(
+                        &self.stream,
+                        self.scratch.k_buf.ptr(),
+                        kw.ptr(),
+                        bvisit.k_conv.ptr(),
+                        self.scratch.kv_conv_tmp.ptr(),
+                        d_slot_map,
+                        b,
+                        kv_dim,
+                    )?;
+                    self.ops.sconv_static_batched(
+                        &self.stream,
+                        self.scratch.v_buf.ptr(),
+                        vw.ptr(),
+                        bvisit.v_conv.ptr(),
+                        self.scratch.k_buf.ptr(),
+                        d_slot_map,
+                        b,
+                        kv_dim,
+                    )?;
+                }
+                (
+                    ShortConvWeight::Dynamic {
+                        static_w: ksw,
+                        weight_proj: kwp,
+                    },
+                    ShortConvWeight::Dynamic {
+                        static_w: vsw,
+                        weight_proj: vwp,
+                    },
+                ) => {
+                    let dyn_dim = self.cfg.nh_kv * 4;
+                    self.lin.linear_bf16(
+                        &self.stream,
+                        x_k_ptr,
+                        d,
+                        kwp.ptr(),
+                        self.scratch.k_dyn.ptr(),
+                        dyn_dim,
+                        b,
+                        dyn_dim,
+                        d,
+                        false,
+                    )?;
+                    self.lin.linear_bf16(
+                        &self.stream,
+                        x_v_ptr,
+                        d,
+                        vwp.ptr(),
+                        self.scratch.v_dyn.ptr(),
+                        dyn_dim,
+                        b,
+                        dyn_dim,
+                        d,
+                        false,
+                    )?;
+                    self.ops.sconv_dynamic_batched(
+                        &self.stream,
+                        self.scratch.k_buf.ptr(),
+                        ksw.ptr(),
+                        self.scratch.k_dyn.ptr(),
+                        bvisit.k_conv.ptr(),
+                        self.scratch.kv_conv_tmp.ptr(),
+                        d_slot_map,
+                        b,
+                        kv_dim,
+                        self.cfg.nh_kv,
+                        self.cfg.head_dim,
+                    )?;
+                    self.ops.sconv_dynamic_batched(
+                        &self.stream,
+                        self.scratch.v_buf.ptr(),
+                        vsw.ptr(),
+                        self.scratch.v_dyn.ptr(),
+                        bvisit.v_conv.ptr(),
+                        self.scratch.k_buf.ptr(),
+                        d_slot_map,
+                        b,
+                        kv_dim,
+                        self.cfg.nh_kv,
+                        self.cfg.head_dim,
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+
+            let suf_cap = if layer.is_local { ws.local_cap } else { ws.global_cap };
+            self.ops.kv_norm_store_batched(
+                &self.stream,
+                self.scratch.kv_conv_tmp.ptr(),
+                self.scratch.k_buf.ptr(),
+                bvisit.suffix_k.ptr(),
+                bvisit.suffix_v.ptr(),
+                d_slot_map,
+                d_row_suffix_idx,
+                b,
+                self.cfg.nh_kv,
+                self.cfg.head_dim,
+                suf_cap,
+                self.cfg.qk_clip,
+                self.cfg.rms_eps,
+            )?;
+
+            // Shared-prefix attention precision invariant:
+            // Global `cache.kv` stays read-only at its post-prefill quantization boundary (WHT-Q4 cold +
+            // BF16 sink/hot) while per-branch suffix tokens live in full BF16 inside `bvisit.suffix_k/v`.
+            // We intentionally avoid evicting prefix hot rows mid-batch so shared prefix state is never
+            // mutated or duplicated per branch (yielding equal or strictly higher BF16 precision than
+            // mid-decode WHT-Q4 eviction).
+            let win = if layer.is_local { self.cfg.sliding_window } else { 0 };
+            let max_total = (self.scratch.sk_slots / b).min(16);
+            let total_splits = if win == 0 && cache.kv.cold_len() > 0 {
+                let cold_len = cache.kv.cold_len();
+                let hot_start = cache.kv.hot_start();
+                let hot_len = prefix_len.saturating_sub(hot_start);
+                let n_suffix_splits = ((max_suffix_len + 127) / 128).clamp(1, 4).min(max_total.saturating_sub(2).max(1));
+                let n_hot_splits = if hot_len > 0 {
+                    ((hot_len + 255) / 256).clamp(1, 4).min(max_total - n_suffix_splits - 1)
+                } else {
+                    0
+                };
+                let n_cold_splits = (max_total - n_hot_splits - n_suffix_splits)
+                    .min(((cold_len + 255) / 256).max(1))
+                    .max(1);
+                let tot = n_cold_splits + n_hot_splits + n_suffix_splits;
+                cache.kv.attend_cold_splitk(
+                    &self.tkv,
+                    &self.stream,
+                    self.scratch.q_buf.ptr(),
+                    q_dim,
+                    self.scratch.sk_m.ptr(),
+                    self.scratch.sk_l.ptr(),
+                    self.scratch.sk_o.ptr(),
+                    b,
+                    self.cfg.nh_q,
+                    n_cold_splits,
+                    tot,
+                    attn_scale,
+                )?;
+                if n_hot_splits > 0 {
+                    self.ops.attn_splitk_shared_prefix(
+                        &self.stream,
+                        self.scratch.q_buf.ptr(),
+                        self.scratch.r_buf.ptr(),
+                        cache.kv.hot_k_ptr(),
+                        cache.kv.hot_v_ptr(),
+                        layer.rel_proj_t.ptr(),
+                        self.scratch.sk_m.ptr(),
+                        self.scratch.sk_l.ptr(),
+                        self.scratch.sk_o.ptr(),
+                        d_row_pos,
+                        b,
+                        self.cfg.nh_q,
+                        self.cfg.nh_kv,
+                        prefix_len,
+                        cache.kv.hot_cap,
+                        0,
+                        self.cfg.rel_extent,
+                        n_hot_splits,
+                        attn_scale,
+                        hot_start,
+                        n_cold_splits,
+                        tot,
+                    )?;
+                }
+                self.ops.attn_splitk_branch_suffix(
+                    &self.stream,
+                    self.scratch.q_buf.ptr(),
+                    self.scratch.r_buf.ptr(),
+                    bvisit.suffix_k.ptr(),
+                    bvisit.suffix_v.ptr(),
+                    layer.rel_proj_t.ptr(),
+                    self.scratch.sk_m.ptr(),
+                    self.scratch.sk_l.ptr(),
+                    self.scratch.sk_o.ptr(),
+                    d_slot_map,
+                    d_row_pos,
+                    d_row_suffix_len,
+                    b,
+                    self.cfg.nh_q,
+                    self.cfg.nh_kv,
+                    prefix_len,
+                    suf_cap,
+                    0,
+                    self.cfg.rel_extent,
+                    n_suffix_splits,
+                    attn_scale,
+                    n_cold_splits + n_hot_splits,
+                    tot,
+                )?;
+                tot
+            } else {
+                let effective_suf = if win > 0 { max_suffix_len.min(win) } else { max_suffix_len };
+                let n_suffix_splits = ((effective_suf + 127) / 128).clamp(1, 4).min(max_total.saturating_sub(1).max(1));
+                let prefix_visible = if win > 0 {
+                    let earliest = min_pos.saturating_sub(win.saturating_sub(1));
+                    prefix_len.saturating_sub(earliest)
+                } else {
+                    prefix_len
+                };
+                let n_hot_splits = if prefix_visible > 0 {
+                    ((prefix_visible + 127) / 128).clamp(1, (max_total - n_suffix_splits).max(1))
+                } else {
+                    0
+                };
+                let tot = n_hot_splits + n_suffix_splits;
+                if n_hot_splits > 0 {
+                    self.ops.attn_splitk_shared_prefix(
+                        &self.stream,
+                        self.scratch.q_buf.ptr(),
+                        self.scratch.r_buf.ptr(),
+                        cache.kv.hot_k_ptr(),
+                        cache.kv.hot_v_ptr(),
+                        layer.rel_proj_t.ptr(),
+                        self.scratch.sk_m.ptr(),
+                        self.scratch.sk_l.ptr(),
+                        self.scratch.sk_o.ptr(),
+                        d_row_pos,
+                        b,
+                        self.cfg.nh_q,
+                        self.cfg.nh_kv,
+                        prefix_len,
+                        cache.kv.hot_cap,
+                        win,
+                        self.cfg.rel_extent,
+                        n_hot_splits,
+                        attn_scale,
+                        0,
+                        0,
+                        tot,
+                    )?;
+                }
+                self.ops.attn_splitk_branch_suffix(
+                    &self.stream,
+                    self.scratch.q_buf.ptr(),
+                    self.scratch.r_buf.ptr(),
+                    bvisit.suffix_k.ptr(),
+                    bvisit.suffix_v.ptr(),
+                    layer.rel_proj_t.ptr(),
+                    self.scratch.sk_m.ptr(),
+                    self.scratch.sk_l.ptr(),
+                    self.scratch.sk_o.ptr(),
+                    d_slot_map,
+                    d_row_pos,
+                    d_row_suffix_len,
+                    b,
+                    self.cfg.nh_q,
+                    self.cfg.nh_kv,
+                    prefix_len,
+                    suf_cap,
+                    win,
+                    self.cfg.rel_extent,
+                    n_suffix_splits,
+                    attn_scale,
+                    n_hot_splits,
+                    tot,
+                )?;
+                tot
+            };
+            self.ops.attn_rel_sink_splitk_reduce(
+                &self.stream,
+                self.scratch.sk_m.ptr(),
+                self.scratch.sk_l.ptr(),
+                self.scratch.sk_o.ptr(),
+                self.scratch.gate_buf.ptr(),
+                self.scratch.sink_buf.ptr(),
+                self.scratch.attn_out.ptr(),
+                b,
+                self.cfg.nh_q,
+                total_splits,
+            )?;
+
+            layer.wo.forward(
+                &self.lin,
+                &self.stream,
+                self.scratch.attn_out.ptr(),
+                q_dim,
+                self.scratch.o_proj.ptr(),
+                d,
+                b,
+                false,
+            )?;
+            self.ops.sconv_static_batched(
+                &self.stream,
+                self.scratch.o_proj.ptr(),
+                layer.attn_sconv.ptr(),
+                bvisit.attn_conv.ptr(),
+                self.scratch.attn_conv.ptr(),
+                d_slot_map,
+                b,
+                d,
+            )?;
+
+            // --- C. Block Boundary + MLP AttnRes (+ optional Loop MLP Controller) ---
+            let is_boundary = layer_idx % self.cfg.n_layers_per_block == 0;
+            let (mlp_n_stack, mlp_last_ptr, mlp_addend_ptr) = if is_boundary {
+                (num_blocks + 1, self.scratch.attn_conv.ptr(), 0u64)
+            } else {
+                (num_blocks, partial_ptr, self.scratch.attn_conv.ptr())
+            };
+
+            if pass_idx > 0 {
+                self.ops.attn_res(
+                    &self.stream,
+                    self.scratch.stack.ptr(),
+                    stack_stride_elems,
+                    mlp_last_ptr,
+                    mlp_addend_ptr,
+                    self.mlp_queries[layer_idx].ptr(),
+                    0,
+                    self.scratch.dest_f32.ptr(),
+                    1,
+                    b,
+                    d,
+                    mlp_n_stack,
+                    self.cfg.rms_eps,
+                    self.cfg.rms_eps,
+                )?;
+                let mlp_msg_ptr = self.scratch.msg_f32.at(3 * f32_stream_bytes);
+                self.ops.pair_rmsnorm_bf16(
+                    &self.stream,
+                    self.scratch.dest_f32.ptr(),
+                    mlp_msg_ptr,
+                    self.scratch.pair_bf16.ptr(),
+                    1,
+                    b,
+                    d,
+                    false,
+                    self.cfg.rms_eps,
+                )?;
+                let ctrl = layer.controllers.as_ref().unwrap();
+                self.lin.linear_bf16(
+                    &self.stream,
+                    self.scratch.pair_bf16.ptr(),
+                    2 * d,
+                    ctrl.down[3].ptr(),
+                    self.scratch.ctrl_h_bf16.ptr(),
+                    self.cfg.gate_rank,
+                    b,
+                    self.cfg.gate_rank,
+                    2 * d,
+                    false,
+                )?;
+                self.lin.linear_bf16(
+                    &self.stream,
+                    self.scratch.ctrl_h_bf16.ptr(),
+                    self.cfg.gate_rank,
+                    ctrl.gain_forget[3].ptr(),
+                    self.scratch.ctrl_gf_f32.ptr(),
+                    2 * d,
+                    b,
+                    2 * d,
+                    self.cfg.gate_rank,
+                    true,
+                )?;
+                self.ops.blend_rmsnorm_bf16(
+                    &self.stream,
+                    self.scratch.dest_f32.ptr(),
+                    mlp_msg_ptr,
+                    self.scratch.ctrl_gf_f32.ptr(),
+                    layer.mlp_norm.ptr(),
+                    self.scratch.mlp_in.ptr(),
+                    1,
+                    b,
+                    d,
+                    false,
+                    false,
+                    self.cfg.rms_eps,
+                )?;
+            } else {
+                self.ops.attn_res(
+                    &self.stream,
+                    self.scratch.stack.ptr(),
+                    stack_stride_elems,
+                    mlp_last_ptr,
+                    mlp_addend_ptr,
+                    self.mlp_queries[layer_idx].ptr(),
+                    layer.mlp_norm.ptr(),
+                    self.scratch.mlp_in.ptr(),
+                    1,
+                    b,
+                    d,
+                    mlp_n_stack,
+                    self.cfg.rms_eps,
+                    self.cfg.rms_eps,
+                )?;
+            }
+
+            // --- D. Sparse MoE MLP (reusing existing NVFP4 / MXFP8 single or batched paths) ---
+            self.lin.linear_bf16(
+                &self.stream,
+                self.scratch.mlp_in.ptr(),
+                d,
+                layer.router_w.ptr(),
+                self.scratch.router_logits.ptr(),
+                self.cfg.num_experts,
+                b,
+                self.cfg.num_experts,
+                d,
+                true,
+            )?;
+            self.moe.moe_router(
+                &self.stream,
+                self.scratch.router_logits.ptr(),
+                layer.router_bias.ptr(),
+                self.scratch.expert_ids.ptr(),
+                self.scratch.route_w.ptr(),
+                b,
+                self.cfg.num_experts,
+                self.cfg.top_k,
+                self.cfg.route_scale,
+            )?;
+
+            if layer.experts.is_pinned() {
+                self.run_grouped_moe_prefill(layer_idx, b)?;
+            } else if b == 1 {
+                match &layer.experts {
+                    ExpertWeights::Nvfp4 {
+                        w13_u8,
+                        w13_scale,
+                        w13_gs,
+                        w2_u8,
+                        w2_scale,
+                        w2_gs,
+                        ..
+                    } => {
+                        self.moe.nvfp4_gate_up_situ(
+                            &self.stream,
+                            self.scratch.mlp_in.ptr(),
+                            self.scratch.expert_ids.ptr(),
+                            self.scratch.route_w.ptr(),
+                            w13_u8.ptr(),
+                            w13_scale.ptr(),
+                            w13_gs.ptr(),
+                            self.scratch.moe_mid.ptr(),
+                            b,
+                            self.cfg.top_k,
+                            self.cfg.inter,
+                            d,
+                            self.cfg.gate_softcap,
+                            self.cfg.up_softcap,
+                        )?;
+                        self.moe.nvfp4_down_reduce(
+                            &self.stream,
+                            self.scratch.moe_mid.ptr(),
+                            self.scratch.expert_ids.ptr(),
+                            w2_u8.ptr(),
+                            w2_scale.ptr(),
+                            w2_gs.ptr(),
+                            self.scratch.moe_out.ptr(),
+                            b,
+                            self.cfg.top_k,
+                            d,
+                            self.cfg.inter,
+                        )?;
+                    }
+                    ExpertWeights::Mxfp8 {
+                        w13_fp8,
+                        w13_scale,
+                        w2_fp8,
+                        w2_scale,
+                    } => {
+                        self.moe.mxfp8_gate_up_situ(
+                            &self.stream,
+                            self.scratch.mlp_in.ptr(),
+                            self.scratch.expert_ids.ptr(),
+                            self.scratch.route_w.ptr(),
+                            w13_fp8.ptr(),
+                            w13_scale.ptr(),
+                            self.scratch.moe_mid.ptr(),
+                            b,
+                            self.cfg.top_k,
+                            self.cfg.inter,
+                            d,
+                            self.cfg.gate_softcap,
+                            self.cfg.up_softcap,
+                        )?;
+                        self.moe.mxfp8_down_reduce(
+                            &self.stream,
+                            self.scratch.moe_mid.ptr(),
+                            self.scratch.expert_ids.ptr(),
+                            w2_fp8.ptr(),
+                            w2_scale.ptr(),
+                            self.scratch.moe_out.ptr(),
+                            b,
+                            self.cfg.top_k,
+                            d,
+                            self.cfg.inter,
+                        )?;
+                    }
+                    ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
+                        unreachable!()
+                    }
+                }
+            } else {
+                let max_active = (b * self.cfg.top_k).min(self.cfg.num_experts);
+                self.moe.group_small_batch(
+                    &self.stream,
+                    self.scratch.expert_ids.ptr(),
+                    self.scratch.route_w.ptr(),
+                    self.scratch.moe_unique_experts.ptr(),
+                    self.scratch.moe_expert_offsets.ptr(),
+                    self.scratch.moe_num_active.ptr(),
+                    self.scratch.sorted_src_rows.ptr(),
+                    self.scratch.sorted_gammas.ptr(),
+                    self.scratch.tok_slot_pos.ptr(),
+                    b,
+                    self.cfg.top_k,
+                    self.cfg.num_experts,
+                )?;
+                match &layer.experts {
+                    ExpertWeights::Nvfp4 {
+                        w13_u8,
+                        w13_scale,
+                        w13_gs,
+                        w2_u8,
+                        w2_scale,
+                        w2_gs,
+                        ..
+                    } => {
+                        self.moe.nvfp4_gate_up_situ_batched(
+                            &self.stream,
+                            self.scratch.mlp_in.ptr(),
+                            self.scratch.moe_unique_experts.ptr(),
+                            self.scratch.moe_expert_offsets.ptr(),
+                            self.scratch.moe_num_active.ptr(),
+                            self.scratch.sorted_src_rows.ptr(),
+                            self.scratch.sorted_gammas.ptr(),
+                            w13_u8.ptr(),
+                            w13_scale.ptr(),
+                            w13_gs.ptr(),
+                            self.scratch.moe_mid.ptr(),
+                            max_active,
+                            self.cfg.inter,
+                            d,
+                            self.cfg.gate_softcap,
+                            self.cfg.up_softcap,
+                        )?;
+                        self.moe.nvfp4_down_batched(
+                            &self.stream,
+                            self.scratch.moe_mid.ptr(),
+                            self.scratch.moe_unique_experts.ptr(),
+                            self.scratch.moe_expert_offsets.ptr(),
+                            self.scratch.moe_num_active.ptr(),
+                            w2_u8.ptr(),
+                            w2_scale.ptr(),
+                            w2_gs.ptr(),
+                            self.scratch.sorted_y.ptr(),
+                            max_active,
+                            d,
+                            self.cfg.inter,
+                        )?;
+                    }
+                    ExpertWeights::Mxfp8 {
+                        w13_fp8,
+                        w13_scale,
+                        w2_fp8,
+                        w2_scale,
+                    } => {
+                        self.moe.mxfp8_gate_up_situ_batched(
+                            &self.stream,
+                            self.scratch.mlp_in.ptr(),
+                            self.scratch.moe_unique_experts.ptr(),
+                            self.scratch.moe_expert_offsets.ptr(),
+                            self.scratch.moe_num_active.ptr(),
+                            self.scratch.sorted_src_rows.ptr(),
+                            self.scratch.sorted_gammas.ptr(),
+                            w13_fp8.ptr(),
+                            w13_scale.ptr(),
+                            self.scratch.moe_mid.ptr(),
+                            max_active,
+                            self.cfg.inter,
+                            d,
+                            self.cfg.gate_softcap,
+                            self.cfg.up_softcap,
+                        )?;
+                        self.moe.mxfp8_down_batched(
+                            &self.stream,
+                            self.scratch.moe_mid.ptr(),
+                            self.scratch.moe_unique_experts.ptr(),
+                            self.scratch.moe_expert_offsets.ptr(),
+                            self.scratch.moe_num_active.ptr(),
+                            w2_fp8.ptr(),
+                            w2_scale.ptr(),
+                            self.scratch.sorted_y.ptr(),
+                            max_active,
+                            d,
+                            self.cfg.inter,
+                        )?;
+                    }
+                    ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
+                        unreachable!()
+                    }
+                }
+                self.moe.reduce_sorted_slots_bf16(
+                    &self.stream,
+                    self.scratch.sorted_y.ptr(),
+                    self.scratch.tok_slot_pos.ptr(),
+                    self.scratch.moe_out.ptr(),
+                    b,
+                    self.cfg.top_k,
+                    d,
+                )?;
+            }
+
+            // --- E. Batched Post-MLP ShortConv + Residual Update ---
+            self.ops.sconv_static_batched(
+                &self.stream,
+                self.scratch.moe_out.ptr(),
+                layer.mlp_sconv.ptr(),
+                bvisit.mlp_conv.ptr(),
+                self.scratch.mlp_conv.ptr(),
+                d_slot_map,
+                b,
+                d,
+            )?;
+
+            if is_boundary {
+                num_blocks += 1;
+                self.ops.add_bf16(
+                    &self.stream,
+                    self.scratch.attn_conv.ptr(),
+                    self.scratch.mlp_conv.ptr(),
+                    self.scratch.stack.at(num_blocks * stack_stride_bytes),
+                    b * d,
+                )?;
+            } else {
+                let dst = self.scratch.stack.at(num_blocks * stack_stride_bytes);
+                self.ops.add3_bf16(
+                    &self.stream,
+                    dst,
+                    self.scratch.attn_conv.ptr(),
+                    self.scratch.mlp_conv.ptr(),
+                    dst,
+                    b * d,
+                )?;
+            }
+        }
+
+        // 3. Final AttnRes + Final Norm + LM Head + Softcap (skipped on pure prompt-suffix steps)
+        if compute_logits {
+            let final_partial = self.scratch.stack.at(num_blocks * stack_stride_bytes);
+            self.ops.attn_res(
+                &self.stream,
+                self.scratch.stack.ptr(),
+                stack_stride_elems,
+                final_partial,
+                0,
+                self.output_query.ptr(),
+                self.final_norm.ptr(),
+                self.scratch.mlp_in.ptr(),
+                1,
+                b,
+                d,
+                num_blocks,
+                self.cfg.rms_eps,
+                self.cfg.rms_eps,
+            )?;
+
+            let vocab = self.cfg.unpadded_vocab_size;
+            let (d_logits, apv, api, d_am, h_am_ptr) = if let Some(ref mut bl) = ws.extra_logits {
+                (
+                    bl.logits_f32.ptr(),
+                    bl.argmax_part_val.ptr(),
+                    bl.argmax_part_idx.ptr(),
+                    bl.d_argmax.ptr(),
+                    bl.h_argmax.as_mut_ptr(),
+                )
+            } else {
+                (
+                    self.scratch.logits_f32.ptr(),
+                    self.scratch.argmax_part_val.ptr(),
+                    self.scratch.argmax_part_idx.ptr(),
+                    self.scratch.d_argmax.ptr(),
+                    self.scratch.h_argmax.as_mut_ptr(),
+                )
+            };
+            self.lm_head.forward(
+                &self.lin,
+                &self.stream,
+                self.scratch.mlp_in.ptr(),
+                d,
+                d_logits,
+                vocab,
+                b,
+                true,
+            )?;
+            self.ops
+                .softcap_f32(&self.stream, d_logits, b * vocab, self.cfg.final_logit_softcap)?;
+            if all_greedy {
+                self.ops
+                    .argmax_f32(&self.stream, d_logits, apv, api, d_am, b, vocab)?;
+                unsafe {
+                    self.stream.dtoh_async(h_am_ptr, d_am, b * 4)?;
+                }
+            } else {
+                ws.h_logits_tmp.resize(b * vocab, 0.0f32);
+                unsafe {
+                    self.stream.dtoh_async(
+                        ws.h_logits_tmp.as_mut_ptr() as *mut u8,
+                        d_logits,
+                        b * vocab * 4,
+                    )?;
+                }
+            }
+        }
+        self.stream.synchronize()?;
+        Ok(())
+    }
+}
+
+struct Inkling2BatchVisit {
+    k_conv: DeviceBuf,    // [wave_b, 3, kv_dim] BF16
+    v_conv: DeviceBuf,    // [wave_b, 3, kv_dim] BF16
+    attn_conv: DeviceBuf, // [wave_b, 3, D] BF16
+    mlp_conv: DeviceBuf,  // [wave_b, 3, D] BF16
+    suffix_k: DeviceBuf,  // [wave_b, cap, nh_kv, head_dim] BF16
+    suffix_v: DeviceBuf,  // [wave_b, cap, nh_kv, head_dim] BF16
+}
+
+struct Inkling2BatchLogits {
+    logits_f32: DeviceBuf,
+    argmax_part_val: DeviceBuf,
+    argmax_part_idx: DeviceBuf,
+    d_argmax: DeviceBuf,
+    h_argmax: PinnedHostBuf,
+}
+
+/// Ephemeral GPU workspace for one Inkling-2 shared-prefix batch wave (0 MiB retained idle).
+struct Inkling2BatchWorkspace {
+    wave_b: usize,
+    global_cap: usize,
+    local_cap: usize,
+    visits: Vec<Inkling2BatchVisit>,
+    extra_logits: Option<Inkling2BatchLogits>,
+    d_meta: DeviceBuf,     // [4, MAX_SHARED_PREFIX_BATCH] i32
+    h_meta: PinnedHostBuf, // [4, MAX_SHARED_PREFIX_BATCH] i32
+    h_logits_tmp: Vec<f32>,
+}
+
+impl Inkling2BatchWorkspace {
+    #[allow(clippy::too_many_arguments)]
+    fn alloc(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        caches: &[VisitCache],
+        visits_cfg: &[(usize, usize)],
+        is_local_layer: &[bool],
+        wave_b: usize,
+        global_cap: usize,
+        local_cap: usize,
+        kv_row_bytes: usize,
+        vocab: usize,
+        need_extra_logits: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut visits = Vec::with_capacity(caches.len());
+        for (vi, c) in caches.iter().enumerate() {
+            let is_local = is_local_layer[visits_cfg[vi].0];
+            let kc_b = c.k_conv.len();
+            let vc_b = c.v_conv.len();
+            let ac_b = c.attn_conv.len();
+            let mc_b = c.mlp_conv.len();
+            let k_conv = ctx.alloc_device(wave_b * kc_b)?;
+            let v_conv = ctx.alloc_device(wave_b * vc_b)?;
+            let attn_conv = ctx.alloc_device(wave_b * ac_b)?;
+            let mlp_conv = ctx.alloc_device(wave_b * mc_b)?;
+            for s in 0..wave_b {
+                stream.dtod_async(k_conv.at(s * kc_b), c.k_conv.ptr(), kc_b)?;
+                stream.dtod_async(v_conv.at(s * vc_b), c.v_conv.ptr(), vc_b)?;
+                stream.dtod_async(attn_conv.at(s * ac_b), c.attn_conv.ptr(), ac_b)?;
+                stream.dtod_async(mlp_conv.at(s * mc_b), c.mlp_conv.ptr(), mc_b)?;
+            }
+            let cap = if is_local { local_cap } else { global_cap };
+            let kv_bytes = (wave_b * cap * kv_row_bytes).max(4);
+            let suffix_k = ctx.alloc_device(kv_bytes)?;
+            let suffix_v = ctx.alloc_device(kv_bytes)?;
+            visits.push(Inkling2BatchVisit {
+                k_conv,
+                v_conv,
+                attn_conv,
+                mlp_conv,
+                suffix_k,
+                suffix_v,
+            });
+        }
+        let extra_logits = if need_extra_logits {
+            Some(Inkling2BatchLogits {
+                logits_f32: ctx.alloc_device(wave_b * vocab * 4)?,
+                argmax_part_val: ctx.alloc_device(wave_b * 32 * 4)?,
+                argmax_part_idx: ctx.alloc_device(wave_b * 32 * 4)?,
+                d_argmax: ctx.alloc_device(wave_b * 4)?,
+                h_argmax: ctx.alloc_pinned(wave_b * 4)?,
+            })
+        } else {
+            None
+        };
+        let meta_bytes = 4 * MAX_SHARED_PREFIX_BATCH * 4;
+        let d_meta = ctx.alloc_device(meta_bytes)?;
+        let h_meta = ctx.alloc_pinned(meta_bytes)?;
+        stream.synchronize()?;
+        Ok(Self {
+            wave_b,
+            global_cap,
+            local_cap,
+            visits,
+            extra_logits,
+            d_meta,
+            h_meta,
+            h_logits_tmp: Vec::new(),
+        })
+    }
 }
 
 impl InferenceEngine for Inkling2LoopEngine {
@@ -3535,45 +4796,28 @@ impl InferenceEngine for Inkling2LoopEngine {
             .into());
         }
         validate_vision_spans(prompt.len(), self.cfg.hidden, req.vision_spans)?;
-
-        let t_pf = Instant::now();
-        let restored = self.try_restore_prefix(prompt, req.vision_spans)?;
-        if restored == 0 {
-            self.reset_state()?;
+        if req.max_tokens == 0 {
+            return Ok(GenerateResult {
+                generated_tokens: Vec::new(),
+                decode_steps: 0,
+                prompt_tokens: prompt.len(),
+                prefix_cached_tokens: 0,
+                prefill_secs: 0.0,
+                decode_secs: 0.0,
+                finish_reason: "length",
+                spec_stats: SpecDecodeStats::default(),
+            });
         }
-
-        let remaining = &prompt[restored..];
-        let max_rows = self.scratch.max_rows;
-        let last_logits = if remaining.len() > 1 {
-            // Prefill `prompt[restored .. prompt.len() - 1]` and snapshot right before the final token so
-            // repeated or branching prompts reuse the compressed tiered KV prefix cache (`n < prompt.len()`).
-            let body = &remaining[..remaining.len() - 1];
-            let mut off = 0usize;
-            while off < body.len() {
-                let chunk_len = (body.len() - off).min(max_rows);
-                self.forward_chunk_mm(&body[off..off + chunk_len], false, req.vision_spans)?;
-                off += chunk_len;
-            }
-            let last_body_pos = restored + body.len();
-            let splits_vision = req
-                .vision_spans
-                .iter()
-                .any(|sp| sp.token_start < last_body_pos && last_body_pos < sp.token_start + sp.token_len);
-            if !splits_vision {
-                let _ = self.save_prefix_snapshot();
-            }
-            self.forward_chunk_mm(&remaining[remaining.len() - 1..], true, req.vision_spans)?
-        } else {
-            self.forward_chunk_mm(remaining, true, req.vision_spans)?
-        };
+        let t_pf = Instant::now();
+        let (logits, restored) = self.prefill_prompt_cached(prompt, req.vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
-        let logits = last_logits.ok_or("prefill produced no logits")?;
 
         let mut rng_state = req.seed ^ 0x9E37_79B9_7F4A_7C15u64;
-        let mut generated = Vec::with_capacity(req.max_tokens);
+        let mut generated = Vec::with_capacity(req.max_tokens.min(self.max_ctx).min(4096));
         let mut next_tok = sample_logits(&logits, req.temperature, req.top_p, &mut rng_state);
         let mut finish_reason = "length";
         let mut spec_stats = SpecDecodeStats::default();
+        let mut decode_steps = 0usize;
         let vocab = self.cfg.unpadded_vocab_size;
 
         let t_dec = Instant::now();
@@ -3605,6 +4849,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                     .ok_or("decode produced no logits")?;
                                 sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
                             };
+                            decode_steps += 1;
                             if t == eos || t == 199999 {
                                 finish_reason = "stop";
                                 break;
@@ -3844,11 +5089,13 @@ impl InferenceEngine for Inkling2LoopEngine {
                             1 + n_accepted
                         };
                         let t_com = Instant::now();
+                        self.live_state_valid = false;
                         self.commit_sconv_history(n_commit)?;
                         self.cur_pos = pos0 + n_commit;
                         self.maybe_evict_tiered_kv(self.cur_pos)?;
                         self.cached_tokens.extend_from_slice(&verify_tokens[..n_commit]);
                         self.ingest_drafter_context(n_commit, pos0, true, true)?;
+                        decode_steps += n_commit;
                         spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
 
                         if stopped {
@@ -3881,13 +5128,23 @@ impl InferenceEngine for Inkling2LoopEngine {
                         .ok_or("decode produced no logits")?;
                     sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
                 };
+                decode_steps += 1;
             }
         }
+        // Wait for any asynchronous speculative commit/drafter kernels before declaring live state
+        // reusable; propagate any delayed CUDA error while leaving `live_state_valid = false`.
+        if !self.live_state_valid {
+            self.stream.synchronize()?;
+            self.live_state_valid = true;
+        }
         let decode_secs = t_dec.elapsed().as_secs_f64();
-        let _ = self.save_prefix_snapshot();
+        if self.save_prefix_snapshot().is_err() {
+            self.live_state_valid = false;
+        }
 
         Ok(GenerateResult {
             generated_tokens: generated,
+            decode_steps,
             prompt_tokens: prompt.len(),
             prefix_cached_tokens: restored,
             prefill_secs,
@@ -3896,6 +5153,835 @@ impl InferenceEngine for Inkling2LoopEngine {
             spec_stats,
         })
     }
+
+    fn generate_batch_shared_prefix(
+        &mut self,
+        req: &SharedPrefixBatchRequest<'_>,
+        on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool,
+    ) -> Result<SharedPrefixBatchResult, Box<dyn Error>> {
+        if req.seqs.is_empty() {
+            return Err("empty shared-prefix batch request".into());
+        }
+        if req.shared_prefix_tokens.is_empty() {
+            return Err("empty shared_prefix_tokens".into());
+        }
+        validate_vision_spans(
+            req.shared_prefix_tokens.len(),
+            self.cfg.hidden,
+            req.shared_vision_spans,
+        )?;
+        if req.seqs.len() == 1 {
+            let spec = req.seqs[0];
+            let owned_prompt: Vec<i32>;
+            let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                req.shared_prefix_tokens
+            } else {
+                owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                &owned_prompt
+            };
+            let gen_req = GenerateRequest {
+                prompt_tokens: prompt_slice,
+                vision_spans: req.shared_vision_spans,
+                max_tokens: spec.max_tokens,
+                max_drafts: req.max_drafts,
+                conf_threshold: req.conf_threshold,
+                temperature: spec.temperature,
+                top_p: spec.top_p,
+                seed: spec.seed,
+                fwd_opts: req.fwd_opts,
+            };
+            let res = self.generate_stream(&gen_req, &mut |tok| {
+                on_event(BatchEvent::Token {
+                    seq_idx: 0,
+                    token: tok,
+                })
+            })?;
+            let agg_cached = res
+                .prefix_cached_tokens
+                .min(req.shared_prefix_tokens.len());
+            let pf_toks = if spec.max_tokens == 0 {
+                0
+            } else {
+                res.prompt_tokens
+            };
+            let seq_res = BatchSeqResult {
+                executed_steps: res.decode_steps,
+                generated_tokens: res.generated_tokens,
+                finish_reason: res.finish_reason,
+                prompt_tokens: res.prompt_tokens,
+                prefix_cached_tokens: res.prefix_cached_tokens,
+                shared_prefill_tokens: 0,
+                shared_prefill_secs: 0.0,
+                shared_prefill_cached_tokens: None,
+                shared_prefill_pool_delta: PoolStats::default(),
+                wave_prefill_tokens: 0,
+                wave_prefill_secs: 0.0,
+                scalar_prefill_tokens: pf_toks,
+                scalar_prefill_secs: res.prefill_secs,
+                decode_secs: res.decode_secs,
+                spec_stats: res.spec_stats,
+                wave_id: 1,
+                pool_stats_start: PoolStats::default(),
+                pool_stats: PoolStats::default(),
+                native_batched: false,
+            };
+            let _ = on_event(BatchEvent::BranchDone {
+                seq_idx: 0,
+                result: &seq_res,
+            });
+            return Ok(SharedPrefixBatchResult {
+                seqs: vec![seq_res],
+                shared_prefix_tokens: req.shared_prefix_tokens.len(),
+                prefill_tokens: pf_toks,
+                prefix_cached_tokens: agg_cached,
+                prefill_secs: res.prefill_secs,
+                decode_secs: res.decode_secs,
+                native_batched: false,
+                wave_count: usize::from(spec.max_tokens > 0),
+            });
+        }
+
+        let prefix_len = req.shared_prefix_tokens.len();
+        for (i, spec) in req.seqs.iter().enumerate() {
+            let full_len = prefix_len.saturating_add(spec.suffix_tokens.len());
+            if full_len > self.max_ctx {
+                return Err(format!(
+                    "batch sequence {i} prompt length {full_len} > max_ctx {}",
+                    self.max_ctx
+                )
+                .into());
+            }
+        }
+        if req.seqs.iter().all(|s| s.max_tokens == 0) {
+            let mut seqs = Vec::with_capacity(req.seqs.len());
+            for (idx, spec) in req.seqs.iter().enumerate() {
+                let seq_res = BatchSeqResult {
+                    generated_tokens: Vec::new(),
+                    finish_reason: "length",
+                    prompt_tokens: prefix_len + spec.suffix_tokens.len(),
+                    prefix_cached_tokens: 0,
+                    executed_steps: 0,
+                    shared_prefill_tokens: 0,
+                    shared_prefill_secs: 0.0,
+                    shared_prefill_cached_tokens: None,
+                    shared_prefill_pool_delta: PoolStats::default(),
+                    wave_prefill_tokens: 0,
+                    wave_prefill_secs: 0.0,
+                    scalar_prefill_tokens: 0,
+                    scalar_prefill_secs: 0.0,
+                    decode_secs: 0.0,
+                    spec_stats: SpecDecodeStats::default(),
+                    wave_id: 0,
+                    pool_stats_start: PoolStats::default(),
+                    pool_stats: PoolStats::default(),
+                    native_batched: false,
+                };
+                let _ = on_event(BatchEvent::BranchDone {
+                    seq_idx: idx,
+                    result: &seq_res,
+                });
+                seqs.push(seq_res);
+            }
+            return Ok(SharedPrefixBatchResult {
+                seqs,
+                shared_prefix_tokens: prefix_len,
+                prefill_tokens: 0,
+                prefix_cached_tokens: 0,
+                prefill_secs: 0.0,
+                decode_secs: 0.0,
+                native_batched: false,
+                wave_count: 0,
+            });
+        }
+
+        let kv_dim = self.cfg.nh_kv * self.cfg.head_dim;
+        let kv_row_bytes = kv_dim * 2;
+        let n_visits = self.visits.len();
+        let n_global = self
+            .visits
+            .iter()
+            .filter(|&&(l, _)| !self.cfg.is_local[l])
+            .count();
+        let n_local = n_visits - n_global;
+        let sconv_per_slot = n_visits * 3 * (2 * kv_dim + 2 * self.cfg.hidden) * 2;
+        let global_kv_per_slot_tok = n_global * 2 * kv_row_bytes;
+        let local_kv_per_slot_tok = n_local * 2 * kv_row_bytes;
+        let vocab = self.cfg.unpadded_vocab_size;
+        let swa_win = self.cfg.sliding_window;
+
+        // Check before running shared prefill whether every branch needing a GPU wave fits in at
+        // least a 1-branch ephemeral workspace at its worst-case growth cap. Checking before prefill
+        // avoids both wasted prefill work and self-cached `cached_tokens` inflation on cold prompts.
+        let (free_vram_pre, _) = self.ctx.mem_info()?;
+        let hard_floor_pre = free_vram_pre.saturating_sub(64 << 20);
+        let extra_log_1 = if self.scratch.logits_f32.len() < vocab * 4 {
+            vocab * 4
+        } else {
+            0
+        };
+        let single_slot_fits_all = req.seqs.iter().all(|spec| {
+            let needs_wave = spec.max_tokens > 0
+                && !(spec.suffix_tokens.is_empty()
+                    && (spec.max_tokens <= 1 || prefix_len >= self.max_ctx));
+            if !needs_wave {
+                return true;
+            }
+            let init_gen = usize::from(spec.suffix_tokens.is_empty());
+            let need = branch_max_suffix_steps(
+                prefix_len,
+                spec.suffix_tokens.len(),
+                spec.max_tokens,
+                init_gen,
+                self.max_ctx,
+            );
+            inkling2_wave_peak_vram_bytes(
+                1,
+                need,
+                swa_win,
+                sconv_per_slot,
+                global_kv_per_slot_tok,
+                local_kv_per_slot_tok,
+                extra_log_1,
+            ) <= hard_floor_pre
+        });
+        if !single_slot_fits_all {
+            let mut results = Vec::with_capacity(req.seqs.len());
+            let mut executed_waves = 0usize;
+            for (idx, spec) in req.seqs.iter().enumerate() {
+                let owned_prompt: Vec<i32>;
+                let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                    req.shared_prefix_tokens
+                } else {
+                    owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                    &owned_prompt
+                };
+                let gen_req = GenerateRequest {
+                    prompt_tokens: prompt_slice,
+                    vision_spans: req.shared_vision_spans,
+                    max_tokens: spec.max_tokens,
+                    max_drafts: req.max_drafts,
+                    conf_threshold: req.conf_threshold,
+                    temperature: spec.temperature,
+                    top_p: spec.top_p,
+                    seed: spec.seed,
+                    fwd_opts: req.fwd_opts,
+                };
+                let res = match self.generate_stream(&gen_req, &mut |tok| {
+                    on_event(BatchEvent::Token {
+                        seq_idx: idx,
+                        token: tok,
+                    })
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.live_state_valid = false;
+                        return Err(e);
+                    }
+                };
+                if spec.max_tokens > 0 {
+                    executed_waves += 1;
+                }
+                let seq_res = BatchSeqResult {
+                    executed_steps: res.decode_steps,
+                    generated_tokens: res.generated_tokens,
+                    finish_reason: res.finish_reason,
+                    prompt_tokens: res.prompt_tokens,
+                    prefix_cached_tokens: res.prefix_cached_tokens,
+                    shared_prefill_tokens: 0,
+                    shared_prefill_secs: 0.0,
+                    shared_prefill_cached_tokens: None,
+                    shared_prefill_pool_delta: PoolStats::default(),
+                    wave_prefill_tokens: 0,
+                    wave_prefill_secs: 0.0,
+                    scalar_prefill_tokens: if spec.max_tokens == 0 {
+                        0
+                    } else {
+                        res.prompt_tokens
+                    },
+                    scalar_prefill_secs: res.prefill_secs,
+                    decode_secs: res.decode_secs,
+                    spec_stats: res.spec_stats,
+                    wave_id: idx + 1,
+                    pool_stats_start: PoolStats::default(),
+                    pool_stats: PoolStats::default(),
+                    native_batched: false,
+                };
+                let _ = on_event(BatchEvent::BranchDone {
+                    seq_idx: idx,
+                    result: &seq_res,
+                });
+                results.push(seq_res);
+            }
+            let agg = aggregate_batch_metrics(&results);
+            return Ok(SharedPrefixBatchResult {
+                seqs: results,
+                shared_prefix_tokens: prefix_len,
+                prefill_tokens: agg.prefill_tokens,
+                prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+                prefill_secs: agg.prefill_secs,
+                decode_secs: agg.decode_secs,
+                native_batched: agg.native_batched,
+                wave_count: executed_waves,
+            });
+        }
+
+        let t_pf = Instant::now();
+        let (first_logits, prefix_cached_tokens) =
+            self.prefill_prompt_cached(req.shared_prefix_tokens, req.shared_vision_spans)?;
+        let prefill_secs = t_pf.elapsed().as_secs_f64();
+
+        let eos_id = self.cfg.eos_token_id;
+        let is_stop = |tok: i32| tok == eos_id || tok == 199999;
+
+        struct BranchState<'a> {
+            orig_idx: usize,
+            spec: BatchSeqSpec<'a>,
+            rng_state: u64,
+            generated: Vec<i32>,
+            finish_reason: &'static str,
+            suffix_consumed: usize,
+            pending_first_tok: Option<i32>,
+            next_input_tok: i32,
+            pos: usize,
+            suffix_written: usize,
+            executed_steps: usize,
+            done: bool,
+        }
+
+        let mut branches: Vec<BranchState<'_>> = req
+            .seqs
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, &spec)| BranchState {
+                orig_idx,
+                spec,
+                rng_state: spec.seed ^ 0x9E37_79B9_7F4A_7C15u64,
+                generated: Vec::with_capacity(spec.max_tokens.min(4096)),
+                finish_reason: "length",
+                suffix_consumed: 0,
+                pending_first_tok: None,
+                next_input_tok: 0,
+                pos: prefix_len,
+                suffix_written: 0,
+                executed_steps: 0,
+                done: false,
+            })
+            .collect();
+        let mut finalized: Vec<Option<BatchSeqResult>> = vec![None; req.seqs.len()];
+
+        let finalize_branch = |br: &mut BranchState<'_>,
+                               wave_prefill_tokens: usize,
+                               wave_prefill_secs: f64,
+                               branch_decode_secs: f64,
+                               wave_id: usize,
+                               native_batched: bool,
+                               finalized: &mut [Option<BatchSeqResult>],
+                               on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool| {
+            let res = BatchSeqResult {
+                generated_tokens: std::mem::take(&mut br.generated),
+                finish_reason: br.finish_reason,
+                prompt_tokens: prefix_len + br.spec.suffix_tokens.len(),
+                prefix_cached_tokens,
+                executed_steps: br.executed_steps,
+                shared_prefill_tokens: prefix_len,
+                shared_prefill_secs: prefill_secs,
+                shared_prefill_cached_tokens: Some(prefix_cached_tokens),
+                shared_prefill_pool_delta: PoolStats::default(),
+                wave_prefill_tokens,
+                wave_prefill_secs,
+                scalar_prefill_tokens: 0,
+                scalar_prefill_secs: 0.0,
+                decode_secs: branch_decode_secs,
+                spec_stats: SpecDecodeStats::default(),
+                wave_id,
+                pool_stats_start: PoolStats::default(),
+                pool_stats: PoolStats::default(),
+                native_batched,
+            };
+            let idx = br.orig_idx;
+            finalized[idx] = Some(res);
+            br.done = true;
+            let _ = on_event(BatchEvent::BranchDone {
+                seq_idx: idx,
+                result: finalized[idx].as_ref().unwrap(),
+            });
+        };
+
+        // Complete zero-wave branches right away; defer emitting the first token of multi-token
+        // empty-suffix branches until their wave workspace is admitted so a dynamic low-VRAM
+        // fallback can execute cleanly via scalar `generate_stream` with zero duplicate tokens.
+        for br in &mut branches {
+            if br.spec.max_tokens == 0 {
+                br.finish_reason = "length";
+                finalize_branch(br, 0, 0.0, 0.0, 0, false, &mut finalized, on_event);
+                continue;
+            }
+            if br.spec.suffix_tokens.is_empty() {
+                let tok = sample_logits(
+                    &first_logits,
+                    br.spec.temperature,
+                    br.spec.top_p,
+                    &mut br.rng_state,
+                );
+                if is_stop(tok) {
+                    br.finish_reason = "stop";
+                    finalize_branch(br, 0, 0.0, 0.0, 0, false, &mut finalized, on_event);
+                } else if br.spec.max_tokens <= 1 || br.pos >= self.max_ctx {
+                    br.generated.push(tok);
+                    let keep = on_event(BatchEvent::Token {
+                        seq_idx: br.orig_idx,
+                        token: tok,
+                    });
+                    br.finish_reason = if keep { "length" } else { "stop" };
+                    finalize_branch(br, 0, 0.0, 0.0, 0, false, &mut finalized, on_event);
+                } else {
+                    br.pending_first_tok = Some(tok);
+                }
+            }
+        }
+
+        let pending_indices: Vec<usize> = branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.done)
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut wave_count = 0usize;
+        let mut next_metric_wave_id = 0usize;
+        let mut live_at_prefix = true;
+        if !pending_indices.is_empty() {
+            let mut cursor = 0usize;
+            while cursor < pending_indices.len() {
+                let rem = &pending_indices[cursor..];
+                let (free_vram, _) = self.ctx.mem_info()?;
+                let budget = free_vram.saturating_sub(256 << 20);
+                let hard_floor = free_vram.saturating_sub(64 << 20);
+                let max_ctx = self.max_ctx;
+                let calc_wave_max = |wb: usize| -> usize {
+                    rem[..wb]
+                        .iter()
+                        .map(|&bi| {
+                            let br = &branches[bi];
+                            let init_gen =
+                                br.generated.len() + usize::from(br.pending_first_tok.is_some());
+                            branch_max_suffix_steps(
+                                prefix_len,
+                                br.spec.suffix_tokens.len(),
+                                br.spec.max_tokens,
+                                init_gen,
+                                max_ctx,
+                            )
+                        })
+                        .max()
+                        .unwrap_or(1)
+                };
+                let mut wave_b = rem.len().min(MAX_SHARED_PREFIX_BATCH);
+                let peak_est = loop {
+                    let needed = calc_wave_max(wave_b);
+                    let extra_log = if self.scratch.logits_f32.len() < wave_b * vocab * 4 {
+                        wave_b * vocab * 4
+                    } else {
+                        0
+                    };
+                    let est = inkling2_wave_peak_vram_bytes(
+                        wave_b,
+                        needed,
+                        swa_win,
+                        sconv_per_slot,
+                        global_kv_per_slot_tok,
+                        local_kv_per_slot_tok,
+                        extra_log,
+                    );
+                    if wave_b == 1 || est <= budget {
+                        break est;
+                    }
+                    wave_b -= 1;
+                };
+
+                // Reserve the admitted wave's FULL suffix KV capacity upfront inside the OOM backoff
+                // loop (halving `wave_b` down to 1, then falling back to zero-extra-VRAM scalar
+                // generation) BEFORE any first token of this wave is emitted -> zero mid-stream
+                // reallocation/growth OOM is possible once a wave starts streaming!
+                let mut wave_restore_tokens = 0usize;
+                let mut wave_restore_secs = 0.0f64;
+                let alloc_outcome = if wave_b == 1 && peak_est > hard_floor {
+                    WaveAllocOutcome::FallbackScalar
+                } else {
+                    if !live_at_prefix {
+                        let t_restore = Instant::now();
+                        let _ = self.prefill_prompt_cached(
+                            req.shared_prefix_tokens,
+                            req.shared_vision_spans,
+                        )?;
+                        wave_restore_secs = t_restore.elapsed().as_secs_f64();
+                        wave_restore_tokens = prefix_len;
+                        live_at_prefix = true;
+                    }
+                    let ctx_ref = &self.ctx;
+                    let stream_ref = &self.stream;
+                    let caches_ref = &self.caches;
+                    let visits_ref = &self.visits;
+                    let is_local_ref = &self.cfg.is_local;
+                    let scratch_logits_len = self.scratch.logits_f32.len();
+                    alloc_wave_with_oom_backoff(wave_b, |wb| {
+                        let full_gcap = calc_wave_max(wb).max(1);
+                        let full_lcap = inkling2_local_suffix_cap(full_gcap, swa_win);
+                        let need_extra_logits = scratch_logits_len < wb * vocab * 4;
+                        let res = Inkling2BatchWorkspace::alloc(
+                            ctx_ref,
+                            stream_ref,
+                            caches_ref,
+                            visits_ref,
+                            is_local_ref,
+                            wb,
+                            full_gcap,
+                            full_lcap,
+                            kv_row_bytes,
+                            vocab,
+                            need_extra_logits,
+                        );
+                        if res.is_err() {
+                            let _ = stream_ref.synchronize();
+                        }
+                        res
+                    })?
+                };
+
+                next_metric_wave_id += 1;
+                let this_wave_id = next_metric_wave_id;
+                let mut ws = match alloc_outcome {
+                    WaveAllocOutcome::Allocated { ws, wave_b: wb } => {
+                        wave_b = wb;
+                        ws
+                    }
+                    WaveAllocOutcome::FallbackScalar => {
+                        let bi = rem[0];
+                        let orig_idx = branches[bi].orig_idx;
+                        let spec = branches[bi].spec;
+                        let owned_prompt: Vec<i32>;
+                        let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
+                            req.shared_prefix_tokens
+                        } else {
+                            owned_prompt = [req.shared_prefix_tokens, spec.suffix_tokens].concat();
+                            &owned_prompt
+                        };
+                        let gen_req = GenerateRequest {
+                            prompt_tokens: prompt_slice,
+                            vision_spans: req.shared_vision_spans,
+                            max_tokens: spec.max_tokens,
+                            max_drafts: req.max_drafts,
+                            conf_threshold: req.conf_threshold,
+                            temperature: spec.temperature,
+                            top_p: spec.top_p,
+                            seed: spec.seed,
+                            fwd_opts: req.fwd_opts,
+                        };
+                        wave_count += 1;
+                        let res = match self.generate_stream(&gen_req, &mut |tok| {
+                            on_event(BatchEvent::Token {
+                                seq_idx: orig_idx,
+                                token: tok,
+                            })
+                        }) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.live_state_valid = false;
+                                return Err(e);
+                            }
+                        };
+                        live_at_prefix = false;
+                        let seq_res = BatchSeqResult {
+                            executed_steps: res.decode_steps,
+                            generated_tokens: res.generated_tokens,
+                            finish_reason: res.finish_reason,
+                            prompt_tokens: res.prompt_tokens,
+                            prefix_cached_tokens,
+                            shared_prefill_tokens: prefix_len,
+                            shared_prefill_secs: prefill_secs,
+                            shared_prefill_cached_tokens: Some(prefix_cached_tokens),
+                            shared_prefill_pool_delta: PoolStats::default(),
+                            wave_prefill_tokens: wave_restore_tokens,
+                            wave_prefill_secs: wave_restore_secs,
+                            scalar_prefill_tokens: if spec.max_tokens == 0 {
+                                0
+                            } else {
+                                res.prompt_tokens
+                            },
+                            scalar_prefill_secs: res.prefill_secs,
+                            decode_secs: res.decode_secs,
+                            spec_stats: res.spec_stats,
+                            wave_id: this_wave_id,
+                            pool_stats_start: PoolStats::default(),
+                            pool_stats: PoolStats::default(),
+                            native_batched: false,
+                        };
+                        finalized[orig_idx] = Some(seq_res);
+                        branches[bi].done = true;
+                        let _ = on_event(BatchEvent::BranchDone {
+                            seq_idx: orig_idx,
+                            result: finalized[orig_idx].as_ref().unwrap(),
+                        });
+                        cursor += 1;
+                        continue;
+                    }
+                };
+
+                let wave_slice = &rem[..wave_b];
+
+                // Emit deferred first tokens ONLY after `ws` is allocated!
+                let mut active: Vec<(i32, usize)> = Vec::with_capacity(wave_b);
+                for (slot, &bi) in wave_slice.iter().enumerate() {
+                    let br = &mut branches[bi];
+                    if let Some(tok) = br.pending_first_tok.take() {
+                        br.generated.push(tok);
+                        let keep = on_event(BatchEvent::Token {
+                            seq_idx: br.orig_idx,
+                            token: tok,
+                        });
+                        if !keep {
+                            br.finish_reason = "stop";
+                            finalize_branch(
+                                br,
+                                wave_restore_tokens,
+                                wave_restore_secs,
+                                0.0,
+                                this_wave_id,
+                                false,
+                                &mut finalized,
+                                on_event,
+                            );
+                            continue;
+                        }
+                        br.next_input_tok = tok;
+                    }
+                    active.push((slot as i32, bi));
+                }
+
+                if !active.is_empty() {
+                    wave_count += 1;
+                }
+                let t_wave = Instant::now();
+
+                let mut step_toks = Vec::with_capacity(wave_b);
+                let mut step_slots = Vec::with_capacity(wave_b);
+                let mut step_pos = Vec::with_capacity(wave_b);
+                let mut step_sidx = Vec::with_capacity(wave_b);
+                let mut step_slen = Vec::with_capacity(wave_b);
+                let mut needs_logits_mask = Vec::with_capacity(wave_b);
+
+                let wave_res: Result<(), Box<dyn Error>> = (|| {
+                    while !active.is_empty() {
+                        let max_next_len = active
+                            .iter()
+                            .map(|&(_, bi)| branches[bi].suffix_written + 1)
+                            .max()
+                            .unwrap_or(1);
+                        let min_pos = active
+                            .iter()
+                            .map(|&(_, bi)| branches[bi].pos)
+                            .min()
+                            .unwrap_or(prefix_len);
+
+                        step_toks.clear();
+                        step_slots.clear();
+                        step_pos.clear();
+                        step_sidx.clear();
+                        step_slen.clear();
+                        needs_logits_mask.clear();
+
+                        let mut any_needs_logits = false;
+                        let mut all_greedy = true;
+                        for &(slot, bi) in &active {
+                            let br = &branches[bi];
+                            let (in_tok, needs_l) =
+                                if br.suffix_consumed < br.spec.suffix_tokens.len() {
+                                    (
+                                        br.spec.suffix_tokens[br.suffix_consumed],
+                                        br.suffix_consumed + 1 == br.spec.suffix_tokens.len(),
+                                    )
+                                } else {
+                                    (br.next_input_tok, true)
+                                };
+                            if needs_l {
+                                any_needs_logits = true;
+                                if br.spec.temperature > 1e-5 {
+                                    all_greedy = false;
+                                }
+                            }
+                            step_toks.push(in_tok);
+                            step_slots.push(slot);
+                            step_pos.push(br.pos as i32);
+                            step_sidx.push(br.suffix_written as i32);
+                            step_slen.push((br.suffix_written + 1) as i32);
+                            needs_logits_mask.push(needs_l);
+                        }
+
+                        self.forward_batch_step(
+                            &mut ws,
+                            &step_toks,
+                            &step_slots,
+                            &step_pos,
+                            &step_sidx,
+                            &step_slen,
+                            prefix_len,
+                            max_next_len,
+                            min_pos,
+                            any_needs_logits,
+                            all_greedy,
+                        )?;
+
+                        let mut next_active = Vec::with_capacity(active.len());
+                        for (row_i, &(slot, bi)) in active.iter().enumerate() {
+                            let br = &mut branches[bi];
+                            br.pos += 1;
+                            br.suffix_written += 1;
+                            br.executed_steps += 1;
+                            if br.suffix_consumed < br.spec.suffix_tokens.len() {
+                                br.suffix_consumed += 1;
+                            }
+                            if !needs_logits_mask[row_i] {
+                                next_active.push((slot, bi));
+                                continue;
+                            }
+                            let tok = if all_greedy {
+                                if let Some(ref mut bl) = ws.extra_logits {
+                                    bl.h_argmax.as_i32_mut()[row_i]
+                                } else {
+                                    self.scratch.h_argmax.as_i32_mut()[row_i]
+                                }
+                            } else {
+                                let logits = &ws.h_logits_tmp[row_i * vocab..(row_i + 1) * vocab];
+                                sample_logits(
+                                    logits,
+                                    br.spec.temperature,
+                                    br.spec.top_p,
+                                    &mut br.rng_state,
+                                )
+                            };
+                            if is_stop(tok) {
+                                br.finish_reason = "stop";
+                                finalize_branch(
+                                    br,
+                                    wave_restore_tokens,
+                                    wave_restore_secs,
+                                    t_wave.elapsed().as_secs_f64(),
+                                    this_wave_id,
+                                    true,
+                                    &mut finalized,
+                                    on_event,
+                                );
+                            } else {
+                                br.generated.push(tok);
+                                let keep = on_event(BatchEvent::Token {
+                                    seq_idx: br.orig_idx,
+                                    token: tok,
+                                });
+                                if !keep {
+                                    br.finish_reason = "stop";
+                                    finalize_branch(
+                                        br,
+                                        wave_restore_tokens,
+                                        wave_restore_secs,
+                                        t_wave.elapsed().as_secs_f64(),
+                                        this_wave_id,
+                                        true,
+                                        &mut finalized,
+                                        on_event,
+                                    );
+                                } else if br.generated.len() >= br.spec.max_tokens
+                                    || br.pos >= self.max_ctx
+                                {
+                                    br.finish_reason = "length";
+                                    finalize_branch(
+                                        br,
+                                        wave_restore_tokens,
+                                        wave_restore_secs,
+                                        t_wave.elapsed().as_secs_f64(),
+                                        this_wave_id,
+                                        true,
+                                        &mut finalized,
+                                        on_event,
+                                    );
+                                } else {
+                                    br.next_input_tok = tok;
+                                    next_active.push((slot, bi));
+                                }
+                            }
+                        }
+                        active = next_active;
+                    }
+                    Ok(())
+                })();
+
+                // Always drain GPU stream before releasing ephemeral workspace buffers!
+                let _ = self.stream.synchronize();
+                drop(ws);
+                wave_res?;
+                cursor += wave_b;
+            }
+        }
+        let seqs: Vec<BatchSeqResult> = finalized
+            .into_iter()
+            .map(|opt| opt.expect("every batch branch must be finalized"))
+            .collect();
+        let agg = aggregate_batch_metrics(&seqs);
+        Ok(SharedPrefixBatchResult {
+            seqs,
+            shared_prefix_tokens: prefix_len,
+            prefill_tokens: agg.prefill_tokens,
+            prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+            prefill_secs: agg.prefill_secs,
+            decode_secs: agg.decode_secs,
+            native_batched: agg.native_batched,
+            wave_count,
+        })
+    }
+}
+
+/// Plan shared-prefix KV layout across full-context vs sliding-window visits:
+/// when `swa_win == 0`, local layers have no sliding window so ALL visits use full `max_ctx` KV.
+fn inkling2_shared_kv_plan(
+    max_rows: usize,
+    swa_win: usize,
+    n_global_visits: usize,
+    n_local_visits: usize,
+) -> (usize, usize, usize) {
+    if swa_win > 0 {
+        ((swa_win + max_rows).max(2048), n_global_visits, n_local_visits)
+    } else {
+        (0, n_global_visits + n_local_visits, 0)
+    }
+}
+
+/// Effective local-layer suffix KV ring capacity: `swa_win == 0` disables sliding-window clamping,
+/// so local layers need full `global_cap` capacity to avoid overwriting earlier suffix KV rows.
+fn inkling2_local_suffix_cap(global_cap: usize, swa_win: usize) -> usize {
+    if swa_win > 0 {
+        global_cap.min(swa_win).max(1)
+    } else {
+        global_cap.max(1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inkling2_wave_peak_vram_bytes(
+    wave_b: usize,
+    wave_max_needed: usize,
+    swa_win: usize,
+    sconv_per_slot: usize,
+    global_kv_per_slot_tok: usize,
+    local_kv_per_slot_tok: usize,
+    extra_logits_bytes: usize,
+) -> usize {
+    let local_max = inkling2_local_suffix_cap(wave_max_needed, swa_win);
+    let per_slot = sconv_per_slot
+        .saturating_add(wave_max_needed.saturating_mul(global_kv_per_slot_tok))
+        .saturating_add(local_max.saturating_mul(local_kv_per_slot_tok));
+    wave_b
+        .saturating_mul(per_slot)
+        .saturating_add(extra_logits_bytes)
+        .saturating_add(16 << 20)
 }
 
 // ============================================================================
@@ -4222,4 +6308,28 @@ fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u
     }
     let dist = build_top_p_dist(logits, temperature, top_p);
     sample_dist(&dist, rng_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_local_suffix_cap_preserves_full_capacity_when_sliding_window_is_zero() {
+        // swa_win == 0 disables sliding-window clamping -> must reserve full global_cap, never 1.
+        assert_eq!(inkling2_local_suffix_cap(128, 0), 128);
+        assert_eq!(inkling2_local_suffix_cap(2048, 0), 2048);
+        assert_eq!(inkling2_local_suffix_cap(0, 0), 1);
+        // Active sliding window caps local suffix ring at swa_win.
+        assert_eq!(inkling2_local_suffix_cap(2048, 1024), 1024);
+        assert_eq!(inkling2_local_suffix_cap(64, 1024), 64);
+
+        let est_zero_win = inkling2_wave_peak_vram_bytes(2, 128, 0, 1024, 512, 2048, 0);
+        let est_unclamped = (16 << 20) + 2 * (1024 + 128 * 512 + 128 * 2048);
+        assert_eq!(est_zero_win, est_unclamped);
+
+        // Shared prefix KV plan also routes all visits to full-context KV when swa_win == 0.
+        assert_eq!(inkling2_shared_kv_plan(256, 0, 8, 40), (0, 48, 0));
+        assert_eq!(inkling2_shared_kv_plan(256, 1024, 8, 40), (2048, 8, 40));
+    }
 }

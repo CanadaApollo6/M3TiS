@@ -1895,4 +1895,467 @@ __global__ void __launch_bounds__(32) m3tis_qwen35_argmax_reduce_f32(
     }
 }
 
+// ============================================================================
+// 11. Shared-Prefix Batched Decode Kernels (`batch = 1..8`, indirect `slot_map`)
+// ============================================================================
+
+// 11a. Batched 1-token Conv1D + SiLU across `batch` independent branch slots.
+// conv_states: [max_slots, 3, C] BF16; slot_map: [batch] i32.
+// Launch: grid((C + 255) / 256, batch, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_conv1d_silu_batched(
+    const __nv_bfloat16* __restrict__ qkv_raw, // [batch, in_stride]
+    const __nv_bfloat16* __restrict__ w,       // [C, 4]
+    __nv_bfloat16* __restrict__ conv_states,   // [max_slots, 3, C]
+    __nv_bfloat16* __restrict__ out_qkv,       // [batch, C]
+    const int32_t* __restrict__ slot_map,      // [batch]
+    int32_t batch,
+    int32_t C,
+    int32_t in_stride
+) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int r = blockIdx.y;
+    if (c >= C || r >= batch) return;
+    const int slot = slot_map[r];
+    __nv_bfloat16* cs = conv_states + (size_t)slot * 3 * (size_t)C;
+
+    const float w0 = __bfloat162float(w[(size_t)c * 4 + 0]);
+    const float w1 = __bfloat162float(w[(size_t)c * 4 + 1]);
+    const float w2 = __bfloat162float(w[(size_t)c * 4 + 2]);
+    const float w3 = __bfloat162float(w[(size_t)c * 4 + 3]);
+
+    const __nv_bfloat16 b0 = cs[(size_t)0 * C + c];
+    const __nv_bfloat16 b1 = cs[(size_t)1 * C + c];
+    const __nv_bfloat16 b2 = cs[(size_t)2 * C + c];
+    const __nv_bfloat16 bx = qkv_raw[(size_t)r * in_stride + c];
+
+    const float acc = fmaf(
+        w0, __bfloat162float(b0),
+        fmaf(w1, __bfloat162float(b1), fmaf(w2, __bfloat162float(b2), w3 * __bfloat162float(bx)))
+    );
+    out_qkv[(size_t)r * C + c] = __float2bfloat16_rn(m3tis_q35::silu_f32(acc));
+
+    cs[(size_t)0 * C + c] = b1;
+    cs[(size_t)1 * C + c] = b2;
+    cs[(size_t)2 * C + c] = bx;
+}
+
+// 11b. Batched 1-token GatedDeltaNet recurrence across `batch` independent branch slots.
+// s_all: [max_slots, nh_v, 128, 128] FP32 (updated in place); slot_map: [batch] i32.
+// Launch: grid(nh_v, 4, batch), block(32, 4, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step_batched(
+    const __nv_bfloat16* __restrict__ qkv_conv, // [batch, 2*nh_k*128 + nh_v*128]
+    const float* __restrict__ a_f32,            // [batch, ab_stride]
+    const float* __restrict__ b_f32,            // [batch, ab_stride]
+    const float* __restrict__ a_log,            // [nh_v] fp32
+    const float* __restrict__ dt_bias,          // [nh_v] fp32
+    float* __restrict__ s_all,                  // [max_slots, nh_v, 128, 128] fp32
+    float* __restrict__ out_f32,                // [batch, nh_v, 128] fp32
+    const int32_t* __restrict__ slot_map,       // [batch]
+    int32_t batch,
+    int32_t nh_k,
+    int32_t nh_v,
+    int32_t ab_stride
+) {
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y;
+    const int r = blockIdx.z;
+    if (r >= batch || hv >= nh_v) return;
+    const int slot = slot_map[r];
+    const int tx = threadIdx.x;   // 0..31
+    const int ty = threadIdx.y;   // 0..3
+    const int tid = ty * 32 + tx; // 0..127
+    const int v_col = v_blk * 32 + tx;
+
+    const int groups = nh_v / nh_k;
+    const int hk = hv / groups;
+    const int key_dim = nh_k * 128;
+    const int C = 2 * key_dim + nh_v * 128;
+
+    const size_t s_base = ((size_t)slot * (size_t)nh_v + (size_t)hv) * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = s_all[s_base + (size_t)k_idx * 128 + v_col];
+    }
+
+    __shared__ float q_sh[128];
+    __shared__ float k_sh[128];
+    __shared__ float red[4][32];
+    __shared__ float red_o[4][32];
+    __shared__ float scalars[2];
+
+    const size_t row_off = (size_t)r * C;
+    const float qv = __bfloat162float(qkv_conv[row_off + (size_t)hk * 128 + tid]);
+    const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+
+    const float q2 = m3tis_q35::warp_sum(qv * qv);
+    const float k2 = m3tis_q35::warp_sum(kv * kv);
+    if (tx == 0) {
+        red[ty][0] = q2;
+        red[ty][1] = k2;
+    }
+    if (tid == 0) {
+        const float neg_exp_a = -expf(a_log[hv]);
+        const float a_val = a_f32[(size_t)r * ab_stride + hv];
+        const float b_val = b_f32[(size_t)r * ab_stride + hv];
+        const float g = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_bias[hv]);
+        scalars[0] = expf(g);
+        scalars[1] = m3tis_q35::sigmoid_f32(b_val);
+    }
+    __syncthreads();
+
+    const float q_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f) * m3tis_q35::INV_SQRT_128;
+    const float k_norm = rsqrtf(red[0][1] + red[1][1] + red[2][1] + red[3][1] + 1e-6f);
+    q_sh[tid] = qv * q_norm;
+    k_sh[tid] = kv * k_norm;
+    __syncthreads();
+
+    const float decay = scalars[0];
+    const float beta = scalars[1];
+    float kv_part = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        s_reg[j] *= decay;
+        kv_part = fmaf(s_reg[j], k_sh[ty * 32 + j], kv_part);
+    }
+    red[ty][tx] = kv_part;
+    __syncthreads();
+
+    const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+    const float v_val = __bfloat162float(qkv_conv[row_off + (size_t)(2 * key_dim) + (size_t)hv * 128 + v_col]);
+    const float delta = (v_val - kv_mem) * beta;
+
+    float o_part = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = fmaf(k_sh[k_idx], delta, s_reg[j]);
+        o_part = fmaf(s_reg[j], q_sh[k_idx], o_part);
+    }
+    red_o[ty][tx] = o_part;
+    __syncthreads();
+
+    if (ty == 0) {
+        out_f32[((size_t)r * nh_v + hv) * 128 + v_col] =
+            red_o[0][tx] + red_o[1][tx] + red_o[2][tx] + red_o[3][tx];
+    }
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_all[s_base + (size_t)k_idx * 128 + v_col] = s_reg[j];
+    }
+}
+
+// 11c. Batched Q/K zero-centered norm + partial RoPE (per-row `row_rope_pos[r]`) + per-branch suffix KV store.
+// branch_k, branch_v: [max_slots, suffix_cap, nh_kv, 256] BF16.
+// Launch: grid(batch, nh_q + nh_kv, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
+    const __nv_bfloat16* __restrict__ qg_raw,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    __nv_bfloat16* __restrict__ q_out,         // [batch, nh_q, 256]
+    __nv_bfloat16* __restrict__ branch_k,      // [max_slots, suffix_cap, nh_kv, 256]
+    __nv_bfloat16* __restrict__ branch_v,      // [max_slots, suffix_cap, nh_kv, 256]
+    const int32_t* __restrict__ slot_map,      // [batch]
+    const int32_t* __restrict__ row_rope_pos,  // [batch] (already includes prefix rope_delta)
+    const int32_t* __restrict__ row_suffix_idx,// [batch] (0..suffix_cap-1)
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t rotary_dim,
+    int32_t suffix_cap,
+    float rope_theta,
+    float eps,
+    int32_t qg_stride,
+    int32_t kv_stride
+) {
+    const int r = blockIdx.x;
+    const int head_blk = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    if (r >= batch) return;
+
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    __shared__ float smem[8];
+    __shared__ float x_sh[256];
+
+    const bool is_q = head_blk < nh_q;
+    float xv;
+    const __nv_bfloat16* norm_w;
+    if (is_q) {
+        const size_t off = (size_t)r * (size_t)qg_stride + (size_t)head_blk * 512 + d;
+        xv = __bfloat162float(qg_raw[off]);
+        norm_w = q_norm_w;
+    } else {
+        const int kh = head_blk - nh_q;
+        const size_t off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
+        xv = __bfloat162float(k_raw[off]);
+        norm_w = k_norm_w;
+    }
+
+    const float sq = m3tis_q35::warp_sum(xv * xv);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot * (1.0f / 256.0f) + eps);
+    }
+    __syncthreads();
+
+    const float normed = xv * smem[0] * (1.0f + __bfloat162float(norm_w[d]));
+    x_sh[d] = __bfloat162float(__float2bfloat16_rn(normed));
+    __syncthreads();
+
+    float out_v = x_sh[d];
+    const int half_rot = rotary_dim >> 1;
+    if (d < rotary_dim) {
+        const int pair_i = (d < half_rot) ? d : (d - half_rot);
+        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+        double ang = (double)row_rope_pos[r] * (double)inv_freq;
+        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+        float s, c;
+        sincosf((float)ang, &s, &c);
+        if (d < half_rot) {
+            out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
+        } else {
+            out_v = x_sh[d] * c + x_sh[d - half_rot] * s;
+        }
+    }
+
+    if (is_q) {
+        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = __float2bfloat16_rn(out_v);
+    } else {
+        const int kh = head_blk - nh_q;
+        const int slot = slot_map[r];
+        const int sidx = row_suffix_idx[r];
+        if (sidx < 0 || sidx >= suffix_cap) return;
+        const size_t dst_off = (((size_t)slot * (size_t)suffix_cap + (size_t)sidx) * (size_t)nh_kv + (size_t)kh) * 256 + d;
+        const size_t src_off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
+        branch_k[dst_off] = __float2bfloat16_rn(out_v);
+        branch_v[dst_off] = v_raw[src_off];
+    }
+}
+
+// 11d. 4-Row-Tiled Split-KV Shared-Prefix Attention Phase 1 over read-only BF16 hot prefix `[kv_start..prefix_len)`.
+// All `batch` rows share the exact same prefix KV range -> 4 rows x 8 Q-heads = 32x KV reuse per HBM load!
+// Launch: grid(splits, (nh_q + 7) / 8, (batch + 3) / 4), block(32, 8, 1)
+__global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_shared_prefix(
+    const __nv_bfloat16* __restrict__ q,       // [batch, nh_q, 256]
+    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256] (shared read-only prefix)
+    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
+    float* __restrict__ part_m,                // [batch, nh_q, total_splits]
+    float* __restrict__ part_l,                // [batch, nh_q, total_splits]
+    float* __restrict__ part_o,                // [batch, nh_q, total_splits, 256]
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t splits,
+    int32_t kv_start,
+    int32_t prefix_len,
+    int32_t max_seq,
+    float scale,
+    int32_t split_offset,
+    int32_t total_splits
+) {
+    const int sp = blockIdx.x;
+    const int h = blockIdx.y * 8 + threadIdx.y;
+    const int r0 = blockIdx.z * 4;
+    const int lane = threadIdx.x;
+    if (r0 >= batch || h >= nh_q || sp >= splits) return;
+
+    const int nr = (batch - r0 < 4) ? (batch - r0) : 4;
+    const int span = prefix_len - kv_start;
+    const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
+    const int t0 = kv_start + sp * chunk;
+    const int t1 = (t0 + chunk < prefix_len) ? (t0 + chunk) : prefix_len;
+    const int d0 = lane * 8;
+
+    float q_reg[4][8];
+    float m_val[4], l_val[4], acc[4][8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        m_val[j] = -1e30f;
+        l_val[j] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[j][i] = 0.0f;
+        if (j < nr && t0 < t1) {
+            const uint4 q_u4 = *reinterpret_cast<const uint4*>(q + ((size_t)(r0 + j) * nh_q + h) * 256 + d0);
+            const __nv_bfloat162* q_b2 = reinterpret_cast<const __nv_bfloat162*>(&q_u4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = __bfloat1622float2(q_b2[i]);
+                q_reg[j][2 * i]     = f.x * scale;
+                q_reg[j][2 * i + 1] = f.y * scale;
+            }
+        }
+    }
+
+    const int groups = nh_q / nh_kv;
+    const int kh = h / groups;
+    for (int t = t0; t < t1; ++t) {
+        const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d0;
+        const uint4 k_u4 = __ldg(reinterpret_cast<const uint4*>(k_cache + kv_off));
+        const __nv_bfloat162* k_b2 = reinterpret_cast<const __nv_bfloat162*>(&k_u4);
+        float kf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(k_b2[i]);
+            kf[2 * i]     = f.x;
+            kf[2 * i + 1] = f.y;
+        }
+        float alpha_j[4], p_j[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < nr) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
+                const float score = m3tis_q35::warp_sum(dot);
+                const float m_new = fmaxf(m_val[j], score);
+                alpha_j[j] = (l_val[j] > 0.0f) ? __expf(m_val[j] - m_new) : 0.0f;
+                p_j[j] = __expf(score - m_new);
+                l_val[j] = l_val[j] * alpha_j[j] + p_j[j];
+                m_val[j] = m_new;
+            } else {
+                alpha_j[j] = 1.0f;
+                p_j[j] = 0.0f;
+            }
+        }
+        const uint4 v_u4 = __ldg(reinterpret_cast<const uint4*>(v_cache + kv_off));
+        const __nv_bfloat162* v_b2 = reinterpret_cast<const __nv_bfloat162*>(&v_u4);
+        float vf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(v_b2[i]);
+            vf[2 * i]     = f.x;
+            vf[2 * i + 1] = f.y;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < nr) {
+                const float aj = alpha_j[j];
+                const float pj = p_j[j];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(pj, vf[i], acc[j][i] * aj);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j >= nr) break;
+        const size_t slot = ((size_t)(r0 + j) * nh_q + h) * total_splits + (split_offset + sp);
+        if (lane == 0) {
+            part_m[slot] = m_val[j];
+            part_l[slot] = l_val[j];
+        }
+        float* po = part_o + slot * 256 + d0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) po[i] = acc[j][i];
+    }
+}
+
+// 11e. Per-Branch Private Suffix Attention Phase 1 over `branch_k/v[slot, 0..row_suffix_len[r])`.
+// Launch: grid(splits, (nh_q + 7) / 8, batch), block(32, 8, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_gqa_suffix_part_batched(
+    const __nv_bfloat16* __restrict__ q,        // [batch, nh_q, 256]
+    const __nv_bfloat16* __restrict__ branch_k, // [max_slots, suffix_cap, nh_kv, 256]
+    const __nv_bfloat16* __restrict__ branch_v, // [max_slots, suffix_cap, nh_kv, 256]
+    float* __restrict__ part_m,                 // [batch, nh_q, total_splits]
+    float* __restrict__ part_l,                 // [batch, nh_q, total_splits]
+    float* __restrict__ part_o,                 // [batch, nh_q, total_splits, 256]
+    const int32_t* __restrict__ slot_map,       // [batch]
+    const int32_t* __restrict__ row_suffix_len, // [batch] (number of valid suffix tokens including current)
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t suffix_cap,
+    int32_t splits,
+    float scale,
+    int32_t split_offset,
+    int32_t total_splits
+) {
+    const int sp = blockIdx.x;
+    const int h = blockIdx.y * 8 + threadIdx.y;
+    const int r = blockIdx.z;
+    const int lane = threadIdx.x;
+    if (r >= batch || h >= nh_q || sp >= splits) return;
+
+    const int kv_len = row_suffix_len[r];
+    const int chunk = (kv_len > 0) ? ((kv_len + splits - 1) / splits) : 0;
+    const int t0 = sp * chunk;
+    const int t1 = (t0 + chunk < kv_len) ? (t0 + chunk) : kv_len;
+
+    const size_t p_slot = ((size_t)r * nh_q + h) * total_splits + (split_offset + sp);
+    const int d0 = lane * 8;
+    if (t0 >= t1) {
+        if (lane == 0) {
+            part_m[p_slot] = -1e30f;
+            part_l[p_slot] = 0.0f;
+        }
+        float* po = part_o + p_slot * 256 + d0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) po[j] = 0.0f;
+        return;
+    }
+
+    const int groups = nh_q / nh_kv;
+    const int kh = h / groups;
+    const int b_slot = slot_map[r];
+    const size_t branch_base = (size_t)b_slot * (size_t)suffix_cap;
+
+    const uint4 q_u4 = *reinterpret_cast<const uint4*>(q + ((size_t)r * nh_q + h) * 256 + d0);
+    const __nv_bfloat162* q_b2 = reinterpret_cast<const __nv_bfloat162*>(&q_u4);
+    float q_reg[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(q_b2[i]);
+        q_reg[2 * i]     = f.x * scale;
+        q_reg[2 * i + 1] = f.y * scale;
+    }
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int t = t0; t < t1; ++t) {
+        const size_t kv_off = ((branch_base + (size_t)t) * (size_t)nh_kv + (size_t)kh) * 256 + d0;
+        const uint4 k_u4 = *reinterpret_cast<const uint4*>(branch_k + kv_off);
+        const __nv_bfloat162* k_b2 = reinterpret_cast<const __nv_bfloat162*>(&k_u4);
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __bfloat1622float2(k_b2[i]);
+            dot = fmaf(q_reg[2 * i], kf.x, dot);
+            dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
+        }
+        const float score = m3tis_q35::warp_sum(dot);
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (l_val > 0.0f) ? __expf(m_val - m_new) : 0.0f;
+        const float p = __expf(score - m_new);
+        l_val = l_val * alpha + p;
+        m_val = m_new;
+
+        const uint4 v_u4 = *reinterpret_cast<const uint4*>(branch_v + kv_off);
+        const __nv_bfloat162* v_b2 = reinterpret_cast<const __nv_bfloat162*>(&v_u4);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __bfloat1622float2(v_b2[i]);
+            acc[2 * i]     = fmaf(p, vf.x, acc[2 * i] * alpha);
+            acc[2 * i + 1] = fmaf(p, vf.y, acc[2 * i + 1] * alpha);
+        }
+    }
+
+    if (lane == 0) {
+        part_m[p_slot] = m_val;
+        part_l[p_slot] = l_val;
+    }
+    float* po = part_o + p_slot * 256 + d0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) po[j] = acc[j];
+}
+
 } // extern "C"
