@@ -813,12 +813,17 @@ pub fn encode_qwen3_vl_images(
     for (img, lay) in images.iter().zip(layouts.into_iter()) {
         let end = off + lay.token_count;
         let embeds_bf16 = all_out_bf16[off * out_d..end * out_d].to_vec();
+        let content_sha256 = super::encoded_vision_sha256(
+            &img.content_sha256(),
+            lay.grid_thw,
+            &embeds_bf16,
+        );
         results.push(EncodedImage {
             grid_thw: lay.grid_thw,
             token_count: lay.token_count,
             hidden_size: out_d,
             embeds_bf16,
-            content_sha256: img.content_sha256(),
+            content_sha256,
         });
         off = end;
     }

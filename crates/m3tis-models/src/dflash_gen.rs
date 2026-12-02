@@ -14,7 +14,7 @@ use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
-use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
@@ -45,6 +45,7 @@ pub struct DFlashGenConfig {
     pub layer_sliding_windows: Vec<usize>, // 0 = full attention
     pub layer_is_causal: Vec<bool>,        // per-layer block causality (z-lab/dflash semantics)
     pub is_dflash2: bool,
+    pub config_digest: u64,
 }
 
 /// Returns true if `dir/config.json` describes a standalone DFlash v1 / DFlash2 draft model.
@@ -71,6 +72,7 @@ pub fn is_dflash_dir(dir: &Path) -> bool {
 impl DFlashGenConfig {
     pub fn from_dir(dir: &Path) -> Result<Self, Box<dyn Error>> {
         let raw = fs::read(dir.join("config.json"))?;
+        let config_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, &raw);
         let root = parse_json(&raw)?;
         let dfc = root.get("dflash_config").unwrap_or(&root);
 
@@ -176,6 +178,7 @@ impl DFlashGenConfig {
             layer_sliding_windows,
             layer_is_causal,
             is_dflash2,
+            config_digest,
         })
     }
 
@@ -368,6 +371,8 @@ pub struct DFlashGenDrafter {
     propose_graphs: HashMap<(usize, bool), CudaGraphExec>,
     pub vram_bytes: usize,
     pub load_secs: f64,
+    pub pack_mode: u8,
+    pub content_digest: u64,
 }
 
 fn to_bf16_vec(raw: &[u8], dtype: &str) -> Result<Vec<u16>, Box<dyn Error>> {
@@ -493,7 +498,15 @@ impl DFlashGenDrafter {
         let t0 = Instant::now();
         let cfg = DFlashGenConfig::from_dir(drafter_dir)?;
         let kernels = DFlashGenKernels::load(ctx)?;
-        let st = SafetensorsIndex::open_dir(drafter_dir)?;
+        let mut st = SafetensorsIndex::open_dir(drafter_dir)?;
+        st.enable_content_digest();
+        let pack_mode: u8 = if pack_q3 {
+            2
+        } else if pack_q4 {
+            1
+        } else {
+            0
+        };
 
         let d = cfg.hidden_size;
         let ff = cfg.intermediate_size;
@@ -507,18 +520,25 @@ impl DFlashGenDrafter {
         let mask_embedding_bf16 = {
             let mp = drafter_dir.join("mask_embedding.safetensors");
             if mp.exists() {
-                // Find the single tensor inside mask_embedding.safetensors
+                // Deterministically select the tensor inside mask_embedding.safetensors
                 let mut found = None;
-                for (name, loc) in &st.tensors {
-                    if st.shards[loc.shard_idx].file_name().and_then(|s| s.to_str())
-                        == Some("mask_embedding.safetensors")
-                    {
-                        let raw = st.read_vec(name)?;
-                        let bf = to_bf16_vec(&raw, &loc.dtype)?;
-                        if bf.len() == d {
-                            found = Some(bf);
-                            break;
-                        }
+                let mut mask_names: Vec<&String> = st
+                    .tensors
+                    .iter()
+                    .filter(|(_, loc)| {
+                        st.shards[loc.shard_idx].file_name().and_then(|s| s.to_str())
+                            == Some("mask_embedding.safetensors")
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
+                mask_names.sort();
+                for name in mask_names {
+                    let loc = &st.tensors[name];
+                    let raw = st.read_vec(name)?;
+                    let bf = to_bf16_vec(&raw, &loc.dtype)?;
+                    if bf.len() == d {
+                        found = Some(bf);
+                        break;
                     }
                 }
                 found
@@ -759,7 +779,15 @@ impl DFlashGenDrafter {
             propose_graphs: HashMap::new(),
             vram_bytes: vram,
             load_secs: t0.elapsed().as_secs_f64(),
+            pack_mode,
+            content_digest: st.content_digest(),
         })
+    }
+
+    /// Maximum context history rows retained across all drafter attention layers.
+    #[inline]
+    pub fn max_ring_cap(&self) -> usize {
+        self.layers.iter().map(|l| l.ring_cap).max().unwrap_or(0)
     }
 
     pub fn set_valid_vocab_size(&mut self, valid_vocab: usize) {
@@ -926,6 +954,7 @@ impl DFlashGenDrafter {
     }
 
     /// Replay saved `ctx_bf16[rows, D]` from host RAM directly into all drafter KV rings (takes < 0.5 ms!).
+    /// Synchronizes `stream` before returning (on both `Ok` and `Err`) so callers may drop `ctx_host` immediately.
     pub fn ingest_saved_ctx_host(
         &mut self,
         stream: &Stream,
@@ -935,19 +964,25 @@ impl DFlashGenDrafter {
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let rows = ctx_host.len() / d;
-        let mut off = 0usize;
-        while off < rows {
-            let m = (rows - off).min(self.max_ingest);
-            unsafe {
-                stream.htod_async(
-                    self.ctx.ptr(),
-                    ctx_host[off * d..(off + m) * d].as_ptr() as *const u8,
-                    m * d * 2,
-                )?;
+        let res = (|| -> Result<(), Box<dyn Error>> {
+            let mut off = 0usize;
+            while off < rows {
+                let m = (rows - off).min(self.max_ingest);
+                unsafe {
+                    stream.htod_async(
+                        self.ctx.ptr(),
+                        ctx_host[off * d..(off + m) * d].as_ptr() as *const u8,
+                        m * d * 2,
+                    )?;
+                }
+                self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, pos0 + off, 0)?;
+                off += m;
             }
-            self.ingest_ctx_chunk(stream, lin, self.ctx.ptr(), m, pos0 + off, 0)?;
-            off += m;
-        }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
         Ok(())
     }
 

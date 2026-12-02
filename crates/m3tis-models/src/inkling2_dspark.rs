@@ -20,7 +20,7 @@ use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
 use m3tis_format::json::{JsonVal, parse_json};
-use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
 
 #[derive(Debug, Clone)]
 pub struct Inkling2DSparkConfig {
@@ -39,6 +39,7 @@ pub struct Inkling2DSparkConfig {
     pub target_layer_ids: Vec<usize>,
     pub unpadded_vocab_size: usize,
     pub final_logit_softcap: f32,
+    pub config_digest: u64,
 }
 
 impl Inkling2DSparkConfig {
@@ -48,6 +49,7 @@ impl Inkling2DSparkConfig {
         final_logit_softcap: f32,
     ) -> Result<Option<Self>, Box<dyn Error>> {
         let raw = std::fs::read(ckpt_dir.join("config.json"))?;
+        let config_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, &raw);
         let root = parse_json(&raw).map_err(|e| format!("parse config.json: {e}"))?;
         let Some(mtp) = root.get("mtp_config") else {
             return Ok(None);
@@ -110,6 +112,7 @@ impl Inkling2DSparkConfig {
             target_layer_ids,
             unpadded_vocab_size,
             final_logit_softcap,
+            config_digest,
         }))
     }
 
@@ -268,6 +271,8 @@ pub struct Inkling2DSparkDrafter {
     // Reusable target taps buffer `[max_ctx_rows, 4, D]` BF16
     pub taps_buf: DeviceBuf,
     vram_bytes: usize,
+    pub pack_mode: u8,
+    pub content_digest: u64,
 }
 
 fn upload_raw(
@@ -314,7 +319,9 @@ impl Inkling2DSparkDrafter {
         tiered_kv: TieredKvConfig,
     ) -> Result<Self, Box<dyn Error>> {
         let mtp_path = ckpt_dir.join("mtp.safetensors");
-        let idx = SafetensorsIndex::open_file(&mtp_path)?;
+        let mut idx = SafetensorsIndex::open_file(&mtp_path)?;
+        idx.enable_content_digest();
+        let pack_mode: u8 = ((pack_drafter_q4 as u8) << 1) | (pack_head_q4 as u8);
         let dspark = Inkling2DSparkKernels::load(ctx)?;
         let tkv = TieredKvKernels::load(ctx)?;
 
@@ -682,7 +689,26 @@ impl Inkling2DSparkDrafter {
             step_logits_f32,
             taps_buf,
             vram_bytes,
+            pack_mode,
+            content_digest: idx.content_digest(),
         })
+    }
+
+    pub fn kv_layout_tag(&self) -> String {
+        let mut s = format!("nl={}", self.layers.len());
+        for l in &self.layers {
+            s.push_str(&format!(
+                ":loc={},t={},f={},ns={},hw={},fb={},hc={}",
+                l.is_local as u8,
+                l.kv.is_tiered() as u8,
+                l.kv.cfg.cold_fmt.as_str(),
+                l.kv.cfg.n_sink,
+                l.kv.cfg.hot_window,
+                l.kv.cfg.flush_block,
+                if l.is_local || l.kv.is_tiered() { l.kv.hot_cap } else { 0 },
+            ));
+        }
+        s
     }
 
     pub fn vram_bytes(&self) -> usize {
@@ -693,10 +719,12 @@ impl Inkling2DSparkDrafter {
         self.layers.iter().map(|l| l.kv_vram_bytes()).sum()
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, stream: &Stream) -> m3tis_cuda::Result<()> {
         for layer in &mut self.layers {
             layer.kv.reset();
         }
+        stream.memset_d32_async(self.f_rnn.ptr(), 0, self.f_rnn.len() / 4)?;
+        Ok(())
     }
 
     /// Project & store committed target hidden-state taps `[rows, 4, D]` at positions `pos0..pos0+rows-1`
@@ -1232,19 +1260,56 @@ impl Inkling2DSparkDrafter {
 
     pub fn snapshot_kv(&self, stream: &Stream, cur_pos: usize) -> Result<DraftKvSnapshot, Box<dyn Error>> {
         let mut kv_layers = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            kv_layers.push(layer.kv.snapshot(stream, cur_pos)?);
-        }
         let mut f_rnn = vec![0u8; self.f_rnn.len()];
-        unsafe {
-            stream.dtoh_async(f_rnn.as_mut_ptr(), self.f_rnn.ptr(), f_rnn.len())?;
+        let copy_res: Result<(), Box<dyn Error>> = (|| {
+            for layer in &self.layers {
+                kv_layers.push(layer.kv.snapshot(stream, cur_pos)?);
+            }
+            unsafe {
+                stream.dtoh_async(f_rnn.as_mut_ptr(), self.f_rnn.ptr(), f_rnn.len())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = stream.synchronize();
+            return Err(e);
         }
         Ok(DraftKvSnapshot { kv_layers, f_rnn })
     }
 
-    pub fn restore_kv(&mut self, stream: &Stream, snap: &DraftKvSnapshot) -> Result<(), Box<dyn Error>> {
+    pub fn validate_kv(&self, snap: &DraftKvSnapshot, expected_pos: usize) -> Result<(), String> {
+        if snap.kv_layers.len() != self.layers.len() {
+            return Err(format!(
+                "DSpark snapshot kv_layers {} != expected {}",
+                snap.kv_layers.len(),
+                self.layers.len()
+            ));
+        }
+        if snap.f_rnn.len() != self.f_rnn.len() {
+            return Err(format!(
+                "DSpark snapshot f_rnn bytes {} != expected {}",
+                snap.f_rnn.len(),
+                self.f_rnn.len()
+            ));
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer
+                .kv
+                .validate_snapshot(&snap.kv_layers[i], expected_pos)
+                .map_err(|e| format!("DSpark snapshot kv[{i}] invalid: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_kv(
+        &mut self,
+        stream: &Stream,
+        snap: &DraftKvSnapshot,
+        expected_pos: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        self.validate_kv(snap, expected_pos)?;
         for (i, layer) in self.layers.iter_mut().enumerate() {
-            layer.kv.restore(stream, &snap.kv_layers[i])?;
+            layer.kv.restore(stream, &snap.kv_layers[i], expected_pos)?;
         }
         unsafe {
             stream.htod_async(self.f_rnn.ptr(), snap.f_rnn.as_ptr(), snap.f_rnn.len())?;

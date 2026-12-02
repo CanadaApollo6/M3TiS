@@ -146,6 +146,26 @@ impl SafetensorsIndex {
         fast_mix_u64(self.header_digest ^ self.read_digest.load(Ordering::Relaxed))
     }
 
+    /// Hash filesystem identity metadata `(dev, ino, len, mtime, ctime)` of every open shard fd so
+    /// even lazily streamed shards (e.g. on-demand vision towers) invalidate cached prefixes if modified.
+    pub fn shards_meta_digest(&self) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let mut h = 0x517c_c1b7_2722_0a95u64 ^ self.header_digest;
+        for f in &self.files {
+            let meta = f.metadata()?;
+            let mut mb = [0u8; 56];
+            mb[0..8].copy_from_slice(&meta.dev().to_le_bytes());
+            mb[8..16].copy_from_slice(&meta.ino().to_le_bytes());
+            mb[16..24].copy_from_slice(&meta.len().to_le_bytes());
+            mb[24..32].copy_from_slice(&meta.mtime().to_le_bytes());
+            mb[32..40].copy_from_slice(&meta.mtime_nsec().to_le_bytes());
+            mb[40..48].copy_from_slice(&meta.ctime().to_le_bytes());
+            mb[48..56].copy_from_slice(&meta.ctime_nsec().to_le_bytes());
+            h = fast_digest_bytes(h, &mb);
+        }
+        Ok(h)
+    }
+
     #[inline]
     fn record_read(&self, name: &str, byte_offset: usize, data: &[u8]) {
         if self.track_digest {

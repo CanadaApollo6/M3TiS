@@ -21,7 +21,7 @@ use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels};
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::vision::VisionKernels;
 use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
-use m3tis_format::image::DecodedImage;
+use m3tis_format::image::{DecodedImage, Sha256};
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::safetensors::SafetensorsIndex;
 use std::error::Error;
@@ -60,7 +60,39 @@ pub struct VisionEmbedSpan<'a> {
     pub content_sha256: [u8; 32],
 }
 
-/// Compact prefix-cache fingerprint for one vision span (`(token_start, token_len, sha256)`).
+/// Compute the canonical 32-byte SHA-256 identity of an encoded visual span from its source
+/// image digest, 3D spatial grid (`grid_thw`), and exact BF16 embedding bytes.
+///
+/// Binding the encoded embeddings guarantees any change in vision weights, `preprocessor_config.json`,
+/// or `processor_config.json` automatically invalidates cached multimodal prefixes.
+pub fn encoded_vision_sha256(
+    source_sha256: &[u8; 32],
+    grid_thw: [usize; 3],
+    embeds_bf16: &[u16],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"M3TISVIS_EMB_V1");
+    hasher.update(source_sha256);
+    for &d in &grid_thw {
+        hasher.update(&(d as u64).to_le_bytes());
+    }
+    hasher.update(&(embeds_bf16.len() as u64).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    unsafe {
+        let bytes = std::slice::from_raw_parts(
+            embeds_bf16.as_ptr() as *const u8,
+            embeds_bf16.len() * 2,
+        );
+        hasher.update(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in embeds_bf16 {
+        hasher.update(&v.to_le_bytes());
+    }
+    hasher.finalize()
+}
+
+/// Compact prefix-cache fingerprint for one vision span (`(token_start, token_len, bound_sha256)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisionSpanKey {
     pub token_start: usize,
@@ -74,9 +106,38 @@ impl VisionSpanKey {
         Self {
             token_start: s.token_start,
             token_len: s.token_len,
-            content_sha256: s.content_sha256,
+            content_sha256: encoded_vision_sha256(&s.content_sha256, s.grid_thw, s.embeds_bf16),
         }
     }
+}
+
+/// Validate persisted or cached `VisionSpanKey` metadata against `prompt_len`:
+/// non-zero `token_len`, checked `token_start + token_len <= prompt_len`, ordered & non-overlapping.
+pub fn validate_vision_span_keys(prompt_len: usize, spans: &[VisionSpanKey]) -> Result<(), String> {
+    let mut prev_end = 0usize;
+    for (idx, sp) in spans.iter().enumerate() {
+        if sp.token_len == 0 {
+            return Err(format!("vision span key {idx} has zero token_len"));
+        }
+        let end = sp
+            .token_start
+            .checked_add(sp.token_len)
+            .ok_or_else(|| format!("vision span key {idx} token range overflow"))?;
+        if end > prompt_len {
+            return Err(format!(
+                "vision span key {idx} range {}..{} exceeds prompt_len {prompt_len}",
+                sp.token_start, end
+            ));
+        }
+        if sp.token_start < prev_end {
+            return Err(format!(
+                "vision span key {idx} starts at {} before previous span end {prev_end}",
+                sp.token_start
+            ));
+        }
+        prev_end = end;
+    }
+    Ok(())
 }
 
 /// Validate every vision span against `(prompt_len, hidden_size)` before cache lookup or state mutation:
@@ -126,9 +187,46 @@ pub fn validate_vision_spans(
 }
 
 /// Check whether a cached prefix of length `prefix_len` with `cached_spans` is collision-free
-/// for an incoming request with `req_spans`:
+/// for precomputed incoming `req_keys`:
 /// 1. `prefix_len` must not split inside any vision span in either cached or incoming request.
-/// 2. The ordered list of vision spans inside `[0..prefix_len)` must match identically (including SHA-256).
+/// 2. The ordered list of vision spans inside `[0..prefix_len)` must match identically (including bound SHA-256).
+pub fn vision_prefix_keys_compatible(
+    prefix_len: usize,
+    cached_spans: &[VisionSpanKey],
+    req_keys: &[VisionSpanKey],
+) -> bool {
+    if cached_spans.is_empty() && req_keys.is_empty() {
+        return true;
+    }
+    let mut c_in: Vec<VisionSpanKey> = Vec::new();
+    for &cs in cached_spans {
+        if cs.token_start < prefix_len {
+            let Some(end) = cs.token_start.checked_add(cs.token_len) else {
+                return false;
+            };
+            if cs.token_len == 0 || end > prefix_len {
+                return false; // never slice mid-image or accept corrupt zero/overflow span
+            }
+            c_in.push(cs);
+        }
+    }
+    let mut r_in: Vec<VisionSpanKey> = Vec::new();
+    for &rs in req_keys {
+        if rs.token_start < prefix_len {
+            let Some(end) = rs.token_start.checked_add(rs.token_len) else {
+                return false;
+            };
+            if rs.token_len == 0 || end > prefix_len {
+                return false;
+            }
+            r_in.push(rs);
+        }
+    }
+    c_in == r_in
+}
+
+/// Check whether a cached prefix of length `prefix_len` with `cached_spans` is collision-free
+/// for an incoming request with `req_spans`.
 pub fn vision_prefix_compatible(
     prefix_len: usize,
     cached_spans: &[VisionSpanKey],
@@ -137,25 +235,8 @@ pub fn vision_prefix_compatible(
     if cached_spans.is_empty() && req_spans.is_empty() {
         return true;
     }
-    let mut c_in: Vec<VisionSpanKey> = Vec::new();
-    for &cs in cached_spans {
-        if cs.token_start < prefix_len {
-            if cs.token_start + cs.token_len > prefix_len {
-                return false; // never slice mid-image
-            }
-            c_in.push(cs);
-        }
-    }
-    let mut r_in: Vec<VisionSpanKey> = Vec::new();
-    for rs in req_spans {
-        if rs.token_start < prefix_len {
-            if rs.token_start + rs.token_len > prefix_len {
-                return false; // never slice mid-image
-            }
-            r_in.push(VisionSpanKey::from_span(rs));
-        }
-    }
-    c_in == r_in
+    let req_keys: Vec<VisionSpanKey> = req_spans.iter().map(VisionSpanKey::from_span).collect();
+    vision_prefix_keys_compatible(prefix_len, cached_spans, &req_keys)
 }
 
 /// Vision tower specification detected from `<ckpt_dir>` (only `Some` when weights actually exist).
@@ -185,6 +266,64 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(c) => c.plan_image(img),
             VisionSpec::Inkling2(c) => c.plan_image(img),
+        }
+    }
+
+    /// Canonical fingerprint tag capturing every parsed vision/preprocessor configuration field
+    /// without re-reading files from disk.
+    pub fn fingerprint_tag(&self) -> String {
+        match self {
+            VisionSpec::Qwen3Vl(c) => format!(
+                "q3vl:d={}:h={}:i={}:nh={}:hd={}:ps={}:tp={}:sm={}:np={}:pg={}:oh={}:rt={:08x}:eps={:08x}:px={}-{}:m={:08x},{:08x},{:08x}:s={:08x},{:08x},{:08x}:tok={},{},{}",
+                c.depth,
+                c.hidden_size,
+                c.intermediate_size,
+                c.num_heads,
+                c.head_dim,
+                c.patch_size,
+                c.temporal_patch_size,
+                c.spatial_merge_size,
+                c.num_position_embeddings,
+                c.pos_grid_side,
+                c.out_hidden_size,
+                c.rope_theta.to_bits(),
+                c.layer_norm_eps.to_bits(),
+                c.min_pixels,
+                c.max_pixels,
+                c.image_mean[0].to_bits(),
+                c.image_mean[1].to_bits(),
+                c.image_mean[2].to_bits(),
+                c.image_std[0].to_bits(),
+                c.image_std[1].to_bits(),
+                c.image_std[2].to_bits(),
+                c.image_token_id,
+                c.vision_start_token_id,
+                c.vision_end_token_id,
+            ),
+            VisionSpec::Inkling2(c) => format!(
+                "ink2v:l={}:h={}:i={}:nh={}:hd={}:ps={}:ms={}:ch={}:cw={}:pg={}:ph={}:th={}:eps={:08x}:rt={:08x}:m={:08x},{:08x},{:08x}:s={:08x},{:08x},{:08x}:tok={}",
+                c.num_hidden_layers,
+                c.hidden_size,
+                c.intermediate_size,
+                c.num_attention_heads,
+                c.head_dim,
+                c.patch_size,
+                c.merge_size,
+                c.cell_height,
+                c.cell_width,
+                c.posemb_grid_size,
+                c.projection_hidden_dim,
+                c.text_hidden_size,
+                c.layer_norm_eps.to_bits(),
+                c.rope_theta.to_bits(),
+                c.image_mean[0].to_bits(),
+                c.image_mean[1].to_bits(),
+                c.image_mean[2].to_bits(),
+                c.image_std[0].to_bits(),
+                c.image_std[1].to_bits(),
+                c.image_std[2].to_bits(),
+                c.image_token_id,
+            ),
         }
     }
 }
@@ -644,25 +783,37 @@ mod tests {
     fn vision_prefix_compatibility_blocks_image_collisions_and_mid_splits() {
         let h_a = [1u8; 32];
         let h_b = [2u8; 32];
-        let emb = vec![0u16; 16];
-        let cached = vec![VisionSpanKey {
-            token_start: 10,
-            token_len: 16,
-            content_sha256: h_a,
-        }];
+        let emb_a = vec![0u16; 16];
+        let mut emb_changed = vec![0u16; 16];
+        emb_changed[0] = 0x3C00;
         let req_same = vec![VisionEmbedSpan {
             token_start: 10,
             token_len: 16,
             grid_thw: [1, 8, 8],
-            embeds_bf16: &emb,
+            embeds_bf16: &emb_a,
             content_sha256: h_a,
         }];
+        let cached = vec![VisionSpanKey::from_span(&req_same[0])];
         let req_diff = vec![VisionEmbedSpan {
             token_start: 10,
             token_len: 16,
             grid_thw: [1, 8, 8],
-            embeds_bf16: &emb,
+            embeds_bf16: &emb_a,
             content_sha256: h_b,
+        }];
+        let req_changed_emb = vec![VisionEmbedSpan {
+            token_start: 10,
+            token_len: 16,
+            grid_thw: [1, 8, 8],
+            embeds_bf16: &emb_changed,
+            content_sha256: h_a,
+        }];
+        let req_changed_grid = vec![VisionEmbedSpan {
+            token_start: 10,
+            token_len: 16,
+            grid_thw: [1, 4, 16],
+            embeds_bf16: &emb_a,
+            content_sha256: h_a,
         }];
 
         // Text-only system prefix BEFORE image (len=10) is compatible across both images!
@@ -670,9 +821,21 @@ mod tests {
         assert!(vision_prefix_compatible(10, &cached, &req_diff));
         // Mid-image split (len=18) is NEVER valid!
         assert!(!vision_prefix_compatible(18, &cached, &req_same));
-        // Full image prefix (len=30): valid ONLY when SHA-256 matches!
+        // Full image prefix (len=30): valid ONLY when SHA-256, embeddings, AND grid_thw all match!
         assert!(vision_prefix_compatible(30, &cached, &req_same));
         assert!(!vision_prefix_compatible(30, &cached, &req_diff));
+        assert!(!vision_prefix_compatible(30, &cached, &req_changed_emb));
+        assert!(!vision_prefix_compatible(30, &cached, &req_changed_grid));
+
+        // Overflowing cached span range must return false instead of panicking/wrapping!
+        let bad_cached = vec![VisionSpanKey {
+            token_start: 5,
+            token_len: usize::MAX,
+            content_sha256: h_a,
+        }];
+        assert!(!vision_prefix_compatible(30, &bad_cached, &req_same));
+        assert!(validate_vision_span_keys(30, &bad_cached).is_err());
+        assert!(validate_vision_span_keys(30, &cached).is_ok());
     }
 
     #[test]

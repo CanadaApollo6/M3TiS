@@ -1446,8 +1446,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     0.0
                 };
                 let vram_delta_mib = (free_post_b as f64 - free_pre_b as f64) / (1024.0 * 1024.0);
+                let disk_note = if bres.prefix_from_disk { " disk=true" } else { "" };
                 println!(
-                    "[run #{run_idx} {tag} batch={batch_size} native={} waves={}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} steps ({} gen) in {:.2}s ({:.2} agg tok/s, {:.2} tok/s/seq) | VRAM delta={:+.1} MiB | VRAM={}/{} RAM={} NVMe={}",
+                    "[run #{run_idx} {tag} batch={batch_size} native={} waves={}] prefill={} tok ({:.2} tok/s, cached={}{disk_note}) | decode={} steps ({} gen) in {:.2}s ({:.2} agg tok/s, {:.2} tok/s/seq) | VRAM delta={:+.1} MiB | VRAM={}/{} RAM={} NVMe={}",
                     bres.native_batched,
                     bres.wave_count,
                     bres.prefill_tokens,
@@ -1514,8 +1515,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 } else {
                     0.0
                 };
+                let disk_note = if res.prefix_from_disk { " disk=true" } else { "" };
                 println!(
-                    "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}) | decode={} tok in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
+                    "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}{disk_note}) | decode={} tok in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
                     pf_toks,
                     pf_tps,
                     res.prefix_cached_tokens,

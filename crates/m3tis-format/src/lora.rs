@@ -6,7 +6,7 @@
 //! FP32 `(lora_A [r, K], lora_B [N, r], scale)` tensors for in-place GPU fusion before quantization.
 
 use crate::json::{parse_json, JsonVal};
-use crate::safetensors::SafetensorsIndex;
+use crate::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -29,6 +29,7 @@ pub struct PeftLoraAdapter {
     pub default_alpha: f32,
     pub use_rslora: bool,
     pub fan_in_fan_out: bool,
+    cfg_digest: u64,
     index: SafetensorsIndex,
     pairs: HashMap<String, LoraPair>,
 }
@@ -56,6 +57,7 @@ impl PeftLoraAdapter {
         };
 
         let cfg_text = fs::read_to_string(resolved_dir.join("adapter_config.json"))?;
+        let cfg_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, cfg_text.as_bytes());
         let cfg = parse_json(cfg_text.as_bytes()).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -168,9 +170,21 @@ impl PeftLoraAdapter {
             default_alpha,
             use_rslora,
             fan_in_fan_out,
+            cfg_digest,
             index,
             pairs,
         })
+    }
+
+    pub fn enable_content_digest(&mut self) {
+        self.index.enable_content_digest();
+    }
+
+    pub fn content_digest(&self) -> u64 {
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&self.cfg_digest.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.index.content_digest().to_le_bytes());
+        fast_digest_bytes(0x9e37_79b9_7f4a_7c15, &buf)
     }
 
     #[inline]

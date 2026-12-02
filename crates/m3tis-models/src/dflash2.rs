@@ -504,16 +504,63 @@ impl DFlash2Drafter {
     pub fn snapshot_rings(&self, stream: &Stream) -> m3tis_cuda::Result<(Vec<u8>, Vec<u8>, i64)> {
         let mut rk = vec![0u8; self.ring_k.len()];
         let mut rv = vec![0u8; self.ring_v.len()];
-        unsafe {
+        let copy_res: m3tis_cuda::Result<()> = (|| unsafe {
             stream.dtoh_async(rk.as_mut_ptr(), self.ring_k.ptr(), rk.len())?;
             stream.dtoh_async(rv.as_mut_ptr(), self.ring_v.ptr(), rv.len())?;
-        }
-        stream.synchronize()?;
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        copy_res?;
+        sync_res?;
         Ok((rk, rv, self.from_pos))
     }
 
+    /// Validate drafter ring buffer lengths and `from_pos` before mutating GPU state.
+    pub fn validate_rings(
+        &self,
+        rk: &[u8],
+        rv: &[u8],
+        from_pos: i64,
+        pos: usize,
+    ) -> Result<(), String> {
+        if rk.len() != self.ring_k.len() {
+            return Err(format!(
+                "DFlash2 ring_k bytes {} != expected {}",
+                rk.len(),
+                self.ring_k.len()
+            ));
+        }
+        if rv.len() != self.ring_v.len() {
+            return Err(format!(
+                "DFlash2 ring_v bytes {} != expected {}",
+                rv.len(),
+                self.ring_v.len()
+            ));
+        }
+        if from_pos < 0 || (from_pos as usize) > pos {
+            return Err(format!(
+                "DFlash2 from_pos {from_pos} out of valid range 0..={pos}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Restore the drafter's sliding-window KV rings from a Host RAM prefix snapshot.
-    pub fn restore_rings(&mut self, stream: &Stream, rk: &[u8], rv: &[u8], from_pos: i64) -> m3tis_cuda::Result<()> {
+    pub fn restore_rings(
+        &mut self,
+        stream: &Stream,
+        rk: &[u8],
+        rv: &[u8],
+        from_pos: i64,
+        pos: usize,
+    ) -> m3tis_cuda::Result<()> {
+        if let Err(msg) = self.validate_rings(rk, rv, from_pos, pos) {
+            return Err(m3tis_cuda::CudaError {
+                op: "DFlash2Drafter::restore_rings",
+                code: 1,
+                msg,
+            });
+        }
         self.from_pos = from_pos;
         unsafe {
             stream.htod_async(self.ring_k.ptr(), rk.as_ptr(), rk.len())?;

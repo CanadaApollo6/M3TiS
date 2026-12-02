@@ -129,6 +129,7 @@ pub struct BatchSeqResult {
     pub finish_reason: &'static str,
     pub prompt_tokens: usize,
     pub prefix_cached_tokens: usize,
+    pub prefix_from_disk: bool,
     pub executed_steps: usize,
     /// Prompt tokens processed by the batch-wide shared prefill (`0` when no shared prefill ran).
     pub shared_prefill_tokens: usize,
@@ -165,6 +166,7 @@ pub struct AggregatedBatchMetrics {
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub prefix_cached_tokens: usize,
+    pub prefix_from_disk: bool,
     pub native_batched: bool,
     pub pool_delta: PoolStats,
     pub spec_stats: SpecDecodeStats,
@@ -236,6 +238,7 @@ pub fn aggregate_batch_metrics(choices: &[BatchSeqResult]) -> AggregatedBatchMet
     let mut scalar_pf_sum = 0.0f64;
     let mut shared_pf_delta = PoolStats::default();
     let mut shared_pf_cached: Option<usize> = None;
+    let mut shared_pf_from_disk = false;
     let mut any_native = false;
     let mut spec_stats = SpecDecodeStats::default();
 
@@ -248,8 +251,11 @@ pub fn aggregate_batch_metrics(choices: &[BatchSeqResult]) -> AggregatedBatchMet
         scalar_pf_tokens = scalar_pf_tokens.saturating_add(c.scalar_prefill_tokens);
         scalar_pf_sum += c.scalar_prefill_secs;
         shared_pf_delta = pool_stats_max(shared_pf_delta, c.shared_prefill_pool_delta);
-        if shared_pf_cached.is_none() {
+        if shared_pf_cached.is_none() && c.shared_prefill_cached_tokens.is_some() {
             shared_pf_cached = c.shared_prefill_cached_tokens;
+            shared_pf_from_disk = c.prefix_from_disk;
+        } else if c.shared_prefill_cached_tokens.is_some() && c.prefix_from_disk {
+            shared_pf_from_disk = true;
         }
         if c.native_batched {
             any_native = true;
@@ -301,14 +307,15 @@ pub fn aggregate_batch_metrics(choices: &[BatchSeqResult]) -> AggregatedBatchMet
         total_delta = pool_stats_add(total_delta, pool_stats_delta(end, start));
     }
 
-    let prefix_cached_tokens = shared_pf_cached.unwrap_or_else(|| {
-        choices
+    let (prefix_cached_tokens, prefix_from_disk) = match shared_pf_cached {
+        Some(n) => (n, shared_pf_from_disk),
+        None => choices
             .iter()
             .filter(|c| c.scalar_prefill_tokens > 0)
             .min_by_key(|c| c.wave_id)
             .or_else(|| choices.iter().min_by_key(|c| c.wave_id))
-            .map_or(0, |c| c.prefix_cached_tokens)
-    });
+            .map_or((0, false), |c| (c.prefix_cached_tokens, c.prefix_from_disk)),
+    };
     AggregatedBatchMetrics {
         prefill_tokens: shared_pf_tokens
             .saturating_add(total_wave_pf_tokens)
@@ -316,6 +323,7 @@ pub fn aggregate_batch_metrics(choices: &[BatchSeqResult]) -> AggregatedBatchMet
         prefill_secs: shared_pf_secs + total_wave_pf_secs + scalar_pf_sum,
         decode_secs: total_decode_secs,
         prefix_cached_tokens,
+        prefix_from_disk,
         native_batched: any_native,
         pool_delta: total_delta,
         spec_stats,
@@ -428,6 +436,7 @@ pub struct SharedPrefixBatchResult {
     pub shared_prefix_tokens: usize,
     pub prefill_tokens: usize,
     pub prefix_cached_tokens: usize,
+    pub prefix_from_disk: bool,
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub native_batched: bool,
@@ -547,6 +556,7 @@ pub trait InferenceEngine {
                 finish_reason: res.finish_reason,
                 prompt_tokens: res.prompt_tokens,
                 prefix_cached_tokens: res.prefix_cached_tokens,
+                prefix_from_disk: res.prefix_from_disk,
                 executed_steps: res.decode_steps,
                 shared_prefill_tokens: 0,
                 shared_prefill_secs: 0.0,
@@ -581,6 +591,7 @@ pub trait InferenceEngine {
             prefix_cached_tokens: agg
                 .prefix_cached_tokens
                 .min(req.shared_prefix_tokens.len()),
+            prefix_from_disk: agg.prefix_from_disk,
             prefill_secs: agg.prefill_secs,
             decode_secs: agg.decode_secs,
             native_batched: agg.native_batched,
@@ -920,6 +931,7 @@ mod tests {
             finish_reason: "length",
             prompt_tokens: 80,
             prefix_cached_tokens: 0,
+            prefix_from_disk: false,
             executed_steps: 74,
             shared_prefill_tokens: 16,
             shared_prefill_secs: 0.1,
@@ -942,6 +954,7 @@ mod tests {
             prompt_tokens: 80,
             // Internal self-cache hit after shared prefill must NOT leak as cold cached_tokens!
             prefix_cached_tokens: 80,
+            prefix_from_disk: false,
             executed_steps: 20,
             shared_prefill_tokens: 16,
             shared_prefill_secs: 0.1,

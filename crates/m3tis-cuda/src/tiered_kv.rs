@@ -17,7 +17,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
+use crate::{CuDevicePtr, CudaContext, CudaError, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
 
 static TIERED_KV_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tiered_kv.cubin"));
 
@@ -792,61 +792,116 @@ impl TieredKvLayer {
         )
     }
 
-    /// Snapshot live KV state up to `cur_pos` onto host RAM (cold archive stays quantized!).
-    pub fn snapshot(&self, stream: &Stream, cur_pos: usize) -> Result<TieredKvSnapshot> {
-        let kv_dim = self.nh_kv * self.head_dim;
-        let hot_slots = if self.cold_end > 0 {
-            self.hot_cap
+    /// Next absolute token position strictly greater than `pos` where `maybe_evict` will advance
+    /// `cold_end` (`None` for non-tiered BF16 layers). Clamping prefill chunks at these boundaries
+    /// guarantees identical KV precision for every token whether prefilled cold or resumed from a snapshot.
+    #[inline]
+    pub fn next_eviction_boundary(&self, pos: usize) -> Option<usize> {
+        let _ = self.cold.as_ref()?;
+        let threshold = self.cfg.n_sink + self.cfg.hot_window + self.cfg.flush_block;
+        if pos < threshold {
+            Some(threshold)
         } else {
-            cur_pos.min(self.hot_cap)
+            let steps = (pos - threshold) / self.cfg.flush_block + 1;
+            Some(threshold + steps * self.cfg.flush_block)
+        }
+    }
+
+    /// Snapshot live KV state up to `cur_pos` onto host RAM (cold archive stays quantized!).
+    ///
+    /// After first eviction (`cold_end > 0`), only the live circular hot-ring slices covering
+    /// `[cold_end .. cur_pos)` are copied into a zero-initialized `hot_cap` ring buffer so unused
+    /// slots can never leak KV bytes from a previous request. On any partial CUDA error, drains
+    /// `stream` before dropping host destination buffers.
+    pub fn snapshot(&self, stream: &Stream, cur_pos: usize) -> Result<TieredKvSnapshot> {
+        let row_bytes = self.nh_kv * self.head_dim * 2;
+        let hot_bytes = if self.cold_end > 0 {
+            self.hot_cap * row_bytes
+        } else {
+            cur_pos.min(self.hot_cap) * row_bytes
         };
-        let hot_bytes = hot_slots * kv_dim * 2;
         let mut hot_k = vec![0u8; hot_bytes];
         let mut hot_v = vec![0u8; hot_bytes];
-        if hot_bytes > 0 {
-            unsafe {
-                stream.dtoh_async(hot_k.as_mut_ptr(), self.hot_k.ptr(), hot_bytes)?;
-                stream.dtoh_async(hot_v.as_mut_ptr(), self.hot_v.ptr(), hot_bytes)?;
-            }
-        }
-
         let mut sink_k = Vec::new();
         let mut sink_v = Vec::new();
         let mut cold_k_q = Vec::new();
         let mut cold_k_s = Vec::new();
         let mut cold_v_q = Vec::new();
         let mut cold_v_s = Vec::new();
-        if let Some(ref cold) = self.cold {
-            let ns = cur_pos.min(self.cfg.n_sink);
-            if ns > 0 {
-                let sb = ns * kv_dim * 2;
-                sink_k.resize(sb, 0);
-                sink_v.resize(sb, 0);
+
+        let copy_res: Result<()> = (|| {
+            if self.cold_end > 0 {
+                let live_len = cur_pos.saturating_sub(self.cold_end).min(self.hot_cap);
+                if live_len > 0 {
+                    let start_slot = self.cold_end % self.hot_cap;
+                    let first_slots = live_len.min(self.hot_cap - start_slot);
+                    let second_slots = live_len - first_slots;
+                    let first_off = start_slot * row_bytes;
+                    let first_bytes = first_slots * row_bytes;
+                    unsafe {
+                        stream.dtoh_async(
+                            hot_k[first_off..].as_mut_ptr(),
+                            self.hot_k.at(first_off),
+                            first_bytes,
+                        )?;
+                        stream.dtoh_async(
+                            hot_v[first_off..].as_mut_ptr(),
+                            self.hot_v.at(first_off),
+                            first_bytes,
+                        )?;
+                    }
+                    if second_slots > 0 {
+                        let second_bytes = second_slots * row_bytes;
+                        unsafe {
+                            stream.dtoh_async(hot_k.as_mut_ptr(), self.hot_k.ptr(), second_bytes)?;
+                            stream.dtoh_async(hot_v.as_mut_ptr(), self.hot_v.ptr(), second_bytes)?;
+                        }
+                    }
+                }
+            } else if hot_bytes > 0 {
                 unsafe {
-                    stream.dtoh_async(sink_k.as_mut_ptr(), cold.sink_k.ptr(), sb)?;
-                    stream.dtoh_async(sink_v.as_mut_ptr(), cold.sink_v.ptr(), sb)?;
+                    stream.dtoh_async(hot_k.as_mut_ptr(), self.hot_k.ptr(), hot_bytes)?;
+                    stream.dtoh_async(hot_v.as_mut_ptr(), self.hot_v.ptr(), hot_bytes)?;
                 }
             }
-            let cl = self.cold_len();
-            if cl > 0 {
-                let (qb_h, sb_h) = match self.cfg.cold_fmt {
-                    ColdKvFormat::WhtQ4 => (self.head_dim / 2, (self.head_dim / 32) * 4),
-                    ColdKvFormat::Int8 => (self.head_dim, 4),
-                    ColdKvFormat::Bf16 => unreachable!(),
-                };
-                let qb = cl * self.nh_kv * qb_h;
-                let sb = cl * self.nh_kv * sb_h;
-                cold_k_q.resize(qb, 0);
-                cold_k_s.resize(sb, 0);
-                cold_v_q.resize(qb, 0);
-                cold_v_s.resize(sb, 0);
-                unsafe {
-                    stream.dtoh_async(cold_k_q.as_mut_ptr(), cold.cold_k_q.ptr(), qb)?;
-                    stream.dtoh_async(cold_k_s.as_mut_ptr(), cold.cold_k_s.ptr(), sb)?;
-                    stream.dtoh_async(cold_v_q.as_mut_ptr(), cold.cold_v_q.ptr(), qb)?;
-                    stream.dtoh_async(cold_v_s.as_mut_ptr(), cold.cold_v_s.ptr(), sb)?;
+
+            if let Some(ref cold) = self.cold {
+                let ns = cur_pos.min(self.cfg.n_sink);
+                if ns > 0 {
+                    let sb = ns * row_bytes;
+                    sink_k.resize(sb, 0);
+                    sink_v.resize(sb, 0);
+                    unsafe {
+                        stream.dtoh_async(sink_k.as_mut_ptr(), cold.sink_k.ptr(), sb)?;
+                        stream.dtoh_async(sink_v.as_mut_ptr(), cold.sink_v.ptr(), sb)?;
+                    }
+                }
+                let cl = self.cold_len();
+                if cl > 0 {
+                    let (qb_h, sb_h) = match self.cfg.cold_fmt {
+                        ColdKvFormat::WhtQ4 => (self.head_dim / 2, (self.head_dim / 32) * 4),
+                        ColdKvFormat::Int8 => (self.head_dim, 4),
+                        ColdKvFormat::Bf16 => unreachable!(),
+                    };
+                    let qb = cl * self.nh_kv * qb_h;
+                    let sb = cl * self.nh_kv * sb_h;
+                    cold_k_q.resize(qb, 0);
+                    cold_k_s.resize(sb, 0);
+                    cold_v_q.resize(qb, 0);
+                    cold_v_s.resize(sb, 0);
+                    unsafe {
+                        stream.dtoh_async(cold_k_q.as_mut_ptr(), cold.cold_k_q.ptr(), qb)?;
+                        stream.dtoh_async(cold_k_s.as_mut_ptr(), cold.cold_k_s.ptr(), sb)?;
+                        stream.dtoh_async(cold_v_q.as_mut_ptr(), cold.cold_v_q.ptr(), qb)?;
+                        stream.dtoh_async(cold_v_s.as_mut_ptr(), cold.cold_v_s.ptr(), sb)?;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = stream.synchronize();
+            return Err(e);
         }
 
         Ok(TieredKvSnapshot {
@@ -862,7 +917,208 @@ impl TieredKvLayer {
         })
     }
 
-    pub fn restore(&mut self, stream: &Stream, snap: &TieredKvSnapshot) -> Result<()> {
+    /// Validate every buffer length, position coverage invariant, and metadata bound of `snap`
+    /// against this live layer at `expected_pos` before mutating GPU memory or `cold_end`.
+    pub fn validate_snapshot(&self, snap: &TieredKvSnapshot, expected_pos: usize) -> Result<()> {
+        let err = |msg: String| {
+            Err(CudaError {
+                op: "TieredKvLayer::restore",
+                code: 1,
+                msg,
+            })
+        };
+        let kv_row_bytes = self
+            .nh_kv
+            .checked_mul(self.head_dim)
+            .and_then(|x| x.checked_mul(2))
+            .filter(|&x| x > 0)
+            .ok_or_else(|| CudaError {
+                op: "TieredKvLayer::restore",
+                code: 1,
+                msg: "invalid KV row byte size".to_owned(),
+            })?;
+        if snap.hot_k.len() != snap.hot_v.len() {
+            return err(format!(
+                "hot K/V byte length mismatch: {} vs {}",
+                snap.hot_k.len(),
+                snap.hot_v.len()
+            ));
+        }
+        if snap.hot_k.len() % kv_row_bytes != 0 || snap.hot_k.len() > self.hot_k.len() {
+            return err(format!(
+                "hot KV bytes {} invalid for capacity {} (row={kv_row_bytes})",
+                snap.hot_k.len(),
+                self.hot_k.len()
+            ));
+        }
+        if snap.sink_k.len() != snap.sink_v.len() || snap.sink_k.len() % kv_row_bytes != 0 {
+            return err(format!(
+                "sink KV byte lengths invalid: K={} V={} (row={kv_row_bytes})",
+                snap.sink_k.len(),
+                snap.sink_v.len()
+            ));
+        }
+        if snap.cold_k_q.len() != snap.cold_v_q.len() || snap.cold_k_s.len() != snap.cold_v_s.len() {
+            return err("cold K/V quantized or scale byte length mismatch".to_owned());
+        }
+        if let Some(ref cold) = self.cold {
+            if snap.cold_end > expected_pos {
+                return err(format!(
+                    "tiered snapshot cold_end {} exceeds expected_pos {expected_pos}",
+                    snap.cold_end
+                ));
+            }
+            let live_hot = expected_pos - snap.cold_end;
+            if live_hot > self.hot_cap {
+                return err(format!(
+                    "tiered snapshot uncovered hot span {live_hot} (pos={expected_pos}, cold_end={}) exceeds hot_cap {}",
+                    snap.cold_end, self.hot_cap
+                ));
+            }
+            if snap.sink_k.len() > cold.sink_k.len()
+                || snap.cold_k_q.len() > cold.cold_k_q.len()
+                || snap.cold_k_s.len() > cold.cold_k_s.len()
+            {
+                return err(format!(
+                    "tiered snapshot exceeds GPU capacity (sink {}/{}, cold_q {}/{}, cold_s {}/{})",
+                    snap.sink_k.len(),
+                    cold.sink_k.len(),
+                    snap.cold_k_q.len(),
+                    cold.cold_k_q.len(),
+                    snap.cold_k_s.len(),
+                    cold.cold_k_s.len(),
+                ));
+            }
+            if snap.cold_end > 0 {
+                if snap.cold_end < self.cfg.n_sink {
+                    return err(format!(
+                        "tiered snapshot cold_end {} < n_sink {}",
+                        snap.cold_end, self.cfg.n_sink
+                    ));
+                }
+                if snap.hot_k.len() != self.hot_k.len() {
+                    return err(format!(
+                        "tiered circular hot_k bytes {} != expected {}",
+                        snap.hot_k.len(),
+                        self.hot_k.len()
+                    ));
+                }
+                let exp_sink = self
+                    .cfg
+                    .n_sink
+                    .checked_mul(kv_row_bytes)
+                    .ok_or_else(|| CudaError {
+                        op: "TieredKvLayer::restore",
+                        code: 1,
+                        msg: "tiered sink byte size overflow".to_owned(),
+                    })?;
+                if snap.sink_k.len() != exp_sink {
+                    return err(format!(
+                        "tiered sink_k bytes {} != expected {exp_sink}",
+                        snap.sink_k.len()
+                    ));
+                }
+                let cl = snap.cold_end - self.cfg.n_sink;
+                if cl > cold.cold_cap {
+                    return err(format!(
+                        "tiered snapshot cold_len {cl} exceeds cold_cap {}",
+                        cold.cold_cap
+                    ));
+                }
+                let (qb_h, sb_h) = match self.cfg.cold_fmt {
+                    ColdKvFormat::WhtQ4 => (self.head_dim / 2, (self.head_dim / 32) * 4),
+                    ColdKvFormat::Int8 => (self.head_dim, 4),
+                    ColdKvFormat::Bf16 => unreachable!(),
+                };
+                let exp_q = cl
+                    .checked_mul(self.nh_kv)
+                    .and_then(|x| x.checked_mul(qb_h))
+                    .ok_or_else(|| CudaError {
+                        op: "TieredKvLayer::restore",
+                        code: 1,
+                        msg: "tiered cold quantized byte size overflow".to_owned(),
+                    })?;
+                let exp_s = cl
+                    .checked_mul(self.nh_kv)
+                    .and_then(|x| x.checked_mul(sb_h))
+                    .ok_or_else(|| CudaError {
+                        op: "TieredKvLayer::restore",
+                        code: 1,
+                        msg: "tiered cold scale byte size overflow".to_owned(),
+                    })?;
+                if snap.cold_k_q.len() != exp_q || snap.cold_k_s.len() != exp_s {
+                    return err(format!(
+                        "tiered cold bytes ({}, {}) != expected ({exp_q}, {exp_s}) for cold_len={cl}",
+                        snap.cold_k_q.len(),
+                        snap.cold_k_s.len()
+                    ));
+                }
+            } else {
+                if !snap.cold_k_q.is_empty() || !snap.cold_k_s.is_empty() {
+                    return err("non-empty cold archive with cold_end == 0".to_owned());
+                }
+                let exp_hot = expected_pos
+                    .checked_mul(kv_row_bytes)
+                    .ok_or_else(|| CudaError {
+                        op: "TieredKvLayer::restore",
+                        code: 1,
+                        msg: "pre-eviction hot byte size overflow".to_owned(),
+                    })?;
+                if snap.hot_k.len() != exp_hot {
+                    return err(format!(
+                        "pre-eviction hot_k bytes {} != expected {exp_hot} for pos={expected_pos}",
+                        snap.hot_k.len()
+                    ));
+                }
+                let exp_sink = expected_pos
+                    .min(self.cfg.n_sink)
+                    .checked_mul(kv_row_bytes)
+                    .ok_or_else(|| CudaError {
+                        op: "TieredKvLayer::restore",
+                        code: 1,
+                        msg: "pre-eviction sink byte size overflow".to_owned(),
+                    })?;
+                if snap.sink_k.len() != exp_sink {
+                    return err(format!(
+                        "pre-eviction sink_k bytes {} != expected {exp_sink}",
+                        snap.sink_k.len()
+                    ));
+                }
+            }
+        } else {
+            if snap.cold_end != 0
+                || !snap.sink_k.is_empty()
+                || !snap.cold_k_q.is_empty()
+                || !snap.cold_k_s.is_empty()
+            {
+                return err("tiered snapshot cannot restore into non-tiered BF16 layer".to_owned());
+            }
+            let exp_hot = expected_pos
+                .min(self.hot_cap)
+                .checked_mul(kv_row_bytes)
+                .ok_or_else(|| CudaError {
+                    op: "TieredKvLayer::restore",
+                    code: 1,
+                    msg: "BF16 hot byte size overflow".to_owned(),
+                })?;
+            if snap.hot_k.len() != exp_hot {
+                return err(format!(
+                    "BF16 snapshot hot_k bytes {} != expected {exp_hot} for pos={expected_pos} (hot_cap={})",
+                    snap.hot_k.len(),
+                    self.hot_cap
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore(
+        &mut self,
+        stream: &Stream,
+        snap: &TieredKvSnapshot,
+        expected_pos: usize,
+    ) -> Result<()> {
+        self.validate_snapshot(snap, expected_pos)?;
         self.cold_end = snap.cold_end;
         if !snap.hot_k.is_empty() {
             unsafe {
@@ -1158,7 +1414,7 @@ mod tests {
                 let snap = layer.snapshot(&stream, total_seq).unwrap();
                 stream.synchronize().unwrap();
                 let mut layer2 = TieredKvLayer::alloc(&ctx, cfg, 2048, nh_kv, head_dim, 256).unwrap();
-                layer2.restore(&stream, &snap).unwrap();
+                layer2.restore(&stream, &snap, total_seq).unwrap();
                 layer2
                     .attend_cold_splitk(
                         &kernels,
@@ -1198,5 +1454,150 @@ mod tests {
                 assert_eq!(h_oo, h_oo2, "snapshot/restore mismatch for D={head_dim} {fmt:?}");
             }
         }
+    }
+
+    #[test]
+    fn gpu_tiered_kv_restore_rejects_mismatched_snapshot_without_mutating_state() {
+        let ctx = CudaContext::new(0).expect("CUDA RTX 3090 required");
+        let stream = ctx.stream().unwrap();
+        let cfg = TieredKvConfig::tiered(ColdKvFormat::WhtQ4, 64, 256);
+        let mut layer = TieredKvLayer::alloc(&ctx, cfg, 1024, 2, 128, 32).unwrap();
+        assert!(layer.is_tiered());
+
+        // 1. Oversized hot_k rejected cleanly
+        let mut bad = TieredKvSnapshot {
+            cold_end: 192,
+            hot_k: vec![0u8; layer.hot_k.len() + 512],
+            hot_v: vec![0u8; layer.hot_v.len() + 512],
+            sink_k: vec![0u8; 64 * 2 * 128 * 2],
+            sink_v: vec![0u8; 64 * 2 * 128 * 2],
+            cold_k_q: vec![0u8; 128 * 2 * 64],
+            cold_k_s: vec![0u8; 128 * 2 * 16],
+            cold_v_q: vec![0u8; 128 * 2 * 64],
+            cold_v_s: vec![0u8; 128 * 2 * 16],
+        };
+        assert!(layer.restore(&stream, &bad, 400).is_err());
+        assert_eq!(layer.cold_end(), 0);
+
+        // 2. Truncated cold_k_q for cold_end=192 rejected cleanly
+        bad.hot_k.resize(layer.hot_k.len(), 0);
+        bad.hot_v.resize(layer.hot_v.len(), 0);
+        bad.cold_k_q.pop();
+        assert!(layer.restore(&stream, &bad, 400).is_err());
+        assert_eq!(layer.cold_end(), 0);
+
+        // 3. Overflowing cold_end and uncovered pos rejected cleanly without arithmetic overflow
+        bad.cold_k_q.push(0);
+        let mut overflow_snap = bad.clone();
+        overflow_snap.cold_end = usize::MAX;
+        assert!(layer.restore(&stream, &overflow_snap, usize::MAX).is_err());
+        assert_eq!(layer.cold_end(), 0);
+        // Uncovered hot span: pos - cold_end > hot_cap
+        assert!(layer.restore(&stream, &bad, 192 + layer.hot_cap + 1).is_err());
+        assert_eq!(layer.cold_end(), 0);
+        // Truncated pre-eviction hot_k for claimed pos=128 rejected cleanly
+        let short_pre = TieredKvSnapshot {
+            cold_end: 0,
+            hot_k: vec![0u8; 32 * 2 * 128 * 2],
+            hot_v: vec![0u8; 32 * 2 * 128 * 2],
+            sink_k: vec![0u8; 32 * 2 * 128 * 2],
+            sink_v: vec![0u8; 32 * 2 * 128 * 2],
+            cold_k_q: Vec::new(),
+            cold_k_s: Vec::new(),
+            cold_v_q: Vec::new(),
+            cold_v_s: Vec::new(),
+        };
+        assert!(layer.restore(&stream, &short_pre, 128).is_err());
+        assert_eq!(layer.cold_end(), 0);
+
+        // 4. Tiered snapshot rejected by uniform BF16 layer; truncated BF16 snapshot rejected too
+        let mut bf16_layer = TieredKvLayer::alloc(&ctx, TieredKvConfig::bf16(), 256, 2, 128, 32).unwrap();
+        assert!(bf16_layer.restore(&stream, &bad, 200).is_err());
+        assert_eq!(bf16_layer.cold_end(), 0);
+        let short_bf16 = TieredKvSnapshot {
+            cold_end: 0,
+            hot_k: vec![0u8; 16 * 2 * 128 * 2],
+            hot_v: vec![0u8; 16 * 2 * 128 * 2],
+            sink_k: Vec::new(),
+            sink_v: Vec::new(),
+            cold_k_q: Vec::new(),
+            cold_k_s: Vec::new(),
+            cold_v_q: Vec::new(),
+            cold_v_s: Vec::new(),
+        };
+        assert!(bf16_layer.restore(&stream, &short_bf16, 64).is_err());
+    }
+
+    #[test]
+    fn gpu_tiered_kv_snapshot_never_leaks_previous_request_slots_after_reset() {
+        let ctx = CudaContext::new(0).expect("CUDA RTX 3090 required");
+        let stream = ctx.stream().unwrap();
+        let kernels = TieredKvKernels::load(&ctx).unwrap();
+        let nh_kv = 2usize;
+        let head_dim = 128usize;
+        let row_bytes = nh_kv * head_dim * 2;
+        let cfg = TieredKvConfig::tiered(ColdKvFormat::WhtQ4, 64, 256); // flush_block=128
+        let mut layer = TieredKvLayer::alloc(&ctx, cfg, 2048, nh_kv, head_dim, 64).unwrap();
+        assert_eq!(layer.hot_cap, 64 + 256 + 128 + 64);
+
+        // Pre-fill entire GPU hot ring with sentinel 0xAA from a "previous request"
+        let sentinel = vec![0xAAu8; layer.hot_cap * row_bytes];
+        unsafe {
+            stream.htod_async(layer.hot_k.ptr(), sentinel.as_ptr(), sentinel.len()).unwrap();
+            stream.htod_async(layer.hot_v.ptr(), sentinel.as_ptr(), sentinel.len()).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // Reset and run both a non-wrapping post-eviction sequence (cur_pos=460, cold_end=192)
+        // and a wrapping post-eviction sequence (cur_pos=720, cold_end=448 -> wraps past hot_cap=512).
+        for cur_pos in [460usize, 720usize] {
+            layer.reset();
+            unsafe {
+                stream.htod_async(layer.hot_k.ptr(), sentinel.as_ptr(), sentinel.len()).unwrap();
+                stream.htod_async(layer.hot_v.ptr(), sentinel.as_ptr(), sentinel.len()).unwrap();
+            }
+            let cur_row = vec![0x55u8; row_bytes];
+            let mut pos = 0usize;
+            while pos < cur_pos {
+                let step = (cur_pos - pos).min(32);
+                for r in 0..step {
+                    let slot = (pos + r) % layer.hot_cap;
+                    unsafe {
+                        stream.htod_async(layer.hot_k.at(slot * row_bytes), cur_row.as_ptr(), row_bytes).unwrap();
+                        stream.htod_async(layer.hot_v.at(slot * row_bytes), cur_row.as_ptr(), row_bytes).unwrap();
+                    }
+                }
+                layer.on_kv_written(&kernels, &stream, pos, step).unwrap();
+                pos += step;
+                layer.maybe_evict(&kernels, &stream, pos).unwrap();
+            }
+            assert!(layer.cold_end() > 0);
+            let snap = layer.snapshot(&stream, cur_pos).unwrap();
+            stream.synchronize().unwrap();
+            let mut is_live = vec![false; layer.hot_cap];
+            for p in layer.cold_end()..cur_pos {
+                is_live[p % layer.hot_cap] = true;
+            }
+            for slot in 0..layer.hot_cap {
+                let k_slice = &snap.hot_k[slot * row_bytes..(slot + 1) * row_bytes];
+                let v_slice = &snap.hot_v[slot * row_bytes..(slot + 1) * row_bytes];
+                if is_live[slot] {
+                    assert!(k_slice.iter().all(|&b| b == 0x55), "live slot {slot} corrupted");
+                    assert!(v_slice.iter().all(|&b| b == 0x55), "live slot {slot} corrupted");
+                } else {
+                    assert!(k_slice.iter().all(|&b| b == 0x00), "unused slot {slot} leaked stale bytes!");
+                    assert!(v_slice.iter().all(|&b| b == 0x00), "unused slot {slot} leaked stale bytes!");
+                }
+            }
+        }
+
+        // Verify next_eviction_boundary matches exact eviction thresholds (64+256+128=448, +128=576...)
+        assert_eq!(layer.next_eviction_boundary(0), Some(448));
+        assert_eq!(layer.next_eviction_boundary(447), Some(448));
+        assert_eq!(layer.next_eviction_boundary(448), Some(576));
+        assert_eq!(layer.next_eviction_boundary(575), Some(576));
+        assert_eq!(layer.next_eviction_boundary(576), Some(704));
+        let bf16 = TieredKvLayer::alloc(&ctx, TieredKvConfig::bf16(), 256, 2, 128, 32).unwrap();
+        assert_eq!(bf16.next_eviction_boundary(0), None);
     }
 }

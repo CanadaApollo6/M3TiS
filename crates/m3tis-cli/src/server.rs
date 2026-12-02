@@ -102,6 +102,7 @@ struct InferDone {
     prompt_tokens: usize,
     prefill_tokens: usize,
     prefix_cached_tokens: usize,
+    prefix_from_disk: bool,
     prefill_secs: f64,
     decode_secs: f64,
     spec_stats: SpecDecodeStats,
@@ -555,6 +556,7 @@ pub fn run_server(
                                     finish_reason: r.finish_reason,
                                     prompt_tokens: r.prompt_tokens,
                                     prefix_cached_tokens: r.prefix_cached_tokens,
+                                    prefix_from_disk: r.prefix_from_disk,
                                     shared_prefill_tokens: 0,
                                     shared_prefill_secs: 0.0,
                                     shared_prefill_cached_tokens: None,
@@ -573,6 +575,7 @@ pub fn run_server(
                                 prompt_tokens: r.prompt_tokens,
                                 prefill_tokens: pf_toks,
                                 prefix_cached_tokens: r.prefix_cached_tokens,
+                                prefix_from_disk: r.prefix_from_disk,
                                 prefill_secs: r.prefill_secs,
                                 decode_secs: r.decode_secs,
                                 spec_stats: r.spec_stats,
@@ -769,6 +772,7 @@ impl CoalescedBatchDispatcher {
                                 prefill_tokens: agg.prefill_tokens,
                                 choices,
                                 prefix_cached_tokens: agg.prefix_cached_tokens,
+                                prefix_from_disk: agg.prefix_from_disk,
                                 prefill_secs: agg.prefill_secs,
                                 decode_secs: agg.decode_secs,
                                 spec_stats: agg.spec_stats,
@@ -803,6 +807,7 @@ impl CoalescedBatchDispatcher {
                     prefill_tokens: agg.prefill_tokens,
                     choices: job_choices,
                     prefix_cached_tokens: agg.prefix_cached_tokens,
+                    prefix_from_disk: agg.prefix_from_disk,
                     prefill_secs: agg.prefill_secs,
                     decode_secs: agg.decode_secs,
                     spec_stats: agg.spec_stats,
@@ -1924,7 +1929,7 @@ fn handle_chat_completions(
         };
 
         let resp = format!(
-            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{},\"batch_size\":{},\"native_batched\":{}}}}}",
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{},\"prefix_from_disk\":{},\"batch_size\":{},\"native_batched\":{}}}}}",
             json_quote(&req_id),
             created,
             json_quote(&req_model),
@@ -1939,6 +1944,7 @@ fn handle_chat_completions(
             vhit_pct,
             tok_rd,
             done.prefix_cached_tokens,
+            done.prefix_from_disk,
             done.batch_size,
             done.native_batched,
         );
@@ -2171,8 +2177,9 @@ fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
     } else {
         String::new()
     };
+    let disk_tag = if done.prefix_from_disk { " disk" } else { "" };
     println!(
-        "[serve {req_id} stream={streamed}] prompt={} (cached={} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% disk_miss={dm} ({dgb:.2} GB)",
+        "[serve {req_id} stream={streamed}] prompt={} (cached={}{disk_tag} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% disk_miss={dm} ({dgb:.2} GB)",
         done.prompt_tokens,
         done.prefix_cached_tokens,
         done.prefill_secs,
@@ -2610,6 +2617,7 @@ mod tests {
             finish_reason: "length",
             prompt_tokens: 20,
             prefix_cached_tokens: 15,
+            prefix_from_disk: false,
             executed_steps: 0,
             shared_prefill_tokens: 0,
             shared_prefill_secs: 0.0,
@@ -2709,6 +2717,7 @@ mod tests {
             finish_reason: "stop",
             prompt_tokens: 16,
             prefix_cached_tokens: 12,
+            prefix_from_disk: false,
             executed_steps: 1,
             shared_prefill_tokens: 16,
             shared_prefill_secs: 0.01,
@@ -2753,6 +2762,7 @@ mod tests {
             finish_reason: "length",
             prompt_tokens: 80,
             prefix_cached_tokens: 0,
+            prefix_from_disk: false,
             executed_steps: 65,
             shared_prefill_tokens: 16,
             shared_prefill_secs: 0.1,
@@ -2774,6 +2784,7 @@ mod tests {
             finish_reason: "stop",
             prompt_tokens: 80,
             prefix_cached_tokens: 0,
+            prefix_from_disk: false,
             executed_steps: 2,
             shared_prefill_tokens: 16,
             shared_prefill_secs: 0.1,
@@ -2827,6 +2838,7 @@ mod tests {
                 shared_prefix_tokens: 16,
                 prefill_tokens: 999,
                 prefix_cached_tokens: 0,
+                prefix_from_disk: false,
                 prefill_secs: 999.0, // ignored: dispatcher derives from per-choice metrics
                 decode_secs: 999.0,
                 native_batched: false,
@@ -2917,6 +2929,7 @@ mod tests {
             shared_prefix_tokens: 16,
             prefill_tokens: 16,
             prefix_cached_tokens: 0,
+            prefix_from_disk: false,
             prefill_secs: 0.1,
             decode_secs: 0.5,
             native_batched: true,
@@ -2949,6 +2962,7 @@ mod tests {
             finish_reason: "length",
             prompt_tokens: 80,
             prefix_cached_tokens: 0,
+            prefix_from_disk: false,
             executed_steps: steps,
             shared_prefill_tokens: 16,
             shared_prefill_secs: 0.1,

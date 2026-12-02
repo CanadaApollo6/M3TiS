@@ -23,9 +23,15 @@ use crate::engine::{
 };
 use crate::glm53::{GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
+use crate::prefix_disk::{
+    fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec as read_disk_f32_vec,
+    read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
+    write_f32_slice, write_tiered_kv_snapshot, write_u16_slice, write_u32_le, write_u64_le,
+    write_u8, DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader, MAX_DISK_BLOB_BYTES,
+};
 use crate::vision::{
-    detect_vision_spec, encode_images_on_demand, validate_vision_spans, vision_prefix_compatible,
-    EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
+    detect_vision_spec, encode_images_on_demand, validate_vision_span_keys, validate_vision_spans,
+    vision_prefix_keys_compatible, EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
 };
 use m3tis_cache::PoolStats;
 use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
@@ -37,7 +43,7 @@ use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, Pinn
 use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
-use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
@@ -78,11 +84,14 @@ pub struct Inkling2Config {
     pub gate_rank: usize,
     pub is_local: Vec<bool>,
     pub is_mxfp8: Vec<bool>,
+    pub config_digest: u64,
+    pub quant_config_digest: u64,
 }
 
 impl Inkling2Config {
     pub fn from_ckpt_dir(ckpt_dir: &Path) -> Result<Self, Box<dyn Error>> {
         let cfg_raw = fs::read(ckpt_dir.join("config.json"))?;
+        let config_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, &cfg_raw);
         let root = parse_json(&cfg_raw).map_err(|e| format!("invalid config.json: {e}"))?;
         let tc = root.get("text_config").unwrap_or(&root);
 
@@ -140,9 +149,11 @@ impl Inkling2Config {
 
         // Parse hf_quant_config.json to determine which MoE layers are MXFP8 vs NVFP4.
         let mut is_mxfp8 = vec![false; num_layers];
+        let mut quant_config_digest = 0u64;
         let qcfg_path = ckpt_dir.join("hf_quant_config.json");
         if qcfg_path.is_file() {
             let qraw = fs::read(&qcfg_path)?;
+            quant_config_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, &qraw);
             let qval = parse_json(&qraw).map_err(|e| format!("invalid hf_quant_config.json: {e}"))?;
             if let Some(groups) = qval
                 .get("model")
@@ -213,6 +224,8 @@ impl Inkling2Config {
             gate_rank,
             is_local,
             is_mxfp8,
+            config_digest,
+            quant_config_digest,
         })
     }
 
@@ -341,6 +354,15 @@ enum ExpertWeights {
 impl ExpertWeights {
     fn is_pinned(&self) -> bool {
         matches!(self, ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. })
+    }
+
+    fn quant_tag(&self) -> &'static str {
+        match self {
+            ExpertWeights::Nvfp4 { .. } => "nv4",
+            ExpertWeights::Mxfp8 { .. } => "mx8",
+            ExpertWeights::Nvfp4Pinned { .. } => "nv4p",
+            ExpertWeights::Mxfp8Pinned { .. } => "mx8p",
+        }
     }
 
     fn vram_bytes(&self) -> usize {
@@ -502,6 +524,125 @@ struct PrefixSnapshot {
     visit_kv: Vec<TieredKvSnapshot>,
     visit_sconv: Vec<Vec<u8>>,
     draft_kv: Option<PrefixDraftSnapshot>,
+    last_logits: Option<Vec<f32>>,
+}
+
+fn write_inkling_snapshot_payload(
+    w: &mut dyn std::io::Write,
+    snap: &PrefixSnapshot,
+) -> std::io::Result<()> {
+    let draft_tag: u8 = match snap.draft_kv.as_ref() {
+        None => 0,
+        Some(PrefixDraftSnapshot::DSpark(_)) => 1,
+        Some(PrefixDraftSnapshot::DFlash { .. }) => 2,
+    };
+    let flags: u8 = u8::from(snap.last_logits.is_some());
+    write_u8(w, flags)?;
+    write_u8(w, draft_tag)?;
+    write_u32_le(w, snap.visit_kv.len() as u32)?;
+    for kv in &snap.visit_kv {
+        write_tiered_kv_snapshot(w, kv)?;
+    }
+    for sc in &snap.visit_sconv {
+        write_blob(w, sc)?;
+    }
+    match snap.draft_kv.as_ref() {
+        None => {}
+        Some(PrefixDraftSnapshot::DSpark(dkv)) => {
+            write_u32_le(w, dkv.kv_layers.len() as u32)?;
+            for kv in &dkv.kv_layers {
+                write_tiered_kv_snapshot(w, kv)?;
+            }
+            write_blob(w, &dkv.f_rnn)?;
+        }
+        Some(PrefixDraftSnapshot::DFlash {
+            ctx_log,
+            ctx_log_start,
+        }) => {
+            write_u64_le(w, *ctx_log_start as u64)?;
+            write_u16_slice(w, ctx_log)?;
+        }
+    }
+    if let Some(ref logits) = snap.last_logits {
+        write_f32_slice(w, logits)?;
+    }
+    Ok(())
+}
+
+struct InklingDiskBody {
+    visit_kv: Vec<TieredKvSnapshot>,
+    visit_sconv: Vec<Vec<u8>>,
+    draft_kv: Option<PrefixDraftSnapshot>,
+    last_logits: Option<Vec<f32>>,
+}
+
+fn read_inkling_snapshot_payload(r: &mut PayloadReader<'_>) -> std::io::Result<InklingDiskBody> {
+    let flags = read_u8(r)?;
+    let has_logits = (flags & 1) != 0;
+    let draft_tag = read_u8(r)?;
+    let n_visits = read_u32_le(r)? as usize;
+    if n_visits > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid Inkling snapshot visit count {n_visits}"),
+        ));
+    }
+    let mut visit_kv = Vec::with_capacity(n_visits);
+    for _ in 0..n_visits {
+        visit_kv.push(read_tiered_kv_snapshot(r)?);
+    }
+    let mut visit_sconv = Vec::with_capacity(n_visits);
+    for _ in 0..n_visits {
+        visit_sconv.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+    }
+    let draft_kv = match draft_tag {
+        0 => None,
+        1 => {
+            let nl = read_u32_le(r)? as usize;
+            if nl > 64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid DSpark kv_layers count {nl}"),
+                ));
+            }
+            let mut kv_layers = Vec::with_capacity(nl);
+            for _ in 0..nl {
+                kv_layers.push(read_tiered_kv_snapshot(r)?);
+            }
+            let f_rnn = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+            Some(PrefixDraftSnapshot::DSpark(DraftKvSnapshot {
+                kv_layers,
+                f_rnn,
+            }))
+        }
+        2 => {
+            let ctx_log_start = usize::try_from(read_u64_le(r)?).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "ctx_log_start overflow")
+            })?;
+            let ctx_log = read_u16_vec(r, MAX_DISK_BLOB_BYTES / 2)?;
+            Some(PrefixDraftSnapshot::DFlash {
+                ctx_log,
+                ctx_log_start,
+            })
+        }
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown Inkling draft snapshot tag {other}"),
+            ));
+        }
+    };
+    let last_logits = if has_logits {
+        Some(read_disk_f32_vec(r, 1_048_576)?)
+    } else {
+        None
+    };
+    Ok(InklingDiskBody {
+        visit_kv,
+        visit_sconv,
+        draft_kv,
+        last_logits,
+    })
 }
 
 struct Inkling2DFlashRuntime {
@@ -562,15 +703,16 @@ impl Inkling2Drafter {
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, stream: &Stream) -> m3tis_cuda::Result<()> {
         match self {
-            Self::DSpark(dr) => dr.reset(),
+            Self::DSpark(dr) => dr.reset(stream)?,
             Self::DFlash(rt) => {
                 rt.drafter.reset(0);
                 rt.ctx_log.clear();
                 rt.ctx_log_start = 0;
             }
         }
+        Ok(())
     }
 }
 
@@ -635,6 +777,7 @@ pub struct Inkling2LoopEngine {
     live_logits: Option<Vec<f32>>,
     prefix_slots: usize,
     prefix_cache: Vec<PrefixSnapshot>,
+    prefix_disk: Option<DiskPrefixStore>,
     pub load_summary: LoadSummary,
     pub lora_applied: usize,
     empty_hits: Vec<u64>,
@@ -657,11 +800,17 @@ impl Inkling2LoopEngine {
         // Enforce `hot_window >= rel_extent (1024)` so cold/sink tokens never require RelSink bias!
         let tiered_kv = opts.tiered_kv.with_min_hot_window(cfg.rel_extent);
 
-        let idx = SafetensorsIndex::open_dir(ckpt_dir)?;
+        let mut idx = SafetensorsIndex::open_dir(ckpt_dir)?;
+        if opts.prefix_cache_dir.is_some() {
+            idx.enable_content_digest();
+        }
 
         let lora = match opts.lora_dir.as_deref() {
             Some(dir) => {
-                let a = PeftLoraAdapter::open(dir)?;
+                let mut a = PeftLoraAdapter::open(dir)?;
+                if opts.prefix_cache_dir.is_some() {
+                    a.enable_content_digest();
+                }
                 println!(
                     "[inkling2] loading PEFT LoRA {} ({} modules, r={}, alpha={}) for zero-overhead GPU fusion",
                     a.dir.display(),
@@ -1191,7 +1340,7 @@ impl Inkling2LoopEngine {
 
         // Fail loud if ANY LoRA tensor did not match a loaded weight!
         let lora_applied = matched_lora.len();
-        if let Some(ref adapter) = lora {
+        let lora_cid = if let Some(ref adapter) = lora {
             let unmatched = adapter.unmatched_keys(&matched_lora);
             if !unmatched.is_empty() {
                 return Err(format!(
@@ -1205,7 +1354,10 @@ impl Inkling2LoopEngine {
                 "[inkling2] fused {lora_applied}/{} PEFT LoRA modules on GPU (0 bytes runtime VRAM overhead)",
                 adapter.len()
             );
-        }
+            adapter.content_digest()
+        } else {
+            0u64
+        };
 
         // Free temporary staging buffers before sizing KV caches & loading MTP drafter!
         drop(d_stage_bf16);
@@ -1396,6 +1548,8 @@ impl Inkling2LoopEngine {
         } else {
             (None, None)
         };
+        let weights_cid = idx.content_digest();
+        let shards_meta_cid = idx.shards_meta_digest();
         idx.release_page_cache();
 
         let mut state_vram_bytes = 0usize;
@@ -1562,6 +1716,118 @@ impl Inkling2LoopEngine {
         let step_copy_done = ctx.event()?;
         let commit_copy_done = ctx.event()?;
 
+        let prefix_disk = if let (Some(pdir), Some(max_bytes)) = (
+            opts.prefix_cache_dir.as_ref(),
+            max_bytes_from_gib(opts.prefix_cache_max_gib),
+        ) {
+            let fp_res: std::io::Result<u64> = (|| {
+                let smeta_cid = shards_meta_cid?;
+                let dr_tag = match drafter.as_ref() {
+                    None => "none".to_owned(),
+                    Some(Inkling2Drafter::DFlash(rt)) => {
+                        format!(
+                            "dflash:{}:{:016x}:{:016x}:cap={:?}",
+                            rt.drafter.pack_mode,
+                            rt.drafter.content_digest,
+                            rt.drafter.cfg.config_digest,
+                            rt.ctx_log_cap
+                        )
+                    }
+                    Some(Inkling2Drafter::DSpark(dr)) => {
+                        format!(
+                            "dspark:{}:{:016x}:{:016x}:kv={}",
+                            dr.pack_mode,
+                            dr.content_digest,
+                            dr.cfg.config_digest,
+                            dr.kv_layout_tag()
+                        )
+                    }
+                };
+                let global_kv_tag = if let Some(g_idx) = first_global_visit {
+                    let gkv = &caches[g_idx].kv;
+                    if gkv.is_tiered() {
+                        format!(
+                            "1:{}:{}:{}:{}:{}",
+                            gkv.cfg.cold_fmt.as_str(),
+                            gkv.cfg.n_sink,
+                            gkv.cfg.hot_window,
+                            gkv.cfg.flush_block,
+                            gkv.hot_cap,
+                        )
+                    } else {
+                        "0".to_owned()
+                    }
+                } else {
+                    "none".to_owned()
+                };
+                let swa_tag = if cfg.sliding_window > 0 {
+                    format!("{}:{}", cfg.sliding_window, swa_kv_cap)
+                } else {
+                    "0".to_owned()
+                };
+                let efmt: String = layers
+                    .iter()
+                    .map(|l| l.experts.quant_tag())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let vis_tag = vision_spec
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), VisionSpec::fingerprint_tag);
+                let fp_str = format!(
+                    "inkling2v2:l={}:v={}:d={}:hq={}:hkv={}:hd={}:cfg={:016x}:qcfg={:016x}:w={:016x}:sm={:016x}:efmt={}:dm={}{}{}:lora={}:{:016x}:dr={}:swa={}:gkv={}:vis={}",
+                    cfg.num_layers,
+                    cfg.unpadded_vocab_size,
+                    cfg.hidden,
+                    cfg.nh_q,
+                    cfg.nh_kv,
+                    cfg.head_dim,
+                    cfg.config_digest,
+                    cfg.quant_config_digest,
+                    weights_cid,
+                    smeta_cid,
+                    efmt,
+                    opts.pack_dense_q4 as u8,
+                    opts.pack_dense_q3 as u8,
+                    opts.pack_head_q4 as u8,
+                    lora_applied,
+                    lora_cid,
+                    dr_tag,
+                    swa_tag,
+                    global_kv_tag,
+                    vis_tag,
+                );
+                Ok(fnv1a_u64(fp_str.as_bytes()))
+            })();
+            match fp_res {
+                Ok(fp) => {
+                    match DiskPrefixStore::open(pdir.clone(), DiskEngineKind::Inkling2, fp, max_bytes) {
+                        Ok(store) => {
+                            eprintln!(
+                                "[prefix-disk] opened {} ({} cached prefixes, {:.2} MiB / {:.1} GiB cap)",
+                                pdir.display(),
+                                store.len(),
+                                store.total_bytes() as f64 / (1024.0 * 1024.0),
+                                opts.prefix_cache_max_gib
+                            );
+                            Some(store)
+                        }
+                        Err(e) => {
+                            eprintln!("[prefix-disk] warning: could not open {}: {e}", pdir.display());
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[prefix-disk] warning: could not fingerprint Inkling-2 checkpoint ({e}); disabling disk prefix cache"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let mut engine = Self {
             ctx: Arc::clone(ctx),
             ckpt_dir: ckpt_dir.to_path_buf(),
@@ -1610,6 +1876,7 @@ impl Inkling2LoopEngine {
             live_logits: None,
             prefix_slots: opts.prefix_cache_slots,
             prefix_cache: Vec::new(),
+            prefix_disk,
             load_summary,
             lora_applied,
             empty_hits: Vec::new(),
@@ -1628,7 +1895,7 @@ impl Inkling2LoopEngine {
             self.stream.memset_d32_async(c.mlp_conv.ptr(), 0, c.mlp_conv.len() / 4)?;
         }
         if let Some(dr) = self.drafter.as_mut() {
-            dr.reset();
+            dr.reset(&self.stream)?;
         }
         self.stream.synchronize()?;
         self.step_copy_pending = false;
@@ -1661,7 +1928,7 @@ impl Inkling2LoopEngine {
                 dr.ingest_context(&self.stream, &self.lin, rows, pos0, update_f_rnn)?;
             }
             Some(Inkling2Drafter::DFlash(rt)) => {
-                let save_log = self.prefix_slots > 0;
+                let save_log = self.prefix_slots > 0 || self.prefix_disk.is_some();
                 if async_decode {
                     rt.drafter.ingest_taps_async(
                         &self.stream,
@@ -1690,10 +1957,130 @@ impl Inkling2LoopEngine {
         Ok(())
     }
 
-    fn save_prefix_snapshot(&mut self) -> Result<(), Box<dyn Error>> {
-        if !self.live_state_valid || self.prefix_slots == 0 || self.cur_pos < 32 {
+    fn persist_snapshot_to_disk(&mut self, snap: &PrefixSnapshot) {
+        if let Some(ref mut disk) = self.prefix_disk {
+            if snap.tokens.len() >= 16 {
+                let has_tiered = self
+                    .first_global_visit
+                    .is_some_and(|gi| self.caches[gi].kv.is_tiered());
+                let meta = DiskPrefixMeta {
+                    tokens: &snap.tokens,
+                    vision_spans: &snap.vision_spans,
+                    pos: snap.tokens.len(),
+                    has_logits: snap.last_logits.is_some(),
+                    has_drafter: snap.draft_kv.is_some(),
+                    has_tiered_kv: has_tiered,
+                };
+                if let Err(e) =
+                    disk.save_stream(&meta, |w| write_inkling_snapshot_payload(w, snap))
+                {
+                    eprintln!("[prefix-disk] warning: failed to persist Inkling-2 snapshot: {e}");
+                }
+            }
+        }
+    }
+
+    fn push_ram_snapshot(&mut self, snap: PrefixSnapshot, is_turn_end: bool) {
+        if self.prefix_slots == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .prefix_cache
+            .iter()
+            .position(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
+        {
+            if snap.last_logits.is_none() && self.prefix_cache[pos].last_logits.is_some() {
+                return;
+            }
+            self.prefix_cache.remove(pos);
+        }
+        if self.prefix_cache.len() >= self.prefix_slots {
+            let entries: Vec<(&[i32], &[VisionSpanKey])> = self
+                .prefix_cache
+                .iter()
+                .map(|s| (s.tokens.as_slice(), s.vision_spans.as_slice()))
+                .collect();
+            let evict_idx = select_inkling_ram_evict_idx(
+                &entries,
+                &snap.tokens,
+                &snap.vision_spans,
+                is_turn_end,
+            );
+            self.prefix_cache.remove(evict_idx);
+        }
+        self.prefix_cache.push(snap);
+    }
+
+    fn save_prefix_snapshot(&mut self, last_logits: Option<Vec<f32>>) -> Result<(), Box<dyn Error>> {
+        self.save_prefix_snapshot_inner(last_logits, true, false)
+    }
+
+    fn save_turn_end_snapshot(&mut self) -> Result<(), Box<dyn Error>> {
+        self.save_prefix_snapshot_inner(None, true, true)
+    }
+
+    fn save_prefix_snapshot_ram_only(
+        &mut self,
+        last_logits: Option<Vec<f32>>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.save_prefix_snapshot_inner(last_logits, false, false)
+    }
+
+    fn save_prefix_snapshot_inner(
+        &mut self,
+        last_logits: Option<Vec<f32>>,
+        persist_disk: bool,
+        is_turn_end: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.live_state_valid
+            || (self.prefix_slots == 0 && (!persist_disk || self.prefix_disk.is_none()))
+            || self.cur_pos < 16
+            || self.cached_tokens.len() != self.cur_pos
+        {
             return Ok(());
         }
+        // Fast path: if this exact prefix is already in RAM, upgrade logits (and refresh live
+        // DSpark drafter state when upgrading!) and ensure disk copy.
+        if let Some(idx) = self
+            .prefix_cache
+            .iter()
+            .position(|s| s.tokens == self.cached_tokens && s.vision_spans == self.cached_vision)
+        {
+            if self.prefix_cache[idx].last_logits.is_none() && last_logits.is_some() {
+                if let Some(Inkling2Drafter::DSpark(dr)) = self.drafter.as_ref() {
+                    self.stream.synchronize()?;
+                    let fresh_dkv = dr.snapshot_kv(&self.stream, self.cur_pos)?;
+                    self.stream.synchronize()?;
+                    self.prefix_cache[idx].draft_kv = Some(PrefixDraftSnapshot::DSpark(fresh_dkv));
+                }
+                self.prefix_cache[idx].last_logits = last_logits;
+            }
+            if persist_disk && self.prefix_disk.is_some() {
+                let has_tiered = self
+                    .first_global_visit
+                    .is_some_and(|gi| self.caches[gi].kv.is_tiered());
+                let snap_ref = &self.prefix_cache[idx];
+                if let Some(ref mut disk) = self.prefix_disk {
+                    let meta = DiskPrefixMeta {
+                        tokens: &snap_ref.tokens,
+                        vision_spans: &snap_ref.vision_spans,
+                        pos: snap_ref.tokens.len(),
+                        has_logits: snap_ref.last_logits.is_some(),
+                        has_drafter: snap_ref.draft_kv.is_some(),
+                        has_tiered_kv: has_tiered,
+                    };
+                    if let Err(e) =
+                        disk.save_stream(&meta, |w| write_inkling_snapshot_payload(w, snap_ref))
+                    {
+                        eprintln!(
+                            "[prefix-disk] warning: failed to persist Inkling-2 snapshot: {e}"
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         self.stream.synchronize()?;
         if let Some(Inkling2Drafter::DFlash(rt)) = self.drafter.as_mut() {
             rt.drafter.flush_ctx_log(&mut rt.ctx_log);
@@ -1701,37 +2088,37 @@ impl Inkling2LoopEngine {
         }
         let mut visit_kv = Vec::with_capacity(self.caches.len());
         let mut visit_sconv = Vec::with_capacity(self.caches.len());
+        let mut draft_kv: Option<PrefixDraftSnapshot> = None;
 
-        for (v_idx, c) in self.caches.iter().enumerate() {
-            let is_local = self.cfg.is_local[self.visits[v_idx].0];
-            let snap_pos = if is_local && self.cfg.sliding_window > 0 {
-                c.kv.hot_cap
-            } else {
-                self.cur_pos
-            };
-            visit_kv.push(c.kv.snapshot(&self.stream, snap_pos)?);
-            let sc_bytes = c.k_conv.len() + c.v_conv.len() + c.attn_conv.len() + c.mlp_conv.len();
-            let mut sc = vec![0u8; sc_bytes];
-            unsafe {
-                let mut off = 0usize;
-                for buf in [&c.k_conv, &c.v_conv, &c.attn_conv, &c.mlp_conv] {
-                    self.stream.dtoh_async(sc[off..].as_mut_ptr(), buf.ptr(), buf.len())?;
-                    off += buf.len();
+        let copy_res: Result<(), Box<dyn Error>> = (|| {
+            for c in &self.caches {
+                visit_kv.push(c.kv.snapshot(&self.stream, self.cur_pos)?);
+                let sc_bytes = c.k_conv.len() + c.v_conv.len() + c.attn_conv.len() + c.mlp_conv.len();
+                visit_sconv.push(vec![0u8; sc_bytes]);
+                let sc = visit_sconv.last_mut().unwrap();
+                unsafe {
+                    let mut off = 0usize;
+                    for buf in [&c.k_conv, &c.v_conv, &c.attn_conv, &c.mlp_conv] {
+                        self.stream.dtoh_async(sc[off..].as_mut_ptr(), buf.ptr(), buf.len())?;
+                        off += buf.len();
+                    }
                 }
             }
-            visit_sconv.push(sc);
-        }
-        let draft_kv = match self.drafter.as_ref() {
-            Some(Inkling2Drafter::DSpark(dr)) => {
-                Some(PrefixDraftSnapshot::DSpark(dr.snapshot_kv(&self.stream, self.cur_pos)?))
-            }
-            Some(Inkling2Drafter::DFlash(rt)) => Some(PrefixDraftSnapshot::DFlash {
-                ctx_log: rt.ctx_log.clone(),
-                ctx_log_start: rt.ctx_log_start,
-            }),
-            None => None,
-        };
-        self.stream.synchronize()?;
+            draft_kv = match self.drafter.as_ref() {
+                Some(Inkling2Drafter::DSpark(dr)) => {
+                    Some(PrefixDraftSnapshot::DSpark(dr.snapshot_kv(&self.stream, self.cur_pos)?))
+                }
+                Some(Inkling2Drafter::DFlash(rt)) => Some(PrefixDraftSnapshot::DFlash {
+                    ctx_log: rt.ctx_log.clone(),
+                    ctx_log_start: rt.ctx_log_start,
+                }),
+                None => None,
+            };
+            Ok(())
+        })();
+        let sync_res = self.stream.synchronize();
+        copy_res?;
+        sync_res?;
 
         let snap = PrefixSnapshot {
             tokens: self.cached_tokens.clone(),
@@ -1739,96 +2126,181 @@ impl Inkling2LoopEngine {
             visit_kv,
             visit_sconv,
             draft_kv,
+            last_logits,
         };
-        if let Some(pos) = self
-            .prefix_cache
-            .iter()
-            .position(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
-        {
-            self.prefix_cache.remove(pos);
+        if persist_disk {
+            self.persist_snapshot_to_disk(&snap);
         }
-        if self.prefix_cache.len() >= self.prefix_slots {
-            self.prefix_cache.remove(0);
-        }
-        self.prefix_cache.push(snap);
+        self.push_ram_snapshot(snap, is_turn_end);
         Ok(())
     }
 
-    fn try_restore_prefix(
-        &mut self,
-        prompt: &[i32],
-        vision_spans: &[VisionEmbedSpan<'_>],
-    ) -> Result<usize, Box<dyn Error>> {
-        if prompt.len() < 2 {
-            return Ok(0);
+    fn validate_prefix_snapshot(&self, snap: &PrefixSnapshot) -> Result<(), String> {
+        if snap.tokens.is_empty() || snap.tokens.len() > self.max_ctx {
+            return Err(format!(
+                "invalid Inkling-2 snapshot len {} for max_ctx {}",
+                snap.tokens.len(),
+                self.max_ctx
+            ));
         }
-        // Only exact, vision-compatible prefix match (sconv + SWA state is exact at snapshot end).
-        let mut best_idx: Option<usize> = None;
-        let mut best_len = 0usize;
-        for (i, snap) in self.prefix_cache.iter().enumerate() {
-            let n = snap.tokens.len();
-            if n < prompt.len()
-                && n > best_len
-                && prompt[..n] == snap.tokens[..]
-                && vision_prefix_compatible(n, &snap.vision_spans, vision_spans)
-            {
-                best_len = n;
-                best_idx = Some(i);
+        validate_vision_span_keys(snap.tokens.len(), &snap.vision_spans)?;
+        if snap.visit_kv.len() != self.caches.len() || snap.visit_sconv.len() != self.caches.len() {
+            return Err("Inkling-2 snapshot visit count mismatch".to_owned());
+        }
+        for (v_idx, c) in self.caches.iter().enumerate() {
+            c.kv.validate_snapshot(&snap.visit_kv[v_idx], snap.tokens.len())
+                .map_err(|e| format!("Inkling-2 snapshot visit_kv[{v_idx}] invalid: {e}"))?;
+            let exp_sc = c.k_conv.len() + c.v_conv.len() + c.attn_conv.len() + c.mlp_conv.len();
+            if snap.visit_sconv[v_idx].len() != exp_sc {
+                return Err(format!(
+                    "Inkling-2 snapshot visit_sconv[{v_idx}] len {} != expected {exp_sc}",
+                    snap.visit_sconv[v_idx].len()
+                ));
             }
         }
-        let Some(idx) = best_idx else {
-            return Ok(0);
-        };
-        self.live_state_valid = false;
-        let snap = &self.prefix_cache[idx];
-        for (v_idx, c) in self.caches.iter_mut().enumerate() {
-            c.kv.restore(&self.stream, &snap.visit_kv[v_idx])?;
-            unsafe {
-                let sc = &snap.visit_sconv[v_idx];
-                let mut off = 0usize;
-                for buf in [&c.k_conv, &c.v_conv, &c.attn_conv, &c.mlp_conv] {
-                    self.stream.htod_async(buf.ptr(), sc[off..].as_ptr(), buf.len())?;
-                    off += buf.len();
+        match (self.drafter.as_ref(), snap.draft_kv.as_ref()) {
+            (None, None) => {}
+            (Some(Inkling2Drafter::DSpark(dr)), Some(PrefixDraftSnapshot::DSpark(dkv))) => {
+                dr.validate_kv(dkv, snap.tokens.len())?;
+            }
+            (
+                Some(Inkling2Drafter::DFlash(rt)),
+                Some(PrefixDraftSnapshot::DFlash {
+                    ctx_log,
+                    ctx_log_start,
+                }),
+            ) => {
+                let d = rt.drafter.cfg.hidden_size;
+                if ctx_log.is_empty() || ctx_log.len() % d != 0 {
+                    return Err("Inkling-2 DFlash ctx_log invalid or empty".to_owned());
+                }
+                let rows = ctx_log.len() / d;
+                let end = ctx_log_start
+                    .checked_add(rows)
+                    .ok_or_else(|| "Inkling-2 DFlash ctx_log span overflow".to_owned())?;
+                if end != snap.tokens.len() {
+                    return Err(format!(
+                        "Inkling-2 DFlash ctx_log span {ctx_log_start}..{end} != tokens.len() {}",
+                        snap.tokens.len()
+                    ));
                 }
             }
-        }
-        match (self.drafter.as_mut(), snap.draft_kv.as_ref()) {
-            (Some(Inkling2Drafter::DSpark(dr)), Some(PrefixDraftSnapshot::DSpark(dkv))) => {
-                dr.restore_kv(&self.stream, dkv)?;
+            _ => {
+                return Err("Inkling-2 snapshot drafter variant mismatch".to_owned());
             }
-            (Some(Inkling2Drafter::DFlash(rt)), Some(PrefixDraftSnapshot::DFlash { ctx_log, ctx_log_start })) => {
-                let d = rt.drafter.cfg.hidden_size;
-                let total_rows = ctx_log.len() / d;
-                let (start_idx, start_pos) = if let Some(cap) = rt.ctx_log_cap {
-                    if total_rows > cap {
-                        let s = total_rows - cap;
-                        (s, *ctx_log_start + s)
+        }
+        if let Some(ref logits) = snap.last_logits {
+            if logits.len() != self.cfg.unpadded_vocab_size {
+                return Err(format!(
+                    "Inkling-2 snapshot logits len {} != vocab {}",
+                    logits.len(),
+                    self.cfg.unpadded_vocab_size
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_prefix_snapshot_ref(
+        &mut self,
+        snap: &PrefixSnapshot,
+    ) -> Result<(usize, Option<Vec<f32>>), Box<dyn Error>> {
+        self.validate_prefix_snapshot(snap)?;
+        self.live_state_valid = false;
+        let res = (|| -> Result<(), Box<dyn Error>> {
+            for (v_idx, c) in self.caches.iter_mut().enumerate() {
+                c.kv.restore(&self.stream, &snap.visit_kv[v_idx], snap.tokens.len())?;
+                unsafe {
+                    let sc = &snap.visit_sconv[v_idx];
+                    let mut off = 0usize;
+                    for buf in [&c.k_conv, &c.v_conv, &c.attn_conv, &c.mlp_conv] {
+                        self.stream.htod_async(buf.ptr(), sc[off..].as_ptr(), buf.len())?;
+                        off += buf.len();
+                    }
+                }
+            }
+            match (self.drafter.as_mut(), snap.draft_kv.as_ref()) {
+                (Some(Inkling2Drafter::DSpark(dr)), Some(PrefixDraftSnapshot::DSpark(dkv))) => {
+                    dr.restore_kv(&self.stream, dkv, snap.tokens.len())?;
+                }
+                (
+                    Some(Inkling2Drafter::DFlash(rt)),
+                    Some(PrefixDraftSnapshot::DFlash {
+                        ctx_log,
+                        ctx_log_start,
+                    }),
+                ) => {
+                    let d = rt.drafter.cfg.hidden_size;
+                    let total_rows = ctx_log.len() / d;
+                    let (start_idx, start_pos) = if let Some(cap) = rt.ctx_log_cap {
+                        if total_rows > cap {
+                            let s = total_rows - cap;
+                            (s, *ctx_log_start + s)
+                        } else {
+                            (0, *ctx_log_start)
+                        }
                     } else {
                         (0, *ctx_log_start)
-                    }
-                } else {
-                    (0, *ctx_log_start)
-                };
-                rt.drafter.reset(start_pos as i64);
-                rt.drafter.ingest_saved_ctx_host(
-                    &self.stream,
-                    &self.lin,
-                    &ctx_log[start_idx * d..],
-                    start_pos,
-                )?;
-                rt.ctx_log = ctx_log[start_idx * d..].to_vec();
-                rt.ctx_log_start = start_pos;
+                    };
+                    rt.drafter.reset(start_pos as i64);
+                    rt.drafter.ingest_saved_ctx_host(
+                        &self.stream,
+                        &self.lin,
+                        &ctx_log[start_idx * d..],
+                        start_pos,
+                    )?;
+                    rt.ctx_log = ctx_log[start_idx * d..].to_vec();
+                    rt.ctx_log_start = start_pos;
+                }
+                _ => {}
             }
-            _ => {}
+            self.stream.synchronize()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = self.stream.synchronize();
+            self.cur_pos = 0;
+            self.cached_tokens.clear();
+            self.cached_vision.clear();
+            self.live_logits_tokens.clear();
+            self.live_logits = None;
+            return Err(e);
         }
-        self.stream.synchronize()?;
-        self.cur_pos = best_len;
+        let n = snap.tokens.len();
+        self.cur_pos = n;
         self.cached_tokens = snap.tokens.clone();
         self.cached_vision = snap.vision_spans.clone();
-        self.live_logits_tokens.clear();
-        self.live_logits = None;
+        if self.prefix_slots > 0 && snap.last_logits.is_some() {
+            self.live_logits_tokens = snap.tokens.clone();
+            self.live_logits = snap.last_logits.clone();
+        } else {
+            self.live_logits_tokens.clear();
+            self.live_logits = None;
+        }
         self.live_state_valid = true;
-        Ok(best_len)
+        Ok((n, snap.last_logits.clone()))
+    }
+
+    fn restore_ram_snapshot(
+        &mut self,
+        idx: usize,
+    ) -> Result<(usize, Option<Vec<f32>>), Box<dyn Error>> {
+        let mut tmp = PrefixSnapshot {
+            tokens: Vec::new(),
+            vision_spans: Vec::new(),
+            visit_kv: Vec::new(),
+            visit_sconv: Vec::new(),
+            draft_kv: None,
+            last_logits: None,
+        };
+        std::mem::swap(&mut self.prefix_cache[idx], &mut tmp);
+        let res = self.restore_prefix_snapshot_ref(&tmp);
+        std::mem::swap(&mut self.prefix_cache[idx], &mut tmp);
+        if res.is_ok() && idx + 1 < self.prefix_cache.len() {
+            let used = self.prefix_cache.remove(idx);
+            self.prefix_cache.push(used);
+        }
+        res
     }
 
     fn commit_sconv_history(&mut self, n_acc: usize) -> Result<(), Box<dyn Error>> {
@@ -1891,6 +2363,16 @@ impl Inkling2LoopEngine {
         compute_logits: bool,
         vision_spans: &[VisionEmbedSpan<'_>],
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
+        self.forward_chunk_mm_with_keys(tokens, compute_logits, vision_spans, None)
+    }
+
+    fn forward_chunk_mm_with_keys(
+        &mut self,
+        tokens: &[i32],
+        compute_logits: bool,
+        vision_spans: &[VisionEmbedSpan<'_>],
+        vision_keys: Option<&[VisionSpanKey]>,
+    ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
         let mode = if compute_logits {
             LogitsMode::LastOnly
         } else {
@@ -1899,10 +2381,19 @@ impl Inkling2LoopEngine {
         let capture_taps = self.drafter.is_some();
         let pos0 = self.cur_pos;
         self.live_state_valid = false;
-        let out = self.forward_chunk_internal_mm(tokens, capture_taps, false, mode, vision_spans)?;
+        let out = self.forward_chunk_internal_mm(
+            tokens,
+            capture_taps,
+            false,
+            mode,
+            vision_spans,
+            vision_keys,
+        )?;
         let committed_pos = self.cur_pos;
         self.maybe_evict_tiered_kv(committed_pos)?;
-        self.ingest_drafter_context(tokens.len(), pos0, compute_logits, false)?;
+        // Always update DSpark `f_rnn` at every committed chunk boundary so any pre-final or
+        // turn-end snapshot carries exact drafter recurrent state.
+        self.ingest_drafter_context(tokens.len(), pos0, true, false)?;
         self.stream.synchronize()?;
         self.live_state_valid = true;
         Ok(out)
@@ -1925,7 +2416,7 @@ impl Inkling2LoopEngine {
         if !save_sconv_hist {
             self.live_state_valid = false;
         }
-        self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, &[])?;
+        self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, &[], None)?;
         unsafe {
             self.stream.dtoh_async(
                 self.scratch.h_argmax.as_mut_ptr(),
@@ -1936,7 +2427,7 @@ impl Inkling2LoopEngine {
         if !save_sconv_hist {
             let committed_pos = self.cur_pos;
             self.maybe_evict_tiered_kv(committed_pos)?;
-            self.ingest_drafter_context(tokens.len(), pos0, false, true)?;
+            self.ingest_drafter_context(tokens.len(), pos0, true, true)?;
         }
         self.stream.synchronize()?;
         if !save_sconv_hist {
@@ -1952,7 +2443,7 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
-        self.forward_chunk_internal_mm(tokens, capture_taps, save_sconv_hist, logits_mode, &[])
+        self.forward_chunk_internal_mm(tokens, capture_taps, save_sconv_hist, logits_mode, &[], None)
     }
 
     fn forward_chunk_internal_mm(
@@ -1962,6 +2453,7 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
         vision_spans: &[VisionEmbedSpan<'_>],
+        vision_keys: Option<&[VisionSpanKey]>,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
         let out_rows = match self.forward_chunk_to_logits_mm(
             tokens,
@@ -1970,6 +2462,7 @@ impl Inkling2LoopEngine {
             logits_mode,
             false,
             vision_spans,
+            vision_keys,
         )? {
             Some(r) => r,
             None => return Ok(None),
@@ -1987,6 +2480,7 @@ impl Inkling2LoopEngine {
         Ok(Some(logits))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk_to_logits_mm(
         &mut self,
         tokens: &[i32],
@@ -1995,6 +2489,7 @@ impl Inkling2LoopEngine {
         logits_mode: LogitsMode,
         run_argmax: bool,
         vision_spans: &[VisionEmbedSpan<'_>],
+        vision_keys: Option<&[VisionSpanKey]>,
     ) -> Result<Option<usize>, Box<dyn Error>> {
         let rows = tokens.len();
         assert!(rows > 0 && rows <= self.scratch.max_rows);
@@ -2165,12 +2660,22 @@ impl Inkling2LoopEngine {
             self.live_logits_tokens.clear();
             self.live_logits = None;
             // Record every vision span that has started (with its full length) so even an interrupted
-            // mid-image chunk cannot match a future text-only prefix.
-            for sp in vision_spans {
-                if sp.token_start < self.cur_pos {
-                    let key = VisionSpanKey::from_span(sp);
-                    if !self.cached_vision.contains(&key) {
+            // mid-image chunk cannot match a future text-only prefix, reusing precomputed keys when provided.
+            if let Some(keys) = vision_keys {
+                for &key in keys {
+                    if key.token_start < self.cur_pos && !self.cached_vision.contains(&key) {
                         self.cached_vision.push(key);
+                    }
+                }
+            } else {
+                for sp in vision_spans {
+                    if sp.token_start < self.cur_pos
+                        && !self
+                            .cached_vision
+                            .iter()
+                            .any(|k| k.token_start == sp.token_start && k.token_len == sp.token_len)
+                    {
+                        self.cached_vision.push(VisionSpanKey::from_span(sp));
                     }
                 }
             }
@@ -3486,12 +3991,13 @@ impl Inkling2LoopEngine {
         Ok(())
     }
 
-    /// Prefill `prompt` leveraging both live state and in-RAM prefix snapshots, returning `(last_logits, cached_tokens)`.
+    /// Prefill `prompt` leveraging live GPU state, Host-RAM snapshots, and optional NVMe disk
+    /// prefix cache, returning `(last_logits, cached_tokens, loaded_from_disk)`.
     fn prefill_prompt_cached(
         &mut self,
         prompt: &[i32],
         vision_spans: &[VisionEmbedSpan<'_>],
-    ) -> Result<(Vec<f32>, usize), Box<dyn Error>> {
+    ) -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
         if prompt.is_empty() {
             return Err("empty prompt".into());
         }
@@ -3505,84 +4011,195 @@ impl Inkling2LoopEngine {
         }
         validate_vision_spans(prompt.len(), self.cfg.hidden, vision_spans)?;
 
-        // 1. Exact live hit (e.g. repeated shared-prefix batch or identical prompt with cached logits)
-        if self.prefix_slots > 0
-            && self.live_state_valid
-            && self.cur_pos == prompt.len()
-            && self.cached_tokens == prompt
-            && self.live_logits_tokens == prompt
-            && vision_prefix_compatible(prompt.len(), &self.cached_vision, vision_spans)
-        {
-            if let Some(ref logits) = self.live_logits {
-                return Ok((logits.clone(), prompt.len()));
-            }
-        }
+        // Compare Live GPU > Host-RAM snapshots > NVMe disk snapshots (tie preference: Live > RAM > Disk).
+        let req_vision_keys: Vec<VisionSpanKey> =
+            vision_spans.iter().map(VisionSpanKey::from_span).collect();
+        let mut best_len = 0usize;
+        let mut best_ram_idx: Option<usize> = None;
+        let mut live_selected = false;
 
-        // 2. Choose the longest valid prefix between current live state and saved snapshots (`n < prompt.len()`)
-        let live_len = if self.prefix_slots > 0
+        if self.prefix_slots > 0
             && self.live_state_valid
             && !self.cached_tokens.is_empty()
             && self.cur_pos == self.cached_tokens.len()
-            && self.cached_tokens.len() < prompt.len()
+            && self.cached_tokens.len() <= prompt.len()
             && prompt.starts_with(&self.cached_tokens)
-            && vision_prefix_compatible(self.cached_tokens.len(), &self.cached_vision, vision_spans)
+            && vision_prefix_keys_compatible(
+                self.cached_tokens.len(),
+                &self.cached_vision,
+                &req_vision_keys,
+            )
         {
-            self.cached_tokens.len()
-        } else {
-            0
-        };
-        let best_snap_len = self
-            .prefix_cache
-            .iter()
-            .filter(|snap| {
-                let n = snap.tokens.len();
-                n < prompt.len()
-                    && prompt[..n] == snap.tokens[..]
-                    && vision_prefix_compatible(n, &snap.vision_spans, vision_spans)
-            })
-            .map(|snap| snap.tokens.len())
-            .max()
-            .unwrap_or(0);
-
-        let restored = if live_len >= best_snap_len && live_len > 0 {
-            live_len
-        } else {
-            let r = self.try_restore_prefix(prompt, vision_spans)?;
-            if r == 0 {
-                self.reset_state()?;
+            let live_usable = self.cached_tokens.len() < prompt.len()
+                || (self.live_logits_tokens == prompt && self.live_logits.is_some());
+            if live_usable {
+                best_len = self.cached_tokens.len();
+                live_selected = true;
             }
-            r
-        };
+        }
+        for (i, snap) in self.prefix_cache.iter().enumerate() {
+            let n = snap.tokens.len();
+            let usable = n < prompt.len() || (n == prompt.len() && snap.last_logits.is_some());
+            if usable
+                && n > best_len
+                && prompt.starts_with(&snap.tokens)
+                && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision_keys)
+            {
+                best_len = n;
+                best_ram_idx = Some(i);
+                live_selected = false;
+            }
+        }
+        let disk_best = self
+            .prefix_disk
+            .as_ref()
+            .and_then(|d| d.find_best_keys(prompt, &req_vision_keys, self.max_ctx, true));
+        let disk_len = disk_best.map_or(0, |(_, n)| n);
+
+        let mut restored = 0usize;
+        let mut restored_logits: Option<Vec<f32>> = None;
+        let mut from_disk = false;
+
+        if disk_len > best_len {
+            let (d_idx, _) = disk_best.unwrap();
+            let t_disk = Instant::now();
+            let load_res = self
+                .prefix_disk
+                .as_mut()
+                .unwrap()
+                .load_stream(d_idx, read_inkling_snapshot_payload);
+            match load_res {
+                Ok((meta, body)) => {
+                    let snap = PrefixSnapshot {
+                        tokens: meta.tokens,
+                        vision_spans: meta.vision_spans,
+                        visit_kv: body.visit_kv,
+                        visit_sconv: body.visit_sconv,
+                        draft_kv: body.draft_kv,
+                        last_logits: body.last_logits,
+                    };
+                    if let Err(v_err) = self.validate_prefix_snapshot(&snap) {
+                        eprintln!(
+                            "[prefix-disk] warning: ignoring invalid Inkling-2 snapshot: {v_err}"
+                        );
+                        if let Some(d) = self.prefix_disk.as_mut() {
+                            d.drop_entry(d_idx);
+                        }
+                    } else if snap.tokens.len() == prompt.len() && snap.last_logits.is_none() {
+                        eprintln!(
+                            "[prefix-disk] warning: exact-length Inkling-2 snapshot missing logits on disk; falling back"
+                        );
+                        if let Some(d) = self.prefix_disk.as_mut() {
+                            d.set_entry_has_logits(d_idx, false);
+                        }
+                    } else {
+                        let (n, rl) = self.restore_prefix_snapshot_ref(&snap)?;
+                        restored = n;
+                        restored_logits = rl;
+                        from_disk = true;
+                        eprintln!(
+                            "[prefix-disk] hit {}/{} tok ({:.1} ms, {:.1} MiB)",
+                            restored,
+                            prompt.len(),
+                            t_disk.elapsed().as_secs_f64() * 1e3,
+                            meta.file_size as f64 / (1024.0 * 1024.0),
+                        );
+                        self.push_ram_snapshot(snap, false);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[prefix-disk] warning: failed to load Inkling-2 prefix: {e}");
+                }
+            }
+        }
+
+        if !from_disk {
+            if live_selected && best_len > 0 {
+                restored = best_len;
+                if restored == prompt.len() {
+                    restored_logits = self.live_logits.clone();
+                }
+            } else if let Some(r_idx) = best_ram_idx {
+                let (n, rl) = self.restore_ram_snapshot(r_idx)?;
+                restored = n;
+                restored_logits = rl;
+            } else {
+                self.reset_state()?;
+                restored = 0;
+            }
+        }
+
+        if restored == prompt.len() {
+            if let Some(logits) = restored_logits {
+                return Ok((logits, restored, from_disk));
+            }
+            self.reset_state()?;
+            restored = 0;
+            from_disk = false;
+        }
 
         let remaining = &prompt[restored..];
         let max_rows = self.scratch.max_rows;
-        let last_logits = if remaining.len() > 1 {
-            // Prefill `prompt[restored .. prompt.len() - 1]` and snapshot right before the final token so
-            // repeated or branching prompts reuse the compressed tiered KV prefix cache (`n < prompt.len()`).
-            let body = &remaining[..remaining.len() - 1];
-            let mut off = 0usize;
-            while off < body.len() {
-                let chunk_len = (body.len() - off).min(max_rows);
-                self.forward_chunk_mm(&body[off..off + chunk_len], false, vision_spans)?;
-                off += chunk_len;
-            }
-            let last_body_pos = restored + body.len();
-            let splits_vision = vision_spans
-                .iter()
-                .any(|sp| sp.token_start < last_body_pos && last_body_pos < sp.token_start + sp.token_len);
-            if !splits_vision {
-                let _ = self.save_prefix_snapshot();
-            }
-            self.forward_chunk_mm(&remaining[remaining.len() - 1..], true, vision_spans)?
+        // Preserve a RAM-only pre-final-token snapshot when `prefix_slots >= 2` so follow-ups
+        // diverging at the final token keep a warm RAM prefix hit with zero extra NVMe writes.
+        let split_body = self.prefix_slots >= 2
+            && remaining.len() > 1
+            && prompt.len() >= 17
+            && !vision_spans.iter().any(|sp| {
+                let end = sp.token_start + sp.token_len;
+                sp.token_start < prompt.len() - 1 && prompt.len() - 1 < end
+            });
+        let (body, tail_last) = if split_body {
+            (
+                &remaining[..remaining.len() - 1],
+                Some(&remaining[remaining.len() - 1..]),
+            )
         } else {
-            self.forward_chunk_mm(remaining, true, vision_spans)?
+            (remaining, None)
         };
+        let mut off = 0usize;
+        let mut last_logits = None;
+        while off < body.len() {
+            let abs_pos = restored + off;
+            let mut chunk_len = (body.len() - off).min(max_rows);
+            if let Some(ev_pos) = self
+                .first_global_visit
+                .and_then(|gi| self.caches[gi].kv.next_eviction_boundary(abs_pos))
+            {
+                chunk_len = chunk_len.min(ev_pos - abs_pos);
+            }
+            let is_last = tail_last.is_none() && off + chunk_len == body.len();
+            last_logits = self.forward_chunk_mm_with_keys(
+                &body[off..off + chunk_len],
+                is_last,
+                vision_spans,
+                Some(&req_vision_keys),
+            )?;
+            off += chunk_len;
+        }
+        if let Some(last_tok) = tail_last {
+            if self.cur_pos >= 16 {
+                let _ = self.save_prefix_snapshot_ram_only(None);
+            }
+            last_logits = self.forward_chunk_mm_with_keys(
+                last_tok,
+                true,
+                vision_spans,
+                Some(&req_vision_keys),
+            )?;
+        }
         let logits = last_logits.ok_or("prefill produced no logits")?;
         if self.prefix_slots > 0 {
             self.live_logits_tokens = prompt.to_vec();
             self.live_logits = Some(logits.clone());
+        } else {
+            self.live_logits_tokens.clear();
+            self.live_logits = None;
         }
-        Ok((logits, restored))
+        if prompt.len() >= 16 {
+            let _ = self.save_prefix_snapshot(Some(logits.clone()));
+        }
+        Ok((logits, restored, from_disk))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4802,6 +5419,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 decode_steps: 0,
                 prompt_tokens: prompt.len(),
                 prefix_cached_tokens: 0,
+                prefix_from_disk: false,
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
                 finish_reason: "length",
@@ -4809,7 +5427,8 @@ impl InferenceEngine for Inkling2LoopEngine {
             });
         }
         let t_pf = Instant::now();
-        let (logits, restored) = self.prefill_prompt_cached(prompt, req.vision_spans)?;
+        let (logits, restored, prefix_from_disk) =
+            self.prefill_prompt_cached(prompt, req.vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
         let mut rng_state = req.seed ^ 0x9E37_79B9_7F4A_7C15u64;
@@ -4838,7 +5457,13 @@ impl InferenceEngine for Inkling2LoopEngine {
                     while generated.len() < req.max_tokens && self.cur_pos < self.max_ctx {
                         let rem_tokens = req.max_tokens - generated.len();
                         let rem_ctx = self.max_ctx - self.cur_pos;
-                        let max_verify = rem_tokens.min(rem_ctx).min(8);
+                        let mut max_verify = rem_tokens.min(rem_ctx).min(8);
+                        if let Some(ev_pos) = self
+                            .first_global_visit
+                            .and_then(|gi| self.caches[gi].kv.next_eviction_boundary(self.cur_pos))
+                        {
+                            max_verify = max_verify.min(ev_pos - self.cur_pos);
+                        }
                         if max_verify <= 1 || rem_ctx < draft_bs {
                             // Final single token or near context boundary (avoid wrapping full draft block onto prefix slots 0..)
                             let t = if is_greedy {
@@ -5138,7 +5763,7 @@ impl InferenceEngine for Inkling2LoopEngine {
             self.live_state_valid = true;
         }
         let decode_secs = t_dec.elapsed().as_secs_f64();
-        if self.save_prefix_snapshot().is_err() {
+        if self.cur_pos > prompt.len() && self.save_turn_end_snapshot().is_err() {
             self.live_state_valid = false;
         }
 
@@ -5147,6 +5772,7 @@ impl InferenceEngine for Inkling2LoopEngine {
             decode_steps,
             prompt_tokens: prompt.len(),
             prefix_cached_tokens: restored,
+            prefix_from_disk,
             prefill_secs,
             decode_secs,
             finish_reason,
@@ -5210,6 +5836,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 finish_reason: res.finish_reason,
                 prompt_tokens: res.prompt_tokens,
                 prefix_cached_tokens: res.prefix_cached_tokens,
+                prefix_from_disk: res.prefix_from_disk,
                 shared_prefill_tokens: 0,
                 shared_prefill_secs: 0.0,
                 shared_prefill_cached_tokens: None,
@@ -5234,6 +5861,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 shared_prefix_tokens: req.shared_prefix_tokens.len(),
                 prefill_tokens: pf_toks,
                 prefix_cached_tokens: agg_cached,
+                prefix_from_disk: res.prefix_from_disk,
                 prefill_secs: res.prefill_secs,
                 decode_secs: res.decode_secs,
                 native_batched: false,
@@ -5260,6 +5888,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                     finish_reason: "length",
                     prompt_tokens: prefix_len + spec.suffix_tokens.len(),
                     prefix_cached_tokens: 0,
+                    prefix_from_disk: false,
                     executed_steps: 0,
                     shared_prefill_tokens: 0,
                     shared_prefill_secs: 0.0,
@@ -5287,6 +5916,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 shared_prefix_tokens: prefix_len,
                 prefill_tokens: 0,
                 prefix_cached_tokens: 0,
+                prefix_from_disk: false,
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
                 native_batched: false,
@@ -5387,6 +6017,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                     finish_reason: res.finish_reason,
                     prompt_tokens: res.prompt_tokens,
                     prefix_cached_tokens: res.prefix_cached_tokens,
+                    prefix_from_disk: res.prefix_from_disk,
                     shared_prefill_tokens: 0,
                     shared_prefill_secs: 0.0,
                     shared_prefill_cached_tokens: None,
@@ -5418,6 +6049,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 shared_prefix_tokens: prefix_len,
                 prefill_tokens: agg.prefill_tokens,
                 prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+                prefix_from_disk: agg.prefix_from_disk,
                 prefill_secs: agg.prefill_secs,
                 decode_secs: agg.decode_secs,
                 native_batched: agg.native_batched,
@@ -5426,7 +6058,7 @@ impl InferenceEngine for Inkling2LoopEngine {
         }
 
         let t_pf = Instant::now();
-        let (first_logits, prefix_cached_tokens) =
+        let (first_logits, prefix_cached_tokens, prefix_from_disk) =
             self.prefill_prompt_cached(req.shared_prefix_tokens, req.shared_vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
@@ -5482,6 +6114,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 finish_reason: br.finish_reason,
                 prompt_tokens: prefix_len + br.spec.suffix_tokens.len(),
                 prefix_cached_tokens,
+                prefix_from_disk,
                 executed_steps: br.executed_steps,
                 shared_prefill_tokens: prefix_len,
                 shared_prefill_secs: prefill_secs,
@@ -5697,6 +6330,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                             finish_reason: res.finish_reason,
                             prompt_tokens: res.prompt_tokens,
                             prefix_cached_tokens,
+                            prefix_from_disk,
                             shared_prefill_tokens: prefix_len,
                             shared_prefill_secs: prefill_secs,
                             shared_prefill_cached_tokens: Some(prefix_cached_tokens),
@@ -5931,6 +6565,7 @@ impl InferenceEngine for Inkling2LoopEngine {
             shared_prefix_tokens: prefix_len,
             prefill_tokens: agg.prefill_tokens,
             prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+            prefix_from_disk: agg.prefix_from_disk,
             prefill_secs: agg.prefill_secs,
             decode_secs: agg.decode_secs,
             native_batched: agg.native_batched,
@@ -6310,9 +6945,91 @@ fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u
     sample_dist(&dist, rng_state)
 }
 
+/// Choose which RAM prefix snapshot slot to evict when inserting `(new_tokens, new_vision)`.
+///
+/// Only on turn-end insertions (`is_turn_end == true`): when `entries` holds >= 2 strict prefixes
+/// of the incoming turn-end snapshot (e.g. both the current turn's pre-final branching prefix `N-1`
+/// and full prompt `N` when saving `N+K` with `prefix_slots == 2`), evict the longest strict
+/// prefix (`N`) so the branching pre-final prefix (`N-1`) survives alongside `N+K`. For non-turn-end
+/// inserts (pre-final and full-prompt snapshots), evict the least-recently-used oldest slot (`0`)
+/// so multi-turn sequences (`20, 21, 28, 40, 41, 48`) always end at `[pre_final_t, turn_end_t]`.
+fn select_inkling_ram_evict_idx(
+    entries: &[(&[i32], &[VisionSpanKey])],
+    new_tokens: &[i32],
+    new_vision: &[VisionSpanKey],
+    is_turn_end: bool,
+) -> usize {
+    if !is_turn_end {
+        return 0;
+    }
+    let mut strict_prefixes: Vec<(usize, usize)> = Vec::new();
+    for (i, &(toks, vis)) in entries.iter().enumerate() {
+        let n = toks.len();
+        if n < new_tokens.len()
+            && new_tokens.starts_with(toks)
+            && vision_prefix_keys_compatible(n, vis, new_vision)
+        {
+            strict_prefixes.push((i, n));
+        }
+    }
+    if strict_prefixes.len() >= 2 {
+        strict_prefixes
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .map_or(0, |(i, _)| i)
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling2_ram_evict_retains_pre_final_branch_prefix_across_turn_end_with_two_slots() {
+        let push = |slots: &mut Vec<(Vec<i32>, Vec<VisionSpanKey>)>,
+                    toks: Vec<i32>,
+                    is_turn_end: bool| {
+            if slots.len() >= 2 {
+                let refs: Vec<(&[i32], &[VisionSpanKey])> =
+                    slots.iter().map(|(t, v)| (t.as_slice(), v.as_slice())).collect();
+                let ev = select_inkling_ram_evict_idx(&refs, &toks, &[], is_turn_end);
+                slots.remove(ev);
+            }
+            slots.push((toks, Vec::new()));
+        };
+
+        let mut slots: Vec<(Vec<i32>, Vec<VisionSpanKey>)> = Vec::new();
+        // Turn 1: pre-final (20), full prompt (21), turn-end (28) -> [20, 28]
+        push(&mut slots, (0..20).collect(), false);
+        push(&mut slots, (0..21).collect(), false);
+        push(&mut slots, (0..28).collect(), true);
+        assert_eq!(
+            slots.iter().map(|(t, _)| t.len()).collect::<Vec<_>>(),
+            vec![20, 28]
+        );
+
+        // Turn 2 continuation: pre-final (40), full prompt (41), turn-end (48) -> [40, 48]
+        push(&mut slots, (0..40).collect(), false);
+        push(&mut slots, (0..41).collect(), false);
+        push(&mut slots, (0..48).collect(), true);
+        assert_eq!(
+            slots.iter().map(|(t, _)| t.len()).collect::<Vec<_>>(),
+            vec![40, 48],
+            "Turn 2 must retain Turn 2's pre-final (40) alongside turn-end (48)"
+        );
+
+        // Branching at Turn 2's final prompt token (index 40) hits the 40-token prefix!
+        let mut divergent: Vec<i32> = (0..40).collect();
+        divergent.push(9999);
+        let best_hit = slots
+            .iter()
+            .filter(|(t, _)| t.len() < divergent.len() && divergent.starts_with(t))
+            .map(|(t, _)| t.len())
+            .max();
+        assert_eq!(best_hit, Some(40));
+    }
 
     #[test]
     fn inkling2_local_suffix_cap_preserves_full_capacity_when_sliding_window_is_zero() {
@@ -6331,5 +7048,107 @@ mod tests {
         // Shared prefix KV plan also routes all visits to full-context KV when swa_win == 0.
         assert_eq!(inkling2_shared_kv_plan(256, 0, 8, 40), (0, 48, 0));
         assert_eq!(inkling2_shared_kv_plan(256, 1024, 8, 40), (2048, 8, 40));
+    }
+
+    #[test]
+    #[ignore]
+    fn s2_eviction_boundary_full_logits_parity_gpu() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let ckpt = Path::new("/home/riels/models/Inkling-2-Mini");
+        let drafter = Path::new("/home/riels/models/Inkling-2-Mini-DFlash2");
+        assert!(
+            ckpt.is_dir(),
+            "missing required GPU parity checkpoint: {}",
+            ckpt.display()
+        );
+        assert!(
+            drafter.is_dir(),
+            "missing required GPU parity drafter: {}",
+            drafter.display()
+        );
+        let toks_2240: Vec<i32> = (0..2240).map(|i| ((i * 131 + 17) % 10000) + 100).collect();
+        let mut toks_2241 = toks_2240.clone();
+        toks_2241.push(4242);
+
+        let tiered = TieredKvConfig {
+            cold_fmt: ColdKvFormat::WhtQ4,
+            n_sink: 64,
+            hot_window: 2048,
+            flush_block: 128,
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cdir = CleanupDir(
+            PathBuf::from(&home).join(format!(
+                ".cache/m3tis/s2_logit_parity_inkling_{}_{}",
+                std::process::id(),
+                uniq
+            )),
+        );
+
+        let opts = LoadOptions {
+            ram_gib: 1.0,
+            max_ctx: 8192,
+            max_chunk_rows: 256,
+            tiered_kv: tiered,
+            drafter_dir: Some(drafter.to_path_buf()),
+            prefix_cache_slots: 0,
+            prefix_cache_dir: Some(cdir.0.clone()),
+            ..Default::default()
+        };
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let mut eng = Inkling2LoopEngine::load(&ctx, ckpt, &opts).expect("load inkling2");
+
+        let saved_disk = eng.prefix_disk.take();
+        let (cold_a, c0, d0) = eng.prefill_prompt_cached(&toks_2241, &[]).expect("cold A");
+        assert_eq!((c0, d0), (0, false));
+        eng.reset_state().expect("reset");
+        let (cold_b, c1, d1) = eng.prefill_prompt_cached(&toks_2241, &[]).expect("cold B");
+        assert_eq!((c1, d1), (0, false));
+
+        eng.prefix_disk = saved_disk;
+        eng.reset_state().expect("reset");
+        let (_seed_l, cs, ds) = eng.prefill_prompt_cached(&toks_2240, &[]).expect("seed 2240");
+        assert_eq!((cs, ds), (0, false));
+        eng.reset_state().expect("reset");
+        let (res_l, cr, dr) = eng.prefill_prompt_cached(&toks_2241, &[]).expect("resumed 2240+1");
+        assert_eq!((cr, dr), (2240, true));
+
+        let stats = |a: &[f32], b: &[f32]| -> (f32, f32, i32, i32) {
+            assert_eq!(a.len(), b.len(), "logit length mismatch");
+            assert!(!a.is_empty(), "empty logits");
+            let mut max_d = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "non-finite logit at idx {i}: cold={x}, other={y}"
+                );
+                let d = (x - y).abs();
+                if d > max_d {
+                    max_d = d;
+                }
+                sum_sq += (d as f64) * (d as f64);
+            }
+            let rmse = (sum_sq / a.len() as f64).sqrt() as f32;
+            assert!(max_d.is_finite() && rmse.is_finite(), "non-finite error metrics");
+            (max_d, rmse, argmax_logits(a), argmax_logits(b))
+        };
+        let (ab_max, ab_rmse, ab_t1, ab_t2) = stats(&cold_a, &cold_b);
+        let (ar_max, ar_rmse, ar_t1, ar_t2) = stats(&cold_a, &res_l);
+        println!(
+            "[S2 FULL LOGITS] Inkling-2-Mini + DFlash2:\n  coldA vs coldB : max_abs={ab_max:.6} rmse={ab_rmse:.6} top1=({ab_t1},{ab_t2})\n  coldA vs resume: max_abs={ar_max:.6} rmse={ar_rmse:.6} top1=({ar_t1},{ar_t2})"
+        );
+        assert!(ar_max <= 1e-4, "Inkling-2 S2 boundary logit max_abs_diff {ar_max} > 1e-4");
+        assert_eq!(ar_t1, ar_t2);
     }
 }

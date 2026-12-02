@@ -532,7 +532,7 @@ pub fn resize_rgb_bicubic(
 // 2. Clean-Room FIPS 180-4 SHA-256 (for collision-free multimodal prefix cache keys)
 // =================================================================================================
 
-struct Sha256 {
+pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -551,7 +551,7 @@ impl Sha256 {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             h: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -605,7 +605,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -629,7 +629,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub fn finalize(mut self) -> [u8; 32] {
         let bits = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;

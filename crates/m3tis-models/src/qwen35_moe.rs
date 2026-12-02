@@ -19,10 +19,18 @@ use crate::engine::{
     SharedPrefixBatchResult, WaveAllocOutcome, MAX_SHARED_PREFIX_BATCH,
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::prefix_disk::{
+    digest_pack_identity, fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec, read_i32_le,
+    read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
+    write_f32_slice, write_i32_le, write_tiered_kv_snapshot, write_u16_slice, write_u32_le,
+    write_u64_le, write_u8, DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader,
+    MAX_DISK_BLOB_BYTES,
+};
 use crate::vision::qwen3_vl::compute_qwen3_mrope_positions;
 use crate::vision::{
-    bf16_to_f32, detect_vision_spec, encode_images_on_demand, validate_vision_spans,
-    vision_prefix_compatible, EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
+    bf16_to_f32, detect_vision_spec, encode_images_on_demand, validate_vision_span_keys,
+    validate_vision_spans, vision_prefix_keys_compatible, EncodedImage, VisionEmbedSpan,
+    VisionSpanKey, VisionSpec,
 };
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{PoolStats, TieredExpertPool};
@@ -35,7 +43,7 @@ use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
-use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use m3tis_format::PackCatalog;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -77,11 +85,13 @@ pub struct Qwen35MoeConfig {
     pub stop_token_ids: Vec<i32>,
     pub prefix: String,
     pub codebook: Codebook,
+    pub config_digest: u64,
 }
 
 impl Qwen35MoeConfig {
     pub fn from_checkpoint(ckpt_dir: &Path, st: &SafetensorsIndex) -> Result<Self, Box<dyn Error>> {
         let cfg_raw = fs::read(ckpt_dir.join("config.json"))?;
+        let config_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, &cfg_raw);
         let root = parse_json(&cfg_raw)?;
         let tc = root.get("text_config").unwrap_or(&root);
 
@@ -266,6 +276,7 @@ impl Qwen35MoeConfig {
             stop_token_ids,
             prefix,
             codebook,
+            config_digest,
         })
     }
 
@@ -1043,6 +1054,83 @@ struct PrefixSnapshot {
     last_logits: Option<Vec<f32>>,
 }
 
+fn write_qwen_snapshot_payload(w: &mut dyn std::io::Write, snap: &PrefixSnapshot) -> std::io::Result<()> {
+    let flags: u8 = u8::from(snap.last_logits.is_some());
+    write_u8(w, flags)?;
+    write_i32_le(w, snap.rope_delta)?;
+    write_u32_le(w, snap.conv_states.len() as u32)?;
+    write_u32_le(w, snap.kv_caches.len() as u32)?;
+    for cb in &snap.conv_states {
+        write_blob(w, cb)?;
+    }
+    for gb in &snap.gdn_states {
+        write_blob(w, gb)?;
+    }
+    for kv in &snap.kv_caches {
+        write_tiered_kv_snapshot(w, kv)?;
+    }
+    write_u64_le(w, snap.drafter_from_pos as u64)?;
+    write_u16_slice(w, &snap.drafter_ctx)?;
+    if let Some(ref logits) = snap.last_logits {
+        write_f32_slice(w, logits)?;
+    }
+    Ok(())
+}
+
+struct QwenDiskBody {
+    rope_delta: i32,
+    conv_states: Vec<Vec<u8>>,
+    gdn_states: Vec<Vec<u8>>,
+    kv_caches: Vec<TieredKvSnapshot>,
+    drafter_ctx: Vec<u16>,
+    drafter_from_pos: usize,
+    last_logits: Option<Vec<f32>>,
+}
+
+fn read_qwen_snapshot_payload(r: &mut PayloadReader<'_>) -> std::io::Result<QwenDiskBody> {
+    let flags = read_u8(r)?;
+    let has_logits = (flags & 1) != 0;
+    let rope_delta = read_i32_le(r)?;
+    let n_lin = read_u32_le(r)? as usize;
+    let n_full = read_u32_le(r)? as usize;
+    if n_lin > 256 || n_full > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid Qwen snapshot layer counts lin={n_lin} full={n_full}"),
+        ));
+    }
+    let mut conv_states = Vec::with_capacity(n_lin);
+    for _ in 0..n_lin {
+        conv_states.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+    }
+    let mut gdn_states = Vec::with_capacity(n_lin);
+    for _ in 0..n_lin {
+        gdn_states.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+    }
+    let mut kv_caches = Vec::with_capacity(n_full);
+    for _ in 0..n_full {
+        kv_caches.push(read_tiered_kv_snapshot(r)?);
+    }
+    let drafter_from_pos = usize::try_from(read_u64_le(r)?).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "drafter_from_pos overflow")
+    })?;
+    let drafter_ctx = read_u16_vec(r, MAX_DISK_BLOB_BYTES / 2)?;
+    let last_logits = if has_logits {
+        Some(read_f32_vec(r, 1_048_576)?)
+    } else {
+        None
+    };
+    Ok(QwenDiskBody {
+        rope_delta,
+        conv_states,
+        gdn_states,
+        kv_caches,
+        drafter_ctx,
+        drafter_from_pos,
+        last_logits,
+    })
+}
+
 /// MoE-only activation & routing scratch (allocated only for `qwen3_5_moe`; `None` for dense `qwen3_5`).
 struct MoeState {
     router_logits: DeviceBuf,        // [max_chunk, E + 1] f32 (last col = shared gate logit when stacked)
@@ -1133,11 +1221,16 @@ pub struct Qwen35MoeState {
     // Optional DFlash / DFlash2 target tap buffer (`[max_chunk, n_taps * D]` bf16) + rolling ctx log
     taps_bf16: Option<DeviceBuf>,
     drafter_ctx_log: Vec<u16>,
-    // Prefix snapshots (host RAM, keeps up to `prefix_cache_slots` exact prefix states; 0 disables)
+    /// Maximum history rows retained across active drafter rings (`0` when no drafter loaded).
+    drafter_ctx_cap: usize,
+    // Prefix snapshots (host RAM + optional persistent NVMe disk store)
     prefix_cache_slots: usize,
     snapshots: Vec<PrefixSnapshot>,
+    prefix_disk: Option<DiskPrefixStore>,
     live_logits_tokens: Vec<i32>,
     live_logits: Option<Vec<f32>>,
+    /// True only while every committed step since reset/restore used exact top-k routing.
+    pub live_is_exact: bool,
     pub state_vram_bytes: usize,
 }
 
@@ -1396,10 +1489,13 @@ impl Qwen35MoeState {
             commit_graph: None,
             taps_bf16,
             drafter_ctx_log: Vec::new(),
+            drafter_ctx_cap: 0,
             prefix_cache_slots,
             snapshots: Vec::new(),
+            prefix_disk: None,
             live_logits_tokens: Vec::new(),
             live_logits: None,
+            live_is_exact: true,
             state_vram_bytes: vram,
         })
     }
@@ -1416,6 +1512,7 @@ impl Qwen35MoeState {
         self.live_logits_tokens.clear();
         self.live_logits = None;
         self.drafter_ctx_log.clear();
+        self.live_is_exact = true;
     }
 
     pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
@@ -1432,65 +1529,141 @@ impl Qwen35MoeState {
         Ok(())
     }
 
-    fn save_snapshot(
-        &mut self,
-        stream: &Stream,
-        cfg: &Qwen35MoeConfig,
-        last_logits: Option<Vec<f32>>,
-    ) -> Result<(), Box<dyn Error>> {
-        if self.prefix_cache_slots == 0 || self.pos == 0 || self.live_tokens.len() != self.pos {
-            return Ok(());
+    fn persist_snapshot_to_disk(&mut self, snap: &PrefixSnapshot) {
+        if let Some(ref mut disk) = self.prefix_disk {
+            if snap.tokens.len() >= 16 {
+                let meta = DiskPrefixMeta {
+                    tokens: &snap.tokens,
+                    vision_spans: &snap.vision_spans,
+                    pos: snap.tokens.len(),
+                    has_logits: snap.last_logits.is_some(),
+                    has_drafter: !snap.drafter_ctx.is_empty(),
+                    has_tiered_kv: self.kv_caches.first().is_some_and(|kv| kv.is_tiered()),
+                };
+                if let Err(e) = disk.save_stream(&meta, |w| write_qwen_snapshot_payload(w, snap)) {
+                    eprintln!("[prefix-disk] warning: failed to persist Qwen snapshot: {e}");
+                }
+            }
         }
-        // Update logits on duplicate snapshot instead of leaving system-boundary snapshots without logits
+    }
+
+    fn push_ram_snapshot(&mut self, snap: PrefixSnapshot) {
+        if self.prefix_cache_slots == 0 {
+            return;
+        }
         if let Some(existing) = self
             .snapshots
             .iter_mut()
-            .find(|s| s.tokens == self.live_tokens && s.vision_spans == self.live_vision)
+            .find(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
         {
-            if existing.last_logits.is_none() && last_logits.is_some() {
-                existing.last_logits = last_logits;
+            if existing.last_logits.is_none() && snap.last_logits.is_some() {
+                existing.last_logits = snap.last_logits;
             }
-            return Ok(());
+            return;
         }
-        let mut conv_states = Vec::with_capacity(self.conv_states.len());
-        let mut gdn_states = Vec::with_capacity(self.gdn_states.len());
-        for (cs, gs) in self.conv_states.iter().zip(self.gdn_states.iter()) {
-            let mut cb = vec![0u8; cs.len()];
-            let mut gb = vec![0u8; gs.len()];
-            unsafe {
-                stream.dtoh_async(cb.as_mut_ptr(), cs.ptr(), cs.len())?;
-                stream.dtoh_async(gb.as_mut_ptr(), gs.ptr(), gs.len())?;
-            }
-            conv_states.push(cb);
-            gdn_states.push(gb);
-        }
-        let mut kv_caches = Vec::with_capacity(self.kv_caches.len());
-        for kv in &self.kv_caches {
-            kv_caches.push(kv.snapshot(stream, self.pos)?);
-        }
-        stream.synchronize()?;
-
         if self.snapshots.len() >= self.prefix_cache_slots {
             // Keep snapshot[0] if it's a shorter system prompt prefix; evict oldest non-zero otherwise
-            let evict_idx = if self.snapshots.len() > 1 && self.snapshots[0].tokens.len() < self.snapshots[1].tokens.len() {
+            let evict_idx = if self.snapshots.len() > 1
+                && self.snapshots[0].tokens.len() < self.snapshots[1].tokens.len()
+            {
                 1
             } else {
                 0
             };
             self.snapshots.remove(evict_idx);
         }
-        // Save up to last 16384 rows of fused drafter ctx for instant full-context snapshot restore
+        self.snapshots.push(snap);
+    }
+
+    fn save_snapshot(
+        &mut self,
+        stream: &Stream,
+        cfg: &Qwen35MoeConfig,
+        last_logits: Option<Vec<f32>>,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.live_is_exact
+            || (self.prefix_cache_slots == 0 && self.prefix_disk.is_none())
+            || self.pos == 0
+            || self.live_tokens.len() != self.pos
+        {
+            return Ok(());
+        }
+        // Update logits on duplicate RAM snapshot (and upgrade disk copy if present)
+        if let Some(idx) = self
+            .snapshots
+            .iter()
+            .position(|s| s.tokens == self.live_tokens && s.vision_spans == self.live_vision)
+        {
+            if self.snapshots[idx].last_logits.is_none() && last_logits.is_some() {
+                self.snapshots[idx].last_logits = last_logits;
+            }
+            if self.prefix_disk.is_some() && self.snapshots[idx].tokens.len() >= 16 {
+                let snap_ref = &self.snapshots[idx];
+                if let Some(ref mut disk) = self.prefix_disk {
+                    let meta = DiskPrefixMeta {
+                        tokens: &snap_ref.tokens,
+                        vision_spans: &snap_ref.vision_spans,
+                        pos: snap_ref.tokens.len(),
+                        has_logits: snap_ref.last_logits.is_some(),
+                        has_drafter: !snap_ref.drafter_ctx.is_empty(),
+                        has_tiered_kv: self.kv_caches.first().is_some_and(|kv| kv.is_tiered()),
+                    };
+                    if let Err(e) =
+                        disk.save_stream(&meta, |w| write_qwen_snapshot_payload(w, snap_ref))
+                    {
+                        eprintln!("[prefix-disk] warning: failed to persist Qwen snapshot: {e}");
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // When RAM cache is disabled (`prefix_cache_slots == 0`), skip GPU DtoH for short prefixes below disk threshold.
+        if self.prefix_cache_slots == 0 && self.pos < 16 {
+            return Ok(());
+        }
+        let mut conv_states = Vec::with_capacity(self.conv_states.len());
+        let mut gdn_states = Vec::with_capacity(self.gdn_states.len());
+        let mut kv_caches = Vec::with_capacity(self.kv_caches.len());
+        let copy_res: Result<(), Box<dyn Error>> = (|| {
+            for (cs, gs) in self.conv_states.iter().zip(self.gdn_states.iter()) {
+                conv_states.push(vec![0u8; cs.len()]);
+                gdn_states.push(vec![0u8; gs.len()]);
+                let cb = conv_states.last_mut().unwrap();
+                let gb = gdn_states.last_mut().unwrap();
+                unsafe {
+                    stream.dtoh_async(cb.as_mut_ptr(), cs.ptr(), cs.len())?;
+                    stream.dtoh_async(gb.as_mut_ptr(), gs.ptr(), gs.len())?;
+                }
+            }
+            for kv in &self.kv_caches {
+                kv_caches.push(kv.snapshot(stream, self.pos)?);
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        copy_res?;
+        sync_res?;
+
+        // Retain the exact maximum history window needed by the active drafter rings (never truncated below ring_cap!)
         let d = cfg.hidden_size;
         let logged_rows = self.drafter_ctx_log.len() / d;
-        let keep_rows = logged_rows.min(16_384);
+        let keep_rows = if self.drafter_ctx_cap > 0 {
+            logged_rows.min(self.drafter_ctx_cap).min(self.pos)
+        } else {
+            0
+        };
         let drafter_ctx = if keep_rows > 0 {
             self.drafter_ctx_log[(logged_rows - keep_rows) * d..].to_vec()
         } else {
             Vec::new()
         };
-        let drafter_from_pos = self.pos.saturating_sub(keep_rows);
+        let drafter_from_pos = if keep_rows > 0 {
+            self.pos - keep_rows
+        } else {
+            0
+        };
 
-        self.snapshots.push(PrefixSnapshot {
+        let snap = PrefixSnapshot {
             tokens: self.live_tokens.clone(),
             vision_spans: self.live_vision.clone(),
             rope_delta: self.rope_delta,
@@ -1500,30 +1673,113 @@ impl Qwen35MoeState {
             drafter_ctx,
             drafter_from_pos,
             last_logits,
-        });
+        };
+        self.persist_snapshot_to_disk(&snap);
+        self.push_ram_snapshot(snap);
         Ok(())
     }
 
-    fn restore_snapshot(
+    fn validate_snapshot(
+        &self,
+        cfg: &Qwen35MoeConfig,
+        has_drafter: bool,
+        snap: &PrefixSnapshot,
+    ) -> Result<(), String> {
+        if snap.tokens.is_empty() || snap.tokens.len() >= self.max_ctx {
+            return Err(format!(
+                "invalid Qwen snapshot len {} for max_ctx {}",
+                snap.tokens.len(),
+                self.max_ctx
+            ));
+        }
+        validate_vision_span_keys(snap.tokens.len(), &snap.vision_spans)?;
+        if snap.conv_states.len() != self.conv_states.len()
+            || snap.gdn_states.len() != self.gdn_states.len()
+            || snap.kv_caches.len() != self.kv_caches.len()
+        {
+            return Err("Qwen snapshot layer count mismatch".to_owned());
+        }
+        for (i, (cs, sb)) in self.conv_states.iter().zip(snap.conv_states.iter()).enumerate() {
+            if sb.len() != cs.len() {
+                return Err(format!("Qwen snapshot conv[{i}] len {} != {}", sb.len(), cs.len()));
+            }
+        }
+        for (i, (gs, sb)) in self.gdn_states.iter().zip(snap.gdn_states.iter()).enumerate() {
+            if sb.len() != gs.len() {
+                return Err(format!("Qwen snapshot gdn[{i}] len {} != {}", sb.len(), gs.len()));
+            }
+        }
+        for (i, (kv, skv)) in self.kv_caches.iter().zip(snap.kv_caches.iter()).enumerate() {
+            kv.validate_snapshot(skv, snap.tokens.len())
+                .map_err(|e| format!("Qwen snapshot kv[{i}] invalid: {e}"))?;
+        }
+        if snap.drafter_ctx.len() % cfg.hidden_size != 0 {
+            return Err("Qwen snapshot drafter_ctx length not divisible by hidden_size".to_owned());
+        }
+        let dr_rows = snap.drafter_ctx.len() / cfg.hidden_size;
+        if has_drafter {
+            let required_rows = snap.tokens.len().min(self.drafter_ctx_cap.max(1));
+            if dr_rows < required_rows {
+                return Err(format!(
+                    "Qwen snapshot drafter_ctx rows {dr_rows} < required {required_rows} (pos={}, cap={})",
+                    snap.tokens.len(),
+                    self.drafter_ctx_cap
+                ));
+            }
+            let dr_end = snap
+                .drafter_from_pos
+                .checked_add(dr_rows)
+                .ok_or_else(|| "Qwen snapshot drafter_ctx span overflow".to_owned())?;
+            if dr_end != snap.tokens.len() {
+                return Err(format!(
+                    "Qwen snapshot drafter_ctx span {}..{dr_end} != tokens.len() {}",
+                    snap.drafter_from_pos,
+                    snap.tokens.len()
+                ));
+            }
+        } else if !snap.drafter_ctx.is_empty() || snap.drafter_from_pos != 0 {
+            return Err("Qwen snapshot carries drafter_ctx without active drafter".to_owned());
+        }
+        if let Some(ref logits) = snap.last_logits {
+            if logits.len() != cfg.vocab_size {
+                return Err(format!(
+                    "Qwen snapshot logits len {} != vocab {}",
+                    logits.len(),
+                    cfg.vocab_size
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_snapshot_ref(
         &mut self,
         stream: &Stream,
-        idx: usize,
+        cfg: &Qwen35MoeConfig,
+        has_drafter: bool,
+        snap: &PrefixSnapshot,
     ) -> Result<(Option<Vec<f32>>, Vec<u16>, usize), Box<dyn Error>> {
+        self.validate_snapshot(cfg, has_drafter, snap)?;
         self.invalidate_live();
-        let snap = &self.snapshots[idx];
-        for (i, cs) in self.conv_states.iter().enumerate() {
-            unsafe {
-                stream.htod_async(cs.ptr(), snap.conv_states[i].as_ptr(), snap.conv_states[i].len())?;
+        let copy_res = (|| -> Result<(), Box<dyn Error>> {
+            for (i, cs) in self.conv_states.iter().enumerate() {
+                unsafe {
+                    stream.htod_async(cs.ptr(), snap.conv_states[i].as_ptr(), snap.conv_states[i].len())?;
+                }
             }
-        }
-        for (i, gs) in self.gdn_states.iter().enumerate() {
-            unsafe {
-                stream.htod_async(gs.ptr(), snap.gdn_states[i].as_ptr(), snap.gdn_states[i].len())?;
+            for (i, gs) in self.gdn_states.iter().enumerate() {
+                unsafe {
+                    stream.htod_async(gs.ptr(), snap.gdn_states[i].as_ptr(), snap.gdn_states[i].len())?;
+                }
             }
-        }
-        for (i, kv) in self.kv_caches.iter_mut().enumerate() {
-            kv.restore(stream, &snap.kv_caches[i])?;
-        }
+            for (i, kv) in self.kv_caches.iter_mut().enumerate() {
+                kv.restore(stream, &snap.kv_caches[i], snap.tokens.len())?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        copy_res?;
+        sync_res?;
         self.pos = snap.tokens.len();
         self.live_tokens = snap.tokens.clone();
         self.live_vision = snap.vision_spans.clone();
@@ -1531,7 +1787,32 @@ impl Qwen35MoeState {
         self.live_logits_tokens = snap.tokens.clone();
         self.live_logits = snap.last_logits.clone();
         self.drafter_ctx_log = snap.drafter_ctx.clone();
+        self.live_is_exact = true;
         Ok((snap.last_logits.clone(), snap.drafter_ctx.clone(), snap.drafter_from_pos))
+    }
+
+    fn restore_snapshot(
+        &mut self,
+        stream: &Stream,
+        cfg: &Qwen35MoeConfig,
+        has_drafter: bool,
+        idx: usize,
+    ) -> Result<(Option<Vec<f32>>, Vec<u16>, usize), Box<dyn Error>> {
+        let mut tmp = PrefixSnapshot {
+            tokens: Vec::new(),
+            vision_spans: Vec::new(),
+            rope_delta: 0,
+            conv_states: Vec::new(),
+            gdn_states: Vec::new(),
+            kv_caches: Vec::new(),
+            drafter_ctx: Vec::new(),
+            drafter_from_pos: 0,
+            last_logits: None,
+        };
+        std::mem::swap(&mut self.snapshots[idx], &mut tmp);
+        let res = self.restore_snapshot_ref(stream, cfg, has_drafter, &tmp);
+        std::mem::swap(&mut self.snapshots[idx], &mut tmp);
+        res
     }
 }
 
@@ -1587,7 +1868,10 @@ impl Qwen35MoeModel {
         opts: &LoadOptions,
     ) -> Result<(Self, Qwen35MoeState), Box<dyn Error>> {
         let t0 = Instant::now();
-        let st = SafetensorsIndex::open_dir(ckpt_dir)?;
+        let mut st = SafetensorsIndex::open_dir(ckpt_dir)?;
+        if opts.prefix_cache_dir.is_some() {
+            st.enable_content_digest();
+        }
         let cfg = Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
         let vision_spec = detect_vision_spec(ckpt_dir)?;
         let compute_stream = ctx.stream()?;
@@ -1613,9 +1897,12 @@ impl Qwen35MoeModel {
         // Optional load-time PEFT LoRA adapter (e.g. harness-hub/Qwen3.8-27B-pi-adapted)
         let lora_adapter: Option<PeftLoraAdapter> = match &opts.lora_dir {
             Some(dir) => {
-                let adapter = PeftLoraAdapter::open(dir)?;
+                let mut adapter = PeftLoraAdapter::open(dir)?;
                 if adapter.fan_in_fan_out {
                     return Err("LoRA adapters with fan_in_fan_out=true are not supported".into());
+                }
+                if opts.prefix_cache_dir.is_some() {
+                    adapter.enable_content_digest();
                 }
                 Some(adapter)
             }
@@ -1821,7 +2108,7 @@ impl Qwen35MoeModel {
         dense_vram_bytes += final_norm.len() + lm_head.vram_bytes();
         drop(deq);
         let lora_applied = matched_lora.len();
-        if let Some(adapter) = lora_adapter {
+        let lora_cid = if let Some(adapter) = lora_adapter {
             let unmatched = adapter.unmatched_keys(&matched_lora);
             if !unmatched.is_empty() {
                 let preview: Vec<&str> = unmatched.iter().take(6).map(String::as_str).collect();
@@ -1840,7 +2127,10 @@ impl Qwen35MoeModel {
                 adapter.default_alpha,
                 adapter.dir.display(),
             );
-        }
+            adapter.content_digest()
+        } else {
+            0u64
+        };
         drop(lora_scratch);
 
         // Size prefill chunking & optional MoE pack catalog
@@ -1945,7 +2235,7 @@ impl Qwen35MoeModel {
             .unwrap_or(0);
 
         // Allocate sequence state & scratch BEFORE measuring remaining free VRAM for TieredExpertPool
-        let state = Qwen35MoeState::alloc(
+        let mut state = Qwen35MoeState::alloc(
             ctx,
             &compute_stream,
             &cfg,
@@ -1958,6 +2248,9 @@ impl Qwen35MoeModel {
             opts.prefix_cache_slots,
         )?;
 
+        let mut initial_pack_meta: Option<std::io::Result<std::fs::Metadata>> = None;
+        let dense_cid: u64;
+        let shards_meta_cid: std::io::Result<u64>;
         let (moe, all_experts_in_vram, all_experts_in_vram_plus_ram, load_summary) =
             if let Some((total_experts, pack_gib)) = moe_catalog_info {
                 let (free_vram, _tot_vram) = ctx.mem_info()?;
@@ -1974,6 +2267,7 @@ impl Qwen35MoeModel {
                 let ram_gib = if fits_all_vram { opts.ram_gib.min(0.6) } else { opts.ram_gib };
 
                 let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
+                initial_pack_meta = Some(fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())));
                 let vram_slots = pool.vram_slots();
                 let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, cfg.moe_intermediate_size)?;
                 for l in 0..cfg.num_hidden_layers {
@@ -1982,6 +2276,8 @@ impl Qwen35MoeModel {
                         scales.load_expert_from_safetensors(&st, pfx, l, e, key)?;
                     }
                 }
+                dense_cid = st.content_digest();
+                shards_meta_cid = st.shards_meta_digest();
                 drop(st);
 
                 let (exl3_ptr_tables, _uniform_k2) = pool.build_exl3_slot_tables(ctx, &compute_stream, 6)?;
@@ -2033,6 +2329,8 @@ impl Qwen35MoeModel {
                     summary,
                 )
             } else {
+                dense_cid = st.content_digest();
+                shards_meta_cid = st.shards_meta_digest();
                 drop(st);
                 let summary = LoadSummary {
                     load_secs: t0.elapsed().as_secs_f64(),
@@ -2054,6 +2352,135 @@ impl Qwen35MoeModel {
                 };
                 (None, true, false, summary)
             };
+
+        state.drafter_ctx_cap = drafter.as_ref().map_or(0, DFlashGenDrafter::max_ring_cap);
+
+        if let (Some(pdir), Some(max_bytes)) = (
+            opts.prefix_cache_dir.as_ref(),
+            max_bytes_from_gib(opts.prefix_cache_max_gib),
+        ) {
+            let fp_res: std::io::Result<u64> = (|| {
+                let smeta_cid = shards_meta_cid?;
+                let (pack_bytes, pack_exps, pack_cid) = if let Some(ref m) = moe {
+                    let init_meta = initial_pack_meta
+                        .as_ref()
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                "missing initial pack metadata",
+                            )
+                        })?
+                        .as_ref()
+                        .map_err(|e| {
+                            std::io::Error::new(
+                                e.kind(),
+                                format!("failed to stat opened pack fd: {e}"),
+                            )
+                        })?;
+                    let cid = digest_pack_identity(
+                        pack_path,
+                        m.pool.pack_fd(),
+                        init_meta,
+                        &m.pool.catalog,
+                    )?;
+                    (m.pool.catalog.file_bytes, m.pool.catalog.total_experts(), cid)
+                } else {
+                    (0u64, 0usize, 0u64)
+                };
+                let (dr_mode, dr_cid, dr_cfg_cid, dr_cap) = if let Some(ref dr) = drafter {
+                    (
+                        dr.pack_mode,
+                        dr.content_digest,
+                        dr.cfg.config_digest,
+                        dr.max_ring_cap(),
+                    )
+                } else {
+                    (0u8, 0u64, 0u64, 0usize)
+                };
+                let kv_tag = if let Some(kv0) = state.kv_caches.first() {
+                    if kv0.is_tiered() {
+                        format!(
+                            "1:{}:{}:{}:{}:{}",
+                            kv0.cfg.cold_fmt.as_str(),
+                            kv0.cfg.n_sink,
+                            kv0.cfg.hot_window,
+                            kv0.cfg.flush_block,
+                            kv0.hot_cap,
+                        )
+                    } else {
+                        "0".to_owned()
+                    }
+                } else {
+                    "none".to_owned()
+                };
+                let wp: u8 = match weight_pack {
+                    WeightPack::Bf16 => 0,
+                    WeightPack::Q4 => 1,
+                    WeightPack::Q3 => 2,
+                };
+                let hp: u8 = match head_pack {
+                    WeightPack::Bf16 => 0,
+                    WeightPack::Q4 => 1,
+                    WeightPack::Q3 => 2,
+                };
+                let vis_tag = vision_spec
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), VisionSpec::fingerprint_tag);
+                let fp_str = format!(
+                    "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}:lora={}:{:016x}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
+                    cfg.is_dense as u8,
+                    cfg.num_hidden_layers,
+                    cfg.hidden_size,
+                    cfg.vocab_size,
+                    cfg.num_experts,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.linear_num_key_heads,
+                    cfg.linear_num_value_heads,
+                    pack_bytes,
+                    pack_exps,
+                    pack_cid,
+                    cfg.config_digest,
+                    dense_cid,
+                    smeta_cid,
+                    wp,
+                    hp,
+                    lora_applied,
+                    lora_cid,
+                    dr_mode,
+                    dr_cid,
+                    dr_cfg_cid,
+                    dr_cap,
+                    kv_tag,
+                    vis_tag,
+                );
+                Ok(fnv1a_u64(fp_str.as_bytes()))
+            })();
+            match fp_res {
+                Ok(fp) => {
+                    match DiskPrefixStore::open(pdir.clone(), DiskEngineKind::Qwen35, fp, max_bytes) {
+                        Ok(store) => {
+                            eprintln!(
+                                "[prefix-disk] opened {} ({} cached prefixes, {:.2} MiB / {:.1} GiB cap)",
+                                pdir.display(),
+                                store.len(),
+                                store.total_bytes() as f64 / (1024.0 * 1024.0),
+                                opts.prefix_cache_max_gib
+                            );
+                            state.prefix_disk = Some(store);
+                        }
+                        Err(e) => {
+                            eprintln!("[prefix-disk] warning: could not open {}: {e}", pdir.display());
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[prefix-disk] warning: could not fingerprint Qwen checkpoint ({e}); disabling disk prefix cache"
+                    );
+                }
+            }
+        }
 
         let prof_enabled = std::env::var_os("M3TIS_PROF").is_some();
         let graphs_enabled =
@@ -2505,6 +2932,7 @@ impl Qwen35MoeModel {
                 && !self.all_experts_in_vram
                 && (fwd_opts.residency_bias > 0.0 || fwd_opts.dyn_topk_mass > 0.0);
             if use_biased {
+                st.live_is_exact = false;
                 self.ops.softmax_topk_biased(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
@@ -4033,7 +4461,12 @@ impl Qwen35MoeModel {
             // Phase A: Sub-chunked Attention + Shared MLP + Router across all `N` tokens (ZERO CPU-GPU syncs!)
             let mut s = 0usize;
             while s < n {
-                let m = (n - s).min(sub_chunk);
+                let mut m = (n - s).min(sub_chunk);
+                if let LayerAttn::Full(fa) = &self.layers[l].attn {
+                    if let Some(ev_pos) = st.kv_caches[fa.full_idx].next_eviction_boundary(pos0 + s) {
+                        m = m.min(ev_pos - (pos0 + s));
+                    }
+                }
                 let x_slice = pf_x_ptr + (s * d * 4) as u64;
                 let normed_slice = pf_normed_ptr + (s * d * 2) as u64;
                 let picks_slice = d_mpicks_ptr + (s * top_k * 4) as u64;
@@ -4638,13 +5071,14 @@ impl Qwen35MoeModel {
         Ok(())
     }
 
-    /// Prefill `prompt_tokens` leveraging exact prefix cache snapshots, returning `(first_logits, cached_tokens)`.
+    /// Prefill `prompt_tokens` leveraging live GPU state, Host-RAM snapshots, and optional NVMe
+    /// disk prefix cache, returning `(first_logits, cached_tokens, loaded_from_disk)`.
     pub fn prefill_cached(
         &mut self,
         st: &mut Qwen35MoeState,
         prompt_tokens: &[i32],
         vision_spans: &[VisionEmbedSpan<'_>],
-    ) -> Result<(Vec<f32>, usize), Box<dyn Error>> {
+    ) -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
         if prompt_tokens.is_empty() {
             return Err("empty prompt_tokens".into());
         }
@@ -4661,60 +5095,168 @@ impl Qwen35MoeModel {
         // Wrap all post-validation mutations so ANY CUDA error (snapshot restore, drafter ingest,
         // mid-prefill chunk failure, synchronize, or snapshot save) invalidates live state before
         // returning, preventing partially updated GPU KV/GDN/conv state from ever being reused.
-        let res = (|| -> Result<(Vec<f32>, usize), Box<dyn Error>> {
-            // Check if current live state or any saved snapshot is an exact, vision-compatible prefix of `prompt_tokens`
+        let res = (|| -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
+            let has_dr = self.drafter.is_some();
+            let req_vision_keys: Vec<VisionSpanKey> =
+                vision_spans.iter().map(VisionSpanKey::from_span).collect();
+            // Compare live GPU state, RAM snapshots, and NVMe disk snapshots (tie preference: Live > RAM > Disk).
             let mut best_cached = 0usize;
             let mut best_snap: Option<usize> = None;
             let mut live_exact = false;
 
             if st.prefix_cache_slots > 0
+                && st.live_is_exact
                 && !st.live_tokens.is_empty()
                 && st.live_tokens.len() <= prompt_tokens.len()
                 && prompt_tokens.starts_with(&st.live_tokens)
-                && vision_prefix_compatible(st.live_tokens.len(), &st.live_vision, vision_spans)
+                && vision_prefix_keys_compatible(
+                    st.live_tokens.len(),
+                    &st.live_vision,
+                    &req_vision_keys,
+                )
             {
-                best_cached = st.live_tokens.len();
-                live_exact = true;
+                let live_usable = st.live_tokens.len() < prompt_tokens.len()
+                    || (st.live_logits.is_some() && st.live_logits_tokens == prompt_tokens);
+                if live_usable {
+                    best_cached = st.live_tokens.len();
+                    live_exact = true;
+                }
             }
             for (idx, snap) in st.snapshots.iter().enumerate() {
-                if snap.tokens.len() > best_cached
-                    && snap.tokens.len() <= prompt_tokens.len()
+                let n = snap.tokens.len();
+                let usable = n < prompt_tokens.len()
+                    || (n == prompt_tokens.len() && snap.last_logits.is_some());
+                if usable
+                    && n > best_cached
                     && prompt_tokens.starts_with(&snap.tokens)
-                    && vision_prefix_compatible(snap.tokens.len(), &snap.vision_spans, vision_spans)
+                    && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision_keys)
                 {
-                    best_cached = snap.tokens.len();
+                    best_cached = n;
                     best_snap = Some(idx);
                     live_exact = false;
                 }
             }
+            let disk_best = st.prefix_disk.as_ref().and_then(|d| {
+                d.find_best_keys(
+                    prompt_tokens,
+                    &req_vision_keys,
+                    st.max_ctx.saturating_sub(1),
+                    true,
+                )
+            });
+            let disk_len = disk_best.map_or(0, |(_, n)| n);
 
             let mut restored_logits = None;
-            if let Some(si) = best_snap {
-                let (rl, dr_ctx, dr_from) = st.restore_snapshot(&self.compute_stream, si)?;
-                restored_logits = rl;
-                if let Some(ref mut dr) = self.drafter {
-                    dr.reset(dr_from as i64);
-                    if !dr_ctx.is_empty() {
-                        dr.ingest_saved_ctx_host(
-                            &self.compute_stream,
-                            &self.linear,
-                            &dr_ctx,
-                            dr_from,
-                        )?;
+            let mut from_disk = false;
+            if disk_len > best_cached {
+                let (d_idx, _) = disk_best.unwrap();
+                let t_disk = Instant::now();
+                let load_res = st
+                    .prefix_disk
+                    .as_mut()
+                    .unwrap()
+                    .load_stream(d_idx, read_qwen_snapshot_payload);
+                match load_res {
+                    Ok((meta, body)) => {
+                        let snap = PrefixSnapshot {
+                            tokens: meta.tokens,
+                            vision_spans: meta.vision_spans,
+                            rope_delta: body.rope_delta,
+                            conv_states: body.conv_states,
+                            gdn_states: body.gdn_states,
+                            kv_caches: body.kv_caches,
+                            drafter_ctx: body.drafter_ctx,
+                            drafter_from_pos: body.drafter_from_pos,
+                            last_logits: body.last_logits,
+                        };
+                        if let Err(v_err) = st.validate_snapshot(&self.cfg, has_dr, &snap) {
+                            eprintln!(
+                                "[prefix-disk] warning: ignoring invalid Qwen snapshot: {v_err}"
+                            );
+                            if let Some(d) = st.prefix_disk.as_mut() {
+                                d.drop_entry(d_idx);
+                            }
+                        } else if snap.tokens.len() == prompt_tokens.len()
+                            && snap.last_logits.is_none()
+                        {
+                            eprintln!(
+                                "[prefix-disk] warning: exact-length Qwen snapshot missing logits on disk; falling back"
+                            );
+                            if let Some(d) = st.prefix_disk.as_mut() {
+                                d.set_entry_has_logits(d_idx, false);
+                            }
+                        } else {
+                            let (rl, dr_ctx, dr_from) = st.restore_snapshot_ref(
+                                &self.compute_stream,
+                                &self.cfg,
+                                has_dr,
+                                &snap,
+                            )?;
+                            restored_logits = rl;
+                            if let Some(ref mut dr) = self.drafter {
+                                dr.reset(dr_from as i64);
+                                if !dr_ctx.is_empty() {
+                                    dr.ingest_saved_ctx_host(
+                                        &self.compute_stream,
+                                        &self.linear,
+                                        &dr_ctx,
+                                        dr_from,
+                                    )?;
+                                }
+                            }
+                            best_cached = snap.tokens.len();
+                            from_disk = true;
+                            live_exact = false;
+                            best_snap = None;
+                            eprintln!(
+                                "[prefix-disk] hit {}/{} tok ({:.1} ms, {:.1} MiB)",
+                                best_cached,
+                                prompt_tokens.len(),
+                                t_disk.elapsed().as_secs_f64() * 1e3,
+                                meta.file_size as f64 / (1024.0 * 1024.0),
+                            );
+                            st.push_ram_snapshot(snap);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[prefix-disk] warning: failed to load Qwen prefix: {e}");
                     }
                 }
-            } else if !live_exact {
-                st.reset(&self.compute_stream)?;
-                if let Some(ref mut dr) = self.drafter {
-                    dr.reset(0);
+            }
+
+            if !from_disk {
+                if let Some(si) = best_snap {
+                    let (rl, dr_ctx, dr_from) =
+                        st.restore_snapshot(&self.compute_stream, &self.cfg, has_dr, si)?;
+                    restored_logits = rl;
+                    if let Some(ref mut dr) = self.drafter {
+                        dr.reset(dr_from as i64);
+                        if !dr_ctx.is_empty() {
+                            dr.ingest_saved_ctx_host(
+                                &self.compute_stream,
+                                &self.linear,
+                                &dr_ctx,
+                                dr_from,
+                            )?;
+                        }
+                    }
+                } else if !live_exact {
+                    st.reset(&self.compute_stream)?;
+                    if let Some(ref mut dr) = self.drafter {
+                        dr.reset(0);
+                    }
+                    best_cached = 0;
                 }
-                best_cached = 0;
             }
 
             if best_cached == prompt_tokens.len() {
                 let live_hit = if live_exact
                     && st.live_logits_tokens == prompt_tokens
-                    && vision_prefix_compatible(prompt_tokens.len(), &st.live_vision, vision_spans)
+                    && vision_prefix_keys_compatible(
+                        prompt_tokens.len(),
+                        &st.live_vision,
+                        &req_vision_keys,
+                    )
                 {
                     st.live_logits.clone()
                 } else {
@@ -4727,23 +5269,24 @@ impl Qwen35MoeModel {
                             .iter()
                             .find(|s| {
                                 s.tokens == prompt_tokens
-                                    && vision_prefix_compatible(
+                                    && vision_prefix_keys_compatible(
                                         prompt_tokens.len(),
                                         &s.vision_spans,
-                                        vision_spans,
+                                        &req_vision_keys,
                                     )
                             })
                             .and_then(|s| s.last_logits.clone())
                     })
                 {
                     self.compute_stream.synchronize()?;
-                    return Ok((logits, best_cached));
+                    return Ok((logits, best_cached, from_disk));
                 }
                 st.reset(&self.compute_stream)?;
                 if let Some(ref mut dr) = self.drafter {
                     dr.reset(0);
                 }
                 best_cached = 0;
+                from_disk = false;
             }
 
             // Compute 3D interleaved M-RoPE positions for the full prompt when multimodal spans are present.
@@ -4805,7 +5348,7 @@ impl Qwen35MoeModel {
             let loop_res: Result<(), Box<dyn Error>> = (|| {
                 while off < prompt_tokens.len() {
                     let mut end = (off + pf_step).min(prompt_tokens.len());
-                    let hit_sys_boundary = if let Some(sb) = sys_boundary {
+                    let mut hit_sys_boundary = if let Some(sb) = sys_boundary {
                         if off < sb && end >= sb {
                             end = sb;
                             true
@@ -4815,6 +5358,20 @@ impl Qwen35MoeModel {
                     } else {
                         false
                     };
+                    // Clamp after `sys_boundary` shortening so a shortened short chunk (`<= VERIFY_MAX_ROWS`)
+                    // never crosses a tiered-KV eviction boundary without running `maybe_evict` first.
+                    if st.pf_macro_batch == 0 || end - off <= VERIFY_MAX_ROWS {
+                        if let Some(ev_pos) = st
+                            .kv_caches
+                            .first()
+                            .and_then(|kv| kv.next_eviction_boundary(off))
+                        {
+                            if ev_pos < end {
+                                end = ev_pos;
+                                hit_sys_boundary = false;
+                            }
+                        }
+                    }
                     let is_last = end == prompt_tokens.len();
                     let chunk_len = end - off;
                     let chunk_mrope_ptr: CuDevicePtr = d_mrope_buf
@@ -4860,11 +5417,11 @@ impl Qwen35MoeModel {
                     st.pos = end;
                     st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);
                     // Record every vision span that has started (with its full length) so even an interrupted
-                    // mid-image chunk cannot match a future text-only prefix.
-                    st.live_vision = vision_spans
+                    // mid-image chunk cannot match a future text-only prefix (reusing precomputed keys!).
+                    st.live_vision = req_vision_keys
                         .iter()
-                        .filter(|sp| sp.token_start < end)
-                        .map(VisionSpanKey::from_span)
+                        .copied()
+                        .filter(|k| k.token_start < end)
                         .collect();
                     if let Some((ref mp, final_delta)) = mrope_all {
                         if end == prompt_tokens.len() {
@@ -4880,6 +5437,9 @@ impl Qwen35MoeModel {
 
                     if hit_sys_boundary {
                         self.compute_stream.synchronize()?;
+                        if let Some(ref mut dr) = self.drafter {
+                            dr.flush_ctx_log(&mut st.drafter_ctx_log);
+                        }
                         st.save_snapshot(&self.compute_stream, &self.cfg, None)?;
                         sys_boundary = None;
                     }
@@ -4904,9 +5464,12 @@ impl Qwen35MoeModel {
             }
             // Save end-of-prompt snapshot for repeated queries / multi-turn tool continuation
             if prompt_tokens.len() >= 16 {
+                if let Some(ref mut dr) = self.drafter {
+                    dr.flush_ctx_log(&mut st.drafter_ctx_log);
+                }
                 st.save_snapshot(&self.compute_stream, &self.cfg, Some(first_logits.clone()))?;
             }
-            Ok((first_logits, best_cached))
+            Ok((first_logits, best_cached, from_disk))
         })();
         if res.is_err() {
             let _ = self.compute_stream.synchronize();
@@ -4949,13 +5512,15 @@ impl Qwen35MoeModel {
                 finish_reason: "length",
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens: 0,
+                prefix_from_disk: false,
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
                 spec_stats: SpecDecodeStats::default(),
             });
         }
         let t_pf = Instant::now();
-        let (first_logits, prefix_cached_tokens) = self.prefill_cached(st, prompt_tokens, vision_spans)?;
+        let (first_logits, prefix_cached_tokens, prefix_from_disk) =
+            self.prefill_cached(st, prompt_tokens, vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
         let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
@@ -4970,6 +5535,7 @@ impl Qwen35MoeModel {
                 finish_reason: "stop",
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
+                prefix_from_disk,
                 prefill_secs,
                 decode_secs: 0.0,
                 spec_stats: SpecDecodeStats::default(),
@@ -4983,6 +5549,7 @@ impl Qwen35MoeModel {
                 finish_reason: "stop",
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
+                prefix_from_disk,
                 prefill_secs,
                 decode_secs: 0.0,
                 spec_stats: SpecDecodeStats::default(),
@@ -5005,7 +5572,14 @@ impl Qwen35MoeModel {
 
                 while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                     let pos0 = st.pos;
-                    let max_room = (st.max_ctx - 1 - pos0).min(VERIFY_MAX_ROWS);
+                    let mut max_room = (st.max_ctx - 1 - pos0).min(VERIFY_MAX_ROWS);
+                    if let Some(ev_pos) = st
+                        .kv_caches
+                        .first()
+                        .and_then(|kv| kv.next_eviction_boundary(pos0))
+                    {
+                        max_room = max_room.min(ev_pos - pos0);
+                    }
                     let remain_gen = max_tokens - generated.len();
                     let want_d = max_drafts
                         .min(block_size.saturating_sub(1))
@@ -5013,7 +5587,7 @@ impl Qwen35MoeModel {
                         .min(remain_gen.saturating_sub(1));
 
                     if want_d == 0 {
-                        // Final single token
+                        // Single-token step (final token, max_ctx boundary, or eviction boundary)
                         st.live_logits_tokens.clear();
                         st.live_logits = None;
                         self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, true, fwd_opts)?;
@@ -5033,14 +5607,51 @@ impl Qwen35MoeModel {
                         st.live_tokens.push(cur_tok);
                         let next_tok = st.h_argmax.as_i32_mut()[0];
                         if self.cfg.is_stop(next_tok) {
-                            finish_reason = "stop";
-                        } else {
-                            generated.push(next_tok);
-                            if !on_token(next_tok) {
-                                finish_reason = "stop";
+                            if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
+                                let p_eos = st.pos;
+                                let eos_ok = (|| -> Result<(), Box<dyn Error>> {
+                                    self.forward_chunk(
+                                        st,
+                                        &[next_tok],
+                                        p_eos,
+                                        true,
+                                        0,
+                                        false,
+                                        true,
+                                        fwd_opts,
+                                    )?;
+                                    if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                                        dr.ingest_taps(
+                                            &self.compute_stream,
+                                            &self.linear,
+                                            taps.ptr(),
+                                            1,
+                                            p_eos,
+                                            Some(&mut st.drafter_ctx_log),
+                                        )?;
+                                    }
+                                    self.compute_stream.synchronize()?;
+                                    Ok(())
+                                })();
+                                if eos_ok.is_ok() {
+                                    decode_steps += 1;
+                                    st.pos += 1;
+                                    st.live_tokens.push(next_tok);
+                                } else {
+                                    let _ = self.compute_stream.synchronize();
+                                    st.invalidate_live();
+                                }
                             }
+                            finish_reason = "stop";
+                            break;
                         }
-                        break;
+                        generated.push(next_tok);
+                        cur_tok = next_tok;
+                        if !on_token(next_tok) {
+                            finish_reason = "stop";
+                            break;
+                        }
+                        continue;
                     }
 
                     // 1. Propose `k` speculative tokens: try exact 6-gram prompt/history copy first (<5 us CPU, 0 ms GPU!),
@@ -5273,6 +5884,21 @@ impl Qwen35MoeModel {
             return Err(e);
         }
         let decode_secs = t_dec.elapsed().as_secs_f64();
+        // Flush any remaining async drafter context and save turn-end multi-turn prefix snapshot
+        if let Some(ref mut dr) = self.drafter {
+            dr.flush_ctx_log(&mut st.drafter_ctx_log);
+        }
+        if (st.prefix_cache_slots > 0 || st.prefix_disk.is_some())
+            && st.live_is_exact
+            && st.pos > prompt_tokens.len()
+            && st.pos == st.live_tokens.len()
+        {
+            if let Err(e) = st.save_snapshot(&self.compute_stream, &self.cfg, None) {
+                let _ = self.compute_stream.synchronize();
+                st.invalidate_live();
+                eprintln!("[prefix-cache] warning: failed to save turn-end snapshot: {e}");
+            }
+        }
         if self.prof_enabled && self.prof.calls > 0 {
             let c = self.prof.calls as f64;
             eprintln!(
@@ -5293,6 +5919,7 @@ impl Qwen35MoeModel {
             finish_reason,
             prompt_tokens: prompt_tokens.len(),
             prefix_cached_tokens,
+            prefix_from_disk,
             prefill_secs,
             decode_secs,
             spec_stats,
@@ -5834,6 +6461,7 @@ impl Qwen35MoeModel {
                 finish_reason: res.finish_reason,
                 prompt_tokens: res.prompt_tokens,
                 prefix_cached_tokens: res.prefix_cached_tokens,
+                prefix_from_disk: res.prefix_from_disk,
                 shared_prefill_tokens: 0,
                 shared_prefill_secs: 0.0,
                 shared_prefill_cached_tokens: None,
@@ -5858,6 +6486,7 @@ impl Qwen35MoeModel {
                 shared_prefix_tokens: req.shared_prefix_tokens.len(),
                 prefill_tokens: pf_toks,
                 prefix_cached_tokens: agg_cached,
+                prefix_from_disk: res.prefix_from_disk,
                 prefill_secs: res.prefill_secs,
                 decode_secs: res.decode_secs,
                 native_batched: false,
@@ -5885,6 +6514,7 @@ impl Qwen35MoeModel {
                     finish_reason: "length",
                     prompt_tokens: prefix_len + spec.suffix_tokens.len(),
                     prefix_cached_tokens: 0,
+                    prefix_from_disk: false,
                     executed_steps: 0,
                     shared_prefill_tokens: 0,
                     shared_prefill_secs: 0.0,
@@ -5912,6 +6542,7 @@ impl Qwen35MoeModel {
                 shared_prefix_tokens: prefix_len,
                 prefill_tokens: 0,
                 prefix_cached_tokens: 0,
+                prefix_from_disk: false,
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
                 native_batched: false,
@@ -6016,6 +6647,7 @@ impl Qwen35MoeModel {
                     finish_reason: res.finish_reason,
                     prompt_tokens: res.prompt_tokens,
                     prefix_cached_tokens: res.prefix_cached_tokens,
+                    prefix_from_disk: res.prefix_from_disk,
                     shared_prefill_tokens: 0,
                     shared_prefill_secs: 0.0,
                     shared_prefill_cached_tokens: None,
@@ -6047,6 +6679,7 @@ impl Qwen35MoeModel {
                 shared_prefix_tokens: prefix_len,
                 prefill_tokens: agg.prefill_tokens,
                 prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+                prefix_from_disk: agg.prefix_from_disk,
                 prefill_secs: agg.prefill_secs,
                 decode_secs: agg.decode_secs,
                 native_batched: agg.native_batched,
@@ -6056,7 +6689,7 @@ impl Qwen35MoeModel {
 
         let prefill_pool_start = self.pool_stats_snapshot();
         let t_pf = Instant::now();
-        let (first_logits, prefix_cached_tokens) =
+        let (first_logits, prefix_cached_tokens, prefix_from_disk) =
             self.prefill_cached(st, req.shared_prefix_tokens, req.shared_vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
         let shared_prefill_pool_delta =
@@ -6121,6 +6754,7 @@ impl Qwen35MoeModel {
                 finish_reason: br.finish_reason,
                 prompt_tokens: prefix_len + br.spec.suffix_tokens.len(),
                 prefix_cached_tokens,
+                prefix_from_disk,
                 executed_steps: br.executed_steps,
                 shared_prefill_tokens: prefix_len,
                 shared_prefill_secs: prefill_secs,
@@ -6330,6 +6964,7 @@ impl Qwen35MoeModel {
                             finish_reason: res.finish_reason,
                             prompt_tokens: res.prompt_tokens,
                             prefix_cached_tokens,
+                            prefix_from_disk,
                             shared_prefill_tokens: prefix_len,
                             shared_prefill_secs: prefill_secs,
                             shared_prefill_cached_tokens: Some(prefix_cached_tokens),
@@ -6600,6 +7235,7 @@ impl Qwen35MoeModel {
             shared_prefix_tokens: prefix_len,
             prefill_tokens: agg.prefill_tokens,
             prefix_cached_tokens: agg.prefix_cached_tokens.min(prefix_len),
+            prefix_from_disk: agg.prefix_from_disk,
             prefill_secs: agg.prefill_secs,
             decode_secs: agg.decode_secs,
             native_batched: agg.native_batched,
@@ -6976,6 +7612,7 @@ mod tests {
             stop_token_ids: vec![248_044],
             prefix: "model.".to_owned(),
             codebook: Codebook::Mul1,
+            config_digest: 0,
         };
         let mut st = Qwen35MoeState::alloc(
             &ctx,
@@ -7003,6 +7640,12 @@ mod tests {
         st.live_logits_tokens = vec![1, 2, 3, 4];
         st.live_logits = Some(vec![0.5; 64]);
         st.drafter_ctx_log = vec![1u16; 256];
+        st.live_is_exact = false;
+
+        // Approximate routing state must never be persisted to snapshots!
+        st.pos = 4;
+        st.save_snapshot(&stream, &cfg, None).expect("save_snapshot no-op");
+        assert!(st.snapshots.is_empty(), "non-exact state must not snapshot");
 
         st.invalidate_live();
 
@@ -7013,6 +7656,17 @@ mod tests {
         assert!(st.live_logits_tokens.is_empty());
         assert!(st.live_logits.is_none());
         assert!(st.drafter_ctx_log.is_empty());
+        assert!(st.live_is_exact);
+
+        // Exact routing opts helper check
+        let exact = ForwardOpts::default();
+        assert!(exact.is_exact_routing(8));
+        assert!(!ForwardOpts { dyn_topk_mass: 0.8, ..exact }.is_exact_routing(8));
+        assert!(!ForwardOpts { residency_bias: 0.04, ..exact }.is_exact_routing(8));
+        assert!(!ForwardOpts { nvme_strict_k: 4, ..exact }.is_exact_routing(8));
+        assert!(ForwardOpts { nvme_strict_k: 8, ..exact }.is_exact_routing(8));
+        assert!(!ForwardOpts { nvme_mass: 0.7, ..exact }.is_exact_routing(8));
+        assert!(!ForwardOpts { zero_stall_mass: 0.25, ..exact }.is_exact_routing(8));
     }
 
     #[test]
@@ -7033,5 +7687,248 @@ mod tests {
             qwen35_cache_wave_cap(false, 0, None, None),
             MAX_SHARED_PREFIX_BATCH
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn s2_eviction_boundary_full_logits_parity_gpu() {
+        use m3tis_cuda::tiered_kv::ColdKvFormat;
+
+        fn logit_stats(a: &[f32], b: &[f32]) -> (f32, f32, usize, usize, f32) {
+            assert_eq!(a.len(), b.len(), "logit length mismatch");
+            assert!(!a.is_empty(), "empty logits");
+            let mut max_d = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            let (mut top1_a, mut v1_a) = (0usize, f32::NEG_INFINITY);
+            let (mut top1_b, mut v1_b) = (0usize, f32::NEG_INFINITY);
+            let mut v2_a = f32::NEG_INFINITY;
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "non-finite logit at idx {i}: cold={x}, other={y}"
+                );
+                let d = (x - y).abs();
+                if d > max_d {
+                    max_d = d;
+                }
+                sum_sq += (d as f64) * (d as f64);
+                if x > v1_a {
+                    v2_a = v1_a;
+                    v1_a = x;
+                    top1_a = i;
+                } else if x > v2_a {
+                    v2_a = x;
+                }
+                if y > v1_b {
+                    v1_b = y;
+                    top1_b = i;
+                }
+            }
+            let rmse = (sum_sq / a.len() as f64).sqrt() as f32;
+            assert!(max_d.is_finite() && rmse.is_finite(), "non-finite error metrics");
+            (max_d, rmse, top1_a, top1_b, v1_a - v2_a)
+        }
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let toks_2240: Vec<i32> = (0..2240).map(|i| ((i * 131 + 17) % 10000) + 100).collect();
+        let mut toks_2241 = toks_2240.clone();
+        toks_2241.push(4242);
+
+        let tiered = TieredKvConfig {
+            cold_fmt: ColdKvFormat::WhtQ4,
+            n_sink: 64,
+            hot_window: 2048,
+            flush_block: 128,
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cache_root = CleanupDir(
+            PathBuf::from(&home).join(format!(
+                ".cache/m3tis/s2_logit_parity_qwen_{}_{}",
+                std::process::id(),
+                uniq
+            )),
+        );
+
+        let cases: &[(&str, &str, &str, &str, usize)] = &[
+            (
+                "Qwen3.8-27B dense + DFlash2",
+                "/home/riels/models/Qwen3.8-27B-exl3@4.00bpw",
+                "",
+                "/home/riels/models/Qwen3.8-27B-DFlash2",
+                0,
+            ),
+            (
+                "Ornith-1.5-35B MoE pf_batch=0 + DFlash",
+                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB",
+                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB/experts.m3tis",
+                "/home/riels/models/Ornith-1.5-35B-A3B-DFlash",
+                0,
+            ),
+            (
+                "Ornith-1.5-35B MoE pf_batch=2048 + DFlash",
+                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB",
+                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB/experts.m3tis",
+                "/home/riels/models/Ornith-1.5-35B-A3B-DFlash",
+                2048,
+            ),
+        ];
+
+        for &(label, ckpt, pack, drafter, _) in cases {
+            assert!(
+                Path::new(ckpt).is_dir(),
+                "missing required GPU parity checkpoint for {label}: {ckpt}"
+            );
+            assert!(
+                Path::new(drafter).is_dir(),
+                "missing required GPU parity drafter for {label}: {drafter}"
+            );
+            if !pack.is_empty() {
+                assert!(
+                    Path::new(pack).is_file(),
+                    "missing required GPU parity pack for {label}: {pack}"
+                );
+            }
+        }
+
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        for (idx, &(label, ckpt, pack, drafter, pf_batch)) in cases.iter().enumerate() {
+            let cdir = cache_root.0.join(format!("c{idx}"));
+            let _ = std::fs::remove_dir_all(&cdir);
+            let opts = LoadOptions {
+                ram_gib: 1.0,
+                max_ctx: 8192,
+                max_chunk_rows: 256,
+                prefill_batch: pf_batch,
+                tiered_kv: tiered,
+                drafter_dir: Some(PathBuf::from(drafter)),
+                prefix_cache_slots: 0,
+                prefix_cache_dir: Some(cdir.clone()),
+                ..Default::default()
+            };
+            let (mut model, mut st) =
+                Qwen35MoeModel::load(&ctx, Path::new(ckpt), Path::new(pack), &opts)
+                    .expect("load qwen model");
+
+            // 1. Cold 2241 run A (no disk store yet, disable disk temporarily)
+            let saved_disk = st.prefix_disk.take();
+            let (cold_a, c0, d0) = model.prefill_cached(&mut st, &toks_2241, &[]).expect("cold A");
+            assert_eq!((c0, d0), (0, false));
+            // 2. Cold 2241 run B (repeatability baseline)
+            let (cold_b, c1, d1) = model.prefill_cached(&mut st, &toks_2241, &[]).expect("cold B");
+            assert_eq!((c1, d1), (0, false));
+            let (ab_max, ab_rmse, ab_t1, ab_t2, ab_margin) = logit_stats(&cold_a, &cold_b);
+
+            // 3. Seed 2240 onto disk (exact eviction threshold 64 + 2048 + 128 = 2240)
+            st.prefix_disk = saved_disk;
+            let (_seed_l, cs, ds) = model.prefill_cached(&mut st, &toks_2240, &[]).expect("seed 2240");
+            assert_eq!((cs, ds), (0, false));
+
+            // 4. Resumed 2240 + 1 from NVMe disk (reset live state first!)
+            st.invalidate_live();
+            let (res_l, cr, dr) = model.prefill_cached(&mut st, &toks_2241, &[]).expect("resumed 2240+1");
+            assert_eq!((cr, dr), (2240, true));
+            let (ar_max, ar_rmse, ar_t1, ar_t2, _) = logit_stats(&cold_a, &res_l);
+
+            println!(
+                "[S2 FULL LOGITS] {label}:\n  coldA vs coldB : max_abs={ab_max:.6} rmse={ab_rmse:.6} top1=({ab_t1},{ab_t2}) top1-top2_margin={ab_margin:.6}\n  coldA vs resume: max_abs={ar_max:.6} rmse={ar_rmse:.6} top1=({ar_t1},{ar_t2})"
+            );
+            let is_dense = model.cfg.is_dense;
+            // S18 regression: generate_stream starting at pos=2239 (1 token before eviction boundary 2240)
+            // with DFlash active must NOT break after token 2 when want_d==0 clamps to the boundary!
+            let toks_2239 = &toks_2240[..2239];
+            st.invalidate_live();
+            let gen_spec = model
+                .generate_stream(
+                    &mut st,
+                    toks_2239,
+                    &[],
+                    16,
+                    7,
+                    0.0,
+                    0.0,
+                    1.0,
+                    42,
+                    ForwardOpts::default(),
+                    &mut |_| true,
+                )
+                .expect("generate_stream crossing 2240");
+            assert!(
+                gen_spec.generated_tokens.len() > 2,
+                "{label}: S18 test fixture stopped at <= 2 tokens ({:?}); expected crossing 2240",
+                gen_spec.generated_tokens
+            );
+            if gen_spec.finish_reason == "length" {
+                assert_eq!(
+                    gen_spec.generated_tokens.len(),
+                    16,
+                    "{label}: S18 truncated generation at eviction boundary (got {} tokens)",
+                    gen_spec.generated_tokens.len()
+                );
+            }
+            if is_dense {
+                // On deterministic dense Qwen3.8-27B, crossing 2240 with max_drafts=7 MUST match serial max_drafts=0!
+                st.invalidate_live();
+                let gen_ser = model
+                    .generate_stream(
+                        &mut st,
+                        toks_2239,
+                        &[],
+                        16,
+                        0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        42,
+                        ForwardOpts::default(),
+                        &mut |_| true,
+                    )
+                    .expect("dense serial generate_stream crossing 2240");
+                assert_eq!(
+                    gen_spec.generated_tokens, gen_ser.generated_tokens,
+                    "{label}: S18 dense speculative vs serial mismatch across 2240 boundary"
+                );
+                assert_eq!(gen_spec.finish_reason, gen_ser.finish_reason);
+                println!(
+                    "[S18 BOUNDARY DECODE] {label}: 2239->2240+ emitted {} tokens (finish={}) BIT-EXACT vs serial!",
+                    gen_spec.generated_tokens.len(),
+                    gen_spec.finish_reason
+                );
+            } else {
+                println!(
+                    "[S18 BOUNDARY DECODE] {label}: 2239->2240+ emitted {} tokens (finish={})",
+                    gen_spec.generated_tokens.len(),
+                    gen_spec.finish_reason
+                );
+            }
+
+            drop(st);
+            drop(model);
+            let _ = std::fs::remove_dir_all(&cdir);
+            if is_dense {
+                assert!(
+                    ar_max <= 1e-4,
+                    "{label}: S2 boundary logit max_abs_diff {ar_max} > 1e-4"
+                );
+            } else {
+                // EXL3 MoE flat-tile prefill uses non-deterministic FP32 atomicAdd; resumed diff
+                // must stay within the same repeatability envelope as coldA vs coldB.
+                let tol = (ab_max * 2.0).max(1e-3);
+                assert!(
+                    ar_max <= tol,
+                    "{label}: S2 boundary logit max_abs_diff {ar_max} > repeatability bound {tol} (coldA vs coldB = {ab_max})"
+                );
+            }
+            assert_eq!(ar_t1, ar_t2, "{label}: top1 mismatch across 2240->2241 boundary");
+        }
     }
 }

@@ -14,7 +14,11 @@
 //!   backed by Scan-Resistant 2Q/LFU Pinned RAM and dual-ring `io_uring` NVMe with Lever 2 speculative prefetch.
 
 use crate::dflash2::{DFlash2Drafter, DraftTree, DF_BLOCK, tap_slot_for_layer};
-use crate::prefix_disk::{fnv1a_u64, DiskPrefixPayload, DiskPrefixStore};
+use crate::prefix_disk::{
+    digest_pack_identity, fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec, read_i64_le,
+    read_u32_le, read_u8, write_blob, write_f32_slice, write_i64_le, write_u32_le, write_u8,
+    DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader, MAX_DISK_BLOB_BYTES,
+};
 use crate::StagingFence;
 use m3tis_cache::cpu_exl3::{CpuExl3Engine, CpuExl3ExpertJob, MAX_CPU_JOB_ROWS};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
@@ -276,6 +280,19 @@ pub struct ForwardOpts {
     pub adaptive_draft: bool,
     /// Milestone 8: Zero-extra-GPU-pass 2-Branch DFlash2 Speculative Tree Verification (100% lossless greedy parity!).
     pub tree_verify: bool,
+}
+
+impl ForwardOpts {
+    /// Returns `true` when MoE routing uses exact top-k experts with zero approximation
+    /// (no DynTopK pruning, no residency bias, no NVMe mass/tail skipping, and no zero-stall warp mode).
+    #[inline]
+    pub fn is_exact_routing(&self, top_k: usize) -> bool {
+        !(self.dyn_topk_mass > 0.0
+            || self.residency_bias > 0.0
+            || (self.nvme_strict_k > 0 && self.nvme_strict_k < top_k)
+            || self.nvme_mass > 0.0
+            || self.zero_stall_mass > 0.0)
+    }
 }
 
 impl Default for ForwardOpts {
@@ -695,6 +712,112 @@ struct PrefixSnapshot {
     last_used: u64,
 }
 
+fn write_glm_snapshot_payload(w: &mut dyn std::io::Write, snap: &PrefixSnapshot) -> std::io::Result<()> {
+    let has_dsa = !snap.dsa_pk_layers.is_empty() || !snap.dsa_ik_layers.is_empty();
+    let has_drafter = snap.drafter_rings.is_some();
+    let has_logits = snap.last_logits.is_some();
+    let mut flags = 0u8;
+    if has_dsa {
+        flags |= 1 << 0;
+    }
+    if has_drafter {
+        flags |= 1 << 1;
+    }
+    if has_logits {
+        flags |= 1 << 2;
+    }
+    write_u8(w, flags)?;
+    write_u32_le(w, snap.mla_kv_layers.len() as u32)?;
+    write_blob(w, &snap.kda_rec)?;
+    write_blob(w, &snap.kda_conv)?;
+    for buf in &snap.mla_kv_layers {
+        write_blob(w, buf)?;
+    }
+    if has_dsa {
+        for idx in 0..snap.mla_kv_layers.len() {
+            write_blob(w, &snap.dsa_ik_layers[idx])?;
+            write_blob(w, &snap.dsa_ig_layers[idx])?;
+            write_blob(w, &snap.dsa_pk_layers[idx])?;
+        }
+    }
+    if let Some((rk, rv, from_pos)) = &snap.drafter_rings {
+        write_i64_le(w, *from_pos)?;
+        write_blob(w, rk)?;
+        write_blob(w, rv)?;
+    }
+    if let Some(logits) = &snap.last_logits {
+        write_f32_slice(w, logits)?;
+    }
+    Ok(())
+}
+
+struct GlmDiskBody {
+    kda_rec: Vec<u8>,
+    kda_conv: Vec<u8>,
+    mla_kv_layers: Vec<Vec<u8>>,
+    dsa_ik_layers: Vec<Vec<u8>>,
+    dsa_ig_layers: Vec<Vec<u8>>,
+    dsa_pk_layers: Vec<Vec<u8>>,
+    drafter_rings: Option<(Vec<u8>, Vec<u8>, i64)>,
+    last_logits: Option<Vec<f32>>,
+}
+
+fn read_glm_snapshot_payload(r: &mut PayloadReader<'_>) -> std::io::Result<GlmDiskBody> {
+    let flags = read_u8(r)?;
+    let has_dsa = (flags & (1 << 0)) != 0;
+    let has_drafter = (flags & (1 << 1)) != 0;
+    let has_logits = (flags & (1 << 2)) != 0;
+    let mla_layers = read_u32_le(r)? as usize;
+    if mla_layers > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid GLM mla_layers={mla_layers}"),
+        ));
+    }
+    let kda_rec = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+    let kda_conv = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+    let mut mla_kv_layers = Vec::with_capacity(mla_layers);
+    for _ in 0..mla_layers {
+        mla_kv_layers.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+    }
+    let mut dsa_ik_layers = Vec::new();
+    let mut dsa_ig_layers = Vec::new();
+    let mut dsa_pk_layers = Vec::new();
+    if has_dsa {
+        dsa_ik_layers.reserve(mla_layers);
+        dsa_ig_layers.reserve(mla_layers);
+        dsa_pk_layers.reserve(mla_layers);
+        for _ in 0..mla_layers {
+            dsa_ik_layers.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+            dsa_ig_layers.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+            dsa_pk_layers.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+        }
+    }
+    let drafter_rings = if has_drafter {
+        let from_pos = read_i64_le(r)?;
+        let rk = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+        let rv = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+        Some((rk, rv, from_pos))
+    } else {
+        None
+    };
+    let last_logits = if has_logits {
+        Some(read_f32_vec(r, 1_048_576)?)
+    } else {
+        None
+    };
+    Ok(GlmDiskBody {
+        kda_rec,
+        kda_conv,
+        mla_kv_layers,
+        dsa_ik_layers,
+        dsa_ig_layers,
+        dsa_pk_layers,
+        drafter_rings,
+        last_logits,
+    })
+}
+
 /// Bounded LRU multi-turn Prefix KV/KDA Cache stored in Host RAM + optional persistent NVMe disk store.
 pub struct PrefixCache {
     max_entries: usize,
@@ -767,19 +890,15 @@ impl PrefixCache {
         }
         if let Some(ref mut disk) = self.disk {
             if snap.tokens.len() >= 16 {
-                let payload = DiskPrefixPayload {
-                    tokens: snap.tokens.clone(),
+                let meta = DiskPrefixMeta {
+                    tokens: &snap.tokens,
+                    vision_spans: &[],
                     pos: snap.pos,
-                    kda_rec: snap.kda_rec.clone(),
-                    kda_conv: snap.kda_conv.clone(),
-                    mla_kv_layers: snap.mla_kv_layers.clone(),
-                    dsa_ik_layers: snap.dsa_ik_layers.clone(),
-                    dsa_ig_layers: snap.dsa_ig_layers.clone(),
-                    dsa_pk_layers: snap.dsa_pk_layers.clone(),
-                    drafter_rings: snap.drafter_rings.clone(),
-                    last_logits: snap.last_logits.clone(),
+                    has_logits: snap.last_logits.is_some(),
+                    has_drafter: snap.drafter_rings.is_some(),
+                    has_tiered_kv: false,
                 };
-                if let Err(e) = disk.save(&payload) {
+                if let Err(e) = disk.save_stream(&meta, |w| write_glm_snapshot_payload(w, &snap)) {
                     eprintln!("[prefix-disk] warning: failed to persist snapshot: {e}");
                 }
             }
@@ -935,6 +1054,8 @@ pub struct Glm53State {
     warp_missing: Vec<(usize, f32)>,
     // Exact committed token history (`len == pos`) for 0 ms 6-gram prompt-copy speculation
     live_tokens: Vec<i32>,
+    /// True only while every committed step since reset/restore ran exact top-k routing.
+    pub live_is_exact: bool,
     pending_verify: Option<PendingVerify>,
     ngram_copy_enabled: bool,
     // CUDA Driver Graph replay (Graph A: Dense Layers 0..3; Graph B: WarpZeroSync/DraftResident Layers 3..45 + head)
@@ -1338,6 +1459,7 @@ impl Glm53State {
             spec_ram_keys: Vec::with_capacity(64),
             warp_missing: Vec::with_capacity(512),
             live_tokens: Vec::with_capacity(max_ctx.min(8192)),
+            live_is_exact: true,
             pending_verify: None,
             ngram_copy_enabled,
             graphs_enabled,
@@ -1360,6 +1482,7 @@ impl Glm53State {
         self.kda_cur = 0;
         self.warp_heal_steps = 0;
         self.live_tokens.clear();
+        self.live_is_exact = true;
         self.pending_verify = None;
         stream.memset_d32_async(self.kda_rec[0].ptr(), 0, self.kda_rec[0].len() / 4)?;
         stream.memset_d32_async(self.kda_rec[1].ptr(), 0, self.kda_rec[1].len() / 4)?;
@@ -1544,6 +1667,7 @@ impl AdaptiveDraftCtrl {
 pub struct GenerateResult {
     pub prompt_tokens: usize,
     pub prefix_cached_tokens: usize,
+    pub prefix_from_disk: bool,
     pub generated_tokens: Vec<i32>,
     pub decode_steps: usize,
     pub prefill_secs: f64,
@@ -1633,101 +1757,110 @@ impl Glm53Model {
         let cur_rec = &st.kda_rec[st.kda_cur];
         let mut kda_rec = vec![0u8; cur_rec.len()];
         let mut kda_conv = vec![0u8; st.kda_conv.len()];
-        unsafe {
-            self.compute_stream
-                .dtoh_async(kda_rec.as_mut_ptr(), cur_rec.ptr(), kda_rec.len())?;
-            self.compute_stream
-                .dtoh_async(kda_conv.as_mut_ptr(), st.kda_conv.ptr(), kda_conv.len())?;
-        }
-
         let mut mla_kv_layers = Vec::with_capacity(mla_n);
-        if st.kv_int8 {
-            let q8_stride = st.max_ctx * self.cfg.kv_lora;
-            let sc_stride = st.max_ctx * 4;
-            let q8_bytes = used_toks * self.cfg.kv_lora;
-            let sc_bytes = used_toks * 4;
-            let kv_sc = st.mla_kv_sc.as_ref().expect("kv_int8 requires mla_kv_sc");
-            for idx in 0..mla_n {
-                let mut buf = vec![0u8; q8_bytes + sc_bytes];
-                if used_toks > 0 {
-                    unsafe {
-                        self.compute_stream.dtoh_async(
-                            buf.as_mut_ptr(),
-                            st.mla_kv.at(idx * q8_stride),
-                            q8_bytes,
-                        )?;
-                        self.compute_stream.dtoh_async(
-                            buf.as_mut_ptr().add(q8_bytes),
-                            kv_sc.at(idx * sc_stride),
-                            sc_bytes,
-                        )?;
-                    }
-                }
-                mla_kv_layers.push(buf);
-            }
-        } else {
-            let mla_kv_stride = st.max_ctx * self.cfg.kv_lora * 2;
-            let used_kv_bytes = used_toks * self.cfg.kv_lora * 2;
-            for idx in 0..mla_n {
-                let mut buf = vec![0u8; used_kv_bytes];
-                if used_kv_bytes > 0 {
-                    unsafe {
-                        self.compute_stream.dtoh_async(
-                            buf.as_mut_ptr(),
-                            st.mla_kv.at(idx * mla_kv_stride),
-                            used_kv_bytes,
-                        )?;
-                    }
-                }
-                mla_kv_layers.push(buf);
-            }
-        }
-
         let mut dsa_ik_layers = Vec::new();
         let mut dsa_ig_layers = Vec::new();
         let mut dsa_pk_layers = Vec::new();
-        if let Some(dsa) = st.dsa.as_ref() {
-            // Milestone 8: Save ONLY the `pos % 4` (`0..=3`) incomplete tail tokens of `ik`/`ig`
-            // (<= 8.4 KiB total vs 704 MiB at 128K!) — completed 4-token pools live in `pk`!
-            let row_bytes = DSA_DIM * 2;
-            let ik_stride = dsa.ik_cap * row_bytes;
-            let pk_stride = dsa.pk_cap * row_bytes;
-            let tail = pos % DSA_KPOOL;
-            let tail_start = pos - tail;
-            let used_ik_bytes = tail * row_bytes;
-            let used_pk_bytes = (pos / DSA_KPOOL).min(dsa.pk_cap) * row_bytes;
-            for idx in 0..mla_n {
-                let mut bik = vec![0u8; used_ik_bytes];
-                let mut big = vec![0u8; used_ik_bytes];
-                let mut bpk = vec![0u8; used_pk_bytes];
-                unsafe {
-                    for q in 0..tail {
-                        let slot = (tail_start + q) % dsa.ik_cap;
-                        self.compute_stream.dtoh_async(
-                            bik.as_mut_ptr().add(q * row_bytes),
-                            dsa.ik.at(idx * ik_stride + slot * row_bytes),
-                            row_bytes,
-                        )?;
-                        self.compute_stream.dtoh_async(
-                            big.as_mut_ptr().add(q * row_bytes),
-                            dsa.ig.at(idx * ik_stride + slot * row_bytes),
-                            row_bytes,
-                        )?;
-                    }
-                    if used_pk_bytes > 0 {
-                        self.compute_stream.dtoh_async(
-                            bpk.as_mut_ptr(),
-                            dsa.pk.at(idx * pk_stride),
-                            used_pk_bytes,
-                        )?;
+
+        let copy_res: m3tis_cuda::Result<()> = (|| {
+            unsafe {
+                self.compute_stream
+                    .dtoh_async(kda_rec.as_mut_ptr(), cur_rec.ptr(), kda_rec.len())?;
+                self.compute_stream
+                    .dtoh_async(kda_conv.as_mut_ptr(), st.kda_conv.ptr(), kda_conv.len())?;
+            }
+
+            if st.kv_int8 {
+                let q8_stride = st.max_ctx * self.cfg.kv_lora;
+                let sc_stride = st.max_ctx * 4;
+                let q8_bytes = used_toks * self.cfg.kv_lora;
+                let sc_bytes = used_toks * 4;
+                let kv_sc = st.mla_kv_sc.as_ref().expect("kv_int8 requires mla_kv_sc");
+                for idx in 0..mla_n {
+                    mla_kv_layers.push(vec![0u8; q8_bytes + sc_bytes]);
+                    if used_toks > 0 {
+                        let buf = mla_kv_layers.last_mut().unwrap();
+                        unsafe {
+                            self.compute_stream.dtoh_async(
+                                buf.as_mut_ptr(),
+                                st.mla_kv.at(idx * q8_stride),
+                                q8_bytes,
+                            )?;
+                            self.compute_stream.dtoh_async(
+                                buf.as_mut_ptr().add(q8_bytes),
+                                kv_sc.at(idx * sc_stride),
+                                sc_bytes,
+                            )?;
+                        }
                     }
                 }
-                dsa_ik_layers.push(bik);
-                dsa_ig_layers.push(big);
-                dsa_pk_layers.push(bpk);
+            } else {
+                let mla_kv_stride = st.max_ctx * self.cfg.kv_lora * 2;
+                let used_kv_bytes = used_toks * self.cfg.kv_lora * 2;
+                for idx in 0..mla_n {
+                    mla_kv_layers.push(vec![0u8; used_kv_bytes]);
+                    if used_kv_bytes > 0 {
+                        let buf = mla_kv_layers.last_mut().unwrap();
+                        unsafe {
+                            self.compute_stream.dtoh_async(
+                                buf.as_mut_ptr(),
+                                st.mla_kv.at(idx * mla_kv_stride),
+                                used_kv_bytes,
+                            )?;
+                        }
+                    }
+                }
             }
-        }
-        self.compute_stream.synchronize()?;
+
+            if let Some(dsa) = st.dsa.as_ref() {
+                // Milestone 8: Save ONLY the `pos % 4` (`0..=3`) incomplete tail tokens of `ik`/`ig`
+                // (<= 8.4 KiB total vs 704 MiB at 128K!) — completed 4-token pools live in `pk`!
+                let row_bytes = DSA_DIM * 2;
+                let ik_stride = dsa.ik_cap * row_bytes;
+                let pk_stride = dsa.pk_cap * row_bytes;
+                let tail = pos % DSA_KPOOL;
+                let tail_start = pos - tail;
+                let used_ik_bytes = tail * row_bytes;
+                let used_pk_bytes = (pos / DSA_KPOOL).min(dsa.pk_cap) * row_bytes;
+                dsa_ik_layers.reserve(mla_n);
+                dsa_ig_layers.reserve(mla_n);
+                dsa_pk_layers.reserve(mla_n);
+                for idx in 0..mla_n {
+                    dsa_ik_layers.push(vec![0u8; used_ik_bytes]);
+                    dsa_ig_layers.push(vec![0u8; used_ik_bytes]);
+                    dsa_pk_layers.push(vec![0u8; used_pk_bytes]);
+                    let bik = dsa_ik_layers.last_mut().unwrap();
+                    let big = dsa_ig_layers.last_mut().unwrap();
+                    let bpk = dsa_pk_layers.last_mut().unwrap();
+                    unsafe {
+                        for q in 0..tail {
+                            let slot = (tail_start + q) % dsa.ik_cap;
+                            self.compute_stream.dtoh_async(
+                                bik.as_mut_ptr().add(q * row_bytes),
+                                dsa.ik.at(idx * ik_stride + slot * row_bytes),
+                                row_bytes,
+                            )?;
+                            self.compute_stream.dtoh_async(
+                                big.as_mut_ptr().add(q * row_bytes),
+                                dsa.ig.at(idx * ik_stride + slot * row_bytes),
+                                row_bytes,
+                            )?;
+                        }
+                        if used_pk_bytes > 0 {
+                            self.compute_stream.dtoh_async(
+                                bpk.as_mut_ptr(),
+                                dsa.pk.at(idx * pk_stride),
+                                used_pk_bytes,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let sync_res = self.compute_stream.synchronize();
+        copy_res?;
+        sync_res?;
 
         let drafter_rings = match self.drafter.as_ref() {
             Some(dr) => Some(dr.snapshot_rings(&self.compute_stream)?),
@@ -1749,6 +1882,203 @@ impl Glm53Model {
         })
     }
 
+    fn validate_prefix_snapshot(&self, st: &Glm53State, snap: &PrefixSnapshot) -> Result<(), String> {
+        let mla_n = self.cfg.mla_layers();
+        if snap.tokens.is_empty() || snap.pos != snap.tokens.len() || snap.pos > st.max_ctx {
+            return Err(format!(
+                "invalid snapshot pos={} tokens={} max_ctx={}",
+                snap.pos,
+                snap.tokens.len(),
+                st.max_ctx
+            ));
+        }
+        if snap.kda_rec.len() != st.kda_rec[0].len() || snap.kda_conv.len() != st.kda_conv.len() {
+            return Err("snapshot KDA buffer length mismatch".to_owned());
+        }
+        if snap.mla_kv_layers.len() != mla_n {
+            return Err(format!(
+                "snapshot mla_kv_layers {} != expected {mla_n}",
+                snap.mla_kv_layers.len()
+            ));
+        }
+        let expected_kv_bytes = if st.kv_int8 {
+            snap.pos * (self.cfg.kv_lora + 4)
+        } else {
+            snap.pos * self.cfg.kv_lora * 2
+        };
+        for (idx, buf) in snap.mla_kv_layers.iter().enumerate() {
+            if buf.len() != expected_kv_bytes {
+                return Err(format!(
+                    "snapshot mla_kv_layers[{idx}] bytes {} != expected {expected_kv_bytes}",
+                    buf.len()
+                ));
+            }
+        }
+        if let Some(dsa) = st.dsa.as_ref() {
+            let tail = snap.pos % DSA_KPOOL;
+            let exp_tail = tail * DSA_DIM * 2;
+            let exp_pk = (snap.pos / DSA_KPOOL).min(dsa.pk_cap) * DSA_DIM * 2;
+            if snap.dsa_ik_layers.len() != mla_n
+                || snap.dsa_ig_layers.len() != mla_n
+                || snap.dsa_pk_layers.len() != mla_n
+            {
+                return Err("snapshot missing DSA layers for active DSA state".to_owned());
+            }
+            for idx in 0..mla_n {
+                if snap.dsa_ik_layers[idx].len() != exp_tail
+                    || snap.dsa_ig_layers[idx].len() != exp_tail
+                    || snap.dsa_pk_layers[idx].len() != exp_pk
+                {
+                    return Err(format!("snapshot DSA layer {idx} byte length mismatch"));
+                }
+            }
+        } else if !snap.dsa_ik_layers.is_empty()
+            || !snap.dsa_ig_layers.is_empty()
+            || !snap.dsa_pk_layers.is_empty()
+        {
+            return Err("snapshot contains DSA layers for non-DSA state".to_owned());
+        }
+        match (self.drafter.as_ref(), snap.drafter_rings.as_ref()) {
+            (None, None) => {}
+            (Some(dr), Some((rk, rv, from_pos))) => {
+                dr.validate_rings(rk, rv, *from_pos, snap.pos)?;
+            }
+            _ => return Err("snapshot drafter presence mismatch".to_owned()),
+        }
+        if let Some(ref logits) = snap.last_logits {
+            if logits.len() != self.cfg.vocab {
+                return Err(format!(
+                    "snapshot logits len {} != vocab {}",
+                    logits.len(),
+                    self.cfg.vocab
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_prefix_snapshot_ref(
+        &mut self,
+        st: &mut Glm53State,
+        snap: &PrefixSnapshot,
+    ) -> m3tis_cuda::Result<(usize, Option<Vec<f32>>)> {
+        if let Err(msg) = self.validate_prefix_snapshot(st, snap) {
+            return Err(m3tis_cuda::CudaError {
+                op: "Glm53Model::restore_prefix_snapshot_ref",
+                code: 1,
+                msg,
+            });
+        }
+        st.pos = 0;
+        st.kda_cur = 0;
+        st.live_tokens.clear();
+        st.live_is_exact = false;
+        st.pending_verify = None;
+        let mla_n = self.cfg.mla_layers();
+        let used_toks = snap.pos.min(st.max_ctx);
+        let copy_res = (|| -> m3tis_cuda::Result<()> {
+            unsafe {
+                self.compute_stream.htod_async(
+                    st.kda_rec[0].ptr(),
+                    snap.kda_rec.as_ptr(),
+                    snap.kda_rec.len(),
+                )?;
+                self.compute_stream.htod_async(
+                    st.kda_conv.ptr(),
+                    snap.kda_conv.as_ptr(),
+                    snap.kda_conv.len(),
+                )?;
+                if st.kv_int8 {
+                    let q8_stride = st.max_ctx * self.cfg.kv_lora;
+                    let sc_stride = st.max_ctx * 4;
+                    let q8_bytes = used_toks * self.cfg.kv_lora;
+                    let sc_bytes = used_toks * 4;
+                    let kv_sc = st.mla_kv_sc.as_ref().expect("kv_int8 requires mla_kv_sc");
+                    for idx in 0..mla_n {
+                        let buf = &snap.mla_kv_layers[idx];
+                        if buf.len() == q8_bytes + sc_bytes && used_toks > 0 {
+                            self.compute_stream.htod_async(
+                                st.mla_kv.at(idx * q8_stride),
+                                buf.as_ptr(),
+                                q8_bytes,
+                            )?;
+                            self.compute_stream.htod_async(
+                                kv_sc.at(idx * sc_stride),
+                                buf.as_ptr().add(q8_bytes),
+                                sc_bytes,
+                            )?;
+                        }
+                    }
+                } else {
+                    let mla_kv_stride = st.max_ctx * self.cfg.kv_lora * 2;
+                    for idx in 0..mla_n {
+                        let buf = &snap.mla_kv_layers[idx];
+                        if !buf.is_empty() {
+                            self.compute_stream.htod_async(
+                                st.mla_kv.at(idx * mla_kv_stride),
+                                buf.as_ptr(),
+                                buf.len(),
+                            )?;
+                        }
+                    }
+                }
+                if let Some(dsa) = st.dsa.as_ref() {
+                    if snap.dsa_pk_layers.len() == mla_n {
+                        let row_bytes = DSA_DIM * 2;
+                        let ik_stride = dsa.ik_cap * row_bytes;
+                        let pk_stride = dsa.pk_cap * row_bytes;
+                        let tail = snap.pos % DSA_KPOOL;
+                        let tail_start = snap.pos - tail;
+                        for idx in 0..mla_n {
+                            if snap.dsa_ik_layers.len() == mla_n
+                                && snap.dsa_ik_layers[idx].len() == tail * row_bytes
+                            {
+                                for q in 0..tail {
+                                    let slot = (tail_start + q) % dsa.ik_cap;
+                                    self.compute_stream.htod_async(
+                                        dsa.ik.at(idx * ik_stride + slot * row_bytes),
+                                        snap.dsa_ik_layers[idx].as_ptr().add(q * row_bytes),
+                                        row_bytes,
+                                    )?;
+                                    self.compute_stream.htod_async(
+                                        dsa.ig.at(idx * ik_stride + slot * row_bytes),
+                                        snap.dsa_ig_layers[idx].as_ptr().add(q * row_bytes),
+                                        row_bytes,
+                                    )?;
+                                }
+                            }
+                            if !snap.dsa_pk_layers[idx].is_empty() {
+                                self.compute_stream.htod_async(
+                                    dsa.pk.at(idx * pk_stride),
+                                    snap.dsa_pk_layers[idx].as_ptr(),
+                                    snap.dsa_pk_layers[idx].len(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(dr), Some((rk, rv, from_pos))) =
+                (self.drafter.as_mut(), snap.drafter_rings.as_ref())
+            {
+                dr.restore_rings(&self.compute_stream, rk, rv, *from_pos, snap.pos)?;
+            }
+            Ok(())
+        })();
+        let sync_res = self.compute_stream.synchronize();
+        copy_res?;
+        sync_res?;
+
+        st.pos = snap.pos;
+        st.live_tokens.extend_from_slice(&snap.tokens);
+        st.live_is_exact = true;
+        let matched = snap.tokens.len();
+        let logits = snap.last_logits.clone();
+        self.prefix_cache.hits += 1;
+        self.prefix_cache.tokens_reused += matched as u64;
+        Ok((matched, logits))
+    }
+
     fn restore_prefix_snapshot(
         &mut self,
         st: &mut Glm53State,
@@ -1756,109 +2086,25 @@ impl Glm53Model {
     ) -> m3tis_cuda::Result<(usize, Option<Vec<f32>>)> {
         self.prefix_cache.clock += 1;
         let clock = self.prefix_cache.clock;
-        let snap = &mut self.prefix_cache.entries[snap_idx];
-        snap.last_used = clock;
-
-        st.pos = snap.pos;
-        st.kda_cur = 0;
-        st.live_tokens.clear();
-        st.live_tokens.extend_from_slice(&snap.tokens);
-        st.pending_verify = None;
-        let mla_n = self.cfg.mla_layers();
-        let used_toks = snap.pos.min(st.max_ctx);
-        unsafe {
-            self.compute_stream.htod_async(
-                st.kda_rec[0].ptr(),
-                snap.kda_rec.as_ptr(),
-                snap.kda_rec.len(),
-            )?;
-            self.compute_stream.htod_async(
-                st.kda_conv.ptr(),
-                snap.kda_conv.as_ptr(),
-                snap.kda_conv.len(),
-            )?;
-            if st.kv_int8 {
-                let q8_stride = st.max_ctx * self.cfg.kv_lora;
-                let sc_stride = st.max_ctx * 4;
-                let q8_bytes = used_toks * self.cfg.kv_lora;
-                let sc_bytes = used_toks * 4;
-                let kv_sc = st.mla_kv_sc.as_ref().expect("kv_int8 requires mla_kv_sc");
-                for idx in 0..mla_n {
-                    let buf = &snap.mla_kv_layers[idx];
-                    if buf.len() == q8_bytes + sc_bytes && used_toks > 0 {
-                        self.compute_stream.htod_async(
-                            st.mla_kv.at(idx * q8_stride),
-                            buf.as_ptr(),
-                            q8_bytes,
-                        )?;
-                        self.compute_stream.htod_async(
-                            kv_sc.at(idx * sc_stride),
-                            buf.as_ptr().add(q8_bytes),
-                            sc_bytes,
-                        )?;
-                    }
-                }
-            } else {
-                let mla_kv_stride = st.max_ctx * self.cfg.kv_lora * 2;
-                for idx in 0..mla_n {
-                    let buf = &snap.mla_kv_layers[idx];
-                    if !buf.is_empty() {
-                        self.compute_stream.htod_async(
-                            st.mla_kv.at(idx * mla_kv_stride),
-                            buf.as_ptr(),
-                            buf.len(),
-                        )?;
-                    }
-                }
-            }
-            if let Some(dsa) = st.dsa.as_ref() {
-                if snap.dsa_pk_layers.len() == mla_n {
-                    let row_bytes = DSA_DIM * 2;
-                    let ik_stride = dsa.ik_cap * row_bytes;
-                    let pk_stride = dsa.pk_cap * row_bytes;
-                    let tail = snap.pos % DSA_KPOOL;
-                    let tail_start = snap.pos - tail;
-                    for idx in 0..mla_n {
-                        if snap.dsa_ik_layers.len() == mla_n
-                            && snap.dsa_ik_layers[idx].len() == tail * row_bytes
-                        {
-                            for q in 0..tail {
-                                let slot = (tail_start + q) % dsa.ik_cap;
-                                self.compute_stream.htod_async(
-                                    dsa.ik.at(idx * ik_stride + slot * row_bytes),
-                                    snap.dsa_ik_layers[idx].as_ptr().add(q * row_bytes),
-                                    row_bytes,
-                                )?;
-                                self.compute_stream.htod_async(
-                                    dsa.ig.at(idx * ik_stride + slot * row_bytes),
-                                    snap.dsa_ig_layers[idx].as_ptr().add(q * row_bytes),
-                                    row_bytes,
-                                )?;
-                            }
-                        }
-                        if !snap.dsa_pk_layers[idx].is_empty() {
-                            self.compute_stream.htod_async(
-                                dsa.pk.at(idx * pk_stride),
-                                snap.dsa_pk_layers[idx].as_ptr(),
-                                snap.dsa_pk_layers[idx].len(),
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-        if let (Some(dr), Some((rk, rv, from_pos))) =
-            (self.drafter.as_mut(), snap.drafter_rings.as_ref())
-        {
-            dr.restore_rings(&self.compute_stream, rk, rv, *from_pos)?;
-        }
-        self.compute_stream.synchronize()?;
-
-        let matched = snap.tokens.len();
-        let logits = snap.last_logits.clone();
-        self.prefix_cache.hits += 1;
-        self.prefix_cache.tokens_reused += matched as u64;
-        Ok((matched, logits))
+        self.prefix_cache.entries[snap_idx].last_used = clock;
+        // Swap out briefly to satisfy borrow checker without cloning the 155 MiB snapshot
+        let mut tmp = PrefixSnapshot {
+            tokens: Vec::new(),
+            pos: 0,
+            kda_rec: Vec::new(),
+            kda_conv: Vec::new(),
+            mla_kv_layers: Vec::new(),
+            dsa_ik_layers: Vec::new(),
+            dsa_ig_layers: Vec::new(),
+            dsa_pk_layers: Vec::new(),
+            drafter_rings: None,
+            last_logits: None,
+            last_used: 0,
+        };
+        std::mem::swap(&mut self.prefix_cache.entries[snap_idx], &mut tmp);
+        let res = self.restore_prefix_snapshot_ref(st, &tmp);
+        std::mem::swap(&mut self.prefix_cache.entries[snap_idx], &mut tmp);
+        res
     }
 
     /// Prefill `prompt_tokens` while checking BOTH Host-RAM LRU and Persistent NVMe Disk prefix caches!
@@ -1867,7 +2113,7 @@ impl Glm53Model {
         &mut self,
         st: &mut Glm53State,
         prompt_tokens: &[i32],
-        opts: ForwardOpts,
+        _opts: ForwardOpts,
     ) -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
         let ram_best = self.prefix_cache.find_best_idx(prompt_tokens, st.max_ctx);
         let ram_len = ram_best.map_or(0, |i| self.prefix_cache.entries[i].tokens.len());
@@ -1875,31 +2121,66 @@ impl Glm53Model {
             .prefix_cache
             .disk
             .as_ref()
-            .and_then(|d| d.find_best(prompt_tokens, st.max_ctx));
+            .and_then(|d| d.find_best(prompt_tokens, &[], st.max_ctx, true));
         let disk_len = disk_best.map_or(0, |(_, n)| n);
 
         let mut loaded_from_disk = false;
+        let mut disk_direct_snap: Option<PrefixSnapshot> = None;
         let chosen_idx = if disk_len > ram_len {
             let (d_idx, _) = disk_best.unwrap();
-            let loaded = self.prefix_cache.disk.as_mut().unwrap().load(d_idx);
+            let t_disk = Instant::now();
+            let loaded = self
+                .prefix_cache
+                .disk
+                .as_mut()
+                .unwrap()
+                .load_stream(d_idx, read_glm_snapshot_payload);
             match loaded {
-                Ok(p) => {
-                    loaded_from_disk = true;
-                    self.prefix_cache.disk_hits += 1;
+                Ok((meta, body)) => {
                     let snap = PrefixSnapshot {
-                        tokens: p.tokens,
-                        pos: p.pos,
-                        kda_rec: p.kda_rec,
-                        kda_conv: p.kda_conv,
-                        mla_kv_layers: p.mla_kv_layers,
-                        dsa_ik_layers: p.dsa_ik_layers,
-                        dsa_ig_layers: p.dsa_ig_layers,
-                        dsa_pk_layers: p.dsa_pk_layers,
-                        drafter_rings: p.drafter_rings,
-                        last_logits: p.last_logits,
+                        tokens: meta.tokens,
+                        pos: meta.pos,
+                        kda_rec: body.kda_rec,
+                        kda_conv: body.kda_conv,
+                        mla_kv_layers: body.mla_kv_layers,
+                        dsa_ik_layers: body.dsa_ik_layers,
+                        dsa_ig_layers: body.dsa_ig_layers,
+                        dsa_pk_layers: body.dsa_pk_layers,
+                        drafter_rings: body.drafter_rings,
+                        last_logits: body.last_logits,
                         last_used: 0,
                     };
-                    Some(self.prefix_cache.insert_ram_only(snap))
+                    if let Err(v_err) = self.validate_prefix_snapshot(st, &snap) {
+                        eprintln!("[prefix-disk] warning: ignoring invalid GLM snapshot: {v_err}");
+                        if let Some(d) = self.prefix_cache.disk.as_mut() {
+                            d.drop_entry(d_idx);
+                        }
+                        ram_best
+                    } else if snap.tokens.len() == prompt_tokens.len() && snap.last_logits.is_none() {
+                        eprintln!(
+                            "[prefix-disk] warning: exact-length GLM snapshot missing logits on disk; falling back"
+                        );
+                        if let Some(d) = self.prefix_cache.disk.as_mut() {
+                            d.set_entry_has_logits(d_idx, false);
+                        }
+                        ram_best
+                    } else {
+                        eprintln!(
+                            "[prefix-disk] hit {}/{} tok ({:.1} ms, {:.1} MiB)",
+                            snap.tokens.len(),
+                            prompt_tokens.len(),
+                            t_disk.elapsed().as_secs_f64() * 1e3,
+                            meta.file_size as f64 / (1024.0 * 1024.0),
+                        );
+                        loaded_from_disk = true;
+                        self.prefix_cache.disk_hits += 1;
+                        if self.prefix_cache.max_entries > 0 {
+                            Some(self.prefix_cache.insert_ram_only(snap))
+                        } else {
+                            disk_direct_snap = Some(snap);
+                            None
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("[prefix-disk] warning: failed to load cached prefix: {e}");
@@ -1911,20 +2192,43 @@ impl Glm53Model {
         };
 
         let mut prefix_cached_tokens = 0usize;
-        let first_logits = if let Some(snap_idx) = chosen_idx {
+        let first_logits = if let Some(ref snap) = disk_direct_snap {
+            let (matched, maybe_logits) = self.restore_prefix_snapshot_ref(st, snap)?;
+            prefix_cached_tokens = matched;
+            if matched == prompt_tokens.len() {
+                if let Some(lg) = maybe_logits {
+                    lg
+                } else {
+                    self.reset_sequence(st)?;
+                    prefix_cached_tokens = 0;
+                    loaded_from_disk = false;
+                    self.forward_prefill(st, prompt_tokens)?
+                }
+            } else {
+                self.forward_prefill(st, &prompt_tokens[matched..])?
+            }
+        } else if let Some(snap_idx) = chosen_idx {
             let (matched, maybe_logits) = self.restore_prefix_snapshot(st, snap_idx)?;
             prefix_cached_tokens = matched;
             if matched == prompt_tokens.len() {
-                maybe_logits.expect("exact prefix hit must have cached logits")
+                if let Some(lg) = maybe_logits {
+                    lg
+                } else {
+                    self.reset_sequence(st)?;
+                    prefix_cached_tokens = 0;
+                    loaded_from_disk = false;
+                    self.forward_prefill(st, prompt_tokens)?
+                }
             } else {
-                self.forward(st, &prompt_tokens[matched..], opts)?
+                self.forward_prefill(st, &prompt_tokens[matched..])?
             }
         } else {
             self.reset_sequence(st)?;
-            self.forward(st, prompt_tokens, opts)?
+            self.forward_prefill(st, prompt_tokens)?
         };
 
         if (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
+            && st.live_is_exact
             && prompt_tokens.len() >= 8
             && prefix_cached_tokens < prompt_tokens.len()
         {
@@ -1979,7 +2283,7 @@ impl Glm53Model {
             });
         }
         let t_pf = Instant::now();
-        let (first_logits, prefix_cached_tokens, _from_disk) =
+        let (first_logits, prefix_cached_tokens, prefix_from_disk) =
             self.prefill_with_prefix_cache(st, prompt_tokens, opts)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
@@ -1994,6 +2298,7 @@ impl Glm53Model {
             return Ok(GenerateResult {
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
+                prefix_from_disk,
                 generated_tokens: generated,
                 decode_steps: 0,
                 prefill_secs,
@@ -2007,6 +2312,7 @@ impl Glm53Model {
             return Ok(GenerateResult {
                 prompt_tokens: prompt_tokens.len(),
                 prefix_cached_tokens,
+                prefix_from_disk,
                 generated_tokens: generated,
                 decode_steps: 0,
                 prefill_secs,
@@ -2370,8 +2676,10 @@ impl Glm53Model {
 
         let decode_secs = t_dec.elapsed().as_secs_f64();
 
-        // Save turn-end prefix snapshot so multi-turn follow-ups skip the entire prior conversation!
+        // Save turn-end prefix snapshot so multi-turn follow-ups skip the entire prior conversation
+        // (only when every committed decode step used exact top-k routing!).
         if (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
+            && st.live_is_exact
             && committed_tokens.len() > prompt_tokens.len()
             && st.pos == committed_tokens.len()
         {
@@ -2382,6 +2690,7 @@ impl Glm53Model {
         Ok(GenerateResult {
             prompt_tokens: prompt_tokens.len(),
             prefix_cached_tokens,
+            prefix_from_disk,
             generated_tokens: generated,
             decode_steps,
             prefill_secs,
@@ -3005,136 +3314,25 @@ impl Glm53Model {
             prewarm_secs,
         };
 
-        let disk_store = if let Some(ref pdir) = opts.prefix_cache_dir {
-            fn read_full_digest(path: &Path) -> std::io::Result<u64> {
-                use m3tis_format::safetensors::fast_digest_bytes;
-                use std::io::Read;
-                let mut f = std::fs::File::open(path)?;
-                let mut h = 0xcbf29ce484222325u64;
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let n = f.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    h = fast_digest_bytes(h, &buf[..n]);
-                }
-                Ok(h)
-            }
-            fn pack_identity_digest(
-                path: &Path,
-                pool_fd: std::os::unix::io::RawFd,
-                initial_meta: &std::fs::Metadata,
-                catalog: &m3tis_format::PackCatalog,
-            ) -> std::io::Result<u64> {
-                use m3tis_format::safetensors::fast_digest_bytes;
-                use std::io::{Read, Seek, SeekFrom};
-                use std::os::unix::fs::MetadataExt;
-                let fd_path = format!("/proc/self/fd/{pool_fd}");
-                let same_file = |a: &std::fs::Metadata, b: &std::fs::Metadata| {
-                    a.dev() == b.dev()
-                        && a.ino() == b.ino()
-                        && a.len() == b.len()
-                        && a.mtime() == b.mtime()
-                        && a.mtime_nsec() == b.mtime_nsec()
-                        && a.ctime() == b.ctime()
-                        && a.ctime_nsec() == b.ctime_nsec()
-                };
-                let pool_meta = std::fs::metadata(&fd_path)?;
-                let mut f = std::fs::File::open(path)?;
-                let meta = f.metadata()?;
-                if !same_file(&pool_meta, initial_meta) || !same_file(&meta, initial_meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "pack file replaced or modified since expert pool open",
-                    ));
-                }
-                let len = meta.len();
-                let mut meta_bytes = [0u8; 56];
-                meta_bytes[0..8].copy_from_slice(&meta.dev().to_le_bytes());
-                meta_bytes[8..16].copy_from_slice(&meta.ino().to_le_bytes());
-                meta_bytes[16..24].copy_from_slice(&len.to_le_bytes());
-                meta_bytes[24..32].copy_from_slice(&meta.mtime().to_le_bytes());
-                meta_bytes[32..40].copy_from_slice(&meta.mtime_nsec().to_le_bytes());
-                meta_bytes[40..48].copy_from_slice(&meta.ctime().to_le_bytes());
-                meta_bytes[48..56].copy_from_slice(&meta.ctime_nsec().to_le_bytes());
-                let mut h = fast_digest_bytes(0x84222325cbf29ce4u64, &meta_bytes);
-                for entry in &catalog.entries {
-                    let mut eb = [0u8; 64];
-                    eb[0..4].copy_from_slice(&(entry.key as u32).to_le_bytes());
-                    eb[4..8].copy_from_slice(&entry.zipf_rank.to_le_bytes());
-                    for p in 0..3 {
-                        eb[8 + p * 16..16 + p * 16].copy_from_slice(&entry.components[p].offset.to_le_bytes());
-                        eb[16 + p * 16..24 + p * 16].copy_from_slice(&(entry.components[p].len as u64).to_le_bytes());
-                        eb[56 + p] = entry.components[p].bits;
-                    }
-                    h = fast_digest_bytes(h, &eb);
-                }
-                const FULL_PACK_DIGEST_LIMIT: u64 = 256 * 1024 * 1024;
-                if len <= FULL_PACK_DIGEST_LIMIT {
-                    let mut buf = vec![0u8; 65536];
-                    loop {
-                        let n = f.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        h = fast_digest_bytes(h, &buf[..n]);
-                    }
-                } else {
-                    let mut buf = vec![0u8; 65536];
-                    f.read_exact(&mut buf)?;
-                    h = fast_digest_bytes(h, &buf);
-                    f.seek(SeekFrom::End(-65536))?;
-                    f.read_exact(&mut buf)?;
-                    h = fast_digest_bytes(h, &buf);
-                    let mut page = [0u8; 4096];
-                    let samples = 64u64;
-                    let stride = (len - 4096) / samples;
-                    for i in 1..samples {
-                        f.seek(SeekFrom::Start(i * stride))?;
-                        f.read_exact(&mut page)?;
-                        h = fast_digest_bytes(h, &page);
-                    }
-                }
-                let post_meta = f.metadata()?;
-                let post_pool_meta = std::fs::metadata(&fd_path)?;
-                if !same_file(&post_meta, initial_meta) || !same_file(&post_pool_meta, initial_meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "pack file modified while computing fingerprint",
-                    ));
-                }
-                Ok(h)
-            }
+        let disk_store = if let (Some(pdir), Some(max_bytes)) = (
+            opts.prefix_cache_dir.as_ref(),
+            max_bytes_from_gib(opts.prefix_cache_max_gib),
+        ) {
             let fp_res: std::io::Result<u64> = (|| {
                 let init_meta = initial_pack_meta.as_ref().map_err(|e| {
                     std::io::Error::new(e.kind(), format!("failed to stat opened pack fd: {e}"))
                 })?;
                 let pack_cid =
-                    pack_identity_digest(pack_path, pool.pack_fd(), init_meta, &pool.catalog)?;
-                let cfg_cid = read_full_digest(&ckpt_dir.join("config.json"))?;
-                let idx_path = ckpt_dir.join("model.safetensors.index.json");
-                let idx_cid = if idx_path.exists() {
-                    read_full_digest(&idx_path)?
-                } else {
-                    0
-                };
+                    digest_pack_identity(pack_path, pool.pack_fd(), init_meta, &pool.catalog)?;
                 let dense_cid = st.content_digest();
-                let (dr_mode, dr_cid, dr_cfg_cid) = if let Some(dr) = drafter.as_ref() {
-                    let dcfg = opts
-                        .drafter_dir
-                        .as_deref()
-                        .map(|d| d.join("config.json"))
-                        .filter(|p| p.exists())
-                        .map(|p| read_full_digest(&p))
-                        .transpose()?
-                        .unwrap_or(0);
-                    (dr.pack_mode, dr.content_digest, dcfg)
+                let smeta_cid = st.shards_meta_digest()?;
+                let (dr_mode, dr_cid) = if let Some(dr) = drafter.as_ref() {
+                    (dr.pack_mode, dr.content_digest)
                 } else {
-                    (0u8, 0u64, 0u64)
+                    (0u8, 0u64)
                 };
                 let fp_str = format!(
-                    "glm53v3:l={}:d={}:v={}:e={}:pack={}:{}:{:016x}:cfg={:016x}:idx={:016x}:dense={:016x}:drm={}:dr={:016x}:drcfg={:016x}:dsa={}:dm={}{}{}{}:kvq8={}:dring=1",
+                    "glm53v5:l={}:d={}:v={}:e={}:pack={}:{}:{:016x}:dense={:016x}:sm={:016x}:drm={}:dr={:016x}:dsa={}:dm={}{}{}{}:kvq8={}:dring=1",
                     cfg.num_layers,
                     cfg.hidden,
                     cfg.vocab,
@@ -3142,12 +3340,10 @@ impl Glm53Model {
                     pool.catalog.file_bytes,
                     pool.catalog.total_experts(),
                     pack_cid,
-                    cfg_cid,
-                    idx_cid,
                     dense_cid,
+                    smeta_cid,
                     dr_mode,
                     dr_cid,
-                    dr_cfg_cid,
                     (opts.max_ctx > DSA_WIDTH) as u8,
                     opts.pack_dense_q4 as u8,
                     opts.pack_dense_q3 as u8,
@@ -3159,8 +3355,7 @@ impl Glm53Model {
             })();
             match fp_res {
                 Ok(fp) => {
-                    let max_bytes = (opts.prefix_cache_max_gib.max(0.1) * ((1u64 << 30) as f64)) as u64;
-                    match DiskPrefixStore::open(pdir.clone(), fp, max_bytes) {
+                    match DiskPrefixStore::open(pdir.clone(), DiskEngineKind::Glm53, fp, max_bytes) {
                         Ok(store) => {
                             eprintln!(
                                 "[prefix-disk] opened {} ({} cached prefixes, {:.2} MiB / {:.1} GiB cap)",
@@ -3237,6 +3432,27 @@ impl Glm53Model {
         tokens: &[i32],
         opts: ForwardOpts,
     ) -> Result<Vec<f32>, Box<dyn Error>> {
+        self.forward_inner(state, tokens, opts, false)
+    }
+
+    /// Run exact prefill routing over prompt tokens or a prompt suffix (including 1-token suffixes!),
+    /// always using `ChunkMode::Prefill` + exact `ForwardOpts::default()` so resumed suffixes match
+    /// cold prompt prefill routing identically.
+    fn forward_prefill(
+        &mut self,
+        state: &mut Glm53State,
+        tokens: &[i32],
+    ) -> Result<Vec<f32>, Box<dyn Error>> {
+        self.forward_inner(state, tokens, ForwardOpts::default(), true)
+    }
+
+    fn forward_inner(
+        &mut self,
+        state: &mut Glm53State,
+        tokens: &[i32],
+        opts: ForwardOpts,
+        force_prefill: bool,
+    ) -> Result<Vec<f32>, Box<dyn Error>> {
         if tokens.is_empty() {
             return Err("empty token slice".into());
         }
@@ -3283,12 +3499,17 @@ impl Glm53Model {
             let end = (at + max_r).min(tokens.len());
             let is_last = end == tokens.len();
             let pos0 = state.pos;
-            let mode = if tokens.len() == 1 {
+            let mode = if !force_prefill && tokens.len() == 1 {
                 ChunkMode::DecodeSerial
             } else {
                 ChunkMode::Prefill
             };
-            self.forward_chunk(state, &tokens[at..end], opts, mode, has_dr, is_last)?;
+            let eff_opts = if force_prefill {
+                ForwardOpts::default()
+            } else {
+                opts
+            };
+            self.forward_chunk(state, &tokens[at..end], eff_opts, mode, has_dr, is_last)?;
             if let Some(dr) = self.drafter.as_mut() {
                 dr.ingest(
                     &self.compute_stream,
@@ -5012,6 +5233,9 @@ impl Glm53Model {
         let is_decode_step = mode != ChunkMode::Prefill;
         let is_verify = mode == ChunkMode::Verify;
         let is_draft_resident = mode == ChunkMode::DraftResident;
+        if is_decode_step && !is_draft_resident && !opts.is_exact_routing(self.cfg.top_k) {
+            st.live_is_exact = false;
+        }
         let is_warp_zero_sync = is_decode_step
             && !is_draft_resident
             && opts.zero_stall_mass > 0.0
