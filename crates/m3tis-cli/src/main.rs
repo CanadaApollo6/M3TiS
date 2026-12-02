@@ -101,7 +101,8 @@ fn print_usage() {
     eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
-    eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--ram-gib 28] [--thinking | --no-thinking]");
+    eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
+    eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");

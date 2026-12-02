@@ -34,12 +34,22 @@ pub struct PiSetupOpts {
     pub max_tokens: usize,
 }
 
-fn build_model_entry(id: &str, name: &str, context_window: usize, max_tokens: usize) -> JsonVal {
+fn build_model_entry(
+    id: &str,
+    name: &str,
+    context_window: usize,
+    max_tokens: usize,
+    supports_vision: bool,
+) -> JsonVal {
+    let mut inputs = vec![JsonVal::Str("text".into())];
+    if supports_vision {
+        inputs.push(JsonVal::Str("image".into()));
+    }
     JsonVal::Obj(vec![
         ("id".into(), JsonVal::Str(id.into())),
         ("name".into(), JsonVal::Str(name.into())),
         ("reasoning".into(), JsonVal::Bool(true)),
-        ("input".into(), JsonVal::Arr(vec![JsonVal::Str("text".into())])),
+        ("input".into(), JsonVal::Arr(inputs)),
         (
             "cost".into(),
             JsonVal::Obj(vec![
@@ -69,7 +79,13 @@ pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
         if opts.extra_model_id.as_deref() == Some(entry.id) {
             seen_extra = true;
         }
-        models.push(build_model_entry(entry.id, entry.display_name, ctx, max_t));
+        models.push(build_model_entry(
+            entry.id,
+            entry.display_name,
+            ctx,
+            max_t,
+            entry.supports_vision,
+        ));
     }
 
     if let Some(ref extra_id) = opts.extra_model_id {
@@ -79,6 +95,7 @@ pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
                 &format!("{extra_id} (M3TiS)"),
                 opts.context_window,
                 opts.max_tokens,
+                false,
             ));
         }
     }
@@ -328,6 +345,46 @@ mod tests {
         assert_eq!(m3.get("compat").unwrap().get_str("thinkingFormat"), Some("zai"));
         let models = m3.get("models").unwrap().as_arr().unwrap();
         assert_eq!(models[0].get_str("id"), Some("glm-5.3-flash"));
+        assert_eq!(
+            models[0]
+                .get("input")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["text"]
+        );
+        let qwen = models
+            .iter()
+            .find(|m| m.get_str("id") == Some("qwen3.8-27b"))
+            .expect("qwen3.8-27b in Pi provider models");
+        assert_eq!(
+            qwen.get("input")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["text", "image"]
+        );
+        let inkling = models
+            .iter()
+            .find(|m| m.get_str("id") == Some("inkling-2-mini"))
+            .expect("inkling-2-mini in Pi provider models");
+        assert_eq!(
+            inkling
+                .get("input")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["text", "image"]
+        );
         assert_eq!(
             models[0]
                 .get("samplingParams")

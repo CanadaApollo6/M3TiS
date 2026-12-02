@@ -21,6 +21,7 @@ pub struct CatalogEntry {
     pub default_kv_int8: bool,
     pub default_ram_gib: f64,
     pub default_thinking: bool,
+    pub supports_vision: bool,
     pub max_output_tokens: usize,
 }
 
@@ -39,6 +40,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: true,
         default_ram_gib: 28.0,
         default_thinking: true,
+        supports_vision: false,
         max_output_tokens: 16_384,
     },
     CatalogEntry {
@@ -55,6 +57,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: 1.0,
         default_thinking: true,
+        supports_vision: true,
         max_output_tokens: 16_384,
     },
     CatalogEntry {
@@ -71,6 +74,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: 30.0,
         default_thinking: true,
+        supports_vision: true,
         max_output_tokens: 16_384,
     },
     CatalogEntry {
@@ -87,6 +91,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: 36.0,
         default_thinking: true,
+        supports_vision: true,
         max_output_tokens: 16_384,
     },
     CatalogEntry {
@@ -103,6 +108,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: 1.0,
         default_thinking: true,
+        supports_vision: true,
         max_output_tokens: 32_768,
     },
     CatalogEntry {
@@ -119,6 +125,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: 0.0,
         default_thinking: true,
+        supports_vision: true,
         max_output_tokens: 32_768,
     },
 ];
@@ -735,11 +742,12 @@ pub fn print_models_catalog() {
             println!("    Pi LoRA : {lr_status}");
         }
         println!(
-            "    Defaults: preset={}, max_ctx={}, kv_int8={}, prefill_batch={}",
+            "    Defaults: preset={}, max_ctx={}, kv_int8={}, prefill_batch={}, vision={}",
             entry.default_preset,
             entry.default_max_ctx,
             entry.default_kv_int8,
-            entry.default_prefill_batch
+            entry.default_prefill_batch,
+            entry.supports_vision
         );
     }
 }
