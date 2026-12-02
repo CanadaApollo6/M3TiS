@@ -14,6 +14,7 @@ pub struct Qwen35Ops {
     gdn_step: CudaFunction,
     rmsnorm_gated: CudaFunction,
     qkv_prep_rope_kv: CudaFunction,
+    qkv_prep_mrope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
@@ -42,6 +43,7 @@ impl Qwen35Ops {
             gdn_step: module.function("m3tis_qwen35_gdn_step")?,
             rmsnorm_gated: module.function("m3tis_qwen35_rmsnorm_gated")?,
             qkv_prep_rope_kv: module.function("m3tis_qwen35_qkv_prep_rope_kv")?,
+            qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
             gqa_attend_gated: module.function("m3tis_qwen35_gqa_attend_gated")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
@@ -409,6 +411,36 @@ impl Qwen35Ops {
     pub fn qkv_prep_rope_kv_strided_ctrl(
         &self,
         stream: &Stream,
+        qg_raw: CuDevicePtr,
+        k_raw: CuDevicePtr,
+        v_raw: CuDevicePtr,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        q_out: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.qkv_prep_rope_kv_strided_ctrl_delta(
+            stream, qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, q_out, k_cache, v_cache, rows, nh_q,
+            nh_kv, rotary_dim, pos0, max_seq, rope_theta, eps, qg_stride, kv_stride, ctrl_ptr, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_strided_ctrl_delta(
+        &self,
+        stream: &Stream,
         mut qg_raw: CuDevicePtr,
         mut k_raw: CuDevicePtr,
         mut v_raw: CuDevicePtr,
@@ -428,6 +460,7 @@ impl Qwen35Ops {
         qg_stride: usize,
         kv_stride: usize,
         mut ctrl_ptr: CuDevicePtr,
+        mut rope_delta: i32,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -440,7 +473,7 @@ impl Qwen35Ops {
         let mut ms_i = max_seq as i32;
         let mut qgs_i = qg_stride as i32;
         let mut kvs_i = kv_stride as i32;
-        let mut args: [*mut c_void; 19] = [
+        let mut args: [*mut c_void; 20] = [
             &mut qg_raw as *mut _ as *mut c_void,
             &mut k_raw as *mut _ as *mut c_void,
             &mut v_raw as *mut _ as *mut c_void,
@@ -460,9 +493,81 @@ impl Qwen35Ops {
             &mut qgs_i as *mut _ as *mut c_void,
             &mut kvs_i as *mut _ as *mut c_void,
             &mut ctrl_ptr as *mut _ as *mut c_void,
+            &mut rope_delta as *mut _ as *mut c_void,
         ];
         unsafe {
             self.qkv_prep_rope_kv.launch(
+                (rows as u32, (nh_q + nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_mrope_kv_strided(
+        &self,
+        stream: &Stream,
+        mut qg_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_norm_w: CuDevicePtr,
+        mut k_norm_w: CuDevicePtr,
+        mut mrope_pos: CuDevicePtr,
+        mut q_out: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut rope_theta: f32,
+        mut eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+        mut mrope_h: i32,
+        mut mrope_w: i32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        let mut qgs_i = qg_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut args: [*mut c_void; 21] = [
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut q_norm_w as *mut _ as *mut c_void,
+            &mut k_norm_w as *mut _ as *mut c_void,
+            &mut mrope_pos as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut rd_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut mrope_h as *mut _ as *mut c_void,
+            &mut mrope_w as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_mrope_kv.launch(
                 (rows as u32, (nh_q + nh_kv) as u32, 1),
                 (256, 1, 1),
                 0,
@@ -1957,5 +2062,105 @@ mod tests {
             .map(|(&a, &b)| (bf16_to_f32(a) - bf16_to_f32(b)).abs())
             .fold(0.0f32, f32::max);
         assert!(max_gqa_diff < 2e-2, "Qwen3.8-27B GQA (24/4) split1 vs split4 diff={max_gqa_diff}");
+    }
+
+    #[test]
+    fn gpu_qwen35_mrope_3d_interleaved_and_rope_delta_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+
+        let (rows, nh_q, nh_kv, max_seq) = (5usize, 4usize, 2usize, 32usize);
+        let qg_dim = nh_q * 512;
+        let kv_dim = nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+        let mut seed = 0x55AA_1234_9988_7766u64;
+        let qkv_raw: Vec<u16> = (0..rows * qkv_stride)
+            .map(|_| f32_to_bf16(lcg(&mut seed) * 0.4))
+            .collect();
+        let qn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(0.05)).collect();
+        let kn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(-0.02)).collect();
+        // Mix text positions (t==h==w) and 3D image positions (t=4, h=4+ih, w=4+iw)
+        let mrope_pos: Vec<i32> = vec![
+            0, 0, 0,
+            4, 4, 4,
+            4, 4, 5,
+            4, 5, 4,
+            10, 10, 10,
+        ];
+        let d_qkv = ctx.alloc_device(qkv_raw.len() * 2).unwrap();
+        let d_qn = ctx.alloc_device(256 * 2).unwrap();
+        let d_kn = ctx.alloc_device(256 * 2).unwrap();
+        let d_mpos = ctx.alloc_device(mrope_pos.len() * 4).unwrap();
+        let d_q_mr = ctx.alloc_device(rows * nh_q * 256 * 2).unwrap();
+        let d_q_1d = ctx.alloc_device(rows * nh_q * 256 * 2).unwrap();
+        let d_kc = ctx.alloc_device(max_seq * nh_kv * 256 * 2).unwrap();
+        let d_vc = ctx.alloc_device(max_seq * nh_kv * 256 * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_qkv.ptr(), qkv_raw.as_ptr() as *const u8, qkv_raw.len() * 2).unwrap();
+            stream.htod_async(d_qn.ptr(), qn_w.as_ptr() as *const u8, 256 * 2).unwrap();
+            stream.htod_async(d_kn.ptr(), kn_w.as_ptr() as *const u8, 256 * 2).unwrap();
+            stream.htod_async(d_mpos.ptr(), mrope_pos.as_ptr() as *const u8, mrope_pos.len() * 4).unwrap();
+        }
+        ops.qkv_prep_mrope_kv_strided(
+            &stream, d_qkv.ptr(), d_qkv.at(qg_dim * 2), d_qkv.at((qg_dim + kv_dim) * 2),
+            d_qn.ptr(), d_kn.ptr(), d_mpos.ptr(), d_q_mr.ptr(), d_kc.ptr(), d_vc.ptr(),
+            rows, nh_q, nh_kv, 64, 0, max_seq, 10_000_000.0, 1e-6, qkv_stride, qkv_stride, 11, 10,
+        ).unwrap();
+        // Verify row 4 (t=h=w=10 at kv_slot=4) matches 1D RoPE with pos0=4, rope_delta=+6 bit-exact!
+        ops.qkv_prep_rope_kv_strided_ctrl_delta(
+            &stream, d_qkv.at(4 * qkv_stride * 2), d_qkv.at((4 * qkv_stride + qg_dim) * 2),
+            d_qkv.at((4 * qkv_stride + qg_dim + kv_dim) * 2),
+            d_qn.ptr(), d_kn.ptr(), d_q_1d.ptr(), d_kc.ptr(), d_vc.ptr(),
+            1, nh_q, nh_kv, 64, 4, max_seq, 10_000_000.0, 1e-6, qkv_stride, qkv_stride, 0, 6,
+        ).unwrap();
+        let mut h_mr = vec![0u16; rows * nh_q * 256];
+        let mut h_1d = vec![0u16; nh_q * 256];
+        unsafe {
+            stream.dtoh_async(h_mr.as_mut_ptr() as *mut u8, d_q_mr.ptr(), h_mr.len() * 2).unwrap();
+            stream.dtoh_async(h_1d.as_mut_ptr() as *mut u8, d_q_1d.ptr(), h_1d.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(&h_mr[4 * nh_q * 256..5 * nh_q * 256], &h_1d[..], "M-RoPE text row must match 1D RoPE+delta bit-for-bit");
+
+        // Verify 3D image row 2 (t=4, h=4, w=5) against FP64 reference across all 32 frequency pairs!
+        let r = 2usize;
+        let mut max_err = 0.0f64;
+        for h in 0..nh_q {
+            let mut sum_sq = 0.0f64;
+            let mut raw_x = [0.0f64; 256];
+            for d in 0..256 {
+                let v = bf16_to_f32(qkv_raw[r * qkv_stride + h * 512 + d]) as f64;
+                raw_x[d] = v;
+                sum_sq += v * v;
+            }
+            let rrms = 1.0 / (sum_sq / 256.0 + 1e-6).sqrt();
+            let mut xn = [0.0f64; 256];
+            for d in 0..256 {
+                let n = raw_x[d] * rrms * (1.0 + bf16_to_f32(qn_w[d]) as f64);
+                xn[d] = bf16_to_f32(f32_to_bf16(n as f32)) as f64;
+            }
+            for d in 0..64 {
+                let pair_i = if d < 32 { d } else { d - 32 };
+                let axis = if pair_i % 3 == 1 && pair_i < 33 {
+                    1
+                } else if pair_i % 3 == 2 && pair_i < 30 {
+                    2
+                } else {
+                    0
+                };
+                let pos_v = mrope_pos[r * 3 + axis] as f64;
+                let inv_f = 1.0 / (10_000_000.0f64.powf(2.0 * pair_i as f64 / 64.0));
+                let (s, c) = (pos_v * inv_f).sin_cos();
+                let ref_v = if d < 32 {
+                    xn[d] * c - xn[d + 32] * s
+                } else {
+                    xn[d] * c + xn[d - 32] * s
+                };
+                let got_v = bf16_to_f32(h_mr[(r * nh_q + h) * 256 + d]) as f64;
+                max_err = max_err.max((got_v - ref_v).abs());
+            }
+        }
+        assert!(max_err < 1.5e-2, "3D interleaved M-RoPE max_err={max_err}");
     }
 }

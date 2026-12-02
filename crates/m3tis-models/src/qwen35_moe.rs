@@ -14,6 +14,11 @@
 use crate::dflash_gen::DFlashGenDrafter;
 use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, ModelArch, LoadOptions};
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::vision::qwen3_vl::compute_qwen3_mrope_positions;
+use crate::vision::{
+    bf16_to_f32, detect_vision_spec, encode_images_on_demand, validate_vision_spans,
+    vision_prefix_compatible, EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
+};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{PoolStats, TieredExpertPool};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
@@ -22,6 +27,7 @@ use m3tis_cuda::qwen35_ops::Qwen35Ops;
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
+use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -29,7 +35,7 @@ use m3tis_format::PackCatalog;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -61,6 +67,7 @@ pub struct Qwen35MoeConfig {
     pub vocab_size: usize,
     pub rope_theta: f32,
     pub rotary_dim: usize,
+    pub mrope_section: [i32; 3],
     pub layer_types: Vec<LayerKind>,
     pub stop_token_ids: Vec<i32>,
     pub prefix: String,
@@ -150,6 +157,19 @@ impl Qwen35MoeConfig {
             .map(|v| v as f32)
             .unwrap_or_else(|| get_f("partial_rotary_factor", 0.25));
         let rotary_dim = ((head_dim as f32) * partial_rotary_factor).round() as usize;
+        let mut mrope_section = [11i32, 11i32, 10i32];
+        if let Some(arr) = rope_params
+            .and_then(|rp| rp.get("mrope_section"))
+            .and_then(JsonVal::as_arr)
+        {
+            if arr.len() == 3 {
+                for i in 0..3 {
+                    if let Some(v) = arr[i].as_i64() {
+                        mrope_section[i] = v as i32;
+                    }
+                }
+            }
+        }
 
         let full_attn_interval = get_u("full_attention_interval", 4);
         let layer_types: Vec<LayerKind> = if let Some(arr) = tc.get("layer_types").and_then(JsonVal::as_arr) {
@@ -236,6 +256,7 @@ impl Qwen35MoeConfig {
             vocab_size,
             rope_theta,
             rotary_dim,
+            mrope_section,
             layer_types,
             stop_token_ids,
             prefix,
@@ -1007,6 +1028,8 @@ fn load_dense_weight(
 /// Snapshot of Qwen3.5-MoE recurrent + full-attention KV state at an exact prefix token boundary.
 struct PrefixSnapshot {
     tokens: Vec<i32>,
+    vision_spans: Vec<VisionSpanKey>,
+    rope_delta: i32,
     conv_states: Vec<Vec<u8>>, // [n_lin][3 * C * 2]
     gdn_states: Vec<Vec<u8>>,  // [n_lin][nh_v * 128 * 128 * 4]
     kv_caches: Vec<TieredKvSnapshot>,
@@ -1050,6 +1073,8 @@ pub struct Qwen35MoeState {
     pub max_chunk: usize,
     pub pos: usize,
     pub live_tokens: Vec<i32>,
+    pub live_vision: Vec<VisionSpanKey>,
+    pub rope_delta: i32,
     // Recurrent linear-attention state (per linear layer)
     conv_states: Vec<DeviceBuf>, // [3, C] BF16
     gdn_states: Vec<DeviceBuf>,  // [nh_v, 128, 128] FP32
@@ -1322,6 +1347,8 @@ impl Qwen35MoeState {
             max_chunk: mc,
             pos: 0,
             live_tokens: Vec::new(),
+            live_vision: Vec::new(),
+            rope_delta: 0,
             conv_states,
             gdn_states,
             kv_caches,
@@ -1375,6 +1402,8 @@ impl Qwen35MoeState {
     pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
         self.pos = 0;
         self.live_tokens.clear();
+        self.live_vision.clear();
+        self.rope_delta = 0;
         self.live_logits_tokens.clear();
         self.live_logits = None;
         self.drafter_ctx_log.clear();
@@ -1400,7 +1429,11 @@ impl Qwen35MoeState {
             return Ok(());
         }
         // Update logits on duplicate snapshot instead of leaving system-boundary snapshots without logits
-        if let Some(existing) = self.snapshots.iter_mut().find(|s| s.tokens == self.live_tokens) {
+        if let Some(existing) = self
+            .snapshots
+            .iter_mut()
+            .find(|s| s.tokens == self.live_tokens && s.vision_spans == self.live_vision)
+        {
             if existing.last_logits.is_none() && last_logits.is_some() {
                 existing.last_logits = last_logits;
             }
@@ -1446,6 +1479,8 @@ impl Qwen35MoeState {
 
         self.snapshots.push(PrefixSnapshot {
             tokens: self.live_tokens.clone(),
+            vision_spans: self.live_vision.clone(),
+            rope_delta: self.rope_delta,
             conv_states,
             gdn_states,
             kv_caches,
@@ -1477,6 +1512,8 @@ impl Qwen35MoeState {
         }
         self.pos = snap.tokens.len();
         self.live_tokens = snap.tokens.clone();
+        self.live_vision = snap.vision_spans.clone();
+        self.rope_delta = snap.rope_delta;
         self.live_logits_tokens = snap.tokens.clone();
         self.live_logits = snap.last_logits.clone();
         self.drafter_ctx_log = snap.drafter_ctx.clone();
@@ -1502,6 +1539,9 @@ pub struct MoeRuntime {
 }
 
 pub struct Qwen35MoeModel {
+    ctx: Arc<CudaContext>,
+    ckpt_dir: PathBuf,
+    vision_spec: Option<VisionSpec>,
     pub cfg: Qwen35MoeConfig,
     embed: EmbedTable,
     layers: Vec<Qwen35Layer>,
@@ -1535,6 +1575,7 @@ impl Qwen35MoeModel {
         let t0 = Instant::now();
         let st = SafetensorsIndex::open_dir(ckpt_dir)?;
         let cfg = Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
+        let vision_spec = detect_vision_spec(ckpt_dir)?;
         let compute_stream = ctx.stream()?;
         let linear = LinearKernels::load(ctx)?;
         let exl3 = Exl3MoeKernels::load(ctx)?;
@@ -2012,6 +2053,9 @@ impl Qwen35MoeModel {
         };
         Ok((
             Self {
+                ctx: Arc::clone(ctx),
+                ckpt_dir: ckpt_dir.to_path_buf(),
+                vision_spec,
                 cfg,
                 embed,
                 layers,
@@ -3372,6 +3416,34 @@ impl Qwen35MoeModel {
         capture_taps: bool,
         fwd_opts: ForwardOpts,
     ) -> Result<(), Box<dyn Error>> {
+        self.forward_chunk_mm(
+            st,
+            tokens,
+            pos0,
+            commit_state,
+            compute_logits_rows,
+            greedy_argmax,
+            capture_taps,
+            fwd_opts,
+            &[],
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_mm(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        tokens: &[i32],
+        pos0: usize,
+        commit_state: bool,
+        compute_logits_rows: usize,
+        greedy_argmax: bool,
+        capture_taps: bool,
+        fwd_opts: ForwardOpts,
+        vision_spans: &[VisionEmbedSpan<'_>],
+        mrope_ptr: CuDevicePtr, // non-zero [m * 3] i32 device pointer during multimodal prefill
+    ) -> Result<(), Box<dyn Error>> {
         let m = tokens.len();
         assert!(m > 0 && m <= st.max_chunk);
         if !commit_state {
@@ -3379,8 +3451,12 @@ impl Qwen35MoeModel {
         }
         let d = self.cfg.hidden_size;
 
-        // 1. Gather embeddings on host -> upload to GPU x_f32[m, D]
-        self.embed.gather_f32(tokens, &mut st.h_embed.as_f32_mut()[..m * d]);
+        // 1. Gather embeddings on host, splice any overlapping vision spans, upload to GPU x_f32[m, D]
+        {
+            let emb_dst = &mut st.h_embed.as_f32_mut()[..m * d];
+            self.embed.gather_f32(tokens, emb_dst);
+            splice_vision_embeds_f32(emb_dst, pos0, m, d, vision_spans)?;
+        }
         unsafe {
             self.compute_stream
                 .htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), m * d * 4)?;
@@ -3396,6 +3472,7 @@ impl Qwen35MoeModel {
             .unwrap_or((0, 0));
         let has_cold = cold_len > 0;
         let can_graph = self.graphs_enabled
+            && mrope_ptr == 0
             && m <= VERIFY_MAX_ROWS
             && (self.cfg.is_dense
                 || (self.cfg.num_experts <= 512
@@ -3410,6 +3487,7 @@ impl Qwen35MoeModel {
             ctrl[2] = hot_start as i32;
             ctrl[3] = if tiered_active { n_sink as i32 } else { 0 };
             ctrl[4] = m as i32;
+            ctrl[5] = st.rope_delta;
             unsafe {
                 self.compute_stream
                     .htod_async(st.d_step_ctrl.ptr(), st.h_step_ctrl.as_ptr(), 32)?;
@@ -3428,6 +3506,7 @@ impl Qwen35MoeModel {
                     capture_taps,
                     fwd_opts,
                     ctrl_ptr,
+                    0,
                 );
                 if let Err(e) = cap_res {
                     self.compute_stream.abort_capture();
@@ -3453,6 +3532,7 @@ impl Qwen35MoeModel {
                 capture_taps,
                 fwd_opts,
                 0,
+                mrope_ptr,
             )?;
         }
 
@@ -3492,6 +3572,7 @@ impl Qwen35MoeModel {
         capture_taps: bool,
         fwd_opts: ForwardOpts,
         ctrl_ptr: CuDevicePtr,
+        mrope_ptr: CuDevicePtr,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let c_dim = self.cfg.linear_qkv_dim();
@@ -3617,28 +3698,56 @@ impl Qwen35MoeModel {
                     fa.qkv_proj.forward(
                         &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                     )?;
-                    self.ops.qkv_prep_rope_kv_strided_ctrl(
-                        &self.compute_stream,
-                        st.qkv_full_raw.ptr(),
-                        st.qkv_full_raw.at(qg_dim * 2),
-                        st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
-                        fa.q_norm_w.ptr(),
-                        fa.k_norm_w.ptr(),
-                        st.q_rot.ptr(),
-                        st.kv_caches[fi].hot_k_ptr(),
-                        st.kv_caches[fi].hot_v_ptr(),
-                        m,
-                        nh_q,
-                        nh_kv,
-                        self.cfg.rotary_dim,
-                        pos0,
-                        st.kv_caches[fi].hot_cap,
-                        self.cfg.rope_theta,
-                        eps,
-                        qkv_stride,
-                        qkv_stride,
-                        ctrl_ptr,
-                    )?;
+                    if mrope_ptr != 0 {
+                        self.ops.qkv_prep_mrope_kv_strided(
+                            &self.compute_stream,
+                            st.qkv_full_raw.ptr(),
+                            st.qkv_full_raw.at(qg_dim * 2),
+                            st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                            fa.q_norm_w.ptr(),
+                            fa.k_norm_w.ptr(),
+                            mrope_ptr,
+                            st.q_rot.ptr(),
+                            st.kv_caches[fi].hot_k_ptr(),
+                            st.kv_caches[fi].hot_v_ptr(),
+                            m,
+                            nh_q,
+                            nh_kv,
+                            self.cfg.rotary_dim,
+                            pos0,
+                            st.kv_caches[fi].hot_cap,
+                            self.cfg.rope_theta,
+                            eps,
+                            qkv_stride,
+                            qkv_stride,
+                            self.cfg.mrope_section[1],
+                            self.cfg.mrope_section[2],
+                        )?;
+                    } else {
+                        self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                            &self.compute_stream,
+                            st.qkv_full_raw.ptr(),
+                            st.qkv_full_raw.at(qg_dim * 2),
+                            st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                            fa.q_norm_w.ptr(),
+                            fa.k_norm_w.ptr(),
+                            st.q_rot.ptr(),
+                            st.kv_caches[fi].hot_k_ptr(),
+                            st.kv_caches[fi].hot_v_ptr(),
+                            m,
+                            nh_q,
+                            nh_kv,
+                            self.cfg.rotary_dim,
+                            pos0,
+                            st.kv_caches[fi].hot_cap,
+                            self.cfg.rope_theta,
+                            eps,
+                            qkv_stride,
+                            qkv_stride,
+                            ctrl_ptr,
+                            st.rope_delta,
+                        )?;
+                    }
                     self.run_full_attn_kv(st, fi, m, pos0, scale, commit_state, false, ctrl_ptr)?;
                     fa.o_proj.forward(
                         &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
@@ -3814,6 +3923,7 @@ impl Qwen35MoeModel {
     /// stream across PCIe ONCE per macro-batch instead of once per 256/512-token chunk (5-8x less
     /// PCIe traffic and 16x bigger M=16 Ampere Tensor Core tiles!). 100% lossless bit-equivalent
     /// math to `forward_chunk`, with zero Tier-1 VRAM eviction and optional DFlash tap ingestion.
+    #[allow(clippy::too_many_arguments)]
     fn forward_macro_prefill(
         &mut self,
         st: &mut Qwen35MoeState,
@@ -3821,6 +3931,8 @@ impl Qwen35MoeModel {
         pos0: usize,
         compute_last_logits: bool,
         capture_taps: bool,
+        vision_spans: &[VisionEmbedSpan<'_>],
+        mrope_base_ptr: CuDevicePtr,
     ) -> Result<(), Box<dyn Error>> {
         let n = tokens.len();
         assert!(n > 0 && n <= st.pf_macro_batch && !self.cfg.is_dense);
@@ -3847,10 +3959,11 @@ impl Qwen35MoeModel {
             )
         };
 
-        // 1. Gather embeddings for all `N` tokens -> GPU `pf_x_dev[N, D]` (FP32)
+        // 1. Gather embeddings for all `N` tokens, splice any vision spans -> GPU `pf_x_dev[N, D]` (FP32)
         {
             let mut h_emb = vec![0.0f32; n * d];
             self.embed.gather_f32(tokens, &mut h_emb);
+            splice_vision_embeds_f32(&mut h_emb, pos0, n, d, vision_spans)?;
             unsafe {
                 self.compute_stream
                     .htod_async(pf_x_ptr, h_emb.as_ptr() as *const u8, n * d * 4)?;
@@ -3982,27 +4095,56 @@ impl Qwen35MoeModel {
                         fa.qkv_proj.forward(
                             &self.linear, &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                         )?;
-                        self.ops.qkv_prep_rope_kv_strided(
-                            &self.compute_stream,
-                            st.qkv_full_raw.ptr(),
-                            st.qkv_full_raw.at(qg_dim * 2),
-                            st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
-                            fa.q_norm_w.ptr(),
-                            fa.k_norm_w.ptr(),
-                            st.q_rot.ptr(),
-                            st.kv_caches[fi].hot_k_ptr(),
-                            st.kv_caches[fi].hot_v_ptr(),
-                            m,
-                            nh_q,
-                            nh_kv,
-                            self.cfg.rotary_dim,
-                            pos0 + s,
-                            st.kv_caches[fi].hot_cap,
-                            self.cfg.rope_theta,
-                            eps,
-                            qkv_stride,
-                            qkv_stride,
-                        )?;
+                        if mrope_base_ptr != 0 {
+                            self.ops.qkv_prep_mrope_kv_strided(
+                                &self.compute_stream,
+                                st.qkv_full_raw.ptr(),
+                                st.qkv_full_raw.at(qg_dim * 2),
+                                st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                mrope_base_ptr + (s * 3 * 4) as u64,
+                                st.q_rot.ptr(),
+                                st.kv_caches[fi].hot_k_ptr(),
+                                st.kv_caches[fi].hot_v_ptr(),
+                                m,
+                                nh_q,
+                                nh_kv,
+                                self.cfg.rotary_dim,
+                                pos0 + s,
+                                st.kv_caches[fi].hot_cap,
+                                self.cfg.rope_theta,
+                                eps,
+                                qkv_stride,
+                                qkv_stride,
+                                self.cfg.mrope_section[1],
+                                self.cfg.mrope_section[2],
+                            )?;
+                        } else {
+                            self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                                &self.compute_stream,
+                                st.qkv_full_raw.ptr(),
+                                st.qkv_full_raw.at(qg_dim * 2),
+                                st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                st.q_rot.ptr(),
+                                st.kv_caches[fi].hot_k_ptr(),
+                                st.kv_caches[fi].hot_v_ptr(),
+                                m,
+                                nh_q,
+                                nh_kv,
+                                self.cfg.rotary_dim,
+                                pos0 + s,
+                                st.kv_caches[fi].hot_cap,
+                                self.cfg.rope_theta,
+                                eps,
+                                qkv_stride,
+                                qkv_stride,
+                                0,
+                                st.rope_delta,
+                            )?;
+                        }
                         self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0)?;
                         fa.o_proj.forward(
                             &self.linear, &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
@@ -4476,6 +4618,7 @@ impl Qwen35MoeModel {
         &mut self,
         st: &mut Qwen35MoeState,
         prompt_tokens: &[i32],
+        vision_spans: &[VisionEmbedSpan<'_>],
     ) -> Result<(Vec<f32>, usize), Box<dyn Error>> {
         if prompt_tokens.is_empty() {
             return Err("empty prompt_tokens".into());
@@ -4488,8 +4631,9 @@ impl Qwen35MoeModel {
             )
             .into());
         }
+        validate_vision_spans(prompt_tokens.len(), self.cfg.hidden_size, vision_spans)?;
 
-        // Check if current live state or any saved snapshot is an exact prefix of `prompt_tokens`
+        // Check if current live state or any saved snapshot is an exact, vision-compatible prefix of `prompt_tokens`
         let mut best_cached = 0usize;
         let mut best_snap: Option<usize> = None;
         let mut live_exact = false;
@@ -4497,6 +4641,7 @@ impl Qwen35MoeModel {
         if !st.live_tokens.is_empty()
             && st.live_tokens.len() <= prompt_tokens.len()
             && prompt_tokens.starts_with(&st.live_tokens)
+            && vision_prefix_compatible(st.live_tokens.len(), &st.live_vision, vision_spans)
         {
             best_cached = st.live_tokens.len();
             live_exact = true;
@@ -4505,6 +4650,7 @@ impl Qwen35MoeModel {
             if snap.tokens.len() > best_cached
                 && snap.tokens.len() <= prompt_tokens.len()
                 && prompt_tokens.starts_with(&snap.tokens)
+                && vision_prefix_compatible(snap.tokens.len(), &snap.vision_spans, vision_spans)
             {
                 best_cached = snap.tokens.len();
                 best_snap = Some(idx);
@@ -4531,7 +4677,10 @@ impl Qwen35MoeModel {
         }
 
         if best_cached == prompt_tokens.len() {
-            let live_hit = if live_exact && st.live_logits_tokens == prompt_tokens {
+            let live_hit = if live_exact
+                && st.live_logits_tokens == prompt_tokens
+                && vision_prefix_compatible(prompt_tokens.len(), &st.live_vision, vision_spans)
+            {
                 st.live_logits.clone()
             } else {
                 None
@@ -4541,7 +4690,10 @@ impl Qwen35MoeModel {
                 .or_else(|| {
                     st.snapshots
                         .iter()
-                        .find(|s| s.tokens == prompt_tokens)
+                        .find(|s| {
+                            s.tokens == prompt_tokens
+                                && vision_prefix_compatible(prompt_tokens.len(), &s.vision_spans, vision_spans)
+                        })
                         .and_then(|s| s.last_logits.clone())
                 })
             {
@@ -4555,17 +4707,49 @@ impl Qwen35MoeModel {
             best_cached = 0;
         }
 
+        // Compute 3D interleaved M-RoPE positions for the full prompt when multimodal spans are present.
+        let mrope_all: Option<(Vec<i32>, i32)> = if !vision_spans.is_empty() {
+            let merge = match self.vision_spec.as_ref() {
+                Some(VisionSpec::Qwen3Vl(vc)) => vc.spatial_merge_size,
+                _ => 2,
+            };
+            Some(compute_qwen3_mrope_positions(prompt_tokens.len(), vision_spans, merge))
+        } else {
+            None
+        };
+
         // Detect first `<|im_end|>\n` system-prompt boundary inside `prompt_tokens` so we can snapshot it
         // once and reuse it on EVERY future conversation with the same system prompt + tools!
         let mut sys_boundary: Option<usize> = None;
         if best_cached == 0 {
             if let Some(im_end_idx) = prompt_tokens.iter().position(|&t| t == 248_046) {
                 let end = (im_end_idx + 1).min(prompt_tokens.len());
-                if end >= 32 && end + 8 < prompt_tokens.len() {
+                let splits_vision = vision_spans
+                    .iter()
+                    .any(|sp| sp.token_start < end && end < sp.token_start + sp.token_len);
+                if end >= 32 && end + 8 < prompt_tokens.len() && !splits_vision {
                     sys_boundary = Some(end);
                 }
             }
         }
+
+        // Ephemeral M-RoPE device buffer owned strictly for this multimodal prefill (0 bytes retained idle).
+        let d_mrope_buf: Option<DeviceBuf> = if let Some((ref mp, _)) = mrope_all {
+            let rem_mp = &mp[best_cached * 3..];
+            if !rem_mp.is_empty() {
+                let need = rem_mp.len() * 4;
+                let buf = self.ctx.alloc_device(need.max(4))?;
+                unsafe {
+                    self.compute_stream
+                        .htod_async(buf.ptr(), rem_mp.as_ptr() as *const u8, need)?;
+                }
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let has_dr = self.drafter.is_some();
         let mut off = best_cached;
@@ -4575,64 +4759,97 @@ impl Qwen35MoeModel {
         } else {
             st.max_chunk
         };
-        while off < prompt_tokens.len() {
-            let mut end = (off + pf_step).min(prompt_tokens.len());
-            let hit_sys_boundary = if let Some(sb) = sys_boundary {
-                if off < sb && end >= sb {
-                    end = sb;
-                    true
+        let loop_res: Result<(), Box<dyn Error>> = (|| {
+            while off < prompt_tokens.len() {
+                let mut end = (off + pf_step).min(prompt_tokens.len());
+                let hit_sys_boundary = if let Some(sb) = sys_boundary {
+                    if off < sb && end >= sb {
+                        end = sb;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
-                }
-            } else {
-                false
-            };
-            let is_last = end == prompt_tokens.len();
-            let chunk_len = end - off;
-            if st.pf_macro_batch > 0 && chunk_len > VERIFY_MAX_ROWS {
-                self.forward_macro_prefill(
-                    st,
-                    &prompt_tokens[off..end],
-                    off,
-                    is_last,
-                    has_dr,
-                )?;
-            } else {
-                self.forward_chunk(
-                    st,
-                    &prompt_tokens[off..end],
-                    off,
-                    true,
-                    if is_last { 1 } else { 0 },
-                    false,
-                    has_dr,
-                    ForwardOpts::default(),
-                )?;
-                if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
-                    dr.ingest_taps(
-                        &self.compute_stream,
-                        &self.linear,
-                        taps.ptr(),
-                        chunk_len,
+                };
+                let is_last = end == prompt_tokens.len();
+                let chunk_len = end - off;
+                let chunk_mrope_ptr: CuDevicePtr = d_mrope_buf
+                    .as_ref()
+                    .map_or(0, |b| b.ptr() + ((off - best_cached) * 3 * 4) as u64);
+                if st.pf_macro_batch > 0 && chunk_len > VERIFY_MAX_ROWS {
+                    self.forward_macro_prefill(
+                        st,
+                        &prompt_tokens[off..end],
                         off,
-                        Some(&mut st.drafter_ctx_log),
+                        is_last,
+                        has_dr,
+                        vision_spans,
+                        chunk_mrope_ptr,
                     )?;
-                } else if !is_last {
-                    // Ensure `st.h_embed` / `st.h_step_ctrl` HtoD completes before next chunk overwrites them.
+                } else {
+                    self.forward_chunk_mm(
+                        st,
+                        &prompt_tokens[off..end],
+                        off,
+                        true,
+                        if is_last { 1 } else { 0 },
+                        false,
+                        has_dr,
+                        ForwardOpts::default(),
+                        vision_spans,
+                        chunk_mrope_ptr,
+                    )?;
+                    if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
+                        dr.ingest_taps(
+                            &self.compute_stream,
+                            &self.linear,
+                            taps.ptr(),
+                            chunk_len,
+                            off,
+                            Some(&mut st.drafter_ctx_log),
+                        )?;
+                    } else if !is_last {
+                        // Ensure `st.h_embed` / `st.h_step_ctrl` HtoD completes before next chunk overwrites them.
+                        self.compute_stream.synchronize()?;
+                    }
+                }
+                st.pos = end;
+                st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);
+                // Record every vision span that has started (with its full length) so even an interrupted
+                // mid-image chunk cannot match a future text-only prefix.
+                st.live_vision = vision_spans
+                    .iter()
+                    .filter(|sp| sp.token_start < end)
+                    .map(VisionSpanKey::from_span)
+                    .collect();
+                if let Some((ref mp, final_delta)) = mrope_all {
+                    if end == prompt_tokens.len() {
+                        st.rope_delta = final_delta;
+                    } else {
+                        let max_p = mp[..end * 3].iter().copied().max().unwrap_or(-1);
+                        st.rope_delta = (max_p + 1) - (end as i32);
+                    }
+                } else {
+                    st.rope_delta = 0;
+                }
+                off = end;
+
+                if hit_sys_boundary {
                     self.compute_stream.synchronize()?;
+                    st.save_snapshot(&self.compute_stream, &self.cfg, None)?;
+                    sys_boundary = None;
                 }
             }
-            st.pos = end;
-            st.live_tokens.extend_from_slice(&prompt_tokens[off..end]);
-            off = end;
-
-            if hit_sys_boundary {
-                self.compute_stream.synchronize()?;
-                st.save_snapshot(&self.compute_stream, &self.cfg, None)?;
-                sys_boundary = None;
-            }
+            Ok(())
+        })();
+        if let Err(e) = loop_res {
+            let _ = self.compute_stream.synchronize();
+            drop(d_mrope_buf);
+            return Err(e);
         }
         self.compute_stream.synchronize()?;
+        drop(d_mrope_buf);
         let first_logits = st.h_logits.as_f32_mut()[..vocab].to_vec();
         if st.prefix_cache_slots > 0 {
             st.live_logits_tokens = prompt_tokens.to_vec();
@@ -4653,6 +4870,7 @@ impl Qwen35MoeModel {
         &mut self,
         st: &mut Qwen35MoeState,
         prompt_tokens: &[i32],
+        vision_spans: &[VisionEmbedSpan<'_>],
         max_tokens: usize,
         max_drafts: usize,
         conf_threshold: f64,
@@ -4663,7 +4881,7 @@ impl Qwen35MoeModel {
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>> {
         let t_pf = Instant::now();
-        let (first_logits, prefix_cached_tokens) = self.prefill_cached(st, prompt_tokens)?;
+        let (first_logits, prefix_cached_tokens) = self.prefill_cached(st, prompt_tokens, vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
         let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
@@ -5036,6 +5254,28 @@ impl InferenceEngine for Qwen35MoeEngine {
         self.model.drafter.is_some()
     }
 
+    fn vision_spec(&self) -> Option<VisionSpec> {
+        self.model.vision_spec.clone()
+    }
+
+    fn encode_images(&mut self, images: &[DecodedImage]) -> Result<Vec<EncodedImage>, Box<dyn Error>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ref spec) = self.model.vision_spec else {
+            return Err("this checkpoint does not have vision encoder weights".into());
+        };
+        encode_images_on_demand(
+            spec,
+            &self.model.ctx,
+            &self.model.compute_stream,
+            &self.model.linear,
+            Some(&self.model.exl3),
+            &self.model.ckpt_dir,
+            images,
+        )
+    }
+
     fn pool_stats(&self) -> PoolStats {
         self.model
             .moe
@@ -5058,6 +5298,7 @@ impl InferenceEngine for Qwen35MoeEngine {
         EngineHealth {
             arch: self.arch().as_str(),
             drafter: self.model.drafter.is_some(),
+            vision: self.model.vision_spec.is_some(),
             max_ctx: self.state.max_ctx,
             vram_slots: ls.vram_slots,
             ram_slots: ls.ram_slots,
@@ -5078,6 +5319,7 @@ impl InferenceEngine for Qwen35MoeEngine {
         self.model.generate_stream(
             &mut self.state,
             req.prompt_tokens,
+            req.vision_spans,
             req.max_tokens,
             req.max_drafts,
             req.conf_threshold,
@@ -5088,4 +5330,48 @@ impl InferenceEngine for Qwen35MoeEngine {
             on_token,
         )
     }
+}
+
+fn splice_vision_embeds_f32(
+    dst: &mut [f32],
+    pos0: usize,
+    m: usize,
+    d: usize,
+    vision_spans: &[VisionEmbedSpan<'_>],
+) -> Result<(), String> {
+    let pos1 = pos0
+        .checked_add(m)
+        .ok_or_else(|| "chunk position range overflow".to_owned())?;
+    for (idx, sp) in vision_spans.iter().enumerate() {
+        let sp_end = sp
+            .token_start
+            .checked_add(sp.token_len)
+            .ok_or_else(|| format!("vision span {idx} range overflow"))?;
+        let s0 = sp.token_start.max(pos0);
+        let s1 = sp_end.min(pos1);
+        if s0 >= s1 {
+            continue;
+        }
+        for tok_pos in s0..s1 {
+            let local_r = tok_pos - pos0;
+            let src_r = tok_pos - sp.token_start;
+            let src_start = src_r
+                .checked_mul(d)
+                .ok_or_else(|| format!("vision span {idx} source offset overflow"))?;
+            let src_end = src_start
+                .checked_add(d)
+                .ok_or_else(|| format!("vision span {idx} source end overflow"))?;
+            let src_slice = sp
+                .embeds_bf16
+                .get(src_start..src_end)
+                .ok_or_else(|| format!("vision span {idx} embeds_bf16 too short for row {src_r}"))?;
+            let dst_slice = dst
+                .get_mut(local_r * d..(local_r + 1) * d)
+                .ok_or_else(|| format!("vision splice destination row {local_r} out of bounds"))?;
+            for (o, &b) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                *o = bf16_to_f32(b);
+            }
+        }
+    }
+    Ok(())
 }

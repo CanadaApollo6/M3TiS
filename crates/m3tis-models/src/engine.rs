@@ -7,8 +7,10 @@
 use crate::glm53::{ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary};
 use crate::inkling2::Inkling2LoopEngine;
 use crate::qwen35_moe::Qwen35MoeEngine;
+use crate::vision::{EncodedImage, VisionEmbedSpan, VisionSpec};
 use m3tis_cache::PoolStats;
 use m3tis_cuda::CudaContext;
+use m3tis_format::image::DecodedImage;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -70,6 +72,7 @@ pub enum ChatTemplateKind {
 pub struct EngineHealth {
     pub arch: &'static str,
     pub drafter: bool,
+    pub vision: bool,
     pub max_ctx: usize,
     pub vram_slots: usize,
     pub ram_slots: usize,
@@ -81,6 +84,7 @@ pub struct EngineHealth {
 #[derive(Debug, Clone, Copy)]
 pub struct GenerateRequest<'a> {
     pub prompt_tokens: &'a [i32],
+    pub vision_spans: &'a [VisionEmbedSpan<'a>],
     pub max_tokens: usize,
     pub max_drafts: usize,
     pub conf_threshold: f64,
@@ -100,6 +104,16 @@ pub trait InferenceEngine {
     fn load_summary(&self) -> &LoadSummary;
     fn max_ctx(&self) -> usize;
     fn has_drafter(&self) -> bool;
+    fn vision_spec(&self) -> Option<VisionSpec> {
+        None
+    }
+    fn encode_images(&mut self, images: &[DecodedImage]) -> Result<Vec<EncodedImage>, Box<dyn Error>> {
+        if images.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err("this model does not have a vision encoder".into())
+        }
+    }
     fn pool_stats(&self) -> PoolStats;
     fn expert_hits(&self) -> &[u64];
     fn health(&self) -> EngineHealth;
@@ -164,6 +178,7 @@ impl InferenceEngine for Glm53Engine {
         EngineHealth {
             arch: self.arch().as_str(),
             drafter: self.model.drafter.is_some(),
+            vision: false,
             max_ctx: self.state.max_ctx,
             vram_slots: ls.vram_slots,
             ram_slots: ls.ram_slots,
@@ -181,6 +196,9 @@ impl InferenceEngine for Glm53Engine {
         req: &GenerateRequest<'_>,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>> {
+        if !req.vision_spans.is_empty() {
+            return Err("this model does not have a vision encoder".into());
+        }
         self.model.generate_stream(
             &mut self.state,
             req.prompt_tokens,

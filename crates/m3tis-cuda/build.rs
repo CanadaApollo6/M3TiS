@@ -16,7 +16,7 @@ fn main() {
     });
     let arch = env::var("M3TIS_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
-    for name in ["router_remap", "exl3_moe", "linear_q4", "glm_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv"] {
+    for name in ["router_remap", "exl3_moe", "linear_q4", "glm_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "vision_ops"] {
         let src = root.join(format!("kernels/{name}.cu"));
         let cubin = out_dir.join(format!("{name}.cubin"));
         println!("cargo:rerun-if-changed={}", src.display());

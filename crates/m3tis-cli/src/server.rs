@@ -9,14 +9,17 @@
 
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
-    format_glm53_messages, format_inkling2_messages, format_qwen35_messages,
-    format_qwen38_messages, parse_openai_tools, parse_tool_call_args_kv, Glm53StreamParser,
-    Inkling2StreamParser, ParsedToolCall, RichChatMessage, StreamDelta, ToolCallMsg,
+    format_glm53_messages, format_inkling2_messages_segments, format_qwen35_messages_segments,
+    format_qwen38_messages_segments, parse_openai_message_content, parse_openai_tools,
+    parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall,
+    PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg,
 };
+use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
 use m3tis_models::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine};
 use m3tis_models::glm53::{ForwardOpts, GenerateResult};
+use m3tis_models::vision::{VisionEmbedSpan, VisionImageLayout, VisionSpec};
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -52,6 +55,7 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct ServerMeta {
     chat_template: ChatTemplateKind,
+    vision_spec: Option<VisionSpec>,
     max_ctx: usize,
     health: Mutex<EngineHealth>,
     active_gen: AtomicUsize,
@@ -91,8 +95,49 @@ struct InferDone {
     post_stats: PoolStats,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlannedImageSpan {
+    pub image_idx: usize,
+    pub token_start: usize,
+    pub token_len: usize,
+}
+
+/// Tokenize multimodal [`PromptSegment`]s, replacing each [`PromptSegment::ImagePlaceholder`]
+/// directly with `layouts[image_idx].token_count` copies of `image_token_id` and recording exact spans.
+pub(crate) fn tokenize_prompt_segments(
+    tokenizer: &BpeTokenizer,
+    segments: &[PromptSegment],
+    layouts: &[VisionImageLayout],
+    image_token_id: i32,
+) -> (Vec<i32>, Vec<PlannedImageSpan>) {
+    let mut tokens = Vec::new();
+    let mut spans = Vec::new();
+    for seg in segments {
+        match seg {
+            PromptSegment::Text(t) => {
+                if !t.is_empty() {
+                    tokens.extend(tokenizer.encode(t));
+                }
+            }
+            PromptSegment::ImagePlaceholder { image_idx } => {
+                let lay = layouts[*image_idx];
+                let start = tokens.len();
+                tokens.resize(start + lay.token_count, image_token_id);
+                spans.push(PlannedImageSpan {
+                    image_idx: *image_idx,
+                    token_start: start,
+                    token_len: lay.token_count,
+                });
+            }
+        }
+    }
+    (tokens, spans)
+}
+
 struct EngineJob {
     prompt_tokens: Vec<i32>,
+    images: Vec<DecodedImage>,
+    image_spans: Vec<PlannedImageSpan>,
     max_tokens: usize,
     max_drafts: usize,
     conf_threshold: f64,
@@ -193,11 +238,13 @@ pub fn run_server(
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr)?;
     let ls = engine.load_summary();
+    let vision_spec = engine.vision_spec();
     println!(
-        "[m3tis serve] listening on http://{addr} | model={} ({}) | drafter={} | vram_slots={} | ram_slots={} | max_ctx={} | thinking={} | workers={}",
+        "[m3tis serve] listening on http://{addr} | model={} ({}) | drafter={} | vision={} | vram_slots={} | ram_slots={} | max_ctx={} | thinking={} | workers={}",
         cfg.model_name,
         engine.arch().as_str(),
         engine.has_drafter(),
+        vision_spec.as_ref().map_or("none", VisionSpec::arch_name),
         ls.vram_slots,
         ls.ram_slots,
         engine.max_ctx(),
@@ -208,6 +255,7 @@ pub fn run_server(
 
     let meta = Arc::new(ServerMeta {
         chat_template: engine.chat_template(),
+        vision_spec,
         max_ctx: engine.max_ctx(),
         health: Mutex::new(engine.health()),
         active_gen: AtomicUsize::new(0),
@@ -264,46 +312,84 @@ pub fn run_server(
         // Dedicated single GPU/CUDA owner loop on the thread that created the CUDA context
         while let Ok(job) = job_rx.recv() {
             let pre_stats = engine.pool_stats();
-            let gen_req = GenerateRequest {
-                prompt_tokens: &job.prompt_tokens,
-                max_tokens: job.max_tokens,
-                max_drafts: job.max_drafts,
-                conf_threshold: job.conf_threshold,
-                temperature: job.temperature,
-                top_p: job.top_p,
-                seed: job.seed,
-                fwd_opts: job.fwd_opts,
-            };
             let cancel = &job.cancel;
             let tok_tx = job.tok_tx;
             let mut send_timed_out = false;
-            let res = engine.generate_stream(&gen_req, &mut |tok_id| {
-                if cancel.load(Ordering::Acquire) {
-                    return false;
+
+            let encoded_res = if job.images.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let t_vis = Instant::now();
+                let enc = engine.encode_images(&job.images);
+                if let Ok(ref imgs) = enc {
+                    let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
+                    println!(
+                        "[vision] encoded {} image(s) -> {} tokens in {:.1} ms",
+                        imgs.len(),
+                        n_toks,
+                        t_vis.elapsed().as_secs_f64() * 1e3
+                    );
                 }
-                match tok_tx.try_send(tok_id) {
-                    Ok(()) => true,
-                    Err(TrySendError::Disconnected(_)) => false,
-                    Err(TrySendError::Full(mut pending)) => {
-                        let deadline = Instant::now() + GPU_TOKEN_SEND_DEADLINE;
-                        loop {
-                            if cancel.load(Ordering::Acquire) {
-                                return false;
+                enc
+            };
+
+            let res = match encoded_res {
+                Ok(encoded) => {
+                    let vision_spans: Vec<VisionEmbedSpan<'_>> = job
+                        .image_spans
+                        .iter()
+                        .map(|sp| {
+                            let img = &encoded[sp.image_idx];
+                            VisionEmbedSpan {
+                                token_start: sp.token_start,
+                                token_len: sp.token_len,
+                                grid_thw: img.grid_thw,
+                                embeds_bf16: &img.embeds_bf16,
+                                content_sha256: img.content_sha256,
                             }
-                            if Instant::now() >= deadline {
-                                send_timed_out = true;
-                                return false;
-                            }
-                            std::thread::sleep(Duration::from_millis(1));
-                            match tok_tx.try_send(pending) {
-                                Ok(()) => return true,
-                                Err(TrySendError::Disconnected(_)) => return false,
-                                Err(TrySendError::Full(v)) => pending = v,
+                        })
+                        .collect();
+                    let gen_req = GenerateRequest {
+                        prompt_tokens: &job.prompt_tokens,
+                        vision_spans: &vision_spans,
+                        max_tokens: job.max_tokens,
+                        max_drafts: job.max_drafts,
+                        conf_threshold: job.conf_threshold,
+                        temperature: job.temperature,
+                        top_p: job.top_p,
+                        seed: job.seed,
+                        fwd_opts: job.fwd_opts,
+                    };
+                    engine.generate_stream(&gen_req, &mut |tok_id| {
+                        if cancel.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        match tok_tx.try_send(tok_id) {
+                            Ok(()) => true,
+                            Err(TrySendError::Disconnected(_)) => false,
+                            Err(TrySendError::Full(mut pending)) => {
+                                let deadline = Instant::now() + GPU_TOKEN_SEND_DEADLINE;
+                                loop {
+                                    if cancel.load(Ordering::Acquire) {
+                                        return false;
+                                    }
+                                    if Instant::now() >= deadline {
+                                        send_timed_out = true;
+                                        return false;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(1));
+                                    match tok_tx.try_send(pending) {
+                                        Ok(()) => return true,
+                                        Err(TrySendError::Disconnected(_)) => return false,
+                                        Err(TrySendError::Full(v)) => pending = v,
+                                    }
+                                }
                             }
                         }
-                    }
+                    })
                 }
-            });
+                Err(e) => Err(e),
+            };
             drop(tok_tx);
             let post_stats = engine.pool_stats();
             if let Ok(mut h) = meta.health.lock() {
@@ -411,10 +497,11 @@ fn handle_connection(
         ("GET", "/health") => {
             let h = *meta.health.lock().unwrap();
             let body = format!(
-                r#"{{"status":"ok","model":{},"arch":{},"drafter":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
+                r#"{{"status":"ok","model":{},"arch":{},"drafter":{},"vision":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
                 json_quote(&cfg.model_name),
                 json_quote(h.arch),
                 h.drafter,
+                h.vision,
                 h.max_ctx,
                 h.vram_slots,
                 h.ram_slots,
@@ -677,15 +764,20 @@ fn resolve_thinking_mode(req: &JsonVal, default_thinking: bool) -> (bool, Option
     (default_thinking, None)
 }
 
-fn parse_chat_messages(req: &JsonVal) -> Option<Vec<RichChatMessage>> {
-    let arr = req.get("messages")?.as_arr()?;
+fn parse_chat_messages(req: &JsonVal) -> Result<(Vec<RichChatMessage>, Vec<String>), String> {
+    let arr = req
+        .get("messages")
+        .and_then(JsonVal::as_arr)
+        .ok_or_else(|| "missing 'messages' array".to_owned())?;
     let mut msgs = Vec::with_capacity(arr.len());
+    let mut image_urls = Vec::new();
     for item in arr {
         if item.as_obj().is_none() {
             continue;
         }
         let role = item.get_str("role").unwrap_or("user").to_owned();
-        let content = extract_message_content(item.get("content"));
+        let (content, content_parts) =
+            parse_openai_message_content(item.get("content"), &mut image_urls)?;
         let reasoning_content = item.get_str("reasoning_content").map(|s| s.to_owned());
         let tool_call_id = item.get_str("tool_call_id").map(|s| s.to_owned());
 
@@ -708,12 +800,13 @@ fn parse_chat_messages(req: &JsonVal) -> Option<Vec<RichChatMessage>> {
         msgs.push(RichChatMessage {
             role,
             content,
+            content_parts,
             reasoning_content,
             tool_calls,
             tool_call_id,
         });
     }
-    Some(msgs)
+    Ok((msgs, image_urls))
 }
 
 fn format_sse_delta(req_id: &str, created: u64, model: &str, delta: &StreamDelta) -> String {
@@ -762,10 +855,13 @@ fn format_tool_calls_json(calls: &[ParsedToolCall]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_engine_job(
     stream: &mut TcpStream,
     job_tx: &SyncSender<EngineJob>,
     prompt_tokens: Vec<i32>,
+    images: Vec<DecodedImage>,
+    image_spans: Vec<PlannedImageSpan>,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
@@ -784,6 +880,8 @@ fn submit_engine_job(
     let (done_tx, done_rx) = mpsc::sync_channel::<Result<InferDone, String>>(1);
     let job = EngineJob {
         prompt_tokens,
+        images,
+        image_spans,
         max_tokens,
         max_drafts: cfg.max_drafts,
         conf_threshold: cfg.draft_conf,
@@ -856,35 +954,96 @@ fn handle_chat_completions(
     let stop_seqs = extract_stops(&req);
     let tools = parse_openai_tools(req.get("tools"));
 
-    let messages = match parse_chat_messages(&req) {
-        Some(m) => m,
-        None => {
+    let (messages, image_urls) = match parse_chat_messages(&req) {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+            return Ok(());
+        }
+    };
+
+    // Decode & plan images on the HTTP worker thread (never stalling the GPU worker or /health).
+    let (decoded_images, image_layouts, image_token_id) = if !image_urls.is_empty() {
+        let Some(ref vspec) = meta.vision_spec else {
             write_response(
                 stream,
                 400,
                 "Bad Request",
                 "application/json",
-                br#"{"error":{"message":"missing 'messages' array","type":"invalid_request_error"}}"#,
+                br#"{"error":{"message":"this model does not have a vision encoder","type":"invalid_request_error"}}"#,
             )?;
+            return Ok(());
+        };
+        let (imgs, lays) = match decode_and_plan_request_images(
+            &image_urls,
+            vspec,
+            meta.max_ctx,
+            MAX_REQUEST_DECODED_IMAGE_BYTES,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_quote(&e)
+                );
+                write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+                return Ok(());
+            }
+        };
+        (imgs, lays, vspec.image_token_id())
+    } else {
+        (Vec::new(), Vec::new(), 0i32)
+    };
+
+    let segments_res: Result<Vec<PromptSegment>, String> = match meta.chat_template {
+        ChatTemplateKind::Glm5 => {
+            if !decoded_images.is_empty() {
+                Err("this model does not support image inputs".to_owned())
+            } else {
+                Ok(vec![PromptSegment::Text(format_glm53_messages(
+                    &messages,
+                    &tools,
+                    enable_thinking,
+                    reasoning_effort.as_deref(),
+                ))])
+            }
+        }
+        ChatTemplateKind::ChatMl => {
+            format_qwen35_messages_segments(&messages, &tools, enable_thinking)
+        }
+        ChatTemplateKind::ChatMlQwen38 => format_qwen38_messages_segments(
+            &messages,
+            &tools,
+            enable_thinking,
+            reasoning_effort.as_deref(),
+        ),
+        ChatTemplateKind::Inkling2 => format_inkling2_messages_segments(
+            &messages,
+            &tools,
+            enable_thinking,
+            reasoning_effort.as_deref(),
+        ),
+    };
+    let segments = match segments_res {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
             return Ok(());
         }
     };
 
-    let prompt_str = match meta.chat_template {
-        ChatTemplateKind::Glm5 => {
-            format_glm53_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
-        }
-        ChatTemplateKind::ChatMl => format_qwen35_messages(&messages, &tools, enable_thinking),
-        ChatTemplateKind::ChatMlQwen38 => {
-            format_qwen38_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
-        }
-        ChatTemplateKind::Inkling2 => {
-            format_inkling2_messages(&messages, &tools, enable_thinking, reasoning_effort.as_deref())
-        }
-    };
     let is_inkling2 = meta.chat_template == ChatTemplateKind::Inkling2;
     let skip_special_decode = !is_inkling2;
-    let prompt_tokens = tokenizer.encode(&prompt_str);
+    let (prompt_tokens, image_spans) =
+        tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
     if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
         let msg = format!(
             r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
@@ -904,6 +1063,8 @@ fn handle_chat_completions(
         stream,
         job_tx,
         prompt_tokens,
+        decoded_images,
+        image_spans,
         max_tokens,
         temperature,
         top_p,
@@ -1218,6 +1379,8 @@ fn handle_completions(
         stream,
         job_tx,
         prompt_tokens,
+        Vec::new(),
+        Vec::new(),
         max_tokens,
         temperature,
         top_p,
@@ -1331,24 +1494,33 @@ fn extract_stops(req: &JsonVal) -> Vec<String> {
     }
 }
 
-fn extract_message_content(v: Option<&JsonVal>) -> String {
-    match v {
-        Some(JsonVal::Str(s)) => s.clone(),
-        Some(JsonVal::Arr(arr)) => {
-            let mut out = String::new();
-            for item in arr {
-                if item.get_str("type") == Some("text") {
-                    if let Some(t) = item.get_str("text") {
-                        out.push_str(t);
-                    }
-                } else if let Some(s) = item.as_str() {
-                    out.push_str(s);
-                }
-            }
-            out
+const MAX_REQUEST_DECODED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
+fn decode_and_plan_request_images(
+    image_urls: &[String],
+    vspec: &VisionSpec,
+    max_ctx: usize,
+    max_total_rgba_bytes: usize,
+) -> Result<(Vec<DecodedImage>, Vec<VisionImageLayout>), String> {
+    let mut decoded_images = Vec::with_capacity(image_urls.len());
+    let mut image_layouts = Vec::with_capacity(image_urls.len());
+    let mut remaining_rgba_bytes = max_total_rgba_bytes;
+    let mut planned_tokens = 0usize;
+
+    for url in image_urls {
+        let img = decode_image_url_with_budget(url, remaining_rgba_bytes)?;
+        remaining_rgba_bytes = remaining_rgba_bytes.saturating_sub(img.rgba().len());
+        let lay = vspec.plan_image(&img)?;
+        planned_tokens = planned_tokens.saturating_add(lay.token_count);
+        if planned_tokens >= max_ctx {
+            return Err(format!(
+                "images require at least {planned_tokens} tokens, exceeding max_ctx {max_ctx}"
+            ));
         }
-        _ => String::new(),
+        decoded_images.push(img);
+        image_layouts.push(lay);
     }
+    Ok((decoded_images, image_layouts))
 }
 
 #[cfg(test)]
@@ -1375,7 +1547,8 @@ mod tests {
         assert!(think);
         assert_eq!(effort, None);
 
-        let msgs = parse_chat_messages(&req).unwrap();
+        let (msgs, imgs) = parse_chat_messages(&req).unwrap();
+        assert!(imgs.is_empty());
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[2].tool_calls.len(), 1);
         assert_eq!(msgs[2].tool_calls[0].name, "bash");
@@ -1473,5 +1646,121 @@ mod tests {
         let res2 = read_http_request(&mut srv2, Duration::from_secs(2));
         let _ = h.join();
         assert!(matches!(res2, Err(HttpReadErr::HeaderTooLarge)));
+    }
+
+    #[test]
+    fn parse_chat_messages_extracts_multimodal_images_and_orders_spans() {
+        let req = parse_json(
+            br#"{
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                        {"type": "text", "text": "Compare with:"},
+                        {"type": "image_url", "image_url": "data:image/jpeg;base64,BBBB"}
+                    ]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (msgs, urls) = parse_chat_messages(&req).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "data:image/png;base64,AAAA");
+        assert_eq!(urls[1], "data:image/jpeg;base64,BBBB");
+        assert!(!msgs[0].has_images());
+        assert!(msgs[1].has_images());
+
+        let qwen_segs = format_qwen35_messages_segments(&msgs, &[], false).unwrap();
+        let placeholders: Vec<usize> = qwen_segs
+            .iter()
+            .filter_map(|s| match s {
+                PromptSegment::ImagePlaceholder { image_idx } => Some(*image_idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(placeholders, vec![0, 1]);
+
+        let ink_segs = format_inkling2_messages_segments(&msgs, &[], true, None).unwrap();
+        let ink_ph: Vec<usize> = ink_segs
+            .iter()
+            .filter_map(|s| match s {
+                PromptSegment::ImagePlaceholder { image_idx } => Some(*image_idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ink_ph, vec![0, 1]);
+
+        // Image in system role is rejected by both Qwen and Inkling templates
+        let bad_req = parse_json(
+            br#"{"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#,
+        )
+        .unwrap();
+        let (bad_msgs, _) = parse_chat_messages(&bad_req).unwrap();
+        assert!(format_qwen35_messages_segments(&bad_msgs, &[], false).is_err());
+        assert!(format_inkling2_messages_segments(&bad_msgs, &[], true, None).is_err());
+    }
+
+    #[test]
+    fn decode_and_plan_enforces_cumulative_byte_budget_and_early_ctx_stop() {
+        use m3tis_models::vision::inkling2_vision::Inkling2VisionConfig;
+        let vspec = VisionSpec::Inkling2(Inkling2VisionConfig {
+            num_hidden_layers: 1,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_attention_heads: 1,
+            head_dim: 64,
+            patch_size: 20,
+            merge_size: 2,
+            cell_height: 40,
+            cell_width: 40,
+            posemb_grid_size: 8,
+            projection_hidden_dim: 64,
+            text_hidden_size: 64,
+            layer_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            image_token_id: 200_054,
+        });
+        // Valid 80x40 grayscale PGM (`P5\n80 40\n255\n` + 3200 bytes) -> 12,800 RGBA bytes, 2 tokens
+        let mut pgm = b"P5\n80 40\n255\n".to_vec();
+        pgm.resize(pgm.len() + 80 * 40, 128);
+        let b64_encode = |data: &[u8]| -> String {
+            const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TAB[((n >> 18) & 63) as usize] as char);
+                out.push(TAB[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { TAB[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TAB[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
+        let uri = format!("data:image/x-portable-graymap;base64,{}", b64_encode(&pgm));
+
+        // 1. Cumulative decoded RGBA byte budget stops before allocating the 3rd image
+        let err_budget = decode_and_plan_request_images(
+            &[uri.clone(), uri.clone(), uri.clone()],
+            &vspec,
+            1024,
+            25_600,
+        )
+        .unwrap_err();
+        assert!(err_budget.contains("budget"), "unexpected error: {err_budget}");
+
+        // 2. Early context-limit rejection stops BEFORE attempting to decode invalid trailing URL
+        let err_ctx = decode_and_plan_request_images(
+            &[uri.clone(), uri, "https://should-never-be-reached.invalid/x.png".to_owned()],
+            &vspec,
+            4,
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(err_ctx.contains("max_ctx"), "unexpected error: {err_ctx}");
     }
 }

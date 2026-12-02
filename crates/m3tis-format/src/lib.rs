@@ -13,6 +13,7 @@ use std::path::Path;
 
 pub mod chat;
 pub mod exl3_ref;
+pub mod image;
 pub mod json;
 pub mod lora;
 pub mod safetensors;

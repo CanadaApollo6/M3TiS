@@ -8,6 +8,7 @@ pub mod inkling2;
 pub mod inkling2_dspark;
 pub mod prefix_disk;
 pub mod qwen35_moe;
+pub mod vision;
 
 /// Synchronization state guarding a reusable pinned host staging buffer across async `htod_async` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,6 +18,10 @@ use crate::dflash_gen::{is_dflash_dir, DFlashGenDrafter};
 use crate::engine::{ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch};
 use crate::glm53::{GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
+use crate::vision::{
+    detect_vision_spec, encode_images_on_demand, validate_vision_spans, vision_prefix_compatible,
+    EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
+};
 use m3tis_cache::PoolStats;
 use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
@@ -25,13 +29,14 @@ use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels;
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
+use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
 use m3tis_format::safetensors::SafetensorsIndex;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -487,6 +492,7 @@ enum PrefixDraftSnapshot {
 
 struct PrefixSnapshot {
     tokens: Vec<i32>,
+    vision_spans: Vec<VisionSpanKey>,
     // Packed host copy of all 48 visits' active KV + sconv states (for instant multi-turn reuse!)
     visit_kv: Vec<TieredKvSnapshot>,
     visit_sconv: Vec<Vec<u8>>,
@@ -574,7 +580,9 @@ struct InklingGraphKey {
 }
 
 pub struct Inkling2LoopEngine {
-    _ctx: Arc<CudaContext>,
+    ctx: Arc<CudaContext>,
+    ckpt_dir: PathBuf,
+    vision_spec: Option<VisionSpec>,
     stream: Stream,
     pub cfg: Inkling2Config,
     lin: LinearKernels,
@@ -616,6 +624,7 @@ pub struct Inkling2LoopEngine {
     max_ctx: usize,
     cur_pos: usize,
     cached_tokens: Vec<i32>,
+    cached_vision: Vec<VisionSpanKey>,
     prefix_slots: usize,
     prefix_cache: Vec<PrefixSnapshot>,
     pub load_summary: LoadSummary,
@@ -631,6 +640,7 @@ impl Inkling2LoopEngine {
     ) -> Result<Self, Box<dyn Error>> {
         let t0 = Instant::now();
         let cfg = Inkling2Config::from_ckpt_dir(ckpt_dir)?;
+        let vision_spec = detect_vision_spec(ckpt_dir)?;
         let stream = ctx.stream()?;
         let lin = LinearKernels::load(ctx)?;
         let moe = Nvfp4MoeKernels::load(ctx)?;
@@ -1541,7 +1551,9 @@ impl Inkling2LoopEngine {
         let commit_copy_done = ctx.event()?;
 
         let mut engine = Self {
-            _ctx: Arc::clone(ctx),
+            ctx: Arc::clone(ctx),
+            ckpt_dir: ckpt_dir.to_path_buf(),
+            vision_spec,
             stream,
             cfg,
             lin,
@@ -1580,6 +1592,7 @@ impl Inkling2LoopEngine {
             max_ctx,
             cur_pos: 0,
             cached_tokens: Vec::new(),
+            cached_vision: Vec::new(),
             prefix_slots: opts.prefix_cache_slots,
             prefix_cache: Vec::new(),
             load_summary,
@@ -1606,6 +1619,7 @@ impl Inkling2LoopEngine {
         self.commit_copy_pending = false;
         self.cur_pos = 0;
         self.cached_tokens.clear();
+        self.cached_vision.clear();
         Ok(())
     }
 
@@ -1698,11 +1712,16 @@ impl Inkling2LoopEngine {
 
         let snap = PrefixSnapshot {
             tokens: self.cached_tokens.clone(),
+            vision_spans: self.cached_vision.clone(),
             visit_kv,
             visit_sconv,
             draft_kv,
         };
-        if let Some(pos) = self.prefix_cache.iter().position(|s| s.tokens == snap.tokens) {
+        if let Some(pos) = self
+            .prefix_cache
+            .iter()
+            .position(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
+        {
             self.prefix_cache.remove(pos);
         }
         if self.prefix_cache.len() >= self.prefix_slots {
@@ -1712,16 +1731,24 @@ impl Inkling2LoopEngine {
         Ok(())
     }
 
-    fn try_restore_prefix(&mut self, prompt: &[i32]) -> Result<usize, Box<dyn Error>> {
+    fn try_restore_prefix(
+        &mut self,
+        prompt: &[i32],
+        vision_spans: &[VisionEmbedSpan<'_>],
+    ) -> Result<usize, Box<dyn Error>> {
         if prompt.len() < 2 {
             return Ok(0);
         }
-        // Only exact-prefix match (since sconv + SWA state is exact at snapshot end, never truncated mid-stream).
+        // Only exact, vision-compatible prefix match (sconv + SWA state is exact at snapshot end).
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (i, snap) in self.prefix_cache.iter().enumerate() {
             let n = snap.tokens.len();
-            if n < prompt.len() && n > best_len && prompt[..n] == snap.tokens[..] {
+            if n < prompt.len()
+                && n > best_len
+                && prompt[..n] == snap.tokens[..]
+                && vision_prefix_compatible(n, &snap.vision_spans, vision_spans)
+            {
                 best_len = n;
                 best_idx = Some(i);
             }
@@ -1773,6 +1800,7 @@ impl Inkling2LoopEngine {
         self.stream.synchronize()?;
         self.cur_pos = best_len;
         self.cached_tokens = snap.tokens.clone();
+        self.cached_vision = snap.vision_spans.clone();
         Ok(best_len)
     }
 
@@ -1827,6 +1855,15 @@ impl Inkling2LoopEngine {
         tokens: &[i32],
         compute_logits: bool,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
+        self.forward_chunk_mm(tokens, compute_logits, &[])
+    }
+
+    pub fn forward_chunk_mm(
+        &mut self,
+        tokens: &[i32],
+        compute_logits: bool,
+        vision_spans: &[VisionEmbedSpan<'_>],
+    ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
         let mode = if compute_logits {
             LogitsMode::LastOnly
         } else {
@@ -1834,7 +1871,7 @@ impl Inkling2LoopEngine {
         };
         let capture_taps = self.drafter.is_some();
         let pos0 = self.cur_pos;
-        let out = self.forward_chunk_internal(tokens, capture_taps, false, mode)?;
+        let out = self.forward_chunk_internal_mm(tokens, capture_taps, false, mode, vision_spans)?;
         let committed_pos = self.cur_pos;
         self.maybe_evict_tiered_kv(committed_pos)?;
         self.ingest_drafter_context(tokens.len(), pos0, compute_logits, false)?;
@@ -1855,7 +1892,7 @@ impl Inkling2LoopEngine {
         let out_rows = if all_rows { tokens.len() } else { 1usize };
         let pos0 = self.cur_pos;
         let capture_taps = self.drafter.is_some();
-        self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, mode, true)?;
+        self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, &[])?;
         unsafe {
             self.stream.dtoh_async(
                 self.scratch.h_argmax.as_mut_ptr(),
@@ -1879,7 +1916,25 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
-        let out_rows = match self.forward_chunk_to_logits(tokens, capture_taps, save_sconv_hist, logits_mode, false)? {
+        self.forward_chunk_internal_mm(tokens, capture_taps, save_sconv_hist, logits_mode, &[])
+    }
+
+    fn forward_chunk_internal_mm(
+        &mut self,
+        tokens: &[i32],
+        capture_taps: bool,
+        save_sconv_hist: bool,
+        logits_mode: LogitsMode,
+        vision_spans: &[VisionEmbedSpan<'_>],
+    ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
+        let out_rows = match self.forward_chunk_to_logits_mm(
+            tokens,
+            capture_taps,
+            save_sconv_hist,
+            logits_mode,
+            false,
+            vision_spans,
+        )? {
             Some(r) => r,
             None => return Ok(None),
         };
@@ -1896,13 +1951,14 @@ impl Inkling2LoopEngine {
         Ok(Some(logits))
     }
 
-    fn forward_chunk_to_logits(
+    fn forward_chunk_to_logits_mm(
         &mut self,
         tokens: &[i32],
         capture_taps: bool,
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
         run_argmax: bool,
+        vision_spans: &[VisionEmbedSpan<'_>],
     ) -> Result<Option<usize>, Box<dyn Error>> {
         let rows = tokens.len();
         assert!(rows > 0 && rows <= self.scratch.max_rows);
@@ -1917,6 +1973,8 @@ impl Inkling2LoopEngine {
         }
 
         let d = self.cfg.hidden;
+        let pos1 = pos0 + rows;
+        validate_vision_spans(self.max_ctx, d, vision_spans)?;
         if self.step_copy_pending {
             self.step_copy_done.synchronize()?;
             self.step_copy_pending = false;
@@ -1938,6 +1996,10 @@ impl Inkling2LoopEngine {
             )?;
         }
 
+        let has_vision_in_chunk = vision_spans
+            .iter()
+            .any(|sp| sp.token_start < pos1 && sp.token_start + sp.token_len > pos0);
+
         let (cold_len, hot_start, n_sink, tiered_active) = match self.first_global_visit {
             Some(vi) => {
                 let kv = &self.caches[vi].kv;
@@ -1954,6 +2016,7 @@ impl Inkling2LoopEngine {
         };
         let can_graph = self.graphs_enabled
             && !self.any_pinned
+            && !has_vision_in_chunk
             && rows <= 8
             && (!tiered_active || pos0 >= n_sink);
 
@@ -1993,6 +2056,7 @@ impl Inkling2LoopEngine {
                     run_argmax,
                     attn_regime,
                     ctrl_ptr,
+                    false,
                 );
                 if let Err(e) = cap_res {
                     self.stream.abort_capture();
@@ -2003,6 +2067,42 @@ impl Inkling2LoopEngine {
             }
             self.forward_graphs[&gkey].launch(&self.stream)?;
         } else {
+            if has_vision_in_chunk {
+                // Exact match to HF `Inkling2LoopModel.forward`: apply `embed_norm` to text token
+                // embeddings into `stack[0]`, then overwrite vision token rows with raw (un-normed)
+                // `proj_out` BF16 vision embeddings!
+                self.ops.rmsnorm_bf16(
+                    &self.stream,
+                    self.scratch.embed_tmp.ptr(),
+                    self.embed_norm.ptr(),
+                    self.scratch.stack.ptr(),
+                    rows,
+                    d,
+                    self.cfg.rms_eps,
+                )?;
+                for sp in vision_spans {
+                    let s0 = sp.token_start.max(pos0);
+                    let s1 = (sp.token_start + sp.token_len).min(pos1);
+                    if s0 >= s1 {
+                        continue;
+                    }
+                    let count_rows = s1 - s0;
+                    let src_off = (s0 - sp.token_start) * d;
+                    let src_end = src_off + count_rows * d;
+                    let src = sp
+                        .embeds_bf16
+                        .get(src_off..src_end)
+                        .ok_or("vision span embeds_bf16 slice out of bounds")?;
+                    let dst_byte_off = (s0 - pos0) * d * 2;
+                    unsafe {
+                        self.stream.htod_async(
+                            self.scratch.stack.at(dst_byte_off),
+                            src.as_ptr() as *const u8,
+                            src.len() * 2,
+                        )?;
+                    }
+                }
+            }
             self.step_copy_done.record(&self.stream)?;
             self.step_copy_pending = true;
             self.launch_forward_body(
@@ -2014,12 +2114,27 @@ impl Inkling2LoopEngine {
                 run_argmax,
                 attn_regime,
                 0,
+                has_vision_in_chunk,
             )?;
+            if has_vision_in_chunk {
+                self.stream.synchronize()?;
+                self.step_copy_pending = false;
+            }
         }
 
         if !save_sconv_hist {
             self.cur_pos += rows;
             self.cached_tokens.extend_from_slice(tokens);
+            // Record every vision span that has started (with its full length) so even an interrupted
+            // mid-image chunk cannot match a future text-only prefix.
+            for sp in vision_spans {
+                if sp.token_start < self.cur_pos {
+                    let key = VisionSpanKey::from_span(sp);
+                    if !self.cached_vision.contains(&key) {
+                        self.cached_vision.push(key);
+                    }
+                }
+            }
         }
         Ok(match logits_mode {
             LogitsMode::None => None,
@@ -2039,6 +2154,7 @@ impl Inkling2LoopEngine {
         run_argmax: bool,
         attn_regime: u8,
         ctrl_ptr: CuDevicePtr,
+        skip_embed_norm: bool,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden;
         let q_dim = self.cfg.nh_q * self.cfg.head_dim;
@@ -2049,15 +2165,17 @@ impl Inkling2LoopEngine {
         let f32_stream_bytes = rows * d * 4;
         let bf16_stream_bytes = rows * d * 2;
 
-        self.ops.rmsnorm_bf16(
-            &self.stream,
-            self.scratch.embed_tmp.ptr(),
-            self.embed_norm.ptr(),
-            self.scratch.stack.ptr(), // stack[0]
-            rows,
-            d,
-            self.cfg.rms_eps,
-        )?;
+        if !skip_embed_norm {
+            self.ops.rmsnorm_bf16(
+                &self.stream,
+                self.scratch.embed_tmp.ptr(),
+                self.embed_norm.ptr(),
+                self.scratch.stack.ptr(), // stack[0]
+                rows,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        }
 
         let mut num_blocks = 0usize;
         let mut prelude_blocks = 0usize;
@@ -3351,6 +3469,28 @@ impl InferenceEngine for Inkling2LoopEngine {
         self.drafter.is_some()
     }
 
+    fn vision_spec(&self) -> Option<VisionSpec> {
+        self.vision_spec.clone()
+    }
+
+    fn encode_images(&mut self, images: &[DecodedImage]) -> Result<Vec<EncodedImage>, Box<dyn Error>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ref spec) = self.vision_spec else {
+            return Err("this Inkling-2 checkpoint does not have vision encoder weights".into());
+        };
+        encode_images_on_demand(
+            spec,
+            &self.ctx,
+            &self.stream,
+            &self.lin,
+            None,
+            &self.ckpt_dir,
+            images,
+        )
+    }
+
     fn pool_stats(&self) -> PoolStats {
         PoolStats::default()
     }
@@ -3364,6 +3504,7 @@ impl InferenceEngine for Inkling2LoopEngine {
         EngineHealth {
             arch: self.arch().as_str(),
             drafter: self.has_drafter(),
+            vision: self.vision_spec.is_some(),
             max_ctx: self.max_ctx,
             vram_slots: ls.vram_slots,
             ram_slots: 0,
@@ -3385,9 +3526,18 @@ impl InferenceEngine for Inkling2LoopEngine {
         if prompt.is_empty() {
             return Err("empty prompt".into());
         }
+        if prompt.len() > self.max_ctx {
+            return Err(format!(
+                "prompt length {} > max_ctx {}",
+                prompt.len(),
+                self.max_ctx
+            )
+            .into());
+        }
+        validate_vision_spans(prompt.len(), self.cfg.hidden, req.vision_spans)?;
 
         let t_pf = Instant::now();
-        let restored = self.try_restore_prefix(prompt)?;
+        let restored = self.try_restore_prefix(prompt, req.vision_spans)?;
         if restored == 0 {
             self.reset_state()?;
         }
@@ -3401,13 +3551,20 @@ impl InferenceEngine for Inkling2LoopEngine {
             let mut off = 0usize;
             while off < body.len() {
                 let chunk_len = (body.len() - off).min(max_rows);
-                self.forward_chunk(&body[off..off + chunk_len], false)?;
+                self.forward_chunk_mm(&body[off..off + chunk_len], false, req.vision_spans)?;
                 off += chunk_len;
             }
-            let _ = self.save_prefix_snapshot();
-            self.forward_chunk(&remaining[remaining.len() - 1..], true)?
+            let last_body_pos = restored + body.len();
+            let splits_vision = req
+                .vision_spans
+                .iter()
+                .any(|sp| sp.token_start < last_body_pos && last_body_pos < sp.token_start + sp.token_len);
+            if !splits_vision {
+                let _ = self.save_prefix_snapshot();
+            }
+            self.forward_chunk_mm(&remaining[remaining.len() - 1..], true, req.vision_spans)?
         } else {
-            self.forward_chunk(remaining, true)?
+            self.forward_chunk_mm(remaining, true, req.vision_spans)?
         };
         let prefill_secs = t_pf.elapsed().as_secs_f64();
         let logits = last_logits.ok_or("prefill produced no logits")?;

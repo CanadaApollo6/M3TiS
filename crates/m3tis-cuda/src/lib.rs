@@ -20,6 +20,7 @@ pub mod linear;
 pub mod nvfp4_moe;
 pub mod qwen35_ops;
 pub mod tiered_kv;
+pub mod vision;
 
 pub type CuResult = c_int;
 pub type CuDevice = c_int;

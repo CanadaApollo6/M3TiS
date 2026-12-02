@@ -372,13 +372,17 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     float eps,
     int32_t qg_stride,
     int32_t kv_stride,
-    const int32_t* __restrict__ ctrl_ptr
+    const int32_t* __restrict__ ctrl_ptr,
+    int32_t rope_delta
 ) {
     const int r = blockIdx.x;
     const int head_blk = blockIdx.y;
     const int d = threadIdx.x; // 0..255
     if (r >= rows) return;
-    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
+    if (ctrl_ptr != nullptr) {
+        pos0 = ctrl_ptr[0];
+        rope_delta = ctrl_ptr[5];
+    }
 
     const int lane = d & 31;
     const int warp = d >> 5;
@@ -418,7 +422,108 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
         const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
-        double ang = (double)(pos0 + r) * (double)inv_freq;
+        double ang = (double)(pos0 + rope_delta + r) * (double)inv_freq;
+        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+        float s, c;
+        sincosf((float)ang, &s, &c);
+        if (d < half_rot) {
+            out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
+        } else {
+            out_v = x_sh[d] * c + x_sh[d - half_rot] * s;
+        }
+    }
+
+    if (is_q) {
+        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = __float2bfloat16_rn(out_v);
+    } else {
+        const int kh = head_blk - nh_q;
+        const int pos = (pos0 + r) % max_seq;
+        const size_t dst_off = ((size_t)pos * nh_kv + kh) * 256 + d;
+        const size_t src_off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
+        k_cache[dst_off] = __float2bfloat16_rn(out_v);
+        v_cache[dst_off] = v_raw[src_off];
+    }
+}
+
+// 5b. Fused Full-Attention Q/K zero-centered norm + 3D Interleaved M-RoPE + BF16 KV cache write.
+// Used during multimodal prefill when image tokens carry 3D `(t, h, w)` positions while KV cache
+// writes remain sequential at `(pos0 + r) % max_seq`.
+// mrope_pos: [rows, 3] i32 = (t, h, w) per row.
+// mrope_h, mrope_w: section counts for H and W (e.g. 11, 10 for mrope_section=[11, 11, 10]).
+// Launch: grid(rows, nh_q + nh_kv, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_qkv_prep_mrope_kv(
+    const __nv_bfloat16* __restrict__ qg_raw,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const int32_t* __restrict__ mrope_pos, // [rows, 3]
+    __nv_bfloat16* __restrict__ q_out,     // [rows, nh_q, 256]
+    __nv_bfloat16* __restrict__ k_cache,   // [max_seq, nh_kv, 256]
+    __nv_bfloat16* __restrict__ v_cache,   // [max_seq, nh_kv, 256]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t rotary_dim,
+    int32_t pos0,
+    int32_t max_seq,
+    float rope_theta,
+    float eps,
+    int32_t qg_stride,
+    int32_t kv_stride,
+    int32_t mrope_h,
+    int32_t mrope_w
+) {
+    const int r = blockIdx.x;
+    const int head_blk = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    if (r >= rows) return;
+
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    __shared__ float smem[8];
+    __shared__ float x_sh[256];
+
+    const bool is_q = head_blk < nh_q;
+    float xv;
+    const __nv_bfloat16* norm_w;
+    if (is_q) {
+        const size_t off = (size_t)r * (size_t)qg_stride + (size_t)head_blk * 512 + d;
+        xv = __bfloat162float(qg_raw[off]);
+        norm_w = q_norm_w;
+    } else {
+        const int kh = head_blk - nh_q;
+        const size_t off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
+        xv = __bfloat162float(k_raw[off]);
+        norm_w = k_norm_w;
+    }
+
+    const float sq = m3tis_q35::warp_sum(xv * xv);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot * (1.0f / 256.0f) + eps);
+    }
+    __syncthreads();
+
+    const float normed = xv * smem[0] * (1.0f + __bfloat162float(norm_w[d]));
+    x_sh[d] = __bfloat162float(__float2bfloat16_rn(normed));
+    __syncthreads();
+
+    float out_v = x_sh[d];
+    const int half_rot = rotary_dim >> 1;
+    if (d < rotary_dim) {
+        const int pair_i = (d < half_rot) ? d : (d - half_rot);
+        int32_t pos_axis = mrope_pos[r * 3 + 0]; // T default
+        if ((pair_i % 3) == 1 && pair_i < mrope_h * 3) {
+            pos_axis = mrope_pos[r * 3 + 1]; // H
+        } else if ((pair_i % 3) == 2 && pair_i < mrope_w * 3) {
+            pos_axis = mrope_pos[r * 3 + 2]; // W
+        }
+        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+        double ang = (double)pos_axis * (double)inv_freq;
         ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
         float s, c;
         sincosf((float)ang, &s, &c);

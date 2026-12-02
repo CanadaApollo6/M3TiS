@@ -45,15 +45,111 @@ pub struct ToolCallMsg {
     pub args_kv: Vec<(String, String)>,
 }
 
+/// One element of an OpenAI multimodal `message.content` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatContentPart {
+    Text(String),
+    /// Index into the request's decoded image list.
+    Image(usize),
+}
+
+/// Segment produced by multimodal chat template formatting prior to token expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptSegment {
+    Text(String),
+    /// Placeholder replaced with `image_token_counts[image_idx]` copies of the model's `image_token_id`.
+    ImagePlaceholder { image_idx: usize },
+}
+
 /// Rich OpenAI chat message supporting `system`, `developer`, `user`, `assistant` (with optional
-/// `reasoning_content` and `tool_calls`), and `tool` (`tool_call_id`).
+/// `reasoning_content` and `tool_calls`), and `tool` (`tool_call_id`), plus multimodal `content_parts`.
 #[derive(Debug, Clone)]
 pub struct RichChatMessage {
     pub role: String,
     pub content: String,
+    /// Populated when the message contains image parts; empty for pure text messages.
+    pub content_parts: Vec<ChatContentPart>,
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCallMsg>,
     pub tool_call_id: Option<String>,
+}
+
+impl RichChatMessage {
+    pub fn has_images(&self) -> bool {
+        self.content_parts
+            .iter()
+            .any(|p| matches!(p, ChatContentPart::Image(_)))
+    }
+}
+
+/// Parse an OpenAI `message.content` JSON value (string or multipart array) into plain text,
+/// structured multimodal parts (populated when any image part is present), and extracted image URLs.
+pub fn parse_openai_message_content(
+    val: Option<&JsonVal>,
+    image_urls: &mut Vec<String>,
+) -> Result<(String, Vec<ChatContentPart>), String> {
+    let Some(v) = val else {
+        return Ok((String::new(), Vec::new()));
+    };
+    match v {
+        JsonVal::Str(s) => Ok((s.clone(), Vec::new())),
+        JsonVal::Null => Ok((String::new(), Vec::new())),
+        JsonVal::Arr(arr) => {
+            let mut text_concat = String::new();
+            let mut parts = Vec::with_capacity(arr.len());
+            let mut saw_image = false;
+            for item in arr {
+                if let JsonVal::Str(s) = item {
+                    text_concat.push_str(s);
+                    parts.push(ChatContentPart::Text(s.clone()));
+                    continue;
+                }
+                let ptype = item.get_str("type");
+                let is_img = matches!(ptype, Some("image_url" | "image" | "input_image"))
+                    || (ptype.is_none() && (item.get("image_url").is_some() || item.get("image").is_some()));
+                if is_img {
+                    let url = item
+                        .get("image_url")
+                        .and_then(|iu| match iu {
+                            JsonVal::Str(s) => Some(s.as_str()),
+                            JsonVal::Obj(_) => iu.get_str("url"),
+                            _ => None,
+                        })
+                        .or_else(|| item.get_str("image"))
+                        .or_else(|| item.get_str("url"))
+                        .ok_or_else(|| {
+                            "image_url content part missing string url".to_owned()
+                        })?;
+                    let idx = image_urls.len();
+                    image_urls.push(url.to_owned());
+                    parts.push(ChatContentPart::Image(idx));
+                    saw_image = true;
+                } else if ptype.is_none() || matches!(ptype, Some("text" | "input_text")) {
+                    if let Some(t) = item.get_str("text") {
+                        text_concat.push_str(t);
+                        parts.push(ChatContentPart::Text(t.to_owned()));
+                    }
+                }
+            }
+            if saw_image {
+                Ok((text_concat, parts))
+            } else {
+                Ok((text_concat, Vec::new()))
+            }
+        }
+        _ => Err("message.content must be a string, array, or null".to_owned()),
+    }
+}
+
+fn push_seg_text(segs: &mut Vec<PromptSegment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(PromptSegment::Text(last)) = segs.last_mut() {
+        last.push_str(text);
+    } else {
+        segs.push(PromptSegment::Text(text.to_owned()));
+    }
 }
 
 /// A parsed tool call emitted by the model during generation.
@@ -335,6 +431,239 @@ pub fn format_glm53_messages(
     s
 }
 
+/// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s for Qwen3.5.
+///
+/// Emits `<|vision_start|>` + `ImagePlaceholder` + `<|vision_end|>` for each image part in `user`
+/// or `tool` messages, matching `Qwen3.5` / `Qwen3-VL`'s native `chat_template.jinja`.
+pub fn format_qwen35_messages_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+) -> Result<Vec<PromptSegment>, String> {
+    format_qwen_chatml_segments(messages, tools, enable_thinking, "")
+}
+
+/// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s for Qwen3.8.
+pub fn format_qwen38_messages_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<Vec<PromptSegment>, String> {
+    let reasoning_instructions = qwen38_reasoning_instructions(enable_thinking, reasoning_effort);
+    format_qwen_chatml_segments(messages, tools, enable_thinking, reasoning_instructions)
+}
+
+fn qwen38_reasoning_instructions(enable_thinking: bool, reasoning_effort: Option<&str>) -> &'static str {
+    if enable_thinking {
+        let eff = reasoning_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("xhigh")
+            .to_ascii_lowercase();
+        match eff.as_str() {
+            "low" | "minimal" => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+            "medium" => "",
+            _ => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+        }
+    } else {
+        ""
+    }
+}
+
+fn push_qwen_parts_trimmed(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPart]) {
+    // Match Jinja `render_content(...) | trim`: trim leading whitespace on the first part if text,
+    // and trailing whitespace on the last part if text (images are non-whitespace tokens).
+    let n = parts.len();
+    for (idx, part) in parts.iter().enumerate() {
+        match part {
+            ChatContentPart::Text(t) => {
+                let mut slice = t.as_str();
+                if idx == 0 {
+                    slice = slice.trim_start();
+                }
+                if idx + 1 == n {
+                    slice = slice.trim_end();
+                }
+                push_seg_text(segs, slice);
+            }
+            ChatContentPart::Image(img_idx) => {
+                push_seg_text(segs, "<|vision_start|>");
+                segs.push(PromptSegment::ImagePlaceholder { image_idx: *img_idx });
+                push_seg_text(segs, "<|vision_end|>");
+            }
+        }
+    }
+}
+
+fn format_qwen_chatml_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_instructions: &str,
+) -> Result<Vec<PromptSegment>, String> {
+    if !messages.iter().any(RichChatMessage::has_images) {
+        return Ok(vec![PromptSegment::Text(format_qwen_chatml_messages(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_instructions,
+        ))]);
+    }
+
+    let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
+
+    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut non_sys_start = 0usize;
+    while non_sys_start < messages.len()
+        && matches!(messages[non_sys_start].role.as_str(), "system" | "developer")
+    {
+        if messages[non_sys_start].has_images() {
+            return Err("system message cannot contain images".to_owned());
+        }
+        let t = messages[non_sys_start].content.trim();
+        if !t.is_empty() {
+            sys_parts.push(t);
+        }
+        non_sys_start += 1;
+    }
+    let sys_text = sys_parts.join("\n\n");
+
+    if !tools.is_empty() {
+        push_seg_text(&mut segs, "<|im_start|>system\n");
+        if !reasoning_instructions.is_empty() {
+            push_seg_text(&mut segs, reasoning_instructions);
+            push_seg_text(&mut segs, "\n\n");
+        }
+        push_seg_text(&mut segs, "# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            if !t.defer_loading {
+                push_seg_text(&mut segs, "\n{\"type\": \"function\", \"function\": ");
+                push_seg_text(&mut segs, &t.function_json);
+                push_seg_text(&mut segs, "}");
+            }
+        }
+        push_seg_text(&mut segs, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+        if !sys_text.is_empty() {
+            push_seg_text(&mut segs, "\n\n");
+            push_seg_text(&mut segs, &sys_text);
+        }
+        push_seg_text(&mut segs, "<|im_end|>\n");
+    } else if !sys_text.is_empty() {
+        push_seg_text(&mut segs, "<|im_start|>system\n");
+        if !reasoning_instructions.is_empty() {
+            push_seg_text(&mut segs, reasoning_instructions);
+            push_seg_text(&mut segs, "\n\n");
+        }
+        push_seg_text(&mut segs, &sys_text);
+        push_seg_text(&mut segs, "<|im_end|>\n");
+    } else if !reasoning_instructions.is_empty() {
+        push_seg_text(&mut segs, "<|im_start|>system\n");
+        push_seg_text(&mut segs, reasoning_instructions);
+        push_seg_text(&mut segs, "<|im_end|>\n");
+    }
+
+    let mut i = non_sys_start;
+    while i < messages.len() {
+        let m = &messages[i];
+        match m.role.as_str() {
+            "system" | "developer" => {
+                if m.has_images() {
+                    return Err("system message cannot contain images".to_owned());
+                }
+                push_seg_text(&mut segs, "<|im_start|>system\n");
+                push_seg_text(&mut segs, m.content.trim());
+                push_seg_text(&mut segs, "<|im_end|>\n");
+                i += 1;
+            }
+            "user" => {
+                push_seg_text(&mut segs, "<|im_start|>user\n");
+                if m.has_images() {
+                    push_qwen_parts_trimmed(&mut segs, &m.content_parts);
+                } else {
+                    push_seg_text(&mut segs, m.content.trim());
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+                i += 1;
+            }
+            "assistant" => {
+                if m.has_images() {
+                    return Err("assistant message cannot contain images".to_owned());
+                }
+                let mut reasoning = m.reasoning_content.as_deref().unwrap_or("");
+                let mut content = m.content.trim();
+                if m.reasoning_content.is_none() {
+                    if let Some((before, after)) = content.split_once("</think>") {
+                        let r = before.rsplit_once("<think>").map_or(before, |(_, rhs)| rhs);
+                        reasoning = r.trim();
+                        content = after.trim_start_matches('\n');
+                    }
+                }
+                let reasoning = reasoning.trim();
+                push_seg_text(&mut segs, "<|im_start|>assistant\n<think>\n");
+                push_seg_text(&mut segs, reasoning);
+                push_seg_text(&mut segs, "\n</think>\n\n");
+                push_seg_text(&mut segs, content);
+                for (tci, tc) in m.tool_calls.iter().enumerate() {
+                    if tci == 0 {
+                        if !content.trim().is_empty() {
+                            push_seg_text(&mut segs, "\n\n<tool_call>\n<function=");
+                        } else {
+                            push_seg_text(&mut segs, "<tool_call>\n<function=");
+                        }
+                    } else {
+                        push_seg_text(&mut segs, "\n<tool_call>\n<function=");
+                    }
+                    push_seg_text(&mut segs, &tc.name);
+                    push_seg_text(&mut segs, ">\n");
+                    for (k, v) in &tc.args_kv {
+                        push_seg_text(&mut segs, "<parameter=");
+                        push_seg_text(&mut segs, k);
+                        push_seg_text(&mut segs, ">\n");
+                        push_seg_text(&mut segs, v);
+                        push_seg_text(&mut segs, "\n</parameter>\n");
+                    }
+                    push_seg_text(&mut segs, "</function>\n</tool_call>");
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+                i += 1;
+            }
+            "tool" => {
+                push_seg_text(&mut segs, "<|im_start|>user");
+                while i < messages.len() && messages[i].role == "tool" {
+                    push_seg_text(&mut segs, "\n<tool_response>\n");
+                    if messages[i].has_images() {
+                        push_qwen_parts_trimmed(&mut segs, &messages[i].content_parts);
+                    } else {
+                        push_seg_text(&mut segs, messages[i].content.trim());
+                    }
+                    push_seg_text(&mut segs, "\n</tool_response>");
+                    i += 1;
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+            }
+            _ => {
+                push_seg_text(&mut segs, "<|im_start|>user\n");
+                if m.has_images() {
+                    push_qwen_parts_trimmed(&mut segs, &m.content_parts);
+                } else {
+                    push_seg_text(&mut segs, m.content.trim());
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+                i += 1;
+            }
+        }
+    }
+
+    push_seg_text(&mut segs, "<|im_start|>assistant\n");
+    if enable_thinking {
+        push_seg_text(&mut segs, "<think>\n");
+    } else {
+        push_seg_text(&mut segs, "<think>\n\n</think>\n\n");
+    }
+    Ok(segs)
+}
+
 /// Format OpenAI chat messages + optional tools using Qwen3.5-MoE / Ornith-1.5's native `chat_template.jinja`.
 pub fn format_qwen35_messages(
     messages: &[RichChatMessage],
@@ -353,20 +682,7 @@ pub fn format_qwen38_messages(
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
 ) -> String {
-    let reasoning_instructions = if enable_thinking {
-        let eff = reasoning_effort
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("xhigh")
-            .to_ascii_lowercase();
-        match eff.as_str() {
-            "low" | "minimal" => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
-            "medium" => "",
-            _ => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
-        }
-    } else {
-        ""
-    };
+    let reasoning_instructions = qwen38_reasoning_instructions(enable_thinking, reasoning_effort);
     format_qwen_chatml_messages(messages, tools, enable_thinking, reasoning_instructions)
 }
 
@@ -922,6 +1238,168 @@ fn sort_json_keys(v: JsonVal) -> JsonVal {
     }
 }
 
+/// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s for Inkling-2.
+///
+/// Exact match to `thinkingmachines/Inkling-2-Mini/chat_template.jinja` lines 78-94:
+/// each part in a multimodal `user` or `tool` message emits its own typed block
+/// (`{header}<|content_text|>...<|end_message|>` or `{header}<|content_image|><placeholder><|end_message|>`).
+pub fn format_inkling2_messages_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<Vec<PromptSegment>, String> {
+    if !messages.iter().any(RichChatMessage::has_images) {
+        return Ok(vec![PromptSegment::Text(format_inkling2_messages(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        ))]);
+    }
+
+    let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
+
+    if !tools.is_empty() {
+        push_seg_text(&mut segs, "<|message_system|>tool_declare<|content_xml|>[");
+        for (idx, t) in tools.iter().enumerate() {
+            if idx > 0 {
+                push_seg_text(&mut segs, ",");
+            }
+            push_seg_text(&mut segs, &t.inkling2_json);
+        }
+        push_seg_text(&mut segs, "]<|end_message|>");
+    }
+
+    let effort_str = if !enable_thinking {
+        "0"
+    } else {
+        match reasoning_effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+            Some("none") | Some("off") | Some("disabled") => "0",
+            Some("minimal") => "0.1",
+            Some("low") => "0.2",
+            Some("medium") => "0.7",
+            Some("high") | None => "0.9",
+            Some("xhigh") | Some("max") => "0.99",
+            Some(_) => "0.9",
+        }
+    };
+
+    let emit_effort = |out: &mut Vec<PromptSegment>| {
+        push_seg_text(out, "<|message_system|><|content_text|>Thinking effort level: ");
+        push_seg_text(out, effort_str);
+        push_seg_text(out, "<|end_message|>");
+    };
+
+    let mut effort_emitted = false;
+    for m in messages {
+        let role_norm = if m.role == "developer" { "system" } else { m.role.as_str() };
+        if !effort_emitted && role_norm != "system" {
+            emit_effort(&mut segs);
+            effort_emitted = true;
+        }
+
+        let mut header = match role_norm {
+            "system" => "<|message_system|>".to_owned(),
+            "user" => "<|message_user|>".to_owned(),
+            "assistant" => "<|message_model|>".to_owned(),
+            "tool" => "<|message_tool|>".to_owned(),
+            _ => "<|message_user|>".to_owned(),
+        };
+
+        if role_norm == "tool" {
+            if let Some(ref tc_id) = m.tool_call_id {
+                'find_tool: for prev in messages {
+                    if prev.role == "assistant" {
+                        for tc in &prev.tool_calls {
+                            if tc.id == *tc_id {
+                                header.push_str(&tc.name);
+                                break 'find_tool;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if role_norm == "assistant" {
+            if m.has_images() {
+                return Err("Image content is only supported for user and tool messages".to_owned());
+            }
+            if let Some(ref r) = m.reasoning_content {
+                if !r.is_empty() {
+                    push_seg_text(&mut segs, &header);
+                    push_seg_text(&mut segs, "<|content_thinking|>");
+                    push_seg_text(&mut segs, r);
+                    push_seg_text(&mut segs, "<|end_message|>");
+                }
+            }
+            if !m.content.is_empty()
+                || (m.tool_calls.is_empty()
+                    && m.reasoning_content.as_deref().unwrap_or("").is_empty())
+            {
+                push_seg_text(&mut segs, &header);
+                push_seg_text(&mut segs, "<|content_text|>");
+                push_seg_text(&mut segs, &m.content);
+                push_seg_text(&mut segs, "<|end_message|>");
+            }
+            for tc in &m.tool_calls {
+                push_seg_text(&mut segs, "<|message_model|>");
+                push_seg_text(&mut segs, &tc.name);
+                push_seg_text(&mut segs, "<|content_invoke_tool_json|>{\"name\":");
+                push_seg_text(&mut segs, &json_quote(&tc.name));
+                push_seg_text(&mut segs, ",\"args\":{");
+                let mut sorted_kv = tc.args_kv.clone();
+                sorted_kv.sort_by(|a, b| a.0.cmp(&b.0));
+                let tool_spec = tools.iter().find(|t| t.name == tc.name);
+                for (ki, (k, v)) in sorted_kv.iter().enumerate() {
+                    if ki > 0 {
+                        push_seg_text(&mut segs, ",");
+                    }
+                    push_seg_text(&mut segs, &json_quote(k));
+                    push_seg_text(&mut segs, ":");
+                    let ptype = tool_spec
+                        .and_then(|ts| ts.param_types.get(k).copied())
+                        .unwrap_or(ToolParamType::Any);
+                    push_seg_text(&mut segs, &format_typed_arg_value(v, ptype));
+                }
+                push_seg_text(&mut segs, "}}<|end_message|>");
+            }
+            push_seg_text(&mut segs, "<|content_model_end_sampling|>");
+        } else if m.has_images() {
+            if !matches!(role_norm, "user" | "tool") {
+                return Err("Image content is only supported for user and tool messages".to_owned());
+            }
+            for part in &m.content_parts {
+                match part {
+                    ChatContentPart::Text(t) => {
+                        push_seg_text(&mut segs, &header);
+                        push_seg_text(&mut segs, "<|content_text|>");
+                        push_seg_text(&mut segs, t);
+                        push_seg_text(&mut segs, "<|end_message|>");
+                    }
+                    ChatContentPart::Image(img_idx) => {
+                        push_seg_text(&mut segs, &header);
+                        push_seg_text(&mut segs, "<|content_image|>");
+                        segs.push(PromptSegment::ImagePlaceholder { image_idx: *img_idx });
+                        push_seg_text(&mut segs, "<|end_message|>");
+                    }
+                }
+            }
+        } else {
+            push_seg_text(&mut segs, &header);
+            push_seg_text(&mut segs, "<|content_text|>");
+            push_seg_text(&mut segs, &m.content);
+            push_seg_text(&mut segs, "<|end_message|>");
+        }
+    }
+
+    if !effort_emitted {
+        emit_effort(&mut segs);
+    }
+    Ok(segs)
+}
+
 /// Format OpenAI chat messages + optional tools using Inkling-2-Mini's native `chat_template.jinja`.
 ///
 /// Exact match to `thinkingmachines/Inkling-2-Mini/chat_template.jinja`:
@@ -1281,6 +1759,7 @@ mod tests {
             RichChatMessage {
                 role: "system".into(),
                 content: "You are Pi.".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1288,6 +1767,7 @@ mod tests {
             RichChatMessage {
                 role: "user".into(),
                 content: "Check Cargo.toml".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1295,6 +1775,7 @@ mod tests {
             RichChatMessage {
                 role: "assistant".into(),
                 content: String::new(),
+                content_parts: vec![],
                 reasoning_content: Some("Need to read Cargo.toml".into()),
                 tool_calls: vec![
                     ToolCallMsg {
@@ -1317,6 +1798,7 @@ mod tests {
             RichChatMessage {
                 role: "tool".into(),
                 content: "clean".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c2".into()),
@@ -1324,6 +1806,7 @@ mod tests {
             RichChatMessage {
                 role: "tool".into(),
                 content: "[workspace]".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".into()),
@@ -1384,6 +1867,7 @@ mod tests {
             RichChatMessage {
                 role: "system".into(),
                 content: "You are a coding assistant.".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1391,6 +1875,7 @@ mod tests {
             RichChatMessage {
                 role: "user".into(),
                 content: "Read Cargo.toml".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1398,6 +1883,7 @@ mod tests {
             RichChatMessage {
                 role: "assistant".into(),
                 content: String::new(),
+                content_parts: vec![],
                 reasoning_content: Some("Need to read it.".into()),
                 tool_calls: vec![ToolCallMsg {
                     id: "c1".into(),
@@ -1409,6 +1895,7 @@ mod tests {
             RichChatMessage {
                 role: "tool".into(),
                 content: "[workspace]".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".into()),
@@ -1453,6 +1940,7 @@ mod tests {
             RichChatMessage {
                 role: "system".into(),
                 content: "You are Pi.".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1460,6 +1948,7 @@ mod tests {
             RichChatMessage {
                 role: "user".into(),
                 content: "Read Cargo.toml".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1467,6 +1956,7 @@ mod tests {
             RichChatMessage {
                 role: "assistant".into(),
                 content: String::new(),
+                content_parts: vec![],
                 reasoning_content: Some("Need to inspect Cargo.toml.".into()),
                 tool_calls: vec![ToolCallMsg {
                     id: "c1".into(),
@@ -1481,6 +1971,7 @@ mod tests {
             RichChatMessage {
                 role: "tool".into(),
                 content: "[workspace]".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".into()),
@@ -1527,6 +2018,7 @@ mod tests {
         let user_only = vec![RichChatMessage {
             role: "user".into(),
             content: "Hello".into(),
+            content_parts: vec![],
             reasoning_content: None,
             tool_calls: vec![],
             tool_call_id: None,
@@ -1550,6 +2042,7 @@ mod tests {
             RichChatMessage {
                 role: "system".into(),
                 content: "Be concise.".into(),
+                content_parts: vec![],
                 reasoning_content: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1563,5 +2056,88 @@ mod tests {
         assert!(p_tools.starts_with("<|im_start|>system\nReasoning effort is set to xhigh."));
         assert!(p_tools.contains("\n\n# Tools\n"));
         assert!(p_tools.contains("</IMPORTANT>\n\nBe concise.<|im_end|>\n"));
+    }
+
+    #[test]
+    fn multimodal_openai_parsing_and_template_segments() {
+        let raw = r#"[
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "What shape is shown?"}
+        ]"#;
+        let val = parse_json(raw.as_bytes()).unwrap();
+        let mut urls = Vec::new();
+        let (text, parts) = parse_openai_message_content(Some(&val), &mut urls).unwrap();
+        assert_eq!(text, "What shape is shown?");
+        assert_eq!(urls, vec!["data:image/png;base64,AAAA"]);
+        assert_eq!(
+            parts,
+            vec![
+                ChatContentPart::Image(0),
+                ChatContentPart::Text("What shape is shown?".into())
+            ]
+        );
+
+        let msgs = vec![RichChatMessage {
+            role: "user".into(),
+            content: text,
+            content_parts: parts,
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+
+        let q_segs = format_qwen35_messages_segments(&msgs, &[], false).unwrap();
+        assert_eq!(
+            q_segs,
+            vec![
+                PromptSegment::Text("<|im_start|>user\n<|vision_start|>".into()),
+                PromptSegment::ImagePlaceholder { image_idx: 0 },
+                PromptSegment::Text(
+                    "<|vision_end|>What shape is shown?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                        .into()
+                ),
+            ]
+        );
+
+        let i_segs = format_inkling2_messages_segments(&msgs, &[], false, None).unwrap();
+        assert_eq!(
+            i_segs,
+            vec![
+                PromptSegment::Text(
+                    "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_image|>"
+                        .into()
+                ),
+                PromptSegment::ImagePlaceholder { image_idx: 0 },
+                PromptSegment::Text(
+                    "<|end_message|><|message_user|><|content_text|>What shape is shown?<|end_message|>"
+                        .into()
+                ),
+            ]
+        );
+
+        // Reject images in system messages on both templates
+        let bad = vec![RichChatMessage {
+            role: "system".into(),
+            content: String::new(),
+            content_parts: vec![ChatContentPart::Image(0)],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        assert!(format_qwen35_messages_segments(&bad, &[], false).is_err());
+        assert!(format_inkling2_messages_segments(&bad, &[], false, None).is_err());
+
+        // Unrelated OpenAI content parts (e.g. assistant refusal) are skipped without failing the request
+        let hist_raw = r#"[
+            {"type": "text", "text": "Allowed prefix."},
+            {"type": "refusal", "refusal": "Policy note"}
+        ]"#;
+        let hist_val = parse_json(hist_raw.as_bytes()).unwrap();
+        let mut hist_urls = Vec::new();
+        let (hist_text, hist_parts) =
+            parse_openai_message_content(Some(&hist_val), &mut hist_urls).unwrap();
+        assert_eq!(hist_text, "Allowed prefix.");
+        assert!(hist_urls.is_empty());
+        assert!(hist_parts.is_empty());
     }
 }

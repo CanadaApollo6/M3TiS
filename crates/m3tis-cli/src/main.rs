@@ -20,9 +20,12 @@ use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
 use m3tis_format::chat::{
-    format_inkling2_messages, format_qwen35_messages, format_qwen38_messages, RichChatMessage,
+    format_inkling2_messages, format_inkling2_messages_segments, format_qwen35_messages,
+    format_qwen35_messages_segments, format_qwen38_messages, format_qwen38_messages_segments,
+    ChatContentPart, RichChatMessage,
 };
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
+use m3tis_format::image::{decode_image_file, DecodedImage};
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
 use m3tis_format::PackCatalog;
@@ -31,6 +34,7 @@ use m3tis_models::engine::{
     detect_model_arch, open_engine, ChatTemplateKind, GenerateRequest, LoadOptions, ModelArch,
 };
 use m3tis_models::glm53::{ForwardOpts, Glm53LoadOptions, Glm53Model};
+use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout};
 use std::env;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -102,7 +106,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
-    eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>)");
+    eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -912,19 +916,42 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         parse_flag(args, "--prompt", String::new())
     };
+    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut ai = 0usize;
+    while ai < args.len() {
+        if args[ai] == "--image" && ai + 1 < args.len() {
+            image_paths.push(PathBuf::from(&args[ai + 1]));
+            ai += 2;
+        } else {
+            ai += 1;
+        }
+    }
+    let decoded_images: Vec<DecodedImage> = image_paths
+        .iter()
+        .map(|p| decode_image_file(p))
+        .collect::<Result<Vec<_>, _>>()?;
     let thinking = has_flag(args, "--thinking");
-    let tokenizer = if !prompt_text.is_empty() || has_flag(args, "--decode-text") {
+    let tokenizer = if !prompt_text.is_empty() || !decoded_images.is_empty() || has_flag(args, "--decode-text") {
         Some(BpeTokenizer::from_path(&ckpt_dir)?)
     } else {
         None
     };
     let arch = detect_model_arch(&ckpt_dir)?;
-    let prompt_tokens: Vec<i32> = if !tokens_csv.is_empty() {
+    if !decoded_images.is_empty() && !tokens_csv.is_empty() {
+        return Err("--image cannot be combined with raw --tokens; pass --prompt <text>".into());
+    }
+    if !decoded_images.is_empty() && arch == ModelArch::Glm5Next {
+        return Err("GLM-5.3 checkpoint has no vision encoder".into());
+    }
+    let mut prompt_tokens: Vec<i32> = if !tokens_csv.is_empty() {
         tokens_csv
             .split(',')
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().parse::<i32>())
             .collect::<Result<_, _>>()?
+    } else if !decoded_images.is_empty() {
+        // Defer multimodal tokenization until engine reports its exact VisionSpec & token counts.
+        Vec::new()
     } else if !prompt_text.is_empty() {
         let tok = tokenizer.as_ref().unwrap();
         let formatted = match arch.default_chat_template() {
@@ -940,6 +967,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 &[RichChatMessage {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
+                    content_parts: vec![],
                     reasoning_content: None,
                     tool_calls: vec![],
                     tool_call_id: None,
@@ -951,6 +979,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 &[RichChatMessage {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
+                    content_parts: vec![],
                     reasoning_content: None,
                     tool_calls: vec![],
                     tool_call_id: None,
@@ -963,6 +992,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 &[RichChatMessage {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
+                    content_parts: vec![],
                     reasoning_content: None,
                     tool_calls: vec![],
                     tool_call_id: None,
@@ -1132,11 +1162,93 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             ls.ram_cold_slots,
             free1 as f64 / (1u64 << 30) as f64
         );
+        let mut encoded_images: Vec<EncodedImage> = Vec::new();
+        let mut planned_spans: Vec<server::PlannedImageSpan> = Vec::new();
+        if !decoded_images.is_empty() {
+            let vspec = engine
+                .vision_spec()
+                .ok_or("this model checkpoint does not have a vision encoder")?;
+            let layouts: Vec<VisionImageLayout> = decoded_images
+                .iter()
+                .map(|im| vspec.plan_image(im))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut parts: Vec<ChatContentPart> = (0..decoded_images.len())
+                .map(ChatContentPart::Image)
+                .collect();
+            let user_text = if prompt_text.is_empty() {
+                "Describe this image.".to_owned()
+            } else {
+                prompt_text.clone()
+            };
+            parts.push(ChatContentPart::Text(user_text.clone()));
+            let msgs = vec![RichChatMessage {
+                role: "user".to_owned(),
+                content: user_text,
+                content_parts: parts,
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            }];
+            let segs = match engine.chat_template() {
+                ChatTemplateKind::ChatMl => format_qwen35_messages_segments(&msgs, &[], thinking)?,
+                ChatTemplateKind::ChatMlQwen38 => {
+                    format_qwen38_messages_segments(&msgs, &[], thinking, None)?
+                }
+                ChatTemplateKind::Inkling2 => {
+                    format_inkling2_messages_segments(&msgs, &[], thinking, None)?
+                }
+                ChatTemplateKind::Glm5 => {
+                    return Err("GLM-5.3 checkpoint does not support image inputs".into());
+                }
+            };
+            let tok = tokenizer.as_ref().unwrap();
+            let (toks, spans) =
+                server::tokenize_prompt_segments(tok, &segs, &layouts, vspec.image_token_id());
+            prompt_tokens = toks;
+            planned_spans = spans;
+            if prompt_tokens.is_empty() || prompt_tokens.len() >= engine.max_ctx() {
+                return Err(format!(
+                    "prompt {} tokens out of range 1..{}",
+                    prompt_tokens.len(),
+                    engine.max_ctx()
+                )
+                .into());
+            }
+
+            let t_vis = Instant::now();
+            encoded_images = engine.encode_images(&decoded_images)?;
+            let (free_post_vis, _) = ctx.mem_info()?;
+            let total_vis_toks: usize = encoded_images.iter().map(|e| e.token_count).sum();
+            println!(
+                "[vision {}] encoded {} image(s) -> {} tokens in {:.1} ms | VRAM left={:.2} GiB (delta {:+.1} MiB)",
+                vspec.arch_name(),
+                encoded_images.len(),
+                total_vis_toks,
+                t_vis.elapsed().as_secs_f64() * 1e3,
+                free_post_vis as f64 / (1u64 << 30) as f64,
+                (free_post_vis as f64 - free1 as f64) / (1024.0 * 1024.0),
+            );
+        }
+        let vision_spans: Vec<VisionEmbedSpan<'_>> = planned_spans
+            .iter()
+            .map(|sp| {
+                let img = &encoded_images[sp.image_idx];
+                VisionEmbedSpan {
+                    token_start: sp.token_start,
+                    token_len: sp.token_len,
+                    grid_thw: img.grid_thw,
+                    embeds_bf16: &img.embeds_bf16,
+                    content_sha256: img.content_sha256,
+                }
+            })
+            .collect();
+
         for run_idx in 0..warm_runs {
             let tag = if run_idx == 0 { "cold" } else { "warm" };
             let pre_stats = engine.pool_stats();
             let req = GenerateRequest {
                 prompt_tokens: &prompt_tokens,
+                vision_spans: &vision_spans,
                 max_tokens,
                 max_drafts: eff_max_drafts,
                 conf_threshold: eff_draft_conf,
