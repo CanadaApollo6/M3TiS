@@ -241,6 +241,15 @@ pub fn default_prefix_cache_dir() -> PathBuf {
     home_dir().join(".cache/m3tis/prefix-cache")
 }
 
+pub fn default_weight_cache_dir() -> PathBuf {
+    if let Ok(d) = env::var("M3TIS_WEIGHT_CACHE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    home_dir().join(".cache/m3tis/packed-weights")
+}
+
 /// Reserve short directory names (bare repo tail, `<repo>@<revision>`, and catalog id) for
 /// catalog-registered `(owner/repo, revision)` entries so forks (`fork/Qwen3.8-27B-exl3@4.00bpw`)
 /// use `owner--repo[@rev]` in both lookup and download and cannot alias an official checkpoint.

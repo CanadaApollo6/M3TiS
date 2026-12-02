@@ -9,6 +9,10 @@
 //! - Auto-loads optional `mask_embedding.safetensors` for exact mask-token embeddings
 //! - Shares target's `embed_tokens` and `lm_head` (zero duplicate embedding/head VRAM!)
 
+use crate::weight_cache::{
+    compute_weight_fingerprint, is_cache_data_error, WeightCacheReader, WeightCacheStore,
+    WeightCacheWriter,
+};
 use m3tis_cuda::dflash_gen::DFlashGenKernels;
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
@@ -483,6 +487,192 @@ fn load_fused_stacked(
     }
 }
 
+fn write_df_linear(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    key: &str,
+    lin: &DfLinear,
+) -> Result<(), Box<dyn Error>> {
+    match lin {
+        DfLinear::Q4(q) => w.write_q4(stream, key, q),
+        DfLinear::Q3(q) => w.write_q3(stream, key, q),
+        DfLinear::Bf16 { buf, .. } => w.write_raw_buf(stream, key, buf),
+    }
+}
+
+fn read_df_linear(
+    r: &mut WeightCacheReader,
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    key: &str,
+    n: usize,
+    k: usize,
+    pack_q4: bool,
+    pack_q3: bool,
+) -> Result<DfLinear, Box<dyn Error>> {
+    if pack_q3 && k % 64 == 0 {
+        Ok(DfLinear::Q3(r.read_q3(ctx, stream, key, n, k)?))
+    } else if pack_q4 && k % 64 == 0 {
+        Ok(DfLinear::Q4(r.read_q4(ctx, stream, key, n, k)?))
+    } else {
+        let buf = r.read_raw_buf(ctx, stream, key, Some(n * k * 2))?;
+        Ok(DfLinear::Bf16 { buf, n, k })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_dflash_gen_to_cache(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    fc: &DfLinear,
+    hnorm: &DeviceBuf,
+    norm: &DeviceBuf,
+    layers: &[DfLayer],
+    hproj: Option<&DeviceBuf>,
+) -> Result<(), Box<dyn Error>> {
+    write_df_linear(w, stream, "fc", fc)?;
+    w.write_raw_buf(stream, "hnorm", hnorm)?;
+    w.write_raw_buf(stream, "norm", norm)?;
+    for (l, layer) in layers.iter().enumerate() {
+        let lp = format!("l{l}");
+        w.write_raw_buf(stream, &format!("{lp}.in_norm"), &layer.in_norm)?;
+        w.write_raw_buf(stream, &format!("{lp}.post_norm"), &layer.post_norm)?;
+        w.write_raw_buf(stream, &format!("{lp}.q_norm"), &layer.q_norm)?;
+        w.write_raw_buf(stream, &format!("{lp}.k_norm"), &layer.k_norm)?;
+        if let Some(ref c) = layer.conv {
+            w.write_raw_buf(stream, &format!("{lp}.a_base"), &c.a_base)?;
+            w.write_raw_buf(stream, &format!("{lp}.m_base"), &c.m_base)?;
+            write_df_linear(w, stream, &format!("{lp}.a_proj"), &c.a_proj)?;
+            write_df_linear(w, stream, &format!("{lp}.m_proj"), &c.m_proj)?;
+        }
+        write_df_linear(w, stream, &format!("{lp}.qkv_proj"), &layer.qkv_proj)?;
+        write_df_linear(w, stream, &format!("{lp}.o_proj"), &layer.o_proj)?;
+        write_df_linear(w, stream, &format!("{lp}.gate_up_proj"), &layer.gate_up_proj)?;
+        write_df_linear(w, stream, &format!("{lp}.down_proj"), &layer.down_proj)?;
+    }
+    if let Some(hp) = hproj {
+        w.write_raw_buf(stream, "selector.hproj", hp)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn try_load_dflash_gen_from_cache(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    st: &SafetensorsIndex,
+    cfg: &DFlashGenConfig,
+    has_conv: bool,
+    has_selector: bool,
+    pack_q4: bool,
+    pack_q3: bool,
+    max_ctx: usize,
+    r: &mut WeightCacheReader,
+) -> Result<(DfLinear, DeviceBuf, DeviceBuf, Vec<DfLayer>, Option<DeviceBuf>, usize), Box<dyn Error>> {
+    let d = cfg.hidden_size;
+    let ff = cfg.intermediate_size;
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+
+    let fc_loc = st.get("fc.weight")?;
+    let fc = read_df_linear(r, ctx, stream, "fc", fc_loc.shape[0], fc_loc.shape[1], pack_q4, pack_q3)?;
+    let hnorm = r.read_raw_buf(ctx, stream, "hnorm", Some(d * 2))?;
+    let norm = r.read_raw_buf(ctx, stream, "norm", Some(d * 2))?;
+    let mut vram = fc.vram_bytes() + hnorm.len() + norm.len();
+
+    let mut layers = Vec::with_capacity(cfg.num_layers);
+    for l in 0..cfg.num_layers {
+        let lp = format!("l{l}");
+        let sp = format!("layers.{l}");
+        let in_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.in_norm"), Some(d * 2))?;
+        let post_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.post_norm"), Some(d * 2))?;
+        let q_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.q_norm"), Some(cfg.head_dim * 2))?;
+        let k_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.k_norm"), Some(cfg.head_dim * 2))?;
+
+        let conv = if has_conv {
+            let a_base = r.read_raw_buf(ctx, stream, &format!("{lp}.a_base"), Some(4 * d * 2))?;
+            let m_base = r.read_raw_buf(ctx, stream, &format!("{lp}.m_base"), Some(4 * d * 2))?;
+            let al = st.get(&format!("{sp}.attention_conv.kernel_projection.weight"))?;
+            let ml = st.get(&format!("{sp}.mlp_conv.kernel_projection.weight"))?;
+            let a_proj = read_df_linear(
+                r, ctx, stream, &format!("{lp}.a_proj"), al.shape[0], al.shape[1], pack_q4, pack_q3,
+            )?;
+            let m_proj = read_df_linear(
+                r, ctx, stream, &format!("{lp}.m_proj"), ml.shape[0], ml.shape[1], pack_q4, pack_q3,
+            )?;
+            vram += a_base.len() + m_base.len() + a_proj.vram_bytes() + m_proj.vram_bytes();
+            Some(DfConvWeights {
+                a_base,
+                m_base,
+                a_proj,
+                m_proj,
+            })
+        } else {
+            None
+        };
+
+        let qkv_proj = read_df_linear(
+            r, ctx, stream, &format!("{lp}.qkv_proj"), q_dim + 2 * kv_dim, d, pack_q4, pack_q3,
+        )?;
+        let o_proj = read_df_linear(
+            r, ctx, stream, &format!("{lp}.o_proj"), d, q_dim, pack_q4, pack_q3,
+        )?;
+        let gate_up_proj = read_df_linear(
+            r, ctx, stream, &format!("{lp}.gate_up_proj"), 2 * ff, d, pack_q4, pack_q3,
+        )?;
+        let down_proj = read_df_linear(
+            r, ctx, stream, &format!("{lp}.down_proj"), d, ff, pack_q4, pack_q3,
+        )?;
+
+        let sliding_win = cfg.layer_sliding_windows[l];
+        let is_causal = cfg.layer_is_causal[l];
+        let ring_cap = if sliding_win > 0 {
+            sliding_win
+        } else {
+            max_ctx.min(16_384).max(4096)
+        };
+        let ring_k = ctx.alloc_device(ring_cap * kv_dim * 2)?;
+        let ring_v = ctx.alloc_device(ring_cap * kv_dim * 2)?;
+        vram += in_norm.len()
+            + post_norm.len()
+            + q_norm.len()
+            + k_norm.len()
+            + qkv_proj.vram_bytes()
+            + o_proj.vram_bytes()
+            + gate_up_proj.vram_bytes()
+            + down_proj.vram_bytes()
+            + ring_k.len()
+            + ring_v.len();
+
+        layers.push(DfLayer {
+            in_norm,
+            post_norm,
+            q_norm,
+            k_norm,
+            conv,
+            qkv_proj,
+            o_proj,
+            gate_up_proj,
+            down_proj,
+            ring_k,
+            ring_v,
+            ring_cap,
+            sliding_win,
+            is_causal,
+        });
+    }
+
+    let hproj = if has_selector {
+        let hp = r.read_raw_buf(ctx, stream, "selector.hproj", Some(cfg.selector_rank * d * 2))?;
+        vram += hp.len();
+        Some(hp)
+    } else {
+        None
+    };
+
+    Ok((fc, hnorm, norm, layers, hproj, vram))
+}
+
 impl DFlashGenDrafter {
     #[allow(clippy::too_many_arguments)]
     pub fn load(
@@ -494,6 +684,8 @@ impl DFlashGenDrafter {
         pack_q3: bool,
         max_ctx: usize,
         max_ingest: usize,
+        weight_cache_dir: Option<&Path>,
+        weight_cache_max_gib: f64,
     ) -> Result<Self, Box<dyn Error>> {
         let t0 = Instant::now();
         let cfg = DFlashGenConfig::from_dir(drafter_dir)?;
@@ -517,6 +709,11 @@ impl DFlashGenDrafter {
         let n_draft_max = block.saturating_sub(1).max(1);
 
         // Optional exact mask_embedding.safetensors (e.g. Ornith-1.5-122B-DFlash2)
+        let st_meta_pre_mask = if weight_cache_dir.is_some() {
+            st.shards_meta_digest().ok()
+        } else {
+            None
+        };
         let mask_embedding_bf16 = {
             let mp = drafter_dir.join("mask_embedding.safetensors");
             if mp.exists() {
@@ -546,110 +743,248 @@ impl DFlashGenDrafter {
                 None
             }
         };
-
-        let mut vram = 0usize;
-        let fc = load_linear(ctx, stream, lin, &st, "fc.weight", pack_q4, pack_q3)?;
-        let hnorm = load_bf16_buf(ctx, stream, &st, "hidden_norm.weight")?;
-        let norm = load_bf16_buf(ctx, stream, &st, "norm.weight")?;
-        vram += fc.vram_bytes() + hnorm.len() + norm.len();
+        let raw_digest_after_mask = st.raw_read_digest();
 
         let has_conv = st.tensors.contains_key("layers.0.attention_conv.base_kernel");
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for l in 0..cfg.num_layers {
-            let lp = format!("layers.{l}");
-            let in_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.input_layernorm.weight"))?;
-            let post_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.post_attention_layernorm.weight"))?;
-            let q_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.self_attn.q_norm.weight"))?;
-            let k_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.self_attn.k_norm.weight"))?;
+        let has_selector = st.tensors.contains_key("candidate_selector.hidden_projection.weight");
 
-            let conv = if has_conv {
-                let a_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.attention_conv.base_kernel"))?;
-                let m_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.mlp_conv.base_kernel"))?;
-                let a_proj = load_linear(
-                    ctx, stream, lin, &st, &format!("{lp}.attention_conv.kernel_projection.weight"), pack_q4, pack_q3,
+        let mut wgt_st_meta: Option<u64> = None;
+        let wgt_store: Option<WeightCacheStore> = if let Some(wdir) = weight_cache_dir {
+            match st.shards_meta_digest() {
+                Ok(st_meta) if st_meta_pre_mask == Some(st_meta) => {
+                    wgt_st_meta = Some(st_meta);
+                    let fp = compute_weight_fingerprint(&[
+                        b"dflash_gen",
+                        &cfg.config_digest.to_le_bytes(),
+                        &st_meta.to_le_bytes(),
+                        &raw_digest_after_mask.to_le_bytes(),
+                        &[pack_mode, u8::from(has_conv), u8::from(has_selector)],
+                    ]);
+                    match WeightCacheStore::open(wdir, "dflash_gen", fp, weight_cache_max_gib) {
+                        Ok(store) => store,
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
+                            None
+                        }
+                    }
+                }
+                Ok(_) => {
+                    eprintln!("[weight-cache] warning: drafter shards changed during mask load; skipping cache");
+                    None
+                }
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: drafter fingerprint failed ({e}); skipping cache");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let cached = if let Some(ref store) = wgt_store {
+            let t_wc = Instant::now();
+            match store.open_reader(ctx) {
+                Ok(Some(mut reader)) => {
+                    let hdr = reader.header();
+                    let flen = reader.file_len();
+                    let (rdev, rino) = reader.file_identity();
+                    let load_res = try_load_dflash_gen_from_cache(
+                        ctx, stream, &st, &cfg, has_conv, has_selector, pack_q4, pack_q3, max_ctx, &mut reader,
+                    )
+                    .and_then(|res| {
+                        reader.finish_verify(stream)?;
+                        Ok(res)
+                    });
+                    match load_res {
+                        Ok((fc, hnorm, norm, layers, hproj, vram)) => {
+                            eprintln!(
+                                "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                flen as f64 / (1024.0 * 1024.0),
+                                t_wc.elapsed().as_secs_f64(),
+                            );
+                            st.set_raw_read_digest(hdr.source_content_digest);
+                            Some((fc, hnorm, norm, layers, hproj, vram))
+                        }
+                        Err(e) => {
+                            if is_cache_data_error(e.as_ref()) {
+                                eprintln!(
+                                    "[weight-cache] invalid drafter entry {} ({e}); rebuilding",
+                                    store.filename()
+                                );
+                                store.invalidate_if_same(rdev, rino);
+                            } else {
+                                eprintln!(
+                                    "[weight-cache] drafter warm load aborted by runtime error ({e}); falling back without deleting cache"
+                                );
+                            }
+                            drop(reader);
+                            st.set_raw_read_digest(raw_digest_after_mask);
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: drafter read open failed ({e}); using cold load");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let (fc, hnorm, norm, layers, hproj_dev, mut vram) = if let Some(hit) = cached {
+            hit
+        } else {
+            let mut vram = 0usize;
+            let fc = load_linear(ctx, stream, lin, &st, "fc.weight", pack_q4, pack_q3)?;
+            let hnorm = load_bf16_buf(ctx, stream, &st, "hidden_norm.weight")?;
+            let norm = load_bf16_buf(ctx, stream, &st, "norm.weight")?;
+            vram += fc.vram_bytes() + hnorm.len() + norm.len();
+
+            let mut layers = Vec::with_capacity(cfg.num_layers);
+            for l in 0..cfg.num_layers {
+                let lp = format!("layers.{l}");
+                let in_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.input_layernorm.weight"))?;
+                let post_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.post_attention_layernorm.weight"))?;
+                let q_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.self_attn.q_norm.weight"))?;
+                let k_norm = load_bf16_buf(ctx, stream, &st, &format!("{lp}.self_attn.k_norm.weight"))?;
+
+                let conv = if has_conv {
+                    let a_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.attention_conv.base_kernel"))?;
+                    let m_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.mlp_conv.base_kernel"))?;
+                    let a_proj = load_linear(
+                        ctx, stream, lin, &st, &format!("{lp}.attention_conv.kernel_projection.weight"), pack_q4, pack_q3,
+                    )?;
+                    let m_proj = load_linear(
+                        ctx, stream, lin, &st, &format!("{lp}.mlp_conv.kernel_projection.weight"), pack_q4, pack_q3,
+                    )?;
+                    vram += a_base.len() + m_base.len() + a_proj.vram_bytes() + m_proj.vram_bytes();
+                    Some(DfConvWeights {
+                        a_base,
+                        m_base,
+                        a_proj,
+                        m_proj,
+                    })
+                } else {
+                    None
+                };
+
+                let qkv_proj = load_fused_stacked(
+                    ctx,
+                    stream,
+                    lin,
+                    &st,
+                    &[
+                        &format!("{lp}.self_attn.q_proj.weight"),
+                        &format!("{lp}.self_attn.k_proj.weight"),
+                        &format!("{lp}.self_attn.v_proj.weight"),
+                    ],
+                    pack_q4,
+                    pack_q3,
                 )?;
-                let m_proj = load_linear(
-                    ctx, stream, lin, &st, &format!("{lp}.mlp_conv.kernel_projection.weight"), pack_q4, pack_q3,
+                let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4, pack_q3)?;
+                let gate_up_proj = load_fused_stacked(
+                    ctx,
+                    stream,
+                    lin,
+                    &st,
+                    &[
+                        &format!("{lp}.mlp.gate_proj.weight"),
+                        &format!("{lp}.mlp.up_proj.weight"),
+                    ],
+                    pack_q4,
+                    pack_q3,
                 )?;
-                vram += a_base.len() + m_base.len() + a_proj.vram_bytes() + m_proj.vram_bytes();
-                Some(DfConvWeights {
-                    a_base,
-                    m_base,
-                    a_proj,
-                    m_proj,
-                })
+                let down_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4, pack_q3)?;
+
+                let sliding_win = cfg.layer_sliding_windows[l];
+                let is_causal = cfg.layer_is_causal[l];
+                let ring_cap = if sliding_win > 0 {
+                    sliding_win
+                } else {
+                    max_ctx.min(16_384).max(4096)
+                };
+                let ring_k = ctx.alloc_device(ring_cap * kv_dim * 2)?;
+                let ring_v = ctx.alloc_device(ring_cap * kv_dim * 2)?;
+                vram += in_norm.len()
+                    + post_norm.len()
+                    + q_norm.len()
+                    + k_norm.len()
+                    + qkv_proj.vram_bytes()
+                    + o_proj.vram_bytes()
+                    + gate_up_proj.vram_bytes()
+                    + down_proj.vram_bytes()
+                    + ring_k.len()
+                    + ring_v.len();
+
+                layers.push(DfLayer {
+                    in_norm,
+                    post_norm,
+                    q_norm,
+                    k_norm,
+                    conv,
+                    qkv_proj,
+                    o_proj,
+                    gate_up_proj,
+                    down_proj,
+                    ring_k,
+                    ring_v,
+                    ring_cap,
+                    sliding_win,
+                    is_causal,
+                });
+            }
+
+            let hproj_dev = if has_selector {
+                let hp = load_bf16_buf(ctx, stream, &st, "candidate_selector.hidden_projection.weight")?;
+                vram += hp.len();
+                Some(hp)
             } else {
                 None
             };
+            let raw_after_gpu = st.raw_read_digest();
 
-            let qkv_proj = load_fused_stacked(
-                ctx,
-                stream,
-                lin,
-                &st,
-                &[
-                    &format!("{lp}.self_attn.q_proj.weight"),
-                    &format!("{lp}.self_attn.k_proj.weight"),
-                    &format!("{lp}.self_attn.v_proj.weight"),
-                ],
-                pack_q4,
-                pack_q3,
-            )?;
-            let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4, pack_q3)?;
-            let gate_up_proj = load_fused_stacked(
-                ctx,
-                stream,
-                lin,
-                &st,
-                &[
-                    &format!("{lp}.mlp.gate_proj.weight"),
-                    &format!("{lp}.mlp.up_proj.weight"),
-                ],
-                pack_q4,
-                pack_q3,
-            )?;
-            let down_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4, pack_q3)?;
+            if let Some(ref store) = wgt_store {
+                if wgt_st_meta.is_none() || st.shards_meta_digest().ok() != wgt_st_meta {
+                    eprintln!(
+                        "[weight-cache] warning: drafter shards changed during cold load; skipping save of {}",
+                        store.filename()
+                    );
+                } else {
+                    let t_save = Instant::now();
+                    match store.begin_writer(ctx).and_then(|mut w| {
+                        save_dflash_gen_to_cache(&mut w, stream, &fc, &hnorm, &norm, &layers, hproj_dev.as_ref())
+                            .and_then(|()| w.finish(raw_after_gpu, 0, 0))
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    }) {
+                        Ok((true, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] saved {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                t_save.elapsed().as_secs_f64(),
+                            );
+                        }
+                        Ok((false, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] skipped saving {} ({:.1} MiB exceeds {:.1} GiB cap)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                weight_cache_max_gib,
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: failed saving {}: {e}", store.filename());
+                        }
+                    }
+                }
+            }
+            (fc, hnorm, norm, layers, hproj_dev, vram)
+        };
 
-            let sliding_win = cfg.layer_sliding_windows[l];
-            let is_causal = cfg.layer_is_causal[l];
-            let ring_cap = if sliding_win > 0 {
-                sliding_win
-            } else {
-                max_ctx.min(16_384).max(4096)
-            };
-            let ring_k = ctx.alloc_device(ring_cap * kv_dim * 2)?;
-            let ring_v = ctx.alloc_device(ring_cap * kv_dim * 2)?;
-            vram += in_norm.len()
-                + post_norm.len()
-                + q_norm.len()
-                + k_norm.len()
-                + qkv_proj.vram_bytes()
-                + o_proj.vram_bytes()
-                + gate_up_proj.vram_bytes()
-                + down_proj.vram_bytes()
-                + ring_k.len()
-                + ring_v.len();
-
-            layers.push(DfLayer {
-                in_norm,
-                post_norm,
-                q_norm,
-                k_norm,
-                conv,
-                qkv_proj,
-                o_proj,
-                gate_up_proj,
-                down_proj,
-                ring_k,
-                ring_v,
-                ring_cap,
-                sliding_win,
-                is_causal,
-            });
-        }
-
-        let selector = if st.tensors.contains_key("candidate_selector.hidden_projection.weight") {
-            let hproj = load_bf16_buf(ctx, stream, &st, "candidate_selector.hidden_projection.weight")?;
+        let selector = if let Some(hproj) = hproj_dev {
             let ploc = st.get("candidate_selector.predecessor_codebook")?;
             let sloc = st.get("candidate_selector.successor_codebook")?;
             let pred_book = to_bf16_vec(&st.read_vec("candidate_selector.predecessor_codebook")?, &ploc.dtype)?;
@@ -657,7 +992,7 @@ impl DFlashGenDrafter {
             let rank = cfg.selector_rank;
             let g_dev = ctx.alloc_device(n_draft_max * rank * 4)?;
             let h_g = ctx.alloc_pinned(n_draft_max * rank * 4)?;
-            vram += hproj.len() + g_dev.len();
+            vram += g_dev.len();
             Some(DfSelector {
                 rank,
                 hproj,
@@ -669,6 +1004,7 @@ impl DFlashGenDrafter {
         } else {
             None
         };
+        let combined_cid = st.content_digest();
 
         let mut alloc_d = |bytes: usize| -> Result<DeviceBuf, Box<dyn Error>> {
             let b = ctx.alloc_device(bytes.max(4))?;
@@ -780,7 +1116,7 @@ impl DFlashGenDrafter {
             vram_bytes: vram,
             load_secs: t0.elapsed().as_secs_f64(),
             pack_mode,
-            content_digest: st.content_digest(),
+            content_digest: combined_cid,
         })
     }
 

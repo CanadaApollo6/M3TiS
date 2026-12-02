@@ -187,6 +187,15 @@ impl PeftLoraAdapter {
         fast_digest_bytes(0x9e37_79b9_7f4a_7c15, &buf)
     }
 
+    /// Fast metadata-only digest (`adapter_config.json` + shard headers/dev/ino/len/mtime/ctime)
+    /// for pre-packed weight cache fingerprinting without reading full adapter weights.
+    pub fn meta_digest(&self) -> io::Result<u64> {
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&self.cfg_digest.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.index.shards_meta_digest()?.to_le_bytes());
+        Ok(fast_digest_bytes(0x9e37_79b9_7f4a_7c15, &buf))
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.pairs.len()

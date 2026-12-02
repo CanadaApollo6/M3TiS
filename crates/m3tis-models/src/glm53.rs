@@ -19,6 +19,10 @@ use crate::prefix_disk::{
     read_u32_le, read_u8, write_blob, write_f32_slice, write_i64_le, write_u32_le, write_u8,
     DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader, MAX_DISK_BLOB_BYTES,
 };
+use crate::weight_cache::{
+    compute_weight_fingerprint, is_cache_data_error, WeightCacheReader, WeightCacheStore,
+    WeightCacheWriter,
+};
 use crate::StagingFence;
 use m3tis_cache::cpu_exl3::{CpuExl3Engine, CpuExl3ExpertJob, MAX_CPU_JOB_ROWS};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
@@ -138,6 +142,36 @@ impl Glm53Config {
     }
 }
 
+/// Control how native EXL3 dense linear tensors (`.trellis` + `.suh` + `.svh`) are executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseExl3Mode {
+    /// Execute native EXL3 directly on GPU when `bits <= 4` and no LoRA modifies the tensor
+    /// (smaller than 4.5 bpw Q4, zero cold repack, full trellis fidelity).
+    Auto,
+    /// Execute native EXL3 directly on GPU for all bitwidths `1..=8` when no LoRA modifies the tensor.
+    Force,
+    /// Always dequantize EXL3 dense tensors and repack to Q4/Q3/BF16.
+    Off,
+}
+
+impl DenseExl3Mode {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Force => 1,
+            Self::Off => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Force => "force",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Glm53LoadOptions {
     /// Pack large dense/attention/shared linears to on-GPU affine Q4 (`gs=64`).
@@ -148,6 +182,12 @@ pub struct Glm53LoadOptions {
     pub pack_dense_q3_moe: bool,
     /// Pack `lm_head` to on-GPU affine Q4 (`gs=64`) (saves 912 MiB VRAM).
     pub pack_head_q4: bool,
+    /// Direct `cp.async` EXL3 dense execution mode (`Auto` = `bits <= 4` without LoRA, `Force` = all bitwidths, `Off` = repack).
+    pub dense_exl3: DenseExl3Mode,
+    /// Optional persistent NVMe directory for pre-packed `M3TISWGT` v1 dense weight caches (`None` = disabled).
+    pub weight_cache_dir: Option<PathBuf>,
+    /// Maximum disk quota (GiB) for `weight_cache_dir` before LRU eviction (default `32.0` GiB).
+    pub weight_cache_max_gib: f64,
     /// Explicit Tier-1 VRAM budget for expert slabs (GiB); `None` auto-sizes leaving `vram_headroom_gib`.
     pub vram_gib: Option<f64>,
     /// VRAM headroom (GiB) kept free when auto-sizing expert VRAM slots.
@@ -202,6 +242,9 @@ impl Default for Glm53LoadOptions {
             pack_dense_q3: false,
             pack_dense_q3_moe: false,
             pack_head_q4: true,
+            dense_exl3: DenseExl3Mode::Auto,
+            weight_cache_dir: None,
+            weight_cache_max_gib: 32.0,
             vram_gib: None,
             vram_headroom_gib: 0.50,
             ram_gib: 18.0,
@@ -2701,6 +2744,286 @@ impl Glm53Model {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GlmDenseMode {
+    Bf16,
+    Q4,
+    Q3,
+}
+
+impl GlmDenseMode {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Bf16 => 0,
+            Self::Q4 => 1,
+            Self::Q3 => 2,
+        }
+    }
+}
+
+fn write_glm_linear(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    key: &str,
+    lin: &LinearWeight,
+) -> Result<(), Box<dyn Error>> {
+    match lin {
+        LinearWeight::Q4(q) => w.write_q4(stream, key, q),
+        LinearWeight::Q3(q) => w.write_q3(stream, key, q),
+        LinearWeight::Bf16 { buf, .. } => w.write_raw_buf(stream, key, buf),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_glm_linear(
+    r: &mut WeightCacheReader,
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    key: &str,
+    n: usize,
+    k: usize,
+    mode: GlmDenseMode,
+) -> Result<LinearWeight, Box<dyn Error>> {
+    match mode {
+        GlmDenseMode::Q4 => Ok(LinearWeight::Q4(r.read_q4(ctx, stream, key, n, k)?)),
+        GlmDenseMode::Q3 => Ok(LinearWeight::Q3(r.read_q3(ctx, stream, key, n, k)?)),
+        GlmDenseMode::Bf16 => {
+            let buf = r.read_raw_buf(ctx, stream, key, Some(n * k * 2))?;
+            Ok(LinearWeight::Bf16 { buf, n, k })
+        }
+    }
+}
+
+fn save_glm_dense_to_cache(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    final_norm: &DeviceBuf,
+    lm_head: &LinearWeight,
+    layers: &[LayerWeights],
+) -> Result<(), Box<dyn Error>> {
+    w.write_raw_buf(stream, "final_norm", final_norm)?;
+    write_glm_linear(w, stream, "lm_head", lm_head)?;
+    for (l, lw) in layers.iter().enumerate() {
+        let lp = format!("l{l}");
+        w.write_raw_buf(stream, &format!("{lp}.hc_a.fn"), &lw.attn_hc.fn_w)?;
+        w.write_raw_buf(stream, &format!("{lp}.hc_a.base"), &lw.attn_hc.base)?;
+        w.write_raw_buf(stream, &format!("{lp}.hc_a.scale"), &lw.attn_hc.scale)?;
+        w.write_raw_buf(stream, &format!("{lp}.hc_f.fn"), &lw.ffn_hc.fn_w)?;
+        w.write_raw_buf(stream, &format!("{lp}.hc_f.base"), &lw.ffn_hc.base)?;
+        w.write_raw_buf(stream, &format!("{lp}.hc_f.scale"), &lw.ffn_hc.scale)?;
+        w.write_raw_buf(stream, &format!("{lp}.in_norm"), &lw.in_norm)?;
+        w.write_raw_buf(stream, &format!("{lp}.post_norm"), &lw.post_norm)?;
+        match &lw.mixer {
+            MixerWeights::Kda { w: kw, .. } => {
+                write_glm_linear(w, stream, &format!("{lp}.kda.qkv"), &kw.qkv_proj)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.fgb"), &kw.fgb_proj)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.fb"), &kw.f_b_proj)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.gb"), &kw.g_b_proj)?;
+                write_glm_linear(w, stream, &format!("{lp}.kda.o"), &kw.o_proj)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.conv"), &kw.conv_w)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.alog"), &kw.a_log)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.dt"), &kw.dt_bias)?;
+                w.write_raw_buf(stream, &format!("{lp}.kda.onorm"), &kw.o_norm)?;
+            }
+            MixerWeights::Mla { w: mw, .. } => {
+                write_glm_linear(w, stream, &format!("{lp}.mla.qa"), &mw.q_a_proj)?;
+                w.write_raw_buf(stream, &format!("{lp}.mla.qan"), &mw.q_a_norm)?;
+                write_glm_linear(w, stream, &format!("{lp}.mla.qb"), &mw.q_b_proj)?;
+                write_glm_linear(w, stream, &format!("{lp}.mla.kva"), &mw.kv_a_proj)?;
+                w.write_raw_buf(stream, &format!("{lp}.mla.kvan"), &mw.kv_a_norm)?;
+                w.write_raw_buf(stream, &format!("{lp}.mla.wk"), &mw.wk)?;
+                w.write_raw_buf(stream, &format!("{lp}.mla.wv"), &mw.wv)?;
+                write_glm_linear(w, stream, &format!("{lp}.mla.o"), &mw.o_proj)?;
+                if let Some(ref ix) = mw.indexer {
+                    w.write_raw_buf(stream, &format!("{lp}.dsa.wk"), &ix.wk)?;
+                    w.write_raw_buf(stream, &format!("{lp}.dsa.wp"), &ix.w_proj)?;
+                    w.write_raw_buf(stream, &format!("{lp}.dsa.gate"), &ix.gate)?;
+                    w.write_raw_buf(stream, &format!("{lp}.dsa.knw"), &ix.k_norm_w)?;
+                    w.write_raw_buf(stream, &format!("{lp}.dsa.knb"), &ix.k_norm_b)?;
+                    w.write_raw_buf(stream, &format!("{lp}.dsa.ape"), &ix.ape)?;
+                    write_glm_linear(w, stream, &format!("{lp}.dsa.wqb"), &ix.wq_b)?;
+                }
+            }
+        }
+        match &lw.ffn {
+            FfnWeights::Dense(dm) => {
+                write_glm_linear(w, stream, &format!("{lp}.mlp.gate"), &dm.gate)?;
+                write_glm_linear(w, stream, &format!("{lp}.mlp.up"), &dm.up)?;
+                write_glm_linear(w, stream, &format!("{lp}.mlp.down"), &dm.down)?;
+            }
+            FfnWeights::Moe(em) => {
+                w.write_raw_buf(stream, &format!("{lp}.moe.router"), &em.router)?;
+                w.write_raw_buf(stream, &format!("{lp}.moe.bias"), &em.bias)?;
+                write_glm_linear(w, stream, &format!("{lp}.moe.sgu"), &em.shared_gu)?;
+                write_glm_linear(w, stream, &format!("{lp}.moe.sdown"), &em.shared_down)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn try_load_glm_dense_from_cache(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    st: &SafetensorsIndex,
+    cfg: &Glm53Config,
+    dense_mode: GlmDenseMode,
+    moe_dense_mode: GlmDenseMode,
+    head_mode: GlmDenseMode,
+    has_dsa: bool,
+    r: &mut WeightCacheReader,
+) -> Result<(DeviceBuf, LinearWeight, Vec<LayerWeights>, usize), Box<dyn Error>> {
+    let final_norm = r.read_raw_buf(ctx, stream, "final_norm", Some(cfg.hidden * 2))?;
+    let lm_head = read_glm_linear(r, ctx, stream, "lm_head", cfg.vocab, cfg.hidden, head_mode)?;
+    let mut dense_vram_bytes = final_norm.len() + lm_head.vram_bytes();
+    let mut layers = Vec::with_capacity(cfg.num_layers);
+    let mut kda_idx = 0usize;
+    let mut mla_idx = 0usize;
+    let mut moe_idx = 0usize;
+    let n_kda = cfg.kda_heads * cfg.kda_dim;
+
+    for l in 0..cfg.num_layers {
+        let lp = format!("l{l}");
+        let hc_fn_b = st.get(&format!("{PREFIX}layers.{l}.hc_attn_fn"))?.nbytes;
+        let hc_base_b = st.get(&format!("{PREFIX}layers.{l}.hc_attn_base"))?.nbytes;
+        let hc_scale_b = st.get(&format!("{PREFIX}layers.{l}.hc_attn_scale"))?.nbytes;
+        let attn_hc = HcWeights {
+            fn_w: r.read_raw_buf(ctx, stream, &format!("{lp}.hc_a.fn"), Some(hc_fn_b))?,
+            base: r.read_raw_buf(ctx, stream, &format!("{lp}.hc_a.base"), Some(hc_base_b))?,
+            scale: r.read_raw_buf(ctx, stream, &format!("{lp}.hc_a.scale"), Some(hc_scale_b))?,
+        };
+        let ffn_hc = HcWeights {
+            fn_w: r.read_raw_buf(ctx, stream, &format!("{lp}.hc_f.fn"), Some(hc_fn_b))?,
+            base: r.read_raw_buf(ctx, stream, &format!("{lp}.hc_f.base"), Some(hc_base_b))?,
+            scale: r.read_raw_buf(ctx, stream, &format!("{lp}.hc_f.scale"), Some(hc_scale_b))?,
+        };
+        let in_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.in_norm"), Some(cfg.hidden * 2))?;
+        let post_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.post_norm"), Some(cfg.hidden * 2))?;
+
+        let layer_lin_mode = if cfg.is_moe(l) { moe_dense_mode } else { dense_mode };
+        let mixer = if !cfg.is_mla(l) {
+            let qkv_proj = read_glm_linear(r, ctx, stream, &format!("{lp}.kda.qkv"), 3 * n_kda, cfg.hidden, layer_lin_mode)?;
+            let fgb_proj = r.read_raw_buf(
+                ctx,
+                stream,
+                &format!("{lp}.kda.fgb"),
+                Some((2 * cfg.kda_dim + cfg.kda_heads) * cfg.hidden * 2),
+            )?;
+            let f_b_proj = r.read_raw_buf(ctx, stream, &format!("{lp}.kda.fb"), Some(n_kda * cfg.kda_dim * 2))?;
+            let g_b_proj = r.read_raw_buf(ctx, stream, &format!("{lp}.kda.gb"), Some(n_kda * cfg.kda_dim * 2))?;
+            let o_proj = read_glm_linear(r, ctx, stream, &format!("{lp}.kda.o"), cfg.hidden, n_kda, layer_lin_mode)?;
+            let conv_w = r.read_raw_buf(ctx, stream, &format!("{lp}.kda.conv"), Some(cfg.kda_conv_c() * 4 * 4))?;
+            let a_log = r.read_raw_buf(ctx, stream, &format!("{lp}.kda.alog"), Some(cfg.kda_heads * 4))?;
+            let dt_bias = r.read_raw_buf(ctx, stream, &format!("{lp}.kda.dt"), Some(n_kda * 4))?;
+            let o_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.kda.onorm"), Some(cfg.kda_dim * 2))?;
+            let idx = kda_idx;
+            kda_idx += 1;
+            MixerWeights::Kda {
+                idx,
+                w: KdaWeights {
+                    qkv_proj,
+                    fgb_proj,
+                    f_b_proj,
+                    g_b_proj,
+                    o_proj,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    o_norm,
+                },
+            }
+        } else {
+            let q_a_proj = read_glm_linear(r, ctx, stream, &format!("{lp}.mla.qa"), cfg.q_lora, cfg.hidden, dense_mode)?;
+            let q_a_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.mla.qan"), Some(cfg.q_lora * 2))?;
+            let q_b_proj = read_glm_linear(
+                r, ctx, stream, &format!("{lp}.mla.qb"), cfg.mla_heads * cfg.qk_nope, cfg.q_lora, layer_lin_mode,
+            )?;
+            let kv_a_proj = read_glm_linear(r, ctx, stream, &format!("{lp}.mla.kva"), cfg.kv_lora, cfg.hidden, dense_mode)?;
+            let kv_a_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.mla.kvan"), Some(cfg.kv_lora * 2))?;
+            let wk = r.read_raw_buf(
+                ctx, stream, &format!("{lp}.mla.wk"), Some(cfg.mla_heads * cfg.kv_lora * cfg.qk_nope * 2),
+            )?;
+            let wv = r.read_raw_buf(
+                ctx, stream, &format!("{lp}.mla.wv"), Some(cfg.mla_heads * cfg.dv * cfg.kv_lora * 2),
+            )?;
+            let o_proj = read_glm_linear(
+                r, ctx, stream, &format!("{lp}.mla.o"), cfg.hidden, cfg.mla_heads * cfg.dv, layer_lin_mode,
+            )?;
+            let indexer = if has_dsa {
+                Some(DsaIndexerWeights {
+                    wk: r.read_raw_buf(ctx, stream, &format!("{lp}.dsa.wk"), Some(DSA_DIM * cfg.hidden * 2))?,
+                    w_proj: r.read_raw_buf(ctx, stream, &format!("{lp}.dsa.wp"), Some(DSA_HEADS * cfg.hidden * 2))?,
+                    gate: r.read_raw_buf(ctx, stream, &format!("{lp}.dsa.gate"), Some(DSA_DIM * cfg.hidden * 2))?,
+                    k_norm_w: r.read_raw_buf(ctx, stream, &format!("{lp}.dsa.knw"), Some(DSA_DIM * 2))?,
+                    k_norm_b: r.read_raw_buf(ctx, stream, &format!("{lp}.dsa.knb"), Some(DSA_DIM * 2))?,
+                    ape: r.read_raw_buf(ctx, stream, &format!("{lp}.dsa.ape"), Some(DSA_KPOOL * DSA_DIM * 2))?,
+                    wq_b: read_glm_linear(
+                        r, ctx, stream, &format!("{lp}.dsa.wqb"), DSA_HEADS * DSA_DIM, cfg.q_lora, dense_mode,
+                    )?,
+                })
+            } else {
+                None
+            };
+            let idx = mla_idx;
+            mla_idx += 1;
+            MixerWeights::Mla {
+                idx,
+                w: MlaWeights {
+                    q_a_proj,
+                    q_a_norm,
+                    q_b_proj,
+                    kv_a_proj,
+                    kv_a_norm,
+                    wk,
+                    wv,
+                    o_proj,
+                    indexer,
+                },
+            }
+        };
+
+        let ffn = if !cfg.is_moe(l) {
+            FfnWeights::Dense(DenseMlpWeights {
+                gate: read_glm_linear(r, ctx, stream, &format!("{lp}.mlp.gate"), cfg.dense_inter, cfg.hidden, dense_mode)?,
+                up: read_glm_linear(r, ctx, stream, &format!("{lp}.mlp.up"), cfg.dense_inter, cfg.hidden, dense_mode)?,
+                down: read_glm_linear(r, ctx, stream, &format!("{lp}.mlp.down"), cfg.hidden, cfg.dense_inter, dense_mode)?,
+            })
+        } else {
+            let router = r.read_raw_buf(ctx, stream, &format!("{lp}.moe.router"), Some(cfg.num_experts * cfg.hidden * 2))?;
+            let bias = r.read_raw_buf(ctx, stream, &format!("{lp}.moe.bias"), Some(cfg.num_experts * 4))?;
+            let shared_gu = read_glm_linear(
+                r, ctx, stream, &format!("{lp}.moe.sgu"), 2 * cfg.shared_inter, cfg.hidden, layer_lin_mode,
+            )?;
+            let shared_down = read_glm_linear(
+                r, ctx, stream, &format!("{lp}.moe.sdown"), cfg.hidden, cfg.shared_inter, layer_lin_mode,
+            )?;
+            let idx = moe_idx;
+            moe_idx += 1;
+            FfnWeights::Moe(MoeLayerWeights {
+                moe_idx: idx,
+                router,
+                bias,
+                shared_gu,
+                shared_down,
+            })
+        };
+
+        let lw = LayerWeights {
+            attn_hc,
+            ffn_hc,
+            in_norm,
+            post_norm,
+            mixer,
+            ffn,
+        };
+        dense_vram_bytes += lw.vram_bytes();
+        layers.push(lw);
+    }
+
+    Ok((final_norm, lm_head, layers, dense_vram_bytes))
+}
+
 impl Glm53Model {
     pub fn load(
         ctx: &Arc<CudaContext>,
@@ -2718,489 +3041,615 @@ impl Glm53Model {
         let exl3 = Exl3MoeKernels::load(ctx)?;
 
         let mut st = SafetensorsIndex::open_dir(ckpt_dir)?;
-        if opts.prefix_cache_dir.is_some() {
+        if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
             st.enable_content_digest();
         }
 
-        // Single reusable 136 MiB staging buffer (host + device) for packing Q4 linears with ZERO VRAM spikes!
-        let max_stage_bytes = 16384 * cfg.hidden * 2; // 128 MiB (covers every layer matrix & 16k-row lm_head chunks)
-        let mut h_stage = vec![0u8; max_stage_bytes];
-        let d_stage = ctx.alloc_device(max_stage_bytes)?;
-
-        let load_raw_dev = |name: &str, h_buf: &mut Vec<u8>| -> Result<DeviceBuf, Box<dyn Error>> {
-            let loc = st.get(name)?;
-            if h_buf.len() < loc.nbytes {
-                h_buf.resize(loc.nbytes, 0);
-            }
-            st.read_into(name, &mut h_buf[..loc.nbytes])?;
-            let d = ctx.alloc_device(loc.nbytes)?;
-            unsafe {
-                compute_stream.htod_async(d.ptr(), h_buf.as_ptr(), loc.nbytes)?;
-            }
-            compute_stream.synchronize()?;
-            Ok(d)
-        };
-
-        #[derive(Clone, Copy)]
-        enum DenseMode {
-            Bf16,
-            Q4,
-            Q3,
-        }
         let dense_mode = if opts.pack_dense_q3 {
-            DenseMode::Q3
+            GlmDenseMode::Q3
         } else if opts.pack_dense_q4 {
-            DenseMode::Q4
+            GlmDenseMode::Q4
         } else {
-            DenseMode::Bf16
+            GlmDenseMode::Bf16
         };
         let moe_dense_mode = if opts.pack_dense_q3 || opts.pack_dense_q3_moe {
-            DenseMode::Q3
+            GlmDenseMode::Q3
         } else {
             dense_mode
         };
         let head_mode = if opts.pack_head_q4 {
-            DenseMode::Q4
+            GlmDenseMode::Q4
         } else {
-            DenseMode::Bf16
+            GlmDenseMode::Bf16
         };
-
-        let load_linear = |name: &str,
-                           n: usize,
-                           k: usize,
-                           mode: DenseMode,
-                           h_buf: &mut Vec<u8>|
-         -> Result<LinearWeight, Box<dyn Error>> {
-            let loc = st.get(name)?;
-            let expected = n * k * 2;
-            if loc.nbytes != expected {
-                return Err(format!("{name}: expected {expected} bytes, got {}", loc.nbytes).into());
-            }
-            if matches!(mode, DenseMode::Bf16) {
-                if h_buf.len() < expected {
-                    h_buf.resize(expected, 0);
-                }
-                st.read_into(name, &mut h_buf[..expected])?;
-                let d = ctx.alloc_device(expected)?;
-                unsafe {
-                    compute_stream.htod_async(d.ptr(), h_buf.as_ptr(), expected)?;
-                }
-                compute_stream.synchronize()?;
-                return Ok(LinearWeight::Bf16 { buf: d, n, k });
-            }
-            if expected <= d_stage.len() {
-                st.read_into(name, &mut h_buf[..expected])?;
-                unsafe {
-                    compute_stream.htod_async(d_stage.ptr(), h_buf.as_ptr(), expected)?;
-                }
-                let out = match mode {
-                    DenseMode::Q3 => LinearWeight::Q3(lin.pack_bf16_to_q3(ctx, &compute_stream, d_stage.ptr(), n, k)?),
-                    _ => LinearWeight::Q4(lin.pack_bf16_to_q4(ctx, &compute_stream, d_stage.ptr(), n, k)?),
-                };
-                compute_stream.synchronize()?;
-                return Ok(out);
-            }
-            // For matrices > 128 MiB (e.g. lm_head), pack in chunks via device-to-device copies!
-            let chunk_rows = (d_stage.len() / (k * 2)).max(1).min(n);
-            let q_row_bytes = match mode {
-                DenseMode::Q3 => (k / 64) * 6 * 4,
-                _ => (k / 8) * 4,
-            };
-            let s_row_bytes = (k / 64) * 4;
-            let qdata = ctx.alloc_device(n * q_row_bytes)?;
-            let scales = ctx.alloc_device(n * s_row_bytes)?;
-            let mut r0 = 0usize;
-            while r0 < n {
-                let nr = chunk_rows.min(n - r0);
-                let byte_off = r0 * k * 2;
-                let byte_len = nr * k * 2;
-                st.read_range(name, byte_off, &mut h_buf[..byte_len])?;
-                unsafe {
-                    compute_stream.htod_async(d_stage.ptr(), h_buf.as_ptr(), byte_len)?;
-                }
-                match mode {
-                    DenseMode::Q3 => {
-                        let cq = lin.pack_bf16_to_q3(ctx, &compute_stream, d_stage.ptr(), nr, k)?;
-                        compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), nr * q_row_bytes)?;
-                        compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), nr * s_row_bytes)?;
-                        compute_stream.synchronize()?;
-                    }
-                    _ => {
-                        let cq = lin.pack_bf16_to_q4(ctx, &compute_stream, d_stage.ptr(), nr, k)?;
-                        compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), nr * q_row_bytes)?;
-                        compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), nr * s_row_bytes)?;
-                        compute_stream.synchronize()?;
-                    }
-                }
-                r0 += nr;
-            }
-            Ok(match mode {
-                DenseMode::Q3 => LinearWeight::Q3(Q3Weight { qdata, scales, n, k }),
-                _ => LinearWeight::Q4(Q4Weight { qdata, scales, n, k }),
-            })
-        };
-
-        // Fuse multiple row-major `[per_n, k]` weight matrices along N into ONE contiguous Q3/Q4/BF16 weight!
-        let load_linear_concat = |names: &[String],
-                                  per_n: usize,
-                                  k: usize,
-                                  mode: DenseMode,
-                                  h_buf: &mut Vec<u8>|
-         -> Result<LinearWeight, Box<dyn Error>> {
-            let total_n = per_n * names.len();
-            let part_bytes = per_n * k * 2;
-            for nm in names {
-                let loc = st.get(nm)?;
-                if loc.nbytes != part_bytes {
-                    return Err(format!("{nm}: expected {part_bytes} bytes, got {}", loc.nbytes).into());
-                }
-            }
-            if matches!(mode, DenseMode::Bf16) {
-                let d = ctx.alloc_device(total_n * k * 2)?;
-                for (i, nm) in names.iter().enumerate() {
-                    if h_buf.len() < part_bytes {
-                        h_buf.resize(part_bytes, 0);
-                    }
-                    st.read_into(nm, &mut h_buf[..part_bytes])?;
-                    unsafe {
-                        compute_stream.htod_async(d.at(i * part_bytes), h_buf.as_ptr(), part_bytes)?;
-                    }
-                    compute_stream.synchronize()?;
-                }
-                return Ok(LinearWeight::Bf16 { buf: d, n: total_n, k });
-            }
-            let q_row_bytes = match mode {
-                DenseMode::Q3 => (k / 64) * 6 * 4,
-                _ => (k / 8) * 4,
-            };
-            let s_row_bytes = (k / 64) * 4;
-            let qdata = ctx.alloc_device(total_n * q_row_bytes)?;
-            let scales = ctx.alloc_device(total_n * s_row_bytes)?;
-            for (i, nm) in names.iter().enumerate() {
-                st.read_into(nm, &mut h_buf[..part_bytes])?;
-                unsafe {
-                    compute_stream.htod_async(d_stage.ptr(), h_buf.as_ptr(), part_bytes)?;
-                }
-                let r0 = i * per_n;
-                match mode {
-                    DenseMode::Q3 => {
-                        let cq = lin.pack_bf16_to_q3(ctx, &compute_stream, d_stage.ptr(), per_n, k)?;
-                        compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), per_n * q_row_bytes)?;
-                        compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), per_n * s_row_bytes)?;
-                        compute_stream.synchronize()?;
-                    }
-                    _ => {
-                        let cq = lin.pack_bf16_to_q4(ctx, &compute_stream, d_stage.ptr(), per_n, k)?;
-                        compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), per_n * q_row_bytes)?;
-                        compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), per_n * s_row_bytes)?;
-                        compute_stream.synchronize()?;
-                    }
-                }
-            }
-            Ok(match mode {
-                DenseMode::Q3 => LinearWeight::Q3(Q3Weight { qdata, scales, n: total_n, k }),
-                _ => LinearWeight::Q4(Q4Weight { qdata, scales, n: total_n, k }),
-            })
-        };
+        let has_dsa = opts.max_ctx > DSA_WIDTH;
 
         // 1. Load embed_tokens into Pinned Host RAM (0 MiB VRAM!)
+        let st_meta_pre_embed = if opts.weight_cache_dir.is_some() {
+            st.shards_meta_digest().ok()
+        } else {
+            None
+        };
         let emb_name = format!("{PREFIX}embed_tokens.weight");
         let emb_bytes = cfg.vocab * cfg.hidden * 2;
         let mut embed_host = ctx.alloc_pinned(emb_bytes)?;
         st.read_into(&emb_name, embed_host.as_mut_slice())?;
+        let raw_digest_after_embed = st.raw_read_digest();
 
-        // 2. Load final norm & lm_head
-        let final_norm = load_raw_dev(&format!("{PREFIX}norm.weight"), &mut h_stage)?;
-        let lm_head = load_linear("lm_head.weight", cfg.vocab, cfg.hidden, head_mode, &mut h_stage)?;
-
-        // 3. Load all 45 layers
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        let mut kda_idx = 0usize;
-        let mut mla_idx = 0usize;
-        let mut moe_idx = 0usize;
-        let mut dense_vram_bytes = final_norm.len() + lm_head.vram_bytes();
-
-        for l in 0..cfg.num_layers {
-            let load_hc = |site: &str, hb: &mut Vec<u8>| -> Result<HcWeights, Box<dyn Error>> {
-                Ok(HcWeights {
-                    fn_w: load_raw_dev(&format!("{PREFIX}layers.{l}.hc_{site}_fn"), hb)?,
-                    base: load_raw_dev(&format!("{PREFIX}layers.{l}.hc_{site}_base"), hb)?,
-                    scale: load_raw_dev(&format!("{PREFIX}layers.{l}.hc_{site}_scale"), hb)?,
-                })
-            };
-            let attn_hc = load_hc("attn", &mut h_stage)?;
-            let ffn_hc = load_hc("ffn", &mut h_stage)?;
-            let in_norm = load_raw_dev(&format!("{PREFIX}layers.{l}.input_layernorm.weight"), &mut h_stage)?;
-            let post_norm =
-                load_raw_dev(&format!("{PREFIX}layers.{l}.post_attention_layernorm.weight"), &mut h_stage)?;
-
-            let layer_lin_mode = if cfg.is_moe(l) { moe_dense_mode } else { dense_mode };
-            let mixer = if !cfg.is_mla(l) {
-                let n_kda = cfg.kda_heads * cfg.kda_dim; // 8192
-                // Fuse [q_proj; k_proj; v_proj] = [24576, 4096] -> 1 launch instead of 3 across 34 KDA layers (-68 launches/tok!)
-                let qkv_proj = load_linear_concat(
-                    &[
-                        format!("{PREFIX}layers.{l}.self_attn.q_proj.weight"),
-                        format!("{PREFIX}layers.{l}.self_attn.k_proj.weight"),
-                        format!("{PREFIX}layers.{l}.self_attn.v_proj.weight"),
-                    ],
-                    n_kda,
-                    cfg.hidden,
-                    layer_lin_mode,
-                    &mut h_stage,
-                )?;
-                // Fuse [f_a_proj (128); g_a_proj (128); b_proj (64)] -> contiguous [320, 4096] BF16 (1 launch, 98% SM occ!)
-                let mut fgb_h = Vec::with_capacity((2 * cfg.kda_dim + cfg.kda_heads) * cfg.hidden * 2);
-                fgb_h.extend_from_slice(&st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.f_a_proj.weight"))?);
-                fgb_h.extend_from_slice(&st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.g_a_proj.weight"))?);
-                fgb_h.extend_from_slice(&st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.b_proj.weight"))?);
-                let fgb_proj = ctx.alloc_device(fgb_h.len())?;
-                unsafe {
-                    compute_stream.htod_async(fgb_proj.ptr(), fgb_h.as_ptr(), fgb_h.len())?;
-                }
-                compute_stream.synchronize()?;
-                let f_b_proj =
-                    load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.f_b_proj.weight"), &mut h_stage)?;
-                let g_b_proj =
-                    load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.g_b_proj.weight"), &mut h_stage)?;
-                let o_proj = load_linear(
-                    &format!("{PREFIX}layers.{l}.self_attn.o_proj.weight"),
-                    cfg.hidden,
-                    n_kda,
-                    layer_lin_mode,
-                    &mut h_stage,
-                )?;
-
-                // Concat [q|k|v]_conv1d.weight (BF16 [8192, 1, 4]) and widen to F32 [24576, 4]!
-                let conv_c = cfg.kda_conv_c();
-                let mut conv_f32 = Vec::with_capacity(conv_c * 4);
-                for tag in ["q", "k", "v"] {
-                    let cname = format!("{PREFIX}layers.{l}.self_attn.{tag}_conv1d.weight");
-                    let raw = st.read_vec(&cname)?;
-                    for ch in raw.chunks_exact(2) {
-                        let b16 = u16::from_le_bytes([ch[0], ch[1]]);
-                        conv_f32.push(f32::from_bits((b16 as u32) << 16));
-                    }
-                }
-                let conv_w = ctx.alloc_device(conv_f32.len() * 4)?;
-                unsafe {
-                    compute_stream.htod_async(
-                        conv_w.ptr(),
-                        conv_f32.as_ptr() as *const u8,
-                        conv_f32.len() * 4,
-                    )?;
-                }
-                compute_stream.synchronize()?;
-
-                let a_log = load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.A_log"), &mut h_stage)?;
-                let dt_bias = load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.dt_bias"), &mut h_stage)?;
-                let o_norm =
-                    load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.o_norm.weight"), &mut h_stage)?;
-
-                let idx = kda_idx;
-                kda_idx += 1;
-                MixerWeights::Kda {
-                    idx,
-                    w: KdaWeights {
-                        qkv_proj,
-                        fgb_proj,
-                        f_b_proj,
-                        g_b_proj,
-                        o_proj,
-                        conv_w,
-                        a_log,
-                        dt_bias,
-                        o_norm,
-                    },
-                }
-            } else {
-                let q_a_proj = load_linear(
-                    &format!("{PREFIX}layers.{l}.self_attn.q_a_proj.weight"),
-                    cfg.q_lora,
-                    cfg.hidden,
-                    dense_mode,
-                    &mut h_stage,
-                )?;
-                let q_a_norm = load_raw_dev(
-                    &format!("{PREFIX}layers.{l}.self_attn.q_a_layernorm.weight"),
-                    &mut h_stage,
-                )?;
-                let q_b_proj = load_linear(
-                    &format!("{PREFIX}layers.{l}.self_attn.q_b_proj.weight"),
-                    cfg.mla_heads * cfg.qk_nope,
-                    cfg.q_lora,
-                    layer_lin_mode,
-                    &mut h_stage,
-                )?;
-                let kv_a_proj = load_linear(
-                    &format!("{PREFIX}layers.{l}.self_attn.kv_a_proj_with_mqa.weight"),
-                    cfg.kv_lora,
-                    cfg.hidden,
-                    dense_mode,
-                    &mut h_stage,
-                )?;
-                let kv_a_norm = load_raw_dev(
-                    &format!("{PREFIX}layers.{l}.self_attn.kv_a_layernorm.weight"),
-                    &mut h_stage,
-                )?;
-
-                // Split kv_b_proj [64 * (256 + 256), 512] -> wk_t [64, 512, 256] (transposed for 128-bit coalesced mla_absorb_q!) and wv [64, 256, 512] BF16!
-                let kv_b_raw = st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.kv_b_proj.weight"))?;
-                let row_bytes = cfg.kv_lora * 2;
-                let k_head_bytes = cfg.qk_nope * row_bytes;
-                let v_head_bytes = cfg.dv * row_bytes;
-                let per_head_bytes = k_head_bytes + v_head_bytes;
-                let mut wk_t_h = vec![0u8; cfg.mla_heads * k_head_bytes];
-                let mut wv_h = Vec::with_capacity(cfg.mla_heads * v_head_bytes);
-                for h in 0..cfg.mla_heads {
-                    let base = h * per_head_bytes;
-                    let k_src = &kv_b_raw[base..base + k_head_bytes];
-                    let k_dst_base = h * k_head_bytes;
-                    for k in 0..cfg.qk_nope {
-                        for lw in 0..cfg.kv_lora {
-                            let s_off = (k * cfg.kv_lora + lw) * 2;
-                            let d_off = k_dst_base + (lw * cfg.qk_nope + k) * 2;
-                            wk_t_h[d_off] = k_src[s_off];
-                            wk_t_h[d_off + 1] = k_src[s_off + 1];
+        // Optional persistent M3TISWGT v1 pre-packed NVMe dense weight cache (~4.8 GiB Q4 vs 17.03 GiB BF16!)
+        let mut wgt_st_meta: Option<u64> = None;
+        let wgt_store: Option<WeightCacheStore> = if let Some(ref wdir) = opts.weight_cache_dir {
+            match st.shards_meta_digest() {
+                Ok(st_meta) if st_meta_pre_embed == Some(st_meta) => {
+                    wgt_st_meta = Some(st_meta);
+                    let fp = compute_weight_fingerprint(&[
+                        b"glm53",
+                        &st_meta.to_le_bytes(),
+                        &raw_digest_after_embed.to_le_bytes(),
+                        &[
+                            dense_mode.as_u8(),
+                            moe_dense_mode.as_u8(),
+                            head_mode.as_u8(),
+                            u8::from(has_dsa),
+                        ],
+                    ]);
+                    match WeightCacheStore::open(wdir, "glm53", fp, opts.weight_cache_max_gib) {
+                        Ok(store) => store,
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
+                            None
                         }
                     }
-                    wv_h.extend_from_slice(&kv_b_raw[base + k_head_bytes..base + per_head_bytes]);
                 }
-                let wk = ctx.alloc_device(wk_t_h.len())?;
-                let wv = ctx.alloc_device(wv_h.len())?;
+                Ok(_) => {
+                    eprintln!("[weight-cache] warning: glm53 shards changed during embedding load; disabling weight cache");
+                    None
+                }
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: glm53 fingerprint failed ({e}); disabling weight cache");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let cached_dense = if let Some(ref store) = wgt_store {
+            let t_wc = Instant::now();
+            match store.open_reader(ctx) {
+                Ok(Some(mut reader)) => {
+                    let hdr = reader.header();
+                    let flen = reader.file_len();
+                    let (rdev, rino) = reader.file_identity();
+                    let load_res = try_load_glm_dense_from_cache(
+                        ctx, &compute_stream, &st, &cfg, dense_mode, moe_dense_mode, head_mode, has_dsa, &mut reader,
+                    )
+                    .and_then(|res| {
+                        reader.finish_verify(&compute_stream)?;
+                        Ok(res)
+                    });
+                    match load_res {
+                        Ok((final_norm, lm_head, layers, dense_vram_bytes)) => {
+                            eprintln!(
+                                "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                flen as f64 / (1024.0 * 1024.0),
+                                t_wc.elapsed().as_secs_f64(),
+                            );
+                            st.set_raw_read_digest(hdr.source_content_digest);
+                            Some((final_norm, lm_head, layers, dense_vram_bytes))
+                        }
+                        Err(e) => {
+                            if is_cache_data_error(e.as_ref()) {
+                                eprintln!(
+                                    "[weight-cache] invalid entry {} ({e}); rebuilding from safetensors",
+                                    store.filename()
+                                );
+                                store.invalidate_if_same(rdev, rino);
+                            } else {
+                                eprintln!(
+                                    "[weight-cache] warm load aborted by runtime error ({e}); falling back without deleting cache"
+                                );
+                            }
+                            drop(reader);
+                            st.set_raw_read_digest(raw_digest_after_embed);
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: read open failed ({e}); using cold load");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // 2 & 3. Load final norm, lm_head, and all 45 layers (from M3TISWGT cache or cold BF16->Q4/Q3 pack)
+        let (final_norm, lm_head, layers, dense_vram_bytes) = if let Some(hit) = cached_dense {
+            hit
+        } else {
+            // Single reusable 128 MiB staging buffer (host + device) for packing Q4 linears with ZERO VRAM spikes!
+            let max_stage_bytes = 16384 * cfg.hidden * 2;
+            let mut h_stage = vec![0u8; max_stage_bytes];
+            let d_stage = ctx.alloc_device(max_stage_bytes)?;
+
+            let load_raw_dev = |name: &str, h_buf: &mut Vec<u8>| -> Result<DeviceBuf, Box<dyn Error>> {
+                let loc = st.get(name)?;
+                if h_buf.len() < loc.nbytes {
+                    h_buf.resize(loc.nbytes, 0);
+                }
+                st.read_into(name, &mut h_buf[..loc.nbytes])?;
+                let d = ctx.alloc_device(loc.nbytes)?;
                 unsafe {
-                    compute_stream.htod_async(wk.ptr(), wk_t_h.as_ptr(), wk_t_h.len())?;
-                    compute_stream.htod_async(wv.ptr(), wv_h.as_ptr(), wv_h.len())?;
+                    compute_stream.htod_async(d.ptr(), h_buf.as_ptr(), loc.nbytes)?;
                 }
                 compute_stream.synchronize()?;
+                Ok(d)
+            };
 
-                let o_proj = load_linear(
-                    &format!("{PREFIX}layers.{l}.self_attn.o_proj.weight"),
-                    cfg.hidden,
-                    cfg.mla_heads * cfg.dv,
-                    layer_lin_mode,
-                    &mut h_stage,
-                )?;
+            let load_linear = |name: &str,
+                               n: usize,
+                               k: usize,
+                               mode: GlmDenseMode,
+                               h_buf: &mut Vec<u8>|
+             -> Result<LinearWeight, Box<dyn Error>> {
+                let loc = st.get(name)?;
+                let expected = n * k * 2;
+                if loc.nbytes != expected {
+                    return Err(format!("{name}: expected {expected} bytes, got {}", loc.nbytes).into());
+                }
+                if matches!(mode, GlmDenseMode::Bf16) {
+                    if h_buf.len() < expected {
+                        h_buf.resize(expected, 0);
+                    }
+                    st.read_into(name, &mut h_buf[..expected])?;
+                    let d = ctx.alloc_device(expected)?;
+                    unsafe {
+                        compute_stream.htod_async(d.ptr(), h_buf.as_ptr(), expected)?;
+                    }
+                    compute_stream.synchronize()?;
+                    return Ok(LinearWeight::Bf16 { buf: d, n, k });
+                }
+                if expected <= d_stage.len() {
+                    st.read_into(name, &mut h_buf[..expected])?;
+                    unsafe {
+                        compute_stream.htod_async(d_stage.ptr(), h_buf.as_ptr(), expected)?;
+                    }
+                    let out = match mode {
+                        GlmDenseMode::Q3 => LinearWeight::Q3(lin.pack_bf16_to_q3(ctx, &compute_stream, d_stage.ptr(), n, k)?),
+                        _ => LinearWeight::Q4(lin.pack_bf16_to_q4(ctx, &compute_stream, d_stage.ptr(), n, k)?),
+                    };
+                    compute_stream.synchronize()?;
+                    return Ok(out);
+                }
+                let chunk_rows = (d_stage.len() / (k * 2)).max(1).min(n);
+                let q_row_bytes = match mode {
+                    GlmDenseMode::Q3 => (k / 64) * 6 * 4,
+                    _ => (k / 8) * 4,
+                };
+                let s_row_bytes = (k / 64) * 4;
+                let qdata = ctx.alloc_device(n * q_row_bytes)?;
+                let scales = ctx.alloc_device(n * s_row_bytes)?;
+                let mut r0 = 0usize;
+                while r0 < n {
+                    let nr = chunk_rows.min(n - r0);
+                    let byte_off = r0 * k * 2;
+                    let byte_len = nr * k * 2;
+                    st.read_range(name, byte_off, &mut h_buf[..byte_len])?;
+                    unsafe {
+                        compute_stream.htod_async(d_stage.ptr(), h_buf.as_ptr(), byte_len)?;
+                    }
+                    match mode {
+                        GlmDenseMode::Q3 => {
+                            let cq = lin.pack_bf16_to_q3(ctx, &compute_stream, d_stage.ptr(), nr, k)?;
+                            compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), nr * q_row_bytes)?;
+                            compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), nr * s_row_bytes)?;
+                            compute_stream.synchronize()?;
+                        }
+                        _ => {
+                            let cq = lin.pack_bf16_to_q4(ctx, &compute_stream, d_stage.ptr(), nr, k)?;
+                            compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), nr * q_row_bytes)?;
+                            compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), nr * s_row_bytes)?;
+                            compute_stream.synchronize()?;
+                        }
+                    }
+                    r0 += nr;
+                }
+                Ok(match mode {
+                    GlmDenseMode::Q3 => LinearWeight::Q3(Q3Weight { qdata, scales, n, k }),
+                    _ => LinearWeight::Q4(Q4Weight { qdata, scales, n, k }),
+                })
+            };
 
-                let indexer = if opts.max_ctx > DSA_WIDTH {
-                    let pfx = format!("{PREFIX}layers.{l}.self_attn.indexer.");
-                    let ix_wk = load_raw_dev(&format!("{pfx}wk.weight"), &mut h_stage)?;
-                    let ix_w_proj = load_raw_dev(&format!("{pfx}weights_proj.weight"), &mut h_stage)?;
-                    let ix_gate = load_raw_dev(&format!("{pfx}index_kpool_compress_gate"), &mut h_stage)?;
-                    let ix_knw = load_raw_dev(&format!("{pfx}k_norm.weight"), &mut h_stage)?;
-                    let ix_knb = load_raw_dev(&format!("{pfx}k_norm.bias"), &mut h_stage)?;
-                    let ix_ape = load_raw_dev(&format!("{pfx}index_kpool_compress_ape"), &mut h_stage)?;
-                    let ix_wqb = load_linear(
-                        &format!("{pfx}wq_b.weight"),
-                        DSA_HEADS * DSA_DIM,
+            let load_linear_concat = |names: &[String],
+                                      per_n: usize,
+                                      k: usize,
+                                      mode: GlmDenseMode,
+                                      h_buf: &mut Vec<u8>|
+             -> Result<LinearWeight, Box<dyn Error>> {
+                let total_n = per_n * names.len();
+                let part_bytes = per_n * k * 2;
+                for nm in names {
+                    let loc = st.get(nm)?;
+                    if loc.nbytes != part_bytes {
+                        return Err(format!("{nm}: expected {part_bytes} bytes, got {}", loc.nbytes).into());
+                    }
+                }
+                if matches!(mode, GlmDenseMode::Bf16) {
+                    let d = ctx.alloc_device(total_n * k * 2)?;
+                    for (i, nm) in names.iter().enumerate() {
+                        if h_buf.len() < part_bytes {
+                            h_buf.resize(part_bytes, 0);
+                        }
+                        st.read_into(nm, &mut h_buf[..part_bytes])?;
+                        unsafe {
+                            compute_stream.htod_async(d.at(i * part_bytes), h_buf.as_ptr(), part_bytes)?;
+                        }
+                        compute_stream.synchronize()?;
+                    }
+                    return Ok(LinearWeight::Bf16 { buf: d, n: total_n, k });
+                }
+                let q_row_bytes = match mode {
+                    GlmDenseMode::Q3 => (k / 64) * 6 * 4,
+                    _ => (k / 8) * 4,
+                };
+                let s_row_bytes = (k / 64) * 4;
+                let qdata = ctx.alloc_device(total_n * q_row_bytes)?;
+                let scales = ctx.alloc_device(total_n * s_row_bytes)?;
+                for (i, nm) in names.iter().enumerate() {
+                    st.read_into(nm, &mut h_buf[..part_bytes])?;
+                    unsafe {
+                        compute_stream.htod_async(d_stage.ptr(), h_buf.as_ptr(), part_bytes)?;
+                    }
+                    let r0 = i * per_n;
+                    match mode {
+                        GlmDenseMode::Q3 => {
+                            let cq = lin.pack_bf16_to_q3(ctx, &compute_stream, d_stage.ptr(), per_n, k)?;
+                            compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), per_n * q_row_bytes)?;
+                            compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), per_n * s_row_bytes)?;
+                            compute_stream.synchronize()?;
+                        }
+                        _ => {
+                            let cq = lin.pack_bf16_to_q4(ctx, &compute_stream, d_stage.ptr(), per_n, k)?;
+                            compute_stream.dtod_async(qdata.at(r0 * q_row_bytes), cq.qdata.ptr(), per_n * q_row_bytes)?;
+                            compute_stream.dtod_async(scales.at(r0 * s_row_bytes), cq.scales.ptr(), per_n * s_row_bytes)?;
+                            compute_stream.synchronize()?;
+                        }
+                    }
+                }
+                Ok(match mode {
+                    GlmDenseMode::Q3 => LinearWeight::Q3(Q3Weight { qdata, scales, n: total_n, k }),
+                    _ => LinearWeight::Q4(Q4Weight { qdata, scales, n: total_n, k }),
+                })
+            };
+
+            let final_norm = load_raw_dev(&format!("{PREFIX}norm.weight"), &mut h_stage)?;
+            let lm_head = load_linear("lm_head.weight", cfg.vocab, cfg.hidden, head_mode, &mut h_stage)?;
+
+            let mut layers = Vec::with_capacity(cfg.num_layers);
+            let mut kda_idx = 0usize;
+            let mut mla_idx = 0usize;
+            let mut moe_idx = 0usize;
+            let mut dense_vram_bytes = final_norm.len() + lm_head.vram_bytes();
+
+            for l in 0..cfg.num_layers {
+                let load_hc = |site: &str, hb: &mut Vec<u8>| -> Result<HcWeights, Box<dyn Error>> {
+                    Ok(HcWeights {
+                        fn_w: load_raw_dev(&format!("{PREFIX}layers.{l}.hc_{site}_fn"), hb)?,
+                        base: load_raw_dev(&format!("{PREFIX}layers.{l}.hc_{site}_base"), hb)?,
+                        scale: load_raw_dev(&format!("{PREFIX}layers.{l}.hc_{site}_scale"), hb)?,
+                    })
+                };
+                let attn_hc = load_hc("attn", &mut h_stage)?;
+                let ffn_hc = load_hc("ffn", &mut h_stage)?;
+                let in_norm = load_raw_dev(&format!("{PREFIX}layers.{l}.input_layernorm.weight"), &mut h_stage)?;
+                let post_norm =
+                    load_raw_dev(&format!("{PREFIX}layers.{l}.post_attention_layernorm.weight"), &mut h_stage)?;
+
+                let layer_lin_mode = if cfg.is_moe(l) { moe_dense_mode } else { dense_mode };
+                let mixer = if !cfg.is_mla(l) {
+                    let n_kda = cfg.kda_heads * cfg.kda_dim;
+                    let qkv_proj = load_linear_concat(
+                        &[
+                            format!("{PREFIX}layers.{l}.self_attn.q_proj.weight"),
+                            format!("{PREFIX}layers.{l}.self_attn.k_proj.weight"),
+                            format!("{PREFIX}layers.{l}.self_attn.v_proj.weight"),
+                        ],
+                        n_kda,
+                        cfg.hidden,
+                        layer_lin_mode,
+                        &mut h_stage,
+                    )?;
+                    let mut fgb_h = Vec::with_capacity((2 * cfg.kda_dim + cfg.kda_heads) * cfg.hidden * 2);
+                    fgb_h.extend_from_slice(&st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.f_a_proj.weight"))?);
+                    fgb_h.extend_from_slice(&st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.g_a_proj.weight"))?);
+                    fgb_h.extend_from_slice(&st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.b_proj.weight"))?);
+                    let fgb_proj = ctx.alloc_device(fgb_h.len())?;
+                    unsafe {
+                        compute_stream.htod_async(fgb_proj.ptr(), fgb_h.as_ptr(), fgb_h.len())?;
+                    }
+                    compute_stream.synchronize()?;
+                    let f_b_proj =
+                        load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.f_b_proj.weight"), &mut h_stage)?;
+                    let g_b_proj =
+                        load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.g_b_proj.weight"), &mut h_stage)?;
+                    let o_proj = load_linear(
+                        &format!("{PREFIX}layers.{l}.self_attn.o_proj.weight"),
+                        cfg.hidden,
+                        n_kda,
+                        layer_lin_mode,
+                        &mut h_stage,
+                    )?;
+
+                    let conv_c = cfg.kda_conv_c();
+                    let mut conv_f32 = Vec::with_capacity(conv_c * 4);
+                    for tag in ["q", "k", "v"] {
+                        let cname = format!("{PREFIX}layers.{l}.self_attn.{tag}_conv1d.weight");
+                        let raw = st.read_vec(&cname)?;
+                        for ch in raw.chunks_exact(2) {
+                            let b16 = u16::from_le_bytes([ch[0], ch[1]]);
+                            conv_f32.push(f32::from_bits((b16 as u32) << 16));
+                        }
+                    }
+                    let conv_w = ctx.alloc_device(conv_f32.len() * 4)?;
+                    unsafe {
+                        compute_stream.htod_async(
+                            conv_w.ptr(),
+                            conv_f32.as_ptr() as *const u8,
+                            conv_f32.len() * 4,
+                        )?;
+                    }
+                    compute_stream.synchronize()?;
+
+                    let a_log = load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.A_log"), &mut h_stage)?;
+                    let dt_bias = load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.dt_bias"), &mut h_stage)?;
+                    let o_norm =
+                        load_raw_dev(&format!("{PREFIX}layers.{l}.self_attn.o_norm.weight"), &mut h_stage)?;
+
+                    let idx = kda_idx;
+                    kda_idx += 1;
+                    MixerWeights::Kda {
+                        idx,
+                        w: KdaWeights {
+                            qkv_proj,
+                            fgb_proj,
+                            f_b_proj,
+                            g_b_proj,
+                            o_proj,
+                            conv_w,
+                            a_log,
+                            dt_bias,
+                            o_norm,
+                        },
+                    }
+                } else {
+                    let q_a_proj = load_linear(
+                        &format!("{PREFIX}layers.{l}.self_attn.q_a_proj.weight"),
                         cfg.q_lora,
+                        cfg.hidden,
                         dense_mode,
                         &mut h_stage,
                     )?;
-                    Some(DsaIndexerWeights {
-                        wk: ix_wk,
-                        w_proj: ix_w_proj,
-                        gate: ix_gate,
-                        k_norm_w: ix_knw,
-                        k_norm_b: ix_knb,
-                        ape: ix_ape,
-                        wq_b: ix_wqb,
-                    })
-                } else {
-                    None
+                    let q_a_norm = load_raw_dev(
+                        &format!("{PREFIX}layers.{l}.self_attn.q_a_layernorm.weight"),
+                        &mut h_stage,
+                    )?;
+                    let q_b_proj = load_linear(
+                        &format!("{PREFIX}layers.{l}.self_attn.q_b_proj.weight"),
+                        cfg.mla_heads * cfg.qk_nope,
+                        cfg.q_lora,
+                        layer_lin_mode,
+                        &mut h_stage,
+                    )?;
+                    let kv_a_proj = load_linear(
+                        &format!("{PREFIX}layers.{l}.self_attn.kv_a_proj_with_mqa.weight"),
+                        cfg.kv_lora,
+                        cfg.hidden,
+                        dense_mode,
+                        &mut h_stage,
+                    )?;
+                    let kv_a_norm = load_raw_dev(
+                        &format!("{PREFIX}layers.{l}.self_attn.kv_a_layernorm.weight"),
+                        &mut h_stage,
+                    )?;
+
+                    let kv_b_raw = st.read_vec(&format!("{PREFIX}layers.{l}.self_attn.kv_b_proj.weight"))?;
+                    let row_bytes = cfg.kv_lora * 2;
+                    let k_head_bytes = cfg.qk_nope * row_bytes;
+                    let v_head_bytes = cfg.dv * row_bytes;
+                    let per_head_bytes = k_head_bytes + v_head_bytes;
+                    let mut wk_t_h = vec![0u8; cfg.mla_heads * k_head_bytes];
+                    let mut wv_h = Vec::with_capacity(cfg.mla_heads * v_head_bytes);
+                    for h in 0..cfg.mla_heads {
+                        let base = h * per_head_bytes;
+                        let k_src = &kv_b_raw[base..base + k_head_bytes];
+                        let k_dst_base = h * k_head_bytes;
+                        for k in 0..cfg.qk_nope {
+                            for lw in 0..cfg.kv_lora {
+                                let s_off = (k * cfg.kv_lora + lw) * 2;
+                                let d_off = k_dst_base + (lw * cfg.qk_nope + k) * 2;
+                                wk_t_h[d_off] = k_src[s_off];
+                                wk_t_h[d_off + 1] = k_src[s_off + 1];
+                            }
+                        }
+                        wv_h.extend_from_slice(&kv_b_raw[base + k_head_bytes..base + per_head_bytes]);
+                    }
+                    let wk = ctx.alloc_device(wk_t_h.len())?;
+                    let wv = ctx.alloc_device(wv_h.len())?;
+                    unsafe {
+                        compute_stream.htod_async(wk.ptr(), wk_t_h.as_ptr(), wk_t_h.len())?;
+                        compute_stream.htod_async(wv.ptr(), wv_h.as_ptr(), wv_h.len())?;
+                    }
+                    compute_stream.synchronize()?;
+
+                    let o_proj = load_linear(
+                        &format!("{PREFIX}layers.{l}.self_attn.o_proj.weight"),
+                        cfg.hidden,
+                        cfg.mla_heads * cfg.dv,
+                        layer_lin_mode,
+                        &mut h_stage,
+                    )?;
+
+                    let indexer = if has_dsa {
+                        let pfx = format!("{PREFIX}layers.{l}.self_attn.indexer.");
+                        let ix_wk = load_raw_dev(&format!("{pfx}wk.weight"), &mut h_stage)?;
+                        let ix_w_proj = load_raw_dev(&format!("{pfx}weights_proj.weight"), &mut h_stage)?;
+                        let ix_gate = load_raw_dev(&format!("{pfx}index_kpool_compress_gate"), &mut h_stage)?;
+                        let ix_knw = load_raw_dev(&format!("{pfx}k_norm.weight"), &mut h_stage)?;
+                        let ix_knb = load_raw_dev(&format!("{pfx}k_norm.bias"), &mut h_stage)?;
+                        let ix_ape = load_raw_dev(&format!("{pfx}index_kpool_compress_ape"), &mut h_stage)?;
+                        let ix_wqb = load_linear(
+                            &format!("{pfx}wq_b.weight"),
+                            DSA_HEADS * DSA_DIM,
+                            cfg.q_lora,
+                            dense_mode,
+                            &mut h_stage,
+                        )?;
+                        Some(DsaIndexerWeights {
+                            wk: ix_wk,
+                            w_proj: ix_w_proj,
+                            gate: ix_gate,
+                            k_norm_w: ix_knw,
+                            k_norm_b: ix_knb,
+                            ape: ix_ape,
+                            wq_b: ix_wqb,
+                        })
+                    } else {
+                        None
+                    };
+
+                    let idx = mla_idx;
+                    mla_idx += 1;
+                    MixerWeights::Mla {
+                        idx,
+                        w: MlaWeights {
+                            q_a_proj,
+                            q_a_norm,
+                            q_b_proj,
+                            kv_a_proj,
+                            kv_a_norm,
+                            wk,
+                            wv,
+                            o_proj,
+                            indexer,
+                        },
+                    }
                 };
 
-                let idx = mla_idx;
-                mla_idx += 1;
-                MixerWeights::Mla {
-                    idx,
-                    w: MlaWeights {
-                        q_a_proj,
-                        q_a_norm,
-                        q_b_proj,
-                        kv_a_proj,
-                        kv_a_norm,
-                        wk,
-                        wv,
-                        o_proj,
-                        indexer,
-                    },
+                let ffn = if !cfg.is_moe(l) {
+                    let gate = load_linear(
+                        &format!("{PREFIX}layers.{l}.mlp.gate_proj.weight"),
+                        cfg.dense_inter,
+                        cfg.hidden,
+                        dense_mode,
+                        &mut h_stage,
+                    )?;
+                    let up = load_linear(
+                        &format!("{PREFIX}layers.{l}.mlp.up_proj.weight"),
+                        cfg.dense_inter,
+                        cfg.hidden,
+                        dense_mode,
+                        &mut h_stage,
+                    )?;
+                    let down = load_linear(
+                        &format!("{PREFIX}layers.{l}.mlp.down_proj.weight"),
+                        cfg.hidden,
+                        cfg.dense_inter,
+                        dense_mode,
+                        &mut h_stage,
+                    )?;
+                    FfnWeights::Dense(DenseMlpWeights { gate, up, down })
+                } else {
+                    let router = load_raw_dev(&format!("{PREFIX}layers.{l}.mlp.gate.weight"), &mut h_stage)?;
+                    let bias = load_raw_dev(
+                        &format!("{PREFIX}layers.{l}.mlp.gate.e_score_correction_bias"),
+                        &mut h_stage,
+                    )?;
+                    let shared_gu = load_linear_concat(
+                        &[
+                            format!("{PREFIX}layers.{l}.mlp.shared_experts.gate_proj.weight"),
+                            format!("{PREFIX}layers.{l}.mlp.shared_experts.up_proj.weight"),
+                        ],
+                        cfg.shared_inter,
+                        cfg.hidden,
+                        layer_lin_mode,
+                        &mut h_stage,
+                    )?;
+                    let shared_down = load_linear(
+                        &format!("{PREFIX}layers.{l}.mlp.shared_experts.down_proj.weight"),
+                        cfg.hidden,
+                        cfg.shared_inter,
+                        layer_lin_mode,
+                        &mut h_stage,
+                    )?;
+                    let idx = moe_idx;
+                    moe_idx += 1;
+                    FfnWeights::Moe(MoeLayerWeights {
+                        moe_idx: idx,
+                        router,
+                        bias,
+                        shared_gu,
+                        shared_down,
+                    })
+                };
+
+                let lw = LayerWeights {
+                    attn_hc,
+                    ffn_hc,
+                    in_norm,
+                    post_norm,
+                    mixer,
+                    ffn,
+                };
+                dense_vram_bytes += lw.vram_bytes();
+                layers.push(lw);
+            }
+
+            // Release staging buffers BEFORE saving cache, loading drafter, & sizing Tier-1 VRAM expert pool!
+            drop(d_stage);
+            drop(h_stage);
+            let raw_after_layers = st.raw_read_digest();
+
+            if let Some(ref store) = wgt_store {
+                if wgt_st_meta.is_none() || st.shards_meta_digest().ok() != wgt_st_meta {
+                    eprintln!(
+                        "[weight-cache] warning: checkpoint shards changed during cold load; skipping save of {}",
+                        store.filename()
+                    );
+                } else {
+                    let t_save = Instant::now();
+                    match store.begin_writer(ctx).and_then(|mut w| {
+                        save_glm_dense_to_cache(&mut w, &compute_stream, &final_norm, &lm_head, &layers)
+                            .and_then(|()| w.finish(raw_after_layers, 0, 0))
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    }) {
+                        Ok((true, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] saved {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                t_save.elapsed().as_secs_f64(),
+                            );
+                        }
+                        Ok((false, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] skipped saving {} ({:.1} MiB exceeds {:.1} GiB cap)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                opts.weight_cache_max_gib,
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: failed saving {}: {e}", store.filename());
+                        }
+                    }
                 }
-            };
-
-            let ffn = if !cfg.is_moe(l) {
-                let gate = load_linear(
-                    &format!("{PREFIX}layers.{l}.mlp.gate_proj.weight"),
-                    cfg.dense_inter,
-                    cfg.hidden,
-                    dense_mode,
-                    &mut h_stage,
-                )?;
-                let up = load_linear(
-                    &format!("{PREFIX}layers.{l}.mlp.up_proj.weight"),
-                    cfg.dense_inter,
-                    cfg.hidden,
-                    dense_mode,
-                    &mut h_stage,
-                )?;
-                let down = load_linear(
-                    &format!("{PREFIX}layers.{l}.mlp.down_proj.weight"),
-                    cfg.hidden,
-                    cfg.dense_inter,
-                    dense_mode,
-                    &mut h_stage,
-                )?;
-                FfnWeights::Dense(DenseMlpWeights { gate, up, down })
-            } else {
-                let router = load_raw_dev(&format!("{PREFIX}layers.{l}.mlp.gate.weight"), &mut h_stage)?;
-                let bias = load_raw_dev(
-                    &format!("{PREFIX}layers.{l}.mlp.gate.e_score_correction_bias"),
-                    &mut h_stage,
-                )?;
-                // Fuse [shared_gate; shared_up] = [4096, 4096] -> 1 launch instead of 2 across 42 MoE layers (-42 launches/tok!)
-                let shared_gu = load_linear_concat(
-                    &[
-                        format!("{PREFIX}layers.{l}.mlp.shared_experts.gate_proj.weight"),
-                        format!("{PREFIX}layers.{l}.mlp.shared_experts.up_proj.weight"),
-                    ],
-                    cfg.shared_inter,
-                    cfg.hidden,
-                    layer_lin_mode,
-                    &mut h_stage,
-                )?;
-                let shared_down = load_linear(
-                    &format!("{PREFIX}layers.{l}.mlp.shared_experts.down_proj.weight"),
-                    cfg.hidden,
-                    cfg.shared_inter,
-                    layer_lin_mode,
-                    &mut h_stage,
-                )?;
-                let idx = moe_idx;
-                moe_idx += 1;
-                FfnWeights::Moe(MoeLayerWeights {
-                    moe_idx: idx,
-                    router,
-                    bias,
-                    shared_gu,
-                    shared_down,
-                })
-            };
-
-            let lw = LayerWeights {
-                attn_hc,
-                ffn_hc,
-                in_norm,
-                post_norm,
-                mixer,
-                ffn,
-            };
-            dense_vram_bytes += lw.vram_bytes();
-            layers.push(lw);
-        }
-
-        // Release staging buffers BEFORE loading drafter & sizing Tier-1 VRAM expert pool!
-        drop(d_stage);
-        drop(h_stage);
+            }
+            (final_norm, lm_head, layers, dense_vram_bytes)
+        };
 
         // 4. Optional DFlash2 speculative drafter (~650 MiB VRAM in Q4, ~505 MiB in Q3!)
         let drafter = match &opts.drafter_dir {
@@ -3212,6 +3661,8 @@ impl Glm53Model {
                 opts.pack_drafter_q4,
                 opts.pack_drafter_q3,
                 opts.max_chunk_rows,
+                opts.weight_cache_dir.as_deref(),
+                opts.weight_cache_max_gib,
             )?),
             None => None,
         };

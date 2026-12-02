@@ -33,6 +33,10 @@ use crate::vision::{
     detect_vision_spec, encode_images_on_demand, validate_vision_span_keys, validate_vision_spans,
     vision_prefix_keys_compatible, EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
 };
+use crate::weight_cache::{
+    compute_weight_fingerprint, is_cache_data_error, weight_cache_data_err, PinnedUploader,
+    WeightCacheReader, WeightCacheStore, WeightCacheWriter,
+};
 use m3tis_cache::PoolStats;
 use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
@@ -783,6 +787,396 @@ pub struct Inkling2LoopEngine {
     empty_hits: Vec<u64>,
 }
 
+struct Inkling2LayerDense {
+    is_local: bool,
+    attn_norm: DeviceBuf,
+    mlp_norm: DeviceBuf,
+    wq: DenseLinear,
+    wk: DenseLinear,
+    wv: DenseLinear,
+    wo: DenseLinear,
+    wr: DenseLinear,
+    gate_attn: DenseLinear,
+    sink_proj: DeviceBuf,
+    q_scale: DeviceBuf,
+    r_scale: DeviceBuf,
+    rel_proj_t: DeviceBuf,
+    k_sconv: ShortConvWeight,
+    v_sconv: ShortConvWeight,
+    attn_sconv: DeviceBuf,
+    mlp_sconv: DeviceBuf,
+    controllers: Option<LoopControllerWeights>,
+    router_w: DeviceBuf,
+    router_bias: DeviceBuf,
+}
+
+impl Inkling2LayerDense {
+    fn vram_bytes(&self) -> usize {
+        self.attn_norm.len()
+            + self.mlp_norm.len()
+            + self.wq.vram_bytes()
+            + self.wk.vram_bytes()
+            + self.wv.vram_bytes()
+            + self.wo.vram_bytes()
+            + self.wr.vram_bytes()
+            + self.gate_attn.vram_bytes()
+            + self.sink_proj.len()
+            + self.q_scale.len()
+            + self.r_scale.len()
+            + self.rel_proj_t.len()
+            + self.k_sconv.vram_bytes()
+            + self.v_sconv.vram_bytes()
+            + self.attn_sconv.len()
+            + self.mlp_sconv.len()
+            + self.controllers.as_ref().map_or(0, |c| c.vram_bytes())
+            + self.router_w.len()
+            + self.router_bias.len()
+    }
+}
+
+struct Inkling2DenseBundle {
+    embed_norm: DeviceBuf,
+    final_norm: DeviceBuf,
+    attn_queries: Vec<DeviceBuf>,
+    mlp_queries: Vec<DeviceBuf>,
+    output_query: DeviceBuf,
+    message_queries: Vec<DeviceBuf>,
+    lm_head: DenseLinear,
+    layer_dense: Vec<Inkling2LayerDense>,
+    dense_vram_bytes: usize,
+    raw_after_top_dense: u64,
+    layer_dense_hashes: Vec<Vec<u64>>,
+    lora_cid: u64,
+    lora_applied: usize,
+}
+
+fn encode_layer_dense_hashes(layers: &[Vec<u64>]) -> Vec<u8> {
+    let total_hashes: usize = layers.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(4 + layers.len() * 4 + total_hashes * 8);
+    out.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+    for v in layers {
+        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        for &h in v {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_layer_dense_hashes(
+    bytes: &[u8],
+    expected_layers: usize,
+) -> Result<Vec<Vec<u64>>, Box<dyn Error>> {
+    if bytes.len() < 4 {
+        return Err(weight_cache_data_err("truncated inkling2 layer_dense_hashes header"));
+    }
+    let n_layers = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if n_layers != expected_layers {
+        return Err(weight_cache_data_err(format!(
+            "inkling2 layer_dense_hashes count mismatch: got {n_layers}, expected {expected_layers}"
+        )));
+    }
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        if pos + 4 > bytes.len() {
+            return Err(weight_cache_data_err("truncated inkling2 layer hash count"));
+        }
+        let cnt = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if cnt == 0 {
+            return Err(weight_cache_data_err("empty inkling2 layer hash list"));
+        }
+        let need = cnt
+            .checked_mul(8)
+            .ok_or_else(|| weight_cache_data_err("inkling2 layer hash count overflow"))?;
+        if pos.checked_add(need).is_none_or(|end| end > bytes.len()) {
+            return Err(weight_cache_data_err("truncated inkling2 layer hash payload"));
+        }
+        let mut layer = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            layer.push(u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()));
+            pos += 8;
+        }
+        out.push(layer);
+    }
+    if pos != bytes.len() {
+        return Err(weight_cache_data_err("trailing bytes in inkling2 layer_dense_hashes"));
+    }
+    Ok(out)
+}
+
+fn write_inkling_dense_linear(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    key: &str,
+    lin: &DenseLinear,
+) -> Result<(), Box<dyn Error>> {
+    match lin {
+        DenseLinear::Q4(q) => w.write_q4(stream, key, q),
+        DenseLinear::Bf16 { buf, .. } => w.write_raw_buf(stream, key, buf),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_inkling_dense_linear(
+    r: &mut WeightCacheReader,
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    key: &str,
+    n: usize,
+    k: usize,
+    expect_q4: bool,
+) -> Result<DenseLinear, Box<dyn Error>> {
+    if expect_q4 {
+        Ok(DenseLinear::Q4(r.read_q4(ctx, stream, key, n, k)?))
+    } else {
+        let buf = r.read_raw_buf(ctx, stream, key, Some(n * k * 2))?;
+        Ok(DenseLinear::Bf16 { buf, n, k })
+    }
+}
+
+fn save_inkling_dense_to_cache(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    b: &Inkling2DenseBundle,
+) -> Result<(), Box<dyn Error>> {
+    w.write_raw_buf(stream, "embed_norm", &b.embed_norm)?;
+    w.write_raw_buf(stream, "final_norm", &b.final_norm)?;
+    for (i, q) in b.attn_queries.iter().enumerate() {
+        w.write_raw_buf(stream, &format!("attn_q.{i}"), q)?;
+    }
+    for (i, q) in b.mlp_queries.iter().enumerate() {
+        w.write_raw_buf(stream, &format!("mlp_q.{i}"), q)?;
+    }
+    w.write_raw_buf(stream, "output_query", &b.output_query)?;
+    for (i, q) in b.message_queries.iter().enumerate() {
+        w.write_raw_buf(stream, &format!("msg_q.{i}"), q)?;
+    }
+    write_inkling_dense_linear(w, stream, "lm_head", &b.lm_head)?;
+    for (l, ld) in b.layer_dense.iter().enumerate() {
+        let lp = format!("l{l}");
+        w.write_raw_buf(stream, &format!("{lp}.attn_norm"), &ld.attn_norm)?;
+        w.write_raw_buf(stream, &format!("{lp}.mlp_norm"), &ld.mlp_norm)?;
+        write_inkling_dense_linear(w, stream, &format!("{lp}.wq"), &ld.wq)?;
+        write_inkling_dense_linear(w, stream, &format!("{lp}.wk"), &ld.wk)?;
+        write_inkling_dense_linear(w, stream, &format!("{lp}.wv"), &ld.wv)?;
+        write_inkling_dense_linear(w, stream, &format!("{lp}.wo"), &ld.wo)?;
+        write_inkling_dense_linear(w, stream, &format!("{lp}.wr"), &ld.wr)?;
+        write_inkling_dense_linear(w, stream, &format!("{lp}.gate_attn"), &ld.gate_attn)?;
+        w.write_raw_buf(stream, &format!("{lp}.sink_proj"), &ld.sink_proj)?;
+        w.write_raw_buf(stream, &format!("{lp}.q_scale"), &ld.q_scale)?;
+        w.write_raw_buf(stream, &format!("{lp}.r_scale"), &ld.r_scale)?;
+        w.write_raw_buf(stream, &format!("{lp}.rel_proj_t"), &ld.rel_proj_t)?;
+        match &ld.k_sconv {
+            ShortConvWeight::Static { w: bw } => w.write_raw_buf(stream, &format!("{lp}.k_sconv.w"), bw)?,
+            ShortConvWeight::Dynamic { static_w, weight_proj } => {
+                w.write_raw_buf(stream, &format!("{lp}.k_sconv.sw"), static_w)?;
+                w.write_raw_buf(stream, &format!("{lp}.k_sconv.wp"), weight_proj)?;
+            }
+        }
+        match &ld.v_sconv {
+            ShortConvWeight::Static { w: bw } => w.write_raw_buf(stream, &format!("{lp}.v_sconv.w"), bw)?,
+            ShortConvWeight::Dynamic { static_w, weight_proj } => {
+                w.write_raw_buf(stream, &format!("{lp}.v_sconv.sw"), static_w)?;
+                w.write_raw_buf(stream, &format!("{lp}.v_sconv.wp"), weight_proj)?;
+            }
+        }
+        w.write_raw_buf(stream, &format!("{lp}.attn_sconv"), &ld.attn_sconv)?;
+        w.write_raw_buf(stream, &format!("{lp}.mlp_sconv"), &ld.mlp_sconv)?;
+        if let Some(ref c) = ld.controllers {
+            for s in 0..4 {
+                w.write_raw_buf(stream, &format!("{lp}.ctrl.{s}.down"), &c.down[s])?;
+                w.write_raw_buf(stream, &format!("{lp}.ctrl.{s}.gf"), &c.gain_forget[s])?;
+            }
+        }
+        w.write_raw_buf(stream, &format!("{lp}.router_w"), &ld.router_w)?;
+        w.write_raw_buf(stream, &format!("{lp}.router_bias"), &ld.router_bias)?;
+    }
+    let hash_blob = encode_layer_dense_hashes(&b.layer_dense_hashes);
+    w.write_host_bytes("layer_dense_hashes", &hash_blob)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_load_inkling_dense_from_cache(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    idx: &SafetensorsIndex,
+    cfg: &Inkling2Config,
+    opts: &LoadOptions,
+    max_stage_bytes: usize,
+    r: &mut WeightCacheReader,
+) -> Result<Inkling2DenseBundle, Box<dyn Error>> {
+    let hdr = r.header();
+    let d = cfg.hidden;
+    let q_dim = cfg.nh_q * cfg.head_dim;
+    let kv_dim = cfg.nh_kv * cfg.head_dim;
+    let r_dim = cfg.nh_q * cfg.d_rel;
+    let n_core = cfg.core_end - cfg.core_start;
+
+    let embed_norm = r.read_raw_buf(ctx, stream, "embed_norm", Some(d * 2))?;
+    let final_norm = r.read_raw_buf(ctx, stream, "final_norm", Some(d * 2))?;
+    let mut dense_vram_bytes = embed_norm.len() + final_norm.len();
+
+    let mut attn_queries = Vec::with_capacity(cfg.num_layers - 1);
+    for i in 0..(cfg.num_layers - 1) {
+        let exp_b = idx.get(&format!("model.llm.attn_res.attn_queries.{i}"))?.nbytes;
+        let q = r.read_raw_buf(ctx, stream, &format!("attn_q.{i}"), Some(exp_b))?;
+        dense_vram_bytes += q.len();
+        attn_queries.push(q);
+    }
+    let mut mlp_queries = Vec::with_capacity(cfg.num_layers);
+    for i in 0..cfg.num_layers {
+        let exp_b = idx.get(&format!("model.llm.attn_res.mlp_queries.{i}"))?.nbytes;
+        let q = r.read_raw_buf(ctx, stream, &format!("mlp_q.{i}"), Some(exp_b))?;
+        dense_vram_bytes += q.len();
+        mlp_queries.push(q);
+    }
+    let out_q_b = idx.get("model.llm.attn_res.output_query")?.nbytes;
+    let output_query = r.read_raw_buf(ctx, stream, "output_query", Some(out_q_b))?;
+    dense_vram_bytes += output_query.len();
+
+    let mut message_queries = Vec::with_capacity(n_core);
+    for i in 0..n_core {
+        let q = r.read_raw_buf(ctx, stream, &format!("msg_q.{i}"), Some(4 * d * 4))?;
+        dense_vram_bytes += q.len();
+        message_queries.push(q);
+    }
+
+    let lm_head = read_inkling_dense_linear(
+        r,
+        ctx,
+        stream,
+        "lm_head",
+        cfg.unpadded_vocab_size,
+        d,
+        opts.pack_head_q4 && d % 64 == 0,
+    )?;
+    dense_vram_bytes += lm_head.vram_bytes();
+
+    let lin_expect_q4 = |n: usize, k: usize| -> bool {
+        opts.pack_dense_q4 && k % 64 == 0 && n * k * 2 <= max_stage_bytes
+    };
+
+    let mut layer_dense = Vec::with_capacity(cfg.num_layers);
+    for l in 0..cfg.num_layers {
+        let is_local = cfg.is_local[l];
+        let lp = format!("l{l}");
+        let attn_norm_bytes = if is_local { d * 2 } else { 3 * d * 2 };
+        let attn_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.attn_norm"), Some(attn_norm_bytes))?;
+        let mlp_norm = r.read_raw_buf(ctx, stream, &format!("{lp}.mlp_norm"), Some(d * 2))?;
+        let wq = read_inkling_dense_linear(r, ctx, stream, &format!("{lp}.wq"), q_dim, d, lin_expect_q4(q_dim, d))?;
+        let wk = read_inkling_dense_linear(r, ctx, stream, &format!("{lp}.wk"), kv_dim, d, lin_expect_q4(kv_dim, d))?;
+        let wv = read_inkling_dense_linear(r, ctx, stream, &format!("{lp}.wv"), kv_dim, d, lin_expect_q4(kv_dim, d))?;
+        let wo = read_inkling_dense_linear(r, ctx, stream, &format!("{lp}.wo"), d, q_dim, lin_expect_q4(d, q_dim))?;
+        let wr = read_inkling_dense_linear(r, ctx, stream, &format!("{lp}.wr"), r_dim, d, lin_expect_q4(r_dim, d))?;
+        let gate_attn = read_inkling_dense_linear(
+            r,
+            ctx,
+            stream,
+            &format!("{lp}.gate_attn"),
+            q_dim,
+            d,
+            lin_expect_q4(q_dim, d),
+        )?;
+        let sink_proj = r.read_raw_buf(ctx, stream, &format!("{lp}.sink_proj"), Some(cfg.nh_q * d * 2))?;
+        let q_scale = r.read_raw_buf(ctx, stream, &format!("{lp}.q_scale"), Some(q_dim * 2))?;
+        let r_scale = r.read_raw_buf(ctx, stream, &format!("{lp}.r_scale"), Some(r_dim * 2))?;
+        let rel_proj_t = r.read_raw_buf(
+            ctx,
+            stream,
+            &format!("{lp}.rel_proj_t"),
+            Some(cfg.rel_extent * cfg.d_rel * 2),
+        )?;
+        let (k_sconv, v_sconv) = if is_local {
+            (
+                ShortConvWeight::Static {
+                    w: r.read_raw_buf(ctx, stream, &format!("{lp}.k_sconv.w"), Some(kv_dim * cfg.sconv_k * 2))?,
+                },
+                ShortConvWeight::Static {
+                    w: r.read_raw_buf(ctx, stream, &format!("{lp}.v_sconv.w"), Some(kv_dim * cfg.sconv_k * 2))?,
+                },
+            )
+        } else {
+            let sw_b = cfg.sconv_k * kv_dim * 2;
+            let wp_b = cfg.nh_kv * cfg.sconv_k * d * 2;
+            (
+                ShortConvWeight::Dynamic {
+                    static_w: r.read_raw_buf(ctx, stream, &format!("{lp}.k_sconv.sw"), Some(sw_b))?,
+                    weight_proj: r.read_raw_buf(ctx, stream, &format!("{lp}.k_sconv.wp"), Some(wp_b))?,
+                },
+                ShortConvWeight::Dynamic {
+                    static_w: r.read_raw_buf(ctx, stream, &format!("{lp}.v_sconv.sw"), Some(sw_b))?,
+                    weight_proj: r.read_raw_buf(ctx, stream, &format!("{lp}.v_sconv.wp"), Some(wp_b))?,
+                },
+            )
+        };
+        let attn_sconv = r.read_raw_buf(ctx, stream, &format!("{lp}.attn_sconv"), Some(d * cfg.sconv_k * 2))?;
+        let mlp_sconv = r.read_raw_buf(ctx, stream, &format!("{lp}.mlp_sconv"), Some(d * cfg.sconv_k * 2))?;
+        let controllers = if l >= cfg.core_start && l < cfg.core_end {
+            let ctrl_b = cfg.gate_rank * 2 * d * 2;
+            let mut down_v = Vec::with_capacity(4);
+            let mut gf_v = Vec::with_capacity(4);
+            for s in 0..4 {
+                down_v.push(r.read_raw_buf(ctx, stream, &format!("{lp}.ctrl.{s}.down"), Some(ctrl_b))?);
+                gf_v.push(r.read_raw_buf(ctx, stream, &format!("{lp}.ctrl.{s}.gf"), Some(ctrl_b))?);
+            }
+            Some(LoopControllerWeights {
+                down: down_v.try_into().ok().unwrap(),
+                gain_forget: gf_v.try_into().ok().unwrap(),
+            })
+        } else {
+            None
+        };
+        let router_w = r.read_raw_buf(ctx, stream, &format!("{lp}.router_w"), Some(cfg.num_experts * d * 2))?;
+        let router_bias = r.read_raw_buf(ctx, stream, &format!("{lp}.router_bias"), Some(cfg.num_experts * 4))?;
+        let ld = Inkling2LayerDense {
+            is_local,
+            attn_norm,
+            mlp_norm,
+            wq,
+            wk,
+            wv,
+            wo,
+            wr,
+            gate_attn,
+            sink_proj,
+            q_scale,
+            r_scale,
+            rel_proj_t,
+            k_sconv,
+            v_sconv,
+            attn_sconv,
+            mlp_sconv,
+            controllers,
+            router_w,
+            router_bias,
+        };
+        dense_vram_bytes += ld.vram_bytes();
+        layer_dense.push(ld);
+    }
+
+    let hash_blob = r.read_host_bytes("layer_dense_hashes", 1024 * 1024)?;
+    let layer_dense_hashes = decode_layer_dense_hashes(&hash_blob, cfg.num_layers)?;
+
+    Ok(Inkling2DenseBundle {
+        embed_norm,
+        final_norm,
+        attn_queries,
+        mlp_queries,
+        output_query,
+        message_queries,
+        lm_head,
+        layer_dense,
+        dense_vram_bytes,
+        raw_after_top_dense: hdr.source_content_digest,
+        layer_dense_hashes,
+        lora_cid: hdr.lora_content_digest,
+        lora_applied: hdr.flags as usize,
+    })
+}
+
 impl Inkling2LoopEngine {
     pub fn load(
         ctx: &Arc<CudaContext>,
@@ -801,16 +1195,146 @@ impl Inkling2LoopEngine {
         let tiered_kv = opts.tiered_kv.with_min_hot_window(cfg.rel_extent);
 
         let mut idx = SafetensorsIndex::open_dir(ckpt_dir)?;
-        if opts.prefix_cache_dir.is_some() {
+        if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
             idx.enable_content_digest();
         }
 
         let lora = match opts.lora_dir.as_deref() {
             Some(dir) => {
                 let mut a = PeftLoraAdapter::open(dir)?;
-                if opts.prefix_cache_dir.is_some() {
+                if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
                     a.enable_content_digest();
                 }
+                Some(a)
+            }
+            None => None,
+        };
+
+        // 1. Host-resident embeddings (`0 VRAM`, single allocation directly via O_DIRECT!)
+        let st_meta_pre_embed = if opts.weight_cache_dir.is_some() {
+            idx.shards_meta_digest().ok()
+        } else {
+            None
+        };
+        let emb_loc = idx.get("model.llm.embed.weight")?;
+        if emb_loc.nbytes % 2 != 0 {
+            return Err("model.llm.embed.weight byte length is not even".into());
+        }
+        let mut embed_host = vec![0u16; emb_loc.nbytes / 2];
+        if cfg!(target_endian = "little") {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(embed_host.as_mut_ptr() as *mut u8, emb_loc.nbytes)
+            };
+            idx.read_into("model.llm.embed.weight", dst)?;
+        } else {
+            let embed_bytes = idx.read_vec("model.llm.embed.weight")?;
+            for (dst, c) in embed_host.iter_mut().zip(embed_bytes.chunks_exact(2)) {
+                *dst = u16::from_le_bytes([c[0], c[1]]);
+            }
+        }
+        let raw_after_embed = idx.raw_read_digest();
+
+        // Optional persistent M3TISWGT v1 pre-packed NVMe dense weight cache (skips LoRA fusion + Q4 packing!)
+        let max_dense_elems = (cfg.unpadded_vocab_size * cfg.hidden).min(4096 * cfg.hidden);
+        let max_stage_bytes = max_dense_elems * 2;
+        let mut wgt_source_meta: Option<(u64, u64)> = None;
+        let wgt_store: Option<WeightCacheStore> = if let Some(ref wdir) = opts.weight_cache_dir {
+            let fp_res: std::io::Result<(u64, u64, u64)> = (|| {
+                let st_meta = idx.shards_meta_digest()?;
+                if st_meta_pre_embed != Some(st_meta) {
+                    return Err(std::io::Error::other(
+                        "checkpoint shards changed during embedding load",
+                    ));
+                }
+                let lora_meta = match &lora {
+                    Some(ad) => ad.meta_digest()?,
+                    None => 0u64,
+                };
+                let fp = compute_weight_fingerprint(&[
+                    b"inkling2_loop",
+                    &cfg.config_digest.to_le_bytes(),
+                    &cfg.quant_config_digest.to_le_bytes(),
+                    &st_meta.to_le_bytes(),
+                    &raw_after_embed.to_le_bytes(),
+                    &lora_meta.to_le_bytes(),
+                    &[opts.pack_dense_q4 as u8, opts.pack_head_q4 as u8],
+                ]);
+                Ok((fp, st_meta, lora_meta))
+            })();
+            match fp_res {
+                Ok((fp, st_meta, lora_meta)) => {
+                    wgt_source_meta = Some((st_meta, lora_meta));
+                    match WeightCacheStore::open(wdir, "inkling2_loop", fp, opts.weight_cache_max_gib) {
+                        Ok(store) => store,
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: inkling2 fingerprint failed ({e}); disabling weight cache");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // 2. Phase A: Load ALL dense weights (top-level + 24 layers' attention/norms/sconv/controllers/routers)
+        let cached_dense = if let Some(ref store) = wgt_store {
+            let t_wc = Instant::now();
+            match store.open_reader(ctx) {
+                Ok(Some(mut reader)) => {
+                    let flen = reader.file_len();
+                    let (rdev, rino) = reader.file_identity();
+                    let load_res = try_load_inkling_dense_from_cache(ctx, &stream, &idx, &cfg, opts, max_stage_bytes, &mut reader)
+                        .and_then(|res| {
+                            reader.finish_verify(&stream)?;
+                            Ok(res)
+                        });
+                    match load_res {
+                        Ok(bundle) => {
+                            eprintln!(
+                                "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                flen as f64 / (1024.0 * 1024.0),
+                                t_wc.elapsed().as_secs_f64(),
+                            );
+                            Some(bundle)
+                        }
+                        Err(e) => {
+                            if is_cache_data_error(e.as_ref()) {
+                                eprintln!(
+                                    "[weight-cache] invalid entry {} ({e}); rebuilding from safetensors",
+                                    store.filename()
+                                );
+                                store.invalidate_if_same(rdev, rino);
+                            } else {
+                                eprintln!(
+                                    "[weight-cache] warm load aborted by runtime error ({e}); falling back without deleting cache"
+                                );
+                            }
+                            drop(reader);
+                            idx.set_raw_read_digest(raw_after_embed);
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: read open failed ({e}); using cold load");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let bundle = if let Some(hit) = cached_dense {
+            hit
+        } else {
+            if let Some(ref a) = lora {
                 println!(
                     "[inkling2] loading PEFT LoRA {} ({} modules, r={}, alpha={}) for zero-overhead GPU fusion",
                     a.dir.display(),
@@ -818,105 +1342,344 @@ impl Inkling2LoopEngine {
                     a.default_rank,
                     a.default_alpha
                 );
-                Some(a)
             }
-            None => None,
+            let mut matched_lora: HashSet<String> = HashSet::new();
+            let d_stage_bf16 = ctx.alloc_device(max_stage_bytes)?;
+            let (max_lora_a_elems, max_lora_b_elems) = lora
+                .as_ref()
+                .map_or((1, 1), |a| {
+                    let (ma, mb) = a.max_ab_elems();
+                    (ma.max(1), mb.max(1))
+                });
+            let d_lora_a = ctx.alloc_device(max_lora_a_elems * 4)?;
+            let d_lora_b = ctx.alloc_device(max_lora_b_elems * 4)?;
+            let rel_tmp = ctx.alloc_device(cfg.d_rel * cfg.rel_extent * 2)?;
+
+            let mut dense_vram_bytes = 0usize;
+            let embed_norm = upload_raw(ctx, &stream, &idx, "model.llm.embed_norm.weight")?;
+            let final_norm = upload_raw(ctx, &stream, &idx, "model.llm.norm.weight")?;
+            dense_vram_bytes += embed_norm.len() + final_norm.len();
+
+            // AttnRes queries (pre-scaled by 1 / sqrt(D) in F32)
+            let q_scale_factor = (cfg.hidden as f32).powf(-0.5);
+            let mut attn_queries = Vec::with_capacity(cfg.num_layers - 1);
+            for i in 0..(cfg.num_layers - 1) {
+                let name = format!("model.llm.attn_res.attn_queries.{i}");
+                let b = upload_scaled_f32(ctx, &stream, &idx, &name, q_scale_factor)?;
+                dense_vram_bytes += b.len();
+                attn_queries.push(b);
+            }
+            let mut mlp_queries = Vec::with_capacity(cfg.num_layers);
+            for i in 0..cfg.num_layers {
+                let name = format!("model.llm.attn_res.mlp_queries.{i}");
+                let b = upload_scaled_f32(ctx, &stream, &idx, &name, q_scale_factor)?;
+                dense_vram_bytes += b.len();
+                mlp_queries.push(b);
+            }
+            let output_query = upload_scaled_f32(
+                ctx,
+                &stream,
+                &idx,
+                "model.llm.attn_res.output_query",
+                q_scale_factor,
+            )?;
+            dense_vram_bytes += output_query.len();
+
+            // Cross-pass message queries: assemble `[4, D]` = `(attn, k, v, mlp)` per core layer `6..18`
+            let raw_q = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_queries")?;
+            let raw_kv = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_kv_queries")?;
+            let n_core = cfg.core_end - cfg.core_start;
+            let mut message_queries = Vec::with_capacity(n_core);
+            for lc in 0..n_core {
+                let mut stacked = vec![0.0f32; 4 * cfg.hidden];
+                let q_off = lc * 2 * cfg.hidden;
+                for d in 0..cfg.hidden {
+                    stacked[0 * cfg.hidden + d] = raw_q[q_off + d] * q_scale_factor; // attn
+                    stacked[1 * cfg.hidden + d] = raw_kv[q_off + d] * q_scale_factor; // k
+                    stacked[2 * cfg.hidden + d] = raw_kv[q_off + cfg.hidden + d] * q_scale_factor; // v
+                    stacked[3 * cfg.hidden + d] = raw_q[q_off + cfg.hidden + d] * q_scale_factor; // mlp
+                }
+                let buf = ctx.alloc_device(stacked.len() * 4)?;
+                unsafe {
+                    stream.htod_async(buf.ptr(), stacked.as_ptr() as *const u8, stacked.len() * 4)?;
+                }
+                dense_vram_bytes += buf.len();
+                message_queries.push(buf);
+            }
+
+            // LM Head (`model.llm.unembed.weight` sliced to `unpadded_vocab_size = 200058`!)
+            let lm_head = load_lm_head(
+                ctx,
+                &stream,
+                &lin,
+                &idx,
+                "model.llm.unembed.weight",
+                cfg.unpadded_vocab_size,
+                cfg.hidden,
+                opts.pack_head_q4,
+                &d_stage_bf16,
+            )?;
+            dense_vram_bytes += lm_head.vram_bytes();
+            let raw_after_top_dense = idx.raw_read_digest();
+
+            let q_dim = cfg.nh_q * cfg.head_dim;
+            let kv_dim = cfg.nh_kv * cfg.head_dim;
+            let r_dim = cfg.nh_q * cfg.d_rel;
+            let mut layer_dense = Vec::with_capacity(cfg.num_layers);
+            let mut layer_dense_hashes = Vec::with_capacity(cfg.num_layers);
+            for l in 0..cfg.num_layers {
+                idx.begin_read_hash_log();
+                let is_local = cfg.is_local[l];
+                let pfx = format!("model.llm.layers.{l}");
+
+                let attn_norm = if is_local {
+                    upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn_norm.weight"))?
+                } else {
+                    let mut combined = Vec::with_capacity(3 * cfg.hidden * 2);
+                    for sub in ["q_input_norm", "k_input_norm", "v_input_norm"] {
+                        combined.extend_from_slice(&idx.read_vec(&format!("{pfx}.{sub}.weight"))?);
+                    }
+                    let buf = ctx.alloc_device(combined.len())?;
+                    unsafe {
+                        stream.htod_async(buf.ptr(), combined.as_ptr(), combined.len())?;
+                    }
+                    buf
+                };
+                let mlp_norm = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp_norm.weight"))?;
+
+                let wq = load_dense_linear(
+                    ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
+                    &format!("{pfx}.attn.wq_du.weight"), q_dim, cfg.hidden, opts.pack_dense_q4,
+                    &d_stage_bf16, &d_lora_a, &d_lora_b,
+                )?;
+                let wk = load_dense_linear(
+                    ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
+                    &format!("{pfx}.attn.wk_dv.weight"), kv_dim, cfg.hidden, opts.pack_dense_q4,
+                    &d_stage_bf16, &d_lora_a, &d_lora_b,
+                )?;
+                let wv = load_dense_linear(
+                    ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
+                    &format!("{pfx}.attn.wv_dv.weight"), kv_dim, cfg.hidden, opts.pack_dense_q4,
+                    &d_stage_bf16, &d_lora_a, &d_lora_b,
+                )?;
+                let wo = load_dense_linear(
+                    ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
+                    &format!("{pfx}.attn.wo_ud.weight"), cfg.hidden, q_dim, opts.pack_dense_q4,
+                    &d_stage_bf16, &d_lora_a, &d_lora_b,
+                )?;
+                let wr = load_dense_linear(
+                    ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
+                    &format!("{pfx}.attn.wr_du.weight"), r_dim, cfg.hidden, opts.pack_dense_q4,
+                    &d_stage_bf16, &d_lora_a, &d_lora_b,
+                )?;
+                let gate_attn = load_dense_linear(
+                    ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
+                    &format!("{pfx}.attn.gate_attn.weight"), q_dim, cfg.hidden, opts.pack_dense_q4,
+                    &d_stage_bf16, &d_lora_a, &d_lora_b,
+                )?;
+
+                let sink_proj = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.attn_sink_proj.weight"))?;
+                let q_scale = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.q_l2_clip.scale"))?;
+                let r_scale = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.rel_l2_clip.scale"))?;
+
+                let rel_raw = idx.read_vec(&format!("{pfx}.attn.rel_logits_proj.proj"))?;
+                unsafe {
+                    stream.htod_async(rel_tmp.ptr(), rel_raw.as_ptr(), rel_raw.len())?;
+                }
+                let rel_proj_t = ctx.alloc_device(rel_raw.len())?;
+                ops.transpose_bf16(&stream, rel_tmp.ptr(), rel_proj_t.ptr(), cfg.d_rel, cfg.rel_extent)?;
+
+                let (k_sconv, v_sconv) = if is_local {
+                    (
+                        ShortConvWeight::Static {
+                            w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.k_sconv.weight"))?,
+                        },
+                        ShortConvWeight::Static {
+                            w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.v_sconv.weight"))?,
+                        },
+                    )
+                } else {
+                    (
+                        ShortConvWeight::Dynamic {
+                            static_w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.k_sconv.static_w"))?,
+                            weight_proj: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.k_sconv.weight_proj"))?,
+                        },
+                        ShortConvWeight::Dynamic {
+                            static_w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.v_sconv.static_w"))?,
+                            weight_proj: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.v_sconv.weight_proj"))?,
+                        },
+                    )
+                };
+
+                let attn_sconv = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn_sconv.weight"))?;
+                let mlp_sconv = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp_sconv.weight"))?;
+
+                let controllers = if l >= cfg.core_start && l < cfg.core_end {
+                    let names = ["attn", "k", "v", "mlp"];
+                    let mut down_v = Vec::with_capacity(4);
+                    let mut gf_v = Vec::with_capacity(4);
+                    for cname in names {
+                        let d_buf = upload_raw(
+                            ctx, &stream, &idx,
+                            &format!("{pfx}.controllers.{cname}.down_weight"),
+                        )?;
+                        let g_raw = idx.read_vec(&format!("{pfx}.controllers.{cname}.gain_weight"))?;
+                        let f_raw = idx.read_vec(&format!("{pfx}.controllers.{cname}.forget_weight"))?;
+                        let mut gf = Vec::with_capacity(g_raw.len() + f_raw.len());
+                        gf.extend_from_slice(&g_raw);
+                        gf.extend_from_slice(&f_raw);
+                        let gf_buf = ctx.alloc_device(gf.len())?;
+                        unsafe {
+                            stream.htod_async(gf_buf.ptr(), gf.as_ptr(), gf.len())?;
+                        }
+                        down_v.push(d_buf);
+                        gf_v.push(gf_buf);
+                    }
+                    let down: [DeviceBuf; 4] = down_v.try_into().ok().unwrap();
+                    let gain_forget: [DeviceBuf; 4] = gf_v.try_into().ok().unwrap();
+                    Some(LoopControllerWeights { down, gain_forget })
+                } else {
+                    None
+                };
+
+                let router_w = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.gate.weight"))?;
+                let router_bias = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.gate.bias"))?;
+
+                let ld = Inkling2LayerDense {
+                    is_local,
+                    attn_norm,
+                    mlp_norm,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wr,
+                    gate_attn,
+                    sink_proj,
+                    q_scale,
+                    r_scale,
+                    rel_proj_t,
+                    k_sconv,
+                    v_sconv,
+                    attn_sconv,
+                    mlp_sconv,
+                    controllers,
+                    router_w,
+                    router_bias,
+                };
+                dense_vram_bytes += ld.vram_bytes();
+                layer_dense.push(ld);
+                layer_dense_hashes.push(idx.take_read_hash_log());
+            }
+            stream.synchronize()?;
+
+            // Fail loud if ANY LoRA tensor did not match a loaded weight!
+            let lora_applied = matched_lora.len();
+            let lora_cid = if let Some(ref adapter) = lora {
+                let unmatched = adapter.unmatched_keys(&matched_lora);
+                if !unmatched.is_empty() {
+                    return Err(format!(
+                        "PEFT LoRA adapter has {} unmatched module(s) (first 4: {:?})",
+                        unmatched.len(),
+                        &unmatched[..unmatched.len().min(4)]
+                    )
+                    .into());
+                }
+                println!(
+                    "[inkling2] fused {lora_applied}/{} PEFT LoRA modules on GPU (0 bytes runtime VRAM overhead)",
+                    adapter.len()
+                );
+                adapter.content_digest()
+            } else {
+                0u64
+            };
+
+            drop(d_stage_bf16);
+            drop(d_lora_a);
+            drop(d_lora_b);
+            drop(rel_tmp);
+
+            let bundle = Inkling2DenseBundle {
+                embed_norm,
+                final_norm,
+                attn_queries,
+                mlp_queries,
+                output_query,
+                message_queries,
+                lm_head,
+                layer_dense,
+                dense_vram_bytes,
+                raw_after_top_dense,
+                layer_dense_hashes,
+                lora_cid,
+                lora_applied,
+            };
+
+            if let Some(ref store) = wgt_store {
+                let cur_st_meta = idx.shards_meta_digest().ok();
+                let cur_lora_meta = match &lora {
+                    Some(ad) => ad.meta_digest().ok(),
+                    None => Some(0u64),
+                };
+                let meta_unchanged = match (wgt_source_meta, cur_st_meta, cur_lora_meta) {
+                    (Some((es, el)), Some(cs), Some(cl)) => es == cs && el == cl,
+                    _ => false,
+                };
+                if !meta_unchanged {
+                    eprintln!(
+                        "[weight-cache] warning: checkpoint shards changed during cold load; skipping save of {}",
+                        store.filename()
+                    );
+                } else {
+                    let t_save = Instant::now();
+                    match store.begin_writer(ctx).and_then(|mut w| {
+                        save_inkling_dense_to_cache(&mut w, &stream, &bundle)
+                            .and_then(|()| w.finish(raw_after_top_dense, lora_cid, lora_applied as u32))
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    }) {
+                        Ok((true, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] saved {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                t_save.elapsed().as_secs_f64(),
+                            );
+                        }
+                        Ok((false, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] skipped saving {} ({:.1} MiB exceeds {:.1} GiB cap)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                opts.weight_cache_max_gib,
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: failed saving {}: {e}", store.filename());
+                        }
+                    }
+                }
+            }
+            bundle
         };
-        let mut matched_lora: HashSet<String> = HashSet::new();
 
-        // Reusable staging buffers for dense upload + LoRA merge + Q4 pack (peak ~128 MiB).
-        let max_dense_elems = (cfg.unpadded_vocab_size * cfg.hidden).min(4096 * cfg.hidden);
-        let d_stage_bf16 = ctx.alloc_device(max_dense_elems * 2)?;
-        let (max_lora_a_elems, max_lora_b_elems) = lora
-            .as_ref()
-            .map_or((1, 1), |a| {
-                let (ma, mb) = a.max_ab_elems();
-                (ma.max(1), mb.max(1))
-            });
-        let d_lora_a = ctx.alloc_device(max_lora_a_elems * 4)?;
-        let d_lora_b = ctx.alloc_device(max_lora_b_elems * 4)?;
+        let Inkling2DenseBundle {
+            embed_norm,
+            final_norm,
+            attn_queries,
+            mlp_queries,
+            output_query,
+            message_queries,
+            lm_head,
+            layer_dense,
+            dense_vram_bytes,
+            raw_after_top_dense,
+            layer_dense_hashes,
+            lora_cid,
+            lora_applied,
+        } = bundle;
 
-        let mut dense_vram_bytes = 0usize;
-        let mut expert_vram_bytes = 0usize;
-
-        // 1. Host-resident embeddings (`0 VRAM`!) + `embed_norm` + `norm`
-        let embed_bytes = idx.read_vec("model.llm.embed.weight")?;
-        let embed_host: Vec<u16> = embed_bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        drop(embed_bytes);
-
-        let embed_norm = upload_raw(ctx, &stream, &idx, "model.llm.embed_norm.weight")?;
-        let final_norm = upload_raw(ctx, &stream, &idx, "model.llm.norm.weight")?;
-        dense_vram_bytes += embed_norm.len() + final_norm.len();
-
-        // 2. AttnRes queries (pre-scaled by 1 / sqrt(D) in F32)
-        let q_scale_factor = (cfg.hidden as f32).powf(-0.5);
-        let mut attn_queries = Vec::with_capacity(cfg.num_layers - 1);
-        for i in 0..(cfg.num_layers - 1) {
-            let name = format!("model.llm.attn_res.attn_queries.{i}");
-            let b = upload_scaled_f32(ctx, &stream, &idx, &name, q_scale_factor)?;
-            dense_vram_bytes += b.len();
-            attn_queries.push(b);
-        }
-        let mut mlp_queries = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            let name = format!("model.llm.attn_res.mlp_queries.{i}");
-            let b = upload_scaled_f32(ctx, &stream, &idx, &name, q_scale_factor)?;
-            dense_vram_bytes += b.len();
-            mlp_queries.push(b);
-        }
-        let output_query = upload_scaled_f32(
-            ctx,
-            &stream,
-            &idx,
-            "model.llm.attn_res.output_query",
-            q_scale_factor,
-        )?;
-        dense_vram_bytes += output_query.len();
-
-        // Cross-pass message queries: assemble `[4, D]` = `(attn, k, v, mlp)` per core layer `6..18`
-        let raw_q = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_queries")?;
-        let raw_kv = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_kv_queries")?;
-        let n_core = cfg.core_end - cfg.core_start;
-        let mut message_queries = Vec::with_capacity(n_core);
-        for lc in 0..n_core {
-            let mut stacked = vec![0.0f32; 4 * cfg.hidden];
-            let q_off = lc * 2 * cfg.hidden;
-            for d in 0..cfg.hidden {
-                stacked[0 * cfg.hidden + d] = raw_q[q_off + d] * q_scale_factor; // attn
-                stacked[1 * cfg.hidden + d] = raw_kv[q_off + d] * q_scale_factor; // k
-                stacked[2 * cfg.hidden + d] = raw_kv[q_off + cfg.hidden + d] * q_scale_factor; // v
-                stacked[3 * cfg.hidden + d] = raw_q[q_off + cfg.hidden + d] * q_scale_factor; // mlp
-            }
-            let buf = ctx.alloc_device(stacked.len() * 4)?;
-            unsafe {
-                stream.htod_async(buf.ptr(), stacked.as_ptr() as *const u8, stacked.len() * 4)?;
-            }
-            dense_vram_bytes += buf.len();
-            message_queries.push(buf);
-        }
-
-        // 3. LM Head (`model.llm.unembed.weight` sliced to `unpadded_vocab_size = 200058`!)
-        let lm_head = load_lm_head(
-            ctx,
-            &stream,
-            &lin,
-            &idx,
-            "model.llm.unembed.weight",
-            cfg.unpadded_vocab_size,
-            cfg.hidden,
-            opts.pack_head_q4,
-            &d_stage_bf16,
-        )?;
-        dense_vram_bytes += lm_head.vram_bytes();
-
-        // 4. Load all 24 physical layers.
-        // 3-level automatic placement:
-        //   - VramNative: 100% native NVFP4 (L0..19) + lossless MXFP8 (L20..23) when >= 17.2 GiB VRAM free
-        //   - VramCompactNvfp4: on-GPU MXFP8 -> NVFP4 (saves 1.78 GiB) so 24/24 layers fit 100% in VRAM on 16 GiB / shared 24 GiB!
-        //   - PinnedRam: graceful PCIe DMA overflow if < 14.0 GiB VRAM free (e.g. 12 GiB GPUs).
+        // 3. Phase B: Adaptive placement & double-buffered pinned DMA streaming for all 24 MoE expert layers!
+        // All dense weights are already resident, so `ctx.mem_info()` reflects exact remaining VRAM.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum LayerPlace {
             VramNative,
@@ -924,7 +1687,6 @@ impl Inkling2LoopEngine {
             PinnedRam,
         }
         let (free_for_layers, _) = ctx.mem_info()?;
-        let dense_per_layer_est = if opts.pack_dense_q4 { 20usize } else { 70usize } * 1024 * 1024;
         let has_dflash_dir = opts.drafter_dir.as_deref().is_some_and(is_dflash_dir);
         let has_mtp_file = !has_dflash_dir
             && opts
@@ -959,7 +1721,7 @@ impl Inkling2LoopEngine {
         let kv_and_scratch_est = n_global_all * global_layer_bytes
             + n_swa_v_est * swa_cap_est * kv_dim_est * 4
             + 512usize * 1024 * 1024;
-        let non_expert_reserve = cfg.num_layers * dense_per_layer_est + mtp_est + kv_and_scratch_est;
+        let non_expert_reserve = mtp_est + kv_and_scratch_est;
         let mut expert_vram_budget = free_for_layers.saturating_sub(non_expert_reserve);
         let nvfp4_layer_bytes = cfg.num_experts
             * (2 * cfg.inter * (cfg.hidden / 2 + cfg.hidden / 16)
@@ -1021,143 +1783,27 @@ impl Inkling2LoopEngine {
             None
         };
 
+        let mut uploader = PinnedUploader::new(ctx)?;
+        let mut expert_vram_bytes = 0usize;
         let mut layers = Vec::with_capacity(cfg.num_layers);
-        let rel_tmp = ctx.alloc_device(cfg.d_rel * cfg.rel_extent * 2)?;
+        // Restore post-top-dense digest state and replay each layer's dense hashes right before
+        // streaming its experts so `idx.content_digest()` matches the base interleaved order bit-for-bit.
+        idx.set_raw_read_digest(raw_after_top_dense);
 
-        for l in 0..cfg.num_layers {
-            let is_local = cfg.is_local[l];
+        for (l, ld) in layer_dense.into_iter().enumerate() {
+            idx.replay_read_hashes(&layer_dense_hashes[l]);
             let pfx = format!("model.llm.layers.{l}");
-
-            let attn_norm = if is_local {
-                upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn_norm.weight"))?
-            } else {
-                // Stack [q_input_norm, k_input_norm, v_input_norm] into [3, D] BF16
-                let mut combined = Vec::with_capacity(3 * cfg.hidden * 2);
-                for sub in ["q_input_norm", "k_input_norm", "v_input_norm"] {
-                    combined.extend_from_slice(&idx.read_vec(&format!("{pfx}.{sub}.weight"))?);
-                }
-                let buf = ctx.alloc_device(combined.len())?;
-                unsafe {
-                    stream.htod_async(buf.ptr(), combined.as_ptr(), combined.len())?;
-                }
-                buf
-            };
-            let mlp_norm = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp_norm.weight"))?;
-
-            let q_dim = cfg.nh_q * cfg.head_dim;
-            let kv_dim = cfg.nh_kv * cfg.head_dim;
-            let r_dim = cfg.nh_q * cfg.d_rel;
-
-            let wq = load_dense_linear(
-                ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
-                &format!("{pfx}.attn.wq_du.weight"), q_dim, cfg.hidden, opts.pack_dense_q4,
-                &d_stage_bf16, &d_lora_a, &d_lora_b,
-            )?;
-            let wk = load_dense_linear(
-                ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
-                &format!("{pfx}.attn.wk_dv.weight"), kv_dim, cfg.hidden, opts.pack_dense_q4,
-                &d_stage_bf16, &d_lora_a, &d_lora_b,
-            )?;
-            let wv = load_dense_linear(
-                ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
-                &format!("{pfx}.attn.wv_dv.weight"), kv_dim, cfg.hidden, opts.pack_dense_q4,
-                &d_stage_bf16, &d_lora_a, &d_lora_b,
-            )?;
-            let wo = load_dense_linear(
-                ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
-                &format!("{pfx}.attn.wo_ud.weight"), cfg.hidden, q_dim, opts.pack_dense_q4,
-                &d_stage_bf16, &d_lora_a, &d_lora_b,
-            )?;
-            let wr = load_dense_linear(
-                ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
-                &format!("{pfx}.attn.wr_du.weight"), r_dim, cfg.hidden, opts.pack_dense_q4,
-                &d_stage_bf16, &d_lora_a, &d_lora_b,
-            )?;
-            let gate_attn = load_dense_linear(
-                ctx, &stream, &lin, &idx, lora.as_ref(), &mut matched_lora,
-                &format!("{pfx}.attn.gate_attn.weight"), q_dim, cfg.hidden, opts.pack_dense_q4,
-                &d_stage_bf16, &d_lora_a, &d_lora_b,
-            )?;
-
-            let sink_proj = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.attn_sink_proj.weight"))?;
-            let q_scale = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.q_l2_clip.scale"))?;
-            let r_scale = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.rel_l2_clip.scale"))?;
-
-            // Transpose rel_logits_proj [d_rel, rel_extent] -> [rel_extent, d_rel] on GPU
-            let rel_raw = idx.read_vec(&format!("{pfx}.attn.rel_logits_proj.proj"))?;
-            unsafe {
-                stream.htod_async(rel_tmp.ptr(), rel_raw.as_ptr(), rel_raw.len())?;
-            }
-            let rel_proj_t = ctx.alloc_device(rel_raw.len())?;
-            ops.transpose_bf16(&stream, rel_tmp.ptr(), rel_proj_t.ptr(), cfg.d_rel, cfg.rel_extent)?;
-
-            let (k_sconv, v_sconv) = if is_local {
-                (
-                    ShortConvWeight::Static {
-                        w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.k_sconv.weight"))?,
-                    },
-                    ShortConvWeight::Static {
-                        w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.v_sconv.weight"))?,
-                    },
-                )
-            } else {
-                (
-                    ShortConvWeight::Dynamic {
-                        static_w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.k_sconv.static_w"))?,
-                        weight_proj: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.k_sconv.weight_proj"))?,
-                    },
-                    ShortConvWeight::Dynamic {
-                        static_w: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.v_sconv.static_w"))?,
-                        weight_proj: upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn.v_sconv.weight_proj"))?,
-                    },
-                )
-            };
-
-            let attn_sconv = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn_sconv.weight"))?;
-            let mlp_sconv = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp_sconv.weight"))?;
-
-            // Looped message controllers (only on core layers `core_start..core_end`)
-            let controllers = if l >= cfg.core_start && l < cfg.core_end {
-                let names = ["attn", "k", "v", "mlp"];
-                let mut down_v = Vec::with_capacity(4);
-                let mut gf_v = Vec::with_capacity(4);
-                for cname in names {
-                    let d_buf = upload_raw(
-                        ctx, &stream, &idx,
-                        &format!("{pfx}.controllers.{cname}.down_weight"),
-                    )?;
-                    let g_raw = idx.read_vec(&format!("{pfx}.controllers.{cname}.gain_weight"))?;
-                    let f_raw = idx.read_vec(&format!("{pfx}.controllers.{cname}.forget_weight"))?;
-                    let mut gf = Vec::with_capacity(g_raw.len() + f_raw.len());
-                    gf.extend_from_slice(&g_raw);
-                    gf.extend_from_slice(&f_raw);
-                    let gf_buf = ctx.alloc_device(gf.len())?;
-                    unsafe {
-                        stream.htod_async(gf_buf.ptr(), gf.as_ptr(), gf.len())?;
-                    }
-                    down_v.push(d_buf);
-                    gf_v.push(gf_buf);
-                }
-                let down: [DeviceBuf; 4] = down_v.try_into().ok().unwrap();
-                let gain_forget: [DeviceBuf; 4] = gf_v.try_into().ok().unwrap();
-                Some(LoopControllerWeights { down, gain_forget })
-            } else {
-                None
-            };
-
-            let router_w = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.gate.weight"))?;
-            let router_bias = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.gate.bias"))?;
-
             // Routed Experts: native NVFP4 (L0..19) or MXFP8 / compacted NVFP4 (L20..23) or Pinned RAM fallback
             let experts = if cfg.is_mxfp8[l] {
                 match layer_place[l] {
                     LayerPlace::VramNative => ExpertWeights::Mxfp8 {
-                        w13_fp8: upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
-                        w13_scale: upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
-                        w2_fp8: upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
-                        w2_scale: upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
+                        w13_fp8: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
+                        w13_scale: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
+                        w2_fp8: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
+                        w2_scale: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
                     },
                     LayerPlace::VramCompactNvfp4 => {
+                        uploader.sync(&stream)?;
                         let st_w = d_mx_stage_w.as_ref().unwrap();
                         let st_s = d_mx_stage_s.as_ref().unwrap();
                         let e_cnt = cfg.num_experts;
@@ -1257,18 +1903,18 @@ impl Inkling2LoopEngine {
                 let w2_den = read_f32_vec(&idx, &format!("{pfx}.mlp.experts.w2_weight_outer_scale_denominator"))?;
                 let w2_gs_host: Vec<f32> = w2_amax.iter().map(|&a| a / w2_den[0]).collect();
                 if layer_place[l] != LayerPlace::PinnedRam {
-                    let w13_u8 = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?;
-                    let w13_scale = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?;
-                    let w13_gs = ctx.alloc_device(w13_gs_host.len() * 4)?;
-                    unsafe {
-                        stream.htod_async(w13_gs.ptr(), w13_gs_host.as_ptr() as *const u8, w13_gs_host.len() * 4)?;
-                    }
-                    let w2_u8 = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?;
-                    let w2_scale = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?;
-                    let w2_gs = ctx.alloc_device(w2_gs_host.len() * 4)?;
-                    unsafe {
-                        stream.htod_async(w2_gs.ptr(), w2_gs_host.as_ptr() as *const u8, w2_gs_host.len() * 4)?;
-                    }
+                    let w13_u8 = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?;
+                    let w13_scale = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?;
+                    let w13_gs_bytes = unsafe {
+                        std::slice::from_raw_parts(w13_gs_host.as_ptr() as *const u8, w13_gs_host.len() * 4)
+                    };
+                    let w13_gs = uploader.upload_bytes(ctx, &stream, w13_gs_bytes)?;
+                    let w2_u8 = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?;
+                    let w2_scale = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?;
+                    let w2_gs_bytes = unsafe {
+                        std::slice::from_raw_parts(w2_gs_host.as_ptr() as *const u8, w2_gs_host.len() * 4)
+                    };
+                    let w2_gs = uploader.upload_bytes(ctx, &stream, w2_gs_bytes)?;
                     ExpertWeights::Nvfp4 {
                         w13_u8,
                         w13_scale,
@@ -1291,79 +1937,33 @@ impl Inkling2LoopEngine {
                 }
             };
 
-            dense_vram_bytes += attn_norm.len()
-                + mlp_norm.len()
-                + wq.vram_bytes()
-                + wk.vram_bytes()
-                + wv.vram_bytes()
-                + wo.vram_bytes()
-                + wr.vram_bytes()
-                + gate_attn.vram_bytes()
-                + sink_proj.len()
-                + q_scale.len()
-                + r_scale.len()
-                + rel_proj_t.len()
-                + k_sconv.vram_bytes()
-                + v_sconv.vram_bytes()
-                + attn_sconv.len()
-                + mlp_sconv.len()
-                + controllers.as_ref().map_or(0, |c| c.vram_bytes())
-                + router_w.len()
-                + router_bias.len();
             expert_vram_bytes += experts.vram_bytes();
-
             layers.push(Inkling2Layer {
-                is_local,
-                attn_norm,
-                mlp_norm,
-                wq,
-                wk,
-                wv,
-                wo,
-                wr,
-                gate_attn,
-                sink_proj,
-                q_scale,
-                r_scale,
-                rel_proj_t,
-                k_sconv,
-                v_sconv,
-                attn_sconv,
-                mlp_sconv,
-                controllers,
-                router_w,
-                router_bias,
+                is_local: ld.is_local,
+                attn_norm: ld.attn_norm,
+                mlp_norm: ld.mlp_norm,
+                wq: ld.wq,
+                wk: ld.wk,
+                wv: ld.wv,
+                wo: ld.wo,
+                wr: ld.wr,
+                gate_attn: ld.gate_attn,
+                sink_proj: ld.sink_proj,
+                q_scale: ld.q_scale,
+                r_scale: ld.r_scale,
+                rel_proj_t: ld.rel_proj_t,
+                k_sconv: ld.k_sconv,
+                v_sconv: ld.v_sconv,
+                attn_sconv: ld.attn_sconv,
+                mlp_sconv: ld.mlp_sconv,
+                controllers: ld.controllers,
+                router_w: ld.router_w,
+                router_bias: ld.router_bias,
                 experts,
             });
-            stream.synchronize()?;
         }
-
-        // Fail loud if ANY LoRA tensor did not match a loaded weight!
-        let lora_applied = matched_lora.len();
-        let lora_cid = if let Some(ref adapter) = lora {
-            let unmatched = adapter.unmatched_keys(&matched_lora);
-            if !unmatched.is_empty() {
-                return Err(format!(
-                    "PEFT LoRA adapter has {} unmatched module(s) (first 4: {:?})",
-                    unmatched.len(),
-                    &unmatched[..unmatched.len().min(4)]
-                )
-                .into());
-            }
-            println!(
-                "[inkling2] fused {lora_applied}/{} PEFT LoRA modules on GPU (0 bytes runtime VRAM overhead)",
-                adapter.len()
-            );
-            adapter.content_digest()
-        } else {
-            0u64
-        };
-
-        // Free temporary staging buffers before sizing KV caches & loading MTP drafter!
-        drop(d_stage_bf16);
-        drop(d_lora_a);
-        drop(d_lora_b);
-        drop(rel_tmp);
+        uploader.sync(&stream)?;
+        drop(uploader);
         drop(d_mx_stage_w);
         drop(d_mx_stage_s);
 
@@ -1474,6 +2074,8 @@ impl Inkling2LoopEngine {
                 opts.pack_drafter_q3,
                 max_ctx,
                 max_rows,
+                opts.weight_cache_dir.as_deref(),
+                opts.weight_cache_max_gib,
             )?;
             if dr.cfg.hidden_size != cfg.hidden {
                 return Err(format!(

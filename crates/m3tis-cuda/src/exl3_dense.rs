@@ -1,0 +1,771 @@
+//! Clean-room Rust host wrappers for M3TiS `sm_86` Direct `cp.async` EXL3 Dense kernels (`exl3_dense.cu`).
+//!
+//! Executes `Y[rows, N] = X[rows, K] @ W_exl3^T` directly on native EXL3 trellis weights in VRAM
+//! (MCG & MUL1 codebooks, `1b..8b`, `K % 128 == 0`, `N % 128 == 0`), avoiding cold EXL3->BF16->Q4
+//! startup repacking, preserving full trellis fidelity, and saving 11% VRAM/HBM at 4.00 bpw vs Q4.
+
+use crate::exl3::Codebook;
+use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+const EXL3_DENSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exl3_dense.cubin"));
+
+/// Native EXL3 dense linear weight resident on GPU (`[N, K]`, `K % 128 == 0`, `N % 128 == 0`).
+pub struct Exl3Weight {
+    pub trellis: DeviceBuf, // [K/16, N/16, 4*k2] u32
+    pub suh: DeviceBuf,     // [K] fp16
+    pub svh: DeviceBuf,     // [N] fp16
+    pub n: usize,
+    pub k: usize,
+    pub k2: i32, // 2 * bits: 2, 4, 6, 8, 10, 12, 14, 16
+    pub cb: Codebook,
+}
+
+impl Exl3Weight {
+    #[inline]
+    pub fn vram_bytes(&self) -> usize {
+        self.trellis.len() + self.suh.len() + self.svh.len()
+    }
+}
+
+/// Reusable GPU scratch for [`Exl3DenseKernels::linear_exl3`] (~6 MiB total VRAM).
+pub struct Exl3DenseScratch {
+    pub x_hat: DeviceBuf,  // [max_rows, max_k] fp16
+    pub z_part: DeviceBuf, // [max_z_elems] fp32 (only used when rows <= 8 && sk > 1)
+    pub max_rows: usize,
+    pub max_k: usize,
+    pub max_z_elems: usize,
+}
+
+impl Exl3DenseScratch {
+    /// Allocate scratch sized for `max_rows` (e.g. `64`), `max_k` (e.g. `17408`), and split-K
+    /// partial buffer `8 * 8 * 16384` floats (4.0 MiB, covers all `N < 16384` with `sk <= 8`).
+    pub fn alloc(ctx: &Arc<CudaContext>, max_rows: usize, max_k: usize) -> Result<Self> {
+        let max_rows = max_rows.max(8);
+        let max_k = max_k.max(128);
+        // sk > 1 is only chosen when N / 128 < 128 (i.e. N <= 16256) and rows <= 8, max sk = 8.
+        let max_z_elems = 8 * 8 * 16_384;
+        Ok(Self {
+            x_hat: ctx.alloc_device(max_rows * max_k * 2)?,
+            z_part: ctx.alloc_device(max_z_elems * 4)?,
+            max_rows,
+            max_k,
+            max_z_elems,
+        })
+    }
+
+    #[inline]
+    pub fn vram_bytes(&self) -> usize {
+        self.x_hat.len() + self.z_part.len()
+    }
+}
+
+pub struct Exl3DenseKernels {
+    _module: CudaModule,
+    rot_in: CudaFunction,
+    reduce_svh: CudaFunction,
+    // Indexed by [cb_idx (0=Mcg, 1=Mul1)][bits_idx (0..8 for k2 = 2,4,...,16)]
+    m8: [[CudaFunction; 8]; 2],
+    pf: [[CudaFunction; 8]; 2],
+}
+
+impl Exl3DenseKernels {
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let module = ctx.load_module(EXL3_DENSE_CUBIN)?;
+        let rot_in = module.function("m3tis_exl3_dense_rot_in")?;
+        let reduce_svh = module.function("m3tis_exl3_dense_reduce_svh")?;
+
+        let load_set = |prefix: &str, cb_id: u32| -> Result<[CudaFunction; 8]> {
+            Ok([
+                module.function(&format!("{prefix}_k2_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k4_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k6_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k8_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k10_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k12_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k14_cb{cb_id}"))?,
+                module.function(&format!("{prefix}_k16_cb{cb_id}"))?,
+            ])
+        };
+
+        let m8 = [
+            load_set("m3tis_exl3_dense_m8", 1)?,
+            load_set("m3tis_exl3_dense_m8", 2)?,
+        ];
+        let pf = [
+            load_set("m3tis_exl3_dense_pf", 1)?,
+            load_set("m3tis_exl3_dense_pf", 2)?,
+        ];
+        Ok(Self {
+            _module: module,
+            rot_in,
+            reduce_svh,
+            m8,
+            pf,
+        })
+    }
+
+    /// Deterministic split-K factor for `rows <= 8`, depending ONLY on `(n, k)` (never `rows`)
+    /// so `rows = 1` serial and `rows = 2..=8` speculative verify are bit-exact identical.
+    #[inline]
+    pub fn choose_split_k(n: usize, k: usize, max_z_elems: usize) -> usize {
+        let n_blocks = n / 128;
+        if n_blocks >= 128 {
+            return 1;
+        }
+        let k_groups = k / 64; // K % 128 == 0 -> k_groups >= 2 and even
+        for &cand in &[8usize, 4, 2] {
+            if k_groups % cand == 0
+                && n_blocks * cand <= 256
+                && cand.saturating_mul(8).saturating_mul(n) <= max_z_elems
+            {
+                return cand;
+            }
+        }
+        1
+    }
+
+    #[inline]
+    fn kernel_idx(k2: i32, cb: Codebook) -> (usize, usize) {
+        assert!(
+            matches!(k2, 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16),
+            "unsupported EXL3 k2={k2} (expected even 2..=16)"
+        );
+        let cb_idx = match cb {
+            Codebook::Mcg => 0,
+            Codebook::Mul1 => 1,
+        };
+        let b_idx = ((k2 / 2) - 1) as usize;
+        (cb_idx, b_idx)
+    }
+
+    /// Compute `Y[rows, N] = X[rows, K] @ W_exl3[N, K]^T` directly on GPU into BF16 or FP32 output.
+    /// Supports arbitrary `rows` (chunking automatically when `rows > scratch.max_rows`) and arbitrary
+    /// `x_stride` / `out_stride` (enabling zero-copy multi-projection writes into stacked outputs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_exl3(
+        &self,
+        stream: &Stream,
+        scratch: &Exl3DenseScratch,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        w: &Exl3Weight,
+        out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(
+            w.n > 0 && w.n % 128 == 0 && w.k > 0 && w.k % 128 == 0,
+            "EXL3 dense requires N%128==0 and K%128==0 (got N={}, K={})",
+            w.n,
+            w.k
+        );
+        assert!(
+            w.k <= scratch.max_k,
+            "EXL3 dense K={} exceeds scratch max_k={}",
+            w.k,
+            scratch.max_k
+        );
+
+        let out_elem_bytes: usize = if out_f32 { 4 } else { 2 };
+        let mut r_off = 0usize;
+        while r_off < rows {
+            let chunk = (rows - r_off).min(scratch.max_rows);
+            let x_sub = x_ptr + (r_off * x_stride * 2) as u64;
+            let out_sub = out_ptr + (r_off * out_stride * out_elem_bytes) as u64;
+            self.linear_exl3_chunk(
+                stream, scratch, x_sub, x_stride, w, out_sub, out_stride, chunk, out_f32,
+            )?;
+            r_off += chunk;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_exl3_chunk(
+        &self,
+        stream: &Stream,
+        scratch: &Exl3DenseScratch,
+        mut x_ptr: CuDevicePtr,
+        x_stride: usize,
+        w: &Exl3Weight,
+        mut out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        let mut xs_i = x_stride as i32;
+        let mut suh_ptr = w.suh.ptr();
+        let mut xhat_ptr = scratch.x_hat.ptr();
+        let mut r_i = rows as i32;
+        let mut k_i = w.k as i32;
+        let mut rot_args: [*mut c_void; 6] = [
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut xs_i as *mut _ as *mut c_void,
+            &mut suh_ptr as *mut _ as *mut c_void,
+            &mut xhat_ptr as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rot_in.launch(
+                ((w.k / 128) as u32, rows as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut rot_args,
+            )?;
+        }
+
+        let (cb_idx, b_idx) = Self::kernel_idx(w.k2, w.cb);
+        let mut tr_ptr = w.trellis.ptr();
+        let mut svh_ptr = w.svh.ptr();
+        let mut os_i = out_stride as i32;
+        let mut n_i = w.n as i32;
+        let mut f32_i: i32 = if out_f32 { 1 } else { 0 };
+
+        if rows <= 8 {
+            let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
+            let mut z_ptr = scratch.z_part.ptr();
+            let mut sk_i = sk as i32;
+            let mut m8_args: [*mut c_void; 11] = [
+                &mut xhat_ptr as *mut _ as *mut c_void,
+                &mut tr_ptr as *mut _ as *mut c_void,
+                &mut svh_ptr as *mut _ as *mut c_void,
+                &mut z_ptr as *mut _ as *mut c_void,
+                &mut out_ptr as *mut _ as *mut c_void,
+                &mut os_i as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut n_i as *mut _ as *mut c_void,
+                &mut k_i as *mut _ as *mut c_void,
+                &mut sk_i as *mut _ as *mut c_void,
+                &mut f32_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.m8[cb_idx][b_idx].launch(
+                    ((w.n / 128) as u32, sk as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut m8_args,
+                )?;
+            }
+            if sk > 1 {
+                let mut red_args: [*mut c_void; 8] = [
+                    &mut z_ptr as *mut _ as *mut c_void,
+                    &mut svh_ptr as *mut _ as *mut c_void,
+                    &mut out_ptr as *mut _ as *mut c_void,
+                    &mut os_i as *mut _ as *mut c_void,
+                    &mut r_i as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut sk_i as *mut _ as *mut c_void,
+                    &mut f32_i as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.reduce_svh.launch(
+                        ((w.n / 128) as u32, rows as u32, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        &mut red_args,
+                    )?;
+                }
+            }
+        } else {
+            let mut pf_args: [*mut c_void; 9] = [
+                &mut xhat_ptr as *mut _ as *mut c_void,
+                &mut tr_ptr as *mut _ as *mut c_void,
+                &mut svh_ptr as *mut _ as *mut c_void,
+                &mut out_ptr as *mut _ as *mut c_void,
+                &mut os_i as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut n_i as *mut _ as *mut c_void,
+                &mut k_i as *mut _ as *mut c_void,
+                &mut f32_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.pf[cb_idx][b_idx].launch(
+                    ((w.n / 128) as u32, ((rows + 31) / 32) as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut pf_args,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exl3::Exl3MoeKernels;
+    use crate::linear::LinearKernels;
+    use m3tis_format::exl3_ref::f32_to_bf16;
+    use std::time::Instant;
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    fn f32_to_f16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let frac = bits & 0x007f_ffff;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
+        }
+    }
+
+    fn next_rng(s: &mut u64) -> u64 {
+        let mut x = *s;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *s = x;
+        x
+    }
+
+    fn make_synthetic_exl3_weight(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        n: usize,
+        k: usize,
+        k2: i32,
+        cb: Codebook,
+        seed: u64,
+    ) -> Exl3Weight {
+        let mut rng = seed;
+        let tw = 4 * (k2 as usize);
+        let n_u32 = (k / 16) * (n / 16) * tw;
+        let mut tr_h = vec![0u32; n_u32];
+        for v in &mut tr_h {
+            *v = next_rng(&mut rng) as u32;
+        }
+        let mut suh_h = vec![0u16; k];
+        for v in &mut suh_h {
+            let f = (((next_rng(&mut rng) % 2001) as f32) / 1000.0 - 1.0) * 0.25;
+            *v = f32_to_f16(f);
+        }
+        let mut svh_h = vec![0u16; n];
+        for v in &mut svh_h {
+            let f = (((next_rng(&mut rng) % 2001) as f32) / 1000.0 - 1.0) * 0.25;
+            *v = f32_to_f16(f);
+        }
+        let trellis = ctx.alloc_device(n_u32 * 4).unwrap();
+        let suh = ctx.alloc_device(k * 2).unwrap();
+        let svh = ctx.alloc_device(n * 2).unwrap();
+        unsafe {
+            stream.htod_async(trellis.ptr(), tr_h.as_ptr() as *const u8, trellis.len()).unwrap();
+            stream.htod_async(suh.ptr(), suh_h.as_ptr() as *const u8, suh.len()).unwrap();
+            stream.htod_async(svh.ptr(), svh_h.as_ptr() as *const u8, svh.len()).unwrap();
+        }
+        stream.synchronize().unwrap();
+        Exl3Weight {
+            trellis,
+            suh,
+            svh,
+            n,
+            k,
+            k2,
+            cb,
+        }
+    }
+
+    fn cosine_and_max_diff(a: &[f32], b: &[f32]) -> (f64, f32) {
+        assert_eq!(a.len(), b.len());
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut max_d = 0.0f32;
+        assert_eq!(a.len(), b.len(), "parity vector length mismatch");
+        assert!(!a.is_empty(), "parity vector must not be empty");
+        for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(x.is_finite() && y.is_finite(), "non-finite parity value at idx={idx}: ref={x} out={y}");
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+            let d = (x - y).abs();
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        assert!(na > 0.0 && nb > 0.0, "zero-norm vector in parity check (na={na}, nb={nb})");
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos.is_finite(), "non-finite cosine similarity");
+        (cos, max_d)
+    }
+
+    #[test]
+    fn gpu_exl3_dense_matches_dequant_all_bitwidths_bit_exact_m1_m8_and_graph() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let exl3_dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let exl3_moe = Exl3MoeKernels::load(&ctx).unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+
+        // Test all 8 bitwidths x both MCG and MUL1 across sk>1 (N=512, K=512) and rows={1, 5, 8, 9, 37}.
+        let n_small = 512usize;
+        let k_small = 512usize;
+        let max_rows = 37usize;
+        let x_stride = k_small + 32; // test non-contiguous row stride
+        let out_stride = n_small + 64;
+        let scratch = Exl3DenseScratch::alloc(&ctx, 64, 5120).unwrap();
+
+        let mut rng = 0x5EED_1234_ABCD_EF01u64;
+        let mut x_bf16 = vec![0u16; max_rows * x_stride];
+        for r in 0..max_rows {
+            for c in 0..k_small {
+                let f = (((next_rng(&mut rng) % 2001) as f32) / 1000.0 - 1.0) * 0.5;
+                x_bf16[r * x_stride + c] = f32_to_bf16(f);
+            }
+        }
+        let d_x = ctx.alloc_device(x_bf16.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_x.ptr(), x_bf16.as_ptr() as *const u8, d_x.len()).unwrap();
+        }
+        let d_tmp_f32 = ctx.alloc_device(k_small * n_small * 4).unwrap();
+        let d_w_bf16 = ctx.alloc_device(n_small * k_small * 2).unwrap();
+        let d_ref_f32 = ctx.alloc_device(max_rows * out_stride * 4).unwrap();
+        let d_out_f32 = ctx.alloc_device(max_rows * out_stride * 4).unwrap();
+        let d_out_bf16 = ctx.alloc_device(max_rows * out_stride * 2).unwrap();
+        let d_m1_f32 = ctx.alloc_device(out_stride * 4).unwrap();
+
+        for cb in [Codebook::Mcg, Codebook::Mul1] {
+            for k2 in [2, 4, 6, 8, 10, 12, 14, 16] {
+                let w = make_synthetic_exl3_weight(
+                    &ctx,
+                    &stream,
+                    n_small,
+                    k_small,
+                    k2,
+                    cb,
+                    0x1000 + (cb as u64) * 100 + k2 as u64,
+                );
+                exl3_moe
+                    .dequant_to_bf16_chunk(
+                        &stream,
+                        w.trellis.ptr(),
+                        w.suh.ptr(),
+                        w.svh.ptr(),
+                        d_tmp_f32.ptr(),
+                        d_w_bf16.ptr(),
+                        k_small,
+                        n_small,
+                        0,
+                        n_small,
+                        k2 as usize,
+                        cb,
+                    )
+                    .unwrap();
+                lin.linear_bf16(
+                    &stream,
+                    d_x.ptr(),
+                    x_stride,
+                    d_w_bf16.ptr(),
+                    d_ref_f32.ptr(),
+                    out_stride,
+                    max_rows,
+                    n_small,
+                    k_small,
+                    true,
+                )
+                .unwrap();
+                let mut h_ref = vec![0f32; max_rows * out_stride];
+                unsafe {
+                    stream.dtoh_async(h_ref.as_mut_ptr() as *mut u8, d_ref_f32.ptr(), d_ref_f32.len()).unwrap();
+                }
+                stream.synchronize().unwrap();
+
+                let mut serial_rows = Vec::with_capacity(8);
+                for r in 0..8usize {
+                    exl3_dense
+                        .linear_exl3(
+                            &stream,
+                            &scratch,
+                            d_x.at(r * x_stride * 2),
+                            x_stride,
+                            &w,
+                            d_m1_f32.ptr(),
+                            out_stride,
+                            1,
+                            true,
+                        )
+                        .unwrap();
+                    let mut h_m1 = vec![0f32; out_stride];
+                    unsafe {
+                        stream.dtoh_async(h_m1.as_mut_ptr() as *mut u8, d_m1_f32.ptr(), out_stride * 4).unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    serial_rows.push(h_m1[..n_small].to_vec());
+                }
+
+                for &rows in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 37] {
+                    exl3_dense
+                        .linear_exl3(
+                            &stream,
+                            &scratch,
+                            d_x.ptr(),
+                            x_stride,
+                            &w,
+                            d_out_f32.ptr(),
+                            out_stride,
+                            rows,
+                            true,
+                        )
+                        .unwrap();
+                    let mut h_out = vec![0f32; rows * out_stride];
+                    unsafe {
+                        stream
+                            .dtoh_async(h_out.as_mut_ptr() as *mut u8, d_out_f32.ptr(), rows * out_stride * 4)
+                            .unwrap();
+                    }
+                    stream.synchronize().unwrap();
+
+                    let mut ref_flat = Vec::with_capacity(rows * n_small);
+                    let mut out_flat = Vec::with_capacity(rows * n_small);
+                    for r in 0..rows {
+                        ref_flat.extend_from_slice(&h_ref[r * out_stride..r * out_stride + n_small]);
+                        out_flat.extend_from_slice(&h_out[r * out_stride..r * out_stride + n_small]);
+                    }
+                    let (cos, max_d) = cosine_and_max_diff(&ref_flat, &out_flat);
+                    assert!(
+                        cos > 0.9999 && max_d < 0.05,
+                        "EXL3 dense parity failed cb={cb:?} k2={k2} rows={rows}: cos={cos:.6} max_d={max_d:.6}"
+                    );
+                    if rows <= 8 {
+                        for r in 0..rows {
+                            for c in 0..n_small {
+                                assert_eq!(
+                                    serial_rows[r][c].to_bits(),
+                                    h_out[r * out_stride + c].to_bits(),
+                                    "m=1 vs m={rows} bit-exact mismatch cb={cb:?} k2={k2} row={r} col={c}: m1={} batch={}",
+                                    serial_rows[r][c],
+                                    h_out[r * out_stride + c]
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Verify BF16 output path on rows=8 and rows=37.
+                for &rows in &[8usize, 37] {
+                    exl3_dense
+                        .linear_exl3(
+                            &stream,
+                            &scratch,
+                            d_x.ptr(),
+                            x_stride,
+                            &w,
+                            d_out_bf16.ptr(),
+                            out_stride,
+                            rows,
+                            false,
+                        )
+                        .unwrap();
+                    let mut h_b = vec![0u16; rows * out_stride];
+                    unsafe {
+                        stream
+                            .dtoh_async(h_b.as_mut_ptr() as *mut u8, d_out_bf16.ptr(), rows * out_stride * 2)
+                            .unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    let mut ref_flat = Vec::with_capacity(rows * n_small);
+                    let mut out_flat = Vec::with_capacity(rows * n_small);
+                    for r in 0..rows {
+                        ref_flat.extend_from_slice(&h_ref[r * out_stride..r * out_stride + n_small]);
+                        for c in 0..n_small {
+                            out_flat.push(bf16_to_f32(h_b[r * out_stride + c]));
+                        }
+                    }
+                    let (cos, max_d) = cosine_and_max_diff(&ref_flat, &out_flat);
+                    assert!(
+                        cos > 0.9998 && max_d < 0.15,
+                        "EXL3 dense BF16 out failed cb={cb:?} k2={k2} rows={rows}: cos={cos:.6} max_d={max_d:.6}"
+                    );
+                }
+            }
+        }
+
+        // Also test sk == 1 fused epilogue path (N = 16384, K = 256) + CUDA Graph capture & replay!
+        let n_big = 16_384usize;
+        let k_big = 256usize;
+        assert_eq!(Exl3DenseKernels::choose_split_k(n_big, k_big, scratch.max_z_elems), 1);
+        let w_big = make_synthetic_exl3_weight(&ctx, &stream, n_big, k_big, 8, Codebook::Mul1, 0xCAFE);
+        let d_out_big_eager = ctx.alloc_device(8 * n_big * 4).unwrap();
+        let d_out_big_graph = ctx.alloc_device(8 * n_big * 4).unwrap();
+        let d_tmp_big = ctx.alloc_device(k_big * 2048 * 4).unwrap();
+        let d_w_big = ctx.alloc_device(2048 * k_big * 2).unwrap();
+        let d_ref_big = ctx.alloc_device(8 * 2048 * 4).unwrap();
+
+        exl3_dense
+            .linear_exl3(
+                &stream,
+                &scratch,
+                d_x.ptr(),
+                x_stride,
+                &w_big,
+                d_out_big_eager.ptr(),
+                n_big,
+                8,
+                true,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        // Check first 2048 cols against EXL3 dequant + BF16 GEMM.
+        exl3_moe
+            .dequant_to_bf16_chunk(
+                &stream,
+                w_big.trellis.ptr(),
+                w_big.suh.ptr(),
+                w_big.svh.ptr(),
+                d_tmp_big.ptr(),
+                d_w_big.ptr(),
+                k_big,
+                n_big,
+                0,
+                2048,
+                8,
+                Codebook::Mul1,
+            )
+            .unwrap();
+        lin.linear_bf16(
+            &stream,
+            d_x.ptr(),
+            x_stride,
+            d_w_big.ptr(),
+            d_ref_big.ptr(),
+            2048,
+            8,
+            2048,
+            k_big,
+            true,
+        )
+        .unwrap();
+        let mut h_eager = vec![0f32; 8 * n_big];
+        let mut h_ref_b = vec![0f32; 8 * 2048];
+        unsafe {
+            stream.dtoh_async(h_eager.as_mut_ptr() as *mut u8, d_out_big_eager.ptr(), d_out_big_eager.len()).unwrap();
+            stream.dtoh_async(h_ref_b.as_mut_ptr() as *mut u8, d_ref_big.ptr(), d_ref_big.len()).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut eager_slice = Vec::with_capacity(8 * 2048);
+        for r in 0..8 {
+            eager_slice.extend_from_slice(&h_eager[r * n_big..r * n_big + 2048]);
+        }
+        let (cos_big, max_d_big) = cosine_and_max_diff(&h_ref_b, &eager_slice);
+        assert!(
+            cos_big > 0.9999 && max_d_big < 0.05,
+            "sk=1 fused epilogue parity failed: cos={cos_big:.6} max_d={max_d_big:.6}"
+        );
+
+        // Capture & replay inside CUDA Driver Graph -> bit-exact match vs eager.
+        stream.begin_capture().unwrap();
+        exl3_dense
+            .linear_exl3(
+                &stream,
+                &scratch,
+                d_x.ptr(),
+                x_stride,
+                &w_big,
+                d_out_big_graph.ptr(),
+                n_big,
+                8,
+                true,
+            )
+            .unwrap();
+        let gexec = stream.end_capture_instantiate().unwrap();
+        gexec.launch(&stream).unwrap();
+        let mut h_graph = vec![0f32; 8 * n_big];
+        unsafe {
+            stream.dtoh_async(h_graph.as_mut_ptr() as *mut u8, d_out_big_graph.ptr(), d_out_big_graph.len()).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for i in 0..h_eager.len() {
+            assert_eq!(h_eager[i].to_bits(), h_graph[i].to_bits(), "graph vs eager mismatch at {i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU microbenchmark comparing EXL3 dense vs Q4 dense on Qwen3.8-27B shapes"]
+    fn gpu_exl3_dense_bandwidth_vs_q4_bench() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let exl3_dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 64, 17_408).unwrap();
+
+        let shapes = [
+            ("gate_proj 4b", 17_408usize, 5_120usize, 8i32),
+            ("down_proj 4b", 5_120, 17_408, 8),
+            ("in_proj_qkv 4b", 10_240, 5_120, 8),
+            ("lm_head 6b", 248_320, 5_120, 12),
+        ];
+        let d_x = ctx.alloc_device(64 * 17_408 * 2).unwrap();
+        let d_out = ctx.alloc_device(64 * 248_320 * 2).unwrap();
+        let d_bf16 = ctx.alloc_device(17_408 * 5_120 * 2).unwrap();
+
+        for (label, n, k, k2) in shapes {
+            let w_exl3 = make_synthetic_exl3_weight(&ctx, &stream, n, k, k2, Codebook::Mul1, 42);
+            let q4_opt = if n * k * 2 <= d_bf16.len() {
+                Some(lin.pack_bf16_to_q4(&ctx, &stream, d_bf16.ptr(), n, k).unwrap())
+            } else {
+                None
+            };
+            stream.synchronize().unwrap();
+
+            for &rows in &[1usize, 8, 64] {
+                let iters = if n > 50_000 { 20 } else { 100 };
+                for _ in 0..10 {
+                    exl3_dense
+                        .linear_exl3(&stream, &scratch, d_x.ptr(), k, &w_exl3, d_out.ptr(), n, rows, false)
+                        .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    exl3_dense
+                        .linear_exl3(&stream, &scratch, d_x.ptr(), k, &w_exl3, d_out.ptr(), n, rows, false)
+                        .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let us_exl3 = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let gbps_exl3 = (w_exl3.vram_bytes() as f64) / (us_exl3 * 1e3);
+
+                if let Some(ref w_q4) = q4_opt {
+                    for _ in 0..10 {
+                        lin.linear_q4(&stream, d_x.ptr(), k, w_q4, d_out.ptr(), n, rows, false).unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        lin.linear_q4(&stream, d_x.ptr(), k, w_q4, d_out.ptr(), n, rows, false).unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    let us_q4 = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let gbps_q4 = (w_q4.vram_bytes() as f64) / (us_q4 * 1e3);
+                    println!(
+                        "{label:15} rows={rows:2} | EXL3: {us_exl3:6.1} us ({gbps_exl3:5.1} GB/s) | Q4: {us_q4:6.1} us ({gbps_q4:5.1} GB/s) | speedup={:.2}x",
+                        us_q4 / us_exl3
+                    );
+                } else {
+                    println!(
+                        "{label:15} rows={rows:2} | EXL3: {us_exl3:6.1} us ({gbps_exl3:5.1} GB/s)"
+                    );
+                }
+            }
+        }
+    }
+}

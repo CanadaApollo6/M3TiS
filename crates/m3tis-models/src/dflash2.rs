@@ -9,6 +9,10 @@
 //! - Keeps `predecessor_codebook` & `successor_codebook` (`[154880, 256]` BF16) in Host RAM (`0` VRAM).
 //! - Packs drafter linears to Q4 (`gs=64`) on GPU -> only ~650 MiB total VRAM!
 
+use crate::weight_cache::{
+    compute_weight_fingerprint, is_cache_data_error, WeightCacheReader, WeightCacheStore,
+    WeightCacheWriter,
+};
 use crate::StagingFence;
 use m3tis_cuda::dflash2::DFlash2Kernels;
 use m3tis_cuda::glm_ops::GlmOpsKernels;
@@ -213,7 +217,113 @@ pub struct DFlash2Drafter {
     pub pack_mode: u8,
 }
 
+fn write_df2_linear(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    key: &str,
+    lin: &DfLinear,
+) -> Result<(), Box<dyn Error>> {
+    match lin {
+        DfLinear::Q4(q) => w.write_q4(stream, key, q),
+        DfLinear::Q3(q) => w.write_q3(stream, key, q),
+        DfLinear::Bf16 { buf, .. } => w.write_raw_buf(stream, key, buf),
+    }
+}
+
+fn read_df2_linear(
+    r: &mut WeightCacheReader,
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    key: &str,
+    n: usize,
+    k: usize,
+    pack_q4: bool,
+    pack_q3: bool,
+) -> Result<DfLinear, Box<dyn Error>> {
+    if pack_q3 {
+        Ok(DfLinear::Q3(r.read_q3(ctx, stream, key, n, k)?))
+    } else if pack_q4 {
+        Ok(DfLinear::Q4(r.read_q4(ctx, stream, key, n, k)?))
+    } else {
+        let buf = r.read_raw_buf(ctx, stream, key, Some(n * k * 2))?;
+        Ok(DfLinear::Bf16 { buf, n, k })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_dflash2_to_cache(
+    w: &mut WeightCacheWriter<'_>,
+    stream: &Stream,
+    fc: &DfLinear,
+    hnorm: &DeviceBuf,
+    norm: &DeviceBuf,
+    hproj: &DeviceBuf,
+    layers: &[DfLayer],
+) -> Result<(), Box<dyn Error>> {
+    write_df2_linear(w, stream, "fc", fc)?;
+    w.write_raw_buf(stream, "hnorm", hnorm)?;
+    w.write_raw_buf(stream, "norm", norm)?;
+    w.write_raw_buf(stream, "hproj", hproj)?;
+    for (i, lw) in layers.iter().enumerate() {
+        let p = format!("l{i}");
+        w.write_raw_buf(stream, &format!("{p}.in_norm"), &lw.in_norm)?;
+        w.write_raw_buf(stream, &format!("{p}.post_norm"), &lw.post_norm)?;
+        w.write_raw_buf(stream, &format!("{p}.q_norm"), &lw.q_norm)?;
+        w.write_raw_buf(stream, &format!("{p}.k_norm"), &lw.k_norm)?;
+        w.write_raw_buf(stream, &format!("{p}.a_base"), &lw.a_base)?;
+        w.write_raw_buf(stream, &format!("{p}.m_base"), &lw.m_base)?;
+        write_df2_linear(w, stream, &format!("{p}.a_proj"), &lw.a_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.m_proj"), &lw.m_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.q_proj"), &lw.q_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.k_proj"), &lw.k_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.v_proj"), &lw.v_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.o_proj"), &lw.o_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.gate_up_proj"), &lw.gate_up_proj)?;
+        write_df2_linear(w, stream, &format!("{p}.down_proj"), &lw.down_proj)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+fn try_load_dflash2_from_cache(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    pack_q4: bool,
+    pack_q3: bool,
+    r: &mut WeightCacheReader,
+) -> Result<(DfLinear, DeviceBuf, DeviceBuf, DeviceBuf, Vec<DfLayer>, usize), Box<dyn Error>> {
+    let fc = read_df2_linear(r, ctx, stream, "fc", DF_D, 5 * DF_D, pack_q4, pack_q3)?;
+    let hnorm = r.read_raw_buf(ctx, stream, "hnorm", Some(DF_D * 2))?;
+    let norm = r.read_raw_buf(ctx, stream, "norm", Some(DF_D * 2))?;
+    let hproj = r.read_raw_buf(ctx, stream, "hproj", Some(DF_RANK * DF_D * 2))?;
+    let mut w_vram = fc.vram_bytes() + hnorm.len() + norm.len() + hproj.len();
+    let mut layers = Vec::with_capacity(DF_LAYERS);
+    for i in 0..DF_LAYERS {
+        let p = format!("l{i}");
+        let lw = DfLayer {
+            in_norm: r.read_raw_buf(ctx, stream, &format!("{p}.in_norm"), Some(DF_D * 2))?,
+            post_norm: r.read_raw_buf(ctx, stream, &format!("{p}.post_norm"), Some(DF_D * 2))?,
+            q_norm: r.read_raw_buf(ctx, stream, &format!("{p}.q_norm"), Some(128 * 2))?,
+            k_norm: r.read_raw_buf(ctx, stream, &format!("{p}.k_norm"), Some(128 * 2))?,
+            a_base: r.read_raw_buf(ctx, stream, &format!("{p}.a_base"), Some(4 * DF_D * 2))?,
+            m_base: r.read_raw_buf(ctx, stream, &format!("{p}.m_base"), Some(4 * DF_D * 2))?,
+            a_proj: read_df2_linear(r, ctx, stream, &format!("{p}.a_proj"), DF_KVW, DF_D, pack_q4, pack_q3)?,
+            m_proj: read_df2_linear(r, ctx, stream, &format!("{p}.m_proj"), DF_KVW, DF_D, pack_q4, pack_q3)?,
+            q_proj: read_df2_linear(r, ctx, stream, &format!("{p}.q_proj"), DF_D, DF_D, pack_q4, pack_q3)?,
+            k_proj: read_df2_linear(r, ctx, stream, &format!("{p}.k_proj"), DF_KVW, DF_D, pack_q4, pack_q3)?,
+            v_proj: read_df2_linear(r, ctx, stream, &format!("{p}.v_proj"), DF_KVW, DF_D, pack_q4, pack_q3)?,
+            o_proj: read_df2_linear(r, ctx, stream, &format!("{p}.o_proj"), DF_D, DF_D, pack_q4, pack_q3)?,
+            gate_up_proj: read_df2_linear(r, ctx, stream, &format!("{p}.gate_up_proj"), 2 * DF_FF, DF_D, pack_q4, pack_q3)?,
+            down_proj: read_df2_linear(r, ctx, stream, &format!("{p}.down_proj"), DF_D, DF_FF, pack_q4, pack_q3)?,
+        };
+        w_vram += lw.vram_bytes();
+        layers.push(lw);
+    }
+    Ok((fc, hnorm, norm, hproj, layers, w_vram))
+}
+
 impl DFlash2Drafter {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
@@ -222,6 +332,8 @@ impl DFlash2Drafter {
         pack_q4: bool,
         pack_q3: bool,
         max_ingest: usize,
+        weight_cache_dir: Option<&Path>,
+        weight_cache_max_gib: f64,
     ) -> Result<Self, Box<dyn Error>> {
         let t0 = Instant::now();
         let kernels = DFlash2Kernels::load(ctx)?;
@@ -235,114 +347,234 @@ impl DFlash2Drafter {
             16
         };
 
-        // Reusable staging buffer: largest linear is fused gate_up [24576, 4096] BF16 = 192 MiB
-        let max_stage = (DF_D * (5 * DF_D)).max(2 * DF_FF * DF_D) * 2;
-        let mut h_stage = vec![0u8; max_stage];
-        let d_stage = ctx.alloc_device(max_stage)?;
-
-        let load_raw = |name: &str, hb: &mut Vec<u8>| -> Result<DeviceBuf, Box<dyn Error>> {
-            let loc = st.get(name)?;
-            if hb.len() < loc.nbytes {
-                hb.resize(loc.nbytes, 0);
+        let mut wgt_st_meta: Option<u64> = None;
+        let wgt_store: Option<WeightCacheStore> = if let Some(wdir) = weight_cache_dir {
+            match st.shards_meta_digest() {
+                Ok(st_meta) => {
+                    wgt_st_meta = Some(st_meta);
+                    let fp = compute_weight_fingerprint(&[
+                        b"dflash2",
+                        &st_meta.to_le_bytes(),
+                        &[pack_mode],
+                    ]);
+                    match WeightCacheStore::open(wdir, "dflash2", fp, weight_cache_max_gib) {
+                        Ok(store) => store,
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: dflash2 fingerprint failed ({e}); skipping cache");
+                    None
+                }
             }
-            st.read_into(name, &mut hb[..loc.nbytes])?;
-            let d = ctx.alloc_device(loc.nbytes)?;
-            unsafe {
-                stream.htod_async(d.ptr(), hb.as_ptr(), loc.nbytes)?;
-            }
-            stream.synchronize()?;
-            Ok(d)
+        } else {
+            None
         };
 
-        let load_lin = |name: &str, n: usize, k: usize, as_q4: bool, as_q3: bool, hb: &mut Vec<u8>| -> Result<DfLinear, Box<dyn Error>> {
-            let expected = n * k * 2;
-            st.read_into(name, &mut hb[..expected])?;
-            if !as_q4 && !as_q3 {
-                let d = ctx.alloc_device(expected)?;
+        let raw_digest_start = st.raw_read_digest();
+        let cached = if let Some(ref store) = wgt_store {
+            let t_wc = Instant::now();
+            match store.open_reader(ctx) {
+                Ok(Some(mut reader)) => {
+                    let hdr = reader.header();
+                    let flen = reader.file_len();
+                    let (rdev, rino) = reader.file_identity();
+                    let load_res = try_load_dflash2_from_cache(ctx, stream, pack_q4, pack_q3, &mut reader)
+                        .and_then(|res| {
+                            reader.finish_verify(stream)?;
+                            Ok(res)
+                        });
+                    match load_res {
+                        Ok((fc, hnorm, norm, hproj, layers, w_vram)) => {
+                            eprintln!(
+                                "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                flen as f64 / (1024.0 * 1024.0),
+                                t_wc.elapsed().as_secs_f64(),
+                            );
+                            st.set_raw_read_digest(hdr.source_content_digest);
+                            Some((fc, hnorm, norm, hproj, layers, w_vram))
+                        }
+                        Err(e) => {
+                            if is_cache_data_error(e.as_ref()) {
+                                eprintln!(
+                                    "[weight-cache] invalid dflash2 entry {} ({e}); rebuilding",
+                                    store.filename()
+                                );
+                                store.invalidate_if_same(rdev, rino);
+                            } else {
+                                eprintln!(
+                                    "[weight-cache] dflash2 warm load aborted by runtime error ({e}); falling back without deleting cache"
+                                );
+                            }
+                            drop(reader);
+                            st.set_raw_read_digest(raw_digest_start);
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("[weight-cache] warning: dflash2 read open failed ({e}); using cold load");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let (fc, hnorm, norm, hproj, layers, w_vram) = if let Some(hit) = cached {
+            hit
+        } else {
+            // Reusable staging buffer: largest linear is fused gate_up [24576, 4096] BF16 = 192 MiB
+            let max_stage = (DF_D * (5 * DF_D)).max(2 * DF_FF * DF_D) * 2;
+            let mut h_stage = vec![0u8; max_stage];
+            let d_stage = ctx.alloc_device(max_stage)?;
+
+            let load_raw = |name: &str, hb: &mut Vec<u8>| -> Result<DeviceBuf, Box<dyn Error>> {
+                let loc = st.get(name)?;
+                if hb.len() < loc.nbytes {
+                    hb.resize(loc.nbytes, 0);
+                }
+                st.read_into(name, &mut hb[..loc.nbytes])?;
+                let d = ctx.alloc_device(loc.nbytes)?;
                 unsafe {
-                    stream.htod_async(d.ptr(), hb.as_ptr(), expected)?;
+                    stream.htod_async(d.ptr(), hb.as_ptr(), loc.nbytes)?;
                 }
                 stream.synchronize()?;
-                return Ok(DfLinear::Bf16 { buf: d, n, k });
-            }
-            unsafe {
-                stream.htod_async(d_stage.ptr(), hb.as_ptr(), expected)?;
-            }
-            let out = if as_q3 {
-                DfLinear::Q3(lin.pack_bf16_to_q3(ctx, stream, d_stage.ptr(), n, k)?)
-            } else {
-                DfLinear::Q4(lin.pack_bf16_to_q4(ctx, stream, d_stage.ptr(), n, k)?)
+                Ok(d)
             };
-            stream.synchronize()?;
-            Ok(out)
-        };
 
-        let fc = load_lin("fc.weight", DF_D, 5 * DF_D, pack_q4, pack_q3, &mut h_stage)?;
-        let hnorm = load_raw("hidden_norm.weight", &mut h_stage)?;
-        let norm = load_raw("norm.weight", &mut h_stage)?;
-        let hproj = load_raw("candidate_selector.hidden_projection.weight", &mut h_stage)?;
-
-        let mut layers = Vec::with_capacity(DF_LAYERS);
-        let mut w_vram = fc.vram_bytes() + hnorm.len() + norm.len() + hproj.len();
-        for i in 0..DF_LAYERS {
-            let half_gu = DF_FF * DF_D * 2;
-            st.read_into(&format!("layers.{i}.mlp.gate_proj.weight"), &mut h_stage[..half_gu])?;
-            st.read_into(&format!("layers.{i}.mlp.up_proj.weight"), &mut h_stage[half_gu..2 * half_gu])?;
-            let gate_up_proj = if !pack_q4 && !pack_q3 {
-                let d = ctx.alloc_device(2 * half_gu)?;
-                unsafe {
-                    stream.htod_async(d.ptr(), h_stage.as_ptr(), 2 * half_gu)?;
+            let load_lin = |name: &str, n: usize, k: usize, as_q4: bool, as_q3: bool, hb: &mut Vec<u8>| -> Result<DfLinear, Box<dyn Error>> {
+                let expected = n * k * 2;
+                st.read_into(name, &mut hb[..expected])?;
+                if !as_q4 && !as_q3 {
+                    let d = ctx.alloc_device(expected)?;
+                    unsafe {
+                        stream.htod_async(d.ptr(), hb.as_ptr(), expected)?;
+                    }
+                    stream.synchronize()?;
+                    return Ok(DfLinear::Bf16 { buf: d, n, k });
                 }
-                stream.synchronize()?;
-                DfLinear::Bf16 { buf: d, n: 2 * DF_FF, k: DF_D }
-            } else {
                 unsafe {
-                    stream.htod_async(d_stage.ptr(), h_stage.as_ptr(), 2 * half_gu)?;
+                    stream.htod_async(d_stage.ptr(), hb.as_ptr(), expected)?;
                 }
-                let out = if pack_q3 {
-                    DfLinear::Q3(lin.pack_bf16_to_q3(ctx, stream, d_stage.ptr(), 2 * DF_FF, DF_D)?)
+                let out = if as_q3 {
+                    DfLinear::Q3(lin.pack_bf16_to_q3(ctx, stream, d_stage.ptr(), n, k)?)
                 } else {
-                    DfLinear::Q4(lin.pack_bf16_to_q4(ctx, stream, d_stage.ptr(), 2 * DF_FF, DF_D)?)
+                    DfLinear::Q4(lin.pack_bf16_to_q4(ctx, stream, d_stage.ptr(), n, k)?)
                 };
                 stream.synchronize()?;
-                out
+                Ok(out)
             };
-            let lw = DfLayer {
-                in_norm: load_raw(&format!("layers.{i}.input_layernorm.weight"), &mut h_stage)?,
-                post_norm: load_raw(&format!("layers.{i}.post_attention_layernorm.weight"), &mut h_stage)?,
-                q_norm: load_raw(&format!("layers.{i}.self_attn.q_norm.weight"), &mut h_stage)?,
-                k_norm: load_raw(&format!("layers.{i}.self_attn.k_norm.weight"), &mut h_stage)?,
-                a_base: load_raw(&format!("layers.{i}.attention_conv.base_kernel"), &mut h_stage)?,
-                m_base: load_raw(&format!("layers.{i}.mlp_conv.base_kernel"), &mut h_stage)?,
-                a_proj: load_lin(
-                    &format!("layers.{i}.attention_conv.kernel_projection.weight"),
-                    DF_KVW,
-                    DF_D,
-                    pack_q4,
-                    pack_q3,
-                    &mut h_stage,
-                )?,
-                m_proj: load_lin(
-                    &format!("layers.{i}.mlp_conv.kernel_projection.weight"),
-                    DF_KVW,
-                    DF_D,
-                    pack_q4,
-                    pack_q3,
-                    &mut h_stage,
-                )?,
-                q_proj: load_lin(&format!("layers.{i}.self_attn.q_proj.weight"), DF_D, DF_D, pack_q4, pack_q3, &mut h_stage)?,
-                k_proj: load_lin(&format!("layers.{i}.self_attn.k_proj.weight"), DF_KVW, DF_D, pack_q4, pack_q3, &mut h_stage)?,
-                v_proj: load_lin(&format!("layers.{i}.self_attn.v_proj.weight"), DF_KVW, DF_D, pack_q4, pack_q3, &mut h_stage)?,
-                o_proj: load_lin(&format!("layers.{i}.self_attn.o_proj.weight"), DF_D, DF_D, pack_q4, pack_q3, &mut h_stage)?,
-                gate_up_proj,
-                down_proj: load_lin(&format!("layers.{i}.mlp.down_proj.weight"), DF_D, DF_FF, pack_q4, pack_q3, &mut h_stage)?,
-            };
-            w_vram += lw.vram_bytes();
-            layers.push(lw);
-        }
 
-        drop(d_stage);
-        drop(h_stage);
+            let fc = load_lin("fc.weight", DF_D, 5 * DF_D, pack_q4, pack_q3, &mut h_stage)?;
+            let hnorm = load_raw("hidden_norm.weight", &mut h_stage)?;
+            let norm = load_raw("norm.weight", &mut h_stage)?;
+            let hproj = load_raw("candidate_selector.hidden_projection.weight", &mut h_stage)?;
+
+            let mut layers = Vec::with_capacity(DF_LAYERS);
+            let mut w_vram = fc.vram_bytes() + hnorm.len() + norm.len() + hproj.len();
+            for i in 0..DF_LAYERS {
+                let half_gu = DF_FF * DF_D * 2;
+                st.read_into(&format!("layers.{i}.mlp.gate_proj.weight"), &mut h_stage[..half_gu])?;
+                st.read_into(&format!("layers.{i}.mlp.up_proj.weight"), &mut h_stage[half_gu..2 * half_gu])?;
+                let gate_up_proj = if !pack_q4 && !pack_q3 {
+                    let d = ctx.alloc_device(2 * half_gu)?;
+                    unsafe {
+                        stream.htod_async(d.ptr(), h_stage.as_ptr(), 2 * half_gu)?;
+                    }
+                    stream.synchronize()?;
+                    DfLinear::Bf16 { buf: d, n: 2 * DF_FF, k: DF_D }
+                } else {
+                    unsafe {
+                        stream.htod_async(d_stage.ptr(), h_stage.as_ptr(), 2 * half_gu)?;
+                    }
+                    let out = if pack_q3 {
+                        DfLinear::Q3(lin.pack_bf16_to_q3(ctx, stream, d_stage.ptr(), 2 * DF_FF, DF_D)?)
+                    } else {
+                        DfLinear::Q4(lin.pack_bf16_to_q4(ctx, stream, d_stage.ptr(), 2 * DF_FF, DF_D)?)
+                    };
+                    stream.synchronize()?;
+                    out
+                };
+                let lw = DfLayer {
+                    in_norm: load_raw(&format!("layers.{i}.input_layernorm.weight"), &mut h_stage)?,
+                    post_norm: load_raw(&format!("layers.{i}.post_attention_layernorm.weight"), &mut h_stage)?,
+                    q_norm: load_raw(&format!("layers.{i}.self_attn.q_norm.weight"), &mut h_stage)?,
+                    k_norm: load_raw(&format!("layers.{i}.self_attn.k_norm.weight"), &mut h_stage)?,
+                    a_base: load_raw(&format!("layers.{i}.attention_conv.base_kernel"), &mut h_stage)?,
+                    m_base: load_raw(&format!("layers.{i}.mlp_conv.base_kernel"), &mut h_stage)?,
+                    a_proj: load_lin(
+                        &format!("layers.{i}.attention_conv.kernel_projection.weight"),
+                        DF_KVW,
+                        DF_D,
+                        pack_q4,
+                        pack_q3,
+                        &mut h_stage,
+                    )?,
+                    m_proj: load_lin(
+                        &format!("layers.{i}.mlp_conv.kernel_projection.weight"),
+                        DF_KVW,
+                        DF_D,
+                        pack_q4,
+                        pack_q3,
+                        &mut h_stage,
+                    )?,
+                    q_proj: load_lin(&format!("layers.{i}.self_attn.q_proj.weight"), DF_D, DF_D, pack_q4, pack_q3, &mut h_stage)?,
+                    k_proj: load_lin(&format!("layers.{i}.self_attn.k_proj.weight"), DF_KVW, DF_D, pack_q4, pack_q3, &mut h_stage)?,
+                    v_proj: load_lin(&format!("layers.{i}.self_attn.v_proj.weight"), DF_KVW, DF_D, pack_q4, pack_q3, &mut h_stage)?,
+                    o_proj: load_lin(&format!("layers.{i}.self_attn.o_proj.weight"), DF_D, DF_D, pack_q4, pack_q3, &mut h_stage)?,
+                    gate_up_proj,
+                    down_proj: load_lin(&format!("layers.{i}.mlp.down_proj.weight"), DF_D, DF_FF, pack_q4, pack_q3, &mut h_stage)?,
+                };
+                w_vram += lw.vram_bytes();
+                layers.push(lw);
+            }
+            drop(d_stage);
+            drop(h_stage);
+
+            let raw_after_gpu = st.raw_read_digest();
+            if let Some(ref store) = wgt_store {
+                if wgt_st_meta.is_none() || st.shards_meta_digest().ok() != wgt_st_meta {
+                    eprintln!(
+                        "[weight-cache] warning: dflash2 shards changed during cold load; skipping save of {}",
+                        store.filename()
+                    );
+                } else {
+                    let t_save = Instant::now();
+                    match store.begin_writer(ctx).and_then(|mut w| {
+                        save_dflash2_to_cache(&mut w, stream, &fc, &hnorm, &norm, &hproj, &layers)
+                            .and_then(|()| w.finish(raw_after_gpu, 0, 0))
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    }) {
+                        Ok((true, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] saved {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                t_save.elapsed().as_secs_f64(),
+                            );
+                        }
+                        Ok((false, bytes)) => {
+                            eprintln!(
+                                "[weight-cache] skipped saving {} ({:.1} MiB exceeds {:.1} GiB cap)",
+                                store.filename(),
+                                bytes as f64 / (1024.0 * 1024.0),
+                                weight_cache_max_gib,
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: failed saving {}: {e}", store.filename());
+                        }
+                    }
+                }
+            }
+            (fc, hnorm, norm, hproj, layers, w_vram)
+        };
 
         // Load selector codebooks into normal Host RAM (0 MiB VRAM!)
         let load_u16_vec = |name: &str| -> Result<Vec<u16>, Box<dyn Error>> {
@@ -354,6 +586,7 @@ impl DFlash2Drafter {
         };
         let pred_book = load_u16_vec("candidate_selector.predecessor_codebook")?;
         let succ_book = load_u16_vec("candidate_selector.successor_codebook")?;
+        let combined_cid = st.content_digest();
 
         // KV ring + scratch
         let ring_bytes = DF_LAYERS * DF_WIN * DF_KVW * 2;
@@ -486,7 +719,7 @@ impl DFlash2Drafter {
             propose_layers_graph: None,
             vram_bytes,
             load_secs: t0.elapsed().as_secs_f64(),
-            content_digest: st.content_digest(),
+            content_digest: combined_cid,
             pack_mode,
         };
         dr.reset(stream)?;

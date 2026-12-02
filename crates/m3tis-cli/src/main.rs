@@ -34,7 +34,7 @@ use m3tis_models::engine::{
     derive_branch_seed, detect_model_arch, open_engine, BatchSeqSpec, ChatTemplateKind,
     GenerateRequest, LoadOptions, ModelArch, SharedPrefixBatchRequest, MAX_SHARED_PREFIX_BATCH,
 };
-use m3tis_models::glm53::{ForwardOpts, Glm53LoadOptions, Glm53Model};
+use m3tis_models::glm53::{DenseExl3Mode, ForwardOpts, Glm53LoadOptions, Glm53Model};
 use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout};
 use std::env;
 use std::fs::File;
@@ -102,6 +102,7 @@ fn print_usage() {
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
+    eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis info <pack.m3tis>");
@@ -112,6 +113,7 @@ fn print_usage() {
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
+    eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
@@ -121,6 +123,46 @@ fn print_usage() {
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let resolved = registry::resolve_model_target(args, false, false, false)?;
     Ok((resolved.ckpt_dir, resolved.pack_path))
+}
+
+fn parse_dense_exl3_mode(args: &[String]) -> Result<DenseExl3Mode, Box<dyn std::error::Error>> {
+    let force = has_flag(args, "--dense-exl3");
+    let off = has_flag(args, "--no-dense-exl3");
+    if force && off {
+        return Err("cannot specify both --dense-exl3 and --no-dense-exl3".into());
+    }
+    if force {
+        Ok(DenseExl3Mode::Force)
+    } else if off {
+        Ok(DenseExl3Mode::Off)
+    } else {
+        Ok(DenseExl3Mode::Auto)
+    }
+}
+
+fn parse_weight_cache_opts(args: &[String]) -> Result<(Option<PathBuf>, f64), Box<dyn std::error::Error>> {
+    let disable = has_flag(args, "--no-weight-cache");
+    let has_dir_flag = has_flag(args, "--weight-cache-dir");
+    let dir_str: String = parse_flag_checked(args, "--weight-cache-dir", String::new())?;
+    if disable && has_dir_flag {
+        return Err("cannot specify both --weight-cache-dir and --no-weight-cache".into());
+    }
+    if has_dir_flag && dir_str.trim().is_empty() {
+        return Err("invalid --weight-cache-dir '' (expected non-empty path)".into());
+    }
+    let max_gib: f64 = parse_flag_checked(args, "--weight-cache-max-gib", 32.0)?;
+    if !max_gib.is_finite() || max_gib < 0.0 {
+        return Err(format!("invalid --weight-cache-max-gib '{max_gib}' (expected >= 0.0)").into());
+    }
+    if disable || max_gib == 0.0 {
+        return Ok((None, max_gib));
+    }
+    let dir = if has_dir_flag {
+        Some(PathBuf::from(dir_str))
+    } else {
+        Some(registry::default_weight_cache_dir())
+    };
+    Ok((dir, max_gib))
 }
 
 fn parse_tiered_kv(args: &[String]) -> Result<TieredKvConfig, Box<dyn std::error::Error>> {
@@ -158,6 +200,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--cpu-hybrid",
     "--cpu-hybrid-always",
     "--decode-text",
+    "--dense-exl3",
     "--dense-q3",
     "--dense-q3-moe",
     "--draft-conf",
@@ -188,6 +231,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--model-name",
     "--models-json",
     "--no-adaptive-draft",
+    "--no-dense-exl3",
     "--no-dense-q3",
     "--no-drafter",
     "--no-drafter-q3",
@@ -199,6 +243,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--no-thinking",
     "--no-tree",
     "--no-tree-verify",
+    "--no-weight-cache",
     "--nvme-mass",
     "--nvme-prune-prob",
     "--nvme-prune-row",
@@ -235,6 +280,8 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--url",
     "--vram-gib",
     "--warm-runs",
+    "--weight-cache-dir",
+    "--weight-cache-max-gib",
     "--zero-stall",
     "--zero-stall-mass",
     "--zipf",
@@ -1211,6 +1258,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
 
     let bf16_dense = has_flag(args, "--bf16-dense");
+    let dense_exl3 = parse_dense_exl3_mode(args)?;
+    let (weight_cache_dir, weight_cache_max_gib) = parse_weight_cache_opts(args)?;
     let kv_int8 = if has_flag(args, "--no-kv-int8") {
         false
     } else if has_flag(args, "--kv-int8") {
@@ -1224,6 +1273,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
         pack_dense_q3_moe: tuning.dense_q3_moe && !bf16_dense,
         pack_head_q4: !has_flag(args, "--bf16-head"),
+        dense_exl3,
+        weight_cache_dir,
+        weight_cache_max_gib,
         pack_drafter_q4: !has_flag(args, "--bf16-drafter"),
         pack_drafter_q3: tuning.drafter_q3 && !has_flag(args, "--bf16-drafter"),
         vram_gib: if vram_gib_opt > 0.0 { Some(vram_gib_opt) } else { None },
@@ -1951,6 +2003,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     );
 
     let bf16_dense = has_flag(args, "--bf16-dense");
+    let dense_exl3 = parse_dense_exl3_mode(args)?;
+    let (weight_cache_dir, weight_cache_max_gib) = parse_weight_cache_opts(args)?;
     let kv_int8 = if has_flag(args, "--no-kv-int8") {
         false
     } else if has_flag(args, "--kv-int8") {
@@ -1964,6 +2018,9 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
         pack_dense_q3_moe: tuning.dense_q3_moe && !bf16_dense,
         pack_head_q4: !has_flag(args, "--bf16-head"),
+        dense_exl3,
+        weight_cache_dir,
+        weight_cache_max_gib,
         pack_drafter_q4: !has_flag(args, "--bf16-drafter"),
         pack_drafter_q3: tuning.drafter_q3 && !has_flag(args, "--bf16-drafter"),
         vram_gib: if vram_gib_opt > 0.0 { Some(vram_gib_opt) } else { None },
@@ -2075,5 +2132,40 @@ mod tests {
             parse_flag_checked::<String>(&s(&["--suffixes", "France?|Japan?"]), "--suffixes", String::new()).unwrap(),
             "France?|Japan?"
         );
+    }
+
+    #[test]
+    fn parse_milestone5_dense_exl3_and_weight_cache_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_dense_exl3_mode(&s(&[])).unwrap(), DenseExl3Mode::Auto);
+        assert_eq!(parse_dense_exl3_mode(&s(&["--dense-exl3"])).unwrap(), DenseExl3Mode::Force);
+        assert_eq!(parse_dense_exl3_mode(&s(&["--no-dense-exl3"])).unwrap(), DenseExl3Mode::Off);
+        assert!(parse_dense_exl3_mode(&s(&["--dense-exl3", "--no-dense-exl3"])).is_err());
+
+        let (dir_default, cap_default) = parse_weight_cache_opts(&s(&[])).unwrap();
+        assert!(dir_default.is_some());
+        assert_eq!(cap_default, 32.0);
+
+        let (dir_off, _) = parse_weight_cache_opts(&s(&["--no-weight-cache"])).unwrap();
+        assert!(dir_off.is_none());
+
+        let (dir_custom, cap_custom) = parse_weight_cache_opts(&s(&[
+            "--weight-cache-dir",
+            "/tmp/custom-wgt",
+            "--weight-cache-max-gib",
+            "12.5",
+        ]))
+        .unwrap();
+        assert_eq!(dir_custom, Some(PathBuf::from("/tmp/custom-wgt")));
+        assert_eq!(cap_custom, 12.5);
+
+        assert!(parse_weight_cache_opts(&s(&["--weight-cache-dir", "--no-lora"])).is_err());
+        assert!(parse_weight_cache_opts(&s(&["--weight-cache-dir", "/tmp/x", "--no-weight-cache"])).is_err());
+        assert!(parse_weight_cache_opts(&s(&["--weight-cache-dir", "", "--no-weight-cache"])).is_err());
+        assert!(parse_weight_cache_opts(&s(&["--weight-cache-dir", ""])).is_err());
+        assert!(parse_weight_cache_opts(&s(&["--weight-cache-max-gib", "-1.0"])).is_err());
+        let (dir_zero, cap_zero) = parse_weight_cache_opts(&s(&["--weight-cache-max-gib", "0"])).unwrap();
+        assert!(dir_zero.is_none());
+        assert_eq!(cap_zero, 0.0);
     }
 }
