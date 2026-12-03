@@ -321,7 +321,8 @@ __global__ void m3tis_qwen35_rmsnorm_gated(
     int32_t total_heads,
     int32_t nh_v,
     int32_t z_row_stride,
-    float eps
+    float eps,
+    int sigmoid_gate
 ) {
     const int h = blockIdx.x;
     if (h >= total_heads) return;
@@ -343,7 +344,7 @@ __global__ void m3tis_qwen35_rmsnorm_gated(
     const float normed = __bfloat162float(__float2bfloat16_rn(ov * inv));
     const float wv = __bfloat162float(w[tid]);
     const float zv = __bfloat162float(z[z_idx]);
-    const float y = (wv * normed) * m3tis_q35::silu_f32(zv);
+    const float y = (wv * normed) * (sigmoid_gate ? m3tis_q35::sigmoid_f32(zv) : m3tis_q35::silu_f32(zv));
     out_bf16[idx] = __float2bfloat16_rn(y);
 }
 

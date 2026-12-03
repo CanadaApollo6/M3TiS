@@ -313,6 +313,22 @@ impl Qwen35Ops {
     pub fn rmsnorm_gated_strided(
         &self,
         stream: &Stream,
+        o_f32: CuDevicePtr,
+        z_bf16: CuDevicePtr,
+        w_bf16: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        total_heads: usize,
+        nh_v: usize,
+        z_row_stride: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.rmsnorm_gated_mode(stream, o_f32, z_bf16, w_bf16, out_bf16, total_heads, nh_v, z_row_stride, eps, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gated_mode(
+        &self,
+        stream: &Stream,
         mut o_f32: CuDevicePtr,
         mut z_bf16: CuDevicePtr,
         mut w_bf16: CuDevicePtr,
@@ -321,6 +337,7 @@ impl Qwen35Ops {
         nh_v: usize,
         z_row_stride: usize,
         mut eps: f32,
+        sigmoid_gate: bool,
     ) -> Result<()> {
         if total_heads == 0 {
             return Ok(());
@@ -328,7 +345,8 @@ impl Qwen35Ops {
         let mut h_i = total_heads as i32;
         let mut nv_i = nh_v as i32;
         let mut zs_i = z_row_stride as i32;
-        let mut args: [*mut c_void; 8] = [
+        let mut sigmoid = sigmoid_gate as i32;
+        let mut args: [*mut c_void; 9] = [
             &mut o_f32 as *mut _ as *mut c_void,
             &mut z_bf16 as *mut _ as *mut c_void,
             &mut w_bf16 as *mut _ as *mut c_void,
@@ -337,6 +355,7 @@ impl Qwen35Ops {
             &mut nv_i as *mut _ as *mut c_void,
             &mut zs_i as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
+            &mut sigmoid as *mut _ as *mut c_void,
         ];
         unsafe {
             self.rmsnorm_gated
