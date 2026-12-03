@@ -16,6 +16,7 @@ pub struct Qwen35Ops {
     qkv_prep_rope_kv: CudaFunction,
     qkv_prep_mrope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
+    sparse_gqa: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -59,6 +60,7 @@ impl Qwen35Ops {
             qkv_prep_rope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_rope_kv_f16" } else { "m3tis_qwen35_qkv_prep_rope_kv" })?,
             qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
+            sparse_gqa: module.function("m3tis_qwen4_sparse_gqa")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -681,6 +683,22 @@ impl Qwen35Ops {
             self.gqa_attend_gated
                 .launch((rows as u32, q_groups, 1), (32, 8, 1), 0, stream, &mut args)
         }
+    }
+
+    /// Flash-Next fp16 GQA over 512 selected four-token blocks and the visible partial tail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
+        rows: usize, pos: usize, cap: usize,
+    ) -> Result<()> {
+        let (mut n, mut p, mut c) = (rows as i32, pos as i32, cap as i32);
+        let mut args = [
+            (&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(), (&raw mut v).cast(),
+            (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut n).cast(), (&raw mut p).cast(),
+            (&raw mut c).cast(),
+        ];
+        unsafe { self.sparse_gqa.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]

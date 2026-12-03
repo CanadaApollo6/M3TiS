@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <math.h>
+#include <cub/block/block_radix_sort.cuh>
 
 namespace {
 __device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
@@ -138,4 +139,99 @@ __global__ void q4_ngram(const unsigned short* packed, const half* bias, half* e
     float v = code * __half2float(__ushort_as_half(words[0])) + __half2float(bias[(row % 16) * 160 + d]);
     emb[row * 160 + d] = __float2half_rn(v);
 }
+}
+
+// Each of the 32 lanes owns four consecutive channels of one index head.
+__device__ void index_norm_rope(float x[4], const float* weight, half* out, int position) {
+    const int d = 4 * threadIdx.x;
+    float square = 0;
+    for (int i = 0; i < 4; ++i)
+        square = fmaf(x[i], x[i], square);
+    const float sum = warp_sum(square);
+    const float inv = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / 128.f + 1e-6f);
+    for (int i = 0; i < 4; ++i) {
+        half v = __float2half_rn(x[i] * inv * (1.f + weight[d + i]));
+        const half partner = __shfl_xor_sync(0xffffffff, v, 8);
+        if (d < 64) {
+            const float freq = powf(1e7f, -float((d + i) % 32) / 32.f);
+            float sn, cs;
+            sincosf(position * freq, &sn, &cs);
+            const half cross = __hmul(partner, __float2half_rn(d < 32 ? -sn : sn));
+            v = __hfma(v, __float2half_rn(cs), cross);
+        }
+        out[d + i] = v;
+    }
+}
+
+extern "C" __global__ void q4_index_stage(const half* qk, const float* weight, half* q,
+                                            half* raw, int pos) {
+    const int row = blockIdx.x, head = blockIdx.y;
+    const int d = 4 * threadIdx.x;
+    const half* source = qk + (row * 5 + head) * 128 + d;
+    if (head == 4) {
+        for (int i = 0; i < 4; ++i)
+            raw[(pos + row) * 128 + d + i] = source[i];
+    } else {
+        float x[4];
+        for (int i = 0; i < 4; ++i) x[i] = float(source[i]);
+        index_norm_rope(x, weight, q + (row * 4 + head) * 128, pos + row);
+    }
+}
+
+extern "C" __global__ void q4_index_pool(const half* raw, const float* weight, half* pooled,
+                                          int first_block) {
+    const int block = first_block + blockIdx.x;
+    float x[4] = {};
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            x[i] += float(raw[(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
+    for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
+    index_norm_rope(x, weight, pooled + block * 128, block * 4);
+}
+
+extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
+                                            int pos, int stride) {
+    const int row = blockIdx.y, block = blockIdx.x * 8 + threadIdx.y;
+    if (block >= (pos + row + 1) / 4) return;
+    float score = 0.f;
+    for (int h = 0; h < 4; ++h) {
+        float dot = 0.f;
+        for (int d = threadIdx.x; d < 128; d += 32)
+            dot = fmaf(float(q[(row * 4 + h) * 128 + d]), float(pooled[block * 128 + d]), dot);
+        score += fmaxf(warp_sum(dot), 0.f);
+    }
+    if (!threadIdx.x) scores[row * stride + block] = score * rsqrtf(128.f);
+}
+
+extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride) {
+    using Key = unsigned long long;
+    using Sort = cub::BlockRadixSort<Key, 128, 8>;
+    __shared__ typename Sort::TempStorage sort_space;
+    const int row = blockIdx.x, visible = (pos + row + 1) / 4;
+    ids += row * 512;
+    if (visible <= 512) {
+        for (int j = threadIdx.x; j < 512; j += 128) ids[j] = j < visible ? j : -1;
+        return;
+    }
+
+    // Keep 512 winners in registers. For equal nonnegative scores a lower ID ranks first.
+    Key keys[8] = {};
+    for (int start = 0; start < visible; start += 512) {
+        for (int i = 0; i < 8; ++i) {
+            const int slot = threadIdx.x * 8 + i;
+            if (slot >= 512) {
+                const int id = start + slot - 512;
+                keys[i] = id < visible ? (Key(__float_as_uint(scores[row * stride + id])) << 32)
+                                         | unsigned(~id) : 0;
+            }
+        }
+        Sort(sort_space).SortDescending(keys);
+        __syncthreads();
+    }
+    // Traverse the winning blocks in token order for a stable softmax reduction.
+    for (int i = 0; i < 8; ++i)
+        keys[i] = threadIdx.x * 8 + i < 512 ? ~unsigned(keys[i]) : 0xffffffffu;
+    Sort(sort_space).Sort(keys, 0, 32);
+    for (int i = 0; i < 8 && threadIdx.x * 8 + i < 512; ++i)
+        ids[threadIdx.x * 8 + i] = int(keys[i]);
 }

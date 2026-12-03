@@ -1,0 +1,278 @@
+use super::*;
+use crate::exl3::{Codebook, InputDType};
+use crate::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
+use m3tis_format::exl3_ref::{Exl3Codebook, reference_exl3_matvec_cb};
+
+#[test]
+fn index_projection_fp16_matches_cpu() {
+    let Ok(ctx) = CudaContext::new(0) else { return };
+    let stream = ctx.stream().unwrap();
+    let (k, n, k2) = (2560, 640, 6);
+    let mut seed = 518u32;
+    let trellis: Vec<u8> = (0..k * n * k2 / 16)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let suh = vec![0x3400u16; k];
+    let svh = vec![0x3400u16; n];
+    let x: Vec<f32> = (0..k)
+        .map(|i| ((i * 13 % 157) as f32 - 78.) / 128.)
+        .collect();
+    let expected = reference_exl3_matvec_cb(&x, &trellis, k2, &suh, &svh, k, n, Exl3Codebook::Mul1);
+    let w = Exl3Weight {
+        trellis: upload(&ctx, &stream, &trellis),
+        suh: upload(&ctx, &stream, &suh),
+        svh: upload(&ctx, &stream, &svh),
+        k,
+        n,
+        k2: k2 as i32,
+        cb: Codebook::Mul1,
+    };
+    let scratch = Exl3DenseScratch::alloc(&ctx, 9, k).unwrap();
+    let dense = Exl3DenseKernels::load(&ctx).unwrap();
+    for rows in [1, 9] {
+        let input = upload(&ctx, &stream, &x.repeat(rows));
+        let output = ctx.alloc_device(rows * n * 2).unwrap();
+        dense
+            .linear_exl3_typed(
+                &stream,
+                &scratch,
+                input.ptr(),
+                k,
+                InputDType::F32,
+                &w,
+                output.ptr(),
+                n,
+                rows,
+                InputDType::F16,
+            )
+            .unwrap();
+        let actual = read::<u16>(&stream, &output);
+        for row in actual.chunks_exact(n) {
+            let diff: f32 = row
+                .iter()
+                .zip(&expected)
+                .map(|(&a, b)| (f16_to_f32(a) - b).powi(2))
+                .sum();
+            let norm: f32 = expected.iter().map(|x| x * x).sum();
+            assert!((diff / norm).sqrt() < 0.005);
+        }
+    }
+}
+
+fn half_data(i: usize) -> u16 {
+    let z = (i as u32)
+        .wrapping_mul(2654435761)
+        .rotate_left(13)
+        .wrapping_mul(2246822519);
+    ((z >> 16) as u16 & 0x83ff) | 0x3800
+}
+
+#[test]
+fn index_pool_norm_rope_across_partial_block() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen4ExpOps::load(&c).unwrap();
+    let weights: Vec<f32> = (0..128).map(|i| (i as f32 - 64.) / 128.).collect();
+    let qw = upload(&c, &s, &weights);
+    let kw = upload(&c, &s, &weights.iter().rev().copied().collect::<Vec<_>>());
+    let data: Vec<u16> = (0..9 * 640).map(half_data).collect();
+    let projection = upload(&c, &s, &data);
+    let q = c.alloc_device(9 * 512 * 2).unwrap();
+    let raw = c.alloc_device(9 * 128 * 2).unwrap();
+    let pooled = upload(&c, &s, &vec![0x7e00u16; 3 * 128]);
+    for (pos, rows) in [(0, 3), (3, 1), (4, 5)] {
+        op.index_update(
+            &s,
+            projection.at(pos * 640 * 2),
+            qw.ptr(),
+            kw.ptr(),
+            q.at(pos * 512 * 2),
+            raw.ptr(),
+            pooled.ptr(),
+            pos,
+            rows,
+        )
+        .unwrap();
+        assert!(
+            read::<u16>(&s, &pooled)[(pos + rows) / 4 * 128..]
+                .iter()
+                .all(|&v| v == 0x7e00)
+        );
+    }
+    let check = |values: &[f32], w: &[f32], pos: usize, out: &[u16]| {
+        let rms = (values.iter().map(|x| x * x).sum::<f32>() / 128. + 1e-6).sqrt();
+        let norm: Vec<_> = values
+            .iter()
+            .zip(w)
+            .map(|(x, w)| x / rms * (1. + w))
+            .collect();
+        for d in 0..128 {
+            let (sn, cs) = (pos as f32 * 1e7f32.powf(-((d % 32) as f32) / 32.)).sin_cos();
+            let expected = match d {
+                0..32 => norm[d] * cs - norm[d + 32] * sn,
+                32..64 => norm[d] * cs + norm[d - 32] * sn,
+                _ => norm[d],
+            };
+            assert!((f16_to_f32(out[d]) - expected).abs() < 0.004);
+        }
+    };
+    let raw_host = read::<u16>(&s, &raw);
+    let q_host = read::<u16>(&s, &q);
+    for t in 0..9 {
+        assert_eq!(
+            raw_host[t * 128..(t + 1) * 128],
+            data[t * 640 + 512..(t + 1) * 640]
+        );
+        for h in 0..4 {
+            let values: Vec<_> = data[t * 640 + h * 128..][..128]
+                .iter()
+                .copied()
+                .map(f16_to_f32)
+                .collect();
+            check(&values, &weights, t, &q_host[(t * 4 + h) * 128..]);
+        }
+    }
+    let pool_host = read::<u16>(&s, &pooled);
+    for b in 0..2 {
+        let mean: Vec<_> = (0..128)
+            .map(|d| {
+                (0..4)
+                    .map(|j| f16_to_f32(raw_host[(b * 4 + j) * 128 + d]))
+                    .sum::<f32>()
+                    / 4.
+            })
+            .collect();
+        check(
+            &mean,
+            &weights.iter().rev().copied().collect::<Vec<_>>(),
+            b * 4,
+            &pool_host[b * 128..],
+        );
+    }
+}
+
+#[test]
+fn scores_selection_causal_and_tied() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen4ExpOps::load(&c).unwrap();
+    let pos = 6138;
+    let rows = 6;
+    let blocks = (pos + rows) / 4;
+    let mut q: Vec<_> = (0..rows * 512).map(half_data).collect();
+    q[..512].fill(0);
+    let k: Vec<_> = (0..blocks * 128).map(|i| half_data(i + 117)).collect();
+    let qd = upload(&c, &s, &q);
+    let kd = upload(&c, &s, &k);
+    let scores = c.alloc_device(rows * blocks * 4).unwrap();
+    let ids = c.alloc_device(rows * 512 * 4).unwrap();
+    op.index_select(&s, qd.ptr(), kd.ptr(), scores.ptr(), ids.ptr(), pos, rows)
+        .unwrap();
+    let actual = read::<f32>(&s, &scores);
+    let selected = read::<i32>(&s, &ids);
+    for r in 0..rows {
+        let mut cpu = Vec::new();
+        for b in 0..(pos + r + 1) / 4 {
+            let mut score = 0.;
+            for h in 0..4 {
+                let dot = (0..128)
+                    .map(|d| {
+                        f16_to_f32(q[(r * 4 + h) * 128 + d]) as f64
+                            * f16_to_f32(k[b * 128 + d]) as f64
+                    })
+                    .sum::<f64>();
+                score += dot.max(0.) / 128f64.sqrt();
+            }
+            assert!((f64::from(actual[r * blocks + b]) - score).abs() < 1e-5);
+            cpu.push((b as i32, score));
+        }
+        cpu.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut want: Vec<_> = cpu[..512].iter().map(|v| v.0).collect();
+        want.sort_unstable();
+        assert_eq!(selected[r * 512..(r + 1) * 512], want);
+    }
+}
+
+#[test]
+fn sparse_gqa_matches_cpu_with_partial_tail() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen35Ops::load_fp16_attention(&c).unwrap();
+    let (pos, rows) = (2051, 4);
+    let cap = pos + rows;
+    let q: Vec<_> = (0..rows * 24 * 256).map(half_data).collect();
+    let gate: Vec<_> = (0..rows * 24 * 512).map(|i| half_data(i + 71)).collect();
+    let k: Vec<_> = (0..cap * 512).map(|i| half_data(i + 17)).collect();
+    let v: Vec<_> = (0..cap * 512)
+        .map(|i| {
+            if i / 512 < 16 || i / 512 >= pos {
+                0x4800u16
+            } else {
+                half_data(i + 523)
+            }
+        })
+        .collect();
+    let ids: Vec<i32> = (0..rows)
+        .flat_map(|r| (0..513).filter(move |&b| b != r as i32))
+        .collect();
+    let qd = upload(&c, &s, &q);
+    let gd = upload(&c, &s, &gate);
+    let kd = upload(&c, &s, &k);
+    let vd = upload(&c, &s, &v);
+    let id = upload(&c, &s, &ids);
+    let out = c.alloc_device(q.len() * 2).unwrap();
+    op.sparse_gqa(
+        &s,
+        qd.ptr(),
+        gd.ptr(),
+        kd.ptr(),
+        vd.ptr(),
+        out.ptr(),
+        id.ptr(),
+        rows,
+        pos,
+        cap,
+    )
+    .unwrap();
+    let actual = read::<u16>(&s, &out);
+    // Exercise both KV heads and the GQA grouping boundary.
+    for r in 0..rows {
+        for h in [0, 11, 12, 23] {
+            let mut den = 0.;
+            let mut numerator = [0.; 3];
+            for t in 0..=pos + r {
+                if t / 4 == r {
+                    continue;
+                }
+                let base = (t * 2 + h / 12) * 256;
+                let dot = (0..256)
+                    .map(|d| {
+                        f16_to_f32(q[(r * 24 + h) * 256 + d]) as f64
+                            * f16_to_f32(k[base + d]) as f64
+                    })
+                    .sum::<f64>();
+                let weight = (dot / 16.).exp();
+                den += weight;
+                for (i, d) in [0, 71, 255].into_iter().enumerate() {
+                    numerator[i] += weight * f16_to_f32(v[base + d]) as f64;
+                }
+            }
+            for (i, d) in [0, 71, 255].into_iter().enumerate() {
+                let round_half = |v: f64| {
+                    let step = 2f64.powi((v.abs().log2().floor() as i32 - 10).max(-24));
+                    (v / step).round_ties_even() * step
+                };
+                let gate_value = f16_to_f32(gate[(r * 24 + h) * 512 + 256 + d]);
+                let want = round_half(round_half(numerator[i] / den) * f64::from(sig(gate_value)));
+                let got = f64::from(f16_to_f32(actual[(r * 24 + h) * 256 + d]));
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "row {r} head {h} dim {d}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}

@@ -1,3 +1,4 @@
+mod qsa;
 use super::*;
 use crate::{DeviceBuf, qwen35_ops::Qwen35Ops};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};

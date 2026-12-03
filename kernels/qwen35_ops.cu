@@ -603,7 +603,8 @@ __device__ __forceinline__ void gqa_attend_gated(
     int32_t pos0,
     int32_t max_seq,
     float scale,
-    int32_t qg_stride
+    int32_t qg_stride,
+    const int* block_ids = nullptr
 ) {
     const int r = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -629,7 +630,12 @@ __device__ __forceinline__ void gqa_attend_gated(
     float l_val = 0.0f;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int t = 0; t < kv_len; ++t) {
+    const int complete = kv_len / 4;
+    const bool sparse = block_ids && complete > 512;
+    const int count = sparse ? 2048 + kv_len % 4 : kv_len;
+    for (int i = 0; i < count; ++i) {
+        const int t = !sparse ? i : i < 2048 ? block_ids[r * 512 + i / 4] * 4 + i % 4
+                                              : complete * 4 + i - 2048;
         const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d0;
         const uint4 k_u4 = *reinterpret_cast<const uint4*>(k_cache + kv_off);
         const Pair* k_b2 = reinterpret_cast<const Pair*>(&k_u4);
@@ -691,6 +697,13 @@ __global__ __launch_bounds__(256) void NAME( \
 }
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated, __nv_bfloat16, __nv_bfloat162)
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated_f16, half, half2)
+
+__global__ __launch_bounds__(256) void m3tis_qwen4_sparse_gqa(
+    const half* q, const half* gate, const half* k, const half* v, half* out,
+    const int* blocks, int rows, int pos, int cap) {
+    gqa_attend_gated<half, half2>(q, gate, k, v, out, rows, 24, 2, pos, cap,
+                                   1.f / 16.f, 24 * 512, blocks);
+}
 #undef DEFINE_GQA_ATTEND_GATED
 
 // 6a-r8. Zero-Spill 8-Row-Per-CTA Causal GQA + Output Sigmoid Gate (1 row/warp, 1 Q-head/CTA -> 8x L1 KV reuse, ~38 regs!).
