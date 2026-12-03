@@ -966,14 +966,6 @@ fn validate_exl3_dense_headers(
     Ok((n_dim, k_dim, k2, cb))
 }
 
-// The storage format admits half-bit widths before every kernel build can run them.
-fn check_dense_kernel_width(k2: i32, name: &str) -> Result<(), Box<dyn Error>> {
-    if k2 % 2 != 0 {
-        return Err(format!("{name} needs half-bit EXL3 (k2={k2})").into());
-    }
-    Ok(())
-}
-
 pub(crate) fn upload_direct_exl3_weight(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
@@ -984,7 +976,6 @@ pub(crate) fn upload_direct_exl3_weight(
     expect_k: usize,
 ) -> Result<Exl3Weight, Box<dyn Error>> {
     let (n_dim, k_dim, k2, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
-    check_dense_kernel_width(k2, base_name)?;
     let tr_name = format!("{base_name}.trellis");
     let suh_name = format!("{base_name}.suh");
     let svh_name = format!("{base_name}.svh");
@@ -1367,7 +1358,6 @@ fn load_dense_weight(
         let suh_name = format!("{base_name}.suh");
         let svh_name = format!("{base_name}.svh");
         let (n_dim, k_dim, k2_i32, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
-        check_dense_kernel_width(k2_i32, base_name)?;
         let k2 = k2_i32 as usize;
 
         // Fast direct cp.async EXL3 dense path: zero EXL3 dequant, zero Q4 repack, native trellis fidelity!

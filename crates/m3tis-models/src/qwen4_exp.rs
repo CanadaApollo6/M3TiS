@@ -129,7 +129,6 @@ enum Mixer {
     Attn(Attn),
 }
 struct Moe {
-    needs_half_bit: bool,
     router: DeviceBuf,
     sg: DeviceBuf,
     gate: Exl3Weight,
@@ -256,7 +255,6 @@ impl Loader<'_> {
             attn_site: self.site(&format!("{base}.attn_hyper_connection"), true)?,
             mlp_site: self.site(&format!("{base}.mlp_hyper_connection"), true)?,
             moe: Moe {
-                needs_half_bit: false,
                 router: self.tensor(&format!("{mlp}.gate.weight"), &[512, D], "F16")?,
                 sg: self.tensor(&format!("{mlp}.shared_expert_gate.weight"), &[1, D], "F16")?,
                 gate: self.dense(&format!("{shared}.gate_proj"), 640, D)?,
@@ -322,7 +320,7 @@ impl Qwen4ExpModel {
             return Err("invalid Qwen4 embedding".into());
         }
         let embed = EmbedTable::load(&st, PREFIX, VOCAB, D)?;
-        let mut layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
+        let layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
         let ple = Ple {
             key: l.tensor(&format!("{PLE}.key_proj.weight"), &[HD, D], "F16")?,
             value: l.tensor(&format!("{PLE}.value_proj.weight"), &[D, D], "F16")?,
@@ -356,8 +354,13 @@ impl Qwen4ExpModel {
         for e in &pool.catalog.entries {
             for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
                 let c = e.components[j];
-                if c.k2 % 2 == 1 && (e.layer as usize) < depth {
-                    layers[e.layer as usize].moe.needs_half_bit = true;
+                // Grouped expert kernels are compiled for whole-bit widths plus 2.5 bpw (k2 = 5).
+                if c.k2 % 2 == 1 && c.k2 != 5 {
+                    return Err(format!(
+                        "qwen4_exp layer {} expert {} {projection}: no grouped EXL3 kernel for k2={}",
+                        e.layer, e.expert, c.k2
+                    )
+                    .into());
                 }
                 let key = format!(
                     "{PREFIX}layers.{}.mlp.experts.{}.{projection}_proj",
@@ -624,9 +627,6 @@ impl Device {
         i: usize,
         r: usize,
     ) -> Result<(DeviceBuf, Vec<i32>)> {
-        if m.needs_half_bit {
-            return Err(format!("qwen4_exp layer {i} needs half-bit EXL3 (k2=5)").into());
-        }
         let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
         let picks = self.ctx.alloc_device(r * 10 * 4)?;
         let weights = self.ctx.alloc_device(r * 10 * 4)?;
