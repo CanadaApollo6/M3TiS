@@ -196,6 +196,8 @@ fn unit4_agent_prefill() -> Result<()> {
     let argmax = model.dev.ctx.alloc_device(CHUNK * 4)?;
     let mut winners = Vec::with_capacity(n);
     let mut tail = Vec::new();
+    let mut tail_routes = Vec::new();
+    let mut tail_blocks = Vec::new();
     for part in tokens.chunks_exact(CHUNK) {
         let start = state.position;
         if start == prefix {
@@ -206,6 +208,16 @@ fn unit4_agent_prefill() -> Result<()> {
         let d = &model.dev;
         for (layer, ids) in routes.iter().enumerate() {
             oracle.observe(d, &state, layer, start, ids)?;
+            if state.position == n {
+                tail_routes.push(ids[(CHUNK - 8) * 10..].to_vec());
+                if let MixerState::Attn {
+                    index: Some(idx), ..
+                } = &state.mixers[layer]
+                {
+                    let selected = d.read::<i32>(&idx.selected)?;
+                    tail_blocks.push(selected[(CHUNK - 8) * 512..].to_vec());
+                }
+            }
         }
         let (ids, logits) = chunk_winners(&model, &x, &part_val, &part_idx, &argmax)?;
         winners.extend(ids);
@@ -240,11 +252,51 @@ fn unit4_agent_prefill() -> Result<()> {
     }
     let mut decode = decode.unwrap();
     model.forward(&mut decode, &tokens[prefix..n - 8])?;
+    let mut eight = fork_state(&model, &decode)?;
+    let eight_logits = super::chunk_logits(&mut model, &mut eight, &tokens[n - 8..])?;
     let mut bad_decode = Vec::new();
     for p in n - 8..n {
-        let x = model.forward(&mut decode, &tokens[p..=p])?;
+        let row = p - (n - 8);
+        let mut first_route_flip = None;
+        let x = model.forward_with_routes(&mut decode, &tokens[p..=p], |layer, ids| {
+            let big = &tail_routes[layer][row * 10..][..10];
+            if first_route_flip.is_none() && !ids.iter().all(|id| big.contains(id)) {
+                first_route_flip = Some(layer);
+            }
+        })?;
         let scores = model.last_logits(&x, 1)?;
+        assert_eq!(
+            first_bit_difference(&scores, &eight_logits[row * VOCAB..][..VOCAB]),
+            None,
+            "eight-token vs single-token state carry at {p}"
+        );
         let id = greedy(&scores);
+        if id != winners[p] {
+            let mut first_block_flip = None;
+            for (j, layer) in (3..48).step_by(4).enumerate() {
+                let MixerState::Attn {
+                    index: Some(idx), ..
+                } = &decode.mixers[layer]
+                else {
+                    unreachable!()
+                };
+                let selected = model.dev.read::<i32>(&idx.selected)?;
+                if selected[..512] != tail_blocks[j][row * 512..][..512] {
+                    first_block_flip = Some(layer);
+                    break;
+                }
+            }
+            let prefill = &tail[(32 - 8 + row) * VOCAB..][..VOCAB];
+            let a = id as usize;
+            let b = winners[p] as usize;
+            println!(
+                "p{i} pos={p} first different expert set {first_route_flip:?}, first different QSA set {first_block_flip:?}"
+            );
+            println!(
+                "p{i} pos={p} logits for IDs {a}, {b}: decode {}, {} prefill {}, {}",
+                scores[a], scores[b], prefill[a], prefill[b]
+            );
+        }
         println!(
             "decode p{i} pos={p} got={id} prefill={} ref={} gap={:.5}",
             winners[p], frozen[p], gaps[p]
@@ -253,6 +305,7 @@ fn unit4_agent_prefill() -> Result<()> {
             bad_decode.push(p);
         }
     }
+    println!("p{i} all eight singleton logit rows match one eight-row call bit for bit");
     assert!(
         bad_decode.is_empty(),
         "decode misses with gap >1: {bad_decode:?}"

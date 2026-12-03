@@ -113,6 +113,11 @@ fn unit4_reference_attention_substitution() -> Result<()> {
             println!("p{fixture} substitution tail rel={rel:.8} cos={cos:.8}");
         }
     }
+    println!(
+        "p{fixture} substituted tail winners {:?}, frozen {:?}",
+        &winners[n - 8..],
+        &frozen[n - 8..]
+    );
     let mut clear = 0;
     let mut misses = Vec::new();
     for (p, b) in scores.bytes.chunks_exact(8).enumerate() {

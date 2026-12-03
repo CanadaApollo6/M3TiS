@@ -14,6 +14,8 @@ Output, per prompt, in OUT/p<i>/:
   top2_ids/scores.npy        optional int32/float32 [T, 2] (--top2)
   m<last>.npy                optional float32 [T, vocab] (--full-head)
 And OUT/manifest.json with the module list (index, class, key) and the prompts.
+With --cached-tail N the output is instead tokens.npy plus decode_argmax.npy and decode_logits.npy
+for the N singleton calls, directly under a new OUT directory.
 
 Run with the exllamav3 venv:
   ~/.venvs/exl3/bin/python tools/qwen4_exp_reference.py MODEL_DIR OUT [--prompts FILE.jsonl] [--no-hidden]
@@ -47,6 +49,57 @@ def load_module(config, module, device):
         config.stc.end_deferred_load()
 
 
+@torch.inference_mode()
+def cached_decode_tail(config, model, device, ids, out, tail):
+    """Stream each module through one prefix and a sequence of cached one-token calls."""
+    from exllamav3.cache import Cache
+    from exllamav3.cache.recurrent_util import advance_recurrent_states
+    from exllamav3.constants import PAGE_SIZE
+
+    n = ids.shape[1]
+    prefix = n - tail
+    chunks = [ids[:, :prefix], *ids[:, prefix:].split(1, dim=1)]
+    capacity = ((n + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE
+    cache = Cache(model, capacity, max_batch_size=1, recurrent_dtype=torch.float)
+    state = cache.get_new_state()
+    steps = []
+    start = 0
+    for part in chunks:
+        state.position = start
+        params = dict(attn_mode="flash_attn", cache=cache, batch_shape=(1, capacity),
+                      past_len=start, input_ids=part, recurrent_states=[state], quant_preserve={})
+        model.prepare_inputs(part, params)
+        steps.append((start, params))
+        start += part.shape[1]
+
+    # Loading a module allocates its cache planes. Run the prefix and all tail calls before unloading.
+    # The position handle is shared by layers, so each layer starts again at the prefix.
+    xs = chunks.copy()
+    logits = []
+    for idx, module in enumerate(model.modules):
+        load_module(config, module, device)
+        for j, (start, params) in enumerate(steps):
+            if j == 0 and module.caps.get("logits_output"):
+                continue
+            state.position = start
+            x = module.prepare_for_device(xs[j], params)
+            x = module.forward(x, params)
+            advance_recurrent_states(chunks[j], params, model)
+            if module.caps.get("logits_output"):
+                logits.append(x[0].float().cpu())
+            else:
+                xs[j] = x.cpu()
+        module.unload()
+        config.stc.release_arena()
+        torch.cuda.empty_cache()
+        print(f"cached module {idx} {module.key}", flush=True)
+    scores = torch.cat(logits, dim=0)
+    assert scores.shape == (tail, config.vocab_size) and torch.isfinite(scores).all()
+    np.save(os.path.join(out, "tokens.npy"), ids[0].int().numpy())
+    np.save(os.path.join(out, "decode_logits.npy"), scores.numpy())
+    np.save(os.path.join(out, "decode_argmax.npy"), scores.argmax(-1).int().numpy())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
@@ -60,6 +113,7 @@ def main():
     ap.add_argument("--full-head", action="store_true", help="also save all head logits for isolated module parity")
     ap.add_argument("--top2", action="store_true", help="also save the top two token ids and scores at every position")
     ap.add_argument("--moe-chunk", type=int, help="reference control: split only the tokenwise MoE by this row count")
+    ap.add_argument("--cached-tail", type=int, help="run one prefill then cached singleton forwards and save their logits")
     ap.add_argument("--max-tokens", type=int, default=8192)
     args = ap.parse_args()
 
@@ -81,6 +135,13 @@ def main():
         rows = [json.loads(l) for l in open(args.prompts)] if args.prompts else DEFAULT_PROMPTS
         texts = [r["text"] if "text" in r else model.default_chat_prompt(r["role_prompt"]) for r in rows]
         ids = [tokenizer.encode(t, add_bos=False, encode_special_tokens=True)[:, : args.max_tokens] for t in texts]
+    if args.cached_tail is not None:
+        if (not args.tokens_npy or not 0 < args.cached_tail < ids[0].shape[1]
+                or args.qsa_positions or args.qsa_replay or args.moe_chunk or args.full_head or args.top2):
+            ap.error("--cached-tail requires a single token file, a nonempty prefix and tail, and no other dump options")
+        os.makedirs(args.out, exist_ok=False)
+        cached_decode_tail(config, model, device, ids[0], args.out, args.cached_tail)
+        return
     if args.qsa_positions and any(pos < 2051 or pos >= x.shape[1] for x in ids for pos in args.qsa_positions):
         ap.error("each QSA sample must be a visible sparse query")
 
