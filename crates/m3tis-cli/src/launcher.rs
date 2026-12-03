@@ -2,8 +2,9 @@
 //! with a live speed bar under the editor.
 
 use crate::picker::{self, Choice};
+use crate::style::{self, accent, dim, err, ok, wordmark};
 use crate::{pi, registry};
-use m3tis_format::json::{parse_json, JsonVal};
+use m3tis_format::json::{JsonVal, parse_json};
 use std::error::Error;
 use std::ffi::c_int;
 use std::fs::{self, File};
@@ -14,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const STATS_EXTENSION: &str = include_str!("../assets/metis-stats.ts");
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const PI_THEME: &str = include_str!("../assets/metis-theme.json");
 const DEFAULT_PORT: u16 = 8080;
 
 unsafe extern "C" {
@@ -22,35 +23,17 @@ unsafe extern "C" {
 }
 const SIGTERM: c_int = 15;
 
-pub fn accent(text: &str) -> String {
-    format!("\x1b[38;2;137;180;250m{text}\x1b[39m")
-}
-pub fn dim(text: &str) -> String {
-    format!("\x1b[2m{text}\x1b[22m")
-}
-fn green(text: &str) -> String {
-    format!("\x1b[38;2;166;227;161m{text}\x1b[39m")
-}
-fn red(text: &str) -> String {
-    format!("\x1b[38;2;243;139;168m{text}\x1b[39m")
-}
-
-/// "M3TiS" in a blue-to-violet gradient.
-pub fn wordmark() -> String {
-    let stops = [(137, 180, 250), (148, 170, 250), (160, 160, 248), (172, 150, 246), (203, 166, 247)];
-    let mut out = String::from("\x1b[1m");
-    for (ch, (r, g, b)) in "M3TiS".chars().zip(stops) {
-        out.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
-    }
-    out.push_str("\x1b[39;22m");
-    out
-}
-
 /// Plain HTTP GET against the local engine; the body of a 200 response.
 fn get(port: u16, path: &str) -> Option<String> {
-    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).ok()?;
+    let mut s =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500))
+            .ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .ok()?;
     let mut resp = String::new();
     let _ = s.read_to_string(&mut resp);
     let (head, body) = resp.split_once("\r\n\r\n")?;
@@ -63,7 +46,11 @@ fn json_field(body: &str, key: &str) -> Option<JsonVal> {
 }
 
 fn flag_value(flags: &[String], name: &str) -> Option<String> {
-    flags.iter().position(|f| f == name).and_then(|i| flags.get(i + 1)).cloned()
+    flags
+        .iter()
+        .position(|f| f == name)
+        .and_then(|i| flags.get(i + 1))
+        .cloned()
 }
 
 fn port_free(port: u16) -> bool {
@@ -76,13 +63,20 @@ fn any_free_port() -> std::io::Result<u16> {
 
 /// The last non-empty line of the log, without escape sequences, at most `width` characters.
 fn last_log_line(path: &Path, width: usize) -> String {
-    let Ok(mut f) = File::open(path) else { return String::new() };
+    let Ok(mut f) = File::open(path) else {
+        return String::new();
+    };
     let len = f.metadata().map_or(0, |m| m.len());
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(4096)));
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
-    let line = text.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("");
+    let line = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("");
     let mut clean = String::new();
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -116,7 +110,9 @@ struct Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let Some(child) = self.child.as_mut() else { return };
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
@@ -135,7 +131,10 @@ impl Drop for Engine {
 
 pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
     if !picker::interactive() {
-        return Err("metis needs an interactive terminal. Use m3tis serve MODEL [flags] for scripts.".into());
+        return Err(
+            "metis needs an interactive terminal. Use m3tis serve MODEL [flags] for scripts."
+                .into(),
+        );
     }
     let target = match picker::pick()? {
         Some(Choice::Model(id)) | Some(Choice::Path(id)) => id,
@@ -145,11 +144,20 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
 
     // Reuse an engine already serving this model on the default port; otherwise start one.
     let wanted_port = flag_value(flags, "--port").and_then(|p| p.parse().ok());
-    let running = get(wanted_port.unwrap_or(DEFAULT_PORT), "/health")
-        .filter(|h| json_field(h, "model").and_then(|m| m.as_str().map(str::to_owned)).as_deref() == Some(label.as_str()));
+    let running = get(wanted_port.unwrap_or(DEFAULT_PORT), "/health").filter(|h| {
+        json_field(h, "model")
+            .and_then(|m| m.as_str().map(str::to_owned))
+            .as_deref()
+            == Some(label.as_str())
+    });
     let (port, _engine, log) = if running.is_some() {
         let port = wanted_port.unwrap_or(DEFAULT_PORT);
-        println!("\n  {} {}  {}", wordmark(), accent(&label), dim(&format!("already running on :{port}, reusing it")));
+        println!(
+            "\n  {} {}  {}",
+            wordmark(),
+            accent(&label),
+            dim(&format!("already running on :{port}, reusing it"))
+        );
         (port, Engine { child: None }, None)
     } else {
         let port = match wanted_port {
@@ -178,8 +186,12 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
     };
 
     let health = get(port, "/health").unwrap_or_default();
-    let served = json_field(&health, "model").and_then(|m| m.as_str().map(str::to_owned)).unwrap_or(label.clone());
-    let max_ctx = json_field(&health, "max_ctx").and_then(|v| v.as_f64()).map_or(65_536, |v| v as usize);
+    let served = json_field(&health, "model")
+        .and_then(|m| m.as_str().map(str::to_owned))
+        .unwrap_or(label.clone());
+    let max_ctx = json_field(&health, "max_ctx")
+        .and_then(|v| v.as_f64())
+        .map_or(65_536, |v| v as usize);
     let cat = registry::lookup_catalog(&served);
     let base_url = format!("http://127.0.0.1:{port}/v1");
     pi::write_pi_models_json(&pi::PiSetupOpts {
@@ -189,12 +201,24 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
         context_window: max_ctx,
         max_tokens: cat.map_or(16_384, |c| c.max_output_tokens),
     })?;
-    let ext = extension_path()?;
+    let ext = write_asset("metis-stats.ts", STATS_EXTENSION)?;
+    let theme = write_asset("metis.json", PI_THEME)?;
 
     let status = Command::new("pi")
-        .args(["--provider", "m3tis", "--model", &served, "-e"])
+        .args([
+            "--provider",
+            "m3tis",
+            "--model",
+            &served,
+            "--use-theme",
+            "metis",
+            "-e",
+        ])
         .arg(&ext)
+        .arg("--theme")
+        .arg(&theme)
         .env("M3TIS_URL", format!("http://127.0.0.1:{port}"))
+        .env("M3TIS_MODEL", &served)
         .status();
 
     print_summary(port, &label, running.is_some());
@@ -215,45 +239,80 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 /// Draws the loading screen until `/health` answers, or fails with the log tail if the engine exits.
-fn wait_ready(engine: &mut Engine, label: &str, port: u16, log: &Path) -> Result<(), Box<dyn Error>> {
+fn wait_ready(
+    engine: &mut Engine,
+    label: &str,
+    port: u16,
+    log: &Path,
+) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
-    let width = terminal_width().saturating_sub(6).max(20);
-    println!("\n  {} {}  {}", wordmark(), accent(label), dim(&format!("127.0.0.1:{port}")));
+    let width = terminal_width().saturating_sub(16).max(20);
+    println!(
+        "\n  {} {}  {}",
+        wordmark(),
+        accent(label),
+        dim(&format!("127.0.0.1:{port}"))
+    );
     println!();
     println!();
     let mut i = 0;
     loop {
-        if let Some(status) = engine.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+        if let Some(status) = engine
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+        {
             print!("\x1b[2A\r\x1b[J");
-            println!("  {} engine exited ({status}) after {:.1}s\n", red("✗"), start.elapsed().as_secs_f64());
+            println!(
+                "  {} engine exited ({status}) after {:.1}s\n",
+                err("✗"),
+                start.elapsed().as_secs_f64()
+            );
             println!("{}", dim(&log_tail(log, 15)));
             engine.child = None;
             return Err(format!("the engine failed to start; full log: {}", log.display()).into());
         }
         if get(port, "/health").is_some() {
             print!("\x1b[2A\r\x1b[J");
-            println!("  {} ready in {:.1}s  {}", green("✓"), start.elapsed().as_secs_f64(), dim("opening Pi…"));
+            println!(
+                "  {} ready in {:.1}s  {}",
+                ok("✓"),
+                start.elapsed().as_secs_f64(),
+                dim("opening Pi…")
+            );
             return Ok(());
         }
-        let spin = accent(SPINNER[i % SPINNER.len()]);
+        let comet = style::infinity_frame(i, 8, 2);
         let line = last_log_line(log, width);
         print!(
-            "\x1b[2A\r\x1b[2K  {spin} loading {}\n\x1b[2K    {}\n",
+            "\x1b[2A\r\x1b[2K  {}   loading {}\n\x1b[2K  {}   {}\n",
+            comet[0],
             dim(&format!("{:.1}s", start.elapsed().as_secs_f64())),
+            comet[1],
             dim(&line)
         );
         let _ = std::io::stdout().flush();
         i += 1;
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(60));
     }
 }
 
 fn print_summary(port: u16, label: &str, reused: bool) {
     let stats = get(port, "/stats").unwrap_or_default();
     let totals = json_field(&stats, "totals");
-    let num = |k: &str| totals.as_ref().and_then(|t| t.get(k)).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let num = |k: &str| {
+        totals
+            .as_ref()
+            .and_then(|t| t.get(k))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+    };
     let (replies, tokens, secs) = (num("requests"), num("gen_tokens"), num("decode_secs"));
-    let avg = if secs > 0.0 { format!(" · avg {:.1} tok/s", tokens / secs) } else { String::new() };
+    let avg = if secs > 0.0 {
+        format!(" · avg {:.1} tok/s", tokens / secs)
+    } else {
+        String::new()
+    };
     let tail = if reused { "engine left running" } else { "" };
     println!(
         "\n  {} {}  {} replies · {} tokens{avg}  {}",
@@ -265,13 +324,13 @@ fn print_summary(port: u16, label: &str, reused: bool) {
     );
 }
 
-/// Writes the Pi stats extension next to the logs and returns its path.
-fn extension_path() -> std::io::Result<PathBuf> {
+/// Writes a Pi asset (the stats extension or the theme) to ~/.cache/m3tis/pi and returns its path.
+fn write_asset(name: &str, content: &str) -> std::io::Result<PathBuf> {
     let dir = registry::home_dir().join(".cache/m3tis/pi");
     fs::create_dir_all(&dir)?;
-    let path = dir.join("metis-stats.ts");
-    if fs::read_to_string(&path).ok().as_deref() != Some(STATS_EXTENSION) {
-        fs::write(&path, STATS_EXTENSION)?;
+    let path = dir.join(name);
+    if fs::read_to_string(&path).ok().as_deref() != Some(content) {
+        fs::write(&path, content)?;
     }
     Ok(path)
 }

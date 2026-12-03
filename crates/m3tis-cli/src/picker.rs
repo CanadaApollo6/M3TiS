@@ -69,7 +69,9 @@ pub struct LocalModel {
 }
 
 fn dir_bytes(dir: &std::path::Path, depth: u32) -> u64 {
-    let Ok(items) = std::fs::read_dir(dir) else { return 0 };
+    let Ok(items) = std::fs::read_dir(dir) else {
+        return 0;
+    };
     items
         .flatten()
         .map(|item| match item.metadata() {
@@ -88,8 +90,14 @@ pub fn local_models() -> Vec<LocalModel> {
             let dir = registry::find_local_repo_dir_rev(e.hf_repo, e.hf_revision)?;
             Some(LocalModel {
                 bytes: dir_bytes(&dir, 2),
-                drafter: e.drafter_hf_repo.and_then(registry::find_local_repo_dir).is_some(),
-                lora: e.default_lora_hf_repo.and_then(registry::find_local_repo_dir).is_some(),
+                drafter: e
+                    .drafter_hf_repo
+                    .and_then(registry::find_local_repo_dir)
+                    .is_some(),
+                lora: e
+                    .default_lora_hf_repo
+                    .and_then(registry::find_local_repo_dir)
+                    .is_some(),
                 entry: e,
             })
         })
@@ -100,7 +108,11 @@ pub fn local_models() -> Vec<LocalModel> {
 pub fn terminal_size() -> (usize, usize) {
     let mut ws = Winsize::default();
     let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut Winsize) } == 0;
-    if ok && ws.rows > 0 && ws.cols > 0 { (ws.rows as usize, ws.cols as usize) } else { (24, 80) }
+    if ok && ws.rows > 0 && ws.cols > 0 {
+        (ws.rows as usize, ws.cols as usize)
+    } else {
+        (24, 80)
+    }
 }
 
 /// Cuts a string with escape sequences to `width` visible characters.
@@ -137,8 +149,9 @@ impl RawMode {
         let mut raw = saved;
         raw.lflag &= !(ICANON | ECHO | ISIG | IEXTEN);
         raw.iflag &= !(IXON | ICRNL);
-        raw.cc[VMIN] = 1;
-        raw.cc[VTIME] = 0;
+        // Wake every 100 ms without input so the header can animate.
+        raw.cc[VMIN] = 0;
+        raw.cc[VTIME] = 1;
         if unsafe { tcsetattr(0, TCSANOW, &raw) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -164,14 +177,19 @@ enum Key {
     Quit,
     Backspace,
     Char(char),
+    /// No input within 100 ms.
+    Tick,
     Other,
 }
 
 fn read_key() -> Key {
     let mut buf = [0u8; 16];
     let n = unsafe { read(0, buf.as_mut_ptr().cast(), buf.len()) };
-    if n <= 0 {
-        return Key::Quit; // EOF or a closed terminal
+    if n == 0 {
+        return Key::Tick;
+    }
+    if n < 0 {
+        return Key::Quit; // a closed terminal
     }
     match &buf[..n as usize] {
         [0x1b, b'[', b'A'] | [0x1b, b'O', b'A'] => Key::Up,
@@ -191,41 +209,43 @@ fn read_key() -> Key {
 
 /// Draws the picker until the user chooses. Quit, Ctrl-C and EOF return `None`.
 pub fn pick() -> std::io::Result<Option<Choice>> {
-    use crate::launcher::{accent, dim, wordmark};
+    use crate::style::{self, accent, bg, bold, dim, fg};
     let models = local_models();
     let missing = registry::CATALOG.len() - models.len();
-    let id_w = models.iter().map(|m| m.entry.id.len()).max().unwrap_or(0).max(12);
-    let name_w = models.iter().map(|m| m.entry.display_name.chars().count()).max().unwrap_or(0);
+    let id_w = models
+        .iter()
+        .map(|m| m.entry.id.len())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+    let name_w = models
+        .iter()
+        .map(|m| m.entry.display_name.chars().count())
+        .max()
+        .unwrap_or(0);
 
     let _raw = RawMode::enter()?;
     let mut out = std::io::stdout();
     let total = models.len() + 1; // the last row is "Enter checkpoint path"
     let mut sel = 0usize;
     let mut top = 0usize;
+    let mut frame = 0usize;
     loop {
+        frame += 1;
         let (rows, cols) = terminal_size();
-        let visible = rows.saturating_sub(8).max(1);
+        let subtitle = format!("{} models on disk", models.len());
+        let mut lines = style::banner(frame, cols, rows, &subtitle);
+        let visible = rows.saturating_sub(lines.len() + 4).max(1);
         if sel < top {
             top = sel;
         } else if sel >= top + visible {
             top = sel + 1 - visible;
         }
-        let mut lines: Vec<String> = vec![
-            String::new(),
-            format!("  {}  {}", wordmark(), dim("local inference · RTX 3090")),
-            String::new(),
-            format!("  {}", if models.is_empty() { "No downloaded models" } else { "Pick a model" }),
-            String::new(),
-        ];
+        let bar_w = cols.saturating_sub(4);
         for i in top..(top + visible).min(total) {
             let here = i == sel;
-            let marker = if here { accent("❯") } else { " ".to_owned() };
             let line = match models.get(i) {
                 Some(m) => {
-                    let id = format!("{:<id_w$}", m.entry.id);
-                    let id = if here { format!("\x1b[1m{}\x1b[22m", accent(&id)) } else { id };
-                    let name = format!("{:<name_w$}", m.entry.display_name);
-                    let gb = format!("{:>6.1} GB", m.bytes as f64 / 1e9);
                     let mut badges = Vec::new();
                     if m.drafter {
                         badges.push("draft");
@@ -236,24 +256,77 @@ pub fn pick() -> std::io::Result<Option<Choice>> {
                     if m.entry.supports_vision {
                         badges.push("vision");
                     }
-                    let badges = badges.iter().map(|b| dim(&format!("[{b}]"))).collect::<Vec<_>>().join(" ");
-                    format!("{marker} {id}  {}  {gb}  {badges}", dim(&name))
+                    let id = format!("{:<id_w$}", m.entry.id);
+                    let name = format!("{:<name_w$}", m.entry.display_name);
+                    let gb = format!("{:>6.1} GB", m.bytes as f64 / 1e9);
+                    if here {
+                        let badges = badges
+                            .iter()
+                            .map(|b| format!("[{b}]"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let plain = format!(" ∞ {id}  {name}  {gb}  {badges}");
+                        let pad = bar_w.saturating_sub(plain.chars().count());
+                        bg(
+                            style::BLUE,
+                            &bold(&fg(style::WHITE, &format!("{plain}{}", " ".repeat(pad)))),
+                        )
+                    } else {
+                        let badges = badges
+                            .iter()
+                            .map(|b| dim(&accent(&format!("[{b}]"))))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!(
+                            "   {}  {}  {}  {badges}",
+                            fg(style::WHITE, &id),
+                            dim(&name),
+                            fg(style::ICE, &gb)
+                        )
+                    }
                 }
                 None => {
                     let text = "Enter a checkpoint path…";
-                    format!("{marker} {}", if here { accent(text) } else { dim(text) })
+                    if here {
+                        let plain = format!(" ∞ {text}");
+                        let pad = bar_w.saturating_sub(plain.chars().count());
+                        bg(
+                            style::BLUE,
+                            &bold(&fg(style::WHITE, &format!("{plain}{}", " ".repeat(pad)))),
+                        )
+                    } else {
+                        format!("   {}", dim(text))
+                    }
                 }
             };
             lines.push(format!("  {line}"));
         }
         lines.push(String::new());
-        let more = if missing > 0 { format!("  ·  {missing} more in m3tis models") } else { String::new() };
-        lines.push(format!("  {}", dim(&format!("↑↓ move  ⏎ start  q quit{more}"))));
-        let mut screen = String::from("\x1b[H\x1b[J");
+        let more = if missing > 0 {
+            format!("  ·  {missing} more in m3tis models")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  {}  {}  {}{}",
+            accent("↑↓"),
+            dim("move"),
+            format!(
+                "{} {}  {} {}",
+                accent("⏎"),
+                dim("start"),
+                accent("q"),
+                dim("quit")
+            ),
+            dim(&more)
+        ));
+        // Overwrite in place and clear only what is left over, so redraws do not flicker.
+        let mut screen = String::from("\x1b[H");
         for l in &lines {
             screen.push_str(&clip(l, cols));
-            screen.push_str("\r\n");
+            screen.push_str("\x1b[K\r\n");
         }
+        screen.push_str("\x1b[J");
         out.write_all(screen.as_bytes())?;
         out.flush()?;
 
@@ -283,16 +356,21 @@ enum PathInput {
 fn read_path(out: &mut std::io::Stdout) -> std::io::Result<PathInput> {
     let mut path = String::new();
     print!("\x1b[?25h");
+    let mut dirty = true;
     loop {
-        let screen = format!(
-            "\x1b[H\x1b[J\r\n  {}  {}\r\n\r\n  Checkpoint directory\r\n\r\n  {} {path}",
-            crate::launcher::wordmark(),
-            crate::launcher::dim("⏎ start  esc back  ctrl-c quit"),
-            crate::launcher::accent("❯")
-        );
-        out.write_all(screen.as_bytes())?;
-        out.flush()?;
-        match read_key() {
+        if dirty {
+            let screen = format!(
+                "\x1b[H\x1b[J\r\n  {}  {}\r\n\r\n  Checkpoint directory\r\n\r\n  {} {path}",
+                crate::style::wordmark(),
+                crate::style::dim("⏎ start  esc back  ctrl-c quit"),
+                crate::style::accent("∞")
+            );
+            out.write_all(screen.as_bytes())?;
+            out.flush()?;
+        }
+        let key = read_key();
+        dirty = !matches!(key, Key::Tick);
+        match key {
             Key::Enter if !path.trim().is_empty() => {
                 print!("\x1b[?25l");
                 return Ok(PathInput::Done(expand_home(path.trim())));

@@ -59,6 +59,9 @@ export default function metisStats(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!ctx.hasUI) return;
+		try {
+			ctx.ui.setTitle(`∞ M3TiS · ${process.env.M3TIS_MODEL ?? "local"}`);
+		} catch {}
 		ctx.ui.setWidget(
 			"metis-stats",
 			(tui, theme) => {
@@ -81,7 +84,7 @@ export default function metisStats(pi: ExtensionAPI) {
 				return {
 					invalidate() {},
 					render(width: number): string[] {
-						const brand = c("accent", "◆ M3TiS") + " " + c("muted", stats?.model ?? "");
+						const brand = c("accent", "∞") + " " + theme.bold(c("text", "M3TiS")) + " " + c("accent", stats?.model ?? "");
 						if (offline || !stats) {
 							return [truncateToWidth(`${brand}${sep}${c("error", "engine offline")} ${c("dim", BASE)}`, width)];
 						}
@@ -111,7 +114,7 @@ export default function metisStats(pi: ExtensionAPI) {
 						}
 						if (totals.requests > 0) parts.push(c("dim", `${totals.requests} replies · ${fmtN(totals.gen_tokens)} tok`));
 						// One line when it fits; otherwise wrap whole fields onto more lines under the brand.
-						const indent = " ".repeat(Math.min(visibleWidth("◆ M3TiS "), 8));
+						const indent = " ".repeat(Math.min(visibleWidth("∞ M3TiS "), 8));
 						const lines: string[] = [];
 						let cur = brand;
 						for (const part of parts) {

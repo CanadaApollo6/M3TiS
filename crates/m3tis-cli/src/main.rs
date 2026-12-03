@@ -15,6 +15,7 @@ mod live_stats;
 mod pi;
 mod picker;
 mod registry;
+mod style;
 mod server;
 
 use m3tis_cache::scales::Exl3ScaleBank;
