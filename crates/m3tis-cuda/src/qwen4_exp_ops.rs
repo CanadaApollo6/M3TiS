@@ -64,6 +64,9 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         let mut pos = position as i32;
         let mut args = [
             (&raw mut qk).cast(),
@@ -105,6 +108,9 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         let blocks = (position + rows) / 4;
         let mut stride = blocks as i32;
         let mut pos = position as i32;
@@ -115,14 +121,16 @@ impl Qwen4ExpOps {
             (&raw mut pos).cast(),
             (&raw mut stride).cast(),
         ];
-        unsafe {
-            self.index_scores.launch(
-                (blocks.div_ceil(8) as u32, rows as u32, 1),
-                (32, 8, 1),
-                0,
-                stream,
-                &mut args,
-            )?;
+        if blocks > 0 {
+            unsafe {
+                self.index_scores.launch(
+                    (blocks.div_ceil(8) as u32, rows as u32, 1),
+                    (32, 8, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
         }
         let mut args = [
             (&raw mut scores).cast(),

@@ -569,6 +569,52 @@ impl Device {
             .transpose()?;
         Ok((mixed, post))
     }
+    fn select_blocks(
+        &self,
+        x: &DeviceBuf,
+        w: &Indexer,
+        planes: Option<&IndexPlanes>,
+        pos: usize,
+        rows: usize,
+    ) -> Result<Option<CuDevicePtr>> {
+        let Some(planes) = planes else {
+            return Ok(None);
+        };
+        let qk = self.exl(
+            x.ptr(),
+            InputDType::F32,
+            &w.projection,
+            rows,
+            InputDType::F16,
+        )?;
+        let queries = self.ctx.alloc_device(rows * 4 * 128 * 2)?;
+        self.op.index_update(
+            &self.s,
+            qk.ptr(),
+            w.query_norm.ptr(),
+            w.key_norm.ptr(),
+            queries.ptr(),
+            planes.raw.ptr(),
+            planes.pooled.ptr(),
+            pos,
+            rows,
+        )?;
+        if pos + rows <= DENSE_LIMIT {
+            return Ok(None);
+        }
+        let scores = self.ctx.alloc_device(rows * ((pos + rows) / 4) * 4)?;
+        self.op.index_select(
+            &self.s,
+            queries.ptr(),
+            planes.pooled.ptr(),
+            scores.ptr(),
+            planes.selected.ptr(),
+            pos,
+            rows,
+        )?;
+        Ok(Some(planes.selected.ptr()))
+    }
+
     fn mixer(
         &self,
         x: &DeviceBuf,
@@ -649,48 +695,21 @@ impl Device {
                     1e7,
                     1e-6,
                 )?;
-                if let Some(planes) = index {
-                    let w = &a.indexer;
-                    let qk =
-                        self.exl(x.ptr(), InputDType::F32, &w.projection, r, InputDType::F16)?;
-                    let queries = self.ctx.alloc_device(r * 4 * 128 * 2)?;
-                    self.op.index_update(
+                let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
+                if let Some(blocks) = selection {
+                    self.q.sparse_gqa(
                         &self.s,
-                        qk.ptr(),
-                        w.query_norm.ptr(),
-                        w.key_norm.ptr(),
-                        queries.ptr(),
-                        planes.raw.ptr(),
-                        planes.pooled.ptr(),
-                        pos,
+                        q.ptr(),
+                        qg.ptr(),
+                        kv.hot_k.ptr(),
+                        kv.hot_v.ptr(),
+                        out.ptr(),
+                        blocks,
                         r,
+                        pos,
+                        kv.hot_cap,
                     )?;
-                    if pos + r > DENSE_LIMIT {
-                        let scores = self.ctx.alloc_device(r * ((pos + r) / 4) * 4)?;
-                        self.op.index_select(
-                            &self.s,
-                            queries.ptr(),
-                            planes.pooled.ptr(),
-                            scores.ptr(),
-                            planes.selected.ptr(),
-                            pos,
-                            r,
-                        )?;
-                        self.q.sparse_gqa(
-                            &self.s,
-                            q.ptr(),
-                            qg.ptr(),
-                            kv.hot_k.ptr(),
-                            kv.hot_v.ptr(),
-                            out.ptr(),
-                            planes.selected.ptr(),
-                            r,
-                            pos,
-                            kv.hot_cap,
-                        )?;
-                    }
-                }
-                if pos + r <= DENSE_LIMIT {
+                } else {
                     self.q.gqa_attend_gated(
                         &self.s,
                         q.ptr(),

@@ -692,6 +692,7 @@ impl Qwen35Ops {
         mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
         rows: usize, pos: usize, cap: usize,
     ) -> Result<()> {
+        if rows == 0 { return Ok(()); }
         let (mut n, mut p, mut c) = (rows as i32, pos as i32, cap as i32);
         let mut args = [
             (&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(), (&raw mut v).cast(),

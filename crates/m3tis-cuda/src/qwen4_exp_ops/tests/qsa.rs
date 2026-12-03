@@ -155,11 +155,36 @@ fn index_pool_norm_rope_across_partial_block() {
 }
 
 #[test]
+fn index_rope_rounds_after_rotation() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen4ExpOps::load(&c).unwrap();
+    let ones = upload(&c, &s, &vec![0x3c00u16; 2 * 640]);
+    let weights = upload(&c, &s, &[0f32; 128]);
+    let queries = c.alloc_device(2 * 512 * 2).unwrap();
+    let raw = c.alloc_device(2 * 128 * 2).unwrap();
+    op.index_update(
+        &s,
+        ones.ptr(),
+        weights.ptr(),
+        weights.ptr(),
+        queries.ptr(),
+        raw.ptr(),
+        0,
+        0,
+        2,
+    )
+    .unwrap();
+    // Query one, dimension zero: fp16(cos(1) - sin(1)). Rounding sin and cos first loses two ULPs.
+    assert_eq!(read::<u16>(&s, &queries)[512], 0xb4d2);
+}
+
+#[test]
 fn scores_selection_causal_and_tied() {
     let Ok(c) = CudaContext::new(0) else { return };
     let s = c.stream().unwrap();
     let op = Qwen4ExpOps::load(&c).unwrap();
-    let pos = 6138;
+    let pos = 32_762;
     let rows = 6;
     let blocks = (pos + rows) / 4;
     let mut q: Vec<_> = (0..rows * 512).map(half_data).collect();
@@ -169,6 +194,11 @@ fn scores_selection_causal_and_tied() {
     let kd = upload(&c, &s, &k);
     let scores = c.alloc_device(rows * blocks * 4).unwrap();
     let ids = c.alloc_device(rows * 512 * 4).unwrap();
+    op.index_update(&s, 0, 0, 0, 0, 0, 0, 0, 0).unwrap();
+    op.index_select(&s, 0, 0, 0, 0, 0, 0).unwrap();
+    op.index_select(&s, qd.ptr(), kd.ptr(), scores.ptr(), ids.ptr(), 0, 3)
+        .unwrap();
+    assert!(read::<i32>(&s, &ids)[..3 * 512].iter().all(|&id| id == -1));
     op.index_select(&s, qd.ptr(), kd.ptr(), scores.ptr(), ids.ptr(), pos, rows)
         .unwrap();
     let actual = read::<f32>(&s, &scores);

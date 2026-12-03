@@ -150,14 +150,15 @@ __device__ void index_norm_rope(float x[4], const float* weight, half* out, int 
     const float sum = warp_sum(square);
     const float inv = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / 128.f + 1e-6f);
     for (int i = 0; i < 4; ++i) {
-        half v = __float2half_rn(x[i] * inv * (1.f + weight[d + i]));
+        half v = __float2half_rn(x[i] * (1.f + weight[d + i]) * inv);
         const half partner = __shfl_xor_sync(0xffffffff, v, 8);
         if (d < 64) {
-            const float freq = powf(1e7f, -float((d + i) % 32) / 32.f);
+            const float freq = 1.f / float(pow(1e7, double((d + i) % 32) / 32.0));
+            // The reference rotates in fp32. Reduce the rounded fp32 angle before fast sin/cos.
+            const double angle = remainder(double(position * freq), 6.2831853071795864769);
             float sn, cs;
-            sincosf(position * freq, &sn, &cs);
-            const half cross = __hmul(partner, __float2half_rn(d < 32 ? -sn : sn));
-            v = __hfma(v, __float2half_rn(cs), cross);
+            sincosf(float(angle), &sn, &cs);
+            v = __float2half_rn(fmaf(float(v), cs, float(partner) * (d < 32 ? -sn : sn)));
         }
         out[d + i] = v;
     }
