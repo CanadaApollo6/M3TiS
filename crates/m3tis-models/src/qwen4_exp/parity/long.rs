@@ -1,4 +1,4 @@
-use super::{Prompt, load_model, metrics, read, route_overlap};
+use super::{Prompt, first_bit_difference, greedy, load_model, metrics, read, route_overlap};
 use crate::qwen4_exp::*;
 use std::path::PathBuf;
 
@@ -32,6 +32,49 @@ fn prefill_layers(
     }
     state.position = tokens.len();
     Ok(streams)
+}
+
+// Branch from a completed prefix without recomputing its 48 layers.
+fn fork_state(model: &Qwen4ExpModel, state: &Qwen4ExpState) -> Result<Qwen4ExpState> {
+    let mut copy = model.new_state(state.max_ctx)?;
+    let n = state.position;
+    copy.position = n;
+    copy.history = state.history;
+    let transfer = |src: &DeviceBuf, dst: &DeviceBuf, bytes| {
+        model.dev.s.dtod_async(dst.ptr(), src.ptr(), bytes)
+    };
+    transfer(&state.ple_conv, &copy.ple_conv, state.ple_conv.len())?;
+    for (src, dst) in state.mixers.iter().zip(&copy.mixers) {
+        match (src, dst) {
+            (
+                MixerState::Gdn { conv, recurrent },
+                MixerState::Gdn {
+                    conv: c,
+                    recurrent: r,
+                },
+            ) => {
+                transfer(conv, c, conv.len())?;
+                transfer(recurrent, r, recurrent.len())?;
+            }
+            (
+                MixerState::Attn {
+                    kv,
+                    index: Some(idx),
+                },
+                MixerState::Attn {
+                    kv: other,
+                    index: Some(j),
+                },
+            ) => {
+                transfer(&kv.hot_k, &other.hot_k, n * 512 * 2)?;
+                transfer(&kv.hot_v, &other.hot_v, n * 512 * 2)?;
+                transfer(&idx.raw, &j.raw, n * 128 * 2)?;
+                transfer(&idx.pooled, &j.pooled, (n / 4) * 128 * 2)?;
+            }
+            _ => panic!("expected a long-context state"),
+        }
+    }
+    Ok(copy)
 }
 
 fn reference_ids(path: &Path, shape: &[usize]) -> Result<Vec<i32>> {
@@ -143,6 +186,7 @@ fn unit4_agent_prefill() -> Result<()> {
         &tokens[..prefix],
         |d, s, l, p, ids| oracle.observe(d, s, l, p, ids),
     )?;
+    let mut decode = fork_state(&model, &state)?;
     let mut last_routes = Vec::new();
     let last = model.forward_with_routes(&mut state, &tokens[prefix..], |l, ids| {
         last_routes.push((l, ids.to_vec()))
@@ -207,6 +251,64 @@ fn unit4_agent_prefill() -> Result<()> {
     for p in n - 8..n {
         println!("prefill p{i} pos={p} winner={}", winners[p]);
     }
+    model.forward(&mut decode, &tokens[prefix..n - 8])?;
+    let mut bad_decode = Vec::new();
+    for p in n - 8..n {
+        let x = model.forward(&mut decode, &tokens[p..=p])?;
+        let scores = model.last_logits(&x, 1)?;
+        let id = greedy(&scores);
+        println!(
+            "decode p{i} pos={p} got={id} prefill={} ref={} gap={:.5}",
+            winners[p], frozen[p], gaps[p]
+        );
+        if gaps[p] > 1. && (id != winners[p] || id != frozen[p]) {
+            bad_decode.push(p);
+        }
+    }
+    assert!(
+        bad_decode.is_empty(),
+        "decode misses with gap >1: {bad_decode:?}"
+    );
     assert!(clear_matches * 1000 >= clear * 995, "reference gap >4");
+    Ok(())
+}
+
+#[test]
+#[ignore = "RTX 3090, Flash-Next checkpoint and agent/p0"]
+fn unit4_state_carry_exact() -> Result<()> {
+    let tokens = Prompt::fixture("agent", 0).tokens();
+    let (mut model, _) = load_model(48)?;
+    let mut whole = model.new_state(2072)?;
+    prefill_layers(&mut model, &mut whole, &tokens[..2016], |_, _, _, _, _| {
+        Ok(())
+    })?;
+    let mut split = fork_state(&model, &whole)?;
+    let full = super::chunk_logits(&mut model, &mut whole, &tokens[2016..2064])?;
+    let mut parts = super::chunk_logits(&mut model, &mut split, &tokens[2016..2051])?;
+    parts.extend(super::chunk_logits(
+        &mut model,
+        &mut split,
+        &tokens[2051..2064],
+    )?);
+    assert_eq!(
+        first_bit_difference(&full, &parts),
+        None,
+        "split at the dense boundary"
+    );
+    let tail = super::chunk_logits(&mut model, &mut whole, &tokens[2064..2072])?;
+    let mut singles = Vec::new();
+    for token in &tokens[2064..2072] {
+        singles.extend(super::chunk_logits(
+            &mut model,
+            &mut split,
+            std::slice::from_ref(token),
+        )?);
+    }
+    assert_eq!(
+        first_bit_difference(&tail, &singles),
+        None,
+        "sparse one-token steps"
+    );
+    println!("bit-exact logits for 48 rows split at 2051 and 8 sparse decode steps");
     Ok(())
 }
