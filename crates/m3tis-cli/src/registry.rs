@@ -116,7 +116,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         aliases: &["qwen3.8-flash-next", "flash-next"],
         display_name: "Qwen3.8-Flash-Next (125B-A6B EXL3)",
         hf_repo: "turboderp/Qwen3.8-Flash-Next-exl3",
-        hf_revision: Some("2.68bpw"),
+        hf_revision: Some("2.68bpw_h6_ng8"),
         drafter_hf_repo: None,
         default_lora_hf_repo: None,
         default_preset: "exact",
@@ -800,7 +800,7 @@ mod tests {
             Some("harness-hub/Inkling-2-Mini-pi-adapted")
         );
         let flash = lookup_catalog("qwen3.8-flash-next").unwrap();
-        assert_eq!(lookup_catalog_exact(flash.hf_repo, Some("2.68bpw")).unwrap().id, flash.id);
+        assert_eq!(lookup_catalog_exact(flash.hf_repo, Some("2.68bpw_h6_ng8")).unwrap().id, flash.id);
         assert!(lookup_catalog_exact(flash.hf_repo, Some("4.00bpw")).is_none());
         let q38 = lookup_catalog("qwen3.8-27b").unwrap();
         assert_eq!(q38.id, "qwen3.8-27b");
