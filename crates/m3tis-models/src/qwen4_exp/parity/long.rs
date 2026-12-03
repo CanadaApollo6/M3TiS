@@ -1,3 +1,4 @@
+mod attention_control;
 use super::{Prompt, first_bit_difference, greedy, load_model, metrics, read, route_overlap};
 use crate::qwen4_exp::*;
 use std::path::PathBuf;
@@ -110,6 +111,44 @@ fn prompt_index() -> Result<usize> {
     Ok(i)
 }
 
+// Apply the same single-row LM head used by generation, then reduce a chunk on device.
+fn chunk_winners(
+    model: &Qwen4ExpModel,
+    x: &DeviceBuf,
+    part_val: &DeviceBuf,
+    part_idx: &DeviceBuf,
+    argmax: &DeviceBuf,
+) -> Result<(Vec<i32>, DeviceBuf)> {
+    let d = &model.dev;
+    let mixed = d.mix(x, &model.final_site, CHUNK)?.0;
+    let logits = d.ctx.alloc_device(CHUNK * VOCAB * 4)?;
+    for row in 0..CHUNK {
+        // Use the production single-row head at every position.
+        d.dense.linear_exl3_typed(
+            &d.s,
+            &d.ds,
+            mixed.at(row * D * 4),
+            D,
+            InputDType::F32,
+            &model.head,
+            logits.at(row * VOCAB * 4),
+            VOCAB,
+            1,
+            InputDType::F32,
+        )?;
+    }
+    d.q.argmax_f32(
+        &d.s,
+        logits.ptr(),
+        part_val.ptr(),
+        part_idx.ptr(),
+        argmax.ptr(),
+        CHUNK,
+        VOCAB,
+    )?;
+    Ok((d.read::<i32>(argmax)?, logits))
+}
+
 #[test]
 #[ignore = "one 6144-token agent prompt, RTX 3090, checkpoint, pack and supplemental QSA oracle"]
 fn unit4_agent_prefill() -> Result<()> {
@@ -168,33 +207,8 @@ fn unit4_agent_prefill() -> Result<()> {
         for (layer, ids) in routes.iter().enumerate() {
             oracle.observe(d, &state, layer, start, ids)?;
         }
-        let mixed = d.mix(&x, &model.final_site, CHUNK)?.0;
-        let logits = d.ctx.alloc_device(CHUNK * VOCAB * 4)?;
-        for row in 0..CHUNK {
-            // Use the production single-row head at every position.
-            d.dense.linear_exl3_typed(
-                &d.s,
-                &d.ds,
-                mixed.at(row * D * 4),
-                D,
-                InputDType::F32,
-                &model.head,
-                logits.at(row * VOCAB * 4),
-                VOCAB,
-                1,
-                InputDType::F32,
-            )?;
-        }
-        d.q.argmax_f32(
-            &d.s,
-            logits.ptr(),
-            part_val.ptr(),
-            part_idx.ptr(),
-            argmax.ptr(),
-            CHUNK,
-            VOCAB,
-        )?;
-        winners.extend(d.read::<i32>(&argmax)?);
+        let (ids, logits) = chunk_winners(&model, &x, &part_val, &part_idx, &argmax)?;
+        winners.extend(ids);
         if state.position == n {
             tail = d.read::<f32>(&logits)?.split_off((CHUNK - 32) * VOCAB);
         }
@@ -213,6 +227,10 @@ fn unit4_agent_prefill() -> Result<()> {
         oracle.overlap,
         n * 480
     );
+    let clear_misses: Vec<_> = (0..n)
+        .filter(|&p| gaps[p] > 4. && winners[p] != frozen[p])
+        .collect();
+    println!("agent/p{i} clear misses (zero-based positions) {clear_misses:?}");
     for (l, counts) in oracle.sampled.iter().enumerate() {
         println!("agent/p{i} layer={} blocks={counts:?}/512", 4 * l + 3);
     }
@@ -341,6 +359,10 @@ fn unit4_isolated_attention() -> Result<()> {
                     .count();
                 println!(
                     "isolated layer={layer} pos={pos} blocks={overlap}/512 rel={rel:.8} cos={cos:.8}"
+                );
+                assert!(
+                    overlap >= 510,
+                    "isolated layer {layer} position {pos} selected {overlap}/512"
                 );
                 assert!(
                     cos > 0.99 && rel < 0.1,
