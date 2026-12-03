@@ -84,6 +84,11 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
         None => None,
     };
 
+    if std::iter::once(&hot_cat).chain(cold_cat.iter()).any(|cat|
+        cat.entries.iter().any(|entry| entry.components.iter().any(|c| c.k2 % 2 != 0))) {
+        return Err("pack-v2 requires whole-bit widths; use m3tis_pack.py for half-bit packs".into());
+    }
+
     let (ranks, is_hot) = build_zipf_plan(total, opts.zipf_path.as_deref(), opts.hot_frac)?;
     let hot_count = is_hot.iter().filter(|&&h| h).count();
     let cold_count = total - hot_count;
@@ -117,7 +122,7 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
     if let Some(cc) = &cold_cat {
         for p in 0..3 {
             cold_lens[p] = cc.entries[0].components[p].len;
-            cold_bits[p] = cc.entries[0].components[p].bits;
+            cold_bits[p] = cc.entries[0].components[p].k2 / 2;
         }
     } else {
         for p in 0..3 {
@@ -146,16 +151,16 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
         let he = &hot_cat.entries[key];
         for p in 0..3 {
             let (len, bits) = if is_hot[key] {
-                (he.components[p].len, he.components[p].bits)
+                (he.components[p].len, he.components[p].k2 / 2)
             } else if let Some(cc) = &cold_cat {
                 let c = cc.entries[key].components[p];
                 let inferred_bits = if cc.version == m3tis_format::PackVersion::V1Uniform
                     && he.components[p].len > 0
-                    && (c.len * he.components[p].bits as usize) % he.components[p].len == 0
+                    && (c.len * (he.components[p].k2 / 2) as usize) % he.components[p].len == 0
                 {
-                    ((c.len * he.components[p].bits as usize) / he.components[p].len) as u8
+                    ((c.len * (he.components[p].k2 / 2) as usize) / he.components[p].len) as u8
                 } else {
-                    c.bits
+                    c.k2 / 2
                 };
                 (c.len, inferred_bits)
             } else {
@@ -393,11 +398,11 @@ mod tests {
         assert_eq!(cat.entries[5].zipf_rank, 0);
         assert_eq!(cat.entries[2].zipf_rank, 1);
         assert_eq!(cat.entries[5].components[0].len, 3072);
-        assert_eq!(cat.entries[5].components[0].bits, 3);
+        assert_eq!(cat.entries[5].components[0].k2, 6);
         assert_eq!(cat.entries[2].components[0].len, 3072);
-        assert_eq!(cat.entries[2].components[0].bits, 3);
+        assert_eq!(cat.entries[2].components[0].k2, 6);
         assert_eq!(cat.entries[0].components[0].len, 2048);
-        assert_eq!(cat.entries[0].components[0].bits, 2);
+        assert_eq!(cat.entries[0].components[0].k2, 4);
 
         let _ = std::fs::remove_file(&hot_p);
         let _ = std::fs::remove_file(&cold_p);

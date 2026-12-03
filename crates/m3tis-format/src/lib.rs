@@ -1,4 +1,4 @@
-//! `.m3tis` 4K-aligned contiguous expert container format (v1 `M3TISPK1` & v2 `M3TISPK2`).
+//! `.m3tis` 4K-aligned contiguous expert container format (v1 through v3).
 //!
 //! Design invariants:
 //! - Every component offset and aligned stride is a multiple of `SECTOR_BYTES` (4096) so Linux
@@ -6,6 +6,7 @@
 //! - v1 (`M3TISPK1`) stores uniform-bitwidth 3-component EXL3 trellises (compatible with `tools/m3tis_pack.py`).
 //! - v2 (`M3TISPK2`) adds per-expert mixed bitwidth (e.g. 4b/3b hot super-experts + 2b cold NVMe tail),
 //!   an optional Zipf frequency rank table for hot-set seeding, and resident scale table offsets.
+//! - v3 (`M3TISPK3`) uses the v2 layout and stores half-bit widths in the three TOC width bytes.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -21,6 +22,7 @@ pub mod tokenizer;
 
 pub const SECTOR_BYTES: usize = 4096;
 pub const MAGIC_V1: &[u8; 8] = b"M3TISPK1";
+pub const MAGIC_V3: &[u8; 8] = b"M3TISPK3";
 pub const MAGIC_V2: &[u8; 8] = b"M3TISPK2";
 
 #[inline]
@@ -37,6 +39,7 @@ pub const fn is_4k_aligned(n: u64) -> bool {
 pub enum PackVersion {
     V1Uniform,
     V2MixedZipf,
+    V3HalfBit,
 }
 
 /// Physical location of one 4K-aligned component (e.g. gate, up, or down trellis) in a `.m3tis` file.
@@ -48,8 +51,8 @@ pub struct ComponentSpan {
     pub len: usize,
     /// 4K-aligned read length in bytes (always multiple of 4096).
     pub aligned_len: usize,
-    /// Quantization bitwidth (e.g. 2, 3, 4, 6, 8) for EXL3 trellis decoding (`k2 = 2 * bits`).
-    pub bits: u8,
+    /// EXL3 half-bit width (5 = 2.5 bpw, 6 = 3 bpw).
+    pub k2: u8,
 }
 
 /// Complete disk layout for one routed expert (`[gate, up, down]` trellises).
@@ -118,11 +121,13 @@ impl PackCatalog {
         if &hdr[0..8] == MAGIC_V1 {
             Self::parse_v1(&hdr, file_bytes)
         } else if &hdr[0..8] == MAGIC_V2 {
-            Self::parse_v2(&mut f, &hdr, file_bytes)
+            Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V2MixedZipf)
+        } else if &hdr[0..8] == MAGIC_V3 {
+            Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V3HalfBit)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unrecognized .m3tis magic (expected M3TISPK1 or M3TISPK2)",
+                "unrecognized .m3tis magic (expected M3TISPK1, M3TISPK2 or M3TISPK3)",
             ))
         }
     }
@@ -177,19 +182,19 @@ impl PackCatalog {
                             offset: base,
                             len: l0,
                             aligned_len: s0,
-                            bits: 3,
+                            k2: 6,
                         },
                         ComponentSpan {
                             offset: base + s0 as u64,
                             len: l1,
                             aligned_len: s1,
-                            bits: 3,
+                            k2: 6,
                         },
                         ComponentSpan {
                             offset: base + (s0 + s1) as u64,
                             len: l2,
                             aligned_len: s2,
-                            bits: 3,
+                            k2: 6,
                         },
                     ],
                 });
@@ -213,7 +218,7 @@ impl PackCatalog {
     ///   - `[32..56]` max_strides `[u64; 3]` (each 4K-aligned)
     /// - TOC: `total` fixed 64-byte records (`offset[3]: u64`, `len[3]: u32`, `aligned[3]: u32`,
     ///   `zipf_rank: u32`, `bits: [u8; 3]`, `pad: [u8; 9]`).
-    fn parse_v2(f: &mut File, hdr: &[u8; SECTOR_BYTES], file_bytes: u64) -> io::Result<Self> {
+    fn parse_indexed(f: &mut File, hdr: &[u8; SECTOR_BYTES], file_bytes: u64, version: PackVersion) -> io::Result<Self> {
         let layers = read_u32_le(hdr, 8) as usize;
         let experts_per_layer = read_u32_le(hdr, 12) as usize;
         let toc_offset = read_u64_le(hdr, 16);
@@ -240,14 +245,15 @@ impl PackCatalog {
                 offset: 0,
                 len: 0,
                 aligned_len: 0,
-                bits: 0,
+                k2: 0,
             }; 3];
             for p in 0..3 {
                 let offset = read_u64_le(rec, p * 8);
                 let len = read_u32_le(rec, 24 + p * 4) as usize;
                 let aligned_len = read_u32_le(rec, 36 + p * 4) as usize;
-                let bits = rec[52 + p];
-                if !is_4k_aligned(offset)
+                let width = rec[52 + p];
+                let k2 = if version == PackVersion::V3HalfBit { width } else { width.saturating_mul(2) };
+                if !(2..=16).contains(&k2) || !is_4k_aligned(offset)
                     || !is_4k_aligned(aligned_len as u64)
                     || len == 0
                     || len > aligned_len
@@ -263,7 +269,7 @@ impl PackCatalog {
                     offset,
                     len,
                     aligned_len,
-                    bits,
+                    k2,
                 };
             }
             let zipf_rank = read_u32_le(rec, 48);
@@ -276,7 +282,7 @@ impl PackCatalog {
             });
         }
         Ok(Self {
-            version: PackVersion::V2MixedZipf,
+            version,
             layers,
             experts_per_layer,
             max_strides,
@@ -378,12 +384,23 @@ mod tests {
         let cat = PackCatalog::write_v2(&tmp, 1, 2, &payloads).expect("write v2");
         assert_eq!(cat.version, PackVersion::V2MixedZipf);
         assert_eq!(cat.max_strides, [8192, 8192, 8192]);
-        assert_eq!(cat.entries[0].components[0].bits, 4);
+        assert_eq!(cat.entries[0].components[0].k2, 8);
         assert_eq!(cat.entries[0].total_disk_bytes(), 24576);
-        assert_eq!(cat.entries[1].components[0].bits, 2);
+        assert_eq!(cat.entries[1].components[0].k2, 4);
         assert_eq!(cat.entries[1].total_disk_bytes(), 12288);
         assert!(cat.entries[0].is_contiguous());
         assert!(cat.entries[1].is_contiguous());
+        let mut f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        f.write_all(MAGIC_V3).unwrap();
+        f.seek(SeekFrom::Start(4096 + 52)).unwrap();
+        f.write_all(&[8; 3]).unwrap();
+        f.seek(SeekFrom::Start(4096 + 64 + 52)).unwrap();
+        f.write_all(&[5; 3]).unwrap();
+        let half = PackCatalog::open(&tmp).unwrap();
+        assert_eq!(half.version, PackVersion::V3HalfBit);
+        assert_eq!(half.entries[0].components, cat.entries[0].components);
+        assert_eq!(half.entries[1].components.map(|c| c.k2), [5; 3]);
+        assert_eq!(half.entries[1].total_disk_bytes(), 12288);
         let _ = std::fs::remove_file(&tmp);
     }
 }

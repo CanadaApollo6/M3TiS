@@ -9,6 +9,7 @@ pub mod inkling2;
 pub mod inkling2_dspark;
 pub mod prefix_disk;
 pub mod qwen35_moe;
+pub mod qwen4_exp;
 pub mod vision;
 pub mod weight_cache;
 

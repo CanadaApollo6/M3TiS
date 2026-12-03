@@ -573,7 +573,7 @@ impl DenseWeight {
 }
 
 /// Host-RAM embedding table supporting BF16, grouped INT4 (`vllm-quantpack`), and per-row INT8.
-enum EmbedTable {
+pub(crate) enum EmbedTable {
     Bf16 {
         data: Vec<u16>,
         hidden: usize,
@@ -596,7 +596,7 @@ enum EmbedTable {
 }
 
 impl EmbedTable {
-    fn load(st: &SafetensorsIndex, prefix: &str, vocab: usize, hidden: usize) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn load(st: &SafetensorsIndex, prefix: &str, vocab: usize, hidden: usize) -> Result<Self, Box<dyn Error>> {
         let w_name = format!("{prefix}embed_tokens.weight");
         if let Ok(loc) = st.get(&w_name) {
             if loc.dtype == "BF16" && loc.nbytes % 2 == 0 && cfg!(target_endian = "little") {
@@ -644,7 +644,7 @@ impl EmbedTable {
         }
     }
 
-    fn gather_f32(&self, tokens: &[i32], dst: &mut [f32]) {
+    pub(crate) fn gather_f32(&self, tokens: &[i32], dst: &mut [f32]) {
         match self {
             EmbedTable::Bf16 { data, hidden, vocab } => {
                 let h = *hidden;
@@ -869,7 +869,7 @@ fn upload_stacked_bf16_tensors(
     Ok(uploader.upload_bytes(ctx, stream, bytes)?)
 }
 
-fn upload_f32_tensor(
+pub(crate) fn upload_f32_tensor(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
     st: &SafetensorsIndex,
@@ -930,7 +930,7 @@ fn validate_exl3_dense_headers(
         .into());
     }
     let k2 = i32::try_from(tr_loc.shape[2] / 8)?;
-    if !matches!(k2, 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16) {
+    if !(2..=16).contains(&k2) {
         return Err(format!("EXL3 unsupported k2={k2} for {base_name}").into());
     }
     let exp_tr = tr_loc.shape[0]
@@ -966,7 +966,15 @@ fn validate_exl3_dense_headers(
     Ok((n_dim, k_dim, k2, cb))
 }
 
-fn upload_direct_exl3_weight(
+// The storage format admits half-bit widths before every kernel build can run them.
+fn check_dense_kernel_width(k2: i32, name: &str) -> Result<(), Box<dyn Error>> {
+    if k2 % 2 != 0 {
+        return Err(format!("{name} needs half-bit EXL3 (k2={k2})").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn upload_direct_exl3_weight(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
     st: &SafetensorsIndex,
@@ -976,6 +984,7 @@ fn upload_direct_exl3_weight(
     expect_k: usize,
 ) -> Result<Exl3Weight, Box<dyn Error>> {
     let (n_dim, k_dim, k2, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
+    check_dense_kernel_width(k2, base_name)?;
     let tr_name = format!("{base_name}.trellis");
     let suh_name = format!("{base_name}.suh");
     let svh_name = format!("{base_name}.svh");
@@ -1358,6 +1367,7 @@ fn load_dense_weight(
         let suh_name = format!("{base_name}.suh");
         let svh_name = format!("{base_name}.svh");
         let (n_dim, k_dim, k2_i32, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
+        check_dense_kernel_width(k2_i32, base_name)?;
         let k2 = k2_i32 as usize;
 
         // Fast direct cp.async EXL3 dense path: zero EXL3 dequant, zero Q4 repack, native trellis fidelity!
@@ -2378,8 +2388,34 @@ struct Qwen35Prof {
 
 pub struct MoeRuntime {
     pub pool: TieredExpertPool,
-    scales: Exl3ScaleBank,
-    exl3_ptr_tables: [DeviceBuf; 3],
+    pub(crate) scales: Exl3ScaleBank,
+    pub(crate) exl3_ptr_tables: [DeviceBuf; 3],
+}
+
+impl MoeRuntime {
+    pub(crate) fn view(&self, dims: usize, inter: usize, codebook: Codebook) -> Exl3ExpertsView {
+        Exl3ExpertsView {
+            gt_ptrs: self.exl3_ptr_tables[0].ptr(),
+            ut_ptrs: self.exl3_ptr_tables[1].ptr(),
+            dt_ptrs: self.exl3_ptr_tables[2].ptr(),
+            k2_g: self.pool.vram_k2_ptr(0),
+            k2_u: self.pool.vram_k2_ptr(1),
+            k2_d: self.pool.vram_k2_ptr(2),
+            suh_g: self.scales.vram_ptr(0),
+            suh_u: self.scales.vram_ptr(1),
+            svh_g: self.scales.vram_ptr(2),
+            svh_u: self.scales.vram_ptr(3),
+            suh_d: self.scales.vram_ptr(4),
+            svh_d: self.scales.vram_ptr(5),
+            experts: self.pool.vram_slots(),
+            dims,
+            inter,
+            swiglu_limit: 0.0,
+            act_mode: 1,
+            codebook,
+        }
+    }
+
 }
 
 pub struct Qwen35MoeModel {
@@ -3370,26 +3406,7 @@ impl Qwen35MoeModel {
     }
 
     fn vram_view_for(mr: &MoeRuntime, cfg: &Qwen35MoeConfig) -> Exl3ExpertsView {
-        Exl3ExpertsView {
-            gt_ptrs: mr.exl3_ptr_tables[0].ptr(),
-            ut_ptrs: mr.exl3_ptr_tables[1].ptr(),
-            dt_ptrs: mr.exl3_ptr_tables[2].ptr(),
-            k2_g: mr.pool.vram_k2_ptr(0),
-            k2_u: mr.pool.vram_k2_ptr(1),
-            k2_d: mr.pool.vram_k2_ptr(2),
-            suh_g: mr.scales.vram_ptr(0),
-            suh_u: mr.scales.vram_ptr(1),
-            svh_g: mr.scales.vram_ptr(2),
-            svh_u: mr.scales.vram_ptr(3),
-            suh_d: mr.scales.vram_ptr(4),
-            svh_d: mr.scales.vram_ptr(5),
-            experts: mr.pool.vram_slots(),
-            dims: cfg.hidden_size,
-            inter: cfg.moe_intermediate_size,
-            swiglu_limit: 0.0,
-            act_mode: 1,
-            codebook: cfg.codebook,
-        }
+        mr.view(cfg.hidden_size, cfg.moe_intermediate_size, cfg.codebook)
     }
 
     fn stage_view_for(mr: &MoeRuntime, cfg: &Qwen35MoeConfig) -> Exl3ExpertsView {
@@ -8209,7 +8226,7 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
+pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
     if temperature <= 1e-5 {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -8820,6 +8837,10 @@ mod tests {
         let st_ok = mk_st("ok", 8, 8, 64, 8 * 8 * 16 * 8, 128 * 2, 128 * 2);
         let (n, k, k2, cb) = validate_exl3_dense_headers(&st_ok, "w", 128, 128).unwrap();
         assert_eq!((n, k, k2, cb), (128, 128, 8, Codebook::Mcg));
+
+        let half = mk_st("half", 8, 8, 40, 8 * 8 * 16 * 5, 256, 256);
+        let (_, _, half_k2, _) = validate_exl3_dense_headers(&half, "w", 128, 128).unwrap();
+        assert_eq!(half_k2, 5);
 
         // Unaligned 144x128 matching expect_n/expect_k must return Err, never panic in expected_trellis_bytes.
         let st_unaligned = mk_st("unaligned", 8, 9, 64, 8 * 9 * 16 * 8, 128 * 2, 144 * 2);

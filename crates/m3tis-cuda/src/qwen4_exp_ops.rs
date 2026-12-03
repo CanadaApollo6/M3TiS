@@ -1,0 +1,254 @@
+use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
+use std::sync::Arc;
+
+/// Epilogue for half-weight, fp32-accumulated projections.
+#[repr(i32)]
+#[derive(Clone, Copy)]
+pub enum Projection {
+    Plain,
+    HcDown,
+    HcInject,
+    /// PLE key/value projections take fp16 inputs and round their fp32 sum to fp16.
+    Ple,
+}
+
+pub struct Qwen4ExpOps {
+    _module: CudaModule,
+    expand: CudaFunction,
+    norm: CudaFunction,
+    linear: CudaFunction,
+    mix: CudaFunction,
+    apply: CudaFunction,
+    ple_gate: CudaFunction,
+    ple_conv: CudaFunction,
+    ngram: CudaFunction,
+}
+
+impl Qwen4ExpOps {
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let m = ctx.load_module(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen4_exp_ops.cubin"
+        )))?;
+        Ok(Self {
+            expand: m.function("q4_expand")?,
+            norm: m.function("q4_norm")?,
+            linear: m.function("q4_linear")?,
+            mix: m.function("q4_mix")?,
+            apply: m.function("q4_apply")?,
+            ple_gate: m.function("q4_ple_gate")?,
+            ple_conv: m.function("q4_ple_conv")?,
+            ngram: m.function("q4_ngram")?,
+            _module: m,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn expand(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut streams: CuDevicePtr,
+        dim: usize,
+        count: usize,
+    ) -> Result<()> {
+        let grid = (count.div_ceil(256) as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut dim = dim as i32;
+        let mut count = count as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(x).cast(),
+            std::ptr::addr_of_mut!(streams).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+            std::ptr::addr_of_mut!(count).cast(),
+        ];
+        unsafe { self.expand.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut y: CuDevicePtr,
+        dim: usize,
+        groups: usize,
+    ) -> Result<()> {
+        let grid = (groups as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut dim = dim as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(x).cast(),
+            std::ptr::addr_of_mut!(w).cast(),
+            std::ptr::addr_of_mut!(y).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+        ];
+        unsafe { self.norm.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut y: CuDevicePtr,
+        inputs: usize,
+        outputs: usize,
+        rows: usize,
+        mode: Projection,
+    ) -> Result<()> {
+        let grid = (outputs.div_ceil(8) as u32, rows as u32, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut inputs = inputs as i32;
+        let mut outputs = outputs as i32;
+        let mut mode = mode as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(x).cast(),
+            std::ptr::addr_of_mut!(w).cast(),
+            std::ptr::addr_of_mut!(y).cast(),
+            std::ptr::addr_of_mut!(inputs).cast(),
+            std::ptr::addr_of_mut!(outputs).cast(),
+            std::ptr::addr_of_mut!(mode).cast(),
+        ];
+        unsafe { self.linear.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix(
+        &self,
+        stream: &Stream,
+        mut norm: CuDevicePtr,
+        mut logits: CuDevicePtr,
+        mut mixed: CuDevicePtr,
+        dim: usize,
+        count: usize,
+    ) -> Result<()> {
+        let grid = (count.div_ceil(256) as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut dim = dim as i32;
+        let mut count = count as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(norm).cast(),
+            std::ptr::addr_of_mut!(logits).cast(),
+            std::ptr::addr_of_mut!(mixed).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+            std::ptr::addr_of_mut!(count).cast(),
+        ];
+        unsafe { self.mix.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(
+        &self,
+        stream: &Stream,
+        mut streams: CuDevicePtr,
+        mut post: CuDevicePtr,
+        mut sub: CuDevicePtr,
+        dim: usize,
+        count: usize,
+    ) -> Result<()> {
+        let grid = (count.div_ceil(256) as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut dim = dim as i32;
+        let mut count = count as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(streams).cast(),
+            std::ptr::addr_of_mut!(post).cast(),
+            std::ptr::addr_of_mut!(sub).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+            std::ptr::addr_of_mut!(count).cast(),
+        ];
+        unsafe { self.apply.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut k: CuDevicePtr,
+        mut value: CuDevicePtr,
+        mut gated: CuDevicePtr,
+        dim: usize,
+        groups: usize,
+    ) -> Result<()> {
+        let grid = (groups as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut dim = dim as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(q).cast(),
+            std::ptr::addr_of_mut!(k).cast(),
+            std::ptr::addr_of_mut!(value).cast(),
+            std::ptr::addr_of_mut!(gated).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+        ];
+        unsafe {
+            self.ple_gate
+                .launch(grid, (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv(
+        &self,
+        stream: &Stream,
+        mut streams: CuDevicePtr,
+        mut gated: CuDevicePtr,
+        mut norm: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut state: CuDevicePtr,
+        channels: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let grid = (channels.div_ceil(256) as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut channels = channels as i32;
+        let mut rows = rows as i32;
+        let mut args = [
+            std::ptr::addr_of_mut!(streams).cast(),
+            std::ptr::addr_of_mut!(gated).cast(),
+            std::ptr::addr_of_mut!(norm).cast(),
+            std::ptr::addr_of_mut!(w).cast(),
+            std::ptr::addr_of_mut!(state).cast(),
+            std::ptr::addr_of_mut!(channels).cast(),
+            std::ptr::addr_of_mut!(rows).cast(),
+        ];
+        unsafe {
+            self.ple_conv
+                .launch(grid, (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ngram(
+        &self,
+        stream: &Stream,
+        mut packed: CuDevicePtr,
+        mut bias: CuDevicePtr,
+        mut emb: CuDevicePtr,
+        head_rows: usize,
+    ) -> Result<()> {
+        let grid = (head_rows as u32, 1, 1);
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+
+        let mut args = [
+            std::ptr::addr_of_mut!(packed).cast(),
+            std::ptr::addr_of_mut!(bias).cast(),
+            std::ptr::addr_of_mut!(emb).cast(),
+        ];
+        unsafe { self.ngram.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+}
+
+#[cfg(test)]
+mod tests;

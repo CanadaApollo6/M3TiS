@@ -48,9 +48,8 @@ impl ModelArch {
     pub fn default_chat_template(self) -> ChatTemplateKind {
         match self {
             ModelArch::Glm5Next => ChatTemplateKind::Glm5,
-            ModelArch::Qwen35Dense => ChatTemplateKind::ChatMlQwen38,
+            ModelArch::Qwen35Dense | ModelArch::Qwen4Exp => ChatTemplateKind::ChatMlQwen38,
             ModelArch::Qwen35Moe
-            | ModelArch::Qwen4Exp
             | ModelArch::MiMoV2 => ChatTemplateKind::ChatMl,
             ModelArch::Inkling2Loop => ChatTemplateKind::Inkling2,
         }
@@ -748,6 +747,7 @@ pub fn open_engine(
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?))
         }
+        ModelArch::Qwen4Exp => Ok(Box::new(crate::qwen4_exp::Qwen4ExpEngine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Inkling2Loop => Ok(Box::new(Inkling2LoopEngine::load(ctx, ckpt_dir, opts)?)),
         other => Err(format!(
             "detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",

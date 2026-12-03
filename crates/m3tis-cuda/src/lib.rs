@@ -20,6 +20,7 @@ pub mod inkling2_ops;
 pub mod linear;
 pub mod nvfp4_moe;
 pub mod qwen35_ops;
+pub mod qwen4_exp_ops;
 pub mod tiered_kv;
 pub mod vision;
 

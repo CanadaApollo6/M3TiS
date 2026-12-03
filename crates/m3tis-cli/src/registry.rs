@@ -112,6 +112,23 @@ pub const CATALOG: &[CatalogEntry] = &[
         max_output_tokens: 32_768,
     },
     CatalogEntry {
+        id: "qwen3.8-flash-next",
+        aliases: &["qwen3.8-flash-next", "flash-next"],
+        display_name: "Qwen3.8-Flash-Next (125B-A6B EXL3)",
+        hf_repo: "turboderp/Qwen3.8-Flash-Next-exl3",
+        hf_revision: Some("2.68bpw_h6_ng8"),
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: 2048,
+        default_prefill_batch: 64,
+        default_kv_int8: false,
+        default_ram_gib: 2.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 2048,
+    },
+    CatalogEntry {
         id: "qwen3.8-27b",
         aliases: &["qwen3.8-27b", "qwen38-27b", "qwen38", "qwen3.8", "27b"],
         display_name: "Qwen3.8-27B (Pi-Adapted Dense Hybrid + DFlash2)",
@@ -701,7 +718,7 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
                 .filter(|p| {
                     m3tis_format::PackCatalog::open(p)
                         .ok()
-                        .map(|c| c.version == m3tis_format::PackVersion::V2MixedZipf)
+                        .map(|c| c.version != m3tis_format::PackVersion::V1Uniform)
                         .unwrap_or(false)
                 })
                 .cloned()
@@ -782,6 +799,9 @@ mod tests {
             i2m.default_lora_hf_repo,
             Some("harness-hub/Inkling-2-Mini-pi-adapted")
         );
+        let flash = lookup_catalog("qwen3.8-flash-next").unwrap();
+        assert_eq!(lookup_catalog_exact(flash.hf_repo, Some("2.68bpw_h6_ng8")).unwrap().id, flash.id);
+        assert!(lookup_catalog_exact(flash.hf_repo, Some("4.00bpw")).is_none());
         let q38 = lookup_catalog("qwen3.8-27b").unwrap();
         assert_eq!(q38.id, "qwen3.8-27b");
         assert_eq!(q38.hf_repo, "turboderp/Qwen3.8-27B-exl3");
