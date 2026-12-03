@@ -28,7 +28,7 @@ pub struct Exl3ExpertsView {
     pub gt_ptrs: CuDevicePtr,
     pub ut_ptrs: CuDevicePtr,
     pub dt_ptrs: CuDevicePtr,
-    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 5=2.5b, 6=3b, 8=4b, 10=5b, ...).
+    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 5=2.5b, 6=3b, 8=4b, ...). The grouped kernels compile even widths plus 5 (`M3TIS_EACH_GROUPED_K2` in kernels/exl3_moe.cu); other widths trap.
     pub k2_g: CuDevicePtr,
     pub k2_u: CuDevicePtr,
     pub k2_d: CuDevicePtr,
@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn gpu_exl3_mcg_mixed_widths_match_cpu_reference() {
         check_mcg_mixed([4, 6, 8]);
-        check_mcg_mixed([5, 6, 15]);
+        check_mcg_mixed([5, 6, 4]);
     }
 
     fn check_mcg_mixed(k2s: [usize; 3]) {
@@ -1335,7 +1335,7 @@ mod tests {
     fn gpu_exl3_mul1_mixed_widths_match_cpu_reference() {
         check_mul1_mixed(2, [[4, 6, 8, 10]; 3]);
         for rows in [1, 2, 9] {
-            check_mul1_mixed(rows, [[5, 6, 3, 15], [6, 5, 15, 3], [3, 15, 5, 6]]);
+            check_mul1_mixed(rows, [[5, 6, 4, 16], [6, 5, 16, 4], [4, 16, 5, 6]]);
         }
     }
 
