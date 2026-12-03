@@ -104,6 +104,7 @@ pub enum DiskEngineKind {
     Glm53 = 1,
     Qwen35 = 2,
     Inkling2 = 3,
+    Qwen4Exp = 4,
 }
 
 impl DiskEngineKind {
@@ -116,6 +117,7 @@ impl DiskEngineKind {
             1 => Some(Self::Glm53),
             2 => Some(Self::Qwen35),
             3 => Some(Self::Inkling2),
+            4 => Some(Self::Qwen4Exp),
             _ => None,
         }
     }
@@ -125,6 +127,7 @@ impl DiskEngineKind {
             Self::Glm53 => "glm53",
             Self::Qwen35 => "qwen35",
             Self::Inkling2 => "inkling2",
+            Self::Qwen4Exp => "qwen4_exp",
         }
     }
 }

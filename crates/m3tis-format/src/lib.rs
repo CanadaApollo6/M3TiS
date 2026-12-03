@@ -1,4 +1,4 @@
-//! `.m3tis` 4K-aligned contiguous expert container format (v1 `M3TISPK1` & v2 `M3TISPK2`).
+//! `.m3tis` 4K-aligned contiguous expert container format (v1 through v3).
 //!
 //! Design invariants:
 //! - Every component offset and aligned stride is a multiple of `SECTOR_BYTES` (4096) so Linux
@@ -6,6 +6,8 @@
 //! - v1 (`M3TISPK1`) stores uniform-bitwidth 3-component EXL3 trellises (compatible with `tools/m3tis_pack.py`).
 //! - v2 (`M3TISPK2`) adds per-expert mixed bitwidth (e.g. 4b/3b hot super-experts + 2b cold NVMe tail),
 //!   an optional Zipf frequency rank table for hot-set seeding, and resident scale table offsets.
+
+//! - v3 (`M3TISPK3`) uses the v2 layout and stores half-bit widths in the three TOC width bytes.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};

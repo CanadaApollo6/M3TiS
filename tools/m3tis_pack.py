@@ -5,7 +5,7 @@ for zero-copy O_DIRECT io_uring DMA directly into CUDA pinned Host RAM.
 
 Supports GLM-5.3-Flash, Qwen3.5-MoE (Ornith-1.5 35B / 122B / 397B), and any
 EXL3 MoE checkpoint with either uniform bitwidths (M3TISPK1) or mixed per-layer /
-per-expert bitwidths (M3TISPK2, auto-selected when lengths differ or --v2 is passed).
+per-expert whole-bit widths (M3TISPK2). Half-bit checkpoints use M3TISPK3.
 """
 import json
 import os

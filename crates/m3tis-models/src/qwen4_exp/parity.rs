@@ -226,5 +226,46 @@ fn smoke2_trunk() -> super::Result<()> {
         assert!(rel < 0.015);
         assert_eq!(argmax(&actual), argmax(&expected));
     }
+    // Independent exllamav3 compute_ngram_ids plus buffered reads for these ids.
+    // Five rows straddle a 4 KiB boundary; EOS resets the next token's history.
+    let mut history = [248044; 2];
+    let probe = [89, 123, 248044, 89, 123, 89, 123, 789, 456];
+    let bytes = model.store.gather(&probe, &mut history)?;
+    let digest = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    assert_eq!(digest, 0x11e7bd1997243098);
+    let mut history = [248044; 2];
+    let mut split = Vec::new();
+    for part in probe.chunks(3) {
+        split.extend(model.store.gather(part, &mut history)?);
+    }
+    assert_eq!(split, bytes);
+
+    // Exercise streaming/cancellation on the four real blocks available in this build.
+    let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+    let tokens = Prompt::smoke(0).tokens();
+    let req = GenerateRequest {
+        prompt_tokens: &tokens,
+        vision_spans: &[],
+        max_tokens: 2,
+        max_drafts: 0,
+        conf_threshold: 0.,
+        temperature: 0.,
+        top_p: 1.,
+        seed: 42,
+        fwd_opts: Default::default(),
+    };
+    let mut emitted = Vec::new();
+    let result = engine.generate_stream(&req, &mut |id| {
+        emitted.push(id);
+        true
+    })?;
+    assert_eq!(result.generated_tokens, emitted);
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(result.decode_steps, 1);
+    let cancelled = engine.generate_stream(&req, &mut |_| false)?;
+    assert_eq!(cancelled.generated_tokens, emitted[..1]);
+    assert_eq!(cancelled.finish_reason, "stop");
     Ok(())
 }

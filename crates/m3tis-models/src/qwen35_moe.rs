@@ -966,6 +966,14 @@ fn validate_exl3_dense_headers(
     Ok((n_dim, k_dim, k2, cb))
 }
 
+// The storage format admits half-bit widths before every kernel build can run them.
+fn check_dense_kernel_width(k2: i32, name: &str) -> Result<(), Box<dyn Error>> {
+    if k2 % 2 != 0 {
+        return Err(format!("{name} needs half-bit EXL3 (k2={k2})").into());
+    }
+    Ok(())
+}
+
 pub(crate) fn upload_direct_exl3_weight(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
@@ -976,6 +984,7 @@ pub(crate) fn upload_direct_exl3_weight(
     expect_k: usize,
 ) -> Result<Exl3Weight, Box<dyn Error>> {
     let (n_dim, k_dim, k2, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
+    check_dense_kernel_width(k2, base_name)?;
     let tr_name = format!("{base_name}.trellis");
     let suh_name = format!("{base_name}.suh");
     let svh_name = format!("{base_name}.svh");
@@ -1358,6 +1367,7 @@ fn load_dense_weight(
         let suh_name = format!("{base_name}.suh");
         let svh_name = format!("{base_name}.svh");
         let (n_dim, k_dim, k2_i32, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
+        check_dense_kernel_width(k2_i32, base_name)?;
         let k2 = k2_i32 as usize;
 
         // Fast direct cp.async EXL3 dense path: zero EXL3 dequant, zero Q4 repack, native trellis fidelity!
@@ -8216,7 +8226,7 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
+pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
     if temperature <= 1e-5 {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -8827,6 +8837,10 @@ mod tests {
         let st_ok = mk_st("ok", 8, 8, 64, 8 * 8 * 16 * 8, 128 * 2, 128 * 2);
         let (n, k, k2, cb) = validate_exl3_dense_headers(&st_ok, "w", 128, 128).unwrap();
         assert_eq!((n, k, k2, cb), (128, 128, 8, Codebook::Mcg));
+
+        let half = mk_st("half", 8, 8, 40, 8 * 8 * 16 * 5, 256, 256);
+        let (_, _, half_k2, _) = validate_exl3_dense_headers(&half, "w", 128, 128).unwrap();
+        assert_eq!(half_k2, 5);
 
         // Unaligned 144x128 matching expect_n/expect_k must return Err, never panic in expected_trellis_bytes.
         let st_unaligned = mk_st("unaligned", 8, 9, 64, 8 * 9 * 16 * 8, 128 * 2, 144 * 2);

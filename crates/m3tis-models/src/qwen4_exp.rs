@@ -1,4 +1,7 @@
-use crate::engine::LoadOptions;
+use crate::engine::{
+    ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
+};
+use crate::glm53::{GenerateResult, LoadSummary};
 use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, upload_f32_tensor};
 use crate::weight_cache::PinnedUploader;
 use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
@@ -13,6 +16,7 @@ use m3tis_format::{
     json::{JsonVal, parse_json},
     safetensors::SafetensorsIndex,
 };
+use std::time::Instant;
 use std::{error::Error, path::Path, sync::Arc};
 
 mod ngram;
@@ -167,6 +171,7 @@ struct Loader<'a> {
     s: &'a Stream,
     st: &'a SafetensorsIndex,
     u: PinnedUploader,
+    resident: usize,
 }
 impl Loader<'_> {
     fn tensor(&mut self, name: &str, shape: &[usize], dtype: &str) -> Result<DeviceBuf> {
@@ -174,19 +179,24 @@ impl Loader<'_> {
         if loc.shape != shape || loc.dtype != dtype {
             return Err(format!("invalid {name}: {:?} {}", loc.shape, loc.dtype).into());
         }
-        Ok(self.u.upload_tensor(self.ctx, self.s, self.st, name)?)
+        let buf = self.u.upload_tensor(self.ctx, self.s, self.st, name)?;
+        self.resident += buf.len();
+        Ok(buf)
     }
     fn floats(&mut self, name: &str, size: usize) -> Result<DeviceBuf> {
         if self.st.get(name)?.shape != [size] {
             return Err(format!("wrong size for {name}").into());
         }
-        upload_f32_tensor(self.ctx, self.s, self.st, &mut self.u, name)
+        let buf = upload_f32_tensor(self.ctx, self.s, self.st, &mut self.u, name)?;
+        self.resident += buf.len();
+        Ok(buf)
     }
     fn dense(&mut self, name: &str, n: usize, k: usize) -> Result<Exl3Weight> {
         let w = upload_direct_exl3_weight(self.ctx, self.s, self.st, &mut self.u, name, n, k)?;
         if w.cb != Codebook::Mul1 {
             return Err(format!("expected mul1 for {name}").into());
         }
+        self.resident += w.vram_bytes();
         Ok(w)
     }
     fn site(&mut self, name: &str, inject: bool) -> Result<HcSite> {
@@ -284,6 +294,7 @@ pub struct Qwen4ExpModel {
     moe: MoeRuntime,
     final_site: HcSite,
     head: Exl3Weight,
+    dense_bytes: usize,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -294,6 +305,9 @@ impl Qwen4ExpModel {
         depth: usize,
     ) -> Result<Self> {
         let cfg = Qwen4ExpConfig::load(dir)?;
+        if depth == 0 || depth > cfg.num_layers {
+            return Err("invalid Flash-Next trunk depth".into());
+        }
         let st = SafetensorsIndex::open_dir(dir)?;
         let s = ctx.stream()?;
         let mut l = Loader {
@@ -301,6 +315,7 @@ impl Qwen4ExpModel {
             s: &s,
             st: &st,
             u: PinnedUploader::new(ctx)?,
+            resident: 0,
         };
         let embed_loc = st.get(&format!("{PREFIX}embed_tokens.weight"))?;
         if embed_loc.shape != [VOCAB, D] || embed_loc.dtype != "BF16" {
@@ -325,6 +340,7 @@ impl Qwen4ExpModel {
         let final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         let head = l.dense("lm_head", VOCAB, D)?;
         l.u.sync(&s)?;
+        let dense_bytes = l.resident;
         drop(l);
         let pool = TieredExpertPool::open(
             ctx,
@@ -392,6 +408,7 @@ impl Qwen4ExpModel {
             },
             final_site,
             head,
+            dense_bytes,
         })
     }
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
@@ -756,5 +773,190 @@ impl Qwen4ExpModel {
         let y = d.bf16(&y)?;
         let logits = d.exl(y.at((r - 1) * D * 2), &self.head, 1, true)?;
         d.read(&logits)
+    }
+}
+
+pub struct Qwen4ExpEngine {
+    model: Qwen4ExpModel,
+    state: Qwen4ExpState,
+    summary: LoadSummary,
+    chunk: usize,
+}
+impl Qwen4ExpEngine {
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        dir: &Path,
+        pack: &Path,
+        opts: &LoadOptions,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        if opts.lora_dir.is_some() || opts.drafter_dir.is_some() {
+            return Err("Flash-Next supports the base text checkpoint only".into());
+        }
+        if !(1..=2051).contains(&opts.max_ctx) {
+            return Err("Flash-Next contexts above 2051 tokens need QSA".into());
+        }
+        let model = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
+        Self::from_model(model, opts, start)
+    }
+    fn from_model(model: Qwen4ExpModel, opts: &LoadOptions, start: Instant) -> Result<Self> {
+        let state = model.new_state(opts.max_ctx)?;
+        let state_bytes = state.ple_conv.len()
+            + state
+                .mixers
+                .iter()
+                .map(|m| match m {
+                    MixerState::Gdn { conv, recurrent } => conv.len() + recurrent.len(),
+                    MixerState::Attn(kv) => kv.vram_bytes(),
+                })
+                .sum::<usize>();
+        let pool = &model.moe.pool;
+        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let mib = 1024. * 1024.;
+        let summary = LoadSummary {
+            load_secs: start.elapsed().as_secs_f64(),
+            dense_vram_mib: model.dense_bytes as f64 / mib,
+            state_vram_mib: state_bytes as f64 / mib,
+            expert_vram_mib: pool.expert_vram_bytes() as f64 / mib,
+            drafter_vram_mib: 0.,
+            vram_slots: pool.vram_slots(),
+            vram_hot_slots,
+            vram_cold_slots,
+            ram_slots: ram_hot_slots + ram_cold_slots,
+            ram_hot_slots,
+            ram_cold_slots,
+            direct_io: pool.is_direct(),
+            fixed_io: pool.is_registered_bufs(),
+            prewarm_loaded: 0,
+            prewarm_ram_loaded: 0,
+            prewarm_secs: 0.,
+        };
+        let chunk = if opts.prefill_batch == 0 {
+            CHUNK
+        } else {
+            opts.prefill_batch.min(CHUNK)
+        };
+        Ok(Self {
+            model,
+            state,
+            summary,
+            chunk,
+        })
+    }
+    fn reset(&mut self) -> Result<()> {
+        let s = &self.model.dev.s;
+        let clear = |b: &DeviceBuf| s.memset_d32_async(b.ptr(), 0, b.len() / 4);
+        clear(&self.state.ple_conv)?;
+        for state in &self.state.mixers {
+            if let MixerState::Gdn { conv, recurrent } = state {
+                clear(conv)?;
+                clear(recurrent)?;
+            }
+        }
+        self.state.position = 0;
+        self.state.history = [self.model.cfg.eos; 2];
+        Ok(())
+    }
+}
+impl InferenceEngine for Qwen4ExpEngine {
+    fn arch(&self) -> ModelArch {
+        ModelArch::Qwen4Exp
+    }
+    fn chat_template(&self) -> ChatTemplateKind {
+        self.arch().default_chat_template()
+    }
+    fn load_summary(&self) -> &LoadSummary {
+        &self.summary
+    }
+    fn max_ctx(&self) -> usize {
+        self.state.max_ctx
+    }
+    fn has_drafter(&self) -> bool {
+        false
+    }
+    fn pool_stats(&self) -> m3tis_cache::PoolStats {
+        self.model.moe.pool.stats
+    }
+    fn expert_hits(&self) -> &[u64] {
+        &self.model.moe.pool.zipf_hits
+    }
+    fn health(&self) -> EngineHealth {
+        let p = &self.model.moe.pool;
+        EngineHealth {
+            arch: self.arch().as_str(),
+            drafter: false,
+            vision: false,
+            max_ctx: self.max_ctx(),
+            vram_slots: self.summary.vram_slots,
+            ram_slots: self.summary.ram_slots,
+            vram_am_pinned: p.vram_cache.protected_count(),
+            ram_am_pinned: p.ram_cache.protected_count(),
+        }
+    }
+    fn think_token_ids(&self) -> Option<(i32, i32)> {
+        Some((248068, 248069))
+    }
+    fn generate_stream(
+        &mut self,
+        req: &GenerateRequest<'_>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<GenerateResult> {
+        let prompt = req.prompt_tokens;
+        if prompt.is_empty()
+            || prompt.len() > self.max_ctx()
+            || prompt.iter().any(|&id| !(0..VOCAB as i32).contains(&id))
+        {
+            return Err("invalid Flash-Next prompt length or token id".into());
+        }
+        if !req.vision_spans.is_empty() {
+            return Err("Flash-Next currently supports text prompts only".into());
+        }
+        let mut result = GenerateResult {
+            prompt_tokens: prompt.len(),
+            finish_reason: "length",
+            ..Default::default()
+        };
+        let limit = req.max_tokens.min(self.max_ctx() - prompt.len());
+        if limit == 0 {
+            return Ok(result);
+        }
+        let start = Instant::now();
+        self.reset()?;
+        let mut logits = Vec::new();
+        for tokens in prompt.chunks(self.chunk) {
+            let x = self.model.forward(&mut self.state, tokens)?;
+            if self.state.position == prompt.len() {
+                logits = self.model.last_logits(&x, tokens.len())?;
+            }
+        }
+        result.prefill_secs = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let mut rng = if req.seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            req.seed
+        };
+        loop {
+            let token =
+                crate::qwen35_moe::sample_next_token(&logits, req.temperature, req.top_p, &mut rng);
+            if token == self.model.cfg.eos || token == 248046 {
+                result.finish_reason = "stop";
+                break;
+            }
+            result.generated_tokens.push(token);
+            if !on_token(token) {
+                result.finish_reason = "stop";
+                break;
+            }
+            if result.generated_tokens.len() == limit {
+                break;
+            }
+            let x = self.model.forward(&mut self.state, &[token])?;
+            logits = self.model.last_logits(&x, 1)?;
+            result.decode_steps += 1;
+        }
+        result.decode_secs = start.elapsed().as_secs_f64();
+        Ok(result)
     }
 }
