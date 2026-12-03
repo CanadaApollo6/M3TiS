@@ -251,6 +251,51 @@ On smoke2/p2 at layer 44, the mixer error contributes 0.004220 in end-of-block u
 
 Per-prompt rates vary. Smoke2/p2 greedy agreement and the routing rates on smoke2/p2 and assist/p1 fall below the corresponding aggregate cutoffs. Coverage spans teacher-forced lengths 22–115, normal chunk transitions on the two longest prompts, and 32 generated tokens on three prompts. The 2,051-token ceiling, longer-context QSA, MTP and other GPU architectures were outside the measured coverage.
 
+## Review findings (Sonnet 5.5, 2026-12-03)
+
+An independent review reproduced the numbers above and added these facts.
+
+**Accuracy is at the reference's own noise floor, not at a fixed percentage.** The 98% greedy and 99% routing
+bars only describe prompts of 22-115 tokens. On the first 2,051 tokens of `agent/p0`, with dense attention on
+both sides:
+
+| Comparison | Greedy | Routes |
+|---|---|---|
+| Engine vs exllamav3 on the 2,051-token prefix | 1820/2051 (88.7%) | 94.7% |
+| exllamav3 6,144-token run vs its own 2,051-token run, same positions | 1815/2051 (88.5%) | 95.0% |
+
+Both pairs agree on 622 of 624 positions where the reference top-two gap is above 4. Unit 4 must therefore score
+against this floor: compare engine-vs-reference agreement with reference-vs-reference agreement, and require
+agreement on positions with a clear top-two gap. The 98.87% to 99.03% routing change above, and the GDN and
+SwiGLU trials rejected on the 99% bar, are weak evidence either way.
+
+**Decode vs prefill rel-L2 up to 0.11 is floating-point order, not a state bug.** Two >8-row chunks equal one
+chunk bit for bit, and eight 1-token steps equal one 8-row chunk bit for bit (`unit3_state_carry_exact`). The
+remaining difference is the EXL3 kernel path for <=8 rows versus >8 rows: 3e-6 to 1e-5 per linear, first
+visible in layer 0 GDN (1.9e-3). At layer 3 a 10th/11th expert router margin of 3e-5 to 5.6e-4 flips one
+expert and the stream difference jumps to 3.5e-2. Against the reference, decode is no worse than prefill
+(smoke2/p1 mean rel-L2 0.018 full prefill, 0.019 with an 8-row tail, 0.026 all 1-token; 22/22 argmax each).
+Planted state bugs (KV position off by one, PLE conv state zeroed, n-gram history lost) all pass the cosine
+bars of `unit3_decode_tail` with 0 argmax misses, which is why the bit-exact test exists.
+
+**Layer 44 is ill-conditioned, not wrong.** Its GDN out projection cancels about 100x (31-49x in other
+layers). Against fp64, the engine is off by 5-6e-4 there and exllamav3 by 3-4e-3.
+
+**Precision gaps that remain** (older than this unit): GDN qkv, z and gated output are bf16 where exllamav3
+uses fp16, fp32 and fp16; the shared expert is bf16 where exllamav3 uses fp16. Emulating fp32 z with fp16
+output halves the gated-norm stage error at layer 44 (0.0069 to 0.0031) but moves the mixer only 0.0114 to
+0.0104.
+
+**Shared kernels:** all 29 existing `qwen35_ops` functions compile to identical machine code; the changed
+`exl3_dense` epilogue gives 0 differing elements over 59,811,840 outputs. `glm53` and `inkling2` do not use
+the changed paths.
+
+**Context ceiling:** `max_ctx_ceiling: Some(2048)` on the catalog entry keeps Pi's `contextWindow` at 2048 and
+`maxTokens` at 512 until QSA lands; the server refuses prompts of 2,048 tokens or more.
+
+The top-two files the chained test needs for misses outside the frozen logits tail are committed under
+`crates/m3tis-models/testdata/qwen4_exp/`; `M3TIS_QWEN4_EXTRA` is only needed for the full-head dump.
+
 ## Reproduction and validation
 
 Use the engine worktree. The checkpoint is `~/models/Qwen3.8-Flash-Next-exl3-2.68bpw`. The frozen fixture root is `~/.cache/m3tis/reference/qwen4_exp`. The supplied head fixture consists of the final 32 rows and all greedy IDs. The local supplement also includes the full head for smoke2/p2 and all-position top-two scores. The reference generator can now reproduce those additions into an independent directory with `--full-head --top2`. The original suite manifests contain the exact prompt texts.

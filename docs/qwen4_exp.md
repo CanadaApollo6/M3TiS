@@ -89,6 +89,7 @@ unit is checked in isolation, then end to end.
    chat template. Check: greedy tokens match `argmax.npy` on `smoke2` and `assist`, routing matches
    `experts.npy` up to fp near-ties.
 4. **QSA** for contexts > 2051 over the tiered KV. Check: logits tail and argmax on the 6,144-token `agent`
-   prompts.
+   prompts, scored against the reference's own run-to-run agreement (about 88.5% greedy and 95% routing
+   at 2,051 tokens, see `docs/qwen4_exp_unit3.md`), plus agreement on positions with a clear top-two gap.
 5. **Speed**: decode CUDA graph, hide misses behind cached experts and the shared expert, layer-0 pin,
    4K prefill chunks, n-gram prefetch at sampling, MTP drafter. Benchmarks on the 3090 need Riel's OK.

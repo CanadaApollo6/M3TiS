@@ -428,6 +428,8 @@ impl Qwen4ExpModel {
                     conv: d.zeros(3 * HD * 2)?,
                     recurrent: d.zeros(48 * 128 * 128 * 4)?,
                 },
+                // Holds fp16 K/V (exllamav3 stores fp16). The bf16 config only sizes 2-byte rows,
+                // which is sound while no older tier is quantized; give fp16 its own config first.
                 Mixer::Attn(_) => MixerState::Attn(TieredKvLayer::alloc(
                     &d.ctx,
                     TieredKvConfig::bf16(),

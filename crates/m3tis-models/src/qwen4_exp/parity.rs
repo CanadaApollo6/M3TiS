@@ -311,14 +311,24 @@ fn head_rows(
 }
 
 impl Prompt {
-    // Optional full head or top-two dumps live outside the frozen reference tree.
+    // Optional full head or top-two dumps live outside the frozen reference tree. The small
+    // top-two files are committed under testdata/; M3TIS_QWEN4_EXTRA points at larger local dumps.
     fn extra(&self, name: &str) -> PathBuf {
+        let suite = self.0.parent().unwrap().file_name().unwrap();
+        let prompt = self.0.file_name().unwrap();
         if let Some(root) = std::env::var_os("M3TIS_QWEN4_EXTRA") {
-            let suite = self.0.parent().unwrap().file_name().unwrap();
-            PathBuf::from(root)
-                .join(suite)
-                .join(self.0.file_name().unwrap())
-                .join(name)
+            let path = PathBuf::from(root).join(suite).join(prompt).join(name);
+            if path.is_file() {
+                return path;
+            }
+        }
+        let committed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/qwen4_exp")
+            .join(suite)
+            .join(prompt)
+            .join(name);
+        if committed.is_file() {
+            committed
         } else {
             self.0.join(name)
         }
@@ -602,6 +612,68 @@ fn unit3_decode_tail() -> super::Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn chunk_logits(
+    model: &mut super::Qwen4ExpModel,
+    st: &mut super::Qwen4ExpState,
+    part: &[i32],
+) -> super::Result<Vec<f32>> {
+    let x = model.forward(st, part)?;
+    let (mixed, _) = model.dev.mix(&x, &model.final_site, part.len())?;
+    let mut out = Vec::with_capacity(part.len() * super::VOCAB);
+    for row in 0..part.len() {
+        out.extend(model.logits_row(&mixed, row)?);
+    }
+    Ok(out)
+}
+
+fn first_bit_difference(a: &[f32], b: &[f32]) -> Option<usize> {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).position(|(x, y)| x.to_bits() != y.to_bits())
+}
+
+// State carried across a chunk boundary must not change a single bit: splitting a >8-row prefill
+// into two >8-row chunks, or replacing an 8-row chunk by eight 1-token decode steps, runs the same
+// kernels on the same rows. Catches KV position, PLE conv, n-gram history and GDN state slips that
+// the cosine bars in unit3_decode_tail can absorb.
+#[test]
+#[ignore = "requires RTX 3090, Flash-Next checkpoint, PK3 pack, smoke2 and assist"]
+fn unit3_state_carry_exact() -> super::Result<()> {
+    let (mut model, _) = load_model(48)?;
+    for (suite, i) in [("smoke2", 2), ("assist", 0)] {
+        let tokens = Prompt::fixture(suite, i).tokens();
+        let r = tokens.len();
+        let end = r - 8;
+        let mid = end / 2;
+        assert!(mid > 8 && end - mid > 8 && end <= 64, "{suite}/p{i}: need two >8-row chunks");
+
+        let mut st = model.new_state(r)?;
+        let whole = chunk_logits(&mut model, &mut st, &tokens[..end])?;
+        let tail = chunk_logits(&mut model, &mut st, &tokens[end..])?;
+
+        let mut st = model.new_state(r)?;
+        let mut split = chunk_logits(&mut model, &mut st, &tokens[..mid])?;
+        split.extend(chunk_logits(&mut model, &mut st, &tokens[mid..end])?);
+        let mut steps = Vec::with_capacity(8 * super::VOCAB);
+        for pos in end..r {
+            steps.extend(chunk_logits(&mut model, &mut st, &tokens[pos..=pos])?);
+        }
+
+        let row = |at: Option<usize>| at.map(|j| j / super::VOCAB);
+        assert_eq!(
+            row(first_bit_difference(&whole, &split)),
+            None,
+            "{suite}/p{i}: two-chunk prefill differs from one chunk (row)"
+        );
+        assert_eq!(
+            row(first_bit_difference(&tail, &steps)),
+            None,
+            "{suite}/p{i}: 1-token decode differs from an 8-row chunk (row after {end})"
+        );
+        println!("state carry {suite}/p{i}: bit-exact over {end} prefill rows and 8 decode steps");
     }
     Ok(())
 }
