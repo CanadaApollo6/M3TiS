@@ -63,6 +63,9 @@ __device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
     }
 }
 
+#define M3TIS_EACH_K2(F) \
+    F(2) F(3) F(4) F(5) F(6) F(7) F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15) F(16)
+
 template <int K2>
 __host__ __device__ constexpr int tile_words() {
     return 4 * K2; // 16x16 = 256 vals * (K2/2) bits / 32 bits
@@ -70,7 +73,7 @@ __host__ __device__ constexpr int tile_words() {
 
 template <int K2>
 __host__ __device__ constexpr int stream_end(int p) {
-    return (K2 & 1) ? (((p + 1) * K2 - ((p + 1) & 1)) / 2) : ((p + 1) * (K2 / 2));
+    return ((p + 1) * K2) / 2;
 }
 
 template <int K2>
@@ -154,10 +157,13 @@ __device__ __forceinline__ void decode_lane(
 ) {
     int word, offset;
     lane_start<K2>(lane, word, offset);
-    const uint32_t c = lane_words<K2>() > 2 ? w[lane_words<K2>() > 2 ? 2 : 0] : 0u;
+    constexpr int LW = lane_words<K2>();
+    const uint32_t c = LW > 2 ? w[LW > 2 ? 2 : 0] : 0u;
     const uint32_t hi = __funnelshift_l(w[1], w[0], offset);
     const uint32_t mid = __funnelshift_l(c, w[1], offset);
-    const uint32_t lo = c << offset;
+    // At k2=15 the last state can straddle the third and fourth words.
+    uint32_t lo = c << offset;
+    if constexpr (LW == 4) lo = __funnelshift_l(w[3], c, offset);
     uint32_t s[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -361,14 +367,7 @@ __device__ __forceinline__ void grouped_impl(
         switch (k2) {
 #define M3TIS_EXL3_K2_SW_CASE(K2_) \
         case K2_: warp_tiles_swapped<K2_, NT, AHEAD, CB>(T, ntiles, kt0, per_warp, nt0, x0, r0 >= 0, lane, acc); break;
-            M3TIS_EXL3_K2_SW_CASE(2)
-            M3TIS_EXL3_K2_SW_CASE(4)
-            M3TIS_EXL3_K2_SW_CASE(6)
-            M3TIS_EXL3_K2_SW_CASE(8)
-            M3TIS_EXL3_K2_SW_CASE(10)
-            M3TIS_EXL3_K2_SW_CASE(12)
-            M3TIS_EXL3_K2_SW_CASE(14)
-            M3TIS_EXL3_K2_SW_CASE(16)
+            M3TIS_EACH_K2(M3TIS_EXL3_K2_SW_CASE)
 #undef M3TIS_EXL3_K2_SW_CASE
             default:
                 __trap();
@@ -400,14 +399,7 @@ __device__ __forceinline__ void grouped_impl(
         switch (k2) {
 #define M3TIS_EXL3_K2_CASE(K2_) \
         case K2_: warp_tiles<K2_, NT, AHEAD, CB>(T, ntiles, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc); break;
-            M3TIS_EXL3_K2_CASE(2)
-            M3TIS_EXL3_K2_CASE(4)
-            M3TIS_EXL3_K2_CASE(6)
-            M3TIS_EXL3_K2_CASE(8)
-            M3TIS_EXL3_K2_CASE(10)
-            M3TIS_EXL3_K2_CASE(12)
-            M3TIS_EXL3_K2_CASE(14)
-            M3TIS_EXL3_K2_CASE(16)
+            M3TIS_EACH_K2(M3TIS_EXL3_K2_CASE)
 #undef M3TIS_EXL3_K2_CASE
             default:
                 __trap();
@@ -500,14 +492,7 @@ __device__ __forceinline__ void pf_gemm_impl(
     switch (k2) {
 #define M3TIS_EXL3_PF_K2_CASE(K2_) \
     case K2_: warp_tiles<K2_, NT, true, CB>(T, ntiles, kt0, per_warp, nt0, x0, x1, ok0, ok1, lane, acc); break;
-        M3TIS_EXL3_PF_K2_CASE(2)
-        M3TIS_EXL3_PF_K2_CASE(4)
-        M3TIS_EXL3_PF_K2_CASE(6)
-        M3TIS_EXL3_PF_K2_CASE(8)
-        M3TIS_EXL3_PF_K2_CASE(10)
-        M3TIS_EXL3_PF_K2_CASE(12)
-        M3TIS_EXL3_PF_K2_CASE(14)
-        M3TIS_EXL3_PF_K2_CASE(16)
+        M3TIS_EACH_K2(M3TIS_EXL3_PF_K2_CASE)
 #undef M3TIS_EXL3_PF_K2_CASE
         default:
             __trap();
@@ -1164,28 +1149,14 @@ __global__ void m3tis_exl3_dequant_tiles_chunk(
     if (cb == 1) {
         switch (k2) {
 #define M3TIS_DQ_CASE(K2_) case K2_: m3tis_exl3::dequant_tile_16x16<K2_, 1>(tile, lane, dst, n_chunk); break;
-            M3TIS_DQ_CASE(2)
-            M3TIS_DQ_CASE(4)
-            M3TIS_DQ_CASE(6)
-            M3TIS_DQ_CASE(8)
-            M3TIS_DQ_CASE(10)
-            M3TIS_DQ_CASE(12)
-            M3TIS_DQ_CASE(14)
-            M3TIS_DQ_CASE(16)
+            M3TIS_EACH_K2(M3TIS_DQ_CASE)
 #undef M3TIS_DQ_CASE
             default: __trap();
         }
     } else {
         switch (k2) {
 #define M3TIS_DQ_CASE(K2_) case K2_: m3tis_exl3::dequant_tile_16x16<K2_, 2>(tile, lane, dst, n_chunk); break;
-            M3TIS_DQ_CASE(2)
-            M3TIS_DQ_CASE(4)
-            M3TIS_DQ_CASE(6)
-            M3TIS_DQ_CASE(8)
-            M3TIS_DQ_CASE(10)
-            M3TIS_DQ_CASE(12)
-            M3TIS_DQ_CASE(14)
-            M3TIS_DQ_CASE(16)
+            M3TIS_EACH_K2(M3TIS_DQ_CASE)
 #undef M3TIS_DQ_CASE
             default: __trap();
         }
