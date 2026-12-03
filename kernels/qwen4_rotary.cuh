@@ -2,6 +2,8 @@
 
 #include <math.h>
 
+constexpr int QWEN4_DENSE_LIMIT = 4 * 512 + 3;
+
 // Flash-Next stores its inverse frequencies in fp32 and computes its position products in fp32.
 __device__ inline void qwen4_rotary_sincos(int position, int frequency_index, int pairs, float theta,
                                            float* sine, float* cosine) {

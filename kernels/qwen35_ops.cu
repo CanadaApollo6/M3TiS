@@ -429,7 +429,7 @@ __device__ __forceinline__ void qkv_prep_rope_kv(
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
         float s, c;
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same_v<T, half> && pos0 + r >= QWEN4_DENSE_LIMIT) {
             qwen4_rotary_sincos(pos0 + rope_delta + r, pair_i, half_rot, rope_theta, &s, &c);
         } else {
             const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
@@ -593,13 +593,19 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
 
 __device__ inline float2 unpack(half2 v) { return __half22float2(v); }
 __device__ inline float2 unpack(__nv_bfloat162 v) { return __bfloat1622float2(v); }
-__device__ inline half2 gate_attention(float x, float y, half2 gate) {
+__device__ inline half2 gate_attention(float x, float y, half2 gate, bool sparse) {
+    // Preserve the reviewed dense operator, including rows before the boundary in a sparse chunk.
+    if (!sparse) {
+        const float2 g = unpack(gate);
+        return __floats2half2_rn(float(half(x)) * m3tis_q35::sigmoid_f32(g.x),
+                                 float(half(y)) * m3tis_q35::sigmoid_f32(g.y));
+    }
     const half2 exp_neg = h2exp(__hneg2(gate));
     const half2 sigmoid = h2rcp(__hadd2(__float2half2_rn(1.f), exp_neg));
     return __hmul2(__floats2half2_rn(x, y), sigmoid);
 }
 
-__device__ inline __nv_bfloat162 gate_attention(float x, float y, __nv_bfloat162 gate) {
+__device__ inline __nv_bfloat162 gate_attention(float x, float y, __nv_bfloat162 gate, bool) {
     const float2 g = unpack(gate);
     return __floats2bfloat162_rn(x * m3tis_q35::sigmoid_f32(g.x), y * m3tis_q35::sigmoid_f32(g.y));
 }
@@ -684,7 +690,7 @@ __device__ __forceinline__ void gqa_attend_gated(
     Pair* out_b2 = reinterpret_cast<Pair*>(&out_u4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        out_b2[i] = gate_attention(acc[2 * i] * inv_l, acc[2 * i + 1] * inv_l, g_b2[i]);
+        out_b2[i] = gate_attention(acc[2 * i] * inv_l, acc[2 * i + 1] * inv_l, g_b2[i], sparse);
     }
     *reinterpret_cast<uint4*>(out_bf16 + ((size_t)r * nh_q + h) * 256 + d0) = out_u4;
 }

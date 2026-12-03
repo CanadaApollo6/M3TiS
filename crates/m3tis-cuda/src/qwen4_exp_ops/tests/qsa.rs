@@ -321,10 +321,12 @@ fn sparse_attention_uses_reference_fp16_sigmoid() {
         0xca00, 0xbc00, 0xba00, 0xb800, 0x3800, 0x3a00, 0x3c00, 0x4a00,
     ]);
     let gate = upload(&c, &s, &gate);
-    let k = upload(&c, &s, &vec![0u16; 512]);
-    let v = upload(&c, &s, &vec![0x3c00u16; 512]);
+    let cap = 2052;
+    let k = upload(&c, &s, &vec![0u16; cap * 512]);
+    let v = upload(&c, &s, &vec![0x3c00u16; cap * 512]);
+    let ids = upload(&c, &s, &(0i32..512).collect::<Vec<_>>());
     let out = c.alloc_device(24 * 256 * 2).unwrap();
-    // At the first token the attended value is identically one in every channel.
+    // Constant V leaves every channel at exactly one before gating.
     op.sparse_gqa(
         &s,
         q.ptr(),
@@ -332,15 +334,33 @@ fn sparse_attention_uses_reference_fp16_sigmoid() {
         k.ptr(),
         v.ptr(),
         out.ptr(),
-        0,
+        ids.ptr(),
         1,
-        0,
-        1,
+        2051,
+        cap,
     )
     .unwrap();
     assert_eq!(
         read::<u16>(&s, &out)[..8],
         [0, 13389, 13602, 13835, 14587, 14703, 14809, 15360]
+    );
+    op.sparse_gqa(
+        &s,
+        q.ptr(),
+        gate.ptr(),
+        k.ptr(),
+        v.ptr(),
+        out.ptr(),
+        ids.ptr(),
+        1,
+        2050,
+        cap,
+    )
+    .unwrap();
+    // A dense row in a chunk crossing the boundary retains the unit-3 arithmetic.
+    assert_eq!(
+        read::<u16>(&s, &out)[..8],
+        [103, 13390, 13602, 13834, 14587, 14703, 14809, 15360]
     );
 }
 
