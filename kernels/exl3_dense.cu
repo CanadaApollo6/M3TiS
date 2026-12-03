@@ -68,7 +68,7 @@ __host__ __device__ constexpr int tile_words() {
 
 template <int K2>
 __host__ __device__ constexpr int stream_end(int p) {
-    return (K2 & 1) ? (((p + 1) * K2 - ((p + 1) & 1)) / 2) : ((p + 1) * (K2 / 2));
+    return ((p + 1) * K2) / 2;
 }
 
 template <int K2>
@@ -148,7 +148,9 @@ __device__ __forceinline__ void decode_tile_smem(
     const uint32_t c = LW > 2 ? w[LW > 2 ? 2 : 0] : 0u;
     const uint32_t hi = __funnelshift_l(w[1], w[0], offset);
     const uint32_t mid = __funnelshift_l(c, w[1], offset);
-    const uint32_t lo = c << offset;
+    // At k2=15 the last state can straddle the third and fourth words.
+    uint32_t lo = c << offset;
+    if constexpr (LW == 4) lo = __funnelshift_l(w[3], c, offset);
     uint32_t s[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -610,24 +612,24 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_pf_k##K2_##_cb##CB_( \
     ); \
 }
 
-M3TIS_EXL3_DENSE_INST(2, 1)
-M3TIS_EXL3_DENSE_INST(4, 1)
-M3TIS_EXL3_DENSE_INST(6, 1)
-M3TIS_EXL3_DENSE_INST(8, 1)
-M3TIS_EXL3_DENSE_INST(10, 1)
-M3TIS_EXL3_DENSE_INST(12, 1)
-M3TIS_EXL3_DENSE_INST(14, 1)
-M3TIS_EXL3_DENSE_INST(16, 1)
+#define M3TIS_DENSE_CODEBOOKS(K2_) M3TIS_EXL3_DENSE_INST(K2_, 1) M3TIS_EXL3_DENSE_INST(K2_, 2)
+M3TIS_DENSE_CODEBOOKS(2)
+M3TIS_DENSE_CODEBOOKS(3)
+M3TIS_DENSE_CODEBOOKS(4)
+M3TIS_DENSE_CODEBOOKS(5)
+M3TIS_DENSE_CODEBOOKS(6)
+M3TIS_DENSE_CODEBOOKS(7)
+M3TIS_DENSE_CODEBOOKS(8)
+M3TIS_DENSE_CODEBOOKS(9)
+M3TIS_DENSE_CODEBOOKS(10)
+M3TIS_DENSE_CODEBOOKS(11)
+M3TIS_DENSE_CODEBOOKS(12)
+M3TIS_DENSE_CODEBOOKS(13)
+M3TIS_DENSE_CODEBOOKS(14)
+M3TIS_DENSE_CODEBOOKS(15)
+M3TIS_DENSE_CODEBOOKS(16)
 
-M3TIS_EXL3_DENSE_INST(2, 2)
-M3TIS_EXL3_DENSE_INST(4, 2)
-M3TIS_EXL3_DENSE_INST(6, 2)
-M3TIS_EXL3_DENSE_INST(8, 2)
-M3TIS_EXL3_DENSE_INST(10, 2)
-M3TIS_EXL3_DENSE_INST(12, 2)
-M3TIS_EXL3_DENSE_INST(14, 2)
-M3TIS_EXL3_DENSE_INST(16, 2)
-
+#undef M3TIS_DENSE_CODEBOOKS
 #undef M3TIS_EXL3_DENSE_INST
 
 } // extern "C"

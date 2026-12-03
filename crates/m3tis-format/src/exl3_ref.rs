@@ -1,6 +1,10 @@
-//! Clean-room CPU FP64/FP32 reference implementation of EXL3 MCG decoding, FWHT128, and SwiGLU.
-//! Used exclusively to verify our sm_86 Tensor Core CUDA kernels to strict numerical tolerances
-//! on both synthetic mixed-bitwidth (2b/3b/4b) experts and real GLM-5.3-Flash checkpoint tensors.
+//! CPU reference for EXL3 tile decoding, FWHT128 and SwiGLU.
+//!
+//! exllamav3 packs each 16x16 tile as a ring of `4*k2` little-endian u32s, MSB first per word.
+//! At Q2.5, 40 i16s make 20 u32s. The 256 weights append 2, 3, 2, 3, ... bits (mask 0xAAAA).
+//! Position `p` ends at bit `end = floor((p+1)*k2/2)`. Its state is ring bits `[end-16,end)`.
+//! For `p=8*lane+j`, row is `2*(lane%4)+(j&1)+8*((j>>1)&1)`, col is `lane/4+8*(j>>2)`.
+//! The codebook maps that unsigned 16-bit state to the weight in the rotated basis.
 
 pub const HAD_SCALE: f64 = 0.08838834764831845; // 1 / sqrt(128)
 
@@ -117,17 +121,9 @@ pub fn decode_exl3_state(state: u32, cb: Exl3Codebook) -> f32 {
     }
 }
 
-#[inline]
-fn stream_end(k2: usize, p: usize) -> usize {
-    if (k2 & 1) != 0 {
-        ((p + 1) * k2 - ((p + 1) & 1)) / 2
-    } else {
-        (p + 1) * (k2 / 2)
-    }
-}
-
 /// Unpack one 16x16 EXL3 tile (`4 * k2` u32 words) into row-major `[16][16]` f32 (`W[k, n]`).
 pub fn decode_exl3_tile_16x16(tile_words: &[u32], k2: usize, cb: Exl3Codebook) -> [f32; 256] {
+    assert!((2..=16).contains(&k2));
     let tw = 4 * k2;
     assert_eq!(tile_words.len(), tw);
     let total_bits = tw * 32;
@@ -135,15 +131,11 @@ pub fn decode_exl3_tile_16x16(tile_words: &[u32], k2: usize, cb: Exl3Codebook) -
     for lane in 0..32usize {
         for j in 0..8usize {
             let p = 8 * lane + j;
-            let end = stream_end(k2, p);
+            let end = (p + 1) * k2 / 2;
             let start = (end + total_bits - 16) % total_bits;
-            let mut state = 0u32;
-            for b in 0..16usize {
-                let bit_pos = (start + b) % total_bits;
-                let w = tile_words[bit_pos >> 5];
-                let bit = (w >> (31 - (bit_pos & 31))) & 1;
-                state = (state << 1) | bit;
-            }
+            let word = start / 32;
+            let pair = (u64::from(tile_words[word]) << 32) | u64::from(tile_words[(word + 1) % tw]);
+            let state = ((pair >> (48 - start % 32)) & 0xffff) as u32;
             let row = 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);
             let col = (lane >> 2) + 8 * (j >> 2);
             out[row * 16 + col] = decode_exl3_state(state, cb);
@@ -330,4 +322,40 @@ pub fn reference_exl3_expert_mlp(
         limit,
         Exl3Codebook::Mcg,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "generate FP16 fixtures with tools/exl3_expert_reference.py"]
+    fn qwen_expert_tiles_match_exllamav3_fp16() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/exl3-reference");
+        let (k, n) = (2560, 640);
+        for (layer, k2) in [(4, 5), (0, 6)] {
+            let packed = std::fs::read(dir.join(format!("layer{layer}.trellis"))).unwrap();
+            let expected = std::fs::read(dir.join(format!("layer{layer}.weight.f16"))).unwrap();
+            assert_eq!(packed.len(), k * n * k2 / 16);
+            assert_eq!(expected.len(), k * n * 2);
+            for (t, bytes) in packed.chunks_exact(16 * k2).enumerate() {
+                let words: Vec<_> = bytes
+                    .chunks_exact(4)
+                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                    .collect();
+                let tile = decode_exl3_tile_16x16(&words, k2, Exl3Codebook::Mul1);
+                for (i, weight) in tile.into_iter().enumerate() {
+                    let row = t / (n / 16) * 16 + i / 16;
+                    let col = t % (n / 16) * 16 + i % 16;
+                    let off = (row * n + col) * 2;
+                    let bits = u16::from_le_bytes(expected[off..off + 2].try_into().unwrap());
+                    assert_eq!(
+                        weight.to_bits(), f16_to_f32(bits).to_bits(),
+                        "layer {layer} [{row},{col}]"
+                    );
+                }
+            }
+        }
+    }
 }

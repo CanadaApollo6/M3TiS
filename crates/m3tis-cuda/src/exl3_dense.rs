@@ -18,7 +18,7 @@ pub struct Exl3Weight {
     pub svh: DeviceBuf,     // [N] fp16
     pub n: usize,
     pub k: usize,
-    pub k2: i32, // 2 * bits: 2, 4, 6, 8, 10, 12, 14, 16
+    pub k2: i32, // twice the bitrate, 2..=16
     pub cb: Codebook,
 }
 
@@ -65,9 +65,9 @@ pub struct Exl3DenseKernels {
     _module: CudaModule,
     rot_in: CudaFunction,
     reduce_svh: CudaFunction,
-    // Indexed by [cb_idx (0=Mcg, 1=Mul1)][bits_idx (0..8 for k2 = 2,4,...,16)]
-    m8: [[CudaFunction; 8]; 2],
-    pf: [[CudaFunction; 8]; 2],
+    // Indexed by [codebook][k2 - 2].
+    m8: [Vec<CudaFunction>; 2],
+    pf: [Vec<CudaFunction>; 2],
 }
 
 impl Exl3DenseKernels {
@@ -76,17 +76,10 @@ impl Exl3DenseKernels {
         let rot_in = module.function("m3tis_exl3_dense_rot_in")?;
         let reduce_svh = module.function("m3tis_exl3_dense_reduce_svh")?;
 
-        let load_set = |prefix: &str, cb_id: u32| -> Result<[CudaFunction; 8]> {
-            Ok([
-                module.function(&format!("{prefix}_k2_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k4_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k6_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k8_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k10_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k12_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k14_cb{cb_id}"))?,
-                module.function(&format!("{prefix}_k16_cb{cb_id}"))?,
-            ])
+        let load_set = |prefix: &str, cb_id: u32| -> Result<Vec<CudaFunction>> {
+            (2..=16)
+                .map(|k2| module.function(&format!("{prefix}_k{k2}_cb{cb_id}")))
+                .collect()
         };
 
         let m8 = [
@@ -129,14 +122,14 @@ impl Exl3DenseKernels {
     #[inline]
     fn kernel_idx(k2: i32, cb: Codebook) -> (usize, usize) {
         assert!(
-            matches!(k2, 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16),
-            "unsupported EXL3 k2={k2} (expected even 2..=16)"
+            (2..=16).contains(&k2),
+            "unsupported EXL3 k2={k2} (expected 2..=16)"
         );
         let cb_idx = match cb {
             Codebook::Mcg => 0,
             Codebook::Mul1 => 1,
         };
-        let b_idx = ((k2 / 2) - 1) as usize;
+        let b_idx = (k2 - 2) as usize;
         (cb_idx, b_idx)
     }
 
@@ -415,7 +408,7 @@ mod tests {
         let exl3_moe = Exl3MoeKernels::load(&ctx).unwrap();
         let lin = LinearKernels::load(&ctx).unwrap();
 
-        // Test all 8 bitwidths x both MCG and MUL1 across sk>1 (N=512, K=512) and rows={1, 5, 8, 9, 37}.
+        // Test all 15 half-bit widths x both MCG and MUL1 across sk>1 (N=512, K=512) and rows={1, 5, 8, 9, 37}.
         let n_small = 512usize;
         let k_small = 512usize;
         let max_rows = 37usize;
@@ -443,7 +436,7 @@ mod tests {
         let d_m1_f32 = ctx.alloc_device(out_stride * 4).unwrap();
 
         for cb in [Codebook::Mcg, Codebook::Mul1] {
-            for k2 in [2, 4, 6, 8, 10, 12, 14, 16] {
+            for k2 in 2..=16 {
                 let w = make_synthetic_exl3_weight(
                     &ctx,
                     &stream,
@@ -699,25 +692,129 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "generate real expert fixtures with tools/exl3_expert_reference.py"]
+    fn gpu_exl3_qwen_expert_gemv_matches_cpu() {
+        use m3tis_format::exl3_ref::{Exl3Codebook, reference_exl3_matvec_cb};
+
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/exl3-reference");
+        let (k, n) = (2560, 640);
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 1, k).unwrap();
+        let upload = |bytes: &[u8]| {
+            let buf = ctx.alloc_device(bytes.len()).unwrap();
+            unsafe {
+                stream
+                    .htod_async(buf.ptr(), bytes.as_ptr(), bytes.len())
+                    .unwrap()
+            };
+            stream.synchronize().unwrap();
+            buf
+        };
+        let mut seed = 42;
+        let x: Vec<_> = (0..k)
+            .map(|_| f32_to_bf16((next_rng(&mut seed) % 2049) as f32 / 1024.0 - 1.0))
+            .collect();
+        let x_f32: Vec<_> = x.iter().copied().map(bf16_to_f32).collect();
+        let d_x = upload(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let out = ctx.alloc_device(n * 4).unwrap();
+        for (layer, k2) in [(4, 5), (0, 6)] {
+            let read = |suffix| std::fs::read(dir.join(format!("layer{layer}.{suffix}"))).unwrap();
+            let trellis = read("trellis");
+            let suh = read("suh");
+            let svh = read("svh");
+            assert_eq!(
+                (trellis.len(), suh.len(), svh.len()),
+                (k * n * k2 / 16, k * 2, n * 2)
+            );
+            let halves = |bytes: &[u8]| -> Vec<_> {
+                bytes
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect()
+            };
+            let reference = reference_exl3_matvec_cb(
+                &x_f32,
+                &trellis,
+                k2,
+                &halves(&suh),
+                &halves(&svh),
+                k,
+                n,
+                Exl3Codebook::Mul1,
+            );
+            let w = Exl3Weight {
+                trellis: upload(&trellis),
+                suh: upload(&suh),
+                svh: upload(&svh),
+                k,
+                n,
+                k2: k2 as i32,
+                cb: Codebook::Mul1,
+            };
+            dense
+                .linear_exl3(&stream, &scratch, d_x.ptr(), k, &w, out.ptr(), n, 1, true)
+                .unwrap();
+            let mut got = vec![0f32; n];
+            unsafe {
+                stream
+                    .dtoh_async(got.as_mut_ptr().cast(), out.ptr(), out.len())
+                    .unwrap()
+            };
+            stream.synchronize().unwrap();
+            let (cos, max_abs) = cosine_and_max_diff(&reference, &got);
+            let error_sq: f64 = got
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum();
+            let norm_sq: f64 = reference.iter().map(|&r| f64::from(r).powi(2)).sum();
+            let rel_l2 = (error_sq / norm_sq).sqrt();
+            println!("layer={layer} k2={k2} cos={cos:.8} max_abs={max_abs:.6} rel_L2={rel_l2:.6}");
+            assert!(cos > 0.99995 && rel_l2 < 0.005);
+        }
+    }
+
+    #[test]
     #[ignore = "GPU microbenchmark comparing EXL3 dense vs Q4 dense on Qwen3.8-27B shapes"]
     fn gpu_exl3_dense_bandwidth_vs_q4_bench() {
-        let ctx = CudaContext::new(0).expect("CUDA device 0");
-        let stream = ctx.stream().unwrap();
-        let exl3_dense = Exl3DenseKernels::load(&ctx).unwrap();
-        let lin = LinearKernels::load(&ctx).unwrap();
-        let scratch = Exl3DenseScratch::alloc(&ctx, 64, 17_408).unwrap();
-
-        let shapes = [
+        bench_dense_shapes(&[
             ("gate_proj 4b", 17_408usize, 5_120usize, 8i32),
             ("down_proj 4b", 5_120, 17_408, 8),
             ("in_proj_qkv 4b", 10_240, 5_120, 8),
             ("lm_head 6b", 248_320, 5_120, 12),
-        ];
-        let d_x = ctx.alloc_device(64 * 17_408 * 2).unwrap();
-        let d_out = ctx.alloc_device(64 * 248_320 * 2).unwrap();
-        let d_bf16 = ctx.alloc_device(17_408 * 5_120 * 2).unwrap();
+        ]);
+    }
 
-        for (label, n, k, k2) in shapes {
+    #[test]
+    #[ignore = "Qwen3.8-Flash-Next expert projection microbenchmark"]
+    fn gpu_exl3_expert_width_bench() {
+        bench_dense_shapes(&[
+            ("gate_proj 3b", 640, 2560, 6),
+            ("gate_proj 2.5b", 640, 2560, 5),
+        ]);
+    }
+
+    fn bench_dense_shapes(shapes: &[(&str, usize, usize, i32)]) {
+        let max_k = shapes.iter().map(|s| s.2).max().unwrap();
+        let max_n = shapes.iter().map(|s| s.1).max().unwrap();
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let exl3_dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 64, max_k).unwrap();
+
+        let d_x = ctx.alloc_device(64 * max_k * 2).unwrap();
+        let d_out = ctx.alloc_device(64 * max_n * 2).unwrap();
+        let q4_elems = shapes.iter().map(|s| s.1 * s.2).max().unwrap().min(17_408 * 5_120);
+        let d_bf16 = ctx.alloc_device(q4_elems * 2).unwrap();
+        // Two BF16 ones per word. Both projections read initialized inputs in every run.
+        stream.memset_d32_async(d_x.ptr(), 0x3f80_3f80, d_x.len() / 4).unwrap();
+        stream.memset_d32_async(d_bf16.ptr(), 0x3f80_3f80, d_bf16.len() / 4).unwrap();
+
+        for &(label, n, k, k2) in shapes {
             let w_exl3 = make_synthetic_exl3_weight(&ctx, &stream, n, k, k2, Codebook::Mul1, 42);
             let q4_opt = if n * k * 2 <= d_bf16.len() {
                 Some(lin.pack_bf16_to_q4(&ctx, &stream, d_bf16.ptr(), n, k).unwrap())

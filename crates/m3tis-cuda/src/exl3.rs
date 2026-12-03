@@ -28,7 +28,7 @@ pub struct Exl3ExpertsView {
     pub gt_ptrs: CuDevicePtr,
     pub ut_ptrs: CuDevicePtr,
     pub dt_ptrs: CuDevicePtr,
-    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 6=3b, 8=4b, 10=5b, ...).
+    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 5=2.5b, 6=3b, 8=4b, ...). The grouped kernels compile even widths plus 5 (`M3TIS_EACH_GROUPED_K2` in kernels/exl3_moe.cu); other widths trap.
     pub k2_g: CuDevicePtr,
     pub k2_u: CuDevicePtr,
     pub k2_d: CuDevicePtr,
@@ -251,7 +251,7 @@ impl Exl3MoeKernels {
         assert_eq!(n0 % 128, 0);
         assert_eq!(n_chunk % 128, 0);
         assert!(n_chunk > 0 && n0 + n_chunk <= n_dim);
-        assert!(matches!(k2, 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16));
+        assert!((2..=16).contains(&k2));
 
         // Stage 1: Decode 16x16 trellis tiles into fp32 tmp[k_dim, n_chunk]
         {
@@ -1046,7 +1046,12 @@ mod tests {
     }
 
     #[test]
-    fn gpu_exl3_mixed_2b_3b_4b_matches_cpu_reference_and_ahead_bit_exact() {
+    fn gpu_exl3_mcg_mixed_widths_match_cpu_reference() {
+        check_mcg_mixed([4, 6, 8]);
+        check_mcg_mixed([5, 6, 4]);
+    }
+
+    fn check_mcg_mixed(k2s: [usize; 3]) {
         let ctx = CudaContext::new(0).expect("RTX 3090");
         let stream = ctx.stream().unwrap();
         let kernels = Exl3MoeKernels::load(&ctx).expect("load exl3_moe.cubin");
@@ -1054,9 +1059,8 @@ mod tests {
         let dims = 256usize;
         let inter = 256usize;
         let rows = 2usize;
-        let slots = 4usize; // 3 routed experts (mixed 2b, 3b, 4b!) + 1 skipped shared slot
+        let slots = 4usize; // 3 routed experts + 1 skipped shared slot
         let n_experts = 3usize;
-        let k2s = [4usize, 6usize, 8usize]; // 2-bit, 3-bit, 4-bit simultaneously in ONE launch!
 
         // Build trellises for all 3 experts (gate, up, down)
         let mut gt_host = Vec::new();
@@ -1134,7 +1138,7 @@ mod tests {
         }
         let d_x = upload_u16(&x_bf16);
 
-        // Row 0 picks experts [0 (2b), 1 (3b), 2 (4b), skip(3)]; Row 1 picks [2 (4b), 0 (2b), 1 (3b), skip(3)]
+        // Expert 3 is the skipped slot in both rows.
         let picks_h: [i32; 8] = [0, 1, 2, 3, 2, 0, 1, 3];
         let wts_h: [f32; 8] = [0.5, 1.2, 0.8, 0.0, 0.9, 0.6, 1.0, 0.0];
         let d_picks = ctx.alloc_device(8 * 4).unwrap();
@@ -1246,7 +1250,7 @@ mod tests {
         let rel_l2 = (err_sq / n_ref.max(1e-30)).sqrt();
         let cos = dot / (n_gpu.sqrt() * n_ref.sqrt());
         println!(
-            "[RTX 3090 EXL3 2b+3b+4b mixed parity] rel_L2={rel_l2:.6} max_abs={max_abs:.6} cos_sim={cos:.8} (AHEAD==PLAIN BIT-EXACT)"
+            "[RTX 3090 EXL3 MCG k2={k2s:?} mixed parity] rel_L2={rel_l2:.6} max_abs={max_abs:.6} cos_sim={cos:.8} (AHEAD==PLAIN BIT-EXACT)"
         );
         assert!(cos > 0.99995, "cosine similarity too low: {cos}");
         assert!(rel_l2 < 0.005, "rel_L2 too high: {rel_l2}");
@@ -1328,17 +1332,22 @@ mod tests {
     }
 
     #[test]
-    fn gpu_exl3_mul1_mixed_2b_3b_4b_5b_matches_cpu_reference() {
+    fn gpu_exl3_mul1_mixed_widths_match_cpu_reference() {
+        check_mul1_mixed(2, [[4, 6, 8, 10]; 3]);
+        for rows in [1, 2, 9] {
+            check_mul1_mixed(rows, [[5, 6, 4, 16], [6, 5, 16, 4], [4, 16, 5, 6]]);
+        }
+    }
+
+    fn check_mul1_mixed(rows: usize, k2s: [[usize; 4]; 3]) {
         let ctx = CudaContext::new(0).expect("RTX 3090");
         let stream = ctx.stream().unwrap();
         let kernels = Exl3MoeKernels::load(&ctx).expect("load exl3_moe.cubin");
 
         let dims = 256usize;
         let inter = 256usize;
-        let rows = 2usize;
         let slots = 4usize;
         let n_experts = 4usize;
-        let k2s = [4usize, 6usize, 8usize, 10usize]; // 2b, 3b, 4b, 5b in ONE MUL1 launch!
 
         let mut gt_host = Vec::new();
         let mut ut_host = Vec::new();
@@ -1347,9 +1356,9 @@ mod tests {
         let mut ut_dev = Vec::new();
         let mut dt_dev = Vec::new();
         for e in 0..n_experts {
-            let g = gen_trellis(500 + e as u64 * 19, dims / 16, inter / 16, k2s[e]);
-            let u = gen_trellis(600 + e as u64 * 29, dims / 16, inter / 16, k2s[e]);
-            let d = gen_trellis(700 + e as u64 * 37, inter / 16, dims / 16, k2s[e]);
+            let g = gen_trellis(500 + e as u64 * 19, dims / 16, inter / 16, k2s[0][e]);
+            let u = gen_trellis(600 + e as u64 * 29, dims / 16, inter / 16, k2s[1][e]);
+            let d = gen_trellis(700 + e as u64 * 37, inter / 16, dims / 16, k2s[2][e]);
             let dg = ctx.alloc_device(g.len()).unwrap();
             let du = ctx.alloc_device(u.len()).unwrap();
             let dd = ctx.alloc_device(d.len()).unwrap();
@@ -1369,17 +1378,17 @@ mod tests {
         let gt_ptrs_h: Vec<u64> = gt_dev.iter().map(|b| b.ptr()).collect();
         let ut_ptrs_h: Vec<u64> = ut_dev.iter().map(|b| b.ptr()).collect();
         let dt_ptrs_h: Vec<u64> = dt_dev.iter().map(|b| b.ptr()).collect();
-        let k2_i32: Vec<i32> = k2s.iter().map(|&x| x as i32).collect();
+        let k2_i32 = k2s.map(|projection| projection.map(|k2| k2 as i32));
 
         let d_gt_ptrs = ctx.alloc_device(n_experts * 8).unwrap();
         let d_ut_ptrs = ctx.alloc_device(n_experts * 8).unwrap();
         let d_dt_ptrs = ctx.alloc_device(n_experts * 8).unwrap();
-        let d_k2 = ctx.alloc_device(n_experts * 4).unwrap();
+        let d_k2 = ctx.alloc_device(std::mem::size_of_val(&k2_i32)).unwrap();
         unsafe {
             stream.htod_async(d_gt_ptrs.ptr(), gt_ptrs_h.as_ptr() as *const u8, n_experts * 8).unwrap();
             stream.htod_async(d_ut_ptrs.ptr(), ut_ptrs_h.as_ptr() as *const u8, n_experts * 8).unwrap();
             stream.htod_async(d_dt_ptrs.ptr(), dt_ptrs_h.as_ptr() as *const u8, n_experts * 8).unwrap();
-            stream.htod_async(d_k2.ptr(), k2_i32.as_ptr() as *const u8, n_experts * 4).unwrap();
+            stream.htod_async(d_k2.ptr(), k2_i32.as_ptr() as *const u8, d_k2.len()).unwrap();
         }
 
         let suh_g_h: Vec<u16> = (0..n_experts * dims).map(make_f16_scale).collect();
@@ -1413,15 +1422,16 @@ mod tests {
         }
         let d_x = upload_u16(&x_bf16);
 
-        let picks_h: [i32; 8] = [0, 1, 2, 3, 3, 2, 1, 0];
-        let wts_h: [f32; 8] = [0.25, 0.35, 0.2, 0.2, 0.4, 0.3, 0.2, 0.1];
-        let d_picks = ctx.alloc_device(8 * 4).unwrap();
-        let d_wts = ctx.alloc_device(8 * 4).unwrap();
+        let picks_h: Vec<i32> = [0, 1, 2, 3, 3, 2, 1, 0].into_iter().cycle().take(rows * slots).collect();
+        let wts_h: Vec<f32> = [0.25, 0.35, 0.2, 0.2, 0.4, 0.3, 0.2, 0.1]
+            .into_iter().cycle().take(rows * slots).collect();
+        let d_picks = ctx.alloc_device(rows * slots * 4).unwrap();
+        let d_wts = ctx.alloc_device(rows * slots * 4).unwrap();
         let d_out_ahead = ctx.alloc_device(rows * dims * 4).unwrap();
         let d_out_plain = ctx.alloc_device(rows * dims * 4).unwrap();
         unsafe {
-            stream.htod_async(d_picks.ptr(), picks_h.as_ptr() as *const u8, 8 * 4).unwrap();
-            stream.htod_async(d_wts.ptr(), wts_h.as_ptr() as *const u8, 8 * 4).unwrap();
+            stream.htod_async(d_picks.ptr(), picks_h.as_ptr() as *const u8, d_picks.len()).unwrap();
+            stream.htod_async(d_wts.ptr(), wts_h.as_ptr() as *const u8, d_wts.len()).unwrap();
         }
 
         let sc = Exl3MoeScratch::alloc(&ctx, rows, slots, dims, inter, 4).unwrap();
@@ -1432,8 +1442,8 @@ mod tests {
             ut_ptrs: d_ut_ptrs.ptr(),
             dt_ptrs: d_dt_ptrs.ptr(),
             k2_g: d_k2.ptr(),
-            k2_u: d_k2.ptr(),
-            k2_d: d_k2.ptr(),
+            k2_u: d_k2.at(n_experts * 4),
+            k2_d: d_k2.at(2 * n_experts * 4),
             suh_g: d_suh_g.ptr(),
             suh_u: d_suh_u.ptr(),
             svh_g: d_svh_g.ptr(),
@@ -1481,9 +1491,9 @@ mod tests {
                     &gt_host[e],
                     &ut_host[e],
                     &dt_host[e],
-                    k2s[e],
-                    k2s[e],
-                    k2s[e],
+                    k2s[0][e],
+                    k2s[1][e],
+                    k2s[2][e],
                     &suh_g_h[e * dims..(e + 1) * dims],
                     &suh_u_h[e * dims..(e + 1) * dims],
                     &svh_g_h[e * inter..(e + 1) * inter],
@@ -1511,7 +1521,7 @@ mod tests {
         }
         let rel_l2 = (err_sq / n_ref.max(1e-30)).sqrt();
         let cos = dot / (n_gpu.sqrt() * n_ref.sqrt());
-        println!("[RTX 3090 EXL3 MUL1 2b+3b+4b+5b parity] rel_L2={rel_l2:.6} cos_sim={cos:.8}");
+        println!("[RTX 3090 EXL3 MUL1 rows={rows} k2={k2s:?} parity] rel_L2={rel_l2:.6} cos_sim={cos:.8}");
         assert!(cos > 0.99995, "MUL1 cos_sim too low: {cos}");
         assert!(rel_l2 < 0.005, "MUL1 rel_L2 too high: {rel_l2}");
 
@@ -1605,7 +1615,7 @@ mod tests {
             (Codebook::Mcg, Exl3Codebook::Mcg),
             (Codebook::Mul1, Exl3Codebook::Mul1),
         ] {
-            for k2 in [4usize, 6, 8, 10, 12, 14, 16] {
+            for k2 in 2..=16 {
                 let trellis = gen_trellis(900 + k2 as u64 * 101 + (cb_gpu as u64), k_dim / 16, n_dim / 16, k2);
                 let d_tr = ctx.alloc_device(trellis.len()).unwrap();
                 unsafe {
@@ -1671,6 +1681,6 @@ mod tests {
                 );
             }
         }
-        println!("[RTX 3090 EXL3 dequant_to_bf16] MCG + MUL1 across 2b..8b verified exact!");
+        println!("[RTX 3090 EXL3 dequant_to_bf16] MCG and MUL1 passed at every half-bit width from 1 to 8 bpw");
     }
 }
