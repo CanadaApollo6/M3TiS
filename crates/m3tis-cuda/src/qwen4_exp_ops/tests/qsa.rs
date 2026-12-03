@@ -296,7 +296,9 @@ fn sparse_gqa_matches_cpu_with_partial_tail() {
                     (v / step).round_ties_even() * step
                 };
                 let gate_value = f16_to_f32(gate[(r * 24 + h) * 512 + 256 + d]);
-                let want = round_half(round_half(numerator[i] / den) * f64::from(sig(gate_value)));
+                let e = round_half((-f64::from(gate_value)).exp());
+                let sigmoid = round_half(1.0 / round_half(1.0 + e));
+                let want = round_half(round_half(numerator[i] / den) * sigmoid);
                 let got = f64::from(f16_to_f32(actual[(r * 24 + h) * 256 + d]));
                 assert!(
                     (got - want).abs() < 1e-4,
@@ -305,4 +307,80 @@ fn sparse_gqa_matches_cpu_with_partial_tail() {
             }
         }
     }
+}
+
+#[test]
+fn sparse_attention_uses_reference_fp16_sigmoid() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen35Ops::load_fp16_attention(&c).unwrap();
+    let q = upload(&c, &s, &vec![0u16; 24 * 256]);
+    let mut gate = vec![0u16; 24 * 512];
+    // -12, -1, -0.75, -0.5, 0.5, 0.75, 1 and 12 in the interleaved gate of head zero.
+    gate[256..264].copy_from_slice(&[
+        0xca00, 0xbc00, 0xba00, 0xb800, 0x3800, 0x3a00, 0x3c00, 0x4a00,
+    ]);
+    let gate = upload(&c, &s, &gate);
+    let k = upload(&c, &s, &vec![0u16; 512]);
+    let v = upload(&c, &s, &vec![0x3c00u16; 512]);
+    let out = c.alloc_device(24 * 256 * 2).unwrap();
+    // At the first token the attended value is identically one in every channel.
+    op.sparse_gqa(
+        &s,
+        q.ptr(),
+        gate.ptr(),
+        k.ptr(),
+        v.ptr(),
+        out.ptr(),
+        0,
+        1,
+        0,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        read::<u16>(&s, &out)[..8],
+        [0, 13389, 13602, 13835, 14587, 14703, 14809, 15360]
+    );
+}
+
+#[test]
+fn attention_rope_at_the_context_ceiling() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen35Ops::load_fp16_attention(&c).unwrap();
+    let qg = upload(&c, &s, &vec![0x3c00u16; 512]);
+    let k = upload(&c, &s, &[0x3c00u16; 256]);
+    let weights = upload(&c, &s, &[0u16; 256]);
+    let qout = c.alloc_device(512).unwrap();
+    let kout = c.alloc_device(512).unwrap();
+    let vout = c.alloc_device(512).unwrap();
+    op.qkv_prep_rope_kv(
+        &s,
+        qg.ptr(),
+        k.ptr(),
+        k.ptr(),
+        weights.ptr(),
+        weights.ptr(),
+        qout.ptr(),
+        kout.ptr(),
+        vout.ptr(),
+        1,
+        1,
+        1,
+        64,
+        32_767,
+        1,
+        1e7,
+        1e-6,
+    )
+    .unwrap();
+    // Exllamav3's model RoPE on an all-ones, half-precision head.
+    let expected = [
+        14940i16, -17052, -16994, 15693, -17087, -17420, 15605, -17205, 15197, 14769, 15782,
+        -17208, -16986, -17251, -17624, 15073, 13014, 15382, -19852, -16987, -17829, -21379, 13893,
+        14651, 14950, 15120, 15218, 15275, 15309, 15329, 15342, 15349,
+    ];
+    assert_eq!(read::<i16>(&s, &qout)[..32], expected);
+    assert_eq!(read::<i16>(&s, &kout)[..32], expected);
 }

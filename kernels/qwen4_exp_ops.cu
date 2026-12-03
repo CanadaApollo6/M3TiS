@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <math.h>
+#include "qwen4_rotary.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
 namespace {
@@ -153,11 +154,8 @@ __device__ void index_norm_rope(float x[4], const float* weight, half* out, int 
         half v = __float2half_rn(x[i] * (1.f + weight[d + i]) * inv);
         const half partner = __shfl_xor_sync(0xffffffff, v, 8);
         if (d < 64) {
-            const float freq = 1.f / float(pow(1e7, double((d + i) % 32) / 32.0));
-            // The reference rotates in fp32. Reduce the rounded fp32 angle before fast sin/cos.
-            const double angle = remainder(double(position * freq), 6.2831853071795864769);
             float sn, cs;
-            sincosf(float(angle), &sn, &cs);
+            qwen4_rotary_sincos(position, (d + i) % 32, 32, 1e7f, &sn, &cs);
             v = __float2half_rn(fmaf(float(v), cs, float(partner) * (d < 32 ? -sn : sn)));
         }
         out[d + i] = v;

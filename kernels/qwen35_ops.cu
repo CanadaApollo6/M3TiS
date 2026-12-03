@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
+#include "qwen4_rotary.cuh"
 
 namespace m3tis_q35 {
 
@@ -426,11 +428,15 @@ __device__ __forceinline__ void qkv_prep_rope_kv(
     const int half_rot = rotary_dim >> 1;
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
-        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
-        double ang = (double)(pos0 + rope_delta + r) * (double)inv_freq;
-        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
         float s, c;
-        sincosf((float)ang, &s, &c);
+        if constexpr (std::is_same_v<T, half>) {
+            qwen4_rotary_sincos(pos0 + rope_delta + r, pair_i, half_rot, rope_theta, &s, &c);
+        } else {
+            const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+            double ang = (double)(pos0 + rope_delta + r) * (double)inv_freq;
+            ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+            sincosf((float)ang, &s, &c);
+        }
         if (d < half_rot) {
             out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
         } else {
@@ -587,8 +593,16 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
 
 __device__ inline float2 unpack(half2 v) { return __half22float2(v); }
 __device__ inline float2 unpack(__nv_bfloat162 v) { return __bfloat1622float2(v); }
-template <typename T> __device__ inline float attention_value(float v) { return v; }
-template <> __device__ inline float attention_value<half>(float v) { return float(half(v)); }
+__device__ inline half2 gate_attention(float x, float y, half2 gate) {
+    const half2 exp_neg = h2exp(__hneg2(gate));
+    const half2 sigmoid = h2rcp(__hadd2(__float2half2_rn(1.f), exp_neg));
+    return __hmul2(__floats2half2_rn(x, y), sigmoid);
+}
+
+__device__ inline __nv_bfloat162 gate_attention(float x, float y, __nv_bfloat162 gate) {
+    const float2 g = unpack(gate);
+    return __floats2bfloat162_rn(x * m3tis_q35::sigmoid_f32(g.x), y * m3tis_q35::sigmoid_f32(g.y));
+}
 
 template <typename T, typename Pair>
 __device__ __forceinline__ void gqa_attend_gated(
@@ -670,10 +684,7 @@ __device__ __forceinline__ void gqa_attend_gated(
     Pair* out_b2 = reinterpret_cast<Pair*>(&out_u4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 gf = unpack(g_b2[i]);
-        const float o0 = attention_value<T>(acc[2 * i] * inv_l) * m3tis_q35::sigmoid_f32(gf.x);
-        const float o1 = attention_value<T>(acc[2 * i + 1] * inv_l) * m3tis_q35::sigmoid_f32(gf.y);
-        out_b2[i] = Pair(T(o0), T(o1));
+        out_b2[i] = gate_attention(acc[2 * i] * inv_l, acc[2 * i + 1] * inv_l, g_b2[i]);
     }
     *reinterpret_cast<uint4*>(out_bf16 + ((size_t)r * nh_q + h) * 256 + d0) = out_u4;
 }
