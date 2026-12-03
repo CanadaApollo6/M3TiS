@@ -51,7 +51,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
     ap.add_argument("out")
-    ap.add_argument("--prompts", help="JSONL with a 'text' field (raw text) or 'role_prompt' (wrapped in the chat template)")
+    inputs = ap.add_mutually_exclusive_group()
+    inputs.add_argument("--prompts", help="JSONL with a 'text' field (raw text) or 'role_prompt' (wrapped in the chat template)")
+    inputs.add_argument("--tokens-npy", help="run one frozen int32 token sequence without retokenizing")
+    ap.add_argument("--qsa-positions", type=int, nargs="+", help="capture the complete blocks actually passed to attention")
     ap.add_argument("--no-hidden", action="store_true", help="skip per-module outputs (routing study on long prompts)")
     ap.add_argument("--full-head", action="store_true", help="also save all head logits for isolated module parity")
     ap.add_argument("--top2", action="store_true", help="also save the top two token ids and scores at every position")
@@ -63,9 +66,18 @@ def main():
     model = Model.from_config(config)
     tokenizer = Tokenizer.from_config(config)
 
-    rows = [json.loads(l) for l in open(args.prompts)] if args.prompts else DEFAULT_PROMPTS
-    texts = [r["text"] if "text" in r else model.default_chat_prompt(r["role_prompt"]) for r in rows]
-    ids = [tokenizer.encode(t, add_bos=False, encode_special_tokens=True)[:, : args.max_tokens] for t in texts]
+    if args.tokens_npy:
+        tokens = np.load(args.tokens_npy, allow_pickle=False)
+        if tokens.dtype != np.int32 or tokens.ndim != 1:
+            ap.error("--tokens-npy requires int32 [T]")
+        ids = [torch.from_numpy(tokens[:args.max_tokens]).long().unsqueeze(0)]
+        texts = [""]
+    else:
+        rows = [json.loads(l) for l in open(args.prompts)] if args.prompts else DEFAULT_PROMPTS
+        texts = [r["text"] if "text" in r else model.default_chat_prompt(r["role_prompt"]) for r in rows]
+        ids = [tokenizer.encode(t, add_bos=False, encode_special_tokens=True)[:, : args.max_tokens] for t in texts]
+    if args.qsa_positions and any(pos < 2051 or pos >= x.shape[1] for x in ids for pos in args.qsa_positions):
+        ap.error("each QSA sample must be a visible sparse query")
 
     os.makedirs(args.out, exist_ok=True)
     manifest = {
@@ -141,7 +153,25 @@ def main():
                     del full_head
                     xs[i] = None
                     continue
+                indexer = getattr(getattr(module, "attn", None), "qsa_indexer", None)
+                if args.qsa_positions and indexer:
+                    original_select = indexer._select_rows
+
+                    def capture_blocks(q, pool, pos0, total, out, *rest, expand=True):
+                        original_select(q, pool, pos0, total, out, *rest, expand=expand)
+                        for pos in args.qsa_positions:
+                            if pos0 <= pos < pos0 + len(out):
+                                row = out[pos - pos0]
+                                if expand:
+                                    row = row[(row >= 0) & (row < (pos + 1) // 4 * 4)] // 4
+                                blocks = torch.unique(row[row >= 0], sorted=True).int().cpu().numpy()
+                                assert len(blocks) == indexer.block_topk
+                                np.save(os.path.join(d, f"blocks_m{idx:03d}_p{pos}.npy"), blocks)
+
+                    indexer._select_rows = capture_blocks
                 x = module.forward(x, p)
+                if args.qsa_positions and indexer:
+                    indexer._select_rows = original_select
                 if sink:
                     experts[i].append(torch.cat(sink, 0).numpy())
                 if not args.no_hidden and torch.is_tensor(x) and x.is_floating_point():
