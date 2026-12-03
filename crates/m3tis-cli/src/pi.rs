@@ -156,7 +156,8 @@ pub fn merge_pi_models_json(existing_raw: Option<&str>, opts: &PiSetupOpts) -> R
 }
 
 /// Idempotently write or update `~/.pi/agent/models.json` with atomic rename and restrictive permissions.
-pub fn run_pi_setup(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
+/// Writes the `m3tis` provider into Pi's `models.json` without printing.
+pub fn write_pi_models_json(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
     let existing = if opts.models_json_path.exists() {
         Some(fs::read_to_string(&opts.models_json_path)?)
     } else {
@@ -219,7 +220,11 @@ pub fn run_pi_setup(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    Ok(())
+}
 
+pub fn run_pi_setup(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
+    write_pi_models_json(opts)?;
     let model_id = opts
         .extra_model_id
         .as_deref()

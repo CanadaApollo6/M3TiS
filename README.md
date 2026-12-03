@@ -195,6 +195,22 @@ Endpoints exposed by `m3tis serve`:
 - `POST /v1/chat/completions` (supports `stream: true` SSE, OpenAI `tools` and streaming `tool_calls`, OpenAI `image_url` data URIs on Qwen3-VL and Inkling-2 models, OpenAI `n=1..=8` with concurrent shared-prefix request coalescing, `<think>` to `reasoning_content` splitting, and `prompt_tokens_details.cached_tokens`)
 - `POST /v1/completions`
 
+## `metis`: pick a model and chat with live stats
+
+Link the binary as `metis` once:
+
+```bash
+ln -sf "$PWD/target/release/m3tis" ~/.local/bin/metis
+```
+
+Run `metis` (or bare `m3tis`) in a terminal. It lists the downloaded catalog models with their size on disk and `[draft]`, `[pi-lora]`, and `[vision]` badges. When you pick one, `metis` does the following:
+
+1. Starts `m3tis serve` in the background on port 8080, or on a free port if 8080 is taken. The engine log goes to `~/.cache/m3tis/logs/<model>.log`. If an engine already serves that model on the port, `metis` reuses it.
+2. Updates the `m3tis` provider in `~/.pi/agent/models.json`.
+3. Opens Pi with a stats bar under the editor. The bar polls the engine's `GET /stats` and shows live decode tok/s while a reply streams, a sparkline of recent replies, prefill speed and cached tokens, draft tokens per round and acceptance, VRAM expert hit rate and disk reads, and context use.
+
+When you quit Pi, `metis` prints the session's reply count, tokens, and average decode speed, then stops the engine it started. Pass serve flags through `m3tis pick`, for example `m3tis pick --preset warp --port 8090`.
+
 ## Use with Pi
 
 M3TiS writes a local `m3tis` custom provider entry directly into `~/.pi/agent/models.json` for [Pi](https://pi.dev) (tested with Pi 1.6.0) covering all catalog models, including `["text", "image"]` inputs on vision-capable checkpoints:

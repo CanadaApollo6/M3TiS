@@ -10,7 +10,10 @@
 //! - `pack-v2 <in> <out>`       : Mixed-bitwidth (`3b` hot / `2b` cold) Zipf `.m3tis` v2 packer.
 
 mod pack_v2;
+mod launcher;
+mod live_stats;
 mod pi;
+mod picker;
 mod registry;
 mod server;
 
@@ -59,11 +62,12 @@ impl Rng {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
+    if args.len() < 2 && !picker::interactive() {
         print_usage();
         std::process::exit(2);
     }
-    let res = match args[1].as_str() {
+    let res = match args.get(1).map_or("pick", String::as_str) {
+        "pick" => launcher::run(args.get(2..).unwrap_or(&[])),
         "models" => {
             registry::print_models_catalog();
             Ok(())
@@ -95,6 +99,8 @@ fn print_usage() {
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
+    eprintln!("  metis | m3tis              (in a terminal: pick a local model, start it, and chat in Pi with live stats)");
+    eprintln!("  m3tis pick [serve flags]   (the same, with serve flags such as --preset warp or --port 8090)");
     eprintln!("  m3tis models");
     eprintln!("  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force]");
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [...]");

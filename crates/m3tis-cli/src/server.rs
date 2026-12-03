@@ -2,6 +2,7 @@
 //!
 //! Endpoints:
 //! - `GET  /health`                : Live status, architecture, context window, VRAM/RAM slots, drafter state
+//! - `GET  /stats`                 : Live decode progress, last request's speed, session totals
 //! - `GET  /v1/models`             : OpenAI model catalog
 //! - `POST /v1/chat/completions`   : OpenAI Chat Completions (streaming SSE & JSON) with `<think>`
 //!                                   -> `reasoning_content` and `<tool_call>` -> `tool_calls` support
@@ -980,6 +981,11 @@ fn handle_connection(
             );
             write_response(stream, 200, "OK", "application/json", body.as_bytes())?;
         }
+        ("GET", "/stats") => {
+            let max_ctx = meta.health.lock().map_or(0, |h| h.max_ctx);
+            let body = crate::live_stats::json(&cfg.model_name, max_ctx);
+            write_response(stream, 200, "OK", "application/json", body.as_bytes())?;
+        }
         ("GET", "/v1/models") => {
             let now = unix_now();
             let body = format!(
@@ -1566,6 +1572,7 @@ fn handle_chat_completions(
     let skip_special_decode = !is_inkling2;
     let (prompt_tokens, image_spans) =
         tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
+    let prompt_len = prompt_tokens.len();
     if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
         let msg = format!(
             r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
@@ -1599,6 +1606,7 @@ fn handle_chat_completions(
     };
 
     if do_stream {
+        let _live = crate::live_stats::begin(prompt_len);
         if write_sse_headers(stream).is_err() {
             cancel_all(&choice_cancels);
             drop(tok_rx);
@@ -1675,6 +1683,7 @@ fn handle_chat_completions(
                 continue;
             }
             states[c].consumed_toks += 1;
+            crate::live_stats::token();
             let piece = states[c].dec.push(tokenizer, tok_id, skip_special_decode);
             if piece.is_empty() {
                 continue;
@@ -2177,6 +2186,30 @@ fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
     } else {
         String::new()
     };
+    let (tok_per_round, accept_pct) = if done.spec_stats.rounds > 0 {
+        (
+            (done.spec_stats.rounds + done.spec_stats.total_accepted) as f64
+                / done.spec_stats.rounds as f64,
+            100.0 * done.spec_stats.total_accepted as f64
+                / done.spec_stats.total_drafted.max(1) as f64,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    crate::live_stats::record(crate::live_stats::Last {
+        prompt_tokens: done.prompt_tokens,
+        cached_tokens: done.prefix_cached_tokens,
+        from_disk: done.prefix_from_disk,
+        prefill_secs: done.prefill_secs,
+        prefill_tps: pf_tps,
+        gen_tokens: gen_toks,
+        decode_secs: done.decode_secs,
+        decode_tps: dec_tps,
+        tok_per_round,
+        accept_pct,
+        vram_hit_pct: vhit_pct,
+        disk_gb: dgb,
+    });
     let disk_tag = if done.prefix_from_disk { " disk" } else { "" };
     println!(
         "[serve {req_id} stream={streamed}] prompt={} (cached={}{disk_tag} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% disk_miss={dm} ({dgb:.2} GB)",
