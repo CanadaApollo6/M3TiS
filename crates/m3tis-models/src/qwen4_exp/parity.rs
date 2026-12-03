@@ -146,11 +146,7 @@ fn smoke2_trunk() -> super::Result<()> {
                         let layer = if module == 2 { 0 } else { module - 3 };
                         let picked = model.block(&input, &mut st, layer, r)?;
                         let reference = &ref_routes[layer * r * 10..(layer + 1) * r * 10];
-                        let overlap = picked
-                            .chunks_exact(10)
-                            .zip(reference.chunks_exact(10))
-                            .map(|(a, b)| a.iter().filter(|&&id| b.contains(&(id as i16))).count())
-                            .sum::<usize>();
+                        let overlap = route_overlap(&picked, reference);
                         assert!(
                             overlap * 100 >= r * 10 * 99,
                             "p{i} layer {layer} routing {overlap}"
@@ -285,10 +281,17 @@ fn load_model(depth: usize) -> super::Result<(super::Qwen4ExpModel, super::LoadO
 
 fn route_overlap(picked: &[i32], expected: &[i16]) -> usize {
     assert_eq!(picked.len(), expected.len());
+    assert_eq!(picked.len() % 10, 0);
     picked
         .chunks_exact(10)
         .zip(expected.chunks_exact(10))
-        .map(|(a, b)| a.iter().filter(|&&id| b.contains(&(id as i16))).count())
+        .map(|(a, b)| {
+            for j in 0..10 {
+                assert!((0..512).contains(&a[j]) && !a[..j].contains(&a[j]));
+                assert!((0..512).contains(&b[j]) && !b[..j].contains(&b[j]));
+            }
+            a.iter().filter(|&&id| b.contains(&(id as i16))).count()
+        })
         .sum()
 }
 
@@ -443,16 +446,16 @@ fn prefill_logits(
     tokens: &[i32],
     chunk: usize,
     routes: &[i16],
-) -> super::Result<(Vec<f32>, usize)> {
+) -> super::Result<(Vec<f32>, [usize; 48])> {
     use super::*;
     let mut st = model.new_state(tokens.len())?;
     let mut logits = Vec::with_capacity(tokens.len() * VOCAB);
-    let mut overlap = 0;
+    let mut overlap = [0; 48];
     for part in tokens.chunks(chunk) {
         let start = st.position;
         let x = model.forward_with_routes(&mut st, part, |layer, ids| {
             let offset = (layer * tokens.len() + start) * 10;
-            overlap += route_overlap(ids, &routes[offset..offset + ids.len()]);
+            overlap[layer] += route_overlap(ids, &routes[offset..offset + ids.len()]);
         })?;
         let (mixed, _) = model.dev.mix(&x, &model.final_site, part.len())?;
         for row in 0..part.len() {
@@ -476,8 +479,10 @@ fn unit3_chained_prefill() -> super::Result<()> {
             let p = Prompt::fixture(suite, i);
             let tokens = p.tokens();
             let r = tokens.len();
-            let (actual, overlap) =
+            let (actual, per_layer) =
                 prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+            let overlap: usize = per_layer.iter().sum();
+            println!("chained routes {suite}/p{i} per_layer={per_layer:?}");
             let expected = p.logits_tail(r);
             let tail_start = r - r.min(32);
             let (abs, rel, cos) = metrics(&actual[tail_start * VOCAB..], &expected);
