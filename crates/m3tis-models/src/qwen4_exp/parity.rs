@@ -121,3 +121,110 @@ fn smoke2_reference_layout() {
         assert!(p.routes(rows).iter().all(|v| (0..512).contains(v)));
     }
 }
+
+#[test]
+#[ignore = "requires RTX 3090, Flash-Next checkpoint, PK3 pack and smoke2"]
+fn smoke2_trunk() -> super::Result<()> {
+    use super::*;
+    let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("models/Qwen3.8-Flash-Next-exl3-2.68bpw")
+            .into_os_string()
+    }));
+    let ctx = CudaContext::new(0)?;
+    let opts = LoadOptions {
+        vram_gib: Some(1.8),
+        ram_gib: 2.,
+        ..Default::default()
+    };
+    let mut model = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, 4)?;
+    for i in 0..3 {
+        let p = Prompt::smoke(i);
+        let tokens = p.tokens();
+        let r = tokens.len();
+        let ref_routes = p.routes(r);
+        let mut st = model.new_state(r)?;
+        for module in 0..=6 {
+            let mut routes = None;
+            let result = if module == 0 {
+                model.embedding(&tokens)?
+            } else {
+                let input = model.dev.upload(&p.module(module - 1, r))?;
+                match module {
+                    1 => model.expand(&input, r)?,
+                    3 => {
+                        model.apply_ple(&input, &tokens, &mut st)?;
+                        input
+                    }
+                    _ => {
+                        let layer = if module == 2 { 0 } else { module - 3 };
+                        let picked = model.block(&input, &mut st, layer, r)?;
+                        let reference = &ref_routes[layer * r * 10..(layer + 1) * r * 10];
+                        let overlap = picked
+                            .chunks_exact(10)
+                            .zip(reference.chunks_exact(10))
+                            .map(|(a, b)| a.iter().filter(|&&id| b.contains(&(id as i16))).count())
+                            .sum::<usize>();
+                        assert!(
+                            overlap * 100 >= r * 10 * 99,
+                            "p{i} layer {layer} routing {overlap}"
+                        );
+                        routes = Some(overlap);
+                        input
+                    }
+                }
+            };
+            let (abs, rel, cos) = metrics(&model.dev.read::<f32>(&result)?, &p.module(module, r));
+            println!(
+                "p{i} m{module} max={abs:.8} rel={rel:.8} cos={cos:.8} routes={routes:?}/{}",
+                r * 10
+            );
+            assert!(cos > 0.99998 && rel < 0.006);
+        }
+        let mut state = model.new_state(r)?;
+        let full = model.forward(&mut state, &tokens)?;
+        let got = model.dev.read::<f32>(&full)?;
+        let (_, rel, cos) = metrics(&got, &p.module(6, r));
+        println!("p{i} trunk end-to-end rel={rel:.8} cos={cos:.8}");
+        assert!(rel < 0.03);
+        let mut state = model.new_state(r)?;
+        model.forward(&mut state, &tokens[..r - 1])?;
+        let last = model.forward(&mut state, &tokens[r - 1..])?;
+        let (_, rel, cos) = metrics(&model.dev.read::<f32>(&last)?, &got[(r - 1) * HD..]);
+        println!("p{i} decode vs prefill rel={rel:.8} cos={cos:.8}");
+        assert!(rel < 0.015);
+        let streams = model.dev.upload(&p.module(50, r))?;
+        let (mixed, _) = model.dev.mix(&streams, &model.final_site, r)?;
+        let (peak, rel, cos) = metrics(&model.dev.read::<f32>(&mixed)?, &p.module(51, r));
+        println!("p{i} final mixer max={peak:.8} rel={rel:.8} cos={cos:.8}");
+        assert!(rel < 0.005);
+        let head_in = model.dev.upload(&p.module(51, r))?;
+        let bf = model.dev.bf16(&head_in)?;
+        let logits = model
+            .dev
+            .exl(bf.at((r - 1) * D * 2), &model.head, 1, true)?;
+        let actual = model.dev.read::<f32>(&logits)?;
+        let a = read(&p.0.join("logits_tail.npy"), "<f4", 4).unwrap();
+        assert_eq!(a.shape, [r.min(32), VOCAB]);
+        let expected: Vec<_> = a.bytes[a.bytes.len() - VOCAB * 4..]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let (peak, rel, cos) = metrics(&actual, &expected);
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        println!(
+            "p{i} isolated head max={peak:.8} rel={rel:.8} cos={cos:.8} argmax={} reference={}",
+            argmax(&actual),
+            argmax(&expected)
+        );
+        assert!(rel < 0.015);
+        assert_eq!(argmax(&actual), argmax(&expected));
+    }
+    Ok(())
+}

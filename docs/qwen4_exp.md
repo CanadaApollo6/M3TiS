@@ -46,8 +46,8 @@ Source of truth: exllamav3 1.6.9 (`architecture/qwen4_exp.py`, `modules/hypercon
   (mean, `k_layernorm`, RoPE at the block start); score = sum over 4 heads of relu(q . k) / sqrt(128) in fp32;
   keep top min(512, blocks) complete blocks + the partial tail. Exactly dense attention up to 2051 tokens.
 - MoE: router logits in fp32 from f16 `gate.weight` [512, 2560]; top-10 then softmax over the 10; SwiGLU
-  experts at 640; shared expert (640) times sigmoid(`shared_expert_gate`). Experts Q3 in layers 0-3, Q2.5 in
-  layers 4-47 (EXL3 `mul1` codebook, trellis last dim 40 = half-bit width k2 = 5).
+  experts at 640; shared expert (640) times sigmoid(`shared_expert_gate`). Experts Q3 in layers 0-3 and 44-47, Q2.5 in
+  layers 4-43 (EXL3 `mul1` codebook, trellis last dim 40 = half-bit width k2 = 5).
 - PLE before block 1 (`layers.1.ple`): n-gram embedding e (16 heads x 160, hashed 2- and 3-grams of token ids,
   eos-segmented, K=8 `mul1` ring rows + head bias), `key = norm_key(key_proj(e))`, `value = value_proj(e)`,
   `q = norm_query(streams)`, gate per stream = signed-sqrt((key_h . q_h) / sqrt(2560)), `gated_h =
@@ -63,7 +63,7 @@ threading them through `qwen35_moe.rs` would branch its 9k lines; reuse its kern
 | Piece | Reused | New |
 |---|---|---|
 | EXL3 dense linears (qkv, z, out, q/k/v/o, indexer, shared expert, lm_head) | `exl3_dense` / `linear_exl3` | - |
-| Routed experts | `TieredExpertPool`, `.m3tis` pack (`tools/m3tis_pack.py`, mixed widths), `exl3_moe` | odd `k2` (2.5 bpw) support in `exl3_moe.cu`, `exl3_dense.cu`, `exl3_ref.rs` |
+| Routed experts | `TieredExpertPool`, `.m3tis` pack (`tools/m3tis_pack.py`, PK3 for half-bit widths), `exl3_moe` | odd `k2` (2.5 bpw) support in `exl3_moe.cu`, `exl3_dense.cu`, `exl3_ref.rs` |
 | GDN | `Qwen35Ops` conv1d + `gdn_step` (16/48 heads, groups 3) | sigmoid mode for `rmsnorm_gated` |
 | Full attention | `qkv_prep_rope_kv`, `gqa_*_gated`, `TieredKvLayer` | QSA indexer + block-sparse attend (phase 3) |
 | Router | `softmax_topk` on fp32 logits | f16-weight fp32-accum GEMV (router + shared gate stacked [513, 2560]) |

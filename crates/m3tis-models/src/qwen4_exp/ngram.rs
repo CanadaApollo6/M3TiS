@@ -1,0 +1,178 @@
+use super::{PLE, Result};
+use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::File,
+    os::unix::fs::FileExt,
+    path::Path,
+};
+
+const SHARD_ROWS: usize = 2_500_012;
+const ROW: usize = 162;
+const PAGE: usize = 4096;
+const BATCH: usize = 64;
+pub(super) const TABLE: &str = "ple_embedding.ngram_embedding";
+// Leave room for the hash index and LRU in the 256 MiB host budget.
+const CAPACITY: usize = 1_000_000;
+#[repr(align(4096))]
+#[derive(Clone)]
+struct Buffer([u8; 2 * PAGE]);
+
+pub(super) struct NgramStore {
+    // Retire the ring before its destination buffers in case of an undrained I/O error.
+    ring: IoRing,
+    pages: Vec<Buffer>,
+    file: DirectFile,
+    tail: Vec<u8>,
+    shards: Vec<u64>,
+    sizes: [i64; 16],
+    offsets: [i64; 16],
+    mult: [i64; 3],
+    eos: i32,
+    cache: HashMap<usize, (Box<[u8; ROW]>, u64)>,
+    recent: BTreeSet<(u64, usize)>,
+    clock: u64,
+}
+impl NgramStore {
+    pub fn open(st: &SafetensorsIndex, dir: &Path, eos: i32) -> Result<Self> {
+        let base = format!("{PLE}.{TABLE}");
+        let path = dir.join("ngram_embedding.safetensors");
+        let file = DirectFile::open(&path)?;
+        let mut shards = Vec::new();
+        for i in 0..128 {
+            let loc = st.get(&format!("{base}.shard_{i}.trellis"))?;
+            if loc.shape != [SHARD_ROWS, 81]
+                || loc.dtype != "I16"
+                || st.shards[loc.shard_idx] != path
+            {
+                return Err(format!("invalid n-gram shard {i}").into());
+            }
+            shards.push(loc.file_offset);
+        }
+        fn params<const N: usize>(st: &SafetensorsIndex, name: String) -> Result<[i64; N]> {
+            let loc = st.get(&name)?;
+            if loc.shape != [N] || loc.dtype != "I64" {
+                return Err(format!("invalid {name}").into());
+            }
+            let raw = st.read_vec(&name)?;
+            Ok(std::array::from_fn(|i| {
+                i64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
+            }))
+        }
+        let sizes = params(st, format!("{base}.head_vocab_sizes"))?;
+        let offsets = params(st, format!("{base}.head_offsets"))?;
+        for (&sz, &off) in sizes.iter().zip(&offsets) {
+            if sz <= 0
+                || off < 0
+                || off
+                    .checked_add(sz)
+                    .is_none_or(|n| n > 128 * SHARD_ROWS as i64)
+            {
+                return Err("n-gram head outside table".into());
+            }
+        }
+        // O_DIRECT cannot return a full page past EOF. Keep the final partial page once.
+        let mut tail = vec![0; file.len as usize % PAGE];
+        let tail_start = file.len - tail.len() as u64;
+        File::open(path)?.read_exact_at(&mut tail, tail_start)?;
+        Ok(Self {
+            ring: IoRing::new(BATCH as u32, false)?,
+            pages: vec![Buffer([0; 2 * PAGE]); BATCH],
+            file,
+            tail,
+            shards,
+            sizes,
+            offsets,
+            mult: params(st, format!("{base}.layer_multipliers"))?,
+            eos,
+            cache: HashMap::new(),
+            recent: BTreeSet::new(),
+            clock: 0,
+        })
+    }
+
+    fn ids(&self, tokens: &[i32], history: &mut [i32; 2]) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(tokens.len() * 16);
+        for &t in tokens {
+            let two = (t as i64).wrapping_mul(self.mult[0])
+                ^ (history[1] as i64).wrapping_mul(self.mult[1]);
+            let three = two ^ (history[0] as i64).wrapping_mul(self.mult[2]);
+            for h in 0..16 {
+                let hash = if h < 8 { two } else { three };
+                ids.push((self.offsets[h] + hash.rem_euclid(self.sizes[h])) as usize);
+            }
+            *history = if t == self.eos {
+                [t, t]
+            } else {
+                [history[1], t]
+            };
+        }
+        ids
+    }
+
+    pub fn gather(&mut self, tokens: &[i32], history: &mut [i32; 2]) -> Result<Vec<u8>> {
+        if self.ring.is_poisoned() {
+            return Err("n-gram I/O ring retired".into());
+        }
+        let mut next = *history;
+        let ids = self.ids(tokens, &mut next);
+        // Copy hits into the output before inserting misses can evict them.
+        let mut output = vec![0; ids.len() * ROW];
+        let mut misses: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (r, &id) in ids.iter().enumerate() {
+            if let Some((row, stamp)) = self.cache.get_mut(&id) {
+                output[r * ROW..(r + 1) * ROW].copy_from_slice(row.as_slice());
+                self.recent.remove(&(*stamp, id));
+                self.clock += 1;
+                *stamp = self.clock;
+                self.recent.insert((*stamp, id));
+            } else {
+                misses.entry(id).or_default().push(r);
+            }
+        }
+        let missing: Vec<_> = misses.into_iter().collect();
+        for batch in missing.chunks(BATCH) {
+            let mut ops = Vec::new();
+            let tail_start = self.file.len - self.tail.len() as u64;
+            for (i, (id, _)) in batch.iter().enumerate() {
+                let off = self.shards[id / SHARD_ROWS] + ((id % SHARD_ROWS) * ROW) as u64;
+                let aligned = off / PAGE as u64 * PAGE as u64;
+                let end = (off + ROW as u64).div_ceil(PAGE as u64) * PAGE as u64;
+                let whole = (end.min(tail_start) - aligned) as usize;
+                if whole > 0 {
+                    ops.push(ReadOp {
+                        fd: self.file.fd(),
+                        offset: aligned,
+                        len: whole,
+                        dst: self.pages[i].0.as_mut_ptr(),
+                        fixed_buf_idx: -1,
+                        user_data: i as u64,
+                    });
+                }
+                if end > tail_start {
+                    self.pages[i].0[whole..whole + self.tail.len()].copy_from_slice(&self.tail);
+                }
+            }
+            self.ring.read_batch_sync(&ops, &mut IoStats::default())?;
+            for (i, (id, positions)) in batch.iter().enumerate() {
+                let start =
+                    (self.shards[id / SHARD_ROWS] as usize + (id % SHARD_ROWS) * ROW) % PAGE;
+                let row: Box<[u8; ROW]> =
+                    Box::new(self.pages[i].0[start..start + ROW].try_into().unwrap());
+                for &r in positions {
+                    output[r * ROW..(r + 1) * ROW].copy_from_slice(row.as_slice());
+                }
+                if self.cache.len() >= CAPACITY {
+                    let (_, old) = self.recent.pop_first().unwrap();
+                    self.cache.remove(&old);
+                }
+                self.clock += 1;
+                self.cache.insert(*id, (row, self.clock));
+                self.recent.insert((self.clock, *id));
+            }
+        }
+        *history = next;
+        Ok(output)
+    }
+}

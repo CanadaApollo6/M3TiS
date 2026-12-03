@@ -1,2 +1,760 @@
+use crate::engine::LoadOptions;
+use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, upload_f32_tensor};
+use crate::weight_cache::PinnedUploader;
+use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
+use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType};
+use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
+use m3tis_cuda::linear::LinearKernels;
+use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
+use m3tis_cuda::qwen35_ops::Qwen35Ops;
+use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvLayer};
+use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, RouterRemapKernels, Stream};
+use m3tis_format::{
+    json::{JsonVal, parse_json},
+    safetensors::SafetensorsIndex,
+};
+use std::{error::Error, path::Path, sync::Arc};
+
+mod ngram;
+use ngram::NgramStore;
 #[cfg(test)]
 mod parity;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const PREFIX: &str = "model.language_model.";
+const PLE: &str = "model.language_model.layers.1.ple";
+const D: usize = 2560;
+const HD: usize = 4 * D;
+const CHUNK: usize = 64;
+const VOCAB: usize = 248320;
+
+pub struct Qwen4ExpConfig {
+    pub num_layers: usize,
+    pub eos: i32,
+}
+impl Qwen4ExpConfig {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let root = parse_json(&std::fs::read(dir.join("config.json"))?)?;
+        let t = root.get("text_config").ok_or("missing text_config")?;
+        for (name, value) in [
+            ("hidden_size", D),
+            ("hc_count", 4),
+            ("hc_lowrank", 320),
+            ("num_hidden_layers", 48),
+            ("num_experts", 512),
+            ("num_experts_per_tok", 10),
+            ("moe_intermediate_size", 640),
+            ("shared_expert_intermediate_size", 640),
+            ("num_attention_heads", 24),
+            ("num_key_value_heads", 2),
+            ("head_dim", 256),
+            ("full_attention_interval", 4),
+            ("linear_num_key_heads", 16),
+            ("linear_num_value_heads", 48),
+            ("linear_key_head_dim", 128),
+            ("linear_value_head_dim", 128),
+            ("linear_conv_kernel_dim", 4),
+            ("ngram_size", 3),
+            ("heads_per_ngram", 8),
+            ("split_ngram_parts", 128),
+            ("ple_conv_kernel_size", 4),
+            ("ple_embed_dim", 2560),
+            ("vocab_size", VOCAB),
+        ] {
+            if t.get_f64(name) != Some(value as f64) {
+                return Err(format!("unsupported qwen4_exp {name}, expected {value}").into());
+            }
+        }
+        let types = t
+            .get("layer_types")
+            .and_then(JsonVal::as_arr)
+            .ok_or("missing layer_types")?;
+        let rope = t.get("rope_parameters").ok_or("missing rope_parameters")?;
+        if t.get_str("model_type") != Some("qwen4_exp_text")
+            || t.get_str("output_gate_type") != Some("sigmoid")
+            || t.get_f64("rms_norm_eps") != Some(1e-6)
+            || rope.get_f64("partial_rotary_factor") != Some(0.25)
+            || rope.get_f64("rope_theta") != Some(1e7)
+            || types.len() != 48
+            || types.iter().enumerate().any(|(i, x)| {
+                x.as_str()
+                    != Some(if i % 4 == 3 {
+                        "full_attention"
+                    } else {
+                        "linear_attention"
+                    })
+            })
+            || !matches!(t.get("ple_layer_ids").and_then(JsonVal::as_arr),Some([id]) if id.as_i64()==Some(2))
+        {
+            return Err("unsupported qwen4_exp attention, PLE or stream geometry".into());
+        }
+        Ok(Self {
+            num_layers: types.len(),
+            eos: i32::try_from(t.get_i64("eos_token_id").ok_or("missing eos_token_id")?)?,
+        })
+    }
+}
+
+struct HcSite {
+    down: DeviceBuf,
+    up: DeviceBuf,
+    inject: Option<DeviceBuf>,
+    norm: DeviceBuf,
+}
+struct Gdn {
+    qkv: Exl3Weight,
+    z: Exl3Weight,
+    a: DeviceBuf,
+    b: DeviceBuf,
+    conv: DeviceBuf,
+    a_log: DeviceBuf,
+    dt: DeviceBuf,
+    norm: DeviceBuf,
+    out: Exl3Weight,
+}
+struct Attn {
+    q: Exl3Weight,
+    k: Exl3Weight,
+    v: Exl3Weight,
+    qn: DeviceBuf,
+    kn: DeviceBuf,
+    out: Exl3Weight,
+}
+enum Mixer {
+    Gdn(Gdn),
+    Attn(Attn),
+}
+struct Moe {
+    needs_half_bit: bool,
+    router: DeviceBuf,
+    sg: DeviceBuf,
+    gate: Exl3Weight,
+    up: Exl3Weight,
+    down: Exl3Weight,
+}
+struct Layer {
+    attn_site: HcSite,
+    mixer: Mixer,
+    mlp_site: HcSite,
+    moe: Moe,
+}
+struct Ple {
+    key: DeviceBuf,
+    value: DeviceBuf,
+    nk: DeviceBuf,
+    nq: DeviceBuf,
+    nc: DeviceBuf,
+    conv: DeviceBuf,
+    bias: DeviceBuf,
+}
+enum MixerState {
+    Gdn {
+        conv: DeviceBuf,
+        recurrent: DeviceBuf,
+    },
+    Attn(TieredKvLayer),
+}
+pub struct Qwen4ExpState {
+    mixers: Vec<MixerState>,
+    ple_conv: DeviceBuf,
+    history: [i32; 2],
+    position: usize,
+    max_ctx: usize,
+}
+
+struct Loader<'a> {
+    ctx: &'a Arc<CudaContext>,
+    s: &'a Stream,
+    st: &'a SafetensorsIndex,
+    u: PinnedUploader,
+}
+impl Loader<'_> {
+    fn tensor(&mut self, name: &str, shape: &[usize], dtype: &str) -> Result<DeviceBuf> {
+        let loc = self.st.get(name)?;
+        if loc.shape != shape || loc.dtype != dtype {
+            return Err(format!("invalid {name}: {:?} {}", loc.shape, loc.dtype).into());
+        }
+        Ok(self.u.upload_tensor(self.ctx, self.s, self.st, name)?)
+    }
+    fn floats(&mut self, name: &str, size: usize) -> Result<DeviceBuf> {
+        if self.st.get(name)?.shape != [size] {
+            return Err(format!("wrong size for {name}").into());
+        }
+        upload_f32_tensor(self.ctx, self.s, self.st, &mut self.u, name)
+    }
+    fn dense(&mut self, name: &str, n: usize, k: usize) -> Result<Exl3Weight> {
+        let w = upload_direct_exl3_weight(self.ctx, self.s, self.st, &mut self.u, name, n, k)?;
+        if w.cb != Codebook::Mul1 {
+            return Err(format!("expected mul1 for {name}").into());
+        }
+        Ok(w)
+    }
+    fn site(&mut self, name: &str, inject: bool) -> Result<HcSite> {
+        Ok(HcSite {
+            down: self.tensor(
+                &format!("{name}.input_mix_weight_down.weight"),
+                &[320, HD],
+                "F16",
+            )?,
+            up: self.tensor(
+                &format!("{name}.input_mix_weight_up.weight"),
+                &[HD, 320],
+                "F16",
+            )?,
+            inject: if inject {
+                Some(self.tensor(
+                    &format!("{name}.block_inject_weight.weight"),
+                    &[4, HD],
+                    "F16",
+                )?)
+            } else {
+                None
+            },
+            norm: self.floats(&format!("{name}.hc_norm.weight"), HD)?,
+        })
+    }
+    fn layer(&mut self, i: usize) -> Result<Layer> {
+        let base = format!("{PREFIX}layers.{i}");
+        let lin = format!("{base}.linear_attn");
+        let att = format!("{base}.self_attn");
+        let mlp = format!("{base}.mlp");
+        let shared = format!("{mlp}.shared_expert");
+        let mixer = if i % 4 == 3 {
+            Mixer::Attn(Attn {
+                q: self.dense(&format!("{att}.q_proj"), 12288, D)?,
+                k: self.dense(&format!("{att}.k_proj"), 512, D)?,
+                v: self.dense(&format!("{att}.v_proj"), 512, D)?,
+                qn: self.tensor(&format!("{att}.q_norm.weight"), &[256], "BF16")?,
+                kn: self.tensor(&format!("{att}.k_norm.weight"), &[256], "BF16")?,
+                out: self.dense(&format!("{att}.o_proj"), D, 6144)?,
+            })
+        } else {
+            Mixer::Gdn(Gdn {
+                qkv: self.dense(&format!("{lin}.in_proj_qkv"), HD, D)?,
+                z: self.dense(&format!("{lin}.in_proj_z"), 6144, D)?,
+                a: self.tensor(&format!("{lin}.in_proj_a.weight"), &[48, D], "F16")?,
+                b: self.tensor(&format!("{lin}.in_proj_b.weight"), &[48, D], "F16")?,
+                conv: self.tensor(&format!("{lin}.conv1d.weight"), &[HD, 1, 4], "BF16")?,
+                a_log: self.floats(&format!("{lin}.A_log"), 48)?,
+                dt: self.floats(&format!("{lin}.dt_bias"), 48)?,
+                norm: self.tensor(&format!("{lin}.norm.weight"), &[128], "BF16")?,
+                out: self.dense(&format!("{lin}.out_proj"), D, 6144)?,
+            })
+        };
+        Ok(Layer {
+            mixer,
+            attn_site: self.site(&format!("{base}.attn_hyper_connection"), true)?,
+            mlp_site: self.site(&format!("{base}.mlp_hyper_connection"), true)?,
+            moe: Moe {
+                needs_half_bit: false,
+                router: self.tensor(&format!("{mlp}.gate.weight"), &[512, D], "F16")?,
+                sg: self.tensor(&format!("{mlp}.shared_expert_gate.weight"), &[1, D], "F16")?,
+                gate: self.dense(&format!("{shared}.gate_proj"), 640, D)?,
+                up: self.dense(&format!("{shared}.up_proj"), 640, D)?,
+                down: self.dense(&format!("{shared}.down_proj"), D, 640)?,
+            },
+        })
+    }
+}
+
+// Device readbacks use only scalar types for which every bit pattern is valid.
+trait DeviceScalar: Copy + Default {}
+impl DeviceScalar for f32 {}
+impl DeviceScalar for i32 {}
+
+struct Device {
+    ctx: Arc<CudaContext>,
+    s: Stream,
+    q: Qwen35Ops,
+    op: Qwen4ExpOps,
+    dense: Exl3DenseKernels,
+    ds: Exl3DenseScratch,
+    linear: LinearKernels,
+    experts: Exl3MoeKernels,
+    es: Exl3MoeScratch,
+    remap: RouterRemapKernels,
+}
+pub struct Qwen4ExpModel {
+    cfg: Qwen4ExpConfig,
+    dev: Device,
+    embed: EmbedTable,
+    layers: Vec<Layer>,
+    ple: Ple,
+    store: NgramStore,
+    moe: MoeRuntime,
+    final_site: HcSite,
+    head: Exl3Weight,
+}
+impl Qwen4ExpModel {
+    fn load(
+        ctx: &Arc<CudaContext>,
+        dir: &Path,
+        pack: &Path,
+        opts: &LoadOptions,
+        depth: usize,
+    ) -> Result<Self> {
+        let cfg = Qwen4ExpConfig::load(dir)?;
+        let st = SafetensorsIndex::open_dir(dir)?;
+        let s = ctx.stream()?;
+        let mut l = Loader {
+            ctx,
+            s: &s,
+            st: &st,
+            u: PinnedUploader::new(ctx)?,
+        };
+        let embed_loc = st.get(&format!("{PREFIX}embed_tokens.weight"))?;
+        if embed_loc.shape != [VOCAB, D] || embed_loc.dtype != "BF16" {
+            return Err("invalid Qwen4 embedding".into());
+        }
+        let embed = EmbedTable::load(&st, PREFIX, VOCAB, D)?;
+        let mut layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
+        let ple = Ple {
+            key: l.tensor(&format!("{PLE}.key_proj.weight"), &[HD, D], "F16")?,
+            value: l.tensor(&format!("{PLE}.value_proj.weight"), &[D, D], "F16")?,
+            nk: l.floats(&format!("{PLE}.norm_key.weight"), HD)?,
+            nq: l.floats(&format!("{PLE}.norm_query.weight"), HD)?,
+            nc: l.floats(&format!("{PLE}.norm_conv.weight"), HD)?,
+            conv: l.tensor(&format!("{PLE}.conv1d.weight"), &[HD, 1, 4], "F16")?,
+            bias: l.tensor(
+                &format!("{PLE}.{}.head_bias", ngram::TABLE),
+                &[16, 160],
+                "F16",
+            )?,
+        };
+        let store = NgramStore::open(&st, dir, cfg.eos)?;
+        let final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
+        let head = l.dense("lm_head", VOCAB, D)?;
+        l.u.sync(&s)?;
+        drop(l);
+        let pool = TieredExpertPool::open(
+            ctx,
+            pack,
+            opts.vram_gib.unwrap_or(2.),
+            opts.ram_gib,
+            opts.ram_policy,
+            opts.sqpoll,
+        )?;
+        if pool.catalog.layers != 48 || pool.catalog.experts_per_layer != 512 {
+            return Err("expected a 48 x 512 Qwen4 pack".into());
+        }
+        for e in &pool.catalog.entries {
+            for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
+                let c = e.components[j];
+                if c.k2 % 2 == 1 && (e.layer as usize) < depth {
+                    layers[e.layer as usize].moe.needs_half_bit = true;
+                }
+                let key = format!(
+                    "{PREFIX}layers.{}.mlp.experts.{}.{projection}_proj",
+                    e.layer, e.expert
+                );
+                let t = st.get(&format!("{key}.trellis"))?;
+                let (k, n) = if j == 2 { (640, D) } else { (D, 640) };
+                if t.shape != [k / 16, n / 16, c.k2 as usize * 8]
+                    || t.dtype != "I16"
+                    || t.nbytes != c.len
+                    || !st.tensors.contains_key(&format!("{key}.mul1"))
+                {
+                    return Err(format!("expert pack geometry disagrees with {key}").into());
+                }
+            }
+        }
+        let mut scales = Exl3ScaleBank::alloc(ctx, depth * 512, pool.vram_slots(), D, 640)?;
+        for i in 0..depth {
+            for e in 0..512 {
+                scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * 512 + e)?;
+            }
+        }
+        let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &s, 6)?;
+        s.synchronize()?;
+        let dev = Device {
+            q: Qwen35Ops::load(ctx)?,
+            op: Qwen4ExpOps::load(ctx)?,
+            dense: Exl3DenseKernels::load(ctx)?,
+            ds: Exl3DenseScratch::alloc(ctx, CHUNK, 6144)?,
+            linear: LinearKernels::load(ctx)?,
+            experts: Exl3MoeKernels::load(ctx)?,
+            es: Exl3MoeScratch::alloc(ctx, CHUNK, 10, D, 640, 16)?,
+            remap: RouterRemapKernels::load(ctx)?,
+            ctx: ctx.clone(),
+            s,
+        };
+        Ok(Self {
+            cfg,
+            dev,
+            embed,
+            layers,
+            ple,
+            store,
+            moe: MoeRuntime {
+                pool,
+                scales,
+                exl3_ptr_tables,
+            },
+            final_site,
+            head,
+        })
+    }
+    fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
+        let d = &self.dev;
+        if max_ctx == 0 || max_ctx > 2051 {
+            return Err(
+                "Qwen4 dense attention supports 1..=2051 tokens; longer contexts need QSA".into(),
+            );
+        }
+        let mut mixers = Vec::new();
+        for layer in &self.layers {
+            mixers.push(match &layer.mixer {
+                Mixer::Gdn(_) => MixerState::Gdn {
+                    conv: d.zeros(3 * HD * 2)?,
+                    recurrent: d.zeros(48 * 128 * 128 * 4)?,
+                },
+                Mixer::Attn(_) => MixerState::Attn(TieredKvLayer::alloc(
+                    &d.ctx,
+                    TieredKvConfig::bf16(),
+                    max_ctx,
+                    2,
+                    256,
+                    CHUNK,
+                )?),
+            });
+        }
+        Ok(Qwen4ExpState {
+            mixers,
+            ple_conv: d.zeros(HD * 9 * 2)?,
+            history: [self.cfg.eos; 2],
+            position: 0,
+            max_ctx,
+        })
+    }
+}
+
+impl Device {
+    fn zeros(&self, bytes: usize) -> Result<DeviceBuf> {
+        let b = self.ctx.alloc_device(bytes)?;
+        self.s.memset_d32_async(b.ptr(), 0, bytes / 4)?;
+        Ok(b)
+    }
+    fn upload<T: Copy>(&self, v: &[T]) -> Result<DeviceBuf> {
+        let b = self.ctx.alloc_device(std::mem::size_of_val(v))?;
+        unsafe {
+            self.s.htod_async(b.ptr(), v.as_ptr().cast(), b.len())?;
+        }
+        self.s.synchronize()?;
+        Ok(b)
+    }
+    fn read<T: DeviceScalar>(&self, b: &DeviceBuf) -> Result<Vec<T>> {
+        assert!(b.len().is_multiple_of(std::mem::size_of::<T>()));
+        let mut host = vec![T::default(); b.len() / std::mem::size_of::<T>()];
+        unsafe {
+            self.s
+                .dtoh_async(host.as_mut_ptr().cast(), b.ptr(), b.len())?;
+        }
+        self.s.synchronize()?;
+        Ok(host)
+    }
+    fn bf16(&self, x: &DeviceBuf) -> Result<DeviceBuf> {
+        let b = self.ctx.alloc_device(x.len() / 2)?;
+        self.q.f32_to_bf16(&self.s, x.ptr(), b.ptr(), x.len() / 4)?;
+        Ok(b)
+    }
+    fn project(
+        &self,
+        x: &DeviceBuf,
+        w: &DeviceBuf,
+        k: usize,
+        n: usize,
+        r: usize,
+        mode: Projection,
+    ) -> Result<DeviceBuf> {
+        let out = self.ctx.alloc_device(r * n * 4)?;
+        self.op
+            .linear(&self.s, x.ptr(), w.ptr(), out.ptr(), k, n, r, mode)?;
+        Ok(out)
+    }
+    fn exl(&self, x: CuDevicePtr, w: &Exl3Weight, r: usize, f32_out: bool) -> Result<DeviceBuf> {
+        let out = self
+            .ctx
+            .alloc_device(r * w.n * if f32_out { 4 } else { 2 })?;
+        self.dense
+            .linear_exl3(&self.s, &self.ds, x, w.k, w, out.ptr(), w.n, r, f32_out)?;
+        Ok(out)
+    }
+    fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
+        let out = self.ctx.alloc_device(r * HD * 4)?;
+        self.op
+            .norm(&self.s, x.ptr(), w.ptr(), out.ptr(), D, r * 4)?;
+        Ok(out)
+    }
+    fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(DeviceBuf, Option<DeviceBuf>)> {
+        let nf = self.norm(x, &h.norm, r)?;
+        let low = self.project(&nf, &h.down, HD, 320, r, Projection::HcDown)?;
+        let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
+        let mixed = self.ctx.alloc_device(r * D * 4)?;
+        self.op
+            .mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
+        let post = h
+            .inject
+            .as_ref()
+            .map(|w| self.project(&nf, w, HD, 4, r, Projection::HcInject))
+            .transpose()?;
+        Ok((mixed, post))
+    }
+    fn mixer(
+        &self,
+        x: &DeviceBuf,
+        m: &Mixer,
+        st: &mut MixerState,
+        r: usize,
+        pos: usize,
+    ) -> Result<DeviceBuf> {
+        let xb = self.bf16(x)?;
+        match (m, st) {
+            (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
+                let raw = self.exl(xb.ptr(), &g.qkv, r, false)?;
+                let z = self.exl(xb.ptr(), &g.z, r, false)?;
+                let a = self.project(x, &g.a, D, 48, r, Projection::Plain)?;
+                let b = self.project(x, &g.b, D, 48, r, Projection::Plain)?;
+                let cv = self.ctx.alloc_device(r * HD * 2)?;
+                self.q.conv1d_silu(
+                    &self.s,
+                    raw.ptr(),
+                    g.conv.ptr(),
+                    conv.ptr(),
+                    cv.ptr(),
+                    r,
+                    HD,
+                    true,
+                )?;
+                let o = self.ctx.alloc_device(r * 6144 * 4)?;
+                self.q.gdn_step(
+                    &self.s,
+                    cv.ptr(),
+                    a.ptr(),
+                    b.ptr(),
+                    g.a_log.ptr(),
+                    g.dt.ptr(),
+                    recurrent.ptr(),
+                    recurrent.ptr(),
+                    o.ptr(),
+                    r,
+                    16,
+                    48,
+                )?;
+                let gated = self.ctx.alloc_device(r * 6144 * 2)?;
+                self.q.rmsnorm_gated_mode(
+                    &self.s,
+                    o.ptr(),
+                    z.ptr(),
+                    g.norm.ptr(),
+                    gated.ptr(),
+                    r * 48,
+                    48,
+                    6144,
+                    1e-6,
+                    true,
+                )?;
+                self.exl(gated.ptr(), &g.out, r, true)
+            }
+            (Mixer::Attn(a), MixerState::Attn(kv)) => {
+                let qg = self.exl(xb.ptr(), &a.q, r, false)?;
+                let k = self.exl(xb.ptr(), &a.k, r, false)?;
+                let v = self.exl(xb.ptr(), &a.v, r, false)?;
+                let q = self.ctx.alloc_device(r * 6144 * 2)?;
+                let out = self.ctx.alloc_device(r * 6144 * 2)?;
+                self.q.qkv_prep_rope_kv(
+                    &self.s,
+                    qg.ptr(),
+                    k.ptr(),
+                    v.ptr(),
+                    a.qn.ptr(),
+                    a.kn.ptr(),
+                    q.ptr(),
+                    kv.hot_k.ptr(),
+                    kv.hot_v.ptr(),
+                    r,
+                    24,
+                    2,
+                    64,
+                    pos,
+                    kv.hot_cap,
+                    1e7,
+                    1e-6,
+                )?;
+                self.q.gqa_attend_gated(
+                    &self.s,
+                    q.ptr(),
+                    qg.ptr(),
+                    kv.hot_k.ptr(),
+                    kv.hot_v.ptr(),
+                    out.ptr(),
+                    r,
+                    24,
+                    2,
+                    pos,
+                    kv.hot_cap,
+                    1. / 16.,
+                )?;
+                self.exl(out.ptr(), &a.out, r, true)
+            }
+            _ => Err("mixer state belongs to a different layer".into()),
+        }
+    }
+    fn moe(
+        &self,
+        x: &DeviceBuf,
+        m: &Moe,
+        runtime: &mut MoeRuntime,
+        i: usize,
+        r: usize,
+    ) -> Result<(DeviceBuf, Vec<i32>)> {
+        if m.needs_half_bit {
+            return Err(format!("qwen4_exp layer {i} needs half-bit EXL3 (k2=5)").into());
+        }
+        let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
+        let picks = self.ctx.alloc_device(r * 10 * 4)?;
+        let weights = self.ctx.alloc_device(r * 10 * 4)?;
+        self.q.softmax_topk(
+            &self.s,
+            logits.ptr(),
+            picks.ptr(),
+            weights.ptr(),
+            r,
+            512,
+            10,
+        )?;
+        let ids = self.read::<i32>(&picks)?;
+        let base = i * 512;
+        let mut keys: Vec<_> = ids.iter().map(|&id| base + id as usize).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        runtime
+            .pool
+            .demand_with_scales(&self.s, base, 512, &keys, &mut runtime.scales)?;
+        runtime.pool.flush_dev_map_if_dirty(&self.s)?;
+        let slots = self.ctx.alloc_device(r * 10 * 4)?;
+        self.remap.remap_i32(
+            &self.s,
+            picks.ptr(),
+            slots.ptr(),
+            runtime.pool.dev_map_ptr() + (base * 4) as u64,
+            (r * 10) as i32,
+            512,
+            512,
+            runtime.pool.vram_slots() as i32,
+        )?;
+        let routed = self.ctx.alloc_device(r * D * 4)?;
+        let view = runtime.view(D, 640, Codebook::Mul1);
+        self.experts.run_moe_ext(
+            &self.s,
+            &view,
+            &self.es,
+            x.ptr(),
+            D,
+            InputDType::F32,
+            slots.ptr(),
+            weights.ptr(),
+            routed.ptr(),
+            r,
+            10,
+            true,
+            keys.len(),
+            false,
+        )?;
+        runtime.pool.mark_compute_done(&self.s)?;
+        let xb = self.bf16(x)?;
+        let gate = self.exl(xb.ptr(), &m.gate, r, false)?;
+        let up = self.exl(xb.ptr(), &m.up, r, false)?;
+        let inter = self.ctx.alloc_device(r * 640 * 2)?;
+        self.linear
+            .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
+        let shared = self.exl(inter.ptr(), &m.down, r, true)?;
+        let sg = self.project(x, &m.sg, D, 1, r, Projection::Plain)?;
+        self.q
+            .shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, D)?;
+        Ok((routed, ids))
+    }
+}
+impl Qwen4ExpModel {
+    fn embedding(&self, tokens: &[i32]) -> Result<DeviceBuf> {
+        if tokens.is_empty()
+            || tokens.len() > CHUNK
+            || tokens.iter().any(|&i| !(0..VOCAB as i32).contains(&i))
+        {
+            return Err("invalid Qwen4 token or chunk size".into());
+        }
+        let mut x = vec![0.; tokens.len() * D];
+        self.embed.gather_f32(tokens, &mut x);
+        self.dev.upload(&x)
+    }
+    fn expand(&self, x: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
+        let d = &self.dev;
+        let out = d.ctx.alloc_device(r * HD * 4)?;
+        d.op.expand(&d.s, x.ptr(), out.ptr(), D, r * HD)?;
+        Ok(out)
+    }
+    fn apply_ple(&mut self, x: &DeviceBuf, tokens: &[i32], st: &mut Qwen4ExpState) -> Result<()> {
+        let d = &self.dev;
+        let p = &self.ple;
+        let r = tokens.len();
+        let packed = d.upload(&self.store.gather(tokens, &mut st.history)?)?;
+        let e = d.ctx.alloc_device(r * D * 2)?;
+        d.op.ngram(&d.s, packed.ptr(), p.bias.ptr(), e.ptr(), r * 16)?;
+        let k = d.project(&e, &p.key, D, HD, r, Projection::Ple)?;
+        let v = d.project(&e, &p.value, D, D, r, Projection::Ple)?;
+        let key = d.norm(&k, &p.nk, r)?;
+        let query = d.norm(x, &p.nq, r)?;
+        let gated = d.ctx.alloc_device(r * HD * 4)?;
+        d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), D, r * 4)?;
+        let norm = d.norm(&gated, &p.nc, r)?;
+        d.op.ple_conv(
+            &d.s,
+            x.ptr(),
+            gated.ptr(),
+            norm.ptr(),
+            p.conv.ptr(),
+            st.ple_conv.ptr(),
+            HD,
+            r,
+        )?;
+        Ok(())
+    }
+    fn block(
+        &mut self,
+        x: &DeviceBuf,
+        st: &mut Qwen4ExpState,
+        i: usize,
+        r: usize,
+    ) -> Result<Vec<i32>> {
+        let d = &self.dev;
+        let l = &self.layers[i];
+        let (y, post) = d.mix(x, &l.attn_site, r)?;
+        let o = d.mixer(&y, &l.mixer, &mut st.mixers[i], r, st.position)?;
+        d.op.apply(&d.s, x.ptr(), post.unwrap().ptr(), o.ptr(), D, r * HD)?;
+        let (y, post) = d.mix(x, &l.mlp_site, r)?;
+        let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
+        d.op.apply(&d.s, x.ptr(), post.unwrap().ptr(), o.ptr(), D, r * HD)?;
+        Ok(routes)
+    }
+    fn forward(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
+        let r = tokens.len();
+        if st.position + r > st.max_ctx {
+            return Err("Qwen4 context exceeded".into());
+        }
+        let x = self.expand(&self.embedding(tokens)?, r)?;
+        for i in 0..self.layers.len() {
+            if i == 1 {
+                self.apply_ple(&x, tokens, st)?;
+            }
+            self.block(&x, st, i, r)?;
+        }
+        st.position += r;
+        Ok(x)
+    }
+    fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
+        let d = &self.dev;
+        let (y, _) = d.mix(x, &self.final_site, r)?;
+        let y = d.bf16(&y)?;
+        let logits = d.exl(y.at((r - 1) * D * 2), &self.head, 1, true)?;
+        d.read(&logits)
+    }
+}

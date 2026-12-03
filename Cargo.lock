@@ -44,4 +44,5 @@ dependencies = [
  "m3tis-cache",
  "m3tis-cuda",
  "m3tis-format",
+ "m3tis-io",
 ]

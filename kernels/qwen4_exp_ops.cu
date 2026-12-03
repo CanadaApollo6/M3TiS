@@ -30,29 +30,32 @@ __global__ void q4_expand(const float* x, float* streams, int dim, int count) {
     if (i < count) streams[i] = x[(i / (4*dim))*dim + i%dim];
 }
 
-__global__ void q4_norm(const float* x, const half* w, float* y, int dim) {
+__global__ void q4_norm(const float* x, const float* w, float* y, int dim) {
     int group = blockIdx.x;
     int base = group * dim;
     float sq = 0;
     for (int d=threadIdx.x; d<dim; d+=blockDim.x) sq += x[base+d]*x[base+d];
     float inv = rsqrtf(block_sum(sq) / dim + 1e-6f);
     for (int d=threadIdx.x; d<dim; d+=blockDim.x)
-        y[base+d] = x[base+d]*inv*(1.f+__half2float(w[(group%4)*dim+d]));
+        y[base+d] = x[base+d]*inv*(1.f+w[(group%4)*dim+d]);
 }
 
 // A warp computes one output. The caller can fold the two low-rank activations into the epilogue.
-__global__ void q4_linear(const float* x, const half* w, float* y, int inputs, int outputs, int mode) {
+__global__ void q4_linear(const void* x, const half* w, float* y, int inputs, int outputs, int mode) {
     int o = blockIdx.x * 8 + threadIdx.x / 32;
     if (o >= outputs) return;
     int row = blockIdx.y;
     float v = 0;
-    for (int i=threadIdx.x%32; i<inputs; i+=32)
-        v = fmaf(x[row*inputs+i], __half2float(w[o*inputs+i]), v);
+    for (int i=threadIdx.x%32; i<inputs; i+=32) {
+        int j = row*inputs+i;
+        float a = mode==3 ? __half2float(static_cast<const half*>(x)[j]) : static_cast<const float*>(x)[j];
+        v = fmaf(a, __half2float(w[o*inputs+i]), v);
+    }
     v = warp_sum(v);
     if ((threadIdx.x%32)==0) {
         if (mode==1) { v *= .25f; v *= sigmoid(v); }
         if (mode==2) v = 2.f*sigmoid(.25f*v);
-        y[row*outputs+o] = v;
+        y[row*outputs+o] = mode==3 ? __half2float(__float2half_rn(v)) : v;
     }
 }
 
@@ -101,7 +104,7 @@ __global__ void q4_ple_conv(float* streams, const float* gated, const float* nor
 }
 
 // Packed rows arrive in token/head order. A 16-bit state is the current and preceding K=8 symbol.
-__global__ void q4_ngram(const unsigned short* packed, const half* bias, float* emb) {
+__global__ void q4_ngram(const unsigned short* packed, const half* bias, half* emb) {
     int d=threadIdx.x;
     if (d>=160) return;
     int row=blockIdx.x;
@@ -113,7 +116,7 @@ __global__ void q4_ngram(const unsigned short* packed, const half* bias, float* 
     float code = __half2float(__float2half_rn((1024+bsum)*__half2float(__ushort_as_half(0x1eee))
                                             + __half2float(__ushort_as_half(0xc931))));
     float v=code*__half2float(__ushort_as_half(words[0]))+__half2float(bias[(row%16)*160+d]);
-    emb[row*160+d]=__half2float(__float2half_rn(v));
+    emb[row*160+d]=__float2half_rn(v);
 }
 }
 

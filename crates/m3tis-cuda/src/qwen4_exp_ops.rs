@@ -8,6 +8,8 @@ pub enum Projection {
     Plain,
     HcDown,
     HcInject,
+    /// PLE key/value projections take fp16 inputs and round their fp32 sum to fp16.
+    Ple,
 }
 
 pub struct Qwen4ExpOps {

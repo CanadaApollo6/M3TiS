@@ -1,5 +1,5 @@
 use super::*;
-use crate::{qwen35_ops::Qwen35Ops, DeviceBuf};
+use crate::{DeviceBuf, qwen35_ops::Qwen35Ops};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 
 fn upload<T: Copy>(ctx: &Arc<CudaContext>, s: &Stream, x: &[T]) -> DeviceBuf {
@@ -47,7 +47,11 @@ fn grouped_norm_projections_mix_and_apply() {
     let w: Vec<_> = (0..ch)
         .map(|i| if i % 3 == 0 { 0xb800u16 } else { 0x3400 })
         .collect();
-    let wd = upload(&c, &s, &w);
+    let wd = upload(
+        &c,
+        &s,
+        &w.iter().copied().map(f16_to_f32).collect::<Vec<_>>(),
+    );
     let norm = c.alloc_device(n * 4).unwrap();
     op.norm(&s, streams.ptr(), wd.ptr(), norm.ptr(), d, rows * 4)
         .unwrap();
@@ -70,6 +74,7 @@ fn grouped_norm_projections_mix_and_apply() {
                 let z = v.iter().sum::<f32>() * 0.25;
                 [match mode {
                     Projection::Plain => z,
+                    Projection::Ple => unreachable!(),
                     Projection::HcDown => z * 0.25 * sig(z * 0.25),
                     Projection::HcInject => 2. * sig(z * 0.25),
                 }; 4]
@@ -183,9 +188,16 @@ fn ngram_mul1_ring_and_sigmoid_gdn_norm() {
     }
     let p = upload(&c, &s, &packed);
     let b = upload(&c, &s, &bias);
-    let o = c.alloc_device(2560 * 4).unwrap();
+    let o = c.alloc_device(2560 * 2).unwrap();
     op.ngram(&s, p.ptr(), b.ptr(), o.ptr(), 16).unwrap();
-    close(&read(&s, &o), &expected, 0.0025);
+    close(
+        &read::<u16>(&s, &o)
+            .into_iter()
+            .map(f16_to_f32)
+            .collect::<Vec<_>>(),
+        &expected,
+        0.0025,
+    );
     let q = Qwen35Ops::load(&c).unwrap();
     let x = upload(&c, &s, &[2f32; 128]);
     let z = upload(&c, &s, &[f32_to_bf16(-1.); 128]);
