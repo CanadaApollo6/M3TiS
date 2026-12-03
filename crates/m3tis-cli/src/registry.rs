@@ -23,6 +23,8 @@ pub struct CatalogEntry {
     pub default_thinking: bool,
     pub supports_vision: bool,
     pub max_output_tokens: usize,
+    /// Hard engine limit on prompt + output tokens; requests past it are refused.
+    pub max_ctx_ceiling: Option<usize>,
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
@@ -42,6 +44,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: false,
         max_output_tokens: 16_384,
+        max_ctx_ceiling: None,
     },
     CatalogEntry {
         id: "ornith-1.5-35b",
@@ -59,6 +62,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: true,
         max_output_tokens: 16_384,
+        max_ctx_ceiling: None,
     },
     CatalogEntry {
         id: "ornith-1.5-122b",
@@ -76,6 +80,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: true,
         max_output_tokens: 16_384,
+        max_ctx_ceiling: None,
     },
     CatalogEntry {
         id: "ornith-1.5-397b",
@@ -93,6 +98,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: true,
         max_output_tokens: 16_384,
+        max_ctx_ceiling: None,
     },
     CatalogEntry {
         id: "inkling-2-mini",
@@ -110,6 +116,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: true,
         max_output_tokens: 32_768,
+        max_ctx_ceiling: None,
     },
     CatalogEntry {
         id: "qwen3.8-flash-next",
@@ -127,6 +134,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: false,
         max_output_tokens: 2048,
+        // Dense attention only until the QSA indexer lands (docs/qwen4_exp.md unit 4).
+        max_ctx_ceiling: Some(2048),
     },
     CatalogEntry {
         id: "qwen3.8-27b",
@@ -144,6 +153,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: true,
         max_output_tokens: 32_768,
+        max_ctx_ceiling: None,
     },
 ];
 

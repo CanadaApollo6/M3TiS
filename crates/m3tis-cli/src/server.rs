@@ -3021,4 +3021,66 @@ mod tests {
         // Normal 128-token generation (1 from prefill + 127 decode steps) counts as 127.
         assert_eq!(decoded_gen_tokens(&[mk(128, 127), mk(128, 127)]), 254);
     }
+
+    #[test]
+    #[ignore = "requires the Flash-Next checkpoint tokenizer"]
+    fn unit3_two_turn_chat_tokens() -> Result<(), Box<dyn Error>> {
+        use m3tis_format::chat::format_qwen38_messages;
+        use m3tis_models::engine::ModelArch;
+        use std::path::PathBuf;
+        assert_eq!(
+            ModelArch::Qwen4Exp.default_chat_template(),
+            ChatTemplateKind::ChatMlQwen38
+        );
+        let dir = std::env::var_os("M3TIS_QWEN4_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap())
+                    .join("models/Qwen3.8-Flash-Next-exl3-2.68bpw")
+            });
+        let tok = BpeTokenizer::from_path(&dir)?;
+        let message = |role: &str, content: &str, reasoning: Option<&str>| RichChatMessage {
+            role: role.into(),
+            content: content.into(),
+            content_parts: vec![],
+            reasoning_content: reasoning.map(str::to_string),
+            tool_calls: vec![],
+            tool_call_id: None,
+        };
+        let conversation = [
+            message("user", "Where is Ottawa?", None),
+            message("assistant", "In Ontario.", Some("It is in Canada.")),
+            message("user", "And Toronto?", None),
+        ];
+        // AutoTokenizer.apply_chat_template with the checkpoint Jinja and add_generation_prompt=True.
+        for (thinking, expected) in [
+            (
+                true,
+                &[
+                    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683,
+                    15060, 1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321,
+                    60445, 55404, 11, 27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 248046, 198,
+                    248045, 846, 198, 8791, 369, 31106, 30, 248046, 198, 248045, 74455, 198, 248068,
+                    198, 2064, 369, 303, 6650, 13, 198, 248069, 271, 623, 19926, 13, 248046, 198,
+                    248045, 846, 198, 2939, 14211, 30, 248046, 198, 248045, 74455, 198, 248068, 198,
+                ][..],
+            ),
+            (
+                false,
+                &[
+                    248045, 846, 198, 8791, 369, 31106, 30, 248046, 198, 248045, 74455, 198, 248068,
+                    198, 2064, 369, 303, 6650, 13, 198, 248069, 271, 623, 19926, 13, 248046, 198,
+                    248045, 846, 198, 2939, 14211, 30, 248046, 198, 248045, 74455, 198, 248068, 271,
+                    248069, 271,
+                ][..],
+            ),
+        ] {
+            let rendered = format_qwen38_messages(&conversation, &[], thinking, None);
+            assert_eq!(tok.encode(&rendered), expected);
+            let segments = format_qwen38_messages_segments(&conversation, &[], thinking, None)?;
+            let (server_ids, _) = tokenize_prompt_segments(&tok, &segments, &[], 0);
+            assert_eq!(server_ids, expected);
+        }
+        Ok(())
+    }
 }

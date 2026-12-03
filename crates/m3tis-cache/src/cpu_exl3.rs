@@ -180,9 +180,9 @@ mod tests {
     }
 
     #[test]
-    fn cpu_avx2_exl3_matches_fp64_reference_2b_3b_4b_and_benchmarks_real_dims() {
+    fn cpu_avx2_exl3_matches_fp64_reference_2b_3b_4b() {
         let eng = CpuExl3Engine::new(0);
-        // 1. Strict mathematical parity on 2b (k2=4), 3b (k2=6), 4b (k2=8) across multi-row + multi-job!
+        // Strict mathematical parity on 2b (k2=4), 3b (k2=6), 4b (k2=8) across multi-row + multi-job!
         let dims = 256usize;
         let inter = 256usize;
         let total_rows = 5usize;
@@ -299,8 +299,13 @@ mod tests {
             eng.num_threads()
         );
         assert!(cos > 0.99995, "CPU EXL3 parity failed: cos={cos} max_abs={max_abs}");
+    }
 
-        // 2. Real GLM-5.3 expert size microbenchmark (dims=4096, inter=2048 -> 6 MiB 2b & 9 MiB 3b!)
+    #[test]
+    #[ignore = "CPU microbenchmark on GLM-5.3 expert shapes"]
+    fn cpu_avx2_exl3_real_dims_bench() {
+        let eng = CpuExl3Engine::new(0);
+        // Real GLM-5.3 expert size microbenchmark (dims=4096, inter=2048 -> 6 MiB 2b & 9 MiB 3b!)
         let gd = 4096usize;
         let gi = 2048usize;
         let xb = vec![f32_to_bf16(0.1); 4 * gd];

@@ -11,6 +11,8 @@ Output, per prompt, in OUT/p<i>/:
   experts.npy                int16 [moe_layers, T, top_k] routed expert ids, in layer order
   logits_tail.npy            float32 [min(T, 32), vocab] last positions
   argmax.npy                 int32 [T] greedy next token at every position
+  top2_ids/scores.npy        optional int32/float32 [T, 2] (--top2)
+  m<last>.npy                optional float32 [T, vocab] (--full-head)
 And OUT/manifest.json with the module list (index, class, key) and the prompts.
 
 Run with the exllamav3 venv:
@@ -51,6 +53,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--prompts", help="JSONL with a 'text' field (raw text) or 'role_prompt' (wrapped in the chat template)")
     ap.add_argument("--no-hidden", action="store_true", help="skip per-module outputs (routing study on long prompts)")
+    ap.add_argument("--full-head", action="store_true", help="also save all head logits for isolated module parity")
+    ap.add_argument("--top2", action="store_true", help="also save the top two token ids and scores at every position")
     ap.add_argument("--max-tokens", type=int, default=8192)
     args = ap.parse_args()
 
@@ -110,12 +114,31 @@ def main():
                 if module.caps.get("logits_output"):
                     # Full-vocab logits for a long prompt do not fit (T x 248K x 4 bytes): run the head in chunks
                     am, tail = [], None
+                    full_head = None
+                    pos = 0
+                    top_ids, top_scores = [], []
                     for c in x.split(512, dim=1):
                         logits = module.forward(c.contiguous(), p)[0].float()
+                        if args.full_head:
+                            if full_head is None:
+                                full_head = np.lib.format.open_memmap(
+                                    os.path.join(d, f"m{idx:03d}.npy"), mode="w+", dtype=np.float32,
+                                    shape=(x.shape[1], logits.shape[1]),
+                                )
+                            full_head[pos:pos + logits.shape[0]] = logits.cpu().numpy()
+                            pos += logits.shape[0]
                         am.append(logits.argmax(-1).to(torch.int32).cpu())
+                        if args.top2:
+                            scores, candidates = logits.topk(2, dim=-1)
+                            top_ids.append(candidates.int().cpu())
+                            top_scores.append(scores.cpu())
                         tail = logits[-32:].cpu() if tail is None else torch.cat([tail, logits.cpu()])[-32:]
                     np.save(os.path.join(d, "logits_tail.npy"), tail.numpy())
                     np.save(os.path.join(d, "argmax.npy"), torch.cat(am).numpy())
+                    if args.top2:
+                        np.save(os.path.join(d, "top2_ids.npy"), torch.cat(top_ids).numpy())
+                        np.save(os.path.join(d, "top2_scores.npy"), torch.cat(top_scores).numpy())
+                    del full_head
                     xs[i] = None
                     continue
                 x = module.forward(x, p)

@@ -9,6 +9,7 @@
 // - FP32 Softmax Top-K router + renormalize (E=256/512, K=8/10) + fused MoE shared-gate residual add
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -354,15 +355,18 @@ __global__ void m3tis_qwen35_rmsnorm_gated(
 // k_cache, v_cache: [max_seq, nh_kv, head_dim] BF16 (written at `(pos0 + r) % max_seq`).
 // Requires head_dim == 256, rotary_dim <= 256 (even).
 // Launch: grid(rows, nh_q + nh_kv, 1), block(256, 1, 1)
-__global__ void m3tis_qwen35_qkv_prep_rope_kv(
-    const __nv_bfloat16* __restrict__ qg_raw,
-    const __nv_bfloat16* __restrict__ k_raw,
-    const __nv_bfloat16* __restrict__ v_raw,
+} // extern "C"
+
+template <typename T>
+__device__ __forceinline__ void qkv_prep_rope_kv(
+    const T* __restrict__ qg_raw,
+    const T* __restrict__ k_raw,
+    const T* __restrict__ v_raw,
     const __nv_bfloat16* __restrict__ q_norm_w,
     const __nv_bfloat16* __restrict__ k_norm_w,
-    __nv_bfloat16* __restrict__ q_out,   // [rows, nh_q, 256]
-    __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
-    __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
+    T* __restrict__ q_out,
+    T* __restrict__ k_cache,
+    T* __restrict__ v_cache,
     int32_t rows,
     int32_t nh_q,
     int32_t nh_kv,
@@ -395,12 +399,12 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     const __nv_bfloat16* norm_w;
     if (is_q) {
         const size_t off = (size_t)r * (size_t)qg_stride + (size_t)head_blk * 512 + d;
-        xv = __bfloat162float(qg_raw[off]);
+        xv = float(qg_raw[off]);
         norm_w = q_norm_w;
     } else {
         const int kh = head_blk - nh_q;
         const size_t off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
-        xv = __bfloat162float(k_raw[off]);
+        xv = float(k_raw[off]);
         norm_w = k_norm_w;
     }
 
@@ -415,7 +419,7 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     __syncthreads();
 
     const float normed = xv * smem[0] * (1.0f + __bfloat162float(norm_w[d]));
-    x_sh[d] = __bfloat162float(__float2bfloat16_rn(normed));
+    x_sh[d] = float(T(normed));
     __syncthreads();
 
     float out_v = x_sh[d];
@@ -435,16 +439,45 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv(
     }
 
     if (is_q) {
-        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = __float2bfloat16_rn(out_v);
+        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = T(out_v);
     } else {
         const int kh = head_blk - nh_q;
         const int pos = (pos0 + r) % max_seq;
         const size_t dst_off = ((size_t)pos * nh_kv + kh) * 256 + d;
         const size_t src_off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
-        k_cache[dst_off] = __float2bfloat16_rn(out_v);
+        k_cache[dst_off] = T(out_v);
         v_cache[dst_off] = v_raw[src_off];
     }
 }
+
+extern "C" {
+#define DEFINE_QKV_PREP_ROPE_KV(NAME, T) \
+__global__ void NAME( \
+    const T* __restrict__ qg_raw, \
+    const T* __restrict__ k_raw, \
+    const T* __restrict__ v_raw, \
+    const __nv_bfloat16* __restrict__ q_norm_w, \
+    const __nv_bfloat16* __restrict__ k_norm_w, \
+    T* __restrict__ q_out, \
+    T* __restrict__ k_cache, \
+    T* __restrict__ v_cache, \
+    int32_t rows, \
+    int32_t nh_q, \
+    int32_t nh_kv, \
+    int32_t rotary_dim, \
+    int32_t pos0, \
+    int32_t max_seq, \
+    float rope_theta, \
+    float eps, \
+    int32_t qg_stride, \
+    int32_t kv_stride, \
+    const int32_t* __restrict__ ctrl_ptr, \
+    int32_t rope_delta) { \
+    qkv_prep_rope_kv<T>(qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, q_out, k_cache, v_cache, rows, nh_q, nh_kv, rotary_dim, pos0, max_seq, rope_theta, eps, qg_stride, kv_stride, ctrl_ptr, rope_delta); \
+}
+DEFINE_QKV_PREP_ROPE_KV(m3tis_qwen35_qkv_prep_rope_kv, __nv_bfloat16)
+DEFINE_QKV_PREP_ROPE_KV(m3tis_qwen35_qkv_prep_rope_kv_f16, half)
+#undef DEFINE_QKV_PREP_ROPE_KV
 
 // 5b. Fused Full-Attention Q/K zero-centered norm + 3D Interleaved M-RoPE + BF16 KV cache write.
 // Used during multimodal prefill when image tokens carry 3D `(t, h, w)` positions while KV cache
@@ -550,12 +583,20 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
 // 6a. Warp-per-Q-head, zero-barrier, uint4-vectorized Online-Softmax Causal GQA + Sigmoid Gate (head_dim = 256).
 // 8 warps/CTA handle 8 Q heads sharing the same KV head (L1-broadcast K/V, 0 __syncthreads() in KV loop!).
 // Launch: grid(rows, (nh_q + 7) / 8, 1), block(32, 8, 1)
-__global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
-    const __nv_bfloat16* __restrict__ q,       // [rows, nh_q, 256]
-    const __nv_bfloat16* __restrict__ qg_raw,  // [rows, qg_stride] (first nh_q*512 cols = Q+gate)
-    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 256]
-    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 256]
-    __nv_bfloat16* __restrict__ out_bf16,      // [rows, nh_q, 256]
+} // extern "C"
+
+__device__ inline float2 unpack(half2 v) { return __half22float2(v); }
+__device__ inline float2 unpack(__nv_bfloat162 v) { return __bfloat1622float2(v); }
+template <typename T> __device__ inline float attention_value(float v) { return v; }
+template <> __device__ inline float attention_value<half>(float v) { return float(half(v)); }
+
+template <typename T, typename Pair>
+__device__ __forceinline__ void gqa_attend_gated(
+    const T* __restrict__ q,
+    const T* __restrict__ qg_raw,
+    const T* __restrict__ k_cache,
+    const T* __restrict__ v_cache,
+    T* __restrict__ out_bf16,
     int32_t rows,
     int32_t nh_q,
     int32_t nh_kv,
@@ -574,11 +615,11 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
     const int d0 = lane * 8;
 
     const uint4 q_u4 = *reinterpret_cast<const uint4*>(q + ((size_t)r * nh_q + h) * 256 + d0);
-    const __nv_bfloat162* q_b2 = reinterpret_cast<const __nv_bfloat162*>(&q_u4);
+    const Pair* q_b2 = reinterpret_cast<const Pair*>(&q_u4);
     float q_reg[8];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 f = __bfloat1622float2(q_b2[i]);
+        const float2 f = unpack(q_b2[i]);
         q_reg[2 * i]     = f.x * scale;
         q_reg[2 * i + 1] = f.y * scale;
     }
@@ -591,11 +632,11 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
     for (int t = 0; t < kv_len; ++t) {
         const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d0;
         const uint4 k_u4 = *reinterpret_cast<const uint4*>(k_cache + kv_off);
-        const __nv_bfloat162* k_b2 = reinterpret_cast<const __nv_bfloat162*>(&k_u4);
+        const Pair* k_b2 = reinterpret_cast<const Pair*>(&k_u4);
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float2 kf = __bfloat1622float2(k_b2[i]);
+            const float2 kf = unpack(k_b2[i]);
             dot = fmaf(q_reg[2 * i], kf.x, dot);
             dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
         }
@@ -607,10 +648,10 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
         m_val = m_new;
 
         const uint4 v_u4 = *reinterpret_cast<const uint4*>(v_cache + kv_off);
-        const __nv_bfloat162* v_b2 = reinterpret_cast<const __nv_bfloat162*>(&v_u4);
+        const Pair* v_b2 = reinterpret_cast<const Pair*>(&v_u4);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float2 vf = __bfloat1622float2(v_b2[i]);
+            const float2 vf = unpack(v_b2[i]);
             acc[2 * i]     = fmaf(p, vf.x, acc[2 * i] * alpha);
             acc[2 * i + 1] = fmaf(p, vf.y, acc[2 * i + 1] * alpha);
         }
@@ -618,18 +659,39 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_attend_gated(
 
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
     const uint4 g_u4 = *reinterpret_cast<const uint4*>(qg_raw + (size_t)r * (size_t)qg_stride + (size_t)h * 512 + 256 + d0);
-    const __nv_bfloat162* g_b2 = reinterpret_cast<const __nv_bfloat162*>(&g_u4);
+    const Pair* g_b2 = reinterpret_cast<const Pair*>(&g_u4);
     uint4 out_u4;
-    __nv_bfloat162* out_b2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    Pair* out_b2 = reinterpret_cast<Pair*>(&out_u4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 gf = __bfloat1622float2(g_b2[i]);
-        const float o0 = (acc[2 * i] * inv_l) * m3tis_q35::sigmoid_f32(gf.x);
-        const float o1 = (acc[2 * i + 1] * inv_l) * m3tis_q35::sigmoid_f32(gf.y);
-        out_b2[i] = __floats2bfloat162_rn(o0, o1);
+        const float2 gf = unpack(g_b2[i]);
+        const float o0 = attention_value<T>(acc[2 * i] * inv_l) * m3tis_q35::sigmoid_f32(gf.x);
+        const float o1 = attention_value<T>(acc[2 * i + 1] * inv_l) * m3tis_q35::sigmoid_f32(gf.y);
+        out_b2[i] = Pair(T(o0), T(o1));
     }
     *reinterpret_cast<uint4*>(out_bf16 + ((size_t)r * nh_q + h) * 256 + d0) = out_u4;
 }
+
+extern "C" {
+#define DEFINE_GQA_ATTEND_GATED(NAME, T, Pair) \
+__global__ __launch_bounds__(256) void NAME( \
+    const T* __restrict__ q, \
+    const T* __restrict__ qg_raw, \
+    const T* __restrict__ k_cache, \
+    const T* __restrict__ v_cache, \
+    T* __restrict__ out_bf16, \
+    int32_t rows, \
+    int32_t nh_q, \
+    int32_t nh_kv, \
+    int32_t pos0, \
+    int32_t max_seq, \
+    float scale, \
+    int32_t qg_stride) { \
+    gqa_attend_gated<T, Pair>(q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale, qg_stride); \
+}
+DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated, __nv_bfloat16, __nv_bfloat162)
+DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated_f16, half, half2)
+#undef DEFINE_GQA_ATTEND_GATED
 
 // 6a-r8. Zero-Spill 8-Row-Per-CTA Causal GQA + Output Sigmoid Gate (1 row/warp, 1 Q-head/CTA -> 8x L1 KV reuse, ~38 regs!).
 // Launch: grid((rows + 7) / 8, nh_q, 1), block(32, 8, 1)

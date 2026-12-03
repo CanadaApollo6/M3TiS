@@ -74,8 +74,13 @@ pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
     let mut seen_extra = false;
 
     for entry in CATALOG {
-        let ctx = opts.context_window.max(entry.default_max_ctx);
-        let max_t = opts.max_tokens.min(entry.max_output_tokens).max(4096);
+        let mut ctx = opts.context_window.max(entry.default_max_ctx);
+        let mut max_t = opts.max_tokens.min(entry.max_output_tokens).max(4096);
+        // Pi must not plan for more context than the engine accepts; keep 3/4 of it for the prompt.
+        if let Some(ceiling) = entry.max_ctx_ceiling {
+            ctx = ctx.min(ceiling);
+            max_t = max_t.min(ceiling / 4);
+        }
         if opts.extra_model_id.as_deref() == Some(entry.id) {
             seen_extra = true;
         }
@@ -421,5 +426,31 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "models.json permissions broadened to {:o}", mode);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_json_respects_engine_context_ceiling() {
+        let opts = PiSetupOpts {
+            models_json_path: PathBuf::from("/tmp/models.json"),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: None,
+            context_window: 131_072,
+            max_tokens: 16_384,
+        };
+        let json = build_m3tis_provider_json(&opts).to_json_pretty();
+        let flash = &json[json.find("\"qwen3.8-flash-next\"").unwrap()..];
+        let flash = &flash[..flash.find("samplingParams").unwrap()];
+        let field = |name: &str| {
+            let at = flash.find(name).unwrap() + name.len();
+            let digits: String = flash[at..]
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<usize>().unwrap()
+        };
+        assert_eq!(field("\"contextWindow\""), 2048);
+        assert_eq!(field("\"maxTokens\""), 512);
+        assert!(json.contains("131072"), "uncapped models keep the configured window");
     }
 }
