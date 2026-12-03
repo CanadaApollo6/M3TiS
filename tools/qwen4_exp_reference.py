@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Reference activations for Qwen3.8-Flash-Next (qwen4_exp) from exllamav3, one module on the GPU at a time.
+
+Every prompt goes through the model module by module: load one module, run all prompts through it, save
+the outputs, unload it. Peak VRAM is about one transformer block (~1 GB at 2.68 bpw), so the 46 GB
+checkpoint runs on one 24 GB card next to a desktop.
+
+Output, per prompt, in OUT/p<i>/:
+  tokens.npy                 int32 [T]
+  m<idx>.npy                 float16 module output, for modules up to and including the lm_head input
+  experts.npy                int16 [moe_layers, T, top_k] routed expert ids, in layer order
+  logits_tail.npy            float32 [min(T, 32), vocab] last positions
+  argmax.npy                 int32 [T] greedy next token at every position
+And OUT/manifest.json with the module list (index, class, key) and the prompts.
+
+Run with the exllamav3 venv:
+  ~/.venvs/exl3/bin/python tools/qwen4_exp_reference.py MODEL_DIR OUT [--prompts FILE.jsonl] [--no-hidden]
+"""
+
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from exllamav3 import Config, Model, Tokenizer
+from exllamav3.modules.block_sparse_mlp import BlockSparseMLP
+
+DEFAULT_PROMPTS = [
+    {"role_prompt": "Write a Rust function that returns the n-th Fibonacci number using iteration. Explain it in two sentences."},
+    {"role_prompt": "What is the capital of Canada, and which province is it in?"},
+    {"role_prompt": "You are a coding agent. The test `cargo test -p m3tis-cli` fails with `error[E0425]: cannot find value `gen` in this scope`. "
+                    "List the first three commands you would run to investigate, as a numbered list."},
+]
+
+
+def load_module(config, module, device):
+    defer = module.can_defer_load()
+    if defer:
+        config.stc.begin_deferred_load(arena=True)
+    module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+    if defer:
+        config.stc.end_deferred_load()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("model_dir")
+    ap.add_argument("out")
+    ap.add_argument("--prompts", help="JSONL with a 'text' field (raw text) or 'role_prompt' (wrapped in the chat template)")
+    ap.add_argument("--no-hidden", action="store_true", help="skip per-module outputs (routing study on long prompts)")
+    ap.add_argument("--max-tokens", type=int, default=8192)
+    args = ap.parse_args()
+
+    device = torch.device("cuda:0")
+    config = Config.from_directory(args.model_dir)
+    model = Model.from_config(config)
+    tokenizer = Tokenizer.from_config(config)
+
+    rows = [json.loads(l) for l in open(args.prompts)] if args.prompts else DEFAULT_PROMPTS
+    texts = [r["text"] if "text" in r else model.default_chat_prompt(r["role_prompt"]) for r in rows]
+    ids = [tokenizer.encode(t, add_bos=False, encode_special_tokens=True)[:, : args.max_tokens] for t in texts]
+
+    os.makedirs(args.out, exist_ok=True)
+    manifest = {
+        "model_dir": os.path.abspath(args.model_dir),
+        "modules": [{"idx": i, "class": type(m).__name__, "key": m.key} for i, m in enumerate(model.modules)],
+        "prompts": [{"text": t, "tokens": int(x.shape[1])} for t, x in zip(texts, ids)],
+    }
+    with open(os.path.join(args.out, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=1)
+
+    # Per-prompt forward state: the running activation and exllamav3's params dict.
+    # One params dict per prompt, kept across modules. "quant_preserve" is exllamav3's conversion mode: the
+    # hyper-connection sites then return fresh tensors instead of per-site scratch buffers, which several
+    # prompts interleaved module by module would overwrite (the same reason its quantizer sets it).
+    params = [{"attn_mode": "flash_attn_nc", "input_ids": x, "quant_preserve": {}} for x in ids]
+    xs = [model.prepare_inputs(x, p) for x, p in zip(ids, params)]
+    experts = [[] for _ in ids]
+    for i, x in enumerate(ids):
+        d = os.path.join(args.out, f"p{i}")
+        os.makedirs(d, exist_ok=True)
+        np.save(os.path.join(d, "tokens.npy"), x[0].numpy().astype(np.int32))
+
+    n = len(model.modules)
+    t0 = time.time()
+    with torch.inference_mode():
+        for idx, module in enumerate(model.modules):
+            load_module(config, module, device)
+            moe = [m for m in module.modules if isinstance(m, BlockSparseMLP)] if hasattr(module, "modules") else []
+            sink = []
+            for m in moe:
+                # Short prompts would take the fused router+experts kernel, which never calls routing_fn
+                m.bc_routable = False
+                orig = m.routing_fn
+
+                def capture(bsz, cfg, z, p, _orig=orig):
+                    sel, w = _orig(bsz, cfg, z, p)
+                    sink.append(sel.to("cpu", torch.int16).clone())
+                    return sel, w
+
+                m.routing_fn = capture
+            for i in range(len(xs)):
+                sink.clear()
+                p = params[i]
+                d = os.path.join(args.out, f"p{i}")
+                x = module.prepare_for_device(xs[i], p)
+                if module.caps.get("logits_output"):
+                    # Full-vocab logits for a long prompt do not fit (T x 248K x 4 bytes): run the head in chunks
+                    am, tail = [], None
+                    for c in x.split(512, dim=1):
+                        logits = module.forward(c.contiguous(), p)[0].float()
+                        am.append(logits.argmax(-1).to(torch.int32).cpu())
+                        tail = logits[-32:].cpu() if tail is None else torch.cat([tail, logits.cpu()])[-32:]
+                    np.save(os.path.join(d, "logits_tail.npy"), tail.numpy())
+                    np.save(os.path.join(d, "argmax.npy"), torch.cat(am).numpy())
+                    xs[i] = None
+                    continue
+                x = module.forward(x, p)
+                if sink:
+                    experts[i].append(torch.cat(sink, 0).numpy())
+                if not args.no_hidden and torch.is_tensor(x) and x.is_floating_point():
+                    np.save(os.path.join(d, f"m{idx:03d}.npy"), x.to(torch.float16).cpu().numpy())
+                # Park the activation in RAM until the next module, so VRAM holds one prompt at a time
+                xs[i] = x.cpu() if torch.is_tensor(x) and x.is_cuda else x
+            module.unload()
+            config.stc.release_arena()
+            torch.cuda.empty_cache()
+            gib = torch.cuda.max_memory_allocated() / 2**30
+            torch.cuda.reset_peak_memory_stats()
+            print(f"[{idx + 1}/{n}] {type(module).__name__:<18} {module.key:<40} {time.time() - t0:6.1f}s  peak {gib:5.2f} GiB", flush=True)
+
+    for i in range(len(xs)):
+        d = os.path.join(args.out, f"p{i}")
+        if experts[i]:
+            np.save(os.path.join(d, "experts.npy"), np.stack(experts[i]))
+        am = np.load(os.path.join(d, "argmax.npy"))
+        nxt = tokenizer.decode(torch.tensor(am[-1:]))
+        print(f"p{i}: {manifest['prompts'][i]['tokens']} tokens, greedy next token {nxt!r}")
+
+
+if __name__ == "__main__":
+    main()
