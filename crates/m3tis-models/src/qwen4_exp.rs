@@ -386,7 +386,7 @@ impl Qwen4ExpModel {
         let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &s, 6)?;
         s.synchronize()?;
         let dev = Device {
-            q: Qwen35Ops::load(ctx)?,
+            q: Qwen35Ops::load_fp16_attention(ctx)?,
             op: Qwen4ExpOps::load(ctx)?,
             dense: Exl3DenseKernels::load(ctx)?,
             ds: Exl3DenseScratch::alloc(ctx, CHUNK, 6144)?,
@@ -486,12 +486,29 @@ impl Device {
             .linear(&self.s, x.ptr(), w.ptr(), out.ptr(), k, n, r, mode)?;
         Ok(out)
     }
-    fn exl(&self, x: CuDevicePtr, dtype: InputDType, w: &Exl3Weight, r: usize, f32_out: bool) -> Result<DeviceBuf> {
+    fn exl(
+        &self,
+        x: CuDevicePtr,
+        dtype: InputDType,
+        w: &Exl3Weight,
+        r: usize,
+        output: InputDType,
+    ) -> Result<DeviceBuf> {
         let out = self
             .ctx
-            .alloc_device(r * w.n * if f32_out { 4 } else { 2 })?;
-        self.dense
-            .linear_exl3_typed(&self.s, &self.ds, x, w.k, dtype, w, out.ptr(), w.n, r, f32_out)?;
+            .alloc_device(r * w.n * if output == InputDType::F32 { 4 } else { 2 })?;
+        self.dense.linear_exl3_typed(
+            &self.s,
+            &self.ds,
+            x,
+            w.k,
+            dtype,
+            w,
+            out.ptr(),
+            w.n,
+            r,
+            output,
+        )?;
         Ok(out)
     }
     fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
@@ -524,8 +541,8 @@ impl Device {
     ) -> Result<DeviceBuf> {
         match (m, st) {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
-                let raw = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, false)?;
-                let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, false)?;
+                let raw = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?;
+                let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
                 let a = self.project(x, &g.a, D, 48, r, Projection::Plain)?;
                 let b = self.project(x, &g.b, D, 48, r, Projection::Plain)?;
                 let cv = self.ctx.alloc_device(r * HD * 2)?;
@@ -567,12 +584,12 @@ impl Device {
                     1e-6,
                     true,
                 )?;
-                self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, true)
+                self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, InputDType::F32)
             }
             (Mixer::Attn(a), MixerState::Attn(kv)) => {
-                let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, false)?;
-                let k = self.exl(x.ptr(), InputDType::F32, &a.k, r, false)?;
-                let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, false)?;
+                let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
+                let k = self.exl(x.ptr(), InputDType::F32, &a.k, r, InputDType::F16)?;
+                let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, InputDType::F16)?;
                 let q = self.ctx.alloc_device(r * 6144 * 2)?;
                 let out = self.ctx.alloc_device(r * 6144 * 2)?;
                 self.q.qkv_prep_rope_kv(
@@ -608,7 +625,7 @@ impl Device {
                     kv.hot_cap,
                     1. / 16.,
                 )?;
-                self.exl(out.ptr(), InputDType::Bf16, &a.out, r, true)
+                self.exl(out.ptr(), InputDType::F16, &a.out, r, InputDType::F32)
             }
             _ => Err("mixer state belongs to a different layer".into()),
         }
@@ -672,12 +689,12 @@ impl Device {
             false,
         )?;
         runtime.pool.mark_compute_done(&self.s)?;
-        let gate = self.exl(x.ptr(), InputDType::F32, &m.gate, r, false)?;
-        let up = self.exl(x.ptr(), InputDType::F32, &m.up, r, false)?;
+        let gate = self.exl(x.ptr(), InputDType::F32, &m.gate, r, InputDType::Bf16)?;
+        let up = self.exl(x.ptr(), InputDType::F32, &m.up, r, InputDType::Bf16)?;
         let inter = self.ctx.alloc_device(r * 640 * 2)?;
         self.linear
             .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
-        let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, true)?;
+        let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, InputDType::F32)?;
         let sg = self.project(x, &m.sg, D, 1, r, Projection::Plain)?;
         self.q
             .shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, D)?;
@@ -746,6 +763,14 @@ impl Qwen4ExpModel {
         Ok(routes)
     }
     fn forward(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
+        self.forward_with_routes(st, tokens, |_, _| {})
+    }
+    fn forward_with_routes(
+        &mut self,
+        st: &mut Qwen4ExpState,
+        tokens: &[i32],
+        mut observe: impl FnMut(usize, &[i32]),
+    ) -> Result<DeviceBuf> {
         let r = tokens.len();
         if st.position + r > st.max_ctx {
             return Err("Qwen4 context exceeded".into());
@@ -755,7 +780,8 @@ impl Qwen4ExpModel {
             if i == 1 {
                 self.apply_ple(&x, tokens, st)?;
             }
-            self.block(&x, st, i, r)?;
+            let routes = self.block(&x, st, i, r)?;
+            observe(i, &routes);
         }
         st.position += r;
         Ok(x)
@@ -763,7 +789,17 @@ impl Qwen4ExpModel {
     fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
         let d = &self.dev;
         let (y, _) = d.mix(x, &self.final_site, r)?;
-        let logits = d.exl(y.at((r - 1) * D * 4), InputDType::F32, &self.head, 1, true)?;
+        self.logits_row(&y, r - 1)
+    }
+    fn logits_row(&self, mixed: &DeviceBuf, row: usize) -> Result<Vec<f32>> {
+        let d = &self.dev;
+        let logits = d.exl(
+            mixed.at(row * D * 4),
+            InputDType::F32,
+            &self.head,
+            1,
+            InputDType::F32,
+        )?;
         d.read(&logits)
     }
 }

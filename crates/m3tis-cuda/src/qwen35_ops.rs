@@ -40,6 +40,15 @@ pub struct Qwen35Ops {
 
 impl Qwen35Ops {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        Self::load_attention(ctx, false)
+    }
+
+    /// Flash-Next projects Q/K/V, stores KV and gates the attention output in fp16.
+    pub fn load_fp16_attention(ctx: &Arc<CudaContext>) -> Result<Self> {
+        Self::load_attention(ctx, true)
+    }
+
+    fn load_attention(ctx: &Arc<CudaContext>, fp16: bool) -> Result<Self> {
         let module = ctx.load_module(QWEN35_OPS_CUBIN)?;
         Ok(Self {
             rmsnorm: module.function("m3tis_qwen35_rmsnorm")?,
@@ -47,9 +56,9 @@ impl Qwen35Ops {
             conv1d_commit: module.function("m3tis_qwen35_conv1d_commit")?,
             gdn_step: module.function("m3tis_qwen35_gdn_step")?,
             rmsnorm_gated: module.function("m3tis_qwen35_rmsnorm_gated")?,
-            qkv_prep_rope_kv: module.function("m3tis_qwen35_qkv_prep_rope_kv")?,
+            qkv_prep_rope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_rope_kv_f16" } else { "m3tis_qwen35_qkv_prep_rope_kv" })?,
             qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
-            gqa_attend_gated: module.function("m3tis_qwen35_gqa_attend_gated")?,
+            gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,

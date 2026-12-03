@@ -20,6 +20,12 @@ namespace m3tis_exl3_dense {
 
 constexpr float HAD_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
 
+__device__ __forceinline__ void store_dense(void* out, size_t index, float value, int dtype) {
+    if (dtype == 2) static_cast<float*>(out)[index] = value;
+    else if (dtype == 1) static_cast<__nv_bfloat16*>(out)[index] = __float2bfloat16_rn(value);
+    else static_cast<half*>(out)[index] = __float2half_rn(value);
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* glob_src) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_src) : "memory");
@@ -182,7 +188,7 @@ __device__ __forceinline__ void dense_m8_impl(
     int32_t N,
     int32_t K,
     int32_t sk,
-    int32_t out_f32
+    int32_t out_dtype
 ) {
     constexpr int NT = 8;
     constexpr int TW = tile_words<K2>();
@@ -306,19 +312,9 @@ __device__ __forceinline__ void dense_m8_impl(
             fwht128(v, lane);
             const half* sv = svh + n0 + col;
             const size_t base_idx = (size_t)r * (size_t)out_stride + (size_t)(n0 + col);
-            if (out_f32) {
-                float* dst = static_cast<float*>(out) + base_idx;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    dst[j] = v[j] * HAD_SCALE * __half2float(sv[j]);
-                }
-            } else {
-                __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(out) + base_idx;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    dst[j] = __float2bfloat16_rn(v[j] * HAD_SCALE * __half2float(sv[j]));
-                }
-            }
+            for (int j = 0; j < 4; ++j)
+                m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * HAD_SCALE * __half2float(sv[j]), out_dtype);
         } else {
             float* dst = z_part + ((size_t)split * (size_t)rows + (size_t)r) * (size_t)N + (size_t)(n0 + col);
             *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
@@ -342,7 +338,7 @@ __device__ __forceinline__ void dense_pf_impl(
     int32_t rows,
     int32_t N,
     int32_t K,
-    int32_t out_f32
+    int32_t out_dtype
 ) {
     constexpr int NT_CTA = 8;
     constexpr int TW = tile_words<K2>();
@@ -485,15 +481,9 @@ __device__ __forceinline__ void dense_pf_impl(
         float v[4] = {u.x, u.y, u.z, u.w};
         fwht128(v, lane);
         const size_t base_idx = (size_t)(r0 + r) * (size_t)out_stride + (size_t)(n0 + col);
-        if (out_f32) {
-            float* dst = static_cast<float*>(out) + base_idx;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) dst[j] = v[j] * sv_f[j];
-        } else {
-            __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(out) + base_idx;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) dst[j] = __float2bfloat16_rn(v[j] * sv_f[j]);
-        }
+        for (int j = 0; j < 4; ++j)
+            m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * sv_f[j], out_dtype);
     }
 }
 
@@ -547,7 +537,7 @@ __global__ void m3tis_exl3_dense_reduce_svh(
     int32_t rows,
     int32_t N,
     int32_t sk,
-    int32_t out_f32
+    int32_t out_dtype
 ) {
     const int blk = blockIdx.x;
     const int r = blockIdx.y;
@@ -568,19 +558,9 @@ __global__ void m3tis_exl3_dense_reduce_svh(
     m3tis_exl3_dense::fwht128(v, lane);
     const half* sv = svh + col;
     const size_t base_idx = (size_t)r * (size_t)out_stride + (size_t)col;
-    if (out_f32) {
-        float* dst = static_cast<float*>(out) + base_idx;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            dst[j] = v[j] * m3tis_exl3_dense::HAD_SCALE * __half2float(sv[j]);
-        }
-    } else {
-        __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(out) + base_idx;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            dst[j] = __float2bfloat16_rn(v[j] * m3tis_exl3_dense::HAD_SCALE * __half2float(sv[j]));
-        }
-    }
+    for (int j = 0; j < 4; ++j)
+        m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * m3tis_exl3_dense::HAD_SCALE * __half2float(sv[j]), out_dtype);
 }
 
 #define M3TIS_EXL3_DENSE_INST(K2_, CB_) \
@@ -595,10 +575,10 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_m8_k##K2_##_cb##CB_( \
     int32_t N, \
     int32_t K, \
     int32_t sk, \
-    int32_t out_f32 \
+    int32_t out_dtype \
 ) { \
     m3tis_exl3_dense::dense_m8_impl<K2_, CB_>( \
-        x_hat, trellis, svh, z_part, out, out_stride, rows, N, K, sk, out_f32 \
+        x_hat, trellis, svh, z_part, out, out_stride, rows, N, K, sk, out_dtype \
     ); \
 } \
 __global__ void __launch_bounds__(128) m3tis_exl3_dense_pf_k##K2_##_cb##CB_( \
@@ -610,10 +590,10 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_pf_k##K2_##_cb##CB_( \
     int32_t rows, \
     int32_t N, \
     int32_t K, \
-    int32_t out_f32 \
+    int32_t out_dtype \
 ) { \
     m3tis_exl3_dense::dense_pf_impl<K2_, CB_>( \
-        x_hat, trellis, svh, out, out_stride, rows, N, K, out_f32 \
+        x_hat, trellis, svh, out, out_stride, rows, N, K, out_dtype \
     ); \
 }
 

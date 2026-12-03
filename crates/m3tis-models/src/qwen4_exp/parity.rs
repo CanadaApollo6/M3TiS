@@ -48,10 +48,7 @@ fn read(path: &Path, dtype: &str, width: usize) -> Result<Array, String> {
 pub(super) struct Prompt(pub PathBuf);
 impl Prompt {
     pub fn smoke(idx: usize) -> Self {
-        Self(
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join(format!(".cache/m3tis/reference/qwen4_exp/smoke2/p{idx}")),
-        )
+        Self::fixture("smoke2", idx)
     }
     pub fn tokens(&self) -> Vec<i32> {
         let a = read(&self.0.join("tokens.npy"), "<i4", 4).unwrap();
@@ -188,7 +185,13 @@ fn smoke2_trunk() -> super::Result<()> {
         println!("p{i} final mixer max={peak:.8} rel={rel:.8} cos={cos:.8}");
         assert!(rel < 0.005);
         let head_in = model.dev.upload(&p.module(51, r))?;
-        let logits = model.dev.exl(head_in.ptr(), InputDType::F32, &model.head, r, true)?;
+        let logits = model.dev.exl(
+            head_in.ptr(),
+            InputDType::F32,
+            &model.head,
+            r,
+            InputDType::F32,
+        )?;
         let actual = model.dev.read::<f32>(&logits)?;
         let tail = read(&p.0.join("logits_tail.npy"), "<f4", 4).unwrap();
         assert_eq!(tail.shape, [r.min(32), VOCAB]);
@@ -295,10 +298,28 @@ fn head_rows(
     rows: usize,
 ) -> super::Result<Vec<f32>> {
     let d = &model.dev;
-    d.read(&d.exl(mixed.ptr(), super::InputDType::F32, &model.head, rows, true)?)
+    d.read(&d.exl(
+        mixed.ptr(),
+        super::InputDType::F32,
+        &model.head,
+        rows,
+        super::InputDType::F32,
+    )?)
 }
 
 impl Prompt {
+    // Optional full head or top-two dumps live outside the frozen reference tree.
+    fn extra(&self, name: &str) -> PathBuf {
+        if let Some(root) = std::env::var_os("M3TIS_QWEN4_EXTRA") {
+            let suite = self.0.parent().unwrap().file_name().unwrap();
+            PathBuf::from(root)
+                .join(suite)
+                .join(self.0.file_name().unwrap())
+                .join(name)
+        } else {
+            self.0.join(name)
+        }
+    }
     fn logits_tail(&self, rows: usize) -> Vec<f32> {
         let a = read(&self.0.join("logits_tail.npy"), "<f4", 4).unwrap();
         assert_eq!(a.shape, [rows.min(32), super::VOCAB]);
@@ -365,7 +386,17 @@ fn smoke2_all_modules() -> super::Result<()> {
                     actual.chunks_exact(VOCAB).map(greedy).collect::<Vec<_>>(),
                     p.argmax(r)
                 );
-                p.logits_tail(r)
+                let full = p.extra("m052.npy");
+                if full.is_file() {
+                    let a = read(&full, "<f4", 4)?;
+                    assert_eq!(a.shape, [r, VOCAB]);
+                    a.bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                        .collect()
+                } else {
+                    p.logits_tail(r)
+                }
             } else {
                 p.module(module, r)
             };
@@ -380,5 +411,141 @@ fn smoke2_all_modules() -> super::Result<()> {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+impl Prompt {
+    fn fixture(suite: &str, index: usize) -> Self {
+        Self(
+            PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join(format!(".cache/m3tis/reference/qwen4_exp/{suite}/p{index}")),
+        )
+    }
+}
+
+fn top_two(logits: &[f32]) -> (usize, usize) {
+    let (mut best, mut second) = (0, 1);
+    if logits[1] > logits[0] {
+        (best, second) = (1, 0);
+    }
+    for i in 2..logits.len() {
+        if logits[i] > logits[best] {
+            (best, second) = (i, best);
+        } else if logits[i] > logits[second] {
+            second = i;
+        }
+    }
+    (best, second)
+}
+
+fn prefill_logits(
+    model: &mut super::Qwen4ExpModel,
+    tokens: &[i32],
+    chunk: usize,
+    routes: &[i16],
+) -> super::Result<(Vec<f32>, usize)> {
+    use super::*;
+    let mut st = model.new_state(tokens.len())?;
+    let mut logits = Vec::with_capacity(tokens.len() * VOCAB);
+    let mut overlap = 0;
+    for part in tokens.chunks(chunk) {
+        let start = st.position;
+        let x = model.forward_with_routes(&mut st, part, |layer, ids| {
+            let offset = (layer * tokens.len() + start) * 10;
+            overlap += route_overlap(ids, &routes[offset..offset + ids.len()]);
+        })?;
+        let (mixed, _) = model.dev.mix(&x, &model.final_site, part.len())?;
+        for row in 0..part.len() {
+            logits.extend(model.logits_row(&mixed, row)?);
+        }
+    }
+    Ok((logits, overlap))
+}
+
+#[test]
+#[ignore = "requires RTX 3090, Flash-Next checkpoint, PK3 pack, smoke2 and assist"]
+fn unit3_chained_prefill() -> super::Result<()> {
+    use super::*;
+    let (model, opts) = load_model(48)?;
+    let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+    let mut positions = 0;
+    let mut matches = 0;
+    let mut expert_matches = 0;
+    for suite in ["smoke2", "assist"] {
+        for i in 0..3 {
+            let p = Prompt::fixture(suite, i);
+            let tokens = p.tokens();
+            let r = tokens.len();
+            let (actual, overlap) =
+                prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+            let expected = p.logits_tail(r);
+            let tail_start = r - r.min(32);
+            let (abs, rel, cos) = metrics(&actual[tail_start * VOCAB..], &expected);
+            let mut correct = 0;
+            for (pos, (scores, reference)) in
+                actual.chunks_exact(VOCAB).zip(p.argmax(r)).enumerate()
+            {
+                let id = greedy(scores);
+                if id == reference {
+                    correct += 1;
+                } else {
+                    let margin = if pos >= tail_start {
+                        let j = pos - tail_start;
+                        let row = &expected[j * VOCAB..(j + 1) * VOCAB];
+                        let (first, second) = top_two(row);
+                        Some((row[first] - row[second], row[first] - row[id as usize]))
+                    } else if p.extra("top2_ids.npy").is_file() {
+                        let scores = read(&p.extra("top2_scores.npy"), "<f4", 4)?;
+                        let candidates = read(&p.extra("top2_ids.npy"), "<i4", 4)?;
+                        assert_eq!(scores.shape, [r, 2]);
+                        assert_eq!(candidates.shape, [r, 2]);
+                        let offset = pos * 8;
+                        let pair: Vec<_> = scores.bytes[offset..offset + 8]
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                            .collect();
+                        let ids: Vec<_> = candidates.bytes[offset..offset + 8]
+                            .chunks_exact(4)
+                            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                            .collect();
+                        assert!(
+                            ids.contains(&reference) && ids.contains(&id),
+                            "outside reference top two {ids:?}"
+                        );
+                        Some((pair[0] - pair[1], pair[0] - pair[1]))
+                    } else {
+                        None
+                    };
+                    println!(
+                        "miss {suite}/p{i} pos={pos} got={id} ref={reference} margin_regret={margin:?}"
+                    );
+                    {
+                        let (gap, regret) = margin.expect("generate --top2 and set M3TIS_QWEN4_EXTRA to check a miss outside the frozen tail");
+                        assert!(
+                            regret <= gap && gap <= 0.2,
+                            "mismatch outside a close top two at {suite}/p{i}:{pos}"
+                        );
+                    }
+                }
+            }
+            println!(
+                "prefill {suite}/p{i} argmax={correct}/{r} routes={overlap}/{} max={abs:.8} rel={rel:.8} cos={cos:.8}",
+                r * 480
+            );
+            assert!(cos > 0.995 && rel < 0.1);
+            matches += correct;
+            expert_matches += overlap;
+            positions += r;
+        }
+    }
+    assert!(
+        matches * 100 >= positions * 98,
+        "greedy {matches}/{positions}"
+    );
+    assert!(
+        expert_matches * 100 >= positions * 480 * 99,
+        "routes {expert_matches}/{}",
+        positions * 480
+    );
     Ok(())
 }
