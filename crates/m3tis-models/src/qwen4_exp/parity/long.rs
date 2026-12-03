@@ -4,36 +4,6 @@ use std::path::PathBuf;
 
 const SAMPLES: [usize; 3] = [2051, 4096, 6143];
 
-// Run ordinary 64-row chunks one layer at a time so a 1.8 GiB pool can retain the layer's experts.
-// States, activation precision, chunk boundaries and per-layer CUDA calls match forward_with_routes.
-fn prefill_layers(
-    model: &mut Qwen4ExpModel,
-    state: &mut Qwen4ExpState,
-    tokens: &[i32],
-    mut observe: impl FnMut(&Device, &Qwen4ExpState, usize, usize, &[i32]) -> Result<()>,
-) -> Result<Vec<DeviceBuf>> {
-    assert_eq!(state.position, 0);
-    let streams = tokens
-        .chunks(CHUNK)
-        .map(|part| model.expand(&model.embedding(part)?, part.len()))
-        .collect::<Result<Vec<_>>>()?;
-    for layer in 0..model.layers.len() {
-        for (chunk, (part, x)) in tokens.chunks(CHUNK).zip(&streams).enumerate() {
-            state.position = chunk * CHUNK;
-            if layer == 1 {
-                model.apply_ple(x, part, state)?;
-            }
-            let ids = model.block(x, state, layer, part.len())?;
-            observe(&model.dev, state, layer, state.position, &ids)?;
-        }
-        if layer % 8 == 7 {
-            eprintln!("prefilled layer {layer} through {} tokens", tokens.len());
-        }
-    }
-    state.position = tokens.len();
-    Ok(streams)
-}
-
 // Branch from a completed prefix without recomputing its 48 layers.
 fn fork_state(model: &Qwen4ExpModel, state: &Qwen4ExpState) -> Result<Qwen4ExpState> {
     let mut copy = model.new_state(state.max_ctx)?;
@@ -123,6 +93,7 @@ impl AgentOracle {
                 let selected = device.read::<i32>(&index.selected)?;
                 let row = &selected[(pos - start) * 512..][..512];
                 assert!(row.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(row[0] >= 0 && row[511] < ((pos + 1) / 4) as i32);
                 self.sampled[layer / 4][sample] = reference
                     .iter()
                     .filter(|id| row.binary_search(id).is_ok())
@@ -180,29 +151,24 @@ fn unit4_agent_prefill() -> Result<()> {
     let (mut model, _) = load_model(48)?;
     let mut state = model.new_state(n)?;
     let prefix = n - CHUNK;
-    let mut streams = prefill_layers(
-        &mut model,
-        &mut state,
-        &tokens[..prefix],
-        |d, s, l, p, ids| oracle.observe(d, s, l, p, ids),
-    )?;
-    let mut decode = fork_state(&model, &state)?;
-    let mut last_routes = Vec::new();
-    let last = model.forward_with_routes(&mut state, &tokens[prefix..], |l, ids| {
-        last_routes.push((l, ids.to_vec()))
-    })?;
-    for (l, ids) in last_routes {
-        oracle.observe(&model.dev, &state, l, prefix, &ids)?;
-    }
-    streams.push(last);
-    let d = &model.dev;
-    let part_val = d.ctx.alloc_device(CHUNK * 32 * 4)?;
-    let part_idx = d.ctx.alloc_device(CHUNK * 32 * 4)?;
-    let argmax = d.ctx.alloc_device(CHUNK * 4)?;
+    let mut decode = None;
+    let part_val = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
+    let part_idx = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
+    let argmax = model.dev.ctx.alloc_device(CHUNK * 4)?;
     let mut winners = Vec::with_capacity(n);
     let mut tail = Vec::new();
-    for (chunk, x) in streams.iter().enumerate() {
-        let mixed = d.mix(x, &model.final_site, CHUNK)?.0;
+    for part in tokens.chunks_exact(CHUNK) {
+        let start = state.position;
+        if start == prefix {
+            decode = Some(fork_state(&model, &state)?);
+        }
+        let mut routes = Vec::with_capacity(48);
+        let x = model.forward_with_routes(&mut state, part, |_, ids| routes.push(ids.to_vec()))?;
+        let d = &model.dev;
+        for (layer, ids) in routes.iter().enumerate() {
+            oracle.observe(d, &state, layer, start, ids)?;
+        }
+        let mixed = d.mix(&x, &model.final_site, CHUNK)?.0;
         let logits = d.ctx.alloc_device(CHUNK * VOCAB * 4)?;
         for row in 0..CHUNK {
             // Use the production single-row head at every position.
@@ -229,8 +195,11 @@ fn unit4_agent_prefill() -> Result<()> {
             VOCAB,
         )?;
         winners.extend(d.read::<i32>(&argmax)?);
-        if chunk + 1 == streams.len() {
+        if state.position == n {
             tail = d.read::<f32>(&logits)?.split_off((CHUNK - 32) * VOCAB);
+        }
+        if state.position.is_multiple_of(1024) {
+            eprintln!("prefilled {} tokens", state.position);
         }
     }
     let (abs, rel, cos) = metrics(&tail, &prompt.logits_tail(n));
@@ -251,6 +220,7 @@ fn unit4_agent_prefill() -> Result<()> {
     for p in n - 8..n {
         println!("prefill p{i} pos={p} winner={}", winners[p]);
     }
+    let mut decode = decode.unwrap();
     model.forward(&mut decode, &tokens[prefix..n - 8])?;
     let mut bad_decode = Vec::new();
     for p in n - 8..n {
@@ -279,9 +249,9 @@ fn unit4_state_carry_exact() -> Result<()> {
     let tokens = Prompt::fixture("agent", 0).tokens();
     let (mut model, _) = load_model(48)?;
     let mut whole = model.new_state(2072)?;
-    prefill_layers(&mut model, &mut whole, &tokens[..2016], |_, _, _, _, _| {
-        Ok(())
-    })?;
+    for part in tokens[..2016].chunks(CHUNK) {
+        model.forward(&mut whole, part)?;
+    }
     let mut split = fork_state(&model, &whole)?;
     let full = super::chunk_logits(&mut model, &mut whole, &tokens[2016..2064])?;
     let mut parts = super::chunk_logits(&mut model, &mut split, &tokens[2016..2051])?;
@@ -310,5 +280,74 @@ fn unit4_state_carry_exact() -> Result<()> {
         "sparse one-token steps"
     );
     println!("bit-exact logits for 48 rows split at 2051 and 8 sparse decode steps");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires single-prompt --qsa-replay dump and Flash-Next checkpoint"]
+fn unit4_isolated_attention() -> Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("M3TIS_QWEN4_REPLAY")
+            .ok_or("set M3TIS_QWEN4_REPLAY to the supplemental p0 directory")?,
+    );
+    let (model, _) = load_model(48)?;
+    let n = 6144;
+    let mut state = model.new_state(n)?;
+    for layer in (3..48).step_by(4) {
+        let module = layer + 3;
+        let inputs = read(&dir.join(format!("attn_in_m{module:03}.npy")), "<f2", 2)?;
+        assert_eq!(inputs.shape, [n, D]);
+        let outputs = read(&dir.join(format!("attn_out_m{module:03}.npy")), "<f4", 4)?;
+        assert_eq!(outputs.shape, [SAMPLES.len(), D]);
+        for (chunk, bytes) in inputs.bytes.chunks_exact(CHUNK * D * 2).enumerate() {
+            let x: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|b| {
+                    m3tis_format::exl3_ref::f16_to_f32(u16::from_le_bytes(b.try_into().unwrap()))
+                })
+                .collect();
+            let x = model.dev.upload(&x)?;
+            let start = chunk * CHUNK;
+            let y = model.dev.mixer(
+                &x,
+                &model.layers[layer].mixer,
+                &mut state.mixers[layer],
+                CHUNK,
+                start,
+            )?;
+            for (j, pos) in SAMPLES.into_iter().enumerate() {
+                if !(start..start + CHUNK).contains(&pos) {
+                    continue;
+                }
+                let wanted: Vec<_> = outputs.bytes[j * D * 4..][..D * 4]
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                let actual = model.dev.read::<f32>(&y)?;
+                let (_, rel, cos) = metrics(&actual[(pos - start) * D..][..D], &wanted);
+                let MixerState::Attn {
+                    index: Some(idx), ..
+                } = &state.mixers[layer]
+                else {
+                    unreachable!()
+                };
+                let ids = model.dev.read::<i32>(&idx.selected)?;
+                let selection = &ids[(pos - start) * 512..][..512];
+                let reference =
+                    reference_ids(&dir.join(format!("blocks_m{module:03}_p{pos}.npy")), &[512])?;
+                let overlap = reference
+                    .iter()
+                    .filter(|id| selection.binary_search(id).is_ok())
+                    .count();
+                println!(
+                    "isolated layer={layer} pos={pos} blocks={overlap}/512 rel={rel:.8} cos={cos:.8}"
+                );
+                assert!(
+                    cos > 0.99 && rel < 0.1,
+                    "frozen-input attention layer {layer} position {pos}"
+                );
+            }
+        }
+    }
     Ok(())
 }

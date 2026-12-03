@@ -55,11 +55,16 @@ def main():
     inputs.add_argument("--prompts", help="JSONL with a 'text' field (raw text) or 'role_prompt' (wrapped in the chat template)")
     inputs.add_argument("--tokens-npy", help="run one frozen int32 token sequence without retokenizing")
     ap.add_argument("--qsa-positions", type=int, nargs="+", help="capture the complete blocks actually passed to attention")
+    ap.add_argument("--qsa-replay", action="store_true", help="save attention inputs and sampled outputs for isolated replay")
     ap.add_argument("--no-hidden", action="store_true", help="skip per-module outputs (routing study on long prompts)")
     ap.add_argument("--full-head", action="store_true", help="also save all head logits for isolated module parity")
     ap.add_argument("--top2", action="store_true", help="also save the top two token ids and scores at every position")
+    ap.add_argument("--moe-chunk", type=int, help="reference control: split only the tokenwise MoE by this row count")
     ap.add_argument("--max-tokens", type=int, default=8192)
     args = ap.parse_args()
+
+    if args.moe_chunk is not None and args.moe_chunk < 1:
+        ap.error("--moe-chunk must be positive")
 
     device = torch.device("cuda:0")
     config = Config.from_directory(args.model_dir)
@@ -78,6 +83,9 @@ def main():
         ids = [tokenizer.encode(t, add_bos=False, encode_special_tokens=True)[:, : args.max_tokens] for t in texts]
     if args.qsa_positions and any(pos < 2051 or pos >= x.shape[1] for x in ids for pos in args.qsa_positions):
         ap.error("each QSA sample must be a visible sparse query")
+
+    if args.qsa_replay and not args.qsa_positions:
+        ap.error("--qsa-replay requires --qsa-positions")
 
     os.makedirs(args.out, exist_ok=True)
     manifest = {
@@ -118,6 +126,11 @@ def main():
                     return sel, w
 
                 m.routing_fn = capture
+                if args.moe_chunk:
+                    def chunk_moe(x, p, out_dtype=None, _forward=m.forward):
+                        return torch.cat([_forward(part.contiguous(), p, out_dtype)
+                                          for part in x.split(args.moe_chunk, dim=1)], dim=1)
+                    m.forward = chunk_moe
             for i in range(len(xs)):
                 sink.clear()
                 p = params[i]
@@ -169,9 +182,23 @@ def main():
                                 np.save(os.path.join(d, f"blocks_m{idx:03d}_p{pos}.npy"), blocks)
 
                     indexer._select_rows = capture_blocks
+                if args.qsa_replay and indexer:
+                    original_attention = module.attn.forward
+
+                    def capture_attention(x, *args_, **kwargs):
+                        assert x.dtype == torch.half
+                        np.save(os.path.join(d, f"attn_in_m{idx:03d}.npy"), x[0].cpu().numpy())
+                        out = original_attention(x, *args_, **kwargs)
+                        sampled = out[0, args.qsa_positions].float().cpu().numpy()
+                        np.save(os.path.join(d, f"attn_out_m{idx:03d}.npy"), sampled)
+                        return out
+
+                    module.attn.forward = capture_attention
                 x = module.forward(x, p)
                 if args.qsa_positions and indexer:
                     indexer._select_rows = original_select
+                if args.qsa_replay and indexer:
+                    module.attn.forward = original_attention
                 if sink:
                     experts[i].append(torch.cat(sink, 0).numpy())
                 if not args.no_hidden and torch.is_tensor(x) and x.is_floating_point():
