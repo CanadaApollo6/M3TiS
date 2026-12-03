@@ -127,15 +127,14 @@ pub const CATALOG: &[CatalogEntry] = &[
         drafter_hf_repo: None,
         default_lora_hf_repo: None,
         default_preset: "exact",
-        default_max_ctx: 2048,
+        default_max_ctx: m3tis_models::qwen4_exp::MAX_CONTEXT,
         default_prefill_batch: 64,
         default_kv_int8: false,
         default_ram_gib: 2.0,
         default_thinking: true,
         supports_vision: false,
         max_output_tokens: 2048,
-        // Dense attention only until the QSA indexer lands (docs/qwen4_exp.md unit 4).
-        max_ctx_ceiling: Some(2048),
+        max_ctx_ceiling: Some(m3tis_models::qwen4_exp::MAX_CONTEXT),
     },
     CatalogEntry {
         id: "qwen3.8-27b",

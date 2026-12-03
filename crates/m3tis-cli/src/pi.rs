@@ -75,7 +75,7 @@ pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
 
     for entry in CATALOG {
         let mut ctx = opts.context_window.max(entry.default_max_ctx);
-        let mut max_t = opts.max_tokens.min(entry.max_output_tokens).max(4096);
+        let mut max_t = opts.max_tokens.max(4096).min(entry.max_output_tokens);
         // Pi must not plan for more context than the engine accepts; keep 3/4 of it for the prompt.
         if let Some(ceiling) = entry.max_ctx_ceiling {
             ctx = ctx.min(ceiling);
@@ -449,8 +449,8 @@ mod tests {
                 .collect();
             digits.parse::<usize>().unwrap()
         };
-        assert_eq!(field("\"contextWindow\""), 2048);
-        assert_eq!(field("\"maxTokens\""), 512);
+        assert_eq!(field("\"contextWindow\""), 32_768);
+        assert_eq!(field("\"maxTokens\""), 2048);
         assert!(json.contains("131072"), "uncapped models keep the configured window");
     }
 }
