@@ -51,7 +51,7 @@ impl Qwen4ExpOps {
         dim: usize,
         count: usize,
     ) -> Result<()> {
-        let grid = ((count.div_ceil(256)) as u32, (1) as u32, 1);
+        let grid = (count.div_ceil(256) as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -75,7 +75,7 @@ impl Qwen4ExpOps {
         dim: usize,
         groups: usize,
     ) -> Result<()> {
-        let grid = ((groups) as u32, (1) as u32, 1);
+        let grid = (groups as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -100,7 +100,7 @@ impl Qwen4ExpOps {
         rows: usize,
         mode: Projection,
     ) -> Result<()> {
-        let grid = ((outputs.div_ceil(8)) as u32, (rows) as u32, 1);
+        let grid = (outputs.div_ceil(8) as u32, rows as u32, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -127,7 +127,7 @@ impl Qwen4ExpOps {
         dim: usize,
         count: usize,
     ) -> Result<()> {
-        let grid = ((count.div_ceil(256)) as u32, (1) as u32, 1);
+        let grid = (count.div_ceil(256) as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -152,7 +152,7 @@ impl Qwen4ExpOps {
         dim: usize,
         count: usize,
     ) -> Result<()> {
-        let grid = ((count.div_ceil(256)) as u32, (1) as u32, 1);
+        let grid = (count.div_ceil(256) as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -178,7 +178,7 @@ impl Qwen4ExpOps {
         dim: usize,
         groups: usize,
     ) -> Result<()> {
-        let grid = ((groups) as u32, (1) as u32, 1);
+        let grid = (groups as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -207,7 +207,7 @@ impl Qwen4ExpOps {
         channels: usize,
         rows: usize,
     ) -> Result<()> {
-        let grid = ((channels.div_ceil(256)) as u32, (1) as u32, 1);
+        let grid = (channels.div_ceil(256) as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
@@ -236,7 +236,7 @@ impl Qwen4ExpOps {
         mut emb: CuDevicePtr,
         head_rows: usize,
     ) -> Result<()> {
-        let grid = ((head_rows) as u32, (1) as u32, 1);
+        let grid = (head_rows as u32, 1, 1);
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }

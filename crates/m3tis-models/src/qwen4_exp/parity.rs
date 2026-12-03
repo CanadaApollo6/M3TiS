@@ -200,31 +200,36 @@ fn smoke2_trunk() -> super::Result<()> {
         assert!(rel < 0.005);
         let head_in = model.dev.upload(&p.module(51, r))?;
         let bf = model.dev.bf16(&head_in)?;
-        let logits = model
-            .dev
-            .exl(bf.at((r - 1) * D * 2), &model.head, 1, true)?;
+        let logits = model.dev.exl(bf.ptr(), &model.head, r, true)?;
         let actual = model.dev.read::<f32>(&logits)?;
-        let a = read(&p.0.join("logits_tail.npy"), "<f4", 4).unwrap();
-        assert_eq!(a.shape, [r.min(32), VOCAB]);
-        let expected: Vec<_> = a.bytes[a.bytes.len() - VOCAB * 4..]
+        let tail = read(&p.0.join("logits_tail.npy"), "<f4", 4).unwrap();
+        assert_eq!(tail.shape, [r.min(32), VOCAB]);
+        let expected: Vec<_> = tail
+            .bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        let (peak, rel, cos) = metrics(&actual, &expected);
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0
-        };
+        let (peak, rel, cos) = metrics(&actual[actual.len() - expected.len()..], &expected);
+        let ids = read(&p.0.join("argmax.npy"), "<i4", 4).unwrap();
+        assert_eq!(ids.shape, [r]);
+        let mut correct = 0;
+        for (index, (v, bytes)) in actual
+            .chunks_exact(VOCAB)
+            .zip(ids.bytes.chunks_exact(4))
+            .enumerate()
+        {
+            let predicted = crate::qwen35_moe::sample_next_token(v, 0., 1., &mut 1);
+            let reference = i32::from_le_bytes(bytes.try_into().unwrap());
+            correct += usize::from(predicted == reference);
+            if index + 1 == r {
+                assert_eq!(predicted, reference);
+            }
+        }
         println!(
-            "p{i} isolated head max={peak:.8} rel={rel:.8} cos={cos:.8} argmax={} reference={}",
-            argmax(&actual),
-            argmax(&expected)
+            "p{i} isolated head tail max={peak:.8} rel={rel:.8} cos={cos:.8} argmax={correct}/{r}"
         );
         assert!(rel < 0.015);
-        assert_eq!(argmax(&actual), argmax(&expected));
+        assert_eq!(correct, r);
     }
     // Independent exllamav3 compute_ngram_ids plus buffered reads for these ids.
     // Five rows straddle a 4 KiB boundary; EOS resets the next token's history.
