@@ -61,8 +61,10 @@ def main():
                 continue
             b, e = info["data_offsets"]
             shape = info["shape"]
-            bits = int(shape[2]) // 16 if len(shape) == 3 else 0
-            tensor_loc[name] = (sp, data_off + b, e - b, bits)
+            if len(shape) != 3 or shape[2] % 8 or not 16 <= shape[2] <= 128:
+                raise SystemExit(f"Invalid EXL3 trellis shape for {name}: {shape}")
+            k2 = shape[2] // 8
+            tensor_loc[name] = (sp, data_off + b, e - b, k2)
 
     if detected_prefix is None:
         raise SystemExit(f"No routed expert .trellis tensors found in {ckpt}")
@@ -78,27 +80,29 @@ def main():
     projs = ("gate_proj", "up_proj", "down_proj")
     max_lens = [0, 0, 0]
     min_lens = [1 << 62, 1 << 62, 1 << 62]
-    bits_seen = set()
+    widths = set()
     for li in moe_layers:
         for e in range(n_experts):
             for pi, proj in enumerate(projs):
                 name = f"{detected_prefix}layers.{li}.mlp.experts.{e}.{proj}.trellis"
                 if name not in tensor_loc:
                     raise SystemExit(f"Missing tensor: {name}")
-                _, _, nbytes, bits = tensor_loc[name]
+                _, _, nbytes, k2 = tensor_loc[name]
                 if nbytes > max_lens[pi]:
                     max_lens[pi] = nbytes
                 if nbytes < min_lens[pi]:
                     min_lens[pi] = nbytes
-                bits_seen.add(bits)
+                widths.add(k2)
 
-    uniform = (max_lens == min_lens) and (bits_seen == {3}) and (not force_v2)
+    uniform = (max_lens == min_lens) and (widths == {6}) and (not force_v2)
     max_strides = [align4k(x) for x in max_lens]
     total_exp = len(moe_layers) * n_experts
-    fmt_tag = "M3TISPK1 (uniform)" if uniform else "M3TISPK2 (mixed-bitwidth)"
+    half_bit = any(k2 % 2 for k2 in widths)
+    indexed_magic = b"M3TISPK3" if half_bit else b"M3TISPK2"
+    fmt_tag = "M3TISPK1 (uniform)" if uniform else indexed_magic.decode()
     print(
         f"Checkpoint: {len(moe_layers)} MoE layers ({moe_layers[0]}..{moe_layers[-1]}) "
-        f"x {n_experts} experts = {total_exp} total | bits={sorted(bits_seen)} | format={fmt_tag}"
+        f"x {n_experts} experts = {total_exp} total | k2={sorted(widths)} | format={fmt_tag}"
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -176,7 +180,7 @@ def main():
                         ebits = [0, 0, 0]
                         for pi, proj in enumerate(projs):
                             name = f"{detected_prefix}layers.{li}.mlp.experts.{e}.{proj}.trellis"
-                            sp, off, nbytes, bits = tensor_loc[name]
+                            sp, off, nbytes, k2 = tensor_loc[name]
                             sf = fds.get(sp)
                             if sf is None:
                                 sf = open(sp, "rb")
@@ -189,7 +193,7 @@ def main():
                             offs[pi] = written
                             lens[pi] = nbytes
                             alens[pi] = alen
-                            ebits[pi] = bits
+                            ebits[pi] = k2 if half_bit else k2 // 2
                             out_f.write(buf)
                             pad_len = alen - nbytes
                             if pad_len:
@@ -231,7 +235,7 @@ def main():
                     "<8sIIQQQQQ",
                     hdr,
                     0,
-                    b"M3TISPK2",
+                    indexed_magic,
                     len(moe_layers),
                     n_experts,
                     toc_offset,

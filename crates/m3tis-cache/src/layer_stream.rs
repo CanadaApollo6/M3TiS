@@ -359,14 +359,14 @@ mod tests {
         let mut off = 0u64;
         for e in 0..n_exp {
             let mut c_bytes = Vec::new();
-            let mut spans = [ComponentSpan { offset: 0, len: comp_len, aligned_len: comp_len, bits: 2 }; 3];
+            let mut spans = [ComponentSpan { offset: 0, len: comp_len, aligned_len: comp_len, k2: 4 }; 3];
             for p in 0..3 {
                 let mut buf = vec![0u8; comp_len];
                 for (j, b) in buf.iter_mut().enumerate() {
                     *b = ((e * 37 + p * 113 + j * 7) & 0xFF) as u8;
                 }
                 f.write_all(&buf).unwrap();
-                spans[p] = ComponentSpan { offset: off, len: comp_len, aligned_len: comp_len, bits: 2 };
+                spans[p] = ComponentSpan { offset: off, len: comp_len, aligned_len: comp_len, k2: 4 };
                 off += comp_len as u64;
                 c_bytes.push(buf);
             }

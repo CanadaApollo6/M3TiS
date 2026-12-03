@@ -6591,7 +6591,7 @@ impl Glm53Model {
                                         st.gpu_keys.push(k);
                                     } else if in_ram_ready {
                                         if ram_cands_n < ram_cands.len() {
-                                            let is_3b = (self.pool.catalog.entries[k].components[0].bits >= 3) as u8;
+                                            let is_3b = (self.pool.catalog.entries[k].components[0].k2 >= 6) as u8;
                                             let hf = self.pool.ram_cache.hist_freq(k);
                                             ram_cands[ram_cands_n] = (k, is_3b, hf);
                                             ram_cands_n += 1;

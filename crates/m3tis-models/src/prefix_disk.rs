@@ -400,7 +400,11 @@ pub fn digest_pack_identity(
             eb[8 + p * 16..16 + p * 16].copy_from_slice(&entry.components[p].offset.to_le_bytes());
             eb[16 + p * 16..24 + p * 16]
                 .copy_from_slice(&(entry.components[p].len as u64).to_le_bytes());
-            eb[56 + p] = entry.components[p].bits;
+            eb[56 + p] = if catalog.version == m3tis_format::PackVersion::V3HalfBit {
+                entry.components[p].k2
+            } else {
+                entry.components[p].k2 / 2
+            };
         }
         h = fast_digest_bytes(h, &eb);
     }

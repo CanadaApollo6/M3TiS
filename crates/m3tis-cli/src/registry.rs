@@ -701,7 +701,7 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
                 .filter(|p| {
                     m3tis_format::PackCatalog::open(p)
                         .ok()
-                        .map(|c| c.version == m3tis_format::PackVersion::V2MixedZipf)
+                        .map(|c| c.version != m3tis_format::PackVersion::V1Uniform)
                         .unwrap_or(false)
                 })
                 .cloned()

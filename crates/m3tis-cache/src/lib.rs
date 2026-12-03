@@ -1279,24 +1279,24 @@ impl TieredExpertPool {
         let dev_map = ctx.alloc_device(map_bytes)?;
 
         // Per-slot EXL3 k2 tables (2 * bits) for gate/up/down -> hot slots prefilled with hot bits, cold with cold bits!
-        let first_hot_bits = catalog
+        let first_hot_k2 = catalog
             .entries
             .iter()
             .enumerate()
             .find(|&(k, _)| !is_cold[k])
-            .map(|(_, e)| e.components.map(|c| c.bits))
-            .unwrap_or_else(|| catalog.entries[0].components.map(|c| c.bits));
-        let first_cold_bits = catalog
+            .map(|(_, e)| e.components.map(|c| c.k2))
+            .unwrap_or_else(|| catalog.entries[0].components.map(|c| c.k2));
+        let first_cold_k2 = catalog
             .entries
             .iter()
             .enumerate()
             .find(|&(k, _)| is_cold[k])
-            .map(|(_, e)| e.components.map(|c| c.bits))
-            .unwrap_or(first_hot_bits);
+            .map(|(_, e)| e.components.map(|c| c.k2))
+            .unwrap_or(first_hot_k2);
         let is_mixed = catalog.entries.iter().any(|e| {
-            e.components[0].bits != first_hot_bits[0]
-                || e.components[1].bits != first_hot_bits[1]
-                || e.components[2].bits != first_hot_bits[2]
+            e.components[0].k2 != first_hot_k2[0]
+                || e.components[1].k2 != first_hot_k2[1]
+                || e.components[2].k2 != first_hot_k2[2]
         });
         let k2_bytes = vram_slots * std::mem::size_of::<i32>();
         let mut h_k2_vec = Vec::with_capacity(3);
@@ -1306,8 +1306,8 @@ impl TieredExpertPool {
             let mut hk = ctx.alloc_pinned(k2_bytes)?;
             {
                 let sl = hk.as_i32_mut();
-                sl[..vram_hot_slots].fill((first_hot_bits[p] as i32) * 2);
-                sl[vram_hot_slots..vram_slots].fill((first_cold_bits[p] as i32) * 2);
+                sl[..vram_hot_slots].fill(first_hot_k2[p] as i32);
+                sl[vram_hot_slots..vram_slots].fill(first_cold_k2[p] as i32);
             }
             let dk = ctx.alloc_device(k2_bytes)?;
             unsafe {
@@ -1343,7 +1343,7 @@ impl TieredExpertPool {
             pf_stage_ptrs_v.push(d_ptrs);
             let d_k2_buf = ctx.alloc_device(PF_STAGE_SLOTS * 4)?;
             if !is_mixed {
-                let uni = (catalog.entries[0].components[p].bits as i32) * 2;
+                let uni = catalog.entries[0].components[p].k2 as i32;
                 let init_k2 = vec![uni; PF_STAGE_SLOTS];
                 unsafe {
                     copy_stream.htod_async(d_k2_buf.ptr(), init_k2.as_ptr() as *const u8, PF_STAGE_SLOTS * 4)?;
@@ -1375,7 +1375,7 @@ impl TieredExpertPool {
 
         let mut vram_cache = SplitSlotCache::new(total, vram_hot_slots, vram_cold_slots, is_cold.clone(), policy);
         let mut ram_cache = SplitSlotCache::new(total, ram_hot_slots, ram_cold_slots, is_cold, policy);
-        if catalog.version == m3tis_format::PackVersion::V2MixedZipf {
+        if catalog.version != m3tis_format::PackVersion::V1Uniform {
             let ranks: Vec<u32> = catalog.entries.iter().map(|e| e.zipf_rank).collect();
             vram_cache.seed_zipf_prior(&ranks);
             ram_cache.seed_zipf_prior(&ranks);
@@ -1545,7 +1545,7 @@ impl TieredExpertPool {
         for p in 0..3 {
             let off = self.ram_slot_byte_offset(p, rslot);
             ptrs[p] = unsafe { self.ram_slabs[p].as_ptr().add(off) as *const u32 };
-            k2s[p] = (entry.components[p].bits as i32) * 2;
+            k2s[p] = entry.components[p].k2 as i32;
         }
         Some((ptrs, k2s))
     }
@@ -2912,7 +2912,7 @@ impl TieredExpertPool {
                 }
                 self.stats.htod_bytes += len as u64;
                 if need_k2_upload {
-                    self.pf_h_k2[buf][p].as_i32_mut()[i] = (entry.components[p].bits as i32) * 2;
+                    self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
                 }
             }
             scales.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
@@ -3025,7 +3025,7 @@ impl TieredExpertPool {
                     self.copy_stream.htod_async(dst, src, len)?;
                 }
                 self.stats.htod_bytes += len as u64;
-                self.pf_h_k2[buf][p].as_i32_mut()[i] = (entry.components[p].bits as i32) * 2;
+                self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
             }
             scales.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
         }
@@ -3547,7 +3547,7 @@ impl TieredExpertPool {
                 self.copy_stream.htod_async(dst, src, len)?;
             }
             if self.is_mixed {
-                let want_k2 = (entry.components[p].bits as i32) * 2;
+                let want_k2 = entry.components[p].k2 as i32;
                 let cur_k2 = &mut self.h_k2[p].as_i32_mut()[vram_slot];
                 if *cur_k2 != want_k2 {
                     *cur_k2 = want_k2;
