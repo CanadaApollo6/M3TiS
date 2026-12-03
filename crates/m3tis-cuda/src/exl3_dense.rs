@@ -4,7 +4,7 @@
 //! (MCG & MUL1 codebooks, `1b..8b`, `K % 128 == 0`, `N % 128 == 0`), avoiding cold EXL3->BF16->Q4
 //! startup repacking, preserving full trellis fidelity, and saving 11% VRAM/HBM at 4.00 bpw vs Q4.
 
-use crate::exl3::Codebook;
+use crate::exl3::{Codebook, InputDType};
 use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -149,6 +149,23 @@ impl Exl3DenseKernels {
         rows: usize,
         out_f32: bool,
     ) -> Result<()> {
+        self.linear_exl3_typed(stream, scratch, x_ptr, x_stride, InputDType::Bf16, w, out_ptr, out_stride, rows, out_f32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_exl3_typed(
+        &self,
+        stream: &Stream,
+        scratch: &Exl3DenseScratch,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        dtype: InputDType,
+        w: &Exl3Weight,
+        out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        out_f32: bool,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
@@ -169,10 +186,11 @@ impl Exl3DenseKernels {
         let mut r_off = 0usize;
         while r_off < rows {
             let chunk = (rows - r_off).min(scratch.max_rows);
-            let x_sub = x_ptr + (r_off * x_stride * 2) as u64;
+            let x_bytes = if dtype == InputDType::F32 { 4 } else { 2 };
+            let x_sub = x_ptr + (r_off * x_stride * x_bytes) as u64;
             let out_sub = out_ptr + (r_off * out_stride * out_elem_bytes) as u64;
             self.linear_exl3_chunk(
-                stream, scratch, x_sub, x_stride, w, out_sub, out_stride, chunk, out_f32,
+                stream, scratch, x_sub, x_stride, dtype, w, out_sub, out_stride, chunk, out_f32,
             )?;
             r_off += chunk;
         }
@@ -186,6 +204,7 @@ impl Exl3DenseKernels {
         scratch: &Exl3DenseScratch,
         mut x_ptr: CuDevicePtr,
         x_stride: usize,
+        dtype: InputDType,
         w: &Exl3Weight,
         mut out_ptr: CuDevicePtr,
         out_stride: usize,
@@ -197,13 +216,15 @@ impl Exl3DenseKernels {
         let mut xhat_ptr = scratch.x_hat.ptr();
         let mut r_i = rows as i32;
         let mut k_i = w.k as i32;
-        let mut rot_args: [*mut c_void; 6] = [
+        let mut dtype_i = dtype as i32;
+        let mut rot_args: [*mut c_void; 7] = [
             &mut x_ptr as *mut _ as *mut c_void,
             &mut xs_i as *mut _ as *mut c_void,
             &mut suh_ptr as *mut _ as *mut c_void,
             &mut xhat_ptr as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
+            &mut dtype_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.rot_in.launch(

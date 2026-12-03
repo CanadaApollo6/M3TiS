@@ -126,18 +126,7 @@ fn smoke2_reference_layout() {
 #[ignore = "requires RTX 3090, Flash-Next checkpoint, PK3 pack and smoke2"]
 fn smoke2_trunk() -> super::Result<()> {
     use super::*;
-    let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join("models/Qwen3.8-Flash-Next-exl3-2.68bpw")
-            .into_os_string()
-    }));
-    let ctx = CudaContext::new(0)?;
-    let opts = LoadOptions {
-        vram_gib: Some(1.8),
-        ram_gib: 2.,
-        ..Default::default()
-    };
-    let mut model = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, 4)?;
+    let (mut model, opts) = load_model(4)?;
     for i in 0..3 {
         let p = Prompt::smoke(i);
         let tokens = p.tokens();
@@ -199,8 +188,7 @@ fn smoke2_trunk() -> super::Result<()> {
         println!("p{i} final mixer max={peak:.8} rel={rel:.8} cos={cos:.8}");
         assert!(rel < 0.005);
         let head_in = model.dev.upload(&p.module(51, r))?;
-        let bf = model.dev.bf16(&head_in)?;
-        let logits = model.dev.exl(bf.ptr(), &model.head, r, true)?;
+        let logits = model.dev.exl(head_in.ptr(), InputDType::F32, &model.head, r, true)?;
         let actual = model.dev.read::<f32>(&logits)?;
         let tail = read(&p.0.join("logits_tail.npy"), "<f4", 4).unwrap();
         assert_eq!(tail.shape, [r.min(32), VOCAB]);
@@ -272,5 +260,125 @@ fn smoke2_trunk() -> super::Result<()> {
     let cancelled = engine.generate_stream(&req, &mut |_| false)?;
     assert_eq!(cancelled.generated_tokens, emitted[..1]);
     assert_eq!(cancelled.finish_reason, "stop");
+    Ok(())
+}
+
+fn load_model(depth: usize) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
+    use super::*;
+    let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("models/Qwen3.8-Flash-Next-exl3-2.68bpw")
+            .into_os_string()
+    }));
+    let ctx = CudaContext::new(0)?;
+    let opts = LoadOptions {
+        vram_gib: Some(1.8),
+        ram_gib: 2.,
+        ..Default::default()
+    };
+    let model = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
+    Ok((model, opts))
+}
+
+fn route_overlap(picked: &[i32], expected: &[i16]) -> usize {
+    assert_eq!(picked.len(), expected.len());
+    picked
+        .chunks_exact(10)
+        .zip(expected.chunks_exact(10))
+        .map(|(a, b)| a.iter().filter(|&&id| b.contains(&(id as i16))).count())
+        .sum()
+}
+
+fn head_rows(
+    model: &super::Qwen4ExpModel,
+    mixed: &super::DeviceBuf,
+    rows: usize,
+) -> super::Result<Vec<f32>> {
+    let d = &model.dev;
+    d.read(&d.exl(mixed.ptr(), super::InputDType::F32, &model.head, rows, true)?)
+}
+
+impl Prompt {
+    fn logits_tail(&self, rows: usize) -> Vec<f32> {
+        let a = read(&self.0.join("logits_tail.npy"), "<f4", 4).unwrap();
+        assert_eq!(a.shape, [rows.min(32), super::VOCAB]);
+        a.bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    }
+    fn argmax(&self, rows: usize) -> Vec<i32> {
+        let a = read(&self.0.join("argmax.npy"), "<i4", 4).unwrap();
+        assert_eq!(a.shape, [rows]);
+        a.bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    }
+}
+
+fn greedy(scores: &[f32]) -> i32 {
+    crate::qwen35_moe::sample_next_token(scores, 0., 1., &mut 1)
+}
+
+#[test]
+#[ignore = "requires RTX 3090, Flash-Next checkpoint, PK3 pack and smoke2"]
+fn smoke2_all_modules() -> super::Result<()> {
+    use super::*;
+    let (mut model, _) = load_model(48)?;
+    let mut failures = Vec::new();
+    for i in 0..3 {
+        let p = Prompt::smoke(i);
+        let tokens = p.tokens();
+        let r = tokens.len();
+        let routes = p.routes(r);
+        let mut st = model.new_state(r)?;
+        for module in 0..=52 {
+            let mut overlap = None;
+            let actual = if module == 0 {
+                model.dev.read(&model.embedding(&tokens)?)?
+            } else {
+                let x = model.dev.upload(&p.module(module - 1, r))?;
+                match module {
+                    1 => model.dev.read(&model.expand(&x, r)?)?,
+                    3 => {
+                        model.apply_ple(&x, &tokens, &mut st)?;
+                        model.dev.read(&x)?
+                    }
+                    51 => model
+                        .dev
+                        .read(&model.dev.mix(&x, &model.final_site, r)?.0)?,
+                    52 => head_rows(&model, &x, r)?,
+                    _ => {
+                        let layer = if module == 2 { 0 } else { module - 3 };
+                        let picked = model.block(&x, &mut st, layer, r)?;
+                        overlap = Some(route_overlap(
+                            &picked,
+                            &routes[layer * r * 10..(layer + 1) * r * 10],
+                        ));
+                        model.dev.read(&x)?
+                    }
+                }
+            };
+            let expected = if module == 52 {
+                assert_eq!(
+                    actual.chunks_exact(VOCAB).map(greedy).collect::<Vec<_>>(),
+                    p.argmax(r)
+                );
+                p.logits_tail(r)
+            } else {
+                p.module(module, r)
+            };
+            let (abs, rel, cos) = metrics(&actual[actual.len() - expected.len()..], &expected);
+            println!(
+                "module p{i} m{module} max={abs:.8} rel={rel:.8} cos={cos:.8} overlap={overlap:?}/{}",
+                r * 10
+            );
+            if rel > 0.01 || overlap.is_some_and(|n| n * 100 < r * 10 * 99) {
+                failures.push((i, module, rel, overlap));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
     Ok(())
 }

@@ -504,12 +504,13 @@ extern "C" {
 // Input Hadamard rotation: `x_hat[r, k] = FWHT128(x[r, blk] * suh[blk]) * HAD_SCALE` (fp16).
 // Launch: grid(K / 128, rows, 1), block(32, 1, 1)
 __global__ void m3tis_exl3_dense_rot_in(
-    const __nv_bfloat16* __restrict__ x,
+    const void* __restrict__ x,
     int32_t x_stride,
     const half* __restrict__ suh,
     half* __restrict__ x_hat,
     int32_t rows,
-    int32_t K
+    int32_t K,
+    int32_t input_dtype
 ) {
     const int blk = blockIdx.x;
     const int r = blockIdx.y;
@@ -517,12 +518,16 @@ __global__ void m3tis_exl3_dense_rot_in(
     const int lane = threadIdx.x;
     const int col = blk * 128 + 4 * lane;
 
-    const __nv_bfloat16* xv = x + (size_t)r * (size_t)x_stride + col;
+    const size_t base = (size_t)r * x_stride + col;
     const half* su = suh + col;
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        v[j] = __bfloat162float(xv[j]) * __half2float(su[j]);
+        float value;
+        if (input_dtype == 2) value = static_cast<const float*>(x)[base + j];
+        else if (input_dtype == 1) value = __bfloat162float(static_cast<const __nv_bfloat16*>(x)[base + j]);
+        else value = __half2float(static_cast<const half*>(x)[base + j]);
+        v[j] = value * __half2float(su[j]);
     }
     m3tis_exl3_dense::fwht128(v, lane);
     half* dst = x_hat + (size_t)r * (size_t)K + col;

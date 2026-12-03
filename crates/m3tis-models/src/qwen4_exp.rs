@@ -472,11 +472,6 @@ impl Device {
         self.s.synchronize()?;
         Ok(host)
     }
-    fn bf16(&self, x: &DeviceBuf) -> Result<DeviceBuf> {
-        let b = self.ctx.alloc_device(x.len() / 2)?;
-        self.q.f32_to_bf16(&self.s, x.ptr(), b.ptr(), x.len() / 4)?;
-        Ok(b)
-    }
     fn project(
         &self,
         x: &DeviceBuf,
@@ -491,12 +486,12 @@ impl Device {
             .linear(&self.s, x.ptr(), w.ptr(), out.ptr(), k, n, r, mode)?;
         Ok(out)
     }
-    fn exl(&self, x: CuDevicePtr, w: &Exl3Weight, r: usize, f32_out: bool) -> Result<DeviceBuf> {
+    fn exl(&self, x: CuDevicePtr, dtype: InputDType, w: &Exl3Weight, r: usize, f32_out: bool) -> Result<DeviceBuf> {
         let out = self
             .ctx
             .alloc_device(r * w.n * if f32_out { 4 } else { 2 })?;
         self.dense
-            .linear_exl3(&self.s, &self.ds, x, w.k, w, out.ptr(), w.n, r, f32_out)?;
+            .linear_exl3_typed(&self.s, &self.ds, x, w.k, dtype, w, out.ptr(), w.n, r, f32_out)?;
         Ok(out)
     }
     fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
@@ -527,11 +522,10 @@ impl Device {
         r: usize,
         pos: usize,
     ) -> Result<DeviceBuf> {
-        let xb = self.bf16(x)?;
         match (m, st) {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
-                let raw = self.exl(xb.ptr(), &g.qkv, r, false)?;
-                let z = self.exl(xb.ptr(), &g.z, r, false)?;
+                let raw = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, false)?;
+                let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, false)?;
                 let a = self.project(x, &g.a, D, 48, r, Projection::Plain)?;
                 let b = self.project(x, &g.b, D, 48, r, Projection::Plain)?;
                 let cv = self.ctx.alloc_device(r * HD * 2)?;
@@ -573,12 +567,12 @@ impl Device {
                     1e-6,
                     true,
                 )?;
-                self.exl(gated.ptr(), &g.out, r, true)
+                self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, true)
             }
             (Mixer::Attn(a), MixerState::Attn(kv)) => {
-                let qg = self.exl(xb.ptr(), &a.q, r, false)?;
-                let k = self.exl(xb.ptr(), &a.k, r, false)?;
-                let v = self.exl(xb.ptr(), &a.v, r, false)?;
+                let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, false)?;
+                let k = self.exl(x.ptr(), InputDType::F32, &a.k, r, false)?;
+                let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, false)?;
                 let q = self.ctx.alloc_device(r * 6144 * 2)?;
                 let out = self.ctx.alloc_device(r * 6144 * 2)?;
                 self.q.qkv_prep_rope_kv(
@@ -614,7 +608,7 @@ impl Device {
                     kv.hot_cap,
                     1. / 16.,
                 )?;
-                self.exl(out.ptr(), &a.out, r, true)
+                self.exl(out.ptr(), InputDType::Bf16, &a.out, r, true)
             }
             _ => Err("mixer state belongs to a different layer".into()),
         }
@@ -678,13 +672,12 @@ impl Device {
             false,
         )?;
         runtime.pool.mark_compute_done(&self.s)?;
-        let xb = self.bf16(x)?;
-        let gate = self.exl(xb.ptr(), &m.gate, r, false)?;
-        let up = self.exl(xb.ptr(), &m.up, r, false)?;
+        let gate = self.exl(x.ptr(), InputDType::F32, &m.gate, r, false)?;
+        let up = self.exl(x.ptr(), InputDType::F32, &m.up, r, false)?;
         let inter = self.ctx.alloc_device(r * 640 * 2)?;
         self.linear
             .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
-        let shared = self.exl(inter.ptr(), &m.down, r, true)?;
+        let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, true)?;
         let sg = self.project(x, &m.sg, D, 1, r, Projection::Plain)?;
         self.q
             .shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, D)?;
@@ -770,8 +763,7 @@ impl Qwen4ExpModel {
     fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
         let d = &self.dev;
         let (y, _) = d.mix(x, &self.final_site, r)?;
-        let y = d.bf16(&y)?;
-        let logits = d.exl(y.at((r - 1) * D * 2), &self.head, 1, true)?;
+        let logits = d.exl(y.at((r - 1) * D * 4), InputDType::F32, &self.head, 1, true)?;
         d.read(&logits)
     }
 }
