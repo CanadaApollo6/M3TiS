@@ -549,3 +549,54 @@ fn unit3_chained_prefill() -> super::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires RTX 3090, Flash-Next checkpoint, PK3 pack, smoke2 and assist"]
+fn unit3_decode_tail() -> super::Result<()> {
+    use super::*;
+    let (model, opts) = load_model(48)?;
+    let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+    for suite in ["smoke2", "assist"] {
+        for i in 0..3 {
+            let p = Prompt::fixture(suite, i);
+            let tokens = p.tokens();
+            let r = tokens.len();
+            let (prefill, _) =
+                prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+            let expected = p.logits_tail(r);
+            let ids = p.argmax(r);
+            engine.reset()?;
+            let end = r - 8;
+            for part in tokens[..end].chunks(engine.chunk) {
+                engine.model.forward(&mut engine.state, part)?;
+            }
+            for pos in end..r {
+                let x = engine
+                    .model
+                    .forward(&mut engine.state, &tokens[pos..=pos])?;
+                let actual = engine.model.last_logits(&x, 1)?;
+                let all = &prefill[pos * VOCAB..(pos + 1) * VOCAB];
+                let offset = (pos + r.min(32) - r) * VOCAB;
+                let reference = &expected[offset..offset + VOCAB];
+                let (abs, rel, cos) = metrics(&actual, all);
+                let (ref_abs, ref_rel, ref_cos) = metrics(&actual, reference);
+                let id = greedy(&actual);
+                let pre = greedy(all);
+                println!(
+                    "decode {suite}/p{i} pos={pos} got={id} pre={pre} ref={} max={abs:.8} rel={rel:.8} cos={cos:.8} refmax={ref_abs:.8} refrel={ref_rel:.8} refcos={ref_cos:.8}",
+                    ids[pos]
+                );
+                assert!(cos > 0.99 && ref_cos > 0.99);
+                assert_eq!(
+                    id, pre,
+                    "decode changed prefill choice at {suite}/p{i}:{pos}"
+                );
+                assert_eq!(
+                    id, ids[pos],
+                    "decode disagreed with reference at {suite}/p{i}:{pos}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
