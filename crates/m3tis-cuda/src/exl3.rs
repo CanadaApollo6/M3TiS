@@ -186,6 +186,7 @@ pub struct Exl3MoeKernels {
     grouped_mul1_ahead_m1: CudaFunction,
     grouped_mul1_ahead_m8: CudaFunction,
     grouped_mul1_ahead: CudaFunction,
+    compact_mul1: CudaFunction,
     grouped_mul1_plain: CudaFunction,
     gateup_epilogue: CudaFunction,
     down_combine: CudaFunction,
@@ -211,6 +212,7 @@ impl Exl3MoeKernels {
             grouped_mul1_ahead_m1: module.function("m3tis_exl3_grouped_mul1_ahead_m1")?,
             grouped_mul1_ahead_m8: module.function("m3tis_exl3_grouped_mul1_ahead_m8")?,
             grouped_mul1_ahead: module.function("m3tis_exl3_grouped_mul1_ahead")?,
+            compact_mul1: module.function("m3tis_exl3_compact_mul1")?,
             grouped_mul1_plain: module.function("m3tis_exl3_grouped_mul1_plain")?,
             gateup_epilogue: module.function("m3tis_exl3_gateup_epilogue")?,
             down_combine: module.function("m3tis_exl3_down_combine")?,
@@ -568,6 +570,7 @@ impl Exl3MoeKernels {
             }
         }
 
+        let column_first = v.codebook == Codebook::Mul1 && skip_group && maxm < rows;
         let (grouped_fn, cols_per_blk) = match v.codebook {
             Codebook::Mcg => {
                 if !use_ahead {
@@ -581,7 +584,9 @@ impl Exl3MoeKernels {
                 }
             }
             Codebook::Mul1 => {
-                if !use_ahead {
+                if column_first {
+                    (&self.compact_mul1, 64usize)
+                } else if !use_ahead {
                     (&self.grouped_mul1_plain, 128usize)
                 } else if rows == 1 {
                     (&self.grouped_mul1_ahead_m1, 64usize)
@@ -591,6 +596,12 @@ impl Exl3MoeKernels {
                     (&self.grouped_mul1_ahead, 128usize)
                 }
             }
+        };
+
+        let grid = |width: usize, depth: usize| {
+            let columns = (width / cols_per_blk) as u32;
+            let groups = nexp_max as u32;
+            if column_first { (columns, groups, depth as u32) } else { (groups, columns, depth as u32) }
         };
 
         // 3. Grouped EXL3 MCG GEMM for Gate + Up (mats = 2)
@@ -631,10 +642,9 @@ impl Exl3MoeKernels {
                 &mut maxm_i as *mut _ as *mut c_void,
                 &mut slots_i as *mut _ as *mut c_void,
             ];
-            let nblocks = (v.inter / cols_per_blk) as u32;
             unsafe {
                 grouped_fn.launch(
-                    (nexp_max as u32, nblocks, (2 * sk_gu * mt) as u32),
+                    grid(v.inter, 2 * sk_gu * mt),
                     (128, 1, 1),
                     0,
                     stream,
@@ -720,10 +730,9 @@ impl Exl3MoeKernels {
                 &mut maxm_i as *mut _ as *mut c_void,
                 &mut slots_i as *mut _ as *mut c_void,
             ];
-            let nblocks = (v.dims / cols_per_blk) as u32;
             unsafe {
                 grouped_fn.launch(
-                    (nexp_max as u32, nblocks, (sk_d * mt) as u32),
+                    grid(v.dims, sk_d * mt),
                     (128, 1, 1),
                     0,
                     stream,

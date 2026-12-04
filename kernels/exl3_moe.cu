@@ -305,7 +305,7 @@ __device__ __forceinline__ void warp_tiles_swapped(
     }
 }
 
-template <int NT, int W, bool AHEAD, int MAX_M, int CB>
+template <int NT, int W, bool AHEAD, int MAX_M, int CB, bool COLUMN_FIRST = false>
 __device__ __forceinline__ void grouped_impl(
     const half* __restrict__ x0_all,
     const half* __restrict__ x1_all,
@@ -324,9 +324,10 @@ __device__ __forceinline__ void grouped_impl(
     int32_t maxm,
     int32_t slots
 ) {
-    const int u = blockIdx.x;
+    // Consecutive compact prefill blocks reuse the same expert's weights and inputs.
+    const int u = COLUMN_FIRST ? blockIdx.y : blockIdx.x;
     if (u >= ucount[0]) return;
-    const int nblock = blockIdx.y;
+    const int nblock = COLUMN_FIRST ? blockIdx.x : blockIdx.y;
     const int zz = blockIdx.z;
 
     const int MT = (maxm + 15) / 16;
@@ -885,6 +886,29 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead(
     int32_t slots
 ) {
     m3tis_exl3::grouped_impl<8, 4, true, 16, 2>(
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+    );
+}
+
+__global__ void __launch_bounds__(128) m3tis_exl3_compact_mul1(
+    const half* __restrict__ x0,
+    const half* __restrict__ x1,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P,
+    int32_t sk,
+    int32_t maxm,
+    int32_t slots
+) {
+    m3tis_exl3::grouped_impl<4, 4, true, 16, 2, true>(
         x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
     );
 }
