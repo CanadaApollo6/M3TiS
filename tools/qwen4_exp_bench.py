@@ -53,11 +53,11 @@ def server(command, port, log):
             proc.wait()
 
 
-def http_case(port, ids, tokenizer, limit):
+def http_case(port, ids, tokenizer, limit, temperature):
     text = tokenizer.decode(ids, skip_special_tokens=False)
     assert tokenizer.encode(text, add_special_tokens=False).ids == ids
     before = request(port, "/stats")["totals"]["requests"]
-    res = request(port, "/v1/completions", dict(prompt=text, max_tokens=limit, temperature=0, seed=42))
+    res = request(port, "/v1/completions", dict(prompt=text, max_tokens=limit, temperature=temperature, seed=42))
     stats = request(port, "/stats")
     while stats["totals"]["requests"] == before:
         time.sleep(0.01)
@@ -80,9 +80,9 @@ RUN = re.compile(
 )
 
 
-def cli_case(command, ids, runs, limit, logfile, profile):
+def cli_case(command, ids, runs, limit, logits_temperature, logfile, profile):
     cmd = [*command, "--tokens", ",".join(map(str, ids)), "--max-tokens", str(limit),
-           "--temp", "0", "--warm-runs", str(runs)]
+           "--temp", str(logits_temperature), "--warm-runs", str(runs)]
     if profile:
         cmd = ["nsys", "profile", "--sample=none", "--cpuctxsw=none", "--trace=cuda,osrt",
                "--cuda-graph-trace=node", "--force-overwrite=true", "--export=sqlite", "-o", str(logfile.with_suffix("")), *cmd]
@@ -112,6 +112,7 @@ def main():
     parser.add_argument("cases", nargs="+", choices=["short", *(f"p{i}" for i in range(5))])
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--limit", type=int, default=9)
+    parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--port", type=int, default=39073)
     parser.add_argument("--max-ctx", type=int, default=8192)
     parser.add_argument("--profile-rows", type=int, default=64, help="prefix length for Nsight mode")
@@ -153,10 +154,10 @@ def main():
                 ids = np.load(args.reference / fixture / "tokens.npy").tolist()
                 tag = f"{args.mode}-{args.pool}-{case}"
                 if http:
-                    rows = (dict(i=i, **http_case(args.port, ids, tokenizer, args.limit)) for i in range(args.runs))
+                    rows = (dict(i=i, **http_case(args.port, ids, tokenizer, args.limit, args.temperature)) for i in range(args.runs))
                 else:
                     profile = args.mode == "profile"
-                    rows = cli_case(cmd, ids[:args.profile_rows] if profile else ids, args.runs, args.limit,
+                    rows = cli_case(cmd, ids[:args.profile_rows] if profile else ids, args.runs, args.limit, args.temperature,
                                     out / f"{tag}.log", profile)
                 for row in rows:
                     encoded = json.dumps(dict(tag=tag, **row))
