@@ -65,6 +65,8 @@ The p0 prefill gather occupied about 0.7% of its measured 45.1 s. Each new singl
 
 The repeated decode launched 2,319 kernels. The host spent 3.27 ms submitting the traced kernel launches, 2.06 ms in 1,357 device allocations and 13.35 ms in 1,355 device frees. The 48 router downloads took 1.12 ms of driver API time. Driver calls can wait for earlier GPU work, so adding those times to the GPU columns would count some work twice. The repeated decode's largest kernel costs were 4.84 ms in FP32-accumulating `q4_linear`, 4.12 ms in split-K EXL3 dense projections and 1.57 ms in grouped routed projections.
 
+In the first 64-row stock prefill, 1,357 allocation calls and 1,356 frees occupied 390.736 ms of wall time. During 97.001 ms of those intervals the GPU had no kernel, copy or memset active. The remaining allocator time overlapped work already running on the device. `python tools/qwen4_exp_trace.py target/unit5/baseline/profile-tier-p0.sqlite --prefill-host-calls` reports both intervals.
+
 ## Decode bandwidth estimate
 
 The loader counted 4,174,004,736 bytes (3,980.6 MiB) of resident dense weights, including the LM head. One token routes to ten experts in every layer. Their packed trellises total 761,856,000 bytes, and their six Hadamard scale arrays total 9,216,000 bytes. Reading and rewriting the 36 FP32 recurrent states adds 226,492,416 bytes. Counting one read of each weight gives about 5.17 GB per token before intermediates and KV reads. At the card's nominal 936 GB/s this corresponds to about 181 tokens/s. This is a traffic model. Kernel instruction cost, repeated reads, cache reuse and idle periods determine actual throughput.
@@ -253,6 +255,8 @@ A standalone test copied 2 GiB per active direction through pinned buffers. Six 
 | Full duplex, each direction | 22.65 | 22.58–22.65 |
 
 In the p0 timeline the compute stream and DMA streams shared the card. The 23.90 GB of D2D staging occupied 146.8 ms. Expert H2D including scales occupied 1,090.0 ms and trellis D2H occupied 1,132.3 ms. Both PCIe directions were active for 748.2 ms. D2H ran outside useful kernels for 423.7 ms. Those intervals overlap, so their sum exceeds the time writeback added to the request. The per-prompt roof uses the 22.7 GB/s measured on the expert transfer path.
+
+The full-duplex p0 trace recorded 201 device allocations and 168 frees inside the 5.340 s prefill. The host spent 201.899 ms inside these calls, of which 14.533 ms coincided with an idle GPU. That idle interval was 0.27% of the traced prefill. Reducing allocator calls alone could recover little of the observed idle time on this schedule.
 
 ## Operator experiments
 

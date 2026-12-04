@@ -188,6 +188,10 @@ def decode_budget(db, bounds, context, expert_dma):
             rate = payload / (ms * 1e6)
             print(f"| {label} | {payload / 1e6:.2f} | {ms:.3f} | {rate:.1f} | {rate / 936:.1%} |")
 
+    host_calls(db, bounds, "the final step")
+
+
+def host_calls(db, bounds, phase):
     calls = db.execute(
         f"SELECT s.value,COUNT(*),SUM(MIN(a.end,?2)-MAX(a.start,?1))*1e-6 FROM {API} a "
         "JOIN StringIds s ON a.nameId=s.id "
@@ -203,12 +207,33 @@ def decode_budget(db, bounds, context, expert_dma):
         ("Stream queries", ("cuStreamQuery",)),
         ("Stream event dependencies", ("cuStreamWaitEvent",)),
     ]
-    print("\nCUDA driver calls overlapping the final step. Host durations are clipped to the interval and can overlap GPU work.")
+    print(f"\nCUDA driver calls overlapping {phase}. Host durations are clipped to the interval and can overlap GPU work.")
     print("| API operation | Calls | Host ms within interval |")
     print("| --- | ---: | ---: |")
     for label, prefixes in groups:
         selected = [(count, ms) for name, count, ms in calls if name.startswith(prefixes)]
         print(f"| {label} | {sum(count for count, _ in selected)} | {sum(ms for _, ms in selected):.3f} |")
+
+
+def allocator_idle(db, bounds):
+    # A synchronous free can merely expose earlier GPU work to the host.
+    # Measure how much of the forward had neither a kernel nor a device copy
+    # in progress while the host was inside an allocation or free.
+    activity = []
+    for name in (KERNEL, COPY, MEMSET):
+        if db.execute("SELECT 1 FROM main.sqlite_master WHERE name=?", (name,)).fetchone():
+            activity.extend(db.execute(
+                f"SELECT MAX(start,?1),MIN(end,?2) FROM {name} WHERE start<?2 AND end>?1", bounds,
+            ))
+    allocator = db.execute(
+        f"SELECT MAX(a.start,?1),MIN(a.end,?2) FROM {API} a JOIN StringIds s ON a.nameId=s.id "
+        "WHERE a.start<?2 AND a.end>?1 AND (s.value GLOB 'cuMemAlloc_v*' OR "
+        "s.value GLOB 'cuMemAllocAsync*' OR s.value GLOB 'cuMemAllocFromPoolAsync*' OR "
+        "s.value GLOB 'cuMemFree_v*' OR s.value GLOB 'cuMemFreeAsync*')", bounds,
+    ).fetchall()
+    idle = union_ns(activity + allocator) - union_ns(activity)
+    print(f"\nAllocator API intervals occupied {union_ns(allocator) / 1e6:.3f} ms of wall time, "
+          f"including {idle / 1e6:.3f} ms with no kernel, copy or memset active.")
 
 
 def main():
@@ -217,6 +242,8 @@ def main():
     parser.add_argument("--decode-budget", metavar="CONTEXT", type=int,
                         help="report useful bytes and kernel times for the final one-token forward "
                              "at this context length (paired Flash-Next schedule)")
+    parser.add_argument("--prefill-host-calls", action="store_true",
+                        help="report launch, allocation and synchronization calls during the first prefill")
     args = parser.parse_args()
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
         index_capture(db)
@@ -234,15 +261,21 @@ def main():
         ends.sort()
         previous = -1
         ranges = 0
+        first = None
         for copy_start, copy_end in ends:
             tiles = [t for t in starts if previous < t < copy_start]
             if tiles:
                 last = (tiles[0], copy_end)
+                if first is None:
+                    first = last
                 expert_dma = report(db, *last, len(tiles))
                 ranges += 1
             previous = copy_end
         if not ranges:
             parser.error("no interval from q4_expand to downloaded scores or a greedy winner")
+        if args.prefill_host_calls:
+            host_calls(db, first, "the first prefill")
+            allocator_idle(db, first)
         if args.decode_budget is not None:
             if args.decode_budget <= 0:
                 parser.error("context must be positive")
