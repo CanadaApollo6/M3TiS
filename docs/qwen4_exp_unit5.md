@@ -168,6 +168,42 @@ An eight-forward Nsight range after fresh-pool p0 prefill selected the same 3,65
 
 The last schedule writes all ten expert contributions into the original per-slot scratch and combines them in the original router order. Cold p0 decode varied between runs. The evidence here establishes an overlap improvement. The public rates and their ranges appear below.
 
+## Useful bytes per kernel at 6K
+
+One development build with paired K/V and shared gate/up projections ran the full p0 prompt and eight decode forwards. The last forward attended at length 6,152. The following figures divide the checkpoint payload by measured GPU kernel time. For sparse attention, twelve query heads share each KV head. A selected value counts once even when several heads load it. These rates include the effects of cache reuse and exclude intermediate traffic. A DRAM hardware counter would answer a different question.
+
+| Operator | Useful MB | Kernel ms | Useful GB/s | Fraction of 936 GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Dense split-K trellises | 2055.54 | 2.935 | 700.3 | 74.8% |
+| LM head trellis | 476.77 | 0.546 | 873.0 | 93.3% |
+| Shared gate/up and K/V trellises | 141.56 | 0.395 | 358.2 | 38.3% |
+| Routed trellises | 761.86 | 1.807 | 421.6 | 45.0% |
+| HC down and inject weights | 643.56 | 1.054 | 610.5 | 65.2% |
+| HC up weights | 635.70 | 1.037 | 613.3 | 65.5% |
+| GDN recurrent state read plus write | 226.49 | 0.230 | 985.6 | 105.3% |
+| Router, PLE, GDN A/B and shared gate weights | 209.31 | 0.923 | 226.7 | 24.2% |
+| Selected unique keys | 25.17 | 0.193 | 130.7 | 14.0% |
+| Selected unique values | 25.17 | 1.170 | 21.5 | 2.3% |
+| Pooled index keys | 4.72 | 0.041 | 115.1 | 12.3% |
+
+Dense split-K projections read about 2.06 GB of trellises in this step. The LM head came close to the nominal bandwidth. Routed projections also decoded their codebook and reduced ten independent experts. Sparse value accumulation took 1.17 ms despite a small unique payload. It repeatedly gathers noncontiguous values and updates each feature in token order. The GDN rate includes both logical reads and writes of a state. Reuse in cache can put this payload-based rate above the nominal external-memory rate.
+
+Reproduce the breakdown on a trace ending after eight decode forwards from p0 with `python tools/qwen4_exp_trace.py target/unit5/measured/profile-tier-p0.sqlite --decode-budget 6152`. The analyzer checks the kernel counts before assigning weights to the paired projection schedule.
+
+## Expert writeback traffic
+
+In a development build with a 14.1 GiB VRAM pool and 22 GiB host pool, a complete p0 prefill uploaded 23,897,395,200 bytes of trellises. Preserving the evicted experts in RAM returned the same number of bytes. On the next eight decode forwards the engine selected the same 184 nonresident experts. One required NVMe, compared with 78 before writeback. With automatic pools the first p0 request fetched all of its decode misses from host RAM.
+
+A standalone test copied 2 GiB per active direction through pinned buffers. Six trials alternated H2D alone, D2H alone and simultaneous copies on independent streams, then checked every destination byte. The table gives decimal GB/s per direction.
+
+| Transfer | Median | Range |
+| --- | ---: | ---: |
+| H2D | 24.06 | 24.04–24.06 |
+| D2H | 26.33 | 26.32–26.33 |
+| Full duplex, each direction | 22.65 | 22.58–22.65 |
+
+In the p0 timeline the compute stream and DMA streams shared the card. The 23.90 GB of D2D staging occupied 146.8 ms. Expert H2D including scales occupied 1,090.0 ms and trellis D2H occupied 1,132.3 ms. Both PCIe directions were active for 748.2 ms. D2H ran outside useful kernels for 423.7 ms. Those intervals overlap, so their sum exceeds the time writeback added to the request. The per-prompt roof uses the 22.7 GB/s measured on the expert transfer path.
+
 ## Operator experiments
 
 The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
@@ -212,12 +248,13 @@ Each row includes the preceding revisions. Rates are public CLI tokens/s at the 
 | `b19b770` Stage the next layer into its own VRAM slots | 485.4 [480.3–487.5] / 13.2% | 42.0 [39.8–42.3] / 30.0% | 71.7 [71.2–72.1] / 39.6% | 5 | 0.972 | Exact |
 | `8de6686` Fill both expert tiers during load | 661.1 [642.7–664.5] / 11.3% | 40.8 [40.4–42.7] / 29.6% | 71.5 [70.5–71.7] / 39.5% | 5 | 0.613 | Exact |
 | `6f0dce6` Run the shared expert during router resolution | 657.5 [367.5–661.0] / 11.3% | 41.8 [19.2–43.2] / 29.5% | 71.8 [71.5–71.8] / 39.6% | 5 | 0.613 | Exact |
-| `b6d3ab7` Run the resident routes during miss transfers | 656.9 [368.0–661.2] / 11.3% | 42.2 [19.0–42.9] / 28.6% | 71.5 [71.2–71.6] / 39.5% | 4 | 0.613 | Exact |
-| `5af51bc` Coalesce singleton sparse value reads | 660.8 [659.0–662.1] / 11.3% | 44.9 [43.6–47.0] / 30.5% | 70.3 [70.0–70.5] / 38.8% | 4 | 0.613 | Exact |
+| `b6d3ab7` Run the resident routes during miss transfers | 659.3 [368.0–662.9] / 11.3% | 41.8 [19.0–42.9] / 28.4% | 71.5 [71.2–71.6] / 39.5% | 5 | 0.613 | Exact |
+| `5af51bc` Coalesce singleton sparse value reads | 660.9 [659.0–662.3] / 11.3% | 44.8 [43.6–47.0] / 30.5% | 70.3 [70.0–70.5] / 38.8% | 5 | 0.613 | Exact |
 | `3e92e9a` Tile the two FP16-input PLE projections | 682.2 / 11.7% | 46.3 / 31.5% | 71.5 [71.4–71.7] / 39.5% | 1 | 0.613 | Exact |
 | `277d900` Read n-gram rows while the first layer computes | 671.0 / 11.5% | 43.8 / 29.8% | 71.5 [71.4–71.8] / 39.5% | 1 | 0.613 | Exact |
 | `aa7612b` Widen mixer tiles to 256 rows | 833.1 / 14.3% | 47.1 / 32.0% | 70.3 [70.2–70.4] / 38.9% | 1 | 0.613 | Exact |
 | `bd525dd` Sample greedy outputs on the GPU | 831.8 / 14.3% | 45.1 / 30.6% | 73.5 [73.4–73.7] / 40.6% | 1 | 0.613 | Exact |
+| `82b540d` Narrow the singleton split-K grid | 830.4 / 14.2% | 46.5 / 31.6% | 74.1 [74.0–74.2] / 40.9% | 1 | 0.613 | Exact |
 
 Prefill percentages divide the observed throughput by the H2D ceiling for the trellis bytes actually transferred during that request. One pack pass is 39,007,027,200 bytes. Reducing the number of passes raises that ceiling, so prefill throughput can increase while the percentage falls. Decode percentages use the device bytes above plus miss trellises and scales at 22.7 GB/s. For each transfer schedule, an eight-step trace supplies the fraction of DMA outside GPU kernels. Rows that change only compute reuse the most recent fraction as an estimate until the next trace. Before overlap, measured p0 transfers were completely exposed. Short repeated chats had zero physical expert misses.
 

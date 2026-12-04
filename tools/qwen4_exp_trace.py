@@ -73,6 +73,26 @@ def report(db, start, end, tiles):
     all_bytes = sum(c[2] for c in copies + scale) + sum(c[2] for c in combined)
     print(f"Expert H2D including scale-size copies  {all_bytes} bytes, "
           f"{union_ns(with_scale) / 1e6:.3f} ms, {exposed_with_scale / 1e6:.3f} ms outside useful kernels")
+    # Writeback first preserves each displaced trellis in a D2D staging slot.
+    # The driver can report the three components separately or combine their
+    # independent transfers into one batch on the download stream.
+    for direction, kind in (("D2D", 8), ("D2H", 2)):
+        moved = db.execute(
+            f"SELECT c.start,c.end,c.bytes FROM {COPY} c WHERE c.start>=? AND c.end<=? "
+            "AND c.copyKind=? AND (c.bytes IN (512000,614400) OR (c.bytes IN (1536000,1843200) "
+            f"AND EXISTS (SELECT 1 FROM {API} a JOIN StringIds s ON s.id=a.nameId "
+            "WHERE a.correlationId=c.correlationId AND (c.globalPid >> 24)=(a.globalTid >> 24) "
+            "AND s.value LIKE 'cuMemcpyBatchAsync%')))",
+            (*bounds, kind),
+        ).fetchall()
+        if moved:
+            spans = [(a, b) for a, b, _ in moved]
+            active_ns = union_ns(spans)
+            shared_ns = union_ns(with_scale) + active_ns - union_ns(with_scale + spans)
+            outside = union_ns(kernels + spans) - union_ns(kernels)
+            print(f"Expert {direction}  {sum(r[2] for r in moved)} bytes, {active_ns / 1e6:.3f} ms, "
+                  f"{shared_ns / 1e6:.3f} ms concurrent with H2D, "
+                  f"{outside / 1e6:.3f} ms outside useful kernels")
     for table, key in ((KERNEL, "shortName"), (API, "nameId")):
         rows = db.execute(f"SELECT s.value,COUNT(*),SUM(a.end-a.start)*1e-6 AS ms "
                           f"FROM {table} a JOIN StringIds s ON a.{key}=s.id "
@@ -81,9 +101,64 @@ def report(db, start, end, tiles):
             print(f"{ms:10.3f} ms  {calls:6d}  {name}")
 
 
+def decode_budget(db, bounds, context):
+    """Compare the final singleton kernel times with this checkpoint's useful payload."""
+    rows = db.execute(
+        f"SELECT s.value,COUNT(*),SUM(k.end-k.start)*1e-6 FROM {KERNEL} k "
+        "JOIN StringIds s ON k.shortName=s.id WHERE k.start>=? AND k.end<=? GROUP BY s.value",
+        bounds,
+    ).fetchall()
+
+    def counts(prefix):
+        chosen = [(count, ms) for name, count, ms in rows if name.startswith(prefix)]
+        return sum(count for count, _ in chosen), sum(ms for _, ms in chosen)
+
+    # These formulas use the 6-bit dense trellises and FP16 HC weights in
+    # Flash-Next. Require the observed projection schedule before assigning bytes.
+    if counts("m3tis_exl3_dense_m1_k12")[0] != 192 or counts("m3tis_exl3_pair_mul1")[0] != 60:
+        raise ValueError("the last forward did not execute the paired Flash-Next singleton schedule")
+    d, wide, rank = 2560, 10240, 320
+    dense = 36 * d * (wide + 6144) + 48 * 6144 * d + 12 * d * (12288 + 640) + 48 * 640 * d
+    pair = 2 * d * (48 * 640 + 12 * 512)
+    low_rank = 97 * wide * rank * 2
+    small = (36 * 2 * 48 + 48) * d * 2
+    router_ple = (48 * 512 + wide + d) * d * 2
+    selected = min(context, 2048 + context % 4)
+    kv_plane = 12 * 2 * 256 * selected * 2
+    parts = [
+        ("Dense split-K trellises", "m3tis_exl3_dense_m1_k12", dense * 3 // 4),
+        ("LM head trellis", "m3tis_exl3_dense_m8_k12", d * 248320 * 3 // 4),
+        ("Shared gate/up and K/V trellises", "m3tis_exl3_pair_mul1", pair * 3 // 4),
+        ("Routed trellises", "m3tis_exl3_grouped_mul1", 761856000),
+        ("HC down and inject weights", "q4_hc_vec", low_rank + 96 * 4 * wide * 2),
+        ("HC up weights", "q4_up_mix", low_rank),
+        ("GDN recurrent state read plus write", "m3tis_qwen35_gdn_step", 36 * 48 * 128 * 128 * 8),
+    ]
+    if counts("q4_small_projections")[0]:
+        parts += [("GDN A/B and shared gate weights", "q4_small_projections", small),
+                  ("Router and PLE weights", "q4_linear", router_ple)]
+    else:
+        parts += [("Router, PLE, GDN A/B and shared gate weights", "q4_linear", router_ple + small)]
+    if counts("m3tis_qwen4_sparse_dots")[0]:
+        parts += [("Selected unique keys", "m3tis_qwen4_sparse_dots", kv_plane),
+                  ("Selected unique values", "m3tis_qwen4_sparse_weighted", kv_plane),
+                  ("Pooled index keys", "q4_index_scores", context // 4 * 12 * 128 * 2)]
+    print("\nFinal one-token forward. Unique weight and state bytes per operator.")
+    print("| Operator | Useful MB | Kernel ms | Useful GB/s | Fraction of 936 GB/s |")
+    print("| --- | ---: | ---: | ---: | ---: |")
+    for label, prefix, payload in parts:
+        calls, ms = counts(prefix)
+        if calls:
+            rate = payload / (ms * 1e6)
+            print(f"| {label} | {payload / 1e6:.2f} | {ms:.3f} | {rate:.1f} | {rate / 936:.1%} |")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sqlite", type=Path)
+    parser.add_argument("--decode-budget", metavar="CONTEXT", type=int,
+                        help="report useful bytes and kernel times for the final one-token forward "
+                             "at this context length (paired Flash-Next schedule)")
     args = parser.parse_args()
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
         starts = [r[0] for r in db.execute(f"SELECT k.start FROM {KERNEL} k "
@@ -103,11 +178,19 @@ def main():
         for copy_start, copy_end in ends:
             tiles = [t for t in starts if previous < t < copy_start]
             if tiles:
-                report(db, tiles[0], copy_end, len(tiles))
+                last = (tiles[0], copy_end)
+                report(db, *last, len(tiles))
                 ranges += 1
             previous = copy_end
         if not ranges:
             parser.error("no interval from q4_expand to downloaded scores or a greedy winner")
+        if args.decode_budget is not None:
+            if args.decode_budget <= 0:
+                parser.error("context must be positive")
+            try:
+                decode_budget(db, last, args.decode_budget)
+            except ValueError as error:
+                parser.error(str(error))
 
 
 if __name__ == "__main__":
