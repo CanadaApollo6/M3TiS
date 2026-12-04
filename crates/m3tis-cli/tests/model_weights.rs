@@ -238,13 +238,15 @@ fn download_follows_only_in_root_model_link_and_rm_names_both_paths() {
     let pull = ["pull", "inkling", "--no-lora", "--no-drafter"];
     assert!(test.run(&pull).status.success());
     assert!(ready(&sibling));
-    let rm = test.run(&["rm", "inkling", "--yes"]);
-    let err = String::from_utf8_lossy(&rm.stderr);
-    assert!(
-        !rm.status.success()
-            && err.contains(dir.to_str().unwrap())
-            && err.contains(sibling.to_str().unwrap())
-    );
+    for target in ["inkling", dir.to_str().unwrap()] {
+        let rm = test.run(&["rm", target, "--yes"]);
+        let err = String::from_utf8_lossy(&rm.stderr);
+        assert!(
+            !rm.status.success()
+                && err.contains(dir.to_str().unwrap())
+                && err.contains(sibling.to_str().unwrap())
+        );
+    }
     fs::remove_file(&dir).unwrap();
     let outside = test.0.path().join("outside");
     fs::rename(sibling, &outside).unwrap();

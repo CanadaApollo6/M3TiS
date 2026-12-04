@@ -440,6 +440,18 @@ pub(super) fn confirm(question: &str) -> io::Result<bool> {
     ))
 }
 
+fn refuse_model_link(parent: &Path, path: &Path) -> Result<(), Box<dyn Error>> {
+    if let Ok(target) = fs::read_link(path) {
+        return Err(format!(
+            "refusing model symlink {} -> {}; remove the link manually",
+            path.display(),
+            parent.join(target).display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // Keep the root descriptor alive across confirmation and recursive deletion.
 // Resolve configured root aliases first, then reject links and mount crossings below them.
 struct Removal {
@@ -460,14 +472,7 @@ impl Removal {
         {
             return Err(format!("outside models roots: {}", path.display()).into());
         }
-        if let Ok(target) = fs::read_link(&path) {
-            return Err(format!(
-                "refusing model symlink {} -> {}; remove the link manually",
-                path.display(),
-                parent.join(target).display()
-            )
-            .into());
-        }
+        refuse_model_link(parent, &path)?;
         let parent = parent.canonicalize()?;
         let canonical = parent.join(path.file_name().unwrap());
         if roots
@@ -669,6 +674,12 @@ pub(crate) fn remove_model(
             }
         }
     } else {
+        for root in &roots {
+            let path = root.join(target);
+            if path.parent() == Some(root) {
+                refuse_model_link(root, &path)?;
+            }
+        }
         let paths = legacy_dirs(&roots)?;
         let matches: Vec<_> = paths
             .into_iter()
