@@ -1,6 +1,6 @@
 # Flash-Next long-context attention
 
-The engine now supports sparse attention in all 12 attention layers and loads with 32,768 tokens of fp16 KV capacity on the RTX 3090. At 6,144 tokens the requested decode check passed on all five prompts. The 99.5% prefill gate remains open on p1 and p3. Compared with exllamav3's own 64-row MoE batching control, M3TiS missed three more clear-margin predictions on p1 and two more on p3.
+The engine now supports sparse attention in all 12 attention layers and loads with 32,768 tokens of fp16 KV capacity on the RTX 3090. At 6,144 tokens the requested decode check passed on all five prompts. After review the gate compares against exllamav3's own 64-row MoE batching control; all five prompts pass, and across them the engine has 94 clear-margin misses against the control's 101 (see "Acceptance gate after review").
 
 ## State and kernel inputs
 
@@ -109,6 +109,44 @@ Numbers include the desktop and any concurrent local checks. They describe total
 | The main Q and K rotation differed by one fp16 ULP at coordinates 1 and 5 for an all-ones head at position 32,767. | `7d891c3:kernels/qwen35_ops.cu:429` computed inverse frequency using fast log/exp and multiplied the position in double. The reference multiplies an fp32 position by its stored fp32 inverse frequency. | `ac62cd6` uses the Flash-Next indexer's frequency calculation and fp32 position product for main fp16 heads at sparse positions. The 32-coordinate test went from two differing values to exact Q and K. |
 | Applying the sparse precision corrections to dense rows changed the unit-3 chained routing count to 179,959/181,920 and failed its existing 99% assertion. | `ac62cd6:kernels/qwen35_ops.cu:432,599` used the corrected arithmetic for every fp16 row, including the reviewed dense prefix. | `c0a1e20` dispatches by absolute query position. The unit-3 chained count returned to 180,159/181,920. The boundary probe checks the original result at 2,050 and the fp16 sigmoid at 2,051, even when both rows use the sparse kernel entry point. |
 | Raising the context ceiling exposed a 4,096-token Pi output allowance for a 2,048-token catalog output limit. | `f6aed83:crates/m3tis-cli/src/pi.rs:78` applied the minimum of 4,096 after clamping to the model limit. | `0c5d17f` applies the model maximum last. The Pi test checks a 32,768-token context and 2,048 output tokens. |
+
+## Acceptance gate after review (2026-12-03)
+
+The fixed 99.5% clear-margin bar was retired: exllamav3 with only its MoE batching changed (64-row control,
+`unit4/moe64-p{i}`) clears it on p0 and p2 only. `unit4_agent_prefill` now gates against that control, on
+positions where the frozen reference's top-two gap is above 4, separately below and above the dense/sparse
+switch at 2,051:
+
+- per region: `engine_only - control_only <= 2 * sqrt(engine_only + control_only) + 2`
+- per prompt: engine clear misses <= control clear misses + 10
+
+The review also found the index and attention rotation frequencies 1 ulp off on pairs 7, 16 and 26 under
+`--use_fast_math` (`1.f / x` is approximate), growing to 6.0e-5 rad by position 32,767.
+`kernels/qwen4_rotary.cuh` now divides in double; `index_rope_frequencies_hold_at_long_positions` checks
+positions 32,704-32,767 against an fp64 oracle with exllamav3's fp32 semantics (worst error 0.5002 fp16 ulp
+after the fix, 1.6969 before). Only Qwen4's fp16 path past position 2,051 calls this helper.
+
+Results after both changes:
+
+| Prompt | Greedy | Clear-margin | Clear misses engine / control | Dense engine-only / control-only | Sparse engine-only / control-only |
+|---|---|---|---|---|---|
+| p0 | 5547/6144 | 2555/2563 | 8 / 8 | 2 / 2 | 2 / 2 |
+| p1 | 5488/6144 | 2278/2337 | 59 / 57 | 19 / 18 | 15 / 14 |
+| p2 | 5471/6144 | 2012/2017 | 5 / 10 | 1 / 2 | 0 / 4 |
+| p3 | 5275/6144 | 1880/1893 | 13 / 14 | 3 / 3 | 3 / 4 |
+| p4 | 5471/6144 | 2306/2315 | 9 / 12 | 1 / 0 | 3 / 7 |
+| All | | | **94 / 101** | | |
+
+Before the rotation fix the totals were 103 / 101. The gate is a regression tripwire: it detects about 15-20
+extra clear misses per region, not small systematic errors. The sensitive QSA check is the frozen-input
+replay (`unit4_isolated_attention`, 18,429/18,432 block IDs).
+
+Review notes kept as follow-ups: dense rows (< 2,051) keep float gate and old RoPE numerics instead of
+exllamav3's fp16 gate and fp32 RoPE (below the noise; unit 3's routing assertion passes by a thin margin);
+the pooled-mean fp16 rounding has no exact-bit test; the replay bound (rel-L2 < 0.1) is loose against the
+observed 0.0070. A 30,720-token synthetic prompt gave finite logits, coherent text and bit-exact
+decode-vs-8-row state carry; its 125 vs 106 clear misses against an exllamav3 control (p ~ 0.08) is the one
+hint of excess past 6,144 tokens.
 
 ## Reference controls on prompt 1
 

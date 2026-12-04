@@ -183,7 +183,7 @@ fn unit4_agent_prefill() -> Result<()> {
         .collect();
     let mut oracle = AgentOracle {
         routes: prompt.routes(n),
-        block_dir: dir,
+        block_dir: dir.clone(),
         overlap: 0,
         sampled: [[0; 3]; 12],
     };
@@ -310,7 +310,41 @@ fn unit4_agent_prefill() -> Result<()> {
         bad_decode.is_empty(),
         "decode misses with gap >1: {bad_decode:?}"
     );
-    assert!(clear_matches * 1000 >= clear * 995, "reference gap >4");
+    // exllamav3 is not stable to this bar either: with only its MoE batching changed (64-row
+    // control, unit4/moe64-p{i}) it clears 99.5% on p0 and p2 only. Gate the engine against that
+    // control, separately below and above the dense/sparse switch (docs/qwen4_exp_unit4.md).
+    let control = reference_ids(
+        &dir.parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("moe64-p{i}/p0/argmax.npy")),
+        &[n],
+    )?;
+    let mut engine_total = 0;
+    let mut control_total = 0;
+    for (name, range) in [("dense", 0..2051), ("sparse", 2051..n)] {
+        let (mut engine_only, mut control_only) = (0usize, 0usize);
+        for p in range.filter(|&p| gaps[p] > 4.) {
+            let engine_miss = winners[p] != frozen[p];
+            let control_miss = control[p] != frozen[p];
+            engine_total += engine_miss as usize;
+            control_total += control_miss as usize;
+            engine_only += (engine_miss && !control_miss) as usize;
+            control_only += (control_miss && !engine_miss) as usize;
+        }
+        let limit = 2. * ((engine_only + control_only) as f64).sqrt() + 2.;
+        println!("agent/p{i} {name} clear misses engine-only={engine_only} control-only={control_only} limit={limit:.1}");
+        assert!(
+            (engine_only as f64) - (control_only as f64) <= limit,
+            "{name}: engine-only clear misses {engine_only} exceed control-only {control_only} by more than {limit:.1}"
+        );
+    }
+    println!("agent/p{i} clear misses engine={engine_total} control={control_total}");
+    assert!(
+        engine_total <= control_total + 10,
+        "clear misses {engine_total} vs exllamav3 control {control_total}"
+    );
     Ok(())
 }
 

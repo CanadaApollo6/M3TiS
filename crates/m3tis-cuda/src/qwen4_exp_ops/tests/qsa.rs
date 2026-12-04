@@ -179,6 +179,49 @@ fn index_rope_rounds_after_rotation() {
     assert_eq!(read::<u16>(&s, &queries)[512], 0xb4d2);
 }
 
+// Index RoPE near the 32,768 ceiling against an fp64 oracle that keeps exllamav3's fp32 semantics
+// (fp32 inverse frequency, fp32 position product). A 1-ulp frequency error grows with position.
+#[test]
+fn index_rope_frequencies_hold_at_long_positions() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen4ExpOps::load(&c).unwrap();
+    let (pos, rows) = (32_704, 64);
+    let ones = upload(&c, &s, &vec![0x3c00u16; rows * 640]);
+    let weights = upload(&c, &s, &[0f32; 128]);
+    let queries = c.alloc_device(rows * 512 * 2).unwrap();
+    let raw = c.alloc_device((pos + rows) * 128 * 2).unwrap();
+    let pooled = c.alloc_device((pos + rows) / 4 * 128 * 2).unwrap();
+    op.index_update(
+        &s,
+        ones.ptr(),
+        weights.ptr(),
+        weights.ptr(),
+        queries.ptr(),
+        raw.ptr(),
+        pooled.ptr(),
+        pos,
+        rows,
+    )
+    .unwrap();
+    let q = read::<u16>(&s, &queries);
+    let mut worst = 0f64;
+    for r in 0..rows {
+        for d in 0..64 {
+            let j = d % 32;
+            let freq = 1f32 / 1e7f32.powf(j as f32 / 32.);
+            let angle = ((pos + r) as f32 * freq) as f64;
+            let exact = angle.cos() + if d < 32 { -angle.sin() } else { angle.sin() };
+            // fp16 spacing at this magnitude, floored at 1/16 so near-zero values don't dominate.
+            let ulp = 2f64.powi(exact.abs().max(0.0625).log2().floor() as i32 - 10);
+            let err = (f16_to_f32(q[r * 512 + d]) as f64 - exact).abs() / ulp;
+            worst = worst.max(err);
+        }
+    }
+    println!("index RoPE worst error {worst:.4} fp16 ulp");
+    assert!(worst < 0.6, "index RoPE off by {worst:.4} ulp at positions {pos}..{}", pos + rows);
+}
+
 #[test]
 fn scores_selection_causal_and_tied() {
     let Ok(c) = CudaContext::new(0) else { return };
