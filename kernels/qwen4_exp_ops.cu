@@ -523,3 +523,45 @@ extern "C" __global__ void q4_compact_members(
         __syncthreads();
     }
 }
+
+// Each warp owns one hyper-connection head. The four heads of each feature
+// share a block so prefill can mix their outputs without writing full logits.
+extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const float* norm, float* mixed, int dim) {
+    constexpr int Rows = 8, Outputs = 4;
+    int id = blockIdx.y * gridDim.x + blockIdx.x;
+    int row = (id % gridDim.y) * Rows;
+    int col = (id / gridDim.y) * Outputs;
+    int head = threadIdx.x / 32, lane = threadIdx.x % 32;
+    float sums[Rows][Outputs] = {};
+    #pragma unroll 2
+    for (int i = lane; i < 320; i += 32) {
+        float weights[Outputs];
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j)
+            weights[j] = __half2float(up[((head * dim + col + j) * 320) + i]);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float value = low[(row + r) * 320 + i];
+            #pragma unroll
+            for (int j = 0; j < Outputs; ++j) sums[r][j] = fmaf(value, weights[j], sums[r][j]);
+        }
+    }
+    __shared__ float gates[4][Rows * Outputs];
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j) {
+            float sum = warp_sum(sums[r][j]);
+            if (!lane) gates[head][r*Outputs+j] = sigmoid(sum);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < Rows * Outputs; i += blockDim.x) {
+        int r = row + i / Outputs, d = col + i % Outputs;
+        float mixed_value = 0;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+            mixed_value += norm[(r * 4 + h) * dim + d] * gates[h][i];
+        mixed[r * dim + d] = __half2float(__float2half_rn(mixed_value * .25f));
+    }
+}

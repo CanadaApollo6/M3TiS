@@ -26,6 +26,7 @@ pub struct Qwen4ExpOps {
     hc_vec: CudaFunction,
     hc_tile: CudaFunction,
     up_mix: CudaFunction,
+    up_mix_rows: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -57,6 +58,7 @@ impl Qwen4ExpOps {
             hc_vec: m.function("q4_hc_vec")?,
             hc_tile: m.function("q4_hc_tile")?,
             up_mix: m.function("q4_up_mix")?,
+            up_mix_rows: m.function("q4_hc_up_rows")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -327,6 +329,15 @@ impl Qwen4ExpOps {
         } else {
             unsafe { self.hc_tile.launch((20 + 8 * side, rows.div_ceil(8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
         }
+    }
+
+    pub fn up_mix_rows(&self, stream: &Stream, mut low: CuDevicePtr, mut up: CuDevicePtr,
+                       mut norm: CuDevicePtr, mut mixed: CuDevicePtr, dim: usize, rows: usize) -> Result<()> {
+        assert!(rows.is_multiple_of(8) && dim.is_multiple_of(4));
+        let mut size = dim as i32;
+        let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
+                        (&raw mut mixed).cast(), (&raw mut size).cast()];
+        unsafe { self.up_mix_rows.launch(((dim / 4) as u32, (rows / 8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.

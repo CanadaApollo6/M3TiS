@@ -660,6 +660,8 @@ impl Device {
         let mixed = self.temp(r * D * 4)?;
         if r == 1 {
             self.op.up_mix(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D)?;
+        } else if r >= 16 && r.is_multiple_of(8) {
+            self.op.up_mix_rows(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D, r)?;
         } else {
             let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
             self.op.mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
