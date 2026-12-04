@@ -7,6 +7,7 @@ KERNEL = "CUPTI_ACTIVITY_KIND_KERNEL"
 COPY = "CUPTI_ACTIVITY_KIND_MEMCPY"
 MEMSET = "CUPTI_ACTIVITY_KIND_MEMSET"
 API = "CUPTI_ACTIVITY_KIND_RUNTIME"
+WAIT_KERNELS = {"q4_wait_routes": "Router waits", "q4_receive_ngram": "N-gram receives"}
 
 
 def union_ns(intervals):
@@ -49,9 +50,8 @@ def report(db, start, end, tiles):
     # A mapped-memory wait runs on the GPU. Count a transfer overlapping only
     # a polling block as exposed. The n-gram receiver also copies 2,592 bytes
     # after the flag arrives. Excluding that complete kernel is conservative.
-    wait_names = {"q4_wait_routes": "Router waits", "q4_receive_ngram": "N-gram receives"}
     waiting = []
-    for symbol, label in wait_names.items():
+    for symbol, label in WAIT_KERNELS.items():
         spans = db.execute(
             f"SELECT k.start,k.end FROM {KERNEL} k JOIN StringIds s ON k.shortName=s.id "
             "WHERE k.start BETWEEN ?1 AND ?2 AND k.end<=?2 AND s.value=?", (*bounds, symbol),
@@ -118,6 +118,41 @@ def report(db, start, end, tiles):
         for name, calls, ms in rows:
             print(f"{ms:10.3f} ms  {calls:6d}  {name}")
     return all_bytes, union_ns(with_scale), exposed_with_scale
+
+
+def decode_spans(db, forwards, steps):
+    """Compare sparse and dense attention over every measured generation step."""
+    if steps < 1 or len(forwards) % (steps + 1):
+        raise ValueError("each request must contain one prefill followed by the specified number of decode forwards")
+    attention = ("q4_index_", "m3tis_qwen4_dense_one", "m3tis_qwen35_gqa_attend_gated",
+                 "m3tis_qwen4_sparse_", "m3tis_qwen4_gather_values")
+    print("\nMean GPU timeline milliseconds per decode forward.")
+    print("| Request | Steps | Forward | Attention and index | All useful kernels | "
+          "Expert H2D outside useful kernels | Other time inside forward | Gap between forwards |")
+    print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for base in range(0, len(forwards), steps + 1):
+        # Each public request starts with a prefill, even when only one tile is needed.
+        generation = forwards[base + 1:base + steps + 1]
+        total_wall = total_attention = total_useful = total_exposed = 0
+        gap = sum(b[0] - a[1] for a, b in zip(generation, generation[1:]))
+        for start, end, exposed in generation:
+            kernels = db.execute(
+                f"SELECT k.start,k.end,s.value FROM {KERNEL} k JOIN StringIds s ON k.shortName=s.id "
+                "WHERE k.start BETWEEN ?1 AND ?2 AND k.end<=?2", (start, end),
+            ).fetchall()
+            useful = union_ns((a, b) for a, b, name in kernels if name not in WAIT_KERNELS)
+            attend = union_ns((a, b) for a, b, name in kernels if name.startswith(attention))
+            if not 0 < attend <= useful or useful + exposed > end - start:
+                raise ValueError("invalid attention or transfer time for the decode window")
+            total_wall += end - start
+            total_attention += attend
+            total_useful += useful
+            total_exposed += exposed
+        values = [total_wall, total_attention, total_useful, total_exposed,
+                  total_wall - total_useful - total_exposed]
+        times = " | ".join(f"{value / steps / 1e6:.3f}" for value in values)
+        average_gap = f"{gap / (steps - 1) / 1e6:.3f}" if steps > 1 else "—"
+        print(f"| {1 + base // (steps + 1)} | {steps} | {times} | {average_gap} |")
 
 
 def decode_budget(db, bounds, context, expert_dma):
@@ -270,6 +305,9 @@ def main():
                              "at this context length (paired Flash-Next schedule)")
     parser.add_argument("--prefill-host-calls", action="store_true",
                         help="report launch, allocation and synchronization calls during the first prefill")
+    parser.add_argument("--decode-span", metavar="STEPS", type=int,
+                        help="average attention, useful kernels and uncovered expert transfers over each "
+                             "complete request with this many executed decode forwards")
     args = parser.parse_args()
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
         index_capture(db)
@@ -287,6 +325,7 @@ def main():
         ends.sort()
         previous = -1
         ranges = 0
+        forwards = []
         first = None
         for copy_start, copy_end in ends:
             tiles = [t for t in starts if previous < t < copy_start]
@@ -295,10 +334,17 @@ def main():
                 if first is None:
                     first = last
                 expert_dma = report(db, *last, len(tiles))
+                if args.decode_span is not None:
+                    forwards.append((*last, expert_dma[2]))
                 ranges += 1
             previous = copy_end
         if not ranges:
             parser.error("no interval from q4_expand to downloaded scores or a greedy winner")
+        if args.decode_span is not None:
+            try:
+                decode_spans(db, forwards, args.decode_span)
+            except ValueError as error:
+                parser.error(str(error))
         if args.prefill_host_calls:
             host_calls(db, first, "the first prefill")
             prefill_host_waits(db, first)
