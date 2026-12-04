@@ -59,6 +59,27 @@ struct M1fProj {
 struct M1fMulti {
     p: [M1fProj; M1F_MAX_PROJ],
     count: i32,
+    small: M1fSmall,
+}
+
+/// `M1fSmall` in exl3_dense.cu.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct M1fSmall {
+    first: CuDevicePtr,
+    second: CuDevicePtr,
+    out_first: CuDevicePtr,
+    out_second: CuDevicePtr,
+    channels: i32,
+    blocks: i32,
+}
+
+/// FP16 dot products of a 2,560-wide F32 input with pre-permuted weights (`q4_small_projections`
+/// layout, one warp per output) that [`Exl3DenseKernels::linear_multi`] can run in its launch.
+pub struct SmallProjections {
+    pub weights: [CuDevicePtr; 2],
+    pub outputs: [CuDevicePtr; 2],
+    pub channels: usize,
 }
 
 /// Native EXL3 dense linear weight resident on GPU (`[N, K]`, `K % 128 == 0`, `N % 128 == 0`).
@@ -343,10 +364,13 @@ impl Exl3DenseKernels {
     /// Singleton projections of one input in one launch (GDN qkv + z, attention q + k + v),
     /// bit-identical to one [`Self::linear_exl3_typed`] per weight, which it falls back to when
     /// a weight, the input or the scratch does not fit the fused singleton kernel.
+    /// `small` (F32 input of width 2,560 only) joins the launch when it fits; returns whether
+    /// it ran, so the caller runs it separately otherwise.
     pub fn linear_multi(
         &self, stream: &Stream, scratch: &Exl3DenseScratch, mut x: CuDevicePtr, dtype: InputDType,
         weights: &[&Exl3Weight], outputs: &[CuDevicePtr], output: InputDType,
-    ) -> Result<()> {
+        small: Option<&SmallProjections>,
+    ) -> Result<bool> {
         assert_eq!(weights.len(), outputs.len());
         let mut multi = M1fMulti { count: weights.len() as i32, ..Default::default() };
         let (mut partials, mut counters, mut blocks) = (0usize, 0usize, 0usize);
@@ -377,11 +401,28 @@ impl Exl3DenseKernels {
             for (w, &out) in weights.iter().zip(outputs) {
                 self.linear_exl3_typed(stream, scratch, x, w.k, dtype, w, out, w.n, 1, output)?;
             }
-            return Ok(());
+            return Ok(false);
         }
+        let folded = match small {
+            Some(s) if dtype == InputDType::F32 && weights[0].k == 2560 => {
+                let outputs = s.channels * if s.weights[1] == 0 { 1 } else { 2 };
+                multi.small = M1fSmall {
+                    first: s.weights[0],
+                    second: s.weights[1],
+                    out_first: s.outputs[0],
+                    out_second: s.outputs[1],
+                    channels: s.channels as i32,
+                    blocks: outputs.div_ceil(4) as i32,
+                };
+                blocks += outputs.div_ceil(4);
+                true
+            }
+            _ => false,
+        };
         let (mut x_dtype, mut k) = (dtype as i32, weights[0].k as i32);
         let mut args = [(&raw mut x).cast(), (&raw mut x_dtype).cast(), (&raw mut k).cast(), (&raw mut multi).cast()];
-        unsafe { self.multi_m1f.launch((blocks as u32, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+        unsafe { self.multi_m1f.launch((blocks as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)? };
+        Ok(folded)
     }
 
     #[allow(clippy::too_many_arguments)]

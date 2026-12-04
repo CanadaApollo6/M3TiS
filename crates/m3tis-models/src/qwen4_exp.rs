@@ -6,7 +6,7 @@ use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, uploa
 use crate::weight_cache::PinnedUploader;
 use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType};
-use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
+use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
@@ -709,13 +709,17 @@ impl Device {
         Ok(out)
     }
     /// Singleton projections of one input in one launch.
+    /// `small` runs in the same launch when it fits, else as its own launch after it.
     fn exl_multi<const P: usize>(&self, x: CuDevicePtr, dtype: InputDType, weights: [&Exl3Weight; P],
-                                 output: InputDType) -> Result<[Temporary; P]> {
+                                 output: InputDType, small: Option<&SmallProjections>) -> Result<[Temporary; P]> {
         let bytes = if output == InputDType::F32 { 4 } else { 2 };
         let outs = weights.map(|w| self.temp(w.n * bytes));
         let outs = outs.into_iter().collect::<Result<Vec<_>>>()?;
         let ptrs: Vec<CuDevicePtr> = outs.iter().map(|o| o.ptr()).collect();
-        self.dense.linear_multi(&self.s, &self.ds, x, dtype, &weights, &ptrs, output)?;
+        let folded = self.dense.linear_multi(&self.s, &self.ds, x, dtype, &weights, &ptrs, output, small)?;
+        if let Some(s) = small.filter(|_| !folded) {
+            self.op.small_projections(&self.s, x, s.weights, s.outputs, s.channels, 1)?;
+        }
         Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
     }
     fn exl_pair(&self, x: &DeviceBuf, a: &Exl3Weight, b: &Exl3Weight, rows: usize,
@@ -856,16 +860,18 @@ impl Device {
     ) -> Result<Temporary> {
         match (m, st) {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
-                let [raw, z] = if r == 1 {
-                    self.exl_multi(x.ptr(), InputDType::F32, [&g.qkv, &g.z], InputDType::Bf16)?
-                } else {
-                    [self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?,
-                     self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?]
-                };
                 let a = self.temp(r * 48 * 4)?;
                 let b = self.temp(r * 48 * 4)?;
-                self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
-                    [a.ptr(), b.ptr()], 48, r)?;
+                let [raw, z] = if r == 1 {
+                    let ab = SmallProjections { weights: [g.a.ptr(), g.b.ptr()], outputs: [a.ptr(), b.ptr()], channels: 48 };
+                    self.exl_multi(x.ptr(), InputDType::F32, [&g.qkv, &g.z], InputDType::Bf16, Some(&ab))?
+                } else {
+                    let qkv = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?;
+                    let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
+                    self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
+                        [a.ptr(), b.ptr()], 48, r)?;
+                    [qkv, z]
+                };
                 let cv = self.temp(r * HD * 2)?;
                 self.q.conv1d_silu(
                     &self.s,
@@ -909,7 +915,7 @@ impl Device {
             }
             (Mixer::Attn(a), MixerState::Attn { kv, index }) => {
                 let [qg, k, v] = if r == 1 {
-                    self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F16)?
+                    self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F16, None)?
                 } else {
                     let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
                     let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;

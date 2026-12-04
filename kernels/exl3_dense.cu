@@ -547,10 +547,39 @@ struct M1fProj {
     int n, sk, out_dtype, blocks;
 };
 constexpr int M1F_MAX_PROJ = 4;
+// Optional FP16 dot products of the same F32 input run as the launch's first `blocks` blocks
+// (GDN a + b). Bit-identical to q4_small_projections: weights pre-permuted so lane l of chunk
+// `start` holds inputs start + i * 32 + l in its eight packed halves; one warp per output.
+struct M1fSmall {
+    const half* first;
+    const half* second;
+    float* out_first;
+    float* out_second;
+    int channels, blocks;
+};
 struct M1fMulti {
     M1fProj p[M1F_MAX_PROJ];
     int count;
+    M1fSmall small;
 };
+
+__device__ __forceinline__ void m1f_small(const float* x, const M1fSmall& s, int block) {
+    const int lane = threadIdx.x % 32;
+    const int output = block * 4 + threadIdx.x / 32;
+    if (output >= s.channels * (s.second ? 2 : 1)) return;
+    const bool other = output >= s.channels;
+    const int col = other ? output - s.channels : output;
+    const half* weights = (other ? s.second : s.first) + col * 2560;
+    float sum = 0;
+    for (int start = 0; start < 2560; start += 256) {
+        uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            sum = fmaf(x[start + i * 32 + lane], __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
+    }
+    for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if (!lane) (other ? s.out_second : s.out_first)[col] = sum;
+}
 
 // =================================================================================================
 // Prefill (`rows > 8`):
@@ -743,6 +772,11 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1f_k12_cb2(
 __global__ void __launch_bounds__(128) m3tis_exl3_multi_m1f(
     const void* x, int x_dtype, int k, m3tis_exl3_dense::M1fMulti m) {
     int b = blockIdx.x, i = 0;
+    if (b < m.small.blocks) {
+        m3tis_exl3_dense::m1f_small(static_cast<const float*>(x), m.small, b);
+        return;
+    }
+    b -= m.small.blocks;
     while (i + 1 < m.count && b >= m.p[i].blocks) {
         b -= m.p[i].blocks;
         ++i;
