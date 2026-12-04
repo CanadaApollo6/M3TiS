@@ -76,6 +76,8 @@ Using the allocation formula in `TieredKvConfig::estimate_layer_vram_bytes`, 12 
 
 ## What changed in the expert path
 
+Flash-Next reuses the GLM-5.3 loader’s `read_mem_available_gib`, the expert pool’s `prewarm_vram` and `prepare_split_demand`, and its layer-ahead NVMe reader. Both engines allocate sequence state and operator scratch before measuring the remaining device memory. GLM’s captured prefixes and MoE tails provided the starting point for decode. Flash-Next also has to carry four FP32 residual streams, preserve the order of ten routed contributions and update the recurrent or sparse-attention state at the current position. The GLM throughput supplied as background has a different checkpoint and workload. All comparisons in this report use Flash-Next on both sides.
+
 The loader starts with the dense weights, CUDA modules, operator scratch and requested context state. Automatic VRAM sizing measures what is free at that point and budgets for the residual tiles, scale mirrors, slot pointers, transient buffers and 1.5 GiB of desktop headroom. The public commands size the host pool from Linux MemAvailable with a 10 GiB reserve and a 24 GiB upper bound. Explicit pool sizes still take precedence.
 
 Prefill visits all 64-row tiles of a batch at each layer before moving to the next layer. The hidden streams stay on the card. Each recurrent state, KV cache and PLE history sees the original token order and kernel shapes. The first layer-major revision used 2,048-token CLI batches and 4,096-token catalog server batches. Both defaults later increased to 8,192 so each 6,144-token case fits in one pass. Within each physical trellis-width slab, a decoding layer replaces its least recently used expert once it reaches its share. A prefill layer can borrow extra slots. When another layer needs them, it takes the oldest eligible expert from the layer furthest over its share. Active leases and in-flight reads are excluded. The loader pins all 512 experts of layer 0 when there is also room for a complete demand from another layer.
@@ -91,6 +93,8 @@ These counts isolate the first eight decode forwards **after** the complete 6,14
 | Per-layer LRU and pinned layer 0 | 3,673 | 92 | 75 | 95.65% |
 
 Layer-major prefill reduced expert traffic over the full prompt while leaving fewer useful experts in the original global cache for the first decode steps. The layer-specific cache recovered those VRAM hits. Some remaining misses still reached NVMe because the host cache shares its capacity among all layers.
+
+Expert grouping also changes the amount of tensor-core work at fixed PCIe traffic. For the frozen p0 routes, count each expert’s selections within a group of consecutive prompt rows and round each nonempty count up to a multiple of 16. Across all 48 layers, 512-row groups need 302,941 tiles and fill 60.8% of their rows. At 1,024 rows this falls to 249,832 tiles at 73.8% occupancy. At 2,048 rows the count is 218,313 at 84.4%. These are counts from the reference route arrays. The bytes transferred depend separately on the physical expert cache.
 
 The new same-stream scratch allocator keeps up to 64 idle buffers and 64 MiB. In the same repeated 64-token trace used above, the single decode step made one device allocation and one free. The baseline made 1,357 and 1,355, respectively. Kernel time was 14.76 ms, DMA time was 1.45 ms, GPU idle time was 2.51 ms and wall time was 18.72 ms. Router downloads now account for much of the host wait. The GPU has to finish a router before the host can resolve its expert demand.
 
