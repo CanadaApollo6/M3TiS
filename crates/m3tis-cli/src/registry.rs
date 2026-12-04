@@ -4,7 +4,23 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+mod manifest;
+mod storage;
+mod transfer;
+
+pub(crate) use storage::{Located, Status, bytes, free_space, remove_model};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Repo<'a> {
+    pub name: &'a str,
+    pub revision: Option<&'a str>,
+}
+
+impl<'a> Repo<'a> {
+    fn rev(self) -> &'a str {
+        self.revision.unwrap_or("main")
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogEntry {
@@ -25,6 +41,28 @@ pub struct CatalogEntry {
     pub max_output_tokens: usize,
     /// Hard engine limit on prompt + output tokens; requests past it are refused.
     pub max_ctx_ceiling: Option<usize>,
+}
+
+impl CatalogEntry {
+    fn repos(&self, drafter: bool, lora: bool) -> Vec<Repo<'static>> {
+        let mut repos = vec![Repo {
+            name: self.hf_repo,
+            revision: self.hf_revision,
+        }];
+        for name in [
+            self.drafter_hf_repo.filter(|_| drafter),
+            self.default_lora_hf_repo.filter(|_| lora),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            repos.push(Repo {
+                name,
+                revision: None,
+            });
+        }
+        repos
+    }
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
@@ -309,6 +347,19 @@ fn repo_uses_flat_dir(hf_repo: &str, revision: Option<&str>) -> bool {
     false
 }
 
+fn models_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(d) = env::var("M3TIS_MODELS_DIR") {
+        if !d.trim().is_empty() {
+            roots.push(PathBuf::from(d));
+        }
+    }
+    roots.push(home_dir().join("models"));
+    roots.push(home_dir().join(".cache/m3tis/models"));
+
+    roots
+}
+
 /// Candidate directories where a Hugging Face model repo (and optional branch/revision) may already exist locally.
 /// When a non-default revision is pinned, ONLY revision-specific directories are returned so a pinned pull/lookup
 /// can never silently reuse or overwrite an unversioned checkout of another revision.
@@ -319,14 +370,7 @@ pub fn local_repo_candidates_rev(hf_repo: &str, revision: Option<&str>) -> Vec<P
     let flat_rev = revision_dir_name(&flat, revision);
     let force_flat = repo_uses_flat_dir(hf_repo, revision);
 
-    let mut roots = Vec::new();
-    if let Ok(d) = env::var("M3TIS_MODELS_DIR") {
-        if !d.trim().is_empty() {
-            roots.push(PathBuf::from(d));
-        }
-    }
-    roots.push(home_dir().join("models"));
-    roots.push(home_dir().join(".cache/m3tis/models"));
+    let roots = models_roots();
 
     let mut out = Vec::new();
     for root in &roots {
@@ -339,12 +383,11 @@ pub fn local_repo_candidates_rev(hf_repo: &str, revision: Option<&str>) -> Vec<P
 }
 
 pub fn find_local_repo_dir_rev(hf_repo: &str, revision: Option<&str>) -> Option<PathBuf> {
-    for cand in local_repo_candidates_rev(hf_repo, revision) {
-        if cand.is_dir() && dir_looks_populated(&cand) {
-            return Some(cand);
-        }
-    }
-    None
+    let local = storage::locate(Repo {
+        name: hf_repo,
+        revision,
+    });
+    local.ready().then_some(local.dir)
 }
 
 pub fn find_local_repo_dir(hf_repo: &str) -> Option<PathBuf> {
@@ -375,48 +418,6 @@ pub fn default_download_dir_rev(hf_repo: &str, revision: Option<&str>) -> PathBu
     default_models_root().join(revision_dir_name(&base, revision))
 }
 
-pub fn default_download_dir(hf_repo: &str) -> PathBuf {
-    default_download_dir_rev(hf_repo, None)
-}
-
-fn hf_download_repo(
-    hf_repo: &str,
-    revision: Option<&str>,
-    dest: &Path,
-) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(dest)?;
-    let (program, prefix_args): (&str, &[&str]) = if command_exists("hf") {
-        ("hf", &[])
-    } else if command_exists("uvx") {
-        ("uvx", &["--from", "huggingface_hub", "hf"])
-    } else {
-        return Err(
-            "neither 'hf' nor 'uvx' found on PATH; install huggingface_hub or uv to use 'm3tis pull'"
-                .into(),
-        );
-    };
-
-    let rev = revision.map(str::trim).filter(|r| !r.is_empty());
-    if let Some(r) = rev {
-        println!("[m3tis pull] downloading {hf_repo}@{r} -> {}", dest.display());
-    } else {
-        println!("[m3tis pull] downloading {hf_repo} -> {}", dest.display());
-    }
-    let mut cmd = Command::new(program);
-    cmd.args(prefix_args).args(["download", hf_repo]);
-    if let Some(r) = rev {
-        cmd.args(["--revision", r]);
-    }
-    cmd.arg("--local-dir")
-        .arg(dest)
-        .env("HF_XET_HIGH_PERFORMANCE", "1");
-    let status = cmd.status()?;
-    if !status.success() {
-        return Err(format!("hf download failed for {hf_repo} (exit status {status})").into());
-    }
-    Ok(())
-}
-
 fn command_exists(name: &str) -> bool {
     let Some(paths) = env::var_os("PATH") else {
         return false;
@@ -443,7 +444,15 @@ pub fn resolve_pull_spec<'a>(
     let hf_repo = base_entry
         .map(|c| c.hf_repo.to_owned())
         .unwrap_or_else(|| spec_repo.to_owned());
-    if !hf_repo.contains('/') {
+    if !hf_repo.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with(['.', '-'])
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    }) {
         return Err(format!(
             "unknown model alias '{target}'. Run 'm3tis models' to list aliases, or pass 'owner/repo[@rev]'."
         )
@@ -465,80 +474,38 @@ pub fn pull_target(
     include_drafter: bool,
     include_lora: bool,
     force: bool,
+    plain: bool,
 ) -> Result<PullResult, Box<dyn Error>> {
     let (hf_repo, revision, catalog) = resolve_pull_spec(target, revision_override)?;
-
-    let model_dir = if !force {
-        if let Some(existing) = find_local_repo_dir_rev(&hf_repo, revision) {
-            println!("[m3tis pull] model already local at {}", existing.display());
-            existing
-        } else {
-            let dest = default_download_dir_rev(&hf_repo, revision);
-            hf_download_repo(&hf_repo, revision, &dest)?;
-            dest
-        }
-    } else {
-        // `find_local_repo_dir_rev` is revision-strict, so refreshing an existing local hit updates it in place.
-        let dest = find_local_repo_dir_rev(&hf_repo, revision)
-            .unwrap_or_else(|| default_download_dir_rev(&hf_repo, revision));
-        hf_download_repo(&hf_repo, revision, &dest)?;
-        dest
+    let repos = match catalog {
+        Some(entry) => entry.repos(include_drafter, include_lora),
+        None => vec![Repo {
+            name: &hf_repo,
+            revision,
+        }],
     };
-
-    let drafter_dir = if include_drafter {
-        if let Some(dr_repo) = catalog.and_then(|c| c.drafter_hf_repo) {
-            let dr_path = if !force {
-                if let Some(existing) = find_local_repo_dir(dr_repo) {
-                    println!("[m3tis pull] drafter already local at {}", existing.display());
-                    existing
-                } else {
-                    let dest = default_download_dir(dr_repo);
-                    hf_download_repo(dr_repo, None, &dest)?;
-                    dest
-                }
-            } else {
-                let dest = find_local_repo_dir(dr_repo).unwrap_or_else(|| default_download_dir(dr_repo));
-                hf_download_repo(dr_repo, None, &dest)?;
-                dest
-            };
-            Some(dr_path)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let lora_dir = if include_lora {
-        if let Some(lr_repo) = catalog.and_then(|c| c.default_lora_hf_repo) {
-            let lr_path = if !force {
-                if let Some(existing) = find_local_repo_dir(lr_repo) {
-                    println!("[m3tis pull] LoRA adapter already local at {}", existing.display());
-                    existing
-                } else {
-                    let dest = default_download_dir(lr_repo);
-                    hf_download_repo(lr_repo, None, &dest)?;
-                    dest
-                }
-            } else {
-                let dest = find_local_repo_dir(lr_repo).unwrap_or_else(|| default_download_dir(lr_repo));
-                hf_download_repo(lr_repo, None, &dest)?;
-                dest
-            };
-            Some(lr_path)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let dirs = transfer::acquire(&repos, force, plain, false)?.expect("noninteractive pull");
+    let mut dirs = dirs.into_iter();
+    let model_dir = dirs.next().unwrap();
+    let drafter_dir = catalog
+        .and_then(|c| c.drafter_hf_repo)
+        .filter(|_| include_drafter)
+        .and_then(|_| dirs.next());
     Ok(PullResult {
         model_dir,
         drafter_dir,
-        lora_dir,
+        lora_dir: dirs.next(),
         catalog,
     })
+}
+
+pub fn prepare_launch(
+    entry: &CatalogEntry,
+    drafter: bool,
+    lora: bool,
+    plain: bool,
+) -> Result<bool, Box<dyn Error>> {
+    Ok(transfer::acquire(&entry.repos(drafter, lora), false, plain, true)?.is_some())
 }
 
 /// Resolve an explicit `--lora <dir|hf_repo[@rev]>` argument into a local directory (pulling if `auto_pull`).
@@ -554,9 +521,7 @@ pub fn resolve_lora_spec(spec: &str, auto_pull: bool) -> Result<PathBuf, Box<dyn
             return Ok(dir);
         }
         if auto_pull {
-            let dest = default_download_dir_rev(hf_repo, rev);
-            hf_download_repo(hf_repo, rev, &dest)?;
-            return Ok(dest);
+            return Ok(pull_target(trimmed, None, false, false, false, false)?.model_dir);
         }
         let full_spec = match rev {
             Some(r) => format!("{hf_repo}@{r}"),
@@ -612,43 +577,13 @@ pub fn resolve_model_target(
         };
         (as_path, cat, dr, lr)
     } else if let Ok((hf_repo, rev, maybe_cat)) = resolve_pull_spec(raw, None) {
-        if let Some(dir) = find_local_repo_dir_rev(&hf_repo, rev) {
-            let dr = if allow_auto_drafter {
-                match maybe_cat.and_then(|c| c.drafter_hf_repo) {
-                    Some(dr_repo) => match find_local_repo_dir(dr_repo) {
-                        Some(p) => Some(p),
-                        None if auto_pull => {
-                            let dest = default_download_dir(dr_repo);
-                            hf_download_repo(dr_repo, None, &dest)?;
-                            Some(dest)
-                        }
-                        None => None,
-                    },
-                    None => None,
-                }
-            } else {
-                None
-            };
-            let lr = if allow_auto_lora {
-                match maybe_cat.and_then(|c| c.default_lora_hf_repo) {
-                    Some(lr_repo) => match find_local_repo_dir(lr_repo) {
-                        Some(p) => Some(p),
-                        None if auto_pull => {
-                            let dest = default_download_dir(lr_repo);
-                            hf_download_repo(lr_repo, None, &dest)?;
-                            Some(dest)
-                        }
-                        None => None,
-                    },
-                    None => None,
-                }
-            } else {
-                None
-            };
-            (dir, maybe_cat, dr, lr)
-        } else if auto_pull {
-            let pulled = pull_target(raw, None, allow_auto_drafter, allow_auto_lora, false)?;
+        if auto_pull {
+            let pulled = pull_target(raw, None, allow_auto_drafter, allow_auto_lora, false, false)?;
             (pulled.model_dir, pulled.catalog, pulled.drafter_dir, pulled.lora_dir)
+        } else if let Some(dir) = find_local_repo_dir_rev(&hf_repo, rev) {
+            let dr = maybe_cat.and_then(|e| e.drafter_hf_repo).filter(|_| allow_auto_drafter).and_then(find_local_repo_dir);
+            let lr = maybe_cat.and_then(|e| e.default_lora_hf_repo).filter(|_| allow_auto_lora).and_then(find_local_repo_dir);
+            (dir, maybe_cat, dr, lr)
         } else if let Some(cat) = maybe_cat {
             return Err(format!(
                 "model '{}' ({}) is not downloaded yet. Run 'm3tis pull {}' first, or use 'm3tis run {}'.",
@@ -743,6 +678,105 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
             }
         }
     }
+}
+
+pub struct CatalogModel {
+    pub entry: &'static CatalogEntry,
+    pub parts: Vec<Located<'static>>,
+    spaces: Vec<Option<(u64, u64)>>,
+}
+
+impl CatalogModel {
+    pub fn status(&self) -> Status {
+        let states = self.parts.iter().map(Located::status);
+        let total = states.clone().map(Status::total).sum::<Option<u64>>();
+        if self.parts.iter().all(Located::ready) {
+            Status::OnDisk(total.unwrap())
+        } else if states.clone().all(|s| matches!(s, Status::Remote(_))) {
+            Status::Remote(total)
+        } else {
+            Status::Partial {
+                present: states.map(Status::present).sum(),
+                total,
+            }
+        }
+    }
+
+    pub fn fits(&self) -> bool {
+        let mut needed = std::collections::HashMap::new();
+        for (part, space) in self.parts.iter().zip(&self.spaces) {
+            let s = part.status();
+            if let (Some((device, free)), Some(total)) = (space, s.total()) {
+                let sum = needed.entry(device).or_insert(0);
+                *sum += total.saturating_sub(s.present());
+                if *sum > *free {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+pub fn catalog_models(drafter: bool, lora: bool) -> Vec<CatalogModel> {
+    CATALOG
+        .iter()
+        .map(|entry| {
+            let parts: Vec<_> = entry
+                .repos(drafter, lora)
+                .into_iter()
+                .map(storage::locate)
+                .collect();
+            for part in parts.iter().filter(|p| p.needs_tree()) {
+                let repo = part.repo;
+                std::thread::spawn(move || {
+                    let _ = manifest::remote(repo);
+                });
+            }
+            let spaces = parts
+                .iter()
+                .map(|p| storage::filesystem(&p.dir).ok())
+                .collect();
+            CatalogModel {
+                entry,
+                parts,
+                spaces,
+            }
+        })
+        .collect()
+}
+
+pub fn print_model_sizes() -> Result<(), Box<dyn Error>> {
+    let models = catalog_models(true, true);
+    let mut seen = std::collections::HashSet::new();
+    let mut usage = storage::DiskUsage::default();
+    let mut total = 0;
+    for model in models {
+        for part in &model.parts {
+            if part.needs_tree() {
+                let _ = manifest::remote(part.repo);
+            }
+        }
+        let s = model.status();
+        println!("{}  [{}]  {}", model.entry.id, s.badge(), s.size_label());
+        for part in model.parts {
+            let s = part.status();
+            println!(
+                "  {}@{}  [{}]  {}",
+                part.repo.name,
+                part.repo.rev(),
+                s.badge(),
+                s.size_label()
+            );
+            for dir in local_repo_candidates_rev(part.repo.name, part.repo.revision) {
+                if dir.is_dir() && seen.insert(dir.canonicalize()?) {
+                    total += usage.measure(&dir, false)?;
+                }
+            }
+        }
+    }
+    println!("Total catalog disk usage: {}", bytes(total));
+    Ok(())
 }
 
 pub fn print_models_catalog() {

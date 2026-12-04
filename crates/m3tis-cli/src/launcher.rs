@@ -136,8 +136,25 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     }
-    let target = match picker::pick()? {
-        Some(Choice::Model(id)) | Some(Choice::Path(id)) => id,
+    let drafter = !flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "--drafter" | "--no-drafter"));
+    let lora = !flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "--lora" | "--no-lora"));
+    let target = match picker::pick(drafter, lora)? {
+        Some(Choice::Model(entry)) => {
+            if !registry::prepare_launch(
+                entry,
+                drafter,
+                lora,
+                flags.iter().any(|f| f == "--plain"),
+            )? {
+                return Ok(());
+            }
+            entry.id.to_owned()
+        }
+        Some(Choice::Path(path)) => path,
         None => return Ok(()),
     };
     let label = registry::lookup_catalog(&target).map_or(target.clone(), |e| e.id.to_owned());

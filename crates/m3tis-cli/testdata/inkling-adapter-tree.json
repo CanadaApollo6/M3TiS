@@ -1,0 +1,188 @@
+[
+    {
+        "type": "directory",
+        "oid": "e03d99b5e3f41be0d6b8854be1764020e9d52bb4",
+        "size": 0,
+        "path": "vllm"
+    },
+    {
+        "type": "file",
+        "oid": "72ef2b27bddba56b7f935d4a2635eff52dc2001e",
+        "size": 2041,
+        "path": ".gitattributes"
+    },
+    {
+        "type": "file",
+        "oid": "7d429654d1f7afb63c9779ede473ff621d797d6b",
+        "size": 20878,
+        "path": "README.md"
+    },
+    {
+        "type": "file",
+        "oid": "52a298d36964d21a73efe3cb05b8fabb7a2c1d66",
+        "size": 1147,
+        "path": "adapter_config.json"
+    },
+    {
+        "type": "file",
+        "oid": "a157482f207653f7468f8f6785e0f39713ce40e9",
+        "size": 53507400,
+        "lfs": {
+            "oid": "fbe6a110c14435d6ccaede0f9d3e0ecb8040f5c16029a6d5e38bbd77858b0b12",
+            "size": 53507400,
+            "pointerSize": 133
+        },
+        "xetHash": "c5275e536fda43c52581628cf38af4ed93f48eea03afbd317df0969704c99ac2",
+        "path": "adapter_model.safetensors"
+    },
+    {
+        "type": "file",
+        "oid": "8884383ef81d4caa3f9aefdb814752c7764ad653",
+        "size": 1091168,
+        "lfs": {
+            "oid": "2343e28903b691fa5efd7407d6190cf0387f5ece735e45eb8ed64c8fe21b5ad0",
+            "size": 1091168,
+            "pointerSize": 132
+        },
+        "xetHash": "cd3f3e81750a72bf88ca7d2234e3cf47aaac0d8d3e14c483c1593feb7bc85881",
+        "path": "banner.png"
+    },
+    {
+        "type": "file",
+        "oid": "e741053a6e19bcf2b23d3802f318efbc42485680",
+        "size": 96227,
+        "path": "drafter_acceptance.png"
+    },
+    {
+        "type": "file",
+        "oid": "955bd282fd28a8fb8856c1364b57ccb88f96fa93",
+        "size": 612683,
+        "lfs": {
+            "oid": "0329a37dca0de2589b7aad53f9d995093e9545142adc3403b86f06205003a25e",
+            "size": 612683,
+            "pointerSize": 131
+        },
+        "xetHash": "6e3f805f535f07726af262eb4a65ff2c2526300567813948c58606e3b61b6d28",
+        "path": "drafter_speedup.gif"
+    },
+    {
+        "type": "file",
+        "oid": "d10c2dc878b185f13431839c40c909dfa9f1338a",
+        "size": 723315,
+        "lfs": {
+            "oid": "a9843c62fac8b6ec65718473fa524a95e266e3b725537711f272f6955d91576c",
+            "size": 723315,
+            "pointerSize": 131
+        },
+        "xetHash": "ff68aae5fb60ea8397d1fe3b83d1687953cab046cbdef7480f8ed12bf4e2fd01",
+        "path": "efficiency.gif"
+    },
+    {
+        "type": "file",
+        "oid": "bcf69b297bcae91e7ec3ca1b893cb45f96d7e70c",
+        "size": 99575,
+        "path": "efficiency.png"
+    },
+    {
+        "type": "file",
+        "oid": "4974559df8228cc573f963b2ffe603adad123c20",
+        "size": 127479,
+        "lfs": {
+            "oid": "7ba82e05f86815ea8540fd45ef3b279552323466d21a8466f9037c5180c22b3a",
+            "size": 127479,
+            "pointerSize": 131
+        },
+        "xetHash": "7cf515a632ee937c52bb5d2a3e4374be5d51db6b861bf9b299fffd315b4e741d",
+        "path": "mtp_training.png"
+    },
+    {
+        "type": "file",
+        "oid": "29e0bc4ba47655484c3aac0acec2785bc22c8373",
+        "size": 1019414,
+        "lfs": {
+            "oid": "7a837473b89c9c8a69b48e2473402e260f30f6906be0d5a32d8d6e8110c22630",
+            "size": 1019414,
+            "pointerSize": 132
+        },
+        "xetHash": "9a93c1aaa33d07195033ac9b0e7a5c7f57e4a4ae7f0152d5fa27f42cc53101b7",
+        "path": "race_generous.gif"
+    },
+    {
+        "type": "file",
+        "oid": "4cb6ce790086fd750897c56576f08266060243d1",
+        "size": 2335567,
+        "lfs": {
+            "oid": "fb97a376e4c3bf74af3d72555fe812a0a819c126adeb0df92ca8c4b645b5fed1",
+            "size": 2335567,
+            "pointerSize": 132
+        },
+        "xetHash": "fba21a2f17cfe0a6f86c6c35a4e44890c7e5dc75218da560ea414a37c95e674b",
+        "path": "race_tight.gif"
+    },
+    {
+        "type": "file",
+        "oid": "95ee8935db316c75f14aa3a87806ead979669b0e",
+        "size": 2503509,
+        "lfs": {
+            "oid": "3da076792ff5b072db8c339a18478b7b0fedbfad8ace3d83e20430883cd35105",
+            "size": 2503509,
+            "pointerSize": 132
+        },
+        "xetHash": "7899df7536e0ffad1650fa61b1129ba8994b9b9008ecec7b68cad3f847fb5c1e",
+        "path": "race_tight.mp4"
+    },
+    {
+        "type": "file",
+        "oid": "ce2c35deeebdc2b64dc461b09096ababcadccc97",
+        "size": 649874,
+        "lfs": {
+            "oid": "b5de616d6bab363d8656e93f8fa9554979756a8e277bdbf1b5a3f85baff7c56a",
+            "size": 649874,
+            "pointerSize": 131
+        },
+        "xetHash": "58afa4145df70d66c40f2ef0d2f7d2a3d5aebe5f76a7bfdcf03fd5aa09ccd874",
+        "path": "train_efficiency.gif"
+    },
+    {
+        "type": "file",
+        "oid": "8115c576468a392341c02ee4d08a259f68bb4e14",
+        "size": 440419,
+        "lfs": {
+            "oid": "801ffcb8b534d8076e32f00cac41d0dd9abc790fbce67c6ced0a70dd0563c0a6",
+            "size": 440419,
+            "pointerSize": 131
+        },
+        "xetHash": "0556da4776eb72152b312286aa4bd5fcaab72f8fb19d6ed420482a2ec2e9a4c2",
+        "path": "trajectory.gif"
+    },
+    {
+        "type": "file",
+        "oid": "14638e47729ca04d1cfac9c11059c45bf2a2c188",
+        "size": 169670,
+        "lfs": {
+            "oid": "ca294fa1c6375f88a249a5a69b5b2a9d513a4bc86bb2a30a10fd681d47ce1aa5",
+            "size": 169670,
+            "pointerSize": 131
+        },
+        "xetHash": "c811882e0b126ae31c75f8cfb2239566ec363995e4d008442458f98e4e955f61",
+        "path": "trajectory.png"
+    },
+    {
+        "type": "file",
+        "oid": "6687ee681d4125da520e28616c2be243e548fda1",
+        "size": 1133,
+        "path": "vllm/adapter_config.json"
+    },
+    {
+        "type": "file",
+        "oid": "6f96970a6332246e415e8b43324d1aef898c2dd0",
+        "size": 53504520,
+        "lfs": {
+            "oid": "5bc115a58d2129fa91fa7a89856191cd0dabc1066ef07ebfedf8f496a392b4d1",
+            "size": 53504520,
+            "pointerSize": 133
+        },
+        "xetHash": "66ee700ed4a640589c860ddff96a9a0b2c23af9ea96a3de6798d8d3f570175f1",
+        "path": "vllm/adapter_model.safetensors"
+    }
+]

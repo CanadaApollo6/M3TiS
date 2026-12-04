@@ -203,7 +203,11 @@ Link the binary as `metis` once:
 ln -sf "$PWD/target/release/m3tis" ~/.local/bin/metis
 ```
 
-Run `metis` (or bare `m3tis`) in a terminal. It lists the downloaded catalog models with their size on disk and `[draft]`, `[pi-lora]`, and `[vision]` badges. When you pick one, `metis` does the following:
+Run `metis` (or bare `m3tis`) in a terminal. The picker shows each catalog model’s size, download status, and available space. Select a row to see its checkpoint, drafter, and LoRA adapter. If files are missing, confirm the download before launch. A pull resumes after Ctrl-C.
+
+Use `metis ls` to list models and total disk usage. Use `metis rm <model>` to see how much space you can free and confirm removal. Add `--companions` to include the drafter and LoRA adapter. Run `metis pull <model>` to download them again. Add `--plain` for line-by-line progress.
+
+After the weights are ready, `metis` starts your session.
 
 1. Starts `m3tis serve` in the background on port 8080, or on a free port if 8080 is taken. The engine log goes to `~/.cache/m3tis/logs/<model>.log`. If an engine already serves that model on the port, `metis` reuses it.
 2. Updates the `m3tis` provider in `~/.pi/agent/models.json`.
