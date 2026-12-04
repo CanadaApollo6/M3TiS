@@ -116,16 +116,19 @@ impl Qwen4ExpOps {
         unsafe { self.publish_routes.launch((1,1,1), (32,1,1), 0, stream, &mut args) }
     }
     /// Resolve the singleton graph's ten slot IDs after the host has serviced any misses.
+    /// A wait longer than `timeout_ns` sets the mapped `fault` word, and later waits that
+    /// see it stop waiting; the host must read `fault` after the replay.
     #[allow(clippy::too_many_arguments)]
     pub fn wait_routes(&self, stream: &Stream, mut row: CuDevicePtr, mut miss: CuDevicePtr,
                        mut picks: CuDevicePtr, mut map: CuDevicePtr, slots: usize, mut mapped: CuDevicePtr,
                        mut uids: CuDevicePtr, mut count: CuDevicePtr, mut members: CuDevicePtr,
-                       miss_only: bool) -> Result<()> {
+                       miss_only: bool, mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
         let mut size = slots as i32;
         let mut filter = i32::from(miss_only);
         let mut args = [(&raw mut row).cast(), (&raw mut miss).cast(), (&raw mut picks).cast(),
             (&raw mut map).cast(), (&raw mut size).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(),
-            (&raw mut count).cast(), (&raw mut members).cast(), (&raw mut filter).cast()];
+            (&raw mut count).cast(), (&raw mut members).cast(), (&raw mut filter).cast(),
+            (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
         unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 

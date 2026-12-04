@@ -1410,7 +1410,13 @@ impl Qwen4ExpEngine {
     #[cfg(test)]
     fn decode_logits(&mut self, token: i32) -> Result<Vec<f32>> {
         let scores = self.decode_device_logits(token)?;
-        self.model.dev.read(&scores)
+        let logits = self.model.dev.read(&scores)?;
+        self.check_decode()?;
+        Ok(logits)
+    }
+    /// Valid once the last decode step's output has been read back.
+    fn check_decode(&self) -> Result<()> {
+        self.graphs.as_ref().map_or(Ok(()), |graphs| graphs.check())
     }
 
     fn sampler_input(&self, logits: &DeviceBuf, greedy: bool) -> Result<SamplerInput> {
@@ -1459,7 +1465,9 @@ impl Qwen4ExpEngine {
         drop(tiles);
         for (p, &token) in tokens.iter().enumerate().skip(split) {
             let scores = self.decode_device_logits(token)?;
-            on_logits(p, &self.model.dev.read::<f32>(&scores)?, true)?;
+            let logits = self.model.dev.read::<f32>(&scores)?;
+            self.check_decode()?;
+            on_logits(p, &logits, true)?;
         }
         Ok(())
     }
@@ -1584,6 +1592,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             }
             let scores = self.decode_device_logits(token)?;
             input = self.sampler_input(&scores, greedy)?;
+            self.check_decode()?;
             result.decode_steps += 1;
         }
         result.decode_secs = start.elapsed().as_secs_f64();

@@ -654,15 +654,29 @@ extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, u
     }
 }
 
+// The wait is bounded because this GPU may also drive the display. On timeout, lane 0
+// sets the mapped fault word and continues with the slots the map holds. Later waits in
+// the same replay see the fault and return at once. The host reads the fault word after
+// the replay and rejects the step.
 extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* missing,
-        const int* picks, const int* map, int slots, int* mapped, int* uids, int* count, int* members, int miss_only) {
+        const int* picks, const int* map, int slots, int* mapped, int* uids, int* count, int* members, int miss_only,
+        unsigned* fault, unsigned long long timeout_ns) {
     const unsigned lane = threadIdx.x;
     if (!lane && *missing) {
-        unsigned ready;
-        do {
-            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(ready) : "l"(row + 11) : "memory");
-            if (!ready) __nanosleep(128);
-        } while (!ready);
+        unsigned value;
+        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(fault) : "memory");
+        unsigned long long start, now;
+        asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
+        while (!value) {
+            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(row + 11) : "memory");
+            if (value) break;
+            asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
+            if (now - start > timeout_ns) {
+                asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+                break;
+            }
+            __nanosleep(128);
+        }
     }
     __syncwarp();
     const unsigned expert = lane < 10 ? unsigned(picks[lane]) : 512;

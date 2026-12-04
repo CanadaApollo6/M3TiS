@@ -4,6 +4,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const WORDS: usize = 16;
 const ROUTES_READY: usize = 10;
 const SLOTS_READY: usize = 11;
+/// The GPU stops waiting for a layer's slots after this long and sets the fault word.
+/// Servicing ten misses from NVMe takes milliseconds.
+const GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
+/// The host stops waiting for a layer's routes after this long. A layer normally takes
+/// well under a millisecond, and after a GPU timeout later layers no longer wait.
+const ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct CacheGraph {
     dense: CudaGraphExec,
@@ -43,8 +49,10 @@ impl Drop for Grants<'_> {
 impl CacheGraph {
     pub(super) fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,
                           ple: &Ple, b: &Buffers) -> Result<Self> {
-        let rows = d.ctx.alloc_pinned(layers.len() * WORDS * 4)?;
+        // One row per layer, then a control row whose first word is the timeout fault.
+        let rows = d.ctx.alloc_pinned((layers.len() + 1) * WORDS * 4)?;
         let mapped = rows.device_ptr()?;
+        let fault = mapped + (layers.len() * WORDS * 4) as u64;
         let missing = d.ctx.alloc_device(4)?;
         let routed = d.ctx.stream()?;
         let routes_ready = d.ctx.event()?;
@@ -74,7 +82,8 @@ impl CacheGraph {
                         mixed.ptr(), D, InputDType::F32, b.slots.ptr(), 0, b.routed.ptr(), 1, 10, true, 10, false)?;
                 }
                 d.op.wait_routes(&routed, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
-                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr(), split)?;
+                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr(), split,
+                    fault, GRANT_TIMEOUT_NS)?;
                 d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
                     mixed.ptr(), D, InputDType::F32, b.slots.ptr(), b.weights.ptr(), b.routed.ptr(),
                     1, 10, true, 10, false)?;
@@ -105,6 +114,7 @@ impl CacheGraph {
         self.done.record(&d.s)?;
         for layer in 0..model.layers.len() {
             let ready = grants.word(layer, ROUTES_READY);
+            let started = std::time::Instant::now();
             let mut spins = 0u32;
             let status = loop {
                 let status = ready.load(Ordering::Acquire);
@@ -113,6 +123,9 @@ impl CacheGraph {
                 if spins == 2048 {
                     if d.s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
                         return Err("Flash-Next graph completed before publishing a layer's routes".into());
+                    }
+                    if started.elapsed() > ROUTE_TIMEOUT {
+                        return Err(format!("Flash-Next graph did not publish layer {layer} routes within {ROUTE_TIMEOUT:?}").into());
                     }
                     spins = 0;
                 }
@@ -144,6 +157,18 @@ impl CacheGraph {
         grants.armed = false;
         Ok(())
     }
+
+    /// After the replay completes, report a layer that stopped waiting for its slots and
+    /// so computed with missing experts. The next `run` clears the word.
+    pub(super) fn check_fault(&self) -> Result<()> {
+        let layers = self.rows.len() / (WORDS * 4) - 1;
+        // The GPU stores the word with system-scope release before the replay completes.
+        let word = unsafe { AtomicU32::from_ptr(self.rows.as_ptr().cast::<u32>().add(layers * WORDS).cast_mut()) };
+        if word.load(Ordering::Acquire) != 0 {
+            return Err("Flash-Next graph timed out waiting for expert slots".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -159,8 +184,9 @@ mod tests {
         let picks = ctx.alloc_device(10 * 4)?;
         let map = ctx.alloc_device(512 * 4)?;
         let missing = ctx.alloc_device(4)?;
-        let mut host = ctx.alloc_pinned(2 * WORDS * 4)?;
+        let mut host = ctx.alloc_pinned(3 * WORDS * 4)?;
         let mapped = host.device_ptr()?;
+        let fault = mapped + (2 * WORDS * 4) as u64;
         let groups = ctx.alloc_device(31 * 4)?;
         for i in 0..10 {
             stream.memset_d32_async(picks.at(i * 4), (7 + i) as u32, 1)?;
@@ -172,7 +198,8 @@ mod tests {
                 let row = mapped + (layer * WORDS * 4) as u64;
                 op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr(), None)?;
                 op.wait_routes(&stream, row, missing.ptr(), picks.ptr(), map.ptr(), 512,
-                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84), false)?;
+                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84), false,
+                               fault, GRANT_TIMEOUT_NS)?;
             }
             Ok(())
         })?;
@@ -196,6 +223,7 @@ mod tests {
             drop(grants);
             stream.synchronize()?;
             assert_eq!(host.as_i32_mut()[WORDS + ROUTES_READY], 2);
+            assert_eq!(host.as_i32_mut()[2 * WORDS], 0, "no wait timed out");
         }
         // The same captured graph handles all hits without a host grant.
         for i in 0..10 {
@@ -212,6 +240,53 @@ mod tests {
             assert_eq!((data[i], data[10 + i], data[21 + i]), (100 - i as i32, 100 - i as i32, i as i32));
         }
         assert_eq!(data[20], 10);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA mapped host memory and a physical graph replay"]
+    fn unit5b_graph_wait_times_out_without_grant() -> Result<()> {
+        const LAYERS: usize = 4;
+        const TIMEOUT_NS: u64 = 200_000_000;
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.stream()?;
+        let op = Qwen4ExpOps::load(&ctx)?;
+        let picks = ctx.alloc_device(10 * 4)?;
+        let map = ctx.alloc_device(512 * 4)?;
+        let missing = ctx.alloc_device(4)?;
+        let mut host = ctx.alloc_pinned((LAYERS + 1) * WORDS * 4)?;
+        let mapped = host.device_ptr()?;
+        let fault = mapped + (LAYERS * WORDS * 4) as u64;
+        let groups = ctx.alloc_device(31 * 4)?;
+        for i in 0..10 {
+            stream.memset_d32_async(picks.at(i * 4), (7 + i) as u32, 1)?;
+        }
+        stream.memset_d32_async(map.ptr(), u32::MAX, 512)?;
+        stream.synchronize()?;
+        let graph = record(&stream, || {
+            for layer in 0..LAYERS {
+                let row = mapped + (layer * WORDS * 4) as u64;
+                op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr(), None)?;
+                op.wait_routes(&stream, row, missing.ptr(), picks.ptr(), map.ptr(), 512,
+                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84), false,
+                               fault, TIMEOUT_NS)?;
+            }
+            Ok(())
+        })?;
+        // Every layer misses and the host never grants. The first wait times out, and the
+        // fault releases the other three at once.
+        host.as_mut_slice().fill(0);
+        let started = std::time::Instant::now();
+        graph.launch(&stream)?;
+        stream.synchronize()?;
+        let elapsed = started.elapsed();
+        let words = host.as_i32_mut();
+        assert_eq!(words[LAYERS * WORDS], 1, "fault word set");
+        for layer in 0..LAYERS {
+            assert_eq!(words[layer * WORDS + ROUTES_READY], 2, "layer {layer} published with misses");
+        }
+        assert!(elapsed >= std::time::Duration::from_nanos(TIMEOUT_NS), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_nanos(2 * TIMEOUT_NS), "later layers waited: {elapsed:?}");
         Ok(())
     }
 }

@@ -207,6 +207,15 @@ impl DecodeGraphs {
         state.position += 1;
         model.last_device_logits(&b.x, 1)
     }
+
+    /// Call after the step's logits have been read. Fails a step whose graph stopped
+    /// waiting for the host to load its experts.
+    pub fn check(&self) -> Result<()> {
+        match &self.schedule {
+            Schedule::Whole(graph) => graph.check_fault(),
+            Schedule::Layers(_) => Ok(()),
+        }
+    }
 }
 
 
