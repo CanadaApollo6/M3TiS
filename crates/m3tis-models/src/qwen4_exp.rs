@@ -580,6 +580,31 @@ impl Device {
         self.scratch.take(&self.ctx, bytes)
     }
 
+    fn ple_from_device(&self, x: &DeviceBuf, p: &Ple, packed: CuDevicePtr,
+                       conv: CuDevicePtr, r: usize) -> Result<()> {
+        let d = self;
+        let e = d.temp(r * D * 2)?;
+        d.op.ngram(&d.s, packed, p.bias.ptr(), e.ptr(), r * 16)?;
+        let k = d.project(&e, &p.key, D, HD, r, Projection::Ple)?;
+        let v = d.project(&e, &p.value, D, D, r, Projection::Ple)?;
+        let key = d.norm(&k, &p.nk, r)?;
+        let query = d.norm(x, &p.nq, r)?;
+        let gated = d.temp(r * HD * 4)?;
+        d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), D, r * 4)?;
+        let norm = d.norm(&gated, &p.nc, r)?;
+        d.op.ple_conv(
+            &d.s,
+            x.ptr(),
+            gated.ptr(),
+            norm.ptr(),
+            p.conv.ptr(),
+            conv,
+            HD,
+            r,
+        )?;
+        Ok(())
+    }
+
     fn project(
         &self,
         x: &DeviceBuf,
@@ -936,26 +961,7 @@ impl Qwen4ExpModel {
         let p = &self.ple;
         let r = bytes.len() / ngram::TOKEN_BYTES;
         let packed = d.upload(bytes)?;
-        let e = d.temp(r * D * 2)?;
-        d.op.ngram(&d.s, packed.ptr(), p.bias.ptr(), e.ptr(), r * 16)?;
-        let k = d.project(&e, &p.key, D, HD, r, Projection::Ple)?;
-        let v = d.project(&e, &p.value, D, D, r, Projection::Ple)?;
-        let key = d.norm(&k, &p.nk, r)?;
-        let query = d.norm(x, &p.nq, r)?;
-        let gated = d.temp(r * HD * 4)?;
-        d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), D, r * 4)?;
-        let norm = d.norm(&gated, &p.nc, r)?;
-        d.op.ple_conv(
-            &d.s,
-            x.ptr(),
-            gated.ptr(),
-            norm.ptr(),
-            p.conv.ptr(),
-            st.ple_conv.ptr(),
-            HD,
-            r,
-        )?;
-        Ok(())
+        d.ple_from_device(x, p, packed.ptr(), st.ple_conv.ptr(), r)
     }
     fn block(
         &mut self,

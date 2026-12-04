@@ -27,7 +27,7 @@ impl Scratch {
     /// Each size is an output or intermediate of a single-row GDN, router or MoE launch.
     pub fn for_graph(ctx: &Arc<CudaContext>) -> Result<Self> {
         let mut idle = Idle { fixed: true, ..Idle::default() };
-        for bytes in [4, 16, 40, 192, 1280, 2048, 10240, 12288, 20480, 24576, 40960] {
+        for bytes in [4, 16, 40, 192, 1280, 2048, 5120, 10240, 12288, 20480, 24576, 40960] {
             for _ in 0..6 {
                 idle.buffers.push_back(ctx.alloc_device(bytes)?);
                 idle.bytes += bytes;

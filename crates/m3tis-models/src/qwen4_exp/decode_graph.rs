@@ -3,6 +3,8 @@ use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
 
 struct Buffers {
     x: DeviceBuf,
+    embedding: DeviceBuf,
+    packed: DeviceBuf,
     mixed: DeviceBuf,
     post: DeviceBuf,
     picks: DeviceBuf,
@@ -53,6 +55,10 @@ impl Buffers {
 // One bank per engine state. Graph kernels refer to its recurrent states, weights,
 // fixed temporaries and mutable slot tables. Reset clears state in place.
 pub(super) struct DecodeGraphs {
+    ple: CudaGraphExec,
+    host_embedding: PinnedHostBuf,
+    host_packed: PinnedHostBuf,
+    input_done: Event,
     prefix: Vec<Option<CudaGraphExec>>,
     shared: Vec<CudaGraphExec>,
     tail: Vec<CudaGraphExec>,
@@ -79,6 +85,8 @@ impl DecodeGraphs {
         let d = &mut model.dev;
         let buffers = Buffers {
             x: d.ctx.alloc_device(HD * 4)?,
+            embedding: d.ctx.alloc_device(D * 4)?,
+            packed: d.ctx.alloc_device(ngram::TOKEN_BYTES)?,
             mixed: d.ctx.alloc_device(D * 4)?,
             post: d.ctx.alloc_device(4 * 4)?,
             picks: d.ctx.alloc_device(10 * 4)?,
@@ -91,6 +99,9 @@ impl DecodeGraphs {
         let host_slots = d.ctx.alloc_pinned(20 * 4)?;
         let host_ids = d.ctx.alloc_pinned(10 * 4)?;
         let route_ready = d.ctx.event()?;
+        let host_embedding = d.ctx.alloc_pinned(D * 4)?;
+        let host_packed = d.ctx.alloc_pinned(ngram::TOKEN_BYTES)?;
+        let input_done = d.ctx.event()?;
         let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx)?);
         let mut prefix = Vec::with_capacity(model.layers.len());
         let mut shared = Vec::with_capacity(model.layers.len());
@@ -110,9 +121,10 @@ impl DecodeGraphs {
             Ok((record(&d.s, || buffers.wave(d, &model.moe, false))?,
                 record(&d.s, || buffers.wave(d, &model.moe, true))?))
         })();
+        let ple = record(&d.s, || d.ple_from_device(&buffers.x, &model.ple, buffers.packed.ptr(), state.ple_conv.ptr(), 1));
         let scratch = std::mem::replace(&mut d.scratch, old);
         let (hit_wave, miss_wave) = result?;
-        Ok(Self { prefix, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
+        Ok(Self { ple: ple?, host_embedding, host_packed, input_done, prefix, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
@@ -121,12 +133,21 @@ impl DecodeGraphs {
         }
         let b = &self.buffers;
         let mut pending = if model.layers.len() > 1 { Some(model.store.start(&[token], state.history)?) } else { None };
-        let embedding = model.embedding(&[token])?;
-        model.dev.op.expand(&model.dev.s, embedding.ptr(), b.x.ptr(), D, HD)?;
+        if !(0..VOCAB as i32).contains(&token) { return Err("invalid Flash-Next decode token".into()); }
+        // A previous call can return early. Fence both host inputs before writing them again.
+        self.input_done.synchronize()?;
+        model.embed.gather_f32(&[token], self.host_embedding.as_f32_mut());
+        let d = &model.dev;
+        unsafe { d.s.htod_async(b.embedding.ptr(), self.host_embedding.as_ptr(), b.embedding.len())?; }
+        self.input_done.record(&d.s)?;
+        d.op.expand(&d.s, b.embedding.ptr(), b.x.ptr(), D, HD)?;
         for i in 0..model.layers.len() {
             if i == 1 {
                 let packed = pending.take().expect("layer one n-grams").finish(&mut state.history)?;
-                model.apply_ple_rows(&b.x, &packed, state)?;
+                self.host_packed.as_mut_slice().copy_from_slice(&packed);
+                unsafe { d.s.htod_async(b.packed.ptr(), self.host_packed.as_ptr(), b.packed.len())?; }
+                self.input_done.record(&d.s)?;
+                self.ple.launch(&d.s)?;
             }
             let d = &model.dev;
             if let Some(prefix) = &self.prefix[i] {
