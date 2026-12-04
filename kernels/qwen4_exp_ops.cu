@@ -1201,3 +1201,180 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_up_tc(
         mixed[(size_t)row * dim + d] = __half2float(__float2half_rn(value * .25f));
     }
 }
+
+// Tensor-core prefill attention for sparse-index layers (rows >= 16). One CTA per (row, KV head)
+// runs the head's twelve query heads as one 16-row MMA tile over the row's visible tokens
+// (q4_cache_token order: the selected blocks, then the partial final block), 32 keys per step
+// with an online softmax. Scores use FP16 inputs with FP32 accumulation; P enters the value
+// MMA as an FP16 hi/lo pair. Matches m3tis_qwen4_sparse_prefill to rounding, not bit for bit.
+// The token mapping and output gate repeat q4_visible_count, q4_cache_token and the half
+// gate_attention from qwen4_sparse_decode.cuh and qwen35_ops.cu.
+namespace q4attn {
+constexpr int KEYS = 32, LD = 264, SLD = KEYS + 4, PLD = KEYS + 8;
+struct Smem {
+    half q[16][LD];
+    half k[KEYS][LD];
+    half v[KEYS][LD];
+    float s[16][SLD];
+    half phi[16][PLD], plo[16][PLD];
+    float alpha[16], l[16];
+};
+__device__ __forceinline__ int visible_count(int length) { return min(length, 2048 + length % 4); }
+__device__ __forceinline__ int cache_token(const int* blocks, int index, int length, int capacity) {
+    int token = index;
+    if (length / 4 > 512)
+        token = index < 2048 ? blocks[index / 4] * 4 + index % 4 : length / 4 * 4 + index - 2048;
+    return token < capacity ? token : token % capacity;
+}
+__device__ __forceinline__ half2 gate(float x, float y, half2 g, bool sparse) {
+    if (!sparse) {
+        const float2 f = __half22float2(g);
+        return __floats2half2_rn(float(half(x)) * (1.f / (1.f + __expf(-f.x))),
+                                 float(half(y)) * (1.f / (1.f + __expf(-f.y))));
+    }
+    const half2 sig = h2rcp(__hadd2(__float2half2_rn(1.f), h2exp(__hneg2(g))));
+    return __hmul2(__floats2half2_rn(x, y), sig);
+}
+__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src));
+}
+__device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const void* p) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ uint32_t u32(const half* p) { return *reinterpret_cast<const uint32_t*>(p); }
+}  // namespace q4attn
+
+// q [rows][24][256], gate [rows][24][512] (gate in the second half), k/v [capacity][2][256],
+// blocks [rows][512]. Grid (rows, 2), block 128.
+extern "C" __global__ void __launch_bounds__(128, 2) q4_sparse_prefill_tc(
+    const half* __restrict__ q, const half* __restrict__ gate, const half* __restrict__ k,
+    const half* __restrict__ v, half* __restrict__ out, const int* __restrict__ blocks, int pos, int capacity) {
+    using namespace q4attn;
+    __shared__ __align__(16) Smem sm;
+    const int row = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int g = lane / 4, t = lane % 4;
+    const int length = pos + row + 1, count = visible_count(length);
+    const int* sel = blocks + row * 512;
+    for (int i = tid; i < 16 * 32; i += 128) {
+        const int h = i / 32, c = (i % 32) * 8;
+        *reinterpret_cast<uint4*>(&sm.q[h][c]) = h < 12
+            ? *reinterpret_cast<const uint4*>(q + (size_t(row) * 24 + kh * 12 + h) * 256 + c) : make_uint4(0, 0, 0, 0);
+    }
+    for (int i = tid; i < 4 * PLD; i += 128) {
+        sm.phi[12 + i / PLD][i % PLD] = __float2half(0.f);
+        sm.plo[12 + i / PLD][i % PLD] = __float2half(0.f);
+    }
+    if (tid < 16) sm.alpha[tid] = 1.f;
+    __syncthreads();
+    uint32_t qa[16][4];
+    #pragma unroll
+    for (int ks = 0; ks < 16; ++ks) {
+        const int c = ks * 16 + 2 * t;
+        qa[ks][0] = u32(&sm.q[g][c]);
+        qa[ks][1] = u32(&sm.q[g + 8][c]);
+        qa[ks][2] = u32(&sm.q[g][c + 8]);
+        qa[ks][3] = u32(&sm.q[g + 8][c + 8]);
+    }
+    float o[8][4] = {};
+    float m_run[3] = {-1e30f, -1e30f, -1e30f}, l_run[3] = {0.f, 0.f, 0.f};
+    for (int start = 0; start < count; start += KEYS) {
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = tid + j * 128, key = i / 32, c = (i % 32) * 8, idx = start + key;
+            if (idx < count) {
+                const size_t off = (size_t(cache_token(sel, idx, length, capacity)) * 2 + kh) * 256 + c;
+                cp16(&sm.k[key][c], k + off);
+                cp16(&sm.v[key][c], v + off);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.k[key][c]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sm.v[key][c]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        asm volatile("cp.async.wait_all;\n" ::);
+        __syncthreads();
+        {   // Scores [16 x 32]: warp w owns keys 8w..8w+7.
+            float s[4] = {};
+            #pragma unroll
+            for (int ks = 0; ks < 16; ++ks) {
+                const int c = ks * 16 + 2 * t;
+                mma(s, qa[ks], u32(&sm.k[warp * 8 + g][c]), u32(&sm.k[warp * 8 + g][c + 8]));
+            }
+            sm.s[g][warp * 8 + 2 * t] = s[0] * (1.f / 16);
+            sm.s[g][warp * 8 + 2 * t + 1] = s[1] * (1.f / 16);
+            sm.s[g + 8][warp * 8 + 2 * t] = s[2] * (1.f / 16);
+            sm.s[g + 8][warp * 8 + 2 * t + 1] = s[3] * (1.f / 16);
+        }
+        __syncthreads();
+        const bool valid = start + lane < count;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {   // Warp w owns heads 3w..3w+2, lane = key.
+            const int h = warp * 3 + j;
+            const float sc = valid ? sm.s[h][lane] : -1e30f;
+            float mb = sc;
+            #pragma unroll
+            for (int off = 16; off; off >>= 1) mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, off));
+            const float mn = fmaxf(m_run[j], mb), al = __expf(m_run[j] - mn);
+            const float p = valid ? __expf(sc - mn) : 0.f;
+            float ps = p;
+            #pragma unroll
+            for (int off = 16; off; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
+            l_run[j] = l_run[j] * al + ps;
+            m_run[j] = mn;
+            const half hi = __float2half_rn(p);
+            sm.phi[h][lane] = hi;
+            sm.plo[h][lane] = __float2half_rn(p - __half2float(hi));
+            if (!lane) sm.alpha[h] = al;
+        }
+        __syncthreads();
+        const float a0 = sm.alpha[g], a1 = sm.alpha[g + 8];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o[nt][0] *= a0; o[nt][1] *= a0; o[nt][2] *= a1; o[nt][3] *= a1;
+        }
+        #pragma unroll
+        for (int ks = 0; ks < KEYS / 16; ++ks) {   // O [16 x 256] += P V: warp w owns dims 64w..64w+63.
+            const int c = ks * 16 + 2 * t;
+            const uint32_t ph[4] = {u32(&sm.phi[g][c]), u32(&sm.phi[g + 8][c]), u32(&sm.phi[g][c + 8]), u32(&sm.phi[g + 8][c + 8])};
+            const uint32_t pl[4] = {u32(&sm.plo[g][c]), u32(&sm.plo[g + 8][c]), u32(&sm.plo[g][c + 8]), u32(&sm.plo[g + 8][c + 8])};
+            #pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                const int d0 = warp * 64 + np * 16, mi = lane / 8;
+                uint32_t b[4];
+                ldsm_x4_trans(b, &sm.v[ks * 16 + (mi & 1) * 8 + lane % 8][d0 + (mi >> 1) * 8]);
+                mma(o[2 * np], pl, b[0], b[1]);
+                mma(o[2 * np], ph, b[0], b[1]);
+                mma(o[2 * np + 1], pl, b[2], b[3]);
+                mma(o[2 * np + 1], ph, b[2], b[3]);
+            }
+        }
+    }
+    if (!lane) {
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) sm.l[warp * 3 + j] = l_run[j];
+    }
+    __syncthreads();
+    const bool sparse = length / 4 > 512;
+    #pragma unroll
+    for (int half_row = 0; half_row < 2; ++half_row) {
+        const int h = g + half_row * 8;
+        if (h >= 12) continue;
+        const float l = sm.l[h], inv = l > 0.f ? 1.f / l : 0.f;
+        const size_t base = size_t(row) * 24 + kh * 12 + h;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int d = warp * 64 + nt * 8 + 2 * t;
+            const half2 gt = *reinterpret_cast<const half2*>(gate + base * 512 + 256 + d);
+            *reinterpret_cast<half2*>(out + base * 256 + d) =
+                q4attn::gate(o[nt][half_row * 2] * inv, o[nt][half_row * 2 + 1] * inv, gt, sparse);
+        }
+    }
+}

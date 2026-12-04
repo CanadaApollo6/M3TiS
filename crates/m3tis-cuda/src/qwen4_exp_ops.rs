@@ -36,6 +36,7 @@ pub struct Qwen4ExpOps {
     hc_down_reduce: CudaFunction,
     hc_inject_rows: CudaFunction,
     hc_up_tc: CudaFunction,
+    sparse_prefill_tc: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -83,6 +84,7 @@ impl Qwen4ExpOps {
             hc_down_reduce: m.function("q4_hc_down_reduce")?,
             hc_inject_rows: m.function("q4_hc_inject_rows")?,
             hc_up_tc: m.function("q4_hc_up_tc")?,
+            sparse_prefill_tc: m.function("q4_sparse_prefill_tc")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -453,6 +455,18 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
                         (&raw mut mixed).cast(), (&raw mut size).cast(), (&raw mut count).cast()];
         unsafe { self.hc_up_tc.launch(((dim / 64) as u32, rows.div_ceil(32) as u32, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Tensor-core sparse-index attention for prefill rows (see `q4_sparse_prefill_tc`): same
+    /// operands as `Qwen35Ops::sparse_gqa`, 24 query heads over 2 KV heads of 256 features.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_prefill_tc(&self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr, mut k: CuDevicePtr,
+                             mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr, rows: usize,
+                             pos: usize, capacity: usize) -> Result<()> {
+        let (mut p, mut c) = (pos as i32, capacity as i32);
+        let mut args = [(&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(), (&raw mut v).cast(),
+                        (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast()];
+        unsafe { self.sparse_prefill_tc.launch((rows as u32, 2, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Quantize a row-major FP16 `[rows, k]` matrix to INT8 with one FP16 scale per 64 inputs.

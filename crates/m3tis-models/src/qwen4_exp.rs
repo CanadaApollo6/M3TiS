@@ -68,6 +68,13 @@ fn hc_tc() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_HC_TC").as_deref() != Ok("0"))
 }
 
+/// Tensor-core sparse-index attention for prefill rows (rounding-level change), on with the
+/// INT8 sites (`hc_int8`); `M3TIS_QWEN4_ATTN_TC=0` keeps `m3tis_qwen4_sparse_prefill`.
+fn attn_tc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hc_int8() && std::env::var("M3TIS_QWEN4_ATTN_TC").as_deref() != Ok("0"))
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
@@ -948,6 +955,9 @@ impl Device {
                             out.ptr(), blocks, scores.ptr(), r, pos, kv.hot_cap, self.decode_position,
                             values.as_ref().map_or(0, |v| v.ptr()),
                         )?;
+                    } else if r >= 16 && attn_tc() {
+                        self.op.sparse_prefill_tc(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
+                            out.ptr(), blocks, r, pos, kv.hot_cap)?;
                     } else {
                         self.q.sparse_gqa(
                             &self.s,
