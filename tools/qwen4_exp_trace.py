@@ -34,16 +34,33 @@ def report(db, start, end, tiles):
     print(f"GPU idle  {(end - start - union_ns(activity)) / 1e6:.3f} ms")
     copies = db.execute(f"SELECT start,end,bytes FROM {COPY} WHERE {within} "
                         "AND copyKind=1 AND bytes IN (512000,614400)", bounds).fetchall()
-    dma = [(a, b) for a, b, _ in copies]
+    # Nsight may emit one activity for all nine copies in cuMemcpyBatchAsync_v2,
+    # or split the three trellises from the six scale arrays. Distinguish batch
+    # submissions from other transfers of the same size by their driver call.
+    packed_sizes = {1_536_000: 1_536_000, 1_843_200: 1_843_200,
+                    1_555_200: 1_536_000, 1_862_400: 1_843_200, 19_200: 0}
+    batch = db.execute(
+        f"SELECT c.start,c.end,c.bytes FROM {COPY} c JOIN {API} a "
+        "ON c.correlationId=a.correlationId AND (c.globalPid >> 24)=(a.globalTid >> 24) "
+        "JOIN StringIds s ON s.id=a.nameId WHERE c.start>=? AND c.end<=? "
+        "AND c.copyKind=1 AND s.value LIKE 'cuMemcpyBatchAsync%'",
+        bounds,
+    ).fetchall()
+    combined = [(a, b, size, packed_sizes[size]) for a, b, size in batch if size in packed_sizes]
+    dma = [(a, b) for a, b, _ in copies] + [(a, b) for a, b, _, trellis in combined if trellis]
     active = union_ns(dma)
     exposed = union_ns(kernels + dma) - union_ns(kernels)
-    print(f"Expert H2D  {sum(c[2] for c in copies)} bytes, {active / 1e6:.3f} ms, "
+    trellises = sum(c[2] for c in copies) + sum(c[3] for c in combined)
+    print(f"Expert H2D  {trellises} bytes, {active / 1e6:.3f} ms, "
           f"{exposed / 1e6:.3f} ms outside kernels")
+    if any(size != trellis and trellis for _, _, size, trellis in combined):
+        print("The trellis intervals include scales submitted in the same copy batch.")
     scale = db.execute(f"SELECT start,end,bytes FROM {COPY} WHERE {within} "
                        "AND copyKind=1 AND bytes IN (1280,5120)", bounds).fetchall()
-    with_scale = dma + [(a, b) for a, b, _ in scale]
+    with_scale = [(a, b) for a, b, _ in copies + scale] + [(a, b) for a, b, _, _ in combined]
     exposed_with_scale = union_ns(kernels + with_scale) - union_ns(kernels)
-    print(f"Expert H2D including scale-size copies  {sum(c[2] for c in copies + scale)} bytes, "
+    all_bytes = sum(c[2] for c in copies + scale) + sum(c[2] for c in combined)
+    print(f"Expert H2D including scale-size copies  {all_bytes} bytes, "
           f"{union_ns(with_scale) / 1e6:.3f} ms, {exposed_with_scale / 1e6:.3f} ms outside kernels")
     for table, key in ((KERNEL, "shortName"), (API, "nameId")):
         rows = db.execute(f"SELECT s.value,COUNT(*),SUM(a.end-a.start)*1e-6 AS ms "
