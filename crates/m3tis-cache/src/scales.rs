@@ -103,6 +103,28 @@ impl Exl3ScaleBank {
         Ok(())
     }
 
+    fn scale_copy(&self, component: usize, key: usize, slot: usize) -> (CuDevicePtr, *const u8, usize) {
+        let stride = self.strides[component];
+        let src = unsafe { self.ram[component].as_ptr().add(key * stride) };
+        (self.vram[component].at(slot * stride), src, stride)
+    }
+
+    /// Upload all three trellises and their scales to a leased next-layer slot.
+    pub(crate) fn stage_expert(
+        &mut self, stream: &Stream, key: usize, slot: usize,
+        trellises: [(CuDevicePtr, *const u8, usize); 3],
+    ) -> Result<(), m3tis_cuda::CudaError> {
+        if self.slot_owner[slot] == key as i32 {
+            return unsafe { stream.htod_batch(trellises) };
+        }
+        let copies: [_; 3 + NUM_SCALES] = std::array::from_fn(|i| {
+            if i < 3 { trellises[i] } else { self.scale_copy(i - 3, key, slot) }
+        });
+        unsafe { stream.htod_batch(copies)?; }
+        self.slot_owner[slot] = key as i32;
+        Ok(())
+    }
+
     /// Asynchronously mirror scales into `vram_slot` for `global_key` if not already mirrored there.
     pub fn sync_slot_async(
         &mut self,
@@ -114,9 +136,7 @@ impl Exl3ScaleBank {
             return Ok(false);
         }
         for s in 0..NUM_SCALES {
-            let stride = self.strides[s];
-            let src = unsafe { self.ram[s].as_ptr().add(global_key * stride) };
-            let dst = self.vram[s].at(vram_slot * stride);
+            let (dst, src, stride) = self.scale_copy(s, global_key, vram_slot);
             unsafe {
                 copy_stream.htod_async(dst, src, stride)?;
             }

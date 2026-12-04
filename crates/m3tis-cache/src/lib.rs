@@ -1626,8 +1626,13 @@ impl TieredExpertPool {
         for key in candidates {
             if let Some(ticket) = self.vram_cache.reserve(key, false)? {
                 let slot = self.ram_cache.peek(key).ok_or("missing prefill DMA source")?;
-                self.enqueue_htod(key, slot, ticket.slot)?;
-                scales.sync_slot_async(&self.copy_stream, key, ticket.slot)?;
+                let copies = std::array::from_fn(|p| self.trellis_copy(key, slot, ticket.slot, p));
+                if let Err(err) = scales.stage_expert(&self.copy_stream, key, ticket.slot, copies) {
+                    self.copy_stream.synchronize()?;
+                    self.vram_cache.abort(ticket)?;
+                    return Err(err.into());
+                }
+                self.record_htod(key, ticket.slot);
                 self.vram_cache.publish(ticket)?;
                 promoted += 1;
             }
@@ -3808,17 +3813,16 @@ impl TieredExpertPool {
         Ok((promoted, stream_keys))
     }
 
-    fn enqueue_htod(&mut self, key: usize, ram_slot: usize, vram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {
+    fn trellis_copy(&self, key: usize, ram_slot: usize, vram_slot: usize, p: usize) -> (CuDevicePtr, *const u8, usize) {
+        let roff = self.ram_slot_byte_offset(p, ram_slot);
+        let voff = self.vram_slot_byte_offset(p, vram_slot);
+        let src = unsafe { self.ram_slabs[p].as_ptr().add(roff) };
+        (self.vram_slabs[p].at(voff), src, self.catalog.entries[key].components[p].len)
+    }
+
+    fn record_htod(&mut self, key: usize, vram_slot: usize) {
         let entry = &self.catalog.entries[key];
         for p in 0..3 {
-            let len = entry.components[p].len;
-            let roff = self.ram_slot_byte_offset(p, ram_slot);
-            let voff = self.vram_slot_byte_offset(p, vram_slot);
-            let src = unsafe { self.ram_slabs[p].as_ptr().add(roff) };
-            let dst = self.vram_slabs[p].at(voff);
-            unsafe {
-                self.copy_stream.htod_async(dst, src, len)?;
-            }
             if self.is_mixed {
                 let want_k2 = entry.components[p].k2 as i32;
                 let cur_k2 = &mut self.h_k2[p].as_i32_mut()[vram_slot];
@@ -3827,8 +3831,16 @@ impl TieredExpertPool {
                     self.k2_dirty = true;
                 }
             }
-            self.stats.htod_bytes += len as u64;
+            self.stats.htod_bytes += entry.components[p].len as u64;
         }
+    }
+
+    fn enqueue_htod(&mut self, key: usize, ram_slot: usize, vram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {
+        for p in 0..3 {
+            let (dst, src, len) = self.trellis_copy(key, ram_slot, vram_slot, p);
+            unsafe { self.copy_stream.htod_async(dst, src, len)?; }
+        }
+        self.record_htod(key, vram_slot);
         Ok(())
     }
 
