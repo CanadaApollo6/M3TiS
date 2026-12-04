@@ -101,19 +101,23 @@ impl Qwen4ExpOps {
     }
 
     pub fn publish_routes(&self, stream: &Stream, mut ids: CuDevicePtr, mut map: CuDevicePtr,
-                          mut row: CuDevicePtr, mut miss: CuDevicePtr) -> Result<()> {
-        let mut args = [(&raw mut ids).cast(), (&raw mut map).cast(), (&raw mut row).cast(), (&raw mut miss).cast()];
+                          mut row: CuDevicePtr, mut miss: CuDevicePtr, groups: Option<[CuDevicePtr; 4]>) -> Result<()> {
+        let [mut mapped, mut uids, mut count, mut members] = groups.unwrap_or([0; 4]);
+        let mut args = [(&raw mut ids).cast(), (&raw mut map).cast(), (&raw mut row).cast(), (&raw mut miss).cast(),
+            (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(), (&raw mut members).cast()];
         unsafe { self.publish_routes.launch((1,1,1), (32,1,1), 0, stream, &mut args) }
     }
     /// Resolve the singleton graph's ten slot IDs after the host has serviced any misses.
     #[allow(clippy::too_many_arguments)]
     pub fn wait_routes(&self, stream: &Stream, mut row: CuDevicePtr, mut miss: CuDevicePtr,
                        mut picks: CuDevicePtr, mut map: CuDevicePtr, slots: usize, mut mapped: CuDevicePtr,
-                       mut uids: CuDevicePtr, mut count: CuDevicePtr, mut members: CuDevicePtr) -> Result<()> {
+                       mut uids: CuDevicePtr, mut count: CuDevicePtr, mut members: CuDevicePtr,
+                       miss_only: bool) -> Result<()> {
         let mut size = slots as i32;
+        let mut filter = i32::from(miss_only);
         let mut args = [(&raw mut row).cast(), (&raw mut miss).cast(), (&raw mut picks).cast(),
             (&raw mut map).cast(), (&raw mut size).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(),
-            (&raw mut count).cast(), (&raw mut members).cast()];
+            (&raw mut count).cast(), (&raw mut members).cast(), (&raw mut filter).cast()];
         unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 

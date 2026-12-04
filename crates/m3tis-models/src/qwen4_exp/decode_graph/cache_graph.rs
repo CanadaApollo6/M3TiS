@@ -57,10 +57,18 @@ impl CacheGraph {
                 d.route(&mixed, &l.moe, &b.picks, &b.weights, 1)?;
                 let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
-                d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr())?;
+                // In the sparse regime, compute resident routes while the host
+                // fetches the rest. Both waves retain the original combine order.
+                let split = pos >= DENSE_LIMIT;
+                let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
+                d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), split.then_some(groups))?;
                 let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
+                if split {
+                    d.experts.run_moe_ext_pregrouped(&d.s, &moe.view(D, 640, Codebook::Mul1), &d.es,
+                        mixed.ptr(), D, InputDType::F32, b.slots.ptr(), 0, b.routed.ptr(), 1, 10, true, 10, false)?;
+                }
                 d.op.wait_routes(&d.s, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
-                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr())?;
+                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr(), split)?;
                 d.experts.run_moe_ext_pregrouped(&d.s, &moe.view(D, 640, Codebook::Mul1), &d.es,
                     mixed.ptr(), D, InputDType::F32, b.slots.ptr(), b.weights.ptr(), b.routed.ptr(),
                     1, 10, true, 10, false)?;
@@ -153,9 +161,9 @@ mod tests {
         let graph = record(&stream, || {
             for layer in 0..2 {
                 let row = mapped + (layer * WORDS * 4) as u64;
-                op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr())?;
+                op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr(), None)?;
                 op.wait_routes(&stream, row, missing.ptr(), picks.ptr(), map.ptr(), 512,
-                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84))?;
+                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84), false)?;
             }
             Ok(())
         })?;

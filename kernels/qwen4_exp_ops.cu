@@ -618,13 +618,30 @@ extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const
     }
 }
 
+__device__ __forceinline__ void q4_record_singleton_groups(unsigned lane, int slot, bool valid,
+        int* mapped, int* uids, int* count, int* members) {
+    const unsigned mask = __ballot_sync(0xffffffffu, valid);
+    if (lane < 10) mapped[lane] = valid ? slot : -1;
+    if (valid) {
+        // One row selects ten distinct experts. Each resident expert has one
+        // member and its combine weight retains its original router position.
+        const unsigned index = __popc(mask & ((1u << lane) - 1u));
+        uids[index] = slot;
+        members[index] = lane;
+    }
+    if (!lane) *count = __popc(mask);
+}
+
 // The mapped row is cache-line aligned and private to this layer for one replay.
 // Host and device use aligned system-scope release/acquire stores and loads.
 extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, unsigned* row,
-                                             unsigned* missing) {
+                                             unsigned* missing, int* mapped, int* uids,
+                                             int* count, int* members) {
     const unsigned lane = threadIdx.x;
     const unsigned expert = lane < 10 ? unsigned(picks[lane]) : 0;
-    const unsigned misses = __ballot_sync(0xffffffffu, lane < 10 && (expert >= 512 || map[expert] < 0));
+    const int slot = lane < 10 && expert < 512 ? map[expert] : -1;
+    const unsigned misses = __ballot_sync(0xffffffffu, lane < 10 && slot < 0);
+    if (mapped) q4_record_singleton_groups(lane, slot, slot >= 0, mapped, uids, count, members);
     if (!lane) {
         // A single producer writes the three aligned payloads and releases
         // the flag. The host's acquire orders all ten mapped IDs.
@@ -638,7 +655,7 @@ extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, u
 }
 
 extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* missing,
-        const int* picks, const int* map, int slots, int* mapped, int* uids, int* count, int* members) {
+        const int* picks, const int* map, int slots, int* mapped, int* uids, int* count, int* members, int miss_only) {
     const unsigned lane = threadIdx.x;
     if (!lane && *missing) {
         unsigned ready;
@@ -651,16 +668,8 @@ extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* m
     const unsigned expert = lane < 10 ? unsigned(picks[lane]) : 512;
     const int slot = expert < 512 ? map[expert] : -1;
     const bool valid = slot >= 0 && slot < slots;
-    const unsigned mask = __ballot_sync(0xffffffffu, valid);
-    if (lane < 10) mapped[lane] = valid ? slot : -1;
-    if (valid) {
-        // One row selects ten distinct experts. Each resident expert has one
-        // member and its combine weight retains its original router position.
-        const unsigned index = __popc(mask & ((1u << lane) - 1u));
-        uids[index] = slot;
-        members[index] = lane;
-    }
-    if (!lane) *count = __popc(mask);
+    q4_record_singleton_groups(lane, slot, valid && (!miss_only || (*missing & (1u << lane))),
+                               mapped, uids, count, members);
 }
 
 // Reuse a 2,560-wide projection across a small row/output tile. Scheduling
