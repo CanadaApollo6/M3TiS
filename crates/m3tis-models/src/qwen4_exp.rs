@@ -43,7 +43,8 @@ pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
 pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
-pub const MAX_AUTO_RAM_GIB: f64 = 24.;
+// The packed weights occupy 36.33 GiB; the remaining space covers the pinned read-ahead ring.
+pub const MAX_AUTO_RAM_GIB: f64 = 38.;
 
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.

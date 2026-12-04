@@ -1281,12 +1281,26 @@ impl TieredExpertPool {
             // RAM: cap hot slots at remaining un-pinned hot experts (+ 1 layer scratch) so all spare RAM goes to cold 2b!
             let min_rh = (max_hot_layer + MAX_SPEC_INFLIGHT).max(32).min(n_hot_keys);
             let min_rc = (max_cold_layer + MAX_SPEC_INFLIGHT).max(32).min(n_cold_keys);
-            let max_useful_rh = (n_hot_keys.saturating_sub(vh) + max_hot_layer).clamp(min_rh, n_hot_keys);
-            let hot_fraction = if layer_lru {
+            let rh = if layer_lru {
+                // Reserve RAM for the experts outside VRAM first. Give excess host memory
+                // to backups of evictable VRAM weights, in the actual packed-width ratio.
                 let hot_left = (n_hot_keys - vh) * hot_per_exp;
-                hot_left as f64 / (hot_left + (n_cold_keys - vc) * cold_per_exp).max(1) as f64
-            } else { 0.65 };
-            let rh = (((ram_bytes_budget as f64 * hot_fraction) as usize) / hot_per_exp).clamp(min_rh, max_useful_rh);
+                let cold_left = (n_cold_keys - vc) * cold_per_exp;
+                let uncovered = hot_left + cold_left;
+                let hot_back = vh.saturating_sub(if pin_first { pin_hot } else { 0 }) * hot_per_exp;
+                let cold_back = vc.saturating_sub(if pin_first { pin_cold } else { 0 }) * cold_per_exp;
+                let hot_target = if ram_bytes_budget <= uncovered {
+                    ram_bytes_budget as f64 * hot_left as f64 / uncovered.max(1) as f64
+                } else {
+                    hot_left as f64 + (ram_bytes_budget - uncovered) as f64 *
+                        hot_back as f64 / (hot_back + cold_back).max(1) as f64
+                };
+                let useful = n_hot_keys.saturating_sub(if pin_first { pin_hot } else { 0 }).max(min_rh);
+                ((hot_target as usize) / hot_per_exp).clamp(min_rh, useful)
+            } else {
+                let useful = (n_hot_keys.saturating_sub(vh) + max_hot_layer).clamp(min_rh, n_hot_keys);
+                (((ram_bytes_budget as f64 * 0.65) as usize) / hot_per_exp).clamp(min_rh, useful)
+            };
             let rem_r = ram_bytes_budget.saturating_sub(rh * hot_per_exp);
             let rc = (rem_r / cold_per_exp).clamp(min_rc, n_cold_keys);
             (vh, vc, rh, rc)
@@ -3416,9 +3430,29 @@ impl TieredExpertPool {
         // so all 100% of disjoint Tier-2 RAM slots fill cleanly with ZERO self-eviction!
         let mut ram_loaded = 0usize;
         if fill_ram {
-            self.ram_cache.clear_entries_keep_freq();
             let rem_hot = &hot_keys[take_hot..];
             let rem_cold = &cold_keys[take_cold..];
+            if self.vram_cache.hot.layer_lru.is_some() {
+                // Keep existing bounce copies only in space the exclusive tier cannot use.
+                // Permanent layer-zero weights never need a second copy.
+                for (selected, spare) in [
+                    (&hot_keys[..take_hot], self.ram_hot_slots.saturating_sub(rem_hot.len())),
+                    (&cold_keys[..take_cold], self.ram_cold_slots.saturating_sub(rem_cold.len())),
+                ] {
+                    let mut kept = 0;
+                    for &(_, key) in selected {
+                        if self.ram_cache.peek(key).is_none() { continue; }
+                        if kept < spare && !(pin_first && key < epl) {
+                            kept += 1;
+                        } else {
+                            self.ram_cache.evict_key(key);
+                        }
+                    }
+                    ram_loaded += kept;
+                }
+            } else {
+                self.ram_cache.clear_entries_keep_freq();
+            }
             let r_take_hot = rem_hot.len().min(self.ram_hot_slots);
             let r_take_cold = if fill_cold { rem_cold.len().min(self.ram_cold_slots) } else { 0 };
             let mut ram_plan: Vec<usize> = Vec::with_capacity(r_take_hot + r_take_cold);
