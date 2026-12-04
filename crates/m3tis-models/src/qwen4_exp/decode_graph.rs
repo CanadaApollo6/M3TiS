@@ -1,5 +1,5 @@
 use super::*;
-use m3tis_cuda::CudaGraphExec;
+use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
 
 struct Buffers {
     x: DeviceBuf,
@@ -7,6 +7,8 @@ struct Buffers {
     post: DeviceBuf,
     picks: DeviceBuf,
     weights: DeviceBuf,
+    shared: DeviceBuf,
+    gate: DeviceBuf,
 }
 
 impl Buffers {
@@ -17,10 +19,16 @@ impl Buffers {
         d.route(&self.mixed, &l.moe, &self.picks, &self.weights, 1)
     }
 
-    fn tail(&self, d: &Device, l: &Layer, pool: &MoeRuntime, i: usize) -> Result<()> {
-        let routed = d.routed(&self.mixed, pool, i, &self.picks, &self.weights, 1, 10)?;
+    fn shared(&self, d: &Device, l: &Layer) -> Result<()> {
         let (shared, gate) = d.shared(&self.mixed, &l.moe, 1)?;
-        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+        d.s.dtod_async(self.shared.ptr(), shared.ptr(), self.shared.len())?;
+        d.s.dtod_async(self.gate.ptr(), gate.ptr(), self.gate.len())?;
+        Ok(())
+    }
+
+    fn tail(&self, d: &Device, pool: &MoeRuntime, i: usize) -> Result<()> {
+        let routed = d.routed(&self.mixed, pool, i, &self.picks, &self.weights, 1, 10)?;
+        d.q.shared_residual_add(&d.s, routed.ptr(), self.shared.ptr(), self.gate.ptr(), 1, D)?;
         d.op.apply(&d.s, self.x.ptr(), self.post.ptr(), routed.ptr(), D, HD)?;
         Ok(())
     }
@@ -30,7 +38,10 @@ impl Buffers {
 // fixed temporaries and mutable slot tables. Reset clears state in place.
 pub(super) struct DecodeGraphs {
     prefix: Vec<Option<CudaGraphExec>>,
+    shared: Vec<CudaGraphExec>,
     tail: Vec<CudaGraphExec>,
+    host_ids: PinnedHostBuf,
+    route_ready: Event,
     buffers: Buffers,
     _scratch: Scratch,
 }
@@ -53,9 +64,14 @@ impl DecodeGraphs {
             post: d.ctx.alloc_device(4 * 4)?,
             picks: d.ctx.alloc_device(10 * 4)?,
             weights: d.ctx.alloc_device(10 * 4)?,
+            shared: d.ctx.alloc_device(D * 4)?,
+            gate: d.ctx.alloc_device(4)?,
         };
+        let host_ids = d.ctx.alloc_pinned(10 * 4)?;
+        let route_ready = d.ctx.event()?;
         let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx)?);
         let mut prefix = Vec::with_capacity(model.layers.len());
+        let mut shared = Vec::with_capacity(model.layers.len());
         let mut tail = Vec::with_capacity(model.layers.len());
         let result = (|| -> Result<()> {
             for (i, l) in model.layers.iter().enumerate() {
@@ -66,13 +82,14 @@ impl DecodeGraphs {
                 } else {
                     None
                 });
-                tail.push(record(&d.s, || buffers.tail(d, l, &model.moe, i))?);
+                shared.push(record(&d.s, || buffers.shared(d, l))?);
+                tail.push(record(&d.s, || buffers.tail(d, &model.moe, i))?);
             }
             Ok(())
         })();
         let scratch = std::mem::replace(&mut d.scratch, old);
         result?;
-        Ok(Self { prefix, tail, buffers, _scratch: scratch })
+        Ok(Self { prefix, shared, tail, buffers, host_ids, route_ready, _scratch: scratch })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Vec<f32>> {
@@ -92,8 +109,13 @@ impl DecodeGraphs {
             } else {
                 b.prefix(d, &model.layers[i], &mut state.mixers[i], state.position)?;
             }
-            let ids = d.read::<i32>(&b.picks)?;
-            d.demand(&mut model.moe, i, &ids)?;
+            // Only the router download gates host demand. The shared expert uses no
+            // routed weight slots and can run while the pool reads or promotes misses.
+            unsafe { d.s.dtoh_async(self.host_ids.as_mut_ptr(), b.picks.ptr(), b.picks.len())?; }
+            self.route_ready.record(&d.s)?;
+            self.shared[i].launch(&d.s)?;
+            self.route_ready.synchronize()?;
+            d.demand(&mut model.moe, i, self.host_ids.as_i32_mut())?;
             self.tail[i].launch(&d.s)?;
             model.moe.pool.mark_compute_done(&d.s)?;
         }
