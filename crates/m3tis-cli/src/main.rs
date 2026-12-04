@@ -341,6 +341,7 @@ struct DecodeTuning {
 fn parse_decode_tuning(
     args: &[String],
     default_preset: &str,
+    arch: ModelArch,
 ) -> Result<DecodeTuning, Box<dyn std::error::Error>> {
     let preset: String = parse_flag(args, "--preset", default_preset.to_string());
     let mut t = match preset.as_str() {
@@ -528,6 +529,10 @@ fn parse_decode_tuning(
     }
     t.max_drafts = parse_flag(args, "--max-drafts", t.max_drafts);
     t.draft_conf = parse_flag(args, "--draft-conf", t.draft_conf);
+    if arch == ModelArch::Qwen4Exp {
+        t.prewarm_vram = true;
+        t.prewarm_ram = true;
+    }
     if has_flag(args, "--prewarm") {
         t.prewarm_vram = true;
     }
@@ -1226,7 +1231,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let default_ram = if arch == ModelArch::Qwen4Exp { m3tis_models::qwen4_exp::default_ram_gib() } else { 10.0 };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let tuning = parse_decode_tuning(args, "")?;
+    let tuning = parse_decode_tuning(args, "", arch)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let policy_str: String = parse_flag(args, "--policy", "2q".to_string());
     let ram_policy = match policy_str.as_str() {
@@ -1982,7 +1987,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
     let default_preset = cat.map_or("", |c| c.default_preset);
-    let tuning = parse_decode_tuning(args, default_preset)?;
+    let tuning = parse_decode_tuning(args, default_preset, arch)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let default_thinking = if has_flag(args, "--no-thinking") {
         false

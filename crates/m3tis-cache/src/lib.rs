@@ -3289,15 +3289,16 @@ impl TieredExpertPool {
     ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
         let t0 = std::time::Instant::now();
         let total = self.catalog.total_experts();
-        let mut hot_keys: Vec<((u32, u32, u32), usize)> = Vec::new();
-        let mut cold_keys: Vec<((u32, u32, u32), usize)> = Vec::new();
+        let mut hot_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
+        let mut cold_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
         let has_split = self.vram_cold_slots > 0;
         let epl = self.catalog.experts_per_layer.max(1);
+        let pin_first = self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
         for k in 0..total {
             let e = &self.catalog.entries[k];
             let is_c = has_split && (0..3).all(|p| e.components[p].aligned_len < self.hot_strides[p]);
             // Tie-break equal zipf_rank by expert_idx-major so every layer receives an equal share of VRAM!
-            let sort_key = (e.zipf_rank, (k % epl) as u32, (k / epl) as u32);
+            let sort_key = (pin_first && k >= epl, e.zipf_rank, (k % epl) as u32, (k / epl) as u32);
             if is_c {
                 cold_keys.push((sort_key, k));
             } else {
@@ -3315,6 +3316,11 @@ impl TieredExpertPool {
         }
         for &(_, k) in &cold_keys[..take_cold] {
             plan.push(k);
+        }
+
+        if self.vram_cache.hot.layer_lru.is_some() {
+            // Selection uses training ranks. Physical read order can follow file offsets.
+            plan.sort_unstable_by_key(|&k| self.catalog.entries[k].components[0].offset);
         }
 
         // Step 1: Batch-load 16 experts at a time (48 SQEs/batch -> saturates NVMe 990 PRO!) into Tier-1 VRAM.

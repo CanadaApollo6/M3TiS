@@ -338,6 +338,7 @@ pub struct Qwen4ExpModel {
     head: Exl3Weight,
     dense_bytes: usize,
     prewarm_loaded: usize,
+    prewarm_ram_loaded: usize,
     prewarm_secs: f64,
 }
 impl Qwen4ExpModel {
@@ -465,9 +466,13 @@ impl Qwen4ExpModel {
         }
         let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &dev.s, 6)?;
         dev.s.synchronize()?;
-        let warm = Instant::now();
-        let prewarm_loaded = pool.prewarm_first_layer(&dev.s, &mut scales)?;
-        let prewarm_secs = if prewarm_loaded == 0 { 0. } else { warm.elapsed().as_secs_f64() };
+        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram && depth == cfg.num_layers {
+            pool.prewarm_vram(&dev.s, &mut scales, true, opts.prewarm_ram)?
+        } else {
+            let warm = Instant::now();
+            let count = pool.prewarm_first_layer(&dev.s, &mut scales)?;
+            (count, 0, if count == 0 { 0. } else { warm.elapsed().as_secs_f64() })
+        };
         Ok((Self {
             compact,
             cfg,
@@ -485,6 +490,7 @@ impl Qwen4ExpModel {
             head,
             dense_bytes,
             prewarm_loaded,
+            prewarm_ram_loaded,
             prewarm_secs,
         }, state))
     }
@@ -1181,7 +1187,7 @@ impl Qwen4ExpEngine {
             direct_io: pool.is_direct(),
             fixed_io: pool.is_registered_bufs(),
             prewarm_loaded: model.prewarm_loaded,
-            prewarm_ram_loaded: 0,
+            prewarm_ram_loaded: model.prewarm_ram_loaded,
             prewarm_secs: model.prewarm_secs,
         };
         let chunk = if opts.prefill_batch == 0 {
