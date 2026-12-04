@@ -1,0 +1,20 @@
+--- a/crates/m3tis-models/src/qwen4_exp.rs
++++ b/crates/m3tis-models/src/qwen4_exp.rs
+@@ -1040,0 +1041,2 @@
++        let traffic = std::env::var_os("M3TIS_QWEN4_TRAFFIC").is_some();
++        let initial = self.pool_stats();
+@@ -1069,0 +1072 @@
++        let after_prefill = self.pool_stats();
+@@ -1095,0 +1099,12 @@
++        if traffic {
++            for (phase, end, begin) in [
++                ("prefill", after_prefill, initial),
++                ("decode", self.pool_stats(), after_prefill),
++            ] {
++                let delta = crate::engine::pool_stats_delta(end, begin);
++                eprintln!("[qwen4 traffic {phase}] hits={} misses={} ram={} disk={} htod_bytes={} disk_bytes={}",
++                    delta.vram_hits, delta.vram_misses, delta.ram_hits, delta.disk_misses,
++                    delta.htod_bytes, delta.disk_bytes);
++            }
++        }
++

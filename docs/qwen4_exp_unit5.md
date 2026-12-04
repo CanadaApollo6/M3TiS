@@ -302,6 +302,21 @@ python tools/qwen4_exp_trace.py target/unit5/measured-long/profile-tier-p0.sqlit
 
 The CLI calls `forward-check qwen3.8-flash-next --max-ctx 8192 --preset exact --no-drafter --temp 0 --max-tokens 9 --tokens <frozen IDs>`. The server uses `serve` with the same model, context and preset. Its loopback client checks the tokenized HTTP prompt, completion token count, finish reason and completed-request counter. Tier-plan runs add `--vram-gib 14.1 --ram-gib 22`.
 
+The stock public timings use unmodified `aeb2022`. To reproduce its separate physical-traffic counters, build the original release in a source archive under `target`, save its binary, then add the same counter snapshots as the diagnostic run. Applying this patch to the archive leaves the active source tree available for the optimized release. The benchmark driver enables `M3TIS_QWEN4_TRAFFIC`. Its six prompts, pool flags and output limit stay the same for both builds.
+
+```sh
+src=target/unit5/stock-src
+build_dir="$PWD/target/unit5/stock-build"
+mkdir -p "$src"
+git archive aeb2022 | tar -x -C "$src"
+cargo build --release -p m3tis-cli --manifest-path "$src/Cargo.toml" --target-dir "$build_dir"
+cp "$build_dir/release/m3tis" target/unit5/stock-bin
+patch -p1 -d "$src" < tools/qwen4_exp_baseline_counters.patch
+cargo build --release -p m3tis-cli --manifest-path "$src/Cargo.toml" --target-dir "$build_dir"
+cp "$build_dir/release/m3tis" target/unit5/stock-counters-bin
+"$py" tools/qwen4_exp_bench.py target/unit5/stock-counters-bin stock-counters cli tier short p0 --runs 2 --limit 129
+```
+
 Run the correctness suites on the same card with the reference arrays and checkpoint installed. Serial test execution keeps the model instances within the card's capacity.
 
 ```sh
