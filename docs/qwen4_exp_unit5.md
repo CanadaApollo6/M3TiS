@@ -176,6 +176,10 @@ A CPU probe read the production n-gram table for each frozen transcript through 
 
 A second deterministic replay processed each transcript in order, reserved 190 LRU slots for each of layers 1 through 47, and scored all positions after a 512-token warmup. Across 13,235,200 route selections, fetching up to two absent experts used by the preceding occurrence of the same token proposed 415,623 H2D transfers. Only 94,961 of those predictions matched the actual next routes. Requiring the same two-token history gave 92,560 correct proposals out of 374,444. An online adjacent-layer co-occurrence predictor proposed one absent expert only above a fixed confidence threshold. It reached 52,995 correct proposals out of 146,995. That candidate would issue about 78,600 more physical transfers than demand-only LRU after counting prefetches, avoided demand and eviction effects. These are exact simulated counts over frozen routes. No predictor throughput is claimed.
 
+The PLE projection change reuses each FP16 weight across prompt rows. A separate CUDA-event probe on 64 rows measured the key projection at 3.784 ms before tiling and 1.323 ms after. The value projection took 0.940 ms and 0.111 ms. The probe compared the entire FP32 output bit for bit on each shape. The production model invokes both projections once per physical tile at the PLE layer.
+
+The n-gram reader now owns its I/O ring and row cache on a worker thread. It starts gathering at the beginning of a prompt or as soon as a decode token is known. The PLE layer consumes the ordered result and commits the history that produced it. The public first-run p0 timings for this change overlap the variation seen on this host. The benchmark establishes exact outputs and concurrent I/O submission. It does not establish a standalone p0 throughput gain.
+
 ## What the original state-carry gate covers
 
 At `aeb2022`, an independent release probe fed the first 64 p0 tokens through the complete model, then supplied token 65 and compared all 248,320 FP32 logits. The 9+55 and 32+32 splits matched one 64-row call bit for bit. The 7+57 and 63+1 splits changed every logit, with maximum absolute differences of 0.58063 and 0.23809. Those splits cross the original EXL3 dispatch boundary between the one-to-eight-row split-K kernel and the larger prefill kernel. Unit 4 separately requires eight singleton forwards to match one eight-row call from the same state, including after the first sparse position.
@@ -198,12 +202,14 @@ Each row includes the preceding revisions. Rates are public CLI tokens/s at the 
 | `ef3e399` Tile the FP32-accumulating projections | 347.9 [343.1–349.6] / 8.9% | 42.9 [42.7–43.0] / 30.5% | 71.7 [71.4–71.9] / 39.6% | 5 | 0.920 | Exact |
 | `261b76c` Download each layer’s routes together | 350.5 [338.4–353.2] / 9.0% | 40.9 [40.7–42.9] / 29.1% | 71.9 [71.8–72.0] / 39.7% | 5 | 0.920 | Exact |
 | `9b0097b` Compact sixteen-row expert work items | 388.0 [377.2–388.6] / 10.0% | 42.8 [41.6–42.8] / 30.5% | 71.6 [71.1–71.8] / 39.6% | 5 | 0.920 | Exact |
-| `b423f83` Read the next layer from NVMe | 480.9 [457.1–487.9] / 12.4% | 42.5 [41.6–42.6] / 30.3% | 71.8 [71.6–71.9] / 39.6% | 4 | 0.920 | Exact |
-| `b19b770` Stage the next layer into its own VRAM slots | 485.8 [485.0–487.5] / 13.2% | 42.1 [39.8–42.3] / 30.1% | 71.7 [71.2–72.1] / 39.6% | 4 | 0.972 | Exact |
-| `8de6686` Fill both expert tiers during load | 661.1 [642.7–661.5] / 11.3% | 42.0 [40.4–42.7] / 30.4% | 71.5 [70.5–71.7] / 39.5% | 3 | 0.613 | Exact |
-| `6f0dce6` Run the shared expert during router resolution | 657.5 [653.6–658.6] / 11.3% | 41.8 [40.3–43.2] / 29.5% | 71.8 [71.5–71.8] / 39.6% | 3 | 0.613 | Exact |
-| `b6d3ab7` Run the resident routes during miss transfers | 656.9 [654.5–659.3] / 11.3% | 42.7 [42.5–42.9] / 29.0% | 71.5 [71.2–71.6] / 39.5% | 2 | 0.613 | Exact |
-| `5af51bc` Coalesce singleton sparse value reads | 660.8 / 11.3% | 43.6 / 29.6% | 70.3 [70.0–70.5] / 38.8% | 1 | 0.613 | Exact |
+| `b423f83` Read the next layer from NVMe | 485.0 [457.1–487.9] / 12.5% | 42.5 [41.6–42.6] / 30.3% | 71.8 [71.6–71.9] / 39.6% | 5 | 0.920 | Exact |
+| `b19b770` Stage the next layer into its own VRAM slots | 485.4 [480.3–487.5] / 13.2% | 42.0 [39.8–42.3] / 30.0% | 71.7 [71.2–72.1] / 39.6% | 5 | 0.972 | Exact |
+| `8de6686` Fill both expert tiers during load | 661.1 [642.7–664.5] / 11.3% | 40.8 [40.4–42.7] / 29.6% | 71.5 [70.5–71.7] / 39.5% | 5 | 0.613 | Exact |
+| `6f0dce6` Run the shared expert during router resolution | 658.1 [653.6–661.0] / 11.3% | 41.9 [40.3–43.2] / 29.6% | 71.8 [71.5–71.8] / 39.6% | 4 | 0.613 | Exact |
+| `b6d3ab7` Run the resident routes during miss transfers | 659.3 [654.5–661.2] / 11.3% | 42.5 [41.8–42.9] / 28.9% | 71.5 [71.2–71.6] / 39.5% | 3 | 0.613 | Exact |
+| `5af51bc` Coalesce singleton sparse value reads | 660.8 [659.0–660.9] / 11.3% | 45.0 [43.6–47.0] / 30.6% | 70.3 [70.0–70.5] / 38.8% | 3 | 0.613 | Exact |
+| `3e92e9a` Tile the two FP16-input PLE projections | 682.2 / 11.7% | 46.3 / 31.5% | 71.5 [71.4–71.7] / 39.5% | 1 | 0.613 | Exact |
+| `277d900` Read n-gram rows while the first layer computes | 671.0 / 11.5% | 43.8 / 29.8% | 71.5 [71.4–71.8] / 39.5% | 1 | 0.613 | Exact |
 
 Prefill percentages divide the observed throughput by the H2D ceiling for the trellis bytes actually transferred during that request. One pack pass is 39,007,027,200 bytes. Reducing the number of passes raises that ceiling, so prefill throughput can increase while the percentage falls. Decode percentages use the device bytes above plus miss trellises and scales at 22.7 GB/s. For each transfer schedule, an eight-step trace supplies the fraction of DMA outside GPU kernels. Rows that change only compute reuse the most recent fraction as an estimate until the next trace. Before overlap, measured p0 transfers were completely exposed. Short repeated chats had zero physical expert misses.
 
