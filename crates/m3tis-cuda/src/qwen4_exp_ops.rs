@@ -17,7 +17,8 @@ pub struct Qwen4ExpOps {
     expand: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
-    linear_eight: CudaFunction,
+    linear_tile2: CudaFunction,
+    linear_tile8: CudaFunction,
     pair: CudaFunction,
     up_mix: CudaFunction,
     mix: CudaFunction,
@@ -41,7 +42,8 @@ impl Qwen4ExpOps {
             expand: m.function("q4_expand")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
-            linear_eight: m.function("q4_linear_eight")?,
+            linear_tile2: m.function("q4_linear_tile2")?,
+            linear_tile8: m.function("q4_linear_tile8")?,
             pair: m.function("q4_pair")?,
             up_mix: m.function("q4_up_mix")?,
             mix: m.function("q4_mix")?,
@@ -211,12 +213,15 @@ impl Qwen4ExpOps {
         if outputs == 0 || rows == 0 {
             return Ok(());
         }
-        let (kernel, groups) = if outputs >= 256 && rows.is_multiple_of(8) && !matches!(mode, Projection::Ple) {
-            (&self.linear_eight, rows / 8)
+        let tiled = rows.is_multiple_of(4) && outputs >= 256 && !matches!(mode, Projection::Ple);
+        let (kernel, columns, groups, threads) = if tiled && outputs == 320 {
+            (&self.linear_tile2, 8, rows / 4, 128)
+        } else if tiled && outputs.is_multiple_of(8) {
+            (&self.linear_tile8, 32, rows / 4, 128)
         } else {
-            (&self.linear, rows)
+            (&self.linear, 8, rows, 256)
         };
-        let grid = (outputs.div_ceil(8) as u32, groups as u32, 1);
+        let grid = (outputs.div_ceil(columns) as u32, groups as u32, 1);
         let mut inputs = inputs as i32;
         let mut outputs = outputs as i32;
         let mut mode = mode as i32;
@@ -228,7 +233,7 @@ impl Qwen4ExpOps {
             std::ptr::addr_of_mut!(outputs).cast(),
             std::ptr::addr_of_mut!(mode).cast(),
         ];
-        unsafe { kernel.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+        unsafe { kernel.launch(grid, (threads, 1, 1), 0, stream, &mut args) }
     }
     /// Evaluate two projections of one FP32 row in the same grid.
     #[allow(clippy::too_many_arguments)]

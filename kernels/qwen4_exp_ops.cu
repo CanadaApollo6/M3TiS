@@ -39,6 +39,39 @@ __device__ float block_sum(float x) {
 }
 } // namespace
 
+// A warp computes four rows and several consecutive output features. Each input
+// value serves multiple features and each weight serves four rows. A single dot
+// keeps the original lane-local FP32 FMA order and final warp reduction.
+template<int Outputs>
+__device__ __forceinline__ void q4_linear_tile(const float* x, const half* w, float* y,
+                                                int inputs, int outputs, int mode) {
+    const int o = (blockIdx.x * 4 + threadIdx.x / 32) * Outputs;
+    if (o >= outputs) return;
+    const int row = blockIdx.y * 4, lane = threadIdx.x % 32;
+    float sums[4][Outputs] = {};
+    for (int i = lane; i < inputs; i += 32) {
+        float weights[Outputs];
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j)
+            weights[j] = __half2float(w[(o + j) * inputs + i]);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float value = x[(row + r) * inputs + i];
+            #pragma unroll
+            for (int j = 0; j < Outputs; ++j)
+                sums[r][j] = fmaf(value, weights[j], sums[r][j]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j) {
+            float value = warp_sum(sums[r][j]);
+            if (!lane) y[(row + r) * outputs + o + j] = linear_output(value, mode);
+        }
+    }
+}
+
 extern "C" {
 __global__ void q4_expand(const float* x, float* streams, int dim, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -74,26 +107,11 @@ __global__ void q4_linear(const void* x, const half* w, float* y, int inputs, in
         y[row * outputs + o] = linear_output(v, mode);
 }
 
-// Reuse each half weight across eight prefill rows. The lane-local FP32 FMA order
-// and warp reduction match q4_linear for every individual row.
-__global__ void q4_linear_eight(const float* x, const half* w, float* y, int inputs, int outputs, int mode) {
-    int o = blockIdx.x * 8 + threadIdx.x / 32;
-    if (o >= outputs)
-        return;
-    int row = blockIdx.y * 8;
-    float sums[8] = {};
-    for (int i = threadIdx.x % 32; i < inputs; i += 32) {
-        float weight = __half2float(w[o * inputs + i]);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r)
-            sums[r] = fmaf(x[(row + r) * inputs + i], weight, sums[r]);
-    }
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        float v = warp_sum(sums[r]);
-        if ((threadIdx.x % 32) == 0)
-            y[(row + r) * outputs + o] = linear_output(v, mode);
-    }
+__global__ void q4_linear_tile2(const float* x, const half* w, float* y, int k, int n, int mode) {
+    q4_linear_tile<2>(x, w, y, k, n, mode);
+}
+__global__ void q4_linear_tile8(const float* x, const half* w, float* y, int k, int n, int mode) {
+    q4_linear_tile<8>(x, w, y, k, n, mode);
 }
 
 // Two projections of the same row, with independent output rows and epilogues.
