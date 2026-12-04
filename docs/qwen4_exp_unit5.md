@@ -66,6 +66,15 @@ A 150 tok/s short decode allows 6.67 ms. The useful device reads alone require a
 
 A streaming-read CUDA kernel on this card read a 512 MiB array 32 times per trial, accumulated every word and returned a checked checksum. Eight trials alternating with a checked device copy measured 888.1 GB/s (887.6–888.5) for reads and 841.6 GB/s (841.4–841.9) for copies counting both directions. Using the observed read rate gives about 172 short decode tokens/s before PCIe, launches and computation. The percentage columns use the requested nominal 936 GB/s throughout.
 
+The calibration tool runs both bandwidth tests independently of the engine. Its checked rerun measured 888.0 GB/s of device reads across eight trials (887.3–888.3), 24.06 GB/s of H2D in isolation and 22.65 GB/s per direction under simultaneous H2D and D2H across six trials. The roof calculations use the measured expert DMA rate on the model workload.
+
+```sh
+mkdir -p target/unit5
+nvcc -std=c++17 -O3 -arch=sm_86 tools/qwen4_exp_bandwidth.cu -o target/unit5/bandwidth
+target/unit5/bandwidth device
+target/unit5/bandwidth pcie
+```
+
 ## Older KV capacity
 
 Using the allocation formula in `TieredKvConfig::estimate_layer_vram_bytes`, 12 layers, two KV heads, head dimension 256, 64 sink tokens, a 2,048-token hot window, a 128-token flush and a 64-row operator tile gives these estimates. The hot ring, sink copy, cold archive and quantization scales are included. QSA index planes and GDN state are separate. Realizing the savings would require FP16-compatible packing and sparse attention over the older tier.
@@ -83,6 +92,8 @@ Flash-Next reuses the GLM-5.3 loader’s `read_mem_available_gib`, the expert po
 The loader starts with the dense weights, CUDA modules, operator scratch and requested context state. Automatic VRAM sizing measures what is free at that point and budgets for the residual tiles, scale mirrors, slot pointers, transient buffers and 1.5 GiB of desktop headroom. The public commands size the host pool from Linux MemAvailable with a 10 GiB reserve. At `7c61284`, the upper bound increased from 24 to 38 GiB to cover the entire 36.33 GiB pack and the read-ahead ring when enough RAM is available. Explicit pool sizes still take precedence.
 
 Prefill visits all 64-row tiles of a batch at each layer before moving to the next layer. The hidden streams stay on the card. Each recurrent state, KV cache and PLE history sees the original token order and kernel shapes. The first layer-major revision used 2,048-token CLI batches and 4,096-token catalog server batches. Both defaults later increased to 8,192 so each 6,144-token case fits in one pass. Within each physical trellis-width slab, a decoding layer replaces its least recently used expert once it reaches its share. A prefill layer can borrow extra slots. When another layer needs them, it takes the oldest eligible expert from the layer furthest over its share. Active leases and in-flight reads are excluded. The loader pins all 512 experts of layer 0 when there is also room for a complete demand from another layer.
+
+At a fixed 14.1 GiB VRAM and 32 GiB host budget, `7c61284` kept RAM copies of evictable device experts during prewarm. On a fresh p0 request, eight decode forwards still selected 184 nonresident experts. NVMe supplied 18 of them, down from 77, and the disk bytes fell from 126.57 MB to 28.57 MB. Across the two subsequent requests, decode needed a total of two disk loads versus nine previously. Prefill disk bytes in those repeats fell from 12.32 GB to 7.19 GB, although the second repeat issued more individual demands. These are per-phase counters from one fresh process on each revision.
 
 With the explicit 14.1 GiB expert budget, the new pool holds 9,468 experts, including layer 0. The physical split is 1,845 Q3 slots and 7,623 Q2.5 slots. After reserving layer 0 this gives 190 slots per remaining layer, with the small remainder shared. Warming layer 0 took 0.21 s in the first cold p0 CLI run, before the request timer started.
 
@@ -212,6 +223,10 @@ Reproduce the breakdown on a trace ending after eight decode forwards from p0 wi
 
 The final p0 forward in the full-duplex development trace had 5,226,625,536 useful device bytes. It uploaded 63,744,000 bytes of trellises and scale-size copies. Of that DMA time, 89.8% fell outside useful kernels. The resulting ceiling for this individual step was 123.4 tok/s. It consists of 5.584 ms at 936 GB/s and 2.522 ms of exposed H2D at 22.7 GB/s. Individual steps miss on different experts. The repeated headline uses traffic divided by all executed decode steps.
 
+## What one expert-pack pass costs
+
+On a first p0 request, the full-duplex development build uploaded 23,897,395,200 trellis bytes during prefill. Its fixed pool had already loaded 1,845 Q3 experts at 1,843,200 bytes each and 7,623 Q2.5 experts at 1,536,000 bytes each. Those 15,109,632,000 untimed load bytes plus the timed prefill bytes equal the complete 39,007,027,200-byte pack. The timer therefore covers 0.613 pack passes while startup covers another 0.387. A full pass takes 1.718 s at 22.7 GB/s and the timed fraction needs 1.053 s of H2D capacity. Separate D2H preservation, scales and kernels also use the card during the request.
+
 ## Expert writeback traffic
 
 In a development build with a 14.1 GiB VRAM pool and 22 GiB host pool, a complete p0 prefill uploaded 23,897,395,200 bytes of trellises. Preserving the evicted experts in RAM returned the same number of bytes. On the next eight decode forwards the engine selected the same 184 nonresident experts. One required NVMe, compared with 78 before writeback. With automatic pools the first p0 request fetched all of its decode misses from host RAM.
@@ -229,6 +244,8 @@ In the p0 timeline the compute stream and DMA streams shared the card. The 23.90
 ## Operator experiments
 
 The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
+
+One lossless encoding tested the short-context bandwidth premise directly. For the MLP hyper-connection down matrices of layers 0, 12, 24 and 36, a block used twelve bits per weight if all 256 FP16 words could be reconstructed from their sign, upper mantissa and a shared exponent range. Other blocks retained every original bit. The packed payload and its index saved 18.3% across the four matrices. All four vectors of 320 output activations matched the uncompressed kernel bit for bit on each of six alternating CUDA-graph trials. Median time per matrix rose from 11.05 µs to 20.16 µs for the fastest packed configuration. The released engine keeps the original weights.
 
 A CPU probe read the production n-gram table for each frozen transcript through the normal store. The whole-prompt cold p0 gather took 264 ms and the immediate repeat took 16 ms. These are operator times inside a separate process. Whole-prompt row gathering removes repeated small I/O submissions, but the remaining cold storage work comes principally from expert weights. A separate probe of cross-layer lookahead trained on each prompt's prefix and tested only its held-out suffix. About 5% of its eight proposed nonresident experts per layer were needed by the next router. Promoting all eight would consume PCIe capacity for predominantly unused weights.
 
