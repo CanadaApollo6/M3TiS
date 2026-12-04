@@ -29,7 +29,10 @@ const PREFIX: &str = "model.language_model.";
 const PLE: &str = "model.language_model.layers.1.ple";
 const D: usize = 2560;
 const HD: usize = 4 * D;
+// Arithmetic kernels retain the unit-4 tile shape. A prefill batch keeps several tiles'
+// residual streams resident while visiting each layer once.
 const CHUNK: usize = 64;
+pub const PREFILL_BATCH: usize = 4096;
 const DENSE_LIMIT: usize = 2051;
 pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
@@ -850,12 +853,13 @@ impl Qwen4ExpModel {
         x: &DeviceBuf,
         st: &mut Qwen4ExpState,
         i: usize,
+        pos: usize,
         r: usize,
     ) -> Result<Vec<i32>> {
         let d = &self.dev;
         let l = &self.layers[i];
         let (y, post) = d.mix(x, &l.attn_site, r)?;
-        let o = d.mixer(&y, &l.mixer, &mut st.mixers[i], r, st.position)?;
+        let o = d.mixer(&y, &l.mixer, &mut st.mixers[i], r, pos)?;
         d.op.apply(&d.s, x.ptr(), post.unwrap().ptr(), o.ptr(), D, r * HD)?;
         let (y, post) = d.mix(x, &l.mlp_site, r)?;
         let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
@@ -883,11 +887,37 @@ impl Qwen4ExpModel {
             if i == 1 {
                 self.apply_ple(&x, tokens, st)?;
             }
-            let routes = self.block(&x, st, i, r)?;
+            let routes = self.block(&x, st, i, st.position, r)?;
             observe(i, &routes);
         }
         st.position += r;
         Ok(x)
+    }
+    /// Visit all tiles in token order within each layer. Each recurrent, KV and PLE state sees
+    /// exactly the same rows as in successive calls to forward(). Only residuals span tiles.
+    fn prefill_batch(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
+        if tokens.len() <= CHUNK {
+            return self.forward(st, tokens);
+        }
+        if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
+            return Err("Flash-Next prefill batch exceeds capacity".into());
+        }
+        let mut streams = Vec::with_capacity(tokens.len().div_ceil(CHUNK));
+        for tile in tokens.chunks(CHUNK) {
+            streams.push(self.expand(&self.embedding(tile)?, tile.len())?);
+        }
+        for i in 0..self.layers.len() {
+            let mut pos = st.position;
+            for (x, tile) in streams.iter().zip(tokens.chunks(CHUNK)) {
+                if i == 1 {
+                    self.apply_ple(x, tile, st)?;
+                }
+                self.block(x, st, i, pos, tile.len())?;
+                pos += tile.len();
+            }
+        }
+        st.position += tokens.len();
+        Ok(streams.pop().expect("nonempty prefill batch"))
     }
     fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
         let d = &self.dev;
@@ -971,7 +1001,9 @@ impl Qwen4ExpEngine {
         let chunk = if opts.prefill_batch == 0 {
             CHUNK
         } else {
-            opts.prefill_batch.min(CHUNK)
+            let rows = opts.prefill_batch.min(PREFILL_BATCH);
+            // Preserve the original tile boundaries for non-multiple batch limits.
+            if rows < CHUNK { rows } else { rows / CHUNK * CHUNK }
         };
         Ok(Self {
             model,
@@ -1061,9 +1093,10 @@ impl InferenceEngine for Qwen4ExpEngine {
         self.reset()?;
         let mut logits = Vec::new();
         for tokens in prompt.chunks(self.chunk) {
-            let x = self.model.forward(&mut self.state, tokens)?;
+            let x = self.model.prefill_batch(&mut self.state, tokens)?;
             if self.state.position == prompt.len() {
-                logits = self.model.last_logits(&x, tokens.len())?;
+                let last_rows = (tokens.len() - 1) % CHUNK + 1;
+                logits = self.model.last_logits(&x, last_rows)?;
             }
         }
         result.prefill_secs = start.elapsed().as_secs_f64();

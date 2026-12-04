@@ -384,6 +384,20 @@ fn unit4_state_carry_exact() -> Result<()> {
         None,
         "sparse one-token steps"
     );
+    // Reorder the first 2,064 rows by layer. The last 16 rows cross the sparse threshold.
+    let mut batched = model.new_state(2072)?;
+    let last = model.prefill_batch(&mut batched, &tokens[..2064])?;
+    let mixed = model.dev.mix(&last, &model.final_site, 16)?.0;
+    for row in 0..16 {
+        let logits = model.logits_row(&mixed, row)?;
+        assert_eq!(
+            first_bit_difference(&logits, &full[(32 + row) * VOCAB..][..VOCAB]),
+            None,
+            "layer-major prefill row {}", 2048 + row
+        );
+    }
+    let continued = super::chunk_logits(&mut model, &mut batched, &tokens[2064..2072])?;
+    assert_eq!(first_bit_difference(&continued, &tail), None, "layer-major state carry");
     println!("bit-exact logits for 48 rows split at 2051 and 8 sparse decode steps");
     Ok(())
 }

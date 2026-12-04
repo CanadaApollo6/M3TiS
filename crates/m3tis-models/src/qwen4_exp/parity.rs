@@ -145,7 +145,7 @@ fn smoke2_trunk() -> super::Result<()> {
                     }
                     _ => {
                         let layer = if module == 2 { 0 } else { module - 3 };
-                        let picked = model.block(&input, &mut st, layer, r)?;
+                        let picked = model.block(&input, &mut st, layer, 0, r)?;
                         let reference = &ref_routes[layer * r * 10..(layer + 1) * r * 10];
                         let overlap = route_overlap(&picked, reference);
                         assert!(
@@ -386,7 +386,7 @@ fn smoke2_all_modules() -> super::Result<()> {
                     52 => head_rows(&model, &x, r)?,
                     _ => {
                         let layer = if module == 2 { 0 } else { module - 3 };
-                        let picked = model.block(&x, &mut st, layer, r)?;
+                        let picked = model.block(&x, &mut st, layer, 0, r)?;
                         overlap = Some(route_overlap(
                             &picked,
                             &routes[layer * r * 10..(layer + 1) * r * 10],
@@ -491,7 +491,7 @@ fn unit3_chained_prefill() -> super::Result<()> {
             let tokens = p.tokens();
             let r = tokens.len();
             let (actual, per_layer) =
-                prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+                prefill_logits(&mut engine.model, &tokens, engine.chunk.min(CHUNK), &p.routes(r))?;
             let overlap: usize = per_layer.iter().sum();
             println!("chained routes {suite}/p{i} per_layer={per_layer:?}");
             let expected = p.logits_tail(r);
@@ -578,12 +578,12 @@ fn unit3_decode_tail() -> super::Result<()> {
             let tokens = p.tokens();
             let r = tokens.len();
             let (prefill, _) =
-                prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+                prefill_logits(&mut engine.model, &tokens, engine.chunk.min(CHUNK), &p.routes(r))?;
             let expected = p.logits_tail(r);
             let ids = p.argmax(r);
             engine.reset()?;
             let end = r - 8;
-            for part in tokens[..end].chunks(engine.chunk) {
+            for part in tokens[..end].chunks(engine.chunk.min(CHUNK)) {
                 engine.model.forward(&mut engine.state, part)?;
             }
             for pos in end..r {
