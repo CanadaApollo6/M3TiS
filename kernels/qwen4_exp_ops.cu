@@ -12,6 +12,21 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
+// Lane i owns dot product i at the end. At each stage send the half our
+// partner keeps and add in the same lower-lane-first order as warp_sum.
+template<int Span>
+__device__ __forceinline__ void q4_reduce_outputs(float (&sums)[32], unsigned lane) {
+    constexpr int half_span = Span / 2;
+    const bool upper = (lane & half_span) != 0;
+    #pragma unroll
+    for (int i = 0; i < half_span; ++i) {
+        float lo = sums[i], hi = sums[i + half_span];
+        float other = __shfl_xor_sync(0xffffffff, upper ? lo : hi, half_span);
+        sums[i] = upper ? other + hi : lo + other;
+    }
+    if constexpr (half_span > 1) q4_reduce_outputs<half_span>(sums, lane);
+}
+
 __device__ float linear_output(float v, int mode) {
     if (mode == 1) {
         v *= .25f;
@@ -557,7 +572,7 @@ extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const
     int row = (id % gridDim.y) * Rows;
     int col = (id / gridDim.y) * Outputs;
     int head = threadIdx.x / 32, lane = threadIdx.x % 32;
-    float sums[Rows][Outputs] = {};
+    float sums[Rows * Outputs] = {};
     #pragma unroll 2
     for (int i = lane; i < 320; i += 32) {
         float weights[Outputs];
@@ -568,18 +583,13 @@ extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const
         for (int r = 0; r < Rows; ++r) {
             float value = low[(row + r) * 320 + i];
             #pragma unroll
-            for (int j = 0; j < Outputs; ++j) sums[r][j] = fmaf(value, weights[j], sums[r][j]);
+            for (int j = 0; j < Outputs; ++j) sums[r * Outputs + j] = fmaf(value, weights[j], sums[r * Outputs + j]);
         }
     }
     __shared__ float gates[4][Rows * Outputs];
-    #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        #pragma unroll
-        for (int j = 0; j < Outputs; ++j) {
-            float sum = warp_sum(sums[r][j]);
-            if (!lane) gates[head][r*Outputs+j] = sigmoid(sum);
-        }
-    }
+    static_assert(Rows * Outputs == 32);
+    q4_reduce_outputs<32>(sums, lane);
+    gates[head][lane] = sigmoid(sums[0]);
     __syncthreads();
     for (int i = threadIdx.x; i < Rows * Outputs; i += blockDim.x) {
         int r = row + i / Outputs, d = col + i % Outputs;
