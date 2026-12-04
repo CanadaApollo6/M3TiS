@@ -18,6 +18,8 @@ pub struct Qwen4ExpOps {
     norm: CudaFunction,
     linear: CudaFunction,
     linear_eight: CudaFunction,
+    pair: CudaFunction,
+    up_mix: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -40,6 +42,8 @@ impl Qwen4ExpOps {
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
             linear_eight: m.function("q4_linear_eight")?,
+            pair: m.function("q4_pair")?,
+            up_mix: m.function("q4_up_mix")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -226,6 +230,31 @@ impl Qwen4ExpOps {
         ];
         unsafe { kernel.launch(grid, (256, 1, 1), 0, stream, &mut args) }
     }
+    /// Evaluate two projections of one FP32 row in the same grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_inject(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr,
+                       mut extra: CuDevicePtr, mut y: CuDevicePtr, mut side: CuDevicePtr,
+                       inputs: usize, outputs: usize) -> Result<()> {
+        let extra_outputs = 4;
+        let grid = ((outputs + extra_outputs).div_ceil(8) as u32, 1, 1);
+        let (mut k, mut n, mut extra_n) = (inputs as i32, outputs as i32, extra_outputs as i32);
+        let (mut primary, mut secondary) = (Projection::HcDown as i32, Projection::HcInject as i32);
+        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut extra).cast(),
+            (&raw mut y).cast(), (&raw mut side).cast(), (&raw mut k).cast(), (&raw mut n).cast(),
+            (&raw mut extra_n).cast(), (&raw mut primary).cast(), (&raw mut secondary).cast()];
+        unsafe { self.pair.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Apply the 320-wide hyper-connection up projection and mix its four streams.
+    pub fn up_mix(&self, stream: &Stream, mut low: CuDevicePtr, mut up: CuDevicePtr,
+                  mut norm: CuDevicePtr, mut mixed: CuDevicePtr, dim: usize) -> Result<()> {
+        let grid = (dim.div_ceil(2) as u32, 1, 1);
+        let mut d = dim as i32;
+        let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
+                        (&raw mut mixed).cast(), (&raw mut d).cast()];
+        unsafe { self.up_mix.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mix(
         &self,

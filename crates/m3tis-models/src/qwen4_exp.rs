@@ -603,6 +603,21 @@ impl Device {
     }
     fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
         let nf = self.norm(x, &h.norm, r)?;
+        if r == 1 {
+            let low = self.temp(320 * 4)?;
+            let post = if let Some(inject) = &h.inject {
+                let post = self.temp(4 * 4)?;
+                self.op.hc_down_inject(&self.s, nf.ptr(), h.down.ptr(), inject.ptr(), low.ptr(), post.ptr(),
+                                    HD, 320)?;
+                Some(post)
+            } else {
+                self.op.linear(&self.s, nf.ptr(), h.down.ptr(), low.ptr(), HD, 320, 1, Projection::HcDown)?;
+                None
+            };
+            let mixed = self.temp(D * 4)?;
+            self.op.up_mix(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D)?;
+            return Ok((mixed, post));
+        }
         let low = self.project(&nf, &h.down, HD, 320, r, Projection::HcDown)?;
         let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
         let mixed = self.temp(r * D * 4)?;

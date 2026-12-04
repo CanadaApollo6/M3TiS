@@ -96,6 +96,47 @@ __global__ void q4_linear_eight(const float* x, const half* w, float* y, int inp
     }
 }
 
+// Two projections of the same row, with independent output rows and epilogues.
+__global__ void q4_pair(const float* x, const half* w, const half* extra,
+                        float* y, float* side, int inputs, int outputs,
+                        int extra_outputs, int mode, int extra_mode) {
+    int o = blockIdx.x * 8 + threadIdx.x / 32;
+    if (o >= outputs + extra_outputs) return;
+    bool second = o >= outputs;
+    if (second) o -= outputs;
+    const half* matrix = second ? extra : w;
+    float sum = 0.f;
+    for (int k = threadIdx.x % 32; k < inputs; k += 32)
+        sum = fmaf(x[k], __half2float(matrix[o * inputs + k]), sum);
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0)
+        (second ? side : y)[o] = linear_output(sum, second ? extra_mode : mode);
+}
+
+__global__ void q4_up_mix(const float* low, const half* up, const float* norm, float* mixed, int dim) {
+    const int warp = threadIdx.x / 32;
+    const int d = blockIdx.x * 2 + warp / 4;
+    const int head = warp % 4;
+    __shared__ float gates[2][4];
+    float sum = 0.f;
+    if (d < dim) {
+        const half* row = up + (head * dim + d) * 320;
+        for (int i = threadIdx.x % 32; i < 320; i += 32)
+            sum = fmaf(low[i], __half2float(row[i]), sum);
+        sum = warp_sum(sum);
+        if (threadIdx.x % 32 == 0) gates[warp / 4][head] = sigmoid(sum);
+    }
+    __syncthreads();
+    if (threadIdx.x < 2 && blockIdx.x * 2 + threadIdx.x < dim) {
+        int out = blockIdx.x * 2 + threadIdx.x;
+        float value = 0.f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+            value += norm[h * dim + out] * gates[threadIdx.x][h];
+        mixed[out] = __half2float(__float2half_rn(value * .25f));
+    }
+}
+
 __global__ void q4_mix(const float* norm, const float* logits, float* mixed, int dim, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
