@@ -136,11 +136,34 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     }
-    let target = match picker::pick()? {
-        Some(Choice::Model(id)) | Some(Choice::Path(id)) => id,
+    let drafter = !flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "--drafter" | "--no-drafter"));
+    let lora = !flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "--lora" | "--no-lora"));
+    let (target, label) = match picker::pick(drafter, lora)? {
+        Some(Choice::Model(entry)) => {
+            let Some(dir) = registry::prepare_launch(
+                entry,
+                drafter,
+                lora,
+                flags.iter().any(|f| f == "--plain"),
+                true,
+            )?
+            else {
+                return Ok(());
+            };
+            // Serve the prepared path so --auto-pull cannot retry a declined companion.
+            (dir.into_os_string(), entry.id.to_owned())
+        }
+        Some(Choice::Path(path)) => {
+            let label =
+                registry::lookup_catalog(&path).map_or_else(|| path.clone(), |e| e.id.to_owned());
+            (path.into(), label)
+        }
         None => return Ok(()),
     };
-    let label = registry::lookup_catalog(&target).map_or(target.clone(), |e| e.id.to_owned());
 
     // Reuse an engine already serving this model on the default port; otherwise start one.
     let wanted_port = flag_value(flags, "--port").and_then(|p| p.parse().ok());
@@ -169,10 +192,10 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(&log_dir)?;
         let log = log_dir.join(format!("{}.log", label.replace('/', "_")));
         let out = File::create(&log)?;
-        let mut args = vec!["serve".to_owned(), target.clone()];
-        args.extend(flags.iter().cloned());
+        let mut args = vec!["serve".into(), target];
+        args.extend(flags.iter().map(std::ffi::OsString::from));
         if wanted_port.is_none() {
-            args.extend(["--port".to_owned(), port.to_string()]);
+            args.extend(["--port".into(), port.to_string().into()]);
         }
         let child = Command::new(std::env::current_exe()?)
             .args(&args)

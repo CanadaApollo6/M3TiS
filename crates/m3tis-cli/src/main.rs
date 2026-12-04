@@ -73,6 +73,8 @@ fn main() {
             registry::print_models_catalog();
             Ok(())
         }
+        "ls" => registry::print_model_sizes(),
+        "rm" => cmd_rm(&args[2..]),
         "pull" => cmd_pull(&args[2..]),
         "run" => cmd_serve(&args[2..], true),
         "serve" => cmd_serve(&args[2..], false),
@@ -100,10 +102,15 @@ fn print_usage() {
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
-    eprintln!("  metis | m3tis              (in a terminal: pick a local model, start it, and chat in Pi with live stats)");
+    eprintln!(
+        "  metis | m3tis              (in a terminal: pick a catalog model, start it, and chat in Pi with live stats)"
+    );
     eprintln!("  m3tis pick [serve flags]   (the same, with serve flags such as --preset warp or --port 8090)");
-    eprintln!("  m3tis models");
-    eprintln!("  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force]");
+    eprintln!("  m3tis models | ls");
+    eprintln!("  m3tis rm <model> [--companions] [--yes]");
+    eprintln!(
+        "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
+    );
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [...]");
     eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
@@ -1857,15 +1864,49 @@ fn parse_optional_revision(args: &[String]) -> Result<Option<&str>, Box<dyn std:
     Ok(Some(val))
 }
 
+fn cmd_rm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut target = None;
+    for arg in args {
+        match arg.as_str() {
+            "--companions" | "--yes" => {}
+            model if !model.starts_with('-') && target.is_none() => target = Some(model),
+            _ => return Err(format!("unexpected rm argument: {arg}").into()),
+        }
+    }
+    let model = target.ok_or("usage: m3tis rm <model> [--companions] [--yes]")?;
+    registry::remove_model(
+        model,
+        has_flag(args, "--companions"),
+        has_flag(args, "--yes"),
+    )
+}
+
 fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let target = args
-        .first()
-        .ok_or("usage: m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force]")?;
     let revision = parse_optional_revision(args)?;
+    let mut target = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--revision" => {
+                iter.next();
+            }
+            "--plain" | "--no-drafter" | "--no-lora" | "--force" => {}
+            model if !model.starts_with('-') && target.is_none() => target = Some(model),
+            _ => return Err(format!("unexpected pull argument: {arg}").into()),
+        }
+    }
+    let target = target.ok_or("usage: m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]")?;
     let include_drafter = !has_flag(args, "--no-drafter");
     let include_lora = !has_flag(args, "--no-lora");
     let force = has_flag(args, "--force");
-    let res = registry::pull_target(target, revision, include_drafter, include_lora, force)?;
+    let res = registry::pull_target(
+        target,
+        revision,
+        include_drafter,
+        include_lora,
+        force,
+        has_flag(args, "--plain"),
+    )?;
     println!("[m3tis pull] ready: {}", res.model_dir.display());
     if let Some(dr) = res.drafter_dir {
         println!("[m3tis pull] drafter: {}", dr.display());

@@ -53,6 +53,8 @@ Measured with `Ornith-1.5-35B-A3B` (3.0 bpw EXL3 `mul1`, 11.25 GiB `experts.m3ti
 
 ### Qwen3.8-27B (`qwen3_5`)
 
+`metis pull qwen3.8-27b` installs `CanadaApollo6/Qwen3.8-27B-M3TiS-v2`. An existing `Qwen3.8-27B-exl3@4.00bpw` directory keeps the Qwen launch defaults when served by path.
+
 Measured with `turboderp/Qwen3.8-27B-exl3@4.00bpw` loaded directly from safetensors (zero `.m3tis` pack), chunked GPU EXL3 dequant, 256/256 load-time GPU-fused `harness-hub/Qwen3.8-27B-pi-adapted` thinking LoRA modules, affine Q4 (`13.46 GiB`) or Q3 (`10.63 GiB`) packing, double-buffered `cp.async` Q4 Tensor Core `m8` decode, full 64-layer CUDA Driver Graphs, `incoai/Qwen3.8-27B-DFlash2` (`1.00 GiB` Q4 or `0.79 GiB` Q3), and on-demand streaming `Qwen3_5VisionModel` on a desktop RTX 3090 (about 18.7 GiB free VRAM at startup).
 
 | Workload | Configuration | Throughput | Verification |
@@ -69,6 +71,8 @@ Measured with `turboderp/Qwen3.8-27B-exl3@4.00bpw` loaded directly from safetens
 | 128K context Q3 (`--max-ctx 131072`) | `--dense-q3 --drafter-q3 --kv-tier q4` | **42.00 to 44.62 tok/s** decode (3.22 tok/round), **14.37 GiB** total VRAM (3.76 GiB spare) | Fits full 128K context plus 27B dense model and DFlash2 on one 24 GiB GPU |
 
 ### Inkling-2-Mini (`inkling2_loop`)
+
+`metis pull inkling` installs `CanadaApollo6/Inkling-2-Mini-M3TiS-v2`. Use the local directory path to serve an existing upstream checkpoint.
 
 Measured with `thinkingmachines/Inkling-2-Mini` (24 physical layers unrolled to 48 logical visits, 20 NVFP4 layers plus 4 lossless MXFP8 coda layers totaling 14.94 GiB in VRAM, Q4 dense projections with `K % 256` `cp.async` TC `m8`, 8-lane `uint4` SMEM-LUT NVFP4 and MXFP8 MoE kernels, full 48-visit and SConv CUDA Driver Graphs, default `incoai/Inkling-2-Mini-DFlash2` drafter with native `mtp.safetensors` DSpark fallback, 96/96 load-time GPU-fused `harness-hub/Inkling-2-Mini-pi-adapted` thinking LoRA modules, and native on-demand `Inkling2VisionModel`). When less than 17.5 GiB VRAM is free, M3TiS compacts the 4 MXFP8 coda layers to NVFP4 on GPU (saving 1.82 GiB VRAM, cosine similarity 0.9961) to keep all 24 expert layers VRAM-resident.
 
@@ -203,7 +207,11 @@ Link the binary as `metis` once:
 ln -sf "$PWD/target/release/m3tis" ~/.local/bin/metis
 ```
 
-Run `metis` (or bare `m3tis`) in a terminal. It lists the downloaded catalog models with their size on disk and `[draft]`, `[pi-lora]`, and `[vision]` badges. When you pick one, `metis` does the following:
+Run `metis` (or bare `m3tis`) in a terminal. The picker shows each catalog model’s size, download status, and available space. Select a row to see its checkpoint, drafter, and LoRA adapter. The checkpoint must fit. You can skip a missing drafter or LoRA and launch the checkpoint. After Ctrl-C, rerun the pull. Completed files are reused and interrupted files restart from the beginning. Status checks file sizes and timestamps. If a runtime file changes, `metis pull <repo> --force --no-drafter --no-lora` checks its Hub digest and downloads a replacement if needed. An unchanged file with new metadata gets fresh local stamps. Force applies only to the named repository.
+
+Use `metis ls` to list models and total disk usage. Use `metis rm <model>` to see how much space you can free and confirm removal. Add `--companions` to include the drafter and LoRA adapter. Metis refuses to remove companions shared with another catalog entry. To remove legacy weights, pass the directory path printed by `metis ls`. Scripts must pass `--yes` to confirm removal. A download can follow a model symlink within its models root. Removal refuses model symlinks and prints their targets. Run `metis pull <model>` to download them again. Add `--plain` for line-by-line progress.
+
+After the weights are ready, `metis` starts your session.
 
 1. Starts `m3tis serve` in the background on port 8080, or on a free port if 8080 is taken. The engine log goes to `~/.cache/m3tis/logs/<model>.log`. If an engine already serves that model on the port, `metis` reuses it.
 2. Updates the `m3tis` provider in `~/.pi/agent/models.json`.

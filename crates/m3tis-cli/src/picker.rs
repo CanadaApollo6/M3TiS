@@ -1,6 +1,6 @@
 //! Interactive model picker for bare `m3tis` and `m3tis pick` on a Linux terminal.
 
-use crate::registry::{self, CatalogEntry};
+use crate::registry;
 use std::ffi::{c_int, c_ulong, c_void};
 use std::io::Write;
 
@@ -48,8 +48,7 @@ const VTIME: usize = 5;
 const VMIN: usize = 6;
 
 pub enum Choice {
-    /// A catalog ID, such as `qwen3.8-27b`.
-    Model(String),
+    Model(&'static registry::CatalogEntry),
     /// A checkpoint directory typed by the user.
     Path(String),
 }
@@ -58,50 +57,6 @@ pub enum Choice {
 pub fn interactive() -> bool {
     let dumb = std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb");
     !dumb && unsafe { isatty(0) == 1 && isatty(1) == 1 }
-}
-
-/// A downloaded catalog model, as the picker shows it.
-pub struct LocalModel {
-    pub entry: &'static CatalogEntry,
-    pub bytes: u64,
-    pub drafter: bool,
-    pub lora: bool,
-}
-
-fn dir_bytes(dir: &std::path::Path, depth: u32) -> u64 {
-    let Ok(items) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    items
-        .flatten()
-        .map(|item| match item.metadata() {
-            Ok(m) if m.is_dir() && depth > 0 => dir_bytes(&item.path(), depth - 1),
-            Ok(m) if m.is_file() => m.len(),
-            _ => 0,
-        })
-        .sum()
-}
-
-/// Catalog entries whose checkpoint is on disk.
-pub fn local_models() -> Vec<LocalModel> {
-    registry::CATALOG
-        .iter()
-        .filter_map(|e| {
-            let dir = registry::find_local_repo_dir_rev(e.hf_repo, e.hf_revision)?;
-            Some(LocalModel {
-                bytes: dir_bytes(&dir, 2),
-                drafter: e
-                    .drafter_hf_repo
-                    .and_then(registry::find_local_repo_dir)
-                    .is_some(),
-                lora: e
-                    .default_lora_hf_repo
-                    .and_then(registry::find_local_repo_dir)
-                    .is_some(),
-                entry: e,
-            })
-        })
-        .collect()
 }
 
 /// Rows and columns of the terminal on stdout, or 24x80.
@@ -208,22 +163,16 @@ fn read_key() -> Key {
 }
 
 /// Draws the picker until the user chooses. Quit, Ctrl-C and EOF return `None`.
-pub fn pick() -> std::io::Result<Option<Choice>> {
+pub fn pick(drafter: bool, lora: bool) -> std::io::Result<Option<Choice>> {
     use crate::style::{self, accent, bg, bold, dim, fg};
-    let models = local_models();
-    let missing = registry::CATALOG.len() - models.len();
-    let id_w = models
-        .iter()
-        .map(|m| m.entry.id.len())
-        .max()
-        .unwrap_or(0)
-        .max(12);
-    let name_w = models
-        .iter()
-        .map(|m| m.entry.display_name.chars().count())
-        .max()
-        .unwrap_or(0);
-
+    let models = registry::catalog_models(drafter, lora);
+    let root = registry::default_models_root();
+    let free = root
+        .as_deref()
+        .and_then(registry::free_space)
+        .map(registry::bytes)
+        .unwrap_or_else(|| "unknown".into());
+    let id_w = models.iter().map(|m| m.entry.id.len()).max().unwrap_or(12);
     let _raw = RawMode::enter()?;
     let mut out = std::io::stdout();
     let total = models.len() + 1; // the last row is "Enter checkpoint path"
@@ -233,9 +182,9 @@ pub fn pick() -> std::io::Result<Option<Choice>> {
     loop {
         frame += 1;
         let (rows, cols) = terminal_size();
-        let subtitle = format!("{} models on disk", models.len());
+        let subtitle = format!("{} catalog models  ·  {free} free", models.len());
         let mut lines = style::banner(frame, cols, rows, &subtitle);
-        let visible = rows.saturating_sub(lines.len() + 4).max(1);
+        let visible = rows.saturating_sub(lines.len() + 7).max(1);
         if sel < top {
             top = sel;
         } else if sel >= top + visible {
@@ -246,42 +195,33 @@ pub fn pick() -> std::io::Result<Option<Choice>> {
             let here = i == sel;
             let line = match models.get(i) {
                 Some(m) => {
-                    let mut badges = Vec::new();
-                    if m.drafter {
-                        badges.push("draft");
-                    }
-                    if m.lora {
-                        badges.push("pi-lora");
-                    }
-                    if m.entry.supports_vision {
-                        badges.push("vision");
-                    }
-                    let id = format!("{:<id_w$}", m.entry.id);
-                    let name = format!("{:<name_w$}", m.entry.display_name);
-                    let gb = format!("{:>6.1} GB", m.bytes as f64 / 1e9);
+                    let status = m.parts[0].status();
+                    let badge = format!("[{}]", status.badge());
+                    let fit = if m.fits() { "" } else { "  · won't fit" };
+                    let vision = if m.entry.supports_vision {
+                        "  [vision]"
+                    } else {
+                        ""
+                    };
+                    let plain = format!(
+                        " {:<id_w$}  {badge}  {}{fit}  {}{vision}",
+                        m.entry.id,
+                        status.size_label(),
+                        m.entry.display_name
+                    );
                     if here {
-                        let badges = badges
-                            .iter()
-                            .map(|b| format!("[{b}]"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let plain = format!(" ∞ {id}  {name}  {gb}  {badges}");
-                        let pad = bar_w.saturating_sub(plain.chars().count());
+                        let pad = bar_w.saturating_sub(plain.chars().count() + 2);
                         bg(
                             style::BLUE,
-                            &bold(&fg(style::WHITE, &format!("{plain}{}", " ".repeat(pad)))),
+                            &bold(&fg(style::WHITE, &format!(" ∞{plain}{}", " ".repeat(pad)))),
                         )
                     } else {
-                        let badges = badges
-                            .iter()
-                            .map(|b| dim(&accent(&format!("[{b}]"))))
-                            .collect::<Vec<_>>()
-                            .join(" ");
                         format!(
-                            "   {}  {}  {}  {badges}",
-                            fg(style::WHITE, &id),
-                            dim(&name),
-                            fg(style::ICE, &gb)
+                            "   {}  {}  {}{fit}  {}{vision}",
+                            fg(style::WHITE, &format!("{:<id_w$}", m.entry.id)),
+                            accent(&badge),
+                            fg(style::ICE, &status.size_label()),
+                            dim(m.entry.display_name)
                         )
                     }
                 }
@@ -302,23 +242,29 @@ pub fn pick() -> std::io::Result<Option<Choice>> {
             lines.push(format!("  {line}"));
         }
         lines.push(String::new());
-        let more = if missing > 0 {
-            format!("  ·  {missing} more in m3tis models")
-        } else {
-            String::new()
-        };
+        if let Some(model) = models.get(sel) {
+            for (i, part) in model.parts.iter().enumerate() {
+                let status = part.status();
+                lines.push(format!(
+                    "  {}  {}  {}",
+                    dim(&format!("[{}]", status.badge())),
+                    status.size_label(),
+                    if i == 0 {
+                        part.repo.name.to_owned()
+                    } else {
+                        format!("{} (optional)", part.repo.name)
+                    }
+                ));
+            }
+        }
         lines.push(format!(
-            "  {}  {}  {}{}",
+            "  {} {}  {} {}  {} {}",
             accent("↑↓"),
             dim("move"),
-            format!(
-                "{} {}  {} {}",
-                accent("⏎"),
-                dim("start"),
-                accent("q"),
-                dim("quit")
-            ),
-            dim(&more)
+            accent("⏎"),
+            dim("select"),
+            accent("q"),
+            dim("quit")
         ));
         // Overwrite in place and clear only what is left over, so redraws do not flicker.
         let mut screen = String::from("\x1b[H");
@@ -335,7 +281,8 @@ pub fn pick() -> std::io::Result<Option<Choice>> {
             Key::Down | Key::Char('j') => sel = (sel + 1) % total,
             Key::Quit | Key::Esc | Key::Char('q') => return Ok(None),
             Key::Enter => match models.get(sel) {
-                Some(m) => return Ok(Some(Choice::Model(m.entry.id.to_owned()))),
+                Some(m) if !m.fits() => continue,
+                Some(m) => return Ok(Some(Choice::Model(m.entry))),
                 None => match read_path(&mut out)? {
                     PathInput::Done(p) => return Ok(Some(Choice::Path(p))),
                     PathInput::Back => {}
