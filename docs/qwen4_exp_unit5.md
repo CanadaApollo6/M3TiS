@@ -6,7 +6,7 @@ The baseline is the release build at `aeb2022`. Each request uses one sequence, 
 
 The CLI and HTTP server both call `Qwen4ExpEngine::generate_stream`. Prefill includes reset, expert demand and the final logit download. Decode counts executed one-token forwards. The first sampled token comes from prefill. EOS can end a request before any decode work. Timers exclude model loading. HTTP rates come from the server's completed-request statistics.
 
-The baseline CLI allocates 2 GiB of expert VRAM and 10 GiB of expert RAM by default. The catalog server uses 2 GiB in each tier. The explicit tier run uses 14.1 GiB VRAM and 22 GiB RAM. The loader reported 4,096 Q3 slots and 4,922 Q2.5 slots in VRAM at that setting. These are the actual split-pool capacities. The per-layer LRU rates in the tier plan came from a simulation. A separate Nsight launch with 16.4 GiB and 22 GiB failed at `cuMemAlloc` before executing a forward.
+The baseline CLI allocates 2 GiB of expert VRAM and 10 GiB of expert RAM by default. The catalog server uses 2 GiB in each tier. The explicit tier run uses 14.1 GiB VRAM and 22 GiB RAM. The loader reported 4,096 Q3 slots and 4,922 Q2.5 slots in VRAM at that setting. These are the actual split-pool capacities. The per-layer LRU rates in the tier plan came from a simulation. Separate profiled and unprofiled launches with 16.4 GiB and 22 GiB both failed at `cuMemAlloc` before executing a forward. The unprofiled process started with 21.53 GiB free.
 
 ## Baseline through both public entry points
 
@@ -40,7 +40,7 @@ The repeated decode launched 2,319 kernels. The host spent 3.27 ms submitting th
 
 ## Decode bandwidth estimate
 
-The loader reports 3,980.6 MiB of resident dense weights, including the LM head. One token routes to ten experts in every layer. Their packed trellises total 761,856,000 bytes, and their six Hadamard scale arrays total 9,216,000 bytes. Reading and rewriting the 36 FP32 recurrent states adds 226,492,416 bytes. Counting one read of each weight gives about 5.17 GB per token before intermediates and KV reads. At the card's nominal 936 GB/s this corresponds to about 181 tokens/s. This is a traffic model. Kernel instruction cost, repeated reads, cache reuse and idle periods determine actual throughput.
+The loader counted 4,174,004,736 bytes (3,980.6 MiB) of resident dense weights, including the LM head. One token routes to ten experts in every layer. Their packed trellises total 761,856,000 bytes, and their six Hadamard scale arrays total 9,216,000 bytes. Reading and rewriting the 36 FP32 recurrent states adds 226,492,416 bytes. Counting one read of each weight gives about 5.17 GB per token before intermediates and KV reads. At the card's nominal 936 GB/s this corresponds to about 181 tokens/s. This is a traffic model. Kernel instruction cost, repeated reads, cache reuse and idle periods determine actual throughput.
 
 At long context, 12 full-attention layers reading 2,048 selected tokens of FP16 K and V add about 50.3 MB of unique KV data per token. Index selection and rereads by different query heads add traffic. At the measured DMA rate of roughly 22.7 GB/s, the 163.7 MB of cold decode trellises cost at least 7.2 ms of copy time. The repeated decode transferred 24.6 MB, or about 1.1 ms. These measurements concern a 64-token prefix. Transferring misses can overlap kernels, while an expert required by a pending computation has to arrive first.
 
@@ -118,6 +118,18 @@ After switching to one layer-major pass, Nsight traced the complete 6,144-token 
 | Dense-window gated attention | 384 | 0.210 |
 
 At this revision the host downloaded 4,608 router decisions, one per layer per tile. Their cumulative CUDA API time was 10.33 s. Much of it waited for preceding kernels and overlaps the kernel column. Removing storage stalls alone could not bring this implementation to 2,000 tok/s. Its traced kernel time already allowed only 594 tok/s, before transfers.
+
+## Router synchronization and expert grouping
+
+At `261b76c`, all 96 tiles of a layer submit their routing decisions before one download. A second full-prompt Nsight capture counted 48 router downloads, down from 4,608. The 6,144-token prefill still transferred exactly 35,868,057,600 trellis bytes. Its 1.573 s of trellis DMA all fell outside kernel execution. The trace measured 9.384 s of kernels and 6.617 s with no kernel or copy active. Grouped routed projections took 2.398 s and dense EXL3 projections took 1.928 s. Changing where the host waits leaves both costs intact.
+
+The device receives a slot's six Hadamard scale vectors along with its three trellises. Nsight grouped the trellis copies by their exact sizes of 512,000 and 614,400 bytes. It excluded scale vectors and slot maps from the expert-pass count. Each expert sent more than once counts again.
+
+## Operator experiments
+
+The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
+
+A CPU probe read the production n-gram table for each frozen transcript through the normal store. The whole-prompt cold p0 gather took 264 ms and the immediate repeat took 16 ms. These are operator times inside a separate process. Whole-prompt row gathering removes repeated small I/O submissions, but the remaining cold storage work comes principally from expert weights. A separate probe of cross-layer lookahead trained on each prompt's prefix and tested only its held-out suffix. About 5% of its eight proposed nonresident experts per layer were needed by the next router. Promoting all eight would consume PCIe capacity for predominantly unused weights.
 
 ## Reproducing the public measurements
 
