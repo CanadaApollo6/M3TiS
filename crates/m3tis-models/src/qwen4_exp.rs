@@ -19,6 +19,8 @@ use m3tis_format::{
 use std::time::Instant;
 use std::{error::Error, path::Path, sync::Arc};
 
+mod decode_graph;
+use decode_graph::DecodeGraphs;
 mod ngram;
 mod scratch;
 use scratch::{Scratch, Temporary};
@@ -782,17 +784,17 @@ impl Device {
             _ => Err("mixer state belongs to a different layer".into()),
         }
     }
-    fn moe(
-        &self,
-        x: &DeviceBuf,
-        m: &Moe,
-        runtime: &mut MoeRuntime,
-        i: usize,
-        r: usize,
-    ) -> Result<(Temporary, Vec<i32>)> {
+    fn mlp_input(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize)
+        -> Result<(Temporary, Temporary)> {
+        let (mixed, post) = self.mix(x, &layer.attn_site, r)?;
+        let out = self.mixer(&mixed, &layer.mixer, state, r, pos)?;
+        self.op.apply(&self.s, x.ptr(), post.unwrap().ptr(), out.ptr(), D, r * HD)?;
+        let (mixed, post) = self.mix(x, &layer.mlp_site, r)?;
+        Ok((mixed, post.unwrap()))
+    }
+
+    fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize) -> Result<()> {
         let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
-        let picks = self.temp(r * 10 * 4)?;
-        let weights = self.temp(r * 10 * 4)?;
         self.q.softmax_topk(
             &self.s,
             logits.ptr(),
@@ -802,7 +804,10 @@ impl Device {
             512,
             10,
         )?;
-        let ids = self.read::<i32>(&picks)?;
+        Ok(())
+    }
+
+    fn demand(&self, runtime: &mut MoeRuntime, i: usize, ids: &[i32]) -> Result<usize> {
         let base = i * 512;
         // Release records the last use of each expert in row order.
         let mut seen = [false; 512];
@@ -818,12 +823,17 @@ impl Device {
             .pool
             .demand_with_scales(&self.s, base, 512, &keys, &mut runtime.scales)?;
         runtime.pool.flush_dev_map_if_dirty(&self.s)?;
+        Ok(keys.len())
+    }
+
+    fn routed(&self, x: &DeviceBuf, runtime: &MoeRuntime, i: usize, picks: &DeviceBuf,
+              weights: &DeviceBuf, r: usize, unique: usize) -> Result<Temporary> {
         let slots = self.temp(r * 10 * 4)?;
         self.remap.remap_i32(
             &self.s,
             picks.ptr(),
             slots.ptr(),
-            runtime.pool.dev_map_ptr() + (base * 4) as u64,
+            runtime.pool.dev_map_ptr() + (i * 512 * 4) as u64,
             (r * 10) as i32,
             512,
             512,
@@ -844,10 +854,13 @@ impl Device {
             r,
             10,
             true,
-            keys.len(),
+            unique,
             false,
         )?;
-        runtime.pool.mark_compute_done(&self.s)?;
+        Ok(routed)
+    }
+
+    fn shared(&self, x: &DeviceBuf, m: &Moe, r: usize) -> Result<(Temporary, Temporary)> {
         let gate = self.exl(x.ptr(), InputDType::F32, &m.gate, r, InputDType::Bf16)?;
         let up = self.exl(x.ptr(), InputDType::F32, &m.up, r, InputDType::Bf16)?;
         let inter = self.temp(r * 640 * 2)?;
@@ -855,8 +868,20 @@ impl Device {
             .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
         let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, InputDType::F32)?;
         let sg = self.project(x, &m.sg, D, 1, r, Projection::Plain)?;
-        self.q
-            .shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, D)?;
+        Ok((shared, sg))
+    }
+
+    fn moe(&self, x: &DeviceBuf, m: &Moe, runtime: &mut MoeRuntime, i: usize, r: usize)
+        -> Result<(Temporary, Vec<i32>)> {
+        let picks = self.temp(r * 10 * 4)?;
+        let weights = self.temp(r * 10 * 4)?;
+        self.route(x, m, &picks, &weights, r)?;
+        let ids = self.read::<i32>(&picks)?;
+        let unique = self.demand(runtime, i, &ids)?;
+        let routed = self.routed(x, runtime, i, &picks, &weights, r, unique)?;
+        runtime.pool.mark_compute_done(&self.s)?;
+        let (shared, sg) = self.shared(x, m, r)?;
+        self.q.shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, D)?;
         Ok((routed, ids))
     }
 }
@@ -914,12 +939,9 @@ impl Qwen4ExpModel {
     ) -> Result<Vec<i32>> {
         let d = &self.dev;
         let l = &self.layers[i];
-        let (y, post) = d.mix(x, &l.attn_site, r)?;
-        let o = d.mixer(&y, &l.mixer, &mut st.mixers[i], r, pos)?;
-        d.op.apply(&d.s, x.ptr(), post.unwrap().ptr(), o.ptr(), D, r * HD)?;
-        let (y, post) = d.mix(x, &l.mlp_site, r)?;
+        let (y, post) = d.mlp_input(x, l, &mut st.mixers[i], pos, r)?;
         let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
-        d.op.apply(&d.s, x.ptr(), post.unwrap().ptr(), o.ptr(), D, r * HD)?;
+        d.op.apply(&d.s, x.ptr(), post.ptr(), o.ptr(), D, r * HD)?;
         Ok(routes)
     }
     fn forward(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
@@ -994,6 +1016,7 @@ impl Qwen4ExpModel {
 }
 
 pub struct Qwen4ExpEngine {
+    graphs: Option<DecodeGraphs>,
     model: Qwen4ExpModel,
     state: Qwen4ExpState,
     summary: LoadSummary,
@@ -1021,7 +1044,12 @@ impl Qwen4ExpEngine {
         let state = model.new_state(opts.max_ctx)?;
         Self::from_parts(model, state, opts, start)
     }
-    fn from_parts(model: Qwen4ExpModel, state: Qwen4ExpState, opts: &LoadOptions, start: Instant) -> Result<Self> {
+    fn from_parts(mut model: Qwen4ExpModel, mut state: Qwen4ExpState, opts: &LoadOptions, start: Instant) -> Result<Self> {
+        let graphs = if std::env::var_os("M3TIS_NO_GRAPH").is_some() {
+            None
+        } else {
+            Some(DecodeGraphs::capture(&mut model, &mut state)?)
+        };
         let state_bytes = state.ple_conv.len()
             + state
                 .mixers
@@ -1066,11 +1094,20 @@ impl Qwen4ExpEngine {
             if rows < CHUNK { rows } else { rows / CHUNK * CHUNK }
         };
         Ok(Self {
+            graphs,
             model,
             state,
             summary,
             chunk,
         })
+    }
+    fn decode_logits(&mut self, token: i32) -> Result<Vec<f32>> {
+        if let Some(graphs) = &mut self.graphs {
+            graphs.step(&mut self.model, &mut self.state, token)
+        } else {
+            let x = self.model.forward(&mut self.state, &[token])?;
+            self.model.last_logits(&x, 1)
+        }
     }
     fn reset(&mut self) -> Result<()> {
         let s = &self.model.dev.s;
@@ -1184,8 +1221,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             if result.generated_tokens.len() == limit {
                 break;
             }
-            let x = self.model.forward(&mut self.state, &[token])?;
-            logits = self.model.last_logits(&x, 1)?;
+            logits = self.decode_logits(token)?;
             result.decode_steps += 1;
         }
         result.decode_secs = start.elapsed().as_secs_f64();
