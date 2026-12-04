@@ -3,7 +3,10 @@
 Build a self-contained M3TiS checkpoint bundle from an EXL3 safetensors checkpoint
 and a packed `.m3tis` routed-expert container.
 
-Strips redundant routed expert `.trellis` weights (already stored in the `.m3tis` file),
+For Qwen3.5 MoE, retain the vision tower, router, expert scales, and codebook marker.
+The supplied pack contains the routed trellises. The separate MTP network is unused.
+
+For GLM, strips redundant routed expert `.trellis` weights (already stored in the `.m3tis` file),
 unused MTP layer (`layers.45.*`), and vision weights (`model.visual.*`), keeping only:
   - Non-routed language model weights for layers 0..44 (`embed_tokens`, `norm`, `lm_head`,
     hyper-connections, KDA/MLA attention + DSA indexers, dense FFNs, routers, shared experts)
@@ -52,6 +55,15 @@ def should_keep_tensor(name: str, num_layers: int) -> bool:
     if ".mlp.experts." in name:
         return name.endswith(".suh") or name.endswith(".svh")
     return True
+
+
+def keep_qwen_moe_tensor(name: str) -> bool:
+    if name.startswith("mtp."):
+        return False
+    if ".mlp.experts." not in name:
+        return True
+    # Qwen35MoeConfig detects the routed codebook from this one marker.
+    return name.endswith((".suh", ".svh", ".layers.0.mlp.experts.0.gate_proj.mul1"))
 
 
 def write_shard(out_path: Path, items: list, src_fds: dict):
@@ -110,6 +122,10 @@ def main():
     text_cfg = cfg.get("text_config", cfg)
     num_layers = int(text_cfg.get("num_hidden_layers", 45))
 
+    qwen_moe = cfg.get("model_type") == "qwen3_5_moe"
+    if qwen_moe and out_dir.exists() and any(out_dir.iterdir()):
+        raise SystemExit("Use a new or empty Qwen MoE bundle directory")
+
     kept = []
     skipped_bytes = 0
     skipped_count = 0
@@ -120,7 +136,8 @@ def main():
                 continue
             b, e = info["data_offsets"]
             nbytes = e - b
-            if should_keep_tensor(name, num_layers):
+            keep = keep_qwen_moe_tensor(name) if qwen_moe else should_keep_tensor(name, num_layers)
+            if keep:
                 kept.append((name, info["dtype"], info["shape"], sp, data_off + b, nbytes))
             else:
                 skipped_bytes += nbytes
@@ -177,31 +194,37 @@ def main():
         json.dumps(index_obj, indent=2) + "\n"
     )
 
-    # Write clean config.json with updated M3TiS quantization metadata
-    qcfg = cfg.get("quantization_config", {})
-    qcfg.pop("grafted_by", None)
-    qcfg.update(
-        {
-            "quant_method": "exl3",
-            "format": "m3tis-v2",
-            "pack_file": pack.name,
-            "hot_bits": 3,
-            "cold_bits": 2,
-            "codebook": "mcg",
-            "scope": "glm53_routed_experts_only",
-            "non_routed_dtype_policy": "source_native_bf16",
-        }
-    )
-    cfg["quantization_config"] = qcfg
-    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    if qwen_moe:
+        shutil.copy2(ckpt / "config.json", out_dir / "config.json")
+    else:
+        # Write clean config.json with updated M3TiS quantization metadata
+        qcfg = cfg.get("quantization_config", {})
+        qcfg.pop("grafted_by", None)
+        qcfg.update(
+            {
+                "quant_method": "exl3",
+                "format": "m3tis-v2",
+                "pack_file": pack.name,
+                "hot_bits": 3,
+                "cold_bits": 2,
+                "codebook": "mcg",
+                "scope": "glm53_routed_experts_only",
+                "non_routed_dtype_policy": "source_native_bf16",
+            }
+        )
+        cfg["quantization_config"] = qcfg
+        (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
-    for fname in (
+    aux_files = [
         "tokenizer.json",
         "tokenizer_config.json",
         "chat_template.jinja",
         "generation_config.json",
         "LICENSE",
-    ):
+    ]
+    if qwen_moe:
+        aux_files.append("preprocessor_config.json")
+    for fname in aux_files:
         src_f = ckpt / fname
         if src_f.exists():
             shutil.copy2(src_f, out_dir / fname)
