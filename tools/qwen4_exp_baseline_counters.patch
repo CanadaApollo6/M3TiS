@@ -18,3 +18,19 @@
 +            }
 +        }
 +
+--- a/crates/m3tis-models/src/qwen4_exp/ngram.rs
++++ b/crates/m3tis-models/src/qwen4_exp/ngram.rs
+@@ -117,0 +118,3 @@
++        let start = std::env::var_os("M3TIS_QWEN4_NGRAM_TRACE").map(|_| std::time::Instant::now());
++        let mut io = IoStats::default();
++        let mut io_time = std::time::Duration::ZERO;
+@@ -157 +160,3 @@
+-            self.ring.read_batch_sync(&ops, &mut IoStats::default())?;
++            let read_start = start.map(|_| std::time::Instant::now());
++            self.ring.read_batch_sync(&ops, &mut io)?;
++            if let Some(read_start) = read_start { io_time += read_start.elapsed(); }
+@@ -175,0 +181,4 @@
++        if let Some(start) = start {
++            eprintln!("[qwen4 ngram worker] tokens={} distinct_misses={} read_ops={} read_bytes={} io_us={} total_us={}",
++                tokens.len(), missing.len(), io.ops, io.bytes, io_time.as_micros(), start.elapsed().as_micros());
++        }

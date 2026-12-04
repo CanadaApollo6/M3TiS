@@ -50,6 +50,8 @@ The baseline GPU executed 2,319 kernels in the repeated singleton. The dense and
 
 The cold prefill copied 11.71 GB of expert trellises. The aggregate DMA throughput for 512,000-byte and 614,400-byte components was 22.62 and 22.88 GB/s, respectively. Repeating the same prefill still copied 6.83 GB, all from host RAM. The first request recorded 7,387 NVMe expert misses across prefill and decode. The second recorded zero. Cold n-gram gathering and the adjacent host work left a 39.12 ms GPU kernel gap before the packed n-gram upload. The repeated prefill gap was 0.17 ms. The trace does not distinguish n-gram I/O from CPU work within those gaps. The n-gram store already caches rows in host RAM.
 
+A counter-only build of the original release repeated that 64-token input in a separate process. It requested 992 distinct rows of 162 bytes, issued 992 aligned reads totaling 4,231,168 bytes and spent 7.442 ms in synchronous I/O. The entire gather took 7.653 ms. Its next decode token needed 16 reads totaling 69,632 bytes and took 0.289 ms to gather. Repeating the identical request issued zero n-gram reads. Gathering the same prefill and decode rows from RAM took 0.141 and 0.005 ms. Drive and desktop activity differed between invocations, so these counters describe the instrumented run separately from the 39.12 ms timeline gap.
+
 The repeated decode launched 2,319 kernels. The host spent 3.27 ms submitting the traced kernel launches, 2.06 ms in 1,357 device allocations and 13.35 ms in 1,355 device frees. The 48 router downloads took 1.12 ms of driver API time. Driver calls can wait for earlier GPU work, so adding those times to the GPU columns would count some work twice. The repeated decode's largest kernel costs were 4.84 ms in FP32-accumulating `q4_linear`, 4.12 ms in split-K EXL3 dense projections and 1.57 ms in grouped routed projections.
 
 ## Decode bandwidth estimate
@@ -78,7 +80,7 @@ Using the allocation formula in `TieredKvConfig::estimate_layer_vram_bytes`, 12 
 
 Flash-Next reuses the GLM-5.3 loader’s `read_mem_available_gib`, the expert pool’s `prewarm_vram` and `prepare_split_demand`, and its layer-ahead NVMe reader. Both engines allocate sequence state and operator scratch before measuring the remaining device memory. GLM’s captured prefixes and MoE tails provided the starting point for decode. Flash-Next also has to carry four FP32 residual streams, preserve the order of ten routed contributions and update the recurrent or sparse-attention state at the current position. The GLM throughput supplied as background has a different checkpoint and workload. All comparisons in this report use Flash-Next on both sides.
 
-The loader starts with the dense weights, CUDA modules, operator scratch and requested context state. Automatic VRAM sizing measures what is free at that point and budgets for the residual tiles, scale mirrors, slot pointers, transient buffers and 1.5 GiB of desktop headroom. The public commands size the host pool from Linux MemAvailable with a 10 GiB reserve and a 24 GiB upper bound. Explicit pool sizes still take precedence.
+The loader starts with the dense weights, CUDA modules, operator scratch and requested context state. Automatic VRAM sizing measures what is free at that point and budgets for the residual tiles, scale mirrors, slot pointers, transient buffers and 1.5 GiB of desktop headroom. The public commands size the host pool from Linux MemAvailable with a 10 GiB reserve. At `7c61284`, the upper bound increased from 24 to 38 GiB to cover the entire 36.33 GiB pack and the read-ahead ring when enough RAM is available. Explicit pool sizes still take precedence.
 
 Prefill visits all 64-row tiles of a batch at each layer before moving to the next layer. The hidden streams stay on the card. Each recurrent state, KV cache and PLE history sees the original token order and kernel shapes. The first layer-major revision used 2,048-token CLI batches and 4,096-token catalog server batches. Both defaults later increased to 8,192 so each 6,144-token case fits in one pass. Within each physical trellis-width slab, a decoding layer replaces its least recently used expert once it reaches its share. A prefill layer can borrow extra slots. When another layer needs them, it takes the oldest eligible expert from the layer furthest over its share. Active leases and in-flight reads are excluded. The loader pins all 512 experts of layer 0 when there is also room for a complete demand from another layer.
 
@@ -230,6 +232,8 @@ The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per t
 
 A CPU probe read the production n-gram table for each frozen transcript through the normal store. The whole-prompt cold p0 gather took 264 ms and the immediate repeat took 16 ms. These are operator times inside a separate process. Whole-prompt row gathering removes repeated small I/O submissions, but the remaining cold storage work comes principally from expert weights. A separate probe of cross-layer lookahead trained on each prompt's prefix and tested only its held-out suffix. About 5% of its eight proposed nonresident experts per layer were needed by the next router. Promoting all eight would consume PCIe capacity for predominantly unused weights.
 
+An instrumented layer-major build measured the physical cost inside a public p0 request at the 14.1/22 GiB tier. From a cold row cache it gathered 43,524 distinct rows. Their 7,050,888 useful bytes required 185,122,816 aligned storage bytes. The I/O calls took 351.793 ms, the worker took 384.921 ms including unpacking and the consumer waited 313.043 ms. On the immediate repeat the worker served the same prompt entirely from RAM in 21.004 ms. Its consumer waited one microsecond. These elapsed times overlap the computation that starts before PLE.
+
 A second deterministic replay processed each transcript in order, reserved 190 LRU slots for each of layers 1 through 47, and scored all positions after a 512-token warmup. Across 13,235,200 route selections, fetching up to two absent experts used by the preceding occurrence of the same token proposed 415,623 H2D transfers. Only 94,961 of those predictions matched the actual next routes. Requiring the same two-token history gave 92,560 correct proposals out of 374,444. An online adjacent-layer co-occurrence predictor proposed one absent expert only above a fixed confidence threshold. It reached 52,995 correct proposals out of 146,995. That candidate would issue about 78,600 more physical transfers than demand-only LRU after counting prefetches, avoided demand and eviction effects. These are exact simulated counts over frozen routes. No predictor throughput is claimed.
 
 The PLE projection change reuses each FP16 weight across prompt rows. A separate CUDA-event probe on 64 rows measured the key projection at 3.784 ms before tiling and 1.323 ms after. The value projection took 0.940 ms and 0.111 ms. The probe compared the entire FP32 output bit for bit on each shape. The production model invokes both projections once per physical tile at the PLE layer.
@@ -315,6 +319,26 @@ patch -p1 -d "$src" < tools/qwen4_exp_baseline_counters.patch
 cargo build --release -p m3tis-cli --manifest-path "$src/Cargo.toml" --target-dir "$build_dir"
 cp "$build_dir/release/m3tis" target/unit5/stock-counters-bin
 "$py" tools/qwen4_exp_bench.py target/unit5/stock-counters-bin stock-counters cli tier short p0 --runs 2 --limit 129
+```
+
+To isolate storage calls within the original 64-token gather, run the same public CLI driver against the counter build with the n-gram counter enabled. Both iterations use one process and preserve the row cache.
+
+```sh
+M3TIS_QWEN4_NGRAM_TRACE=1 "$py" - <<'PYBENCH'
+from pathlib import Path
+import sys
+import numpy as np
+sys.path.insert(0, str(Path("tools").resolve()))
+from qwen4_exp_bench import cli_case
+
+root = Path("target/unit5").resolve()
+ids = np.load(Path.home() / ".cache/m3tis/reference/qwen4_exp/agent/p0/tokens.npy")[:64].tolist()
+cmd = [str(root / "stock-counters-bin"), "forward-check", "qwen3.8-flash-next",
+       "--preset", "exact", "--no-drafter", "--max-ctx", "8192",
+       "--vram-gib", "14.1", "--ram-gib", "22"]
+for run in cli_case(cmd, ids, 2, 2, 0, root / "stock-ngram-prefix.log", False):
+    assert run["gen"] == [5024, 11]
+PYBENCH
 ```
 
 Run the correctness suites on the same card with the reference arrays and checkpoint installed. Serial test execution keeps the model instances within the card's capacity.
