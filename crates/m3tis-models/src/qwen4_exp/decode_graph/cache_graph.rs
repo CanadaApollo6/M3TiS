@@ -46,6 +46,9 @@ impl CacheGraph {
         let rows = d.ctx.alloc_pinned(layers.len() * WORDS * 4)?;
         let mapped = rows.device_ptr()?;
         let missing = d.ctx.alloc_device(4)?;
+        let routed = d.ctx.stream()?;
+        let routes_ready = d.ctx.event()?;
+        let experts_done = d.ctx.event()?;
         let mut capture = |pos| record(&d.s, || {
             for (i, l) in layers.iter().enumerate() {
                 if i == 1 {
@@ -62,16 +65,22 @@ impl CacheGraph {
                 let split = pos >= DENSE_LIMIT;
                 let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
                 d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), split.then_some(groups))?;
-                let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
+                // The routed branch owns ES and the output slots. The shared
+                // expert uses dense scratch. Both read the same live mixed input.
+                routes_ready.record(&d.s)?;
+                routed.wait(&routes_ready)?;
                 if split {
-                    d.experts.run_moe_ext_pregrouped(&d.s, &moe.view(D, 640, Codebook::Mul1), &d.es,
+                    d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
                         mixed.ptr(), D, InputDType::F32, b.slots.ptr(), 0, b.routed.ptr(), 1, 10, true, 10, false)?;
                 }
-                d.op.wait_routes(&d.s, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
+                d.op.wait_routes(&routed, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
                     b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr(), split)?;
-                d.experts.run_moe_ext_pregrouped(&d.s, &moe.view(D, 640, Codebook::Mul1), &d.es,
+                d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
                     mixed.ptr(), D, InputDType::F32, b.slots.ptr(), b.weights.ptr(), b.routed.ptr(),
                     1, 10, true, 10, false)?;
+                experts_done.record(&routed)?;
+                let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
+                d.s.wait(&experts_done)?;
                 d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
                 d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
             }
