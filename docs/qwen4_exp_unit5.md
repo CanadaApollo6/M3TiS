@@ -10,16 +10,16 @@ The baseline CLI allocates 2 GiB of expert VRAM and 10 GiB of expert RAM by defa
 
 ## Baseline through both public entry points
 
-Each cell is prefill / decode tok/s for one invocation. The CLI reopened the model per case. Each HTTP column used one server in the listed order. A dash means EOS came from the prefill logits, so the server executed zero decode forwards. The per-change results below use repeated measurements for comparisons.
+Each cell shows prefill and decode tok/s in one invocation. Percentages use the measured expert H2D bytes for prefill and the unique device bytes plus uncovered expert uploads for decode. The stock demand path fences uploads before routed compute. The CLI reopened the model per case. Each HTTP column used one server in the listed order. A dash means EOS came from prefill and the engine executed zero decode forwards. The counter build reproduced the original results in all 24 cells. The repeated comparisons appear below.
 
-| Case | CLI default | CLI tier | HTTP default | HTTP tier |
+| Case | CLI default | CLI 14.1/22 GiB | HTTP default | HTTP 14.1/22 GiB |
 | --- | ---: | ---: | ---: | ---: |
-| short | 13.7 / 8.0 | 14.8 / 19.2 | 15.1 / 7.3 | 15.2 / 19.7 |
-| p0 | 35.5 / 12.4 | 133.8 / 25.1 | 26.2 / 8.4 | 140.7 / 25.1 |
-| p1 | 32.0 / — | 124.1 / — | 24.1 / — | 134.7 / — |
-| p2 | 33.2 / 8.3 | 126.4 / 21.9 | 24.7 / 6.2 | 140.1 / 21.5 |
-| p3 | 30.4 / 7.8 | 111.1 / 23.6 | 25.2 / 7.1 | 147.1 / 24.1 |
-| p4 | 31.4 / — | 131.0 / — | 25.4 / — | 144.1 / — |
+| short | 13.7 (17.2%) / 8.0 (22.9%) | 14.8 (18.5%) / 19.2 (21.0%) | 15.1 (18.9%) / 7.3 (20.8%) | 15.2 (19.1%) / 19.7 (21.5%) |
+| p0 | 35.5 (26.8%) / 12.4 (29.6%) | 133.8 (48.3%) / 25.1 (24.1%) | 26.2 (19.8%) / 8.4 (20.5%) | 140.7 (50.3%) / 25.1 (24.4%) |
+| p1 | 32.0 (26.9%) / — | 124.1 (51.6%) / — | 24.1 (20.2%) / — | 134.7 (55.6%) / — |
+| p2 | 33.2 (27.2%) / 8.3 (27.3%) | 126.4 (49.4%) / 21.9 (31.8%) | 24.7 (20.2%) / 6.2 (20.2%) | 140.1 (54.4%) / 21.5 (31.2%) |
+| p3 | 30.4 (24.4%) / 7.8 (22.2%) | 111.1 (40.9%) / 23.6 (24.2%) | 25.2 (20.2%) / 7.1 (20.6%) | 147.1 (53.9%) / 24.1 (24.7%) |
+| p4 | 31.4 (24.8%) / — | 131.0 (49.6%) / — | 25.4 (20.1%) / — | 144.1 (54.3%) / — |
 
 The CPU was an Intel Core i5-13600K with 20 logical CPUs. The expert pack was on the Samsung 990 PRO through dm-crypt and Btrfs. The driver was 615.78.08, CUDA was 13.5.37, rustc and Cargo were 1.99.1, and the kernel was Linux 7.2.15-5-omarchy. The card reported 24,576 MiB physical memory and PCIe 4.0 ×16 capability. All GPU jobs took the same local exclusive benchmark lock. Desktop applications remained active.
 
