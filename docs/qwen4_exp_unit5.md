@@ -52,6 +52,17 @@ The cold prefill copied 11.71 GB of expert trellises. The aggregate DMA throughp
 
 A counter-only build of the original release repeated that 64-token input in a separate process. It requested 992 distinct rows of 162 bytes, issued 992 aligned reads totaling 4,231,168 bytes and spent 7.442 ms in synchronous I/O. The entire gather took 7.653 ms. Its next decode token needed 16 reads totaling 69,632 bytes and took 0.289 ms to gather. Repeating the identical request issued zero n-gram reads. Gathering the same prefill and decode rows from RAM took 0.141 and 0.005 ms. Drive and desktop activity differed between invocations, so these counters describe the instrumented run separately from the 39.12 ms timeline gap.
 
+The same counter build also ran the complete short chat and p0 at the explicit tier. Each ran twice in its own process, with eight decode forwards per request. The table sums the original synchronous n-gram calls within each phase. Physical bytes include the alignment overhead of direct I/O. Repeated requests execute every token and reuse the n-gram rows in RAM.
+
+| Original phase | Cold read calls | Cold NVMe bytes | Cold I/O ms | Cold gather ms | Repeat NVMe bytes | Repeat gather ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short prefill | 448 | 1,925,120 | 3.576 | 3.682 | 0 | 0.058 |
+| Short decode, eight steps | 104 | 446,464 | 2.050 | 2.116 | 0 | 0.023 |
+| p0 prefill | 43,524 | 185,122,816 | 292.970 | 317.493 | 0 | 24.524 |
+| p0 decode, eight steps | 128 | 552,960 | 2.123 | 2.182 | 0 | 0.053 |
+
+The p0 prefill gather occupied about 0.7% of its measured 45.1 s. Each new single-token decode miss was more visible because it directly delayed its layer. Run the stock-counter CLI command below with `M3TIS_QWEN4_NGRAM_TRACE=1`, `--limit 9` and `--runs 2` to reproduce these measurements.
+
 The repeated decode launched 2,319 kernels. The host spent 3.27 ms submitting the traced kernel launches, 2.06 ms in 1,357 device allocations and 13.35 ms in 1,355 device frees. The 48 router downloads took 1.12 ms of driver API time. Driver calls can wait for earlier GPU work, so adding those times to the GPU columns would count some work twice. The repeated decode's largest kernel costs were 4.84 ms in FP32-accumulating `q4_linear`, 4.12 ms in split-K EXL3 dense projections and 1.57 ms in grouped routed projections.
 
 ## Decode bandwidth estimate
