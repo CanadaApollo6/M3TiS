@@ -721,6 +721,7 @@ __global__ __launch_bounds__(256) void m3tis_qwen4_sparse_gqa(
     gqa_attend_gated<half, half2>(q, gate, k, v, out, rows, 24, 2, pos, cap,
                                    1.f / 16.f, 24 * 512, blocks);
 }
+#include "qwen4_sparse_decode.cuh"
 #undef DEFINE_GQA_ATTEND_GATED
 
 // 6a-r8. Zero-Spill 8-Row-Per-CTA Causal GQA + Output Sigmoid Gate (1 row/warp, 1 Q-head/CTA -> 8x L1 KV reuse, ~38 regs!).

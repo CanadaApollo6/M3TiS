@@ -741,18 +741,26 @@ impl Device {
                 )?;
                 let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
                 if let Some(blocks) = selection {
-                    self.q.sparse_gqa(
-                        &self.s,
-                        q.ptr(),
-                        qg.ptr(),
-                        kv.hot_k.ptr(),
-                        kv.hot_v.ptr(),
-                        out.ptr(),
-                        blocks,
-                        r,
-                        pos,
-                        kv.hot_cap,
-                    )?;
+                    if r <= 8 {
+                        let scores = self.temp(r * 24 * 2052 * 12)?;
+                        self.q.sparse_gqa_parallel(
+                            &self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
+                            out.ptr(), blocks, scores.ptr(), r, pos, kv.hot_cap,
+                        )?;
+                    } else {
+                        self.q.sparse_gqa(
+                            &self.s,
+                            q.ptr(),
+                            qg.ptr(),
+                            kv.hot_k.ptr(),
+                            kv.hot_v.ptr(),
+                            out.ptr(),
+                            blocks,
+                            r,
+                            pos,
+                            kv.hot_cap,
+                        )?;
+                    }
                 } else {
                     self.q.gqa_attend_gated(
                         &self.s,

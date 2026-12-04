@@ -311,6 +311,14 @@ fn sparse_gqa_matches_cpu_with_partial_tail() {
     )
     .unwrap();
     let actual = read::<u16>(&s, &out);
+    let parallel = c.alloc_device(out.len()).unwrap();
+    let scores = c.alloc_device(rows * 24 * 2052 * 12).unwrap();
+    op.sparse_gqa_parallel(
+        &s, qd.ptr(), gd.ptr(), kd.ptr(), vd.ptr(), parallel.ptr(), id.ptr(),
+        scores.ptr(), rows, pos, cap,
+    ).unwrap();
+    assert_eq!(actual, read::<u16>(&s, &parallel));
+
     // Exercise both KV heads and the GQA grouping boundary.
     for r in 0..rows {
         for h in [0, 11, 12, 23] {

@@ -1,0 +1,110 @@
+// Flash-Next sparse attention for one to eight rows. Each query sees 512 blocks
+// of four tokens and the partial final block. Round the score stride to four.
+constexpr int q4_score_stride = 2052;
+
+__device__ __forceinline__ int q4_visible_count(int length) {
+    return min(length, 2048 + length % 4);
+}
+
+__device__ __forceinline__ int q4_cache_token(const int* blocks, int index, int length, int capacity) {
+    int token = index;
+    if (length / 4 > 512)
+        token = index < 2048 ? blocks[index / 4] * 4 + index % 4 : length / 4 * 4 + index - 2048;
+    return token < capacity ? token : token % capacity;
+}
+
+__global__ void m3tis_qwen4_sparse_dots(
+    const half* q, const half* k, const int* blocks, float* scores, int pos, int capacity) {
+    const int row = blockIdx.z, head = blockIdx.y, lane = threadIdx.x;
+    const int index = blockIdx.x * 8 + threadIdx.y, length = pos + row + 1;
+    if (index >= q4_visible_count(length)) return;
+    const int token = q4_cache_token(blocks + row * 512, index, length, capacity);
+    const uint4 query = reinterpret_cast<const uint4*>(q)[(row * 24 + head) * 32 + lane];
+    const uint4 key = reinterpret_cast<const uint4*>(k)[(token * 2 + head / 12) * 32 + lane];
+    const half2* a = reinterpret_cast<const half2*>(&query);
+    const half2* b = reinterpret_cast<const half2*>(&key);
+    float dot = 0.f;
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const float2 x = __half22float2(a[pair]), y = __half22float2(b[pair]);
+        dot = fmaf(x.x * (1.f / 16), y.x, dot);
+        dot = fmaf(x.y * (1.f / 16), y.y, dot);
+    }
+    dot = m3tis_q35::warp_sum(dot);
+    if (!lane) scores[(row * 24 + head) * q4_score_stride + index] = dot;
+}
+
+// The online softmax maximum is a prefix maximum. Comparisons can run in
+// parallel without changing either exponential for any visible token.
+__global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* weights, int pos) {
+    const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int count = q4_visible_count(pos + row + 1);
+    const int base = (row * 24 + head) * q4_score_stride;
+    constexpr int items = 9;
+    float dots[items], maximum = -1e30f;
+    #pragma unroll
+    for (int j = 0; j < items; ++j) {
+        int i = threadIdx.x * items + j;
+        dots[j] = i < count ? scores[base + i] : -1e30f;
+        maximum = fmaxf(maximum, dots[j]);
+    }
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset *= 2) {
+        float earlier = __shfl_up_sync(0xffffffffu, maximum, offset);
+        if (lane >= offset) maximum = fmaxf(maximum, earlier);
+    }
+    __shared__ float warp_maxima[8];
+    if (lane == 31) warp_maxima[warp] = maximum;
+    __syncthreads();
+    float prefix = __shfl_up_sync(0xffffffffu, maximum, 1);
+    if (!lane) prefix = -1e30f;
+    for (int i = 0; i < warp; ++i) prefix = fmaxf(prefix, warp_maxima[i]);
+    #pragma unroll
+    for (int j = 0; j < items; ++j) {
+        int i = threadIdx.x * items + j;
+        if (i < count) {
+            float next = fmaxf(prefix, dots[j]);
+            weights[base + i] = make_float2(__expf(prefix - next), __expf(dots[j] - next));
+            prefix = next;
+        }
+    }
+}
+
+// Load independent values in groups, then update the denominator and each
+// feature in the original order. A tree reduction would change the FP32 sums.
+__global__ void m3tis_qwen4_sparse_weighted(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity) {
+    const int row = blockIdx.x, head = blockIdx.y, pair = threadIdx.x;
+    const int length = pos + row + 1, count = q4_visible_count(length);
+    weights += (row * 24 + head) * q4_score_stride;
+    const half2* values = reinterpret_cast<const half2*>(v);
+    float x = 0.f, y = 0.f, denominator = 0.f;
+    constexpr int tile = 16;
+    for (int start = 0; start < count; start += tile) {
+        float2 w[tile];
+        half2 value[tile];
+        #pragma unroll
+        for (int j = 0; j < tile; ++j) {
+            int i = start + j;
+            if (i < count) {
+                int token = q4_cache_token(blocks + row * 512, i, length, capacity);
+                value[j] = values[(token * 2 + head / 12) * 128 + pair];
+                w[j] = weights[i];
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < tile; ++j) {
+            if (start + j < count) {
+                float2 val = __half22float2(value[j]);
+                denominator = denominator * w[j].x + w[j].y;
+                x = fmaf(w[j].y, val.x, x * w[j].x);
+                y = fmaf(w[j].y, val.y, y * w[j].x);
+            }
+        }
+    }
+    float inv = denominator > 0.f ? 1.f / denominator : 0.f;
+    half2 g = reinterpret_cast<const half2*>(gate)[(row * 24 + head) * 256 + 128 + pair];
+    reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] =
+        gate_attention(x * inv, y * inv, g, length / 4 > 512);
+}

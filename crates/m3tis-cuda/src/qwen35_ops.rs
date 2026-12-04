@@ -17,6 +17,9 @@ pub struct Qwen35Ops {
     qkv_prep_mrope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
     sparse_gqa: CudaFunction,
+    sparse_dots: CudaFunction,
+    sparse_coefficients: CudaFunction,
+    sparse_weighted: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -61,6 +64,9 @@ impl Qwen35Ops {
             qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: module.function("m3tis_qwen4_sparse_gqa")?,
+            sparse_dots: module.function("m3tis_qwen4_sparse_dots")?,
+            sparse_coefficients: module.function("m3tis_qwen4_sparse_coefficients")?,
+            sparse_weighted: module.function("m3tis_qwen4_sparse_weighted")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -700,6 +706,33 @@ impl Qwen35Ops {
             (&raw mut c).cast(),
         ];
         unsafe { self.sparse_gqa.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
+    }
+
+    /// Compute per-token QK scores concurrently, then consume V in original token order.
+    /// Workspace holds one score and two softmax coefficients for 2,052 tokens per query head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_parallel(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
+        mut scores: CuDevicePtr, rows: usize, pos: usize, cap: usize,
+    ) -> Result<()> {
+        if rows == 0 { return Ok(()); }
+        let (mut p, mut c) = (pos as i32, cap as i32);
+        let mut coefficients = scores + (rows * 24 * 2052 * 4) as u64;
+        let mut dots = [
+            (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut blocks).cast(), (&raw mut scores).cast(),
+            (&raw mut p).cast(), (&raw mut c).cast(),
+        ];
+        let mut prefix = [(&raw mut scores).cast(), (&raw mut coefficients).cast(), (&raw mut p).cast()];
+        let mut weighted = [
+            (&raw mut coefficients).cast(), (&raw mut v).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast(),
+        ];
+        unsafe {
+            self.sparse_dots.launch((257, 24, rows as u32), (32, 8, 1), 0, stream, &mut dots)?;
+            self.sparse_coefficients.launch((rows as u32, 24, 1), (256, 1, 1), 0, stream, &mut prefix)?;
+            self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
