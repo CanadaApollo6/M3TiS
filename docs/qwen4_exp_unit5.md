@@ -88,13 +88,15 @@ target/unit5/bandwidth pcie
 
 ## Older KV capacity
 
-Using the allocation formula in `TieredKvConfig::estimate_layer_vram_bytes`, 12 layers, two KV heads, head dimension 256, 64 sink tokens, a 2,048-token hot window, a 128-token flush and a 64-row operator tile gives these estimates. The hot ring, sink copy, cold archive and quantization scales are included. QSA index planes and GDN state are separate. Realizing the savings would require FP16-compatible packing and sparse attention over the older tier.
+The public prefill path passes its 256-row mixer tile size to the KV allocator. Calling `TieredKvConfig::estimate_layer_vram_bytes(context, 2, 256, 256)` for each of the twelve attention layers gives the estimates below. The calculation reserves 64 sink tokens, a 2,048-token hot window and a 128-token flush block. It includes the hot ring, sink copy, cold archive and scales. QSA index planes and GDN state are separate.
 
 | Allocated context | Uniform FP16 K and V | MiB saved with INT8 older KV | MiB saved with WHT-Q4 older KV |
 | ---: | ---: | ---: | ---: |
-| 6,144 | 144 MiB | 16.1 | 44.0 |
-| 8,192 | 192 MiB | 39.8 | 77.0 |
-| 32,768 | 768 MiB | 323.3 | 473.0 |
+| 6,144 | 144 MiB | 11.6 | 39.5 |
+| 8,192 | 192 MiB | 35.3 | 72.5 |
+| 32,768 | 768 MiB | 318.8 | 468.5 |
+
+With the original 64-row operators, each quantized estimate saves another 4.5 MiB because the hot ring needs 192 fewer rows per layer. These are capacity estimates. Using the older tier would require FP16-compatible packing and sparse attention that reads those rows.
 
 ## What changed in the expert path
 
