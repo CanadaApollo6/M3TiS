@@ -215,7 +215,7 @@ def host_calls(db, bounds, phase):
         print(f"| {label} | {sum(count for count, _ in selected)} | {sum(ms for _, ms in selected):.3f} |")
 
 
-def allocator_idle(db, bounds):
+def prefill_host_waits(db, bounds):
     # A synchronous free can merely expose earlier GPU work to the host.
     # Measure how much of the forward had neither a kernel nor a device copy
     # in progress while the host was inside an allocation or free.
@@ -231,9 +231,35 @@ def allocator_idle(db, bounds):
         "s.value GLOB 'cuMemAllocAsync*' OR s.value GLOB 'cuMemAllocFromPoolAsync*' OR "
         "s.value GLOB 'cuMemFree_v*' OR s.value GLOB 'cuMemFreeAsync*')", bounds,
     ).fetchall()
-    idle = union_ns(activity + allocator) - union_ns(activity)
+    active_ns = union_ns(activity)
+    idle = union_ns(activity + allocator) - active_ns
     print(f"\nAllocator API intervals occupied {union_ns(allocator) / 1e6:.3f} ms of wall time, "
           f"including {idle / 1e6:.3f} ms with no kernel, copy or memset active.")
+
+    # A pageable route download and a pinned writeback can use the same driver
+    # API. Match the host call to its GPU copy using the process and correlation.
+    sizes = {}
+    for call, process, size in db.execute(
+        f"SELECT correlationId,globalPid >> 24,bytes FROM {COPY} "
+        "WHERE start BETWEEN ?1 AND ?2 AND copyKind=2", bounds,
+    ):
+        key = (call, process)
+        sizes[key] = sizes.get(key, 0) + size
+    reads = {}
+    for call, process, start, end in db.execute(
+        f"SELECT correlationId,globalTid >> 24,MAX(a.start,?1),MIN(a.end,?2) FROM {API} a "
+        "JOIN StringIds s ON a.nameId=s.id WHERE a.start<?2 AND a.end>?1 "
+        "AND s.value LIKE 'cuMemcpyDtoH%'", bounds,
+    ):
+        size = sizes.get((call, process))
+        reads.setdefault(size, []).append((start, end))
+    print("\nDevice-to-host driver calls grouped by correlated GPU copy payload.")
+    print("| Bytes per call | Calls | Host ms | GPU idle during calls, ms |")
+    print("| ---: | ---: | ---: | ---: |")
+    for size, spans in sorted(reads.items(), key=lambda item: union_ns(item[1]), reverse=True):
+        idle = union_ns(activity + spans) - active_ns
+        size_label = f"{size:,}" if size is not None else "Unmatched"
+        print(f"| {size_label} | {len(spans):,} | {union_ns(spans) / 1e6:.3f} | {idle / 1e6:.3f} |")
 
 
 def main():
@@ -275,7 +301,7 @@ def main():
             parser.error("no interval from q4_expand to downloaded scores or a greedy winner")
         if args.prefill_host_calls:
             host_calls(db, first, "the first prefill")
-            allocator_idle(db, first)
+            prefill_host_waits(db, first)
         if args.decode_budget is not None:
             if args.decode_budget <= 0:
                 parser.error("context must be positive")

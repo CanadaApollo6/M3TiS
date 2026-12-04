@@ -258,6 +258,8 @@ In the p0 timeline the compute stream and DMA streams shared the card. The 23.90
 
 The full-duplex p0 trace recorded 201 device allocations and 168 frees inside the 5.340 s prefill. The host spent 201.899 ms inside these calls, of which 14.533 ms coincided with an idle GPU. That idle interval was 0.27% of the traced prefill. Reducing allocator calls alone could recover little of the observed idle time on this schedule.
 
+The same CUDA download API served two different payloads. The 48 route downloads each returned 245,760 bytes and occupied 4,057.688 ms of host time, including 17.182 ms with an idle GPU. The 45,324 expert-component writebacks occupied 222.233 ms of host time, including 10.257 ms with an idle GPU. The route downloads waited for preceding layer kernels. Grouping these calls by destination direction alone would attribute most of their time to the wrong operation.
+
 ## Operator experiments
 
 The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
