@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
+#include "qwen4_rotary.cuh"
 
 namespace m3tis_q35 {
 
@@ -426,11 +428,15 @@ __device__ __forceinline__ void qkv_prep_rope_kv(
     const int half_rot = rotary_dim >> 1;
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
-        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
-        double ang = (double)(pos0 + rope_delta + r) * (double)inv_freq;
-        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
         float s, c;
-        sincosf((float)ang, &s, &c);
+        if (std::is_same_v<T, half> && pos0 + r >= QWEN4_DENSE_LIMIT) {
+            qwen4_rotary_sincos(pos0 + rope_delta + r, pair_i, half_rot, rope_theta, &s, &c);
+        } else {
+            const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+            double ang = (double)(pos0 + rope_delta + r) * (double)inv_freq;
+            ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+            sincosf((float)ang, &s, &c);
+        }
         if (d < half_rot) {
             out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
         } else {
@@ -587,8 +593,22 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
 
 __device__ inline float2 unpack(half2 v) { return __half22float2(v); }
 __device__ inline float2 unpack(__nv_bfloat162 v) { return __bfloat1622float2(v); }
-template <typename T> __device__ inline float attention_value(float v) { return v; }
-template <> __device__ inline float attention_value<half>(float v) { return float(half(v)); }
+__device__ inline half2 gate_attention(float x, float y, half2 gate, bool sparse) {
+    // Preserve the reviewed dense operator, including rows before the boundary in a sparse chunk.
+    if (!sparse) {
+        const float2 g = unpack(gate);
+        return __floats2half2_rn(float(half(x)) * m3tis_q35::sigmoid_f32(g.x),
+                                 float(half(y)) * m3tis_q35::sigmoid_f32(g.y));
+    }
+    const half2 exp_neg = h2exp(__hneg2(gate));
+    const half2 sigmoid = h2rcp(__hadd2(__float2half2_rn(1.f), exp_neg));
+    return __hmul2(__floats2half2_rn(x, y), sigmoid);
+}
+
+__device__ inline __nv_bfloat162 gate_attention(float x, float y, __nv_bfloat162 gate, bool) {
+    const float2 g = unpack(gate);
+    return __floats2bfloat162_rn(x * m3tis_q35::sigmoid_f32(g.x), y * m3tis_q35::sigmoid_f32(g.y));
+}
 
 template <typename T, typename Pair>
 __device__ __forceinline__ void gqa_attend_gated(
@@ -603,7 +623,8 @@ __device__ __forceinline__ void gqa_attend_gated(
     int32_t pos0,
     int32_t max_seq,
     float scale,
-    int32_t qg_stride
+    int32_t qg_stride,
+    const int* block_ids = nullptr
 ) {
     const int r = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -629,7 +650,12 @@ __device__ __forceinline__ void gqa_attend_gated(
     float l_val = 0.0f;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int t = 0; t < kv_len; ++t) {
+    const int complete = kv_len / 4;
+    const bool sparse = block_ids && complete > 512;
+    const int count = sparse ? 2048 + kv_len % 4 : kv_len;
+    for (int i = 0; i < count; ++i) {
+        const int t = !sparse ? i : i < 2048 ? block_ids[r * 512 + i / 4] * 4 + i % 4
+                                              : complete * 4 + i - 2048;
         const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d0;
         const uint4 k_u4 = *reinterpret_cast<const uint4*>(k_cache + kv_off);
         const Pair* k_b2 = reinterpret_cast<const Pair*>(&k_u4);
@@ -664,10 +690,7 @@ __device__ __forceinline__ void gqa_attend_gated(
     Pair* out_b2 = reinterpret_cast<Pair*>(&out_u4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 gf = unpack(g_b2[i]);
-        const float o0 = attention_value<T>(acc[2 * i] * inv_l) * m3tis_q35::sigmoid_f32(gf.x);
-        const float o1 = attention_value<T>(acc[2 * i + 1] * inv_l) * m3tis_q35::sigmoid_f32(gf.y);
-        out_b2[i] = Pair(T(o0), T(o1));
+        out_b2[i] = gate_attention(acc[2 * i] * inv_l, acc[2 * i + 1] * inv_l, g_b2[i], sparse);
     }
     *reinterpret_cast<uint4*>(out_bf16 + ((size_t)r * nh_q + h) * 256 + d0) = out_u4;
 }
@@ -691,6 +714,13 @@ __global__ __launch_bounds__(256) void NAME( \
 }
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated, __nv_bfloat16, __nv_bfloat162)
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated_f16, half, half2)
+
+__global__ __launch_bounds__(256) void m3tis_qwen4_sparse_gqa(
+    const half* q, const half* gate, const half* k, const half* v, half* out,
+    const int* blocks, int rows, int pos, int cap) {
+    gqa_attend_gated<half, half2>(q, gate, k, v, out, rows, 24, 2, pos, cap,
+                                   1.f / 16.f, 24 * 512, blocks);
+}
 #undef DEFINE_GQA_ATTEND_GATED
 
 // 6a-r8. Zero-Spill 8-Row-Per-CTA Causal GQA + Output Sigmoid Gate (1 row/warp, 1 Q-head/CTA -> 8x L1 KV reuse, ~38 regs!).

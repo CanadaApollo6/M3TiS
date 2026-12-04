@@ -22,6 +22,10 @@ pub struct Qwen4ExpOps {
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     ngram: CudaFunction,
+    index_stage: CudaFunction,
+    index_pool: CudaFunction,
+    index_scores: CudaFunction,
+    index_select: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -39,9 +43,107 @@ impl Qwen4ExpOps {
             ple_gate: m.function("q4_ple_gate")?,
             ple_conv: m.function("q4_ple_conv")?,
             ngram: m.function("q4_ngram")?,
+            index_stage: m.function("q4_index_stage")?,
+            index_pool: m.function("q4_index_pool")?,
+            index_scores: m.function("q4_index_scores")?,
+            index_select: m.function("q4_index_select")?,
             _module: m,
         })
     }
+    /// Split fp16 [rows, 5, 128], append the raw keys, then pool newly complete blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_update(
+        &self,
+        stream: &Stream,
+        mut qk: CuDevicePtr,
+        mut qw: CuDevicePtr,
+        mut kw: CuDevicePtr,
+        mut queries: CuDevicePtr,
+        mut raw: CuDevicePtr,
+        mut pooled: CuDevicePtr,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut pos = position as i32;
+        let mut args = [
+            (&raw mut qk).cast(),
+            (&raw mut qw).cast(),
+            (&raw mut queries).cast(),
+            (&raw mut raw).cast(),
+            (&raw mut pos).cast(),
+        ];
+        unsafe {
+            self.index_stage
+                .launch((rows as u32, 5, 1), (32, 1, 1), 0, stream, &mut args)?;
+        }
+        let mut first = (position / 4) as i32;
+        let count = (position + rows) / 4 - position / 4;
+        if count > 0 {
+            let mut args = [
+                (&raw mut raw).cast(),
+                (&raw mut kw).cast(),
+                (&raw mut pooled).cast(),
+                (&raw mut first).cast(),
+            ];
+            unsafe {
+                self.index_pool
+                    .launch((count as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Score visible complete blocks for each row and emit the winning IDs in ascending order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_select(
+        &self,
+        stream: &Stream,
+        mut queries: CuDevicePtr,
+        mut pooled: CuDevicePtr,
+        mut scores: CuDevicePtr,
+        mut ids: CuDevicePtr,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let blocks = (position + rows) / 4;
+        let mut stride = blocks as i32;
+        let mut pos = position as i32;
+        let mut args = [
+            (&raw mut queries).cast(),
+            (&raw mut pooled).cast(),
+            (&raw mut scores).cast(),
+            (&raw mut pos).cast(),
+            (&raw mut stride).cast(),
+        ];
+        if blocks > 0 {
+            unsafe {
+                self.index_scores.launch(
+                    (blocks.div_ceil(8) as u32, rows as u32, 1),
+                    (32, 8, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+        let mut args = [
+            (&raw mut scores).cast(),
+            (&raw mut ids).cast(),
+            (&raw mut pos).cast(),
+            (&raw mut stride).cast(),
+        ];
+        unsafe {
+            self.index_select
+                .launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn expand(
         &self,

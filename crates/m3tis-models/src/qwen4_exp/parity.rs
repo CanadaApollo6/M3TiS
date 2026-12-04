@@ -1,3 +1,4 @@
+mod long;
 use m3tis_format::exl3_ref::f16_to_f32;
 use std::{
     fs,

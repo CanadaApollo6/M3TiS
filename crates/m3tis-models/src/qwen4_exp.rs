@@ -30,6 +30,8 @@ const PLE: &str = "model.language_model.layers.1.ple";
 const D: usize = 2560;
 const HD: usize = 4 * D;
 const CHUNK: usize = 64;
+const DENSE_LIMIT: usize = 2051;
+pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
 
 pub struct Qwen4ExpConfig {
@@ -52,6 +54,11 @@ impl Qwen4ExpConfig {
             ("num_attention_heads", 24),
             ("num_key_value_heads", 2),
             ("head_dim", 256),
+            ("indexer_n_heads", 4),
+            ("indexer_kv_heads", 1),
+            ("indexer_head_dim", 128),
+            ("indexer_compress_ratio", 4),
+            ("indexer_budget", 2048),
             ("full_attention_interval", 4),
             ("linear_num_key_heads", 16),
             ("linear_num_value_heads", 48),
@@ -116,7 +123,13 @@ struct Gdn {
     norm: DeviceBuf,
     out: Exl3Weight,
 }
+struct Indexer {
+    projection: Exl3Weight,
+    query_norm: DeviceBuf,
+    key_norm: DeviceBuf,
+}
 struct Attn {
+    indexer: Indexer,
     q: Exl3Weight,
     k: Exl3Weight,
     v: Exl3Weight,
@@ -155,7 +168,15 @@ enum MixerState {
         conv: DeviceBuf,
         recurrent: DeviceBuf,
     },
-    Attn(TieredKvLayer),
+    Attn {
+        kv: TieredKvLayer,
+        index: Option<IndexPlanes>,
+    },
+}
+struct IndexPlanes {
+    raw: DeviceBuf,
+    pooled: DeviceBuf,
+    selected: DeviceBuf,
 }
 pub struct Qwen4ExpState {
     mixers: Vec<MixerState>,
@@ -229,7 +250,13 @@ impl Loader<'_> {
         let mlp = format!("{base}.mlp");
         let shared = format!("{mlp}.shared_expert");
         let mixer = if i % 4 == 3 {
+            let index = format!("{att}.indexer");
             Mixer::Attn(Attn {
+                indexer: Indexer {
+                    projection: self.dense(&format!("{index}.index_qk_proj"), 640, D)?,
+                    query_norm: self.floats(&format!("{index}.q_layernorm.weight"), 128)?,
+                    key_norm: self.floats(&format!("{index}.k_layernorm.weight"), 128)?,
+                },
                 q: self.dense(&format!("{att}.q_proj"), 12288, D)?,
                 k: self.dense(&format!("{att}.k_proj"), 512, D)?,
                 v: self.dense(&format!("{att}.v_proj"), 512, D)?,
@@ -416,10 +443,8 @@ impl Qwen4ExpModel {
     }
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
         let d = &self.dev;
-        if max_ctx == 0 || max_ctx > 2051 {
-            return Err(
-                "Qwen4 dense attention supports 1..=2051 tokens; longer contexts need QSA".into(),
-            );
+        if !(1..=MAX_CONTEXT).contains(&max_ctx) {
+            return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
         let mut mixers = Vec::new();
         for layer in &self.layers {
@@ -430,14 +455,25 @@ impl Qwen4ExpModel {
                 },
                 // Holds fp16 K/V (exllamav3 stores fp16). The bf16 config only sizes 2-byte rows,
                 // which is sound while no older tier is quantized; give fp16 its own config first.
-                Mixer::Attn(_) => MixerState::Attn(TieredKvLayer::alloc(
-                    &d.ctx,
-                    TieredKvConfig::bf16(),
-                    max_ctx,
-                    2,
-                    256,
-                    CHUNK,
-                )?),
+                Mixer::Attn(_) => MixerState::Attn {
+                    kv: TieredKvLayer::alloc(
+                        &d.ctx,
+                        TieredKvConfig::bf16(),
+                        max_ctx,
+                        2,
+                        256,
+                        CHUNK,
+                    )?,
+                    index: if max_ctx > DENSE_LIMIT {
+                        Some(IndexPlanes {
+                            raw: d.ctx.alloc_device(max_ctx * 128 * 2)?,
+                            pooled: d.ctx.alloc_device(max_ctx / 4 * 128 * 2)?,
+                            selected: d.ctx.alloc_device(CHUNK * 512 * 4)?,
+                        })
+                    } else {
+                        None
+                    },
+                },
             });
         }
         Ok(Qwen4ExpState {
@@ -533,6 +569,52 @@ impl Device {
             .transpose()?;
         Ok((mixed, post))
     }
+    fn select_blocks(
+        &self,
+        x: &DeviceBuf,
+        w: &Indexer,
+        planes: Option<&IndexPlanes>,
+        pos: usize,
+        rows: usize,
+    ) -> Result<Option<CuDevicePtr>> {
+        let Some(planes) = planes else {
+            return Ok(None);
+        };
+        let qk = self.exl(
+            x.ptr(),
+            InputDType::F32,
+            &w.projection,
+            rows,
+            InputDType::F16,
+        )?;
+        let queries = self.ctx.alloc_device(rows * 4 * 128 * 2)?;
+        self.op.index_update(
+            &self.s,
+            qk.ptr(),
+            w.query_norm.ptr(),
+            w.key_norm.ptr(),
+            queries.ptr(),
+            planes.raw.ptr(),
+            planes.pooled.ptr(),
+            pos,
+            rows,
+        )?;
+        if pos + rows <= DENSE_LIMIT {
+            return Ok(None);
+        }
+        let scores = self.ctx.alloc_device(rows * ((pos + rows) / 4) * 4)?;
+        self.op.index_select(
+            &self.s,
+            queries.ptr(),
+            planes.pooled.ptr(),
+            scores.ptr(),
+            planes.selected.ptr(),
+            pos,
+            rows,
+        )?;
+        Ok(Some(planes.selected.ptr()))
+    }
+
     fn mixer(
         &self,
         x: &DeviceBuf,
@@ -588,7 +670,7 @@ impl Device {
                 )?;
                 self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, InputDType::F32)
             }
-            (Mixer::Attn(a), MixerState::Attn(kv)) => {
+            (Mixer::Attn(a), MixerState::Attn { kv, index }) => {
                 let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
                 let k = self.exl(x.ptr(), InputDType::F32, &a.k, r, InputDType::F16)?;
                 let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, InputDType::F16)?;
@@ -613,20 +695,36 @@ impl Device {
                     1e7,
                     1e-6,
                 )?;
-                self.q.gqa_attend_gated(
-                    &self.s,
-                    q.ptr(),
-                    qg.ptr(),
-                    kv.hot_k.ptr(),
-                    kv.hot_v.ptr(),
-                    out.ptr(),
-                    r,
-                    24,
-                    2,
-                    pos,
-                    kv.hot_cap,
-                    1. / 16.,
-                )?;
+                let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
+                if let Some(blocks) = selection {
+                    self.q.sparse_gqa(
+                        &self.s,
+                        q.ptr(),
+                        qg.ptr(),
+                        kv.hot_k.ptr(),
+                        kv.hot_v.ptr(),
+                        out.ptr(),
+                        blocks,
+                        r,
+                        pos,
+                        kv.hot_cap,
+                    )?;
+                } else {
+                    self.q.gqa_attend_gated(
+                        &self.s,
+                        q.ptr(),
+                        qg.ptr(),
+                        kv.hot_k.ptr(),
+                        kv.hot_v.ptr(),
+                        out.ptr(),
+                        r,
+                        24,
+                        2,
+                        pos,
+                        kv.hot_cap,
+                        1. / 16.,
+                    )?;
+                }
                 self.exl(out.ptr(), InputDType::F16, &a.out, r, InputDType::F32)
             }
             _ => Err("mixer state belongs to a different layer".into()),
@@ -774,6 +872,9 @@ impl Qwen4ExpModel {
         mut observe: impl FnMut(usize, &[i32]),
     ) -> Result<DeviceBuf> {
         let r = tokens.len();
+        if !(1..=CHUNK).contains(&r) {
+            return Err(format!("Flash-Next chunk must be in 1..={CHUNK}").into());
+        }
         if st.position + r > st.max_ctx {
             return Err("Qwen4 context exceeded".into());
         }
@@ -823,8 +924,8 @@ impl Qwen4ExpEngine {
         if opts.lora_dir.is_some() || opts.drafter_dir.is_some() {
             return Err("Flash-Next supports the base text checkpoint only".into());
         }
-        if !(1..=2051).contains(&opts.max_ctx) {
-            return Err("Flash-Next contexts above 2051 tokens need QSA".into());
+        if !(1..=MAX_CONTEXT).contains(&opts.max_ctx) {
+            return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
         let model = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
         Self::from_model(model, opts, start)
@@ -837,7 +938,12 @@ impl Qwen4ExpEngine {
                 .iter()
                 .map(|m| match m {
                     MixerState::Gdn { conv, recurrent } => conv.len() + recurrent.len(),
-                    MixerState::Attn(kv) => kv.vram_bytes(),
+                    MixerState::Attn { kv, index } => {
+                        kv.vram_bytes()
+                            + index
+                                .as_ref()
+                                .map_or(0, |p| p.raw.len() + p.pooled.len() + p.selected.len())
+                    }
                 })
                 .sum::<usize>();
         let pool = &model.moe.pool;
