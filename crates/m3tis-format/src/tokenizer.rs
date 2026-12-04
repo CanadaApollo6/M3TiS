@@ -1122,7 +1122,7 @@ mod tests {
 
     #[test]
     fn real_inkling2_o200k_tokenizer_parity_if_present() {
-        let p = Path::new("/home/riels/models/Inkling-2-Mini/tokenizer.json");
+        let p = Path::new("/home/riels/models/Inkling-2-Mini-M3TiS-v2/tokenizer.json");
         if !p.exists() {
             return;
         }

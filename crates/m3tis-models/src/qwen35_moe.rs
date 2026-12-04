@@ -8627,22 +8627,22 @@ mod tests {
         let cases: &[(&str, &str, &str, &str, usize)] = &[
             (
                 "Qwen3.8-27B dense + DFlash2",
-                "/home/riels/models/Qwen3.8-27B-exl3@4.00bpw",
+                "/home/riels/models/Qwen3.8-27B-M3TiS-v2",
                 "",
                 "/home/riels/models/Qwen3.8-27B-DFlash2",
                 0,
             ),
             (
                 "Ornith-1.5-35B MoE pf_batch=0 + DFlash",
-                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB",
-                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB/experts.m3tis",
+                "/home/riels/models/Ornith-1.5-35B-A3B-M3TiS-v2",
+                "/home/riels/models/Ornith-1.5-35B-A3B-M3TiS-v2/experts.m3tis",
                 "/home/riels/models/Ornith-1.5-35B-A3B-DFlash",
                 0,
             ),
             (
                 "Ornith-1.5-35B MoE pf_batch=2048 + DFlash",
-                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB",
-                "/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB/experts.m3tis",
+                "/home/riels/models/Ornith-1.5-35B-A3B-M3TiS-v2",
+                "/home/riels/models/Ornith-1.5-35B-A3B-M3TiS-v2/experts.m3tis",
                 "/home/riels/models/Ornith-1.5-35B-A3B-DFlash",
                 2048,
             ),

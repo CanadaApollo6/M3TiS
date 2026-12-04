@@ -7662,7 +7662,7 @@ mod tests {
             }
         }
 
-        let ckpt = Path::new("/home/riels/models/Inkling-2-Mini");
+        let ckpt = Path::new("/home/riels/models/Inkling-2-Mini-M3TiS-v2");
         let drafter = Path::new("/home/riels/models/Inkling-2-Mini-DFlash2");
         assert!(
             ckpt.is_dir(),
