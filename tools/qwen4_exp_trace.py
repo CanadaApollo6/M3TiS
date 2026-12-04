@@ -39,6 +39,12 @@ def report(db, start, end, tiles):
     exposed = union_ns(kernels + dma) - union_ns(kernels)
     print(f"Expert H2D  {sum(c[2] for c in copies)} bytes, {active / 1e6:.3f} ms, "
           f"{exposed / 1e6:.3f} ms outside kernels")
+    scale = db.execute(f"SELECT start,end,bytes FROM {COPY} WHERE {within} "
+                       "AND copyKind=1 AND bytes IN (1280,5120)", bounds).fetchall()
+    with_scale = dma + [(a, b) for a, b, _ in scale]
+    exposed_with_scale = union_ns(kernels + with_scale) - union_ns(kernels)
+    print(f"Expert H2D including scale-size copies  {sum(c[2] for c in copies + scale)} bytes, "
+          f"{union_ns(with_scale) / 1e6:.3f} ms, {exposed_with_scale / 1e6:.3f} ms outside kernels")
     for table, key in ((KERNEL, "shortName"), (API, "nameId")):
         rows = db.execute(f"SELECT s.value,COUNT(*),SUM(a.end-a.start)*1e-6 AS ms "
                           f"FROM {table} a JOIN StringIds s ON a.{key}=s.id "
