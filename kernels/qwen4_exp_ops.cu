@@ -777,30 +777,31 @@ extern "C" __global__ void q4_hc8_dequant(const signed char* q, const half* scal
     w[layout == 2 ? i - j + (j % 32) * 8 + j / 32 : i] = __float2half_rn(value);
 }
 
-namespace {
-// Inverse RMS of one 2,560-wide stream. Same loop and reduction as q4_norm with 256
-// threads, so nf = x * inv * (1 + w) matches the separate norm kernel bit for bit.
-__device__ __forceinline__ float hc8_inv_rms(const float* x) {
-    float sq = 0;
-    for (int d = threadIdx.x; d < 2560; d += 256)
-        sq += x[d] * x[d];
-    return rsqrtf(block_sum(sq) / 2560 + 1e-6f);
-}
-}
-
 // Singleton INT8 down projection with the hyper-connection RMS norm folded in.
 // Blocks 0..79 take sixteen rows of one stream's 2,560 inputs and write per-stream
 // partial sums [4][320]; blocks 0..3 also write the four inverse RMS values that
 // q4_hc8_norm_up_mix reads. Blocks 80..83 compute one FP16 inject row each (packed
 // layout, as q4_hc_vec) and write post = 2 sigmoid(v / 4).
-extern "C" __global__ void __launch_bounds__(256) q4_hc8_norm_down(
+// Every load a block waits on issues before the weight loads, so the norm is done while
+// the weights stream in. The sums keep q4_norm's order (thread t adds x[t + 256 i]
+// for i = 0..9, then block_sum), so inv and nf match the separate norm kernel bit for bit.
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
     const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
     const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* post, float* inv_out) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (blockIdx.x >= 80) {
         __shared__ float inv[4];
+        float xv[4][10];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) xv[h][i] = x[h * 2560 + threadIdx.x + i * 256];
+        #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            const float v = hc8_inv_rms(x + h * 2560);
+            float sq = 0;
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) sq += xv[h][i] * xv[h][i];
+            const float v = rsqrtf(block_sum(sq) / 2560 + 1e-6f);
             if (!threadIdx.x) inv[h] = v;
             __syncthreads();
         }
@@ -831,9 +832,19 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc8_norm_down(
         }
         return;
     }
+    // Normalized stream h. Lane l of step it reads 16-float chunk c = 32 it + l as four
+    // float4 slots, swizzled by (c >> 1) & 3 so each 8-lane phase hits distinct banks.
+    __shared__ float4 nfs[640];
     const int group = blockIdx.x / 4, h = blockIdx.x % 4;
     const int base = h * 2560;
+    float xv[10], gv[10];
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) {
+        xv[i] = x[base + threadIdx.x + i * 256];
+        gv[i] = nw[base + threadIdx.x + i * 256];
+    }
     int4 w[2][5];
+    half sc[2][5];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = group * 16 + warp * 2 + r;
@@ -841,39 +852,51 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc8_norm_down(
         for (int it = 0; it < 5; ++it)
             w[r][it] = __ldg(reinterpret_cast<const int4*>(q + size_t(row) * 10240 + base + it * 512 + lane * 16));
     }
-    const float inv = hc8_inv_rms(x + base);
-    if (blockIdx.x < 4 && !threadIdx.x) inv_out[h] = inv;
-    float nf[5][16];
-    #pragma unroll
-    for (int it = 0; it < 5; ++it) {
-        const int k = base + it * 512 + lane * 16;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float4 v = *reinterpret_cast<const float4*>(x + k + 4 * j);
-            const float4 g = *reinterpret_cast<const float4*>(nw + k + 4 * j);
-            nf[it][4 * j] = v.x * inv * (1.f + g.x);
-            nf[it][4 * j + 1] = v.y * inv * (1.f + g.y);
-            nf[it][4 * j + 2] = v.z * inv * (1.f + g.z);
-            nf[it][4 * j + 3] = v.w * inv * (1.f + g.w);
-        }
-    }
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = group * 16 + warp * 2 + r;
-        float acc = 0.f;
         #pragma unroll
-        for (int it = 0; it < 5; ++it) {
-            const int k = base + it * 512 + lane * 16;
-            acc = fmaf(hc8_dot16(w[r][it], nf[it]), __half2float(scales[row * 160 + k / 64]), acc);
+        for (int it = 0; it < 5; ++it) sc[r][it] = scales[row * 160 + (base + it * 512 + lane * 16) / 64];
+    }
+    float sq = 0;
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) sq += xv[i] * xv[i];
+    const float inv = rsqrtf(block_sum(sq) / 2560 + 1e-6f);
+    if (blockIdx.x < 4 && !threadIdx.x) inv_out[h] = inv;
+    float* nfl = reinterpret_cast<float*>(nfs);
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) {
+        const int d = threadIdx.x + i * 256, c = d / 16, j = (d / 4) % 4;
+        nfl[(c * 4 + (j ^ ((c >> 1) & 3))) * 4 + d % 4] = xv[i] * inv * (1.f + gv[i]);
+    }
+    __syncthreads();
+    float acc[2] = {0.f, 0.f};
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        const int c = it * 32 + lane;
+        float n[16];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 v = nfs[c * 4 + (j ^ ((c >> 1) & 3))];
+            n[4 * j] = v.x;
+            n[4 * j + 1] = v.y;
+            n[4 * j + 2] = v.z;
+            n[4 * j + 3] = v.w;
         }
-        acc = warp_sum(acc);
-        if (!lane) partial[h * 320 + row] = acc;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) acc[r] = fmaf(hc8_dot16(w[r][it], n), __half2float(sc[r][it]), acc[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float a = warp_sum(acc[r]);
+        if (!lane) partial[h * 320 + group * 16 + warp * 2 + r] = a;
     }
 }
 
 // Singleton INT8 up projection and four-stream mix. A block owns 32 features; warp h
 // computes head h for the lane's feature, then one warp mixes the four heads, rebuilding
-// the normalized streams from x, the norm weight and the inverse RMS.
+// the normalized streams from x, the norm weight and the inverse RMS. The partial sums,
+// scales and mix inputs load before the weights.
 extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
                                               const half* __restrict__ scales, const float* __restrict__ x,
                                               const float* __restrict__ nw, const float* __restrict__ inv,
@@ -881,32 +904,51 @@ extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial,
     __shared__ float low[320];
     __shared__ float gates[4][32];
     const int head = threadIdx.x / 32, lane = threadIdx.x % 32, tile = blockIdx.x;
+    float p[3][4];
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 128;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) p[j][h] = i < 320 ? partial[h * 320 + i] : 0.f;
+    }
+    float xm[4], gm[4], im[4];
+    if (threadIdx.x < 32) {
+        const int d = tile * 32 + lane;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            xm[h] = x[h * 2560 + d];
+            gm[h] = nw[h * 2560 + d];
+            im[h] = inv[h];
+        }
+    }
+    const half* ws = scales + (tile * 4 + head) * 5 * 32 + lane;
+    half sc[5];
+    #pragma unroll
+    for (int g = 0; g < 5; ++g) sc[g] = ws[g * 32];
     const int4* wq = reinterpret_cast<const int4*>(q) + size_t(tile * 4 + head) * 20 * 32 + lane;
     int4 w[20];
     #pragma unroll
     for (int c = 0; c < 20; ++c) w[c] = __ldg(wq + c * 32);
-    for (int i = threadIdx.x; i < 320; i += blockDim.x)
-        low[i] = linear_output(partial[i] + partial[320 + i] + partial[640 + i] + partial[960 + i], 1);
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 128;
+        if (i < 320) low[i] = linear_output(p[j][0] + p[j][1] + p[j][2] + p[j][3], 1);
+    }
     __syncthreads();
-    const half* ws = scales + (tile * 4 + head) * 5 * 32 + lane;
     float acc = 0.f;
     #pragma unroll
     for (int g = 0; g < 5; ++g) {
         float s = 0.f;
         #pragma unroll
         for (int c = 0; c < 4; ++c) s += hc8_dot16(w[g * 4 + c], low + (g * 4 + c) * 16);
-        acc = fmaf(s, __half2float(ws[g * 32]), acc);
+        acc = fmaf(s, __half2float(sc[g]), acc);
     }
     gates[head][lane] = sigmoid(acc);
     __syncthreads();
     if (threadIdx.x < 32) {
-        const int d = tile * 32 + lane;
         float v = 0.f;
         #pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const int k = h * 2560 + d;
-            v += x[k] * inv[h] * (1.f + nw[k]) * gates[h][lane];
-        }
-        mixed[d] = __half2float(__float2half_rn(v * .25f));
+        for (int h = 0; h < 4; ++h) v += xm[h] * im[h] * (1.f + gm[h]) * gates[h][lane];
+        mixed[tile * 32 + lane] = __half2float(__float2half_rn(v * .25f));
     }
 }
