@@ -26,6 +26,7 @@ impl<'a> Repo<'a> {
 pub struct CatalogEntry {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
+    pub directory_aliases: &'static [&'static str],
     pub display_name: &'static str,
     pub hf_repo: &'static str,
     pub hf_revision: Option<&'static str>,
@@ -69,6 +70,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "glm-5.3-flash",
         aliases: &["glm-5.3-flash", "glm53", "glm"],
+        directory_aliases: &[],
         display_name: "GLM-5.3-Flash (M3TiS 320B)",
         hf_repo: "CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2",
         hf_revision: None,
@@ -87,6 +89,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "ornith-1.5-35b",
         aliases: &["ornith-1.5-35b", "ornith-35b", "qwen3.5-35b", "35b"],
+        directory_aliases: &["Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB"],
         display_name: "Ornith-1.5-35B-A3B (M3TiS Qwen3.5-MoE)",
         hf_repo: "CanadaApollo6/Ornith-1.5-35B-A3B-M3TiS-v2",
         hf_revision: None,
@@ -105,6 +108,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "ornith-1.5-122b",
         aliases: &["ornith-1.5-122b", "ornith-122b", "qwen3.5-122b", "122b"],
+        directory_aliases: &["Ornith-1.5-122B-EXL3-3bpw-mixed"],
         display_name: "Ornith-1.5-122B (M3TiS Qwen3.5-MoE)",
         hf_repo: "CanadaApollo6/Ornith-1.5-122B-M3TiS-v2",
         hf_revision: None,
@@ -123,6 +127,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "ornith-1.5-397b",
         aliases: &["ornith-1.5-397b", "ornith-397b", "qwen3.5-397b", "397b"],
+        directory_aliases: &[],
         display_name: "Ornith-1.5-397B (M3TiS Qwen3.5-MoE)",
         hf_repo: "emwesoft/Ornith-1.5-397B-EXL3-HQ-35bpw",
         hf_revision: None,
@@ -141,6 +146,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "inkling-2-mini",
         aliases: &["inkling-2-mini", "inkling2-mini", "inkling2", "inkling"],
+        directory_aliases: &[],
         display_name: "Inkling-2-Mini (Pi-Adapted Looped MoE + DFlash2)",
         hf_repo: "CanadaApollo6/Inkling-2-Mini-M3TiS-v2",
         hf_revision: None,
@@ -159,6 +165,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen3.8-flash-next",
         aliases: &["qwen3.8-flash-next", "flash-next"],
+        directory_aliases: &[],
         display_name: "Qwen3.8-Flash-Next (125B-A6B EXL3)",
         hf_repo: "turboderp/Qwen3.8-Flash-Next-exl3",
         hf_revision: Some("2.68bpw_h6_ng8"),
@@ -177,6 +184,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen3.8-27b",
         aliases: &["qwen3.8-27b", "qwen38-27b", "qwen38", "qwen3.8", "27b"],
+        directory_aliases: &["Qwen3.8-27B-exl3@4.00bpw"],
         display_name: "Qwen3.8-27B (Pi-Adapted Dense Hybrid + DFlash2)",
         hf_repo: "CanadaApollo6/Qwen3.8-27B-M3TiS-v2",
         hf_revision: None,
@@ -263,7 +271,7 @@ pub fn lookup_catalog_by_dir(dir: &Path) -> Option<&'static CatalogEntry> {
     for entry in CATALOG {
         let repo_tail = repo_tail_name(entry.hf_repo);
         let flat = entry.hf_repo.replace('/', "--");
-        if fname.eq_ignore_ascii_case(entry.id) {
+        if fname.eq_ignore_ascii_case(entry.id) || entry.directory_aliases.contains(&fname) {
             return Some(entry);
         }
         match entry.hf_revision {
@@ -426,21 +434,20 @@ pub fn find_local_repo_dir(hf_repo: &str) -> Option<PathBuf> {
     find_local_repo_dir_rev(hf_repo, None)
 }
 
-fn dir_looks_populated(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-            if (ext == "safetensors" || ext == "m3tis")
-                && ent.file_type().is_ok_and(|t| t.is_file())
-            {
-                return true;
+fn has_weights(dir: &Path, follow_links: bool) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("safetensors" | "m3tis")
+            ) && if follow_links {
+                path.is_file()
+            } else {
+                entry.file_type().is_ok_and(|t| t.is_file())
             }
-        }
-    }
-    false
+        })
+    })
 }
 
 fn known_repo(name: &str) -> bool {
@@ -472,13 +479,6 @@ pub fn default_download_dir_rev(hf_repo: &str, revision: Option<&str>) -> Option
         repo_tail_name(hf_repo).to_owned()
     };
     Some(root.join(revision_dir_name(&base, revision)))
-}
-
-fn command_exists(name: &str) -> bool {
-    let Some(paths) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&paths).any(|dir| dir.join(name).is_file())
 }
 
 pub struct PullResult {
@@ -540,7 +540,8 @@ pub fn pull_target(
             revision,
         }],
     };
-    let dirs = transfer::acquire(&repos, force, plain, false)?.expect("noninteractive pull");
+    let dirs = transfer::acquire(&repos, force, plain, transfer::Prompt::None)?
+        .expect("noninteractive pull");
     let mut dirs = dirs.into_iter();
     let model_dir = dirs.next().unwrap();
     let drafter_dir = catalog
@@ -563,28 +564,32 @@ pub fn prepare_launch(
     ask: bool,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let repos = entry.repos(drafter, lora);
-    let Some(mut paths) = transfer::acquire(&repos[..1], false, plain, ask)? else {
+    use transfer::Prompt;
+    let prompt = if ask {
+        Prompt::Checkpoint
+    } else {
+        Prompt::None
+    };
+    let Some(mut paths) = transfer::acquire(&repos[..1], false, plain, prompt)? else {
         return Ok(None);
     };
     let checkpoint = paths.pop();
-    let companions = &repos[1..];
-    let reason = match transfer::acquire(companions, false, plain, ask) {
-        Ok(Some(_)) => return Ok(checkpoint),
-        Ok(None) => "download declined".to_owned(),
-        Err(e) => e
-            .to_string()
-            .lines()
-            .next()
-            .unwrap_or("download failed")
-            .to_owned(),
-    };
-    for repo in companions.iter().filter(|r| !storage::locate(**r).ready()) {
+    for repo in &repos[1..] {
         let kind = if entry.drafter_hf_repo == Some(repo.name) {
             "drafter"
         } else {
             "LoRA"
         };
-        eprintln!("Skipped optional {kind} {} ({reason}).", repo.name);
+        let prompt = if ask {
+            Prompt::Companion(kind)
+        } else {
+            Prompt::None
+        };
+        match transfer::acquire(std::slice::from_ref(repo), false, plain, prompt) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!("Skipped optional {kind} {} (download declined).", repo.name),
+            Err(e) => eprintln!("Skipped optional {kind} {}: {e}", repo.name),
+        }
     }
     Ok(checkpoint)
 }
@@ -643,8 +648,15 @@ pub fn resolve_model_target(
 
     let as_path = PathBuf::from(raw);
     let (ckpt_dir, catalog, auto_drafter, auto_lora) = if as_path.is_dir() {
+        if fs::symlink_metadata(as_path.join(manifest::PENDING)).is_ok() {
+            return Err(format!(
+                "{} has a pending download. Rerun the pull to finish it.",
+                as_path.display()
+            )
+            .into());
+        }
         if let Ok(m) = manifest::Manifest::load(&as_path.join(manifest::COMPLETE)) {
-            storage::check_tracked_files(&as_path, &m, true)?;
+            storage::check_launch_files(&as_path, &m)?;
         }
         let cat = lookup_catalog_by_dir(&as_path);
         let dr = if allow_auto_drafter {
@@ -661,6 +673,34 @@ pub fn resolve_model_target(
         };
         (as_path, cat, dr, lr)
     } else if let Ok((hf_repo, rev, maybe_cat)) = resolve_pull_spec(raw, None) {
+        // A short unmanaged name cannot prove which Hub owner supplied it.
+        // Point to it explicitly before an automatic pull chooses a new directory.
+        if maybe_cat.is_none()
+            && !known_repo(&hf_repo)
+            && matches!(
+                storage::locate(Repo {
+                    name: &hf_repo,
+                    revision: rev
+                })
+                .status(),
+                Status::Remote(_)
+            )
+        {
+            let short = revision_dir_name(repo_tail_name(&hf_repo), rev);
+            if let Some(dir) = models_roots()
+                .into_iter()
+                .map(|r| r.join(&short))
+                .find(|p| {
+                    ![manifest::COMPLETE, manifest::PENDING]
+                        .iter()
+                        .any(|name| fs::symlink_metadata(p.join(name)).is_ok())
+                        && p.join("config.json").is_file()
+                        && has_weights(p, true)
+                })
+            {
+                return Err(format!("Found a matching local directory for '{raw}'. Use 'metis serve {}' to launch it.", dir.display()).into());
+            }
+        }
         let local = if auto_pull {
             match maybe_cat {
                 Some(entry) => {
@@ -689,7 +729,7 @@ pub fn resolve_model_target(
             if let Some(dir) = storage::locate(repo).dir
                 && let Ok(m) = manifest::Manifest::read(&dir.join(manifest::COMPLETE), repo)
             {
-                storage::check_tracked_files(&dir, &m, true)?;
+                storage::check_launch_files(&dir, &m)?;
             }
             if let Some(cat) = maybe_cat {
                 return Err(format!(
@@ -874,11 +914,22 @@ pub fn print_model_sizes() -> Result<(), Box<dyn Error>> {
     }
     for dir in storage::legacy_dirs(&models_roots())? {
         let size = storage::DiskUsage::default().measure(&dir, false)?;
-        println!(
-            "{}  [legacy, not in catalog]  {}",
-            dir.display(),
-            bytes(size)
-        );
+        let label = if let Some(cat) = lookup_catalog_by_dir(&dir)
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| cat.directory_aliases.contains(&n))
+        {
+            format!("directory alias for {}", cat.id)
+        } else if [manifest::COMPLETE, manifest::PENDING]
+            .iter()
+            .any(|n| manifest::Manifest::load(&dir.join(n)).is_ok())
+        {
+            "not in catalog".to_owned()
+        } else {
+            "legacy, not in catalog".to_owned()
+        };
+        println!("{}  [{label}]  {}", dir.display(), bytes(size));
         total += usage.measure(&dir, false)?;
     }
     println!("Total disk usage: {}", bytes(total));

@@ -1,7 +1,5 @@
 use super::manifest::{self, COMPLETE, Manifest, PENDING};
-use super::{
-    Repo, default_download_dir_rev, dir_looks_populated, local_repo_candidates_rev, models_roots,
-};
+use super::{Repo, default_download_dir_rev, has_weights, local_repo_candidates_rev, models_roots};
 use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat2, statvfs, unlinkat};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -256,45 +254,102 @@ pub(super) fn check_owner(dir: &Path, repo: Repo<'_>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn edited_file(dir: &Path, completed: &Manifest, marker: &fs::Metadata) -> Option<PathBuf> {
-    for f in &completed.files {
-        let path = dir.join(&f.path);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file()
-            || meta.len() != f.size
-            || (!f.unchanged_since(&meta, marker) && !f.matches_object(&path).unwrap_or(false))
+fn runtime_file(file: &Path) -> bool {
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    matches!(
+        file.extension().and_then(|s| s.to_str()),
+        Some("safetensors" | "m3tis" | "bin")
+    ) || matches!(
+        name,
+        "config.json"
+            | "merges.txt"
+            | "special_tokens_map.json"
+            | "added_tokens.json"
+            | "spiece.model"
+            | "sentencepiece.bpe.model"
+    ) || name.ends_with("_config.json")
+        || name.ends_with(".safetensors.index.json")
+        || name.ends_with(".bin.index.json")
+        || name.starts_with("tokenizer.")
+        || name.starts_with("vocab.")
+        || name.starts_with("chat_template.")
+        || file.starts_with("chat_templates")
+}
+
+enum TrackedChange {
+    Missing,
+    Edited,
+}
+
+fn tracked_change(
+    dir: &Path,
+    file: &manifest::RepoFile,
+    marker: &fs::Metadata,
+) -> Option<TrackedChange> {
+    match fs::symlink_metadata(dir.join(&file.path)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(TrackedChange::Missing),
+        Ok(meta)
+            if meta.is_file() && meta.len() == file.size && file.unchanged_since(&meta, marker) =>
         {
-            return Some(path);
+            None
         }
+        _ => Some(TrackedChange::Edited),
     }
-    None
+}
+
+fn repair_message(dir: &Path, file: &str, m: &Manifest, change: TrackedChange) -> String {
+    let path = dir.join(file);
+    let pull = format!(
+        "metis pull {}@{} --no-drafter --no-lora",
+        m.repo, m.revision
+    );
+    match change {
+        TrackedChange::Missing => {
+            format!("{} is missing. Run '{pull}' to restore it.", path.display())
+        }
+        TrackedChange::Edited => format!(
+            "{} differs from the download manifest. Run '{pull} --force' to verify its contents and replace local edits.",
+            path.display()
+        ),
+    }
 }
 
 pub(super) fn check_edits(dir: &Path, repo: Repo<'_>) -> Result<(), Box<dyn Error>> {
     if let Ok(m) = Manifest::read(&dir.join(COMPLETE), repo) {
-        check_tracked_files(dir, &m, false)?;
+        let marker = fs::metadata(dir.join(COMPLETE))?;
+        for file in &m.files {
+            if let Some(change @ TrackedChange::Edited) = tracked_change(dir, file, &marker) {
+                return Err(repair_message(dir, &file.path, &m, change).into());
+            }
+        }
     }
     Ok(())
 }
 
-pub(super) fn check_tracked_files(
-    dir: &Path,
-    m: &Manifest,
-    require_all: bool,
-) -> Result<(), Box<dyn Error>> {
-    if let Some(path) = edited_file(dir, m, &fs::metadata(dir.join(COMPLETE))?) {
-        return Err(format!("{} differs from the download manifest. Use 'metis pull {}@{} --force' to replace local edits.", path.display(), m.repo, m.revision).into());
+pub(super) fn check_launch_files(dir: &Path, m: &Manifest) -> Result<(), Box<dyn Error>> {
+    let marker = fs::metadata(dir.join(COMPLETE))?;
+    let mut advisory = Vec::new();
+    for file in &m.files {
+        if let Some(change) = tracked_change(dir, file, &marker) {
+            if runtime_file(Path::new(&file.path)) {
+                return Err(repair_message(dir, &file.path, m, change).into());
+            }
+            advisory.push(file.path.as_str());
+        }
     }
-    if require_all && let Some(file) = m.files.iter().find(|f| !dir.join(&f.path).is_file()) {
-        return Err(format!(
-            "{} is missing. Run 'metis pull {}@{}' to restore it.",
-            dir.join(&file.path).display(),
-            m.repo,
-            m.revision
-        )
-        .into());
+    if !advisory.is_empty() {
+        use std::sync::{LazyLock, Mutex};
+        static WARNED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+        if WARNED.lock().unwrap().insert(dir.canonicalize()?) {
+            eprintln!(
+                "warning: {} has changed or missing non-runtime files: {}",
+                dir.display(),
+                advisory.join(", ")
+            );
+        }
     }
     Ok(())
 }
@@ -337,13 +392,12 @@ fn status_at(repo: Repo<'_>, dir: &Path) -> Status {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Ok(marker) if marker.is_file() => {
                 if let Ok(manifest) = Manifest::read(&path, repo) {
-                    let p = progress(dir, &manifest);
                     let total = manifest.total();
-                    if finished && p.complete && edited_file(dir, &manifest, &marker).is_none() {
+                    if finished && check_launch_files(dir, &manifest).is_ok() {
                         return Status::OnDisk(total);
                     }
                     return Status::Partial {
-                        present: p.present,
+                        present: progress(dir, &manifest).present,
                         total: Some(total),
                     };
                 }
@@ -355,11 +409,16 @@ fn status_at(repo: Repo<'_>, dir: &Path) -> Status {
             total: None,
         };
     }
-    if dir_looks_populated(dir) {
+    if has_weights(dir, true) {
         let mut size = 0;
-        let _ = walk(dir, &mut |_, m| {
+        let _ = walk(dir, &mut |path, m| {
             if m.is_file() {
                 size += m.len();
+            } else if m.is_symlink()
+                && let Ok(target) = fs::metadata(path)
+                && target.is_file()
+            {
+                size += target.len();
             }
         });
         return Status::OnDisk(size);
@@ -615,10 +674,15 @@ pub(super) fn legacy_dirs(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
 }
 
 fn is_legacy(path: &Path) -> bool {
-    dir_looks_populated(path)
+    if fs::symlink_metadata(path.join(".git")).is_ok() {
+        return false;
+    }
+    (fs::symlink_metadata(path.join("config.json")).is_ok_and(|m| m.is_file())
+        && has_weights(path, false))
         || [PENDING, COMPLETE]
             .iter()
             .any(|n| Manifest::load(&path.join(n)).is_ok())
+        || fs::symlink_metadata(path.join(PENDING)).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
 fn shared_with<'a>(
@@ -712,9 +776,21 @@ pub(crate) fn remove_model(
         }
         let removal = Removal::open(dir, &roots)?;
         let approved = removal.approved_dir();
+        if fs::symlink_metadata(approved.join(".git")).is_ok() {
+            return Err(format!(
+                "refusing to remove a Git checkout: {}",
+                removal.path.display()
+            )
+            .into());
+        }
         if let Some(repo) = repo {
             check_owner(&approved, repo)?;
-            if matches!(status_at(repo, &approved), Status::Remote(_))
+            let has_marker = [PENDING, COMPLETE]
+                .iter()
+                .any(|n| fs::symlink_metadata(approved.join(n)).is_ok_and(|m| m.is_file()));
+            if !has_marker
+                && !has_weights(&approved, false)
+                && incomplete_files(&approved)?.is_empty()
                 && fs::read_dir(&approved)?.next().is_some()
             {
                 return Err(format!(
@@ -775,12 +851,14 @@ mod tests {
                     size: 10,
                     etag: "abc".into(),
                     modified: None,
+                    stamp: None,
                 },
                 RepoFile {
                     path: "nested/config.json".into(),
                     size: 2,
                     etag: "def".into(),
                     modified: None,
+                    stamp: None,
                 },
             ],
         }
@@ -872,7 +950,15 @@ mod tests {
         let root_link = temp.path().join("linked-root");
         symlink(&root, &root_link).unwrap();
         fs::create_dir(&link).unwrap();
-        assert!(Removal::open(root_link.join("model"), &[root_link]).is_ok());
+        fs::create_dir(root.join("other")).unwrap();
+        let linked = Removal::open(root_link.join("other"), &[root_link]).unwrap();
+        for fd in [&linked.root, &linked.directory] {
+            assert!(
+                rustix::io::fcntl_getfd(fd)
+                    .unwrap()
+                    .contains(rustix::io::FdFlags::CLOEXEC)
+            );
+        }
         symlink(&outside, link.join("nested")).unwrap();
         Removal::open(link.clone(), &roots)
             .unwrap()

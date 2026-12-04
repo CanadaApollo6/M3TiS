@@ -1,9 +1,9 @@
-use super::manifest::{self, COMPLETE, Manifest, PENDING};
+use super::manifest::{self, COMPLETE, FileStamp, Manifest, PENDING};
 use super::storage::{
     bytes, check_download_directory, check_edits, check_owner, clean_incomplete, confirm,
     filesystem, incomplete_files, locate, measure_progress, progress,
 };
-use super::{Located, Repo, command_exists};
+use super::{Located, Repo};
 use crate::style;
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, mkdirat, openat2};
 use std::collections::{HashMap, VecDeque};
@@ -11,7 +11,7 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::{fs::MetadataExt, process::CommandExt};
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
@@ -38,20 +38,14 @@ pub(super) fn check_space<'a>(
     Ok(())
 }
 
-// A stamp is valid only for the inode whose bytes we verified during preflight.
-type Stamp = (u64, u64, i64, i64);
-
-fn stamp(meta: &fs::Metadata) -> Stamp {
-    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
-}
-
 struct Download {
     manifest: Arc<Manifest>,
     dir: PathBuf,
     needed: u64,
     reclaimable: u64,
+    force: bool,
     refreshing: bool,
-    kept: HashMap<String, Stamp>,
+    kept: HashMap<String, FileStamp>,
 }
 
 impl Download {
@@ -61,14 +55,24 @@ impl Download {
             .dir
             .as_deref()
             .ok_or("set M3TIS_MODELS_DIR or an absolute HOME to download weights")?;
-        check_owner(dir, repo)?;
-        if !force {
-            check_edits(dir, repo)?;
+        if let Ok(target) = fs::read_link(dir)
+            && fs::metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "model symlink {} points to missing target {}",
+                dir.display(),
+                dir.parent().unwrap().join(target).display()
+            )
+            .into());
         }
+        check_owner(dir, repo)?;
         let previous = [PENDING, COMPLETE]
             .into_iter()
             .find_map(|name| Manifest::read(&dir.join(name), repo).ok());
         let refreshing = force || previous.as_ref().is_some_and(|m| m.refresh);
+        if !refreshing {
+            check_edits(dir, repo)?;
+        }
         let manifest = match previous {
             Some(m) if !force => Arc::new(m),
             _ => manifest::remote(repo)?,
@@ -98,8 +102,8 @@ impl Download {
                                 && f.etag == file.etag
                                 && f.unchanged_since(&meta, marker)
                         });
-                if tracked || file.matches_object(&path)? {
-                    kept.insert(file.path.clone(), stamp(&meta));
+                if tracked || (force && file.matches_object(&path)?) {
+                    kept.insert(file.path.clone(), FileStamp::from(&meta));
                     reusable += file.size;
                 }
             }
@@ -112,6 +116,7 @@ impl Download {
             manifest,
             dir: dir.to_owned(),
             refreshing,
+            force,
             kept,
         })
     }
@@ -155,13 +160,12 @@ impl Download {
             revision: Some(&m.revision),
         };
         check_owner(&self.dir, repo)?;
-        if !self.refreshing {
-            check_edits(&self.dir, repo)?;
-            if [PENDING, COMPLETE]
-                .iter()
-                .filter_map(|name| Manifest::read(&self.dir.join(name), repo).ok())
-                .next()
-                .is_some_and(|current| current.commit != m.commit)
+        if !self.force {
+            let current = [PENDING, COMPLETE]
+                .into_iter()
+                .find_map(|name| Manifest::read(&self.dir.join(name), repo).ok());
+            if current.as_ref().is_some_and(|c| c.commit != m.commit)
+                || self.refreshing != current.is_some_and(|c| c.refresh)
             {
                 return Err(format!(
                     "{} changed since preflight. Retry the pull.",
@@ -169,11 +173,14 @@ impl Download {
                 )
                 .into());
             }
+            if !self.refreshing {
+                check_edits(&self.dir, repo)?;
+            }
         }
         check_download_directory(&self.dir)?;
-        clean_incomplete(&self.dir)?;
         self.kept.retain(|path, saved| {
-            fs::symlink_metadata(self.dir.join(path)).is_ok_and(|now| stamp(&now) == *saved)
+            fs::symlink_metadata(self.dir.join(path))
+                .is_ok_and(|now| FileStamp::from(&now) == *saved)
         });
         let files: Vec<_> = m
             .files
@@ -188,23 +195,45 @@ impl Download {
         check_space(std::iter::once((self.dir.as_path(), needed)))?;
         let mut staged = (**m).clone();
         staged.refresh = self.refreshing;
-        staged.stage(&self.dir)?;
-        if self.refreshing {
-            match fs::remove_file(self.dir.join(COMPLETE)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                result => result?,
-            }
-        }
+        let hf = if files.is_empty() {
+            None
+        } else {
+            Some(hf_command()?)
+        };
+        let token = manifest::implicit_token();
+        clean_incomplete(&self.dir)?;
         println!(
             "Downloading {}@{} to {}",
             m.repo,
             m.revision,
             label.display()
         );
-        if !files.is_empty() {
-            let hf = hf_command()?;
-            let token = manifest::hub_token();
-            let download =
+        if let Some(hf) = hf {
+            let pending = self.dir.join(PENDING);
+            let previous = match fs::read(&pending) {
+                Ok(data) => Some(data),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            // A transfer can exit on authentication before writing a payload.
+            let stamps = || {
+                files
+                    .iter()
+                    .map(|f| match fs::symlink_metadata(self.dir.join(&f.path)) {
+                        Ok(meta) => Ok(Some(FileStamp::from(&meta))),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(e),
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+            };
+            let original = if previous.is_none() && self.dir.join(COMPLETE).is_file() {
+                Some(stamps()?)
+            } else {
+                None
+            };
+            staged.stage(&self.dir)?;
+            let mut started = false;
+            let mut download =
                 |paths: &[&manifest::RepoFile], repair: bool| -> Result<(), Box<dyn Error>> {
                     for batch in paths.chunks(64) {
                         let mut invocation = Command::new(&hf);
@@ -215,6 +244,7 @@ impl Download {
                             .arg("--local-dir")
                             .arg(".")
                             .current_dir(&self.dir)
+                            .env_remove("HF_TOKEN")
                             .env("HF_XET_HIGH_PERFORMANCE", "1")
                             .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
                             .stdin(Stdio::null())
@@ -230,11 +260,26 @@ impl Download {
                             .arg("--")
                             .arg(&m.repo)
                             .args(batch.iter().map(|f| &f.path));
-                        self.monitor(&mut invocation, plain, &lock)?;
+                        self.monitor(
+                            &mut invocation,
+                            plain,
+                            &lock,
+                            &mut started,
+                            token.as_deref(),
+                        )?;
                     }
                     Ok(())
                 };
-            download(&files, false)?;
+            if let Err(error) = download(&files, false) {
+                // Restore a ready install only while all target files are untouched.
+                if !started || original.is_some_and(|old| stamps().is_ok_and(|now| now == old)) {
+                    match previous {
+                        Some(data) => manifest::replace_marker(&self.dir, PENDING, &data)?,
+                        None => fs::remove_file(pending)?,
+                    }
+                }
+                return Err(error);
+            }
             let bad: Vec<_> = files
                 .into_iter()
                 .filter(|f| {
@@ -252,15 +297,32 @@ impl Download {
         clean_incomplete(&self.dir)?;
         staged.refresh = false;
         for f in &mut staged.files {
-            f.modified = Some(fs::metadata(self.dir.join(&f.path))?.modified()?);
+            let meta = fs::symlink_metadata(self.dir.join(&f.path))?;
+            let stamp = FileStamp::from(&meta);
+            if !meta.is_file()
+                || meta.len() != f.size
+                || self.kept.get(&f.path).is_some_and(|old| *old != stamp)
+            {
+                return Err(
+                    format!("{} changed during verification. Retry the pull.", f.path).into(),
+                );
+            }
+            f.modified = Some(meta.modified()?);
+            f.stamp = Some(stamp);
         }
-        staged.stage(&self.dir)?;
-        fs::rename(self.dir.join(PENDING), self.dir.join(COMPLETE))?;
+        staged.publish(&self.dir)?;
         println!("Verified {} ({})", m.repo, bytes(m.total()));
         Ok(())
     }
 
-    fn monitor(&self, cmd: &mut Command, plain: bool, lock: &File) -> Result<(), Box<dyn Error>> {
+    fn monitor(
+        &self,
+        cmd: &mut Command,
+        plain: bool,
+        lock: &File,
+        started: &mut bool,
+        token: Option<&str>,
+    ) -> Result<(), Box<dyn Error>> {
         use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
         let parent = getpid();
         let guard = lock.try_clone()?;
@@ -277,8 +339,10 @@ impl Download {
             });
         }
         let mut child = cmd.spawn()?;
+        *started = true;
         let stderr = child.stderr.take().unwrap();
-        let reader = std::thread::spawn(move || stderr_tail(stderr));
+        let token = token.map(str::to_owned);
+        let reader = std::thread::spawn(move || stderr_tail(stderr, token.as_deref()));
         let total = self.manifest.total();
         let start = Instant::now();
         let mut last = start;
@@ -369,13 +433,24 @@ impl Download {
     }
 }
 
+fn executable(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find_map(|p| {
+            let p = std::path::absolute(p).ok()?;
+            fs::metadata(&p)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .then_some(p)
+        })
+}
+
 fn hf_command() -> Result<PathBuf, Box<dyn Error>> {
-    if command_exists("hf") {
-        return Ok(PathBuf::from("hf"));
+    if let Some(path) = executable("hf") {
+        return Ok(path);
     }
-    if command_exists("uvx") {
+    if let Some(uvx) = executable("uvx") {
         // Resolve the executable before starting the transfer so hf is our direct child.
-        let output = Command::new("uvx")
+        let output = Command::new(uvx)
             .args([
                 "--from",
                 "huggingface_hub",
@@ -385,7 +460,7 @@ fn hf_command() -> Result<PathBuf, Box<dyn Error>> {
             ])
             .output()?;
         if !output.status.success() {
-            return Err(stderr_tail(&output.stderr[..]).into());
+            return Err(stderr_tail(&output.stderr[..], manifest::hub_token().as_deref()).into());
         }
         let path = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
         if path.is_absolute() && path.is_file() {
@@ -395,15 +470,14 @@ fn hf_command() -> Result<PathBuf, Box<dyn Error>> {
     Err("install hf or uv to download model weights".into())
 }
 
-fn stderr_tail(reader: impl Read) -> String {
+fn stderr_tail(reader: impl Read, secret: Option<&str>) -> String {
     static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)bearer[ \t]+["']?[^\s,;"']+|hf_[a-z0-9_-]+"#).unwrap()
+        regex::Regex::new(r#"(?i:bearer)[ \t]+["']?[^\s,;"']+|hf_[A-Za-z0-9]{20,}"#).unwrap()
     });
-    let secret = manifest::hub_token();
     let mut tail = VecDeque::new();
     for line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
         let mut line = String::from_utf8_lossy(&line).into_owned();
-        if let Some(token) = &secret {
+        if let Some(token) = secret {
             line = line.replace(token, "[redacted]");
         }
         let line = TOKEN.replace_all(&line, "[redacted]");
@@ -420,38 +494,68 @@ fn stderr_tail(reader: impl Read) -> String {
     tail.into_iter().collect::<Vec<_>>().join("\n")
 }
 
+pub(super) enum Prompt {
+    None,
+    Checkpoint,
+    Companion(&'static str),
+}
+
 pub(super) fn acquire(
     repos: &[Repo<'_>],
     force: bool,
     plain: bool,
-    ask: bool,
+    prompt: Prompt,
 ) -> Result<Option<Vec<PathBuf>>, Box<dyn Error>> {
     let locals: Vec<_> = repos.iter().copied().map(locate).collect();
-    let pending: Vec<_> = locals.iter().filter(|l| force || !l.ready()).collect();
-    if ask && !pending.is_empty() {
+    let mut jobs = Vec::new();
+    let mut errors = Vec::new();
+    if !matches!(prompt, Prompt::None) && locals.iter().any(|l| !l.ready()) {
         println!("Checking download size…");
     }
-    let jobs: Vec<_> = pending
-        .into_iter()
-        .map(|l| Download::prepare(l, force))
-        .collect::<Result<_, _>>()?;
-    check_space(jobs.iter().map(|job| {
+    for (i, local) in locals.iter().enumerate() {
+        let named = i == 0;
+        let force = force && named;
+        if force || !local.ready() {
+            match Download::prepare(local, force) {
+                Ok(job) => jobs.push((named, job)),
+                Err(e) if named => return Err(e),
+                Err(e) => errors.push(format!("{}: {e}", local.repo.name)),
+            }
+        }
+    }
+    check_space(jobs.iter().map(|(_, job)| {
         (
             job.dir.as_path(),
             job.needed.saturating_sub(job.reclaimable),
         )
     }))?;
-    if ask && !jobs.is_empty() {
-        for job in &jobs {
-            println!("  {}  {}", job.manifest.repo, bytes(job.needed));
-        }
-        let size = bytes(jobs.iter().map(|j| j.needed).sum());
-        if !confirm(&format!("Download {size} and launch?"))? {
+    for (named, mut job) in jobs {
+        let size = bytes(job.needed);
+        let question = match prompt {
+            Prompt::Companion(kind) => Some(format!(
+                "Download {kind} {} ({size})? The model launches either way.",
+                job.manifest.repo
+            )),
+            Prompt::Checkpoint => Some(format!(
+                "Download {} ({size}) and launch?",
+                job.manifest.repo
+            )),
+            Prompt::None => None,
+        };
+        if let Some(question) = question
+            && !confirm(&question)?
+        {
             return Ok(None);
         }
+        if let Err(e) = job.run(plain || !io::stdout().is_terminal()) {
+            if named {
+                return Err(e);
+            }
+            errors.push(format!("{}: {e}", job.manifest.repo));
+        }
     }
-    for mut job in jobs {
-        job.run(plain || !io::stdout().is_terminal())?;
+    if !errors.is_empty() {
+        return Err(errors.join("\n").into());
     }
     Ok(Some(locals.into_iter().filter_map(|l| l.dir).collect()))
 }

@@ -366,7 +366,17 @@ fn hf_child_exits_with_parent_and_releases_the_directory() {
     let dir = test.stage(REPOS[0], 4);
     fs::write(
         test.0.path().join("hf"),
-        "#!/bin/sh\necho $$ > \"$HOME/hf-pid\"\nexec /bin/sleep 12\n",
+        r#"#!/bin/sh
+locks=0
+for fd in /proc/$$/fd/*; do
+    if test "$fd" -ef .; then locks=$((locks+1)); fi
+    if test "$fd" -ef ..; then exit 1; fi
+done
+test "$locks" = 1 || exit 1
+echo $$ > "$HOME/hf-pid.tmp"
+/bin/mv "$HOME/hf-pid.tmp" "$HOME/hf-pid"
+exec /bin/sleep 12
+"#,
     )
     .unwrap();
     let mut metis = test
@@ -664,6 +674,12 @@ fn two_owners_can_pull_same_name_including_through_explicit_run_lora() {
     let second = fs::read_to_string(models.join("bob--adapter/.m3tis-download.json")).unwrap();
     assert!(second.contains("bob/adapter"));
     assert_eq!(test.calls(), 2);
+    let ls = String::from_utf8(test.run(&["ls"]).stdout).unwrap();
+    assert!(
+        ls.lines()
+            .any(|l| l.contains("bob--adapter") && l.contains("[not in catalog]")),
+        "{ls}"
+    );
 }
 
 #[test]
@@ -765,9 +781,13 @@ fn failed_force_setup_preserves_the_ready_checkpoint() {
     let original = fs::read(dir.join(COMPLETE)).unwrap();
     let hf = test.0.path().join("hf");
     fs::remove_file(&hf).unwrap();
-    for broken_interpreter in [false, true] {
-        if broken_interpreter {
-            fs::write(&hf, "#!/missing-interpreter\n").unwrap();
+    for script in [
+        None,
+        Some("#!/missing-interpreter\n"),
+        Some("#!/bin/sh\nexit 1\n"),
+    ] {
+        if let Some(script) = script {
+            fs::write(&hf, script).unwrap();
             fs::set_permissions(&hf, fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert!(!force_checkpoint(&test, "other").status.success());
@@ -779,6 +799,23 @@ fn failed_force_setup_preserves_the_ready_checkpoint() {
                 .success()
         );
     }
+    fs::write(
+        &hf,
+        "#!/bin/sh\nprintf edit > weights.safetensors\nexit 1\n",
+    )
+    .unwrap();
+    assert!(!force_checkpoint(&test, "other").status.success());
+    assert!(dir.join(PENDING).is_file());
+    let serve = test.run(&["serve", dir.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&serve.stderr).contains("pending download"));
+    fs::write(&hf, "#!/bin/sh\nprintf 1234 > weights.safetensors\n").unwrap();
+    assert!(
+        test.run(&["pull", "inkling", "--no-drafter", "--no-lora"])
+            .status
+            .success()
+    );
+    assert!(!dir.join(PENDING).exists());
+    assert_eq!(fs::read(dir.join(WEIGHT)).unwrap(), b"1234");
 }
 
 #[test]
@@ -828,6 +865,10 @@ fn changed_stamps_require_explicit_hash_and_force_reseals_without_hf() {
     // Wait for a filesystem clock tick before changing only the inode metadata.
     std::thread::sleep(std::time::Duration::from_millis(10));
     fs::hard_link(dir.join(WEIGHT), test.0.path().join("second-link")).unwrap();
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&watch, dir.join(WEIGHT), WatchFlags::OPEN).unwrap();
+    let read_opens = || rustix::io::read(&watch, &mut [0u8; 256][..]);
     let ls = test.run(&["ls"]);
     let listing = String::from_utf8(ls.stdout).unwrap();
     assert!(
@@ -838,8 +879,10 @@ fn changed_stamps_require_explicit_hash_and_force_reseals_without_hf() {
     );
     let serve = test.run(&["serve", dir.to_str().unwrap()]);
     assert!(String::from_utf8_lossy(&serve.stderr).contains("--force"));
+    assert_eq!(read_opens(), Err(rustix::io::Errno::AGAIN));
     fs::remove_file(test.0.path().join("hf")).unwrap();
     assert!(force_checkpoint(&test, DIGEST).status.success());
+    assert!(read_opens().unwrap() > 0);
     assert!(
         test.run(&["pull", "inkling", "--no-lora", "--no-drafter"])
             .status
@@ -852,6 +895,7 @@ fn changed_stamps_require_explicit_hash_and_force_reseals_without_hf() {
             .lines()
             .any(|l| l.contains(REPOS[0]) && l.contains("[on disk]"))
     );
+    assert_eq!(read_opens(), Err(rustix::io::Errno::AGAIN));
     assert_eq!(test.calls(), 0);
 }
 
@@ -945,6 +989,13 @@ printf 1234 > weights.safetensors
         assert!(!err.contains("-token"));
         assert_eq!(ready(&dirs[2]), !fails);
     }
+    fs::remove_dir_all(&dirs[2]).unwrap();
+    test.stage(REPOS[2], 4);
+    let out = test.run(&["pull", "inkling"]);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("403 gated drafter")
+    );
+    assert!(ready(&dirs[2]));
 }
 
 #[test]

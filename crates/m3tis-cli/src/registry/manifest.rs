@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -32,10 +32,36 @@ pub(super) struct RepoFile {
     pub etag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<std::time::SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+}
+
+impl From<&fs::Metadata> for FileStamp {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
 }
 
 impl RepoFile {
     pub fn unchanged_since(&self, meta: &fs::Metadata, marker: &fs::Metadata) -> bool {
+        if let Some(stamp) = self.stamp {
+            return stamp == FileStamp::from(meta)
+                && self
+                    .modified
+                    .is_none_or(|mtime| meta.modified().ok() == Some(mtime));
+        }
+        // Markers from older versions only carry the modification time.
         let sealed = (marker.ctime(), marker.ctime_nsec());
         let time_matches = self.modified.map_or_else(
             || (meta.mtime(), meta.mtime_nsec()) <= sealed,
@@ -132,19 +158,31 @@ impl Manifest {
     }
 
     pub fn stage(&self, dir: &Path) -> Result<(), Box<dyn Error>> {
-        let tmp = dir.join(".m3tis-download.tmp");
-        // The directory is exclusively locked. A crash may have left the temp file.
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        serde_json::to_writer(&file, self)?;
-        file.sync_all()?;
-        fs::rename(tmp, dir.join(PENDING))?;
+        replace_marker(dir, PENDING, &serde_json::to_vec(self)?)?;
         Ok(())
     }
+
+    pub fn publish(&self, dir: &Path) -> Result<(), Box<dyn Error>> {
+        replace_marker(dir, COMPLETE, &serde_json::to_vec(self)?)?;
+        match fs::remove_file(dir.join(PENDING)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn replace_marker(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(".m3tis-download.tmp");
+    // The directory is exclusively locked. A crash may have left the temp file.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        result => result?,
+    }
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    fs::rename(tmp, dir.join(name))
 }
 
 fn valid_sha(sha: &str) -> bool {
@@ -176,8 +214,26 @@ fn parse_tree(body: &[u8]) -> serde_json::Result<Vec<RepoFile>> {
             size: item.size,
             etag: item.lfs.map_or(item.oid, |lfs| lfs.oid),
             modified: None,
+            stamp: None,
         })
         .collect())
+}
+
+fn env_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_uppercase().as_str(),
+            "1" | "ON" | "YES" | "TRUE"
+        )
+    })
+}
+
+pub(super) fn implicit_token() -> Option<String> {
+    if env_enabled("HF_HUB_DISABLE_IMPLICIT_TOKEN") {
+        None
+    } else {
+        hub_token()
+    }
 }
 
 pub(super) fn hub_token() -> Option<String> {
@@ -190,7 +246,11 @@ pub(super) fn hub_token() -> Option<String> {
         std::env::var_os("HF_HOME")
             .filter(|s| !s.is_empty())
             .map(|p| Path::new(&p).join("token")),
-        super::absolute_home().map(|p| p.join(".cache/huggingface/token")),
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| super::absolute_home().map(|p| p.join(".cache")))
+            .map(|p| p.join("huggingface/token")),
     ]
     .into_iter()
     .flatten()
@@ -202,10 +262,12 @@ pub(super) fn hub_token() -> Option<String> {
 }
 
 fn fetch(repo: Repo<'_>) -> Result<Manifest, Box<dyn Error>> {
-    if std::env::var("HF_HUB_OFFLINE").as_deref() == Ok("1") {
-        return Err("HF_HUB_OFFLINE=1; Hub access is disabled".into());
+    for name in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+        if env_enabled(name) {
+            return Err(format!("{name}={}; Hub access is disabled", std::env::var(name)?).into());
+        }
     }
-    let token = hub_token();
+    let token = implicit_token();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
