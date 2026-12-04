@@ -712,3 +712,201 @@ extern "C" __global__ void q4_project_ple_rows4(const half* x, const half* weigh
                                                  int inputs, int outputs, int mode) {
     q4_project_scattered<4, 8>(x, weights, y, outputs, mode);
 }
+
+// ---- INT8 hyper-connection weights: symmetric, one FP16 scale per 64 inputs ----
+// Down [320, 10240] and inject stay row-major. Up [4 x 2560, 320] is tiled so a
+// lane owns one feature: [tile 80][head 4][16-input chunk 20][lane 32][16 bytes],
+// scales [tile][head][group 5][lane]. Feature d of head h is up row h * 2560 + d.
+namespace {
+__device__ __forceinline__ size_t hc8_up_index(int row, int e) {
+    const int h = row / 2560, d = row % 2560;
+    return ((size_t((d / 32) * 4 + h) * 20 + e / 16) * 32 + d % 32) * 16 + e % 16;
+}
+__device__ __forceinline__ int hc8_up_scale(int row, int g) {
+    const int h = row / 2560, d = row % 2560;
+    return (((d / 32) * 4 + h) * 5 + g) * 32 + d % 32;
+}
+__device__ __forceinline__ float hc8_dot16(int4 q, const float* x) {
+    const int words[4] = {q.x, q.y, q.z, q.w};
+    float s = 0.f;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        #pragma unroll
+        for (int b = 0; b < 4; ++b)
+            s = fmaf(float((words[w] << (24 - 8 * b)) >> 24), x[w * 4 + b], s);
+    }
+    return s;
+}
+} // namespace
+
+// One warp per (row, group of 64 inputs).
+extern "C" __global__ void q4_hc8_quantize(const half* w, signed char* q, half* scales, int rows, int k, int tiled) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    const int groups = k / 64;
+    if (warp >= rows * groups) return;
+    const int row = warp / groups, g = warp % groups;
+    const half* src = w + size_t(row) * k + g * 64;
+    const float a = __half2float(src[lane]), b = __half2float(src[lane + 32]);
+    float m = fmaxf(fabsf(a), fabsf(b));
+    for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    const half scale = __float2half_rn(m / 127.f);
+    const float sc = __half2float(scale);
+    const int qa = sc > 0.f ? max(-127, min(127, __float2int_rn(a / sc))) : 0;
+    const int qb = sc > 0.f ? max(-127, min(127, __float2int_rn(b / sc))) : 0;
+    if (tiled) {
+        q[hc8_up_index(row, g * 64 + lane)] = qa;
+        q[hc8_up_index(row, g * 64 + lane + 32)] = qb;
+        if (!lane) scales[hc8_up_scale(row, g)] = scale;
+    } else {
+        q[size_t(row) * k + g * 64 + lane] = qa;
+        q[size_t(row) * k + g * 64 + lane + 32] = qb;
+        if (!lane) scales[row * groups + g] = scale;
+    }
+}
+
+// FP16 copy for the multi-row prefill kernels. layout 0: row-major source and output;
+// 1: tiled up-projection source, row-major output; 2: row-major source, output in the
+// q4_pack_hc order that q4_hc_vec and q4_hc_tile read.
+extern "C" __global__ void q4_hc8_dequant(const signed char* q, const half* scales, half* w, int rows, int k, int layout) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(rows) * k) return;
+    const int row = i / k, e = i % k;
+    const float value = layout == 1 ? float(q[hc8_up_index(row, e)]) * __half2float(scales[hc8_up_scale(row, e / 64)])
+                                    : float(q[i]) * __half2float(scales[row * (k / 64) + e / 64]);
+    const int j = e % 256;
+    w[layout == 2 ? i - j + (j % 32) * 8 + j / 32 : i] = __float2half_rn(value);
+}
+
+namespace {
+// Inverse RMS of one 2,560-wide stream. Same loop and reduction as q4_norm with 256
+// threads, so nf = x * inv * (1 + w) matches the separate norm kernel bit for bit.
+__device__ __forceinline__ float hc8_inv_rms(const float* x) {
+    float sq = 0;
+    for (int d = threadIdx.x; d < 2560; d += 256)
+        sq += x[d] * x[d];
+    return rsqrtf(block_sum(sq) / 2560 + 1e-6f);
+}
+}
+
+// Singleton INT8 down projection with the hyper-connection RMS norm folded in.
+// Blocks 0..79 take sixteen rows of one stream's 2,560 inputs and write per-stream
+// partial sums [4][320]; blocks 0..3 also write the four inverse RMS values that
+// q4_hc8_norm_up_mix reads. Blocks 80..83 compute one FP16 inject row each (packed
+// layout, as q4_hc_vec) and write post = 2 sigmoid(v / 4).
+extern "C" __global__ void __launch_bounds__(256) q4_hc8_norm_down(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* post, float* inv_out) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (blockIdx.x >= 80) {
+        __shared__ float inv[4];
+        for (int h = 0; h < 4; ++h) {
+            const float v = hc8_inv_rms(x + h * 2560);
+            if (!threadIdx.x) inv[h] = v;
+            __syncthreads();
+        }
+        const int h = blockIdx.x - 80;
+        const half* weights = inject + h * 10240;
+        float sum = 0.f;
+        #pragma unroll
+        for (int seg = 0; seg < 5; ++seg) {
+            const int start = (warp * 5 + seg) * 256;
+            const float s = inv[start / 2560];
+            const uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k = start + i * 32 + lane;
+                const float nf = x[k] * s * (1.f + nw[k]);
+                sum = fmaf(nf, __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
+            }
+        }
+        sum = warp_sum(sum);
+        __shared__ float sums[8];
+        if (!lane) sums[warp] = sum;
+        __syncthreads();
+        if (!threadIdx.x) {
+            float v = 0.f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) v += sums[w];
+            post[h] = linear_output(v, 2);
+        }
+        return;
+    }
+    const int group = blockIdx.x / 4, h = blockIdx.x % 4;
+    const int base = h * 2560;
+    int4 w[2][5];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = group * 16 + warp * 2 + r;
+        #pragma unroll
+        for (int it = 0; it < 5; ++it)
+            w[r][it] = __ldg(reinterpret_cast<const int4*>(q + size_t(row) * 10240 + base + it * 512 + lane * 16));
+    }
+    const float inv = hc8_inv_rms(x + base);
+    if (blockIdx.x < 4 && !threadIdx.x) inv_out[h] = inv;
+    float nf[5][16];
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        const int k = base + it * 512 + lane * 16;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 v = *reinterpret_cast<const float4*>(x + k + 4 * j);
+            const float4 g = *reinterpret_cast<const float4*>(nw + k + 4 * j);
+            nf[it][4 * j] = v.x * inv * (1.f + g.x);
+            nf[it][4 * j + 1] = v.y * inv * (1.f + g.y);
+            nf[it][4 * j + 2] = v.z * inv * (1.f + g.z);
+            nf[it][4 * j + 3] = v.w * inv * (1.f + g.w);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = group * 16 + warp * 2 + r;
+        float acc = 0.f;
+        #pragma unroll
+        for (int it = 0; it < 5; ++it) {
+            const int k = base + it * 512 + lane * 16;
+            acc = fmaf(hc8_dot16(w[r][it], nf[it]), __half2float(scales[row * 160 + k / 64]), acc);
+        }
+        acc = warp_sum(acc);
+        if (!lane) partial[h * 320 + row] = acc;
+    }
+}
+
+// Singleton INT8 up projection and four-stream mix. A block owns 32 features; warp h
+// computes head h for the lane's feature, then one warp mixes the four heads, rebuilding
+// the normalized streams from x, the norm weight and the inverse RMS.
+extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                              const half* __restrict__ scales, const float* __restrict__ x,
+                                              const float* __restrict__ nw, const float* __restrict__ inv,
+                                              float* mixed) {
+    __shared__ float low[320];
+    __shared__ float gates[4][32];
+    const int head = threadIdx.x / 32, lane = threadIdx.x % 32, tile = blockIdx.x;
+    const int4* wq = reinterpret_cast<const int4*>(q) + size_t(tile * 4 + head) * 20 * 32 + lane;
+    int4 w[20];
+    #pragma unroll
+    for (int c = 0; c < 20; ++c) w[c] = __ldg(wq + c * 32);
+    for (int i = threadIdx.x; i < 320; i += blockDim.x)
+        low[i] = linear_output(partial[i] + partial[320 + i] + partial[640 + i] + partial[960 + i], 1);
+    __syncthreads();
+    const half* ws = scales + (tile * 4 + head) * 5 * 32 + lane;
+    float acc = 0.f;
+    #pragma unroll
+    for (int g = 0; g < 5; ++g) {
+        float s = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) s += hc8_dot16(w[g * 4 + c], low + (g * 4 + c) * 16);
+        acc = fmaf(s, __half2float(ws[g * 32]), acc);
+    }
+    gates[head][lane] = sigmoid(acc);
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int d = tile * 32 + lane;
+        float v = 0.f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int k = h * 2560 + d;
+            v += x[k] * inv[h] * (1.f + nw[k]) * gates[h][lane];
+        }
+        mixed[d] = __half2float(__float2half_rn(v * .25f));
+    }
+}

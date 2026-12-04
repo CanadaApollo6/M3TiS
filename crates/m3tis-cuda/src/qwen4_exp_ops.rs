@@ -42,6 +42,10 @@ pub struct Qwen4ExpOps {
     index_scores: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
+    hc8_quantize: CudaFunction,
+    hc8_dequant: CudaFunction,
+    hc8_norm_down: CudaFunction,
+    hc8_norm_up_mix: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -80,6 +84,10 @@ impl Qwen4ExpOps {
             index_select: m.function("q4_index_select")?,
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
                             m.function("q4_index_4096")?],
+            hc8_quantize: m.function("q4_hc8_quantize")?,
+            hc8_dequant: m.function("q4_hc8_dequant")?,
+            hc8_norm_down: m.function("q4_hc8_norm_down")?,
+            hc8_norm_up_mix: m.function("q4_hc8_norm_up_mix")?,
             _module: m,
         })
     }
@@ -390,6 +398,56 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
                         (&raw mut mixed).cast(), (&raw mut size).cast()];
         unsafe { self.up_mix_rows.launch(((dim / 4) as u32, (rows / 8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Quantize a row-major FP16 `[rows, k]` matrix to INT8 with one FP16 scale per 64 inputs.
+    /// `tiled` selects the singleton up-projection layout (`rows` = 10,240, `k` = 320).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_quantize(&self, stream: &Stream, mut w: CuDevicePtr, mut q: CuDevicePtr, mut scales: CuDevicePtr,
+                        rows: usize, k: usize, tiled: bool) -> Result<()> {
+        assert!(k.is_multiple_of(64) && (!tiled || (rows == 10240 && k == 320)));
+        let warps = rows * k / 64;
+        let (mut r, mut kk, mut t) = (rows as i32, k as i32, i32::from(tiled));
+        let mut args = [(&raw mut w).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
+                        (&raw mut r).cast(), (&raw mut kk).cast(), (&raw mut t).cast()];
+        unsafe { self.hc8_quantize.launch((warps.div_ceil(8) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Expand an INT8 matrix from `hc8_quantize` into FP16. `layout` 0 keeps row-major order,
+    /// 1 reads the tiled up-projection layout, 2 writes the `pack_projection` order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_dequant(&self, stream: &Stream, mut q: CuDevicePtr, mut scales: CuDevicePtr, mut w: CuDevicePtr,
+                       rows: usize, k: usize, layout: i32) -> Result<()> {
+        assert!(matches!(layout, 0 | 1) || (layout == 2 && k.is_multiple_of(256)));
+        let (mut r, mut kk, mut t) = (rows as i32, k as i32, layout);
+        let mut args = [(&raw mut q).cast(), (&raw mut scales).cast(), (&raw mut w).cast(),
+                        (&raw mut r).cast(), (&raw mut kk).cast(), (&raw mut t).cast()];
+        unsafe { self.hc8_dequant.launch(((rows * k).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Singleton INT8 down projection with the site's RMS norm folded in: reads the residual
+    /// streams `x` and norm weight `nw`, writes per-stream partial sums `[4, 320]`, the inject
+    /// gates, and the four inverse RMS values to `inv` for `hc8_norm_up_mix`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_norm_down(&self, stream: &Stream, mut x: CuDevicePtr, mut nw: CuDevicePtr, mut q: CuDevicePtr,
+                         mut scales: CuDevicePtr, mut inject: CuDevicePtr, mut partial: CuDevicePtr,
+                         mut post: CuDevicePtr, mut inv: CuDevicePtr) -> Result<()> {
+        let blocks = 80 + if inject != 0 { 4 } else { 0 };
+        let mut args = [(&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
+                        (&raw mut inject).cast(), (&raw mut partial).cast(), (&raw mut post).cast(),
+                        (&raw mut inv).cast()];
+        unsafe { self.hc8_norm_down.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Singleton INT8 up projection and four-stream mix from `hc8_norm_down` partial sums;
+    /// rebuilds the normalized streams from `x`, `nw` and `inv`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_norm_up_mix(&self, stream: &Stream, mut partial: CuDevicePtr, mut q: CuDevicePtr,
+                           mut scales: CuDevicePtr, mut x: CuDevicePtr, mut nw: CuDevicePtr,
+                           mut inv: CuDevicePtr, mut mixed: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut partial).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
+                        (&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut inv).cast(), (&raw mut mixed).cast()];
+        unsafe { self.hc8_norm_up_mix.launch((80, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.

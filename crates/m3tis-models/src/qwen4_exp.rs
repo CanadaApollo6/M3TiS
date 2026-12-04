@@ -17,7 +17,7 @@ use m3tis_format::{
     safetensors::SafetensorsIndex,
 };
 use std::time::Instant;
-use std::{error::Error, path::Path, sync::Arc};
+use std::{cell::RefCell, error::Error, path::Path, sync::Arc};
 
 mod compact_moe;
 use compact_moe::{CompactMoe, EXPERT_ROWS};
@@ -46,6 +46,20 @@ pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
 // The packed weights occupy 36.33 GiB; the remaining space covers the pinned read-ahead ring.
 pub const MAX_AUTO_RAM_GIB: f64 = 38.;
+/// Packed layout argument of `Qwen4ExpOps::hc8_dequant` for the down projection.
+const HC8_PACKED: i32 = 2;
+/// Tiled up-projection layout argument of `Qwen4ExpOps::hc8_dequant`.
+const HC8_TILED: i32 = 1;
+
+/// INT8 hyper-connection mix weights unless `M3TIS_QWEN4_EXACT` asks for the FP16 reference.
+/// Unit tests default to the FP16 path; `M3TIS_QWEN4_EXACT=0` selects INT8 there too.
+fn hc_int8() -> bool {
+    match std::env::var("M3TIS_QWEN4_EXACT").as_deref() {
+        Ok("0") => true,
+        Ok(_) => false,
+        Err(_) => !cfg!(test),
+    }
+}
 
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
@@ -125,10 +139,43 @@ impl Qwen4ExpConfig {
 }
 
 struct HcSite {
-    down: DeviceBuf,
-    up: DeviceBuf,
+    weights: HcWeights,
     inject: Option<DeviceBuf>,
     norm: DeviceBuf,
+}
+enum HcWeights {
+    /// FP16 down `[320, HD]` in `pack_projection` order and row-major up `[HD, 320]`.
+    Half { down: DeviceBuf, up: DeviceBuf },
+    /// INT8 with one FP16 scale per 64 inputs: down row-major, up in the tiled layout that
+    /// `q4_hc8_norm_up_mix` reads. Multi-row calls expand both to FP16 scratch first.
+    Int8 { down: DeviceBuf, down_scales: DeviceBuf, up: DeviceBuf, up_scales: DeviceBuf },
+}
+impl HcSite {
+    /// Replace the FP16 projections with INT8 copies; the FP16 buffers go to `retired`
+    /// so the caller can free them after the quantize kernels finish.
+    fn quantize(&mut self, dev: &Device, retired: &mut Vec<DeviceBuf>) -> Result<()> {
+        let HcWeights::Half { down, up } = &self.weights else { return Ok(()) };
+        let int8 = |w: &DeviceBuf, rows: usize, k: usize, tiled: bool| -> Result<(DeviceBuf, DeviceBuf)> {
+            let q = dev.ctx.alloc_device(rows * k)?;
+            let scales = dev.ctx.alloc_device(rows * k / 64 * 2)?;
+            dev.op.hc8_quantize(&dev.s, w.ptr(), q.ptr(), scales.ptr(), rows, k, tiled)?;
+            Ok((q, scales))
+        };
+        let (down, down_scales) = int8(down, 320, HD, false)?;
+        let (up, up_scales) = int8(up, HD, 320, true)?;
+        let int8 = HcWeights::Int8 { down, down_scales, up, up_scales };
+        if let HcWeights::Half { down, up } = std::mem::replace(&mut self.weights, int8) {
+            retired.extend([down, up]);
+        }
+        Ok(())
+    }
+    fn bytes(&self) -> usize {
+        match &self.weights {
+            HcWeights::Half { down, up } => down.len() + up.len(),
+            HcWeights::Int8 { down, down_scales, up, up_scales } =>
+                down.len() + down_scales.len() + up.len() + up_scales.len(),
+        }
+    }
 }
 struct Gdn {
     qkv: Exl3Weight,
@@ -239,16 +286,10 @@ impl Loader<'_> {
     }
     fn site(&mut self, name: &str, inject: bool) -> Result<HcSite> {
         Ok(HcSite {
-            down: self.tensor(
-                &format!("{name}.input_mix_weight_down.weight"),
-                &[320, HD],
-                "F16",
-            )?,
-            up: self.tensor(
-                &format!("{name}.input_mix_weight_up.weight"),
-                &[HD, 320],
-                "F16",
-            )?,
+            weights: HcWeights::Half {
+                down: self.tensor(&format!("{name}.input_mix_weight_down.weight"), &[320, HD], "F16")?,
+                up: self.tensor(&format!("{name}.input_mix_weight_up.weight"), &[HD, 320], "F16")?,
+            },
             inject: if inject {
                 Some(self.tensor(
                     &format!("{name}.block_inject_weight.weight"),
@@ -329,6 +370,9 @@ struct Device {
     es: Exl3MoeScratch,
     remap: RouterRemapKernels,
     scratch: Scratch,
+    /// FP16 expansions of the two most recent INT8 sites used with more than one row,
+    /// keyed by site address, so a prefill layer expands each site once for all tiles.
+    hc_expanded: RefCell<Vec<(usize, Temporary, Temporary)>>,
 }
 pub struct Qwen4ExpModel {
     compact: CompactMoe,
@@ -372,7 +416,7 @@ impl Qwen4ExpModel {
             return Err("invalid Qwen4 embedding".into());
         }
         let embed = EmbedTable::load(&st, PREFIX, VOCAB, D)?;
-        let layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
+        let mut layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
         let ple = Ple {
             key: l.tensor(&format!("{PLE}.key_proj.weight"), &[HD, D], "F16")?,
             value: l.tensor(&format!("{PLE}.value_proj.weight"), &[D, D], "F16")?,
@@ -387,10 +431,10 @@ impl Qwen4ExpModel {
             )?,
         };
         let store = NgramStore::open(&st, dir, cfg.eos)?;
-        let final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
+        let mut final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         let head = l.dense("lm_head", VOCAB, D)?;
         l.u.sync(&s)?;
-        let dense_bytes = l.resident;
+        let mut dense_bytes = l.resident;
         drop(l);
         let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
         let compact = CompactMoe::new(ctx, expert_rows)?;
@@ -405,17 +449,28 @@ impl Qwen4ExpModel {
             es: Exl3MoeScratch::alloc(ctx, expert_rows, 10, D, 640, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
             scratch: Scratch::default(),
+            hc_expanded: RefCell::new(Vec::new()),
             ctx: ctx.clone(),
             s,
         };
-        for site in layers.iter().flat_map(|layer| [&layer.attn_site, &layer.mlp_site])
-            .chain(std::iter::once(&final_site))
+        let int8 = hc_int8();
+        let mut retired = Vec::new();
+        for site in layers.iter_mut().flat_map(|layer| [&mut layer.attn_site, &mut layer.mlp_site])
+            .chain(std::iter::once(&mut final_site))
         {
-            dev.op.pack_projection(&dev.s, &site.down)?;
+            let before = site.bytes();
+            if int8 {
+                site.quantize(&dev, &mut retired)?;
+            } else if let HcWeights::Half { down, .. } = &site.weights {
+                dev.op.pack_projection(&dev.s, down)?;
+            }
+            dense_bytes = dense_bytes + site.bytes() - before;
             if let Some(inject) = &site.inject {
                 dev.op.pack_projection(&dev.s, inject)?;
             }
         }
+        dev.s.synchronize()?;
+        drop(retired);
         for layer in &layers {
             if let Mixer::Gdn(gdn) = &layer.mixer {
                 dev.op.pack_projection(&dev.s, &gdn.a)?;
@@ -668,21 +723,59 @@ impl Device {
         Ok(out)
     }
     fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
+        let inject = h.inject.as_ref().map_or(0, |w| w.ptr());
+        if let (1, HcWeights::Int8 { down, down_scales, up, up_scales }) = (r, &h.weights) {
+            // The norm runs inside both kernels; the result matches the separate q4_norm bit for bit.
+            let partial = self.temp(4 * 320 * 4)?;
+            let post = h.inject.as_ref().map(|_| self.temp(4 * 4)).transpose()?;
+            let inv = self.temp(4 * 4)?;
+            self.op.hc8_norm_down(&self.s, x.ptr(), h.norm.ptr(), down.ptr(), down_scales.ptr(), inject,
+                partial.ptr(), post.as_ref().map_or(0, |out| out.ptr()), inv.ptr())?;
+            let mixed = self.temp(D * 4)?;
+            self.op.hc8_norm_up_mix(&self.s, partial.ptr(), up.ptr(), up_scales.ptr(), x.ptr(), h.norm.ptr(),
+                inv.ptr(), mixed.ptr())?;
+            return Ok((mixed, post));
+        }
         let nf = self.norm(x, &h.norm, r)?;
+        let (down, up) = match &h.weights {
+            HcWeights::Half { down, up } => (down.ptr(), up.ptr()),
+            HcWeights::Int8 { .. } => self.expand_hc(h)?,
+        };
         let low = self.temp(r * 320 * 4)?;
         let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
-        self.op.hc_down(&self.s, nf.ptr(), h.down.ptr(), h.inject.as_ref().map_or(0, |w| w.ptr()),
-            low.ptr(), post.as_ref().map_or(0, |out| out.ptr()), r)?;
+        self.op.hc_down(&self.s, nf.ptr(), down, inject, low.ptr(), post.as_ref().map_or(0, |out| out.ptr()), r)?;
         let mixed = self.temp(r * D * 4)?;
         if r == 1 {
-            self.op.up_mix(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D)?;
+            self.op.up_mix(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D)?;
         } else if r >= 16 && r.is_multiple_of(8) {
-            self.op.up_mix_rows(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D, r)?;
+            self.op.up_mix_rows(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r)?;
         } else {
-            let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
+            let logits = self.temp(r * HD * 4)?;
+            self.op.linear(&self.s, low.ptr(), up, logits.ptr(), 320, HD, r, Projection::Plain)?;
             self.op.mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
         }
         Ok((mixed, post))
+    }
+    /// FP16 down (packed) and up pointers for an INT8 site, expanded at most once per layer
+    /// of a multi-tile prefill. Buffers stay cached until two other sites replace them.
+    fn expand_hc(&self, h: &HcSite) -> Result<(CuDevicePtr, CuDevicePtr)> {
+        let HcWeights::Int8 { down, down_scales, up, up_scales } = &h.weights else {
+            unreachable!("expand_hc on FP16 site")
+        };
+        let key = std::ptr::from_ref(h) as usize;
+        let mut cache = self.hc_expanded.borrow_mut();
+        if let Some((_, d, u)) = cache.iter().find(|entry| entry.0 == key) {
+            return Ok((d.ptr(), u.ptr()));
+        }
+        let (d, u) = (self.temp(320 * HD * 2)?, self.temp(HD * 320 * 2)?);
+        self.op.hc8_dequant(&self.s, down.ptr(), down_scales.ptr(), d.ptr(), 320, HD, HC8_PACKED)?;
+        self.op.hc8_dequant(&self.s, up.ptr(), up_scales.ptr(), u.ptr(), HD, 320, HC8_TILED)?;
+        let ptrs = (d.ptr(), u.ptr());
+        if cache.len() == 2 {
+            cache.remove(0);
+        }
+        cache.push((key, d, u));
+        Ok(ptrs)
     }
     fn select_blocks(
         &self,
