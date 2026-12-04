@@ -930,11 +930,16 @@ impl Qwen4ExpModel {
         d.op.expand(&d.s, x.ptr(), out.ptr(), D, r * HD)?;
         Ok(out)
     }
-    fn apply_ple(&mut self, x: &DeviceBuf, tokens: &[i32], st: &mut Qwen4ExpState) -> Result<()> {
+    #[cfg(test)]
+    fn apply_ple(&self, x: &DeviceBuf, tokens: &[i32], st: &mut Qwen4ExpState) -> Result<()> {
+        let bytes = self.store.gather(tokens, &mut st.history)?;
+        self.apply_ple_rows(x, &bytes, st)
+    }
+    fn apply_ple_rows(&self, x: &DeviceBuf, bytes: &[u8], st: &mut Qwen4ExpState) -> Result<()> {
         let d = &self.dev;
         let p = &self.ple;
-        let r = tokens.len();
-        let packed = d.upload(&self.store.gather(tokens, &mut st.history)?)?;
+        let r = bytes.len() / ngram::TOKEN_BYTES;
+        let packed = d.upload(bytes)?;
         let e = d.temp(r * D * 2)?;
         d.op.ngram(&d.s, packed.ptr(), p.bias.ptr(), e.ptr(), r * 16)?;
         let k = d.project(&e, &p.key, D, HD, r, Projection::Ple)?;
@@ -987,10 +992,12 @@ impl Qwen4ExpModel {
         if st.position + r > st.max_ctx {
             return Err("Qwen4 context exceeded".into());
         }
+        let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
         let x = self.expand(&self.embedding(tokens)?, r)?;
         for i in 0..self.layers.len() {
             if i == 1 {
-                self.apply_ple(&x, tokens, st)?;
+                let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
+                self.apply_ple_rows(&x, &packed, st)?;
             }
             let routes = self.block(&x, st, i, st.position, r)?;
             observe(i, &routes);
@@ -1001,10 +1008,13 @@ impl Qwen4ExpModel {
     /// Submit every router in the layer before reading its decisions. The mixer and MoE
     /// keep their original row geometry. One host fence now serves all tiles in this layer.
     fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf], tokens: &[i32],
-                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize) -> Result<()> {
+                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, packed: Option<&[u8]>) -> Result<()> {
         for (t, ((x, ids), tile)) in streams.iter().zip(tokens.chunks(CHUNK)).zip(workspace).enumerate() {
             let rows = ids.len();
-            if layer == 1 { self.apply_ple(x, ids, st)?; }
+            if let Some(packed) = packed {
+                let start = t * CHUNK * ngram::TOKEN_BYTES;
+                self.apply_ple_rows(x, &packed[start..start + rows * ngram::TOKEN_BYTES], st)?;
+            }
             let d = &self.dev;
             let l = &self.layers[layer];
             let (mixed, post) = d.mlp_input(x, l, &mut st.mixers[layer], st.position + t * CHUNK, rows)?;
@@ -1056,6 +1066,7 @@ impl Qwen4ExpModel {
         if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
+        let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
         let mut streams = Vec::with_capacity(tokens.len().div_ceil(CHUNK));
         for tile in tokens.chunks(CHUNK) {
             streams.push(self.expand(&self.embedding(tile)?, tile.len())?);
@@ -1069,7 +1080,10 @@ impl Qwen4ExpModel {
         let result = (|| -> Result<()> {
             if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, 0)?; }
             for i in 0..self.layers.len() {
-                self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i)?;
+                let packed = if i == 1 {
+                    Some(pending.take().expect("layer one n-grams").finish(&mut st.history)?)
+                } else { None };
+                self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i, packed.as_deref())?;
                 if tokens.len() >= 2048 && i + 1 < self.layers.len() {
                     if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, i + 1)?; }
                     self.moe.pool.stage_next_prefill_layer(i, i + 1, &mut self.moe.scales)?;

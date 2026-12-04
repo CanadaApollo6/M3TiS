@@ -120,11 +120,13 @@ impl DecodeGraphs {
             return Err("Flash-Next decode exceeds allocated context".into());
         }
         let b = &self.buffers;
+        let mut pending = if model.layers.len() > 1 { Some(model.store.start(&[token], state.history)?) } else { None };
         let embedding = model.embedding(&[token])?;
         model.dev.op.expand(&model.dev.s, embedding.ptr(), b.x.ptr(), D, HD)?;
         for i in 0..model.layers.len() {
             if i == 1 {
-                model.apply_ple(&b.x, &[token], state)?;
+                let packed = pending.take().expect("layer one n-grams").finish(&mut state.history)?;
+                model.apply_ple_rows(&b.x, &packed, state)?;
             }
             let d = &model.dev;
             if let Some(prefix) = &self.prefix[i] {
