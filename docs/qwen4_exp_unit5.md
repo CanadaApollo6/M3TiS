@@ -156,6 +156,18 @@ Compacting the token-to-expert lists into occupied 16-row tiles reduced grouped 
 
 The NVMe worker starts the next layer's reads while the GPU consumes the current layer. It reads missing weights into a bounded pinned ring. The compute thread publishes the ready buffers to the host cache. With enough VRAM for both layer leases, a separate CUDA stream can then copy the next layer into disjoint slots. In the first p0 trace with both stages, 0.427 s of 1.966 s of trellis and scale DMA overlapped kernels. The traced prompt spent 7.737 s in kernels and 3.942 s with no kernel or copy active. The transfer stage also increased trellis traffic from 35.868 GB to 37.907 GB because it stages a whole next layer before its routes are known.
 
+## Exposed expert transfers during decode
+
+An eight-forward Nsight range after fresh-pool p0 prefill selected the same 3,656 resident experts and missed on 184 of 3,840 demands in all three runs below. Each run transferred 297,676,800 bytes of trellises and 3,532,800 bytes of scales. The table reports mean DMA time per executed decode step. Determining a router and fetching its missing experts still requires a host decision.
+
+| Schedule | Scale and trellis DMA, ms | DMA outside GPU kernels, ms |
+| --- | ---: | ---: |
+| Original graph ordering with prewarmed tiers | 1.92 | 1.92 |
+| Compute the shared expert during host resolution | 1.93 | 1.70 |
+| Also compute routed hits while promoting misses | 1.92 | 1.41 |
+
+The last schedule writes all ten expert contributions into the original per-slot scratch and combines them in the original router order. Cold p0 decode varied between runs. The evidence here establishes an overlap improvement. The public rates and their ranges appear below.
+
 ## Operator experiments
 
 The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
@@ -183,11 +195,12 @@ Each row includes the preceding revisions. Rates are public CLI tokens/s at the 
 | `989c0e8` Fuse singleton HC projections and mixing | 328.0 [316.3–328.6] / 8.4% | 42.3 [41.2–43.0] / 30.1% | 71.5 [70.9–71.8] / 39.5% | 5 | 0.920 | Exact |
 | `ef3e399` Tile the FP32-accumulating projections | 347.9 [343.1–349.6] / 8.9% | 42.9 [42.7–43.0] / 30.5% | 71.7 [71.4–71.9] / 39.6% | 5 | 0.920 | Exact |
 | `261b76c` Download each layer’s routes together | 350.5 [338.4–353.2] / 9.0% | 40.9 [40.7–42.9] / 29.1% | 71.9 [71.8–72.0] / 39.7% | 5 | 0.920 | Exact |
-| `9b0097b` Compact sixteen-row expert work items | 385.7 [377.2–388.6] / 9.9% | 42.8 [41.6–42.8] / 30.4% | 71.6 [71.1–71.8] / 39.6% | 4 | 0.920 | Exact |
+| `9b0097b` Compact sixteen-row expert work items | 388.0 [377.2–388.6] / 10.0% | 42.8 [41.6–42.8] / 30.5% | 71.6 [71.1–71.8] / 39.6% | 5 | 0.920 | Exact |
 | `b423f83` Read the next layer from NVMe | 485.0 [476.7–487.9] / 12.5% | 42.5 [41.6–42.6] / 30.3% | 71.8 [71.6–71.9] / 39.6% | 3 | 0.920 | Exact |
-| `b19b770` Stage the next layer into its own VRAM slots | 486.2 [485.0–487.5] / 13.2% | 40.9 [39.8–42.0] / 29.2% | 71.7 [71.2–72.1] / 39.6% | 2 | 0.972 | Exact |
-| `8de6686` Fill both expert tiers during load | 652.1 [642.7–661.5] / 11.2% | 42.3 [42.0–42.7] / 30.7% | 71.5 [70.5–71.7] / 39.5% | 2 | 0.613 | Exact |
-| `6f0dce6` Run the shared expert during router resolution | 658.6 / 11.3% | 43.2 / 30.5% | 71.8 [71.5–71.8] / 39.6% | 1 | 0.613 | Exact |
+| `b19b770` Stage the next layer into its own VRAM slots | 485.4 [485.0–487.5] / 13.2% | 42.0 [39.8–42.3] / 30.0% | 71.7 [71.2–72.1] / 39.6% | 3 | 0.972 | Exact |
+| `8de6686` Fill both expert tiers during load | 661.1 [642.7–661.5] / 11.3% | 42.0 [40.4–42.7] / 30.4% | 71.5 [70.5–71.7] / 39.5% | 3 | 0.613 | Exact |
+| `6f0dce6` Run the shared expert during router resolution | 656.1 [653.6–658.6] / 11.2% | 42.5 [41.8–43.2] / 30.0% | 71.8 [71.5–71.8] / 39.6% | 2 | 0.613 | Exact |
+| `b6d3ab7` Run the resident routes during miss transfers | 654.5 / 11.2% | 42.9 / 29.1% | 71.5 [71.2–71.6] / 39.5% | 1 | 0.613 | Exact |
 
 Prefill percentages divide the observed throughput by the H2D ceiling for the trellis bytes actually transferred during that request. One pack pass is 39,007,027,200 bytes. Reducing the number of passes raises that ceiling, so prefill throughput can increase while the percentage falls. Decode percentages use the device bytes above plus miss trellises and scales at 22.7 GB/s. Where an eight-step trace exists, the calculation charges the fraction of those transfers outside GPU kernels. Before overlap, measured p0 transfers were completely exposed. Short repeated chats had zero physical expert misses.
 
