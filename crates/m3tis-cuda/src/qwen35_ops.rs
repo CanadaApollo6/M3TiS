@@ -2125,7 +2125,13 @@ mod tests {
         // Softmax Top-K router test for E=256/K=8 AND E=512/K=10!
         for (e_cnt, top_k) in [(256usize, 8usize), (512usize, 10usize)] {
             let rows = 3usize;
-            let logits: Vec<f32> = (0..rows * e_cnt).map(|_| lcg(&mut seed) * 3.0).collect();
+            let mut logits: Vec<f32> = (0..rows * e_cnt).map(|_| lcg(&mut seed) * 3.0).collect();
+            if e_cnt == 512 {
+                logits[e_cnt..2 * e_cnt].fill(1.);
+                for (i, x) in logits[2 * e_cnt..].iter_mut().enumerate() {
+                    *x = (i % 13) as f32;
+                }
+            }
             let d_l = ctx.alloc_device(logits.len() * 4).unwrap();
             let d_p = ctx.alloc_device(rows * top_k * 4).unwrap();
             let d_w = ctx.alloc_device(rows * top_k * 4).unwrap();
