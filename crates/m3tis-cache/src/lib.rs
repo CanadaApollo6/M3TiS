@@ -2670,6 +2670,30 @@ impl TieredExpertPool {
         self.demand_inner(compute_stream, layer_base, layer_experts, keys, Some(scales), &[])
     }
 
+    fn promote_demand(&mut self, source: usize, target: Ticket, scales: Option<&mut scales::Exl3ScaleBank>)
+        -> Result<(), Box<dyn std::error::Error>> {
+        let key = target.key;
+        let upload = if let Some(bank) = scales.filter(|_| self.vram_cache.hot.layer_lru.is_some()) {
+            let copies = std::array::from_fn(|p| self.trellis_copy(key, source, target.slot, p));
+            bank.stage_expert(&self.copy_stream, key, target.slot, copies).map(|()| self.record_htod(key, target.slot))
+        } else {
+            self.enqueue_htod(key, source, target.slot)
+        };
+        // Reserving the target may have displaced an old map entry even if a
+        // later upload fails. Rebuild the map before the next graph uses it.
+        self.dev_map_dirty = true;
+        if let Err(error) = upload {
+            // The sequential driver fallback may have submitted a prefix.
+            // Keep the destination reserved if the stream cannot be drained.
+            self.copy_stream.synchronize()?;
+            self.vram_cache.abort(target)?;
+            return Err(error.into());
+        }
+        self.vram_cache.publish(target)?;
+        self.host_map.as_i32_mut()[key] = target.slot as i32;
+        Ok(())
+    }
+
     fn demand_inner(
         &mut self,
         compute_stream: &Stream,
@@ -2742,9 +2766,7 @@ impl TieredExpertPool {
                 if let Some(ram_slot) = self.ram_cache.peek(key) {
                     ready_hits += 1;
                     if let Some(vticket) = self.vram_cache.reserve(key, false)? {
-                        self.enqueue_htod(key, ram_slot, vticket.slot)?;
-                        self.vram_cache.publish(vticket)?;
-                        self.host_map.as_i32_mut()[key] = vticket.slot as i32;
+                        self.promote_demand(ram_slot, vticket, scales.as_deref_mut())?;
                     }
                 } else {
                     self.cold_buf.push(key);
@@ -2794,9 +2816,7 @@ impl TieredExpertPool {
                 let key = self.cold_buf[i];
                 if let Some(vticket) = self.vram_cache.reserve(key, false)? {
                     let ram_slot = self.ram_cache.peek(key).ok_or("expert not ready in RAM")?;
-                    self.enqueue_htod(key, ram_slot, vticket.slot)?;
-                    self.vram_cache.publish(vticket)?;
-                    self.host_map.as_i32_mut()[key] = vticket.slot as i32;
+                    self.promote_demand(ram_slot, vticket, scales.as_deref_mut())?;
                 }
             }
 
