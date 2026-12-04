@@ -404,6 +404,14 @@ impl Qwen4ExpModel {
             ctx: ctx.clone(),
             s,
         };
+        for site in layers.iter().flat_map(|layer| [&layer.attn_site, &layer.mlp_site])
+            .chain(std::iter::once(&final_site))
+        {
+            dev.op.pack_hc(&dev.s, site.down.ptr(), 320)?;
+            if let Some(inject) = &site.inject {
+                dev.op.pack_hc(&dev.s, inject.ptr(), 4)?;
+            }
+        }
         let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
         let vram_gib = match opts.vram_gib {
             Some(explicit) => explicit,
@@ -617,31 +625,17 @@ impl Device {
     }
     fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
         let nf = self.norm(x, &h.norm, r)?;
-        if r == 1 {
-            let low = self.temp(320 * 4)?;
-            let post = if let Some(inject) = &h.inject {
-                let post = self.temp(4 * 4)?;
-                self.op.hc_down_inject(&self.s, nf.ptr(), h.down.ptr(), inject.ptr(), low.ptr(), post.ptr(),
-                                    HD, 320)?;
-                Some(post)
-            } else {
-                self.op.linear(&self.s, nf.ptr(), h.down.ptr(), low.ptr(), HD, 320, 1, Projection::HcDown)?;
-                None
-            };
-            let mixed = self.temp(D * 4)?;
-            self.op.up_mix(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D)?;
-            return Ok((mixed, post));
-        }
-        let low = self.project(&nf, &h.down, HD, 320, r, Projection::HcDown)?;
-        let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
+        let low = self.temp(r * 320 * 4)?;
+        let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
+        self.op.hc_down(&self.s, nf.ptr(), h.down.ptr(), h.inject.as_ref().map_or(0, |w| w.ptr()),
+            low.ptr(), post.as_ref().map_or(0, |out| out.ptr()), r)?;
         let mixed = self.temp(r * D * 4)?;
-        self.op
-            .mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
-        let post = h
-            .inject
-            .as_ref()
-            .map(|w| self.project(&nf, w, HD, 4, r, Projection::HcInject))
-            .transpose()?;
+        if r == 1 {
+            self.op.up_mix(&self.s, low.ptr(), h.up.ptr(), nf.ptr(), mixed.ptr(), D)?;
+        } else {
+            let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
+            self.op.mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
+        }
         Ok((mixed, post))
     }
     fn select_blocks(

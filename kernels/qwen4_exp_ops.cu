@@ -118,21 +118,102 @@ __global__ void q4_linear_tile8_half(const half* x, const half* w, float* y, int
 }
 
 
-// Two projections of the same row, with independent output rows and epilogues.
-__global__ void q4_pair(const float* x, const half* w, const half* extra,
-                        float* y, float* side, int inputs, int outputs,
-                        int extra_outputs, int mode, int extra_mode) {
-    int o = blockIdx.x * 8 + threadIdx.x / 32;
-    if (o >= outputs + extra_outputs) return;
-    bool second = o >= outputs;
-    if (second) o -= outputs;
-    const half* matrix = second ? extra : w;
-    float sum = 0.f;
-    for (int k = threadIdx.x % 32; k < inputs; k += 32)
-        sum = fmaf(x[k], __half2float(matrix[o * inputs + k]), sum);
-    sum = warp_sum(sum);
-    if (threadIdx.x % 32 == 0)
-        (second ? side : y)[o] = linear_output(sum, second ? extra_mode : mode);
+// Within each 256-weight segment, a warp reads eight consecutive halves per
+// lane. Its dot products still accumulate in the checkpoint's feature order.
+__global__ void q4_pack_hc(half* weights) {
+    __shared__ half tile[256];
+    weights += blockIdx.x * 256;
+    int t = threadIdx.x;
+    tile[t] = weights[t];
+    __syncthreads();
+    weights[t] = tile[(t % 8) * 32 + t / 8];
+}
+
+__device__ __forceinline__ float hc_dot(const float* x, const half* weights) {
+    int lane = threadIdx.x % 32;
+    float sum = 0;
+    for (int start = 0; start < 10240; start += 256) {
+        uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sum = fmaf(x[start + i * 32 + lane], __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
+        }
+    }
+    return warp_sum(sum);
+}
+
+__global__ void q4_hc_vec(const float* x, const half* down, const half* inject,
+                          float* low, float* post, int rows) {
+    int output = blockIdx.x * 8 + threadIdx.x / 32;
+    bool side = output >= 320;
+    if (side && (!inject || output >= 324)) return;
+    int col = side ? output - 320 : output;
+    int row = blockIdx.y;
+    float sum = hc_dot(x + row * 10240, (side ? inject : down) + col * 10240);
+    if (threadIdx.x % 32 == 0) {
+        (side ? post : low)[row * (side ? 4 : 320) + col] = linear_output(sum, side ? 2 : 1);
+    }
+}
+
+// Four warps cover eight prompt rows and sixteen output channels. A warp owns
+// four rows by eight channels. Only the short final row tile needs padding.
+__global__ void q4_hc_tile(const float* __restrict__ x, const half* __restrict__ down,
+                           const half* inject, float* low, float* post, int rows) {
+    constexpr int width = 10240;
+    __shared__ float inputs[8][256];
+    __shared__ half weights[16][256];
+    int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    int row = blockIdx.y * 8, col = blockIdx.x * 16;
+    int first_row = 4 * (warp / 2), first_col = 8 * (warp % 2);
+    if (col >= 320) {
+        int side_row = row + blockIdx.x - 20;
+        if (side_row < rows) {
+            float sum = hc_dot(x + side_row * width, inject + warp * width);
+            if (!lane) post[4 * side_row + warp] = linear_output(sum, 2);
+        }
+        return;
+    }
+    float sums[4][8] = {};
+    for (int start = 0; start < width; start += 256) {
+        for (int i = 4 * tid; i < 8 * 256; i += 4 * 128) {
+            int r = row + i / 256;
+            *reinterpret_cast<float4*>(&inputs[i / 256][i % 256]) = r < rows
+                ? *reinterpret_cast<const float4*>(x + r * width + start + i % 256)
+                : make_float4(0, 0, 0, 0);
+        }
+        for (int i = 8 * tid; i < 16 * 256; i += 8 * 128) {
+            *reinterpret_cast<uint4*>(&weights[i / 256][i % 256]) =
+                *reinterpret_cast<const uint4*>(down + (col + i / 256) * width + start + i % 256);
+        }
+        __syncthreads();
+        uint4 packed[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            packed[j] = *reinterpret_cast<const uint4*>(&weights[first_col + j][lane * 8]);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            float w[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                w[j] = __half2float(reinterpret_cast<const half*>(&packed[j])[t]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float value = inputs[first_row + i][t * 32 + lane];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) sums[i][j] = fmaf(value, w[j], sums[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float sum = warp_sum(sums[i][j]);
+            if (!lane && row + first_row + i < rows)
+                low[(row + first_row + i) * 320 + col + first_col + j] = linear_output(sum, 1);
+        }
+    }
 }
 
 __global__ void q4_up_mix(const float* low, const half* up, const float* norm, float* mixed, int dim) {

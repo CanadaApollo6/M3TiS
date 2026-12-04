@@ -22,7 +22,9 @@ pub struct Qwen4ExpOps {
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
-    pair: CudaFunction,
+    pack_hc: CudaFunction,
+    hc_vec: CudaFunction,
+    hc_tile: CudaFunction,
     up_mix: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
@@ -50,7 +52,9 @@ impl Qwen4ExpOps {
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
-            pair: m.function("q4_pair")?,
+            pack_hc: m.function("q4_pack_hc")?,
+            hc_vec: m.function("q4_hc_vec")?,
+            hc_tile: m.function("q4_hc_tile")?,
             up_mix: m.function("q4_up_mix")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
@@ -260,19 +264,27 @@ impl Qwen4ExpOps {
         ];
         unsafe { kernel.launch(grid, (threads, 1, 1), 0, stream, &mut args) }
     }
-    /// Evaluate two projections of one FP32 row in the same grid.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hc_down_inject(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr,
-                       mut extra: CuDevicePtr, mut y: CuDevicePtr, mut side: CuDevicePtr,
-                       inputs: usize, outputs: usize) -> Result<()> {
-        let extra_outputs = 4;
-        let grid = ((outputs + extra_outputs).div_ceil(8) as u32, 1, 1);
-        let (mut k, mut n, mut extra_n) = (inputs as i32, outputs as i32, extra_outputs as i32);
-        let (mut primary, mut secondary) = (Projection::HcDown as i32, Projection::HcInject as i32);
-        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut extra).cast(),
-            (&raw mut y).cast(), (&raw mut side).cast(), (&raw mut k).cast(), (&raw mut n).cast(),
-            (&raw mut extra_n).cast(), (&raw mut primary).cast(), (&raw mut secondary).cast()];
-        unsafe { self.pair.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    /// Pack one down or inject matrix in place before its first projection.
+    pub fn pack_hc(&self, stream: &Stream, mut weights: CuDevicePtr, outputs: usize) -> Result<()> {
+        let mut args = [(&raw mut weights).cast()];
+        let tiles = outputs * 10240 / 256;
+        unsafe { self.pack_hc.launch((tiles as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Both matrices use the same 256-feature lane permutation. The final mixer has no inject.
+    pub fn hc_down(
+        &self, stream: &Stream, mut inputs: CuDevicePtr, mut down: CuDevicePtr,
+        mut inject: CuDevicePtr, mut low: CuDevicePtr, mut post: CuDevicePtr, rows: usize,
+    ) -> Result<()> {
+        let side = u32::from(inject != 0);
+        let mut count = rows as i32;
+        let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut inject).cast(),
+            (&raw mut low).cast(), (&raw mut post).cast(), (&raw mut count).cast()];
+        if rows <= 16 {
+            unsafe { self.hc_vec.launch((40 + side, rows as u32, 1), (256, 1, 1), 0, stream, &mut args) }
+        } else {
+            unsafe { self.hc_tile.launch((20 + 8 * side, rows.div_ceil(8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+        }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.
