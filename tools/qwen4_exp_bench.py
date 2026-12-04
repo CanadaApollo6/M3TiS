@@ -57,7 +57,9 @@ def http_case(port, ids, tokenizer, limit, temperature):
     text = tokenizer.decode(ids, skip_special_tokens=False)
     assert tokenizer.encode(text, add_special_tokens=False).ids == ids
     before = request(port, "/stats")["totals"]["requests"]
+    started = time.time()
     res = request(port, "/v1/completions", dict(prompt=text, max_tokens=limit, temperature=temperature, seed=42))
+    finished = time.time()
     stats = request(port, "/stats")
     while stats["totals"]["requests"] == before:
         time.sleep(0.01)
@@ -69,7 +71,7 @@ def http_case(port, ids, tokenizer, limit, temperature):
     assert usage["prompt_tokens"] == last["prompt_tokens"] == len(ids)
     assert usage["completion_tokens"] == last["gen_tokens"]
     choice = res["choices"][0]
-    return dict(usage=usage, last=last, finish=choice["finish_reason"],
+    return dict(usage=usage, last=last, finish=choice["finish_reason"], started_at=started, finished_at=finished,
                 out_hash=hashlib.sha256(choice["text"].encode()).hexdigest())
 
 
@@ -86,9 +88,20 @@ def cli_case(command, ids, runs, limit, logits_temperature, logfile, profile):
     if profile:
         cmd = ["nsys", "profile", "--sample=none", "--cpuctxsw=none", "--trace=cuda,osrt",
                "--cuda-graph-trace=node", "--force-overwrite=true", "--export=sqlite", "-o", str(logfile.with_suffix("")), *cmd]
-    with logfile.open("w") as log:
-        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True,
-                       env={**os.environ, "M3TIS_QWEN4_TRAFFIC": "1"})
+    # Mark completed requests on the wall clock so a desktop GPU monitor can
+    # be joined to each observation. Throughput still comes from the engine.
+    completions = {}
+    with logfile.open("w") as log, subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env={**os.environ, "M3TIS_QWEN4_TRAFFIC": "1"},
+    ) as proc:
+        for line in proc.stdout:
+            log.write(line)
+            match = RUN.search(line)
+            if match:
+                completions[int(match[1])] = time.time()
+        if proc.wait():
+            raise RuntimeError(f"{cmd[0]} exited {proc.returncode}, see {logfile}")
     raw = logfile.read_text()
     results = RUN.findall(raw)
     gens = re.findall(r"\[tokens #\d+\] (\[[^\]]*\])", raw)
@@ -100,7 +113,8 @@ def cli_case(command, ids, runs, limit, logits_temperature, logfile, profile):
         assert len(gen) == int(steps) + (finish == "length")
         assert all(0 <= v < 248320 for v in gen)
         yield dict(i=int(i), tokens=len(ids), pf=float(pf), steps=int(steps), dt=float(dt),
-                   finish=finish, gen=gen, vhit=int(hit), total=int(total), ram=int(ram), disk=int(disk))
+                   finish=finish, gen=gen, vhit=int(hit), total=int(total), ram=int(ram), disk=int(disk),
+                   pid=proc.pid, finished_at=completions[int(i)])
 
 
 def main():
