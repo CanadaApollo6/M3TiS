@@ -68,6 +68,9 @@ pub struct Exl3DenseKernels {
     // Indexed by [codebook][k2 - 2].
     m8: [Vec<CudaFunction>; 2],
     m1_k12_mul1: CudaFunction,
+    pair_rotate: CudaFunction,
+    pair_mul1: CudaFunction,
+    pair_reduce: CudaFunction,
     pf: [Vec<CudaFunction>; 2],
 }
 
@@ -93,6 +96,9 @@ impl Exl3DenseKernels {
         ];
         let m1_k12_mul1 = module.function("m3tis_exl3_dense_m1_k12_cb2")?;
         Ok(Self {
+            pair_rotate: module.function("m3tis_exl3_pair_rotate")?,
+            pair_mul1: module.function("m3tis_exl3_pair_mul1")?,
+            pair_reduce: module.function("m3tis_exl3_pair_reduce")?,
             _module: module,
             m1_k12_mul1,
             rot_in,
@@ -199,6 +205,56 @@ impl Exl3DenseKernels {
                 stream, scratch, x_sub, x_stride, dtype, w, out_sub, out_stride, chunk, output,
             )?;
             r_off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Two contiguous projections of an FP32 input, as used by shared gate/up and
+    /// attention K/V. Other checkpoints and shapes keep their ordinary dense path.
+    pub fn linear_pair(
+        &self, stream: &Stream, scratch: &Exl3DenseScratch, mut input: CuDevicePtr,
+        weights: [&Exl3Weight; 2], mut outputs: [CuDevicePtr; 2], rows: usize, output: InputDType,
+    ) -> Result<()> {
+        let [a, b] = weights;
+        let splits = Self::choose_split_k(a.n, a.k, scratch.max_z_elems);
+        if rows == 0 || a.k != 2560 || !matches!(a.n, 512 | 640) || a.n != b.n || a.k != b.k
+            || [a, b].iter().any(|w| w.k2 != 12 || w.cb != Codebook::Mul1)
+            || splits <= 1 || rows > scratch.max_rows
+            || 2 * rows * a.k * 2 > scratch.x_hat.len()
+            || (rows <= 8 && 2 * rows * a.n * splits > scratch.max_z_elems)
+        {
+            for (weight, dst) in weights.into_iter().zip(outputs) {
+                self.linear_exl3_typed(stream, scratch, input, weight.k, InputDType::F32,
+                    weight, dst, weight.n, rows, output)?;
+            }
+            return Ok(());
+        }
+        let mut rotated = scratch.x_hat.ptr();
+        let mut partial = scratch.z_part.ptr();
+        let mut su = [a.suh.ptr(), b.suh.ptr()];
+        let mut sv = [a.svh.ptr(), b.svh.ptr()];
+        let mut tr = [a.trellis.ptr(), b.trellis.ptr()];
+        let (mut row_count, mut n, mut k) = (rows as i32, a.n as i32, a.k as i32);
+        let mut split_count = splits as i32;
+        let mut source_type = InputDType::F32 as i32;
+        let mut dest_type = output as i32;
+        let mut rotate_args = [(&raw mut input).cast(), (&raw mut su[0]).cast(), (&raw mut su[1]).cast(),
+            (&raw mut rotated).cast(), (&raw mut row_count).cast(), (&raw mut k).cast(), (&raw mut source_type).cast()];
+        let mut mul_args = [(&raw mut rotated).cast(), (&raw mut tr[0]).cast(), (&raw mut tr[1]).cast(),
+            (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(), (&raw mut partial).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut row_count).cast(),
+            (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
+        let mut reduce_args = [(&raw mut partial).cast(), (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut row_count).cast(),
+            (&raw mut n).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
+        let cols = if rows == 1 { 32 } else { 128 };
+        let groups = if rows <= 8 { splits } else { rows.div_ceil(32) };
+        unsafe {
+            self.pair_rotate.launch(((a.k / 128) as u32, rows as u32, 2), (32, 1, 1), 0, stream, &mut rotate_args)?;
+            self.pair_mul1.launch(((a.n / cols) as u32, groups as u32, 2), (128, 1, 1), 0, stream, &mut mul_args)?;
+            if rows <= 8 {
+                self.pair_reduce.launch(((a.n / 128) as u32, rows as u32, 2), (32, 1, 1), 0, stream, &mut reduce_args)?;
+            }
         }
         Ok(())
     }

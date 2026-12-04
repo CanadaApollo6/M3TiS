@@ -517,7 +517,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1_k12_cb2(
 
 // Input Hadamard rotation: `x_hat[r, k] = FWHT128(x[r, blk] * suh[blk]) * HAD_SCALE` (fp16).
 // Launch: grid(K / 128, rows, 1), block(32, 1, 1)
-__global__ void m3tis_exl3_dense_rot_in(
+__device__ __forceinline__ void rotate_input(
     const void* __restrict__ x,
     int32_t x_stride,
     const half* __restrict__ suh,
@@ -551,9 +551,21 @@ __global__ void m3tis_exl3_dense_rot_in(
     }
 }
 
+__global__ void m3tis_exl3_dense_rot_in(
+    const void* __restrict__ x,
+    int32_t x_stride,
+    const half* __restrict__ suh,
+    half* __restrict__ x_hat,
+    int32_t rows,
+    int32_t K,
+    int32_t input_dtype
+) {
+    rotate_input(x, x_stride, suh, x_hat, rows, K, input_dtype);
+}
+
 // Deterministic split-K reduction + FWHT128 * HAD_SCALE * svh -> BF16 or FP32 output.
 // Launch: grid(N / 128, rows, 1), block(32, 1, 1)
-__global__ void m3tis_exl3_dense_reduce_svh(
+__device__ __forceinline__ void reduce_output(
     const float* __restrict__ z_part, // [sk, rows, N] fp32
     const half* __restrict__ svh,     // [N] fp16
     void* __restrict__ out,           // [rows, out_stride] bf16 or f32
@@ -585,6 +597,58 @@ __global__ void m3tis_exl3_dense_reduce_svh(
 #pragma unroll
     for (int j = 0; j < 4; ++j)
         m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * m3tis_exl3_dense::HAD_SCALE * __half2float(sv[j]), out_dtype);
+}
+
+__global__ void m3tis_exl3_dense_reduce_svh(
+    const float* __restrict__ z_part, // [sk, rows, N] fp32
+    const half* __restrict__ svh,     // [N] fp16
+    void* __restrict__ out,           // [rows, out_stride] bf16 or f32
+    int32_t out_stride,
+    int32_t rows,
+    int32_t N,
+    int32_t sk,
+    int32_t out_dtype
+) {
+    reduce_output(z_part, svh, out, out_stride, rows, N, sk, out_dtype);
+}
+
+// Independent projections share the input and the launch. The two Z planes
+// have disjoint rotated inputs, partials and outputs even when their scales differ.
+__global__ void m3tis_exl3_pair_rotate(
+    const void* input, const half* su_a, const half* su_b, half* rotated,
+    int rows, int k, int input_dtype) {
+    const int plane = blockIdx.z;
+    rotate_input(input, k, plane ? su_b : su_a, rotated + plane * rows * k,
+                 rows, k, input_dtype);
+}
+
+__global__ __launch_bounds__(128) void m3tis_exl3_pair_mul1(
+    const half* rotated, const uint32_t* tr_a, const uint32_t* tr_b,
+    const half* sv_a, const half* sv_b, float* partial, void* out_a, void* out_b,
+    int rows, int n, int k, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    const half* x = rotated + plane * rows * k;
+    const uint32_t* tr = plane ? tr_b : tr_a;
+    const half* sv = plane ? sv_b : sv_a;
+    void* out = plane ? out_b : out_a;
+    if (rows > 8) {
+        m3tis_exl3_dense::dense_pf_impl<12, 2>(x, tr, sv, out, n, rows, n, k, out_dtype);
+    } else {
+        float* z = partial + plane * rows * n * splits;
+        if (rows == 1) {
+            m3tis_exl3_dense::dense_m8_impl<12, 2, true>(x, tr, sv, z, out, n, rows, n, k, splits, out_dtype);
+        } else {
+            m3tis_exl3_dense::dense_m8_impl<12, 2>(x, tr, sv, z, out, n, rows, n, k, splits, out_dtype);
+        }
+    }
+}
+
+__global__ void m3tis_exl3_pair_reduce(
+    const float* partial, const half* sv_a, const half* sv_b, void* out_a,
+    void* out_b, int rows, int n, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    reduce_output(partial + plane * rows * n * splits, plane ? sv_b : sv_a,
+                  plane ? out_b : out_a, n, rows, n, splits, out_dtype);
 }
 
 #define M3TIS_EXL3_DENSE_INST(K2_, CB_) \

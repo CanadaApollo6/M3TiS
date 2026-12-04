@@ -645,6 +645,14 @@ impl Device {
         )?;
         Ok(out)
     }
+    fn exl_pair(&self, x: &DeviceBuf, a: &Exl3Weight, b: &Exl3Weight, rows: usize,
+                output: InputDType) -> Result<(Temporary, Temporary)> {
+        let bytes = if output == InputDType::F32 { 4 } else { 2 };
+        let first = self.temp(rows * a.n * bytes)?;
+        let second = self.temp(rows * b.n * bytes)?;
+        self.dense.linear_pair(&self.s, &self.ds, x.ptr(), [a, b], [first.ptr(), second.ptr()], rows, output)?;
+        Ok((first, second))
+    }
     fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<Temporary> {
         let out = self.temp(r * HD * 4)?;
         self.op
@@ -773,8 +781,7 @@ impl Device {
             }
             (Mixer::Attn(a), MixerState::Attn { kv, index }) => {
                 let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
-                let k = self.exl(x.ptr(), InputDType::F32, &a.k, r, InputDType::F16)?;
-                let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, InputDType::F16)?;
+                let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;
                 let q = self.temp(r * 6144 * 2)?;
                 let out = self.temp(r * 6144 * 2)?;
                 self.q.qkv_prep_rope_kv_strided_ctrl(
@@ -922,8 +929,7 @@ impl Device {
     }
 
     fn shared(&self, x: &DeviceBuf, m: &Moe, r: usize) -> Result<(Temporary, Temporary)> {
-        let gate = self.exl(x.ptr(), InputDType::F32, &m.gate, r, InputDType::Bf16)?;
-        let up = self.exl(x.ptr(), InputDType::F32, &m.up, r, InputDType::Bf16)?;
+        let (gate, up) = self.exl_pair(x, &m.gate, &m.up, r, InputDType::Bf16)?;
         let inter = self.temp(r * 640 * 2)?;
         self.linear
             .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
