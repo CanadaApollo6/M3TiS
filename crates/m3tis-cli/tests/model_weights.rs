@@ -60,7 +60,10 @@ printf '1234' > "$5/weights.safetensors"
             .env("M3TIS_MODELS_DIR", self.0.path().join("weights"))
             .env_remove("HF_TOKEN")
             .env_remove("HF_HOME")
-            .env_remove("HF_TOKEN_PATH");
+            .env_remove("HF_TOKEN_PATH")
+            .env_remove("TRANSFORMERS_OFFLINE")
+            .env_remove("HF_HUB_DISABLE_IMPLICIT_TOKEN")
+            .env_remove("XDG_CACHE_HOME");
         cmd
     }
 
@@ -176,6 +179,7 @@ fn legacy_dir_is_listed_and_removable_by_its_printed_path() {
     let dir = test.0.path().join("weights/old-release");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("experts.m3tis"), b"old weights").unwrap();
+    fs::write(dir.join("config.json"), b"{}").unwrap();
     let output = test.run(&["ls"]);
     let listing = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -298,7 +302,7 @@ fn hf_failure_shows_bounded_redacted_diagnostics() {
 echo discard-first-line >&2
 i=1
 while test "$i" -lt 20; do echo "detail $i" >&2; i=$((i + 1)); done
-echo "403 gated repository, hf_fakeToken and Authorization: Bearer opaque-value and $HF_TOKEN" >&2
+echo "403 gated repository, hf_xet hf_quant_config.json hf_hub_download hf_fakeToken0123456789ABCDE and Authorization: Bearer opaque-value and $HF_TOKEN" >&2
 exit 1
 "#,
     )
@@ -311,6 +315,9 @@ exit 1
     assert!(!result.status.success());
     let err = String::from_utf8(result.stderr).unwrap();
     assert!(err.contains("403 gated repository") && err.contains("detail 1\n"));
+    for diagnostic in ["hf_xet", "hf_quant_config.json", "hf_hub_download"] {
+        assert!(err.contains(diagnostic), "{err}");
+    }
     for secret in [
         "discard-first-line",
         "fakeToken",
@@ -442,7 +449,8 @@ fn with_hub(mut cmd: Command, responses: &[serde_json::Value], token: &str) -> O
                     name.eq_ignore_ascii_case("authorization")
                         .then_some(value.trim())
                 });
-                assert_eq!(auth, Some(format!("Bearer {token}").as_str()));
+                let expected = (!token.is_empty()).then(|| format!("Bearer {token}"));
+                assert_eq!(auth, expected.as_deref());
                 let body = responses
                     .get(count)
                     .expect("unexpected API call")
@@ -706,4 +714,330 @@ fn rm_through_a_linked_parent_deletes_only_the_selected_directory() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(!dir.exists() && parent.is_symlink() && parent.join("weights").is_dir());
+}
+const WEIGHT: &str = "weights.safetensors";
+const COMPLETE: &str = ".m3tis-download.json";
+const PENDING: &str = ".m3tis-download.pending.json";
+const DIGEST: &str = "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4";
+
+fn weight_tree(oid: &str) -> [serde_json::Value; 2] {
+    [
+        json!({"sha":SHA}),
+        json!([{"type":"file","path":WEIGHT,"size":4,"oid":oid}]),
+    ]
+}
+
+fn force_checkpoint(test: &Sandbox, oid: &str) -> Output {
+    let mut cmd = test.command(&["pull", "inkling", "--force", "--no-lora", "--no-drafter"]);
+    cmd.env_remove("HF_HUB_OFFLINE");
+    with_hub(cmd, &weight_tree(oid), "")
+}
+
+#[test]
+fn snapshot_weight_links_are_ready_without_becoming_removal_evidence() {
+    let test = Sandbox::new();
+    let dir = test.stage(REPOS[0], 4);
+    fs::remove_file(dir.join(PENDING)).unwrap();
+    let blob = test.0.path().join("blob");
+    fs::write(&blob, b"1234").unwrap();
+    std::os::unix::fs::symlink(&blob, dir.join(WEIGHT)).unwrap();
+    fs::write(dir.join("config.json"), b"{}").unwrap();
+    let pull = test.run(&["pull", "inkling", "--no-drafter", "--no-lora"]);
+    assert!(
+        pull.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    assert_eq!(test.calls(), 0);
+    assert!(!test.run(&["rm", "inkling", "--yes"]).status.success());
+    assert_eq!(fs::read(blob).unwrap(), b"1234");
+}
+
+#[test]
+fn failed_force_setup_preserves_the_ready_checkpoint() {
+    let test = Sandbox::new();
+    let dir = test.stage(REPOS[0], 4);
+    assert!(
+        test.run(&["pull", "inkling", "--no-drafter", "--no-lora"])
+            .status
+            .success()
+    );
+    let original = fs::read(dir.join(COMPLETE)).unwrap();
+    let hf = test.0.path().join("hf");
+    fs::remove_file(&hf).unwrap();
+    for broken_interpreter in [false, true] {
+        if broken_interpreter {
+            fs::write(&hf, "#!/missing-interpreter\n").unwrap();
+            fs::set_permissions(&hf, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!force_checkpoint(&test, "other").status.success());
+        assert!(ready(&dir) && !dir.join(PENDING).exists());
+        assert_eq!(fs::read(dir.join(COMPLETE)).unwrap(), original);
+        assert!(
+            test.run(&["pull", "inkling", "--no-drafter", "--no-lora"])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn checkpoint_force_preserves_edited_companions_and_repair_names_only_checkpoint() {
+    let test = Sandbox::new();
+    let dirs = REPOS.map(|repo| test.stage(repo, 4));
+    assert!(test.run(&["pull", "inkling"]).status.success());
+    fs::write(dirs[0].join(WEIGHT), b"changed checkpoint").unwrap();
+    fs::write(dirs[1].join(WEIGHT), b"custom drafter").unwrap();
+    fs::write(dirs[2].join(WEIGHT), b"custom lora").unwrap();
+    let err = test.run(&["serve", "inkling"]);
+    let err = String::from_utf8(err.stderr).unwrap();
+    let repair = err
+        .split('\'')
+        .find(|s| s.starts_with("metis pull "))
+        .unwrap();
+    assert!(
+        repair.contains("--no-drafter") && repair.contains("--no-lora"),
+        "{err}"
+    );
+    let mut cmd = test.command(&repair.split_whitespace().skip(1).collect::<Vec<_>>());
+    cmd.env_remove("HF_HUB_OFFLINE");
+    assert!(with_hub(cmd, &weight_tree("new"), "").status.success());
+    for (allowed, denied, label) in [("--no-lora", 1, "drafter"), ("--no-drafter", 2, "lora")] {
+        let mut cmd = test.command(&["pull", REPOS[0], "--force", allowed]);
+        cmd.env_remove("HF_HUB_OFFLINE");
+        let out = with_hub(cmd, &weight_tree("new"), "");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && err.contains(WEIGHT),
+            "{label}: {err}"
+        );
+        assert!(
+            fs::read_to_string(dirs[denied].join(WEIGHT))
+                .unwrap()
+                .starts_with("custom")
+        );
+    }
+}
+
+#[test]
+fn changed_stamps_require_explicit_hash_and_force_reseals_without_hf() {
+    let test = Sandbox::new();
+    let dir = test.stage(REPOS[0], 4);
+    fs::write(dir.join(WEIGHT), b"1234").unwrap();
+    assert!(force_checkpoint(&test, DIGEST).status.success());
+    // Wait for a filesystem clock tick before changing only the inode metadata.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::hard_link(dir.join(WEIGHT), test.0.path().join("second-link")).unwrap();
+    let ls = test.run(&["ls"]);
+    let listing = String::from_utf8(ls.stdout).unwrap();
+    assert!(
+        listing
+            .lines()
+            .any(|l| l.contains(REPOS[0]) && l.contains("partial")),
+        "{listing}"
+    );
+    let serve = test.run(&["serve", dir.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&serve.stderr).contains("--force"));
+    fs::remove_file(test.0.path().join("hf")).unwrap();
+    assert!(force_checkpoint(&test, DIGEST).status.success());
+    assert!(
+        test.run(&["pull", "inkling", "--no-lora", "--no-drafter"])
+            .status
+            .success()
+    );
+    let ls = test.run(&["ls"]);
+    assert!(
+        String::from_utf8(ls.stdout)
+            .unwrap()
+            .lines()
+            .any(|l| l.contains(REPOS[0]) && l.contains("[on disk]"))
+    );
+    assert_eq!(test.calls(), 0);
+}
+
+#[test]
+fn advisory_edits_warn_once_and_runtime_edits_block_path_and_catalog_launch() {
+    let test = Sandbox::new();
+    let dir = test.stage(REPOS[0], 4);
+    let files = [
+        WEIGHT,
+        "config.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+        "generation_config.json",
+        "model.m3tis",
+        ".gitattributes",
+        "README.md",
+    ];
+    let items: Vec<_> = files
+        .iter()
+        .map(|name| {
+            fs::write(dir.join(name), b"1234").unwrap();
+            json!({"path":name,"size":4})
+        })
+        .collect();
+    fs::remove_file(dir.join(PENDING)).unwrap();
+    fs::write(
+        dir.join(COMPLETE),
+        json!({"repo":REPOS[0],"revision":"main","commit":SHA,"files":items}).to_string(),
+    )
+    .unwrap();
+    fs::remove_file(dir.join("README.md")).unwrap();
+    fs::write(dir.join(".gitattributes"), b"custom").unwrap();
+    for target in ["inkling", dir.to_str().unwrap()] {
+        // An invalid preset stops immediately after resolving the checkpoint, before loading any weights.
+        let out = test.run(&["serve", target, "--preset", "invalid-preset"]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("preset") && err.matches("warning:").count() == 1,
+            "{err}"
+        );
+        assert!(
+            err.contains("README.md") && err.contains(".gitattributes"),
+            "{err}"
+        );
+    }
+    for name in &files[..6] {
+        fs::write(dir.join(name), b"edited runtime").unwrap();
+        for target in ["inkling", dir.to_str().unwrap()] {
+            let out = test.run(&["serve", target, "--preset", "invalid-preset"]);
+            assert!(String::from_utf8_lossy(&out.stderr).contains(name));
+        }
+        fs::write(dir.join(name), b"1234").unwrap();
+        // Reseal this old-format fixture before trying the next file.
+        let marker = fs::read(dir.join(COMPLETE)).unwrap();
+        fs::write(dir.join(COMPLETE), marker).unwrap();
+    }
+}
+
+#[test]
+fn optional_companions_report_their_own_tail_and_lora_can_finish_after_drafter_failure() {
+    let test = Sandbox::new();
+    let dirs = REPOS.map(|r| test.stage(r, 4));
+    fs::write(dirs[0].join(WEIGHT), b"1234").unwrap();
+    fs::rename(dirs[0].join(PENDING), dirs[0].join(COMPLETE)).unwrap();
+    fs::write(test.0.path().join("hf"), r#"#!/bin/sh
+case "$PWD" in
+  *DFlash2) echo "403 gated drafter" >&2; echo "drafter hf_xet Bearer drafter-token" >&2; exit 1;;
+esac
+if test -f "$HOME/fail"; then echo "LoRA quota" >&2; echo "LoRA hf_hub_download Bearer lora-token" >&2; exit 1; fi
+printf 1234 > weights.safetensors
+"#).unwrap();
+    fs::write(test.0.path().join("fail"), []).unwrap();
+    for fails in [true, false] {
+        if !fails {
+            fs::remove_file(test.0.path().join("fail")).unwrap();
+        }
+        let out = test.run(&["run", "inkling"]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("no *.m3tis file found")
+                && err.contains("403 gated drafter")
+                && err.contains("drafter hf_xet [redacted]"),
+            "{err}"
+        );
+        assert_eq!(err.contains("LoRA quota"), fails, "{err}");
+        assert_eq!(
+            err.contains("LoRA hf_hub_download [redacted]"),
+            fails,
+            "{err}"
+        );
+        assert!(!err.contains("-token"));
+        assert_eq!(ready(&dirs[2]), !fails);
+    }
+}
+
+#[test]
+fn offline_spellings_xdg_cache_and_disabled_implicit_auth_reach_both_hub_clients() {
+    let test = Sandbox::new();
+    for name in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+        for value in ["1", "On", "yEs", "TRUE"] {
+            let mut cmd = test.command(&["pull", "test/offline"]);
+            cmd.env_remove("HF_HUB_OFFLINE").env(name, value);
+            let out = with_hub(cmd, &[], "");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(name));
+        }
+    }
+    let xdg = test.0.path().join("xdg");
+    fs::create_dir_all(xdg.join("huggingface")).unwrap();
+    fs::write(xdg.join("huggingface/token"), "xdg-token").unwrap();
+    fs::write(test.0.path().join("hf"), "#!/bin/sh\ntest \"${HF_TOKEN:-}\" = \"$EXPECTED\" || exit 1\nprintf 1234 > weights.safetensors\n").unwrap();
+    for (repo, disable, token) in [("test/one", "0", "xdg-token"), ("test/two", "YES", "")] {
+        let mut cmd = test.command(&["pull", repo]);
+        cmd.env_remove("HF_HUB_OFFLINE")
+            .env("XDG_CACHE_HOME", &xdg)
+            .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", disable)
+            .env("EXPECTED", token);
+        assert!(with_hub(cmd, &weight_tree("x"), token).status.success());
+    }
+}
+
+#[test]
+fn legacy_matches_name_the_existing_path_without_an_automatic_download() {
+    let test = Sandbox::new();
+    let dir = test.0.path().join("weights/Qwen3.8-27B-exl3@4.00bpw");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(WEIGHT), b"data").unwrap();
+    fs::write(dir.join("config.json"), b"{}").unwrap();
+    for cmd in ["serve", "run"] {
+        let out = test.run(&[cmd, "turboderp/Qwen3.8-27B-exl3@4.00bpw"]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains(dir.to_str().unwrap()) && !err.contains("HF_HUB_OFFLINE"),
+            "{err}"
+        );
+    }
+    assert_eq!(test.calls(), 0);
+    let ls = test.run(&["ls"]);
+    assert!(String::from_utf8(ls.stdout).unwrap().lines().any(
+        |l| l.contains(dir.to_str().unwrap()) && l.contains("alias") && l.contains("qwen3.8-27b")
+    ));
+}
+
+#[test]
+fn lone_pending_and_uncataloged_dirs_are_distinguished_from_projects_and_loose_weights() {
+    let test = Sandbox::new();
+    let root = test.0.path().join("weights");
+    for name in ["orphan", "project", "loose", "Inkling-2-Mini-M3TiS-v2"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("orphan").join(PENDING), []).unwrap();
+    for name in ["project", "loose", "Inkling-2-Mini-M3TiS-v2"] {
+        fs::write(root.join(name).join(WEIGHT), b"data").unwrap();
+        if name != "loose" {
+            fs::write(root.join(name).join("config.json"), b"{}").unwrap();
+            fs::write(root.join(name).join(".git"), b"gitdir: elsewhere").unwrap();
+        }
+    }
+    let new = test.stage("example/fresh", 4);
+    assert!(test.run(&["pull", "example/fresh"]).status.success());
+    let text = String::from_utf8(test.run(&["ls"]).stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l.contains(new.to_str().unwrap()) && l.contains("[not in catalog]")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.contains("orphan") && l.contains("legacy"))
+    );
+    assert!(test.run(&["rm", "orphan", "--yes"]).status.success());
+    assert!(!root.join("orphan").exists());
+    for target in ["project", "loose", "inkling"] {
+        assert!(!test.run(&["rm", target, "--yes"]).status.success());
+    }
+}
+
+#[test]
+fn dangling_download_symlink_reports_the_link_and_missing_target() {
+    let test = Sandbox::new();
+    let dir = test.stage(REPOS[0], 4);
+    fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink("missing-target", &dir).unwrap();
+    let out = test.run(&["pull", "inkling", "--no-lora", "--no-drafter"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains(dir.to_str().unwrap()) && err.contains("missing-target"),
+        "{err}"
+    );
 }

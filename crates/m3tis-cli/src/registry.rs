@@ -983,7 +983,31 @@ mod tests {
             );
         }
         assert!(lookup_catalog("turboderp/Qwen3.8-27B-exl3@4.00bpw").is_none());
-        assert!(lookup_catalog_by_dir(Path::new("Qwen3.8-27B-exl3@4.00bpw")).is_none());
+        for (dir, id) in [
+            ("Qwen3.8-27B-exl3@4.00bpw", "qwen3.8-27b"),
+            ("Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB", "ornith-1.5-35b"),
+            ("Ornith-1.5-122B-EXL3-3bpw-mixed", "ornith-1.5-122b"),
+        ] {
+            let checkpoint = tempfile::tempdir().unwrap();
+            let path = checkpoint.path().join(dir);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("experts.m3tis"), []).unwrap();
+            let model =
+                resolve_model_target(&[path.display().to_string()], false, true, true).unwrap();
+            let cat = model.catalog.unwrap();
+            assert_eq!(cat.id, id);
+            assert_eq!(
+                cat.default_max_ctx,
+                lookup_catalog(id).unwrap().default_max_ctx
+            );
+        }
+        for fname in [
+            "Qwen3.8-Flash-Next-exl3@5.00bpw",
+            "Qwen3.8-Flash-Next-exl3-2.68bpw_h6_ng8",
+        ] {
+            assert!(lookup_catalog_by_dir(Path::new(fname)).is_none());
+        }
+        assert!(lookup_catalog("turboderp/Qwen3.8-Flash-Next-exl3@5.00bpw").is_none());
         assert_eq!(
             parse_hf_repo_spec("hf:turboderp/Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8"),
             ("turboderp/Qwen3.8-Flash-Next-exl3", Some("2.68bpw_h6_ng8"))
