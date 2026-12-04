@@ -792,70 +792,40 @@ extern "C" __global__ void q4_hc8_dequant(const signed char* q, const half* scal
 }
 
 // Singleton INT8 down projection with the hyper-connection RMS norm folded in.
-// Blocks 0..79 take sixteen rows of one stream's 2,560 inputs and write per-stream
-// partial sums [4][320]; blocks 0..3 also write the four inverse RMS values that
-// q4_hc8_norm_up_mix reads. Blocks 80..83 compute one FP16 inject row each (packed
-// layout, as q4_hc_vec) and write post = 2 sigmoid(v / 4).
-// Every load a block waits on issues before the weight loads, so the norm is done while
-// the weights stream in. The sums keep q4_norm's order (thread t adds x[t + 256 i]
-// for i = 0..9, then block_sum), so inv and nf match the separate norm kernel bit for bit.
-extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
+// Block b (0..79) takes sixteen rows of stream h = b % 4's 2,560 inputs and writes
+// per-stream partial sums [4][320]; blocks 0..3 also write the four inverse RMS values
+// that q4_hc8_norm_up_mix reads.
+// With an inject row, warp 7 of each block in groups 0..7 also runs one warp chain of the
+// FP16 inject dot product (packed layout, as q4_hc_vec): group g of stream h computes
+// output g / 2 over inputs [c * 1280, c * 1280 + 1280), c = 2 h + g % 2, lane-local over
+// five segments of eight and then warp_sum, and stores it to isum[g / 2][c]. That is chain
+// c of the former inject blocks; q4_hc8_norm_up_mix adds the eight chains in order.
+// Every load a block waits on issues before the norm, so the norm is done while the
+// weights stream in. The sums keep q4_norm's order (thread t adds x[t + 256 i] for
+// i = 0..9, then block_sum), so inv and nf match the separate norm kernel bit for bit.
+// Apply folds in the previous site's q4_apply: x reads become fmaf(pre_post[h], pre_sub[d], x),
+// the FFMA q4_apply stores, and q4_hc8_norm_up_mix_apply writes the updated streams back.
+template<bool Apply>
+__device__ __forceinline__ void hc8_norm_down(
     const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
-    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* post, float* inv_out) {
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
+    const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (blockIdx.x >= 80) {
-        __shared__ float inv[4];
-        float xv[4][10];
-        #pragma unroll
-        for (int h = 0; h < 4; ++h)
-            #pragma unroll
-            for (int i = 0; i < 10; ++i) xv[h][i] = x[h * 2560 + threadIdx.x + i * 256];
-        #pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            float sq = 0;
-            #pragma unroll
-            for (int i = 0; i < 10; ++i) sq += xv[h][i] * xv[h][i];
-            const float v = rsqrtf(block_sum(sq) / 2560 + 1e-6f);
-            if (!threadIdx.x) inv[h] = v;
-            __syncthreads();
-        }
-        const int h = blockIdx.x - 80;
-        const half* weights = inject + h * 10240;
-        float sum = 0.f;
-        #pragma unroll
-        for (int seg = 0; seg < 5; ++seg) {
-            const int start = (warp * 5 + seg) * 256;
-            const float s = inv[start / 2560];
-            const uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int k = start + i * 32 + lane;
-                const float nf = x[k] * s * (1.f + nw[k]);
-                sum = fmaf(nf, __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
-            }
-        }
-        sum = warp_sum(sum);
-        __shared__ float sums[8];
-        if (!lane) sums[warp] = sum;
-        __syncthreads();
-        if (!threadIdx.x) {
-            float v = 0.f;
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) v += sums[w];
-            post[h] = linear_output(v, 2);
-        }
-        return;
-    }
     // Normalized stream h. Lane l of step it reads 16-float chunk c = 32 it + l as four
     // float4 slots, swizzled by (c >> 1) & 3 so each 8-lane phase hits distinct banks.
     __shared__ float4 nfs[640];
     const int group = blockIdx.x / 4, h = blockIdx.x % 4;
     const int base = h * 2560;
-    float xv[10], gv[10];
+    float xv[10], gv[10], sv[10], pp = 0.f;
     #pragma unroll
     for (int i = 0; i < 10; ++i) {
         xv[i] = x[base + threadIdx.x + i * 256];
         gv[i] = nw[base + threadIdx.x + i * 256];
+    }
+    if (Apply) {
+        pp = pre_post[h];
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) sv[i] = pre_sub[threadIdx.x + i * 256];
     }
     int4 w[2][5];
     half sc[2][5];
@@ -872,6 +842,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
         #pragma unroll
         for (int it = 0; it < 5; ++it) sc[r][it] = scales[row * 160 + (base + it * 512 + lane * 16) / 64];
     }
+    const bool chain = inject && group < 8 && warp == 7;
+    const int out = group / 2, c = 2 * h + group % 2;
+    uint4 ipk[5];
+    if (chain) {
+        #pragma unroll
+        for (int seg = 0; seg < 5; ++seg)
+            ipk[seg] = *reinterpret_cast<const uint4*>(inject + out * 10240 + (c * 5 + seg) * 256 + lane * 8);
+    }
+    if (Apply) {
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) xv[i] = fmaf(pp, sv[i], xv[i]);
+    }
     float sq = 0;
     #pragma unroll
     for (int i = 0; i < 10; ++i) sq += xv[i] * xv[i];
@@ -880,18 +862,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
     float* nfl = reinterpret_cast<float*>(nfs);
     #pragma unroll
     for (int i = 0; i < 10; ++i) {
-        const int d = threadIdx.x + i * 256, c = d / 16, j = (d / 4) % 4;
-        nfl[(c * 4 + (j ^ ((c >> 1) & 3))) * 4 + d % 4] = xv[i] * inv * (1.f + gv[i]);
+        const int d = threadIdx.x + i * 256, k = d / 16, j = (d / 4) % 4;
+        nfl[(k * 4 + (j ^ ((k >> 1) & 3))) * 4 + d % 4] = xv[i] * inv * (1.f + gv[i]);
     }
     __syncthreads();
     float acc[2] = {0.f, 0.f};
     #pragma unroll
     for (int it = 0; it < 5; ++it) {
-        const int c = it * 32 + lane;
+        const int k = it * 32 + lane;
         float n[16];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float4 v = nfs[c * 4 + (j ^ ((c >> 1) & 3))];
+            const float4 v = nfs[k * 4 + (j ^ ((k >> 1) & 3))];
             n[4 * j] = v.x;
             n[4 * j + 1] = v.y;
             n[4 * j + 2] = v.z;
@@ -905,16 +887,48 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
         const float a = warp_sum(acc[r]);
         if (!lane) partial[h * 320 + group * 16 + warp * 2 + r] = a;
     }
+    if (chain) {
+        float sum = 0.f;
+        #pragma unroll
+        for (int seg = 0; seg < 5; ++seg) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = (c * 5 + seg) * 256 + i * 32 + lane - base, k = d / 16, j = (d / 4) % 4;
+                sum = fmaf(nfl[(k * 4 + (j ^ ((k >> 1) & 3))) * 4 + d % 4],
+                           __half2float(reinterpret_cast<const half*>(&ipk[seg])[i]), sum);
+            }
+        }
+        sum = warp_sum(sum);
+        if (!lane) isum[out * 8 + c] = sum;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out) {
+    hc8_norm_down<false>(x, nw, q, scales, inject, partial, isum, inv_out, nullptr, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
+    const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
+    hc8_norm_down<true>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub);
 }
 
 // Singleton INT8 up projection and four-stream mix. A block owns 32 features; warp h
 // computes head h for the lane's feature, then one warp mixes the four heads, rebuilding
 // the normalized streams from x, the norm weight and the inverse RMS. The partial sums,
-// scales and mix inputs load before the weights.
-extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
-                                              const half* __restrict__ scales, const float* __restrict__ x,
-                                              const float* __restrict__ nw, const float* __restrict__ inv,
-                                              float* mixed) {
+// scales and mix inputs load before the weights. With isum, block 0 also writes the inject
+// gates post[o] = 2 sigmoid(v / 4), v the eight chains of q4_hc8_norm_down added in order.
+// Apply (see q4_hc8_norm_down) rebuilds the block's own 4 x 32 updated stream values and
+// stores them; no other block reads them.
+template<bool Apply>
+__device__ __forceinline__ void hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                                const half* __restrict__ scales, float* x,
+                                                const float* __restrict__ nw, const float* __restrict__ inv,
+                                                float* mixed, const float* __restrict__ isum, float* post,
+                                                const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
     __shared__ float low[320];
     __shared__ float gates[4][32];
     const int head = threadIdx.x / 32, lane = threadIdx.x % 32, tile = blockIdx.x;
@@ -925,7 +939,7 @@ extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial,
         #pragma unroll
         for (int h = 0; h < 4; ++h) p[j][h] = i < 320 ? partial[h * 320 + i] : 0.f;
     }
-    float xm[4], gm[4], im[4];
+    float xm[4], gm[4], im[4], pm[4], sv = 0.f;
     if (threadIdx.x < 32) {
         const int d = tile * 32 + lane;
         #pragma unroll
@@ -934,6 +948,17 @@ extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial,
             gm[h] = nw[h * 2560 + d];
             im[h] = inv[h];
         }
+        if (Apply) {
+            sv = pre_sub[d];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) pm[h] = pre_post[h];
+        }
+    }
+    float chains[8];
+    const bool gate = isum && !tile && threadIdx.x < 4;
+    if (gate) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) chains[c] = isum[threadIdx.x * 8 + c];
     }
     const half* ws = scales + (tile * 4 + head) * 5 * 32 + lane;
     half sc[5];
@@ -943,6 +968,12 @@ extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial,
     int4 w[20];
     #pragma unroll
     for (int c = 0; c < 20; ++c) w[c] = __ldg(wq + c * 32);
+    if (gate) {
+        float v = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) v += chains[c];
+        post[threadIdx.x] = linear_output(v, 2);
+    }
     #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = threadIdx.x + j * 128;
@@ -960,9 +991,32 @@ extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial,
     gates[head][lane] = sigmoid(acc);
     __syncthreads();
     if (threadIdx.x < 32) {
+        if (Apply) {
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) xm[h] = fmaf(pm[h], sv, xm[h]);
+        }
         float v = 0.f;
         #pragma unroll
         for (int h = 0; h < 4; ++h) v += xm[h] * im[h] * (1.f + gm[h]) * gates[h][lane];
         mixed[tile * 32 + lane] = __half2float(__float2half_rn(v * .25f));
+        if (Apply) {
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) x[h * 2560 + tile * 32 + lane] = xm[h];
+        }
     }
+}
+
+extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                              const half* __restrict__ scales, float* x,
+                                              const float* __restrict__ nw, const float* __restrict__ inv,
+                                              float* mixed, const float* __restrict__ isum, float* post) {
+    hc8_norm_up_mix<false>(partial, q, scales, x, nw, inv, mixed, isum, post, nullptr, nullptr);
+}
+
+extern "C" __global__ void q4_hc8_norm_up_mix_apply(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                                    const half* __restrict__ scales, float* x,
+                                                    const float* __restrict__ nw, const float* __restrict__ inv,
+                                                    float* mixed, const float* __restrict__ isum, float* post,
+                                                    const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
+    hc8_norm_up_mix<true>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub);
 }

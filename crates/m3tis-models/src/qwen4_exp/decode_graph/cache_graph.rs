@@ -58,13 +58,21 @@ impl CacheGraph {
         let routes_ready = d.ctx.event()?;
         let experts_done = d.ctx.event()?;
         let mut capture = |pos| record(&d.s, || {
+            // The MLP site's post of the previous layer. Its apply (with b.routed) folds
+            // into the next layer's first HC site, except before PLE and after the last layer.
+            let mut carry: Option<Temporary> = None;
             for (i, l) in layers.iter().enumerate() {
                 if i == 1 {
+                    if let Some(post) = carry.take() {
+                        d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
+                    }
                     d.ple_from_device(&b.x, ple, b.packed.ptr(), state.ple_conv.ptr(), 1)?;
                 }
                 // Within a single capture the scratch owner keeps the producer's
                 // pointer valid until its last same-stream consumer is enqueued.
-                let (mixed, post) = d.mlp_input(&b.x, l, &mut state.mixers[i], pos, 1)?;
+                let pending = carry.as_ref().map(|post| (post.ptr(), b.routed.ptr()));
+                let (mixed, post) = d.mlp_input_after(&b.x, l, &mut state.mixers[i], pos, 1, pending)?;
+                drop(carry.take());
                 d.route(&mixed, &l.moe, &b.picks, &b.weights, 1)?;
                 let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
@@ -91,6 +99,9 @@ impl CacheGraph {
                 let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
                 d.s.wait(&experts_done)?;
                 d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+                carry = Some(post);
+            }
+            if let Some(post) = carry {
                 d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
             }
             Ok(())

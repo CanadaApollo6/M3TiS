@@ -723,18 +723,29 @@ impl Device {
         Ok(out)
     }
     fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
+        self.mix_after(x, h, r, None)
+    }
+    /// `pending` = (post, sub) of the previous site's `apply`, not yet run on `x`. The
+    /// singleton INT8 kernels fold it in and store the updated streams; other paths run it first.
+    fn mix_after(&self, x: &DeviceBuf, h: &HcSite, r: usize, pending: Option<(CuDevicePtr, CuDevicePtr)>)
+        -> Result<(Temporary, Option<Temporary>)> {
         let inject = h.inject.as_ref().map_or(0, |w| w.ptr());
         if let (1, HcWeights::Int8 { down, down_scales, up, up_scales }) = (r, &h.weights) {
             // The norm runs inside both kernels; the result matches the separate q4_norm bit for bit.
             let partial = self.temp(4 * 320 * 4)?;
             let post = h.inject.as_ref().map(|_| self.temp(4 * 4)).transpose()?;
+            let isum = h.inject.as_ref().map(|_| self.temp(4 * 8 * 4)).transpose()?;
+            let isum = isum.as_ref().map_or(0, |sums| sums.ptr());
             let inv = self.temp(4 * 4)?;
             self.op.hc8_norm_down(&self.s, x.ptr(), h.norm.ptr(), down.ptr(), down_scales.ptr(), inject,
-                partial.ptr(), post.as_ref().map_or(0, |out| out.ptr()), inv.ptr())?;
+                partial.ptr(), isum, inv.ptr(), pending)?;
             let mixed = self.temp(D * 4)?;
             self.op.hc8_norm_up_mix(&self.s, partial.ptr(), up.ptr(), up_scales.ptr(), x.ptr(), h.norm.ptr(),
-                inv.ptr(), mixed.ptr())?;
+                inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending)?;
             return Ok((mixed, post));
+        }
+        if let Some((post, sub)) = pending {
+            self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;
         }
         let nf = self.norm(x, &h.norm, r)?;
         let (down, up) = match &h.weights {
@@ -959,11 +970,17 @@ impl Device {
     }
     fn mlp_input(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize)
         -> Result<(Temporary, Temporary)> {
-        let (mixed, post) = self.mix(x, &layer.attn_site, r)?;
+        self.mlp_input_after(x, layer, state, pos, r, None)
+    }
+    /// `pending` carries the previous layer's MLP `apply` into this layer's first HC site.
+    /// The mixer's own `apply` always folds into the MLP site.
+    fn mlp_input_after(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize,
+                       pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<(Temporary, Temporary)> {
+        let (mixed, post) = self.mix_after(x, &layer.attn_site, r, pending)?;
         let out = self.mixer(&mixed, &layer.mixer, state, r, pos)?;
-        self.op.apply(&self.s, x.ptr(), post.unwrap().ptr(), out.ptr(), D, r * HD)?;
-        let (mixed, post) = self.mix(x, &layer.mlp_site, r)?;
-        Ok((mixed, post.unwrap()))
+        let post = post.unwrap();
+        let (mixed, next) = self.mix_after(x, &layer.mlp_site, r, Some((post.ptr(), out.ptr())))?;
+        Ok((mixed, next.unwrap()))
     }
 
     fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize) -> Result<()> {

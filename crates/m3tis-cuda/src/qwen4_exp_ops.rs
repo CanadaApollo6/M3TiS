@@ -45,7 +45,9 @@ pub struct Qwen4ExpOps {
     hc8_quantize: CudaFunction,
     hc8_dequant: CudaFunction,
     hc8_norm_down: CudaFunction,
+    hc8_norm_down_apply: CudaFunction,
     hc8_norm_up_mix: CudaFunction,
+    hc8_norm_up_mix_apply: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -87,7 +89,9 @@ impl Qwen4ExpOps {
             hc8_quantize: m.function("q4_hc8_quantize")?,
             hc8_dequant: m.function("q4_hc8_dequant")?,
             hc8_norm_down: m.function("q4_hc8_norm_down")?,
+            hc8_norm_down_apply: m.function("q4_hc8_norm_down_apply")?,
             hc8_norm_up_mix: m.function("q4_hc8_norm_up_mix")?,
+            hc8_norm_up_mix_apply: m.function("q4_hc8_norm_up_mix_apply")?,
             _module: m,
         })
     }
@@ -429,28 +433,45 @@ impl Qwen4ExpOps {
     }
 
     /// Singleton INT8 down projection with the site's RMS norm folded in: reads the residual
-    /// streams `x` and norm weight `nw`, writes per-stream partial sums `[4, 320]`, the inject
-    /// gates, and the four inverse RMS values to `inv` for `hc8_norm_up_mix`.
+    /// streams `x` and norm weight `nw`, writes per-stream partial sums `[4, 320]`, the four
+    /// inverse RMS values to `inv`, and with `inject` the 32 inject chain sums to `isum`, all
+    /// for `hc8_norm_up_mix`. `pending` = (post, sub) of an `apply` not yet run on `x`: the
+    /// kernel reads the updated streams and `hc8_norm_up_mix` with the same `pending` stores them.
     #[allow(clippy::too_many_arguments)]
     pub fn hc8_norm_down(&self, stream: &Stream, mut x: CuDevicePtr, mut nw: CuDevicePtr, mut q: CuDevicePtr,
                          mut scales: CuDevicePtr, mut inject: CuDevicePtr, mut partial: CuDevicePtr,
-                         mut post: CuDevicePtr, mut inv: CuDevicePtr) -> Result<()> {
-        let blocks = 80 + if inject != 0 { 4 } else { 0 };
+                         mut isum: CuDevicePtr, mut inv: CuDevicePtr,
+                         pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+        let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
         let mut args = [(&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
-                        (&raw mut inject).cast(), (&raw mut partial).cast(), (&raw mut post).cast(),
-                        (&raw mut inv).cast()];
-        unsafe { self.hc8_norm_down.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+                        (&raw mut inject).cast(), (&raw mut partial).cast(), (&raw mut isum).cast(),
+                        (&raw mut inv).cast(), (&raw mut pre_post).cast(), (&raw mut pre_sub).cast()];
+        let (f, args) = match pending {
+            Some(_) => (&self.hc8_norm_down_apply, &mut args[..]),
+            None => (&self.hc8_norm_down, &mut args[..8]),
+        };
+        unsafe { f.launch((80, 1, 1), (256, 1, 1), 0, stream, args) }
     }
 
     /// Singleton INT8 up projection and four-stream mix from `hc8_norm_down` partial sums;
-    /// rebuilds the normalized streams from `x`, `nw` and `inv`.
+    /// rebuilds the normalized streams from `x`, `nw` and `inv`. A non-zero `isum` also turns
+    /// the inject chain sums into the four gates at `post`. With `pending` it stores the
+    /// updated streams to `x`.
     #[allow(clippy::too_many_arguments)]
     pub fn hc8_norm_up_mix(&self, stream: &Stream, mut partial: CuDevicePtr, mut q: CuDevicePtr,
                            mut scales: CuDevicePtr, mut x: CuDevicePtr, mut nw: CuDevicePtr,
-                           mut inv: CuDevicePtr, mut mixed: CuDevicePtr) -> Result<()> {
+                           mut inv: CuDevicePtr, mut mixed: CuDevicePtr, mut isum: CuDevicePtr,
+                           mut post: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+        let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
         let mut args = [(&raw mut partial).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
-                        (&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut inv).cast(), (&raw mut mixed).cast()];
-        unsafe { self.hc8_norm_up_mix.launch((80, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+                        (&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut inv).cast(), (&raw mut mixed).cast(),
+                        (&raw mut isum).cast(), (&raw mut post).cast(), (&raw mut pre_post).cast(),
+                        (&raw mut pre_sub).cast()];
+        let (f, args) = match pending {
+            Some(_) => (&self.hc8_norm_up_mix_apply, &mut args[..]),
+            None => (&self.hc8_norm_up_mix, &mut args[..9]),
+        };
+        unsafe { f.launch((80, 1, 1), (128, 1, 1), 0, stream, args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.
