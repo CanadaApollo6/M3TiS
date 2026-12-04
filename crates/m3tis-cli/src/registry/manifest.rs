@@ -5,27 +5,73 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 pub(super) const COMPLETE: &str = ".m3tis-download.json";
 pub(super) const PENDING: &str = ".m3tis-download.pending.json";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Manifest {
     pub repo: String,
     pub revision: String,
     pub commit: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
     pub files: Vec<RepoFile>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct RepoFile {
     pub path: String,
     pub size: u64,
     #[serde(default)]
     pub etag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl RepoFile {
+    pub fn unchanged_since(&self, meta: &fs::Metadata, marker: &fs::Metadata) -> bool {
+        let sealed = (marker.ctime(), marker.ctime_nsec());
+        let time_matches = self.modified.map_or_else(
+            || (meta.mtime(), meta.mtime_nsec()) <= sealed,
+            |mtime| Some(mtime) == meta.modified().ok(),
+        );
+        time_matches && (meta.ctime(), meta.ctime_nsec()) <= sealed
+    }
+
+    pub fn matches_object(&self, path: &Path) -> io::Result<bool> {
+        use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+        let mut digest = match self.etag.len() {
+            64 => Context::new(&SHA256),
+            40 => {
+                let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+                ctx.update(format!("blob {}\0", self.size).as_bytes());
+                ctx
+            }
+            _ => return Ok(false),
+        };
+        let mut input = fs::File::open(path)?;
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        let hex: String = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(hex.eq_ignore_ascii_case(&self.etag))
+    }
 }
 
 impl Manifest {
@@ -33,10 +79,7 @@ impl Manifest {
         self.files.iter().map(|f| f.size).sum()
     }
 
-    fn validate(&self, repo: Repo<'_>) -> Result<(), Box<dyn Error>> {
-        if !self.repo.eq_ignore_ascii_case(repo.name) || self.revision != repo.rev() {
-            return Err("download manifest belongs to another repository or revision".into());
-        }
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
         if !valid_sha(&self.commit) || self.files.is_empty() {
             return Err("invalid commit or empty file list in download manifest".into());
         }
@@ -60,12 +103,31 @@ impl Manifest {
         Ok(())
     }
 
-    pub fn read(path: &Path, repo: Repo<'_>) -> Result<Self, Box<dyn Error>> {
+    pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(format!("expected a regular manifest at {}", path.display()).into());
         }
-        let manifest: Self = serde_json::from_reader(fs::File::open(path)?)?;
-        manifest.validate(repo)?;
+        let mut manifest: Self = serde_json::from_reader(fs::File::open(path)?)?;
+        manifest.files.retain(|f| f.path != COMPLETE);
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn matches(&self, repo: Repo<'_>) -> bool {
+        self.repo.eq_ignore_ascii_case(repo.name) && self.revision == repo.rev()
+    }
+
+    pub fn read(path: &Path, repo: Repo<'_>) -> Result<Self, Box<dyn Error>> {
+        let manifest = Self::load(path)?;
+        if !manifest.matches(repo) {
+            return Err(format!(
+                "{} belongs to {}@{}",
+                path.display(),
+                manifest.repo,
+                manifest.revision
+            )
+            .into());
+        }
         Ok(manifest)
     }
 
@@ -108,30 +170,59 @@ fn parse_tree(body: &[u8]) -> serde_json::Result<Vec<RepoFile>> {
     let tree: Vec<TreeItem> = serde_json::from_slice(body)?;
     Ok(tree
         .into_iter()
-        .filter(|item| item.kind == "file")
+        .filter(|item| item.kind == "file" && item.path != COMPLETE)
         .map(|item| RepoFile {
             path: item.path,
             size: item.size,
             etag: item.lfs.map_or(item.oid, |lfs| lfs.oid),
+            modified: None,
         })
         .collect())
 }
 
+pub(super) fn hub_token() -> Option<String> {
+    let token = std::env::var("HF_TOKEN").unwrap_or_default();
+    if !token.trim().is_empty() {
+        return Some(token.trim().to_owned());
+    }
+    [
+        std::env::var_os("HF_TOKEN_PATH").map(std::path::PathBuf::from),
+        std::env::var_os("HF_HOME")
+            .filter(|s| !s.is_empty())
+            .map(|p| Path::new(&p).join("token")),
+        super::absolute_home().map(|p| p.join(".cache/huggingface/token")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|p| {
+        let token = fs::read_to_string(p).ok()?;
+        let token = token.trim();
+        (!token.is_empty()).then(|| token.to_owned())
+    })
+}
+
 fn fetch(repo: Repo<'_>) -> Result<Manifest, Box<dyn Error>> {
+    if std::env::var("HF_HUB_OFFLINE").as_deref() == Ok("1") {
+        return Err("HF_HUB_OFFLINE=1; Hub access is disabled".into());
+    }
+    let token = hub_token();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .into();
     let get = |url: &str| {
         let mut request = agent.get(url);
-        if let Ok(token) = std::env::var("HF_TOKEN")
-            && !token.is_empty()
-        {
+        if let Some(token) = &token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
         request.call()
     };
-    let base = format!("https://huggingface.co/api/models/{}", repo.name);
+    let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
+    let base = format!(
+        "{}/api/models/{}",
+        endpoint.trim_end_matches('/'),
+        repo.name
+    );
     let rev = encode_revision_segment(repo.rev());
     #[derive(Deserialize)]
     struct Revision {
@@ -168,13 +259,14 @@ fn fetch(repo: Repo<'_>) -> Result<Manifest, Box<dyn Error>> {
         repo: repo.name.into(),
         revision: repo.rev().into(),
         commit: revision.sha,
+        refresh: false,
         files,
     };
-    manifest.validate(repo)?;
+    manifest.validate()?;
     Ok(manifest)
 }
 
-type Fetch = Arc<OnceLock<Result<Arc<Manifest>, String>>>;
+type Fetch = Arc<Mutex<Option<Arc<Manifest>>>>;
 static TREES: LazyLock<Mutex<HashMap<(String, String), Fetch>>> = LazyLock::new(Default::default);
 
 fn slot(repo: Repo<'_>) -> Fetch {
@@ -187,26 +279,61 @@ fn slot(repo: Repo<'_>) -> Fetch {
 }
 
 pub(super) fn remote(repo: Repo<'_>) -> Result<Arc<Manifest>, String> {
-    slot(repo)
-        .get_or_init(|| {
-            fetch(repo).map(Arc::new).map_err(|e| {
-                format!(
-                    "could not read {}@{} from Hugging Face: {e}",
-                    repo.name,
-                    repo.rev()
-                )
-            })
-        })
-        .clone()
+    cached_tree(repo, || fetch(repo))
+}
+
+fn cached_tree(
+    repo: Repo<'_>,
+    load: impl FnOnce() -> Result<Manifest, Box<dyn Error>>,
+) -> Result<Arc<Manifest>, String> {
+    let slot = slot(repo);
+    let mut cached = slot.lock().unwrap();
+    if let Some(m) = cached.as_ref() {
+        return Ok(m.clone());
+    }
+    let manifest = Arc::new(load().map_err(|e| {
+        format!(
+            "could not read {}@{} from Hugging Face: {e}",
+            repo.name,
+            repo.rev()
+        )
+    })?);
+    *cached = Some(manifest.clone());
+    Ok(manifest)
 }
 
 pub(super) fn cached_size(repo: Repo<'_>) -> Option<u64> {
-    slot(repo).get()?.as_ref().ok().map(|m| m.total())
+    slot(repo).try_lock().ok()?.as_ref().map(|m| m.total())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_background_tree_lookup_retries_and_only_caches_success() {
+        let repo = Repo {
+            name: "test/retry",
+            revision: None,
+        };
+        assert!(cached_tree(repo, || Err("temporary failure".into())).is_err());
+        assert_eq!(cached_size(repo), None);
+        let tree = cached_tree(repo, || {
+            Ok(Manifest {
+                repo: repo.name.into(),
+                revision: "main".into(),
+                commit: "a".repeat(40),
+                refresh: false,
+                files: parse_tree(include_bytes!("../../testdata/inkling-adapter-tree.json"))?,
+            })
+        })
+        .unwrap();
+        assert_eq!(cached_size(repo), Some(116_906_019));
+        assert!(Arc::ptr_eq(
+            &tree,
+            &cached_tree(repo, || panic!("unexpected refetch")).unwrap()
+        ));
+    }
 
     #[test]
     fn recorded_recursive_inkling_tree_includes_nested_files_and_lfs_sizes() {

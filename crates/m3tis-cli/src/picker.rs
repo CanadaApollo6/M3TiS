@@ -167,7 +167,9 @@ pub fn pick(drafter: bool, lora: bool) -> std::io::Result<Option<Choice>> {
     use crate::style::{self, accent, bg, bold, dim, fg};
     let models = registry::catalog_models(drafter, lora);
     let root = registry::default_models_root();
-    let free = registry::free_space(&root)
+    let free = root
+        .as_deref()
+        .and_then(registry::free_space)
         .map(registry::bytes)
         .unwrap_or_else(|| "unknown".into());
     let id_w = models.iter().map(|m| m.entry.id.len()).max().unwrap_or(12);
@@ -193,7 +195,7 @@ pub fn pick(drafter: bool, lora: bool) -> std::io::Result<Option<Choice>> {
             let here = i == sel;
             let line = match models.get(i) {
                 Some(m) => {
-                    let status = m.status();
+                    let status = m.parts[0].status();
                     let badge = format!("[{}]", status.badge());
                     let fit = if m.fits() { "" } else { "  · won't fit" };
                     let vision = if m.entry.supports_vision {
@@ -241,13 +243,17 @@ pub fn pick(drafter: bool, lora: bool) -> std::io::Result<Option<Choice>> {
         }
         lines.push(String::new());
         if let Some(model) = models.get(sel) {
-            for part in &model.parts {
+            for (i, part) in model.parts.iter().enumerate() {
                 let status = part.status();
                 lines.push(format!(
                     "  {}  {}  {}",
                     dim(&format!("[{}]", status.badge())),
                     status.size_label(),
-                    part.repo.name
+                    if i == 0 {
+                        part.repo.name.to_owned()
+                    } else {
+                        format!("{} (optional)", part.repo.name)
+                    }
                 ));
             }
         }

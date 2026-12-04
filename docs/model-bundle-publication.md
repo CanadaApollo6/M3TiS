@@ -23,11 +23,11 @@ cmp "$name.source.bin" "$name.staged.bin"
 
 The two raw text prompts were `The capital of France is` and `What is six times seven?`. At each of four greedy steps, the dump includes the input token IDs, every FP32 logit, and the selected token ID. The comparison covers eight full-vocabulary vectors per model. The test scope is text inference on the base weights.
 
-For the new repos, the Hub CLI was version 2.5.0. Its resumable folder command is `hf upload`. The verifier pins the public repo revision before listing its files. It compares the exact path set and byte counts, recomputes SHA-256 for each LFS object, and recomputes the Git blob ID for each ordinary file. Local Hugging Face transfer metadata under `.cache` is excluded.
+For the new repos, the Hub CLI was version 2.5.0. Its resumable folder command is `hf upload`. The verifier pins the public repo revision before listing its files. It compares the exact path set and byte counts, recomputes SHA-256 for each LFS object, and recomputes the Git blob ID for each ordinary file. The verifier and upload exclude the local Hub cache and Metis download manifests.
 
 ```bash
 uvx hf repos create "$repo" --repo-type model --public
-uvx hf upload "$repo" "$staged" --repo-type model --exclude '.cache/*'
+uvx hf upload "$repo" "$staged" --repo-type model --exclude '.cache/*' --exclude '.m3tis-download.*'
 python tools/m3tis_verify_hub.py "$repo" "$staged"
 ```
 

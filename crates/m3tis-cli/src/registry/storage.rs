@@ -6,7 +6,7 @@ use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat2, statvfs
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -139,24 +139,34 @@ pub(super) struct Progress {
 }
 
 pub(super) fn progress(dir: &Path, manifest: &Manifest) -> Progress {
-    measure_progress(dir, manifest, false)
+    measure_progress(dir, manifest, |_| false)
 }
 
 // During a refresh, an old file can have the new file's size. HF writes the
 // resolved etag to line two of its per-file metadata after the replacement.
-pub(super) fn measure_progress(dir: &Path, manifest: &Manifest, refreshing: bool) -> Progress {
+pub(super) fn measure_progress(
+    dir: &Path,
+    manifest: &Manifest,
+    needs_etag: impl Fn(&str) -> bool,
+) -> Progress {
     let cache = dir.join(".cache/huggingface/download");
     let mut partials = HashMap::new();
     let _ = walk(&cache, &mut |p, m| {
         if m.is_file()
             && p.extension().is_some_and(|s| s == "incomplete")
-            && let Some(etag) = p.file_stem().and_then(|f| Path::new(f).extension())
+            && let Some((hash, suffix)) = p
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|name| name.strip_suffix(".incomplete")?.split_once('.'))
             && let Ok(parent) = p.parent().unwrap().strip_prefix(&cache)
         {
-            partials.insert(
-                (parent.to_owned(), etag.to_owned()),
-                (m.len().min(m.blocks() * 512), m.modified().ok()),
-            );
+            let etag = suffix.split('.').next().unwrap();
+            let sample = (m.len().min(m.blocks() * 512), m.modified().ok());
+            let copies = partials
+                .entry((parent.to_owned(), etag.to_owned()))
+                .or_insert_with(HashMap::new);
+            let largest = copies.entry(hash.to_owned()).or_default();
+            *largest = sample.max(*largest);
         }
     });
     let mut state = Progress {
@@ -173,7 +183,7 @@ pub(super) fn measure_progress(dir: &Path, manifest: &Manifest, refreshing: bool
             .filter(|m| m.is_file())
             .map(|m| m.len());
         let size = size.filter(|&len| {
-            if !refreshing || len != f.size {
+            if !needs_etag(&f.path) || len != f.size {
                 return true;
             }
             let mut name = file.as_os_str().to_owned();
@@ -187,10 +197,15 @@ pub(super) fn measure_progress(dir: &Path, manifest: &Manifest, refreshing: bool
             continue;
         }
         state.complete = false;
-        let partial = partials.remove(&(file.parent().unwrap().to_owned(), f.etag.as_str().into()));
+        // Separate filenames can share an etag. Consume one filename hash per file.
+        let partial = partials
+            .get_mut(&(file.parent().unwrap().to_owned(), f.etag.clone()))
+            .and_then(|copies| {
+                let hash = copies.iter().max_by_key(|(_, sample)| *sample)?.0.clone();
+                copies.remove(&hash)
+            });
         let (resumed, modified) = partial.unwrap_or_default();
         let resumed = resumed.min(f.size);
-        state.reusable += resumed;
         state.present += size.unwrap_or_default().max(resumed).min(f.size);
         if state.current.is_none() || modified > latest {
             state.current = Some(f.path.clone());
@@ -200,10 +215,94 @@ pub(super) fn measure_progress(dir: &Path, manifest: &Manifest, refreshing: bool
     state
 }
 
+pub(super) fn incomplete_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    let cache = dir.join(".cache/huggingface/download");
+    let mut stale = Vec::new();
+    match walk(&cache, &mut |p, m| {
+        if m.is_file() && p.extension().is_some_and(|s| s == "incomplete") {
+            let reclaimable = if m.nlink() == 1 { m.blocks() * 512 } else { 0 };
+            stale.push((p.to_owned(), reclaimable));
+        }
+    }) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        result => result?,
+    }
+    Ok(stale)
+}
+
+pub(super) fn clean_incomplete(dir: &Path) -> io::Result<()> {
+    for (file, _) in incomplete_files(dir)? {
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_owner(dir: &Path, repo: Repo<'_>) -> Result<(), Box<dyn Error>> {
+    for name in [PENDING, COMPLETE] {
+        if let Ok(m) = Manifest::load(&dir.join(name))
+            && !m.matches(repo)
+        {
+            return Err(format!(
+                "{} belongs to {}@{}; refusing {}@{}",
+                dir.display(),
+                m.repo,
+                m.revision,
+                repo.name,
+                repo.rev()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn edited_file(dir: &Path, completed: &Manifest, marker: &fs::Metadata) -> Option<PathBuf> {
+    for f in &completed.files {
+        let path = dir.join(&f.path);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file()
+            || meta.len() != f.size
+            || (!f.unchanged_since(&meta, marker) && !f.matches_object(&path).unwrap_or(false))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub(super) fn check_edits(dir: &Path, repo: Repo<'_>) -> Result<(), Box<dyn Error>> {
+    if let Ok(m) = Manifest::read(&dir.join(COMPLETE), repo) {
+        check_tracked_files(dir, &m, false)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_tracked_files(
+    dir: &Path,
+    m: &Manifest,
+    require_all: bool,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(path) = edited_file(dir, m, &fs::metadata(dir.join(COMPLETE))?) {
+        return Err(format!("{} differs from the download manifest. Use 'metis pull {}@{} --force' to replace local edits.", path.display(), m.repo, m.revision).into());
+    }
+    if require_all && let Some(file) = m.files.iter().find(|f| !dir.join(&f.path).is_file()) {
+        return Err(format!(
+            "{} is missing. Run 'metis pull {}@{}' to restore it.",
+            dir.join(&file.path).display(),
+            m.repo,
+            m.revision
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct Located<'a> {
     pub repo: Repo<'a>,
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
     status: Status,
 }
 
@@ -236,11 +335,11 @@ fn status_at(repo: Repo<'_>, dir: &Path) -> Status {
         let path = dir.join(name);
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Ok(m) if m.is_file() => {
+            Ok(marker) if marker.is_file() => {
                 if let Ok(manifest) = Manifest::read(&path, repo) {
                     let p = progress(dir, &manifest);
                     let total = manifest.total();
-                    if finished && p.complete {
+                    if finished && p.complete && edited_file(dir, &manifest, &marker).is_none() {
                         return Status::OnDisk(total);
                     }
                     return Status::Partial {
@@ -283,11 +382,24 @@ fn status_at(repo: Repo<'_>, dir: &Path) -> Status {
 pub(super) fn locate(repo: Repo<'_>) -> Located<'_> {
     let mut partial = None;
     for dir in local_repo_candidates_rev(repo.name, repo.revision) {
+        if check_owner(&dir, repo).is_err() {
+            continue;
+        }
         let status = status_at(repo, &dir);
         match status {
-            Status::OnDisk(_) => return Located { repo, dir, status },
+            Status::OnDisk(_) => {
+                return Located {
+                    repo,
+                    dir: Some(dir),
+                    status,
+                };
+            }
             Status::Partial { .. } if partial.is_none() => {
-                partial = Some(Located { repo, dir, status })
+                partial = Some(Located {
+                    repo,
+                    dir: Some(dir),
+                    status,
+                })
             }
             _ => {}
         }
@@ -329,7 +441,7 @@ pub(super) fn confirm(question: &str) -> io::Result<bool> {
 }
 
 // Keep the root descriptor alive across confirmation and recursive deletion.
-// The kernel rejects symlinks in every component of the root and in the target.
+// Resolve configured root aliases first, then reject links and mount crossings below them.
 struct Removal {
     root: File,
     directory: File,
@@ -348,10 +460,33 @@ impl Removal {
         {
             return Err(format!("outside models roots: {}", path.display()).into());
         }
+        if let Ok(target) = fs::read_link(&path) {
+            return Err(format!(
+                "refusing model symlink {} -> {}; remove the link manually",
+                path.display(),
+                parent.join(target).display()
+            )
+            .into());
+        }
+        let parent = parent.canonicalize()?;
+        let canonical = parent.join(path.file_name().unwrap());
+        if roots
+            .iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .any(|r| r.starts_with(&canonical))
+        {
+            return Err(format!("{} contains a models root", path.display()).into());
+        }
         let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
         let root = File::from(
-            openat2(CWD, parent, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
-                .map_err(|e| format!("refusing models root {}: {e}", parent.display()))?,
+            openat2(
+                CWD,
+                &parent,
+                flags,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(|e| format!("refusing models root {}: {e}", parent.display()))?,
         );
         let directory = File::from(
             openat2(
@@ -433,31 +568,141 @@ fn remove_contents(dir: &File, preserve_pending: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn catalog_paths(entry: &super::CatalogEntry) -> impl Iterator<Item = PathBuf> {
+    entry.repos(true, true).into_iter().flat_map(|repo| {
+        local_repo_candidates_rev(repo.name, repo.revision)
+            .into_iter()
+            .filter(move |dir| check_owner(dir, repo).is_ok())
+    })
+}
+
+pub(super) fn legacy_dirs(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let known: HashSet<_> = super::CATALOG
+        .iter()
+        .flat_map(catalog_paths)
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    let mut found = Vec::new();
+    let mut visited = HashSet::new();
+    for root in roots {
+        let entries = match fs::read_dir(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !visited.insert(root.canonicalize()?) {
+            continue;
+        }
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir()
+                || entry.file_name().as_encoded_bytes().starts_with(b".")
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !known.contains(&path.canonicalize()?) && is_legacy(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn is_legacy(path: &Path) -> bool {
+    dir_looks_populated(path)
+        || [PENDING, COMPLETE]
+            .iter()
+            .any(|n| Manifest::load(&path.join(n)).is_ok())
+}
+
+fn shared_with<'a>(
+    dir: &Path,
+    repo: Repo<'_>,
+    entry: &super::CatalogEntry,
+    catalog: &'a [super::CatalogEntry],
+) -> Option<&'a str> {
+    catalog
+        .iter()
+        .filter(|e| e.id != entry.id)
+        .find(|other| {
+            other
+                .repos(true, true)
+                .iter()
+                .any(|r| r.name.eq_ignore_ascii_case(repo.name) && r.rev() == repo.rev())
+                || catalog_paths(other).any(|p| p.canonicalize().is_ok_and(|p| p == dir))
+        })
+        .map(|e| e.id)
+}
+
 pub(crate) fn remove_model(
     target: &str,
     companions: bool,
     yes: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let (_, _, catalog) = super::resolve_pull_spec(target, None)?;
-    let entry = catalog.ok_or("rm requires a catalog model")?;
     let roots = models_roots();
+    let catalog = super::resolve_pull_spec(target, None)
+        .ok()
+        .and_then(|(_, _, e)| e);
+    let mut candidates = Vec::new();
+    if let Some(entry) = catalog {
+        if !target.contains('/')
+            && target != entry.id
+            && roots.iter().any(|r| {
+                let dir = r.join(target);
+                dir.is_dir() && !catalog_paths(entry).any(|p| p == dir) && is_legacy(&dir)
+            })
+        {
+            return Err(format!("ambiguous model name '{target}'; use '{}' for the catalog model or the legacy path printed by 'metis ls'", entry.id).into());
+        }
+        for (i, repo) in entry.repos(companions, companions).into_iter().enumerate() {
+            for dir in local_repo_candidates_rev(repo.name, repo.revision) {
+                match fs::symlink_metadata(&dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => {
+                        result?;
+                    }
+                }
+                if check_owner(&dir, repo).is_ok() {
+                    candidates.push((dir, Some(repo), i != 0));
+                }
+            }
+        }
+    } else {
+        let paths = legacy_dirs(&roots)?;
+        let matches: Vec<_> = paths
+            .into_iter()
+            .filter(|p| p == Path::new(target) || p.file_name().is_some_and(|n| n == target))
+            .collect();
+        if matches.len() != 1 {
+            return Err("specify the exact legacy directory shown by 'metis ls'".into());
+        }
+        candidates.push((matches.into_iter().next().unwrap(), None, false));
+    }
+
     let mut removals = Vec::new();
     let mut usage = DiskUsage::default();
     let mut seen = HashSet::new();
     let mut total = 0;
-    for repo in entry.repos(companions, companions) {
-        for dir in local_repo_candidates_rev(repo.name, repo.revision) {
-            match fs::symlink_metadata(&dir) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-                Ok(_) => {}
-            }
-            let canonical = fs::canonicalize(&dir)?;
-            if seen.contains(&canonical) {
-                continue;
-            }
-            let removal = Removal::open(dir, &roots)?;
-            let approved = removal.approved_dir();
+    for (dir, repo, companion) in candidates {
+        let canonical = dir.canonicalize();
+        if companion
+            && let (Some(repo), Ok(path)) = (repo, &canonical)
+            && let Some(other) = shared_with(path, repo, catalog.unwrap(), super::CATALOG)
+        {
+            return Err(format!(
+                "{} is also used by {other}; keeping shared companion",
+                dir.display()
+            )
+            .into());
+        }
+        if !fs::symlink_metadata(&dir)?.is_symlink() && !seen.insert(canonical?) {
+            continue;
+        }
+        let removal = Removal::open(dir, &roots)?;
+        let approved = removal.approved_dir();
+        if let Some(repo) = repo {
+            check_owner(&approved, repo)?;
             if matches!(status_at(repo, &approved), Status::Remote(_))
                 && fs::read_dir(&approved)?.next().is_some()
             {
@@ -467,23 +712,31 @@ pub(crate) fn remove_model(
                 )
                 .into());
             }
-            let used = usage.measure(&approved, true)?;
-            println!("  {}  {}", bytes(used), removal.path.display());
-            seen.insert(canonical);
-            total += used;
-            removals.push(removal);
+        } else if !is_legacy(&approved) {
+            return Err(format!(
+                "{} contains no recognized weights or manifest",
+                removal.path.display()
+            )
+            .into());
         }
+        let used = usage.measure(&approved, true)?;
+        println!("  {}  {}", bytes(used), removal.path.display());
+        total += used;
+        removals.push(removal);
     }
     if removals.is_empty() {
-        println!("{} has no local weights to remove.", entry.id);
+        println!("{target} has no local weights to remove.");
         return Ok(());
     }
     println!("Estimated space to free: {}", bytes(total));
+    if !yes && !io::stdin().is_terminal() {
+        return Err("removal requires a terminal or --yes".into());
+    }
     if yes || confirm("Remove these directories?")? {
         for removal in removals {
             removal.remove()?;
         }
-        println!("Removed local weights for {}.", entry.id);
+        println!("Removed local weights for {target}.");
     }
     Ok(())
 }
@@ -504,30 +757,35 @@ mod tests {
             repo: REPO.name.into(),
             revision: "main".into(),
             commit: "a".repeat(40),
+            refresh: false,
             files: vec![
                 RepoFile {
                     path: "weights.safetensors".into(),
                     size: 10,
                     etag: "abc".into(),
+                    modified: None,
                 },
                 RepoFile {
                     path: "nested/config.json".into(),
                     size: 2,
                     etag: "def".into(),
+                    modified: None,
                 },
             ],
         }
     }
 
     #[test]
-    fn manifest_verifies_every_file_and_counts_resumable_incomplete_bytes() {
+    fn manifest_verifies_every_file_and_counts_largest_active_incomplete_file() {
         let root = tempdir().unwrap();
         let dir = root.path();
         assert_eq!(status_at(REPO, dir), Status::Remote(None));
         manifest().stage(dir).unwrap();
         let cache = dir.join(".cache/huggingface/download");
         fs::create_dir_all(&cache).unwrap();
-        fs::write(cache.join("hash.abc.incomplete"), [1; 4]).unwrap();
+        fs::write(cache.join("hash.abc.incomplete"), [1; 2]).unwrap();
+        assert_eq!(progress(dir, &manifest()).present, 2);
+        fs::write(cache.join("hash.abc.1234abcd.incomplete"), [1; 4]).unwrap();
         fs::write(cache.join("other.unrelated.incomplete"), [0; 99]).unwrap();
         fs::write(cache.join("other.metadata"), [0; 75]).unwrap();
         assert_eq!(
@@ -537,6 +795,7 @@ mod tests {
                 total: Some(12)
             }
         );
+        assert_eq!(progress(dir, &manifest()).reusable, 0);
         fs::write(dir.join("weights.safetensors"), [1; 10]).unwrap();
         fs::create_dir(dir.join("nested")).unwrap();
         fs::write(dir.join("nested/config.json"), "{}").unwrap();
@@ -602,7 +861,7 @@ mod tests {
         let root_link = temp.path().join("linked-root");
         symlink(&root, &root_link).unwrap();
         fs::create_dir(&link).unwrap();
-        assert!(Removal::open(root_link.join("model"), &[root_link]).is_err());
+        assert!(Removal::open(root_link.join("model"), &[root_link]).is_ok());
         symlink(&outside, link.join("nested")).unwrap();
         Removal::open(link.clone(), &roots)
             .unwrap()
@@ -610,6 +869,42 @@ mod tests {
             .unwrap();
         assert!(!link.exists());
         assert_eq!(fs::read_to_string(sentinel).unwrap(), "data");
+    }
+
+    #[test]
+    fn picker_accepts_ready_checkpoint_even_if_companion_wont_fit() {
+        use super::super::{CATALOG, CatalogModel};
+        let part = |status| Located {
+            repo: REPO,
+            dir: None,
+            status,
+        };
+        let mut model = CatalogModel {
+            entry: &CATALOG[0],
+            parts: vec![part(Status::OnDisk(4)), part(Status::Remote(Some(100)))],
+            checkpoint_free: Some(0),
+        };
+        assert!(model.fits());
+        model.parts[0] = part(Status::Remote(Some(4)));
+        assert!(!model.fits());
+    }
+
+    #[test]
+    fn shared_repo_reference_protects_an_uninstalled_catalog_entry() {
+        let entry = super::super::CATALOG[0];
+        let other = super::super::CatalogEntry {
+            id: "also-uses-drafter",
+            ..entry
+        };
+        let catalog = [entry, other];
+        let repo = Repo {
+            name: entry.drafter_hf_repo.unwrap(),
+            revision: None,
+        };
+        assert_eq!(
+            shared_with(Path::new("/unused"), repo, &entry, &catalog),
+            Some(other.id)
+        );
     }
 
     #[test]

@@ -203,9 +203,9 @@ Link the binary as `metis` once:
 ln -sf "$PWD/target/release/m3tis" ~/.local/bin/metis
 ```
 
-Run `metis` (or bare `m3tis`) in a terminal. The picker shows each catalog model’s size, download status, and available space. Select a row to see its checkpoint, drafter, and LoRA adapter. If files are missing, confirm the download before launch. A pull resumes after Ctrl-C.
+Run `metis` (or bare `m3tis`) in a terminal. The picker shows each catalog model’s size, download status, and available space. Select a row to see its checkpoint, drafter, and LoRA adapter. The checkpoint must fit. You can skip a missing drafter or LoRA and launch the checkpoint. After Ctrl-C, rerun the pull. Completed files are reused and interrupted files restart from the beginning. Use `pull --force` to replace a locally edited file.
 
-Use `metis ls` to list models and total disk usage. Use `metis rm <model>` to see how much space you can free and confirm removal. Add `--companions` to include the drafter and LoRA adapter. Run `metis pull <model>` to download them again. Add `--plain` for line-by-line progress.
+Use `metis ls` to list models and total disk usage. Use `metis rm <model>` to see how much space you can free and confirm removal. Add `--companions` to include the drafter and LoRA adapter. Metis refuses to remove companions shared with another catalog entry. To remove legacy weights, pass the directory path printed by `metis ls`. Scripts must pass `--yes` to confirm removal. A download can follow a model symlink within its models root. Removal refuses model symlinks and prints their targets. Run `metis pull <model>` to download them again. Add `--plain` for line-by-line progress.
 
 After the weights are ready, `metis` starts your session.
 

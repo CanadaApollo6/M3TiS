@@ -14,11 +14,13 @@ def hf_json(*args):
 def verify(repo, directory):
     info = hf_json("models", "info", repo, "--expand", "sha,private")
     tree = hf_json("models", "ls", repo, "-R", "--revision", info["sha"])
-    remote = {entry["path"]: entry for entry in tree if "size" in entry}
+    remote = {entry["path"]: entry for entry in tree if "size" in entry
+              and not entry["path"].startswith(".m3tis-download.")}
     local = {
         path.relative_to(directory).as_posix(): path
         for path in directory.rglob("*")
         if path.is_file() and ".cache" not in path.relative_to(directory).parts
+        and not path.relative_to(directory).as_posix().startswith(".m3tis-download.")
     }
     report = {"repo": repo, "revision": info["sha"], "public": not info["private"],
               "total_bytes": sum(f["size"] for f in remote.values()), "files": {}}
