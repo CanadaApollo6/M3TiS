@@ -1117,6 +1117,17 @@ impl Qwen4ExpModel {
         if tokens.len() <= CHUNK {
             return self.forward(st, tokens);
         }
+        let mut streams = self.prefill_streams(st, tokens)?;
+        let last = streams.pop().expect("nonempty prefill batch");
+        let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * HD * 4;
+        if last.len() == tail_bytes { return Ok(last); }
+        let tail = self.dev.ctx.alloc_device(tail_bytes)?;
+        self.dev.s.dtod_async(tail.ptr(), last.at(last.len() - tail_bytes), tail_bytes)?;
+        Ok(tail)
+    }
+
+    /// Run a multi-tile prefill and return every tile's residual streams in token order.
+    fn prefill_streams(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<Vec<DeviceBuf>> {
         if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
@@ -1152,12 +1163,7 @@ impl Qwen4ExpModel {
         if plan.is_some() { self.moe.pool.finish_layer_prefetch(); }
         result?;
         st.position += tokens.len();
-        let last = streams.pop().expect("nonempty prefill batch");
-        let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * HD * 4;
-        if last.len() == tail_bytes { return Ok(last); }
-        let tail = self.dev.ctx.alloc_device(tail_bytes)?;
-        self.dev.s.dtod_async(tail.ptr(), last.at(last.len() - tail_bytes), tail_bytes)?;
-        Ok(tail)
+        Ok(streams)
     }
     fn last_device_logits(&self, x: &DeviceBuf, r: usize) -> Result<Temporary> {
         let (mixed, _) = self.dev.mix(x, &self.final_site, r)?;
@@ -1327,6 +1333,44 @@ impl Qwen4ExpEngine {
             Ok(SamplerInput::Scores(d.read(logits)?))
         }
     }
+    /// Teacher-forced next-token logits for quality checks. Prefills `tokens[..split]` in one
+    /// batch and reports the logits of every prompt row `p` with `p % stride == stride - 1`
+    /// (row `p` predicts token `p + 1`). Then feeds `tokens[split..]` one at a time through the
+    /// decode path and reports the logits after each. `on_logits(p, logits, decode_path)`.
+    pub fn teacher_forced(&mut self, tokens: &[i32], split: usize, stride: usize,
+                          on_logits: &mut dyn FnMut(usize, &[f32], bool) -> Result<()>) -> Result<()> {
+        if split == 0 || split > tokens.len() || stride == 0 || tokens.len() > self.max_ctx()
+            || tokens.iter().any(|&id| !(0..VOCAB as i32).contains(&id)) {
+            return Err("invalid teacher-forced request".into());
+        }
+        self.reset()?;
+        let prompt = &tokens[..split];
+        let tiles = if prompt.len() <= CHUNK {
+            vec![self.model.forward(&mut self.state, prompt)?]
+        } else {
+            self.model.prefill_streams(&mut self.state, prompt)?
+        };
+        let mut start = 0;
+        for x in &tiles {
+            let rows = x.len() / (HD * 4);
+            let (mixed, _) = self.model.dev.mix(x, &self.model.final_site, rows)?;
+            for row in 0..rows {
+                let p = start + row;
+                if p % stride == stride - 1 {
+                    let scores = self.model.device_logits_row(&mixed, row)?;
+                    on_logits(p, &self.model.dev.read::<f32>(&scores)?, false)?;
+                }
+            }
+            start += rows;
+        }
+        drop(tiles);
+        for (p, &token) in tokens.iter().enumerate().skip(split) {
+            let scores = self.decode_device_logits(token)?;
+            on_logits(p, &self.model.dev.read::<f32>(&scores)?, true)?;
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) -> Result<()> {
         let s = &self.model.dev.s;
         let clear = |b: &DeviceBuf| s.memset_d32_async(b.ptr(), 0, b.len() / 4);
