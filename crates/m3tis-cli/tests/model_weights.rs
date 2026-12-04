@@ -55,6 +55,8 @@ printf '1234' > "$5/weights.safetensors"
             .args(args)
             .env("HOME", self.0.path())
             .env("PATH", self.0.path())
+            .env("HF_HUB_OFFLINE", "1")
+            .env("HF_ENDPOINT", "http://127.0.0.1:1")
             .env("M3TIS_MODELS_DIR", self.0.path().join("weights"))
             .output()
             .unwrap()
@@ -118,4 +120,43 @@ fn full_bundle_must_fit_before_the_first_transfer() {
             .contains("not enough space")
     );
     assert_eq!(test.calls(), 0);
+}
+
+#[test]
+fn a_foreign_manifest_cannot_be_claimed_by_a_colliding_pull() {
+    let test = Sandbox::new();
+    let dir = test.stage("owner-a/same", 4);
+    fs::write(dir.join("weights.safetensors"), b"mine").unwrap();
+    fs::rename(dir.join(".m3tis-download.pending.json"), dir.join(".m3tis-download.json")).unwrap();
+    let output = test.run(&["pull", "owner-b/same"]);
+    assert!(!output.status.success());
+    assert_eq!(test.calls(), 0);
+    assert_eq!(fs::read(dir.join("weights.safetensors")).unwrap(), b"mine");
+}
+
+#[test]
+fn edited_checkpoint_is_named_and_preserved_by_serve_run_and_pull() {
+    let test = Sandbox::new();
+    let dir = test.stage(REPOS[0], 4);
+    fs::write(dir.join("weights.safetensors"), b"edited").unwrap();
+    fs::rename(dir.join(".m3tis-download.pending.json"), dir.join(".m3tis-download.json")).unwrap();
+    for cmd in ["serve", "run", "pull"] {
+        let output = test.run(&[cmd, "inkling", "--no-drafter", "--no-lora"]);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && err.contains("weights.safetensors") && err.contains("--force"), "{cmd}: {err}");
+        assert_eq!(fs::read(dir.join("weights.safetensors")).unwrap(), b"edited");
+    }
+}
+
+#[test]
+fn legacy_dir_is_listed_and_removable_by_its_printed_path() {
+    let test = Sandbox::new();
+    let dir = test.0.path().join("weights/old-release");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("experts.m3tis"), b"old weights").unwrap();
+    let output = test.run(&["ls"]);
+    let listing = String::from_utf8_lossy(&output.stdout);
+    assert!(listing.lines().any(|line| line.contains("legacy, not in catalog") && line.contains(dir.to_str().unwrap())), "{listing}");
+    assert!(test.run(&["rm", dir.to_str().unwrap(), "--yes"]).status.success());
+    assert!(!dir.exists());
 }
