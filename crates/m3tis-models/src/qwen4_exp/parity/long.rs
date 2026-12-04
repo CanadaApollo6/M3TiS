@@ -594,3 +594,74 @@ fn unit5_prefill_writeback_payload() -> Result<()> {
     println!("compared all three trellises for {checked:?} formerly device-only experts against the pack");
     Ok(())
 }
+
+// The default INT8 sites with tensor-core HC and sparse-attention prefill, teacher forced
+// on agent/p0 against `qwen4_kl dump` of the exact build. Unit tests otherwise run FP16 and
+// never reach these kernels. Over the reference's 2,048 prefill rows the INT8 build scores
+// top-1 0.89-0.90 and mean KL 0.11-0.13; the bounds take the INT8 agent floor (0.87) and a
+// KL a broken kernel cannot meet.
+#[test]
+#[ignore = "RTX 3090, Flash-Next checkpoint, agent/p0 and QWEN4_KL_REF=<qwen4_kl dump dir>; run alone"]
+fn unit5_int8_tc_prefill_reference() -> Result<()> {
+    // SAFETY: run as the only test (`--ignored --exact`); nothing else reads the environment yet.
+    unsafe { std::env::set_var("M3TIS_QWEN4_EXACT", "0") };
+    assert!(hc_int8() && hc_tc() && attn_tc(), "tensor-core prefill paths are off");
+    let dir = PathBuf::from(std::env::var_os("QWEN4_KL_REF").ok_or("set QWEN4_KL_REF to a qwen4_kl dump")?);
+    let bytes = std::fs::read(dir.join("p0.bin"))?;
+    let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    let n = word(0) as usize;
+    let tokens: Vec<i32> = (1..=n).map(|i| word(i) as i32).collect();
+    assert_eq!(tokens, Prompt::fixture("agent", 0).tokens()[..n], "reference prompt");
+    // Each record: position, decode flag, then 128 (token, log-probability) pairs.
+    const TOP: usize = 128;
+    let record = |r: usize| n + 2 + r * (2 + 2 * TOP);
+    let prefill: Vec<usize> = (0..word(n + 1) as usize).filter(|&r| word(record(r) + 1) == 0).collect();
+    let split = prefill.iter().map(|&r| word(record(r)) as usize).max().unwrap() + 1;
+    let opts = LoadOptions {
+        vram_gib: Some(11.),
+        ram_gib: 22.,
+        max_ctx: 8192,
+        max_chunk_rows: 256,
+        prefill_batch: PREFILL_BATCH,
+        prewarm_vram: true,
+        prewarm_ram: true,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    let mut state = model.new_state(8192)?;
+    let tiles = model.prefill_streams(&mut state, &tokens[..split])?;
+    let mut by_pos = std::collections::HashMap::new();
+    for &r in &prefill {
+        by_pos.insert(word(record(r)) as usize, record(r) + 2);
+    }
+    let (mut agree, mut kl_sum, mut start) = (0usize, 0f64, 0usize);
+    for x in &tiles {
+        let rows = x.len() / (HD * 4);
+        let (mixed, _) = model.dev.mix(x, &model.final_site, rows)?;
+        for row in 0..rows {
+            let Some(&top) = by_pos.get(&(start + row)) else { continue };
+            let scores = model.device_logits_row(&mixed, row)?;
+            let logits = model.dev.read::<f32>(&scores)?;
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = max + logits.iter().map(|&v| (v as f64 - max).exp()).sum::<f64>().ln();
+            let (mut kl, mut mass_p, mut mass_q) = (0f64, 0f64, 0f64);
+            for k in 0..TOP {
+                let (id, lp) = (word(top + 2 * k) as usize, f32::from_bits(word(top + 2 * k + 1)) as f64);
+                let lq = logits[id] as f64 - lse;
+                kl += lp.exp() * (lp - lq);
+                mass_p += lp.exp();
+                mass_q += lq.exp();
+            }
+            // The tail beyond the reference's top 128 is one lumped outcome, as in qwen4_kl.
+            let (tail_p, tail_q) = ((1. - mass_p).max(0.), (1. - mass_q).max(1e-300));
+            if tail_p > 0. { kl += tail_p * (tail_p.ln() - tail_q.ln()); }
+            kl_sum += kl.max(0.);
+            agree += usize::from(greedy(&logits) as u32 == word(top));
+        }
+        start += rows;
+    }
+    let (top1, mean_kl) = (agree as f64 / prefill.len() as f64, kl_sum / prefill.len() as f64);
+    println!("INT8 tensor-core prefill on agent/p0: {} rows, top-1 {top1:.4}, mean KL {mean_kl:.4}", prefill.len());
+    assert!(top1 >= 0.87 && mean_kl <= 0.15, "top-1 {top1:.4} mean KL {mean_kl:.4}");
+    Ok(())
+}
