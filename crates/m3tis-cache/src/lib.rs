@@ -1568,6 +1568,24 @@ impl TieredExpertPool {
             + self.pf_stage_vram[2].len()
     }
 
+    /// A layer-wide lease must fit both physical widths, including the permanent first layer.
+    pub fn can_lease_layer(&self, layer: usize) -> bool {
+        let n = self.catalog.experts_per_layer;
+        let first_pinned = layer > 0 && self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
+        let fits = |cache: &SplitSlotCache, pinned: bool| {
+            let counts = |l: usize| {
+                let cold = if cache.cold.is_some() {
+                    cache.is_cold[l * n..(l + 1) * n].iter().filter(|&&value| value).count()
+                } else { 0 };
+                (n - cold, cold)
+            };
+            let (h, c) = counts(layer);
+            let (ph, pc) = if pinned { counts(0) } else { (0, 0) };
+            h + ph <= cache.hot_capacity() && c + pc <= cache.cold_capacity()
+        };
+        fits(&self.vram_cache, first_pinned) && fits(&self.ram_cache, false)
+    }
+
     /// Load the pinned first layer once. Small pools need those slots for wide demands.
     pub fn prewarm_first_layer(&mut self, stream: &Stream, scales: &mut scales::Exl3ScaleBank) -> Result<usize, Box<dyn std::error::Error>> {
         if !self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first) {

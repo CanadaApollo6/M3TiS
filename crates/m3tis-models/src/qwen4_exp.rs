@@ -405,7 +405,7 @@ impl Qwen4ExpModel {
                 // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
                 let batch = opts.prefill_batch.clamp(CHUNK, PREFILL_BATCH).min(opts.max_ctx);
                 let headroom = (1536 + 128) << 20;
-                let available = free.saturating_sub(headroom + batch * HD * 4);
+                let available = free.saturating_sub(headroom + batch * ((HD + D) * 4 + 136));
                 // Per expert: 19,200 scale bytes plus pointers. Budget against the smaller trellis.
                 let gib = available as f64 / (1u64 << 30) as f64 / 1.013;
                 if gib < 2.0 {
@@ -986,6 +986,41 @@ impl Qwen4ExpModel {
         st.position += r;
         Ok(x)
     }
+    /// Submit every router in the layer before reading its decisions. The mixer and MoE
+    /// keep their original row geometry. One host fence now serves all tiles in this layer.
+    fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf], tokens: &[i32],
+                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize) -> Result<()> {
+        for (t, ((x, ids), tile)) in streams.iter().zip(tokens.chunks(CHUNK)).zip(workspace).enumerate() {
+            let rows = ids.len();
+            if layer == 1 { self.apply_ple(x, ids, st)?; }
+            let d = &self.dev;
+            let l = &self.layers[layer];
+            let (mixed, post) = d.mlp_input(x, l, &mut st.mixers[layer], st.position + t * CHUNK, rows)?;
+            d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
+            d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
+            d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows)?;
+            d.s.dtod_async(all_picks.at(t * CHUNK * 10 * 4), tile.picks.ptr(), tile.picks.len())?;
+        }
+        let d = &self.dev;
+        let ids = d.read::<i32>(all_picks)?;
+        let lease_layer = self.moe.pool.can_lease_layer(layer);
+        if lease_layer { d.demand(&mut self.moe, layer, &ids)?; }
+        for ((x, tile), route) in streams.iter().zip(workspace).zip(ids.chunks(CHUNK * 10)) {
+            let rows = route.len() / 10;
+            let unique = if lease_layer {
+                let mut seen = [false; 512];
+                route.iter().filter(|&&e| !std::mem::replace(&mut seen[e as usize], true)).count()
+            } else { d.demand(&mut self.moe, layer, route)? };
+            let out = d.routed(&tile.mixed, &self.moe, layer, &tile.picks, &tile.weights, rows, unique)?;
+            let (shared, sg) = d.shared(&tile.mixed, &self.layers[layer].moe, rows)?;
+            d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, D)?;
+            d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
+            if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
+        }
+        if lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
+        Ok(())
+    }
+
     /// Visit all tiles in token order within each layer. Each recurrent, KV and PLE state sees
     /// exactly the same rows as in successive calls to forward(). Only residuals span tiles.
     fn prefill_batch(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
@@ -999,15 +1034,11 @@ impl Qwen4ExpModel {
         for tile in tokens.chunks(CHUNK) {
             streams.push(self.expand(&self.embedding(tile)?, tile.len())?);
         }
+        let workspace = tokens.chunks(CHUNK).map(|tile| PrefillTile::new(&self.dev, tile.len()))
+            .collect::<Result<Vec<_>>>()?;
+        let all_picks = self.dev.temp(tokens.len() * 10 * 4)?;
         for i in 0..self.layers.len() {
-            let mut pos = st.position;
-            for (x, tile) in streams.iter().zip(tokens.chunks(CHUNK)) {
-                if i == 1 {
-                    self.apply_ple(x, tile, st)?;
-                }
-                self.block(x, st, i, pos, tile.len())?;
-                pos += tile.len();
-            }
+            self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i)?;
         }
         st.position += tokens.len();
         Ok(streams.pop().expect("nonempty prefill batch"))
@@ -1027,6 +1058,24 @@ impl Qwen4ExpModel {
             InputDType::F32,
         )?;
         d.read(&logits)
+    }
+}
+
+struct PrefillTile {
+    mixed: DeviceBuf,
+    post: DeviceBuf,
+    picks: DeviceBuf,
+    weights: DeviceBuf,
+}
+
+impl PrefillTile {
+    fn new(d: &Device, rows: usize) -> Result<Self> {
+        Ok(Self {
+            mixed: d.ctx.alloc_device(rows * D * 4)?,
+            post: d.ctx.alloc_device(rows * 4 * 4)?,
+            picks: d.ctx.alloc_device(rows * 10 * 4)?,
+            weights: d.ctx.alloc_device(rows * 10 * 4)?,
+        })
     }
 }
 
