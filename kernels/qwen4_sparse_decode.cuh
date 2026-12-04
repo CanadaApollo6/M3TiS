@@ -162,3 +162,71 @@ __global__ void m3tis_qwen4_sparse_weighted_one(
             gate_attention(x * inv, y * inv, g, length / 4 > 512);
     }
 }
+
+// Load several selected K/V pairs before consuming them. A warp still reduces
+// scores and updates the running softmax in the original token order.
+extern "C++" {
+template<int Batch>
+__device__ __forceinline__ void q4_prefill_attention(
+    const half* q, const half* gate, const half* k, const half* v, half* out,
+    const int* blocks, int pos, int capacity) {
+    int row = blockIdx.x, head = blockIdx.y * 8 + threadIdx.y, lane = threadIdx.x;
+    int length = pos + row + 1, count = q4_visible_count(length);
+    uint4 query = reinterpret_cast<const uint4*>(q)[(row * 24 + head) * 32 + lane];
+    float qr[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __half22float2(reinterpret_cast<half2*>(&query)[j]);
+        qr[2*j] = a.x * (1.f / 16);
+        qr[2*j+1] = a.y * (1.f / 16);
+    }
+    float maximum = -1e30f, denominator = 0, values[8] = {};
+    for (int start = 0; start < count; start += Batch) {
+        uint4 keys[Batch], input[Batch];
+        #pragma unroll
+        for (int j = 0; j < Batch; ++j) {
+            if (start + j >= count) break;
+            int token = q4_cache_token(blocks + row * 512, start + j, length, capacity);
+            size_t offset = (token * 2 + head / 12) * 32 + lane;
+            keys[j] = reinterpret_cast<const uint4*>(k)[offset];
+            input[j] = reinterpret_cast<const uint4*>(v)[offset];
+        }
+        #pragma unroll
+        for (int j = 0; j < Batch; ++j) {
+            if (start + j >= count) break;
+            float dot = 0;
+            #pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                float2 key = __half22float2(reinterpret_cast<half2*>(&keys[j])[f]);
+                dot = fmaf(qr[2*f], key.x, dot);
+                dot = fmaf(qr[2*f+1], key.y, dot);
+            }
+            dot = __shfl_sync(0xffffffffu, m3tis_q35::warp_sum(dot), 0);
+            float next = fmaxf(maximum, dot);
+            float scale = __expf(maximum - next), weight = __expf(dot - next);
+            denominator = denominator * scale + weight;
+            maximum = next;
+            #pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                float2 value = __half22float2(reinterpret_cast<half2*>(&input[j])[f]);
+                values[2*f] = fmaf(weight, value.x, values[2*f] * scale);
+                values[2*f+1] = fmaf(weight, value.y, values[2*f+1] * scale);
+            }
+        }
+    }
+    float inv = denominator > 0 ? 1.f / denominator : 0;
+    uint4 gates = reinterpret_cast<const uint4*>(gate)[(row * 24 + head) * 64 + 32 + lane];
+    uint4 result;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        reinterpret_cast<half2*>(&result)[j] = gate_attention(values[2*j] * inv, values[2*j+1] * inv,
+            reinterpret_cast<half2*>(&gates)[j], length / 4 > 512);
+    reinterpret_cast<uint4*>(out)[(row * 24 + head) * 32 + lane] = result;
+}
+}
+
+__global__ void m3tis_qwen4_sparse_prefill(const half* q, const half* gate, const half* k, const half* v,
+                                           half* out, const int* blocks, int rows, int pos, int cap) {
+    if (rows <= 64) q4_prefill_attention<4>(q, gate, k, v, out, blocks, pos, cap);
+    else q4_prefill_attention<2>(q, gate, k, v, out, blocks, pos, cap);
+}

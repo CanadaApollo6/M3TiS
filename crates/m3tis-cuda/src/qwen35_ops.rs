@@ -17,6 +17,7 @@ pub struct Qwen35Ops {
     qkv_prep_mrope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
     sparse_gqa: CudaFunction,
+    sparse_prefill: CudaFunction,
     q4_dense_one: CudaFunction,
     sparse_dots: CudaFunction,
     sparse_coefficients: CudaFunction,
@@ -66,6 +67,7 @@ impl Qwen35Ops {
             qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: module.function("m3tis_qwen4_sparse_gqa")?,
+            sparse_prefill: module.function("m3tis_qwen4_sparse_prefill")?,
             q4_dense_one: module.function("m3tis_qwen4_dense_one")?,
             sparse_dots: module.function("m3tis_qwen4_sparse_dots")?,
             sparse_coefficients: module.function("m3tis_qwen4_sparse_coefficients")?,
@@ -709,7 +711,8 @@ impl Qwen35Ops {
             (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut n).cast(), (&raw mut p).cast(),
             (&raw mut c).cast(),
         ];
-        unsafe { self.sparse_gqa.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
+        let kernel = if rows >= 16 { &self.sparse_prefill } else { &self.sparse_gqa };
+        unsafe { kernel.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
     /// Compute per-token QK scores concurrently, then consume V in original token order.
