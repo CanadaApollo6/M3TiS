@@ -410,10 +410,17 @@ impl Qwen4ExpModel {
         for site in layers.iter().flat_map(|layer| [&layer.attn_site, &layer.mlp_site])
             .chain(std::iter::once(&final_site))
         {
-            dev.op.pack_hc(&dev.s, site.down.ptr(), 320)?;
+            dev.op.pack_projection(&dev.s, &site.down)?;
             if let Some(inject) = &site.inject {
-                dev.op.pack_hc(&dev.s, inject.ptr(), 4)?;
+                dev.op.pack_projection(&dev.s, inject)?;
             }
+        }
+        for layer in &layers {
+            if let Mixer::Gdn(gdn) = &layer.mixer {
+                dev.op.pack_projection(&dev.s, &gdn.a)?;
+                dev.op.pack_projection(&dev.s, &gdn.b)?;
+            }
+            dev.op.pack_projection(&dev.s, &layer.moe.sg)?;
         }
         let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
         let vram_gib = match opts.vram_gib {
@@ -736,8 +743,10 @@ impl Device {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
                 let raw = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?;
                 let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
-                let a = self.project(x, &g.a, D, 48, r, Projection::Plain)?;
-                let b = self.project(x, &g.b, D, 48, r, Projection::Plain)?;
+                let a = self.temp(r * 48 * 4)?;
+                let b = self.temp(r * 48 * 4)?;
+                self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
+                    [a.ptr(), b.ptr()], 48, r)?;
                 let cv = self.temp(r * HD * 2)?;
                 self.q.conv1d_silu(
                     &self.s,
@@ -934,7 +943,8 @@ impl Device {
         self.linear
             .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
         let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, InputDType::F32)?;
-        let sg = self.project(x, &m.sg, D, 1, r, Projection::Plain)?;
+        let sg = self.temp(r * 4)?;
+        self.op.small_projections(&self.s, x.ptr(), [m.sg.ptr(), 0], [sg.ptr(), 0], 1, r)?;
         Ok((shared, sg))
     }
 

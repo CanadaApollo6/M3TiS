@@ -129,6 +129,31 @@ __global__ void q4_pack_hc(half* weights) {
     weights[t] = tile[(t % 8) * 32 + t / 8];
 }
 
+// GDN A/B and the shared sigmoid gate use the same unrounded FP32 dot
+// product. A warp owns one output. Both GDN matrices share its launch.
+extern "C" __global__ void q4_small_projections(
+    const float* inputs, const half* first, const half* second,
+    float* out_first, float* out_second, int channels) {
+    const int lane = threadIdx.x % 32;
+    const int output = blockIdx.x * 4 + threadIdx.x / 32;
+    if (output >= channels * (second ? 2 : 1)) return;
+    const int row = blockIdx.y;
+    const bool other = output >= channels;
+    const int col = other ? output - channels : output;
+    const half* weights = (other ? second : first) + col * 2560;
+    const float* x = inputs + row * 2560;
+    float sum = 0;
+    for (int start = 0; start < 2560; start += 256) {
+        uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sum = fmaf(x[start + i * 32 + lane], __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
+        }
+    }
+    sum = warp_sum(sum);
+    if (!lane) (other ? out_second : out_first)[row * channels + col] = sum;
+}
+
 __device__ __forceinline__ float hc_dot(const float* x, const half* weights) {
     int lane = threadIdx.x % 32;
     float sum = 0;

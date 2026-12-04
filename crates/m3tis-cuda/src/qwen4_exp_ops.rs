@@ -23,6 +23,7 @@ pub struct Qwen4ExpOps {
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
     pack_hc: CudaFunction,
+    small_projection: CudaFunction,
     hc_vec: CudaFunction,
     hc_tile: CudaFunction,
     up_mix: CudaFunction,
@@ -55,6 +56,7 @@ impl Qwen4ExpOps {
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
             pack_hc: m.function("q4_pack_hc")?,
+            small_projection: m.function("q4_small_projections")?,
             hc_vec: m.function("q4_hc_vec")?,
             hc_tile: m.function("q4_hc_tile")?,
             up_mix: m.function("q4_up_mix")?,
@@ -308,11 +310,25 @@ impl Qwen4ExpOps {
         ];
         unsafe { kernel.launch(grid, (threads, 1, 1), 0, stream, &mut args) }
     }
-    /// Pack one down or inject matrix in place before its first projection.
-    pub fn pack_hc(&self, stream: &Stream, mut weights: CuDevicePtr, outputs: usize) -> Result<()> {
+    /// Permute each complete 256-weight segment in place before the first dot product.
+    pub fn pack_projection(&self, stream: &Stream, buffer: &crate::DeviceBuf) -> Result<()> {
+        assert!(buffer.len().is_multiple_of(256 * 2));
+        let mut weights = buffer.ptr();
         let mut args = [(&raw mut weights).cast()];
-        let tiles = outputs * 10240 / 256;
+        let tiles = buffer.len() / (256 * 2);
         unsafe { self.pack_hc.launch((tiles as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn small_projections(
+        &self, stream: &Stream, mut x: CuDevicePtr, mut weights: [CuDevicePtr; 2],
+        mut outputs: [CuDevicePtr; 2], channels: usize, rows: usize,
+    ) -> Result<()> {
+        let columns = channels * if weights[1] == 0 { 1 } else { 2 };
+        let mut channels = channels as i32;
+        let mut args = [(&raw mut x).cast(), (&raw mut weights[0]).cast(), (&raw mut weights[1]).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut channels).cast()];
+        unsafe { self.small_projection.launch((columns.div_ceil(4) as u32, rows as u32, 1),
+                                              (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Both matrices use the same 256-feature lane permutation. The final mixer has no inject.
