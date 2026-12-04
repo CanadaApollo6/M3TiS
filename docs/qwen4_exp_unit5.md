@@ -1,0 +1,144 @@
+# Flash-Next performance on the RTX 3090
+
+## Workload and timing
+
+The baseline is the release build at `aeb2022`. Each request uses one sequence, greedy sampling, an 8,192-token context allocation and at most nine output tokens. A short chat uses all 28 tokens in `smoke2/p0`. The five agent cases use all 6,144 frozen IDs in each `agent/p{0,1,2,3,4}/tokens.npy`. The text submitted to the local HTTP completions endpoint round-trips through M3TiS's tokenizer to those exact IDs for all six cases.
+
+The CLI and HTTP server both call `Qwen4ExpEngine::generate_stream`. Prefill includes reset, expert demand and the final logit download. Decode counts executed one-token forwards. The first sampled token comes from prefill. EOS can end a request before any decode work. Timers exclude model loading. HTTP rates come from the server's completed-request statistics.
+
+The baseline CLI allocates 2 GiB of expert VRAM and 10 GiB of expert RAM by default. The catalog server uses 2 GiB in each tier. The explicit tier run uses 14.1 GiB VRAM and 22 GiB RAM. The loader reported 4,096 Q3 slots and 4,922 Q2.5 slots in VRAM at that setting. These are the actual split-pool capacities. The per-layer LRU rates in the tier plan came from a simulation. A separate Nsight launch with 16.4 GiB and 22 GiB failed at `cuMemAlloc` before executing a forward.
+
+## Baseline through both public entry points
+
+Each cell is prefill / decode tok/s for one invocation. The CLI reopened the model per case. Each HTTP column used one server in the listed order. A dash means EOS came from the prefill logits, so the server executed zero decode forwards. The per-change results below use repeated measurements for comparisons.
+
+| Case | CLI default | CLI tier | HTTP default | HTTP tier |
+| --- | ---: | ---: | ---: | ---: |
+| short | 13.7 / 8.0 | 14.8 / 19.2 | 15.1 / 7.3 | 15.2 / 19.7 |
+| p0 | 35.5 / 12.4 | 133.8 / 25.1 | 26.2 / 8.4 | 140.7 / 25.1 |
+| p1 | 32.0 / — | 124.1 / — | 24.1 / — | 134.7 / — |
+| p2 | 33.2 / 8.3 | 126.4 / 21.9 | 24.7 / 6.2 | 140.1 / 21.5 |
+| p3 | 30.4 / 7.8 | 111.1 / 23.6 | 25.2 / 7.1 | 147.1 / 24.1 |
+| p4 | 31.4 / — | 131.0 / — | 25.4 / — | 144.1 / — |
+
+The CPU was an Intel Core i5-13600K with 20 logical CPUs. The expert pack was on the Samsung 990 PRO through dm-crypt and Btrfs. The driver was 615.78.08, CUDA was 13.5.37, rustc and Cargo were 1.99.1, and the kernel was Linux 7.2.15-5-omarchy. The card reported 24,576 MiB physical memory and PCIe 4.0 ×16 capability. All GPU jobs took the same local exclusive benchmark lock. Desktop applications remained active.
+
+## Baseline timeline
+
+Nsight Systems 2026.5.2 traced the first 64 IDs of agent/p0 followed by one decode forward. The second request repeated the same input in the same process. Both returned IDs 5024 and 11. The ranges below begin at the embedding expansion kernel and end at the completed full-vocabulary device-to-host copy. Initialization and CPU sampling are outside those ranges. The unprofiled runs supply the public throughput measurements.
+
+| Traced range, milliseconds | Wall | Kernels | GPU copies | GPU idle | Projection kernel `q4_linear` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold prefill | 2,794.21 | 126.73 | 580.85 | 2,086.63 | 65.05 |
+| Cold decode | 42.64 | 15.50 | 8.66 | 18.48 | 5.06 |
+| Repeated prefill | 539.95 | 120.38 | 338.39 | 81.19 | 61.83 |
+| Repeated decode | 22.05 | 14.78 | 1.45 | 5.82 | 4.84 |
+
+The cold prefill copied 11.71 GB of expert trellises. The aggregate DMA throughput for 512,000-byte and 614,400-byte components was 22.62 and 22.88 GB/s, respectively. Repeating the same prefill still copied 6.83 GB, all from host RAM. The first request recorded 7,387 NVMe expert misses across prefill and decode. The second recorded zero. Cold n-gram gathering and the adjacent host work left a 39.12 ms GPU kernel gap before the packed n-gram upload. The repeated prefill gap was 0.17 ms. The trace does not distinguish n-gram I/O from CPU work within those gaps. The n-gram store already caches rows in host RAM.
+
+The repeated decode launched 2,319 kernels. The host spent 3.27 ms submitting the traced kernel launches, 2.06 ms in 1,357 device allocations and 13.35 ms in 1,355 device frees. The 48 router downloads took 1.12 ms of driver API time. Driver calls can wait for earlier GPU work, so adding those times to the GPU columns would count some work twice. The repeated decode's largest kernel costs were 4.84 ms in FP32-accumulating `q4_linear`, 4.12 ms in split-K EXL3 dense projections and 1.57 ms in grouped routed projections.
+
+## Decode bandwidth estimate
+
+The loader reports 3,980.6 MiB of resident dense weights, including the LM head. One token routes to ten experts in every layer. Their packed trellises total 761,856,000 bytes, and their six Hadamard scale arrays total 9,216,000 bytes. Reading and rewriting the 36 FP32 recurrent states adds 226,492,416 bytes. Counting one read of each weight gives about 5.17 GB per token before intermediates and KV reads. At the card's nominal 936 GB/s this corresponds to about 181 tokens/s. This is a traffic model. Kernel instruction cost, repeated reads, cache reuse and idle periods determine actual throughput.
+
+At long context, 12 full-attention layers reading 2,048 selected tokens of FP16 K and V add about 50.3 MB of unique KV data per token. Index selection and rereads by different query heads add traffic. At the measured DMA rate of roughly 22.7 GB/s, the 163.7 MB of cold decode trellises cost at least 7.2 ms of copy time. The repeated decode transferred 24.6 MB, or about 1.1 ms. These measurements concern a 64-token prefix. Transferring misses can overlap kernels, while an expert required by a pending computation has to arrive first.
+
+## Older KV capacity
+
+Using the allocation formula in `TieredKvConfig::estimate_layer_vram_bytes`, 12 layers, two KV heads, head dimension 256, 64 sink tokens, a 2,048-token hot window, a 128-token flush and a 64-row operator tile gives these estimates. The hot ring, sink copy, cold archive and quantization scales are included. QSA index planes and GDN state are separate. Realizing the savings would require FP16-compatible packing and sparse attention over the older tier.
+
+| Allocated context | Uniform FP16 K and V | MiB saved with INT8 older KV | MiB saved with WHT-Q4 older KV |
+| ---: | ---: | ---: | ---: |
+| 6,144 | 144 MiB | 16.1 | 44.0 |
+| 8,192 | 192 MiB | 39.8 | 77.0 |
+| 32,768 | 768 MiB | 323.3 | 473.0 |
+
+## What changed in the expert path
+
+The loader starts with the dense weights, CUDA modules, operator scratch and requested context state. Automatic VRAM sizing measures what is free at that point and budgets for the residual tiles, scale mirrors, slot pointers, transient buffers and 1.5 GiB of desktop headroom. The public commands size the host pool from Linux MemAvailable with a 10 GiB reserve and a 24 GiB upper bound. Explicit pool sizes still take precedence.
+
+Prefill visits all 64-row tiles of a batch at each layer before moving to the next layer. The hidden streams stay on the card. Each recurrent state, KV cache and PLE history sees the original token order and kernel shapes. The first layer-major revision used 2,048-token CLI batches and 4,096-token catalog server batches. Both defaults later increased to 8,192 so each 6,144-token case fits in one pass. Within each physical trellis-width slab, a decoding layer replaces its least recently used expert once it reaches its share. A prefill layer can borrow extra slots. When another layer needs them, it takes the oldest eligible expert from the layer furthest over its share. Active leases and in-flight reads are excluded. The loader pins all 512 experts of layer 0 when there is also room for a complete demand from another layer.
+
+With the explicit 14.1 GiB expert budget, the new pool holds 9,468 experts, including layer 0. The physical split is 1,845 Q3 slots and 7,623 Q2.5 slots. After reserving layer 0 this gives 190 slots per remaining layer, with the small remainder shared. Warming layer 0 took 0.21 s in the first cold p0 CLI run, before the request timer started.
+
+These counts isolate the first eight decode forwards **after** the complete 6,144-token p0 prefill. Each row subtracts a prefill-only invocation from a fresh-pool invocation with the same input and nine greedy output tokens. There are 3,840 routed expert demands. The first logit vector supplies the first output token.
+
+| Implementation | VRAM hits | RAM promotions | NVMe loads | Decode VRAM hit rate |
+| --- | ---: | ---: | ---: | ---: |
+| Unit 4 | 3,370 | 461 | 9 | 87.76% |
+| Layer-major prefill | 3,253 | 514 | 73 | 84.71% |
+| Per-layer LRU and pinned layer 0 | 3,673 | 92 | 75 | 95.65% |
+
+Layer-major prefill reduced expert traffic over the full prompt while leaving fewer useful experts in the original global cache for the first decode steps. The layer-specific cache recovered those VRAM hits. Some remaining misses still reached NVMe because the host cache shares its capacity among all layers.
+
+The new same-stream scratch allocator keeps up to 64 idle buffers and 64 MiB. In the same repeated 64-token trace used above, the single decode step made one device allocation and one free. The baseline made 1,357 and 1,355, respectively. Kernel time was 14.76 ms, DMA time was 1.45 ms, GPU idle time was 2.51 ms and wall time was 18.72 ms. Router downloads now account for much of the host wait. The GPU has to finish a router before the host can resolve its expert demand.
+
+## Where decode spends its GPU time
+
+A separate range trace started after prefill of all 6,144 p0 tokens and stopped after the first decode logit download. At commit `f1e0242`, that forward picked 455 resident experts, promoted 13 from RAM and fetched 12 from NVMe. The disk reads totaled 19.35 MB. Device kernels occupied 28.54 ms of the 38.64 ms range. Trellis DMA occupied 1.78 ms, all outside kernel execution. Other copies and host waits account for the remainder.
+
+The byte counts below come from the text checkpoint's tensor headers and the kernel dimensions. They count useful bytes once. The rates divide those bytes by summed kernel duration in this trace. The GPU's L2 cache can supply some of the operands. In particular, the GDN rate is within rounding and cache effects of nominal device bandwidth.
+
+| Kernels in the 6K decode step | Useful traffic per token | Time, ms | Effective GB/s | Share of 936 GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| EXL3 dense matrix kernels, including the LM head | 2,673.87 MB of trellises | 4.123 | 648.5 | 69.3% |
+| Grouped MoE matrix kernels | 761.86 MB of trellises | 1.594 | 478.0 | 51.1% |
+| Recurrent GDN step | 226.49 MB of state reads and writes | 0.239 | 947.7 | 101.2% |
+| Hyper-connection down projections | 635.70 MB of weights | 1.575 | 403.6 | 43.1% |
+| Hyper-connection up projections and PLE key | 688.13 MB of weights | 1.033 | 666.1 | 71.2% |
+| Hyper-connection inject and shared-expert gates | 8.11 MB of weights | 1.598 | 5.1 | 0.5% |
+| Expert routers | 125.83 MB of weights | 0.287 | 438.4 | 46.8% |
+| GDN A and B projections | 17.69 MB of weights | 0.370 | 47.8 | 5.1% |
+| PLE value projection | 13.11 MB of weights | 0.018 | 728.2 | 77.8% |
+
+Sparse attention took another 13.47 ms, and selecting its block IDs took 0.50 ms. Each of the original three attention CTAs per query row advanced its eight warps serially through the selected tokens. Only three SMs could execute that grid for a single-row decode. Reading the selected K and V once per KV head requires about 50.3 MB across twelve layers. Reading them once per query head requires about twelve times that amount, before cache reuse. The trace also measured 0.64 ms for the split-K dense reductions, 0.49 ms for dense input rotation, 0.59 ms for hyper-connection normalization, and 0.49 ms for router softmax and top-k.
+
+## Storage ceiling for a cold prompt
+
+The packed expert trellises contain 39,007,027,200 bytes, or 36.33 GiB. A complete H2D pass at the measured 22.7 GB/s takes about 1.72 s. On the first single-pass p0 run, the engine transferred 35,868,057,600 bytes, or 0.920 passes. All 22,682 expert misses came from NVMe. Layer 0 was already resident. These counters exclude the scale arrays, slot maps and loader prewarm.
+
+Five independent `bench-io` runs each read 6.00 GB of random expert components from the production pack at queue depth 24. Median throughput was 5.61 GB/s, with a range of 5.08 to 5.67 GB/s. All five used `O_DIRECT`. The kernel declined fixed-buffer registration on this host. At the median rate, the p0 cold reads alone take 6.39 s. That corresponds to about 961 prefill tok/s, even if all compute and H2D overlap those reads. The 2,000 tok/s target allows 3.072 s for the entire prompt. Meeting it requires at least part of the working set in RAM or VRAM at request start, or a faster storage path.
+
+The frozen reference routes provide a second check on this estimate. Counting unique expert IDs in each layer of each prompt, and excluding the pinned first layer, gives 35.56 to 36.43 GB of distinct trellises across p0 through p4. Even a cache that fetches each of those experts exactly once still has to supply those bytes.
+
+## Full-prompt prefill profile
+
+After switching to one layer-major pass, Nsight traced the complete 6,144-token p0 prompt with the 14.1/22 GiB pool. The 96 residual tiles had 64 rows each. From the first embedding expansion to the last full-vocabulary download the trace spanned 20.00 s. Kernels occupied 10.35 s, GPU copies occupied 1.83 s, and the GPU had 7.82 s with neither active. All 1.59 s of expert trellis H2D fell outside GPU kernels.
+
+| Kernel group | Calls | GPU seconds |
+| --- | ---: | ---: |
+| Eight-row HC, router and related projections | 23,042 | 2.951 |
+| Grouped EXL3 routed projections | 9,216 | 2.380 |
+| Dense EXL3 prefill matrix kernels | 29,952 | 1.894 |
+| Sparse attention above the dense window | 768 | 0.849 |
+| Untiled projections | 20,928 | 0.690 |
+| Grouping tokens by selected expert | 4,608 | 0.325 |
+| Recurrent GDN step | 3,456 | 0.267 |
+| Dense-window gated attention | 384 | 0.210 |
+
+At this revision the host downloaded 4,608 router decisions, one per layer per tile. Their cumulative CUDA API time was 10.33 s. Much of it waited for preceding kernels and overlaps the kernel column. Removing storage stalls alone could not bring this implementation to 2,000 tok/s. Its traced kernel time already allowed only 594 tok/s, before transfers.
+
+## Reproducing the public measurements
+
+Run these commands at the engine root. The benchmark driver uses the installed checkpoint under `~/models/Qwen3.8-Flash-Next-exl3-2.68bpw` and the frozen reference arrays under `~/.cache/m3tis/reference/qwen4_exp`. Save each binary under a distinct name before moving to the next revision. The temporary directory contains the lock, the public request results and the raw process output.
+
+```sh
+cargo build --release -p m3tis-cli
+mkdir -p target/unit5
+cp target/release/m3tis target/unit5/measured-bin
+py=/home/riels/.venvs/exl3/bin/python
+for pool in default tier; do
+    "$py" tools/qwen4_exp_bench.py target/unit5/measured-bin measured cli "$pool" short --runs 6
+    "$py" tools/qwen4_exp_bench.py target/unit5/measured-bin measured cli "$pool" p0 p1 p2 p3 p4
+    "$py" tools/qwen4_exp_bench.py target/unit5/measured-bin measured server "$pool" short p0 p1 p2 p3 p4
+done
+"$py" tools/qwen4_exp_bench.py target/unit5/measured-bin measured-short profile tier p0 --profile-rows 64 --limit 2 --runs 2
+"$py" tools/qwen4_exp_bench.py target/unit5/measured-bin measured-long profile tier p0 --profile-rows 6144 --limit 1
+python tools/qwen4_exp_trace.py target/unit5/measured-short/profile-tier-p0.sqlite
+python tools/qwen4_exp_trace.py target/unit5/measured-long/profile-tier-p0.sqlite
+```
+
+The CLI calls `forward-check qwen3.8-flash-next --max-ctx 8192 --preset exact --no-drafter --temp 0 --max-tokens 9 --tokens <frozen IDs>`. The server uses `serve` with the same model, context and preset. Its loopback client checks the tokenized HTTP prompt, completion token count, finish reason and completed-request counter. Tier-plan runs add `--vram-gib 14.1 --ram-gib 22`.
+
+The single-pass p0 measurement at `d5137cd` used 0.920 H2D passes against 12.890 at the baseline. The baseline's median 135.9 prefill tok/s across five isolated cold CLI processes was 49.0% of its H2D-only ceiling. Its median 25.3 decode tok/s was 24.2% of the combined device-memory and exposed-PCIe ceiling. The repeated short-chat baseline was 51.3 tok/s, or 28.3% of its zero-miss device-memory ceiling.
