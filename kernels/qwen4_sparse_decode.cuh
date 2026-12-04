@@ -115,7 +115,52 @@ __global__ void m3tis_qwen4_sparse_weighted(
 // Eight lanes read successive tokens for the same feature pair. Shuffling their
 // values across the warp exposes independent memory reads while each accumulator
 // still visits every token in exactly the online-softmax order.
-__global__ void m3tis_qwen4_sparse_weighted_one(
+// Twelve query heads share one KV head. Read each selected value once into a
+// feature-major tile, so the weighted sum can walk consecutive selected tokens.
+__global__ void m3tis_qwen4_gather_values(const uint32_t* values, const int* blocks,
+                                         uint32_t* gathered, int pos, int capacity, const int* position) {
+    if (position) pos = *position;
+    __shared__ uint32_t plane[32][33];
+    const int lane = threadIdx.x, feature = blockIdx.x * 32 + lane;
+    const int head = blockIdx.z, start = blockIdx.y * 32;
+    const int length = pos + 1, count = q4_visible_count(length);
+    for (int dy = threadIdx.y; dy < 32; dy += 8) {
+        int i = start + dy;
+        if (i < count) {
+            int token = q4_cache_token(blocks, i, length, capacity);
+            plane[dy][lane] = values[(token * 2 + head) * 128 + feature];
+        }
+    }
+    __syncthreads();
+    if (start + lane >= count) return;
+    for (int dy = threadIdx.y; dy < 32; dy += 8) {
+        int pair = blockIdx.x * 32 + dy;
+        gathered[(head * 128 + pair) * 2080 + start + lane] = plane[lane][dy];
+    }
+}
+
+extern "C++" {
+// Consume eight selected tokens in their original order. When all eight
+// retain the running maximum, the accumulator's rescaling is exactly one.
+template<bool SameMaximum>
+__device__ __forceinline__ void q4_accumulate_eight(unsigned bits, float2 factors, int remaining,
+        int lane, float& denominator, float& x, float& y) {
+    #pragma unroll
+    for (int token = 0; token < 8; ++token) {
+        const int source = token * 4 + lane % 4;
+        const uint32_t packed = __shfl_sync(0xffffffffu, bits, source);
+        const float2 value = __half22float2(*reinterpret_cast<const half2*>(&packed));
+        const float b = __shfl_sync(0xffffffffu, factors.y, source);
+        const float a = SameMaximum ? 1.f : __shfl_sync(0xffffffffu, factors.x, source);
+        if (token < remaining) {
+            denominator = denominator * a + b;
+            x = fmaf(b, value.x, x * a);
+            y = fmaf(b, value.y, y * a);
+        }
+    }
+}
+template<bool Gathered>
+__device__ __forceinline__ void q4_weighted_one(
     const float2* weights, const half* v, const half* gate, half* out,
     const int* blocks, int pos, int capacity, const int* position) {
     if (position) pos = *position;
@@ -126,32 +171,33 @@ __global__ void m3tis_qwen4_sparse_weighted_one(
     weights += head * q4_score_stride;
     const uint32_t* values = reinterpret_cast<const uint32_t*>(v);
     float x = 0.f, y = 0.f, denominator = 0.f;
-    for (int start = 0; start < count; start += 2 * token_lanes) {
-        uint32_t packed[2] = {};
-        float2 factors[2] = {};
+    constexpr int loads = Gathered ? 4 : 2;
+    for (int start = 0; start < count; start += loads * token_lanes) {
+        uint32_t packed[loads];
+        float2 factors[loads];
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < loads; ++j) {
             const int i = start + j * token_lanes + lane / features;
             if (i < count) {
-                const int token = q4_cache_token(blocks, i, length, capacity);
-                packed[j] = values[(token * 2 + head / 12) * 128 + pair];
+                if constexpr (Gathered) {
+                    packed[j] = values[((head / 12) * 128 + pair) * 2080 + i];
+                } else {
+                    const int token = q4_cache_token(blocks, i, length, capacity);
+                    packed[j] = values[(token * 2 + head / 12) * 128 + pair];
+                }
                 factors[j] = weights[i];
+            } else {
+                packed[j] = 0;
+                factors[j] = make_float2(1.f, 0.f);
             }
         }
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            #pragma unroll
-            for (int t = 0; t < token_lanes; ++t) {
-                const int source = t * features + lane % features;
-                const uint32_t bits = __shfl_sync(0xffffffffu, packed[j], source);
-                const float2 value = __half22float2(*reinterpret_cast<const half2*>(&bits));
-                const float a = __shfl_sync(0xffffffffu, factors[j].x, source);
-                const float b = __shfl_sync(0xffffffffu, factors[j].y, source);
-                if (start + j * token_lanes + t < count) {
-                    denominator = denominator * a + b;
-                    x = fmaf(b, value.x, x * a);
-                    y = fmaf(b, value.y, y * a);
-                }
+        for (int j = 0; j < loads; ++j) {
+            const int left = count - (start + j * token_lanes);
+            if (Gathered && __all_sync(0xffffffffu, factors[j].x == 1.f)) {
+                q4_accumulate_eight<true>(packed[j], factors[j], left, lane, denominator, x, y);
+            } else {
+                q4_accumulate_eight<false>(packed[j], factors[j], left, lane, denominator, x, y);
             }
         }
     }
@@ -161,6 +207,19 @@ __global__ void m3tis_qwen4_sparse_weighted_one(
         reinterpret_cast<half2*>(out)[head * 128 + pair] =
             gate_attention(x * inv, y * inv, g, length / 4 > 512);
     }
+}
+}
+
+__global__ void m3tis_qwen4_sparse_weighted_one(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity, const int* position) {
+    q4_weighted_one<false>(weights, v, gate, out, blocks, pos, capacity, position);
+}
+
+__global__ void m3tis_qwen4_sparse_weighted_gathered(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity, const int* position) {
+    q4_weighted_one<true>(weights, v, gate, out, blocks, pos, capacity, position);
 }
 
 // Load several selected K/V pairs before consuming them. A warp still reduces

@@ -23,6 +23,8 @@ pub struct Qwen35Ops {
     sparse_coefficients: CudaFunction,
     sparse_weighted: CudaFunction,
     sparse_weighted_one: CudaFunction,
+    sparse_gather_values: CudaFunction,
+    sparse_weighted_gathered: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -73,6 +75,8 @@ impl Qwen35Ops {
             sparse_coefficients: module.function("m3tis_qwen4_sparse_coefficients")?,
             sparse_weighted: module.function("m3tis_qwen4_sparse_weighted")?,
             sparse_weighted_one: module.function("m3tis_qwen4_sparse_weighted_one")?,
+            sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
+            sparse_weighted_gathered: module.function("m3tis_qwen4_sparse_weighted_gathered")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -728,10 +732,23 @@ impl Qwen35Ops {
 
     #[allow(clippy::too_many_arguments)]
     pub fn sparse_gqa_parallel_ctrl(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr,
+        k: CuDevicePtr, v: CuDevicePtr, out: CuDevicePtr, blocks: CuDevicePtr,
+        scores: CuDevicePtr, rows: usize, pos: usize, cap: usize,
+        control: CuDevicePtr,
+    ) -> Result<()> {
+        self.sparse_gqa_with_value_scratch(stream, q, gate, k, v, out, blocks, scores, rows, pos,
+                                           cap, control, 0)
+    }
+
+    /// Optional feature-major scratch for a singleton's two KV heads. Each of
+    /// their 128 half2 features has space for 2,080 selected token positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_with_value_scratch(
         &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
         mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
         mut scores: CuDevicePtr, rows: usize, pos: usize, cap: usize,
-        mut control: CuDevicePtr,
+        mut control: CuDevicePtr, mut gathered: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 { return Ok(()); }
         let (mut p, mut c) = (pos as i32, cap as i32);
@@ -741,14 +758,21 @@ impl Qwen35Ops {
             (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast(),
         ];
         let mut prefix = [(&raw mut scores).cast(), (&raw mut coefficients).cast(), (&raw mut p).cast(), (&raw mut control).cast()];
+        let transposed = rows == 1 && gathered != 0;
+        let mut gather = [(&raw mut v).cast(), (&raw mut blocks).cast(), (&raw mut gathered).cast(),
+                          (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast()];
+        let mut values = if transposed { gathered } else { v };
         let mut weighted = [
-            (&raw mut coefficients).cast(), (&raw mut v).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut coefficients).cast(), (&raw mut values).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
             (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast(),
         ];
         unsafe {
             self.sparse_dots.launch((257, 24, rows as u32), (32, 8, 1), 0, stream, &mut dots)?;
             self.sparse_coefficients.launch((rows as u32, 24, 1), (256, 1, 1), 0, stream, &mut prefix)?;
-            if rows == 1 {
+            if transposed {
+                self.sparse_gather_values.launch((4, 65, 2), (32, 8, 1), 0, stream, &mut gather)?;
+                self.sparse_weighted_gathered.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
+            } else if rows == 1 {
                 self.sparse_weighted_one.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
             } else {
                 self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)

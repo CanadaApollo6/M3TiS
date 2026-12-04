@@ -34,7 +34,7 @@ impl Scratch {
             }
         }
         if max_ctx > super::DENSE_LIMIT {
-            for bytes in [24 * 2052 * 12, (max_ctx / 4).next_power_of_two() * 4] {
+            for bytes in [super::SELECTED_VALUE_BYTES, 24 * 2052 * 12, (max_ctx / 4).next_power_of_two() * 4] {
                 idle.buffers.push_back(ctx.alloc_device(bytes)?);
                 idle.bytes += bytes;
             }

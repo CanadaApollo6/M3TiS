@@ -31,6 +31,7 @@ use ngram::NgramStore;
 mod parity;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const SELECTED_VALUE_BYTES: usize = 2 * 128 * 2080 * 4;
 const PREFIX: &str = "model.language_model.";
 const PLE: &str = "model.language_model.layers.1.ple";
 const D: usize = 2560;
@@ -819,9 +820,11 @@ impl Device {
                 if let Some(blocks) = selection {
                     if r <= 8 {
                         let scores = self.temp(r * 24 * 2052 * 12)?;
-                        self.q.sparse_gqa_parallel_ctrl(
+                        let values = (r == 1).then(|| self.temp(SELECTED_VALUE_BYTES)).transpose()?;
+                        self.q.sparse_gqa_with_value_scratch(
                             &self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
                             out.ptr(), blocks, scores.ptr(), r, pos, kv.hot_cap, self.decode_position,
+                            values.as_ref().map_or(0, |v| v.ptr()),
                         )?;
                     } else {
                         self.q.sparse_gqa(
