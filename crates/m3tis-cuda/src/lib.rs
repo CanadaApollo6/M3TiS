@@ -107,6 +107,7 @@ struct DriverApi {
         unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult,
     cuStreamCreate: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
     cuStreamDestroy_v2: unsafe extern "C" fn(CuStream) -> CuResult,
+    cuStreamQuery: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamSynchronize: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamWaitEvent: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
     cuStreamBeginCapture_v2: unsafe extern "C" fn(CuStream, c_uint) -> CuResult,
@@ -185,6 +186,7 @@ impl DriverApi {
                 cuMemcpyDtoDAsync_v2: load_sym(lib, "cuMemcpyDtoDAsync_v2")?,
                 cuStreamCreate: load_sym(lib, "cuStreamCreate")?,
                 cuStreamDestroy_v2: load_sym(lib, "cuStreamDestroy_v2")?,
+                cuStreamQuery: load_sym(lib, "cuStreamQuery")?,
                 cuStreamSynchronize: load_sym(lib, "cuStreamSynchronize")?,
                 cuStreamWaitEvent: load_sym(lib, "cuStreamWaitEvent")?,
                 cuStreamBeginCapture_v2: load_sym(lib, "cuStreamBeginCapture_v2")?,
@@ -391,6 +393,13 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn is_complete(&self) -> Result<bool> {
+        let result = unsafe { (self.ctx.api.cuStreamQuery)(self.raw) };
+        if result == 600 { return Ok(false); } // CUDA_ERROR_NOT_READY
+        self.ctx.api.check(result, "cuStreamQuery")?;
+        Ok(true)
+    }
+
     pub fn wait(&self, ev: &Event) -> Result<()> {
         unsafe {
             self.ctx

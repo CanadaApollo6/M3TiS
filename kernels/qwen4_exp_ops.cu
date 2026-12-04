@@ -590,3 +590,26 @@ extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const
         mixed[r * dim + d] = __half2float(__float2half_rn(mixed_value * .25f));
     }
 }
+
+// The mapped row is cache-line aligned and private to this layer for one replay.
+// Host and device use aligned system-scope release/acquire stores and loads.
+extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, unsigned* row,
+                                             unsigned* missing) {
+    unsigned miss = 0;
+    for (int slot = 0; slot < 10; ++slot) {
+        unsigned e = picks[slot];
+        row[slot] = e;
+        miss |= e >= 512 || map[e] < 0;
+    }
+    *missing = miss;
+    unsigned state = miss ? 2 : 1;
+    asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + 10), "r"(state) : "memory");
+}
+extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* missing) {
+    if (!*missing) return;
+    unsigned ready;
+    do {
+        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(ready) : "l"(row + 11) : "memory");
+        if (!ready) __nanosleep(128);
+    } while (!ready);
+}

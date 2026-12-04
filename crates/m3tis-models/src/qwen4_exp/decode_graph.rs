@@ -1,3 +1,5 @@
+mod cache_graph;
+use cache_graph::CacheGraph;
 use super::*;
 use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
 
@@ -55,13 +57,24 @@ impl Buffers {
 // One bank per engine state. Graph kernels refer to its recurrent states, weights,
 // fixed temporaries and mutable slot tables. Reset clears state in place.
 pub(super) struct DecodeGraphs {
-    ple: CudaGraphExec,
+    schedule: Schedule,
     host_embedding: PinnedHostBuf,
     host_packed: PinnedHostBuf,
     input_done: Event,
+    position: DeviceBuf,
+    buffers: Buffers,
+    _scratch: Scratch,
+}
+
+enum Schedule {
+    Whole(CacheGraph),
+    Layers(LayerGraphs),
+}
+
+struct LayerGraphs {
+    ple: CudaGraphExec,
     prefix: Vec<CudaGraphExec>,
     sparse_prefix: Vec<Option<CudaGraphExec>>,
-    position: DeviceBuf,
     shared: Vec<CudaGraphExec>,
     tail: Vec<CudaGraphExec>,
     hit_wave: CudaGraphExec,
@@ -69,8 +82,6 @@ pub(super) struct DecodeGraphs {
     host_slots: PinnedHostBuf,
     host_ids: PinnedHostBuf,
     route_ready: Event,
-    buffers: Buffers,
-    _scratch: Scratch,
 }
 
 fn record(s: &Stream, operations: impl FnOnce() -> Result<()>) -> Result<CudaGraphExec> {
@@ -98,9 +109,6 @@ impl DecodeGraphs {
             slots: d.ctx.alloc_device(10 * 4)?,
             routed: d.ctx.alloc_device(D * 4)?,
         };
-        let host_slots = d.ctx.alloc_pinned(20 * 4)?;
-        let host_ids = d.ctx.alloc_pinned(10 * 4)?;
-        let route_ready = d.ctx.event()?;
         let host_embedding = d.ctx.alloc_pinned(D * 4)?;
         let host_packed = d.ctx.alloc_pinned(ngram::TOKEN_BYTES)?;
         let input_done = d.ctx.event()?;
@@ -109,31 +117,14 @@ impl DecodeGraphs {
         d.s.memset_d32_async(position.ptr(), 0, 6)?;
         let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx, state.max_ctx)?);
         d.decode_position = position.ptr();
-        let mut sparse_prefix = Vec::with_capacity(model.layers.len());
-        let mut prefix = Vec::with_capacity(model.layers.len());
-        let mut shared = Vec::with_capacity(model.layers.len());
-        let mut tail = Vec::with_capacity(model.layers.len());
-        let result = (|| -> Result<(CudaGraphExec, CudaGraphExec)> {
-            for (i, l) in model.layers.iter().enumerate() {
-                prefix.push(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], 0))?);
-                sparse_prefix.push(if matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
-                    // The score grid covers the allocation. Its kernels bound reads by the
-                    // position supplied at replay, including incomplete four-token blocks.
-                    Some(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], state.max_ctx - 1))?)
-                } else {
-                    None
-                });
-                shared.push(record(&d.s, || buffers.shared(d, l))?);
-                tail.push(record(&d.s, || buffers.tail(d, &model.moe, i))?);
-            }
-            Ok((record(&d.s, || buffers.wave(d, &model.moe, false))?,
-                record(&d.s, || buffers.wave(d, &model.moe, true))?))
-        })();
-        let ple = record(&d.s, || d.ple_from_device(&buffers.x, &model.ple, buffers.packed.ptr(), state.ple_conv.ptr(), 1));
+        let result = if std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
+            LayerGraphs::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Layers)
+        } else {
+            CacheGraph::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Whole)
+        };
         d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
-        let (hit_wave, miss_wave) = result?;
-        Ok(Self { ple: ple?, host_embedding, host_packed, input_done, prefix, sparse_prefix, position, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
+        Ok(Self { schedule: result?, position, buffers, host_embedding, host_packed, input_done, _scratch: scratch })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
@@ -151,28 +142,40 @@ impl DecodeGraphs {
         unsafe { d.s.htod_async(b.embedding.ptr(), self.host_embedding.as_ptr(), b.embedding.len())?; }
         self.input_done.record(&d.s)?;
         d.op.expand(&d.s, b.embedding.ptr(), b.x.ptr(), D, HD)?;
+        if let Schedule::Whole(graph) = &mut self.schedule {
+            if let Some(pending) = pending.take() {
+                let packed = pending.finish(&mut state.history)?;
+                self.host_packed.as_mut_slice().copy_from_slice(&packed);
+                unsafe { d.s.htod_async(b.packed.ptr(), self.host_packed.as_ptr(), b.packed.len())?; }
+                self.input_done.record(&d.s)?;
+            }
+            graph.run(model, state.position)?;
+            state.position += 1;
+            return model.last_device_logits(&b.x, 1);
+        }
+        let Schedule::Layers(layers) = &mut self.schedule else { unreachable!() };
         for i in 0..model.layers.len() {
             if i == 1 {
                 let packed = pending.take().expect("layer one n-grams").finish(&mut state.history)?;
                 self.host_packed.as_mut_slice().copy_from_slice(&packed);
                 unsafe { d.s.htod_async(b.packed.ptr(), self.host_packed.as_ptr(), b.packed.len())?; }
                 self.input_done.record(&d.s)?;
-                self.ple.launch(&d.s)?;
+                layers.ple.launch(&d.s)?;
             }
             let d = &model.dev;
             let prefix = if state.position >= DENSE_LIMIT {
-                self.sparse_prefix[i].as_ref().unwrap_or(&self.prefix[i])
+                layers.sparse_prefix[i].as_ref().unwrap_or(&layers.prefix[i])
             } else {
-                &self.prefix[i]
+                &layers.prefix[i]
             };
             prefix.launch(&d.s)?;
             // Only the router download gates host demand. The shared expert uses no
             // routed weight slots and can run while the pool reads or promotes misses.
-            unsafe { d.s.dtoh_async(self.host_ids.as_mut_ptr(), b.picks.ptr(), b.picks.len())?; }
-            self.route_ready.record(&d.s)?;
-            self.shared[i].launch(&d.s)?;
-            self.route_ready.synchronize()?;
-            let ids = self.host_ids.as_i32_mut();
+            unsafe { d.s.dtoh_async(layers.host_ids.as_mut_ptr(), b.picks.ptr(), b.picks.len())?; }
+            layers.route_ready.record(&d.s)?;
+            layers.shared[i].launch(&d.s)?;
+            layers.route_ready.synchronize()?;
+            let ids = layers.host_ids.as_i32_mut();
             let runtime = &mut model.moe;
             let mut keys = [0; 10];
             for (key, &id) in keys.iter_mut().zip(ids.iter()) { *key = i * 512 + id as usize; }
@@ -181,12 +184,12 @@ impl DecodeGraphs {
                 let (hits, misses) = runtime.pool.prepare_split_demand(&d.s, &keys, &[], false, true,
                     &mut runtime.scales, &mut Vec::new())?;
                 debug_assert_eq!((hits, misses), (10 - nonresident, nonresident));
-                let (first, second) = self.host_slots.as_i32_mut().split_at_mut(10);
+                let (first, second) = layers.host_slots.as_i32_mut().split_at_mut(10);
                 for (slot, &k) in first.iter_mut().zip(&keys) {
                     *slot = runtime.pool.vram_cache.peek(k).map_or(-1, |s| s as i32);
                 }
                 unsafe { d.s.htod_async(b.slots.ptr(), first.as_ptr().cast(), 40)?; }
-                self.hit_wave.launch(&d.s)?;
+                layers.hit_wave.launch(&d.s)?;
                 runtime.pool.finish_split_demand(&d.s, &mut runtime.scales)?;
                 for ((slot, &previous), &key) in second.iter_mut().zip(first.iter()).zip(&keys) {
                     *slot = if previous < 0 {
@@ -194,14 +197,45 @@ impl DecodeGraphs {
                     } else { -1 };
                 }
                 unsafe { d.s.htod_async(b.slots.ptr(), second.as_ptr().cast(), 40)?; }
-                self.miss_wave.launch(&d.s)?;
+                layers.miss_wave.launch(&d.s)?;
             } else {
                 d.demand(runtime, i, ids)?;
-                self.tail[i].launch(&d.s)?;
+                layers.tail[i].launch(&d.s)?;
             }
             model.moe.pool.mark_compute_done(&d.s)?;
         }
         state.position += 1;
         model.last_device_logits(&b.x, 1)
+    }
+}
+
+
+impl LayerGraphs {
+    fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,
+               ple: &Ple, buffers: &Buffers) -> Result<Self> {
+        let host_slots = d.ctx.alloc_pinned(20 * 4)?;
+        let host_ids = d.ctx.alloc_pinned(10 * 4)?;
+        let route_ready = d.ctx.event()?;
+        let mut prefix = Vec::with_capacity(layers.len());
+        let mut sparse_prefix = Vec::with_capacity(layers.len());
+        let mut shared = Vec::with_capacity(layers.len());
+        let mut tail = Vec::with_capacity(layers.len());
+            for (i, l) in layers.iter().enumerate() {
+                prefix.push(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], 0))?);
+                sparse_prefix.push(if matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
+                    // The score grid covers the allocation. Its kernels bound reads by the
+                    // position supplied at replay, including incomplete four-token blocks.
+                    Some(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], state.max_ctx - 1))?)
+                } else {
+                    None
+                });
+                shared.push(record(&d.s, || buffers.shared(d, l))?);
+                tail.push(record(&d.s, || buffers.tail(d, moe, i))?);
+            }
+        let ple = record(&d.s, || d.ple_from_device(&buffers.x, ple, buffers.packed.ptr(), state.ple_conv.ptr(), 1));
+        let hit_wave = record(&d.s, || buffers.wave(d, moe, false))?;
+        let miss_wave = record(&d.s, || buffers.wave(d, moe, true))?;
+        Ok(Self { ple: ple?, prefix, sparse_prefix, shared, tail, hit_wave, miss_wave, host_slots,
+                  host_ids, route_ready })
     }
 }

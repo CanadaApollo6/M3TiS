@@ -15,6 +15,8 @@ pub enum Projection {
 pub struct Qwen4ExpOps {
     _module: CudaModule,
     expand: CudaFunction,
+    publish_routes: CudaFunction,
+    wait_routes: CudaFunction,
     compact_counts: CudaFunction,
     compact_members: CudaFunction,
     norm: CudaFunction,
@@ -48,6 +50,8 @@ impl Qwen4ExpOps {
         )))?;
         Ok(Self {
             expand: m.function("q4_expand")?,
+            publish_routes: m.function("q4_publish_routes")?,
+            wait_routes: m.function("q4_wait_routes")?,
             compact_counts: m.function("q4_compact_counts")?,
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
@@ -90,6 +94,16 @@ impl Qwen4ExpOps {
             self.compact_counts.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut histogram)?;
             self.compact_members.launch((512, 1, 1), (256, 1, 1), 0, stream, &mut fill)
         }
+    }
+
+    pub fn publish_routes(&self, stream: &Stream, mut ids: CuDevicePtr, mut map: CuDevicePtr,
+                          mut row: CuDevicePtr, mut miss: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut ids).cast(), (&raw mut map).cast(), (&raw mut row).cast(), (&raw mut miss).cast()];
+        unsafe { self.publish_routes.launch((1,1,1), (1,1,1), 0, stream, &mut args) }
+    }
+    pub fn wait_routes(&self, stream: &Stream, mut row: CuDevicePtr, mut miss: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut row).cast(), (&raw mut miss).cast()];
+        unsafe { self.wait_routes.launch((1,1,1), (1,1,1), 0, stream, &mut args) }
     }
 
     /// Split fp16 [rows, 5, 128], append the raw keys, then pool newly complete blocks.
