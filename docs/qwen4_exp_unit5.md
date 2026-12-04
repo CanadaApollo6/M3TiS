@@ -204,6 +204,8 @@ Dense split-K projections read about 2.06 GB of trellises in this step. The LM h
 
 Reproduce the breakdown on a trace ending after eight decode forwards from p0 with `python tools/qwen4_exp_trace.py target/unit5/measured/profile-tier-p0.sqlite --decode-budget 6152`. The analyzer checks the kernel counts before assigning weights to the paired projection schedule.
 
+The final p0 forward in the full-duplex development trace had 5,226,625,536 useful device bytes. It uploaded 63,744,000 bytes of trellises and scale-size copies. Of that DMA time, 89.8% fell outside useful kernels. The resulting ceiling for this individual step was 123.4 tok/s. It consists of 5.584 ms at 936 GB/s and 2.522 ms of exposed H2D at 22.7 GB/s. Individual steps miss on different experts. The repeated headline uses traffic divided by all executed decode steps.
+
 ## Expert writeback traffic
 
 In a development build with a 14.1 GiB VRAM pool and 22 GiB host pool, a complete p0 prefill uploaded 23,897,395,200 bytes of trellises. Preserving the evicted experts in RAM returned the same number of bytes. On the next eight decode forwards the engine selected the same 184 nonresident experts. One required NVMe, compared with 78 before writeback. With automatic pools the first p0 request fetched all of its decode misses from host RAM.

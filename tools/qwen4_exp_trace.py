@@ -99,9 +99,10 @@ def report(db, start, end, tiles):
                           "WHERE a.start >= ? AND a.end <= ? GROUP BY s.value ORDER BY ms DESC LIMIT 12", bounds)
         for name, calls, ms in rows:
             print(f"{ms:10.3f} ms  {calls:6d}  {name}")
+    return all_bytes, union_ns(with_scale), exposed_with_scale
 
 
-def decode_budget(db, bounds, context):
+def decode_budget(db, bounds, context, expert_dma):
     """Compare the final singleton kernel times with this checkpoint's useful payload."""
     rows = db.execute(
         f"SELECT s.value,COUNT(*),SUM(k.end-k.start)*1e-6 FROM {KERNEL} k "
@@ -128,7 +129,7 @@ def decode_budget(db, bounds, context):
     parts = [
         ("Dense split-K trellises", "m3tis_exl3_dense_m1_k12", dense * 3 // 4),
         ("LM head trellis", "m3tis_exl3_dense_m8_k12", d * 248320 * 3 // 4),
-        ("Shared gate/up and K/V trellises", "m3tis_exl3_pair_mul1", pair * 3 // 4),
+        ("Paired dense trellises", "m3tis_exl3_pair_mul1", pair * 3 // 4),
         ("Routed trellises", "m3tis_exl3_grouped_mul1", 761856000),
         ("HC down and inject weights", "q4_hc_vec", low_rank + 96 * 4 * wide * 2),
         ("HC up weights", "q4_up_mix", low_rank),
@@ -141,8 +142,25 @@ def decode_budget(db, bounds, context):
         parts += [("Router, PLE, GDN A/B and shared gate weights", "q4_linear", router_ple + small)]
     if counts("m3tis_qwen4_sparse_dots")[0]:
         parts += [("Selected unique keys", "m3tis_qwen4_sparse_dots", kv_plane),
-                  ("Selected unique values", "m3tis_qwen4_sparse_weighted", kv_plane),
+                  ("Selected unique values", ("m3tis_qwen4_sparse_weighted", "m3tis_qwen4_gather_values"), kv_plane),
                   ("Pooled index keys", "q4_index_scores", context // 4 * 12 * 128 * 2)]
+    # The dense count includes all resident checkpoint tensors. Count a routed
+    # expert's three trellises and six scale vectors once, and read + write its
+    # recurrent state. Each selected KV vector is shared by twelve query heads.
+    dense_bytes = 4_174_004_736
+    routed = 761_856_000 + 480 * 19_200
+    recurrent = 36 * 48 * 128 * 128 * 8
+    index = context // 4 * 12 * 128 * 2 if context > 2051 else 0
+    useful = dense_bytes + routed + recurrent + 2 * kv_plane + index
+    copied, active_ns, exposed_ns = expert_dma
+    exposure = exposed_ns / active_ns if active_ns else 0.
+    device_secs = useful / 936e9
+    pci_secs = copied / 22.7e9 * exposure
+    print(f"\nSingle-step bandwidth model at context {context}: {useful:,} device bytes, "
+          f"{copied:,} H2D bytes including scale-size copies, {exposure:.1%} of DMA exposed.")
+    print(f"Device floor {1e3 * device_secs:.3f} ms at 936 GB/s; exposed H2D "
+          f"{1e3 * pci_secs:.3f} ms at 22.7 GB/s; combined ceiling "
+          f"{1 / (device_secs + pci_secs):.1f} tok/s.")
     print("\nFinal one-token forward. Unique weight and state bytes per operator.")
     print("| Operator | Useful MB | Kernel ms | Useful GB/s | Fraction of 936 GB/s |")
     print("| --- | ---: | ---: | ---: | ---: |")
@@ -179,7 +197,7 @@ def main():
             tiles = [t for t in starts if previous < t < copy_start]
             if tiles:
                 last = (tiles[0], copy_end)
-                report(db, *last, len(tiles))
+                expert_dma = report(db, *last, len(tiles))
                 ranges += 1
             previous = copy_end
         if not ranges:
@@ -188,7 +206,7 @@ def main():
             if args.decode_budget <= 0:
                 parser.error("context must be positive")
             try:
-                decode_budget(db, last, args.decode_budget)
+                decode_budget(db, last, args.decode_budget, expert_dma)
             except ValueError as error:
                 parser.error(str(error))
 
