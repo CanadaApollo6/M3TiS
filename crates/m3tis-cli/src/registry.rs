@@ -178,10 +178,8 @@ pub const CATALOG: &[CatalogEntry] = &[
             "Qwen3.8-Flash-Next-exl3-2.68bpw",
             "Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8",
         ],
-        adopted_dirs: &[
-            "Qwen3.8-Flash-Next-exl3-2.68bpw",
-            "Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8",
-        ],
+        // Only the real directory: adopting the `@2.68bpw_h6_ng8` symlink too makes `rm` refuse the link.
+        adopted_dirs: &["Qwen3.8-Flash-Next-exl3-2.68bpw"],
         display_name: "Qwen3.8-Flash-Next (125B-A6B EXL3)",
         hf_repo: "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2",
         hf_revision: None,
@@ -355,7 +353,7 @@ pub fn default_weight_cache_dir() -> PathBuf {
 }
 
 /// Reserve short directory names (bare repo tail, `<repo>@<revision>`, and catalog id) for
-/// catalog-registered `(owner/repo, revision)` entries so forks (`fork/Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8`)
+/// catalog-registered `(owner/repo, revision)` entries so forks (`fork/Qwen3.8-Flash-Next-M3TiS-v2`)
 /// use `owner--repo[@rev]` in both lookup and download and cannot alias an official checkpoint.
 fn repo_uses_flat_dir(hf_repo: &str, revision: Option<&str>) -> bool {
     let tail = repo_tail_name(hf_repo);
@@ -511,8 +509,8 @@ pub struct PullResult {
 }
 
 /// Resolve `(hf_repo, effective_revision, exact_catalog_entry)` for a model target + optional `--revision` override.
-/// Shared by `pull`, `run`, and `serve` so a bare known repo (`turboderp/Qwen3.8-Flash-Next-exl3`) preserves its
-/// catalog revision pin (`2.68bpw_h6_ng8`) unless overridden via `@rev` or `--revision`.
+/// Shared by `pull`, `run`, and `serve` so a bare known repo preserves its catalog revision pin (if any) unless
+/// overridden via `@rev` or `--revision`.
 pub fn resolve_pull_spec<'a>(
     target: &'a str,
     revision_override: Option<&'a str>,
@@ -1103,6 +1101,8 @@ mod tests {
             ("Qwen3.8-27B-exl3@4.00bpw", "qwen3.8-27b"),
             ("Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB", "ornith-1.5-35b"),
             ("Ornith-1.5-122B-EXL3-3bpw-mixed", "ornith-1.5-122b"),
+            ("Qwen3.8-Flash-Next-exl3-2.68bpw", "qwen3.8-flash-next"),
+            ("Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8", "qwen3.8-flash-next"),
         ] {
             let checkpoint = tempfile::tempdir().unwrap();
             let path = checkpoint.path().join(dir);
