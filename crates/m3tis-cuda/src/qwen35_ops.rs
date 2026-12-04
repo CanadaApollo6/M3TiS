@@ -2285,7 +2285,11 @@ mod tests {
         for i in 0..vocab {
             host_logits[7 * vocab + i] = f32::NEG_INFINITY;
         }
+        // A row with no value above negative infinity also keeps the CPU default winner.
+        host_logits[6 * vocab..7 * vocab].fill(f32::NEG_INFINITY);
+        host_logits[6 * vocab] = f32::NAN;
         let mut exp_final = expected;
+        exp_final[6] = 0;
         exp_final[7] = 0;
 
         let d_logits = ctx.alloc_device(rows * vocab * 4).unwrap();

@@ -115,7 +115,7 @@ impl DecodeGraphs {
         Ok(Self { prefix, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
     }
 
-    pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Vec<f32>> {
+    pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
         if state.position >= state.max_ctx {
             return Err("Flash-Next decode exceeds allocated context".into());
         }
@@ -170,6 +170,6 @@ impl DecodeGraphs {
             model.moe.pool.mark_compute_done(&d.s)?;
         }
         state.position += 1;
-        model.last_logits(&b.x, 1)
+        model.last_device_logits(&b.x, 1)
     }
 }

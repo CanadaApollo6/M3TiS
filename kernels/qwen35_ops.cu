@@ -1985,7 +1985,8 @@ __global__ void __launch_bounds__(32) m3tis_qwen35_argmax_reduce_f32(
         }
     }
     if (lane == 0) {
-        out_argmax[r] = (bi < vocab) ? bi : 0;
+        // The CPU scan starts with winner zero and only accepts a strictly larger score.
+        out_argmax[r] = (bi < vocab && bv > -__int_as_float(0x7f800000)) ? bi : 0;
     }
 }
 

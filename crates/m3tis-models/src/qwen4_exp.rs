@@ -1117,21 +1117,32 @@ impl Qwen4ExpModel {
         self.dev.s.dtod_async(tail.ptr(), last.at(last.len() - tail_bytes), tail_bytes)?;
         Ok(tail)
     }
-    fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
-        let d = &self.dev;
-        let (y, _) = d.mix(x, &self.final_site, r)?;
-        self.logits_row(&y, r - 1)
+    fn last_device_logits(&self, x: &DeviceBuf, r: usize) -> Result<Temporary> {
+        let (mixed, _) = self.dev.mix(x, &self.final_site, r)?;
+        self.device_logits_row(&mixed, r - 1)
     }
+
+    #[cfg(test)]
+    fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
+        let scores = self.last_device_logits(x, r)?;
+        self.dev.read(&scores)
+    }
+
+    #[cfg(test)]
     fn logits_row(&self, mixed: &DeviceBuf, row: usize) -> Result<Vec<f32>> {
+        let scores = self.device_logits_row(mixed, row)?;
+        self.dev.read(&scores)
+    }
+
+    fn device_logits_row(&self, mixed: &DeviceBuf, row: usize) -> Result<Temporary> {
         let d = &self.dev;
-        let logits = d.exl(
+        d.exl(
             mixed.at(row * D * 4),
             InputDType::F32,
             &self.head,
             1,
             InputDType::F32,
-        )?;
-        d.read(&logits)
+        )
     }
 }
 
@@ -1154,6 +1165,11 @@ impl PrefillTile {
             weights: d.ctx.alloc_device(rows * 10 * 4)?,
         })
     }
+}
+
+enum SamplerInput {
+    Greedy(i32),
+    Scores(Vec<f32>),
 }
 
 pub struct Qwen4ExpEngine {
@@ -1242,12 +1258,31 @@ impl Qwen4ExpEngine {
             chunk,
         })
     }
-    fn decode_logits(&mut self, token: i32) -> Result<Vec<f32>> {
+    fn decode_device_logits(&mut self, token: i32) -> Result<Temporary> {
         if let Some(graphs) = &mut self.graphs {
             graphs.step(&mut self.model, &mut self.state, token)
         } else {
             let x = self.model.forward(&mut self.state, &[token])?;
-            self.model.last_logits(&x, 1)
+            self.model.last_device_logits(&x, 1)
+        }
+    }
+    #[cfg(test)]
+    fn decode_logits(&mut self, token: i32) -> Result<Vec<f32>> {
+        let scores = self.decode_device_logits(token)?;
+        self.model.dev.read(&scores)
+    }
+
+    fn sampler_input(&self, logits: &DeviceBuf, greedy: bool) -> Result<SamplerInput> {
+        let d = &self.model.dev;
+        if greedy {
+            let values = d.temp(32 * 4)?;
+            let indices = d.temp(32 * 4)?;
+            let winner = d.temp(4)?;
+            d.q.argmax_f32(&d.s, logits.ptr(), values.ptr(), indices.ptr(), winner.ptr(), 1, VOCAB)?;
+            let id = d.read::<i32>(&winner)?[0];
+            Ok(SamplerInput::Greedy(if (0..VOCAB as i32).contains(&id) { id } else { 0 }))
+        } else {
+            Ok(SamplerInput::Scores(d.read(logits)?))
         }
     }
     fn reset(&mut self) -> Result<()> {
@@ -1331,14 +1366,17 @@ impl InferenceEngine for Qwen4ExpEngine {
         }
         let start = Instant::now();
         self.reset()?;
-        let mut logits = Vec::new();
+        let greedy = req.temperature <= 1e-5;
+        let mut first = None;
         for tokens in prompt.chunks(self.chunk) {
             let x = self.model.prefill_batch(&mut self.state, tokens)?;
             if self.state.position == prompt.len() {
                 let last_rows = (tokens.len() - 1) % CHUNK + 1;
-                logits = self.model.last_logits(&x, last_rows)?;
+                let scores = self.model.last_device_logits(&x, last_rows)?;
+                first = Some(self.sampler_input(&scores, greedy)?);
             }
         }
+        let mut input = first.expect("nonempty Flash-Next prompt");
         result.prefill_secs = start.elapsed().as_secs_f64();
         let after_prefill = self.pool_stats();
         let start = Instant::now();
@@ -1348,8 +1386,10 @@ impl InferenceEngine for Qwen4ExpEngine {
             req.seed
         };
         loop {
-            let token =
-                crate::qwen35_moe::sample_next_token(&logits, req.temperature, req.top_p, &mut rng);
+            let token = match &input {
+                SamplerInput::Greedy(id) => *id,
+                SamplerInput::Scores(logits) => crate::qwen35_moe::sample_next_token(logits, req.temperature, req.top_p, &mut rng),
+            };
             if token == self.model.cfg.eos || token == 248046 {
                 result.finish_reason = "stop";
                 break;
@@ -1362,7 +1402,8 @@ impl InferenceEngine for Qwen4ExpEngine {
             if result.generated_tokens.len() == limit {
                 break;
             }
-            logits = self.decode_logits(token)?;
+            let scores = self.decode_device_logits(token)?;
+            input = self.sampler_input(&scores, greedy)?;
             result.decode_steps += 1;
         }
         result.decode_secs = start.elapsed().as_secs_f64();

@@ -77,7 +77,16 @@ def main():
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
         starts = [r[0] for r in db.execute(f"SELECT k.start FROM {KERNEL} k "
                   "JOIN StringIds s ON k.shortName=s.id WHERE s.value='q4_expand' ORDER BY k.start")]
-        ends = db.execute(f"SELECT start,end FROM {COPY} WHERE copyKind=2 AND bytes=248320*4 ORDER BY start")
+        # A greedy forward copies one ID after the device reduction. Other sampling
+        # modes and correctness probes copy the full FP32 vocabulary.
+        ends = list(db.execute(f"SELECT start,end FROM {COPY} WHERE copyKind=2 AND bytes=248320*4"))
+        for (reduced,) in db.execute(f"SELECT k.end FROM {KERNEL} k JOIN StringIds s ON k.shortName=s.id "
+                                     "WHERE s.value='m3tis_qwen35_argmax_reduce_f32'"):
+            winner = db.execute(f"SELECT start,end FROM {COPY} WHERE copyKind=2 AND bytes=4 "
+                                "AND start>=? ORDER BY start LIMIT 1", (reduced,)).fetchone()
+            if winner:
+                ends.append(winner)
+        ends.sort()
         previous = -1
         ranges = 0
         for copy_start, copy_end in ends:
@@ -87,7 +96,7 @@ def main():
                 ranges += 1
             previous = copy_end
         if not ranges:
-            parser.error("no interval from q4_expand to a full-vocabulary FP32 download")
+            parser.error("no interval from q4_expand to downloaded scores or a greedy winner")
 
 
 if __name__ == "__main__":
