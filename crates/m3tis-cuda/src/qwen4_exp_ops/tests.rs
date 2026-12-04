@@ -31,6 +31,30 @@ fn sig(x: f32) -> f32 {
 }
 
 #[test]
+fn eight_row_projection_matches_singletons_bitwise() {
+    let Ok(c) = CudaContext::new(0) else { return };
+    let s = c.stream().unwrap();
+    let op = Qwen4ExpOps::load(&c).unwrap();
+    let (inputs, outputs, rows) = (320, 259, 16);
+    let xs: Vec<_> = (0..rows * inputs).map(|i| ((i * 47 % 173) as f32 - 86.) / 59.).collect();
+    let ws: Vec<u16> = (0..inputs * outputs)
+        .map(|i| (0x3400 + (i * 29 % 1024) as u16) | ((i % 2) as u16) << 15)
+        .collect();
+    let x = upload(&c, &s, &xs);
+    let w = upload(&c, &s, &ws);
+    let batch = c.alloc_device(rows * outputs * 4).unwrap();
+    let one = c.alloc_device(batch.len()).unwrap();
+    for mode in [Projection::Plain, Projection::HcDown, Projection::HcInject] {
+        op.linear(&s, x.ptr(), w.ptr(), batch.ptr(), inputs, outputs, rows, mode).unwrap();
+        for r in 0..rows {
+            op.linear(&s, x.ptr() + (4 * r * inputs) as u64, w.ptr(),
+                      one.ptr() + (4 * r * outputs) as u64, inputs, outputs, 1, mode).unwrap();
+        }
+        assert_eq!(read::<u32>(&s, &batch), read::<u32>(&s, &one));
+    }
+}
+
+#[test]
 fn grouped_norm_projections_mix_and_apply() {
     let Ok(c) = CudaContext::new(0) else { return };
     let s = c.stream().unwrap();

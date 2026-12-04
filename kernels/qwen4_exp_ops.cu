@@ -12,6 +12,16 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
+__device__ float linear_output(float v, int mode) {
+    if (mode == 1) {
+        v *= .25f;
+        v *= sigmoid(v);
+    }
+    if (mode == 2)
+        v = 2.f * sigmoid(.25f * v);
+    return mode == 3 ? __half2float(__float2half_rn(v)) : v;
+}
+
 // All 256 threads participate. Broadcast the sum to every lane.
 __device__ float block_sum(float x) {
     __shared__ float sums[8];
@@ -60,14 +70,29 @@ __global__ void q4_linear(const void* x, const half* w, float* y, int inputs, in
         v = fmaf(a, __half2float(w[o * inputs + i]), v);
     }
     v = warp_sum(v);
-    if ((threadIdx.x % 32) == 0) {
-        if (mode == 1) {
-            v *= .25f;
-            v *= sigmoid(v);
-        }
-        if (mode == 2)
-            v = 2.f * sigmoid(.25f * v);
-        y[row * outputs + o] = mode == 3 ? __half2float(__float2half_rn(v)) : v;
+    if ((threadIdx.x % 32) == 0)
+        y[row * outputs + o] = linear_output(v, mode);
+}
+
+// Reuse each half weight across eight prefill rows. The lane-local FP32 FMA order
+// and warp reduction match q4_linear for every individual row.
+__global__ void q4_linear_eight(const float* x, const half* w, float* y, int inputs, int outputs, int mode) {
+    int o = blockIdx.x * 8 + threadIdx.x / 32;
+    if (o >= outputs)
+        return;
+    int row = blockIdx.y * 8;
+    float sums[8] = {};
+    for (int i = threadIdx.x % 32; i < inputs; i += 32) {
+        float weight = __half2float(w[o * inputs + i]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r)
+            sums[r] = fmaf(x[(row + r) * inputs + i], weight, sums[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = warp_sum(sums[r]);
+        if ((threadIdx.x % 32) == 0)
+            y[(row + r) * outputs + o] = linear_output(v, mode);
     }
 }
 

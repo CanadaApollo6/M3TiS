@@ -17,6 +17,7 @@ pub struct Qwen4ExpOps {
     expand: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
+    linear_eight: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -38,6 +39,7 @@ impl Qwen4ExpOps {
             expand: m.function("q4_expand")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
+            linear_eight: m.function("q4_linear_eight")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -202,10 +204,15 @@ impl Qwen4ExpOps {
         rows: usize,
         mode: Projection,
     ) -> Result<()> {
-        let grid = (outputs.div_ceil(8) as u32, rows as u32, 1);
-        if grid.0 == 0 || grid.1 == 0 {
+        if outputs == 0 || rows == 0 {
             return Ok(());
         }
+        let (kernel, groups) = if outputs >= 256 && rows.is_multiple_of(8) && !matches!(mode, Projection::Ple) {
+            (&self.linear_eight, rows / 8)
+        } else {
+            (&self.linear, rows)
+        };
+        let grid = (outputs.div_ceil(8) as u32, groups as u32, 1);
         let mut inputs = inputs as i32;
         let mut outputs = outputs as i32;
         let mut mode = mode as i32;
@@ -217,7 +224,7 @@ impl Qwen4ExpOps {
             std::ptr::addr_of_mut!(outputs).cast(),
             std::ptr::addr_of_mut!(mode).cast(),
         ];
-        unsafe { self.linear.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+        unsafe { kernel.launch(grid, (256, 1, 1), 0, stream, &mut args) }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn mix(
