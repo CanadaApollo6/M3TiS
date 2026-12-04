@@ -1213,7 +1213,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
         parts.iter().map(|s| tok.encode(s)).collect()
     };
-    let prefill_batch: usize = parse_flag(args, "--prefill-batch", 2048);
+    let prefill_batch: usize = parse_flag(args, "--prefill-batch", if arch == ModelArch::Qwen4Exp {
+        m3tis_models::qwen4_exp::PREFILL_BATCH
+    } else { 2048 });
     let chunk_rows: usize = parse_flag(
         args,
         "--chunk-rows",
@@ -1938,6 +1940,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ckpt_dir = resolved.ckpt_dir;
     let pack_path = resolved.pack_path;
     let cat = resolved.catalog;
+    let arch = detect_model_arch(&ckpt_dir)?;
 
     let host: String = parse_flag(args, "--host", "127.0.0.1".to_string());
     let port: u16 = parse_flag(args, "--port", 8080);
@@ -1945,7 +1948,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ram_gib: f64 = parse_flag(
         args,
         "--ram-gib",
-        if detect_model_arch(&ckpt_dir)? == ModelArch::Qwen4Exp {
+        if arch == ModelArch::Qwen4Exp {
             m3tis_models::qwen4_exp::default_ram_gib()
         } else {
             cat.map_or(18.0, |c| c.default_ram_gib)
@@ -1960,7 +1963,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let prefill_batch: usize = parse_flag(
         args,
         "--prefill-batch",
-        cat.map_or(2048, |c| c.default_prefill_batch),
+        if arch == ModelArch::Qwen4Exp { m3tis_models::qwen4_exp::PREFILL_BATCH }
+        else { cat.map_or(2048, |c| c.default_prefill_batch) },
     );
     let chunk_rows: usize = parse_flag(
         args,

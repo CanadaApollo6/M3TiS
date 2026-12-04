@@ -34,7 +34,7 @@ const HD: usize = 4 * D;
 // Arithmetic kernels retain the unit-4 tile shape. A prefill batch keeps several tiles'
 // residual streams resident while visiting each layer once.
 const CHUNK: usize = 64;
-pub const PREFILL_BATCH: usize = 4096;
+pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
 pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
@@ -1122,6 +1122,8 @@ impl InferenceEngine for Qwen4ExpEngine {
         req: &GenerateRequest<'_>,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult> {
+        let traffic = std::env::var_os("M3TIS_QWEN4_TRAFFIC").is_some();
+        let initial = self.pool_stats();
         let prompt = req.prompt_tokens;
         if prompt.is_empty()
             || prompt.len() > self.max_ctx()
@@ -1152,6 +1154,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             }
         }
         result.prefill_secs = start.elapsed().as_secs_f64();
+        let after_prefill = self.pool_stats();
         let start = Instant::now();
         let mut rng = if req.seed == 0 {
             0x9E37_79B9_7F4A_7C15
@@ -1178,6 +1181,17 @@ impl InferenceEngine for Qwen4ExpEngine {
             result.decode_steps += 1;
         }
         result.decode_secs = start.elapsed().as_secs_f64();
+        if traffic {
+            for (phase, end, begin) in [
+                ("prefill", after_prefill, initial),
+                ("decode", self.pool_stats(), after_prefill),
+            ] {
+                let delta = crate::engine::pool_stats_delta(end, begin);
+                eprintln!("[qwen4 traffic {phase}] hits={} misses={} ram={} disk={} htod_bytes={} disk_bytes={}",
+                    delta.vram_hits, delta.vram_misses, delta.ram_hits, delta.disk_misses,
+                    delta.htod_bytes, delta.disk_bytes);
+            }
+        }
         Ok(result)
     }
 }
