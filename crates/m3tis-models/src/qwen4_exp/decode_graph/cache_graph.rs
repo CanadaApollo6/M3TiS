@@ -51,13 +51,18 @@ impl CacheGraph {
                 if i == 1 {
                     d.ple_from_device(&b.x, ple, b.packed.ptr(), state.ple_conv.ptr(), 1)?;
                 }
-                b.prefix(d, l, &mut state.mixers[i], pos)?;
+                // Within a single capture the scratch owner keeps the producer's
+                // pointer valid until its last same-stream consumer is enqueued.
+                let (mixed, post) = d.mlp_input(&b.x, l, &mut state.mixers[i], pos, 1)?;
+                d.route(&mixed, &l.moe, &b.picks, &b.weights, 1)?;
                 let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
                 d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr())?;
-                b.shared(d, l)?;
+                let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
                 d.op.wait_routes(&d.s, row, missing.ptr())?;
-                b.tail(d, moe, i)?;
+                let routed = d.routed(&mixed, moe, i, &b.picks, &b.weights, 1, 10)?;
+                d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+                d.op.apply(&d.s, b.x.ptr(), post.ptr(), routed.ptr(), D, HD)?;
             }
             Ok(())
         });
