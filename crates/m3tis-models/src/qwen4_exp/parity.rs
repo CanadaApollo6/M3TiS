@@ -690,10 +690,22 @@ fn unit3_state_carry_exact() -> super::Result<()> {
 #[test]
 #[ignore = "requires RTX 3090 and the Flash-Next checkpoint and pack"]
 fn unit5_frozen_logits() -> super::Result<()> {
+    check_frozen_logits(1.8, 2., false)
+}
+
+#[test]
+#[ignore = "requires RTX 3090, the Flash-Next checkpoint and the tier-plan pools"]
+fn unit5_tier_frozen_logits() -> super::Result<()> {
+    check_frozen_logits(14.1, 22., true)
+}
+
+fn check_frozen_logits(vram_gib: f64, ram_gib: f64, prewarm: bool) -> super::Result<()> {
     use super::*;
-    let (model, mut opts) = load_model(48)?;
-    opts.max_ctx = 8192;
-    opts.prefill_batch = PREFILL_BATCH;
+    let opts = LoadOptions {
+        vram_gib: Some(vram_gib), ram_gib, prewarm_vram: prewarm, prewarm_ram: prewarm,
+        max_ctx: 8192, prefill_batch: PREFILL_BATCH, ..Default::default()
+    };
+    let (model, opts) = load_model_with(48, opts)?;
     let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
     for (suite, rows, expected) in [
         ("smoke2", 28, [
@@ -721,6 +733,9 @@ fn unit5_frozen_logits() -> super::Result<()> {
         for (step, want) in expected.iter().enumerate() {
             assert_eq!(logits.len(), VOCAB);
             let bytes: Vec<u8> = logits.iter().flat_map(|s| s.to_le_bytes()).collect();
+            if let Some(dir) = std::env::var_os("M3TIS_QWEN4_LOGIT_DIR") {
+                fs::write(Path::new(&dir).join(format!("{suite}-{rows}-{step}.bin")), &bytes)?;
+            }
             let hash = m3tis_format::image::sha256_bytes(&bytes);
             let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(hex, *want, "{suite}/p0 step {step}");
