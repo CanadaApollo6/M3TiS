@@ -188,6 +188,28 @@ def decode_budget(db, bounds, context, expert_dma):
             rate = payload / (ms * 1e6)
             print(f"| {label} | {payload / 1e6:.2f} | {ms:.3f} | {rate:.1f} | {rate / 936:.1%} |")
 
+    calls = db.execute(
+        f"SELECT s.value,COUNT(*),SUM(MIN(a.end,?2)-MAX(a.start,?1))*1e-6 FROM {API} a "
+        "JOIN StringIds s ON a.nameId=s.id "
+        "WHERE a.start<?2 AND a.end>?1 GROUP BY s.value", bounds,
+    ).fetchall()
+    groups = [
+        ("Graph launches", ("cuGraphLaunch",)),
+        ("Individual kernel launches", ("cuLaunchKernel", "cuLaunchCooperativeKernel")),
+        ("Device allocations", ("cuMemAlloc_v", "cuMemAllocAsync", "cuMemAllocFromPoolAsync")),
+        ("Device frees", ("cuMemFree_v", "cuMemFreeAsync")),
+        ("Device-to-host copies", ("cuMemcpyDtoH",)),
+        ("Stream or event synchronization", ("cuStreamSynchronize", "cuEventSynchronize", "cuCtxSynchronize")),
+        ("Stream queries", ("cuStreamQuery",)),
+        ("Stream event dependencies", ("cuStreamWaitEvent",)),
+    ]
+    print("\nCUDA driver calls overlapping the final step. Host durations are clipped to the interval and can overlap GPU work.")
+    print("| API operation | Calls | Host ms within interval |")
+    print("| --- | ---: | ---: |")
+    for label, prefixes in groups:
+        selected = [(count, ms) for name, count, ms in calls if name.startswith(prefixes)]
+        print(f"| {label} | {sum(count for count, _ in selected)} | {sum(ms for _, ms in selected):.3f} |")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
