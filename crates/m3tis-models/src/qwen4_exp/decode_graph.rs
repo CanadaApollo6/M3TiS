@@ -9,6 +9,8 @@ struct Buffers {
     weights: DeviceBuf,
     shared: DeviceBuf,
     gate: DeviceBuf,
+    slots: DeviceBuf,
+    routed: DeviceBuf,
 }
 
 impl Buffers {
@@ -26,6 +28,20 @@ impl Buffers {
         Ok(())
     }
 
+    /// A first wave writes individual expert outputs into the fixed slot_y scratch. The
+    /// second wave computes the missing slots, then combines all ten in original router order.
+    fn wave(&self, d: &Device, runtime: &MoeRuntime, finish: bool) -> Result<()> {
+        let view = runtime.view(D, 640, Codebook::Mul1);
+        d.experts.run_moe_ext(&d.s, &view, &d.es, self.mixed.ptr(), D, InputDType::F32,
+            self.slots.ptr(), if finish { self.weights.ptr() } else { 0 }, self.routed.ptr(),
+            1, 10, true, 10, false)?;
+        if finish {
+            d.q.shared_residual_add(&d.s, self.routed.ptr(), self.shared.ptr(), self.gate.ptr(), 1, D)?;
+            d.op.apply(&d.s, self.x.ptr(), self.post.ptr(), self.routed.ptr(), D, HD)?;
+        }
+        Ok(())
+    }
+
     fn tail(&self, d: &Device, pool: &MoeRuntime, i: usize) -> Result<()> {
         let routed = d.routed(&self.mixed, pool, i, &self.picks, &self.weights, 1, 10)?;
         d.q.shared_residual_add(&d.s, routed.ptr(), self.shared.ptr(), self.gate.ptr(), 1, D)?;
@@ -40,6 +56,9 @@ pub(super) struct DecodeGraphs {
     prefix: Vec<Option<CudaGraphExec>>,
     shared: Vec<CudaGraphExec>,
     tail: Vec<CudaGraphExec>,
+    hit_wave: CudaGraphExec,
+    miss_wave: CudaGraphExec,
+    host_slots: PinnedHostBuf,
     host_ids: PinnedHostBuf,
     route_ready: Event,
     buffers: Buffers,
@@ -66,14 +85,17 @@ impl DecodeGraphs {
             weights: d.ctx.alloc_device(10 * 4)?,
             shared: d.ctx.alloc_device(D * 4)?,
             gate: d.ctx.alloc_device(4)?,
+            slots: d.ctx.alloc_device(10 * 4)?,
+            routed: d.ctx.alloc_device(D * 4)?,
         };
+        let host_slots = d.ctx.alloc_pinned(20 * 4)?;
         let host_ids = d.ctx.alloc_pinned(10 * 4)?;
         let route_ready = d.ctx.event()?;
         let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx)?);
         let mut prefix = Vec::with_capacity(model.layers.len());
         let mut shared = Vec::with_capacity(model.layers.len());
         let mut tail = Vec::with_capacity(model.layers.len());
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<(CudaGraphExec, CudaGraphExec)> {
             for (i, l) in model.layers.iter().enumerate() {
                 // GDN uses the same state addresses and arguments at every position.
                 // Attention takes the current position and selection geometry by value.
@@ -85,11 +107,12 @@ impl DecodeGraphs {
                 shared.push(record(&d.s, || buffers.shared(d, l))?);
                 tail.push(record(&d.s, || buffers.tail(d, &model.moe, i))?);
             }
-            Ok(())
+            Ok((record(&d.s, || buffers.wave(d, &model.moe, false))?,
+                record(&d.s, || buffers.wave(d, &model.moe, true))?))
         })();
         let scratch = std::mem::replace(&mut d.scratch, old);
-        result?;
-        Ok(Self { prefix, shared, tail, buffers, host_ids, route_ready, _scratch: scratch })
+        let (hit_wave, miss_wave) = result?;
+        Ok(Self { prefix, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Vec<f32>> {
@@ -115,8 +138,33 @@ impl DecodeGraphs {
             self.route_ready.record(&d.s)?;
             self.shared[i].launch(&d.s)?;
             self.route_ready.synchronize()?;
-            d.demand(&mut model.moe, i, self.host_ids.as_i32_mut())?;
-            self.tail[i].launch(&d.s)?;
+            let ids = self.host_ids.as_i32_mut();
+            let runtime = &mut model.moe;
+            let mut keys = [0; 10];
+            for (key, &id) in keys.iter_mut().zip(ids.iter()) { *key = i * 512 + id as usize; }
+            let nonresident = keys.iter().filter(|&&k| runtime.pool.vram_cache.peek(k).is_none()).count();
+            if (1..10).contains(&nonresident) {
+                let (hits, misses) = runtime.pool.prepare_split_demand(&d.s, &keys, &[], false, true,
+                    &mut runtime.scales, &mut Vec::new())?;
+                debug_assert_eq!((hits, misses), (10 - nonresident, nonresident));
+                let (first, second) = self.host_slots.as_i32_mut().split_at_mut(10);
+                for (slot, &k) in first.iter_mut().zip(&keys) {
+                    *slot = runtime.pool.vram_cache.peek(k).map_or(-1, |s| s as i32);
+                }
+                unsafe { d.s.htod_async(b.slots.ptr(), first.as_ptr().cast(), 40)?; }
+                self.hit_wave.launch(&d.s)?;
+                runtime.pool.finish_split_demand(&d.s, &mut runtime.scales)?;
+                for ((slot, &previous), &key) in second.iter_mut().zip(first.iter()).zip(&keys) {
+                    *slot = if previous < 0 {
+                        runtime.pool.vram_cache.peek(key).ok_or("missing promoted Flash-Next expert")? as i32
+                    } else { -1 };
+                }
+                unsafe { d.s.htod_async(b.slots.ptr(), second.as_ptr().cast(), 40)?; }
+                self.miss_wave.launch(&d.s)?;
+            } else {
+                d.demand(runtime, i, ids)?;
+                self.tail[i].launch(&d.s)?;
+            }
             model.moe.pool.mark_compute_done(&d.s)?;
         }
         state.position += 1;
