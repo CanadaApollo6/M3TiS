@@ -160,6 +160,33 @@ The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per t
 
 A CPU probe read the production n-gram table for each frozen transcript through the normal store. The whole-prompt cold p0 gather took 264 ms and the immediate repeat took 16 ms. These are operator times inside a separate process. Whole-prompt row gathering removes repeated small I/O submissions, but the remaining cold storage work comes principally from expert weights. A separate probe of cross-layer lookahead trained on each prompt's prefix and tested only its held-out suffix. About 5% of its eight proposed nonresident experts per layer were needed by the next router. Promoting all eight would consume PCIe capacity for predominantly unused weights.
 
+## Release measurements after each change
+
+Each row includes the preceding revisions. Rates are public CLI tokens/s at the fixed 14.1/22 GiB tier. Brackets give the minimum and maximum around the median. The two 6K columns use fresh processes on agent/p0. Short decode uses the five repeated chats after the initial chat in a single process. All repetitions reset sequence state and execute all prompt tokens again. Eight decode steps supplied the last eight generated IDs in each timed request.
+
+| Revision and change | 6K prefill | 6K decode | Short decode | Cold samples | Pack passes | Frozen logits |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `aeb2022` Baseline | 135.9 [133.8–136.3] / 49.0% | 25.3 [25.1–25.4] / 24.3% | 51.3 [50.9–51.7] / 28.3% | 5 | 12.890 | Reference |
+| `76bc2bf` Group prefill tiles by layer | 204.6 [193.6–207.9] / 12.3% | 22.5 [21.8–22.9] / 23.8% | 52.1 [52.0–52.1] / 28.8% | 5 | 2.152 | Exact |
+| `e18712f` Recycle compute-stream scratch | 229.1 [228.2–230.9] / 13.8% | 24.3 [24.2–24.4] / 25.8% | 60.1 [60.1–60.3] / 33.2% | 5 | 2.152 | Exact |
+| `f1e0242` Use per-layer LRU and pin layer zero | 245.3 [244.3–246.2] / 12.5% | 27.4 [26.2–27.4] / 19.4% | 59.9 [59.8–60.2] / 33.1% | 5 | 1.816 | Exact |
+| `3015612` Reuse a projection weight across eight rows | 269.1 [268.0–269.7] / 13.7% | 27.5 [26.6–27.5] / 19.5% | 60.0 [59.9–60.2] / 33.2% | 5 | 1.816 | Exact |
+| `d5137cd` Traverse all 6,144 rows per layer | 327.0 [310.7–328.3] / 8.4% | 26.9 [24.0–27.2] / 19.2% | 60.1 [60.0–60.4] / 33.2% | 5 | 0.920 | Exact |
+| `3e808a6` Parallelize the sparse attention scores and weighted sum | 323.3 [304.2–327.5] / 8.3% | 37.4 [36.2–38.2] / 26.6% | 60.0 [59.6–60.1] / 33.1% | 5 | 0.920 | Exact |
+| `77dbcff` Capture recurrent prefixes and MoE tails | 326.1 [312.9–329.6] / 8.4% | 40.0 [36.9–40.5] / 28.5% | 64.3 [63.3–64.5] / 35.6% | 5 | 0.920 | Exact |
+| `989c0e8` Fuse singleton HC projections and mixing | 328.0 [316.3–328.6] / 8.4% | 42.3 [41.2–43.0] / 30.1% | 71.5 [70.9–71.8] / 39.5% | 5 | 0.920 | Exact |
+| `ef3e399` Tile the FP32-accumulating projections | 347.9 [343.1–349.6] / 8.9% | 42.9 [42.7–43.0] / 30.5% | 71.7 [71.4–71.9] / 39.6% | 5 | 0.920 | Exact |
+| `261b76c` Download each layer’s routes together | 350.5 [338.4–353.2] / 9.0% | 40.9 [40.7–42.9] / 29.1% | 71.9 [71.8–72.0] / 39.7% | 5 | 0.920 | Exact |
+| `9b0097b` Compact sixteen-row expert work items | 385.7 [377.2–388.6] / 9.9% | 42.8 [41.6–42.8] / 30.4% | 71.6 [71.1–71.8] / 39.6% | 4 | 0.920 | Exact |
+| `b423f83` Read the next layer from NVMe | 485.0 [476.7–487.9] / 12.5% | 42.5 [41.6–42.6] / 30.3% | 71.8 [71.6–71.9] / 39.6% | 3 | 0.920 | Exact |
+| `b19b770` Stage the next layer into its own VRAM slots | 486.2 [485.0–487.5] / 13.2% | 40.9 [39.8–42.0] / 29.2% | 71.7 [71.2–72.1] / 39.6% | 2 | 0.972 | Exact |
+| `8de6686` Fill both expert tiers during load | 652.1 [642.7–661.5] / 11.2% | 42.3 [42.0–42.7] / 30.7% | 71.5 [70.5–71.7] / 39.5% | 2 | 0.613 | Exact |
+| `6f0dce6` Run the shared expert during router resolution | 658.6 / 11.3% | 43.2 / 30.5% | 71.8 [71.5–71.8] / 39.6% | 1 | 0.613 | Exact |
+
+Prefill percentages divide the observed throughput by the H2D ceiling for the trellis bytes actually transferred during that request. One pack pass is 39,007,027,200 bytes. Reducing the number of passes raises that ceiling, so prefill throughput can increase while the percentage falls. Decode percentages use the device bytes above plus miss trellises and scales at 22.7 GB/s. Where an eight-step trace exists, the calculation charges the fraction of those transfers outside GPU kernels. Before overlap, measured p0 transfers were completely exposed. Short repeated chats had zero physical expert misses.
+
+The frozen check compares every FP32 bit in eight complete 248,320-entry logit vectors with the release baseline. It covers the 28-token chat, the 2,059-token sparse prefix, and three further greedy forwards from each state. Each revision passed the CUDA, ignored EXL3, CLI, smoke2, unit3 and bit-exact state-carry suites.
+
 ## Reproducing the public measurements
 
 Run these commands at the engine root. The benchmark driver uses the installed checkpoint under `~/models/Qwen3.8-Flash-Next-exl3-2.68bpw` and the frozen reference arrays under `~/.cache/m3tis/reference/qwen4_exp`. Save each binary under a distinct name before moving to the next revision. The temporary directory contains the lock, the public request results and the raw process output.
