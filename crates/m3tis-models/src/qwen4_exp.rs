@@ -19,6 +19,8 @@ use m3tis_format::{
 use std::time::Instant;
 use std::{error::Error, path::Path, sync::Arc};
 
+mod compact_moe;
+use compact_moe::{CompactMoe, EXPERT_ROWS};
 mod decode_graph;
 use decode_graph::DecodeGraphs;
 mod ngram;
@@ -324,6 +326,7 @@ struct Device {
     scratch: Scratch,
 }
 pub struct Qwen4ExpModel {
+    compact: CompactMoe,
     cfg: Qwen4ExpConfig,
     dev: Device,
     embed: EmbedTable,
@@ -383,6 +386,8 @@ impl Qwen4ExpModel {
         l.u.sync(&s)?;
         let dense_bytes = l.resident;
         drop(l);
+        let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
+        let compact = CompactMoe::new(ctx, expert_rows)?;
         let dev = Device {
             q: Qwen35Ops::load_fp16_attention(ctx)?,
             op: Qwen4ExpOps::load(ctx)?,
@@ -390,7 +395,7 @@ impl Qwen4ExpModel {
             ds: Exl3DenseScratch::alloc(ctx, CHUNK, 6144)?,
             linear: LinearKernels::load(ctx)?,
             experts: Exl3MoeKernels::load(ctx)?,
-            es: Exl3MoeScratch::alloc(ctx, CHUNK, 10, D, 640, 16)?,
+            es: Exl3MoeScratch::alloc(ctx, expert_rows, 10, D, 640, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
             scratch: Scratch::default(),
             ctx: ctx.clone(),
@@ -464,6 +469,7 @@ impl Qwen4ExpModel {
         let prewarm_loaded = pool.prewarm_first_layer(&dev.s, &mut scales)?;
         let prewarm_secs = if prewarm_loaded == 0 { 0. } else { warm.elapsed().as_secs_f64() };
         Ok((Self {
+            compact,
             cfg,
             dev,
             embed,
@@ -1005,7 +1011,22 @@ impl Qwen4ExpModel {
         let ids = d.read::<i32>(all_picks)?;
         let lease_layer = self.moe.pool.can_lease_layer(layer);
         if lease_layer { d.demand(&mut self.moe, layer, &ids)?; }
-        for ((x, tile), route) in streams.iter().zip(workspace).zip(ids.chunks(CHUNK * 10)) {
+        // Compact complete 64-row tiles. A short final tile keeps its original split-K path.
+        let full_tiles = if lease_layer { tokens.len() / CHUNK } else { 0 };
+        let mut first = 0;
+        while full_tiles - first >= 2 && self.compact.tile_limit() >= 2 {
+            let end = (first + self.compact.tile_limit()).min(full_tiles);
+            self.compact.run(d, &self.moe, layer, &workspace[first..end],
+                &ids[first * CHUNK * 10..end * CHUNK * 10], all_picks.at(first * CHUNK * 10 * 4))?;
+            for (j, tile) in workspace[first..end].iter().enumerate() {
+                let out = self.compact.output.at(j * CHUNK * D * 4);
+                let (shared, sg) = d.shared(&tile.mixed, &self.layers[layer].moe, CHUNK)?;
+                d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), CHUNK, D)?;
+                d.op.apply(&d.s, streams[first + j].ptr(), tile.post.ptr(), out, D, CHUNK * HD)?;
+            }
+            first = end;
+        }
+        for ((x, tile), route) in streams[first..].iter().zip(&workspace[first..]).zip(ids[first * CHUNK * 10..].chunks(CHUNK * 10)) {
             let rows = route.len() / 10;
             let unique = if lease_layer {
                 let mut seen = [false; 512];

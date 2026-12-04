@@ -421,6 +421,7 @@ impl Exl3MoeKernels {
             max_unique,
             accum_out,
             false,
+            rows,
         )
     }
 
@@ -460,7 +461,19 @@ impl Exl3MoeKernels {
             max_unique,
             accum_out,
             true,
+            rows,
         )
+    }
+
+    /// Run compact 16-row work items. Each uid is a physical expert slot and its
+    /// sixteen members are packed (row, top-k slot) codes followed by -1 padding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_compact(&self, stream: &Stream, v: &Exl3ExpertsView, sc: &Exl3MoeScratch,
+            x: CuDevicePtr, mapped_picks: CuDevicePtr, weights: CuDevicePtr, out: CuDevicePtr,
+            rows: usize, slots: usize, tiles: usize) -> Result<()> {
+        assert!(rows >= 16 && tiles > 0 && tiles * 16 * 4 <= sc.members.len());
+        self.run_moe_ext_inner(stream, v, sc, x, v.dims, InputDType::F32, mapped_picks,
+            weights, out, rows, slots, true, tiles, false, true, 16)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -481,6 +494,7 @@ impl Exl3MoeKernels {
         max_unique: usize,
         accum_out: bool,
         skip_group: bool,
+        maxm: usize,
     ) -> Result<()> {
         assert!(rows > 0 && rows <= sc.max_rows);
         assert!(slots > 0 && slots <= sc.max_slots);
@@ -489,8 +503,7 @@ impl Exl3MoeKernels {
         assert!(v.experts > 0);
 
         let p = rows * slots;
-        let nexp_max = max_unique.clamp(1, p).min(v.experts);
-        let maxm = rows;
+        let nexp_max = if maxm < rows { max_unique.clamp(1, p) } else { max_unique.clamp(1, p).min(v.experts) };
         let mt = (maxm + 15) / 16;
 
         // 1. Group active VRAM slots into unique expert lists (O(P) fast path when P <= 256!)
