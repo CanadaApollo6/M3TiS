@@ -1079,6 +1079,13 @@ impl Default for InflightSpec {
 /// Complete 3-tier CUDA + Dual-Ring `io_uring` (`read_fixed`) + Split-Tier Compact W-TinyLFU 2Q Pool.
 /// Supports both uniform v1 (`M3TISPK1`) and mixed-bitwidth v2 (`M3TISPK2`, e.g. 3b hot / 2b cold) packs
 /// with tightly packed per-bitwidth VRAM & RAM slabs (zero 2b padding!) and registered fixed I/O buffers.
+/// Keys in file order within each layer. The I/O worker owns the corresponding ring slots
+/// until the layer has copied its candidates into the ordinary host cache.
+pub struct LayerPrefetchPlan {
+    keys: Vec<usize>,
+    boundaries: Vec<usize>,
+}
+
 pub struct TieredExpertPool {
     pub catalog: PackCatalog,
     file: DirectFile,
@@ -1225,6 +1232,13 @@ impl TieredExpertPool {
             raw_vram_budget
         };
         let ram_bytes_budget = (ram_gib * (1u64 << 30) as f64) as usize;
+        // One whole layer fits in the read-ahead ring, even if it has no resident experts.
+        // Charge the pinned staging space to the requested host budget.
+        let prefetch_slots = if layer_decode_width.is_some() && ram_bytes_budget >= (4usize << 30) {
+            catalog.experts_per_layer
+        } else { 0 };
+        let ram_bytes_budget = ram_bytes_budget.saturating_sub(prefetch_slots * hot_per_exp);
+
 
         let layer_lru = layer_decode_width.is_some();
         let epl = catalog.experts_per_layer;
@@ -1439,13 +1453,11 @@ impl TieredExpertPool {
         ];
         let pf_copy_done = [ctx.event()?, ctx.event()?];
         let pf_compute_done = [ctx.event()?, ctx.event()?];
-        let ahead = if !layer_lru && ram_bytes_budget >= (4u64 << 30) as usize {
-            Some(layer_stream::LayerAheadStreamer::open_with_file(
-                ctx,
-                file.try_clone()?,
-                hot_strides,
-                layer_stream::AHEAD_RING_SLOTS,
-            )?)
+        let ahead_slots = if layer_lru { prefetch_slots }
+            else if ram_bytes_budget >= (4usize << 30) { layer_stream::AHEAD_RING_SLOTS }
+            else { 0 };
+        let ahead = if ahead_slots > 0 {
+            Some(layer_stream::LayerAheadStreamer::open_with_file(ctx, file.try_clone()?, hot_strides, ahead_slots)?)
         } else {
             None
         };
@@ -1584,6 +1596,64 @@ impl TieredExpertPool {
             h + ph <= cache.hot_capacity() && c + pc <= cache.cold_capacity()
         };
         fits(&self.vram_cache, first_pinned) && fits(&self.ram_cache, false)
+    }
+
+    /// Read cold experts for a long layer-major prefill while earlier layers compute.
+    pub fn start_layer_prefetch(&mut self, layers: usize) -> Option<LayerPrefetchPlan> {
+        let ahead = self.ahead.as_mut()?;
+        let width = self.catalog.experts_per_layer;
+        if ahead.ring_slots() < width { return None; }
+        let mut keys = Vec::new();
+        let mut boundaries = vec![0];
+        for i in 0..layers {
+            let start = keys.len();
+            keys.extend((i * width..(i + 1) * width).filter(|&key|
+                self.vram_cache.peek(key).is_none() && self.ram_cache.peek(key).is_none()));
+            keys[start..].sort_unstable_by_key(|&key| self.catalog.entries[key].components[0].offset);
+            boundaries.push(keys.len());
+        }
+        if keys.is_empty() { return None; }
+        ahead.start_plan(&self.catalog, &keys);
+        Some(LayerPrefetchPlan { keys, boundaries })
+    }
+
+    pub fn accept_prefetched_layer(&mut self, plan: &LayerPrefetchPlan, layer: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let start = plan.boundaries[layer];
+        let end = plan.boundaries[layer + 1];
+        if start == end { return Ok(()); }
+        // A slot from the previous layer can still be the source of an asynchronous H2D.
+        self.copy_stream.synchronize()?;
+        self.ram_cache.release();
+        let ahead = self.ahead.as_ref().expect("active layer prefetch");
+        for i in start..end {
+            let key = plan.keys[i];
+            if self.ram_cache.peek(key).is_some() || self.vram_cache.peek(key).is_some() { continue; }
+            ahead.wait_ready(i)?;
+            if let Some(ticket) = self.ram_cache.reserve(key, true)? {
+                for comp in 0..3 {
+                    let offset = self.ram_slot_byte_offset(comp, ticket.slot);
+                    let len = self.catalog.entries[key].components[comp].aligned_len;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ahead.slot_ptr(comp, i),
+                            self.ram_slabs[comp].as_mut_ptr().add(offset), len);
+                    }
+                }
+                self.ram_cache.publish(ticket)?;
+            }
+        }
+        // Subsequent demand reads the host cache. The next layer can now use these ring slots.
+        ahead.release_up_to(end);
+        Ok(())
+    }
+
+    pub fn finish_layer_prefetch(&mut self) {
+        if let Some(ahead) = &mut self.ahead {
+            ahead.finish_and_drain();
+            let (bytes, experts) = ahead.take_stats();
+            self.ahead_disk_bytes += bytes;
+            self.stats.spec_submitted += experts;
+            self.stats.disk_bytes = self.io.demand_stats.bytes + self.io.prefetch_stats.bytes + self.ahead_disk_bytes;
+        }
     }
 
     /// Load the pinned first layer once. Small pools need those slots for wide demands.

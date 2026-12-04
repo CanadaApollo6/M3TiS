@@ -1058,9 +1058,20 @@ impl Qwen4ExpModel {
         let workspace = tokens.chunks(CHUNK).map(|tile| PrefillTile::new(&self.dev, tile.len()))
             .collect::<Result<Vec<_>>>()?;
         let all_picks = self.dev.temp(tokens.len() * 10 * 4)?;
-        for i in 0..self.layers.len() {
-            self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i)?;
-        }
+        let plan = if tokens.len() >= 2048 {
+            self.moe.pool.start_layer_prefetch(self.layers.len())
+        } else { None };
+        let result = (|| -> Result<()> {
+            for i in 0..self.layers.len() {
+                if let Some(plan) = &plan {
+                    self.moe.pool.accept_prefetched_layer(plan, i)?;
+                }
+                self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i)?;
+            }
+            Ok(())
+        })();
+        if plan.is_some() { self.moe.pool.finish_layer_prefetch(); }
+        result?;
         st.position += tokens.len();
         Ok(streams.pop().expect("nonempty prefill batch"))
     }
