@@ -38,6 +38,12 @@ pub const PREFILL_BATCH: usize = 4096;
 const DENSE_LIMIT: usize = 2051;
 pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
+pub const MAX_AUTO_RAM_GIB: f64 = 24.;
+
+pub fn default_ram_gib() -> f64 {
+    // The embed, scale bank, host-side streamer and desktop share MemAvailable.
+    crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
+}
 
 pub struct Qwen4ExpConfig {
     pub num_layers: usize,
@@ -326,6 +332,8 @@ pub struct Qwen4ExpModel {
     final_site: HcSite,
     head: Exl3Weight,
     dense_bytes: usize,
+    prewarm_loaded: usize,
+    prewarm_secs: f64,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -334,7 +342,7 @@ impl Qwen4ExpModel {
         pack: &Path,
         opts: &LoadOptions,
         depth: usize,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Qwen4ExpState)> {
         let cfg = Qwen4ExpConfig::load(dir)?;
         if depth == 0 || depth > cfg.num_layers {
             return Err("invalid Flash-Next trunk depth".into());
@@ -373,13 +381,45 @@ impl Qwen4ExpModel {
         l.u.sync(&s)?;
         let dense_bytes = l.resident;
         drop(l);
-        let pool = TieredExpertPool::open(
+        let dev = Device {
+            q: Qwen35Ops::load_fp16_attention(ctx)?,
+            op: Qwen4ExpOps::load(ctx)?,
+            dense: Exl3DenseKernels::load(ctx)?,
+            ds: Exl3DenseScratch::alloc(ctx, CHUNK, 6144)?,
+            linear: LinearKernels::load(ctx)?,
+            experts: Exl3MoeKernels::load(ctx)?,
+            es: Exl3MoeScratch::alloc(ctx, CHUNK, 10, D, 640, 16)?,
+            remap: RouterRemapKernels::load(ctx)?,
+            scratch: Scratch::default(),
+            ctx: ctx.clone(),
+            s,
+        };
+        let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
+        let vram_gib = match opts.vram_gib {
+            Some(explicit) => explicit,
+            None => {
+                let (free, _) = ctx.mem_info()?;
+                // Dense weights, CUDA modules, operator scratch and KV already exist. Leave
+                // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
+                let batch = opts.prefill_batch.clamp(CHUNK, PREFILL_BATCH).min(opts.max_ctx);
+                let headroom = (1536 + 128) << 20;
+                let available = free.saturating_sub(headroom + batch * HD * 4);
+                // Per expert: 19,200 scale bytes plus pointers. Budget against the smaller trellis.
+                let gib = available as f64 / (1u64 << 30) as f64 / 1.013;
+                if gib < 2.0 {
+                    return Err("insufficient free VRAM for Flash-Next expert slabs and desktop headroom".into());
+                }
+                gib
+            }
+        };
+        let mut pool = TieredExpertPool::open_layer_lru(
             ctx,
             pack,
-            opts.vram_gib.unwrap_or(2.),
+            vram_gib,
             opts.ram_gib,
             opts.ram_policy,
             opts.sqpoll,
+            10,
         )?;
         if pool.catalog.layers != 48 || pool.catalog.experts_per_layer != 512 {
             return Err("expected a 48 x 512 Qwen4 pack".into());
@@ -416,22 +456,12 @@ impl Qwen4ExpModel {
                 scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * 512 + e)?;
             }
         }
-        let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &s, 6)?;
-        s.synchronize()?;
-        let dev = Device {
-            q: Qwen35Ops::load_fp16_attention(ctx)?,
-            op: Qwen4ExpOps::load(ctx)?,
-            dense: Exl3DenseKernels::load(ctx)?,
-            ds: Exl3DenseScratch::alloc(ctx, CHUNK, 6144)?,
-            linear: LinearKernels::load(ctx)?,
-            experts: Exl3MoeKernels::load(ctx)?,
-            es: Exl3MoeScratch::alloc(ctx, CHUNK, 10, D, 640, 16)?,
-            remap: RouterRemapKernels::load(ctx)?,
-            scratch: Scratch::default(),
-            ctx: ctx.clone(),
-            s,
-        };
-        Ok(Self {
+        let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &dev.s, 6)?;
+        dev.s.synchronize()?;
+        let warm = Instant::now();
+        let prewarm_loaded = pool.prewarm_first_layer(&dev.s, &mut scales)?;
+        let prewarm_secs = if prewarm_loaded == 0 { 0. } else { warm.elapsed().as_secs_f64() };
+        Ok((Self {
             cfg,
             dev,
             embed,
@@ -446,15 +476,20 @@ impl Qwen4ExpModel {
             final_site,
             head,
             dense_bytes,
-        })
+            prewarm_loaded,
+            prewarm_secs,
+        }, state))
     }
+    #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
-        let d = &self.dev;
+        Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx)
+    }
+    fn allocate_state(d: &Device, layers: &[Layer], eos: i32, max_ctx: usize) -> Result<Qwen4ExpState> {
         if !(1..=MAX_CONTEXT).contains(&max_ctx) {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
         let mut mixers = Vec::new();
-        for layer in &self.layers {
+        for layer in layers {
             mixers.push(match &layer.mixer {
                 Mixer::Gdn(_) => MixerState::Gdn {
                     conv: d.zeros(3 * HD * 2)?,
@@ -486,7 +521,7 @@ impl Qwen4ExpModel {
         Ok(Qwen4ExpState {
             mixers,
             ple_conv: d.zeros(HD * 9 * 2)?,
-            history: [self.cfg.eos; 2],
+            history: [eos; 2],
             position: 0,
             max_ctx,
         })
@@ -761,9 +796,16 @@ impl Device {
         )?;
         let ids = self.read::<i32>(&picks)?;
         let base = i * 512;
-        let mut keys: Vec<_> = ids.iter().map(|&id| base + id as usize).collect();
-        keys.sort_unstable();
-        keys.dedup();
+        // Release records the last use of each expert in row order.
+        let mut seen = [false; 512];
+        let mut keys = Vec::with_capacity(ids.len().min(512));
+        for &id in ids.iter().rev() {
+            let expert = id as usize;
+            if !std::mem::replace(&mut seen[expert], true) {
+                keys.push(base + expert);
+            }
+        }
+        keys.reverse();
         runtime
             .pool
             .demand_with_scales(&self.s, base, 512, &keys, &mut runtime.scales)?;
@@ -963,11 +1005,15 @@ impl Qwen4ExpEngine {
         if !(1..=MAX_CONTEXT).contains(&opts.max_ctx) {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
-        let model = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
-        Self::from_model(model, opts, start)
+        let (model, state) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
+        Self::from_parts(model, state, opts, start)
     }
+    #[cfg(test)]
     fn from_model(model: Qwen4ExpModel, opts: &LoadOptions, start: Instant) -> Result<Self> {
         let state = model.new_state(opts.max_ctx)?;
+        Self::from_parts(model, state, opts, start)
+    }
+    fn from_parts(model: Qwen4ExpModel, state: Qwen4ExpState, opts: &LoadOptions, start: Instant) -> Result<Self> {
         let state_bytes = state.ple_conv.len()
             + state
                 .mixers
@@ -1000,9 +1046,9 @@ impl Qwen4ExpEngine {
             ram_cold_slots,
             direct_io: pool.is_direct(),
             fixed_io: pool.is_registered_bufs(),
-            prewarm_loaded: 0,
+            prewarm_loaded: model.prewarm_loaded,
             prewarm_ram_loaded: 0,
-            prewarm_secs: 0.,
+            prewarm_secs: model.prewarm_secs,
         };
         let chunk = if opts.prefill_batch == 0 {
             CHUNK

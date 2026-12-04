@@ -1221,7 +1221,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     );
     let save_zipf: String = parse_flag(args, "--save-zipf", String::new());
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
-    let ram_gib: f64 = parse_flag(args, "--ram-gib", 10.0);
+    let default_ram = if arch == ModelArch::Qwen4Exp { m3tis_models::qwen4_exp::default_ram_gib() } else { 10.0 };
+    let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
     let tuning = parse_decode_tuning(args, "")?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
@@ -1944,7 +1945,11 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ram_gib: f64 = parse_flag(
         args,
         "--ram-gib",
-        cat.map_or(18.0, |c| c.default_ram_gib),
+        if detect_model_arch(&ckpt_dir)? == ModelArch::Qwen4Exp {
+            m3tis_models::qwen4_exp::default_ram_gib()
+        } else {
+            cat.map_or(18.0, |c| c.default_ram_gib)
+        },
     );
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
     let max_ctx: usize = parse_flag(

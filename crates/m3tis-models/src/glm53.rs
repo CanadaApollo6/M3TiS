@@ -1775,7 +1775,7 @@ fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u
     top[0].0 as i32
 }
 
-fn read_mem_available_gib() -> Option<f64> {
+pub(crate) fn read_mem_available_gib() -> Option<f64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {

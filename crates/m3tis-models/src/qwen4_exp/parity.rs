@@ -276,7 +276,7 @@ fn load_model(depth: usize) -> super::Result<(super::Qwen4ExpModel, super::LoadO
         ram_gib: 2.,
         ..Default::default()
     };
-    let model = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
+    let (model, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
     Ok((model, opts))
 }
 
