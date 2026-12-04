@@ -348,7 +348,7 @@ struct DecodeTuning {
 fn parse_decode_tuning(
     args: &[String],
     default_preset: &str,
-    arch: ModelArch,
+    is_qwen4_exp: bool,
 ) -> Result<DecodeTuning, Box<dyn std::error::Error>> {
     let preset: String = parse_flag(args, "--preset", default_preset.to_string());
     let mut t = match preset.as_str() {
@@ -536,7 +536,7 @@ fn parse_decode_tuning(
     }
     t.max_drafts = parse_flag(args, "--max-drafts", t.max_drafts);
     t.draft_conf = parse_flag(args, "--draft-conf", t.draft_conf);
-    if arch == ModelArch::Qwen4Exp {
+    if is_qwen4_exp {
         t.prewarm_vram = true;
         t.prewarm_ram = true;
     }
@@ -1238,7 +1238,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let default_ram = if arch == ModelArch::Qwen4Exp { m3tis_models::qwen4_exp::default_ram_gib() } else { 10.0 };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let tuning = parse_decode_tuning(args, "", arch)?;
+    let tuning = parse_decode_tuning(args, "", arch == ModelArch::Qwen4Exp)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let policy_str: String = parse_flag(args, "--policy", "2q".to_string());
     let ram_policy = match policy_str.as_str() {
@@ -1986,7 +1986,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ckpt_dir = resolved.ckpt_dir;
     let pack_path = resolved.pack_path;
     let cat = resolved.catalog;
-    let arch = detect_model_arch(&ckpt_dir)?;
+    // Only picks Flash-Next defaults; engine load reports an unreadable config after flag validation.
+    let is_qwen4_exp = detect_model_arch(&ckpt_dir).is_ok_and(|a| a == ModelArch::Qwen4Exp);
 
     let host: String = parse_flag(args, "--host", "127.0.0.1".to_string());
     let port: u16 = parse_flag(args, "--port", 8080);
@@ -1994,7 +1995,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ram_gib: f64 = parse_flag(
         args,
         "--ram-gib",
-        if arch == ModelArch::Qwen4Exp {
+        if is_qwen4_exp {
             m3tis_models::qwen4_exp::default_ram_gib()
         } else {
             cat.map_or(18.0, |c| c.default_ram_gib)
@@ -2009,7 +2010,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let prefill_batch: usize = parse_flag(
         args,
         "--prefill-batch",
-        if arch == ModelArch::Qwen4Exp { m3tis_models::qwen4_exp::PREFILL_BATCH }
+        if is_qwen4_exp { m3tis_models::qwen4_exp::PREFILL_BATCH }
         else { cat.map_or(2048, |c| c.default_prefill_batch) },
     );
     let chunk_rows: usize = parse_flag(
@@ -2028,7 +2029,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
     let default_preset = cat.map_or("", |c| c.default_preset);
-    let tuning = parse_decode_tuning(args, default_preset, arch)?;
+    let tuning = parse_decode_tuning(args, default_preset, is_qwen4_exp)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let default_thinking = if has_flag(args, "--no-thinking") {
         false
