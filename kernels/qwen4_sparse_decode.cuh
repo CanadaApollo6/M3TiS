@@ -108,3 +108,53 @@ __global__ void m3tis_qwen4_sparse_weighted(
     reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] =
         gate_attention(x * inv, y * inv, g, length / 4 > 512);
 }
+
+// Eight lanes read successive tokens for the same feature pair. Shuffling their
+// values across the warp exposes independent memory reads while each accumulator
+// still visits every token in exactly the online-softmax order.
+__global__ void m3tis_qwen4_sparse_weighted_one(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity) {
+    constexpr int token_lanes = 8, features = 4;
+    const int lane = threadIdx.x % 32;
+    const int pair = (blockIdx.x * 2 + threadIdx.x / 32) * features + lane % features;
+    const int head = blockIdx.y, length = pos + 1, count = q4_visible_count(length);
+    weights += head * q4_score_stride;
+    const uint32_t* values = reinterpret_cast<const uint32_t*>(v);
+    float x = 0.f, y = 0.f, denominator = 0.f;
+    for (int start = 0; start < count; start += 2 * token_lanes) {
+        uint32_t packed[2] = {};
+        float2 factors[2] = {};
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = start + j * token_lanes + lane / features;
+            if (i < count) {
+                const int token = q4_cache_token(blocks, i, length, capacity);
+                packed[j] = values[(token * 2 + head / 12) * 128 + pair];
+                factors[j] = weights[i];
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int t = 0; t < token_lanes; ++t) {
+                const int source = t * features + lane % features;
+                const uint32_t bits = __shfl_sync(0xffffffffu, packed[j], source);
+                const float2 value = __half22float2(*reinterpret_cast<const half2*>(&bits));
+                const float a = __shfl_sync(0xffffffffu, factors[j].x, source);
+                const float b = __shfl_sync(0xffffffffu, factors[j].y, source);
+                if (start + j * token_lanes + t < count) {
+                    denominator = denominator * a + b;
+                    x = fmaf(b, value.x, x * a);
+                    y = fmaf(b, value.y, y * a);
+                }
+            }
+        }
+    }
+    if (lane < features) {
+        float inv = denominator > 0.f ? 1.f / denominator : 0.f;
+        half2 g = reinterpret_cast<const half2*>(gate)[head * 256 + 128 + pair];
+        reinterpret_cast<half2*>(out)[head * 128 + pair] =
+            gate_attention(x * inv, y * inv, g, length / 4 > 512);
+    }
+}

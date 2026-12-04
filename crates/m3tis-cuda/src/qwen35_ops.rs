@@ -20,6 +20,7 @@ pub struct Qwen35Ops {
     sparse_dots: CudaFunction,
     sparse_coefficients: CudaFunction,
     sparse_weighted: CudaFunction,
+    sparse_weighted_one: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -67,6 +68,7 @@ impl Qwen35Ops {
             sparse_dots: module.function("m3tis_qwen4_sparse_dots")?,
             sparse_coefficients: module.function("m3tis_qwen4_sparse_coefficients")?,
             sparse_weighted: module.function("m3tis_qwen4_sparse_weighted")?,
+            sparse_weighted_one: module.function("m3tis_qwen4_sparse_weighted_one")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -731,7 +733,11 @@ impl Qwen35Ops {
         unsafe {
             self.sparse_dots.launch((257, 24, rows as u32), (32, 8, 1), 0, stream, &mut dots)?;
             self.sparse_coefficients.launch((rows as u32, 24, 1), (256, 1, 1), 0, stream, &mut prefix)?;
-            self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)
+            if rows == 1 {
+                self.sparse_weighted_one.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
+            } else {
+                self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)
+            }
         }
     }
 
