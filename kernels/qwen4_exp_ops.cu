@@ -605,21 +605,43 @@ extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const
 // Host and device use aligned system-scope release/acquire stores and loads.
 extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, unsigned* row,
                                              unsigned* missing) {
-    unsigned miss = 0;
-    for (int slot = 0; slot < 10; ++slot) {
-        unsigned e = picks[slot];
-        row[slot] = e;
-        miss |= e >= 512 || map[e] < 0;
+    const unsigned lane = threadIdx.x;
+    const unsigned expert = lane < 10 ? unsigned(picks[lane]) : 0;
+    const unsigned misses = __ballot_sync(0xffffffffu, lane < 10 && (expert >= 512 || map[expert] < 0));
+    if (!lane) {
+        // A single producer writes the three aligned payloads and releases
+        // the flag. The host's acquire orders all ten mapped IDs.
+        reinterpret_cast<uint4*>(row)[0] = reinterpret_cast<const uint4*>(picks)[0];
+        reinterpret_cast<uint4*>(row)[1] = reinterpret_cast<const uint4*>(picks)[1];
+        reinterpret_cast<uint2*>(row)[4] = reinterpret_cast<const uint2*>(picks)[4];
+        *missing = misses;
+        const unsigned status = misses ? 2 : 1;
+        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + 10), "r"(status) : "memory");
     }
-    *missing = miss;
-    unsigned state = miss ? 2 : 1;
-    asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + 10), "r"(state) : "memory");
 }
-extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* missing) {
-    if (!*missing) return;
-    unsigned ready;
-    do {
-        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(ready) : "l"(row + 11) : "memory");
-        if (!ready) __nanosleep(128);
-    } while (!ready);
+
+extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* missing,
+        const int* picks, const int* map, int slots, int* mapped, int* uids, int* count, int* members) {
+    const unsigned lane = threadIdx.x;
+    if (!lane && *missing) {
+        unsigned ready;
+        do {
+            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(ready) : "l"(row + 11) : "memory");
+            if (!ready) __nanosleep(128);
+        } while (!ready);
+    }
+    __syncwarp();
+    const unsigned expert = lane < 10 ? unsigned(picks[lane]) : 512;
+    const int slot = expert < 512 ? map[expert] : -1;
+    const bool valid = slot >= 0 && slot < slots;
+    const unsigned mask = __ballot_sync(0xffffffffu, valid);
+    if (lane < 10) mapped[lane] = valid ? slot : -1;
+    if (valid) {
+        // One row selects ten distinct experts. Each resident expert has one
+        // member and its combine weight retains its original router position.
+        const unsigned index = __popc(mask & ((1u << lane) - 1u));
+        uids[index] = slot;
+        members[index] = lane;
+    }
+    if (!lane) *count = __popc(mask);
 }

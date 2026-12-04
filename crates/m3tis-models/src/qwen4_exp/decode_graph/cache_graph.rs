@@ -59,10 +59,13 @@ impl CacheGraph {
                 let row = mapped + (i * WORDS * 4) as u64;
                 d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr())?;
                 let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
-                d.op.wait_routes(&d.s, row, missing.ptr())?;
-                let routed = d.routed(&mixed, moe, i, &b.picks, &b.weights, 1, 10)?;
-                d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
-                d.op.apply(&d.s, b.x.ptr(), post.ptr(), routed.ptr(), D, HD)?;
+                d.op.wait_routes(&d.s, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
+                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr())?;
+                d.experts.run_moe_ext_pregrouped(&d.s, &moe.view(D, 640, Codebook::Mul1), &d.es,
+                    mixed.ptr(), D, InputDType::F32, b.slots.ptr(), b.weights.ptr(), b.routed.ptr(),
+                    1, 10, true, 10, false)?;
+                d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+                d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
             }
             Ok(())
         });
@@ -141,14 +144,18 @@ mod tests {
         let missing = ctx.alloc_device(4)?;
         let mut host = ctx.alloc_pinned(2 * WORDS * 4)?;
         let mapped = host.device_ptr()?;
-        stream.memset_d32_async(picks.ptr(), 7, 10)?;
+        let groups = ctx.alloc_device(31 * 4)?;
+        for i in 0..10 {
+            stream.memset_d32_async(picks.at(i * 4), (7 + i) as u32, 1)?;
+        }
         stream.memset_d32_async(map.ptr(), u32::MAX, 512)?;
         stream.synchronize()?;
         let graph = record(&stream, || {
             for layer in 0..2 {
                 let row = mapped + (layer * WORDS * 4) as u64;
                 op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr())?;
-                op.wait_routes(&stream, row, missing.ptr())?;
+                op.wait_routes(&stream, row, missing.ptr(), picks.ptr(), map.ptr(), 512,
+                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84))?;
             }
             Ok(())
         })?;
@@ -164,7 +171,7 @@ mod tests {
                     std::hint::spin_loop();
                 }
                 assert_eq!(grants.word(layer, ROUTES_READY).load(Ordering::Acquire), 2);
-                assert_eq!(unsafe { words.add(layer * WORDS + 9).read_volatile() }, 7);
+                assert_eq!(unsafe { words.add(layer * WORDS + 9).read_volatile() }, 16);
                 if early_exit { break; }
                 grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
             }
@@ -173,6 +180,21 @@ mod tests {
             stream.synchronize()?;
             assert_eq!(host.as_i32_mut()[WORDS + ROUTES_READY], 2);
         }
+        // The same captured graph handles all hits without a host grant.
+        for i in 0..10 {
+            stream.memset_d32_async(map.at((7 + i) * 4), (100 - i) as u32, 1)?;
+        }
+        host.as_mut_slice().fill(0);
+        graph.launch(&stream)?;
+        let mut result = ctx.alloc_pinned(31 * 4)?;
+        unsafe { stream.dtoh_async(result.as_mut_ptr(), groups.ptr(), groups.len())?; }
+        stream.synchronize()?;
+        assert_eq!(host.as_i32_mut()[WORDS + ROUTES_READY], 1);
+        let data = result.as_i32_mut();
+        for i in 0..10 {
+            assert_eq!((data[i], data[10 + i], data[21 + i]), (100 - i as i32, 100 - i as i32, i as i32));
+        }
+        assert_eq!(data[20], 10);
         Ok(())
     }
 }

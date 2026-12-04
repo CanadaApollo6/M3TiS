@@ -99,11 +99,18 @@ impl Qwen4ExpOps {
     pub fn publish_routes(&self, stream: &Stream, mut ids: CuDevicePtr, mut map: CuDevicePtr,
                           mut row: CuDevicePtr, mut miss: CuDevicePtr) -> Result<()> {
         let mut args = [(&raw mut ids).cast(), (&raw mut map).cast(), (&raw mut row).cast(), (&raw mut miss).cast()];
-        unsafe { self.publish_routes.launch((1,1,1), (1,1,1), 0, stream, &mut args) }
+        unsafe { self.publish_routes.launch((1,1,1), (32,1,1), 0, stream, &mut args) }
     }
-    pub fn wait_routes(&self, stream: &Stream, mut row: CuDevicePtr, mut miss: CuDevicePtr) -> Result<()> {
-        let mut args = [(&raw mut row).cast(), (&raw mut miss).cast()];
-        unsafe { self.wait_routes.launch((1,1,1), (1,1,1), 0, stream, &mut args) }
+    /// Resolve the singleton graph's ten slot IDs after the host has serviced any misses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_routes(&self, stream: &Stream, mut row: CuDevicePtr, mut miss: CuDevicePtr,
+                       mut picks: CuDevicePtr, mut map: CuDevicePtr, slots: usize, mut mapped: CuDevicePtr,
+                       mut uids: CuDevicePtr, mut count: CuDevicePtr, mut members: CuDevicePtr) -> Result<()> {
+        let mut size = slots as i32;
+        let mut args = [(&raw mut row).cast(), (&raw mut miss).cast(), (&raw mut picks).cast(),
+            (&raw mut map).cast(), (&raw mut size).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(),
+            (&raw mut count).cast(), (&raw mut members).cast()];
+        unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 
     /// Split fp16 [rows, 5, 128], append the raw keys, then pool newly complete blocks.
