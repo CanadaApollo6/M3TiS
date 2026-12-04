@@ -32,6 +32,17 @@ def report(db, start, end, tiles):
         if name == KERNEL:
             kernels = spans
     print(f"GPU idle  {(end - start - union_ns(activity)) / 1e6:.3f} ms")
+    # A mapped-memory wait is a GPU kernel. A transfer concurrent only with a
+    # waiting block does not overlap useful model computation.
+    waits = db.execute(
+        f"SELECT k.start,k.end FROM {KERNEL} k JOIN StringIds s ON k.shortName=s.id "
+        "WHERE k.start>=? AND k.end<=? AND s.value='q4_wait_routes'", bounds
+    ).fetchall()
+    if waits:
+        waiting = set(waits)
+        kernels = [span for span in kernels if span not in waiting]
+        print(f"Router waits  {len(waits)} calls, {union_ns(waits) / 1e6:.3f} ms; "
+              f"useful kernels {union_ns(kernels) / 1e6:.3f} ms")
     copies = db.execute(f"SELECT start,end,bytes FROM {COPY} WHERE {within} "
                         "AND copyKind=1 AND bytes IN (512000,614400)", bounds).fetchall()
     # Nsight may emit one activity for all nine copies in cuMemcpyBatchAsync_v2,
@@ -52,7 +63,7 @@ def report(db, start, end, tiles):
     exposed = union_ns(kernels + dma) - union_ns(kernels)
     trellises = sum(c[2] for c in copies) + sum(c[3] for c in combined)
     print(f"Expert H2D  {trellises} bytes, {active / 1e6:.3f} ms, "
-          f"{exposed / 1e6:.3f} ms outside kernels")
+          f"{exposed / 1e6:.3f} ms outside useful kernels")
     if any(size != trellis and trellis for _, _, size, trellis in combined):
         print("The trellis intervals include scales submitted in the same copy batch.")
     scale = db.execute(f"SELECT start,end,bytes FROM {COPY} WHERE {within} "
@@ -61,7 +72,7 @@ def report(db, start, end, tiles):
     exposed_with_scale = union_ns(kernels + with_scale) - union_ns(kernels)
     all_bytes = sum(c[2] for c in copies + scale) + sum(c[2] for c in combined)
     print(f"Expert H2D including scale-size copies  {all_bytes} bytes, "
-          f"{union_ns(with_scale) / 1e6:.3f} ms, {exposed_with_scale / 1e6:.3f} ms outside kernels")
+          f"{union_ns(with_scale) / 1e6:.3f} ms, {exposed_with_scale / 1e6:.3f} ms outside useful kernels")
     for table, key in ((KERNEL, "shortName"), (API, "nameId")):
         rows = db.execute(f"SELECT s.value,COUNT(*),SUM(a.end-a.start)*1e-6 AS ms "
                           f"FROM {table} a JOIN StringIds s ON a.{key}=s.id "

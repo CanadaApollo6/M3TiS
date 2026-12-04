@@ -180,6 +180,12 @@ The PLE projection change reuses each FP16 weight across prompt rows. A separate
 
 The n-gram reader now owns its I/O ring and row cache on a worker thread. It starts gathering at the beginning of a prompt or as soon as a decode token is known. The PLE layer consumes the ordered result and commits the history that produced it. The public first-run p0 timings for this change overlap the variation seen on this host. The benchmark establishes exact outputs and concurrent I/O submission. It does not establish a standalone p0 throughput gain.
 
+## Wider mixer tiles and greedy sampling
+
+The engine still visits each layer once for an 8,192-row batch. Within that visit it now groups up to 256 rows for attention, recurrent and hyper-connection kernels. At `aa7612b` the first tier-plan p0 prefill increased from 671.0 to 833.1 tok/s, or from 11.5% to 14.3% of the H2D-only roof for the measured bytes. Both requests transferred 23.90 GB of expert trellises. These are single-process observations. The repeated measurements and ranges appear in the revision table. A second carry test compares full-vocabulary outputs across 64-row splits at prompt lengths 256, 455 and 520, then feeds eight more tokens through each state.
+
+Greedy sampling now downloads one 32-bit token ID after reducing the logits on the GPU. Positive-temperature generation still downloads the complete FP32 vector. The five warm short requests in the initial comparison rose from a median of 70.3 to 73.5 tok/s (38.9% to 40.6% of the zero-miss bandwidth roof). Both sides returned the same nine IDs. The separate frozen-vocabulary check also passed at both pool sizes.
+
 ## What the original state-carry gate covers
 
 At `aeb2022`, an independent release probe fed the first 64 p0 tokens through the complete model, then supplied token 65 and compared all 248,320 FP32 logits. The 9+55 and 32+32 splits matched one 64-row call bit for bit. The 7+57 and 63+1 splits changed every logit, with maximum absolute differences of 0.58063 and 0.23809. Those splits cross the original EXL3 dispatch boundary between the one-to-eight-row split-K kernel and the larger prefill kernel. Unit 4 separately requires eight singleton forwards to match one eight-row call from the same state, including after the first sparse position.
@@ -205,11 +211,13 @@ Each row includes the preceding revisions. Rates are public CLI tokens/s at the 
 | `b423f83` Read the next layer from NVMe | 485.0 [457.1–487.9] / 12.5% | 42.5 [41.6–42.6] / 30.3% | 71.8 [71.6–71.9] / 39.6% | 5 | 0.920 | Exact |
 | `b19b770` Stage the next layer into its own VRAM slots | 485.4 [480.3–487.5] / 13.2% | 42.0 [39.8–42.3] / 30.0% | 71.7 [71.2–72.1] / 39.6% | 5 | 0.972 | Exact |
 | `8de6686` Fill both expert tiers during load | 661.1 [642.7–664.5] / 11.3% | 40.8 [40.4–42.7] / 29.6% | 71.5 [70.5–71.7] / 39.5% | 5 | 0.613 | Exact |
-| `6f0dce6` Run the shared expert during router resolution | 658.1 [653.6–661.0] / 11.3% | 41.9 [40.3–43.2] / 29.6% | 71.8 [71.5–71.8] / 39.6% | 4 | 0.613 | Exact |
-| `b6d3ab7` Run the resident routes during miss transfers | 659.3 [654.5–661.2] / 11.3% | 42.5 [41.8–42.9] / 28.9% | 71.5 [71.2–71.6] / 39.5% | 3 | 0.613 | Exact |
-| `5af51bc` Coalesce singleton sparse value reads | 660.8 [659.0–660.9] / 11.3% | 45.0 [43.6–47.0] / 30.6% | 70.3 [70.0–70.5] / 38.8% | 3 | 0.613 | Exact |
+| `6f0dce6` Run the shared expert during router resolution | 657.5 [367.5–661.0] / 11.3% | 41.8 [19.2–43.2] / 29.5% | 71.8 [71.5–71.8] / 39.6% | 5 | 0.613 | Exact |
+| `b6d3ab7` Run the resident routes during miss transfers | 656.9 [368.0–661.2] / 11.3% | 42.2 [19.0–42.9] / 28.6% | 71.5 [71.2–71.6] / 39.5% | 4 | 0.613 | Exact |
+| `5af51bc` Coalesce singleton sparse value reads | 660.8 [659.0–662.1] / 11.3% | 44.9 [43.6–47.0] / 30.5% | 70.3 [70.0–70.5] / 38.8% | 4 | 0.613 | Exact |
 | `3e92e9a` Tile the two FP16-input PLE projections | 682.2 / 11.7% | 46.3 / 31.5% | 71.5 [71.4–71.7] / 39.5% | 1 | 0.613 | Exact |
 | `277d900` Read n-gram rows while the first layer computes | 671.0 / 11.5% | 43.8 / 29.8% | 71.5 [71.4–71.8] / 39.5% | 1 | 0.613 | Exact |
+| `aa7612b` Widen mixer tiles to 256 rows | 833.1 / 14.3% | 47.1 / 32.0% | 70.3 [70.2–70.4] / 38.9% | 1 | 0.613 | Exact |
+| `bd525dd` Sample greedy outputs on the GPU | 831.8 / 14.3% | 45.1 / 30.6% | 73.5 [73.4–73.7] / 40.6% | 1 | 0.613 | Exact |
 
 Prefill percentages divide the observed throughput by the H2D ceiling for the trellis bytes actually transferred during that request. One pack pass is 39,007,027,200 bytes. Reducing the number of passes raises that ceiling, so prefill throughput can increase while the percentage falls. Decode percentages use the device bytes above plus miss trellises and scales at 22.7 GB/s. For each transfer schedule, an eight-step trace supplies the fraction of DMA outside GPU kernels. Rows that change only compute reuse the most recent fraction as an estimate until the next trace. Before overlap, measured p0 transfers were completely exposed. Short repeated chats had zero physical expert misses.
 
