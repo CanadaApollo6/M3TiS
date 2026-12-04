@@ -176,7 +176,7 @@ __device__ __forceinline__ void decode_tile_smem(
 // When sk > 1, writes partial sums to `z_part[split, rows, N]` for deterministic reduction.
 // Launch: grid(N / 128, sk, 1), block(128, 1, 1)
 // =================================================================================================
-template <int K2, int CB>
+template <int K2, int CB, bool OneRow = false>
 __device__ __forceinline__ void dense_m8_impl(
     const half* __restrict__ x_hat,       // [rows, K] fp16 (contiguous stride K)
     const uint32_t* __restrict__ trellis, // [K/16, N/16, 4*K2] u32
@@ -190,9 +190,10 @@ __device__ __forceinline__ void dense_m8_impl(
     int32_t sk,
     int32_t out_dtype
 ) {
-    constexpr int NT = 8;
+    constexpr int NT = OneRow ? 2 : 8;
+    constexpr int COLS = 16 * NT;
     constexpr int TW = tile_words<K2>();
-    constexpr int VEC16_PER_WARP = 2 * TW; // (8 * TW * 4B) / 16B
+    constexpr int VEC16_PER_WARP = NT * TW / 4; // (8 * TW * 4B) / 16B
 
     const int nblock = blockIdx.x;
     const int split = blockIdx.y;
@@ -203,7 +204,7 @@ __device__ __forceinline__ void dense_m8_impl(
 
     const int ntiles = N >> 4;
     const int nt0 = nblock * NT;
-    const int n0 = nblock * 128;
+    const int n0 = nblock * COLS;
 
     const int total_groups = K >> 6; // K / 64 (each group = 4 kt slices, 1 per warp)
     const int n_iters = total_groups / sk;
@@ -213,9 +214,9 @@ __device__ __forceinline__ void dense_m8_impl(
     union Smem {
         struct {
             uint32_t sh_t[2][4][NT * TW];
-            half sh_x[2][4][8][16];
+            half sh_x[2][4][OneRow ? 1 : 8][16];
         } pipe;
-        float sh_red[4][8][128];
+        float sh_red[4][OneRow ? 1 : 8][COLS];
     };
     __shared__ __align__(16) Smem smem;
 
@@ -227,7 +228,7 @@ __device__ __forceinline__ void dense_m8_impl(
         for (int idx = lane; idx < VEC16_PER_WARP; idx += 32) {
             cp_async_cg_16(dst_t + idx * 4, src_t + idx * 4);
         }
-        if (lane < 16) {
+        if (!OneRow && lane < 16) {
             const int xr = lane >> 1;       // 0..7
             const int xc = (lane & 1) << 3; // 0 or 8
             if (xr < rows) {
@@ -265,10 +266,15 @@ __device__ __forceinline__ void dense_m8_impl(
         }
         __syncwarp();
 
-        const uint32_t bx[2] = {
-            *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t]),
-            *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t + 8]),
-        };
+        uint32_t bx[2];
+        if constexpr (OneRow) {
+            const half* row = x_hat + (kt_base + iter * 4) * 16 + 2 * t;
+            bx[0] = g ? 0u : *reinterpret_cast<const uint32_t*>(row);
+            bx[1] = g ? 0u : *reinterpret_cast<const uint32_t*>(row + 8);
+        } else {
+            bx[0] = *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t]);
+            bx[1] = *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t + 8]);
+        }
         const uint32_t* base_t = smem.pipe.sh_t[cur][warp];
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
@@ -289,14 +295,24 @@ __device__ __forceinline__ void dense_m8_impl(
 
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
-        smem.sh_red[warp][2 * t][j * 16 + g]         = acc[j][0];
-        smem.sh_red[warp][2 * t + 1][j * 16 + g]     = acc[j][1];
-        smem.sh_red[warp][2 * t][j * 16 + g + 8]     = acc[j][2];
-        smem.sh_red[warp][2 * t + 1][j * 16 + g + 8] = acc[j][3];
+        if constexpr (OneRow) {
+            if (t == 0) {
+                smem.sh_red[warp][0][j * 16 + g] = acc[j][0];
+                smem.sh_red[warp][0][j * 16 + g + 8] = acc[j][2];
+            }
+        } else {
+            smem.sh_red[warp][2 * t][j * 16 + g]         = acc[j][0];
+            smem.sh_red[warp][2 * t + 1][j * 16 + g]     = acc[j][1];
+            smem.sh_red[warp][2 * t][j * 16 + g + 8]     = acc[j][2];
+            smem.sh_red[warp][2 * t + 1][j * 16 + g + 8] = acc[j][3];
+        }
     }
     __syncthreads();
 
     const int col = 4 * lane;
+    // OneRow writes partial sums for a 32-column tile. The existing 128-column
+    // reduction completes its split-K and Hadamard transform in the original order.
+    if (OneRow && col >= COLS) return;
     for (int r = warp; r < rows; r += 4) {
         const float4 s0 = *reinterpret_cast<const float4*>(&smem.sh_red[0][r][col]);
         const float4 s1 = *reinterpret_cast<const float4*>(&smem.sh_red[1][r][col]);
@@ -490,6 +506,14 @@ __device__ __forceinline__ void dense_pf_impl(
 } // namespace m3tis_exl3_dense
 
 extern "C" {
+
+__global__ void __launch_bounds__(128) m3tis_exl3_dense_m1_k12_cb2(
+    const half* x, const uint32_t* trellis, const half* svh, float* partial, void* out,
+    int out_stride, int rows, int n, int k, int sk, int dtype) {
+    m3tis_exl3_dense::dense_m8_impl<12, 2, true>(
+        x, trellis, svh, partial, out, out_stride, rows, n, k, sk, dtype);
+}
+
 
 // Input Hadamard rotation: `x_hat[r, k] = FWHT128(x[r, blk] * suh[blk]) * HAD_SCALE` (fp16).
 // Launch: grid(K / 128, rows, 1), block(32, 1, 1)

@@ -67,6 +67,7 @@ pub struct Exl3DenseKernels {
     reduce_svh: CudaFunction,
     // Indexed by [codebook][k2 - 2].
     m8: [Vec<CudaFunction>; 2],
+    m1_k12_mul1: CudaFunction,
     pf: [Vec<CudaFunction>; 2],
 }
 
@@ -90,8 +91,10 @@ impl Exl3DenseKernels {
             load_set("m3tis_exl3_dense_pf", 1)?,
             load_set("m3tis_exl3_dense_pf", 2)?,
         ];
+        let m1_k12_mul1 = module.function("m3tis_exl3_dense_m1_k12_cb2")?;
         Ok(Self {
             _module: module,
+            m1_k12_mul1,
             rot_in,
             reduce_svh,
             m8,
@@ -263,9 +266,15 @@ impl Exl3DenseKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut out_dtype_i as *mut _ as *mut c_void,
             ];
+            // Use the narrower singleton kernel only for measured split-K Flash-Next shapes.
+            let singleton = rows == 1 && sk > 1 && cb_idx == 1 && w.k2 == 12
+                && matches!((w.k, w.n),
+                    (2560, 512 | 640 | 6144 | 10240 | 12288) | (640 | 6144, 2560));
+            let (kernel, cols) = if singleton { (&self.m1_k12_mul1, 32) }
+                else { (&self.m8[cb_idx][b_idx], 128) };
             unsafe {
-                self.m8[cb_idx][b_idx].launch(
-                    ((w.n / 128) as u32, sk as u32, 1),
+                kernel.launch(
+                    ((w.n / cols) as u32, sk as u32, 1),
                     (128, 1, 1),
                     0,
                     stream,
