@@ -645,3 +645,44 @@ extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* m
     }
     if (!lane) *count = __popc(mask);
 }
+
+// Reuse a 2,560-wide projection across a small row/output tile. Scheduling
+// consecutive row tiles from the same columns keeps the FP16 weights in cache.
+template<int Rows, int Outputs, class Input>
+__device__ __forceinline__ void q4_project_scattered(const Input* x, const half* weights,
+        float* y, int features, int mode) {
+    static_assert(Rows * Outputs == 32);
+    constexpr int width = 2560;
+    const int linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const int row = linear % gridDim.y * Rows;
+    const int col = (linear / gridDim.y * 4 + threadIdx.x / 32) * Outputs;
+    const unsigned lane = threadIdx.x % 32;
+    float sums[32] = {};
+    #pragma unroll 2
+    for (int i = lane; i < width; i += 32) {
+        float w[Outputs];
+        #pragma unroll
+        for (int c = 0; c < Outputs; ++c)
+            w[c] = __half2float(weights[(col + c) * width + i]);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float value = float(x[(row + r) * width + i]);
+            #pragma unroll
+            for (int c = 0; c < Outputs; ++c)
+                sums[r * Outputs + c] = fmaf(value, w[c], sums[r * Outputs + c]);
+        }
+    }
+    q4_reduce_outputs<32>(sums, lane);
+    y[(row + lane / Outputs) * features + col + lane % Outputs] = linear_output(sums[0], mode);
+}
+
+extern "C" __global__ void q4_project_rows8(const void* x, const half* weights, float* y,
+                                             int inputs, int outputs, int mode) {
+    if (mode == 3) q4_project_scattered<8, 4>(static_cast<const half*>(x), weights, y, outputs, mode);
+    else q4_project_scattered<8, 4>(static_cast<const float*>(x), weights, y, outputs, mode);
+}
+
+extern "C" __global__ void q4_project_ple_rows4(const half* x, const half* weights, float* y,
+                                                 int inputs, int outputs, int mode) {
+    q4_project_scattered<4, 8>(x, weights, y, outputs, mode);
+}

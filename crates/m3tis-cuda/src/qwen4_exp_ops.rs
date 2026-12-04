@@ -24,6 +24,8 @@ pub struct Qwen4ExpOps {
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
+    project_rows8: CudaFunction,
+    project_ple_rows4: CudaFunction,
     pack_hc: CudaFunction,
     small_projection: CudaFunction,
     hc_vec: CudaFunction,
@@ -59,6 +61,8 @@ impl Qwen4ExpOps {
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
+            project_rows8: m.function("q4_project_rows8")?,
+            project_ple_rows4: m.function("q4_project_ple_rows4")?,
             pack_hc: m.function("q4_pack_hc")?,
             small_projection: m.function("q4_small_projections")?,
             hc_vec: m.function("q4_hc_vec")?,
@@ -308,7 +312,14 @@ impl Qwen4ExpOps {
             return Ok(());
         }
         let tiled = rows.is_multiple_of(4) && outputs >= 256;
-        let (kernel, columns, groups, threads) = if tiled && matches!(mode, Projection::Ple) && outputs.is_multiple_of(8) {
+        let scatter = inputs == 2560 && rows.is_multiple_of(8) && outputs.is_multiple_of(32);
+        let ple = matches!(mode, Projection::Ple) && matches!(outputs, 2560 | 10240);
+        let router = matches!(mode, Projection::Plain) && outputs == 512;
+        let (kernel, columns, groups, threads) = if scatter && rows >= 128 && (ple || router) {
+            (&self.project_rows8, 16, rows / 8, 128)
+        } else if scatter && rows >= 16 && ple {
+            (&self.project_ple_rows4, 32, rows / 4, 128)
+        } else if tiled && matches!(mode, Projection::Ple) && outputs.is_multiple_of(8) {
             (&self.linear_tile8_half, 32, rows / 4, 128)
         } else if tiled && outputs == 320 {
             (&self.linear_tile2, 8, rows / 4, 128)
