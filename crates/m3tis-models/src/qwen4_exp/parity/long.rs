@@ -114,6 +114,13 @@ impl AgentOracle {
     }
 }
 
+/// Expert-cache budget for the layer-major half of `unit4_agent_prefill`. Set
+/// `QWEN4_PARITY_VRAM_GIB` when other processes hold VRAM; residency changes only
+/// which experts are copied in, not the arithmetic the bit-exact checks compare.
+fn parity_vram_gib(default: f64) -> f64 {
+    std::env::var("QWEN4_PARITY_VRAM_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 fn prompt_index() -> Result<usize> {
     let i: usize = std::env::var("M3TIS_QWEN4_PROMPT")?.parse()?;
     assert!(i < 5);
@@ -318,7 +325,7 @@ fn unit4_agent_prefill() -> Result<()> {
     drop((state, decode, eight, model, part_val, part_idx, argmax));
     let opts = LoadOptions {
         max_ctx: n, prefill_batch: PREFILL_BATCH,
-        vram_gib: Some(14.1), ram_gib: 22., prewarm_vram: true, prewarm_ram: true,
+        vram_gib: Some(parity_vram_gib(14.1)), ram_gib: 22., prewarm_vram: true, prewarm_ram: true,
         ..Default::default()
     };
     let (mut model, _) = super::load_model_with(48, opts)?;
