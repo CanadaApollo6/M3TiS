@@ -1580,6 +1580,55 @@ impl TieredExpertPool {
             + self.pf_stage_vram[2].len()
     }
 
+    /// Stage a whole next layer from ready host slots while the compute stream still uses
+    /// the current layer. Hold both sets of VRAM slots until its final kernels finish.
+    pub fn stage_next_prefill_layer(&mut self, current: usize, next: usize, scales: &mut scales::Exl3ScaleBank)
+        -> Result<usize, Box<dyn std::error::Error>> {
+        let n = self.catalog.experts_per_layer;
+        let first_pinned = self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
+        let mut hot = 0;
+        let mut cold = 0;
+        for l in [Some(current), Some(next), (first_pinned && current != 0 && next != 0).then_some(0)].into_iter().flatten() {
+            for &is_cold in &self.vram_cache.is_cold[l * n..(l + 1) * n] {
+                if is_cold && self.vram_cache.cold.is_some() { cold += 1; } else { hot += 1; }
+            }
+        }
+        if hot > self.vram_hot_slots || cold > self.vram_cold_slots { return Ok(0); }
+        let next_keys = next * n..(next + 1) * n;
+        let candidates: Vec<_> = next_keys.clone()
+            .filter(|&key| self.vram_cache.peek(key).is_none() && self.ram_cache.peek(key).is_some()).collect();
+        if candidates.is_empty() { return Ok(0); }
+        let mut lease = self.vram_cache.current_keys().to_vec();
+        lease.extend(next_keys);
+        self.vram_cache.release();
+        self.vram_cache.protect(&lease)?;
+        // Earlier H2D sources remain untouched until both promotions complete on this stream.
+        let mut sources = self.ram_cache.current_keys().to_vec();
+        sources.extend_from_slice(&candidates);
+        self.ram_cache.release();
+        self.ram_cache.protect(&sources)?;
+        if self.has_prev_compute { self.copy_stream.wait(&self.prev_compute_done)?; }
+        let mut promoted = 0;
+        for key in candidates {
+            if let Some(ticket) = self.vram_cache.reserve(key, false)? {
+                let slot = self.ram_cache.peek(key).ok_or("missing prefill DMA source")?;
+                self.enqueue_htod(key, slot, ticket.slot)?;
+                scales.sync_slot_async(&self.copy_stream, key, ticket.slot)?;
+                self.vram_cache.publish(ticket)?;
+                promoted += 1;
+            }
+        }
+        if promoted > 0 {
+            // Kernels for the current layer continue to read its unchanged device map.
+            // The next demand fences this event and uploads the new map and bit widths.
+            self.dev_map_dirty = true;
+            self.copy_done.record(&self.copy_stream)?;
+            self.bg_copy_pending = true;
+            self.stats.ram_hits += promoted as u64;
+        }
+        Ok(promoted)
+    }
+
     /// A layer-wide lease must fit both physical widths, including the permanent first layer.
     pub fn can_lease_layer(&self, layer: usize) -> bool {
         let n = self.catalog.experts_per_layer;

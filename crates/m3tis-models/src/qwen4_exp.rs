@@ -1038,7 +1038,6 @@ impl Qwen4ExpModel {
             d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
         }
-        if lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
         Ok(())
     }
 
@@ -1062,11 +1061,14 @@ impl Qwen4ExpModel {
             self.moe.pool.start_layer_prefetch(self.layers.len())
         } else { None };
         let result = (|| -> Result<()> {
+            if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, 0)?; }
             for i in 0..self.layers.len() {
-                if let Some(plan) = &plan {
-                    self.moe.pool.accept_prefetched_layer(plan, i)?;
-                }
                 self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i)?;
+                if tokens.len() >= 2048 && i + 1 < self.layers.len() {
+                    if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, i + 1)?; }
+                    self.moe.pool.stage_next_prefill_layer(i, i + 1, &mut self.moe.scales)?;
+                }
+                self.moe.pool.mark_compute_done(&self.dev.s)?;
             }
             Ok(())
         })();
