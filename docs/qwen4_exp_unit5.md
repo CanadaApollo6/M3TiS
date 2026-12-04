@@ -196,6 +196,8 @@ After graph capture and HC fusion, Nsight recorded eight one-token forwards for 
 
 Fixed-shape graphs replayed the 36 recurrent prefixes and the 48 MoE tails. The twelve attention prefixes still used their current position. Each of 48 router readbacks returned ten selected IDs to the host. The first step submitted 84 graphs and 337 individual kernels. Its 1.96 ms of GPU idle time bounds what eliminating idle intervals alone could recover in this trace. At 150 tokens/s the entire step has 6.67 ms, about half its measured kernel time.
 
+Revision `19e1f30` captures all 48 layers in a single graph for each attention regime. A mapped buffer publishes the ten routed IDs per layer to the host. A GPU waiter resumes missing slots after their weights arrive. In five alternating release-process pairs with a 28-token prompt and 64 decode forwards, this first whole graph was 1.71% slower on the first chat (range 1.08% to 3.80% slower), and 1.51% faster on the repeated chats (range 1.09% to 1.97% faster), compared with the segmented graphs at `260f4fa`. Each process ran six complete requests. The repeated measurement is the median of its last five. The two schedules produced the same 65 IDs in every request. The GPU error-path test also injected a failure after graph launch and verified that later waiting layers drained.
+
 ## Overlapping prefill reads and transfers
 
 Compacting the token-to-expert lists into occupied 16-row tiles reduced grouped EXL3 execution on p0. A later trace measured 1.162 s for 1,152 grouped launches, down from 2.398 s for 9,216 launches before compaction. Both used the same 16-row tensor-core operator, with the same slot-order weighted sum.
