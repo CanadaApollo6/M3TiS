@@ -120,6 +120,9 @@ impl Exl3ScaleBank {
         let copies: [_; 3 + NUM_SCALES] = std::array::from_fn(|i| {
             if i < 3 { trellises[i] } else { self.scale_copy(i - 3, key, slot) }
         });
+        // A fallback can enqueue a prefix before returning a driver error.
+        // Reassign the slot only after all six scales have been submitted.
+        self.slot_owner[slot] = -1;
         unsafe { stream.htod_batch(copies)?; }
         self.slot_owner[slot] = key as i32;
         Ok(())
@@ -135,6 +138,7 @@ impl Exl3ScaleBank {
         if self.slot_owner[vram_slot] == global_key as i32 {
             return Ok(false);
         }
+        self.slot_owner[vram_slot] = -1;
         for s in 0..NUM_SCALES {
             let (dst, src, stride) = self.scale_copy(s, global_key, vram_slot);
             unsafe {

@@ -1383,6 +1383,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult> {
         let traffic = std::env::var_os("M3TIS_QWEN4_TRAFFIC").is_some();
+        let writeback_start = self.model.moe.pool.layer_writeback_bytes;
         let initial = self.pool_stats();
         let prompt = req.prompt_tokens;
         if prompt.is_empty()
@@ -1447,6 +1448,8 @@ impl InferenceEngine for Qwen4ExpEngine {
         }
         result.decode_secs = start.elapsed().as_secs_f64();
         if traffic {
+            let writeback = self.model.moe.pool.layer_writeback_bytes - writeback_start;
+            eprintln!("[qwen4 traffic prefill writeback] dtoh_bytes={writeback}");
             for (phase, end, begin) in [
                 ("prefill", after_prefill, initial),
                 ("decode", self.pool_stats(), after_prefill),

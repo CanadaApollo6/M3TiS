@@ -547,3 +547,50 @@ fn unit4_isolated_attention() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Flash-Next checkpoint, expert pack, and tier-plan pools"]
+fn unit5_prefill_writeback_payload() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let opts = LoadOptions {
+        max_ctx: 2048,
+        prefill_batch: PREFILL_BATCH,
+        vram_gib: Some(14.1),
+        ram_gib: 22.,
+        prewarm_vram: true,
+        prewarm_ram: true,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    let tokens = Prompt::fixture("agent", 0).tokens();
+    let pool = &model.moe.pool;
+    let device_only: Vec<_> = (0..pool.catalog.entries.len())
+        .filter(|&key| pool.vram_cache.peek(key).is_some() && pool.ram_cache.peek(key).is_none())
+        .collect();
+    // Reopen the same inode without O_DIRECT so the reference reader can use ordinary slices.
+    let pack = std::fs::File::open(format!("/proc/self/fd/{}", pool.pack_fd()))?;
+    let mut state = model.new_state(2048)?;
+    let _ = model.prefill_batch(&mut state, &tokens[..2048])?;
+    model.dev.s.synchronize()?;
+    let pool = &model.moe.pool;
+    pool.copy_stream.synchronize()?;
+    assert!(pool.layer_writeback_bytes > 0);
+    let mut reference = Vec::new();
+    let mut checked = [0usize; 2];
+    for key in device_only {
+        let Some((pointers, _)) = pool.ram_expert_ptrs(key) else { continue };
+        let entry = &pool.catalog.entries[key];
+        for (component, pointer) in entry.components.iter().zip(pointers) {
+            reference.resize(component.len, 0);
+            pack.read_exact_at(&mut reference, component.offset)?;
+            // Every DMA above is fenced and the pool stays immutably borrowed.
+            let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), component.len) };
+            assert!(bytes == reference, "incorrect host trellis for expert {key}");
+        }
+        checked[usize::from(entry.components[0].k2 == 6)] += 1;
+    }
+    assert!(checked.iter().all(|&n| n > 16), "expected ring reuse at both packed widths: {checked:?}");
+    println!("compared all three trellises for {checked:?} formerly device-only experts against the pack");
+    Ok(())
+}

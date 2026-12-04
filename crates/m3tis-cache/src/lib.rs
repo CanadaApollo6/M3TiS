@@ -460,6 +460,10 @@ impl SlotCache {
             io::Error::new(io::ErrorKind::WouldBlock, "no evictable cache slot available")
         })?;
 
+        Ok(Some(self.reserve_slot(key, is_prefetch, victim)))
+    }
+
+    fn reserve_slot(&mut self, key: usize, is_prefetch: bool, victim: usize) -> (Ticket, Option<usize>) {
         let old_key = self.slots[victim].key;
         if let Some(lru) = &mut self.layer_lru {
             if let Some(old) = old_key {
@@ -502,14 +506,14 @@ impl SlotCache {
             }
         }
         self.inflight[key] = victim as i32;
-        Ok(Some((
+        (
             Ticket {
                 key,
                 slot: victim,
                 generation: gen_next,
             },
             old_key,
-        )))
+        )
     }
 
     fn select_victim(&mut self, key: usize, is_prefetch: bool) -> Option<usize> {
@@ -901,6 +905,34 @@ impl SplitSlotCache {
         res
     }
 
+    /// Exchange only the ready source being promoted. Its H2D completes before
+    /// a writeback can overwrite the same host slot. Normal lease release still
+    /// clears the source's demand mark. Other readers keep their original slots.
+    fn reserve_writeback(&mut self, source: usize, displaced: usize) -> io::Result<Option<Ticket>> {
+        let split = self.cold.is_some();
+        if (split && self.is_cold[source] != self.is_cold[displaced])
+            || self.peek(displaced).is_some() || self.pending(displaced).is_some()
+        {
+            return Ok(None);
+        }
+        let (cache, offset) = match &mut self.cold {
+            Some(cold) if self.is_cold[source] => (cold, self.hot_cap),
+            _ => (&mut self.hot, 0),
+        };
+        let slot = cache.peek(source).ok_or_else(|| io::Error::other("missing prefill DMA source"))?;
+        // Only a source exclusively leased by the current staging call reaches here.
+        if !cache.demand_mark[source] || !cache.slots[slot].leased {
+            return Err(io::Error::other("unprotected prefill DMA source"));
+        }
+        cache.slots[slot].leased = false;
+        let removed = cache.evict_key(source);
+        debug_assert_eq!(removed, Some(slot));
+        let (ticket, evicted) = cache.reserve_slot(displaced, true, slot);
+        debug_assert!(evicted.is_none());
+        self.map[source] = ABSENT;
+        Ok(Some(Ticket { slot: ticket.slot + offset, ..ticket }))
+    }
+
     pub fn reserve_if_hotter(
         &mut self,
         key: usize,
@@ -1086,6 +1118,26 @@ pub struct LayerPrefetchPlan {
     boundaries: Vec<usize>,
 }
 
+struct LayerWriteback {
+    stream: Stream,
+    uploaded: Vec<Event>,
+    saved: Vec<Event>,
+    head: usize,
+}
+
+impl LayerWriteback {
+    fn new(ctx: &Arc<CudaContext>) -> Result<Self, m3tis_cuda::CudaError> {
+        let mut uploaded = Vec::with_capacity(PF_STAGE_SLOTS);
+        let mut saved = Vec::with_capacity(PF_STAGE_SLOTS);
+        for _ in 0..PF_STAGE_SLOTS {
+            uploaded.push(ctx.event()?);
+            saved.push(ctx.event()?);
+        }
+        Ok(Self { stream: ctx.stream()?, uploaded, saved, head: 0 })
+    }
+}
+
+
 pub struct TieredExpertPool {
     pub catalog: PackCatalog,
     file: DirectFile,
@@ -1128,6 +1180,8 @@ pub struct TieredExpertPool {
     pf_stage_ram: [PinnedHostBuf; 3],
     pf_stage_ram_buf_idx: [i32; 3],
     pf_stage_vram: [DeviceBuf; 3],
+    layer_writeback: Option<LayerWriteback>,
+    pub layer_writeback_bytes: u64,
     pf_stage_ptrs: [DeviceBuf; 3],
     pf_h_k2: [[PinnedHostBuf; 3]; PF_RING_BUFS],
     pf_d_k2: [DeviceBuf; 3],
@@ -1531,6 +1585,10 @@ impl TieredExpertPool {
             pf_stage_ram,
             pf_stage_ram_buf_idx,
             pf_stage_vram,
+            layer_writeback: if layer_decode_width.is_some() && std::env::var_os("M3TIS_QWEN4_NO_WRITEBACK").is_none() {
+                Some(LayerWriteback::new(ctx)?)
+            } else { None },
+            layer_writeback_bytes: 0,
             pf_stage_ptrs,
             pf_h_k2,
             pf_d_k2,
@@ -1618,34 +1676,98 @@ impl TieredExpertPool {
         self.vram_cache.protect(&lease)?;
         // Earlier H2D sources remain untouched until both promotions complete on this stream.
         let mut sources = self.ram_cache.current_keys().to_vec();
+        let protected_sources: std::collections::HashSet<_> = sources.iter().copied()
+            .filter(|key| (next * n..(next + 1) * n).contains(key)).collect();
         sources.extend_from_slice(&candidates);
         self.ram_cache.release();
         self.ram_cache.protect(&sources)?;
         if self.has_prev_compute { self.copy_stream.wait(&self.prev_compute_done)?; }
-        let mut promoted = 0;
-        for key in candidates {
-            if let Some(ticket) = self.vram_cache.reserve(key, false)? {
-                let slot = self.ram_cache.peek(key).ok_or("missing prefill DMA source")?;
-                let copies = std::array::from_fn(|p| self.trellis_copy(key, slot, ticket.slot, p));
-                if let Err(err) = scales.stage_expert(&self.copy_stream, key, ticket.slot, copies) {
-                    self.copy_stream.synchronize()?;
-                    self.vram_cache.abort(ticket)?;
-                    return Err(err.into());
+        let writeback_start = self.layer_writeback_bytes;
+        let staged = (|| -> Result<usize, Box<dyn std::error::Error>> {
+            let mut promoted = 0;
+            for key in candidates {
+                let source = self.ram_cache.peek(key).ok_or("missing prefill DMA source")?;
+                let Some((target, displaced)) = self.vram_cache.reserve_evict(key, false)? else { continue };
+                self.dev_map_dirty = true;
+                let mut backup = None;
+                let mut submit = || -> Result<(), Box<dyn std::error::Error>> {
+                    if let Some(old) = displaced.filter(|_| self.layer_writeback.is_some() && !protected_sources.contains(&key)) {
+                        backup = self.ram_cache.reserve_writeback(key, old)?;
+                    }
+                    self.copy_prefill_expert(key, source, target, backup, scales)?;
+                    if let Some(saved) = backup {
+                        self.ram_cache.publish(saved)?;
+                        backup = None;
+                    }
+                    self.vram_cache.publish(target)?;
+                    Ok(())
+                };
+                if let Err(error) = submit() {
+                    // No other thread owns these tickets. The outer fence drains
+                    // all queued operations before these slots can be reused.
+                    if let Some(saved) = backup { self.ram_cache.abort(saved)?; }
+                    self.vram_cache.abort(target)?;
+                    return Err(error);
                 }
-                self.record_htod(key, ticket.slot);
-                self.vram_cache.publish(ticket)?;
+                self.record_htod(key, target.slot);
                 promoted += 1;
             }
+            if promoted > 0 {
+                if self.layer_writeback_bytes != writeback_start {
+                    let ring = self.layer_writeback.as_ref().unwrap();
+                    let last = (ring.head + PF_STAGE_SLOTS - 1) % PF_STAGE_SLOTS;
+                    self.copy_stream.wait(&ring.saved[last])?;
+                }
+                // The next demand fences both streams before releasing a CPU
+                // lease or uploading the new slot map to the compute stream.
+                self.copy_done.record(&self.copy_stream)?;
+                self.bg_copy_pending = true;
+                self.stats.ram_hits += promoted as u64;
+            }
+            Ok(promoted)
+        })();
+        if staged.is_err() {
+            let upload = self.copy_stream.synchronize();
+            let download = self.layer_writeback.as_ref().map(|ring| ring.stream.synchronize()).transpose();
+            upload?;
+            download?;
         }
-        if promoted > 0 {
-            // Kernels for the current layer continue to read its unchanged device map.
-            // The next demand fences this event and uploads the new map and bit widths.
-            self.dev_map_dirty = true;
-            self.copy_done.record(&self.copy_stream)?;
-            self.bg_copy_pending = true;
-            self.stats.ram_hits += promoted as u64;
+        staged
+    }
+
+    fn copy_prefill_expert(
+        &mut self, key: usize, source: usize, target: Ticket, backup: Option<Ticket>,
+        scales: &mut scales::Exl3ScaleBank,
+    ) -> Result<(), m3tis_cuda::CudaError> {
+        let copies = std::array::from_fn(|p| self.trellis_copy(key, source, target.slot, p));
+        let Some(saved) = backup else {
+            return scales.stage_expert(&self.copy_stream, key, target.slot, copies);
+        };
+        // Keep the displaced trellises in the existing streaming ring. Each
+        // writeback starts after H2D has consumed its exact host destination.
+        let stage = self.layer_writeback.as_ref().unwrap().head;
+        let parts: [_; 3] = std::array::from_fn(|p| {
+            let offset = self.ram_slot_byte_offset(p, saved.slot);
+            let host = unsafe { self.ram_slabs[p].as_mut_ptr().add(offset) };
+            let bounce = self.pf_stage_vram[p].at(stage * self.hot_strides[p]);
+            let len = self.catalog.entries[saved.key].components[p].len;
+            (bounce, host, len)
+        });
+        let ring = self.layer_writeback.as_mut().unwrap();
+        self.copy_stream.wait(&ring.saved[stage])?;
+        for ((from, _, _), (bounce, _, len)) in copies.iter().zip(parts) {
+            self.copy_stream.dtod_async(bounce, *from, len)?;
         }
-        Ok(promoted)
+        scales.stage_expert(&self.copy_stream, key, target.slot, copies)?;
+        ring.uploaded[stage].record(&self.copy_stream)?;
+        ring.stream.wait(&ring.uploaded[stage])?;
+        for (bounce, host, len) in parts {
+            unsafe { ring.stream.dtoh_async(host, bounce, len)?; }
+        }
+        ring.saved[stage].record(&ring.stream)?;
+        ring.head = (stage + 1) % PF_STAGE_SLOTS;
+        self.layer_writeback_bytes += parts.iter().map(|p| p.2 as u64).sum::<u64>();
+        Ok(())
     }
 
     /// A layer-wide lease must fit both physical widths, including the permanent first layer.
@@ -3875,6 +3997,41 @@ impl TieredExpertPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_writeback_reuses_only_its_promoted_source() {
+        let mut cache = SplitSlotCache::new(6, 2, 2, vec![false, false, true, true, true, false],
+                                            EvictionPolicy::TwoQLfu);
+        cache.protect(&[0, 1, 2, 3]).unwrap();
+        let tickets: Vec<_> = (0..4).map(|key| {
+            let t = cache.reserve(key, false).unwrap().unwrap();
+            cache.publish(t).unwrap();
+            t
+        }).collect();
+        assert!(cache.reserve_writeback(0, 4).unwrap().is_none());
+        assert!(cache.reserve_writeback(2, 3).unwrap().is_none());
+        let saved = cache.reserve_writeback(2, 4).unwrap().unwrap();
+        assert_eq!(saved.slot, tickets[2].slot);
+        assert!(cache.peek(2).is_none() && cache.peek(4).is_none());
+        assert_eq!(cache.pending(4).unwrap().slot, saved.slot);
+        assert!(cache.reserve_writeback(3, 4).unwrap().is_none());
+        assert!(cache.publish(tickets[2]).is_err());
+        assert!(cache.abort(tickets[2]).is_err());
+        for key in [0, 1, 3] {
+            assert_eq!(cache.peek(key), Some(tickets[key].slot));
+            assert!(cache.evict_key(key).is_none());
+        }
+        cache.publish(saved).unwrap();
+        assert_eq!(cache.peek(4), Some(saved.slot));
+        cache.release();
+        assert!(cache.reserve_writeback(0, 5).is_err());
+        assert_eq!(cache.peek(0), Some(tickets[0].slot));
+        cache.protect(&[0]).unwrap();
+        let abort = cache.reserve_writeback(0, 5).unwrap().unwrap();
+        cache.abort(abort).unwrap();
+        assert!(cache.peek(5).is_none() && cache.pending(5).is_none());
+        assert_eq!(cache.evict_key(4), Some(saved.slot));
+    }
 
     #[test]
     fn two_q_lfu_shields_hot_super_experts_against_prefill_scans() {
