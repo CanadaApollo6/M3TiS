@@ -125,6 +125,31 @@ At `261b76c`, all 96 tiles of a layer submit their routing decisions before one 
 
 The device receives a slot's six Hadamard scale vectors along with its three trellises. Nsight grouped the trellis copies by their exact sizes of 512,000 and 614,400 bytes. It excluded scale vectors and slot maps from the expert-pass count. Each expert sent more than once counts again.
 
+## Decode with every routed expert resident
+
+After graph capture and HC fusion, Nsight recorded eight one-token forwards for a repeated short chat at the 14.1/22 GiB tier. All 3,840 requested expert slots were resident. In the first step the GPU executed kernels for 12.81 ms in a 14.97 ms interval. Copies took 0.20 ms and the GPU was idle for 1.96 ms. The other seven steps had the same token IDs as the baseline.
+
+| First fully resident step | GPU ms | Calls |
+| --- | ---: | ---: |
+| Split-K dense EXL3 | 4.081 | 313 |
+| Paired HC down and related projections | 1.558 | 96 |
+| Grouped routed EXL3 | 1.537 | 96 |
+| HC up and four-stream mixing | 1.039 | 97 |
+| Other FP32-accumulating projections | 0.931 | 171 |
+| HC and PLE normalization | 0.595 | 100 |
+| Dense split reduction and output rotation | 0.592 | 312 |
+| Router softmax and top ten | 0.473 | 48 |
+| Dense input rotation | 0.462 | 313 |
+| Recurrent GDN step | 0.229 | 36 |
+
+Fixed-shape graphs replayed the 36 recurrent prefixes and the 48 MoE tails. The twelve attention prefixes still used their current position. Each of 48 router readbacks returned ten selected IDs to the host. The first step submitted 84 graphs and 337 individual kernels. Its 1.96 ms of GPU idle time bounds what eliminating idle intervals alone could recover in this trace. At 150 tokens/s the entire step has 6.67 ms, about half its measured kernel time.
+
+## Overlapping prefill reads and transfers
+
+Compacting the token-to-expert lists into occupied 16-row tiles reduced grouped EXL3 execution on p0. A later trace measured 1.162 s for 1,152 grouped launches, down from 2.398 s for 9,216 launches before compaction. Both used the same 16-row tensor-core operator, with the same slot-order weighted sum.
+
+The NVMe worker starts the next layer's reads while the GPU consumes the current layer. It reads missing weights into a bounded pinned ring. The compute thread publishes the ready buffers to the host cache. With enough VRAM for both layer leases, a separate CUDA stream can then copy the next layer into disjoint slots. In the first p0 trace with both stages, 0.427 s of 1.966 s of trellis and scale DMA overlapped kernels. The traced prompt spent 7.737 s in kernels and 3.942 s with no kernel or copy active. The transfer stage also increased trellis traffic from 35.868 GB to 37.907 GB because it stages a whole next layer before its routes are known.
+
 ## Operator experiments
 
 The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
