@@ -32,6 +32,10 @@ pub struct Qwen4ExpOps {
     hc_tile: CudaFunction,
     up_mix: CudaFunction,
     up_mix_rows: CudaFunction,
+    hc_down_tc: CudaFunction,
+    hc_down_reduce: CudaFunction,
+    hc_inject_rows: CudaFunction,
+    hc_up_tc: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -75,6 +79,10 @@ impl Qwen4ExpOps {
             hc_tile: m.function("q4_hc_tile")?,
             up_mix: m.function("q4_up_mix")?,
             up_mix_rows: m.function("q4_hc_up_rows")?,
+            hc_down_tc: m.function("q4_hc_down_tc")?,
+            hc_down_reduce: m.function("q4_hc_down_reduce")?,
+            hc_inject_rows: m.function("q4_hc_inject_rows")?,
+            hc_up_tc: m.function("q4_hc_up_tc")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -405,6 +413,46 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
                         (&raw mut mixed).cast(), (&raw mut size).cast()];
         unsafe { self.up_mix_rows.launch(((dim / 4) as u32, (rows / 8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// K slices of the tensor-core down projection; `hc_down_tc_scratch` sizes its partial sums.
+    pub const HC_TC_SPLITS: usize = 8;
+    pub fn hc_down_tc_scratch(rows: usize) -> usize {
+        Self::HC_TC_SPLITS * rows.next_multiple_of(64) * 320 * 4
+    }
+
+    /// Tensor-core prefill down projection with row-major FP16 `down` [320, 10,240]. FP32 inputs
+    /// split into an FP16 hi/lo pair, so `low` matches `hc_down` to rounding but not bit for bit.
+    /// The optional inject side runs `hc_down`'s exact code. `part` holds `hc_down_tc_scratch(rows)` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_tc(
+        &self, stream: &Stream, mut inputs: CuDevicePtr, mut down: CuDevicePtr, mut inject: CuDevicePtr,
+        mut part: CuDevicePtr, mut low: CuDevicePtr, mut post: CuDevicePtr, rows: usize,
+    ) -> Result<()> {
+        let padded = rows.next_multiple_of(64);
+        let splits = Self::HC_TC_SPLITS;
+        let (mut count, mut pad, mut kslice, mut nsplit) = (rows as i32, padded as i32, (10240 / splits) as i32, splits as i32);
+        let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut part).cast(),
+            (&raw mut count).cast(), (&raw mut pad).cast(), (&raw mut kslice).cast()];
+        unsafe { self.hc_down_tc.launch((5, (padded / 64) as u32, splits as u32), (128, 1, 1), 0, stream, &mut args)? };
+        let mut args = [(&raw mut part).cast(), (&raw mut low).cast(), (&raw mut count).cast(),
+            (&raw mut pad).cast(), (&raw mut nsplit).cast()];
+        unsafe { self.hc_down_reduce.launch(((rows * 320).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)? };
+        if inject != 0 {
+            let mut args = [(&raw mut inputs).cast(), (&raw mut inject).cast(), (&raw mut post).cast()];
+            unsafe { self.hc_inject_rows.launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)? };
+        }
+        Ok(())
+    }
+
+    /// Tensor-core `up_mix_rows` with row-major FP16 `up` [4 x dim, 320]; matches it to rounding.
+    pub fn up_mix_tc(&self, stream: &Stream, mut low: CuDevicePtr, mut up: CuDevicePtr,
+                     mut norm: CuDevicePtr, mut mixed: CuDevicePtr, dim: usize, rows: usize) -> Result<()> {
+        assert!(dim.is_multiple_of(64));
+        let (mut size, mut count) = (dim as i32, rows as i32);
+        let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
+                        (&raw mut mixed).cast(), (&raw mut size).cast(), (&raw mut count).cast()];
+        unsafe { self.hc_up_tc.launch(((dim / 64) as u32, rows.div_ceil(32) as u32, 1), (256, 1, 1), 0, stream, &mut args) }
     }
 
     /// Quantize a row-major FP16 `[rows, k]` matrix to INT8 with one FP16 scale per 64 inputs.

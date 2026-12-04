@@ -61,6 +61,13 @@ fn hc_int8() -> bool {
     }
 }
 
+/// Tensor-core prefill HC projections for INT8 sites (rounding-level change); `M3TIS_QWEN4_HC_TC=0`
+/// keeps the CUDA-core kernels. `M3TIS_QWEN4_EXACT` selects FP16 sites, which never use them.
+fn hc_tc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_HC_TC").as_deref() != Ok("0"))
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
@@ -748,15 +755,24 @@ impl Device {
             self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;
         }
         let nf = self.norm(x, &h.norm, r)?;
+        let tc = r > 16 && matches!(h.weights, HcWeights::Int8 { .. }) && hc_tc();
         let (down, up) = match &h.weights {
             HcWeights::Half { down, up } => (down.ptr(), up.ptr()),
-            HcWeights::Int8 { .. } => self.expand_hc(h)?,
+            HcWeights::Int8 { .. } => self.expand_hc(h, tc)?,
         };
         let low = self.temp(r * 320 * 4)?;
         let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
-        self.op.hc_down(&self.s, nf.ptr(), down, inject, low.ptr(), post.as_ref().map_or(0, |out| out.ptr()), r)?;
+        let post_ptr = post.as_ref().map_or(0, |out| out.ptr());
+        if tc {
+            let part = self.temp(Qwen4ExpOps::hc_down_tc_scratch(r))?;
+            self.op.hc_down_tc(&self.s, nf.ptr(), down, inject, part.ptr(), low.ptr(), post_ptr, r)?;
+        } else {
+            self.op.hc_down(&self.s, nf.ptr(), down, inject, low.ptr(), post_ptr, r)?;
+        }
         let mixed = self.temp(r * D * 4)?;
-        if r == 1 {
+        if tc {
+            self.op.up_mix_tc(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r)?;
+        } else if r == 1 {
             self.op.up_mix(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D)?;
         } else if r >= 16 && r.is_multiple_of(8) {
             self.op.up_mix_rows(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r)?;
@@ -767,19 +783,21 @@ impl Device {
         }
         Ok((mixed, post))
     }
-    /// FP16 down (packed) and up pointers for an INT8 site, expanded at most once per layer
-    /// of a multi-tile prefill. Buffers stay cached until two other sites replace them.
-    fn expand_hc(&self, h: &HcSite) -> Result<(CuDevicePtr, CuDevicePtr)> {
+    /// FP16 down and up pointers for an INT8 site, expanded at most once per layer of a
+    /// multi-tile prefill. Down is row-major for the tensor-core kernels (`rows`) and packed
+    /// otherwise. Buffers stay cached until two other expansions replace them.
+    fn expand_hc(&self, h: &HcSite, rows: bool) -> Result<(CuDevicePtr, CuDevicePtr)> {
         let HcWeights::Int8 { down, down_scales, up, up_scales } = &h.weights else {
             unreachable!("expand_hc on FP16 site")
         };
-        let key = std::ptr::from_ref(h) as usize;
+        let key = std::ptr::from_ref(h) as usize | usize::from(rows);
         let mut cache = self.hc_expanded.borrow_mut();
         if let Some((_, d, u)) = cache.iter().find(|entry| entry.0 == key) {
             return Ok((d.ptr(), u.ptr()));
         }
         let (d, u) = (self.temp(320 * HD * 2)?, self.temp(HD * 320 * 2)?);
-        self.op.hc8_dequant(&self.s, down.ptr(), down_scales.ptr(), d.ptr(), 320, HD, HC8_PACKED)?;
+        let layout = if rows { 0 } else { HC8_PACKED };
+        self.op.hc8_dequant(&self.s, down.ptr(), down_scales.ptr(), d.ptr(), 320, HD, layout)?;
         self.op.hc8_dequant(&self.s, up.ptr(), up_scales.ptr(), u.ptr(), HD, 320, HC8_TILED)?;
         let ptrs = (d.ptr(), u.ptr());
         if cache.len() == 2 {
