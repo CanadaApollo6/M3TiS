@@ -19,6 +19,7 @@ pub struct Qwen4ExpOps {
     linear: CudaFunction,
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
+    linear_tile8_half: CudaFunction,
     pair: CudaFunction,
     up_mix: CudaFunction,
     mix: CudaFunction,
@@ -44,6 +45,7 @@ impl Qwen4ExpOps {
             linear: m.function("q4_linear")?,
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
+            linear_tile8_half: m.function("q4_linear_tile8_half")?,
             pair: m.function("q4_pair")?,
             up_mix: m.function("q4_up_mix")?,
             mix: m.function("q4_mix")?,
@@ -213,8 +215,10 @@ impl Qwen4ExpOps {
         if outputs == 0 || rows == 0 {
             return Ok(());
         }
-        let tiled = rows.is_multiple_of(4) && outputs >= 256 && !matches!(mode, Projection::Ple);
-        let (kernel, columns, groups, threads) = if tiled && outputs == 320 {
+        let tiled = rows.is_multiple_of(4) && outputs >= 256;
+        let (kernel, columns, groups, threads) = if tiled && matches!(mode, Projection::Ple) && outputs.is_multiple_of(8) {
+            (&self.linear_tile8_half, 32, rows / 4, 128)
+        } else if tiled && outputs == 320 {
             (&self.linear_tile2, 8, rows / 4, 128)
         } else if tiled && outputs.is_multiple_of(8) {
             (&self.linear_tile8, 32, rows / 4, 128)

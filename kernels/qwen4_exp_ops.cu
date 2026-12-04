@@ -42,8 +42,8 @@ __device__ float block_sum(float x) {
 // A warp computes four rows and several consecutive output features. Each input
 // value serves multiple features and each weight serves four rows. A single dot
 // keeps the original lane-local FP32 FMA order and final warp reduction.
-template<int Outputs>
-__device__ __forceinline__ void q4_linear_tile(const float* x, const half* w, float* y,
+template<int Outputs, class Input>
+__device__ __forceinline__ void q4_linear_tile(const Input* x, const half* w, float* y,
                                                 int inputs, int outputs, int mode) {
     const int o = (blockIdx.x * 4 + threadIdx.x / 32) * Outputs;
     if (o >= outputs) return;
@@ -113,6 +113,10 @@ __global__ void q4_linear_tile2(const float* x, const half* w, float* y, int k, 
 __global__ void q4_linear_tile8(const float* x, const half* w, float* y, int k, int n, int mode) {
     q4_linear_tile<8>(x, w, y, k, n, mode);
 }
+__global__ void q4_linear_tile8_half(const half* x, const half* w, float* y, int k, int n, int mode) {
+    q4_linear_tile<8>(x, w, y, k, n, mode);
+}
+
 
 // Two projections of the same row, with independent output rows and epilogues.
 __global__ void q4_pair(const float* x, const half* w, const half* extra,
