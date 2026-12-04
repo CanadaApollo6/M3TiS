@@ -306,6 +306,33 @@ fn unit4_agent_prefill() -> Result<()> {
         }
     }
     println!("p{i} all eight singleton logit rows match one eight-row call bit for bit");
+    drop((state, decode, eight, model, part_val, part_idx, argmax));
+    let opts = LoadOptions {
+        max_ctx: n, prefill_batch: PREFILL_BATCH,
+        vram_gib: Some(14.1), ram_gib: 22., prewarm_vram: true, prewarm_ram: true,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    assert!((0..48).all(|layer| model.moe.pool.can_lease_layer(layer)));
+    let part_val = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
+    let part_idx = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
+    let argmax = model.dev.ctx.alloc_device(CHUNK * 4)?;
+    // Exercise the server's layer-major batches on the same rows as the independent
+    // tile-major oracle above. Compare the complete vocabulary, including close ties.
+    let mut batched = model.new_state(n)?;
+    for part in tokens.chunks(PREFILL_BATCH) {
+        let x = model.prefill_batch(&mut batched, part)?;
+        if batched.position == n {
+            let (_, logits) = chunk_winners(&model, &x, &part_val, &part_idx, &argmax)?;
+            let logits = model.dev.read::<f32>(&logits)?;
+            assert_eq!(
+                first_bit_difference(&tail, &logits[(CHUNK - 32) * VOCAB..]),
+                None,
+                "agent/p{i}: layer-major final 32 logit rows differ from the tile-major oracle"
+            );
+            println!("p{i} all 32 final layer-major logit rows match the tile-major oracle bit for bit");
+        }
+    }
     assert!(
         bad_decode.is_empty(),
         "decode misses with gap >1: {bad_decode:?}"

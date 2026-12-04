@@ -683,3 +683,51 @@ fn unit3_state_carry_exact() -> super::Result<()> {
     }
     Ok(())
 }
+
+// SHA-256 of the complete little-endian FP32 sampler input on sm_86 at aeb2022.
+// The long case crosses the dense-to-sparse boundary. Each row after the first
+// is the result of feeding the previous greedy choice back to the model.
+#[test]
+#[ignore = "requires RTX 3090 and the Flash-Next checkpoint and pack"]
+fn unit5_frozen_logits() -> super::Result<()> {
+    use super::*;
+    let (model, mut opts) = load_model(48)?;
+    opts.max_ctx = 8192;
+    opts.prefill_batch = PREFILL_BATCH;
+    let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+    for (suite, rows, expected) in [
+        ("smoke2", 28, [
+            "e7c926096c40fa8ea0a36ff3a82d507324de8534dc8c9878a61b97d405ba73d9",
+            "b19c8839f90a5ba2d7bbf857f8fed34225f8ac0eebd588fc43f4728811d18324",
+            "b3829a71d46f1e3e9682dab3d2d770604caef4acba7768088f9859a3dad5de5c",
+            "a953d0859c342bb74661a9e6930793efba13758dbfff969bfd88dc093352e642",
+        ]),
+        ("agent", 2059, [
+            "c0248a9cd3fa5dc91983f7d58b4340845520020a6333f799b6a94d0da8630927",
+            "07a9250e60f828827dbab4ec81b1a03e5174cd6c5b22c81ccd2fcd361f5a37ab",
+            "f5f340798ed19353bbbde51285a2e7c9f53011dfb9bf13e8e582bb770c93c296",
+            "7260d06ae750d45260c46eafccee86f93b607663cb4b6206413c215f3940566f",
+        ]),
+    ] {
+        engine.reset()?;
+        let tokens = Prompt::fixture(suite, 0).tokens();
+        let mut logits = Vec::new();
+        for part in tokens[..rows].chunks(engine.chunk) {
+            let x = engine.model.prefill_batch(&mut engine.state, part)?;
+            if engine.state.position == rows {
+                logits = engine.model.last_logits(&x, (part.len() - 1) % CHUNK + 1)?;
+            }
+        }
+        for (step, want) in expected.iter().enumerate() {
+            assert_eq!(logits.len(), VOCAB);
+            let bytes: Vec<u8> = logits.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let hash = m3tis_format::image::sha256_bytes(&bytes);
+            let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, *want, "{suite}/p0 step {step}");
+            if step + 1 < expected.len() {
+                logits = engine.decode_logits(greedy(&logits) as i32)?;
+            }
+        }
+    }
+    Ok(())
+}
