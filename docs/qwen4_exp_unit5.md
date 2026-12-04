@@ -298,4 +298,22 @@ python tools/qwen4_exp_trace.py target/unit5/measured-long/profile-tier-p0.sqlit
 
 The CLI calls `forward-check qwen3.8-flash-next --max-ctx 8192 --preset exact --no-drafter --temp 0 --max-tokens 9 --tokens <frozen IDs>`. The server uses `serve` with the same model, context and preset. Its loopback client checks the tokenized HTTP prompt, completion token count, finish reason and completed-request counter. Tier-plan runs add `--vram-gib 14.1 --ram-gib 22`.
 
+Run the correctness suites on the same card with the reference arrays and checkpoint installed. Serial test execution keeps the model instances within the card's capacity.
+
+```sh
+export RUST_TEST_THREADS=1
+cargo test -p m3tis-cuda
+cargo test -p m3tis-cuda exl3 -- --ignored
+cargo test -p m3tis-cli
+cargo test -p m3tis-models smoke2 -- --ignored
+cargo test -p m3tis-models unit3 -- --ignored
+cargo test -p m3tis-models unit4_state_carry_exact -- --ignored
+cargo test --release -p m3tis-models frozen_logits -- --ignored
+for i in 0 1 2 3 4; do
+    M3TIS_QWEN4_PROMPT="$i" cargo test -p m3tis-models unit4_agent_prefill -- --ignored --nocapture
+done
+```
+
+The release logit test checks the SHA-256 of every little-endian FP32 vector against the original release. Setting `M3TIS_QWEN4_LOGIT_DIR` also writes the vectors for bytewise comparison. The agent tests compare every greedy winner to the frozen reference, evaluate the original clear-margin and route gates and compare all 32 final full-vocabulary rows between layer-major and tile-major execution.
+
 The single-pass p0 measurement at `d5137cd` used 0.920 H2D passes against 12.890 at the baseline. The baseline's median 135.9 prefill tok/s across five isolated cold CLI processes was 49.0% of its H2D-only ceiling. Its median 25.3 decode tok/s was 24.3% of the combined device-memory and exposed-PCIe ceiling. The repeated short-chat baseline was 51.3 tok/s, or 28.3% of its zero-miss device-memory ceiling.
