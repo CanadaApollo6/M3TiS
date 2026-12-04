@@ -8,8 +8,8 @@ use tempfile::TempDir;
 
 const REPOS: [&str; 3] = [
     "CanadaApollo6/Inkling-2-Mini-M3TiS-v2",
-    "incoai/Inkling-2-Mini-DFlash2",
-    "harness-hub/Inkling-2-Mini-pi-adapted",
+    "CanadaApollo6/Inkling-2-Mini-DFlash2",
+    "CanadaApollo6/Inkling-2-Mini-pi-adapted",
 ];
 const SHA: &str = "df88be96ad455356e59e00ef3135f2a15a7ab476";
 

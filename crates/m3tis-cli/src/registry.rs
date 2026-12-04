@@ -27,6 +27,10 @@ pub struct CatalogEntry {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
     pub directory_aliases: &'static [&'static str],
+    /// Directories under a models root that already hold this entry's exact files (the same
+    /// checkpoint fetched from an older upstream) and are used instead of downloading again.
+    /// Only the entry's own model repo adopts them, and only while no manifest names another repo.
+    pub adopted_dirs: &'static [&'static str],
     pub display_name: &'static str,
     pub hf_repo: &'static str,
     pub hf_revision: Option<&'static str>,
@@ -71,10 +75,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         id: "glm-5.3-flash",
         aliases: &["glm-5.3-flash", "glm53", "glm"],
         directory_aliases: &[],
+        adopted_dirs: &[],
         display_name: "GLM-5.3-Flash (M3TiS 320B)",
         hf_repo: "CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: Some("incoai/GLM-5.3-Flash-DFlash2"),
+        drafter_hf_repo: Some("CanadaApollo6/GLM-5.3-Flash-DFlash2"),
         default_lora_hf_repo: None,
         default_preset: "warp",
         default_max_ctx: 131_072,
@@ -90,10 +95,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         id: "ornith-1.5-35b",
         aliases: &["ornith-1.5-35b", "ornith-35b", "qwen3.5-35b", "35b"],
         directory_aliases: &["Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB"],
+        adopted_dirs: &[],
         display_name: "Ornith-1.5-35B-A3B (M3TiS Qwen3.5-MoE)",
         hf_repo: "CanadaApollo6/Ornith-1.5-35B-A3B-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: Some("ornith-ai/Ornith-1.5-35B-A3B-DFlash"),
+        drafter_hf_repo: Some("CanadaApollo6/Ornith-1.5-35B-A3B-DFlash"),
         default_lora_hf_repo: None,
         default_preset: "exact",
         default_max_ctx: 65_536,
@@ -109,10 +115,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         id: "ornith-1.5-122b",
         aliases: &["ornith-1.5-122b", "ornith-122b", "qwen3.5-122b", "122b"],
         directory_aliases: &["Ornith-1.5-122B-EXL3-3bpw-mixed"],
+        adopted_dirs: &[],
         display_name: "Ornith-1.5-122B (M3TiS Qwen3.5-MoE)",
         hf_repo: "CanadaApollo6/Ornith-1.5-122B-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: Some("incoai/Ornith-1.5-122B-DFlash2"),
+        drafter_hf_repo: Some("CanadaApollo6/Ornith-1.5-122B-DFlash2"),
         default_lora_hf_repo: None,
         default_preset: "warp",
         default_max_ctx: 32_768,
@@ -128,10 +135,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         id: "ornith-1.5-397b",
         aliases: &["ornith-1.5-397b", "ornith-397b", "qwen3.5-397b", "397b"],
         directory_aliases: &[],
+        adopted_dirs: &[],
         display_name: "Ornith-1.5-397B (M3TiS Qwen3.5-MoE)",
-        hf_repo: "emwesoft/Ornith-1.5-397B-EXL3-HQ-35bpw",
+        hf_repo: "CanadaApollo6/Ornith-1.5-397B-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: Some("ornith-ai/Ornith-1.5-397B-DFlash"),
+        drafter_hf_repo: Some("CanadaApollo6/Ornith-1.5-397B-DFlash"),
         default_lora_hf_repo: None,
         default_preset: "warp",
         default_max_ctx: 32_768,
@@ -147,11 +155,12 @@ pub const CATALOG: &[CatalogEntry] = &[
         id: "inkling-2-mini",
         aliases: &["inkling-2-mini", "inkling2-mini", "inkling2", "inkling"],
         directory_aliases: &[],
+        adopted_dirs: &[],
         display_name: "Inkling-2-Mini (Pi-Adapted Looped MoE + DFlash2)",
         hf_repo: "CanadaApollo6/Inkling-2-Mini-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: Some("incoai/Inkling-2-Mini-DFlash2"),
-        default_lora_hf_repo: Some("harness-hub/Inkling-2-Mini-pi-adapted"),
+        drafter_hf_repo: Some("CanadaApollo6/Inkling-2-Mini-DFlash2"),
+        default_lora_hf_repo: Some("CanadaApollo6/Inkling-2-Mini-pi-adapted"),
         default_preset: "exact",
         default_max_ctx: 65_536,
         default_prefill_batch: 4096,
@@ -165,10 +174,17 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen3.8-flash-next",
         aliases: &["qwen3.8-flash-next", "flash-next"],
-        directory_aliases: &[],
+        directory_aliases: &[
+            "Qwen3.8-Flash-Next-exl3-2.68bpw",
+            "Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8",
+        ],
+        adopted_dirs: &[
+            "Qwen3.8-Flash-Next-exl3-2.68bpw",
+            "Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8",
+        ],
         display_name: "Qwen3.8-Flash-Next (125B-A6B EXL3)",
-        hf_repo: "turboderp/Qwen3.8-Flash-Next-exl3",
-        hf_revision: Some("2.68bpw_h6_ng8"),
+        hf_repo: "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2",
+        hf_revision: None,
         drafter_hf_repo: None,
         default_lora_hf_repo: None,
         default_preset: "exact",
@@ -185,11 +201,12 @@ pub const CATALOG: &[CatalogEntry] = &[
         id: "qwen3.8-27b",
         aliases: &["qwen3.8-27b", "qwen38-27b", "qwen38", "qwen3.8", "27b"],
         directory_aliases: &["Qwen3.8-27B-exl3@4.00bpw"],
+        adopted_dirs: &[],
         display_name: "Qwen3.8-27B (Pi-Adapted Dense Hybrid + DFlash2)",
         hf_repo: "CanadaApollo6/Qwen3.8-27B-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: Some("incoai/Qwen3.8-27B-DFlash2"),
-        default_lora_hf_repo: Some("harness-hub/Qwen3.8-27B-pi-adapted"),
+        drafter_hf_repo: Some("CanadaApollo6/Qwen3.8-27B-DFlash2"),
+        default_lora_hf_repo: Some("CanadaApollo6/Qwen3.8-27B-pi-adapted"),
         default_preset: "exact",
         default_max_ctx: 65_536,
         default_prefill_batch: 0,
@@ -418,6 +435,11 @@ pub fn local_repo_candidates_rev(hf_repo: &str, revision: Option<&str>) -> Vec<P
             out.push(short);
         }
         out.push(root.join(&flat_rev));
+    }
+    if let Some(entry) = lookup_catalog_exact(hf_repo, revision) {
+        for root in &roots {
+            out.extend(entry.adopted_dirs.iter().map(|d| root.join(d)));
+        }
     }
     out
 }
@@ -983,6 +1005,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adopted_dirs_belong_only_to_their_own_catalog_repo() {
+        let flash = lookup_catalog("flash-next").unwrap();
+        let names = |repo: &str| -> Vec<String> {
+            local_repo_candidates_rev(repo, None)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect()
+        };
+        let own = names(flash.hf_repo);
+        for dir in flash.adopted_dirs {
+            assert!(own.iter().any(|n| n == dir), "{dir}");
+            assert!(
+                !names("turboderp/Qwen3.8-Flash-Next-exl3")
+                    .iter()
+                    .any(|n| n == dir)
+            );
+            assert!(
+                !names("review-fork/Qwen3.8-Flash-Next-M3TiS-v2")
+                    .iter()
+                    .any(|n| n == dir)
+            );
+        }
+    }
+
+    #[test]
     fn catalog_lookup_matches_aliases_and_hf_repo() {
         assert_eq!(lookup_catalog("glm-5.3-flash").unwrap().id, "glm-5.3-flash");
         assert_eq!(lookup_catalog("glm53").unwrap().id, "glm-5.3-flash");
@@ -994,27 +1041,45 @@ mod tests {
         );
         let i2m = lookup_catalog("inkling-2-mini").unwrap();
         assert_eq!(i2m.id, "inkling-2-mini");
-        assert_eq!(i2m.drafter_hf_repo, Some("incoai/Inkling-2-Mini-DFlash2"));
+        assert_eq!(
+            i2m.drafter_hf_repo,
+            Some("CanadaApollo6/Inkling-2-Mini-DFlash2")
+        );
         assert_eq!(
             i2m.default_lora_hf_repo,
-            Some("harness-hub/Inkling-2-Mini-pi-adapted")
+            Some("CanadaApollo6/Inkling-2-Mini-pi-adapted")
         );
         let flash = lookup_catalog("qwen3.8-flash-next").unwrap();
         assert_eq!(
-            lookup_catalog_exact(flash.hf_repo, Some("2.68bpw_h6_ng8"))
-                .unwrap()
-                .id,
+            lookup_catalog_exact(flash.hf_repo, None).unwrap().id,
             flash.id
         );
+        assert_eq!(flash.hf_repo, "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2");
+        assert_eq!(flash.hf_revision, None);
+        for entry in CATALOG {
+            for repo in [
+                Some(entry.hf_repo),
+                entry.drafter_hf_repo,
+                entry.default_lora_hf_repo,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(repo.starts_with("CanadaApollo6/"), "{repo}");
+            }
+        }
         assert!(lookup_catalog_exact(flash.hf_repo, Some("4.00bpw")).is_none());
         let q38 = lookup_catalog("qwen3.8-27b").unwrap();
         assert_eq!(q38.id, "qwen3.8-27b");
         assert_eq!(q38.hf_repo, "CanadaApollo6/Qwen3.8-27B-M3TiS-v2");
         assert_eq!(q38.hf_revision, None);
-        assert_eq!(q38.drafter_hf_repo, Some("incoai/Qwen3.8-27B-DFlash2"));
+        assert_eq!(
+            q38.drafter_hf_repo,
+            Some("CanadaApollo6/Qwen3.8-27B-DFlash2")
+        );
         assert_eq!(
             q38.default_lora_hf_repo,
-            Some("harness-hub/Qwen3.8-27B-pi-adapted")
+            Some("CanadaApollo6/Qwen3.8-27B-pi-adapted")
         );
         assert_eq!(lookup_catalog("27b").unwrap().id, q38.id);
         for (alias, tail) in [
@@ -1075,15 +1140,21 @@ mod tests {
                 .ends_with("@2.68bpw_h6_ng8")
         }));
         // S4 + S11: effective repo + revision resolved consistently for bare repos, @rev, and --revision
-        let (r0, rev0, cat0) =
-            resolve_pull_spec("turboderp/Qwen3.8-Flash-Next-exl3", None).unwrap();
+        let (r0, rev0, cat0) = resolve_pull_spec("qwen3.8-flash-next", None).unwrap();
         assert_eq!(
             (r0.as_str(), rev0, cat0.map(|c| c.id)),
             (
-                "turboderp/Qwen3.8-Flash-Next-exl3",
-                Some("2.68bpw_h6_ng8"),
+                "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2",
+                None,
                 Some("qwen3.8-flash-next")
             )
+        );
+        // A third-party repo is never mistaken for the catalog entry.
+        let (rt, revt, catt) =
+            resolve_pull_spec("turboderp/Qwen3.8-Flash-Next-exl3", None).unwrap();
+        assert_eq!(
+            (rt.as_str(), revt, catt.map(|c| c.id)),
+            ("turboderp/Qwen3.8-Flash-Next-exl3", None, None)
         );
         let (r1, rev1, cat1) = resolve_pull_spec(
             "turboderp/Qwen3.8-Flash-Next-exl3@5.00bpw",
@@ -1095,20 +1166,24 @@ mod tests {
             (
                 "turboderp/Qwen3.8-Flash-Next-exl3",
                 Some("2.68bpw_h6_ng8"),
-                Some("qwen3.8-flash-next")
+                None
             )
         );
         let (r2, rev2, cat2) = resolve_pull_spec("qwen3.8-flash-next", Some("5.00bpw")).unwrap();
         assert_eq!(
             (r2.as_str(), rev2, cat2.map(|c| c.id)),
-            ("turboderp/Qwen3.8-Flash-Next-exl3", Some("5.00bpw"), None)
+            (
+                "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2",
+                Some("5.00bpw"),
+                None
+            )
         );
         // S13: pinned LoRA miss error preserves `@rev`
-        let err = resolve_lora_spec("harness-hub/Qwen3.8-27B-pi-adapted@deadbeef0000", false)
+        let err = resolve_lora_spec("CanadaApollo6/Qwen3.8-27B-pi-adapted@deadbeef0000", false)
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("m3tis pull harness-hub/Qwen3.8-27B-pi-adapted@deadbeef0000")
+                .contains("m3tis pull CanadaApollo6/Qwen3.8-27B-pi-adapted@deadbeef0000")
         );
         // S15: directory revision suffix comparison is case-sensitive
         assert!(
@@ -1147,7 +1222,7 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8"
+            "turboderp--Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8"
         );
         // S19: `@` revision delimiter keeps quant-suffixed repos completely disjoint from pinned revisions
         let official_cands =
