@@ -109,3 +109,69 @@ qwen3.8-27b  [partial 21%]  4.5 GB / 21.4 GB
 /home/riels/models/Qwen3.8-27B-exl3@4.00bpw  [legacy, not in catalog]  16.9 GB
 Total disk usage: 413.1 GB
 ```
+
+## Second review round
+
+Regression commit `db173c0` reproduces 11 failures through the CLI and one in catalog resolution on base `52aab40`. Commit `7070cbd` fixes them.
+
+| Finding | Change | Regression test |
+| --- | --- | --- |
+| 1. Snapshot weights use symlinks | Discovery follows weight-file links in an unmanaged checkpoint. An ordinary pull reuses the snapshot. Removal still requires independent evidence from regular files. | `snapshot_weight_links_are_ready_without_becoming_removal_evidence` |
+| 2. Failed force refresh hides a ready model | Metis resolves the transfer executable before staging. It keeps the previous complete marker and restores the pending state if spawning fails or the transfer fails before touching a payload in a ready install. A partial write leaves a pinned retry, and serving the path checks for that marker. | `failed_force_setup_preserves_the_ready_checkpoint` |
+| 3. Checkpoint repair overwrites companions | Force applies only to the named repo. The suggested repair excludes both companions. The test executes the suggested command and checks that subsequent bundle refreshes preserve each edited companion. | `checkpoint_force_preserves_edited_companions_and_repair_names_only_checkpoint` |
+| 4. Metadata changes trigger repeated hashing | Status compares size and file stamps. A changed runtime stamp requires an explicit refresh. Force compares uncertain files with their Hub digest, rechecks the retained inode under lock and seals the new stamps after a match. Existing markers still support the older timestamp format. | `changed_stamps_require_explicit_hash_and_force_reseals_without_hf` watches the weights inode with inotify. Status and launch validation produce zero open events, force opens the file, and the next status check again produces zero. |
+| 5. Documentation edits block launch | Changes to runtime weights, packs, configuration, tokenizer files or chat templates block launch. Other changed or missing files produce one combined warning per directory per invocation. The test covers catalog and path launches. | `advisory_edits_warn_once_and_runtime_edits_block_path_and_catalog_launch` |
+| 6. One companion failure skips the next one | At launch each companion has its own space check, prompt, transfer and diagnostic. Declining either continues launch. Explicit bundle pulls still check aggregate space and report failure if a requested transfer fails, while attempting the remaining companions after a drafter failure. Each failed transfer retains its own redacted stderr tail. | `optional_companions_report_their_own_tail_and_lora_can_finish_after_drafter_failure`, `full_bundle_must_fit_before_the_first_transfer` |
+| 7. Intermittent busy directory in the removal test | The linked-root assertion locks a separate directory. Both removal descriptors and both transfer descriptors open with `CLOEXEC`. The duplicate passed to `hf` clears the flag only in that child before exec. The child test counts one inherited model-directory descriptor and zero root descriptors. No unintended post-exec lock was found. The suspected pre-exec overlap with `chattr` was not directly observed. | `removal_refuses_outside_paths_root_and_symlink_escapes`, `hf_child_exits_with_parent_and_releases_the_directory` |
+| Overbroad credential redaction | The filter masks Bearer values, the token supplied to the transfer and Hub tokens with at least 20 alphanumeric characters after `hf_`. Diagnostics preserve `hf_xet`, `hf_quant_config.json` and `hf_hub_download`. | `hf_failure_shows_bounded_redacted_diagnostics` |
+| Hub environment settings | Both offline flags accept 1, ON, YES and TRUE case-insensitively. The default token location honors `XDG_CACHE_HOME`, and disabling implicit auth suppresses the token on API and download requests. | `offline_spellings_xdg_cache_and_disabled_implicit_auth_reach_both_hub_clients`, `token_precedence_endpoint_offline_and_reserved_manifest_exclusion` |
+| Old repo spec causes a duplicate download | For an unmanaged matching short directory, `serve` and `run` name the path the user can launch. The README gives the current Qwen and Inkling bundle specs alongside the sources of the historical measurements. | `legacy_matches_name_the_existing_path_without_an_automatic_download` |
+| Three old directories lose catalog defaults | Path lookup maps the two Ornith directories and the pinned Qwen directory to their catalog settings and companions. The listing identifies each alias separately from the downloadable bundle. | `catalog_lookup_matches_aliases_and_hf_repo`, `legacy_matches_name_the_existing_path_without_an_automatic_download` |
+| Unlisted orphan, unsafe legacy classification and misleading label | An empty pending marker identifies an interrupted removal. Unmanaged legacy directories need a regular config and regular weights. The CLI excludes Git checkouts from legacy discovery and refuses catalog removal of a Git checkout. A managed uncataloged pull gets the label `not in catalog`. | `lone_pending_and_uncataloged_dirs_are_distinguished_from_projects_and_loose_weights`, `two_owners_can_pull_same_name_including_through_explicit_run_lora`, `legacy_dir_is_listed_and_removable_by_its_printed_path` |
+| Dangling model link | Pull reports the link path and its missing target before requesting a Hub tree. | `dangling_download_symlink_reports_the_link_and_missing_target` |
+| Missing negative revision cases | The pinned Flash-Next entry rejects an explicit `@5.00bpw`, a directory with that revision and the dash-suffixed directory spelling. | `catalog_lookup_matches_aliases_and_hf_repo` |
+
+### Verification on the engine worktree
+
+- All 200 sequential invocations of `cargo test -p m3tis-cli -q` exited zero with the default parallel test runner. All 400 suite summaries passed, including the removal test on every run. The pack test spawned `chattr`; the temporary filesystem reported that it does not support the requested file flag.
+
+- `cargo test -p m3tis-cli` passed 30 unit tests and 29 integration tests. The existing Flash-Next tokenizer test remains ignored.
+- `cargo clippy -p m3tis-cli --all-targets --no-deps` passed. Comparing diagnostics by target, file, lint and message found zero new CLI warnings. The count across targets, including duplicates, fell from 71 to 69.
+- A terminal run selected Inkling, answered `n` to the drafter prompt and `y` to the LoRA prompt. The drafter stayed pending, the LoRA completed and the chat-client fixture exited zero. This used a loopback health stub and four-byte model fixtures.
+- Six path-based `serve` invocations exercised companion lookup for the old aliases. Qwen found its drafter and LoRA. Each Ornith found its drafter. With both companion flags disabled, none of the three inspected a companion. An invalid preset stopped each invocation before engine loading.
+- All transfer and removal tests used temporary roots. Live Hub downloads and GPU inference were outside this run.
+
+### Read-only model listing
+
+The worktree binary ran `HF_HUB_OFFLINE=1 metis ls` against the real roots. Offline mode leaves remote sizes unknown.
+
+
+```text
+glm-5.3-flash  [on disk]  108.2 GB
+  CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2@main  [on disk]  105.8 GB
+  incoai/GLM-5.3-Flash-DFlash2@main  [on disk]  2.3 GB
+ornith-1.5-35b  [partial]  773.5 MB / size unknown
+  CanadaApollo6/Ornith-1.5-35B-A3B-M3TiS-v2@main  [download]  size unknown
+  ornith-ai/Ornith-1.5-35B-A3B-DFlash@main  [on disk]  773.5 MB
+ornith-1.5-122b  [partial]  1.9 GB / size unknown
+  CanadaApollo6/Ornith-1.5-122B-M3TiS-v2@main  [download]  size unknown
+  incoai/Ornith-1.5-122B-DFlash2@main  [on disk]  1.9 GB
+ornith-1.5-397b  [download]  size unknown
+  emwesoft/Ornith-1.5-397B-EXL3-HQ-35bpw@main  [download]  size unknown
+  ornith-ai/Ornith-1.5-397B-DFlash@main  [download]  size unknown
+inkling-2-mini  [partial]  1.1 GB / size unknown
+  CanadaApollo6/Inkling-2-Mini-M3TiS-v2@main  [download]  size unknown
+  incoai/Inkling-2-Mini-DFlash2@main  [on disk]  990.3 MB
+  harness-hub/Inkling-2-Mini-pi-adapted@main  [on disk]  107.0 MB
+qwen3.8-flash-next  [on disk]  137.4 GB
+  turboderp/Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8  [on disk]  137.4 GB
+qwen3.8-27b  [partial]  4.5 GB / size unknown
+  CanadaApollo6/Qwen3.8-27B-M3TiS-v2@main  [download]  size unknown
+  incoai/Qwen3.8-27B-DFlash2@main  [on disk]  3.8 GB
+  harness-hub/Qwen3.8-27B-pi-adapted@main  [on disk]  659.8 MB
+/home/riels/models/Inkling-2-Mini  [legacy, not in catalog]  20.2 GB
+/home/riels/models/Ornith-1.5-122B-EXL3-3bpw-mixed  [directory alias for ornith-1.5-122b]  95.2 GB
+/home/riels/models/Ornith-1.5-35B-A3B-EXL3-3.00bpw-24GB  [directory alias for ornith-1.5-35b]  27.0 GB
+/home/riels/models/Qwen3.8-27B-exl3@4.00bpw  [directory alias for qwen3.8-27b]  16.9 GB
+Total disk usage: 413.1 GB
+```
