@@ -377,6 +377,63 @@ extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, fl
     if (!threadIdx.x) scores[row * stride + block] = score * rsqrtf(128.f);
 }
 
+template<int Threads, int Items>
+__device__ void select_compact_index(const float* scores,int* ids,int pos,int stride){
+    using Sort=cub::BlockRadixSort<unsigned,Threads,Items,int>;
+    __shared__ typename Sort::TempStorage temp;
+    __shared__ unsigned bitmap[Threads*Items/32];
+    __shared__ int base[Threads*Items/32];
+    int row=blockIdx.x,tid=threadIdx.x,visible=(pos+row+1)/4;
+    ids+=row*512;
+    if(visible<=512){
+        for(int i=tid;i<512;i+=Threads)ids[i]=i<visible?i:-1;
+        return;
+    }
+    unsigned keys[Items];
+    int indices[Items];
+    #pragma unroll
+    for(int j=0;j<Items;++j){
+        int i=tid*Items+j;
+        keys[j]=i<visible?__float_as_uint(scores[row*stride+i]):0;
+        indices[j]=i;
+    }
+    // Stable order awards tied scores to the lower visible ID. Padding follows
+    // all real IDs, including those with score zero.
+    Sort(temp).SortDescending(keys,indices);
+    if(tid<Threads*Items/32) bitmap[tid]=0;
+    __syncthreads();
+    #pragma unroll
+    for(int j=0;j<Items;++j) if(tid*Items+j<512) atomicOr(&bitmap[indices[j]/32],1u<<(indices[j]%32));
+    __syncthreads();
+    if(tid<32) {
+        int total=0;
+        for(int start=0;start<Threads*Items/32;start+=32){
+            int count=(start+tid<Threads*Items/32)?__popc(bitmap[start+tid]):0;
+            int prefix=count;
+            for(int delta=1;delta<32;delta*=2){
+                int x=__shfl_up_sync(0xffffffff,prefix,delta);
+                if(tid>=delta)prefix+=x;
+            }
+            if(start+tid<Threads*Items/32)base[start+tid]=total+prefix-count;
+            total+=__shfl_sync(0xffffffff,prefix,31);
+        }
+    }
+    __syncthreads();
+    for(int i=tid;i<visible;i+=Threads){
+        unsigned word=bitmap[i/32],bit=1u<<(i%32);
+        if(word&bit) ids[base[i/32]+__popc(word&(bit-1))]=i;
+    }
+}
+
+#define Q4_INDEX_COMPACT(Name, Items) \
+extern "C" __global__ void Name(const float* scores, int* ids, int pos, int stride, const int* position) { \
+    select_compact_index<256, Items>(scores, ids, position ? *position : pos, stride); \
+}
+Q4_INDEX_COMPACT(q4_index_1024, 4)
+Q4_INDEX_COMPACT(q4_index_2048, 8)
+Q4_INDEX_COMPACT(q4_index_4096, 16)
+#undef Q4_INDEX_COMPACT
+
 extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride, const int* position) {
     if (position) pos = *position;
     using Key = unsigned long long;

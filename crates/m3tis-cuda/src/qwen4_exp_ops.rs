@@ -35,6 +35,7 @@ pub struct Qwen4ExpOps {
     index_pool: CudaFunction,
     index_scores: CudaFunction,
     index_select: CudaFunction,
+    compact_index: [CudaFunction; 3],
 }
 
 impl Qwen4ExpOps {
@@ -65,6 +66,8 @@ impl Qwen4ExpOps {
             index_pool: m.function("q4_index_pool")?,
             index_scores: m.function("q4_index_scores")?,
             index_select: m.function("q4_index_select")?,
+            compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
+                            m.function("q4_index_4096")?],
             _module: m,
         })
     }
@@ -209,10 +212,13 @@ impl Qwen4ExpOps {
             (&raw mut stride).cast(),
             (&raw mut control).cast(),
         ];
-        unsafe {
-            self.index_select
-                .launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)
-        }
+        let (kernel, threads) = match blocks {
+            513..=1024 => (&self.compact_index[0], 256),
+            1025..=2048 => (&self.compact_index[1], 256),
+            2049..=4096 => (&self.compact_index[2], 256),
+            _ => (&self.index_select, 128),
+        };
+        unsafe { kernel.launch((rows as u32, 1, 1), (threads, 1, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
