@@ -1010,7 +1010,7 @@ impl Qwen4ExpModel {
     /// Submit every router in the layer before reading its decisions. The mixer and MoE
     /// keep their original row geometry. One host fence now serves all tiles in this layer.
     fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf],
-                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, packed: Option<&[u8]>) -> Result<()> {
+                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, packed: Option<&[u8]>, plan: Option<&m3tis_cache::LayerPrefetchPlan>) -> Result<()> {
         for (x, tile) in streams.iter().zip(workspace) {
             let rows = tile.rows;
             if let Some(packed) = packed {
@@ -1028,7 +1028,13 @@ impl Qwen4ExpModel {
         let d = &self.dev;
         let ids = d.read::<i32>(all_picks)?;
         let lease_layer = self.moe.pool.can_lease_layer(layer);
-        if lease_layer { d.demand(&mut self.moe, layer, &ids)?; }
+        let next = all_picks.len() >= 2048 * 10 * 4 && layer + 1 < self.layers.len();
+        if lease_layer {
+            d.demand(&mut self.moe, layer, &ids)?;
+            if next {
+                self.moe.pool.stage_next_prefill_layer(layer, layer + 1, &mut self.moe.scales)?;
+            }
+        }
         // Leave the final partial 64-row tile on its original split-K path.
         let mut first = 0;
         while lease_layer && first < workspace.len() {
@@ -1062,6 +1068,13 @@ impl Qwen4ExpModel {
             d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, D)?;
             d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
+        }
+        if next && let Some(plan) = plan {
+            // Current-layer kernels are already queued before the first wait for next-layer disk I/O.
+            self.moe.pool.accept_prefetched_layer(plan, layer + 1)?;
+            if lease_layer {
+                self.moe.pool.stage_next_prefill_layer(layer, layer + 1, &mut self.moe.scales)?;
+            }
         }
         Ok(())
     }
@@ -1099,11 +1112,7 @@ impl Qwen4ExpModel {
                 let packed = if i == 1 {
                     Some(pending.take().expect("layer one n-grams").finish(&mut st.history)?)
                 } else { None };
-                self.prefill_layer(st, &streams, &workspace, &all_picks, i, packed.as_deref())?;
-                if tokens.len() >= 2048 && i + 1 < self.layers.len() {
-                    if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, i + 1)?; }
-                    self.moe.pool.stage_next_prefill_layer(i, i + 1, &mut self.moe.scales)?;
-                }
+                self.prefill_layer(st, &streams, &workspace, &all_picks, i, packed.as_deref(), plan.as_ref())?;
                 self.moe.pool.mark_compute_done(&self.dev.s)?;
             }
             Ok(())
