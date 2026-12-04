@@ -708,6 +708,16 @@ impl Device {
         )?;
         Ok(out)
     }
+    /// Singleton projections of one input in one launch.
+    fn exl_multi<const P: usize>(&self, x: CuDevicePtr, dtype: InputDType, weights: [&Exl3Weight; P],
+                                 output: InputDType) -> Result<[Temporary; P]> {
+        let bytes = if output == InputDType::F32 { 4 } else { 2 };
+        let outs = weights.map(|w| self.temp(w.n * bytes));
+        let outs = outs.into_iter().collect::<Result<Vec<_>>>()?;
+        let ptrs: Vec<CuDevicePtr> = outs.iter().map(|o| o.ptr()).collect();
+        self.dense.linear_multi(&self.s, &self.ds, x, dtype, &weights, &ptrs, output)?;
+        Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
+    }
     fn exl_pair(&self, x: &DeviceBuf, a: &Exl3Weight, b: &Exl3Weight, rows: usize,
                 output: InputDType) -> Result<(Temporary, Temporary)> {
         let bytes = if output == InputDType::F32 { 4 } else { 2 };
@@ -846,8 +856,12 @@ impl Device {
     ) -> Result<Temporary> {
         match (m, st) {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
-                let raw = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?;
-                let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
+                let [raw, z] = if r == 1 {
+                    self.exl_multi(x.ptr(), InputDType::F32, [&g.qkv, &g.z], InputDType::Bf16)?
+                } else {
+                    [self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?,
+                     self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?]
+                };
                 let a = self.temp(r * 48 * 4)?;
                 let b = self.temp(r * 48 * 4)?;
                 self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
@@ -894,8 +908,13 @@ impl Device {
                 self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, InputDType::F32)
             }
             (Mixer::Attn(a), MixerState::Attn { kv, index }) => {
-                let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
-                let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;
+                let [qg, k, v] = if r == 1 {
+                    self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F16)?
+                } else {
+                    let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
+                    let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;
+                    [qg, k, v]
+                };
                 let q = self.temp(r * 6144 * 2)?;
                 let out = self.temp(r * 6144 * 2)?;
                 self.q.qkv_prep_rope_kv_strided_ctrl(

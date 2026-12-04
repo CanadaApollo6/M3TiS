@@ -29,6 +29,38 @@ fn fused_range(k: usize, sk: usize) -> usize {
     (0..sk).map(|s| (s * per + per).div_ceil(128) * 128 - s * per / 128 * 128).max().unwrap_or(0)
 }
 
+/// The fused singleton kernels read the input with 16-byte vector loads.
+fn fused_input(x: CuDevicePtr) -> bool {
+    x % 16 == 0
+}
+
+/// `M1F_MAX_PROJ` in exl3_dense.cu.
+const M1F_MAX_PROJ: usize = 4;
+
+/// `M1fProj` in exl3_dense.cu.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct M1fProj {
+    trellis: CuDevicePtr,
+    suh: CuDevicePtr,
+    svh: CuDevicePtr,
+    partial: CuDevicePtr,
+    out: CuDevicePtr,
+    counters: CuDevicePtr,
+    n: i32,
+    sk: i32,
+    out_dtype: i32,
+    blocks: i32,
+}
+
+/// `M1fMulti` in exl3_dense.cu, passed by value.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct M1fMulti {
+    p: [M1fProj; M1F_MAX_PROJ],
+    count: i32,
+}
+
 /// Native EXL3 dense linear weight resident on GPU (`[N, K]`, `K % 128 == 0`, `N % 128 == 0`).
 pub struct Exl3Weight {
     pub trellis: DeviceBuf, // [K/16, N/16, 4*k2] u32
@@ -94,6 +126,7 @@ pub struct Exl3DenseKernels {
     m8: [Vec<CudaFunction>; 2],
     m1_k12_mul1: CudaFunction,
     m1f_k12_mul1: CudaFunction,
+    multi_m1f: CudaFunction,
     pair_m1f: CudaFunction,
     pair_rotate: CudaFunction,
     pair_mul1: CudaFunction,
@@ -124,6 +157,7 @@ impl Exl3DenseKernels {
         let m1_k12_mul1 = module.function("m3tis_exl3_dense_m1_k12_cb2")?;
         Ok(Self {
             m1f_k12_mul1: module.function("m3tis_exl3_dense_m1f_k12_cb2")?,
+            multi_m1f: module.function("m3tis_exl3_multi_m1f")?,
             pair_m1f: module.function("m3tis_exl3_pair_m1f")?,
             pair_rotate: module.function("m3tis_exl3_pair_rotate")?,
             pair_mul1: module.function("m3tis_exl3_pair_mul1")?,
@@ -282,7 +316,7 @@ impl Exl3DenseKernels {
         let mut reduce_args = [(&raw mut partial).cast(), (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(),
             (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut row_count).cast(),
             (&raw mut n).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
-        if rows == 1 && fused_singleton() && fused_range(a.k, splits) <= FUSED_X
+        if rows == 1 && fused_singleton() && fused_input(input) && fused_range(a.k, splits) <= FUSED_X
             && 2 * a.n / 128 <= FUSED_COUNTERS {
             let mut counters = scratch.counters.ptr();
             let mut args = [(&raw mut input).cast(), (&raw mut source_type).cast(), (&raw mut su[0]).cast(),
@@ -306,6 +340,50 @@ impl Exl3DenseKernels {
         Ok(())
     }
 
+    /// Singleton projections of one input in one launch (GDN qkv + z, attention q + k + v),
+    /// bit-identical to one [`Self::linear_exl3_typed`] per weight, which it falls back to when
+    /// a weight, the input or the scratch does not fit the fused singleton kernel.
+    pub fn linear_multi(
+        &self, stream: &Stream, scratch: &Exl3DenseScratch, mut x: CuDevicePtr, dtype: InputDType,
+        weights: &[&Exl3Weight], outputs: &[CuDevicePtr], output: InputDType,
+    ) -> Result<()> {
+        assert_eq!(weights.len(), outputs.len());
+        let mut multi = M1fMulti { count: weights.len() as i32, ..Default::default() };
+        let (mut partials, mut counters, mut blocks) = (0usize, 0usize, 0usize);
+        let mut fits = fused_singleton() && fused_input(x) && weights.len() <= M1F_MAX_PROJ;
+        for (i, (w, &out)) in weights.iter().zip(outputs).enumerate() {
+            if !fits {
+                break;
+            }
+            let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
+            fits = w.k == weights[0].k && Self::singleton(w, scratch) && fused_range(w.k, sk) <= FUSED_X;
+            multi.p[i] = M1fProj {
+                trellis: w.trellis.ptr(),
+                suh: w.suh.ptr(),
+                svh: w.svh.ptr(),
+                partial: scratch.z_part.ptr() + (partials * 4) as u64,
+                out,
+                counters: scratch.counters.ptr() + (counters * 4) as u64,
+                n: w.n as i32,
+                sk: sk as i32,
+                out_dtype: output as i32,
+                blocks: (w.n / 32 * sk) as i32,
+            };
+            partials += sk * w.n;
+            counters += w.n / 128;
+            blocks += w.n / 32 * sk;
+        }
+        if !fits || partials > scratch.max_z_elems || counters > FUSED_COUNTERS {
+            for (w, &out) in weights.iter().zip(outputs) {
+                self.linear_exl3_typed(stream, scratch, x, w.k, dtype, w, out, w.n, 1, output)?;
+            }
+            return Ok(());
+        }
+        let (mut x_dtype, mut k) = (dtype as i32, weights[0].k as i32);
+        let mut args = [(&raw mut x).cast(), (&raw mut x_dtype).cast(), (&raw mut k).cast(), (&raw mut multi).cast()];
+        unsafe { self.multi_m1f.launch((blocks as u32, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn linear_exl3_chunk(
         &self,
@@ -320,7 +398,7 @@ impl Exl3DenseKernels {
         rows: usize,
         output: InputDType,
     ) -> Result<()> {
-        if rows == 1 && fused_singleton() && Self::singleton(w, scratch) {
+        if rows == 1 && fused_singleton() && fused_input(x_ptr) && Self::singleton(w, scratch) {
             let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
             if fused_range(w.k, sk) <= FUSED_X && w.n / 128 <= FUSED_COUNTERS {
                 let (mut x_dtype, mut suh, mut tr) = (dtype as i32, w.suh.ptr(), w.trellis.ptr());
