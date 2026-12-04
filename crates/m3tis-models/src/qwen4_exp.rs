@@ -315,6 +315,8 @@ impl DeviceScalar for f32 {}
 impl DeviceScalar for i32 {}
 
 struct Device {
+    // Nonzero only while recording graph kernels that read the current decode position.
+    decode_position: CuDevicePtr,
     ctx: Arc<CudaContext>,
     s: Stream,
     q: Qwen35Ops,
@@ -392,6 +394,7 @@ impl Qwen4ExpModel {
         let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
         let compact = CompactMoe::new(ctx, expert_rows)?;
         let dev = Device {
+            decode_position: 0,
             q: Qwen35Ops::load_fp16_attention(ctx)?,
             op: Qwen4ExpOps::load(ctx)?,
             dense: Exl3DenseKernels::load(ctx)?,
@@ -682,7 +685,7 @@ impl Device {
             InputDType::F16,
         )?;
         let queries = self.temp(rows * 4 * 128 * 2)?;
-        self.op.index_update(
+        self.op.index_update_ctrl(
             &self.s,
             qk.ptr(),
             w.query_norm.ptr(),
@@ -692,12 +695,13 @@ impl Device {
             planes.pooled.ptr(),
             pos,
             rows,
+            self.decode_position,
         )?;
         if pos + rows <= DENSE_LIMIT {
             return Ok(None);
         }
         let scores = self.temp(rows * ((pos + rows) / 4).next_power_of_two() * 4)?;
-        self.op.index_select(
+        self.op.index_select_ctrl(
             &self.s,
             queries.ptr(),
             planes.pooled.ptr(),
@@ -705,6 +709,7 @@ impl Device {
             planes.selected.ptr(),
             pos,
             rows,
+            self.decode_position,
         )?;
         Ok(Some(planes.selected.ptr()))
     }
@@ -770,7 +775,7 @@ impl Device {
                 let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, InputDType::F16)?;
                 let q = self.temp(r * 6144 * 2)?;
                 let out = self.temp(r * 6144 * 2)?;
-                self.q.qkv_prep_rope_kv(
+                self.q.qkv_prep_rope_kv_strided_ctrl(
                     &self.s,
                     qg.ptr(),
                     k.ptr(),
@@ -788,14 +793,17 @@ impl Device {
                     kv.hot_cap,
                     1e7,
                     1e-6,
+                    24 * 512,
+                    2 * 256,
+                    self.decode_position,
                 )?;
                 let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
                 if let Some(blocks) = selection {
                     if r <= 8 {
                         let scores = self.temp(r * 24 * 2052 * 12)?;
-                        self.q.sparse_gqa_parallel(
+                        self.q.sparse_gqa_parallel_ctrl(
                             &self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
-                            out.ptr(), blocks, scores.ptr(), r, pos, kv.hot_cap,
+                            out.ptr(), blocks, scores.ptr(), r, pos, kv.hot_cap, self.decode_position,
                         )?;
                     } else {
                         self.q.sparse_gqa(
@@ -811,6 +819,9 @@ impl Device {
                             kv.hot_cap,
                         )?;
                     }
+                } else if self.decode_position != 0 {
+                    self.q.q4_dense_one(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
+                        out.ptr(), self.decode_position, kv.hot_cap)?;
                 } else {
                     self.q.gqa_attend_gated(
                         &self.s,

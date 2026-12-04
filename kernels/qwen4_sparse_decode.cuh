@@ -14,7 +14,8 @@ __device__ __forceinline__ int q4_cache_token(const int* blocks, int index, int 
 }
 
 __global__ void m3tis_qwen4_sparse_dots(
-    const half* q, const half* k, const int* blocks, float* scores, int pos, int capacity) {
+    const half* q, const half* k, const int* blocks, float* scores, int pos, int capacity, const int* position) {
+    if (position) pos = *position;
     const int row = blockIdx.z, head = blockIdx.y, lane = threadIdx.x;
     const int index = blockIdx.x * 8 + threadIdx.y, length = pos + row + 1;
     if (index >= q4_visible_count(length)) return;
@@ -36,7 +37,8 @@ __global__ void m3tis_qwen4_sparse_dots(
 
 // The online softmax maximum is a prefix maximum. Comparisons can run in
 // parallel without changing either exponential for any visible token.
-__global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* weights, int pos) {
+__global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* weights, int pos, const int* position) {
+    if (position) pos = *position;
     const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int count = q4_visible_count(pos + row + 1);
     const int base = (row * 24 + head) * q4_score_stride;
@@ -74,7 +76,8 @@ __global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* wei
 // feature in the original order. A tree reduction would change the FP32 sums.
 __global__ void m3tis_qwen4_sparse_weighted(
     const float2* weights, const half* v, const half* gate, half* out,
-    const int* blocks, int pos, int capacity) {
+    const int* blocks, int pos, int capacity, const int* position) {
+    if (position) pos = *position;
     const int row = blockIdx.x, head = blockIdx.y, pair = threadIdx.x;
     const int length = pos + row + 1, count = q4_visible_count(length);
     weights += (row * 24 + head) * q4_score_stride;
@@ -114,7 +117,8 @@ __global__ void m3tis_qwen4_sparse_weighted(
 // still visits every token in exactly the online-softmax order.
 __global__ void m3tis_qwen4_sparse_weighted_one(
     const float2* weights, const half* v, const half* gate, half* out,
-    const int* blocks, int pos, int capacity) {
+    const int* blocks, int pos, int capacity, const int* position) {
+    if (position) pos = *position;
     constexpr int token_lanes = 8, features = 4;
     const int lane = threadIdx.x % 32;
     const int pair = (blockIdx.x * 2 + threadIdx.x / 32) * features + lane % features;

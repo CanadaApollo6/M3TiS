@@ -59,7 +59,9 @@ pub(super) struct DecodeGraphs {
     host_embedding: PinnedHostBuf,
     host_packed: PinnedHostBuf,
     input_done: Event,
-    prefix: Vec<Option<CudaGraphExec>>,
+    prefix: Vec<CudaGraphExec>,
+    sparse_prefix: Vec<Option<CudaGraphExec>>,
+    position: DeviceBuf,
     shared: Vec<CudaGraphExec>,
     tail: Vec<CudaGraphExec>,
     hit_wave: CudaGraphExec,
@@ -102,16 +104,22 @@ impl DecodeGraphs {
         let host_embedding = d.ctx.alloc_pinned(D * 4)?;
         let host_packed = d.ctx.alloc_pinned(ngram::TOKEN_BYTES)?;
         let input_done = d.ctx.event()?;
-        let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx)?);
+        // The shared RoPE control also reads the rotary offset from word five.
+        let position = d.ctx.alloc_device(6 * 4)?;
+        d.s.memset_d32_async(position.ptr(), 0, 6)?;
+        let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx, state.max_ctx)?);
+        d.decode_position = position.ptr();
+        let mut sparse_prefix = Vec::with_capacity(model.layers.len());
         let mut prefix = Vec::with_capacity(model.layers.len());
         let mut shared = Vec::with_capacity(model.layers.len());
         let mut tail = Vec::with_capacity(model.layers.len());
         let result = (|| -> Result<(CudaGraphExec, CudaGraphExec)> {
             for (i, l) in model.layers.iter().enumerate() {
-                // GDN uses the same state addresses and arguments at every position.
-                // Attention takes the current position and selection geometry by value.
-                prefix.push(if matches!(l.mixer, Mixer::Gdn(_)) {
-                    Some(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], 0))?)
+                prefix.push(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], 0))?);
+                sparse_prefix.push(if matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
+                    // The score grid covers the allocation. Its kernels bound reads by the
+                    // position supplied at replay, including incomplete four-token blocks.
+                    Some(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], state.max_ctx - 1))?)
                 } else {
                     None
                 });
@@ -122,9 +130,10 @@ impl DecodeGraphs {
                 record(&d.s, || buffers.wave(d, &model.moe, true))?))
         })();
         let ple = record(&d.s, || d.ple_from_device(&buffers.x, &model.ple, buffers.packed.ptr(), state.ple_conv.ptr(), 1));
+        d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
         let (hit_wave, miss_wave) = result?;
-        Ok(Self { ple: ple?, host_embedding, host_packed, input_done, prefix, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
+        Ok(Self { ple: ple?, host_embedding, host_packed, input_done, prefix, sparse_prefix, position, shared, tail, buffers, host_slots, host_ids, hit_wave, miss_wave, route_ready, _scratch: scratch })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
@@ -132,6 +141,7 @@ impl DecodeGraphs {
             return Err("Flash-Next decode exceeds allocated context".into());
         }
         let b = &self.buffers;
+        model.dev.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
         let mut pending = if model.layers.len() > 1 { Some(model.store.start(&[token], state.history)?) } else { None };
         if !(0..VOCAB as i32).contains(&token) { return Err("invalid Flash-Next decode token".into()); }
         // A previous call can return early. Fence both host inputs before writing them again.
@@ -150,11 +160,12 @@ impl DecodeGraphs {
                 self.ple.launch(&d.s)?;
             }
             let d = &model.dev;
-            if let Some(prefix) = &self.prefix[i] {
-                prefix.launch(&d.s)?;
+            let prefix = if state.position >= DENSE_LIMIT {
+                self.sparse_prefix[i].as_ref().unwrap_or(&self.prefix[i])
             } else {
-                b.prefix(d, &model.layers[i], &mut state.mixers[i], state.position)?;
-            }
+                &self.prefix[i]
+            };
+            prefix.launch(&d.s)?;
             // Only the router download gates host demand. The shared expert uses no
             // routed weight slots and can run while the pool reads or promotes misses.
             unsafe { d.s.dtoh_async(self.host_ids.as_mut_ptr(), b.picks.ptr(), b.picks.len())?; }

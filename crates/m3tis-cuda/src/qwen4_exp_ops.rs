@@ -90,6 +90,22 @@ impl Qwen4ExpOps {
     pub fn index_update(
         &self,
         stream: &Stream,
+        qk: CuDevicePtr,
+        qw: CuDevicePtr,
+        kw: CuDevicePtr,
+        queries: CuDevicePtr,
+        raw: CuDevicePtr,
+        pooled: CuDevicePtr,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        self.index_update_ctrl(stream, qk, qw, kw, queries, raw, pooled, position, rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_update_ctrl(
+        &self,
+        stream: &Stream,
         mut qk: CuDevicePtr,
         mut qw: CuDevicePtr,
         mut kw: CuDevicePtr,
@@ -98,6 +114,7 @@ impl Qwen4ExpOps {
         mut pooled: CuDevicePtr,
         position: usize,
         rows: usize,
+        mut control: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -109,6 +126,7 @@ impl Qwen4ExpOps {
             (&raw mut queries).cast(),
             (&raw mut raw).cast(),
             (&raw mut pos).cast(),
+            (&raw mut control).cast(),
         ];
         unsafe {
             self.index_stage
@@ -116,16 +134,17 @@ impl Qwen4ExpOps {
         }
         let mut first = (position / 4) as i32;
         let count = (position + rows) / 4 - position / 4;
-        if count > 0 {
+        if count > 0 || control != 0 {
             let mut args = [
                 (&raw mut raw).cast(),
                 (&raw mut kw).cast(),
                 (&raw mut pooled).cast(),
                 (&raw mut first).cast(),
+                (&raw mut control).cast(),
             ];
             unsafe {
                 self.index_pool
-                    .launch((count as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
+                    .launch((count.max(1) as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
             }
         }
         Ok(())
@@ -136,12 +155,27 @@ impl Qwen4ExpOps {
     pub fn index_select(
         &self,
         stream: &Stream,
+        queries: CuDevicePtr,
+        pooled: CuDevicePtr,
+        scores: CuDevicePtr,
+        ids: CuDevicePtr,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        self.index_select_ctrl(stream, queries, pooled, scores, ids, position, rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_select_ctrl(
+        &self,
+        stream: &Stream,
         mut queries: CuDevicePtr,
         mut pooled: CuDevicePtr,
         mut scores: CuDevicePtr,
         mut ids: CuDevicePtr,
         position: usize,
         rows: usize,
+        mut control: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -155,6 +189,7 @@ impl Qwen4ExpOps {
             (&raw mut scores).cast(),
             (&raw mut pos).cast(),
             (&raw mut stride).cast(),
+            (&raw mut control).cast(),
         ];
         if blocks > 0 {
             unsafe {
@@ -172,6 +207,7 @@ impl Qwen4ExpOps {
             (&raw mut ids).cast(),
             (&raw mut pos).cast(),
             (&raw mut stride).cast(),
+            (&raw mut control).cast(),
         ];
         unsafe {
             self.index_select

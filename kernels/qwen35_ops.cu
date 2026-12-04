@@ -766,6 +766,13 @@ __global__ __launch_bounds__(256) void NAME( \
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated, __nv_bfloat16, __nv_bfloat162)
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated_f16, half, half2)
 
+__global__ __launch_bounds__(256) void m3tis_qwen4_dense_one(
+    const half* q, const half* gate, const half* k, const half* v, half* out,
+    const int* position, int capacity) {
+    gqa_attend_gated<half, half2>(q, gate, k, v, out, 1, 24, 2, *position, capacity,
+                                  1.f / 16.f, 24 * 512);
+}
+
 __global__ __launch_bounds__(256) void m3tis_qwen4_sparse_gqa(
     const half* q, const half* gate, const half* k, const half* v, half* out,
     const int* blocks, int rows, int pos, int cap) {

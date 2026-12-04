@@ -25,10 +25,16 @@ pub(super) struct Temporary {
 impl Scratch {
     /// Captured pointers must remain live for every replay, including intervening prefill.
     /// Each size is an output or intermediate of a single-row GDN, router or MoE launch.
-    pub fn for_graph(ctx: &Arc<CudaContext>) -> Result<Self> {
+    pub fn for_graph(ctx: &Arc<CudaContext>, max_ctx: usize) -> Result<Self> {
         let mut idle = Idle { fixed: true, ..Idle::default() };
-        for bytes in [4, 16, 40, 192, 1280, 2048, 5120, 10240, 12288, 20480, 24576, 40960] {
+        for bytes in [4, 16, 40, 192, 1024, 1280, 2048, 5120, 10240, 12288, 20480, 24576, 40960] {
             for _ in 0..6 {
+                idle.buffers.push_back(ctx.alloc_device(bytes)?);
+                idle.bytes += bytes;
+            }
+        }
+        if max_ctx > super::DENSE_LIMIT {
+            for bytes in [24 * 2052 * 12, (max_ctx / 4).next_power_of_two() * 4] {
                 idle.buffers.push_back(ctx.alloc_device(bytes)?);
                 idle.bytes += bytes;
             }

@@ -332,7 +332,8 @@ __device__ void index_norm_rope(float x[4], const float* weight, half* out, int 
 }
 
 extern "C" __global__ void q4_index_stage(const half* qk, const float* weight, half* q,
-                                            half* raw, int pos) {
+                                            half* raw, int pos, const int* position) {
+    if (position) pos = *position;
     const int row = blockIdx.x, head = blockIdx.y;
     const int d = 4 * threadIdx.x;
     const half* source = qk + (row * 5 + head) * 128 + d;
@@ -347,7 +348,11 @@ extern "C" __global__ void q4_index_stage(const half* qk, const float* weight, h
 }
 
 extern "C" __global__ void q4_index_pool(const half* raw, const float* weight, half* pooled,
-                                          int first_block) {
+                                          int first_block, const int* position) {
+    if (position) {
+        if ((*position & 3) != 3) return;
+        first_block = *position / 4;
+    }
     const int block = first_block + blockIdx.x;
     float x[4] = {};
     for (int j = 0; j < 4; ++j)
@@ -358,7 +363,8 @@ extern "C" __global__ void q4_index_pool(const half* raw, const float* weight, h
 }
 
 extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
-                                            int pos, int stride) {
+                                            int pos, int stride, const int* position) {
+    if (position) pos = *position;
     const int row = blockIdx.y, block = blockIdx.x * 8 + threadIdx.y;
     if (block >= (pos + row + 1) / 4) return;
     float score = 0.f;
@@ -371,7 +377,8 @@ extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, fl
     if (!threadIdx.x) scores[row * stride + block] = score * rsqrtf(128.f);
 }
 
-extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride) {
+extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride, const int* position) {
+    if (position) pos = *position;
     using Key = unsigned long long;
     using Sort = cub::BlockRadixSort<Key, 128, 8>;
     __shared__ typename Sort::TempStorage sort_space;
