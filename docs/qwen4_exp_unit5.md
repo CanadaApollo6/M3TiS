@@ -48,6 +48,8 @@ The ceiling uses decimal GB/s for bandwidth and bytes for traffic. The per-step 
 
 A 150 tok/s short decode allows 6.67 ms. The useful device reads alone require about 5.53 ms. The 200 tok/s stretch allows 5.00 ms, which would require about 1.03 TB/s of useful reads, or about 0.49 GB fewer bytes per token at 936 GB/s. At 6K, 130 tok/s allows 7.69 ms. After the extra KV and index traffic, roughly 2.1 ms remain for exposed misses, kernel inefficiency and host waits combined.
 
+A streaming-read CUDA kernel on this card read a 512 MiB array 32 times per trial, accumulated every word and returned a checked checksum. Eight trials alternating with a checked device copy measured 888.1 GB/s (887.6–888.5) for reads and 841.6 GB/s (841.4–841.9) for copies counting both directions. Using the observed read rate gives about 172 short decode tokens/s before PCIe, launches and computation. The percentage columns use the requested nominal 936 GB/s throughout.
+
 ## Older KV capacity
 
 Using the allocation formula in `TieredKvConfig::estimate_layer_vram_bytes`, 12 layers, two KV heads, head dimension 256, 64 sink tokens, a 2,048-token hot window, a 128-token flush and a 64-row operator tile gives these estimates. The hot ring, sink copy, cold archive and quantization scales are included. QSA index planes and GDN state are separate. Realizing the savings would require FP16-compatible packing and sparse attention over the older tier.
@@ -159,6 +161,10 @@ The NVMe worker starts the next layer's reads while the GPU consumes the current
 The GDN recurrent kernel processed an estimated 226.49 MB of state traffic per token in 0.239 ms. Its effective bandwidth already reached the nominal device rate. Fifteen variants of the routed MUL1 grouped GEMV varied its tile width, warp count and cooperative loading. They preserved the original MMA and reduction order. The best per-shape improvements saved less than 0.03 ms when weighted across one decode step. Repacking the half-precision hyper-connection projection weights also failed to improve the common down projection. The production engine keeps the better measured kernels.
 
 A CPU probe read the production n-gram table for each frozen transcript through the normal store. The whole-prompt cold p0 gather took 264 ms and the immediate repeat took 16 ms. These are operator times inside a separate process. Whole-prompt row gathering removes repeated small I/O submissions, but the remaining cold storage work comes principally from expert weights. A separate probe of cross-layer lookahead trained on each prompt's prefix and tested only its held-out suffix. About 5% of its eight proposed nonresident experts per layer were needed by the next router. Promoting all eight would consume PCIe capacity for predominantly unused weights.
+
+## What the original state-carry gate covers
+
+At `aeb2022`, an independent release probe fed the first 64 p0 tokens through the complete model, then supplied token 65 and compared all 248,320 FP32 logits. The 9+55 and 32+32 splits matched one 64-row call bit for bit. The 7+57 and 63+1 splits changed every logit, with maximum absolute differences of 0.58063 and 0.23809. Those splits cross the original EXL3 dispatch boundary between the one-to-eight-row split-K kernel and the larger prefill kernel. Unit 4 separately requires eight singleton forwards to match one eight-row call from the same state, including after the first sparse position.
 
 ## Release measurements after each change
 
