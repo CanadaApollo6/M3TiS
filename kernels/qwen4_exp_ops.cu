@@ -200,36 +200,58 @@ __global__ void q4_hc_vec(const float* x, const half* down, const half* inject,
 __global__ void q4_hc_tile(const float* __restrict__ x, const half* __restrict__ down,
                            const half* inject, float* low, float* post, int rows) {
     constexpr int width = 10240;
-    __shared__ float inputs[8][256];
-    __shared__ half weights[16][256];
+    __shared__ __align__(16) float inputs[2][8][256];
+    __shared__ __align__(16) half weights[2][16][256];
     int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    int row = blockIdx.y * 8, col = blockIdx.x * 16;
+    // Neighboring CTAs reuse one output-weight tile across up to eight row tiles.
+    const int linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const int band = linear / (gridDim.x * 8);
+    const int height = min(8, int(gridDim.y) - band * 8);
+    const int index = linear - band * gridDim.x * 8;
+    const int row = (band * 8 + index % height) * 8;
+    const int col = index / height * 16;
     int first_row = 4 * (warp / 2), first_col = 8 * (warp % 2);
     if (col >= 320) {
-        int side_row = row + blockIdx.x - 20;
+        int side_row = row + col / 16 - 20;
         if (side_row < rows) {
             float sum = hc_dot(x + side_row * width, inject + warp * width);
             if (!lane) post[4 * side_row + warp] = linear_output(sum, 2);
         }
         return;
     }
-    float sums[4][8] = {};
-    for (int start = 0; start < width; start += 256) {
+    // Queue the following 256-feature slice while the current slice feeds FMAs.
+    auto load = [&](int stage, int start) {
         for (int i = 4 * tid; i < 8 * 256; i += 4 * 128) {
             int r = row + i / 256;
-            *reinterpret_cast<float4*>(&inputs[i / 256][i % 256]) = r < rows
-                ? *reinterpret_cast<const float4*>(x + r * width + start + i % 256)
-                : make_float4(0, 0, 0, 0);
+            unsigned dst = __cvta_generic_to_shared(&inputs[stage][i / 256][i % 256]);
+            const float* src = x + min(r, rows - 1) * width + start + i % 256;
+            int bytes = r < rows ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                         "r"(dst), "l"(src), "r"(bytes) : "memory");
         }
         for (int i = 8 * tid; i < 16 * 256; i += 8 * 128) {
-            *reinterpret_cast<uint4*>(&weights[i / 256][i % 256]) =
-                *reinterpret_cast<const uint4*>(down + (col + i / 256) * width + start + i % 256);
+            unsigned dst = __cvta_generic_to_shared(&weights[stage][i / 256][i % 256]);
+            const half* src = down + (col + i / 256) * width + start + i % 256;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                         "r"(dst), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float sums[32] = {};
+    load(0, 0);
+    for (int start = 0; start < width; start += 256) {
+        const int stage = start / 256 % 2;
+        if (start + 256 < width) {
+            load(1 - stage, start + 256);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
         uint4 packed[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j)
-            packed[j] = *reinterpret_cast<const uint4*>(&weights[first_col + j][lane * 8]);
+            packed[j] = *reinterpret_cast<const uint4*>(&weights[stage][first_col + j][lane * 8]);
         #pragma unroll
         for (int t = 0; t < 8; ++t) {
             float w[8];
@@ -238,22 +260,17 @@ __global__ void q4_hc_tile(const float* __restrict__ x, const half* __restrict__
                 w[j] = __half2float(reinterpret_cast<const half*>(&packed[j])[t]);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                float value = inputs[first_row + i][t * 32 + lane];
+                float value = inputs[stage][first_row + i][t * 32 + lane];
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) sums[i][j] = fmaf(value, w[j], sums[i][j]);
+                for (int j = 0; j < 8; ++j) sums[8 * i + j] = fmaf(value, w[j], sums[8 * i + j]);
             }
         }
         __syncthreads();
     }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float sum = warp_sum(sums[i][j]);
-            if (!lane && row + first_row + i < rows)
-                low[(row + first_row + i) * 320 + col + first_col + j] = linear_output(sum, 1);
-        }
-    }
+    q4_reduce_outputs<32>(sums, lane);
+    const int output_row = row + first_row + lane / 8;
+    if (output_row < rows)
+        low[output_row * 320 + col + first_col + lane % 8] = linear_output(sums[0], 1);
 }
 
 __global__ void q4_up_mix(const float* low, const half* up, const float* norm, float* mixed, int dim) {
