@@ -302,7 +302,7 @@ fn head_rows(
     rows: usize,
 ) -> super::Result<Vec<f32>> {
     let d = &model.dev;
-    d.read(&d.exl(
+    d.read(&*d.exl(
         mixed.ptr(),
         super::InputDType::F32,
         &model.head,

@@ -20,6 +20,8 @@ use std::time::Instant;
 use std::{error::Error, path::Path, sync::Arc};
 
 mod ngram;
+mod scratch;
+use scratch::{Scratch, Temporary};
 use ngram::NgramStore;
 #[cfg(test)]
 mod parity;
@@ -311,6 +313,7 @@ struct Device {
     experts: Exl3MoeKernels,
     es: Exl3MoeScratch,
     remap: RouterRemapKernels,
+    scratch: Scratch,
 }
 pub struct Qwen4ExpModel {
     cfg: Qwen4ExpConfig,
@@ -424,6 +427,7 @@ impl Qwen4ExpModel {
             experts: Exl3MoeKernels::load(ctx)?,
             es: Exl3MoeScratch::alloc(ctx, CHUNK, 10, D, 640, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
+            scratch: Scratch::default(),
             ctx: ctx.clone(),
             s,
         };
@@ -513,6 +517,10 @@ impl Device {
         self.s.synchronize()?;
         Ok(host)
     }
+    fn temp(&self, bytes: usize) -> Result<Temporary> {
+        self.scratch.take(&self.ctx, bytes)
+    }
+
     fn project(
         &self,
         x: &DeviceBuf,
@@ -521,8 +529,8 @@ impl Device {
         n: usize,
         r: usize,
         mode: Projection,
-    ) -> Result<DeviceBuf> {
-        let out = self.ctx.alloc_device(r * n * 4)?;
+    ) -> Result<Temporary> {
+        let out = self.temp(r * n * 4)?;
         self.op
             .linear(&self.s, x.ptr(), w.ptr(), out.ptr(), k, n, r, mode)?;
         Ok(out)
@@ -534,10 +542,8 @@ impl Device {
         w: &Exl3Weight,
         r: usize,
         output: InputDType,
-    ) -> Result<DeviceBuf> {
-        let out = self
-            .ctx
-            .alloc_device(r * w.n * if output == InputDType::F32 { 4 } else { 2 })?;
+    ) -> Result<Temporary> {
+        let out = self.temp(r * w.n * if output == InputDType::F32 { 4 } else { 2 })?;
         self.dense.linear_exl3_typed(
             &self.s,
             &self.ds,
@@ -552,17 +558,17 @@ impl Device {
         )?;
         Ok(out)
     }
-    fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
-        let out = self.ctx.alloc_device(r * HD * 4)?;
+    fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<Temporary> {
+        let out = self.temp(r * HD * 4)?;
         self.op
             .norm(&self.s, x.ptr(), w.ptr(), out.ptr(), D, r * 4)?;
         Ok(out)
     }
-    fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(DeviceBuf, Option<DeviceBuf>)> {
+    fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
         let nf = self.norm(x, &h.norm, r)?;
         let low = self.project(&nf, &h.down, HD, 320, r, Projection::HcDown)?;
         let logits = self.project(&low, &h.up, 320, HD, r, Projection::Plain)?;
-        let mixed = self.ctx.alloc_device(r * D * 4)?;
+        let mixed = self.temp(r * D * 4)?;
         self.op
             .mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
         let post = h
@@ -590,7 +596,7 @@ impl Device {
             rows,
             InputDType::F16,
         )?;
-        let queries = self.ctx.alloc_device(rows * 4 * 128 * 2)?;
+        let queries = self.temp(rows * 4 * 128 * 2)?;
         self.op.index_update(
             &self.s,
             qk.ptr(),
@@ -605,7 +611,7 @@ impl Device {
         if pos + rows <= DENSE_LIMIT {
             return Ok(None);
         }
-        let scores = self.ctx.alloc_device(rows * ((pos + rows) / 4) * 4)?;
+        let scores = self.temp(rows * ((pos + rows) / 4).next_power_of_two() * 4)?;
         self.op.index_select(
             &self.s,
             queries.ptr(),
@@ -625,14 +631,14 @@ impl Device {
         st: &mut MixerState,
         r: usize,
         pos: usize,
-    ) -> Result<DeviceBuf> {
+    ) -> Result<Temporary> {
         match (m, st) {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
                 let raw = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?;
                 let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
                 let a = self.project(x, &g.a, D, 48, r, Projection::Plain)?;
                 let b = self.project(x, &g.b, D, 48, r, Projection::Plain)?;
-                let cv = self.ctx.alloc_device(r * HD * 2)?;
+                let cv = self.temp(r * HD * 2)?;
                 self.q.conv1d_silu(
                     &self.s,
                     raw.ptr(),
@@ -643,7 +649,7 @@ impl Device {
                     HD,
                     true,
                 )?;
-                let o = self.ctx.alloc_device(r * 6144 * 4)?;
+                let o = self.temp(r * 6144 * 4)?;
                 self.q.gdn_step(
                     &self.s,
                     cv.ptr(),
@@ -658,7 +664,7 @@ impl Device {
                     16,
                     48,
                 )?;
-                let gated = self.ctx.alloc_device(r * 6144 * 2)?;
+                let gated = self.temp(r * 6144 * 2)?;
                 self.q.rmsnorm_gated_mode(
                     &self.s,
                     o.ptr(),
@@ -677,8 +683,8 @@ impl Device {
                 let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
                 let k = self.exl(x.ptr(), InputDType::F32, &a.k, r, InputDType::F16)?;
                 let v = self.exl(x.ptr(), InputDType::F32, &a.v, r, InputDType::F16)?;
-                let q = self.ctx.alloc_device(r * 6144 * 2)?;
-                let out = self.ctx.alloc_device(r * 6144 * 2)?;
+                let q = self.temp(r * 6144 * 2)?;
+                let out = self.temp(r * 6144 * 2)?;
                 self.q.qkv_prep_rope_kv(
                     &self.s,
                     qg.ptr(),
@@ -740,10 +746,10 @@ impl Device {
         runtime: &mut MoeRuntime,
         i: usize,
         r: usize,
-    ) -> Result<(DeviceBuf, Vec<i32>)> {
+    ) -> Result<(Temporary, Vec<i32>)> {
         let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
-        let picks = self.ctx.alloc_device(r * 10 * 4)?;
-        let weights = self.ctx.alloc_device(r * 10 * 4)?;
+        let picks = self.temp(r * 10 * 4)?;
+        let weights = self.temp(r * 10 * 4)?;
         self.q.softmax_topk(
             &self.s,
             logits.ptr(),
@@ -762,7 +768,7 @@ impl Device {
             .pool
             .demand_with_scales(&self.s, base, 512, &keys, &mut runtime.scales)?;
         runtime.pool.flush_dev_map_if_dirty(&self.s)?;
-        let slots = self.ctx.alloc_device(r * 10 * 4)?;
+        let slots = self.temp(r * 10 * 4)?;
         self.remap.remap_i32(
             &self.s,
             picks.ptr(),
@@ -773,7 +779,7 @@ impl Device {
             512,
             runtime.pool.vram_slots() as i32,
         )?;
-        let routed = self.ctx.alloc_device(r * D * 4)?;
+        let routed = self.temp(r * D * 4)?;
         let view = runtime.view(D, 640, Codebook::Mul1);
         self.experts.run_moe_ext(
             &self.s,
@@ -794,7 +800,7 @@ impl Device {
         runtime.pool.mark_compute_done(&self.s)?;
         let gate = self.exl(x.ptr(), InputDType::F32, &m.gate, r, InputDType::Bf16)?;
         let up = self.exl(x.ptr(), InputDType::F32, &m.up, r, InputDType::Bf16)?;
-        let inter = self.ctx.alloc_device(r * 640 * 2)?;
+        let inter = self.temp(r * 640 * 2)?;
         self.linear
             .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
         let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, InputDType::F32)?;
@@ -827,13 +833,13 @@ impl Qwen4ExpModel {
         let p = &self.ple;
         let r = tokens.len();
         let packed = d.upload(&self.store.gather(tokens, &mut st.history)?)?;
-        let e = d.ctx.alloc_device(r * D * 2)?;
+        let e = d.temp(r * D * 2)?;
         d.op.ngram(&d.s, packed.ptr(), p.bias.ptr(), e.ptr(), r * 16)?;
         let k = d.project(&e, &p.key, D, HD, r, Projection::Ple)?;
         let v = d.project(&e, &p.value, D, D, r, Projection::Ple)?;
         let key = d.norm(&k, &p.nk, r)?;
         let query = d.norm(x, &p.nq, r)?;
-        let gated = d.ctx.alloc_device(r * HD * 4)?;
+        let gated = d.temp(r * HD * 4)?;
         d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), D, r * 4)?;
         let norm = d.norm(&gated, &p.nc, r)?;
         d.op.ple_conv(
