@@ -198,6 +198,14 @@ Fixed-shape graphs replayed the 36 recurrent prefixes and the 48 MoE tails. The 
 
 Revision `19e1f30` captures all 48 layers in a single graph for each attention regime. A mapped buffer publishes the ten routed IDs per layer to the host. A GPU waiter resumes missing slots after their weights arrive. In five alternating release-process pairs with a 28-token prompt and 64 decode forwards, this first whole graph was 1.71% slower on the first chat (range 1.08% to 3.80% slower), and 1.51% faster on the repeated chats (range 1.09% to 1.97% faster), compared with the segmented graphs at `260f4fa`. Each process ran six complete requests. The repeated measurement is the median of its last five. The two schedules produced the same 65 IDs in every request. The GPU error-path test also injected a failure after graph launch and verified that later waiting layers drained.
 
+A later development binary included the direct graph intermediates, updated expert transfers and subsequent kernel work. Each of five alternating pairs used the same binary (SHA-256 `5c81b42b0b01f8d061fe4e9b2e0626be336b14e58114c6df3ba07684fbe5562f`) at the 14.1/22 GiB tier, with either segmented or whole-layer graphs. Every pair favored whole-layer replay on both the first and repeated requests. The 64-step row repeats the workload used at `19e1f30`; the longer rows include ordinary stopping at EOS. Positive values are paired gains in decode throughput.
+
+| Development workload | Decode forwards | First request change [min, max] | Repeat change [min, max] |
+| --- | ---: | ---: | ---: |
+| short | 64 | +4.52% [+1.12, +5.52] | +11.26% [+10.59, +11.46] |
+| short | 128 | +3.93% [+0.38, +8.84] | +7.20% [+5.40, +8.40] |
+| p0 | 125 | +7.59% [+7.00, +8.42] | +7.28% [+3.64, +7.63] |
+
 ## Overlapping prefill reads and transfers
 
 Compacting the token-to-expert lists into occupied 16-row tiles reduced grouped EXL3 execution on p0. A later trace measured 1.162 s for 1,152 grouped launches, down from 2.398 s for 9,216 launches before compaction. Both used the same 16-row tensor-core operator, with the same slot-order weighted sum.
