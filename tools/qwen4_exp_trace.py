@@ -17,9 +17,23 @@ def union_ns(intervals):
     return total
 
 
+def index_capture(db):
+    # An Nsight export has no activity indexes. Build narrow temporary tables so a
+    # 128-step report reads just its current time window. The capture stays read-only.
+    columns = {KERNEL: "start,end,shortName", COPY: "start,end,bytes,copyKind,correlationId,globalPid",
+               MEMSET: "start,end", API: "start,end,nameId,correlationId,globalTid"}
+    for table, fields in columns.items():
+        if db.execute("SELECT 1 FROM main.sqlite_master WHERE name=?", (table,)).fetchone():
+            db.execute(f"CREATE TEMP TABLE {table} AS SELECT {fields} FROM main.{table}")
+            db.execute(f"CREATE INDEX temp.time_{table} ON {table}(start)")
+    db.execute(f"CREATE TEMP TABLE batch_calls AS SELECT a.correlationId, a.globalTid >> 24 AS process "
+               f"FROM {API} a JOIN StringIds s ON a.nameId=s.id WHERE s.value LIKE 'cuMemcpyBatchAsync%'")
+    db.execute("CREATE INDEX temp.batch_correlation ON batch_calls(correlationId, process)")
+
+
 def report(db, start, end, tiles):
     bounds = (start, end)
-    within = "start >= ? AND end <= ?"
+    within = "start BETWEEN ?1 AND ?2 AND end <= ?2"
     print(f"\n{tiles} input tile(s), {(end - start) / 1e6:.3f} ms wall")
     activity = []
     kernels = []
@@ -32,17 +46,23 @@ def report(db, start, end, tiles):
         if name == KERNEL:
             kernels = spans
     print(f"GPU idle  {(end - start - union_ns(activity)) / 1e6:.3f} ms")
-    # A mapped-memory wait is a GPU kernel. A transfer concurrent only with a
-    # waiting block does not overlap useful model computation.
-    waits = db.execute(
-        f"SELECT k.start,k.end FROM {KERNEL} k JOIN StringIds s ON k.shortName=s.id "
-        "WHERE k.start>=? AND k.end<=? AND s.value='q4_wait_routes'", bounds
-    ).fetchall()
-    if waits:
-        waiting = set(waits)
-        kernels = [span for span in kernels if span not in waiting]
-        print(f"Router waits  {len(waits)} calls, {union_ns(waits) / 1e6:.3f} ms; "
-              f"useful kernels {union_ns(kernels) / 1e6:.3f} ms")
+    # A mapped-memory wait runs on the GPU. Count a transfer overlapping only
+    # a polling block as exposed. The n-gram receiver also copies 2,592 bytes
+    # after the flag arrives. Excluding that complete kernel is conservative.
+    wait_names = {"q4_wait_routes": "Router waits", "q4_receive_ngram": "N-gram receives"}
+    waiting = []
+    for symbol, label in wait_names.items():
+        spans = db.execute(
+            f"SELECT k.start,k.end FROM {KERNEL} k JOIN StringIds s ON k.shortName=s.id "
+            "WHERE k.start BETWEEN ?1 AND ?2 AND k.end<=?2 AND s.value=?", (*bounds, symbol),
+        ).fetchall()
+        if spans:
+            waiting.extend(spans)
+            print(f"{label}  {len(spans)} calls, {union_ns(spans) / 1e6:.3f} ms")
+    if waiting:
+        waits = set(waiting)
+        kernels = [span for span in kernels if span not in waits]
+        print(f"useful kernels {union_ns(kernels) / 1e6:.3f} ms")
     copies = db.execute(f"SELECT start,end,bytes FROM {COPY} WHERE {within} "
                         "AND copyKind=1 AND bytes IN (512000,614400)", bounds).fetchall()
     # Nsight may emit one activity for all nine copies in cuMemcpyBatchAsync_v2,
@@ -51,10 +71,9 @@ def report(db, start, end, tiles):
     packed_sizes = {1_536_000: 1_536_000, 1_843_200: 1_843_200,
                     1_555_200: 1_536_000, 1_862_400: 1_843_200, 19_200: 0}
     batch = db.execute(
-        f"SELECT c.start,c.end,c.bytes FROM {COPY} c JOIN {API} a "
-        "ON c.correlationId=a.correlationId AND (c.globalPid >> 24)=(a.globalTid >> 24) "
-        "JOIN StringIds s ON s.id=a.nameId WHERE c.start>=? AND c.end<=? "
-        "AND c.copyKind=1 AND s.value LIKE 'cuMemcpyBatchAsync%'",
+        f"SELECT c.start,c.end,c.bytes FROM {COPY} c JOIN batch_calls b "
+        "ON c.correlationId=b.correlationId AND (c.globalPid >> 24)=b.process "
+        "WHERE c.start BETWEEN ?1 AND ?2 AND c.end<=?2 AND c.copyKind=1",
         bounds,
     ).fetchall()
     combined = [(a, b, size, packed_sizes[size]) for a, b, size in batch if size in packed_sizes]
@@ -78,11 +97,10 @@ def report(db, start, end, tiles):
     # independent transfers into one batch on the download stream.
     for direction, kind in (("D2D", 8), ("D2H", 2)):
         moved = db.execute(
-            f"SELECT c.start,c.end,c.bytes FROM {COPY} c WHERE c.start>=? AND c.end<=? "
+            f"SELECT c.start,c.end,c.bytes FROM {COPY} c WHERE c.start BETWEEN ?1 AND ?2 AND c.end<=?2 "
             "AND c.copyKind=? AND (c.bytes IN (512000,614400) OR (c.bytes IN (1536000,1843200) "
-            f"AND EXISTS (SELECT 1 FROM {API} a JOIN StringIds s ON s.id=a.nameId "
-            "WHERE a.correlationId=c.correlationId AND (c.globalPid >> 24)=(a.globalTid >> 24) "
-            "AND s.value LIKE 'cuMemcpyBatchAsync%')))",
+            "AND EXISTS (SELECT 1 FROM batch_calls b WHERE b.correlationId=c.correlationId "
+            "AND b.process=(c.globalPid >> 24))))",
             (*bounds, kind),
         ).fetchall()
         if moved:
@@ -96,7 +114,7 @@ def report(db, start, end, tiles):
     for table, key in ((KERNEL, "shortName"), (API, "nameId")):
         rows = db.execute(f"SELECT s.value,COUNT(*),SUM(a.end-a.start)*1e-6 AS ms "
                           f"FROM {table} a JOIN StringIds s ON a.{key}=s.id "
-                          "WHERE a.start >= ? AND a.end <= ? GROUP BY s.value ORDER BY ms DESC LIMIT 12", bounds)
+                          "WHERE a.start BETWEEN ?1 AND ?2 AND a.end<=?2 GROUP BY s.value ORDER BY ms DESC LIMIT 12", bounds)
         for name, calls, ms in rows:
             print(f"{ms:10.3f} ms  {calls:6d}  {name}")
     return all_bytes, union_ns(with_scale), exposed_with_scale
@@ -106,7 +124,7 @@ def decode_budget(db, bounds, context, expert_dma):
     """Compare the final singleton kernel times with this checkpoint's useful payload."""
     rows = db.execute(
         f"SELECT s.value,COUNT(*),SUM(k.end-k.start)*1e-6 FROM {KERNEL} k "
-        "JOIN StringIds s ON k.shortName=s.id WHERE k.start>=? AND k.end<=? GROUP BY s.value",
+        "JOIN StringIds s ON k.shortName=s.id WHERE k.start BETWEEN ?1 AND ?2 AND k.end<=?2 GROUP BY s.value",
         bounds,
     ).fetchall()
 
@@ -179,6 +197,7 @@ def main():
                              "at this context length (paired Flash-Next schedule)")
     args = parser.parse_args()
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        index_capture(db)
         starts = [r[0] for r in db.execute(f"SELECT k.start FROM {KERNEL} k "
                   "JOIN StringIds s ON k.shortName=s.id WHERE s.value='q4_expand' ORDER BY k.start")]
         # A greedy forward copies one ID after the device reduction. Other sampling
