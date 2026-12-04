@@ -7,8 +7,11 @@
 //! tokens, all teacher forced) and `p0`..`p4` (6,144-token agent prompts: prefill rows
 //! 1, 3, 5, ... below 4,096, then 2,048 decode-path positions). The tail beyond the
 //! reference's top 128 counts as one lumped outcome, so the KL is a tight lower bound.
+//! `nll` is the current build's mean negative log-likelihood of the actual next token,
+//! a quality measure that does not depend on matching the reference position by position.
 //!
-//! Environment: `QWEN4_KL_VRAM_GIB` / `QWEN4_KL_RAM_GIB` (default 14.1 / 22).
+//! Environment: `QWEN4_KL_VRAM_GIB` / `QWEN4_KL_RAM_GIB` (default 14.1 / 22);
+//! `QWEN4_KL_TRACE=DIR` writes `DIR/<case>.tsv` with one `position path kl top1` line each.
 use m3tis_cuda::CudaContext;
 use m3tis_models::engine::{GenerateRequest, InferenceEngine, LoadOptions};
 use m3tis_models::glm53::ForwardOpts;
@@ -109,11 +112,15 @@ fn read_case(path: &Path) -> Result<(Vec<i32>, Vec<Record>)> {
 struct Stats {
     kl: Vec<f64>,
     agree: usize,
+    nll: Vec<f64>,
 }
 
 impl Stats {
-    fn add(&mut self, reference: &Record, logits: &[f32]) {
+    fn add(&mut self, reference: &Record, logits: &[f32], next: Option<i32>) {
         let lq = log_softmax(logits);
+        if let Some(token) = next {
+            self.nll.push(-lq[token as usize]);
+        }
         let (mut kl, mut mass_p, mut mass_q) = (0f64, 0f64, 0f64);
         for &(i, lp) in &reference.top {
             let p = (lp as f64).exp();
@@ -137,8 +144,9 @@ impl Stats {
         let n = sorted.len();
         let mean = sorted.iter().sum::<f64>() / n as f64;
         let p99 = sorted[((n as f64 * 0.99).ceil() as usize).min(n) - 1];
+        let nll = self.nll.iter().sum::<f64>() / self.nll.len().max(1) as f64;
         format!(
-            "{label:>14}: n={n:5} mean_kl={mean:.6} p99_kl={p99:.6} max_kl={:.4} top1={:.4}",
+            "{label:>14}: n={n:5} mean_kl={mean:.6} p99_kl={p99:.6} max_kl={:.4} top1={:.4} nll={nll:.5}",
             sorted[n - 1],
             self.agree as f64 / n as f64
         )
@@ -218,6 +226,9 @@ fn main() -> Result<()> {
                 return Err(format!("{case}: reference dump has different prompt tokens").into());
             }
             let (mut prefill, mut decode) = (Stats::default(), Stats::default());
+            let mut trace = std::env::var_os("QWEN4_KL_TRACE")
+                .map(|d| std::fs::File::create(PathBuf::from(d).join(format!("{case}.tsv"))).map(BufWriter::new))
+                .transpose()?;
             let mut next = records.iter();
             engine.teacher_forced(&tokens, split, stride, &mut |pos, logits, on_decode| {
                 let r = next.next().ok_or("more positions than the reference")?;
@@ -225,7 +236,13 @@ fn main() -> Result<()> {
                     return Err(format!("position mismatch: reference {} current {pos}", r.pos).into());
                 }
                 for s in [if on_decode { &mut decode } else { &mut prefill }, &mut all, if on_decode { &mut all_decode } else { &mut all_prefill }] {
-                    s.add(r, logits);
+                    s.add(r, logits, tokens.get(pos + 1).copied());
+                }
+                if let Some(out) = trace.as_mut() {
+                    let path = if on_decode { &decode } else { &prefill };
+                    let top1 = argmax(logits) as u32 == r.top[0].0;
+                    writeln!(out, "{pos}\t{}\t{:.6}\t{}", if on_decode { "decode" } else { "prefill" },
+                             path.kl.last().unwrap(), top1 as u8)?;
                 }
                 Ok(())
             })?;
