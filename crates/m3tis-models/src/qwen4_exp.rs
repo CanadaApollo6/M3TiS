@@ -460,7 +460,8 @@ impl Qwen4ExpModel {
             ds: Exl3DenseScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), 6144)?,
             linear: LinearKernels::load(ctx)?,
             experts: Exl3MoeKernels::load(ctx)?,
-            es: Exl3MoeScratch::alloc(ctx, expert_rows, 10, D, 640, 16)?,
+            // Routed tiles outside the compact path have at most MIXER_ROWS rows.
+            es: Exl3MoeScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), 10, D, 640, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
             scratch: Scratch::default(),
             hc_expanded: RefCell::new(Vec::new()),

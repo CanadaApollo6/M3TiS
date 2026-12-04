@@ -106,16 +106,22 @@ impl Qwen4ExpOps {
         })
     }
     /// Build work items from the already resident routes so metadata uploads cannot queue
-    /// behind the following layer's expert transfers. Each item keeps sixteen member slots.
+    /// behind the following layer's expert transfers. Each item holds up to `tile` (16 or 32)
+    /// (row, slot) pairs of one expert in `members[item * tile + m]`, padded with -1. A
+    /// nonzero `pos` receives each pair's position `item * tile + m`.
     #[allow(clippy::too_many_arguments)]
     pub fn compact_groups(&self, stream: &Stream, mut picks: CuDevicePtr, mut map: CuDevicePtr,
         mut mapped: CuDevicePtr, mut offsets: CuDevicePtr, mut count: CuDevicePtr,
-        mut uids: CuDevicePtr, mut members: CuDevicePtr, pairs: usize) -> Result<()> {
+        mut uids: CuDevicePtr, mut members: CuDevicePtr, pairs: usize, tile: usize,
+        mut pos: CuDevicePtr) -> Result<()> {
+        assert!(tile == 16 || tile == 32);
         let mut pairs = pairs as i32;
+        let mut tile = tile as i32;
         let mut histogram = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut mapped).cast(),
-            (&raw mut offsets).cast(), (&raw mut count).cast(), (&raw mut pairs).cast()];
+            (&raw mut offsets).cast(), (&raw mut count).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast()];
         let mut fill = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut offsets).cast(),
-            (&raw mut uids).cast(), (&raw mut members).cast(), (&raw mut pairs).cast()];
+            (&raw mut uids).cast(), (&raw mut members).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast(),
+            (&raw mut pos).cast()];
         unsafe {
             self.compact_counts.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut histogram)?;
             self.compact_members.launch((512, 1, 1), (256, 1, 1), 0, stream, &mut fill)

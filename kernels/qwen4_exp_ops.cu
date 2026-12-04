@@ -526,8 +526,9 @@ extern "C" __global__ void q4_index_select(const float* scores, int* ids, int po
         ids[threadIdx.x * 8 + i] = int(keys[i]);
 }
 
+// Offsets of each expert's `tile`-pair work items (16 or 32 pairs per item).
 extern "C" __global__ void q4_compact_counts(
-    const int* picks, const int* map, int* mapped, int* offsets, int* tile_count, int pairs) {
+    const int* picks, const int* map, int* mapped, int* offsets, int* tile_count, int pairs, int tile) {
     __shared__ int counts[512];
     int t = threadIdx.x;
     counts[t] = counts[t + 256] = 0;
@@ -542,21 +543,23 @@ extern "C" __global__ void q4_compact_counts(
         int tiles = 0;
         for (int e = 0; e < 512; ++e) {
             offsets[e] = tiles;
-            tiles += (counts[e] + 15) / 16;
+            tiles += (counts[e] + tile - 1) / tile;
         }
         offsets[512] = tiles;
         *tile_count = tiles;
     }
 }
 
-// A block enumerates one expert's members in the original row and top-k order.
+// A block enumerates one expert's members in the original row and top-k order. `pos`
+// (nullable) receives each pair's compact position, item * tile + member.
 extern "C" __global__ void q4_compact_members(
-    const int* picks, const int* map, const int* offsets, int* uids, int* members, int pairs) {
+    const int* picks, const int* map, const int* offsets, int* uids, int* members, int pairs,
+    int tile, int* pos) {
     int expert = blockIdx.x, t = threadIdx.x, warp = t / 32, lane = t % 32;
     int begin = offsets[expert], end = offsets[expert + 1];
     if (begin == end) return;
-    for (int tile = begin + t; tile < end; tile += 256) uids[tile] = map[expert];
-    if (t < 16) members[(end - 1) * 16 + t] = -1;
+    for (int item = begin + t; item < end; item += 256) uids[item] = map[expert];
+    if (t < tile) members[(end - 1) * tile + t] = -1;
     __shared__ int warp_counts[8];
     __syncthreads();
     int consumed = 0;
@@ -575,7 +578,8 @@ extern "C" __global__ void q4_compact_members(
         }
         if (match) {
             int offset = prefix + __popc(mask & ((1u << lane) - 1));
-            members[begin * 16 + offset] = (i / 10) * 32 + i % 10;
+            members[begin * tile + offset] = (i / 10) * 32 + i % 10;
+            if (pos) pos[i] = begin * tile + offset;
         }
         consumed += total;
         __syncthreads();

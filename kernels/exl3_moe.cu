@@ -1298,3 +1298,272 @@ __global__ void m3tis_exl3_pf_down_scatter(
 }
 
 } // extern "C"
+
+// =================================================================================================
+// Packed compact prefill (Qwen4 layer-major MoE). A work item is one expert and up to 32
+// (row, top-k slot) pairs: two 16-row MMA tiles that share every decoded weight tile. The
+// producers write X straight into MMA operand-A fragment order, so each lane loads its four
+// A registers with one 16-byte load. Per-pair arithmetic, K split and reduction order match
+// `m3tis_exl3_compact_mul1`, so outputs are bit-identical.
+// =================================================================================================
+
+namespace m3tis_exl3 {
+
+// Half index of element `c` of the row at compact position `pos` in the packed layout
+// [16-row tile][K / 16][lane][a0, a1, a2, a3] (each register a half2).
+__device__ __forceinline__ size_t packed_index(int pos, int c, int K) {
+    const int tile = pos >> 4, o = pos & 15;
+    const int lane = (o & 7) * 4 + ((c & 7) >> 1);
+    const int reg = (o >> 3) + ((c >> 3) & 1) * 2;
+    return ((((size_t)tile * (size_t)(K >> 4) + (size_t)(c >> 4)) * 32 + lane) * 4 + reg) * 2 + (c & 1);
+}
+
+// Store four consecutive columns `c..c+3` (c % 4 == 0) as two half2 words.
+__device__ __forceinline__ void packed_store4(half* out, int pos, int c, int K, const float (&v)[4]) {
+    *reinterpret_cast<__half2*>(out + packed_index(pos, c, K)) =
+        __halves2half2(__float2half_rn(v[0] * HAD_SCALE), __float2half_rn(v[1] * HAD_SCALE));
+    *reinterpret_cast<__half2*>(out + packed_index(pos, c + 2, K)) =
+        __halves2half2(__float2half_rn(v[2] * HAD_SCALE), __float2half_rn(v[3] * HAD_SCALE));
+}
+
+template <int K2, int NT, int CB>
+__device__ __forceinline__ void packed_tiles(
+    const uint32_t* __restrict__ T,
+    int ntiles,
+    int kt0,
+    int nkt,
+    int nt0,
+    const uint4* __restrict__ xa,
+    const uint4* __restrict__ xb,
+    bool two,
+    int lane,
+    float (&acc)[2][NT][2][4]
+) {
+    constexpr int TW = tile_words<K2>();
+    constexpr int LW = lane_words<K2>();
+    const size_t kstride = (size_t)ntiles * (size_t)TW;
+    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+
+    uint32_t nx[NT][LW];
+    if (nkt > 0) {
+#pragma unroll
+        for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tb + j * TW, lane, nx[j]);
+    }
+    for (int i = 0; i < nkt; ++i) {
+        uint32_t w[NT][LW];
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int l = 0; l < LW; ++l) w[j][l] = nx[j][l];
+        if (i + 1 < nkt) {
+            const uint32_t* tn = tb + (size_t)(i + 1) * kstride;
+#pragma unroll
+            for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tn + j * TW, lane, nx[j]);
+        }
+        const uint4 va = __ldg(xa + (size_t)i * 32);
+        const uint32_t a0[4] = {va.x, va.y, va.z, va.w};
+        uint32_t a1[4] = {0u, 0u, 0u, 0u};
+        if (two) {
+            const uint4 vb = __ldg(xb + (size_t)i * 32);
+            a1[0] = vb.x; a1[1] = vb.y; a1[2] = vb.z; a1[3] = vb.w;
+        }
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            uint32_t b0[2], b1[2];
+            decode_lane<K2, CB>(w[j], lane, b0, b1);
+            mma_m16n8k16_f16(acc[0][j][0], a0, b0);
+            mma_m16n8k16_f16(acc[0][j][1], a0, b1);
+            if (two) {
+                mma_m16n8k16_f16(acc[1][j][0], a1, b0);
+                mma_m16n8k16_f16(acc[1][j][1], a1, b1);
+            }
+        }
+    }
+}
+
+} // namespace m3tis_exl3
+
+extern "C" {
+
+// rot_in for the packed compact path: same values as `m3tis_exl3_rot_in`, stored at `pos[p]`
+// in fragment order. Launch: grid(P, K / 128, 2), block(32).
+__global__ void m3tis_exl3_rot_in_packed(
+    const float* __restrict__ x,
+    int32_t x_stride,
+    const int32_t* __restrict__ pick,
+    const int32_t* __restrict__ pos,
+    const half* __restrict__ suh0,
+    const half* __restrict__ suh1,
+    half* __restrict__ out0,
+    half* __restrict__ out1,
+    int32_t K,
+    int32_t slots,
+    int32_t experts
+) {
+    const int p = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int mat = blockIdx.z;
+    const int e = pick[p];
+    if (e < 0 || e >= experts) return;
+    const int lane = threadIdx.x;
+    const int row = p / slots;
+    const half* suh = (mat ? suh1 : suh0) + (size_t)e * (size_t)K + blk * 128 + 4 * lane;
+    const float* xv = x + (size_t)row * x_stride + blk * 128 + 4 * lane;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = xv[j] * __half2float(suh[j]);
+    m3tis_exl3::fwht128(v, lane);
+    m3tis_exl3::packed_store4(mat ? out1 : out0, pos[p], blk * 128 + 4 * lane, K, v);
+}
+
+// Packed MUL1 GEMM: one block = one 32-pair item x 64 columns x one matrix.
+// Launch: grid(N / 64, items, mats), block(128). `members[u * 32 + m]` as in compact_mul1.
+__global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
+    const uint4* __restrict__ xp0,
+    const uint4* __restrict__ xp1,
+    const uint64_t* __restrict__ tp0,
+    const uint64_t* __restrict__ tp1,
+    const int32_t* __restrict__ k2_0,
+    const int32_t* __restrict__ k2_1,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t P,
+    int32_t slots
+) {
+    constexpr int NT = 4, W = 4, MAXM = 32;
+    const int u = blockIdx.y;
+    if (u >= ucount[0]) return;
+    const int nblock = blockIdx.x, mat = blockIdx.z;
+    const int e = uids[u];
+    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? tp1[e] : tp0[e]);
+    const int k2 = mat ? k2_1[e] : k2_0[e];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int ntiles = N >> 4;
+
+    __shared__ int rows_sh[MAXM];
+    if (threadIdx.x < MAXM) {
+        const int code = members[u * MAXM + threadIdx.x];
+        rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
+    }
+    __syncthreads();
+    // Members fill an item in order, so a second tile exists only when its first row does.
+    const bool two = rows_sh[16] >= 0;
+    const int kts = K >> 4, per_warp = kts / W, kt0 = warp * per_warp, nt0 = nblock * NT;
+    const uint4* X = mat ? xp1 : xp0;
+    const uint4* xa = X + ((size_t)(2 * u) * kts + kt0) * 32 + lane;
+    const uint4* xb = xa + (size_t)kts * 32;
+
+    __shared__ __align__(16) float red[W][MAXM][NT * 16];
+    float acc[2][NT][2][4];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int i = 0; i < NT; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[m][i][h][c] = 0.0f;
+
+    switch (k2) {
+#define M3TIS_EXL3_PACKED_CASE(K2_) \
+    case K2_: m3tis_exl3::packed_tiles<K2_, NT, 2>(T, ntiles, kt0, per_warp, nt0, xa, xb, two, lane, acc); break;
+        M3TIS_EACH_GROUPED_K2(M3TIS_EXL3_PACKED_CASE)
+#undef M3TIS_EXL3_PACKED_CASE
+        default: __trap();
+    }
+
+    const int mts = two ? 2 : 1;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        if (m < mts) {
+#pragma unroll
+            for (int i = 0; i < NT; ++i)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int col = i * 16 + h * 8 + 2 * t;
+                    red[warp][m * 16 + g][col] = acc[m][i][h][0];
+                    red[warp][m * 16 + g][col + 1] = acc[m][i][h][1];
+                    red[warp][m * 16 + g + 8][col] = acc[m][i][h][2];
+                    red[warp][m * 16 + g + 8][col + 1] = acc[m][i][h][3];
+                }
+        }
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < mts * 16 * NT * 16; idx += W * 32) {
+        const int row = idx / (NT * 16), col = idx % (NT * 16);
+        const int r = rows_sh[row];
+        if (r < 0) continue;
+        float s = red[0][row][col];
+#pragma unroll
+        for (int w = 1; w < W; ++w) s += red[w][row][col];
+        z[((size_t)mat * (size_t)P + (size_t)r) * (size_t)N + (size_t)nt0 * 16 + col] = s;
+    }
+}
+
+// gateup_epilogue for the packed compact path (split-K = 1): same values as
+// `m3tis_exl3_gateup_epilogue`, with Xd stored at `pos[p]` in fragment order.
+__global__ void m3tis_exl3_gateup_epilogue_packed(
+    const float* __restrict__ z,
+    const int32_t* __restrict__ pick,
+    const int32_t* __restrict__ pos,
+    const half* __restrict__ svh_g,
+    const half* __restrict__ svh_u,
+    const half* __restrict__ suh_d,
+    half* __restrict__ xd,
+    int32_t P,
+    int32_t N,
+    int32_t experts,
+    float limit,
+    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU
+) {
+    const int p = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int e = pick[p];
+    if (e < 0 || e >= experts) return;
+    const int lane = threadIdx.x;
+    const int col = blk * 128 + 4 * lane;
+
+    float gv[4], uv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sg = 0.0f, su = 0.0f;
+        sg += z[(size_t)p * N + col + j];
+        su += z[((size_t)P + p) * N + col + j];
+        gv[j] = sg;
+        uv[j] = su;
+    }
+    m3tis_exl3::fwht128(gv, lane);
+    m3tis_exl3::fwht128(uv, lane);
+
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float act;
+        if (act_mode == 0) {
+            float gg = m3tis_exl3::bf16r(gv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_g[(size_t)e * N + col + j]));
+            float uu = m3tis_exl3::bf16r(uv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_u[(size_t)e * N + col + j]));
+            if (limit > 0.0f) {
+                gg = m3tis_exl3::clamp_upper(gg, limit);
+                uu = m3tis_exl3::clamp_sym(uu, limit);
+            }
+            act = m3tis_exl3::bf16r(m3tis_exl3::bf16r(gg / (1.0f + expf(-gg))) * uu);
+        } else {
+            float gg = gv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_g[(size_t)e * N + col + j]);
+            float uu = uv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_u[(size_t)e * N + col + j]);
+            if (limit > 0.0f) {
+                gg = m3tis_exl3::clamp_upper(gg, limit);
+                uu = m3tis_exl3::clamp_sym(uu, limit);
+            }
+            act = (gg / (1.0f + expf(-gg))) * uu;
+        }
+        v[j] = act * __half2float(suh_d[(size_t)e * N + col + j]);
+    }
+    m3tis_exl3::fwht128(v, lane);
+    m3tis_exl3::packed_store4(xd, pos[p], col, N, v);
+}
+
+} // extern "C"
