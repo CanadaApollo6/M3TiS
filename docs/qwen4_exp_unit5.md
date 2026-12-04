@@ -391,4 +391,18 @@ done
 
 The release logit test checks the SHA-256 of every little-endian FP32 vector against the original release. Setting `M3TIS_QWEN4_LOGIT_DIR` also writes the vectors for bytewise comparison. The agent tests compare every greedy winner to the frozen reference, evaluate the original clear-margin and route gates and compare all 32 final full-vocabulary rows between layer-major and tile-major execution.
 
+The final-tail digests come from the original engine at `aeb2022`. A test-only patch gives the stock implementation 14.1/22 GiB of expert storage and writes its last 32 complete FP32 logit vectors for each prompt. The optimized public prefill reproduced all 158,924,800 bytes in a separate source build. Use a dedicated Cargo target directory for each source archive so CUDA build artifacts match its revision.
+
+```sh
+tail_src=target/unit5/stock-tail-source
+mkdir -p "$tail_src" target/unit5/stock-tail-goldens
+git archive aeb2022 | tar -x -C "$tail_src"
+patch -p1 -d "$tail_src" < tools/qwen4_exp_stock_tail.patch
+UNIT5_STOCK_TAIL_DIR="$PWD/target/unit5/stock-tail-goldens" \
+    cargo test --release --manifest-path "$tail_src/Cargo.toml" \
+    --target-dir "$PWD/target/unit5/stock-tail-target" -p m3tis-models \
+    unit5_export_stock_tails -- --ignored --nocapture
+sha256sum target/unit5/stock-tail-goldens/p?.bin
+```
+
 The single-pass p0 measurement at `d5137cd` used 0.920 H2D passes against 12.890 at the baseline. The baseline's median 135.9 prefill tok/s across five isolated cold CLI processes was 49.0% of its H2D-only ceiling. Its median 25.3 decode tok/s was 24.3% of the combined device-memory and exposed-PCIe ceiling. The repeated short-chat baseline was 51.3 tok/s, or 28.3% of its zero-miss device-memory ceiling.

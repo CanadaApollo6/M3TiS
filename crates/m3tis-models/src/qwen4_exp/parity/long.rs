@@ -5,6 +5,15 @@ use std::path::PathBuf;
 
 const SAMPLES: [usize; 3] = [2051, 4096, 6143];
 
+// All 32 final FP32 logit rows from the original 64-row engine at aeb2022.
+const STOCK_TAIL_SHA256: [&str; 5] = [
+    "f10c45b29f8bcac28d9fdca90c99d2304abf0a01e8c84248f519a84c4d519de0",
+    "36ff4a3ea1e1d9f3d2d60dadfee46e21c1526bb4c5c3bf401efb4744dcf8d3e1",
+    "2ba8bd02950ebd71f3073f69ae80ae15ed7730c654b7d13a4e02a2a3ae556040",
+    "a904b674d021e02ab3042817bbe5eda2b009d8d7802fcca2c50ae13faa8f724e",
+    "ce2c9e23b8d62cd03a43a4694211101ba2c172f3016ceaccd2783524be6c8e1f",
+];
+
 // Branch from a completed prefix without recomputing its 48 layers.
 fn fork_state(model: &Qwen4ExpModel, state: &Qwen4ExpState) -> Result<Qwen4ExpState> {
     let mut copy = model.new_state(state.max_ctx)?;
@@ -330,7 +339,11 @@ fn unit4_agent_prefill() -> Result<()> {
                 None,
                 "agent/p{i}: layer-major final 32 logit rows differ from the tile-major oracle"
             );
-            println!("p{i} all 32 final layer-major logit rows match the tile-major oracle bit for bit");
+            let bytes: Vec<u8> = tail.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let hash = m3tis_format::image::sha256_bytes(&bytes);
+            let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, STOCK_TAIL_SHA256[i], "agent/p{i} stock 32-row logit tail");
+            println!("p{i} all 32 final layer-major logit rows match tile-major and aeb2022 bit for bit");
         }
     }
     assert!(
