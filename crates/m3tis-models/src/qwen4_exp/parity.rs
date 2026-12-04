@@ -265,17 +265,22 @@ fn smoke2_trunk() -> super::Result<()> {
 
 fn load_model(depth: usize) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
     use super::*;
+    let opts = LoadOptions {
+        vram_gib: Some(1.8),
+        ram_gib: 2.,
+        ..Default::default()
+    };
+    load_model_with(depth, opts)
+}
+
+fn load_model_with(depth: usize, opts: super::LoadOptions) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
+    use super::*;
     let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap())
             .join("models/Qwen3.8-Flash-Next-exl3-2.68bpw")
             .into_os_string()
     }));
     let ctx = CudaContext::new(0)?;
-    let opts = LoadOptions {
-        vram_gib: Some(1.8),
-        ram_gib: 2.,
-        ..Default::default()
-    };
     let (model, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
     Ok((model, opts))
 }

@@ -44,15 +44,17 @@ impl CompactMoe {
         })
     }
 
-    pub(super) fn tile_limit(&self) -> usize { self.rows / CHUNK }
+    pub(super) fn rows(&self) -> usize { self.rows }
 
     pub(super) fn run(&mut self, d: &Device, runtime: &MoeRuntime, layer: usize, tiles: &[PrefillTile],
                       ids: &[i32], all_picks: CuDevicePtr) -> Result<()> {
-        let rows = tiles.len() * CHUNK;
+        let begin = tiles[0].start;
+        let rows = tiles.iter().map(|tile| tile.rows).sum::<usize>();
         debug_assert_eq!(ids.len(), rows * SLOTS);
-        for (i, tile) in tiles.iter().enumerate() {
-            d.s.dtod_async(self.input.at(i * CHUNK * D * 4), tile.mixed.ptr(), tile.mixed.len())?;
-            d.s.dtod_async(self.weights.at(i * CHUNK * SLOTS * 4), tile.weights.ptr(), tile.weights.len())?;
+        for tile in tiles {
+            let offset = tile.start - begin;
+            d.s.dtod_async(self.input.at(offset * D * 4), tile.mixed.ptr(), tile.mixed.len())?;
+            d.s.dtod_async(self.weights.at(offset * SLOTS * 4), tile.weights.ptr(), tile.weights.len())?;
         }
         d.remap.remap_i32(&d.s, all_picks, self.mapped.ptr(), runtime.pool.dev_map_ptr() + (layer * 512 * 4) as u64,
                           ids.len() as i32, 512, 512, runtime.pool.vram_slots() as i32)?;

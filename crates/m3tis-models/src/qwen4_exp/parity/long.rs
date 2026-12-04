@@ -403,6 +403,39 @@ fn unit4_state_carry_exact() -> Result<()> {
 }
 
 #[test]
+#[ignore = "RTX 3090, Flash-Next checkpoint and agent/p0"]
+fn unit4_state_carry_exact_wide() -> Result<()> {
+    let tokens = Prompt::fixture("agent", 0).tokens();
+    let opts = LoadOptions {
+        max_ctx: 1024,
+        prefill_batch: PREFILL_BATCH,
+        vram_gib: Some(3.5),
+        ram_gib: 3.5,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    assert!(model.dev.ds.max_rows >= 256);
+    assert!((0..48).all(|i| model.moe.pool.can_lease_layer(i)));
+    for rows in [256, 455, 520] {
+        let mut tiled = model.new_state(1024)?;
+        let mut wide = model.new_state(1024)?;
+        let hidden = model.prefill_batch(&mut wide, &tokens[..rows])?;
+        let mut expected = Vec::new();
+        for part in tokens[..rows].chunks(CHUNK) {
+            let x = model.forward(&mut tiled, part)?;
+            if tiled.position == rows { expected = model.dev.read::<f32>(&x)?; }
+        }
+        let actual = model.dev.read::<f32>(&hidden)?;
+        assert_eq!(first_bit_difference(&actual, &expected), None, "wide prefill tail at {rows}");
+        let tail = &tokens[rows..rows + 8];
+        let a = super::chunk_logits(&mut model, &mut wide, tail)?;
+        let b = super::chunk_logits(&mut model, &mut tiled, tail)?;
+        assert_eq!(first_bit_difference(&a, &b), None, "wide state carry at {rows}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires single-prompt --qsa-replay dump and Flash-Next checkpoint"]
 fn unit4_isolated_attention() -> Result<()> {
     let dir = PathBuf::from(

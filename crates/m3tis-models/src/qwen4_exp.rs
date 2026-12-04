@@ -38,6 +38,7 @@ const HD: usize = 4 * D;
 // Arithmetic kernels retain the unit-4 tile shape. A prefill batch keeps several tiles'
 // residual streams resident while visiting each layer once.
 const CHUNK: usize = 64;
+const MIXER_ROWS: usize = 256;
 pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
 pub const MAX_CONTEXT: usize = 32 * 1024;
@@ -393,7 +394,7 @@ impl Qwen4ExpModel {
             q: Qwen35Ops::load_fp16_attention(ctx)?,
             op: Qwen4ExpOps::load(ctx)?,
             dense: Exl3DenseKernels::load(ctx)?,
-            ds: Exl3DenseScratch::alloc(ctx, CHUNK, 6144)?,
+            ds: Exl3DenseScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), 6144)?,
             linear: LinearKernels::load(ctx)?,
             experts: Exl3MoeKernels::load(ctx)?,
             es: Exl3MoeScratch::alloc(ctx, expert_rows, 10, D, 640, 16)?,
@@ -518,13 +519,13 @@ impl Qwen4ExpModel {
                         max_ctx,
                         2,
                         256,
-                        CHUNK,
+                        d.ds.max_rows,
                     )?,
                     index: if max_ctx > DENSE_LIMIT {
                         Some(IndexPlanes {
                             raw: d.ctx.alloc_device(max_ctx * 128 * 2)?,
                             pooled: d.ctx.alloc_device(max_ctx / 4 * 128 * 2)?,
-                            selected: d.ctx.alloc_device(CHUNK * 512 * 4)?,
+                            selected: d.ctx.alloc_device(d.ds.max_rows * 512 * 4)?,
                         })
                     } else {
                         None
@@ -915,7 +916,7 @@ impl Device {
 impl Qwen4ExpModel {
     fn embedding(&self, tokens: &[i32]) -> Result<DeviceBuf> {
         if tokens.is_empty()
-            || tokens.len() > CHUNK
+            || tokens.len() > self.dev.ds.max_rows
             || tokens.iter().any(|&i| !(0..VOCAB as i32).contains(&i))
         {
             return Err("invalid Qwen4 token or chunk size".into());
@@ -1007,43 +1008,50 @@ impl Qwen4ExpModel {
     }
     /// Submit every router in the layer before reading its decisions. The mixer and MoE
     /// keep their original row geometry. One host fence now serves all tiles in this layer.
-    fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf], tokens: &[i32],
+    fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf],
                      workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, packed: Option<&[u8]>) -> Result<()> {
-        for (t, ((x, ids), tile)) in streams.iter().zip(tokens.chunks(CHUNK)).zip(workspace).enumerate() {
-            let rows = ids.len();
+        for (x, tile) in streams.iter().zip(workspace) {
+            let rows = tile.rows;
             if let Some(packed) = packed {
-                let start = t * CHUNK * ngram::TOKEN_BYTES;
+                let start = tile.start * ngram::TOKEN_BYTES;
                 self.apply_ple_rows(x, &packed[start..start + rows * ngram::TOKEN_BYTES], st)?;
             }
             let d = &self.dev;
             let l = &self.layers[layer];
-            let (mixed, post) = d.mlp_input(x, l, &mut st.mixers[layer], st.position + t * CHUNK, rows)?;
+            let (mixed, post) = d.mlp_input(x, l, &mut st.mixers[layer], st.position + tile.start, rows)?;
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
             d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows)?;
-            d.s.dtod_async(all_picks.at(t * CHUNK * 10 * 4), tile.picks.ptr(), tile.picks.len())?;
+            d.s.dtod_async(all_picks.at(tile.start * 10 * 4), tile.picks.ptr(), tile.picks.len())?;
         }
         let d = &self.dev;
         let ids = d.read::<i32>(all_picks)?;
         let lease_layer = self.moe.pool.can_lease_layer(layer);
         if lease_layer { d.demand(&mut self.moe, layer, &ids)?; }
-        // Compact complete 64-row tiles. A short final tile keeps its original split-K path.
-        let full_tiles = if lease_layer { tokens.len() / CHUNK } else { 0 };
+        // Leave the final partial 64-row tile on its original split-K path.
         let mut first = 0;
-        while full_tiles - first >= 2 && self.compact.tile_limit() >= 2 {
-            let end = (first + self.compact.tile_limit()).min(full_tiles);
+        while lease_layer && first < workspace.len() {
+            let begin = workspace[first].start;
+            let count = workspace[first..].iter().take_while(|tile|
+                tile.rows.is_multiple_of(CHUNK) && tile.start + tile.rows - begin <= self.compact.rows()
+            ).count();
+            if count == 0 { break; }
+            let end = first + count;
+            let limit = workspace[end - 1].start + workspace[end - 1].rows;
+            if limit - begin < CHUNK * 2 { break; }
             self.compact.run(d, &self.moe, layer, &workspace[first..end],
-                &ids[first * CHUNK * 10..end * CHUNK * 10], all_picks.at(first * CHUNK * 10 * 4))?;
-            for (j, tile) in workspace[first..end].iter().enumerate() {
-                let out = self.compact.output.at(j * CHUNK * D * 4);
-                let (shared, sg) = d.shared(&tile.mixed, &self.layers[layer].moe, CHUNK)?;
-                d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), CHUNK, D)?;
-                d.op.apply(&d.s, streams[first + j].ptr(), tile.post.ptr(), out, D, CHUNK * HD)?;
+                &ids[begin * 10..limit * 10], all_picks.at(begin * 10 * 4))?;
+            for (x, tile) in streams[first..end].iter().zip(&workspace[first..end]) {
+                let out = self.compact.output.at((tile.start - begin) * D * 4);
+                let (shared, sg) = d.shared(&tile.mixed, &self.layers[layer].moe, tile.rows)?;
+                d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), tile.rows, D)?;
+                d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, D, tile.rows * HD)?;
             }
             first = end;
         }
-        for ((x, tile), route) in streams[first..].iter().zip(&workspace[first..]).zip(ids[first * CHUNK * 10..].chunks(CHUNK * 10)) {
-            let rows = route.len() / 10;
+        for (x, tile) in streams[first..].iter().zip(&workspace[first..]) {
+            let rows = tile.rows;
+            let route = &ids[tile.start * 10..(tile.start + rows) * 10];
             let unique = if lease_layer {
                 let mut seen = [false; 512];
                 route.iter().filter(|&&e| !std::mem::replace(&mut seen[e as usize], true)).count()
@@ -1067,12 +1075,19 @@ impl Qwen4ExpModel {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
         let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
-        let mut streams = Vec::with_capacity(tokens.len().div_ceil(CHUNK));
-        for tile in tokens.chunks(CHUNK) {
-            streams.push(self.expand(&self.embedding(tile)?, tile.len())?);
+        let width = if (0..self.layers.len()).all(|i| self.moe.pool.can_lease_layer(i)) {
+            self.dev.ds.max_rows / CHUNK * CHUNK
+        } else { CHUNK };
+        let mut streams = Vec::with_capacity(tokens.len().div_ceil(width) + 1);
+        let mut workspace = Vec::with_capacity(streams.capacity());
+        let mut start = 0;
+        while start < tokens.len() {
+            let remaining = tokens.len() - start;
+            let rows = if remaining < CHUNK { remaining } else { remaining.min(width) / CHUNK * CHUNK };
+            streams.push(self.expand(&self.embedding(&tokens[start..start + rows])?, rows)?);
+            workspace.push(PrefillTile::new(&self.dev, start, rows)?);
+            start += rows;
         }
-        let workspace = tokens.chunks(CHUNK).map(|tile| PrefillTile::new(&self.dev, tile.len()))
-            .collect::<Result<Vec<_>>>()?;
         let all_picks = self.dev.temp(tokens.len() * 10 * 4)?;
         let plan = if tokens.len() >= 2048 {
             self.moe.pool.start_layer_prefetch(self.layers.len())
@@ -1083,7 +1098,7 @@ impl Qwen4ExpModel {
                 let packed = if i == 1 {
                     Some(pending.take().expect("layer one n-grams").finish(&mut st.history)?)
                 } else { None };
-                self.prefill_layer(st, &streams, tokens, &workspace, &all_picks, i, packed.as_deref())?;
+                self.prefill_layer(st, &streams, &workspace, &all_picks, i, packed.as_deref())?;
                 if tokens.len() >= 2048 && i + 1 < self.layers.len() {
                     if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, i + 1)?; }
                     self.moe.pool.stage_next_prefill_layer(i, i + 1, &mut self.moe.scales)?;
@@ -1095,7 +1110,12 @@ impl Qwen4ExpModel {
         if plan.is_some() { self.moe.pool.finish_layer_prefetch(); }
         result?;
         st.position += tokens.len();
-        Ok(streams.pop().expect("nonempty prefill batch"))
+        let last = streams.pop().expect("nonempty prefill batch");
+        let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * HD * 4;
+        if last.len() == tail_bytes { return Ok(last); }
+        let tail = self.dev.ctx.alloc_device(tail_bytes)?;
+        self.dev.s.dtod_async(tail.ptr(), last.at(last.len() - tail_bytes), tail_bytes)?;
+        Ok(tail)
     }
     fn last_logits(&self, x: &DeviceBuf, r: usize) -> Result<Vec<f32>> {
         let d = &self.dev;
@@ -1116,6 +1136,8 @@ impl Qwen4ExpModel {
 }
 
 struct PrefillTile {
+    start: usize,
+    rows: usize,
     mixed: DeviceBuf,
     post: DeviceBuf,
     picks: DeviceBuf,
@@ -1123,8 +1145,9 @@ struct PrefillTile {
 }
 
 impl PrefillTile {
-    fn new(d: &Device, rows: usize) -> Result<Self> {
+    fn new(d: &Device, start: usize, rows: usize) -> Result<Self> {
         Ok(Self {
+            start, rows,
             mixed: d.ctx.alloc_device(rows * D * 4)?,
             post: d.ctx.alloc_device(rows * 4 * 4)?,
             picks: d.ctx.alloc_device(rows * 10 * 4)?,
