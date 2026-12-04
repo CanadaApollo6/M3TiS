@@ -34,6 +34,20 @@ Nsight Systems 2026.5.2 traced the first 64 IDs of agent/p0 followed by one deco
 | Repeated prefill | 539.95 | 120.38 | 338.39 | 81.19 | 61.83 |
 | Repeated decode | 22.05 | 14.78 | 1.45 | 5.82 | 4.84 |
 
+| Kernel group in the repeated 64-token trace | Calls | GPU ms | Share of kernel time |
+| --- | ---: | ---: | ---: |
+| FP32 projections | 460 | 4.840 | 32.8% |
+| Dense EXL3 matrix products | 313 | 4.115 | 27.9% |
+| Routed EXL3 matrix products | 96 | 1.573 | 10.6% |
+| Dense input rotations and split-K reductions | 625 | 1.113 | 7.5% |
+| Hyper-connection normalization and mixing | 197 | 0.767 | 5.2% |
+| Router softmax and top ten | 48 | 0.482 | 3.3% |
+| Dense-window attention | 12 | 0.411 | 2.8% |
+| GDN recurrence | 36 | 0.236 | 1.6% |
+| Other kernels | 532 | 1.237 | 8.4% |
+
+The baseline GPU executed 2,319 kernels in the repeated singleton. The dense and routed matrix products consumed 5.69 ms. The FP32 projection family took another 4.84 ms, including four-stream hyper-connections, gates and routers. Rotations, split reductions and other kernels consume the rest. Host-side CUDA API times overlap device execution. The profiler recorded 13.35 ms inside device frees and 3.27 ms issuing kernel launches during this step.
+
 The cold prefill copied 11.71 GB of expert trellises. The aggregate DMA throughput for 512,000-byte and 614,400-byte components was 22.62 and 22.88 GB/s, respectively. Repeating the same prefill still copied 6.83 GB, all from host RAM. The first request recorded 7,387 NVMe expert misses across prefill and decode. The second recorded zero. Cold n-gram gathering and the adjacent host work left a 39.12 ms GPU kernel gap before the packed n-gram upload. The repeated prefill gap was 0.17 ms. The trace does not distinguish n-gram I/O from CPU work within those gaps. The n-gram store already caches rows in host RAM.
 
 The repeated decode launched 2,319 kernels. The host spent 3.27 ms submitting the traced kernel launches, 2.06 ms in 1,357 device allocations and 13.35 ms in 1,355 device frees. The 48 router downloads took 1.12 ms of driver API time. Driver calls can wait for earlier GPU work, so adding those times to the GPU columns would count some work twice. The repeated decode's largest kernel costs were 4.84 ms in FP32-accumulating `q4_linear`, 4.12 ms in split-K EXL3 dense projections and 1.57 ms in grouped routed projections.
