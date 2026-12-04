@@ -15,6 +15,8 @@ pub enum Projection {
 pub struct Qwen4ExpOps {
     _module: CudaModule,
     expand: CudaFunction,
+    compact_counts: CudaFunction,
+    compact_members: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
     linear_tile2: CudaFunction,
@@ -41,6 +43,8 @@ impl Qwen4ExpOps {
         )))?;
         Ok(Self {
             expand: m.function("q4_expand")?,
+            compact_counts: m.function("q4_compact_counts")?,
+            compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
             linear_tile2: m.function("q4_linear_tile2")?,
@@ -60,6 +64,23 @@ impl Qwen4ExpOps {
             _module: m,
         })
     }
+    /// Build work items from the already resident routes so metadata uploads cannot queue
+    /// behind the following layer's expert transfers. Each item keeps sixteen member slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_groups(&self, stream: &Stream, mut picks: CuDevicePtr, mut map: CuDevicePtr,
+        mut mapped: CuDevicePtr, mut offsets: CuDevicePtr, mut count: CuDevicePtr,
+        mut uids: CuDevicePtr, mut members: CuDevicePtr, pairs: usize) -> Result<()> {
+        let mut pairs = pairs as i32;
+        let mut histogram = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut mapped).cast(),
+            (&raw mut offsets).cast(), (&raw mut count).cast(), (&raw mut pairs).cast()];
+        let mut fill = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut offsets).cast(),
+            (&raw mut uids).cast(), (&raw mut members).cast(), (&raw mut pairs).cast()];
+        unsafe {
+            self.compact_counts.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut histogram)?;
+            self.compact_members.launch((512, 1, 1), (256, 1, 1), 0, stream, &mut fill)
+        }
+    }
+
     /// Split fp16 [rows, 5, 128], append the raw keys, then pool newly complete blocks.
     #[allow(clippy::too_many_arguments)]
     pub fn index_update(
