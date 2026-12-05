@@ -6,12 +6,33 @@ use std::{cell::RefCell, collections::VecDeque, ops::Deref, rc::Rc, sync::Arc};
 
 const MAX_IDLE_BUFFERS: usize = 64;
 const MAX_IDLE_BYTES: usize = 64 * 1024 * 1024;
+// A layer-major prefill cycles mixer, attention or GDN, and MoE temporaries whose distinct
+// sizes add up to more than the decode cap, so each layer evicted about fifteen of them.
+// Every eviction is a cuMemFree, which waits for all streams on the device, including
+// in-flight expert copies. `Scratch::widen` holds them for the length of one prefill.
+const PREFILL_IDLE_BUFFERS: usize = 256;
+const PREFILL_IDLE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Default)]
 struct Idle {
     buffers: VecDeque<DeviceBuf>,
     bytes: usize,
     fixed: bool,
+    wide: bool,
+}
+
+impl Idle {
+    fn limits(&self) -> (usize, usize) {
+        if self.wide { (PREFILL_IDLE_BUFFERS, PREFILL_IDLE_BYTES) } else { (MAX_IDLE_BUFFERS, MAX_IDLE_BYTES) }
+    }
+    /// Free the oldest buffers until `incoming` more bytes fit.
+    fn trim(&mut self, incoming: usize) {
+        let (count, bytes) = self.limits();
+        while !self.fixed && !self.buffers.is_empty()
+            && (self.buffers.len() + usize::from(incoming > 0) > count || self.bytes + incoming > bytes) {
+            self.bytes -= self.buffers.pop_front().unwrap().len();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +63,13 @@ impl Scratch {
         Ok(Self(Rc::new(RefCell::new(idle))))
     }
 
+    /// Keep up to the prefill cap of idle buffers until the guard drops. The drop returns to
+    /// the decode cap, and freeing the surplus waits for the device.
+    pub fn widen(&self) -> Wide {
+        self.0.borrow_mut().wide = true;
+        Wide(Rc::clone(&self.0))
+    }
+
     pub fn take(&self, ctx: &Arc<CudaContext>, bytes: usize) -> Result<Temporary> {
         let mut idle = self.0.borrow_mut();
         let buffer = if let Some(index) = idle.buffers.iter().rposition(|b| b.len() == bytes) {
@@ -67,6 +95,16 @@ impl Scratch {
     }
 }
 
+pub(super) struct Wide(Rc<RefCell<Idle>>);
+
+impl Drop for Wide {
+    fn drop(&mut self) {
+        let mut idle = self.0.borrow_mut();
+        idle.wide = false;
+        idle.trim(0);
+    }
+}
+
 impl Deref for Temporary {
     type Target = DeviceBuf;
     fn deref(&self) -> &DeviceBuf {
@@ -77,13 +115,11 @@ impl Deref for Temporary {
 impl Drop for Temporary {
     fn drop(&mut self) {
         let buffer = self.buffer.take().unwrap();
-        if buffer.len() > MAX_IDLE_BYTES {
+        let mut idle = self.idle.borrow_mut();
+        if buffer.len() > idle.limits().1 {
             return;
         }
-        let mut idle = self.idle.borrow_mut();
-        while !idle.fixed && (idle.buffers.len() == MAX_IDLE_BUFFERS || idle.bytes + buffer.len() > MAX_IDLE_BYTES) {
-            idle.bytes -= idle.buffers.pop_front().unwrap().len();
-        }
+        idle.trim(buffer.len());
         idle.bytes += buffer.len();
         idle.buffers.push_back(buffer);
     }

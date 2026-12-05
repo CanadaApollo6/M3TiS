@@ -1331,6 +1331,7 @@ impl Qwen4ExpModel {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
         let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
+        let _wide = self.dev.scratch.widen();
         let width = if (0..self.layers.len()).all(|i| self.moe.pool.can_lease_layer(i)) {
             self.dev.ds.max_rows / CHUNK * CHUNK
         } else { CHUNK };
