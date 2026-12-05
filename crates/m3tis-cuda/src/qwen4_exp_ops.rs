@@ -33,9 +33,11 @@ pub struct Qwen4ExpOps {
     publish_routes: CudaFunction,
     wait_routes: CudaFunction,
     wait_flag: CudaFunction,
-    /// Verify graph route rows (q4_publish_rows, q4_wait_rows).
+    /// Verify graph route rows (q4_publish_rows, q4_wait_rows, and split-wave variants).
     publish_rows: CudaFunction,
     wait_rows: CudaFunction,
+    publish_rows_split: CudaFunction,
+    wait_rows_split: CudaFunction,
     compact_counts: CudaFunction,
     compact_members: CudaFunction,
     norm: CudaFunction,
@@ -108,6 +110,8 @@ impl Qwen4ExpOps {
             wait_flag: m.function("q4_wait_flag")?,
             publish_rows: m.function("q4_publish_rows")?,
             wait_rows: m.function("q4_wait_rows")?,
+            publish_rows_split: m.function("q4_publish_rows_split")?,
+            wait_rows_split: m.function("q4_wait_rows_split")?,
             compact_counts: m.function("q4_compact_counts")?,
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
@@ -240,6 +244,44 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut grant).cast(), (&raw mut missing).cast(), (&raw mut fault).cast(),
             (&raw mut timeout_ns).cast()];
         unsafe { self.wait_rows.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Split-wave verify publish: writes mapped hit slots (`-1` on miss) and miss flags alongside
+    /// the mapped host route row so resident experts run in parallel with RAM->VRAM demand transfers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_rows_split(
+        &self, stream: &Stream, mut picks: CuDevicePtr, mut map: CuDevicePtr,
+        mut row: CuDevicePtr, mut missing: CuDevicePtr, mut hit_slots: CuDevicePtr,
+        mut miss_flags: CuDevicePtr, vram_slots: usize, count: usize,
+    ) -> Result<()> {
+        assert!(count <= 96);
+        let (mut slots_i, mut count_i) = (vram_slots as i32, count as i32);
+        let mut args = [
+            (&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut row).cast(),
+            (&raw mut missing).cast(), (&raw mut hit_slots).cast(), (&raw mut miss_flags).cast(),
+            (&raw mut slots_i).cast(), (&raw mut count_i).cast(),
+        ];
+        unsafe { self.publish_rows_split.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Split-wave verify wait: waits on `grant` when `*missing != 0`, then maps only the picks
+    /// flagged by `publish_rows_split` into `miss_slots` (leaving hits as `-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_rows_split(
+        &self, stream: &Stream, mut grant: CuDevicePtr, mut missing: CuDevicePtr,
+        mut picks: CuDevicePtr, mut map: CuDevicePtr, mut miss_flags: CuDevicePtr,
+        mut miss_slots: CuDevicePtr, vram_slots: usize, count: usize,
+        mut fault: CuDevicePtr, mut timeout_ns: u64,
+    ) -> Result<()> {
+        assert!(count <= 96);
+        let (mut slots_i, mut count_i) = (vram_slots as i32, count as i32);
+        let mut args = [
+            (&raw mut grant).cast(), (&raw mut missing).cast(), (&raw mut picks).cast(),
+            (&raw mut map).cast(), (&raw mut miss_flags).cast(), (&raw mut miss_slots).cast(),
+            (&raw mut slots_i).cast(), (&raw mut count_i).cast(),
+            (&raw mut fault).cast(), (&raw mut timeout_ns).cast(),
+        ];
+        unsafe { self.wait_rows_split.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Router logits (2,560 x 512, FP16 weights) of 2 to 8 verify rows, each bit-identical to

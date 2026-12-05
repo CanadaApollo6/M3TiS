@@ -2,11 +2,10 @@
 //!
 //! Each graph records the eager verify forward (`Qwen4ExpModel::verify`) kernel for kernel:
 //! per-row INT8 hyper-connection sites, the multi-row mixers reading the position from a
-//! device word, and the grouped MoE. Only the expert demand moves to the host: every layer
-//! publishes its 10 x rows routes to a mapped row, the host demands them while the GPU runs
-//! the shared expert, and the GPU waits for the host's grant only when an expert was missing.
-//! The grouped MoE's split-K does not depend on the number of distinct experts, so a fixed
-//! upper bound keeps every row bit-identical to the eager forward and to one-row decode.
+//! device word, and split hit/miss routed MoE waves overlapping host RAM->VRAM demand copies.
+//! It also tees the compact GDN (`raw`, `a`, `b`) and PLE (`norm`) inputs into fixed replay
+//! buffers and captures `commit_graphs` for `1..rows` so partial acceptance replays ONLY the
+//! 36 GDN + 1 PLE recurrent updates (~0.35 ms) instead of re-running all 48 trunk layers.
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,20 +15,57 @@ pub(in crate::qwen4_exp) const MAX_ROWS: usize = 8;
 const WORDS: usize = 128;
 const STATUS: usize = 96;
 const GRANT: usize = 97;
+/// Control row offsets (at `layers * WORDS + offset`): timeout fault and layer-1 PLE ready flag.
+const CTRL_FAULT: usize = 0;
+const CTRL_PLE_READY: usize = 1;
 /// Same bounds as the decode graph's waits (see `cache_graph`).
 const GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
 const ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Each layer's routed experts run on a side branch beside the shared expert, as the decode
-/// graph does (3 rows at 6K: 14.97 -> 14.43 ms, exact); `M3TIS_QWEN4_VERIFY_OVERLAP=0` runs them
-/// after it on one stream.
+/// graph does; `M3TIS_QWEN4_VERIFY_OVERLAP=0` runs them after it on one stream.
 fn overlap() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_OVERLAP").as_deref() != Ok("0"))
 }
 
+/// Split resident vs missing routed experts into concurrent hit/miss waves inside `VerifyGraph`
+/// (`M3TIS_QWEN4_VERIFY_SPLIT=0` restores single-wave wait-before-compute).
+fn verify_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_SPLIT").as_deref() != Ok("0"))
+}
+
+/// Capture fast GDN+PLE replay-commit graphs for partial acceptance (`M3TIS_QWEN4_VERIFY_REPLAY=0`
+/// falls back to re-running the accepted prefix through the full trunk).
+fn verify_replay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_REPLAY").as_deref() != Ok("0"))
+}
+
+struct ReplayTrace {
+    _ple_norm: DeviceBuf,
+    _gdn_raw: Vec<DeviceBuf>,
+    _gdn_a: Vec<DeviceBuf>,
+    _gdn_b: Vec<DeviceBuf>,
+    _dummy_ple: DeviceBuf,
+    _gdn_cv: DeviceBuf,
+    _gdn_o: DeviceBuf,
+    _gdn_pf_sc: DeviceBuf,
+    commit_graphs: Vec<CudaGraphExec>,
+}
+
+struct SplitBranch {
+    _miss_stream: Stream,
+    _miss_done: Event,
+    _miss_es: Exl3MoeScratch,
+    _miss_slots: DeviceBuf,
+    _miss_flags: DeviceBuf,
+}
+
 pub(super) struct VerifyGraph {
     rows: usize,
+    has_ple: bool,
     dense: CudaGraphExec,
     sparse: Option<CudaGraphExec>,
     /// The rows' residual stacks: input embeddings expanded in place, output stacks after a run.
@@ -39,11 +75,13 @@ pub(super) struct VerifyGraph {
     position: DeviceBuf,
     host_embedding: PinnedHostBuf,
     host_packed: PinnedHostBuf,
-    /// One route row per layer, then a control row whose first word is the timeout fault.
+    /// One route row per layer, then a control row (word 0 = timeout fault, word 1 = PLE ready).
     words: PinnedHostBuf,
     _missing: DeviceBuf,
     /// The overlapped routed branch: its stream, slots and output, which no scratch reuse touches.
     _routed: Option<(Stream, DeviceBuf, DeviceBuf)>,
+    _split: Option<SplitBranch>,
+    replay: Option<ReplayTrace>,
     service: Stream,
     input_done: Event,
     done: Event,
@@ -59,7 +97,8 @@ fn record_relaxed(s: &Stream, operations: impl FnOnce() -> Result<()>) -> Result
     Ok(s.end_capture_instantiate()?)
 }
 
-/// Releases every layer's grant if the host stops servicing a replay early, then waits for it.
+/// Releases every layer's grant and the PLE flag if the host stops servicing a replay early,
+/// then waits for the stream to drain.
 struct Release<'a> {
     words: *mut u32,
     layers: usize,
@@ -73,11 +112,16 @@ impl Release<'_> {
         // through system-scope atomics (see `cache_graph::Grants`).
         unsafe { AtomicU32::from_ptr(self.words.add(layer * WORDS + offset)) }
     }
+
+    fn ctrl(&self, offset: usize) -> &AtomicU32 {
+        unsafe { AtomicU32::from_ptr(self.words.add(self.layers * WORDS + offset)) }
+    }
 }
 
 impl Drop for Release<'_> {
     fn drop(&mut self) {
         if self.armed {
+            self.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
             for layer in 0..self.layers {
                 self.word(layer, GRANT).store(1, Ordering::Release);
             }
@@ -95,6 +139,12 @@ impl VerifyGraph {
             return Err("Flash-Next verify graphs need the flash decode attention".into());
         }
         let layers = model.layers.len();
+        let has_ple = layers > 1;
+        let n_gdn = model
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Gdn(_)))
+            .count();
         let d = &mut model.dev;
         let x = d.ctx.alloc_device(rows * HD * 4)?;
         let embedding = d.ctx.alloc_device(rows * D * 4)?;
@@ -104,81 +154,374 @@ impl VerifyGraph {
         d.s.memset_d32_async(position.ptr(), 0, 6)?;
         let words = d.ctx.alloc_pinned((layers + 1) * WORDS * 4)?;
         let mapped = words.device_ptr()?;
-        let fault = mapped + (layers * WORDS * 4) as u64;
+        let fault = mapped + ((layers * WORDS + CTRL_FAULT) * 4) as u64;
+        let ple_flag = mapped + ((layers * WORDS + CTRL_PLE_READY) * 4) as u64;
         let missing = d.ctx.alloc_device(4)?;
-        let branch = if overlap() {
-            Some((d.ctx.stream()?, d.ctx.alloc_device(rows * 10 * 4)?, d.ctx.alloc_device(rows * D * 4)?))
+        let use_overlap = overlap();
+        let use_split = use_overlap && verify_split();
+        let branch = if use_overlap {
+            Some((
+                d.ctx.stream()?,
+                d.ctx.alloc_device(rows * 10 * 4)?,
+                d.ctx.alloc_device(rows * D * 4)?,
+            ))
+        } else {
+            None
+        };
+        let split_branch = if use_split {
+            Some((
+                d.ctx.stream()?,
+                d.ctx.event()?,
+                Exl3MoeScratch::alloc(&d.ctx, rows, 10, D, 640, 16)?,
+                d.ctx.alloc_device(rows * 10 * 4)?,
+                d.ctx.alloc_device((rows * 10).next_multiple_of(128))?,
+            ))
         } else {
             None
         };
         let (routes_ready, experts_done) = (d.ctx.event()?, d.ctx.event()?);
+
+        // Allocate compact GDN + PLE replay buffers when replay commit is enabled.
+        let replay_bufs = if verify_replay() {
+            let ple_norm = d.ctx.alloc_device(rows * HD * 4)?;
+            let mut gdn_raw = Vec::with_capacity(n_gdn);
+            let mut gdn_a = Vec::with_capacity(n_gdn);
+            let mut gdn_b = Vec::with_capacity(n_gdn);
+            for _ in 0..n_gdn {
+                gdn_raw.push(d.ctx.alloc_device(rows * HD * 2)?);
+                gdn_a.push(d.ctx.alloc_device(rows * 48 * 4)?);
+                gdn_b.push(d.ctx.alloc_device(rows * 48 * 4)?);
+            }
+            let dummy_ple = d.ctx.alloc_device(rows * HD * 4)?;
+            let gdn_cv = d.ctx.alloc_device(rows * HD * 2)?;
+            let gdn_o = d.ctx.alloc_device(rows * 6144 * 4)?;
+            let gdn_pf_sc = d.ctx.alloc_device(rows * (16 * 256 + 48 * 2) * 4)?;
+            Some((ple_norm, gdn_raw, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc))
+        } else {
+            None
+        };
+
         let old = std::mem::replace(&mut d.scratch, Scratch::growing());
         d.decode_position = position.ptr();
         d.exact_rows.set(true);
+        if let Some((ref ple_norm, ref gdn_raw, ref gdn_a, ref gdn_b, ..)) = replay_bufs {
+            *d.replay_capture.borrow_mut() = Some(ReplayCapture {
+                ple_norm: if has_ple { ple_norm.ptr() } else { 0 },
+                gdn_raw: gdn_raw.iter().map(DeviceBuf::ptr).collect(),
+                gdn_a: gdn_a.iter().map(DeviceBuf::ptr).collect(),
+                gdn_b: gdn_b.iter().map(DeviceBuf::ptr).collect(),
+                gdn_cursor: 0,
+            });
+        }
+
         let graphs = (|| {
             let d = &model.dev;
-            let mut capture = |pos: usize| record_relaxed(&d.s, || {
-                for (i, l) in model.layers.iter().enumerate() {
-                    if i == 1 {
-                        d.ple_from_device(&x, &model.ple, packed.ptr(), state.ple_conv.ptr(), rows)?;
-                    }
-                    let (mixed, post) = d.mlp_input(&x, l, &mut state.mixers[i], pos, rows)?;
-                    let picks = d.temp(rows * 10 * 4)?;
-                    let weights = d.temp(rows * 10 * 4)?;
-                    d.route(&mixed, &l.moe, &picks, &weights, rows, None)?;
-                    let map = model.moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
-                    let row = mapped + (i * WORDS * 4) as u64;
-                    d.op.publish_rows(&d.s, picks.ptr(), map, row, missing.ptr(), rows * 10)?;
-                    if let Some((stream, slots, routed)) = &branch {
-                        // `Device::routed` on the side branch with fixed buffers. The scratch
-                        // buffers it reads (mixed, picks, weights) live until after the join.
-                        routes_ready.record(&d.s)?;
-                        stream.wait(&routes_ready)?;
-                        d.op.wait_rows(stream, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
-                        d.remap.remap_i32(stream, picks.ptr(), slots.ptr(), map, (rows * 10) as i32, 512, 512,
-                            model.moe.pool.vram_slots() as i32)?;
-                        d.experts.run_moe_ext(stream, &model.moe.view(D, 640, Codebook::Mul1), &d.es, mixed.ptr(), D,
-                            InputDType::F32, slots.ptr(), weights.ptr(), routed.ptr(), rows, 10, true, rows * 10, false)?;
-                        experts_done.record(stream)?;
+            let vram_slots = model.moe.pool.vram_slots();
+            let view = model.moe.view(D, 640, Codebook::Mul1);
+            let mut capture = |pos: usize| {
+                if let Some(rc) = d.replay_capture.borrow_mut().as_mut() {
+                    rc.gdn_cursor = 0;
+                }
+                record_relaxed(&d.s, || {
+                    for (i, l) in model.layers.iter().enumerate() {
+                        if i == 1 {
+                            d.op.wait_flag(&d.s, ple_flag, fault, GRANT_TIMEOUT_NS)?;
+                            d.ple_from_device(&x, &model.ple, packed.ptr(), state.ple_conv.ptr(), rows)?;
+                        }
+                        let (mixed, post) = d.mlp_input(&x, l, &mut state.mixers[i], pos, rows)?;
+                        let picks = d.temp(rows * 10 * 4)?;
+                        let weights = d.temp(rows * 10 * 4)?;
+                        d.route(&mixed, &l.moe, &picks, &weights, rows, None)?;
+                        let map = model.moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
+                        let row = mapped + (i * WORDS * 4) as u64;
+                        if let (
+                            Some((routed_stream, hit_slots, routed_out)),
+                            Some((miss_stream, miss_done, miss_es, miss_slots, miss_flags)),
+                        ) = (&branch, &split_branch)
+                        {
+                            // Split-wave verify: hits run immediately beside host demand & shared expert;
+                            // misses run on `miss_stream` once granted; combine joins in exact slot order.
+                            d.op.publish_rows_split(
+                                &d.s,
+                                picks.ptr(),
+                                map,
+                                row,
+                                missing.ptr(),
+                                hit_slots.ptr(),
+                                miss_flags.ptr(),
+                                vram_slots,
+                                rows * 10,
+                            )?;
+                            routes_ready.record(&d.s)?;
+                            routed_stream.wait(&routes_ready)?;
+                            d.experts.run_moe_ext_part(
+                                routed_stream,
+                                &view,
+                                &d.es,
+                                mixed.ptr(),
+                                D,
+                                InputDType::F32,
+                                hit_slots.ptr(),
+                                0,
+                                routed_out.ptr(),
+                                rows,
+                                10,
+                                true,
+                                rows * 10,
+                                false,
+                                MoePart::All,
+                            )?;
+                            miss_stream.wait(&routes_ready)?;
+                            d.op.wait_rows_split(
+                                miss_stream,
+                                row + (GRANT * 4) as u64,
+                                missing.ptr(),
+                                picks.ptr(),
+                                map,
+                                miss_flags.ptr(),
+                                miss_slots.ptr(),
+                                vram_slots,
+                                rows * 10,
+                                fault,
+                                GRANT_TIMEOUT_NS,
+                            )?;
+                            d.experts.run_moe_ext_part(
+                                miss_stream,
+                                &view,
+                                miss_es,
+                                mixed.ptr(),
+                                D,
+                                InputDType::F32,
+                                miss_slots.ptr(),
+                                weights.ptr(),
+                                routed_out.ptr(),
+                                rows,
+                                10,
+                                true,
+                                rows * 10,
+                                false,
+                                MoePart::Compute,
+                            )?;
+                            miss_done.record(miss_stream)?;
+                            routed_stream.wait(miss_done)?;
+                            d.experts.run_moe_ext_part(
+                                routed_stream,
+                                &view,
+                                miss_es,
+                                mixed.ptr(),
+                                D,
+                                InputDType::F32,
+                                miss_slots.ptr(),
+                                weights.ptr(),
+                                routed_out.ptr(),
+                                rows,
+                                10,
+                                true,
+                                rows * 10,
+                                false,
+                                MoePart::Combine(d.es.slot_y.ptr()),
+                            )?;
+                            experts_done.record(routed_stream)?;
+                            let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
+                            d.s.wait(&experts_done)?;
+                            d.q.shared_residual_add(&d.s, routed_out.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
+                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed_out.ptr(), D, rows * HD)?;
+                            continue;
+                        }
+                        d.op.publish_rows(&d.s, picks.ptr(), map, row, missing.ptr(), rows * 10)?;
+                        if let Some((stream, slots, routed)) = &branch {
+                            routes_ready.record(&d.s)?;
+                            stream.wait(&routes_ready)?;
+                            d.op.wait_rows(stream, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
+                            d.remap.remap_i32(stream, picks.ptr(), slots.ptr(), map, (rows * 10) as i32, 512, 512,
+                                vram_slots as i32)?;
+                            d.experts.run_moe_ext(stream, &view, &d.es, mixed.ptr(), D,
+                                InputDType::F32, slots.ptr(), weights.ptr(), routed.ptr(), rows, 10, true, rows * 10, false)?;
+                            experts_done.record(stream)?;
+                            let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
+                            d.s.wait(&experts_done)?;
+                            d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
+                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, rows * HD)?;
+                            continue;
+                        }
                         let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
-                        d.s.wait(&experts_done)?;
+                        d.op.wait_rows(&d.s, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
+                        let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * 10)?;
                         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
                         d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, rows * HD)?;
-                        continue;
                     }
-                    // The shared expert overlaps the host's demand for the routed experts.
-                    let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
-                    d.op.wait_rows(&d.s, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
-                    let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * 10)?;
-                    d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
-                    d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, rows * HD)?;
-                }
-                Ok(())
-            });
-            // Positions decide only between the dense and sparse attention regimes, as in
-            // `select_blocks`; kernels read the replay position from the device word.
+                    Ok(())
+                })
+            };
             let dense = capture(0)?;
-            let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - rows)?) } else { None };
+            let sparse = if state.max_ctx > DENSE_LIMIT {
+                Some(capture(state.max_ctx - rows)?)
+            } else {
+                None
+            };
             Ok::<_, Box<dyn std::error::Error>>((dense, sparse))
         })();
+
         let d = &mut model.dev;
+        *d.replay_capture.borrow_mut() = None;
         d.exact_rows.set(false);
         d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
         scratch.seal();
         let (dense, sparse) = graphs?;
+
+        // Capture lightweight GDN+PLE replay-commit graphs for widths `1..rows`.
+        let replay = if let Some((ple_norm, gdn_raw, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc)) = replay_bufs {
+            let d = &model.dev;
+            let mut commit_graphs = Vec::with_capacity(rows - 1);
+            for keep in 1..rows {
+                let g = record_relaxed(&d.s, || {
+                    if has_ple {
+                        d.op.ple_conv(
+                            &d.s,
+                            dummy_ple.ptr(),
+                            dummy_ple.ptr(),
+                            ple_norm.ptr(),
+                            model.ple.conv.ptr(),
+                            state.ple_conv.ptr(),
+                            HD,
+                            keep,
+                        )?;
+                    }
+                    let mut gi = 0usize;
+                    for (layer, mstate) in model.layers.iter().zip(&state.mixers) {
+                        if let (Mixer::Gdn(gdn), MixerState::Gdn { conv, recurrent }) = (&layer.mixer, mstate) {
+                            if keep == 1 && fused_gdn() {
+                                d.op.gdn_conv_step(
+                                    &d.s,
+                                    gdn_raw[gi].ptr(),
+                                    gdn.conv.ptr(),
+                                    conv.ptr(),
+                                    gdn_a[gi].ptr(),
+                                    gdn_b[gi].ptr(),
+                                    gdn.a_log.ptr(),
+                                    gdn.dt.ptr(),
+                                    recurrent.ptr(),
+                                    gdn_o.ptr(),
+                                    d.gdn_done.ptr(),
+                                )?;
+                            } else {
+                                d.q.conv1d_silu(
+                                    &d.s,
+                                    gdn_raw[gi].ptr(),
+                                    gdn.conv.ptr(),
+                                    conv.ptr(),
+                                    gdn_cv.ptr(),
+                                    keep,
+                                    HD,
+                                    true,
+                                )?;
+                                if keep > 1 && gdn_prefill() {
+                                    d.op.gdn_prefill(
+                                        &d.s,
+                                        gdn_cv.ptr(),
+                                        gdn_a[gi].ptr(),
+                                        gdn_b[gi].ptr(),
+                                        gdn.a_log.ptr(),
+                                        gdn.dt.ptr(),
+                                        recurrent.ptr(),
+                                        gdn_o.ptr(),
+                                        gdn_pf_sc.ptr(),
+                                        keep,
+                                        16,
+                                        48,
+                                    )?;
+                                } else {
+                                    d.q.gdn_step(
+                                        &d.s,
+                                        gdn_cv.ptr(),
+                                        gdn_a[gi].ptr(),
+                                        gdn_b[gi].ptr(),
+                                        gdn.a_log.ptr(),
+                                        gdn.dt.ptr(),
+                                        recurrent.ptr(),
+                                        recurrent.ptr(),
+                                        gdn_o.ptr(),
+                                        keep,
+                                        16,
+                                        48,
+                                    )?;
+                                }
+                            }
+                            gi += 1;
+                        }
+                    }
+                    Ok(())
+                })?;
+                commit_graphs.push(g);
+            }
+            Some(ReplayTrace {
+                _ple_norm: ple_norm,
+                _gdn_raw: gdn_raw,
+                _gdn_a: gdn_a,
+                _gdn_b: gdn_b,
+                _dummy_ple: dummy_ple,
+                _gdn_cv: gdn_cv,
+                _gdn_o: gdn_o,
+                _gdn_pf_sc: gdn_pf_sc,
+                commit_graphs,
+            })
+        } else {
+            None
+        };
+
+        let d = &model.dev;
         Ok(Self {
-            rows, dense, sparse, x, embedding, packed, position,
+            rows,
+            has_ple,
+            dense,
+            sparse,
+            x,
+            embedding,
+            packed,
+            position,
             host_embedding: d.ctx.alloc_pinned(rows * D * 4)?,
             host_packed: d.ctx.alloc_pinned(rows * ngram::TOKEN_BYTES)?,
-            words, _missing: missing, _routed: branch, service: d.ctx.stream()?, input_done: d.ctx.event()?,
-            done: d.ctx.event()?, _scratch: scratch,
+            words,
+            _missing: missing,
+            _routed: branch,
+            _split: split_branch.map(|(_miss_stream, _miss_done, _miss_es, _miss_slots, _miss_flags)| {
+                SplitBranch { _miss_stream, _miss_done, _miss_es, _miss_slots, _miss_flags }
+            }),
+            replay,
+            service: d.ctx.stream()?,
+            input_done: d.ctx.event()?,
+            done: d.ctx.event()?,
+            _scratch: scratch,
         })
     }
 
     /// The rows' output stacks of the last run.
     pub(super) fn stacks(&self) -> CuDevicePtr {
         self.x.ptr()
+    }
+
+    /// Replay only the GDN + PLE recurrent transitions for `accepted_tokens` after `Snapshot::restore`.
+    pub(super) fn replay_commit(
+        &self,
+        model: &Qwen4ExpModel,
+        state: &mut Qwen4ExpState,
+        accepted_tokens: &[i32],
+    ) -> Result<bool> {
+        let Some(ref replay) = self.replay else {
+            return Ok(false);
+        };
+        let keep = accepted_tokens.len();
+        if keep == 0 || keep >= self.rows {
+            return Ok(false);
+        }
+        replay.commit_graphs[keep - 1].launch(&model.dev.s)?;
+        let eos = model.cfg.eos;
+        for &t in accepted_tokens {
+            state.history = if t == eos { [t, t] } else { [state.history[1], t] };
+        }
+        state.position += keep;
+        Ok(true)
     }
 
     /// Advance `state` by the verify rows `tokens`. The stacks are ready on the model stream;
@@ -198,7 +541,11 @@ impl VerifyGraph {
         if sparse && self.sparse.is_none() {
             return Err("Flash-Next verify graph has no sparse regime".into());
         }
-        let pending = if model.layers.len() > 1 { Some(model.store.start(tokens, state.history)?) } else { None };
+        let mut pending = if self.has_ple {
+            Some(model.store.start(tokens, state.history)?)
+        } else {
+            None
+        };
         // A previous run's host inputs and mapped rows must be idle before they are rewritten.
         self.done.synchronize()?;
         self.input_done.synchronize()?;
@@ -206,11 +553,6 @@ impl VerifyGraph {
         let d = &model.dev;
         d.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
         unsafe { d.s.htod_async(self.embedding.ptr(), self.host_embedding.as_ptr(), self.embedding.len())?; }
-        if let Some(pending) = pending {
-            let packed = pending.finish(&mut state.history)?;
-            self.host_packed.as_mut_slice().copy_from_slice(&packed);
-            unsafe { d.s.htod_async(self.packed.ptr(), self.host_packed.as_ptr(), self.packed.len())?; }
-        }
         self.input_done.record(&d.s)?;
         d.op.expand(&d.s, self.embedding.ptr(), self.x.ptr(), D, rows * HD)?;
         self.words.as_mut_slice().fill(0);
@@ -223,6 +565,22 @@ impl VerifyGraph {
         graph.launch(&d.s)?;
         self.done.record(&d.s)?;
         for layer in 0..layers {
+            if layer == 1 {
+                // Finish layer-1 n-gram gather (overlapped with layer 0) and release PLE flag.
+                if let Some(p) = pending.take() {
+                    let packed = p.finish(&mut state.history)?;
+                    self.host_packed.as_mut_slice().copy_from_slice(&packed);
+                    unsafe {
+                        self.service.htod_async(
+                            self.packed.ptr(),
+                            self.host_packed.as_ptr(),
+                            self.packed.len(),
+                        )?;
+                    }
+                    self.service.synchronize()?;
+                }
+                release.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
+            }
             let ready = release.word(layer, STATUS);
             let started = std::time::Instant::now();
             let mut spins = 0u32;
@@ -275,7 +633,7 @@ impl VerifyGraph {
     pub(super) fn check(&self) -> Result<()> {
         let layers = self.words.len() / (WORDS * 4) - 1;
         // The GPU stores the word with system-scope release before the replay completes.
-        let word = unsafe { AtomicU32::from_ptr(self.words.as_ptr().cast::<u32>().add(layers * WORDS).cast_mut()) };
+        let word = unsafe { AtomicU32::from_ptr(self.words.as_ptr().cast::<u32>().add(layers * WORDS + CTRL_FAULT).cast_mut()) };
         if word.load(Ordering::Acquire) != 0 {
             return Err("Flash-Next verify graph timed out waiting for expert slots".into());
         }

@@ -31,6 +31,12 @@ pub(super) struct MtpHead {
     tables: Vec<DeviceBuf>,
     scales: Vec<DeviceBuf>,
     state: Option<MixerState>,
+    /// Pre-allocated small-batch staging (`r <= MAX_VERIFY_GRAPH_ROWS`) so chained MTP drafts
+    /// perform zero `cuMemAlloc`/`cuMemFree` device syncs in the hot decode loop.
+    draft_host_emb: Option<PinnedHostBuf>,
+    draft_dev_emb: Option<DeviceBuf>,
+    draft_x: Option<[DeviceBuf; 2]>,
+    draft_ping: usize,
 }
 
 impl MtpHead {
@@ -62,6 +68,10 @@ impl MtpHead {
             tables: Vec::new(),
             scales: Vec::new(),
             state: None,
+            draft_host_emb: None,
+            draft_dev_emb: None,
+            draft_x: None,
+            draft_ping: 0,
         })
     }
 
@@ -91,6 +101,14 @@ impl MtpHead {
             self.scales.push(packed);
         }
         self.state = Some(Qwen4ExpModel::attn_state(d, max_ctx)?);
+        let max_r = MAX_VERIFY_GRAPH_ROWS;
+        self.draft_host_emb = Some(d.ctx.alloc_pinned(max_r * D * 4)?);
+        self.draft_dev_emb = Some(d.ctx.alloc_device(max_r * D * 4)?);
+        self.draft_x = Some([
+            d.ctx.alloc_device(max_r * HD * 4)?,
+            d.ctx.alloc_device(max_r * HD * 4)?,
+        ]);
+        self.draft_ping = 0;
         d.s.synchronize()?;
         Ok(())
     }
@@ -190,6 +208,71 @@ impl Qwen4ExpModel {
         let token = self.greedy_row(&mixed, 0)?;
         Ok((x, Some(token)))
     }
+    /// Zero-alloc fast path for `r <= MAX_VERIFY_GRAPH_ROWS`: writes MTP output stacks into one
+    /// of the two ping-pong buffers owned by `MtpHead`, returning its device pointer and optional
+    /// greedy draft token (or full FP32 logits when `want_logits` is true for stochastic drafting).
+    pub(super) fn mtp_forward_fast(
+        &mut self,
+        stack: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        draft_greedy: bool,
+        want_logits: bool,
+    ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>)> {
+        let r = tokens.len();
+        if r == 0 || r > MAX_VERIFY_GRAPH_ROWS {
+            return Err(format!("mtp_forward_fast expects 1..={MAX_VERIFY_GRAPH_ROWS} rows, got {r}").into());
+        }
+        let d = &self.dev;
+        let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
+        if pos + position_shift() + r > mtp.capacity() {
+            return Err("MTP rows exceed the MTP cache".into());
+        }
+        let host_emb = mtp.draft_host_emb.as_mut().expect("MTP draft staging");
+        let dev_emb = mtp.draft_dev_emb.as_ref().expect("MTP draft dev emb");
+        self.embed.gather_f32(tokens, &mut host_emb.as_f32_mut()[..r * D]);
+        unsafe {
+            d.s.htod_async(dev_emb.ptr(), host_emb.as_ptr(), r * D * 4)?;
+        }
+        let ping = mtp.draft_ping & 1;
+        mtp.draft_ping ^= 1;
+        let x_buf = &mtp.draft_x.as_ref().expect("MTP draft ping-pong")[ping];
+        let x_ptr = x_buf.ptr();
+        let normed = d.temp(r * HD * 4)?;
+        d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), D, r * 4)?;
+        let h = d.exl(normed.ptr(), InputDType::F32, &mtp.fc_hidden, 4 * r, InputDType::F32)?;
+        let en = d.temp(r * D * 4)?;
+        d.op.norm(&d.s, dev_emb.ptr(), mtp.norm_embed.ptr(), en.ptr(), D, r)?;
+        let e = d.exl(en.ptr(), InputDType::F32, &mtp.fc_embedding, r, InputDType::F32)?;
+        d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x_ptr, D, r, mean_tap())?;
+        let view = mtp.view();
+        let state = mtp.state.as_mut().expect("MTP state");
+        let (y, post) = d.mlp_input(x_buf, &mtp.layer, state, pos + position_shift(), r)?;
+        let picks = d.temp(r * 10 * 4)?;
+        let weights = d.temp(r * 10 * 4)?;
+        d.route(&y, &mtp.layer.moe, &picks, &weights, r, None)?;
+        let routed = d.temp(r * D * 4)?;
+        d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), D, InputDType::F32, picks.ptr(),
+            weights.ptr(), routed.ptr(), r, 10, true, (10 * r).min(512), false)?;
+        let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
+        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, D)?;
+        d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), D, r * HD)?;
+        if !draft_greedy && !want_logits {
+            return Ok((x_ptr, None, None));
+        }
+        let last = d.temp(HD * 4)?;
+        d.s.dtod_async(last.ptr(), x_ptr + ((r - 1) * HD * 4) as CuDevicePtr, HD * 4)?;
+        let (mixed, _) = d.mix(&last, &mtp.final_site, 1)?;
+        let scores = self.device_logits_row(&mixed, 0)?;
+        if want_logits {
+            let host = d.read::<f32>(&scores)?;
+            Ok((x_ptr, None, Some(host)))
+        } else {
+            let token = self.greedy(&scores)?;
+            Ok((x_ptr, Some(token), None))
+        }
+    }
+
     /// Device argmax of one row's logits, the way greedy decode picks its token.
     pub(super) fn greedy_row(&self, mixed: &DeviceBuf, row: usize) -> Result<i32> {
         self.greedy(&*self.device_logits_row(mixed, row)?)
@@ -202,6 +285,21 @@ impl Qwen4ExpModel {
         d.q.argmax_f32(&d.s, scores.ptr(), values.ptr(), indices.ptr(), winner.ptr(), 1, VOCAB)?;
         let id = d.read::<i32>(&winner)?[0];
         Ok(if (0..VOCAB as i32).contains(&id) { id } else { 0 })
+    }
+    /// Batched device argmax across `rows` contiguous `[rows, VOCAB]` logit vectors (one D2H sync).
+    pub(super) fn greedy_batch(&self, scores: &DeviceBuf, rows: usize) -> Result<Vec<i32>> {
+        let d = &self.dev;
+        let values = d.temp(rows * 32 * 4)?;
+        let indices = d.temp(rows * 32 * 4)?;
+        let winners = d.temp(rows * 4)?;
+        d.q.argmax_f32(&d.s, scores.ptr(), values.ptr(), indices.ptr(), winners.ptr(), rows, VOCAB)?;
+        let mut ids = d.read::<i32>(&winners)?;
+        for id in &mut ids {
+            if !(0..VOCAB as i32).contains(id) {
+                *id = 0;
+            }
+        }
+        Ok(ids)
     }
 }
 

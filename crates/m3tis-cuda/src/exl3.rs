@@ -492,6 +492,17 @@ impl Exl3MoeKernels {
     /// `run_moe_ext_pregrouped` limited to one `part`. `Compute` then `Combine(sc.slot_y)`
     /// with the same arguments launches exactly what `All` does.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_ext_part(
+        &self, stream: &Stream, v: &Exl3ExpertsView, sc: &Exl3MoeScratch,
+        x_ptr: CuDevicePtr, x_stride: usize, x_dtype: InputDType, mapped_picks: CuDevicePtr,
+        wts_ptr: CuDevicePtr, out_ptr: CuDevicePtr, rows: usize, slots: usize, use_ahead: bool,
+        max_unique: usize, accum_out: bool, part: MoePart,
+    ) -> Result<()> {
+        self.run_moe_ext_inner(stream, v, sc, x_ptr, x_stride, x_dtype, mapped_picks, wts_ptr, out_ptr,
+            rows, slots, use_ahead, max_unique, accum_out, false, rows, part)
+    }
+
     pub fn run_moe_ext_pregrouped_part(&self, stream: &Stream, v: &Exl3ExpertsView, sc: &Exl3MoeScratch,
             x_ptr: CuDevicePtr, x_stride: usize, x_dtype: InputDType, mapped_picks: CuDevicePtr,
             wts_ptr: CuDevicePtr, out_ptr: CuDevicePtr, rows: usize, slots: usize, use_ahead: bool,

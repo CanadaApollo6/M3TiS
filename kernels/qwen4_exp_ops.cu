@@ -990,6 +990,66 @@ extern "C" __global__ void q4_wait_rows(const unsigned* grant, const unsigned* m
     }
 }
 
+// Verify graph split-wave route rows: publish expert IDs to host, record resident slots
+// into `hit_slots` (-1 on miss) and per-pick miss flags so the hit wave can run beside
+// host RAM->VRAM demand transfers while `q4_wait_rows_split` resolves only the misses.
+#define Q4_VERIFY_STATUS 96
+extern "C" __global__ void q4_publish_rows_split(
+    const int* picks, const int* map, unsigned* row, unsigned* missing,
+    int* hit_slots, unsigned char* miss_flags, int vram_slots, int count) {
+    const int i = threadIdx.x;
+    bool miss = false;
+    if (i < count) {
+        const unsigned expert = unsigned(picks[i]);
+        const int slot = expert < 512 ? map[expert] : -1;
+        miss = slot < 0 || slot >= vram_slots;
+        hit_slots[i] = miss ? -1 : slot;
+        miss_flags[i] = miss ? 1u : 0u;
+        row[i] = expert;
+        __threadfence_system();
+    }
+    miss = __syncthreads_or(miss);
+    if (!i) {
+        *missing = miss ? 1u : 0u;
+        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + Q4_VERIFY_STATUS), "r"(miss ? 2u : 1u) : "memory");
+    }
+}
+#undef Q4_VERIFY_STATUS
+
+extern "C" __global__ void q4_wait_rows_split(
+    const unsigned* grant, const unsigned* missing, const int* picks, const int* map,
+    const unsigned char* miss_flags, int* miss_slots, int vram_slots, int count,
+    unsigned* fault, unsigned long long timeout_ns) {
+    const int i = threadIdx.x;
+    const bool any = (*missing != 0u);
+    if (!i && any) {
+        unsigned value;
+        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(fault) : "memory");
+        unsigned long long start, now;
+        asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
+        while (!value) {
+            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(grant) : "memory");
+            if (value) break;
+            asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
+            if (now - start > timeout_ns) {
+                asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+                break;
+            }
+            __nanosleep(128);
+        }
+    }
+    __syncthreads();
+    if (i < count) {
+        int slot = -1;
+        if (any && miss_flags[i]) {
+            const unsigned expert = unsigned(picks[i]);
+            const int s = expert < 512 ? map[expert] : -1;
+            if (s >= 0 && s < vram_slots) slot = s;
+        }
+        miss_slots[i] = slot;
+    }
+}
+
 // Reuse a 2,560-wide projection across a small row/output tile. Scheduling
 // consecutive row tiles from the same columns keeps the FP16 weights in cache.
 template<int Rows, int Outputs, class Input>

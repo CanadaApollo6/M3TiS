@@ -180,6 +180,39 @@ impl DecodeGraphs {
         Ok(graph.stacks())
     }
 
+    /// Replay only the GDN + PLE state transitions for the first `accepted_tokens.len()` rows
+    /// of the last `verify_width`-row verify graph after `Snapshot::restore`, avoiding a full
+    /// 48-layer trunk re-run on partial MTP acceptance. Returns `true` if the commit graph ran.
+    pub fn replay_commit(
+        &self,
+        model: &Qwen4ExpModel,
+        state: &mut Qwen4ExpState,
+        verify_width: usize,
+        accepted_tokens: &[i32],
+    ) -> Result<bool> {
+        if verify_width < 2 || accepted_tokens.is_empty() || accepted_tokens.len() >= verify_width {
+            return Ok(false);
+        }
+        let Some(Some(graph)) = self.verify.get(verify_width - 2) else {
+            return Ok(false);
+        };
+        graph.replay_commit(model, state, accepted_tokens)
+    }
+
+    /// One decode step returning the trunk pre-collapse residual stack (`[HD]` f32) alongside
+    /// the device logits, used by adaptive MTP to keep the MTP head synced during serial pauses.
+    pub fn step_with_stack(
+        &mut self,
+        model: &mut Qwen4ExpModel,
+        state: &mut Qwen4ExpState,
+        token: i32,
+    ) -> Result<(Temporary, CuDevicePtr)> {
+        self.advance(model, state, token)?;
+        let stack = self.buffers.x.ptr();
+        let logits = model.last_device_logits(&self.buffers.x, 1)?;
+        Ok((logits, stack))
+    }
+
     /// One decode step without the final mix and logits.
     fn advance(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<()> {
         // `check` reads the fault word of the graph that ran last: this decode graph, not a

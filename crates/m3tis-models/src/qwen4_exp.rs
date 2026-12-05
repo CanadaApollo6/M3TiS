@@ -241,8 +241,8 @@ fn decode_settings(graphs: Option<&DecodeGraphs>) -> String {
         on(one_row_radix()),
         on(multi_row_radix()),
         if hc_int8() { "int8" } else { "fp16" },
-        // generate_stream sends greedy requests with max_drafts > 0 to generate_mtp.
-        if mtp::enabled() { format!("on, k={} (greedy requests)", spec::drafts_per_round()) } else { "off".to_owned() },
+        // generate_stream routes requests with max_drafts > 0 to generate_mtp (greedy + stochastic).
+        if mtp::enabled() { format!("on, k={} (greedy+stochastic)", spec::drafts_per_round()) } else { "off".to_owned() },
     )
 }
 
@@ -544,6 +544,16 @@ trait DeviceScalar: Copy + Default {}
 impl DeviceScalar for f32 {}
 impl DeviceScalar for i32 {}
 
+/// Device pointers filled during `VerifyGraph::capture` so partial MTP acceptance can replay
+/// only the 36 GDN + 1 PLE recurrent updates instead of re-running all 48 layers of the trunk.
+pub(super) struct ReplayCapture {
+    pub ple_norm: CuDevicePtr,
+    pub gdn_raw: Vec<CuDevicePtr>,
+    pub gdn_a: Vec<CuDevicePtr>,
+    pub gdn_b: Vec<CuDevicePtr>,
+    pub gdn_cursor: usize,
+}
+
 struct Device {
     // Nonzero only while recording graph kernels that read the current decode position.
     decode_position: CuDevicePtr,
@@ -570,6 +580,8 @@ struct Device {
     /// Set during speculative verify forwards: INT8 hyper-connection sites with up to
     /// `EXACT_ROWS` rows run the one-row kernels per row, so each row matches decode bit for bit.
     exact_rows: std::cell::Cell<bool>,
+    /// Active only during `VerifyGraph::capture` to tee GDN/PLE inputs into replay buffers.
+    replay_capture: RefCell<Option<ReplayCapture>>,
 }
 
 /// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
@@ -678,6 +690,7 @@ impl Qwen4ExpModel {
             scratch: Scratch::default(),
             hc_expanded: RefCell::new(Vec::new()),
             exact_rows: std::cell::Cell::new(false),
+            replay_capture: RefCell::new(None),
             ctx: ctx.clone(),
             s,
         };
@@ -888,6 +901,11 @@ impl Device {
         let gated = d.temp(r * HD * 4)?;
         d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), D, r * 4)?;
         let norm = d.norm(&gated, &p.nc, r)?;
+        if let Some(rc) = d.replay_capture.borrow().as_ref() {
+            if rc.ple_norm != 0 {
+                d.s.dtod_async(rc.ple_norm, norm.ptr(), r * HD * 4)?;
+            }
+        }
         d.op.ple_conv(
             &d.s,
             x.ptr(),
@@ -1148,6 +1166,13 @@ impl Device {
                     self.q.rmsnorm_gated_mode(&self.s, o.ptr(), z.ptr(), g.norm.ptr(), gated.ptr(), 48, 48, 6144,
                         1e-6, true)?;
                     return self.exl(gated.ptr(), InputDType::Bf16, &g.out, 1, InputDType::F32);
+                }
+                if let Some(rc) = self.replay_capture.borrow_mut().as_mut() {
+                    let gi = rc.gdn_cursor;
+                    rc.gdn_cursor += 1;
+                    self.s.dtod_async(rc.gdn_raw[gi], raw.ptr(), r * HD * 2)?;
+                    self.s.dtod_async(rc.gdn_a[gi], a.ptr(), r * 48 * 4)?;
+                    self.s.dtod_async(rc.gdn_b[gi], b.ptr(), r * 48 * 4)?;
                 }
                 let cv = self.temp(r * HD * 2)?;
                 self.q.conv1d_silu(
@@ -2073,8 +2098,17 @@ impl InferenceEngine for Qwen4ExpEngine {
             return Ok(result);
         }
         let greedy = req.temperature <= 1e-5;
-        if greedy && req.max_drafts > 0 && self.model.mtp.is_some() {
-            let res = self.generate_mtp(prompt, limit, req.max_drafts, on_token, &mut result);
+        if req.max_drafts > 0 && self.model.mtp.is_some() && forced.is_empty() {
+            let res = self.generate_mtp(
+                prompt,
+                limit,
+                req.max_drafts,
+                req.temperature,
+                req.top_p,
+                req.seed,
+                on_token,
+                &mut result,
+            );
             if res.is_err() {
                 self.prefix_cache.invalidate_live();
             }

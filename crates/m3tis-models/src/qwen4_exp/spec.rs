@@ -22,6 +22,199 @@ pub(super) fn drafts_per_round() -> usize {
     env_mtp_k().unwrap_or(DEFAULT_K).clamp(1, MAX_K)
 }
 
+/// Adaptive MTP off-switch (`M3TIS_QWEN4_MTP_ADAPTIVE=0` keeps drafting unconditionally).
+fn mtp_adaptive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_MTP_ADAPTIVE").map_or(true, |v| v != "0"))
+}
+
+/// Rolling acceptance controller for MTP speculative decode.
+///
+/// Tracks an EMA of tokens yielded per verify round (`1 + accepted`). When acceptance on a
+/// hard prompt drops below `PAUSE_EMA` after `MIN_ROUNDS`, pauses drafting for `PAUSE_TOKENS`
+/// serial `DecodeGraph` steps before re-probing, so MTP never underperforms serial decode.
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveMtp {
+    enabled: bool,
+    ema_tok_per_round: f64,
+    rounds: usize,
+    pause_remaining: usize,
+}
+
+impl AdaptiveMtp {
+    const MIN_ROUNDS: usize = 5;
+    const PAUSE_EMA_DENSE: f64 = 1.45;
+    const PAUSE_EMA_SPARSE: f64 = 1.85;
+    const PAUSE_TOKENS: usize = 16;
+
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ema_tok_per_round: 2.2,
+            rounds: 0,
+            pause_remaining: 0,
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.enabled && self.pause_remaining > 0
+    }
+
+    fn tick_serial_step(&mut self) {
+        self.pause_remaining = self.pause_remaining.saturating_sub(1);
+    }
+
+    fn observe_round(&mut self, accepted: usize, sparse: bool) {
+        if !self.enabled {
+            return;
+        }
+        let gained = (1 + accepted) as f64;
+        self.rounds += 1;
+        self.ema_tok_per_round = 0.70 * self.ema_tok_per_round + 0.30 * gained;
+        let threshold = if sparse {
+            Self::PAUSE_EMA_SPARSE
+        } else {
+            Self::PAUSE_EMA_DENSE
+        };
+        if self.rounds >= Self::MIN_ROUNDS && self.ema_tok_per_round < threshold {
+            self.pause_remaining = Self::PAUSE_TOKENS;
+            // Reset EMA slightly above threshold so a good re-probe resumes drafting cleanly.
+            self.ema_tok_per_round = threshold + 0.15;
+        }
+    }
+}
+
+fn next_rand_f32(rng: &mut u64) -> f32 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    ((*rng >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+}
+
+/// Filtered softmax distribution (`temperature` + `top_p`) matching `sample_next_token`, used
+/// by exact speculative rejection sampling (`temperature > 0`).
+fn filtered_softmax(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let inv_t = 1.0 / temperature.max(1e-6);
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs = vec![0.0f32; n];
+    let mut sum = 0.0f64;
+    for (p, &l) in probs.iter_mut().zip(logits) {
+        let v = ((l - max_l) * inv_t).exp();
+        let v = if v.is_finite() { v } else { 0.0 };
+        *p = v;
+        sum += v as f64;
+    }
+    if sum <= 0.0 {
+        probs[argmax_host(logits) as usize] = 1.0;
+        return probs;
+    }
+    let inv_s = (1.0 / sum) as f32;
+    for p in &mut probs {
+        *p *= inv_s;
+    }
+    if top_p > 0.0 && top_p < 0.9999 {
+        // Keep only entries above a fast floor before sorting so vocab=248K stays fast (~0.2 ms).
+        let mut active: Vec<(usize, f32)> = probs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (p > 1e-6).then_some((i, p)))
+            .collect();
+        if active.is_empty() {
+            let best = argmax_host(logits) as usize;
+            probs.fill(0.0);
+            probs[best] = 1.0;
+            return probs;
+        }
+        active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for &(_, p) in &active {
+            cum += p;
+            keep += 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        probs.fill(0.0);
+        let norm = 1.0 / cum.max(1e-12);
+        for &(i, p) in &active[..keep] {
+            probs[i] = p * norm;
+        }
+    }
+    probs
+}
+
+fn sample_from_probs(probs: &[f32], rng: &mut u64) -> i32 {
+    let mut u = next_rand_f32(rng);
+    let mut last_nonzero = 0usize;
+    for (i, &p) in probs.iter().enumerate() {
+        if p > 0.0 {
+            last_nonzero = i;
+            if u <= p {
+                return i as i32;
+            }
+            u -= p;
+        }
+    }
+    last_nonzero as i32
+}
+
+/// Exact speculative rejection step (Leviathan / Chen): returns `(accepted, bonus_token)`.
+fn speculative_reject_sample(
+    drafts: &[i32],
+    draft_probs: &[Vec<f32>],
+    target_logits_flat: &[f32],
+    vocab: usize,
+    temperature: f32,
+    top_p: f32,
+    rng: &mut u64,
+) -> (usize, i32) {
+    let drafted = drafts.len();
+    for j in 0..drafted {
+        let p = filtered_softmax(&target_logits_flat[j * vocab..(j + 1) * vocab], temperature, top_p);
+        let q = &draft_probs[j];
+        let tok = drafts[j] as usize;
+        let pt = p.get(tok).copied().unwrap_or(0.0);
+        let qt = q.get(tok).copied().unwrap_or(0.0);
+        let accept = if qt <= 0.0 {
+            false
+        } else if pt >= qt {
+            true
+        } else {
+            next_rand_f32(rng) * qt <= pt
+        };
+        if !accept {
+            let mut residual = vec![0.0f32; vocab];
+            let mut rsum = 0.0f64;
+            for i in 0..vocab {
+                let d = (p[i] - q[i]).max(0.0);
+                residual[i] = d;
+                rsum += d as f64;
+            }
+            let bonus = if rsum > 1e-12 {
+                let inv = (1.0 / rsum) as f32;
+                for v in &mut residual {
+                    *v *= inv;
+                }
+                sample_from_probs(&residual, rng)
+            } else {
+                sample_from_probs(&p, rng)
+            };
+            return (j, bonus);
+        }
+    }
+    let p_last = filtered_softmax(
+        &target_logits_flat[drafted * vocab..(drafted + 1) * vocab],
+        temperature,
+        top_p,
+    );
+    (drafted, sample_from_probs(&p_last, rng))
+}
+
 /// `M3TIS_QWEN4_VERIFY_ROWS=n` (n > 0): teacher_forced runs its decode positions as eager
 /// n-row verify forwards instead of decode graph steps, so the KL tool can gate that path.
 pub(super) fn verify_rows() -> usize {
@@ -145,37 +338,132 @@ impl Qwen4ExpModel {
         self.device_logits_row(&mixed, 0)
     }
 
+    /// Batched logits for `rows` verify rows (`1..=MAX_VERIFY_GRAPH_ROWS`): runs exact per-row
+    /// final HC mix and reads the 477 MB `lm_head` ONCE for all `rows` rows simultaneously.
+    pub(super) fn verify_scores_batch(&self, x: CuDevicePtr, rows: usize) -> Result<Temporary> {
+        let d = &self.dev;
+        let buf = d.temp(rows * HD * 4)?;
+        d.s.dtod_async(buf.ptr(), x, rows * HD * 4)?;
+        let prev = d.exact_rows.replace(exact_verify());
+        let mixed = d.mix(&buf, &self.final_site, rows);
+        d.exact_rows.set(prev);
+        let (mixed, _) = mixed?;
+        d.exl(mixed.ptr(), InputDType::F32, &self.head, rows, InputDType::F32)
+    }
+
+    /// Batched greedy winners for `rows` verify rows: one `lm_head` read + one batched GPU argmax.
+    pub(super) fn verify_greedy_picks(&self, x: CuDevicePtr, rows: usize) -> Result<Vec<i32>> {
+        let scores = self.verify_scores_batch(x, rows)?;
+        self.greedy_batch(&scores, rows)
+    }
+
     /// Catch the MTP block up on `tokens.len()` rows starting at `pos` (`stacks` are the
     /// trunk stacks of those rows; `tokens` the tokens after them), then chain `k - 1` more
-    /// drafts from its own output. Returns the k drafts, or fewer at the end of the MTP cache.
+    /// drafts from its own output using pre-allocated zero-alloc buffers.
     fn mtp_drafts(&mut self, stacks: CuDevicePtr, tokens: &[i32], pos: usize, k: usize) -> Result<Vec<i32>> {
         if tokens.len() > self.mtp_room(pos) {
             return Ok(Vec::new());
         }
         let mut drafts = Vec::with_capacity(k);
-        let mut done = 0;
-        let mut last = None;
-        while done < tokens.len() {
-            let r = (tokens.len() - done).min(CHUNK);
-            let end = done + r == tokens.len();
-            let (x, draft) = self.mtp_forward(stacks + (done * HD * 4) as u64, &tokens[done..done + r], pos + done, end)?;
-            last = Some((x, r));
-            if end {
-                drafts.push(draft.expect("MTP draft"));
+        let (mut cur_ptr, mut cur_r) = if tokens.len() <= MAX_VERIFY_GRAPH_ROWS {
+            let (ptr, draft, _) = self.mtp_forward_fast(stacks, tokens, pos, true, false)?;
+            drafts.push(draft.expect("MTP draft"));
+            (ptr, tokens.len())
+        } else {
+            let mut done = 0;
+            let mut last = None;
+            while done < tokens.len() {
+                let r = (tokens.len() - done).min(CHUNK);
+                let end = done + r == tokens.len();
+                let (x, draft) = self.mtp_forward(stacks + (done * HD * 4) as u64, &tokens[done..done + r], pos + done, end)?;
+                last = Some((x, r));
+                if end {
+                    drafts.push(draft.expect("MTP draft"));
+                }
+                done += r;
             }
-            done += r;
-        }
-        let (mut x, mut r) = last.ok_or("empty MTP catch-up")?;
+            let (x, r) = last.ok_or("empty MTP catch-up")?;
+            let mut at = pos + tokens.len();
+            if drafts.len() < k && self.mtp_room(at) > 0 {
+                let previous = *drafts.last().unwrap();
+                let (ptr, draft, _) = self.mtp_forward_fast(x.at((r - 1) * HD * 4), &[previous], at, true, false)?;
+                drafts.push(draft.expect("MTP draft"));
+                at += 1;
+                return self.mtp_chain_greedy(ptr, drafts, at, k);
+            }
+            return Ok(drafts);
+        };
         let mut at = pos + tokens.len();
         while drafts.len() < k && self.mtp_room(at) > 0 {
             let previous = *drafts.last().unwrap();
-            let (next, draft) = self.mtp_forward(x.at((r - 1) * HD * 4), &[previous], at, true)?;
+            let (next_ptr, draft, _) = self.mtp_forward_fast(
+                cur_ptr + ((cur_r - 1) * HD * 4) as CuDevicePtr,
+                &[previous],
+                at,
+                true,
+                false,
+            )?;
             drafts.push(draft.expect("MTP draft"));
-            x = next;
-            r = 1;
+            cur_ptr = next_ptr;
+            cur_r = 1;
             at += 1;
         }
         Ok(drafts)
+    }
+
+    fn mtp_chain_greedy(&mut self, mut cur_ptr: CuDevicePtr, mut drafts: Vec<i32>, mut at: usize, k: usize) -> Result<Vec<i32>> {
+        while drafts.len() < k && self.mtp_room(at) > 0 {
+            let prev = *drafts.last().unwrap();
+            let (next_ptr, draft, _) = self.mtp_forward_fast(cur_ptr, &[prev], at, true, false)?;
+            drafts.push(draft.expect("MTP draft"));
+            cur_ptr = next_ptr;
+            at += 1;
+        }
+        Ok(drafts)
+    }
+
+    /// Stochastic MTP drafting (`temperature > 0`): returns `(draft_tokens, draft_probs)` for
+    /// exact speculative rejection sampling.
+    fn mtp_drafts_stochastic(
+        &mut self,
+        stacks: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        k: usize,
+        temperature: f32,
+        top_p: f32,
+        rng: &mut u64,
+    ) -> Result<(Vec<i32>, Vec<Vec<f32>>)> {
+        if tokens.len() > self.mtp_room(pos) || tokens.len() > MAX_VERIFY_GRAPH_ROWS {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut drafts = Vec::with_capacity(k);
+        let mut probs = Vec::with_capacity(k);
+        let (mut cur_ptr, _, logits) = self.mtp_forward_fast(stacks, tokens, pos, false, true)?;
+        let q0 = filtered_softmax(&logits.expect("MTP draft logits"), temperature, top_p);
+        let d0 = sample_from_probs(&q0, rng);
+        drafts.push(d0);
+        probs.push(q0);
+        let mut cur_r = tokens.len();
+        let mut at = pos + tokens.len();
+        while drafts.len() < k && self.mtp_room(at) > 0 {
+            let prev = *drafts.last().unwrap();
+            let (next_ptr, _, logits) = self.mtp_forward_fast(
+                cur_ptr + ((cur_r - 1) * HD * 4) as CuDevicePtr,
+                &[prev],
+                at,
+                false,
+                true,
+            )?;
+            let q = filtered_softmax(&logits.expect("MTP draft logits"), temperature, top_p);
+            let dj = sample_from_probs(&q, rng);
+            drafts.push(dj);
+            probs.push(q);
+            cur_ptr = next_ptr;
+            cur_r = 1;
+            at += 1;
+        }
+        Ok((drafts, probs))
     }
 }
 
@@ -198,11 +486,28 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
-    /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`; k comes from `M3TIS_QWEN4_MTP_K` if set,
-    /// else `max_drafts` clamped to `1..=MAX_K`). Emits the same tokens as greedy decode.
-    pub(super) fn generate_mtp(&mut self, prompt: &[i32], limit: usize, max_drafts: usize,
-                               on_token: &mut dyn FnMut(i32) -> bool,
-                               result: &mut GenerateResult) -> Result<()> {
+    /// Speculative decode with MTP drafts (`M3TIS_QWEN4_MTP=1`; k comes from `M3TIS_QWEN4_MTP_K`
+    /// if set, else `max_drafts` clamped to `1..=MAX_K`). Supports both bit-exact greedy
+    /// (`temperature <= 1e-5`) and exact stochastic rejection sampling (`temperature > 1e-5`),
+    /// GDN/PLE replay commit on partial accepts, and adaptive pausing when acceptance dips.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn generate_mtp(
+        &mut self,
+        prompt: &[i32],
+        limit: usize,
+        max_drafts: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        on_token: &mut dyn FnMut(i32) -> bool,
+        result: &mut GenerateResult,
+    ) -> Result<()> {
+        let greedy = temperature <= 1e-5;
+        let mut rng = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
         let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, MAX_K);
         self.prepare_verify(k + 1)?;
         let start = Instant::now();
@@ -238,7 +543,11 @@ impl Qwen4ExpEngine {
                 )?;
             }
             self.model.dev.s.synchronize()?;
-            argmax_host(&logits)
+            if greedy {
+                argmax_host(&logits)
+            } else {
+                crate::qwen35_moe::sample_next_token(&logits, temperature, top_p, &mut rng)
+            }
         } else {
             if hit.cached_len > 0 {
                 // Bridge the cached boundary row (`cached_len - 1`) paired with `prompt[cached_len]`.
@@ -290,30 +599,36 @@ impl Qwen4ExpEngine {
                     self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * HD * 4), tail_rows * HD * 4)?;
                     let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
                     self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * HD * 4), HD * 4)?;
-                    if use_cache {
+                    if use_cache || !greedy {
                         let scores = self.model.device_logits_row(&mixed, tail_rows - 1)?;
                         let host_logits = self.model.dev.read::<f32>(&scores)?;
-                        let stack_host = self.model.dev.read::<f32>(&last_stack)?;
-                        let mtp_pos = n.saturating_sub(1) + mtp::position_shift();
-                        first = Some(argmax_host(&host_logits));
-                        self.prefix_cache.record_live_after_prefill(
-                            prompt,
-                            &[],
-                            0,
-                            Some(host_logits.clone()),
-                            Some(stack_host.clone()),
-                            Some(mtp_pos),
-                        );
-                        self.prefix_cache.save_current(
-                            &self.model,
-                            &self.state,
-                            prompt,
-                            &[],
-                            0,
-                            Some(host_logits),
-                            Some(stack_host),
-                            Some(mtp_pos),
-                        )?;
+                        first = Some(if greedy {
+                            argmax_host(&host_logits)
+                        } else {
+                            crate::qwen35_moe::sample_next_token(&host_logits, temperature, top_p, &mut rng)
+                        });
+                        if use_cache {
+                            let stack_host = self.model.dev.read::<f32>(&last_stack)?;
+                            let mtp_pos = n.saturating_sub(1) + mtp::position_shift();
+                            self.prefix_cache.record_live_after_prefill(
+                                prompt,
+                                &[],
+                                0,
+                                Some(host_logits.clone()),
+                                Some(stack_host.clone()),
+                                Some(mtp_pos),
+                            );
+                            self.prefix_cache.save_current(
+                                &self.model,
+                                &self.state,
+                                prompt,
+                                &[],
+                                0,
+                                Some(host_logits),
+                                Some(stack_host),
+                                Some(mtp_pos),
+                            )?;
+                        }
                     } else {
                         first = Some(self.model.greedy_row(&mixed, tail_rows - 1)?);
                     }
@@ -330,12 +645,28 @@ impl Qwen4ExpEngine {
         if self.mtp_snapshot.is_none() {
             self.mtp_snapshot = Some(Snapshot::new(&self.model.dev, &self.state)?);
         }
-        // The pending MTP input: trunk stacks and the tokens after them, from position `from`.
-        let mut drafts = {
+        let mut adaptive = AdaptiveMtp::new(mtp_adaptive() && self.graphs.is_some());
+        let mut pause_stacks: Option<DeviceBuf> = None;
+        let mut pause_tokens: Vec<i32> = Vec::new();
+        let mut pause_start_pos = 0usize;
+
+        let (mut drafts, mut draft_probs) = {
             let t = Instant::now();
-            let drafts = self.model.mtp_drafts(last_stack.ptr(), &[token], n - 1, k)?;
+            let pair = if greedy {
+                (self.model.mtp_drafts(last_stack.ptr(), &[token], n - 1, k)?, Vec::new())
+            } else {
+                self.model.mtp_drafts_stochastic(
+                    last_stack.ptr(),
+                    &[token],
+                    n - 1,
+                    k,
+                    temperature,
+                    top_p,
+                    &mut rng,
+                )?
+            };
             stats.draft_secs += t.elapsed().as_secs_f64();
-            drafts
+            pair
         };
         loop {
             if token == self.model.cfg.eos || token == 248046 {
@@ -350,8 +681,78 @@ impl Qwen4ExpEngine {
             if result.generated_tokens.len() == limit {
                 break;
             }
+
+            // Adaptive pause: run full-speed 1-row `DecodeGraph` while recording trunk stacks so
+            // the MTP block catches up in one batched call when re-probing.
+            if adaptive.is_paused() {
+                if pause_tokens.is_empty() {
+                    pause_start_pos = self.state.position;
+                    if pause_stacks.is_none() {
+                        pause_stacks = Some(
+                            self.model
+                                .dev
+                                .ctx
+                                .alloc_device(AdaptiveMtp::PAUSE_TOKENS * HD * 4)?,
+                        );
+                    }
+                }
+                let graphs = self.graphs.as_mut().expect("adaptive pause requires decode graphs");
+                let (scores, stack_ptr) =
+                    graphs.step_with_stack(&mut self.model, &mut self.state, token)?;
+                let next_tok = if greedy {
+                    self.model.greedy(&scores)?
+                } else {
+                    let host = self.model.dev.read::<f32>(&scores)?;
+                    crate::qwen35_moe::sample_next_token(&host, temperature, top_p, &mut rng)
+                };
+                self.check_decode()?;
+                let slot = pause_tokens.len();
+                let dst = pause_stacks.as_ref().unwrap().at(slot * HD * 4);
+                self.model.dev.s.dtod_async(dst, stack_ptr, HD * 4)?;
+                pause_tokens.push(next_tok);
+                result.decode_steps += 1;
+                token = next_tok;
+                adaptive.tick_serial_step();
+                if !adaptive.is_paused() {
+                    let t = Instant::now();
+                    let buf = pause_stacks.as_ref().unwrap().ptr();
+                    let pair = if greedy {
+                        (
+                            self.model.mtp_drafts(buf, &pause_tokens, pause_start_pos, k)?,
+                            Vec::new(),
+                        )
+                    } else {
+                        // Catch up first rows in batch, then draft from last row stochastically.
+                        let catch = pause_tokens.len();
+                        if catch > 1 {
+                            self.model.mtp_forward(
+                                buf,
+                                &pause_tokens[..catch - 1],
+                                pause_start_pos,
+                                false,
+                            )?;
+                        }
+                        self.model.mtp_drafts_stochastic(
+                            buf + ((catch - 1) * HD * 4) as CuDevicePtr,
+                            &pause_tokens[catch - 1..],
+                            pause_start_pos + catch - 1,
+                            k,
+                            temperature,
+                            top_p,
+                            &mut rng,
+                        )?
+                    };
+                    drafts = pair.0;
+                    draft_probs = pair.1;
+                    pause_tokens.clear();
+                    stats.draft_secs += t.elapsed().as_secs_f64();
+                }
+                continue;
+            }
+
             // Verify the pending token and as many drafts as the limit and context leave room for.
-            let room = (limit - result.generated_tokens.len()).min(self.max_ctx() - self.state.position - 1);
+            let room = (limit - result.generated_tokens.len())
+                .min(self.max_ctx().saturating_sub(self.state.position).saturating_sub(1));
             let drafted = drafts.len().min(room);
             let mut rows = Vec::with_capacity(drafted + 1);
             rows.push(token);
@@ -362,26 +763,53 @@ impl Qwen4ExpEngine {
                 self.mtp_snapshot.as_mut().expect("MTP snapshot").save(&self.model.dev, &self.state)?;
             }
             let x = self.verify_rows(&rows)?;
-            let mut accepted = 0;
-            let bonus = loop {
-                let pick = self.model.greedy(&*self.model.row_scores(x.ptr(), accepted)?)?;
-                if accepted < drafted && pick == drafts[accepted] {
-                    accepted += 1;
-                } else {
-                    break pick;
-                }
+            let used_verify_graph = matches!(x, Stacks::Graph(_)) && rows.len() >= 2;
+            let (accepted, bonus) = if greedy {
+                let picks = self.model.verify_greedy_picks(x.ptr(), rows.len())?;
+                let mut acc = 0usize;
+                let b = loop {
+                    let pick = picks[acc];
+                    if acc < drafted && pick == drafts[acc] {
+                        acc += 1;
+                    } else {
+                        break pick;
+                    }
+                };
+                (acc, b)
+            } else {
+                let scores = self.model.verify_scores_batch(x.ptr(), rows.len())?;
+                let flat = self.model.dev.read::<f32>(&scores)?;
+                speculative_reject_sample(
+                    &drafts[..drafted],
+                    &draft_probs[..drafted],
+                    &flat,
+                    VOCAB,
+                    temperature,
+                    top_p,
+                    &mut rng,
+                )
             };
             self.check_decode()?;
             stats.verify_secs += t.elapsed().as_secs_f64();
             stats.rounds += 1;
             stats.total_drafted += drafted;
             stats.total_accepted += accepted;
-            result.decode_steps += 1;
             if accepted < drafted {
                 let t = Instant::now();
                 self.mtp_snapshot.as_ref().expect("MTP snapshot").restore(&self.model.dev, &mut self.state)?;
-                // A narrower width than the verify, so its graph leaves the verify stacks intact.
-                self.verify_rows(&rows[..accepted + 1])?;
+                let replayed = if used_verify_graph {
+                    self.graphs
+                        .as_ref()
+                        .map(|g| g.replay_commit(&self.model, &mut self.state, rows.len(), &rows[..accepted + 1]))
+                        .transpose()?
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !replayed {
+                    // Fallback (eager / replay disabled): narrower verify width leaves x intact.
+                    self.verify_rows(&rows[..accepted + 1])?;
+                }
                 stats.commit_secs += t.elapsed().as_secs_f64();
             }
             // Emit the accepted drafts; the bonus becomes the next pending token.
@@ -406,15 +834,40 @@ impl Qwen4ExpEngine {
             if stopped {
                 break;
             }
+            if drafted > 0 {
+                adaptive.observe_round(accepted, position >= DENSE_LIMIT);
+            }
             token = bonus;
             let t = Instant::now();
             let mut next = rows[1..accepted + 1].to_vec();
             next.push(bonus);
-            drafts = self.model.mtp_drafts(x.ptr(), &next, position, k)?;
+            if adaptive.is_paused() {
+                // Keep MTP caught up through the accepted rows + bonus before entering serial pause.
+                if next.len() <= self.model.mtp_room(position) {
+                    self.model.mtp_forward_fast(x.ptr(), &next, position, false, false)?;
+                }
+                drafts.clear();
+                draft_probs.clear();
+            } else if greedy {
+                drafts = self.model.mtp_drafts(x.ptr(), &next, position, k)?;
+            } else {
+                let (d_toks, d_probs) = self.model.mtp_drafts_stochastic(
+                    x.ptr(),
+                    &next,
+                    position,
+                    k,
+                    temperature,
+                    top_p,
+                    &mut rng,
+                )?;
+                drafts = d_toks;
+                draft_probs = d_probs;
+            }
             // The drafts were read back after any commit replay finished.
             self.check_decode()?;
             stats.draft_secs += t.elapsed().as_secs_f64();
         }
+        result.decode_steps = result.generated_tokens.len().saturating_sub(1);
         result.decode_secs = start.elapsed().as_secs_f64();
         Ok(())
     }
@@ -549,10 +1002,7 @@ impl Qwen4ExpEngine {
                 self.model.dev.s.synchronize()?;
                 let start = std::time::Instant::now();
                 let x = self.verify_rows(&tokens[at..at + rows])?;
-                for row in 0..rows {
-                    let scores = self.model.row_scores(x.ptr(), row)?;
-                    self.model.greedy(&scores)?;
-                }
+                self.model.verify_greedy_picks(x.ptr(), rows)?;
                 self.model.dev.s.synchronize()?;
                 self.check_decode()?;
                 if i > 0 {
@@ -604,5 +1054,63 @@ impl Qwen4ExpEngine {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_mtp_pauses_on_low_acceptance_and_reprobes() {
+        let mut ctrl = AdaptiveMtp::new(true);
+        assert!(!ctrl.is_paused());
+        for _ in 0..4 {
+            ctrl.observe_round(0, false);
+            assert!(!ctrl.is_paused(), "must wait MIN_ROUNDS before pausing");
+        }
+        ctrl.observe_round(0, false);
+        assert!(ctrl.is_paused(), "pauses once EMA drops below threshold");
+        for _ in 0..AdaptiveMtp::PAUSE_TOKENS {
+            assert!(ctrl.is_paused());
+            ctrl.tick_serial_step();
+        }
+        assert!(!ctrl.is_paused(), "resumes for re-probe after PAUSE_TOKENS");
+        ctrl.observe_round(2, false);
+        assert!(!ctrl.is_paused(), "high-acceptance re-probe keeps MTP active");
+    }
+
+    #[test]
+    fn speculative_rejection_preserves_target_distribution() {
+        // Target p = [0.6, 0.3, 0.1], draft q = [0.2, 0.5, 0.3]: empirical output of 1-draft
+        // rejection sampling must match target p closely over 40,000 trials.
+        let target_logits = vec![
+            0.6f32.ln(), 0.3f32.ln(), 0.1f32.ln(),
+            0.25f32.ln(), 0.5f32.ln(), 0.25f32.ln(),
+        ];
+        let q0 = vec![0.2f32, 0.5, 0.3];
+        let mut counts = [0usize; 3];
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let trials = 40_000usize;
+        for _ in 0..trials {
+            let d = sample_from_probs(&q0, &mut rng);
+            let (acc, bonus) = speculative_reject_sample(
+                &[d],
+                &[q0.clone()],
+                &target_logits,
+                3,
+                1.0,
+                1.0,
+                &mut rng,
+            );
+            let tok0 = if acc >= 1 { d } else { bonus };
+            counts[tok0 as usize] += 1;
+        }
+        let f0 = counts[0] as f64 / trials as f64;
+        let f1 = counts[1] as f64 / trials as f64;
+        let f2 = counts[2] as f64 / trials as f64;
+        assert!((f0 - 0.6).abs() < 0.015, "p[0]={f0:.4}");
+        assert!((f1 - 0.3).abs() < 0.015, "p[1]={f1:.4}");
+        assert!((f2 - 0.1).abs() < 0.015, "p[2]={f2:.4}");
     }
 }
