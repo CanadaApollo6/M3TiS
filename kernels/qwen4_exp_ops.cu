@@ -1027,12 +1027,27 @@ extern "C" __global__ void q4_hc8_dequant(const signed char* q, const half* scal
 // the FFMA q4_apply stores, and q4_hc8_norm_up_mix_apply writes the updated streams back.
 // Apply == 2 also folds in the shared expert's residual add before that: sub[d] becomes
 // fmaf(sigmoid(pre_gate[0]), pre_shared[d], pre_sub[d]), the FFMA shared_residual_add stores.
-template<int Apply>
+template<int Apply, bool Rows = false>
 __device__ __forceinline__ void hc8_norm_down(
     const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
     const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
     const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
     const float* __restrict__ pre_shared = nullptr, const float* __restrict__ pre_gate = nullptr) {
+    // Rows: row blockIdx.y of a verify forward runs the one-row arithmetic on its own buffers.
+    if (const int row = Rows ? blockIdx.y : 0) {
+        x += row * 10240;
+        partial += row * 1280;
+        inv_out += row * 4;
+        if (isum) isum += row * 32;
+        if (Apply) {
+            pre_post += row * 4;
+            pre_sub += row * 2560;
+        }
+        if (Apply == 2) {
+            pre_shared += row * 2560;
+            pre_gate += row;
+        }
+    }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     // Normalized stream h. Lane l of step it reads 16-float chunk c = 32 it + l as four
     // float4 slots, swizzled by (c >> 1) & 3 so each 8-lane phase hits distinct banks.
@@ -1154,6 +1169,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply_sr(
     hc8_norm_down<2>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub, pre_shared, pre_gate);
 }
 
+// Multi-row entry points (grid y = rows) for verify forwards; decode keeps the kernels above.
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_rows(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out) {
+    hc8_norm_down<0, true>(x, nw, q, scales, inject, partial, isum, inv_out, nullptr, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply_rows(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
+    const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
+    hc8_norm_down<1, true>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply_sr_rows(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
+    const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
+    const float* __restrict__ pre_shared, const float* __restrict__ pre_gate) {
+    hc8_norm_down<2, true>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub, pre_shared, pre_gate);
+}
+
 // Singleton INT8 up projection and four-stream mix. A block owns 32 features; warp h
 // computes head h for the lane's feature, then one warp mixes the four heads, rebuilding
 // the normalized streams from x, the norm weight and the inverse RMS. The partial sums,
@@ -1161,7 +1198,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply_sr(
 // gates post[o] = 2 sigmoid(v / 4), v the eight chains of q4_hc8_norm_down added in order.
 // Apply (see q4_hc8_norm_down) rebuilds the block's own 4 x 32 updated stream values and
 // stores them; no other block reads them.
-template<int Apply>
+template<int Apply, bool Rows = false>
 __device__ __forceinline__ void hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
                                                 const half* __restrict__ scales, float* x,
                                                 const float* __restrict__ nw, const float* __restrict__ inv,
@@ -1169,6 +1206,25 @@ __device__ __forceinline__ void hc8_norm_up_mix(const float* __restrict__ partia
                                                 const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
                                                 const float* __restrict__ pre_shared = nullptr,
                                                 const float* __restrict__ pre_gate = nullptr) {
+    // Rows: row blockIdx.y of a verify forward, as in hc8_norm_down.
+    if (const int row = Rows ? blockIdx.y : 0) {
+        partial += row * 1280;
+        x += row * 10240;
+        inv += row * 4;
+        mixed += row * 2560;
+        if (isum) {
+            isum += row * 32;
+            post += row * 4;
+        }
+        if (Apply) {
+            pre_post += row * 4;
+            pre_sub += row * 2560;
+        }
+        if (Apply == 2) {
+            pre_shared += row * 2560;
+            pre_gate += row;
+        }
+    }
     __shared__ float low[320];
     __shared__ float gates[4][32];
     const int head = threadIdx.x / 32, lane = threadIdx.x % 32, tile = blockIdx.x;
@@ -1268,6 +1324,30 @@ extern "C" __global__ void q4_hc8_norm_up_mix_apply_sr(const float* __restrict__
                                                        const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
                                                        const float* __restrict__ pre_shared, const float* __restrict__ pre_gate) {
     hc8_norm_up_mix<2>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub, pre_shared, pre_gate);
+}
+
+extern "C" __global__ void q4_hc8_norm_up_mix_rows(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                                   const half* __restrict__ scales, float* x,
+                                                   const float* __restrict__ nw, const float* __restrict__ inv,
+                                                   float* mixed, const float* __restrict__ isum, float* post) {
+    hc8_norm_up_mix<0, true>(partial, q, scales, x, nw, inv, mixed, isum, post, nullptr, nullptr);
+}
+
+extern "C" __global__ void q4_hc8_norm_up_mix_apply_rows(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                                         const half* __restrict__ scales, float* x,
+                                                         const float* __restrict__ nw, const float* __restrict__ inv,
+                                                         float* mixed, const float* __restrict__ isum, float* post,
+                                                         const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
+    hc8_norm_up_mix<1, true>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub);
+}
+
+extern "C" __global__ void q4_hc8_norm_up_mix_apply_sr_rows(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                                            const half* __restrict__ scales, float* x,
+                                                            const float* __restrict__ nw, const float* __restrict__ inv,
+                                                            float* mixed, const float* __restrict__ isum, float* post,
+                                                            const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
+                                                            const float* __restrict__ pre_shared, const float* __restrict__ pre_gate) {
+    hc8_norm_up_mix<2, true>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub, pre_shared, pre_gate);
 }
 
 // Single-row GatedDeltaNet step with the causal conv folded in: m3tis_qwen35_conv1d_silu

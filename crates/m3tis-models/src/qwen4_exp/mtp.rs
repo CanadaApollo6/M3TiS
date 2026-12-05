@@ -95,6 +95,14 @@ impl MtpHead {
         Ok(())
     }
 
+    /// Positions the MTP block's KV cache and index planes hold (the trunk's `max_ctx`).
+    fn capacity(&self) -> usize {
+        match &self.state {
+            Some(MixerState::Attn { kv, .. }) => kv.hot_cap,
+            _ => 0,
+        }
+    }
+
     fn view(&self) -> Exl3ExpertsView {
         Exl3ExpertsView {
             gt_ptrs: self.tables[0].ptr(),
@@ -124,12 +132,21 @@ impl Qwen4ExpModel {
     /// (`[r, HD]` f32, from the trunk or a previous MTP row) and `tokens` the r tokens that
     /// follow them. Returns the MTP output stacks (the next chained draft's input) and, with
     /// `draft`, the last row's greedy draft.
+    /// Cache positions the MTP block can still write at and after `pos`.
+    pub(super) fn mtp_room(&self, pos: usize) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.capacity().saturating_sub(pos + position_shift()))
+    }
+
     pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize, draft: bool)
         -> Result<(DeviceBuf, Option<i32>)> {
         let r = tokens.len();
         let emb = self.embedding(tokens)?;
         let d = &self.dev;
         let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
+        // M3TIS_QWEN4_MTP_POS shifts every row's cache position.
+        if pos + position_shift() + r > mtp.capacity() {
+            return Err("MTP rows exceed the MTP cache".into());
+        }
         let normed = d.temp(r * HD * 4)?;
         d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), D, r * 4)?;
         let h = d.exl(normed.ptr(), InputDType::F32, &mtp.fc_hidden, 4 * r, InputDType::F32)?;
@@ -191,7 +208,7 @@ impl Qwen4ExpEngine {
     pub fn mtp_acceptance(&mut self, tokens: &[i32], start: usize, end: usize, depth: usize)
         -> Result<MtpAcceptance> {
         let n = end + depth;
-        if start == 0 || start >= end || n > tokens.len() || depth == 0 || n > self.max_ctx() {
+        if start == 0 || start >= end || n > tokens.len() || depth == 0 || n + position_shift() > self.max_ctx() {
             return Err("invalid MTP acceptance range".into());
         }
         self.reset()?;

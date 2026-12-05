@@ -558,7 +558,13 @@ struct Device {
     /// FP16 expansions of the two most recent INT8 sites used with more than one row,
     /// keyed by site address, so a prefill layer expands each site once for all tiles.
     hc_expanded: RefCell<Vec<(usize, Temporary, Temporary)>>,
+    /// Set during speculative verify forwards: INT8 hyper-connection sites with up to
+    /// `EXACT_ROWS` rows run the one-row kernels per row, so each row matches decode bit for bit.
+    exact_rows: std::cell::Cell<bool>,
 }
+
+/// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
+const EXACT_ROWS: usize = 8;
 pub struct Qwen4ExpModel {
     compact: CompactMoe,
     cfg: Qwen4ExpConfig,
@@ -657,6 +663,7 @@ impl Qwen4ExpModel {
             remap: RouterRemapKernels::load(ctx)?,
             scratch: Scratch::default(),
             hc_expanded: RefCell::new(Vec::new()),
+            exact_rows: std::cell::Cell::new(false),
             ctx: ctx.clone(),
             s,
         };
@@ -943,20 +950,21 @@ impl Device {
     /// `shared` = (shared, gate) of a one-row `shared_residual_add` not yet run on `sub`.
     fn mix_after(&self, x: &DeviceBuf, h: &HcSite, r: usize, pending: Option<(CuDevicePtr, CuDevicePtr)>,
                  shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<(Temporary, Option<Temporary>)> {
-        debug_assert!(shared.is_none() || (pending.is_some() && r == 1));
+        debug_assert!(shared.is_none() || pending.is_some());
         let inject = h.inject.as_ref().map_or(0, |w| w.ptr());
-        if let (1, HcWeights::Int8 { down, down_scales, up, up_scales }) = (r, &h.weights) {
+        let per_row = r == 1 || (r <= EXACT_ROWS && self.exact_rows.get());
+        if let (true, HcWeights::Int8 { down, down_scales, up, up_scales }) = (per_row, &h.weights) {
             // The norm runs inside both kernels; the result matches the separate q4_norm bit for bit.
-            let partial = self.temp(4 * 320 * 4)?;
-            let post = h.inject.as_ref().map(|_| self.temp(4 * 4)).transpose()?;
-            let isum = h.inject.as_ref().map(|_| self.temp(4 * 8 * 4)).transpose()?;
+            let partial = self.temp(r * 4 * 320 * 4)?;
+            let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
+            let isum = h.inject.as_ref().map(|_| self.temp(r * 4 * 8 * 4)).transpose()?;
             let isum = isum.as_ref().map_or(0, |sums| sums.ptr());
-            let inv = self.temp(4 * 4)?;
+            let inv = self.temp(r * 4 * 4)?;
             self.op.hc8_norm_down(&self.s, x.ptr(), h.norm.ptr(), down.ptr(), down_scales.ptr(), inject,
-                partial.ptr(), isum, inv.ptr(), pending, shared)?;
-            let mixed = self.temp(D * 4)?;
+                partial.ptr(), isum, inv.ptr(), pending, shared, r)?;
+            let mixed = self.temp(r * D * 4)?;
             self.op.hc8_norm_up_mix(&self.s, partial.ptr(), up.ptr(), up_scales.ptr(), x.ptr(), h.norm.ptr(),
-                inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending, shared)?;
+                inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending, shared, r)?;
             return Ok((mixed, post));
         }
         let tc = r > 16 && matches!(h.weights, HcWeights::Int8 { .. }) && hc_tc();
@@ -964,7 +972,7 @@ impl Device {
         let half = fuse && hc_half();
         // A carried shared residual exists only for one row, which never takes the fused path.
         if let (Some((_, sub)), Some((sh, gate))) = (pending, shared) {
-            self.q.shared_residual_add(&self.s, sub, sh, gate, 1, D)?;
+            self.q.shared_residual_add(&self.s, sub, sh, gate, r, D)?;
         }
         if let (false, Some((post, sub))) = (fuse, pending) {
             self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;

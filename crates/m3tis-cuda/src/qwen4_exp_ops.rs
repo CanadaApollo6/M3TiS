@@ -86,6 +86,8 @@ pub struct Qwen4ExpOps {
     hc_norm_inject: [CudaFunction; 2],
     router_tc: CudaFunction,
     hc8_norm_up_mix_apply_sr: CudaFunction,
+    /// Multi-row (grid y = rows) entry points of the six kernels above, in the order down, down apply, down apply_sr, up_mix, up_mix apply, up_mix apply_sr.
+    hc8_rows: [CudaFunction; 6],
 }
 
 impl Qwen4ExpOps {
@@ -152,6 +154,14 @@ impl Qwen4ExpOps {
             hc_norm_inject: [m.function("q4_hc_norm_inject")?, m.function("q4_hc_norm_inject_h")?],
             router_tc: m.function("q4_router_tc")?,
             hc8_norm_up_mix_apply_sr: m.function("q4_hc8_norm_up_mix_apply_sr")?,
+            hc8_rows: [
+                m.function("q4_hc8_norm_down_rows")?,
+                m.function("q4_hc8_norm_down_apply_rows")?,
+                m.function("q4_hc8_norm_down_apply_sr_rows")?,
+                m.function("q4_hc8_norm_up_mix_rows")?,
+                m.function("q4_hc8_norm_up_mix_apply_rows")?,
+                m.function("q4_hc8_norm_up_mix_apply_sr_rows")?,
+            ],
             _module: m,
         })
     }
@@ -674,12 +684,14 @@ impl Qwen4ExpOps {
     /// kernel reads the updated streams and `hc8_norm_up_mix` with the same `pending` stores them.
     /// `shared` = (shared, gate logit) of a `shared_residual_add` not yet run on `sub`
     /// (only with `pending`); both kernels then fold it into their `sub` reads.
+    /// `rows` > 1 runs the one-row arithmetic once per row on row-strided buffers (streams,
+    /// partial sums, `inv`, `isum`, `pending` and `shared`), reading the weights once.
     #[allow(clippy::too_many_arguments)]
     pub fn hc8_norm_down(&self, stream: &Stream, mut x: CuDevicePtr, mut nw: CuDevicePtr, mut q: CuDevicePtr,
                          mut scales: CuDevicePtr, mut inject: CuDevicePtr, mut partial: CuDevicePtr,
                          mut isum: CuDevicePtr, mut inv: CuDevicePtr,
                          pending: Option<(CuDevicePtr, CuDevicePtr)>,
-                         shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+                         shared: Option<(CuDevicePtr, CuDevicePtr)>, rows: usize) -> Result<()> {
         let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
         let (mut pre_shared, mut pre_gate) = shared.unwrap_or((0, 0));
         let mut args = [(&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
@@ -687,23 +699,23 @@ impl Qwen4ExpOps {
                         (&raw mut inv).cast(), (&raw mut pre_post).cast(), (&raw mut pre_sub).cast(),
                         (&raw mut pre_shared).cast(), (&raw mut pre_gate).cast()];
         let (f, args) = match (pending, shared) {
-            (Some(_), Some(_)) => (&self.hc8_norm_down_apply_sr, &mut args[..]),
-            (Some(_), None) => (&self.hc8_norm_down_apply, &mut args[..10]),
-            (None, _) => (&self.hc8_norm_down, &mut args[..8]),
+            (Some(_), Some(_)) => (if rows > 1 { &self.hc8_rows[2] } else { &self.hc8_norm_down_apply_sr }, &mut args[..]),
+            (Some(_), None) => (if rows > 1 { &self.hc8_rows[1] } else { &self.hc8_norm_down_apply }, &mut args[..10]),
+            (None, _) => (if rows > 1 { &self.hc8_rows[0] } else { &self.hc8_norm_down }, &mut args[..8]),
         };
-        unsafe { f.launch((80, 1, 1), (256, 1, 1), 0, stream, args) }
+        unsafe { f.launch((80, rows as u32, 1), (256, 1, 1), 0, stream, args) }
     }
 
     /// Singleton INT8 up projection and four-stream mix from `hc8_norm_down` partial sums;
     /// rebuilds the normalized streams from `x`, `nw` and `inv`. A non-zero `isum` also turns
     /// the inject chain sums into the four gates at `post`. With `pending` it stores the
-    /// updated streams to `x`.
+    /// updated streams to `x`. `rows` as for `hc8_norm_down`; `mixed` and `post` are row-strided.
     #[allow(clippy::too_many_arguments)]
     pub fn hc8_norm_up_mix(&self, stream: &Stream, mut partial: CuDevicePtr, mut q: CuDevicePtr,
                            mut scales: CuDevicePtr, mut x: CuDevicePtr, mut nw: CuDevicePtr,
                            mut inv: CuDevicePtr, mut mixed: CuDevicePtr, mut isum: CuDevicePtr,
                            mut post: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>,
-                           shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+                           shared: Option<(CuDevicePtr, CuDevicePtr)>, rows: usize) -> Result<()> {
         let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
         let (mut pre_shared, mut pre_gate) = shared.unwrap_or((0, 0));
         let mut args = [(&raw mut partial).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
@@ -711,11 +723,11 @@ impl Qwen4ExpOps {
                         (&raw mut isum).cast(), (&raw mut post).cast(), (&raw mut pre_post).cast(),
                         (&raw mut pre_sub).cast(), (&raw mut pre_shared).cast(), (&raw mut pre_gate).cast()];
         let (f, args) = match (pending, shared) {
-            (Some(_), Some(_)) => (&self.hc8_norm_up_mix_apply_sr, &mut args[..]),
-            (Some(_), None) => (&self.hc8_norm_up_mix_apply, &mut args[..11]),
-            (None, _) => (&self.hc8_norm_up_mix, &mut args[..9]),
+            (Some(_), Some(_)) => (if rows > 1 { &self.hc8_rows[5] } else { &self.hc8_norm_up_mix_apply_sr }, &mut args[..]),
+            (Some(_), None) => (if rows > 1 { &self.hc8_rows[4] } else { &self.hc8_norm_up_mix_apply }, &mut args[..11]),
+            (None, _) => (if rows > 1 { &self.hc8_rows[3] } else { &self.hc8_norm_up_mix }, &mut args[..9]),
         };
-        unsafe { f.launch((80, 1, 1), (128, 1, 1), 0, stream, args) }
+        unsafe { f.launch((80, rows as u32, 1), (128, 1, 1), 0, stream, args) }
     }
 
     /// Fill the 32-entry index rotary frequency table that `index_update_ctrl` takes as `freqs`.

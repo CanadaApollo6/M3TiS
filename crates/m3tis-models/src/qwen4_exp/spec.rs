@@ -80,7 +80,23 @@ impl Snapshot {
     }
 }
 
+/// `M3TIS_QWEN4_VERIFY_EXACT=0` runs verify forwards through the batched multi-row
+/// hyper-connection sites instead of per-row INT8 sites (for comparison).
+fn exact_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_EXACT").map_or(true, |v| v != "0"))
+}
+
 impl Qwen4ExpModel {
+    /// `forward` for verify rows: INT8 hyper-connection sites run the one-row kernels per row
+    /// (see `Device::exact_rows`), so every row matches a one-row decode forward bit for bit.
+    pub(super) fn verify(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
+        self.dev.exact_rows.set(exact_verify());
+        let x = self.forward(st, tokens);
+        self.dev.exact_rows.set(false);
+        x
+    }
+
     /// Logits of one row of a verify forward. The final site mixes it alone, through the same
     /// one-row kernels as decode, so this step matches decode bit for bit.
     pub(super) fn row_scores(&self, x: &DeviceBuf, row: usize) -> Result<Temporary> {
@@ -93,8 +109,11 @@ impl Qwen4ExpModel {
 
     /// Catch the MTP block up on `tokens.len()` rows starting at `pos` (`stacks` are the
     /// trunk stacks of those rows; `tokens` the tokens after them), then chain `k - 1` more
-    /// drafts from its own output. Returns the k drafts.
+    /// drafts from its own output. Returns the k drafts, or fewer at the end of the MTP cache.
     fn mtp_drafts(&mut self, stacks: CuDevicePtr, tokens: &[i32], pos: usize, k: usize) -> Result<Vec<i32>> {
+        if tokens.len() > self.mtp_room(pos) {
+            return Ok(Vec::new());
+        }
         let mut drafts = Vec::with_capacity(k);
         let mut done = 0;
         let mut last = None;
@@ -110,7 +129,7 @@ impl Qwen4ExpModel {
         }
         let (mut x, mut r) = last.ok_or("empty MTP catch-up")?;
         let mut at = pos + tokens.len();
-        while drafts.len() < k {
+        while drafts.len() < k && self.mtp_room(at) > 0 {
             let previous = *drafts.last().unwrap();
             let (next, draft) = self.mtp_forward(x.at((r - 1) * HD * 4), &[previous], at, true)?;
             drafts.push(draft.expect("MTP draft"));
@@ -204,7 +223,7 @@ impl Qwen4ExpEngine {
             if drafted > 0 {
                 snapshot.save(&self.model.dev, &self.state)?;
             }
-            let x = self.model.forward(&mut self.state, &rows)?;
+            let x = self.model.verify(&mut self.state, &rows)?;
             let mut accepted = 0;
             let bonus = loop {
                 let pick = self.model.greedy(&*self.model.row_scores(&x, accepted)?)?;
@@ -222,7 +241,7 @@ impl Qwen4ExpEngine {
             if accepted < drafted {
                 let t = Instant::now();
                 snapshot.restore(&self.model.dev, &mut self.state)?;
-                self.model.forward(&mut self.state, &rows[..accepted + 1])?;
+                self.model.verify(&mut self.state, &rows[..accepted + 1])?;
                 stats.commit_secs += t.elapsed().as_secs_f64();
             }
             // Emit the accepted drafts; the bonus becomes the next pending token.
@@ -259,6 +278,9 @@ impl Qwen4ExpEngine {
     }
 }
 
+/// (layer, point, values) of every traced buffer of one forward.
+type Trace = Vec<(usize, &'static str, Vec<f32>)>;
+
 /// Where row `row` of one multi-row forward first departs from the matching one-row forward
 /// from the same state: the largest absolute difference at one trace point of one layer.
 #[derive(Debug, Clone)]
@@ -274,31 +296,53 @@ pub struct LayerDrift {
 impl Qwen4ExpModel {
     /// `forward` with every intermediate read back: (layer, point, `[r, width]` values).
     /// Routes come back as floats under the point "routes".
-    fn forward_trace(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<Vec<(usize, &'static str, Vec<f32>)>> {
+    /// With `reference` (one one-row trace per row), every traced buffer is overwritten with
+    /// the reference rows after it is read, so each point measures only its own stage.
+    fn forward_trace(&mut self, st: &mut Qwen4ExpState, tokens: &[i32], reference: Option<&[Trace]>) -> Result<Trace> {
         let r = tokens.len();
         let mut pending = Some(self.store.start(tokens, st.history)?);
         let x = self.expand(&self.embedding(tokens)?, r)?;
-        let mut out = Vec::new();
+        let mut out: Trace = Vec::new();
+        let point = |out: &mut Trace, layer: usize, name: &'static str, buf: CuDevicePtr, len: usize| -> Result<()> {
+            let d = &self.dev;
+            let mut host = vec![0f32; len];
+            d.s.synchronize()?;
+            unsafe { d.s.dtoh_async(host.as_mut_ptr().cast(), buf, len * 4)? };
+            d.s.synchronize()?;
+            let k = out.len();
+            out.push((layer, name, host));
+            if let Some(reference) = reference {
+                let rows: Vec<f32> = reference.iter().flat_map(|t| t[k].2.iter().copied()).collect();
+                debug_assert_eq!(rows.len(), len);
+                unsafe { d.s.htod_async(buf, rows.as_ptr().cast(), len * 4)? };
+                d.s.synchronize()?;
+            }
+            Ok(())
+        };
         for i in 0..self.layers.len() {
             if i == 1 {
                 let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
                 self.apply_ple_rows(&x, &packed, st)?;
-                out.push((i, "ple", self.dev.read::<f32>(&x)?));
+                point(&mut out, i, "ple", x.ptr(), r * HD)?;
             }
             let d = &self.dev;
             let l = &self.layers[i];
             let (mixed, post) = d.mix_after(&x, &l.attn_site, r, None, None)?;
-            out.push((i, "attn_in", d.read::<f32>(&mixed)?));
-            let mixer = d.mixer(&mixed, &l.mixer, &mut st.mixers[i], r, st.position)?;
-            out.push((i, "mixer", d.read::<f32>(&mixer)?));
             let post = post.expect("attention site post");
+            point(&mut out, i, "attn_in", mixed.ptr(), r * D)?;
+            point(&mut out, i, "attn_post", post.ptr(), r * 4)?;
+            let mixer = d.mixer(&mixed, &l.mixer, &mut st.mixers[i], r, st.position)?;
+            point(&mut out, i, "mixer", mixer.ptr(), r * D)?;
             let (y, next) = d.mix_after(&x, &l.mlp_site, r, Some((post.ptr(), mixer.ptr())), None)?;
-            out.push((i, "mlp_in", d.read::<f32>(&y)?));
+            let next = next.expect("MLP site post");
+            point(&mut out, i, "x_mid", x.ptr(), r * HD)?;
+            point(&mut out, i, "mlp_in", y.ptr(), r * D)?;
+            point(&mut out, i, "mlp_post", next.ptr(), r * 4)?;
             let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
             out.push((i, "routes", routes.iter().map(|&id| id as f32).collect()));
-            out.push((i, "moe", d.read::<f32>(&o)?));
-            d.op.apply(&d.s, x.ptr(), next.expect("MLP site post").ptr(), o.ptr(), D, r * HD)?;
-            out.push((i, "x", d.read::<f32>(&x)?));
+            point(&mut out, i, "moe", o.ptr(), r * D)?;
+            d.op.apply(&d.s, x.ptr(), next.ptr(), o.ptr(), D, r * HD)?;
+            point(&mut out, i, "x", x.ptr(), r * HD)?;
         }
         st.position += r;
         Ok(out)
@@ -323,7 +367,7 @@ impl Qwen4ExpEngine {
             if let Some(s) = snapshot.as_mut() {
                 s.save(&self.model.dev, &self.state)?;
             }
-            let x = self.model.forward(&mut self.state, chunk)?;
+            let x = self.model.verify(&mut self.state, chunk)?;
             for row in 0..chunk.len() {
                 let scores = self.model.row_scores(&x, row)?;
                 on_logits(split + c * rows + row, &self.model.dev.read::<f32>(&scores)?, true)?;
@@ -338,21 +382,61 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
+    /// Prefill `tokens[..at]`, then time `n` verify forwards of each width in `widths` from that
+    /// same state: the trunk forward, every row's final mix and logits, and a device argmax.
+    /// Each width runs after a 200 ms idle gap so a trace can split the phases.
+    /// Returns the mean wall milliseconds per forward for each width.
+    pub fn verify_timing(&mut self, tokens: &[i32], at: usize, n: usize, widths: &[usize]) -> Result<Vec<f64>> {
+        let widest = widths.iter().copied().max().unwrap_or(1);
+        if at == 0 || at + widest > tokens.len() || at + widest > self.max_ctx() {
+            return Err("invalid verify timing range".into());
+        }
+        self.prefill_only(&tokens[..at])?;
+        let mut snapshot = Snapshot::new(&self.model.dev, &self.state)?;
+        snapshot.save(&self.model.dev, &self.state)?;
+        let mut out = Vec::with_capacity(widths.len());
+        for &rows in widths {
+            self.model.dev.s.synchronize()?;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut total = 0.;
+            for _ in 0..n {
+                snapshot.restore(&self.model.dev, &mut self.state)?;
+                self.model.dev.s.synchronize()?;
+                let start = std::time::Instant::now();
+                let x = self.model.verify(&mut self.state, &tokens[at..at + rows])?;
+                for row in 0..rows {
+                    let scores = self.model.row_scores(&x, row)?;
+                    self.model.greedy(&scores)?;
+                }
+                self.model.dev.s.synchronize()?;
+                total += start.elapsed().as_secs_f64() * 1e3;
+            }
+            out.push(total / n as f64);
+        }
+        snapshot.restore(&self.model.dev, &mut self.state)?;
+        Ok(out)
+    }
+
     /// Prefill `tokens[..at]`, run `tokens[at..at + rows]` once as one `rows`-row forward and
     /// once as `rows` one-row forwards from the same state, and compare every trace point.
-    pub fn verify_layer_drift(&mut self, tokens: &[i32], at: usize, rows: usize) -> Result<Vec<LayerDrift>> {
+    /// `forced` feeds each stage of the wide forward the one-row results of the stage before,
+    /// so a point differs only when its own multi-row kernels differ per row.
+    pub fn verify_layer_drift(&mut self, tokens: &[i32], at: usize, rows: usize, forced: bool) -> Result<Vec<LayerDrift>> {
         if at == 0 || rows == 0 || at + rows > tokens.len() || at + rows > self.max_ctx() {
             return Err("invalid verify drift range".into());
         }
         self.prefill_only(&tokens[..at])?;
         let mut snapshot = Snapshot::new(&self.model.dev, &self.state)?;
         snapshot.save(&self.model.dev, &self.state)?;
-        let wide = self.model.forward_trace(&mut self.state, &tokens[at..at + rows])?;
-        snapshot.restore(&self.model.dev, &mut self.state)?;
         let mut single = Vec::with_capacity(rows);
         for j in 0..rows {
-            single.push(self.model.forward_trace(&mut self.state, &tokens[at + j..at + j + 1])?);
+            single.push(self.model.forward_trace(&mut self.state, &tokens[at + j..at + j + 1], None)?);
         }
+        snapshot.restore(&self.model.dev, &mut self.state)?;
+        self.model.dev.exact_rows.set(exact_verify());
+        let wide = self.model.forward_trace(&mut self.state, &tokens[at..at + rows], forced.then_some(&single[..]));
+        self.model.dev.exact_rows.set(false);
+        let wide = wide?;
         let mut out = Vec::new();
         for (k, (layer, point, a)) in wide.iter().enumerate() {
             let width = a.len() / rows;

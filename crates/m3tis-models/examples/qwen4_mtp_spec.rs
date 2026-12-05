@@ -5,9 +5,11 @@
 //! share of positions that agree, drafts accepted per round and tokens per verify.
 //! Cases: `short` (the 28-token chat, 128 tokens) and `g0`..`g4` (agent transcripts cut at
 //! 3,072, 4,096 and 5,120 tokens, QWEN4_MTP_AGENT tokens each, default 256).
-//! `qwen4_mtp_spec drift CASE AT ROWS` instead compares one ROWS-row trunk forward with ROWS
+//! `qwen4_mtp_spec drift CASE AT ROWS [forced]` instead compares one ROWS-row trunk forward with ROWS
 //! one-row forwards from the same state after prefilling AT tokens of CASE (`short`, `p0`..),
-//! and prints every layer's trace points that differ, row by row.
+//! and prints every layer's trace points that differ, row by row. `forced` feeds each stage the
+//! one-row results of the previous one, so only stages that differ per row show up.
+//! `qwen4_mtp_spec time CASE AT N WIDTH...` times N eager verify forwards of each width.
 //! Environment: QWEN4_KL_VRAM_GIB / QWEN4_KL_RAM_GIB as for qwen4_kl.
 use m3tis_cuda::CudaContext;
 use m3tis_models::engine::{GenerateRequest, InferenceEngine, LoadOptions};
@@ -60,11 +62,23 @@ fn main() -> Result<()> {
     let ctx = CudaContext::new(0)?;
     let mut engine = Qwen4ExpEngine::load(&ctx, &weights, &weights.join("experts.m3tis"), &opts)?;
     let root = PathBuf::from(std::env::var("HOME")?).join(".cache/m3tis/reference/qwen4_exp");
+    if cases[0] == "time" {
+        let fixture = if cases[1] == "short" { "smoke2/p0".to_string() } else { format!("agent/p{}", &cases[1][1..]) };
+        let tokens = npy_i32(&root.join(fixture).join("tokens.npy"))?;
+        let (at, n): (usize, usize) = (cases[2].parse()?, cases[3].parse()?);
+        let widths: Vec<usize> = cases[4..].iter().map(|w| w.parse()).collect::<std::result::Result<_, _>>()?;
+        let ms = engine.verify_timing(&tokens, at, n, &widths)?;
+        for (rows, ms) in widths.iter().zip(ms) {
+            println!("rows {rows}: {ms:.3} ms per eager verify forward");
+        }
+        return Ok(());
+    }
     if cases[0] == "drift" {
         let fixture = if cases[1] == "short" { "smoke2/p0".to_string() } else { format!("agent/p{}", &cases[1][1..]) };
         let tokens = npy_i32(&root.join(fixture).join("tokens.npy"))?;
         let (at, rows): (usize, usize) = (cases[2].parse()?, cases[3].parse()?);
-        let drift = engine.verify_layer_drift(&tokens, at, rows)?;
+        let forced = cases.get(4).is_some_and(|f| f == "forced");
+        let drift = engine.verify_layer_drift(&tokens, at, rows, forced)?;
         for row in 0..rows {
             let first = drift.iter().find(|d| d.row == row && d.differing > 0);
             println!("row {row}: first difference {:?}", first.map(|d| (d.layer, d.point, d.max_diff, d.max_abs, d.differing)));
