@@ -385,6 +385,26 @@ impl Located<'_> {
     }
 }
 
+/// Bytes of expert packs built next to a download (`m3tis pack`, or the automatic Flash-Next
+/// build), including an unfinished `.partial`: the manifest does not track them.
+fn local_packs(dir: &Path, m: &Manifest) -> u64 {
+    let tracked: HashSet<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            (name.ends_with(".m3tis") || name.ends_with(".m3tis.partial"))
+                && !tracked.contains(&*name)
+        })
+        .filter_map(|e| e.metadata().ok().filter(fs::Metadata::is_file))
+        .map(|m| m.len())
+        .sum()
+}
+
 fn status_at(repo: Repo<'_>, dir: &Path) -> Status {
     for (name, finished) in [(PENDING, false), (COMPLETE, true)] {
         let path = dir.join(name);
@@ -394,7 +414,7 @@ fn status_at(repo: Repo<'_>, dir: &Path) -> Status {
                 if let Ok(manifest) = Manifest::read(&path, repo) {
                     let total = manifest.total();
                     if finished && check_launch_files(dir, &manifest).is_ok() {
-                        return Status::OnDisk(total);
+                        return Status::OnDisk(total + local_packs(dir, &manifest));
                     }
                     return Status::Partial {
                         present: progress(dir, &manifest).present,
@@ -897,6 +917,12 @@ mod tests {
         );
         fs::rename(dir.join(PENDING), dir.join(COMPLETE)).unwrap();
         assert_eq!(status_at(REPO, dir), Status::OnDisk(12));
+        // A pack built from the shards counts toward the model's size.
+        fs::write(dir.join("experts.m3tis.partial"), [0; 5]).unwrap();
+        assert_eq!(status_at(REPO, dir), Status::OnDisk(17));
+        fs::rename(dir.join("experts.m3tis.partial"), dir.join("experts.m3tis")).unwrap();
+        assert_eq!(status_at(REPO, dir), Status::OnDisk(17));
+        fs::remove_file(dir.join("experts.m3tis")).unwrap();
         fs::write(dir.join("nested/config.json"), "{").unwrap();
         assert_eq!(
             status_at(REPO, dir),

@@ -9,6 +9,7 @@
 //! - `serve <dir> [pack]`       : OpenAI-compatible HTTP/1.1 + SSE inference server.
 //! - `pack-v2 <in> <out>`       : Mixed-bitwidth (`3b` hot / `2b` cold) Zipf `.m3tis` v2 packer.
 
+mod exl3_pack;
 mod pack_v2;
 mod launcher;
 mod live_stats;
@@ -84,6 +85,7 @@ fn main() {
         "bench-pool" => cmd_bench_pool(&args[2..]),
         "bench-moe" => cmd_bench_moe(&args[2..]),
         "forward-check" => cmd_forward_check(&args[2..]),
+        "pack" => cmd_pack(&args[2..]),
         "pack-v2" => cmd_pack_v2(&args[2..]),
         _ => {
             print_usage();
@@ -119,6 +121,7 @@ fn print_usage() {
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
+    eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis] [--v2]   (build the EXL3 expert pack; serve and pull do it for Flash-Next)");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
@@ -1815,6 +1818,21 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// Milestone 3C `.m3tis` v2 Mixed-Bitwidth (`3b` hot / `2b` cold) Zipf Packer.
+fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: m3tis pack <checkpoint_dir> [out.m3tis] [--v2]";
+    let mut paths = args.iter().filter(|a| *a != "--v2");
+    if let Some(bad) = args.iter().find(|a| a.starts_with('-') && *a != "--v2") {
+        return Err(format!("unexpected pack argument: {bad}\n{usage}").into());
+    }
+    let dir = PathBuf::from(paths.next().ok_or(usage)?);
+    let out = paths.next().map_or_else(|| dir.join(exl3_pack::PACK_NAME), PathBuf::from);
+    if let Some(extra) = paths.next() {
+        return Err(format!("unexpected pack argument: {extra}\n{usage}").into());
+    }
+    exl3_pack::build(&dir, &out, has_flag(args, "--v2"))?;
+    Ok(())
+}
+
 fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let hot_pack = PathBuf::from(args.first().ok_or("missing <hot_3b.m3tis>")?);
     let out_path = PathBuf::from(args.get(1).ok_or("missing <out_v2.m3tis>")?);
@@ -1907,6 +1925,7 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         force,
         has_flag(args, "--plain"),
     )?;
+    exl3_pack::ensure_pack(&res.model_dir)?;
     println!("[m3tis pull] ready: {}", res.model_dir.display());
     if let Some(dr) = res.drafter_dir {
         println!("[m3tis pull] drafter: {}", dr.display());

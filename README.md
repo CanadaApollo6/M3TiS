@@ -101,7 +101,7 @@ M3TiS uses zero third-party Rust crates. The workspace contains six crates and f
 | `crates/m3tis-models` | Model-agnostic `InferenceEngine` boundary and `config.json` architecture detector, GLM-5.3-Flash engine (KDA, MLA, sparse DSA, INT8 KV, Split-Wave MoE, CUDA Graphs), Qwen3.5-MoE and dense Qwen3.8-27B engine (GatedDeltaNet, partial-RoPE gated GQA, 3D interleaved M-RoPE, EXL3 `mul1`, direct `cp.async` EXL3 dense linear or Q4/Q3 + Pi LoRA fusion, exclusive VRAM and RAM swap, lockstep `B=2..8` batching, CUDA Graphs), Inkling-2-Mini looped MoE engine (AttnRes, SConv, RelSink GQA, LUT-vectorized NVFP4 and MXFP8 MoE, lockstep `B=2..8` batching, 48-visit CUDA Graphs, DFlash2 and native DSpark fallback), on-demand `Qwen3_5VisionModel` and `Inkling2VisionModel`, DFlash v1 and DFlash2 drafters, shared `fs_private.rs` POSIX cache hardening, unified `M3TISPFX` v2 NVMe disk prefix cache (`prefix_disk.rs`), and unified `M3TISWGT` v1 NVMe pre-packed dense weight cache (`weight_cache.rs`). |
 | `crates/m3tis-cli` | CLI binary (`m3tis`), decoupled 12-worker OpenAI-compatible HTTP/1.1 and SSE server (pre-body admission, deadlines, OpenAI `image_url`, OpenAI `n=1..=8`, concurrent shared-prefix request coalescing, streaming tool calling, UTF-8-safe stop matching), model catalog with vision metadata and revision-pinned `pull` helper (`owner/repo@rev`, `--revision`), `pi` integration, benchmarks, and `pack-v2` Zipf mixed-bitwidth packer. |
 | `kernels/` | Fourteen CUDA `.cu` files (`exl3_moe.cu`, `exl3_dense.cu`, `linear_q4.cu`, `glm_ops.cu`, `qwen35_ops.cu`, `dflash2.cu`, `dflash_gen.cu`, `exl3_requant.cu`, `router_remap.cu`, `inkling2_ops.cu`, `nvfp4_moe.cu`, `inkling2_dspark.cu`, `tiered_kv.cu`, `vision_ops.cu`) and one AVX2 C++ file (`exl3_cpu.cpp`). |
-| `tools/` | `m3tis_pack.py` (universal EXL3 MCG and `mul1` safetensors packer emitting `M3TISPK1` or `M3TISPK2`) and `m3tis_bundle.py` (build a self-contained checkpoint bundle). |
+| `tools/` | `m3tis_pack.py` (universal EXL3 MCG and `mul1` safetensors packer emitting `M3TISPK1`, `M3TISPK2` or `M3TISPK3`; `m3tis pack` writes the same bytes) and `m3tis_bundle.py` (build a self-contained checkpoint bundle). |
 
 ### Key mechanisms
 
@@ -160,10 +160,10 @@ List built-in catalog models (`glm-5.3-flash`, `ornith-1.5-35b`, `ornith-1.5-122
 ./target/release/m3tis pull glm-5.3-flash
 ```
 
-2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack):
+2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically for `qwen3.8-flash-next` (39 GB, about a minute, after a free-disk check):
 
 ```bash
-python3 tools/m3tis_pack.py /path/to/model-dir /path/to/model-dir/experts.m3tis
+./target/release/m3tis pack /path/to/model-dir   # writes /path/to/model-dir/experts.m3tis
 ```
 
 3. Start the OpenAI-compatible HTTP and SSE server. Named catalog models configure their preset, context window, RAM pool, drafter, default Pi LoRA, and NVMe prefix cache automatically:
@@ -267,6 +267,7 @@ m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora
 m3tis run <model|owner/repo[@rev]|dir> [--host 127.0.0.1] [--port 8080] [--lora <dir|repo[@rev]> | --no-lora] [--kv-tier q4|int8|bf16] [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [options]
 m3tis serve <model|owner/repo[@rev]|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo[@rev]> | --no-lora] [--dense-q3] [--drafter-q3] [--dense-exl3 | --no-dense-exl3] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048] [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [options]
 m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]
+m3tis pack <checkpoint_dir> [out.m3tis] [--v2]
 m3tis info <pack.m3tis>
 m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]

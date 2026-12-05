@@ -772,20 +772,24 @@ pub fn resolve_model_target(
 
     let pack_path = match explicit_pack {
         Some(p) => p,
-        None => match discover_pack_in_dir(&ckpt_dir) {
-            Ok(p) => p,
-            Err(e) => {
-                // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3.8-27B EXL3) do not require a `.m3tis` pack.
-                if matches!(
-                    m3tis_models::engine::detect_model_arch(&ckpt_dir),
-                    Ok(m3tis_models::engine::ModelArch::Inkling2Loop
-                        | m3tis_models::engine::ModelArch::Qwen35Dense)
-                ) {
-                    PathBuf::new()
-                } else {
-                    return Err(e);
+        // Flash-Next checkpoints ship without a pack: build it once from the shards.
+        None => match crate::exl3_pack::ensure_pack(&ckpt_dir)? {
+            Some(built) => built,
+            None => match discover_pack_in_dir(&ckpt_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3.8-27B EXL3) do not require a `.m3tis` pack.
+                    if matches!(
+                        m3tis_models::engine::detect_model_arch(&ckpt_dir),
+                        Ok(m3tis_models::engine::ModelArch::Inkling2Loop
+                            | m3tis_models::engine::ModelArch::Qwen35Dense)
+                    ) {
+                        PathBuf::new()
+                    } else {
+                        return Err(e);
+                    }
                 }
-            }
+            },
         },
     };
 
@@ -816,8 +820,10 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
     match packs.len() {
         1 => Ok(packs.remove(0)),
         0 => Err(format!(
-            "missing <pack.m3tis> and no *.m3tis file found in {}",
-            ckpt_dir.display()
+            "missing <pack.m3tis> and no *.m3tis file found in {dir}. Build the expert pack with \
+             'm3tis pack {dir}' (writes {} next to the shards), or pass a pack path after the model",
+            crate::exl3_pack::PACK_NAME,
+            dir = ckpt_dir.display(),
         )
         .into()),
         _ => {
