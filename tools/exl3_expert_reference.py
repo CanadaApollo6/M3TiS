@@ -20,6 +20,11 @@ def main():
     for layer, k2 in [(0, 6), (4, 5)]:
         prefix = f"model.language_model.layers.{layer}.mlp.experts.0.gate_proj"
         assert prefix + ".mul1" in index
+        if prefix + ".trellis" not in index:
+            raise SystemExit(
+                f"{args.checkpoint} has no {prefix}.trellis: this tool needs a full EXL3 checkpoint, "
+                "not a slim M3TiS bundle (its routed trellises live only in experts.m3tis)"
+            )
 
         def read(suffix):
             key = f"{prefix}.{suffix}"
