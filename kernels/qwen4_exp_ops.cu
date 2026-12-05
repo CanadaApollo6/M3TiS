@@ -600,7 +600,7 @@ Q4_INDEX_COMPACT(q4_index_4096, 16)
 // bits instead of a full block sort. Scores are non-negative, so their bits order like
 // the floats. Four 8-bit passes find the 512th key T and how many IDs scoring exactly
 // T to keep; one scan then places every ID above T and the lowest such tied IDs.
-// Launch: 1 block of Threads threads (512 for capacity 1024 and 2048, 1024 for 4096),
+// Launch: 1 block of Threads threads (512 for capacity 1024 and 2048, 1024 for 4096 and 8192),
 // Items = capacity / Threads.
 template<int Threads, int Items>
 __device__ void select_radix_one(const float* scores, int* ids, int pos) {

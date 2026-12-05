@@ -300,7 +300,13 @@ impl CacheGraph {
                 grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
             }
             if gated && layer + 1 < model.layers.len() {
-                self.prefetch(&grants, runtime, &d.s, layer + 1)?;
+                if let Err(error) = self.prefetch(&grants, runtime, &d.s, layer + 1) {
+                    // As for a failed demand: finish partially submitted transfers before the
+                    // guard releases the graph.
+                    let _ = runtime.pool.copy_stream.synchronize();
+                    let _ = self.service.synchronize();
+                    return Err(error);
+                }
             }
         }
         runtime.pool.mark_compute_done(&d.s)?;
