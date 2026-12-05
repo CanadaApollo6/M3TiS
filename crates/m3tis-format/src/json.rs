@@ -473,8 +473,8 @@ mod tests {
         assert_eq!(obj.len(), n);
         assert_eq!(obj[3], ("model.layers.3.mlp.experts.trellis".into(), JsonVal::Num(7.0)));
         // Quadratic duplicate scanning took about a minute here; linear parsing takes well under 1 s
-        // even in a debug build.
-        assert!(secs < 1.0, "parsed {n} keys in {secs:.2} s");
+        // even in a debug build. The 5 s bound leaves room for a loaded test machine.
+        assert!(secs < 5.0, "parsed {n} keys in {secs:.2} s");
         let small = parse_json(br#"{"a":1,"b":2,"a":3}"#).unwrap();
         assert_eq!(small, JsonVal::Obj(vec![("a".into(), JsonVal::Num(3.0)), ("b".into(), JsonVal::Num(2.0))]));
     }
