@@ -75,6 +75,13 @@ fn attn_tc() -> bool {
     *ON.get_or_init(|| hc_int8() && std::env::var("M3TIS_QWEN4_ATTN_TC").as_deref() != Ok("0"))
 }
 
+/// Multi-row GDN runs `Qwen4ExpOps::gdn_prefill`, which matches `gdn_step` bit for bit;
+/// `M3TIS_QWEN4_GDN_PREFILL=0` keeps `gdn_step`. Single rows (decode) always use `gdn_step`.
+fn gdn_prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_GDN_PREFILL").as_deref() != Ok("0"))
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
@@ -890,20 +897,26 @@ impl Device {
                     true,
                 )?;
                 let o = self.temp(r * 6144 * 4)?;
-                self.q.gdn_step(
-                    &self.s,
-                    cv.ptr(),
-                    a.ptr(),
-                    b.ptr(),
-                    g.a_log.ptr(),
-                    g.dt.ptr(),
-                    recurrent.ptr(),
-                    recurrent.ptr(),
-                    o.ptr(),
-                    r,
-                    16,
-                    48,
-                )?;
+                if r > 1 && gdn_prefill() {
+                    let scratch = self.temp(r * (16 * 256 + 48 * 2) * 4)?;
+                    self.op.gdn_prefill(&self.s, cv.ptr(), a.ptr(), b.ptr(), g.a_log.ptr(), g.dt.ptr(),
+                        recurrent.ptr(), o.ptr(), scratch.ptr(), r, 16, 48)?;
+                } else {
+                    self.q.gdn_step(
+                        &self.s,
+                        cv.ptr(),
+                        a.ptr(),
+                        b.ptr(),
+                        g.a_log.ptr(),
+                        g.dt.ptr(),
+                        recurrent.ptr(),
+                        recurrent.ptr(),
+                        o.ptr(),
+                        r,
+                        16,
+                        48,
+                    )?;
+                }
                 let gated = self.temp(r * 6144 * 2)?;
                 self.q.rmsnorm_gated_mode(
                     &self.s,

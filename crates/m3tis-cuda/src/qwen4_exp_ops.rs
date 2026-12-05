@@ -53,6 +53,8 @@ pub struct Qwen4ExpOps {
     hc8_norm_down_apply: CudaFunction,
     hc8_norm_up_mix: CudaFunction,
     hc8_norm_up_mix_apply: CudaFunction,
+    gdn_prep: CudaFunction,
+    gdn_prefill: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -102,6 +104,8 @@ impl Qwen4ExpOps {
             hc8_norm_down_apply: m.function("q4_hc8_norm_down_apply")?,
             hc8_norm_up_mix: m.function("q4_hc8_norm_up_mix")?,
             hc8_norm_up_mix_apply: m.function("q4_hc8_norm_up_mix_apply")?,
+            gdn_prep: m.function("q4_gdn_prep")?,
+            gdn_prefill: m.function("q4_gdn_prefill")?,
             _module: m,
         })
     }
@@ -396,6 +400,34 @@ impl Qwen4ExpOps {
             (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut channels).cast()];
         unsafe { self.small_projection.launch((columns.div_ceil(4) as u32, rows as u32, 1),
                                               (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Prefill GatedDeltaNet over `rows` tokens, bit-identical to `Qwen35Ops::gdn_step` (same
+    /// grid, same arithmetic in the same order) but with the state-independent work done by a
+    /// parallel pass first. `scratch` holds `rows * (nh_k * 256 + nh_v * 2)` f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_prefill(
+        &self, stream: &Stream, mut qkv_conv: CuDevicePtr, mut a: CuDevicePtr, mut b: CuDevicePtr,
+        mut a_log: CuDevicePtr, mut dt_bias: CuDevicePtr, mut state: CuDevicePtr, mut out: CuDevicePtr,
+        scratch: CuDevicePtr, rows: usize, nh_k: usize, nh_v: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(nh_v % nh_k == 0 && nh_v / nh_k <= 128);
+        let (mut qk, mut gates) = (scratch, scratch + (rows * nh_k * 256 * 4) as CuDevicePtr);
+        let (mut count, mut nk, mut nv, mut stride) = (rows as i32, nh_k as i32, nh_v as i32, nh_v as i32);
+        let mut prep = [(&raw mut qkv_conv).cast(), (&raw mut a).cast(), (&raw mut b).cast(),
+            (&raw mut a_log).cast(), (&raw mut dt_bias).cast(), (&raw mut qk).cast(), (&raw mut gates).cast(),
+            (&raw mut nk).cast(), (&raw mut nv).cast(), (&raw mut stride).cast()];
+        let mut s_out = state;
+        let mut step = [(&raw mut qkv_conv).cast(), (&raw mut qk).cast(), (&raw mut gates).cast(),
+            (&raw mut state).cast(), (&raw mut s_out).cast(), (&raw mut out).cast(), (&raw mut count).cast(),
+            (&raw mut nk).cast(), (&raw mut nv).cast()];
+        unsafe {
+            self.gdn_prep.launch((rows as u32, nh_k as u32, 1), (128, 1, 1), 0, stream, &mut prep)?;
+            self.gdn_prefill.launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut step)
+        }
     }
 
     /// Both matrices use the same 256-feature lane permutation. The final mixer has no inject.

@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
 #include <math.h>
@@ -1380,5 +1381,183 @@ extern "C" __global__ void __launch_bounds__(128, 2) q4_sparse_prefill_tc(
             *reinterpret_cast<half2*>(out + base * 256 + d) =
                 q4attn::gate(o[nt][half_row * 2] * inv, o[nt][half_row * 2 + 1] * inv, gt, sparse);
         }
+    }
+}
+
+// Prefill-only GatedDeltaNet recurrence, bit-identical to m3tis_qwen35_gdn_step (qwen35_ops.cu,
+// left untouched for decode). The step kernel spends most of each token waiting: it loads q/k,
+// reduces their norms and evaluates the gates inside the sequential loop, and syncs five times.
+// q4_gdn_prep moves everything that does not depend on the state into a parallel pass, using
+// the same expressions in the same order; q4_gdn_prefill then streams those values in with
+// cp.async and reduces within warps, so it needs one barrier per four tokens.
+namespace q4gdn {
+constexpr float INV_SQRT_128 = 0.08838834764831845f;
+__device__ __forceinline__ float warp_sum(float v) {   // m3tis_q35::warp_sum
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+__device__ __forceinline__ float sigmoid_f32(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float softplus_f32(float x) { return (x > 20.0f) ? x : log1pf(expf(x)); }
+}
+
+// qk[t, hk] = [q * q_norm (128) | k * k_norm (128)] f32; gates[t, hv] = {decay, beta}.
+// Launch: grid(rows, nh_k), block(128).
+extern "C" __global__ void __launch_bounds__(128) q4_gdn_prep(
+    const __nv_bfloat16* __restrict__ qkv_conv, const float* __restrict__ a_f32,
+    const float* __restrict__ b_f32, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    float* __restrict__ qk, float* __restrict__ gates, int32_t nh_k, int32_t nh_v, int32_t ab_stride
+) {
+    const int t = blockIdx.x, hk = blockIdx.y, tid = threadIdx.x, ty = tid >> 5, tx = tid & 31;
+    const int key_dim = nh_k * 128;
+    const size_t row_off = (size_t)t * (2 * key_dim + nh_v * 128);
+    const float qv = __bfloat162float(qkv_conv[row_off + (size_t)hk * 128 + tid]);
+    const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+    const float q2 = q4gdn::warp_sum(qv * qv);
+    const float k2 = q4gdn::warp_sum(kv * kv);
+    __shared__ float red[4][2];
+    if (tx == 0) {
+        red[ty][0] = q2;
+        red[ty][1] = k2;
+    }
+    const int groups = nh_v / nh_k;
+    if (tid < groups) {
+        const int hv = hk * groups + tid;
+        const float neg_exp_a = -expf(a_log[hv]);
+        const float dt_b = dt_bias[hv];
+        const float a_val = a_f32[(size_t)t * ab_stride + hv];
+        const float b_val = b_f32[(size_t)t * ab_stride + hv];
+        const float g = neg_exp_a * q4gdn::softplus_f32(a_val + dt_b);
+        gates[((size_t)t * nh_v + hv) * 2] = expf(g);
+        gates[((size_t)t * nh_v + hv) * 2 + 1] = q4gdn::sigmoid_f32(b_val);
+    }
+    __syncthreads();
+    const float q_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f) * q4gdn::INV_SQRT_128;
+    const float k_norm = rsqrtf(red[0][1] + red[1][1] + red[2][1] + red[3][1] + 1e-6f);
+    float* o = qk + ((size_t)t * nh_k + hk) * 256;
+    o[tid] = qv * q_norm;
+    o[128 + tid] = kv * k_norm;
+}
+
+// Same arithmetic as m3tis_qwen35_gdn_step: each thread owns one V column and 32 K rows of
+// one head's state, so its FMA chains keep their order. Warp w of the CTA owns columns
+// 8w..8w+7 and all 128 K rows of them (lane = 8 * row_block + column), so the four row-block
+// partial sums meet through shuffles in the step kernel's red[0] + red[1] + red[2] + red[3]
+// order. Warps share only the staged inputs, which cp.async brings in a window of WIN tokens
+// at a time, one window ahead: one barrier per window instead of five per token, and the
+// warps run unsynchronized within a window.
+// Launch: grid(nh_v, 4), block(32, 4). out_f32 is required; s_out may alias s_in.
+extern "C" __global__ void __launch_bounds__(128) q4_gdn_prefill(
+    const __nv_bfloat16* __restrict__ qkv_conv, const float* __restrict__ qk,
+    const float* __restrict__ gates, const float* s_in, float* s_out, float* __restrict__ out_f32,
+    int32_t rows, int32_t nh_k, int32_t nh_v
+) {
+    constexpr int WIN = 4, V = 288, G = 304, STAGE = 308;
+    if (rows <= 0) return;
+    const int hv = blockIdx.x, lane = threadIdx.x, w = threadIdx.y, tid = w * 32 + lane;
+    const int ty = lane >> 3, c = lane & 7, col = w * 8 + c;   // col: 0..31 within the CTA
+    const int v_col = blockIdx.y * 32 + col;
+    const int hk = hv / (nh_v / nh_k);
+    const int key_dim = nh_k * 128;
+
+    // Per token: [q | k] with a 36-float stride per 32-row block, 32 bf16 v values, the gates.
+    __shared__ __align__(16) float stage[2 * WIN][STAGE];
+    // Threads 0..63 copy the 1 KiB [q | k] row in 16-byte chunks, 64..67 the v values, 68 the
+    // gates.
+    const char* src = nullptr;
+    size_t src_stride = 0;
+    int dst = 0, bytes = 0;
+    if (tid < 64) {
+        src = (const char*)(qk + (size_t)hk * 256 + (tid >> 5) * 128 + (tid & 31) * 4);
+        src_stride = (size_t)nh_k * 256 * 4;
+        dst = (tid >> 5) * 144 + ((tid & 31) >> 3) * 36 + (tid & 7) * 4;
+        bytes = 16;
+    } else if (tid < 68) {
+        src = (const char*)(qkv_conv + (size_t)(2 * key_dim) + (size_t)hv * 128 + blockIdx.y * 32 + (tid - 64) * 8);
+        src_stride = (size_t)(2 * key_dim + nh_v * 128) * 2;
+        dst = V + (tid - 64) * 4;
+        bytes = 16;
+    } else if (tid == 68) {
+        src = (const char*)(gates + (size_t)hv * 2);
+        src_stride = (size_t)nh_v * 2 * 4;
+        dst = G;
+        bytes = 8;
+    }
+    auto fetch = [&](int t0, int half) {
+#pragma unroll
+        for (int u = 0; u < WIN; ++u) {
+            if (t0 + u < rows && bytes) {
+                const unsigned d = (unsigned)__cvta_generic_to_shared(&stage[half * WIN + u][dst]);
+                const char* g = src + (size_t)(t0 + u) * src_stride;
+                if (bytes == 16)
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(g));
+                else
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(d), "l"(g));
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) s_reg[j] = s_in[s_base + (size_t)(ty * 32 + j) * 128 + v_col];
+
+    float* out_col = out_f32 + (size_t)hv * 128 + v_col;
+    const size_t out_stride = (size_t)nh_v * 128;
+    auto token = [&](const float* st, int t) {
+        const float* q_sh = st + ty * 36;
+        const float* k_sh = q_sh + 144;
+        const float decay = st[G], beta = st[G + 1];
+        const float v_val = __bfloat162float(((const __nv_bfloat16*)(st + V))[col]);
+        float kv_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            s_reg[j] *= decay;
+            kv_part = fmaf(s_reg[j], k_sh[j], kv_part);
+        }
+        const float r0 = __shfl_sync(0xffffffffu, kv_part, c);
+        const float r1 = __shfl_sync(0xffffffffu, kv_part, 8 + c);
+        const float r2 = __shfl_sync(0xffffffffu, kv_part, 16 + c);
+        const float r3 = __shfl_sync(0xffffffffu, kv_part, 24 + c);
+        const float kv_mem = r0 + r1 + r2 + r3;
+        const float delta = (v_val - kv_mem) * beta;
+        float o_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            s_reg[j] = fmaf(k_sh[j], delta, s_reg[j]);
+            o_part = fmaf(s_reg[j], q_sh[j], o_part);
+        }
+        const float o0 = __shfl_sync(0xffffffffu, o_part, c);
+        const float o1 = __shfl_sync(0xffffffffu, o_part, 8 + c);
+        const float o2 = __shfl_sync(0xffffffffu, o_part, 16 + c);
+        const float o3 = __shfl_sync(0xffffffffu, o_part, 24 + c);
+        if (ty == 0) out_col[(size_t)t * out_stride] = o0 + o1 + o2 + o3;
+    };
+
+    fetch(0, 0);
+    for (int t0 = 0; t0 < rows; t0 += 2 * WIN) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int tw = t0 + half * WIN;
+            if (tw >= rows) break;
+            // This window's copies were issued a window ago. After the barrier every warp is
+            // done with the previous window, whose buffers take the next window's copies.
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            fetch(tw + WIN, half ^ 1);
+            if (tw + WIN <= rows) {
+#pragma unroll
+                for (int u = 0; u < WIN; ++u) token(stage[half * WIN + u], tw + u);
+            } else {
+#pragma unroll
+                for (int u = 0; u < WIN; ++u)
+                    if (tw + u < rows) token(stage[half * WIN + u], tw + u);
+            }
+        }
+    }
+    if (s_out != nullptr) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) s_out[s_base + (size_t)(ty * 32 + j) * 128 + v_col] = s_reg[j];
     }
 }
