@@ -68,6 +68,19 @@ impl std::error::Error for CudaError {}
 
 pub type Result<T> = std::result::Result<T, CudaError>;
 
+#[repr(C)]
+struct CopyAttributes {
+    source_order: c_uint,
+    source_location: [c_int; 2],
+    destination_location: [c_int; 2],
+    flags: c_uint,
+}
+
+type CopyBatch = unsafe extern "C" fn(
+    *mut CuDevicePtr, *mut CuDevicePtr, *mut usize, usize,
+    *mut CopyAttributes, *mut usize, usize, CuStream,
+) -> CuResult;
+
 #[allow(non_snake_case)]
 struct DriverApi {
     cuInit: unsafe extern "C" fn(c_uint) -> CuResult,
@@ -85,6 +98,7 @@ struct DriverApi {
     cuMemHostGetDevicePointer_v2:
         unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult,
     cuMemsetD32Async: unsafe extern "C" fn(CuDevicePtr, c_uint, usize, CuStream) -> CuResult,
+    cuMemcpyBatchAsync_v2: Option<CopyBatch>,
     cuMemcpyHtoDAsync_v2:
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
     cuMemcpyDtoHAsync_v2:
@@ -93,6 +107,7 @@ struct DriverApi {
         unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult,
     cuStreamCreate: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
     cuStreamDestroy_v2: unsafe extern "C" fn(CuStream) -> CuResult,
+    cuStreamQuery: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamSynchronize: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamWaitEvent: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
     cuStreamBeginCapture_v2: unsafe extern "C" fn(CuStream, c_uint) -> CuResult,
@@ -165,11 +180,13 @@ impl DriverApi {
                 cuMemFreeHost: load_sym(lib, "cuMemFreeHost")?,
                 cuMemHostGetDevicePointer_v2: load_sym(lib, "cuMemHostGetDevicePointer_v2")?,
                 cuMemsetD32Async: load_sym(lib, "cuMemsetD32Async")?,
+                cuMemcpyBatchAsync_v2: load_sym(lib, "cuMemcpyBatchAsync_v2").ok(),
                 cuMemcpyHtoDAsync_v2: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
                 cuMemcpyDtoHAsync_v2: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
                 cuMemcpyDtoDAsync_v2: load_sym(lib, "cuMemcpyDtoDAsync_v2")?,
                 cuStreamCreate: load_sym(lib, "cuStreamCreate")?,
                 cuStreamDestroy_v2: load_sym(lib, "cuStreamDestroy_v2")?,
+                cuStreamQuery: load_sym(lib, "cuStreamQuery")?,
                 cuStreamSynchronize: load_sym(lib, "cuStreamSynchronize")?,
                 cuStreamWaitEvent: load_sym(lib, "cuStreamWaitEvent")?,
                 cuStreamBeginCapture_v2: load_sym(lib, "cuStreamBeginCapture_v2")?,
@@ -376,6 +393,13 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn is_complete(&self) -> Result<bool> {
+        let result = unsafe { (self.ctx.api.cuStreamQuery)(self.raw) };
+        if result == 600 { return Ok(false); } // CUDA_ERROR_NOT_READY
+        self.ctx.api.check(result, "cuStreamQuery")?;
+        Ok(true)
+    }
+
     pub fn wait(&self, ev: &Event) -> Result<()> {
         unsafe {
             self.ctx
@@ -404,6 +428,30 @@ impl Stream {
                 "cuMemcpyHtoDAsync",
             )
         }
+    }
+
+    /// Submit independent pinned-host transfers together on drivers with the v2 batch API.
+    /// # Safety
+    /// The source ranges must remain readable and unchanged until the stream completes.
+    /// Every destination range must be valid, disjoint from the others, and large enough.
+    pub unsafe fn htod_batch<const N: usize>(&self, copies: [(CuDevicePtr, *const u8, usize); N]) -> Result<()> {
+        let Some(copy) = self.ctx.api.cuMemcpyBatchAsync_v2 else {
+            for (dst, src, len) in copies {
+                unsafe { self.htod_async(dst, src, len)?; }
+            }
+            return Ok(());
+        };
+        let mut destinations = copies.map(|(dst, _, _)| dst);
+        let mut sources = copies.map(|(_, src, _)| src as CuDevicePtr);
+        let mut sizes = copies.map(|(_, _, len)| len);
+        // CU_MEMCPY_SRC_ACCESS_ORDER_STREAM also orders reads after a preceding event wait.
+        let mut attr = CopyAttributes {
+            source_order: 1, source_location: [0; 2], destination_location: [0; 2], flags: 0,
+        };
+        let mut start = 0;
+        let status = unsafe { copy(destinations.as_mut_ptr(), sources.as_mut_ptr(), sizes.as_mut_ptr(),
+                                   N, &mut attr, &mut start, 1, self.raw) };
+        self.ctx.api.check(status, "cuMemcpyBatchAsync_v2")
     }
 
     /// # Safety

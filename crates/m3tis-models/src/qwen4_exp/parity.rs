@@ -145,7 +145,7 @@ fn smoke2_trunk() -> super::Result<()> {
                     }
                     _ => {
                         let layer = if module == 2 { 0 } else { module - 3 };
-                        let picked = model.block(&input, &mut st, layer, r)?;
+                        let picked = model.block(&input, &mut st, layer, 0, r)?;
                         let reference = &ref_routes[layer * r * 10..(layer + 1) * r * 10];
                         let overlap = route_overlap(&picked, reference);
                         assert!(
@@ -265,18 +265,23 @@ fn smoke2_trunk() -> super::Result<()> {
 
 fn load_model(depth: usize) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
     use super::*;
+    let opts = LoadOptions {
+        vram_gib: Some(1.8),
+        ram_gib: 2.,
+        ..Default::default()
+    };
+    load_model_with(depth, opts)
+}
+
+fn load_model_with(depth: usize, opts: super::LoadOptions) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
+    use super::*;
     let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap())
             .join("models/Qwen3.8-Flash-Next-exl3-2.68bpw")
             .into_os_string()
     }));
     let ctx = CudaContext::new(0)?;
-    let opts = LoadOptions {
-        vram_gib: Some(1.8),
-        ram_gib: 2.,
-        ..Default::default()
-    };
-    let model = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
+    let (model, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
     Ok((model, opts))
 }
 
@@ -302,7 +307,7 @@ fn head_rows(
     rows: usize,
 ) -> super::Result<Vec<f32>> {
     let d = &model.dev;
-    d.read(&d.exl(
+    d.read(&*d.exl(
         mixed.ptr(),
         super::InputDType::F32,
         &model.head,
@@ -386,7 +391,7 @@ fn smoke2_all_modules() -> super::Result<()> {
                     52 => head_rows(&model, &x, r)?,
                     _ => {
                         let layer = if module == 2 { 0 } else { module - 3 };
-                        let picked = model.block(&x, &mut st, layer, r)?;
+                        let picked = model.block(&x, &mut st, layer, 0, r)?;
                         overlap = Some(route_overlap(
                             &picked,
                             &routes[layer * r * 10..(layer + 1) * r * 10],
@@ -491,7 +496,7 @@ fn unit3_chained_prefill() -> super::Result<()> {
             let tokens = p.tokens();
             let r = tokens.len();
             let (actual, per_layer) =
-                prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+                prefill_logits(&mut engine.model, &tokens, engine.chunk.min(CHUNK), &p.routes(r))?;
             let overlap: usize = per_layer.iter().sum();
             println!("chained routes {suite}/p{i} per_layer={per_layer:?}");
             let expected = p.logits_tail(r);
@@ -578,12 +583,12 @@ fn unit3_decode_tail() -> super::Result<()> {
             let tokens = p.tokens();
             let r = tokens.len();
             let (prefill, _) =
-                prefill_logits(&mut engine.model, &tokens, engine.chunk, &p.routes(r))?;
+                prefill_logits(&mut engine.model, &tokens, engine.chunk.min(CHUNK), &p.routes(r))?;
             let expected = p.logits_tail(r);
             let ids = p.argmax(r);
             engine.reset()?;
             let end = r - 8;
-            for part in tokens[..end].chunks(engine.chunk) {
+            for part in tokens[..end].chunks(engine.chunk.min(CHUNK)) {
                 engine.model.forward(&mut engine.state, part)?;
             }
             for pos in end..r {
@@ -675,6 +680,69 @@ fn unit3_state_carry_exact() -> super::Result<()> {
             "{suite}/p{i}: 1-token decode differs from an 8-row chunk (row after {end})"
         );
         println!("state carry {suite}/p{i}: bit-exact over {end} prefill rows and 8 decode steps");
+    }
+    Ok(())
+}
+
+// SHA-256 of the complete little-endian FP32 sampler input on sm_86 at aeb2022.
+// The long case crosses the dense-to-sparse boundary. Each row after the first
+// is the result of feeding the previous greedy choice back to the model.
+#[test]
+#[ignore = "requires RTX 3090 and the Flash-Next checkpoint and pack"]
+fn unit5_frozen_logits() -> super::Result<()> {
+    check_frozen_logits(1.8, 2., false)
+}
+
+#[test]
+#[ignore = "requires RTX 3090, the Flash-Next checkpoint and the tier-plan pools"]
+fn unit5_tier_frozen_logits() -> super::Result<()> {
+    check_frozen_logits(14.1, 22., true)
+}
+
+fn check_frozen_logits(vram_gib: f64, ram_gib: f64, prewarm: bool) -> super::Result<()> {
+    use super::*;
+    let opts = LoadOptions {
+        vram_gib: Some(vram_gib), ram_gib, prewarm_vram: prewarm, prewarm_ram: prewarm,
+        max_ctx: 8192, prefill_batch: PREFILL_BATCH, ..Default::default()
+    };
+    let (model, opts) = load_model_with(48, opts)?;
+    let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+    for (suite, rows, expected) in [
+        ("smoke2", 28, [
+            "e7c926096c40fa8ea0a36ff3a82d507324de8534dc8c9878a61b97d405ba73d9",
+            "b19c8839f90a5ba2d7bbf857f8fed34225f8ac0eebd588fc43f4728811d18324",
+            "b3829a71d46f1e3e9682dab3d2d770604caef4acba7768088f9859a3dad5de5c",
+            "a953d0859c342bb74661a9e6930793efba13758dbfff969bfd88dc093352e642",
+        ]),
+        ("agent", 2059, [
+            "c0248a9cd3fa5dc91983f7d58b4340845520020a6333f799b6a94d0da8630927",
+            "07a9250e60f828827dbab4ec81b1a03e5174cd6c5b22c81ccd2fcd361f5a37ab",
+            "f5f340798ed19353bbbde51285a2e7c9f53011dfb9bf13e8e582bb770c93c296",
+            "7260d06ae750d45260c46eafccee86f93b607663cb4b6206413c215f3940566f",
+        ]),
+    ] {
+        engine.reset()?;
+        let tokens = Prompt::fixture(suite, 0).tokens();
+        let mut logits = Vec::new();
+        for part in tokens[..rows].chunks(engine.chunk) {
+            let x = engine.model.prefill_batch(&mut engine.state, part)?;
+            if engine.state.position == rows {
+                logits = engine.model.last_logits(&x, (part.len() - 1) % CHUNK + 1)?;
+            }
+        }
+        for (step, want) in expected.iter().enumerate() {
+            assert_eq!(logits.len(), VOCAB);
+            let bytes: Vec<u8> = logits.iter().flat_map(|s| s.to_le_bytes()).collect();
+            if let Some(dir) = std::env::var_os("M3TIS_QWEN4_LOGIT_DIR") {
+                fs::write(Path::new(&dir).join(format!("{suite}-{rows}-{step}.bin")), &bytes)?;
+            }
+            let hash = m3tis_format::image::sha256_bytes(&bytes);
+            let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, *want, "{suite}/p0 step {step}");
+            if step + 1 < expected.len() {
+                logits = engine.decode_logits(greedy(&logits) as i32)?;
+            }
+        }
     }
     Ok(())
 }

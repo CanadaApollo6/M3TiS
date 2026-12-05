@@ -176,7 +176,17 @@ __device__ __forceinline__ void decode_tile_smem(
 // When sk > 1, writes partial sums to `z_part[split, rows, N]` for deterministic reduction.
 // Launch: grid(N / 128, sk, 1), block(128, 1, 1)
 // =================================================================================================
-template <int K2, int CB>
+// Fused singleton inputs. The block rotates its split's K range itself and the last block
+// to finish a 128-column segment reduces it, so one launch replaces rot_in, m1 and reduce_svh.
+struct FusedIo {
+    const void* x;      // [K] raw input row
+    int x_dtype;        // 0 fp16, 1 bf16, 2 fp32 (as rotate_input)
+    const half* suh;    // [K] fp16
+    unsigned* counters; // [N / 128] zero; each segment's last block resets its counter
+};
+constexpr int FUSED_X = 1408; // largest chunk-aligned split range: 1280 + 128
+
+template <int K2, int CB, bool OneRow = false, bool Fused = false>
 __device__ __forceinline__ void dense_m8_impl(
     const half* __restrict__ x_hat,       // [rows, K] fp16 (contiguous stride K)
     const uint32_t* __restrict__ trellis, // [K/16, N/16, 4*K2] u32
@@ -188,11 +198,14 @@ __device__ __forceinline__ void dense_m8_impl(
     int32_t N,
     int32_t K,
     int32_t sk,
-    int32_t out_dtype
+    int32_t out_dtype,
+    FusedIo io = {}
 ) {
-    constexpr int NT = 8;
+    static_assert(!Fused || OneRow, "the fused path is singleton only");
+    constexpr int NT = OneRow ? 2 : 8;
+    constexpr int COLS = 16 * NT;
     constexpr int TW = tile_words<K2>();
-    constexpr int VEC16_PER_WARP = 2 * TW; // (8 * TW * 4B) / 16B
+    constexpr int VEC16_PER_WARP = NT * TW / 4; // (8 * TW * 4B) / 16B
 
     const int nblock = blockIdx.x;
     const int split = blockIdx.y;
@@ -203,7 +216,7 @@ __device__ __forceinline__ void dense_m8_impl(
 
     const int ntiles = N >> 4;
     const int nt0 = nblock * NT;
-    const int n0 = nblock * 128;
+    const int n0 = nblock * COLS;
 
     const int total_groups = K >> 6; // K / 64 (each group = 4 kt slices, 1 per warp)
     const int n_iters = total_groups / sk;
@@ -213,9 +226,9 @@ __device__ __forceinline__ void dense_m8_impl(
     union Smem {
         struct {
             uint32_t sh_t[2][4][NT * TW];
-            half sh_x[2][4][8][16];
+            half sh_x[2][4][OneRow ? 1 : 8][16];
         } pipe;
-        float sh_red[4][8][128];
+        float sh_red[4][OneRow ? 1 : 8][COLS];
     };
     __shared__ __align__(16) Smem smem;
 
@@ -227,7 +240,7 @@ __device__ __forceinline__ void dense_m8_impl(
         for (int idx = lane; idx < VEC16_PER_WARP; idx += 32) {
             cp_async_cg_16(dst_t + idx * 4, src_t + idx * 4);
         }
-        if (lane < 16) {
+        if (!OneRow && lane < 16) {
             const int xr = lane >> 1;       // 0..7
             const int xc = (lane & 1) << 3; // 0 or 8
             if (xr < rows) {
@@ -256,6 +269,32 @@ __device__ __forceinline__ void dense_m8_impl(
         }
     }
 
+    // Fused: rotate the 128-input chunks covering this split, exactly as rotate_input does,
+    // while the first two weight stages are in flight.
+    __shared__ __align__(16) half sh_xr[Fused ? FUSED_X : 2];
+    int xr0 = 0;
+    if constexpr (Fused) {
+        const int k_lo = split * n_iters * 64;
+        const int c0 = k_lo / 128, c1 = (k_lo + n_iters * 64 + 127) / 128;
+        xr0 = c0 * 128;
+        for (int c = c0 + warp; c < c1; c += 4) {
+            const int col = c * 128 + 4 * lane;
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float value;
+                if (io.x_dtype == 2) value = static_cast<const float*>(io.x)[col + j];
+                else if (io.x_dtype == 1) value = __bfloat162float(static_cast<const __nv_bfloat16*>(io.x)[col + j]);
+                else value = __half2float(static_cast<const half*>(io.x)[col + j]);
+                v[j] = value * __half2float(io.suh[col + j]);
+            }
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sh_xr[col - xr0 + j] = __float2half_rn(v[j] * HAD_SCALE);
+        }
+        __syncthreads();
+    }
+
     for (int iter = 0; iter < n_iters; ++iter) {
         const int cur = iter & 1;
         if (iter + 1 < n_iters) {
@@ -265,10 +304,16 @@ __device__ __forceinline__ void dense_m8_impl(
         }
         __syncwarp();
 
-        const uint32_t bx[2] = {
-            *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t]),
-            *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t + 8]),
-        };
+        uint32_t bx[2];
+        if constexpr (OneRow) {
+            const int xi = (kt_base + iter * 4) * 16 + 2 * t;
+            const half* row = Fused ? sh_xr + (xi - xr0) : x_hat + xi;
+            bx[0] = g ? 0u : *reinterpret_cast<const uint32_t*>(row);
+            bx[1] = g ? 0u : *reinterpret_cast<const uint32_t*>(row + 8);
+        } else {
+            bx[0] = *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t]);
+            bx[1] = *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][warp][g][2 * t + 8]);
+        }
         const uint32_t* base_t = smem.pipe.sh_t[cur][warp];
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
@@ -289,14 +334,61 @@ __device__ __forceinline__ void dense_m8_impl(
 
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
-        smem.sh_red[warp][2 * t][j * 16 + g]         = acc[j][0];
-        smem.sh_red[warp][2 * t + 1][j * 16 + g]     = acc[j][1];
-        smem.sh_red[warp][2 * t][j * 16 + g + 8]     = acc[j][2];
-        smem.sh_red[warp][2 * t + 1][j * 16 + g + 8] = acc[j][3];
+        if constexpr (OneRow) {
+            if (t == 0) {
+                smem.sh_red[warp][0][j * 16 + g] = acc[j][0];
+                smem.sh_red[warp][0][j * 16 + g + 8] = acc[j][2];
+            }
+        } else {
+            smem.sh_red[warp][2 * t][j * 16 + g]         = acc[j][0];
+            smem.sh_red[warp][2 * t + 1][j * 16 + g]     = acc[j][1];
+            smem.sh_red[warp][2 * t][j * 16 + g + 8]     = acc[j][2];
+            smem.sh_red[warp][2 * t + 1][j * 16 + g + 8] = acc[j][3];
+        }
     }
     __syncthreads();
 
     const int col = 4 * lane;
+    if constexpr (Fused) {
+        // Write this tile's partial sums, then the segment's last block runs reduce_output.
+        if (warp == 0 && col < COLS) {
+            const float4 s0 = *reinterpret_cast<const float4*>(&smem.sh_red[0][0][col]);
+            const float4 s1 = *reinterpret_cast<const float4*>(&smem.sh_red[1][0][col]);
+            const float4 s2 = *reinterpret_cast<const float4*>(&smem.sh_red[2][0][col]);
+            const float4 s3 = *reinterpret_cast<const float4*>(&smem.sh_red[3][0][col]);
+            float* dst = z_part + (size_t)split * (size_t)N + (size_t)(n0 + col);
+            *reinterpret_cast<float4*>(dst) = make_float4(
+                s0.x + s1.x + s2.x + s3.x, s0.y + s1.y + s2.y + s3.y,
+                s0.z + s1.z + s2.z + s3.z, s0.w + s1.w + s2.w + s3.w);
+        }
+        __threadfence();
+        __syncthreads();
+        __shared__ bool last;
+        const int seg = n0 / 128;
+        if (threadIdx.x == 0)
+            last = atomicAdd(io.counters + seg, 1u) == unsigned(128 / COLS * sk - 1);
+        __syncthreads();
+        if (!last || warp) return;
+        const int scol = seg * 128 + col;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int s = 0; s < sk; ++s) {
+            const float4 p = __ldcg(reinterpret_cast<const float4*>(z_part + (size_t)s * (size_t)N + scol));
+            v[0] += p.x;
+            v[1] += p.y;
+            v[2] += p.z;
+            v[3] += p.w;
+        }
+        fwht128(v, lane);
+        const half* sv = svh + scol;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            store_dense(out, (size_t)scol + j, v[j] * HAD_SCALE * __half2float(sv[j]), out_dtype);
+        if (lane == 0) io.counters[seg] = 0;
+        return;
+    }
+    // OneRow writes partial sums for a 32-column tile. The existing 128-column
+    // reduction completes its split-K and Hadamard transform in the original order.
+    if (OneRow && col >= COLS) return;
     for (int r = warp; r < rows; r += 4) {
         const float4 s0 = *reinterpret_cast<const float4*>(&smem.sh_red[0][r][col]);
         const float4 s1 = *reinterpret_cast<const float4*>(&smem.sh_red[1][r][col]);
@@ -491,9 +583,27 @@ __device__ __forceinline__ void dense_pf_impl(
 
 extern "C" {
 
+__global__ void __launch_bounds__(128) m3tis_exl3_dense_m1_k12_cb2(
+    const half* x, const uint32_t* trellis, const half* svh, float* partial, void* out,
+    int out_stride, int rows, int n, int k, int sk, int dtype) {
+    m3tis_exl3_dense::dense_m8_impl<12, 2, true>(
+        x, trellis, svh, partial, out, out_stride, rows, n, k, sk, dtype);
+}
+
+// One-launch singleton projection: rotation, split-K product and reduction (see FusedIo).
+// Launch: grid(N / 32, sk, 1), block(128, 1, 1); `counters` holds N / 128 zeros.
+__global__ void __launch_bounds__(128) m3tis_exl3_dense_m1f_k12_cb2(
+    const void* x, int x_dtype, const half* suh, const uint32_t* trellis, const half* svh,
+    float* partial, void* out, unsigned* counters, int n, int k, int sk, int dtype) {
+    m3tis_exl3_dense::dense_m8_impl<12, 2, true, true>(
+        nullptr, trellis, svh, partial, out, n, 1, n, k, sk, dtype,
+        m3tis_exl3_dense::FusedIo{x, x_dtype, suh, counters});
+}
+
+
 // Input Hadamard rotation: `x_hat[r, k] = FWHT128(x[r, blk] * suh[blk]) * HAD_SCALE` (fp16).
 // Launch: grid(K / 128, rows, 1), block(32, 1, 1)
-__global__ void m3tis_exl3_dense_rot_in(
+__device__ __forceinline__ void rotate_input(
     const void* __restrict__ x,
     int32_t x_stride,
     const half* __restrict__ suh,
@@ -527,9 +637,21 @@ __global__ void m3tis_exl3_dense_rot_in(
     }
 }
 
+__global__ void m3tis_exl3_dense_rot_in(
+    const void* __restrict__ x,
+    int32_t x_stride,
+    const half* __restrict__ suh,
+    half* __restrict__ x_hat,
+    int32_t rows,
+    int32_t K,
+    int32_t input_dtype
+) {
+    rotate_input(x, x_stride, suh, x_hat, rows, K, input_dtype);
+}
+
 // Deterministic split-K reduction + FWHT128 * HAD_SCALE * svh -> BF16 or FP32 output.
 // Launch: grid(N / 128, rows, 1), block(32, 1, 1)
-__global__ void m3tis_exl3_dense_reduce_svh(
+__device__ __forceinline__ void reduce_output(
     const float* __restrict__ z_part, // [sk, rows, N] fp32
     const half* __restrict__ svh,     // [N] fp16
     void* __restrict__ out,           // [rows, out_stride] bf16 or f32
@@ -561,6 +683,71 @@ __global__ void m3tis_exl3_dense_reduce_svh(
 #pragma unroll
     for (int j = 0; j < 4; ++j)
         m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * m3tis_exl3_dense::HAD_SCALE * __half2float(sv[j]), out_dtype);
+}
+
+__global__ void m3tis_exl3_dense_reduce_svh(
+    const float* __restrict__ z_part, // [sk, rows, N] fp32
+    const half* __restrict__ svh,     // [N] fp16
+    void* __restrict__ out,           // [rows, out_stride] bf16 or f32
+    int32_t out_stride,
+    int32_t rows,
+    int32_t N,
+    int32_t sk,
+    int32_t out_dtype
+) {
+    reduce_output(z_part, svh, out, out_stride, rows, N, sk, out_dtype);
+}
+
+// Independent projections share the input and the launch. The two Z planes
+// have disjoint rotated inputs, partials and outputs even when their scales differ.
+__global__ void m3tis_exl3_pair_rotate(
+    const void* input, const half* su_a, const half* su_b, half* rotated,
+    int rows, int k, int input_dtype) {
+    const int plane = blockIdx.z;
+    rotate_input(input, k, plane ? su_b : su_a, rotated + plane * rows * k,
+                 rows, k, input_dtype);
+}
+
+__global__ __launch_bounds__(128) void m3tis_exl3_pair_mul1(
+    const half* rotated, const uint32_t* tr_a, const uint32_t* tr_b,
+    const half* sv_a, const half* sv_b, float* partial, void* out_a, void* out_b,
+    int rows, int n, int k, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    const half* x = rotated + plane * rows * k;
+    const uint32_t* tr = plane ? tr_b : tr_a;
+    const half* sv = plane ? sv_b : sv_a;
+    void* out = plane ? out_b : out_a;
+    if (rows > 8) {
+        m3tis_exl3_dense::dense_pf_impl<12, 2>(x, tr, sv, out, n, rows, n, k, out_dtype);
+    } else {
+        float* z = partial + plane * rows * n * splits;
+        if (rows == 1) {
+            m3tis_exl3_dense::dense_m8_impl<12, 2, true>(x, tr, sv, z, out, n, rows, n, k, splits, out_dtype);
+        } else {
+            m3tis_exl3_dense::dense_m8_impl<12, 2>(x, tr, sv, z, out, n, rows, n, k, splits, out_dtype);
+        }
+    }
+}
+
+// Fused singleton pair: plane z rotates the shared input with its own suh and reduces
+// into its own output. `counters` holds 2 * N / 128 zeros.
+__global__ __launch_bounds__(128) void m3tis_exl3_pair_m1f(
+    const void* input, int x_dtype, const half* su_a, const half* su_b, const uint32_t* tr_a,
+    const uint32_t* tr_b, const half* sv_a, const half* sv_b, float* partial, void* out_a,
+    void* out_b, unsigned* counters, int n, int k, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    m3tis_exl3_dense::dense_m8_impl<12, 2, true, true>(
+        nullptr, plane ? tr_b : tr_a, plane ? sv_b : sv_a, partial + plane * n * splits,
+        plane ? out_b : out_a, n, 1, n, k, splits, out_dtype,
+        m3tis_exl3_dense::FusedIo{input, x_dtype, plane ? su_b : su_a, counters + plane * (n / 128)});
+}
+
+__global__ void m3tis_exl3_pair_reduce(
+    const float* partial, const half* sv_a, const half* sv_b, void* out_a,
+    void* out_b, int rows, int n, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    reduce_output(partial + plane * rows * n * splits, plane ? sv_b : sv_a,
+                  plane ? out_b : out_a, n, rows, n, splits, out_dtype);
 }
 
 #define M3TIS_EXL3_DENSE_INST(K2_, CB_) \

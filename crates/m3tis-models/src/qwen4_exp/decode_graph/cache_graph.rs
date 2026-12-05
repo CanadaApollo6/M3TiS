@@ -1,0 +1,429 @@
+use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const WORDS: usize = 16;
+const ROUTES_READY: usize = 10;
+const SLOTS_READY: usize = 11;
+/// `M3TIS_QWEN4_PREGATE=<n>`: in the sparse graph, each layer also runs the next layer's
+/// router on its own MoE input and publishes the top ten to a hint row (same layout as a
+/// route row). After servicing a layer, the host stages up to `n` hinted experts of the
+/// next layer that are not in VRAM, flushes the map and sets the hint row's SLOTS_READY
+/// word, which the GPU waits on before that layer routes. 0 or unset turns it off.
+/// `M3TIS_QWEN4_PREGATE_RANKS=<r>` stages only from the hint's top `r` (default all ten).
+fn pregate_ranks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE_RANKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10).min(10))
+}
+fn pregate_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+/// The GPU stops waiting for a layer's slots after this long and sets the fault word.
+/// Servicing ten misses from NVMe takes milliseconds.
+const GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
+/// The host stops waiting for a layer's routes after this long. A layer normally takes
+/// well under a millisecond, and after a GPU timeout later layers no longer wait.
+const ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(super) struct CacheGraph {
+    dense: CudaGraphExec,
+    sparse: Option<CudaGraphExec>,
+    rows: PinnedHostBuf,
+    /// Pre-gating hint rows, one per layer, and the side branch's buffers.
+    hints: PinnedHostBuf,
+    _pregate: Vec<DeviceBuf>,
+    pregate: bool,
+    staged: Vec<usize>,
+    stats: [u64; 4],
+    _miss: DeviceBuf,
+    service: Stream,
+    done: Event,
+}
+
+struct Grants<'a> {
+    words: *mut u32,
+    /// The pre-gate hint rows, or null when the graph has none.
+    hints: *mut u32,
+    layers: usize,
+    stream: &'a Stream,
+    armed: bool,
+}
+
+impl Grants<'_> {
+    fn word(&self, layer: usize, offset: usize) -> &AtomicU32 {
+        // The allocation is page aligned, every layer has a distinct cache line, and
+        // these words are shared with the device using system-scope atomic operations.
+        unsafe { AtomicU32::from_ptr(self.words.add(layer * WORDS + offset)) }
+    }
+    fn hint(&self, layer: usize, offset: usize) -> &AtomicU32 {
+        // Same layout and sharing as `word`.
+        unsafe { AtomicU32::from_ptr(self.hints.add(layer * WORDS + offset)) }
+    }
+}
+
+impl Drop for Grants<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for layer in 0..self.layers {
+                self.word(layer, SLOTS_READY).store(1, Ordering::Release);
+                if !self.hints.is_null() {
+                    self.hint(layer, SLOTS_READY).store(1, Ordering::Release);
+                }
+            }
+            let _ = self.stream.synchronize();
+        }
+    }
+}
+
+impl Drop for CacheGraph {
+    fn drop(&mut self) {
+        if self.pregate {
+            let [hinted, staged, used, missed] = self.stats;
+            eprintln!("[qwen4 pregate] hint layers with non-resident picks={hinted} staged={staged} staged-then-used={used} layers still missing={missed}");
+        }
+    }
+}
+
+impl CacheGraph {
+    pub(super) fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,
+                          ple: &Ple, b: &Buffers) -> Result<Self> {
+        // One row per layer, then a control row whose first word is the timeout fault.
+        let rows = d.ctx.alloc_pinned((layers.len() + 1) * WORDS * 4)?;
+        let mapped = rows.device_ptr()?;
+        let fault = mapped + (layers.len() * WORDS * 4) as u64;
+        let missing = d.ctx.alloc_device(4)?;
+        let hints = d.ctx.alloc_pinned(layers.len() * WORDS * 4)?;
+        let hinted = hints.device_ptr()?;
+        // Logits, picks, weights and a miss mask the hint publish writes but nobody reads.
+        let pregate = [d.ctx.alloc_device(512 * 4)?, d.ctx.alloc_device(10 * 4)?, d.ctx.alloc_device(10 * 4)?,
+            d.ctx.alloc_device(4)?];
+        let gate_stream = d.ctx.stream()?;
+        let gate_ready = d.ctx.event()?;
+        let gate_done = d.ctx.event()?;
+        let routed = d.ctx.stream()?;
+        let routes_ready = d.ctx.event()?;
+        let experts_done = d.ctx.event()?;
+        let mut capture = |pos| record(&d.s, || {
+            // The MLP site's post of the previous layer. Its apply (with b.routed) folds
+            // into the next layer's first HC site, except before PLE and after the last layer.
+            let mut carry: Option<Temporary> = None;
+            for (i, l) in layers.iter().enumerate() {
+                if i == 1 {
+                    if let Some(post) = carry.take() {
+                        d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
+                    }
+                    d.ple_from_device(&b.x, ple, b.packed.ptr(), state.ple_conv.ptr(), 1)?;
+                }
+                // Within a single capture the scratch owner keeps the producer's
+                // pointer valid until its last same-stream consumer is enqueued.
+                let pending = carry.as_ref().map(|post| (post.ptr(), b.routed.ptr()));
+                let (mixed, post) = d.mlp_input_after(&b.x, l, &mut state.mixers[i], pos, 1, pending)?;
+                drop(carry.take());
+                d.route(&mixed, &l.moe, &b.picks, &b.weights, 1)?;
+                let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
+                let row = mapped + (i * WORDS * 4) as u64;
+                // In the sparse regime, compute resident routes while the host
+                // fetches the rest. Both waves retain the original combine order.
+                let split = pos >= DENSE_LIMIT;
+                let gated = split && pregate_max() > 0;
+                if gated && i + 1 < layers.len() {
+                    // Side branch: the next layer's router on this layer's input. It joins
+                    // the main stream before this layer's scratch can be reused.
+                    gate_ready.record(&d.s)?;
+                    gate_stream.wait(&gate_ready)?;
+                    let [logits, picks, weights, unread] = &pregate;
+                    d.op.linear(&gate_stream, mixed.ptr(), layers[i + 1].moe.router.ptr(), logits.ptr(),
+                        D, 512, 1, Projection::Plain)?;
+                    d.q.softmax_topk(&gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, 512, 10)?;
+                    d.op.publish_routes(&gate_stream, picks.ptr(), map + (512 * 4) as u64,
+                        hinted + ((i + 1) * WORDS * 4) as u64, unread.ptr(), None)?;
+                    gate_done.record(&gate_stream)?;
+                }
+                if gated && i > 0 {
+                    // The host has staged this layer's hinted experts and flushed the map.
+                    // (Waiting on the side branch instead measured no faster.)
+                    d.op.wait_flag(&d.s, hinted + ((i * WORDS + SLOTS_READY) * 4) as u64, fault, GRANT_TIMEOUT_NS)?;
+                }
+                let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
+                d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), split.then_some(groups))?;
+                // The routed branch owns ES and the output slots. The shared
+                // expert uses dense scratch. Both read the same live mixed input.
+                routes_ready.record(&d.s)?;
+                routed.wait(&routes_ready)?;
+                if split {
+                    d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
+                        mixed.ptr(), D, InputDType::F32, b.slots.ptr(), 0, b.routed.ptr(), 1, 10, true, 10, false)?;
+                }
+                d.op.wait_routes(&routed, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
+                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr(), split,
+                    fault, GRANT_TIMEOUT_NS)?;
+                d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
+                    mixed.ptr(), D, InputDType::F32, b.slots.ptr(), b.weights.ptr(), b.routed.ptr(),
+                    1, 10, true, 10, false)?;
+                experts_done.record(&routed)?;
+                let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
+                d.s.wait(&experts_done)?;
+                d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+                if gated && i + 1 < layers.len() {
+                    d.s.wait(&gate_done)?;
+                }
+                carry = Some(post);
+            }
+            if let Some(post) = carry {
+                d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
+            }
+            Ok(())
+        });
+        let dense = capture(0)?;
+        let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1)?) } else { None };
+        let gated = sparse.is_some() && pregate_max() > 0;
+        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated, staged: Vec::new(), stats: [0; 4],
+                  _miss: missing, service: d.ctx.stream()?, done: d.ctx.event()? })
+    }
+
+    pub(super) fn run(&mut self, model: &mut Qwen4ExpModel, pos: usize) -> Result<()> {
+        let d = &model.dev;
+        // The host never clears a flag from an earlier launch still using the mapped allocation.
+        self.done.synchronize()?;
+        self.rows.as_mut_slice().fill(0);
+        self.hints.as_mut_slice().fill(0);
+        let words = self.rows.as_mut_ptr().cast::<u32>();
+        let hints = self.hints.as_mut_ptr().cast::<u32>();
+        let gated = self.pregate && pos >= DENSE_LIMIT;
+        let mut grants = Grants { words, hints, layers: model.layers.len(), stream: &d.s, armed: true };
+        let runtime = &mut model.moe;
+        runtime.pool.flush_dev_map_if_dirty(&d.s)?;
+        let graph = if pos >= DENSE_LIMIT { self.sparse.as_ref().unwrap_or(&self.dense) } else { &self.dense };
+        graph.launch(&d.s)?;
+        self.done.record(&d.s)?;
+        for layer in 0..model.layers.len() {
+            let ready = grants.word(layer, ROUTES_READY);
+            let started = std::time::Instant::now();
+            let mut spins = 0u32;
+            let status = loop {
+                let status = ready.load(Ordering::Acquire);
+                if status != 0 { break status; }
+                spins += 1;
+                if spins == 2048 {
+                    if d.s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
+                        return Err("Flash-Next graph completed before publishing a layer's routes".into());
+                    }
+                    if started.elapsed() > ROUTE_TIMEOUT {
+                        return Err(format!("Flash-Next graph did not publish layer {layer} routes within {ROUTE_TIMEOUT:?}").into());
+                    }
+                    spins = 0;
+                }
+                std::hint::spin_loop();
+            };
+            let mut keys = [0usize; 10];
+            for (slot, key) in keys.iter_mut().enumerate() {
+                // Only the GPU writes the IDs, before publishing this layer's ready flag.
+                let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
+                if id >= 512 { return Err("invalid Flash-Next graph expert ID".into()); }
+                *key = layer * 512 + id;
+            }
+            dump_routes(1, layer, &keys.map(|k| (k - layer * 512) as i32));
+            if gated && layer > 0 {
+                self.stats[2] += self.staged.iter().filter(|k| keys.contains(k)).count() as u64;
+                self.stats[3] += u64::from(status == 2);
+            }
+            if let Err(error) = runtime.pool.demand_with_scales(
+                &self.service, layer * 512, 512, &keys, &mut runtime.scales,
+            ) {
+                // Finish any partially submitted transfers before the guard releases
+                // the graph. The authoritative pack can supply aborted slots on reset.
+                let _ = runtime.pool.copy_stream.synchronize();
+                let _ = self.service.synchronize();
+                return Err(error);
+            }
+            if status == 2 {
+                runtime.pool.flush_dev_map_if_dirty(&self.service)?;
+                self.service.synchronize()?;
+                grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
+            }
+            if gated && layer + 1 < model.layers.len() {
+                self.prefetch(&grants, runtime, &d.s, layer + 1)?;
+            }
+        }
+        runtime.pool.mark_compute_done(&d.s)?;
+        grants.armed = false;
+        Ok(())
+    }
+
+    /// Stage the hinted experts of `layer` that are not in VRAM, then release its route.
+    fn prefetch(&mut self, grants: &Grants, runtime: &mut MoeRuntime, s: &Stream, layer: usize) -> Result<()> {
+        let ready = grants.hint(layer, ROUTES_READY);
+        let started = std::time::Instant::now();
+        let mut spins = 0u32;
+        let status = loop {
+            let status = ready.load(Ordering::Acquire);
+            if status != 0 { break status; }
+            spins += 1;
+            if spins == 2048 {
+                if s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
+                    return Err("Flash-Next graph completed before publishing a layer's hints".into());
+                }
+                if started.elapsed() > ROUTE_TIMEOUT {
+                    return Err(format!("Flash-Next graph did not publish layer {layer} hints within {ROUTE_TIMEOUT:?}").into());
+                }
+                spins = 0;
+            }
+            std::hint::spin_loop();
+        };
+        self.staged.clear();
+        if status == 2 {
+            let mut keys = [0usize; 10];
+            for (slot, key) in keys.iter_mut().enumerate() {
+                let id = unsafe { grants.hints.add(layer * WORDS + slot).read_volatile() } as usize;
+                if id >= 512 { return Err("invalid Flash-Next pre-gate expert ID".into()); }
+                *key = layer * 512 + id;
+            }
+            // The map goes out only after the staged copies on the same stream, and the GPU
+            // routes this layer only after the flag. Releasing the flag before the copies land
+            // is unsafe: an unsynced map upload already queued on the copy stream reads the
+            // host map late and can publish a staged slot before its transfer.
+            let staged = runtime.pool.prefetch_vram(&keys[..pregate_ranks()], pregate_max(), &mut runtime.scales,
+                &mut self.staged)?;
+            if staged > 0 {
+                runtime.pool.flush_dev_map_if_dirty(&self.service)?;
+                self.service.synchronize()?;
+            }
+            self.stats[0] += 1;
+            self.stats[1] += staged as u64;
+        }
+        grants.hint(layer, SLOTS_READY).store(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// After the replay completes, report a layer that stopped waiting for its slots and
+    /// so computed with missing experts. The next `run` clears the word.
+    pub(super) fn check_fault(&self) -> Result<()> {
+        let layers = self.rows.len() / (WORDS * 4) - 1;
+        // The GPU stores the word with system-scope release before the replay completes.
+        let word = unsafe { AtomicU32::from_ptr(self.rows.as_ptr().cast::<u32>().add(layers * WORDS).cast_mut()) };
+        if word.load(Ordering::Acquire) != 0 {
+            return Err("Flash-Next graph timed out waiting for expert slots".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA mapped host memory and a physical graph replay"]
+    fn unit5_graph_service_error_releases_later_layers() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.stream()?;
+        let op = Qwen4ExpOps::load(&ctx)?;
+        let picks = ctx.alloc_device(10 * 4)?;
+        let map = ctx.alloc_device(512 * 4)?;
+        let missing = ctx.alloc_device(4)?;
+        let mut host = ctx.alloc_pinned(3 * WORDS * 4)?;
+        let mapped = host.device_ptr()?;
+        let fault = mapped + (2 * WORDS * 4) as u64;
+        let groups = ctx.alloc_device(31 * 4)?;
+        for i in 0..10 {
+            stream.memset_d32_async(picks.at(i * 4), (7 + i) as u32, 1)?;
+        }
+        stream.memset_d32_async(map.ptr(), u32::MAX, 512)?;
+        stream.synchronize()?;
+        let graph = record(&stream, || {
+            for layer in 0..2 {
+                let row = mapped + (layer * WORDS * 4) as u64;
+                op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr(), None)?;
+                op.wait_routes(&stream, row, missing.ptr(), picks.ptr(), map.ptr(), 512,
+                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84), false,
+                               fault, GRANT_TIMEOUT_NS)?;
+            }
+            Ok(())
+        })?;
+        for early_exit in [true, false] {
+            host.as_mut_slice().fill(0);
+            let words = host.as_mut_ptr().cast::<u32>();
+            let mut grants = Grants { words, hints: std::ptr::null_mut(), layers: 2, stream: &stream, armed: true };
+            graph.launch(&stream)?;
+            for layer in 0..2 {
+                let started = std::time::Instant::now();
+                while grants.word(layer, ROUTES_READY).load(Ordering::Acquire) == 0 {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                    std::hint::spin_loop();
+                }
+                assert_eq!(grants.word(layer, ROUTES_READY).load(Ordering::Acquire), 2);
+                assert_eq!(unsafe { words.add(layer * WORDS + 9).read_volatile() }, 16);
+                if early_exit { break; }
+                grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
+            }
+            grants.armed = early_exit;
+            drop(grants);
+            stream.synchronize()?;
+            assert_eq!(host.as_i32_mut()[WORDS + ROUTES_READY], 2);
+            assert_eq!(host.as_i32_mut()[2 * WORDS], 0, "no wait timed out");
+        }
+        // The same captured graph handles all hits without a host grant.
+        for i in 0..10 {
+            stream.memset_d32_async(map.at((7 + i) * 4), (100 - i) as u32, 1)?;
+        }
+        host.as_mut_slice().fill(0);
+        graph.launch(&stream)?;
+        let mut result = ctx.alloc_pinned(31 * 4)?;
+        unsafe { stream.dtoh_async(result.as_mut_ptr(), groups.ptr(), groups.len())?; }
+        stream.synchronize()?;
+        assert_eq!(host.as_i32_mut()[WORDS + ROUTES_READY], 1);
+        let data = result.as_i32_mut();
+        for i in 0..10 {
+            assert_eq!((data[i], data[10 + i], data[21 + i]), (100 - i as i32, 100 - i as i32, i as i32));
+        }
+        assert_eq!(data[20], 10);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA mapped host memory and a physical graph replay"]
+    fn unit5b_graph_wait_times_out_without_grant() -> Result<()> {
+        const LAYERS: usize = 4;
+        const TIMEOUT_NS: u64 = 200_000_000;
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.stream()?;
+        let op = Qwen4ExpOps::load(&ctx)?;
+        let picks = ctx.alloc_device(10 * 4)?;
+        let map = ctx.alloc_device(512 * 4)?;
+        let missing = ctx.alloc_device(4)?;
+        let mut host = ctx.alloc_pinned((LAYERS + 1) * WORDS * 4)?;
+        let mapped = host.device_ptr()?;
+        let fault = mapped + (LAYERS * WORDS * 4) as u64;
+        let groups = ctx.alloc_device(31 * 4)?;
+        for i in 0..10 {
+            stream.memset_d32_async(picks.at(i * 4), (7 + i) as u32, 1)?;
+        }
+        stream.memset_d32_async(map.ptr(), u32::MAX, 512)?;
+        stream.synchronize()?;
+        let graph = record(&stream, || {
+            for layer in 0..LAYERS {
+                let row = mapped + (layer * WORDS * 4) as u64;
+                op.publish_routes(&stream, picks.ptr(), map.ptr(), row, missing.ptr(), None)?;
+                op.wait_routes(&stream, row, missing.ptr(), picks.ptr(), map.ptr(), 512,
+                               groups.ptr(), groups.at(40), groups.at(80), groups.at(84), false,
+                               fault, TIMEOUT_NS)?;
+            }
+            Ok(())
+        })?;
+        // Every layer misses and the host never grants. The first wait times out, and the
+        // fault releases the other three at once.
+        host.as_mut_slice().fill(0);
+        let started = std::time::Instant::now();
+        graph.launch(&stream)?;
+        stream.synchronize()?;
+        let elapsed = started.elapsed();
+        let words = host.as_i32_mut();
+        assert_eq!(words[LAYERS * WORDS], 1, "fault word set");
+        for layer in 0..LAYERS {
+            assert_eq!(words[layer * WORDS + ROUTES_READY], 2, "layer {layer} published with misses");
+        }
+        assert!(elapsed >= std::time::Duration::from_nanos(TIMEOUT_NS), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_nanos(2 * TIMEOUT_NS), "later layers waited: {elapsed:?}");
+        Ok(())
+    }
+}

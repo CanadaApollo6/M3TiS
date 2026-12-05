@@ -5,6 +5,15 @@ use std::path::PathBuf;
 
 const SAMPLES: [usize; 3] = [2051, 4096, 6143];
 
+// All 32 final FP32 logit rows from the original 64-row engine at aeb2022.
+const STOCK_TAIL_SHA256: [&str; 5] = [
+    "f10c45b29f8bcac28d9fdca90c99d2304abf0a01e8c84248f519a84c4d519de0",
+    "36ff4a3ea1e1d9f3d2d60dadfee46e21c1526bb4c5c3bf401efb4744dcf8d3e1",
+    "2ba8bd02950ebd71f3073f69ae80ae15ed7730c654b7d13a4e02a2a3ae556040",
+    "a904b674d021e02ab3042817bbe5eda2b009d8d7802fcca2c50ae13faa8f724e",
+    "ce2c9e23b8d62cd03a43a4694211101ba2c172f3016ceaccd2783524be6c8e1f",
+];
+
 // Branch from a completed prefix without recomputing its 48 layers.
 fn fork_state(model: &Qwen4ExpModel, state: &Qwen4ExpState) -> Result<Qwen4ExpState> {
     let mut copy = model.new_state(state.max_ctx)?;
@@ -103,6 +112,13 @@ impl AgentOracle {
         }
         Ok(())
     }
+}
+
+/// Expert-cache budget for the layer-major half of `unit4_agent_prefill`. Set
+/// `QWEN4_PARITY_VRAM_GIB` when other processes hold VRAM; residency changes only
+/// which experts are copied in, not the arithmetic the bit-exact checks compare.
+fn parity_vram_gib(default: f64) -> f64 {
+    std::env::var("QWEN4_PARITY_VRAM_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 fn prompt_index() -> Result<usize> {
@@ -306,6 +322,37 @@ fn unit4_agent_prefill() -> Result<()> {
         }
     }
     println!("p{i} all eight singleton logit rows match one eight-row call bit for bit");
+    drop((state, decode, eight, model, part_val, part_idx, argmax));
+    let opts = LoadOptions {
+        max_ctx: n, prefill_batch: PREFILL_BATCH,
+        vram_gib: Some(parity_vram_gib(14.1)), ram_gib: 22., prewarm_vram: true, prewarm_ram: true,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    assert!((0..48).all(|layer| model.moe.pool.can_lease_layer(layer)));
+    let part_val = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
+    let part_idx = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
+    let argmax = model.dev.ctx.alloc_device(CHUNK * 4)?;
+    // Exercise the server's layer-major batches on the same rows as the independent
+    // tile-major oracle above. Compare the complete vocabulary, including close ties.
+    let mut batched = model.new_state(n)?;
+    for part in tokens.chunks(PREFILL_BATCH) {
+        let x = model.prefill_batch(&mut batched, part)?;
+        if batched.position == n {
+            let (_, logits) = chunk_winners(&model, &x, &part_val, &part_idx, &argmax)?;
+            let logits = model.dev.read::<f32>(&logits)?;
+            assert_eq!(
+                first_bit_difference(&tail, &logits[(CHUNK - 32) * VOCAB..]),
+                None,
+                "agent/p{i}: layer-major final 32 logit rows differ from the tile-major oracle"
+            );
+            let bytes: Vec<u8> = tail.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let hash = m3tis_format::image::sha256_bytes(&bytes);
+            let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, STOCK_TAIL_SHA256[i], "agent/p{i} stock 32-row logit tail");
+            println!("p{i} all 32 final layer-major logit rows match tile-major and aeb2022 bit for bit");
+        }
+    }
     assert!(
         bad_decode.is_empty(),
         "decode misses with gap >1: {bad_decode:?}"
@@ -384,7 +431,54 @@ fn unit4_state_carry_exact() -> Result<()> {
         None,
         "sparse one-token steps"
     );
+    // Reorder the first 2,064 rows by layer. The last 16 rows cross the sparse threshold.
+    let mut batched = model.new_state(2072)?;
+    let last = model.prefill_batch(&mut batched, &tokens[..2064])?;
+    let mixed = model.dev.mix(&last, &model.final_site, 16)?.0;
+    for row in 0..16 {
+        let logits = model.logits_row(&mixed, row)?;
+        assert_eq!(
+            first_bit_difference(&logits, &full[(32 + row) * VOCAB..][..VOCAB]),
+            None,
+            "layer-major prefill row {}", 2048 + row
+        );
+    }
+    let continued = super::chunk_logits(&mut model, &mut batched, &tokens[2064..2072])?;
+    assert_eq!(first_bit_difference(&continued, &tail), None, "layer-major state carry");
     println!("bit-exact logits for 48 rows split at 2051 and 8 sparse decode steps");
+    Ok(())
+}
+
+#[test]
+#[ignore = "RTX 3090, Flash-Next checkpoint and agent/p0"]
+fn unit4_state_carry_exact_wide() -> Result<()> {
+    let tokens = Prompt::fixture("agent", 0).tokens();
+    let opts = LoadOptions {
+        max_ctx: 1024,
+        prefill_batch: PREFILL_BATCH,
+        vram_gib: Some(3.5),
+        ram_gib: 3.5,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    assert!(model.dev.ds.max_rows >= 256);
+    assert!((0..48).all(|i| model.moe.pool.can_lease_layer(i)));
+    for rows in [256, 455, 520] {
+        let mut tiled = model.new_state(1024)?;
+        let mut wide = model.new_state(1024)?;
+        let hidden = model.prefill_batch(&mut wide, &tokens[..rows])?;
+        let mut expected = Vec::new();
+        for part in tokens[..rows].chunks(CHUNK) {
+            let x = model.forward(&mut tiled, part)?;
+            if tiled.position == rows { expected = model.dev.read::<f32>(&x)?; }
+        }
+        let actual = model.dev.read::<f32>(&hidden)?;
+        assert_eq!(first_bit_difference(&actual, &expected), None, "wide prefill tail at {rows}");
+        let tail = &tokens[rows..rows + 8];
+        let a = super::chunk_logits(&mut model, &mut wide, tail)?;
+        let b = super::chunk_logits(&mut model, &mut tiled, tail)?;
+        assert_eq!(first_bit_difference(&a, &b), None, "wide state carry at {rows}");
+    }
     Ok(())
 }
 
@@ -458,5 +552,123 @@ fn unit4_isolated_attention() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Flash-Next checkpoint, expert pack, and tier-plan pools"]
+fn unit5_prefill_writeback_payload() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let opts = LoadOptions {
+        max_ctx: 2048,
+        prefill_batch: PREFILL_BATCH,
+        vram_gib: Some(14.1),
+        ram_gib: 22.,
+        prewarm_vram: true,
+        prewarm_ram: true,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    let tokens = Prompt::fixture("agent", 0).tokens();
+    let pool = &model.moe.pool;
+    let device_only: Vec<_> = (0..pool.catalog.entries.len())
+        .filter(|&key| pool.vram_cache.peek(key).is_some() && pool.ram_cache.peek(key).is_none())
+        .collect();
+    // Reopen the same inode without O_DIRECT so the reference reader can use ordinary slices.
+    let pack = std::fs::File::open(format!("/proc/self/fd/{}", pool.pack_fd()))?;
+    let mut state = model.new_state(2048)?;
+    let _ = model.prefill_batch(&mut state, &tokens[..2048])?;
+    model.dev.s.synchronize()?;
+    let pool = &model.moe.pool;
+    pool.copy_stream.synchronize()?;
+    assert!(pool.layer_writeback_bytes > 0);
+    let mut reference = Vec::new();
+    let mut checked = [0usize; 2];
+    for key in device_only {
+        let Some((pointers, _)) = pool.ram_expert_ptrs(key) else { continue };
+        let entry = &pool.catalog.entries[key];
+        for (component, pointer) in entry.components.iter().zip(pointers) {
+            reference.resize(component.len, 0);
+            pack.read_exact_at(&mut reference, component.offset)?;
+            // Every DMA above is fenced and the pool stays immutably borrowed.
+            let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), component.len) };
+            assert!(bytes == reference, "incorrect host trellis for expert {key}");
+        }
+        checked[usize::from(entry.components[0].k2 == 6)] += 1;
+    }
+    assert!(checked.iter().all(|&n| n > 16), "expected ring reuse at both packed widths: {checked:?}");
+    println!("compared all three trellises for {checked:?} formerly device-only experts against the pack");
+    Ok(())
+}
+
+// The default INT8 sites with tensor-core HC and sparse-attention prefill, teacher forced
+// on agent/p0 against `qwen4_kl dump` of the exact build. Unit tests otherwise run FP16 and
+// never reach these kernels. Over the reference's 2,048 prefill rows the INT8 build scores
+// top-1 0.89-0.90 and mean KL 0.11-0.13; the bounds take the INT8 agent floor (0.87) and a
+// KL a broken kernel cannot meet.
+#[test]
+#[ignore = "RTX 3090, Flash-Next checkpoint, agent/p0 and QWEN4_KL_REF=<qwen4_kl dump dir>; run alone"]
+fn unit5_int8_tc_prefill_reference() -> Result<()> {
+    // SAFETY: run as the only test (`--ignored --exact`); nothing else reads the environment yet.
+    unsafe { std::env::set_var("M3TIS_QWEN4_EXACT", "0") };
+    assert!(hc_int8() && hc_tc() && attn_tc(), "tensor-core prefill paths are off");
+    let dir = PathBuf::from(std::env::var_os("QWEN4_KL_REF").ok_or("set QWEN4_KL_REF to a qwen4_kl dump")?);
+    let bytes = std::fs::read(dir.join("p0.bin"))?;
+    let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    let n = word(0) as usize;
+    let tokens: Vec<i32> = (1..=n).map(|i| word(i) as i32).collect();
+    assert_eq!(tokens, Prompt::fixture("agent", 0).tokens()[..n], "reference prompt");
+    // Each record: position, decode flag, then 128 (token, log-probability) pairs.
+    const TOP: usize = 128;
+    let record = |r: usize| n + 2 + r * (2 + 2 * TOP);
+    let prefill: Vec<usize> = (0..word(n + 1) as usize).filter(|&r| word(record(r) + 1) == 0).collect();
+    let split = prefill.iter().map(|&r| word(record(r)) as usize).max().unwrap() + 1;
+    let opts = LoadOptions {
+        vram_gib: Some(11.),
+        ram_gib: 22.,
+        max_ctx: 8192,
+        max_chunk_rows: 256,
+        prefill_batch: PREFILL_BATCH,
+        prewarm_vram: true,
+        prewarm_ram: true,
+        ..Default::default()
+    };
+    let (mut model, _) = super::load_model_with(48, opts)?;
+    let mut state = model.new_state(8192)?;
+    let tiles = model.prefill_streams(&mut state, &tokens[..split])?;
+    let mut by_pos = std::collections::HashMap::new();
+    for &r in &prefill {
+        by_pos.insert(word(record(r)) as usize, record(r) + 2);
+    }
+    let (mut agree, mut kl_sum, mut start) = (0usize, 0f64, 0usize);
+    for x in &tiles {
+        let rows = x.len() / (HD * 4);
+        let (mixed, _) = model.dev.mix(x, &model.final_site, rows)?;
+        for row in 0..rows {
+            let Some(&top) = by_pos.get(&(start + row)) else { continue };
+            let scores = model.device_logits_row(&mixed, row)?;
+            let logits = model.dev.read::<f32>(&scores)?;
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = max + logits.iter().map(|&v| (v as f64 - max).exp()).sum::<f64>().ln();
+            let (mut kl, mut mass_p, mut mass_q) = (0f64, 0f64, 0f64);
+            for k in 0..TOP {
+                let (id, lp) = (word(top + 2 * k) as usize, f32::from_bits(word(top + 2 * k + 1)) as f64);
+                let lq = logits[id] as f64 - lse;
+                kl += lp.exp() * (lp - lq);
+                mass_p += lp.exp();
+                mass_q += lq.exp();
+            }
+            // The tail beyond the reference's top 128 is one lumped outcome, as in qwen4_kl.
+            let (tail_p, tail_q) = ((1. - mass_p).max(0.), (1. - mass_q).max(1e-300));
+            if tail_p > 0. { kl += tail_p * (tail_p.ln() - tail_q.ln()); }
+            kl_sum += kl.max(0.);
+            agree += usize::from(greedy(&logits) as u32 == word(top));
+        }
+        start += rows;
+    }
+    let (top1, mean_kl) = (agree as f64 / prefill.len() as f64, kl_sum / prefill.len() as f64);
+    println!("INT8 tensor-core prefill on agent/p0: {} rows, top-1 {top1:.4}, mean KL {mean_kl:.4}", prefill.len());
+    assert!(top1 >= 0.87 && mean_kl <= 0.15, "top-1 {top1:.4} mean KL {mean_kl:.4}");
     Ok(())
 }

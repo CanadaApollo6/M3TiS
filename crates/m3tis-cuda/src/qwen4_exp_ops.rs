@@ -15,8 +15,30 @@ pub enum Projection {
 pub struct Qwen4ExpOps {
     _module: CudaModule,
     expand: CudaFunction,
+    publish_routes: CudaFunction,
+    wait_routes: CudaFunction,
+    wait_flag: CudaFunction,
+    compact_counts: CudaFunction,
+    compact_members: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
+    linear_tile2: CudaFunction,
+    linear_tile8: CudaFunction,
+    linear_tile8_half: CudaFunction,
+    project_rows8: CudaFunction,
+    project_ple_rows4: CudaFunction,
+    pack_hc: CudaFunction,
+    small_projection: CudaFunction,
+    hc_vec: CudaFunction,
+    hc_tile: CudaFunction,
+    up_mix: CudaFunction,
+    up_mix_rows: CudaFunction,
+    /// FP32 inputs as a hi/lo pair, then FP16 inputs (`q4_hc_down_tc_h`).
+    hc_down_tc: [CudaFunction; 2],
+    hc_down_reduce: CudaFunction,
+    hc_inject_rows: CudaFunction,
+    hc_up_tc: [CudaFunction; 2],
+    sparse_prefill_tc: CudaFunction,
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -26,6 +48,20 @@ pub struct Qwen4ExpOps {
     index_pool: CudaFunction,
     index_scores: CudaFunction,
     index_select: CudaFunction,
+    compact_index: [CudaFunction; 3],
+    hc8_quantize: CudaFunction,
+    hc8_dequant: CudaFunction,
+    hc8_norm_down: CudaFunction,
+    hc8_norm_down_apply: CudaFunction,
+    hc8_norm_up_mix: CudaFunction,
+    hc8_norm_up_mix_apply: CudaFunction,
+    gdn_prep: CudaFunction,
+    gdn_prefill: CudaFunction,
+    project_exact_f16: CudaFunction,
+    project_exact_packed: CudaFunction,
+    /// FP32 then FP16 normalized streams.
+    hc_norm_inject: [CudaFunction; 2],
+    router_tc: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -36,8 +72,29 @@ impl Qwen4ExpOps {
         )))?;
         Ok(Self {
             expand: m.function("q4_expand")?,
+            publish_routes: m.function("q4_publish_routes")?,
+            wait_routes: m.function("q4_wait_routes")?,
+            wait_flag: m.function("q4_wait_flag")?,
+            compact_counts: m.function("q4_compact_counts")?,
+            compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
+            linear_tile2: m.function("q4_linear_tile2")?,
+            linear_tile8: m.function("q4_linear_tile8")?,
+            linear_tile8_half: m.function("q4_linear_tile8_half")?,
+            project_rows8: m.function("q4_project_rows8")?,
+            project_ple_rows4: m.function("q4_project_ple_rows4")?,
+            pack_hc: m.function("q4_pack_hc")?,
+            small_projection: m.function("q4_small_projections")?,
+            hc_vec: m.function("q4_hc_vec")?,
+            hc_tile: m.function("q4_hc_tile")?,
+            up_mix: m.function("q4_up_mix")?,
+            up_mix_rows: m.function("q4_hc_up_rows")?,
+            hc_down_tc: [m.function("q4_hc_down_tc")?, m.function("q4_hc_down_tc_h")?],
+            hc_down_reduce: m.function("q4_hc_down_reduce")?,
+            hc_inject_rows: m.function("q4_hc_inject_rows")?,
+            hc_up_tc: [m.function("q4_hc_up_tc")?, m.function("q4_hc_up_tc_h")?],
+            sparse_prefill_tc: m.function("q4_sparse_prefill_tc")?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -47,12 +104,95 @@ impl Qwen4ExpOps {
             index_pool: m.function("q4_index_pool")?,
             index_scores: m.function("q4_index_scores")?,
             index_select: m.function("q4_index_select")?,
+            compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
+                            m.function("q4_index_4096")?],
+            hc8_quantize: m.function("q4_hc8_quantize")?,
+            hc8_dequant: m.function("q4_hc8_dequant")?,
+            hc8_norm_down: m.function("q4_hc8_norm_down")?,
+            hc8_norm_down_apply: m.function("q4_hc8_norm_down_apply")?,
+            hc8_norm_up_mix: m.function("q4_hc8_norm_up_mix")?,
+            hc8_norm_up_mix_apply: m.function("q4_hc8_norm_up_mix_apply")?,
+            gdn_prep: m.function("q4_gdn_prep")?,
+            gdn_prefill: m.function("q4_gdn_prefill")?,
+            project_exact_f16: m.function("q4_project_exact_f16")?,
+            project_exact_packed: m.function("q4_project_exact_packed")?,
+            hc_norm_inject: [m.function("q4_hc_norm_inject")?, m.function("q4_hc_norm_inject_h")?],
+            router_tc: m.function("q4_router_tc")?,
             _module: m,
         })
     }
+    /// Build work items from the already resident routes so metadata uploads cannot queue
+    /// behind the following layer's expert transfers. Each item holds up to `tile` (16 or 32)
+    /// (row, slot) pairs of one expert in `members[item * tile + m]`, padded with -1. A
+    /// nonzero `pos` receives each pair's position `item * tile + m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_groups(&self, stream: &Stream, mut picks: CuDevicePtr, mut map: CuDevicePtr,
+        mut mapped: CuDevicePtr, mut offsets: CuDevicePtr, mut count: CuDevicePtr,
+        mut uids: CuDevicePtr, mut members: CuDevicePtr, pairs: usize, tile: usize,
+        mut pos: CuDevicePtr) -> Result<()> {
+        assert!(tile == 16 || tile == 32);
+        let mut pairs = pairs as i32;
+        let mut tile = tile as i32;
+        let mut histogram = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut mapped).cast(),
+            (&raw mut offsets).cast(), (&raw mut count).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast()];
+        let mut fill = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut offsets).cast(),
+            (&raw mut uids).cast(), (&raw mut members).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast(),
+            (&raw mut pos).cast()];
+        unsafe {
+            self.compact_counts.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut histogram)?;
+            self.compact_members.launch((512, 1, 1), (256, 1, 1), 0, stream, &mut fill)
+        }
+    }
+
+    pub fn publish_routes(&self, stream: &Stream, mut ids: CuDevicePtr, mut map: CuDevicePtr,
+                          mut row: CuDevicePtr, mut miss: CuDevicePtr, groups: Option<[CuDevicePtr; 4]>) -> Result<()> {
+        let [mut mapped, mut uids, mut count, mut members] = groups.unwrap_or([0; 4]);
+        let mut args = [(&raw mut ids).cast(), (&raw mut map).cast(), (&raw mut row).cast(), (&raw mut miss).cast(),
+            (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(), (&raw mut members).cast()];
+        unsafe { self.publish_routes.launch((1,1,1), (32,1,1), 0, stream, &mut args) }
+    }
+    /// Resolve the singleton graph's ten slot IDs after the host has serviced any misses.
+    /// A wait longer than `timeout_ns` sets the mapped `fault` word, and later waits that
+    /// see it stop waiting; the host must read `fault` after the replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_routes(&self, stream: &Stream, mut row: CuDevicePtr, mut miss: CuDevicePtr,
+                       mut picks: CuDevicePtr, mut map: CuDevicePtr, slots: usize, mut mapped: CuDevicePtr,
+                       mut uids: CuDevicePtr, mut count: CuDevicePtr, mut members: CuDevicePtr,
+                       miss_only: bool, mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
+        let mut size = slots as i32;
+        let mut filter = i32::from(miss_only);
+        let mut args = [(&raw mut row).cast(), (&raw mut miss).cast(), (&raw mut picks).cast(),
+            (&raw mut map).cast(), (&raw mut size).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(),
+            (&raw mut count).cast(), (&raw mut members).cast(), (&raw mut filter).cast(),
+            (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
+        unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Spin until the mapped `flag` word is nonzero, bounded by `timeout_ns` like `wait_routes`.
+    pub fn wait_flag(&self, stream: &Stream, mut flag: CuDevicePtr, mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
+        let mut args = [(&raw mut flag).cast(), (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
+        unsafe { self.wait_flag.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut args) }
+    }
+
     /// Split fp16 [rows, 5, 128], append the raw keys, then pool newly complete blocks.
     #[allow(clippy::too_many_arguments)]
     pub fn index_update(
+        &self,
+        stream: &Stream,
+        qk: CuDevicePtr,
+        qw: CuDevicePtr,
+        kw: CuDevicePtr,
+        queries: CuDevicePtr,
+        raw: CuDevicePtr,
+        pooled: CuDevicePtr,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        self.index_update_ctrl(stream, qk, qw, kw, queries, raw, pooled, position, rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_update_ctrl(
         &self,
         stream: &Stream,
         mut qk: CuDevicePtr,
@@ -63,6 +203,7 @@ impl Qwen4ExpOps {
         mut pooled: CuDevicePtr,
         position: usize,
         rows: usize,
+        mut control: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -74,6 +215,7 @@ impl Qwen4ExpOps {
             (&raw mut queries).cast(),
             (&raw mut raw).cast(),
             (&raw mut pos).cast(),
+            (&raw mut control).cast(),
         ];
         unsafe {
             self.index_stage
@@ -81,16 +223,17 @@ impl Qwen4ExpOps {
         }
         let mut first = (position / 4) as i32;
         let count = (position + rows) / 4 - position / 4;
-        if count > 0 {
+        if count > 0 || control != 0 {
             let mut args = [
                 (&raw mut raw).cast(),
                 (&raw mut kw).cast(),
                 (&raw mut pooled).cast(),
                 (&raw mut first).cast(),
+                (&raw mut control).cast(),
             ];
             unsafe {
                 self.index_pool
-                    .launch((count as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
+                    .launch((count.max(1) as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
             }
         }
         Ok(())
@@ -101,12 +244,27 @@ impl Qwen4ExpOps {
     pub fn index_select(
         &self,
         stream: &Stream,
+        queries: CuDevicePtr,
+        pooled: CuDevicePtr,
+        scores: CuDevicePtr,
+        ids: CuDevicePtr,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        self.index_select_ctrl(stream, queries, pooled, scores, ids, position, rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_select_ctrl(
+        &self,
+        stream: &Stream,
         mut queries: CuDevicePtr,
         mut pooled: CuDevicePtr,
         mut scores: CuDevicePtr,
         mut ids: CuDevicePtr,
         position: usize,
         rows: usize,
+        mut control: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -120,6 +278,7 @@ impl Qwen4ExpOps {
             (&raw mut scores).cast(),
             (&raw mut pos).cast(),
             (&raw mut stride).cast(),
+            (&raw mut control).cast(),
         ];
         if blocks > 0 {
             unsafe {
@@ -137,11 +296,15 @@ impl Qwen4ExpOps {
             (&raw mut ids).cast(),
             (&raw mut pos).cast(),
             (&raw mut stride).cast(),
+            (&raw mut control).cast(),
         ];
-        unsafe {
-            self.index_select
-                .launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)
-        }
+        let (kernel, threads) = match blocks {
+            513..=1024 => (&self.compact_index[0], 256),
+            1025..=2048 => (&self.compact_index[1], 256),
+            2049..=4096 => (&self.compact_index[2], 256),
+            _ => (&self.index_select, 128),
+        };
+        unsafe { kernel.launch((rows as u32, 1, 1), (threads, 1, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,10 +365,27 @@ impl Qwen4ExpOps {
         rows: usize,
         mode: Projection,
     ) -> Result<()> {
-        let grid = (outputs.div_ceil(8) as u32, rows as u32, 1);
-        if grid.0 == 0 || grid.1 == 0 {
+        if outputs == 0 || rows == 0 {
             return Ok(());
         }
+        let tiled = rows.is_multiple_of(4) && outputs >= 256;
+        let scatter = inputs == 2560 && rows.is_multiple_of(8) && outputs.is_multiple_of(32);
+        let ple = matches!(mode, Projection::Ple) && matches!(outputs, 2560 | 10240);
+        let router = matches!(mode, Projection::Plain) && outputs == 512;
+        let (kernel, columns, groups, threads) = if scatter && rows >= 128 && (ple || router) {
+            (&self.project_rows8, 16, rows / 8, 128)
+        } else if scatter && rows >= 16 && ple {
+            (&self.project_ple_rows4, 32, rows / 4, 128)
+        } else if tiled && matches!(mode, Projection::Ple) && outputs.is_multiple_of(8) {
+            (&self.linear_tile8_half, 32, rows / 4, 128)
+        } else if tiled && outputs == 320 {
+            (&self.linear_tile2, 8, rows / 4, 128)
+        } else if tiled && outputs.is_multiple_of(8) {
+            (&self.linear_tile8, 32, rows / 4, 128)
+        } else {
+            (&self.linear, 8, rows, 256)
+        };
+        let grid = (outputs.div_ceil(columns) as u32, groups as u32, 1);
         let mut inputs = inputs as i32;
         let mut outputs = outputs as i32;
         let mut mode = mode as i32;
@@ -217,8 +397,284 @@ impl Qwen4ExpOps {
             std::ptr::addr_of_mut!(outputs).cast(),
             std::ptr::addr_of_mut!(mode).cast(),
         ];
-        unsafe { self.linear.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+        unsafe { kernel.launch(grid, (threads, 1, 1), 0, stream, &mut args) }
     }
+    /// Permute each complete 256-weight segment in place before the first dot product.
+    pub fn pack_projection(&self, stream: &Stream, buffer: &crate::DeviceBuf) -> Result<()> {
+        assert!(buffer.len().is_multiple_of(256 * 2));
+        let mut weights = buffer.ptr();
+        let mut args = [(&raw mut weights).cast()];
+        let tiles = buffer.len() / (256 * 2);
+        unsafe { self.pack_hc.launch((tiles as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    pub fn small_projections(
+        &self, stream: &Stream, mut x: CuDevicePtr, mut weights: [CuDevicePtr; 2],
+        mut outputs: [CuDevicePtr; 2], channels: usize, rows: usize,
+    ) -> Result<()> {
+        let columns = channels * if weights[1] == 0 { 1 } else { 2 };
+        let mut channels = channels as i32;
+        let mut args = [(&raw mut x).cast(), (&raw mut weights[0]).cast(), (&raw mut weights[1]).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut channels).cast()];
+        unsafe { self.small_projection.launch((columns.div_ceil(4) as u32, rows as u32, 1),
+                                              (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Router logits `y [rows][512]` for prefill rows from FP32 `x [rows][2560]` and the row-major
+    /// FP16 router, on tensor cores (rounding-level change against `linear`).
+    pub fn router_tc(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr, mut y: CuDevicePtr,
+                     rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut count = rows as i32;
+        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut count).cast()];
+        unsafe { self.router_tc.launch((512 / 64, rows.div_ceil(32) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// One HC site's `apply` (when `pending` = (post, sub)), `norm` (streams `x` -> `y`, D = 2560)
+    /// and, with `inject`, the `hc_inject_rows` dots into `post`, bit-identical to those kernels.
+    /// `half` stores `y` rounded to FP16 for the `half` tensor-core projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_norm_inject(&self, stream: &Stream, mut x: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>,
+                          mut w: CuDevicePtr, mut y: CuDevicePtr, mut inject: CuDevicePtr, mut post: CuDevicePtr,
+                          rows: usize, half: bool) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pending_post, mut pending_sub) = pending.unwrap_or((0, 0));
+        let mut args = [(&raw mut x).cast(), (&raw mut pending_post).cast(), (&raw mut pending_sub).cast(),
+                        (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut inject).cast(), (&raw mut post).cast()];
+        unsafe { self.hc_norm_inject[usize::from(half)].launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// `linear` for the PLE key/value projections on prefill rows (`rows >= 16`, a multiple of 8),
+    /// bit-identical to the `q4_project_rows8` / `q4_project_ple_rows4` it replaces there.
+    pub fn ple_project_prefill(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr, mut y: CuDevicePtr,
+                               outputs: usize, rows: usize) -> Result<()> {
+        assert!(outputs.is_multiple_of(16));
+        let (mut r, mut n, mut mode) = (rows as i32, outputs as i32, Projection::Ple as i32);
+        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut r).cast(),
+                        (&raw mut n).cast(), (&raw mut mode).cast()];
+        unsafe {
+            self.project_exact_f16.launch((rows.div_ceil(16) as u32, (outputs / 16) as u32, 1), (128, 1, 1), 0,
+                                          stream, &mut args)
+        }
+    }
+
+    /// `small_projections` with both matrices (GDN a/b) for prefill rows, bit-identical to it.
+    /// Faster from about 64 rows; slower below 32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn small_projections_prefill(
+        &self, stream: &Stream, mut x: CuDevicePtr, mut weights: [CuDevicePtr; 2],
+        mut outputs: [CuDevicePtr; 2], channels: usize, rows: usize,
+    ) -> Result<()> {
+        assert!(weights[1] != 0 && channels.is_multiple_of(16));
+        let (mut r, mut n) = (rows as i32, channels as i32);
+        let mut args = [(&raw mut x).cast(), (&raw mut weights[0]).cast(), (&raw mut weights[1]).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut r).cast(), (&raw mut n).cast()];
+        unsafe {
+            self.project_exact_packed.launch((rows.div_ceil(16) as u32, (2 * channels / 16) as u32, 1), (128, 1, 1),
+                                             0, stream, &mut args)
+        }
+    }
+
+    /// Prefill GatedDeltaNet over `rows` tokens, bit-identical to `Qwen35Ops::gdn_step` (same
+    /// grid, same arithmetic in the same order) but with the state-independent work done by a
+    /// parallel pass first. `scratch` holds `rows * (nh_k * 256 + nh_v * 2)` f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_prefill(
+        &self, stream: &Stream, mut qkv_conv: CuDevicePtr, mut a: CuDevicePtr, mut b: CuDevicePtr,
+        mut a_log: CuDevicePtr, mut dt_bias: CuDevicePtr, mut state: CuDevicePtr, mut out: CuDevicePtr,
+        scratch: CuDevicePtr, rows: usize, nh_k: usize, nh_v: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(nh_v % nh_k == 0 && nh_v / nh_k <= 128);
+        let (mut qk, mut gates) = (scratch, scratch + (rows * nh_k * 256 * 4) as CuDevicePtr);
+        let (mut count, mut nk, mut nv, mut stride) = (rows as i32, nh_k as i32, nh_v as i32, nh_v as i32);
+        let mut prep = [(&raw mut qkv_conv).cast(), (&raw mut a).cast(), (&raw mut b).cast(),
+            (&raw mut a_log).cast(), (&raw mut dt_bias).cast(), (&raw mut qk).cast(), (&raw mut gates).cast(),
+            (&raw mut nk).cast(), (&raw mut nv).cast(), (&raw mut stride).cast()];
+        let mut s_out = state;
+        let mut step = [(&raw mut qkv_conv).cast(), (&raw mut qk).cast(), (&raw mut gates).cast(),
+            (&raw mut state).cast(), (&raw mut s_out).cast(), (&raw mut out).cast(), (&raw mut count).cast(),
+            (&raw mut nk).cast(), (&raw mut nv).cast()];
+        unsafe {
+            self.gdn_prep.launch((rows as u32, nh_k as u32, 1), (128, 1, 1), 0, stream, &mut prep)?;
+            self.gdn_prefill.launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut step)
+        }
+    }
+
+    /// Both matrices use the same 256-feature lane permutation. The final mixer has no inject.
+    pub fn hc_down(
+        &self, stream: &Stream, mut inputs: CuDevicePtr, mut down: CuDevicePtr,
+        mut inject: CuDevicePtr, mut low: CuDevicePtr, mut post: CuDevicePtr, rows: usize,
+    ) -> Result<()> {
+        let side = u32::from(inject != 0);
+        let mut count = rows as i32;
+        let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut inject).cast(),
+            (&raw mut low).cast(), (&raw mut post).cast(), (&raw mut count).cast()];
+        if rows <= 16 {
+            unsafe { self.hc_vec.launch((40 + side, rows as u32, 1), (256, 1, 1), 0, stream, &mut args) }
+        } else {
+            unsafe { self.hc_tile.launch((20 + 8 * side, rows.div_ceil(8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+        }
+    }
+
+    pub fn up_mix_rows(&self, stream: &Stream, mut low: CuDevicePtr, mut up: CuDevicePtr,
+                       mut norm: CuDevicePtr, mut mixed: CuDevicePtr, dim: usize, rows: usize) -> Result<()> {
+        assert!(rows.is_multiple_of(8) && dim.is_multiple_of(4));
+        let mut size = dim as i32;
+        let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
+                        (&raw mut mixed).cast(), (&raw mut size).cast()];
+        unsafe { self.up_mix_rows.launch(((dim / 4) as u32, (rows / 8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// K slices of the tensor-core down projection; `hc_down_tc_scratch` sizes its partial sums.
+    pub const HC_TC_SPLITS: usize = 8;
+    pub fn hc_down_tc_scratch(rows: usize) -> usize {
+        Self::HC_TC_SPLITS * rows.next_multiple_of(128) * 320 * 4
+    }
+
+    /// Tensor-core prefill down projection with row-major FP16 `down` [320, 10,240]. FP32 inputs
+    /// split into an FP16 hi/lo pair, so `low` matches `hc_down` to rounding but not bit for bit;
+    /// `half` takes FP16 inputs (`hc_norm_inject`'s `half` output) in one MMA per step.
+    /// The optional inject side runs `hc_down`'s exact code on FP32 inputs only.
+    /// `part` holds `hc_down_tc_scratch(rows)` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_tc(
+        &self, stream: &Stream, mut inputs: CuDevicePtr, mut down: CuDevicePtr, mut inject: CuDevicePtr,
+        mut part: CuDevicePtr, mut low: CuDevicePtr, mut post: CuDevicePtr, rows: usize, half: bool,
+    ) -> Result<()> {
+        assert!(!half || inject == 0, "the inject dots need FP32 inputs");
+        // Row tiles: 64 for the hi/lo kernel, 128 for the FP16 one.
+        let tile = if half { 128 } else { 64 };
+        let padded = rows.next_multiple_of(tile);
+        let splits = Self::HC_TC_SPLITS;
+        let (mut count, mut pad, mut kslice, mut nsplit) = (rows as i32, padded as i32, (10240 / splits) as i32, splits as i32);
+        let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut part).cast(),
+            (&raw mut count).cast(), (&raw mut pad).cast(), (&raw mut kslice).cast()];
+        unsafe {
+            self.hc_down_tc[usize::from(half)].launch((5, (padded / tile) as u32, splits as u32),
+                                                      (if half { 256 } else { 128 }, 1, 1), 0, stream, &mut args)?;
+        }
+        let mut args = [(&raw mut part).cast(), (&raw mut low).cast(), (&raw mut count).cast(),
+            (&raw mut pad).cast(), (&raw mut nsplit).cast()];
+        unsafe { self.hc_down_reduce.launch(((rows * 320).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)? };
+        if inject != 0 {
+            let mut args = [(&raw mut inputs).cast(), (&raw mut inject).cast(), (&raw mut post).cast()];
+            unsafe { self.hc_inject_rows.launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)? };
+        }
+        Ok(())
+    }
+
+    /// Tensor-core `up_mix_rows` with row-major FP16 `up` [4 x dim, 320]; matches it to rounding.
+    /// `half` reads FP16 `norm` and rounds `low` to FP16 (one MMA per step instead of hi/lo).
+    #[allow(clippy::too_many_arguments)]
+    pub fn up_mix_tc(&self, stream: &Stream, mut low: CuDevicePtr, mut up: CuDevicePtr,
+                     mut norm: CuDevicePtr, mut mixed: CuDevicePtr, dim: usize, rows: usize, half: bool) -> Result<()> {
+        assert!(dim.is_multiple_of(64));
+        let (mut size, mut count) = (dim as i32, rows as i32);
+        let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
+                        (&raw mut mixed).cast(), (&raw mut size).cast(), (&raw mut count).cast()];
+        let tile = if half { 64 } else { 32 };
+        unsafe {
+            self.hc_up_tc[usize::from(half)].launch(((dim / 64) as u32, rows.div_ceil(tile) as u32, 1), (256, 1, 1), 0,
+                                                    stream, &mut args)
+        }
+    }
+
+    /// Tensor-core sparse-index attention for prefill rows (see `q4_sparse_prefill_tc`): same
+    /// operands as `Qwen35Ops::sparse_gqa`, 24 query heads over 2 KV heads of 256 features.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_prefill_tc(&self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr, mut k: CuDevicePtr,
+                             mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr, rows: usize,
+                             pos: usize, capacity: usize) -> Result<()> {
+        let (mut p, mut c) = (pos as i32, capacity as i32);
+        let mut args = [(&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(), (&raw mut v).cast(),
+                        (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast()];
+        unsafe { self.sparse_prefill_tc.launch((rows as u32, 2, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Quantize a row-major FP16 `[rows, k]` matrix to INT8 with one FP16 scale per 64 inputs.
+    /// `tiled` selects the singleton up-projection layout (`rows` = 10,240, `k` = 320).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_quantize(&self, stream: &Stream, mut w: CuDevicePtr, mut q: CuDevicePtr, mut scales: CuDevicePtr,
+                        rows: usize, k: usize, tiled: bool) -> Result<()> {
+        assert!(k.is_multiple_of(64) && (!tiled || (rows == 10240 && k == 320)));
+        let warps = rows * k / 64;
+        let (mut r, mut kk, mut t) = (rows as i32, k as i32, i32::from(tiled));
+        let mut args = [(&raw mut w).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
+                        (&raw mut r).cast(), (&raw mut kk).cast(), (&raw mut t).cast()];
+        unsafe { self.hc8_quantize.launch((warps.div_ceil(8) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Expand an INT8 matrix from `hc8_quantize` into FP16. `layout` 0 keeps row-major order,
+    /// 1 reads the tiled up-projection layout, 2 writes the `pack_projection` order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_dequant(&self, stream: &Stream, mut q: CuDevicePtr, mut scales: CuDevicePtr, mut w: CuDevicePtr,
+                       rows: usize, k: usize, layout: i32) -> Result<()> {
+        assert!(matches!(layout, 0 | 1) || (layout == 2 && k.is_multiple_of(256)));
+        let (mut r, mut kk, mut t) = (rows as i32, k as i32, layout);
+        let mut args = [(&raw mut q).cast(), (&raw mut scales).cast(), (&raw mut w).cast(),
+                        (&raw mut r).cast(), (&raw mut kk).cast(), (&raw mut t).cast()];
+        unsafe { self.hc8_dequant.launch(((rows * k).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Singleton INT8 down projection with the site's RMS norm folded in: reads the residual
+    /// streams `x` and norm weight `nw`, writes per-stream partial sums `[4, 320]`, the four
+    /// inverse RMS values to `inv`, and with `inject` the 32 inject chain sums to `isum`, all
+    /// for `hc8_norm_up_mix`. `pending` = (post, sub) of an `apply` not yet run on `x`: the
+    /// kernel reads the updated streams and `hc8_norm_up_mix` with the same `pending` stores them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_norm_down(&self, stream: &Stream, mut x: CuDevicePtr, mut nw: CuDevicePtr, mut q: CuDevicePtr,
+                         mut scales: CuDevicePtr, mut inject: CuDevicePtr, mut partial: CuDevicePtr,
+                         mut isum: CuDevicePtr, mut inv: CuDevicePtr,
+                         pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+        let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
+        let mut args = [(&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
+                        (&raw mut inject).cast(), (&raw mut partial).cast(), (&raw mut isum).cast(),
+                        (&raw mut inv).cast(), (&raw mut pre_post).cast(), (&raw mut pre_sub).cast()];
+        let (f, args) = match pending {
+            Some(_) => (&self.hc8_norm_down_apply, &mut args[..]),
+            None => (&self.hc8_norm_down, &mut args[..8]),
+        };
+        unsafe { f.launch((80, 1, 1), (256, 1, 1), 0, stream, args) }
+    }
+
+    /// Singleton INT8 up projection and four-stream mix from `hc8_norm_down` partial sums;
+    /// rebuilds the normalized streams from `x`, `nw` and `inv`. A non-zero `isum` also turns
+    /// the inject chain sums into the four gates at `post`. With `pending` it stores the
+    /// updated streams to `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc8_norm_up_mix(&self, stream: &Stream, mut partial: CuDevicePtr, mut q: CuDevicePtr,
+                           mut scales: CuDevicePtr, mut x: CuDevicePtr, mut nw: CuDevicePtr,
+                           mut inv: CuDevicePtr, mut mixed: CuDevicePtr, mut isum: CuDevicePtr,
+                           mut post: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+        let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
+        let mut args = [(&raw mut partial).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
+                        (&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut inv).cast(), (&raw mut mixed).cast(),
+                        (&raw mut isum).cast(), (&raw mut post).cast(), (&raw mut pre_post).cast(),
+                        (&raw mut pre_sub).cast()];
+        let (f, args) = match pending {
+            Some(_) => (&self.hc8_norm_up_mix_apply, &mut args[..]),
+            None => (&self.hc8_norm_up_mix, &mut args[..9]),
+        };
+        unsafe { f.launch((80, 1, 1), (128, 1, 1), 0, stream, args) }
+    }
+
+    /// Apply the 320-wide hyper-connection up projection and mix its four streams.
+    pub fn up_mix(&self, stream: &Stream, mut low: CuDevicePtr, mut up: CuDevicePtr,
+                  mut norm: CuDevicePtr, mut mixed: CuDevicePtr, dim: usize) -> Result<()> {
+        let grid = (dim.div_ceil(2) as u32, 1, 1);
+        let mut d = dim as i32;
+        let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
+                        (&raw mut mixed).cast(), (&raw mut d).cast()];
+        unsafe { self.up_mix.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mix(
         &self,

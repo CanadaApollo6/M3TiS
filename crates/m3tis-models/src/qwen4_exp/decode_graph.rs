@@ -1,0 +1,250 @@
+mod cache_graph;
+use cache_graph::CacheGraph;
+use super::*;
+use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
+
+struct Buffers {
+    x: DeviceBuf,
+    embedding: DeviceBuf,
+    packed: DeviceBuf,
+    mixed: DeviceBuf,
+    post: DeviceBuf,
+    picks: DeviceBuf,
+    weights: DeviceBuf,
+    shared: DeviceBuf,
+    gate: DeviceBuf,
+    slots: DeviceBuf,
+    routed: DeviceBuf,
+}
+
+impl Buffers {
+    fn prefix(&self, d: &Device, l: &Layer, state: &mut MixerState, pos: usize) -> Result<()> {
+        let (mixed, post) = d.mlp_input(&self.x, l, state, pos, 1)?;
+        d.s.dtod_async(self.mixed.ptr(), mixed.ptr(), self.mixed.len())?;
+        d.s.dtod_async(self.post.ptr(), post.ptr(), self.post.len())?;
+        d.route(&self.mixed, &l.moe, &self.picks, &self.weights, 1)
+    }
+
+    fn shared(&self, d: &Device, l: &Layer) -> Result<()> {
+        let (shared, gate) = d.shared(&self.mixed, &l.moe, 1)?;
+        d.s.dtod_async(self.shared.ptr(), shared.ptr(), self.shared.len())?;
+        d.s.dtod_async(self.gate.ptr(), gate.ptr(), self.gate.len())?;
+        Ok(())
+    }
+
+    /// A first wave writes individual expert outputs into the fixed slot_y scratch. The
+    /// second wave computes the missing slots, then combines all ten in original router order.
+    fn wave(&self, d: &Device, runtime: &MoeRuntime, finish: bool) -> Result<()> {
+        let view = runtime.view(D, 640, Codebook::Mul1);
+        d.experts.run_moe_ext(&d.s, &view, &d.es, self.mixed.ptr(), D, InputDType::F32,
+            self.slots.ptr(), if finish { self.weights.ptr() } else { 0 }, self.routed.ptr(),
+            1, 10, true, 10, false)?;
+        if finish {
+            d.q.shared_residual_add(&d.s, self.routed.ptr(), self.shared.ptr(), self.gate.ptr(), 1, D)?;
+            d.op.apply(&d.s, self.x.ptr(), self.post.ptr(), self.routed.ptr(), D, HD)?;
+        }
+        Ok(())
+    }
+
+    fn tail(&self, d: &Device, pool: &MoeRuntime, i: usize) -> Result<()> {
+        let routed = d.routed(&self.mixed, pool, i, &self.picks, &self.weights, 1, 10)?;
+        d.q.shared_residual_add(&d.s, routed.ptr(), self.shared.ptr(), self.gate.ptr(), 1, D)?;
+        d.op.apply(&d.s, self.x.ptr(), self.post.ptr(), routed.ptr(), D, HD)?;
+        Ok(())
+    }
+}
+
+// One bank per engine state. Graph kernels refer to its recurrent states, weights,
+// fixed temporaries and mutable slot tables. Reset clears state in place.
+pub(super) struct DecodeGraphs {
+    schedule: Schedule,
+    host_embedding: PinnedHostBuf,
+    host_packed: PinnedHostBuf,
+    input_done: Event,
+    position: DeviceBuf,
+    buffers: Buffers,
+    _scratch: Scratch,
+}
+
+enum Schedule {
+    Whole(CacheGraph),
+    Layers(LayerGraphs),
+}
+
+struct LayerGraphs {
+    ple: CudaGraphExec,
+    prefix: Vec<CudaGraphExec>,
+    sparse_prefix: Vec<Option<CudaGraphExec>>,
+    shared: Vec<CudaGraphExec>,
+    tail: Vec<CudaGraphExec>,
+    hit_wave: CudaGraphExec,
+    miss_wave: CudaGraphExec,
+    host_slots: PinnedHostBuf,
+    host_ids: PinnedHostBuf,
+    route_ready: Event,
+}
+
+fn record(s: &Stream, operations: impl FnOnce() -> Result<()>) -> Result<CudaGraphExec> {
+    s.begin_capture()?;
+    if let Err(e) = operations() {
+        s.abort_capture();
+        return Err(e);
+    }
+    Ok(s.end_capture_instantiate()?)
+}
+
+impl DecodeGraphs {
+    pub fn capture(model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState) -> Result<Self> {
+        let d = &mut model.dev;
+        let buffers = Buffers {
+            x: d.ctx.alloc_device(HD * 4)?,
+            embedding: d.ctx.alloc_device(D * 4)?,
+            packed: d.ctx.alloc_device(ngram::TOKEN_BYTES)?,
+            mixed: d.ctx.alloc_device(D * 4)?,
+            post: d.ctx.alloc_device(4 * 4)?,
+            picks: d.ctx.alloc_device(10 * 4)?,
+            weights: d.ctx.alloc_device(10 * 4)?,
+            shared: d.ctx.alloc_device(D * 4)?,
+            gate: d.ctx.alloc_device(4)?,
+            slots: d.ctx.alloc_device(10 * 4)?,
+            routed: d.ctx.alloc_device(D * 4)?,
+        };
+        let host_embedding = d.ctx.alloc_pinned(D * 4)?;
+        let host_packed = d.ctx.alloc_pinned(ngram::TOKEN_BYTES)?;
+        let input_done = d.ctx.event()?;
+        // The shared RoPE control also reads the rotary offset from word five.
+        let position = d.ctx.alloc_device(6 * 4)?;
+        d.s.memset_d32_async(position.ptr(), 0, 6)?;
+        let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx, state.max_ctx)?);
+        d.decode_position = position.ptr();
+        let result = if std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
+            LayerGraphs::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Layers)
+        } else {
+            CacheGraph::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Whole)
+        };
+        d.decode_position = 0;
+        let scratch = std::mem::replace(&mut d.scratch, old);
+        Ok(Self { schedule: result?, position, buffers, host_embedding, host_packed, input_done, _scratch: scratch })
+    }
+
+    pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
+        if state.position >= state.max_ctx {
+            return Err("Flash-Next decode exceeds allocated context".into());
+        }
+        let b = &self.buffers;
+        model.dev.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
+        let mut pending = if model.layers.len() > 1 { Some(model.store.start(&[token], state.history)?) } else { None };
+        if !(0..VOCAB as i32).contains(&token) { return Err("invalid Flash-Next decode token".into()); }
+        // A previous call can return early. Fence both host inputs before writing them again.
+        self.input_done.synchronize()?;
+        model.embed.gather_f32(&[token], self.host_embedding.as_f32_mut());
+        let d = &model.dev;
+        unsafe { d.s.htod_async(b.embedding.ptr(), self.host_embedding.as_ptr(), b.embedding.len())?; }
+        self.input_done.record(&d.s)?;
+        d.op.expand(&d.s, b.embedding.ptr(), b.x.ptr(), D, HD)?;
+        if let Schedule::Whole(graph) = &mut self.schedule {
+            if let Some(pending) = pending.take() {
+                let packed = pending.finish(&mut state.history)?;
+                self.host_packed.as_mut_slice().copy_from_slice(&packed);
+                unsafe { d.s.htod_async(b.packed.ptr(), self.host_packed.as_ptr(), b.packed.len())?; }
+                self.input_done.record(&d.s)?;
+            }
+            graph.run(model, state.position)?;
+            state.position += 1;
+            return model.last_device_logits(&b.x, 1);
+        }
+        let Schedule::Layers(layers) = &mut self.schedule else { unreachable!() };
+        for i in 0..model.layers.len() {
+            if i == 1 {
+                let packed = pending.take().expect("layer one n-grams").finish(&mut state.history)?;
+                self.host_packed.as_mut_slice().copy_from_slice(&packed);
+                unsafe { d.s.htod_async(b.packed.ptr(), self.host_packed.as_ptr(), b.packed.len())?; }
+                self.input_done.record(&d.s)?;
+                layers.ple.launch(&d.s)?;
+            }
+            let d = &model.dev;
+            let prefix = if state.position >= DENSE_LIMIT {
+                layers.sparse_prefix[i].as_ref().unwrap_or(&layers.prefix[i])
+            } else {
+                &layers.prefix[i]
+            };
+            prefix.launch(&d.s)?;
+            // Only the router download gates host demand. The shared expert uses no
+            // routed weight slots and can run while the pool reads or promotes misses.
+            unsafe { d.s.dtoh_async(layers.host_ids.as_mut_ptr(), b.picks.ptr(), b.picks.len())?; }
+            layers.route_ready.record(&d.s)?;
+            layers.shared[i].launch(&d.s)?;
+            layers.route_ready.synchronize()?;
+            let ids = layers.host_ids.as_i32_mut();
+            let runtime = &mut model.moe;
+            let mut keys = [0; 10];
+            for (key, &id) in keys.iter_mut().zip(ids.iter()) { *key = i * 512 + id as usize; }
+            let nonresident = keys.iter().filter(|&&k| runtime.pool.vram_cache.peek(k).is_none()).count();
+            if (1..10).contains(&nonresident) {
+                let (hits, misses) = runtime.pool.prepare_split_demand(&d.s, &keys, &[], false, true,
+                    &mut runtime.scales, &mut Vec::new())?;
+                debug_assert_eq!((hits, misses), (10 - nonresident, nonresident));
+                let (first, second) = layers.host_slots.as_i32_mut().split_at_mut(10);
+                for (slot, &k) in first.iter_mut().zip(&keys) {
+                    *slot = runtime.pool.vram_cache.peek(k).map_or(-1, |s| s as i32);
+                }
+                unsafe { d.s.htod_async(b.slots.ptr(), first.as_ptr().cast(), 40)?; }
+                layers.hit_wave.launch(&d.s)?;
+                runtime.pool.finish_split_demand(&d.s, &mut runtime.scales)?;
+                for ((slot, &previous), &key) in second.iter_mut().zip(first.iter()).zip(&keys) {
+                    *slot = if previous < 0 {
+                        runtime.pool.vram_cache.peek(key).ok_or("missing promoted Flash-Next expert")? as i32
+                    } else { -1 };
+                }
+                unsafe { d.s.htod_async(b.slots.ptr(), second.as_ptr().cast(), 40)?; }
+                layers.miss_wave.launch(&d.s)?;
+            } else {
+                d.demand(runtime, i, ids)?;
+                layers.tail[i].launch(&d.s)?;
+            }
+            model.moe.pool.mark_compute_done(&d.s)?;
+        }
+        state.position += 1;
+        model.last_device_logits(&b.x, 1)
+    }
+
+    /// Call after the step's logits have been read. Fails a step whose graph stopped
+    /// waiting for the host to load its experts.
+    pub fn check(&self) -> Result<()> {
+        match &self.schedule {
+            Schedule::Whole(graph) => graph.check_fault(),
+            Schedule::Layers(_) => Ok(()),
+        }
+    }
+}
+
+
+impl LayerGraphs {
+    fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,
+               ple: &Ple, buffers: &Buffers) -> Result<Self> {
+        let host_slots = d.ctx.alloc_pinned(20 * 4)?;
+        let host_ids = d.ctx.alloc_pinned(10 * 4)?;
+        let route_ready = d.ctx.event()?;
+        let mut prefix = Vec::with_capacity(layers.len());
+        let mut sparse_prefix = Vec::with_capacity(layers.len());
+        let mut shared = Vec::with_capacity(layers.len());
+        let mut tail = Vec::with_capacity(layers.len());
+            for (i, l) in layers.iter().enumerate() {
+                prefix.push(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], 0))?);
+                sparse_prefix.push(if matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
+                    // The score grid covers the allocation. Its kernels bound reads by the
+                    // position supplied at replay, including incomplete four-token blocks.
+                    Some(record(&d.s, || buffers.prefix(d, l, &mut state.mixers[i], state.max_ctx - 1))?)
+                } else {
+                    None
+                });
+                shared.push(record(&d.s, || buffers.shared(d, l))?);
+                tail.push(record(&d.s, || buffers.tail(d, moe, i))?);
+            }
+        let ple = record(&d.s, || d.ple_from_device(&buffers.x, ple, buffers.packed.ptr(), state.ple_conv.ptr(), 1));
+        let hit_wave = record(&d.s, || buffers.wave(d, moe, false))?;
+        let miss_wave = record(&d.s, || buffers.wave(d, moe, true))?;
+        Ok(Self { ple: ple?, prefix, sparse_prefix, shared, tail, hit_wave, miss_wave, host_slots,
+                  host_ids, route_ready })
+    }
+}

@@ -19,7 +19,7 @@ const CAPACITY: usize = 1_000_000;
 #[derive(Clone)]
 struct Buffer([u8; 2 * PAGE]);
 
-pub(super) struct NgramStore {
+struct Reader {
     // Retire the ring before its destination buffers in case of an undrained I/O error.
     ring: IoRing,
     pages: Vec<Buffer>,
@@ -33,6 +33,43 @@ pub(super) struct NgramStore {
     cache: HashMap<usize, (Box<[u8; ROW]>, u64)>,
     recent: BTreeSet<(u64, usize)>,
     clock: u64,
+}
+pub(super) const TOKEN_BYTES: usize = 16 * ROW;
+
+type Completed = std::result::Result<(Vec<u8>, [i32; 2]), String>;
+type Request = (Vec<i32>, [i32; 2], std::sync::mpsc::SyncSender<Completed>);
+
+pub(super) struct Pending(std::sync::mpsc::Receiver<Completed>);
+impl Pending {
+    pub fn finish(self, history: &mut [i32; 2]) -> Result<Vec<u8>> {
+        let (rows, next) = self.0.recv()??;
+        *history = next;
+        Ok(rows)
+    }
+    /// `finish` if the worker is done, otherwise hand `self` back.
+    pub fn try_finish(self, history: &mut [i32; 2]) -> Result<std::result::Result<Vec<u8>, Self>> {
+        match self.0.try_recv() {
+            Ok(done) => {
+                let (rows, next) = done?;
+                *history = next;
+                Ok(Ok(rows))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(Err(self)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("n-gram worker exited".into()),
+        }
+    }
+}
+
+pub(super) struct NgramStore {
+    tx: Option<std::sync::mpsc::SyncSender<Request>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for NgramStore {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
 }
 impl NgramStore {
     pub fn open(st: &SafetensorsIndex, dir: &Path, eos: i32) -> Result<Self> {
@@ -76,22 +113,54 @@ impl NgramStore {
         let mut tail = vec![0; file.len as usize % PAGE];
         let tail_start = file.len - tail.len() as u64;
         File::open(path)?.read_exact_at(&mut tail, tail_start)?;
-        Ok(Self {
-            ring: IoRing::new(BATCH as u32, false)?,
+        let mult = params(st, format!("{base}.layer_multipliers"))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Request>(1);
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("m3tis-ngram".into()).spawn(move || {
+            let ring = match IoRing::new(BATCH as u32, false) {
+                Ok(ring) => ring,
+                Err(e) => { let _ = ready.send(Err(e)); return; }
+            };
+            let mut reader = Reader {
+            ring,
             pages: vec![Buffer([0; 2 * PAGE]); BATCH],
             file,
             tail,
             shards,
             sizes,
             offsets,
-            mult: params(st, format!("{base}.layer_multipliers"))?,
+            mult,
             eos,
             cache: HashMap::new(),
             recent: BTreeSet::new(),
             clock: 0,
-        })
+            };
+
+            if ready.send(Ok(())).is_err() { return; }
+            for (tokens, mut history, reply) in rx {
+                let result = reader.gather(&tokens, &mut history)
+                    .map(|bytes| (bytes, history)).map_err(|e| e.to_string());
+                let _ = reply.send(result);
+            }
+        })?;
+        started.recv()??;
+        Ok(Self { tx: Some(tx), worker: Some(worker) })
     }
 
+    pub fn start(&self, tokens: &[i32], history: [i32; 2]) -> Result<Pending> {
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        self.tx.as_ref().expect("live n-gram worker").send((tokens.to_vec(), history, reply))
+            .map_err(|_| "n-gram worker exited")?;
+        Ok(Pending(response))
+    }
+
+    #[cfg(test)]
+    pub fn gather(&self, tokens: &[i32], history: &mut [i32; 2]) -> Result<Vec<u8>> {
+        self.start(tokens, *history)?.finish(history)
+    }
+}
+
+impl Reader {
     fn ids(&self, tokens: &[i32], history: &mut [i32; 2]) -> Vec<usize> {
         let mut ids = Vec::with_capacity(tokens.len() * 16);
         for &t in tokens {

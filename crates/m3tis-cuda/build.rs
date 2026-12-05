@@ -16,6 +16,7 @@ fn main() {
     });
     let arch = env::var("M3TIS_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
+    println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_sparse_decode.cuh").display());
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_rotary.cuh").display());
 
     for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "vision_ops"] {

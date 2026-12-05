@@ -86,7 +86,7 @@ fn unit4_reference_attention_substitution() -> Result<()> {
                 d.op.apply(&d.s, x.ptr(), post.unwrap().ptr(), o.ptr(), D, CHUNK * HD)?;
                 routes
             } else {
-                model.block(x, &mut state, i, CHUNK)?
+                model.block(x, &mut state, i, c * CHUNK, CHUNK)?
             };
             let off = (i * n + state.position) * 10;
             overlap += route_overlap(&routes, &reference_routes[off..off + CHUNK * 10]);

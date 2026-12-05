@@ -17,6 +17,14 @@ pub struct Qwen35Ops {
     qkv_prep_mrope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
     sparse_gqa: CudaFunction,
+    sparse_prefill: CudaFunction,
+    q4_dense_one: CudaFunction,
+    sparse_dots: CudaFunction,
+    sparse_coefficients: CudaFunction,
+    sparse_weighted: CudaFunction,
+    sparse_weighted_one: CudaFunction,
+    sparse_gather_values: CudaFunction,
+    sparse_weighted_gathered: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -61,6 +69,14 @@ impl Qwen35Ops {
             qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: module.function("m3tis_qwen4_sparse_gqa")?,
+            sparse_prefill: module.function("m3tis_qwen4_sparse_prefill")?,
+            q4_dense_one: module.function("m3tis_qwen4_dense_one")?,
+            sparse_dots: module.function("m3tis_qwen4_sparse_dots")?,
+            sparse_coefficients: module.function("m3tis_qwen4_sparse_coefficients")?,
+            sparse_weighted: module.function("m3tis_qwen4_sparse_weighted")?,
+            sparse_weighted_one: module.function("m3tis_qwen4_sparse_weighted_one")?,
+            sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
+            sparse_weighted_gathered: module.function("m3tis_qwen4_sparse_weighted_gathered")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -699,7 +715,79 @@ impl Qwen35Ops {
             (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut n).cast(), (&raw mut p).cast(),
             (&raw mut c).cast(),
         ];
-        unsafe { self.sparse_gqa.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
+        let kernel = if rows >= 16 { &self.sparse_prefill } else { &self.sparse_gqa };
+        unsafe { kernel.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
+    }
+
+    /// Compute per-token QK scores concurrently, then consume V in original token order.
+    /// Workspace holds one score and two softmax coefficients for 2,052 tokens per query head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_parallel(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr,
+        k: CuDevicePtr, v: CuDevicePtr, out: CuDevicePtr, blocks: CuDevicePtr,
+        scores: CuDevicePtr, rows: usize, pos: usize, cap: usize,
+    ) -> Result<()> {
+        self.sparse_gqa_parallel_ctrl(stream, q, gate, k, v, out, blocks, scores, rows, pos, cap, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_parallel_ctrl(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr,
+        k: CuDevicePtr, v: CuDevicePtr, out: CuDevicePtr, blocks: CuDevicePtr,
+        scores: CuDevicePtr, rows: usize, pos: usize, cap: usize,
+        control: CuDevicePtr,
+    ) -> Result<()> {
+        self.sparse_gqa_with_value_scratch(stream, q, gate, k, v, out, blocks, scores, rows, pos,
+                                           cap, control, 0)
+    }
+
+    /// Optional feature-major scratch for a singleton's two KV heads. Each of
+    /// their 128 half2 features has space for 2,080 selected token positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_with_value_scratch(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
+        mut scores: CuDevicePtr, rows: usize, pos: usize, cap: usize,
+        mut control: CuDevicePtr, mut gathered: CuDevicePtr,
+    ) -> Result<()> {
+        if rows == 0 { return Ok(()); }
+        let (mut p, mut c) = (pos as i32, cap as i32);
+        let mut coefficients = scores + (rows * 24 * 2052 * 4) as u64;
+        let mut dots = [
+            (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut blocks).cast(), (&raw mut scores).cast(),
+            (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast(),
+        ];
+        let mut prefix = [(&raw mut scores).cast(), (&raw mut coefficients).cast(), (&raw mut p).cast(), (&raw mut control).cast()];
+        let transposed = rows == 1 && gathered != 0;
+        let mut gather = [(&raw mut v).cast(), (&raw mut blocks).cast(), (&raw mut gathered).cast(),
+                          (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast()];
+        let mut values = if transposed { gathered } else { v };
+        let mut weighted = [
+            (&raw mut coefficients).cast(), (&raw mut values).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast(),
+        ];
+        unsafe {
+            self.sparse_dots.launch((257, 24, rows as u32), (32, 8, 1), 0, stream, &mut dots)?;
+            self.sparse_coefficients.launch((rows as u32, 24, 1), (256, 1, 1), 0, stream, &mut prefix)?;
+            if transposed {
+                self.sparse_gather_values.launch((4, 65, 2), (32, 8, 1), 0, stream, &mut gather)?;
+                self.sparse_weighted_gathered.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
+            } else if rows == 1 {
+                self.sparse_weighted_one.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
+            } else {
+                self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_dense_one(&self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut position: CuDevicePtr,
+        capacity: usize) -> Result<()> {
+        let mut capacity = capacity as i32;
+        let mut args = [(&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(),
+            (&raw mut v).cast(), (&raw mut out).cast(), (&raw mut position).cast(), (&raw mut capacity).cast()];
+        unsafe { self.q4_dense_one.launch((1, 3, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2086,7 +2174,13 @@ mod tests {
         // Softmax Top-K router test for E=256/K=8 AND E=512/K=10!
         for (e_cnt, top_k) in [(256usize, 8usize), (512usize, 10usize)] {
             let rows = 3usize;
-            let logits: Vec<f32> = (0..rows * e_cnt).map(|_| lcg(&mut seed) * 3.0).collect();
+            let mut logits: Vec<f32> = (0..rows * e_cnt).map(|_| lcg(&mut seed) * 3.0).collect();
+            if e_cnt == 512 {
+                logits[e_cnt..2 * e_cnt].fill(1.);
+                for (i, x) in logits[2 * e_cnt..].iter_mut().enumerate() {
+                    *x = (i % 13) as f32;
+                }
+            }
             let d_l = ctx.alloc_device(logits.len() * 4).unwrap();
             let d_p = ctx.alloc_device(rows * top_k * 4).unwrap();
             let d_w = ctx.alloc_device(rows * top_k * 4).unwrap();
@@ -2246,7 +2340,11 @@ mod tests {
         for i in 0..vocab {
             host_logits[7 * vocab + i] = f32::NEG_INFINITY;
         }
+        // A row with no value above negative infinity also keeps the CPU default winner.
+        host_logits[6 * vocab..7 * vocab].fill(f32::NEG_INFINITY);
+        host_logits[6 * vocab] = f32::NAN;
         let mut exp_final = expected;
+        exp_final[6] = 0;
         exp_final[7] = 0;
 
         let d_logits = ctx.alloc_device(rows * vocab * 4).unwrap();

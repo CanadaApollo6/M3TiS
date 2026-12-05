@@ -11,6 +11,24 @@ use std::sync::Arc;
 
 const EXL3_DENSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exl3_dense.cubin"));
 
+/// Two planes of the widest singleton output (12,288 / 128 segments each).
+const FUSED_COUNTERS: usize = 2 * 96;
+/// `FUSED_X` in exl3_dense.cu: the largest chunk-aligned K range one split may rotate.
+const FUSED_X: usize = 1408;
+
+/// Fused singleton launches are bit-identical to rot_in + m1 + reduce_svh;
+/// `M3TIS_DENSE_FUSED=0` restores the three-launch path for comparison.
+fn fused_singleton() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_DENSE_FUSED").map_or(true, |v| v != "0"))
+}
+
+/// Inputs one split of a fused singleton launch rotates (whole 128-wide chunks).
+fn fused_range(k: usize, sk: usize) -> usize {
+    let per = k / sk;
+    (0..sk).map(|s| (s * per + per).div_ceil(128) * 128 - s * per / 128 * 128).max().unwrap_or(0)
+}
+
 /// Native EXL3 dense linear weight resident on GPU (`[N, K]`, `K % 128 == 0`, `N % 128 == 0`).
 pub struct Exl3Weight {
     pub trellis: DeviceBuf, // [K/16, N/16, 4*k2] u32
@@ -33,6 +51,8 @@ impl Exl3Weight {
 pub struct Exl3DenseScratch {
     pub x_hat: DeviceBuf,  // [max_rows, max_k] fp16
     pub z_part: DeviceBuf, // [max_z_elems] fp32 (only used when rows <= 8 && sk > 1)
+    /// Segment arrival counters for the fused singleton kernels, zero between launches.
+    pub counters: DeviceBuf, // [FUSED_COUNTERS] u32
     pub max_rows: usize,
     pub max_k: usize,
     pub max_z_elems: usize,
@@ -46,9 +66,14 @@ impl Exl3DenseScratch {
         let max_k = max_k.max(128);
         // sk > 1 is only chosen when N / 128 < 128 (i.e. N <= 16256) and rows <= 8, max sk = 8.
         let max_z_elems = 8 * 8 * 16_384;
+        let counters = ctx.alloc_device(FUSED_COUNTERS * 4)?;
+        let stream = ctx.stream()?;
+        stream.memset_d32_async(counters.ptr(), 0, FUSED_COUNTERS)?;
+        stream.synchronize()?;
         Ok(Self {
             x_hat: ctx.alloc_device(max_rows * max_k * 2)?,
             z_part: ctx.alloc_device(max_z_elems * 4)?,
+            counters,
             max_rows,
             max_k,
             max_z_elems,
@@ -67,6 +92,12 @@ pub struct Exl3DenseKernels {
     reduce_svh: CudaFunction,
     // Indexed by [codebook][k2 - 2].
     m8: [Vec<CudaFunction>; 2],
+    m1_k12_mul1: CudaFunction,
+    m1f_k12_mul1: CudaFunction,
+    pair_m1f: CudaFunction,
+    pair_rotate: CudaFunction,
+    pair_mul1: CudaFunction,
+    pair_reduce: CudaFunction,
     pf: [Vec<CudaFunction>; 2],
 }
 
@@ -90,8 +121,15 @@ impl Exl3DenseKernels {
             load_set("m3tis_exl3_dense_pf", 1)?,
             load_set("m3tis_exl3_dense_pf", 2)?,
         ];
+        let m1_k12_mul1 = module.function("m3tis_exl3_dense_m1_k12_cb2")?;
         Ok(Self {
+            m1f_k12_mul1: module.function("m3tis_exl3_dense_m1f_k12_cb2")?,
+            pair_m1f: module.function("m3tis_exl3_pair_m1f")?,
+            pair_rotate: module.function("m3tis_exl3_pair_rotate")?,
+            pair_mul1: module.function("m3tis_exl3_pair_mul1")?,
+            pair_reduce: module.function("m3tis_exl3_pair_reduce")?,
             _module: module,
+            m1_k12_mul1,
             rot_in,
             reduce_svh,
             m8,
@@ -117,6 +155,12 @@ impl Exl3DenseKernels {
             }
         }
         1
+    }
+
+    /// Use the narrower singleton kernel only for measured split-K Flash-Next shapes.
+    fn singleton(w: &Exl3Weight, scratch: &Exl3DenseScratch) -> bool {
+        Self::choose_split_k(w.n, w.k, scratch.max_z_elems) > 1 && w.cb == Codebook::Mul1 && w.k2 == 12
+            && matches!((w.k, w.n), (2560, 512 | 640 | 6144 | 10240 | 12288) | (640 | 6144, 2560))
     }
 
     #[inline]
@@ -200,6 +244,68 @@ impl Exl3DenseKernels {
         Ok(())
     }
 
+    /// Two contiguous projections of an FP32 input, as used by shared gate/up and
+    /// attention K/V. Other checkpoints and shapes keep their ordinary dense path.
+    pub fn linear_pair(
+        &self, stream: &Stream, scratch: &Exl3DenseScratch, mut input: CuDevicePtr,
+        weights: [&Exl3Weight; 2], mut outputs: [CuDevicePtr; 2], rows: usize, output: InputDType,
+    ) -> Result<()> {
+        let [a, b] = weights;
+        let splits = Self::choose_split_k(a.n, a.k, scratch.max_z_elems);
+        if rows == 0 || a.k != 2560 || !matches!(a.n, 512 | 640) || a.n != b.n || a.k != b.k
+            || [a, b].iter().any(|w| w.k2 != 12 || w.cb != Codebook::Mul1)
+            || splits <= 1 || rows > scratch.max_rows
+            || 2 * rows * a.k * 2 > scratch.x_hat.len()
+            || (rows <= 8 && 2 * rows * a.n * splits > scratch.max_z_elems)
+        {
+            for (weight, dst) in weights.into_iter().zip(outputs) {
+                self.linear_exl3_typed(stream, scratch, input, weight.k, InputDType::F32,
+                    weight, dst, weight.n, rows, output)?;
+            }
+            return Ok(());
+        }
+        let mut rotated = scratch.x_hat.ptr();
+        let mut partial = scratch.z_part.ptr();
+        let mut su = [a.suh.ptr(), b.suh.ptr()];
+        let mut sv = [a.svh.ptr(), b.svh.ptr()];
+        let mut tr = [a.trellis.ptr(), b.trellis.ptr()];
+        let (mut row_count, mut n, mut k) = (rows as i32, a.n as i32, a.k as i32);
+        let mut split_count = splits as i32;
+        let mut source_type = InputDType::F32 as i32;
+        let mut dest_type = output as i32;
+        let mut rotate_args = [(&raw mut input).cast(), (&raw mut su[0]).cast(), (&raw mut su[1]).cast(),
+            (&raw mut rotated).cast(), (&raw mut row_count).cast(), (&raw mut k).cast(), (&raw mut source_type).cast()];
+        let mut mul_args = [(&raw mut rotated).cast(), (&raw mut tr[0]).cast(), (&raw mut tr[1]).cast(),
+            (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(), (&raw mut partial).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut row_count).cast(),
+            (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
+        let mut reduce_args = [(&raw mut partial).cast(), (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut row_count).cast(),
+            (&raw mut n).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
+        if rows == 1 && fused_singleton() && fused_range(a.k, splits) <= FUSED_X
+            && 2 * a.n / 128 <= FUSED_COUNTERS {
+            let mut counters = scratch.counters.ptr();
+            let mut args = [(&raw mut input).cast(), (&raw mut source_type).cast(), (&raw mut su[0]).cast(),
+                (&raw mut su[1]).cast(), (&raw mut tr[0]).cast(), (&raw mut tr[1]).cast(),
+                (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(), (&raw mut partial).cast(),
+                (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut counters).cast(),
+                (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
+            return unsafe {
+                self.pair_m1f.launch(((a.n / 32) as u32, splits as u32, 2), (128, 1, 1), 0, stream, &mut args)
+            };
+        }
+        let cols = if rows == 1 { 32 } else { 128 };
+        let groups = if rows <= 8 { splits } else { rows.div_ceil(32) };
+        unsafe {
+            self.pair_rotate.launch(((a.k / 128) as u32, rows as u32, 2), (32, 1, 1), 0, stream, &mut rotate_args)?;
+            self.pair_mul1.launch(((a.n / cols) as u32, groups as u32, 2), (128, 1, 1), 0, stream, &mut mul_args)?;
+            if rows <= 8 {
+                self.pair_reduce.launch(((a.n / 128) as u32, rows as u32, 2), (32, 1, 1), 0, stream, &mut reduce_args)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn linear_exl3_chunk(
         &self,
@@ -214,6 +320,21 @@ impl Exl3DenseKernels {
         rows: usize,
         output: InputDType,
     ) -> Result<()> {
+        if rows == 1 && fused_singleton() && Self::singleton(w, scratch) {
+            let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
+            if fused_range(w.k, sk) <= FUSED_X && w.n / 128 <= FUSED_COUNTERS {
+                let (mut x_dtype, mut suh, mut tr) = (dtype as i32, w.suh.ptr(), w.trellis.ptr());
+                let (mut svh, mut z, mut counters) = (w.svh.ptr(), scratch.z_part.ptr(), scratch.counters.ptr());
+                let (mut n, mut k, mut sk_i, mut out_dtype) = (w.n as i32, w.k as i32, sk as i32, output as i32);
+                let mut args = [(&raw mut x_ptr).cast(), (&raw mut x_dtype).cast(), (&raw mut suh).cast(),
+                    (&raw mut tr).cast(), (&raw mut svh).cast(), (&raw mut z).cast(), (&raw mut out_ptr).cast(),
+                    (&raw mut counters).cast(), (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut sk_i).cast(),
+                    (&raw mut out_dtype).cast()];
+                return unsafe {
+                    self.m1f_k12_mul1.launch(((w.n / 32) as u32, sk as u32, 1), (128, 1, 1), 0, stream, &mut args)
+                };
+            }
+        }
         let mut xs_i = x_stride as i32;
         let mut suh_ptr = w.suh.ptr();
         let mut xhat_ptr = scratch.x_hat.ptr();
@@ -263,9 +384,12 @@ impl Exl3DenseKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut out_dtype_i as *mut _ as *mut c_void,
             ];
+            let singleton = rows == 1 && Self::singleton(w, scratch);
+            let (kernel, cols) = if singleton { (&self.m1_k12_mul1, 32) }
+                else { (&self.m8[cb_idx][b_idx], 128) };
             unsafe {
-                self.m8[cb_idx][b_idx].launch(
-                    ((w.n / 128) as u32, sk as u32, 1),
+                kernel.launch(
+                    ((w.n / cols) as u32, sk as u32, 1),
                     (128, 1, 1),
                     0,
                     stream,

@@ -1,0 +1,44 @@
+--- a/crates/m3tis-models/src/qwen4_exp/parity.rs
++++ b/crates/m3tis-models/src/qwen4_exp/parity.rs
+@@ -272,8 +272,8 @@
+     }));
+     let ctx = CudaContext::new(0)?;
+     let opts = LoadOptions {
+-        vram_gib: Some(1.8),
+-        ram_gib: 2.,
++        vram_gib: Some(14.1),
++        ram_gib: 22.,
+         ..Default::default()
+     };
+     let model = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
+--- a/crates/m3tis-models/src/qwen4_exp/parity/long.rs
++++ b/crates/m3tis-models/src/qwen4_exp/parity/long.rs
+@@ -460,3 +460,28 @@
+     }
+     Ok(())
+ }
++
++#[test]
++#[ignore]
++fn unit5_export_stock_tails() -> Result<()> {
++    let (mut model, _) = load_model(48)?;
++    let part_val = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
++    let part_idx = model.dev.ctx.alloc_device(CHUNK * 32 * 4)?;
++    let argmax = model.dev.ctx.alloc_device(CHUNK * 4)?;
++    for i in 0..5 {
++        let mut state = model.new_state(6144)?;
++        let tokens = Prompt::fixture("agent", i).tokens();
++        assert_eq!(tokens.len(), 6144);
++        for part in tokens.chunks_exact(CHUNK) {
++            let x = model.forward(&mut state, part)?;
++            if state.position != tokens.len() { continue; }
++            let (_, logits) = chunk_winners(&model, &x, &part_val, &part_idx, &argmax)?;
++            let values = model.dev.read::<f32>(&logits)?;
++            let raw: Vec<u8> = values[(CHUNK-32)*VOCAB..].iter().flat_map(|v| v.to_le_bytes()).collect();
++            assert_eq!(raw.len(), 32*VOCAB*4);
++            std::fs::write(std::path::Path::new(&std::env::var("UNIT5_STOCK_TAIL_DIR")?).join(format!("p{i}.bin")), &raw)?;
++            eprintln!("stock tail p{i} {} bytes",raw.len());
++        }
++    }
++    Ok(())
++}

@@ -48,6 +48,57 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
+template<bool Merge>
+__device__ __forceinline__ unsigned long long sort_warp_descending(unsigned long long x) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int size = Merge ? 32 : 2; size <= 32; size <<= 1) {
+        #pragma unroll
+        for (int stride = size >> 1; stride; stride >>= 1) {
+            const auto other = __shfl_xor_sync(0xffffffff, x, stride);
+            const bool upper = ((lane & size) != 0) ^ ((lane & stride) != 0);
+            x = upper ? min(x, other) : max(x, other);
+        }
+    }
+    return x;
+}
+
+// For 512-way routing, eight warps sort independent 64-expert lists. Three
+// merges produce the ten winners. Probability and expert ID form a total order.
+__device__ __forceinline__ void select_top10(const float* probs, int* picks, float* weights) {
+    using Key = unsigned long long;
+    __shared__ Key ranked[2][8][16];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    Key a = (Key(__float_as_uint(probs[tid])) << 9) | (511 - tid);
+    Key b = (Key(__float_as_uint(probs[tid + 256])) << 9) | (255 - tid);
+    a = sort_warp_descending<false>(a);
+    b = sort_warp_descending<false>(b);
+    a = sort_warp_descending<true>(max(a, __shfl_xor_sync(0xffffffff, b, 31)));
+    if (lane < 16) ranked[0][warp][lane] = a;
+    __syncthreads();
+    #pragma unroll
+    for (int step = 0; step < 3; ++step) {
+        if (warp < (4 >> step)) {
+            a = lane < 16 ? ranked[step & 1][warp * 2][lane] : ranked[step & 1][warp * 2 + 1][31 - lane];
+            a = sort_warp_descending<true>(a);
+            if (lane < 16) ranked[(step + 1)&1][warp][lane] = a;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sum = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) {
+            int e = 511 - int(ranked[1][0][i] & 511);
+            picks[i] = e;
+            sum += probs[e];
+        }
+        const float inv = sum > 0.f ? 1.f / sum : 1.f;
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) weights[i] = probs[picks[i]] * inv;
+    }
+}
+
 } // namespace m3tis_q35
 
 extern "C" {
@@ -715,12 +766,20 @@ __global__ __launch_bounds__(256) void NAME( \
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated, __nv_bfloat16, __nv_bfloat162)
 DEFINE_GQA_ATTEND_GATED(m3tis_qwen35_gqa_attend_gated_f16, half, half2)
 
+__global__ __launch_bounds__(256) void m3tis_qwen4_dense_one(
+    const half* q, const half* gate, const half* k, const half* v, half* out,
+    const int* position, int capacity) {
+    gqa_attend_gated<half, half2>(q, gate, k, v, out, 1, 24, 2, *position, capacity,
+                                  1.f / 16.f, 24 * 512);
+}
+
 __global__ __launch_bounds__(256) void m3tis_qwen4_sparse_gqa(
     const half* q, const half* gate, const half* k, const half* v, half* out,
     const int* blocks, int rows, int pos, int cap) {
     gqa_attend_gated<half, half2>(q, gate, k, v, out, rows, 24, 2, pos, cap,
                                    1.f / 16.f, 24 * 512, blocks);
 }
+#include "qwen4_sparse_decode.cuh"
 #undef DEFINE_GQA_ATTEND_GATED
 
 // 6a-r8. Zero-Spill 8-Row-Per-CTA Causal GQA + Output Sigmoid Gate (1 row/warp, 1 Q-head/CTA -> 8x L1 KV reuse, ~38 regs!).
@@ -1396,7 +1455,16 @@ __global__ void m3tis_qwen35_softmax_topk(
     for (int e = tid; e < E; e += 256) {
         probs[e] *= inv_sum;
     }
-    __syncthreads();
+    if (E == 512 && top_k == 10) {
+        // Each thread just normalized its two entries. Preserve the general router's
+        // handling of nonfinite probabilities as well as its original tie order.
+        if (__syncthreads_and(isfinite(probs[tid]) && isfinite(probs[tid + 256]))) {
+            m3tis_q35::select_top10(probs, out_picks + r * 10, out_wts + r * 10);
+            return;
+        }
+    } else {
+        __syncthreads();
+    }
 
     __shared__ int32_t chosen_idx[32];
     __shared__ float chosen_val[32];
@@ -1984,7 +2052,8 @@ __global__ void __launch_bounds__(32) m3tis_qwen35_argmax_reduce_f32(
         }
     }
     if (lane == 0) {
-        out_argmax[r] = (bi < vocab) ? bi : 0;
+        // The CPU scan starts with winner zero and only accepts a strictly larger score.
+        out_argmax[r] = (bi < vocab && bv > -__int_as_float(0x7f800000)) ? bi : 0;
     }
 }
 
