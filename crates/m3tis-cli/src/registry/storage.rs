@@ -1012,6 +1012,38 @@ mod tests {
         assert!(!model.fits());
     }
 
+    /// A checkpoint that ships without its expert pack fits only with room for the pack too,
+    /// unless its directory already holds one.
+    #[test]
+    fn pack_less_checkpoint_needs_room_for_its_pack() {
+        use super::super::{CatalogModel, lookup_catalog, pack_build_bytes};
+        let flash = lookup_catalog("qwen3.8-flash-next").unwrap();
+        let pack = flash.pack_build_bytes;
+        assert_eq!(pack, 39_008_604_160);
+        assert_eq!(pack_build_bytes(flash.hf_repo, None), pack);
+        let glm = lookup_catalog("glm-5.3-flash").unwrap();
+        assert_eq!(pack_build_bytes(glm.hf_repo, None), 0);
+        assert_eq!(pack_build_bytes("someone/else", None), 0);
+
+        let temp = tempdir().unwrap();
+        let mut model = CatalogModel {
+            entry: flash,
+            parts: vec![Located {
+                repo: REPO,
+                dir: Some(temp.path().to_path_buf()),
+                status: Status::Remote(Some(100)),
+            }],
+            checkpoint_free: Some(100 + pack - 1),
+        };
+        assert!(!model.fits());
+        model.checkpoint_free = Some(100 + pack);
+        assert!(model.fits());
+        model.checkpoint_free = Some(100);
+        fs::write(temp.path().join("experts.m3tis"), []).unwrap();
+        assert_eq!(pack_build_bytes(flash.hf_repo, Some(temp.path())), 0);
+        assert!(model.fits());
+    }
+
     #[test]
     fn shared_repo_reference_protects_an_uninstalled_catalog_entry() {
         let entry = super::super::CATALOG[0];

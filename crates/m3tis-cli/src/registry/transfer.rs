@@ -523,14 +523,45 @@ pub(super) fn acquire(
             }
         }
     }
-    check_space(jobs.iter().map(|(_, job)| {
-        (
-            job.dir.as_path(),
-            job.needed.saturating_sub(job.reclaimable),
-        )
-    }))?;
+    // A checkpoint that ships without its expert pack gets one built next to it after the
+    // download: count that disk too.
+    let pack = |named: bool, job: &Download| {
+        if named {
+            super::pack_build_bytes(&job.manifest.repo, Some(&job.dir))
+        } else {
+            0
+        }
+    };
+    let demand = |with_pack: bool| {
+        jobs.iter().map(move |(named, job)| {
+            let pack = if with_pack { pack(*named, job) } else { 0 };
+            (
+                job.dir.as_path(),
+                job.needed.saturating_sub(job.reclaimable) + pack,
+            )
+        })
+    };
+    if let Err(e) = check_space(demand(true)) {
+        // A launch needs the pack. A plain `m3tis pull` may still fetch a checkpoint whose pack
+        // the user builds on another disk.
+        if !matches!(prompt, Prompt::None) {
+            return Err(e);
+        }
+        check_space(demand(false))?;
+        eprintln!(
+            "[m3tis pull] warning: {e} for the download plus its expert pack. The download fits: \
+             build the pack on another disk with 'm3tis pack <model dir> <dir>/' and pass its path after the model."
+        );
+    }
     for (named, mut job) in jobs {
-        let size = bytes(job.needed);
+        let size = match pack(named, &job) {
+            0 => bytes(job.needed),
+            p => format!(
+                "{}, then a {} expert pack built from it",
+                bytes(job.needed),
+                bytes(p)
+            ),
+        };
         let question = match prompt {
             Prompt::Companion(kind) => Some(format!(
                 "Download {kind} {} ({size})? The model launches either way.",

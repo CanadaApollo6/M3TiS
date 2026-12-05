@@ -46,6 +46,9 @@ pub struct CatalogEntry {
     pub max_output_tokens: usize,
     /// Hard engine limit on prompt + output tokens; requests past it are refused.
     pub max_ctx_ceiling: Option<usize>,
+    /// Disk taken by the expert pack m3tis builds after downloading a checkpoint that ships
+    /// without one (`m3tis pack` output size); 0 when the repo has its pack.
+    pub pack_build_bytes: u64,
 }
 
 impl CatalogEntry {
@@ -90,6 +93,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: false,
         max_output_tokens: 16_384,
         max_ctx_ceiling: None,
+        pack_build_bytes: 0,
     },
     CatalogEntry {
         id: "ornith-1.5-35b",
@@ -110,6 +114,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: true,
         max_output_tokens: 16_384,
         max_ctx_ceiling: None,
+        pack_build_bytes: 0,
     },
     CatalogEntry {
         id: "ornith-1.5-122b",
@@ -130,6 +135,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: true,
         max_output_tokens: 16_384,
         max_ctx_ceiling: None,
+        pack_build_bytes: 0,
     },
     CatalogEntry {
         id: "ornith-1.5-397b",
@@ -150,6 +156,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: true,
         max_output_tokens: 16_384,
         max_ctx_ceiling: None,
+        pack_build_bytes: 168_400_000_000,
     },
     CatalogEntry {
         id: "inkling-2-mini",
@@ -170,6 +177,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: true,
         max_output_tokens: 32_768,
         max_ctx_ceiling: None,
+        pack_build_bytes: 0,
     },
     CatalogEntry {
         id: "qwen3.8-flash-next",
@@ -194,6 +202,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: false,
         max_output_tokens: 2048,
         max_ctx_ceiling: Some(m3tis_models::qwen4_exp::MAX_CONTEXT),
+        pack_build_bytes: 39_008_604_160,
     },
     CatalogEntry {
         id: "qwen3.8-27b",
@@ -214,6 +223,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         supports_vision: true,
         max_output_tokens: 32_768,
         max_ctx_ceiling: None,
+        pack_build_bytes: 0,
     },
 ];
 
@@ -658,6 +668,24 @@ pub fn resolve_model_target(
     allow_auto_drafter: bool,
     allow_auto_lora: bool,
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
+    resolve_target(args, auto_pull, allow_auto_drafter, allow_auto_lora, true)
+}
+
+/// [`resolve_model_target`] for diagnostics (`forward-check`, `bench-moe`): no pull, no
+/// companions, and a missing or stale expert pack is an error naming `m3tis pack`, not a build.
+pub fn resolve_model_target_no_build(
+    args: &[String],
+) -> Result<ResolvedModelTarget, Box<dyn Error>> {
+    resolve_target(args, false, false, false, false)
+}
+
+fn resolve_target(
+    args: &[String],
+    auto_pull: bool,
+    allow_auto_drafter: bool,
+    allow_auto_lora: bool,
+    build_pack: bool,
+) -> Result<ResolvedModelTarget, Box<dyn Error>> {
     let raw = args
         .first()
         .ok_or("missing <model_or_checkpoint_dir> (try 'glm-5.3-flash' or a local directory)")?;
@@ -775,7 +803,11 @@ pub fn resolve_model_target(
         // Flash-Next checkpoints ship without a pack: build it once from the shards, and
         // rebuild one m3tis built when its shards changed.
         None => {
-            crate::exl3_pack::ensure_pack(&ckpt_dir)?;
+            if build_pack {
+                crate::exl3_pack::ensure_pack(&ckpt_dir)?;
+            } else {
+                crate::exl3_pack::check_pack(&ckpt_dir)?;
+            }
             match discover_pack_in_dir(&ckpt_dir) {
                 Ok(p) => p,
                 Err(e) => {
@@ -874,12 +906,30 @@ impl CatalogModel {
         }
     }
 
+    /// Whether the checkpoint, and the expert pack built from it when it ships without one, fit
+    /// in the free space of its filesystem.
     pub fn fits(&self) -> bool {
         let s = self.parts[0].status();
+        let pack = pack_build_bytes(self.entry.hf_repo, self.parts[0].dir.as_deref());
         self.checkpoint_free
             .zip(s.total())
-            .is_none_or(|(free, total)| total.saturating_sub(s.present()) <= free)
+            .is_none_or(|(free, total)| total.saturating_sub(s.present()) + pack <= free)
     }
+}
+
+/// Disk the expert pack m3tis builds after downloading `repo` will take: the catalog's
+/// `pack_build_bytes`, unless `dir` already holds a `*.m3tis` pack.
+pub(crate) fn pack_build_bytes(repo: &str, dir: Option<&Path>) -> u64 {
+    let planned = CATALOG
+        .iter()
+        .find(|e| e.hf_repo.eq_ignore_ascii_case(repo))
+        .map_or(0, |e| e.pack_build_bytes);
+    let has_pack = dir
+        .and_then(|d| fs::read_dir(d).ok())
+        .is_some_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "m3tis")))
+        });
+    if has_pack { 0 } else { planned }
 }
 
 pub fn catalog_models(drafter: bool, lora: bool) -> Vec<CatalogModel> {

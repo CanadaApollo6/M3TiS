@@ -121,7 +121,8 @@ fn print_usage() {
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
-    eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis] [--v2]   (build the EXL3 expert pack; serve and pull do it for Flash-Next)");
+    eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2]");
+    eprintln!("      (build the EXL3 expert pack; pull, serve and run do it for Flash-Next, Qwen3.5-MoE and GLM-5.3 checkpoints without one)");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
@@ -138,7 +139,8 @@ fn print_usage() {
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
-    let resolved = registry::resolve_model_target(args, false, false, false)?;
+    // Diagnostics run on the pack as it is: they never build one.
+    let resolved = registry::resolve_model_target_no_build(args)?;
     Ok((resolved.ckpt_dir, resolved.pack_path))
 }
 

@@ -15,6 +15,7 @@
 use m3tis_format::PackCatalog;
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_models::engine::{ModelArch, detect_model_arch};
+use m3tis_models::glm53::Glm53Config;
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,8 @@ const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 const DISK_MARGIN: u64 = 1 << 30;
 const TOC_RECORD: usize = 64;
 const SOURCES_VERSION: u64 = 1;
+/// The tensor prefix the GLM-5.3 loader reads.
+const GLM_PREFIX: &str = "model.language_model.";
 
 fn align4k(n: u64) -> u64 {
     (n + 4095) & !4095
@@ -223,6 +226,30 @@ impl Plan {
                     config.display()
                 )
             })? as usize;
+        // The GLM-5.3 loader has its geometry and tensor prefix built in (`Glm53Config`), and
+        // `detect_model_arch` maps GLM-4.x (`glm4_moe`) to it too: refuse anything else before
+        // writing tens of GB the loader cannot use.
+        let glm =
+            matches!(detect_model_arch(dir), Ok(ModelArch::Glm5Next)).then(Glm53Config::default);
+        if let Some(g) = &glm {
+            let model_type = text["model_type"]
+                .as_str()
+                .or(cfg["model_type"].as_str())
+                .unwrap_or("unknown");
+            if !matches!(model_type, "glm5_next" | "glm5_next_text")
+                || (n_layers, experts) != (g.num_layers, g.num_experts)
+            {
+                return Err(format!(
+                    "{} is a {model_type} checkpoint with {n_layers} layers x {experts} experts, but the \
+                     GLM loader runs only GLM-5.3 (glm5_next, {} layers x {} experts), so m3tis builds no \
+                     expert pack for it.",
+                    dir.display(),
+                    g.num_layers,
+                    g.num_experts
+                )
+                .into());
+            }
+        }
         let listed = check_shards(dir)?;
         let index = open_index(dir)?;
         let prefix = ["model.language_model.", "model."]
@@ -239,21 +266,25 @@ impl Plan {
                     dir.display()
                 )
             })?;
-        // Every layer the config makes sparse: all of them, except GLM-5.3's leading dense
-        // layers and any `mlp_only_layers`. Layers the shard index lists experts for count too.
-        let first_sparse = text["first_k_dense_replace"].as_u64().unwrap_or(
-            if matches!(detect_model_arch(dir), Ok(ModelArch::Glm5Next)) {
-                3
-            } else {
-                0
-            },
-        ) as usize;
+        if glm.is_some() && prefix != GLM_PREFIX {
+            return Err(format!(
+                "{}: the GLM-5.3 loader reads experts under {GLM_PREFIX}, but this checkpoint has them under {prefix}",
+                dir.display()
+            )
+            .into());
+        }
+        // Every layer the loader reads experts for: all of them for Flash-Next and Qwen3.5-MoE
+        // (bar any `mlp_only_layers`), GLM-5.3's sparse layers, and any layer the shard index
+        // lists experts for.
         let dense: BTreeSet<u64> = text["mlp_only_layers"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        let moe: BTreeSet<usize> = (first_sparse..n_layers)
-            .filter(|l| !dense.contains(&(*l as u64)))
+        let moe: BTreeSet<usize> = (0..n_layers)
+            .filter(|&l| match &glm {
+                Some(g) => g.is_moe(l),
+                None => !dense.contains(&(l as u64)),
+            })
             .chain(
                 listed
                     .keys()
@@ -573,15 +604,24 @@ pub fn pack_path(dir: &Path, out: Option<&str>) -> PathBuf {
 /// 3-bit experts (`m3tis_pack.py --v2`).
 pub fn build(dir: &Path, pack: &Path, force_indexed: bool) -> Result<PathBuf> {
     let _lock = lock_dir(dir)?;
-    build_locked(dir, pack, force_indexed, false)
+    build_locked(dir, pack, force_indexed, false, None)
 }
 
 /// [`build`] under the model-directory lock. `replace` removes the pack already at `pack` once
-/// the shards check out, to free its space before the disk check.
-fn build_locked(dir: &Path, pack: &Path, force_indexed: bool, replace: bool) -> Result<PathBuf> {
+/// the shards check out, to free its space before the disk check. `why` is printed then too.
+fn build_locked(
+    dir: &Path,
+    pack: &Path,
+    force_indexed: bool,
+    replace: bool,
+    why: Option<String>,
+) -> Result<PathBuf> {
     let started = Instant::now();
     let plan = Plan::open(dir, force_indexed)?;
     let need = plan.total_bytes();
+    if let Some(why) = why {
+        println!("[m3tis pack] {why}");
+    }
     if replace {
         fs::remove_file(pack).map_err(|e| format!("cannot remove {}: {e}", pack.display()))?;
         let _ = fs::remove_file(sources_path(pack));
@@ -716,6 +756,16 @@ fn packs_in(dir: &Path) -> Result<Vec<PathBuf>> {
 ///
 /// Returns the path of a pack it built.
 pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
+    check_or_build(dir, true)
+}
+
+/// [`ensure_pack`] for diagnostics (`forward-check`, `bench-moe`): where it would build or
+/// rebuild a pack, fail with the `m3tis pack` command instead.
+pub fn check_pack(dir: &Path) -> Result<()> {
+    check_or_build(dir, false).map(drop)
+}
+
+fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
     if !loads_pack(dir) {
         return Ok(None);
     }
@@ -726,11 +776,18 @@ pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
             // Not an EXL3 expert checkpoint: the loader reports what it needs.
             return Ok(None);
         }
-        println!(
-            "[m3tis pack] {} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
+        if !build {
+            return Err(format!(
+                "{dir} has no expert pack. Build it first with 'm3tis pack {dir}'.",
+                dir = dir.display()
+            )
+            .into());
+        }
+        let why = format!(
+            "{} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
             dir.display()
         );
-        return build_locked(dir, &dir.join(PACK_NAME), false, false).map(Some);
+        return build_locked(dir, &dir.join(PACK_NAME), false, false, Some(why)).map(Some);
     }
     let sources = SafetensorsIndex::open_dir(dir)
         .map(|i| expert_shards(&i))
@@ -772,12 +829,20 @@ pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
                 continue;
             }
         };
-        println!(
-            "[m3tis pack] {} {reason}; rebuilding it from the EXL3 shards",
+        if !build {
+            return Err(format!(
+                "{pack} {reason}. Rebuild it first with 'm3tis pack {dir} {pack}'.",
+                pack = pack.display(),
+                dir = dir.display()
+            )
+            .into());
+        }
+        let why = format!(
+            "{} {reason}; rebuilding it from the EXL3 shards",
             pack.display()
         );
         let force_indexed = record.is_some_and(|r| r["force_indexed"] == true);
-        return build_locked(dir, &pack, force_indexed, true).map(Some);
+        return build_locked(dir, &pack, force_indexed, true, Some(why)).map(Some);
     }
     Ok(None)
 }
@@ -1033,6 +1098,105 @@ mod tests {
         ));
         drop(held);
         assert!(ensure_pack(dir.path()).unwrap().is_some());
+    }
+
+    /// One shard with tiny 2-bit trellises for `experts` experts of each of `layers`.
+    fn expert_shard(path: &Path, prefix: &str, layers: &[usize], experts: usize) {
+        let names: Vec<String> = layers
+            .iter()
+            .flat_map(|l| {
+                (0..experts).flat_map(move |e| {
+                    PROJS.map(|p| format!("{prefix}layers.{l}.mlp.experts.{e}.{p}.trellis"))
+                })
+            })
+            .collect();
+        let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [1, 1, 16], 1)).collect();
+        shard(path, &tensors);
+    }
+
+    /// GLM-4.x maps to the GLM-5.3 loader, whose geometry is built in: no pack is built for
+    /// it, nor for a GLM-5.3 config of another size, and nothing is written.
+    #[test]
+    fn glm_builds_only_for_glm53() {
+        for config in [
+            r#"{"model_type": "glm4_moe", "num_hidden_layers": 2, "n_routed_experts": 2}"#,
+            r#"{"model_type": "glm5_next", "text_config": {"model_type": "glm5_next_text", "num_hidden_layers": 2, "n_routed_experts": 2}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("config.json"), config).unwrap();
+            expert_shard(&dir.path().join("model.safetensors"), "model.", &[0, 1], 2);
+            let e = err(ensure_pack(dir.path()));
+            assert!(
+                e.contains("runs only GLM-5.3 (glm5_next, 45 layers x 288 experts)"),
+                "{e}"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    /// The layer check uses each loader's geometry: GLM-5.3's 42 sparse layers of 288 experts
+    /// (dense layers 0-2 need none) and all 60 layers of 512 experts for the Ornith-1.5-397B.
+    /// One missing layer refuses the build.
+    #[test]
+    fn missing_layer_refused_for_glm53_and_397b() {
+        for (config, prefix, layers, experts, missing, want) in [
+            (
+                r#"{"model_type": "glm5_next", "text_config": {"model_type": "glm5_next_text", "num_hidden_layers": 45, "n_routed_experts": 288}}"#,
+                GLM_PREFIX,
+                3..45,
+                288,
+                10,
+                "864 of the 36288 routed-expert trellises for 42 MoE layers x 288 experts",
+            ),
+            (
+                r#"{"model_type": "qwen3_5_moe", "text_config": {"model_type": "qwen3_5_moe_text", "num_hidden_layers": 60, "num_experts": 512}}"#,
+                "model.language_model.",
+                0..60,
+                512,
+                30,
+                "1536 of the 92160 routed-expert trellises for 60 MoE layers x 512 experts",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("config.json"), config).unwrap();
+            let present: Vec<usize> = layers.filter(|&l| l != missing).collect();
+            expert_shard(
+                &dir.path().join("model.safetensors"),
+                prefix,
+                &present,
+                experts,
+            );
+            let e = err(ensure_pack(dir.path()));
+            assert!(e.contains(want), "{e}");
+            assert!(e.contains(&format!("layers.{missing}.mlp")), "{e}");
+            assert!(packs_in(dir.path()).unwrap().is_empty());
+        }
+    }
+
+    /// `forward-check` and `bench-moe` never build: a missing or stale pack is an error that
+    /// names the `m3tis pack` command, and the files stay as they were.
+    #[test]
+    fn check_pack_never_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 2, 7);
+        let e = check_pack(dir.path()).unwrap_err().to_string();
+        assert!(
+            e.contains("has no expert pack") && e.contains("m3tis pack"),
+            "{e}"
+        );
+        assert!(packs_in(dir.path()).unwrap().is_empty());
+        ensure_pack(dir.path()).unwrap();
+        check_pack(dir.path()).unwrap();
+        let built = fs::read(&pack).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        checkpoint(dir.path(), 2, 9);
+        let e = check_pack(dir.path()).unwrap_err().to_string();
+        assert!(
+            e.contains("have changed since") && e.contains("m3tis pack"),
+            "{e}"
+        );
+        assert_eq!(fs::read(&pack).unwrap(), built);
     }
 
     #[test]
