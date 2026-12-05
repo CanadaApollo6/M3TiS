@@ -43,6 +43,11 @@ const MIXER_ROWS: usize = 256;
 pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
 
+/// The one-row router as a single fused launch (`M3TIS_QWEN4_FUSED_ROUTE=0`: two launches).
+fn fused_route() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FUSED_ROUTE").map_or(true, |v| v != "0"))
+}
 /// Split-position decode attention for one to eight rows (both the decode graph and DFlash
 /// verify, so their greedy paths agree). `M3TIS_QWEN4_FLASH=0` restores the serial paths.
 fn flash_decode() -> bool {
@@ -366,6 +371,8 @@ impl DeviceScalar for i32 {}
 struct Device {
     // Nonzero only while recording graph kernels that read the current decode position.
     decode_position: CuDevicePtr,
+    /// Zeroed u32 that `q4_route_one` launches on `s` share (each leaves it at zero).
+    route_counter: DeviceBuf,
     ctx: Arc<CudaContext>,
     s: Stream,
     q: Qwen35Ops,
@@ -445,8 +452,11 @@ impl Qwen4ExpModel {
         drop(l);
         let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
         let compact = CompactMoe::new(ctx, expert_rows)?;
+        let route_counter = ctx.alloc_device(4)?;
+        s.memset_d32_async(route_counter.ptr(), 0, 1)?;
         let dev = Device {
             decode_position: 0,
+            route_counter,
             q: Qwen35Ops::load_fp16_attention(ctx)?,
             op: Qwen4ExpOps::load(ctx)?,
             dense: Exl3DenseKernels::load(ctx)?,
@@ -1022,8 +1032,29 @@ impl Device {
     /// `miss` = (layer map, mask): also store which picks the map has no slot for (r == 1).
     fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize,
              miss: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+        if let (1, Some((map, missing)), true) = (r, miss, fused_route()) {
+            let logits = self.temp(512 * 4)?;
+            self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
+                weights.ptr(), map, missing, self.route_counter.ptr(), None)?;
+            return Ok(());
+        }
         let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
         self.q.softmax_topk_missing(&self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, 512, 10, miss)?;
+        Ok(())
+    }
+
+    /// One-row `route` followed by `publish_routes(.., row, missing, Some(groups))`.
+    #[allow(clippy::too_many_arguments)]
+    fn route_publish(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, map: CuDevicePtr,
+                     missing: CuDevicePtr, row: CuDevicePtr, groups: [CuDevicePtr; 4]) -> Result<()> {
+        if fused_route() {
+            let logits = self.temp(512 * 4)?;
+            self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
+                weights.ptr(), map, missing, self.route_counter.ptr(), Some((row, groups)))?;
+            return Ok(());
+        }
+        self.route(x, m, picks, weights, 1, None)?;
+        self.op.publish_routes(&self.s, picks.ptr(), map, row, missing, Some(groups))?;
         Ok(())
     }
 

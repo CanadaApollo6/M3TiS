@@ -82,8 +82,7 @@ impl CacheGraph {
                 let split = pos >= DENSE_LIMIT;
                 let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
                 if split {
-                    d.route(&mixed, &l.moe, &b.picks, &b.weights, 1, None)?;
-                    d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), Some(groups))?;
+                    d.route_publish(&mixed, &l.moe, &b.picks, &b.weights, map, missing.ptr(), row, groups)?;
                     routes_ready.record(&d.s)?;
                 } else {
                     // The router stores the miss mask that wait_routes reads. The host row,

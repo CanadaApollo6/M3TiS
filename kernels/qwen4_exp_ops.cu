@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include <math.h>
 #include "qwen4_rotary.cuh"
+#include "qwen4_routes.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
 namespace {
@@ -643,19 +644,6 @@ extern "C" __global__ void q4_hc_up_rows(const float* low, const half* up, const
     }
 }
 
-__device__ __forceinline__ void q4_record_singleton_groups(unsigned lane, int slot, bool valid,
-        int* mapped, int* uids, int* count, int* members) {
-    const unsigned mask = __ballot_sync(0xffffffffu, valid);
-    if (lane < 10) mapped[lane] = valid ? slot : -1;
-    if (valid) {
-        // One row selects ten distinct experts. Each resident expert has one
-        // member and its combine weight retains its original router position.
-        const unsigned index = __popc(mask & ((1u << lane) - 1u));
-        uids[index] = slot;
-        members[index] = lane;
-    }
-    if (!lane) *count = __popc(mask);
-}
 
 // The mapped row is cache-line aligned and private to this layer for one replay.
 // Host and device use aligned system-scope release/acquire stores and loads.
@@ -668,14 +656,9 @@ extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, u
     const unsigned misses = __ballot_sync(0xffffffffu, lane < 10 && slot < 0);
     if (mapped) q4_record_singleton_groups(lane, slot, slot >= 0, mapped, uids, count, members);
     if (!lane) {
-        // A single producer writes the three aligned payloads and releases
-        // the flag. The host's acquire orders all ten mapped IDs.
-        reinterpret_cast<uint4*>(row)[0] = reinterpret_cast<const uint4*>(picks)[0];
-        reinterpret_cast<uint4*>(row)[1] = reinterpret_cast<const uint4*>(picks)[1];
-        reinterpret_cast<uint2*>(row)[4] = reinterpret_cast<const uint2*>(picks)[4];
         if (missing) *missing = misses;
-        const unsigned status = misses ? 2 : 1;
-        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + 10), "r"(status) : "memory");
+        q4_release_routes(row, reinterpret_cast<const uint4*>(picks)[0], reinterpret_cast<const uint4*>(picks)[1],
+                          reinterpret_cast<const uint2*>(picks)[4], misses);
     }
 }
 

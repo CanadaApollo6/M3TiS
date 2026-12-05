@@ -32,6 +32,7 @@ pub struct Qwen35Ops {
     gqa_split_reduce_gated: CudaFunction,
     gqa_flash_tc_gated: CudaFunction,
     softmax_topk: CudaFunction,
+    q4_route_one: CudaFunction,
     route_remap_group: CudaFunction,
     softmax_topk_biased: CudaFunction,
     moe_residual_add: CudaFunction,
@@ -86,6 +87,7 @@ impl Qwen35Ops {
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
+            q4_route_one: module.function("m3tis_qwen4_route_one")?,
             route_remap_group: module.function("m3tis_qwen35_route_remap_group")?,
             softmax_topk_biased: module.function("m3tis_qwen35_softmax_topk_biased")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
@@ -1211,6 +1213,38 @@ impl Qwen35Ops {
             &mut missing as *mut _ as *mut c_void,
         ];
         unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Qwen4 decode router for one row in one launch, bit-identical to the plain 2,560 -> 512
+    /// FP16 projection (`q4_linear_k2560`) followed by [`Self::softmax_topk_missing`] with
+    /// `map`. `x` is the f32 input, `w` the `[512, 2560]` router and `logits` 512 f32 of
+    /// scratch. `counter` is a u32 that is zero before the first launch and that every
+    /// launch leaves at zero, so launches sharing it must be stream-ordered. With
+    /// `publish = (row, [mapped, uids, count, members])` it also does what
+    /// `q4_publish_routes` does with `missing` and those groups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_route_one(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut logits: CuDevicePtr,
+        mut picks: CuDevicePtr,
+        mut wts: CuDevicePtr,
+        mut map: CuDevicePtr,
+        mut missing: CuDevicePtr,
+        mut counter: CuDevicePtr,
+        publish: Option<(CuDevicePtr, [CuDevicePtr; 4])>,
+    ) -> Result<()> {
+        assert!(map != 0 && missing != 0 && counter != 0);
+        let (mut row, [mut mapped, mut uids, mut count, mut members]) = publish.unwrap_or((0, [0; 4]));
+        let mut args = [
+            (&raw mut x).cast(), (&raw mut w).cast(), (&raw mut logits).cast(), (&raw mut picks).cast(),
+            (&raw mut wts).cast(), (&raw mut map).cast(), (&raw mut missing).cast(), (&raw mut counter).cast(),
+            (&raw mut row).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(),
+            (&raw mut members).cast(),
+        ];
+        unsafe { self.q4_route_one.launch((64, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
