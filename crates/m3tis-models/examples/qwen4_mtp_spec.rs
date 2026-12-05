@@ -5,6 +5,9 @@
 //! share of positions that agree, drafts accepted per round and tokens per verify.
 //! Cases: `short` (the 28-token chat, 128 tokens) and `g0`..`g4` (agent transcripts cut at
 //! 3,072, 4,096 and 5,120 tokens, QWEN4_MTP_AGENT tokens each, default 256).
+//! `qwen4_mtp_spec drift CASE AT ROWS` instead compares one ROWS-row trunk forward with ROWS
+//! one-row forwards from the same state after prefilling AT tokens of CASE (`short`, `p0`..),
+//! and prints every layer's trace points that differ, row by row.
 //! Environment: QWEN4_KL_VRAM_GIB / QWEN4_KL_RAM_GIB as for qwen4_kl.
 use m3tis_cuda::CudaContext;
 use m3tis_models::engine::{GenerateRequest, InferenceEngine, LoadOptions};
@@ -57,6 +60,21 @@ fn main() -> Result<()> {
     let ctx = CudaContext::new(0)?;
     let mut engine = Qwen4ExpEngine::load(&ctx, &weights, &weights.join("experts.m3tis"), &opts)?;
     let root = PathBuf::from(std::env::var("HOME")?).join(".cache/m3tis/reference/qwen4_exp");
+    if cases[0] == "drift" {
+        let fixture = if cases[1] == "short" { "smoke2/p0".to_string() } else { format!("agent/p{}", &cases[1][1..]) };
+        let tokens = npy_i32(&root.join(fixture).join("tokens.npy"))?;
+        let (at, rows): (usize, usize) = (cases[2].parse()?, cases[3].parse()?);
+        let drift = engine.verify_layer_drift(&tokens, at, rows)?;
+        for row in 0..rows {
+            let first = drift.iter().find(|d| d.row == row && d.differing > 0);
+            println!("row {row}: first difference {:?}", first.map(|d| (d.layer, d.point, d.max_diff, d.max_abs, d.differing)));
+        }
+        for d in drift.iter().filter(|d| d.differing > 0) {
+            println!("layer {:2} {:8} row {} differing {:6} max_diff {:.3e} max_abs {:.3e} rel {:.3e}",
+                d.layer, d.point, d.row, d.differing, d.max_diff, d.max_abs, d.max_diff / d.max_abs.max(1e-30));
+        }
+        return Ok(());
+    }
     let (mut total_len, mut total_same, mut total_prefix) = (0, 0, 0);
     let (mut rounds, mut drafted, mut accepted, mut emitted) = (0, 0, 0, 0);
     for case in &cases {

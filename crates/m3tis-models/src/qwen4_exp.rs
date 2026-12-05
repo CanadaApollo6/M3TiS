@@ -33,6 +33,7 @@ mod parity;
 mod mtp;
 mod spec;
 pub use mtp::MtpAcceptance;
+pub use spec::LayerDrift;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const SELECTED_VALUE_BYTES: usize = 2 * 128 * 2080 * 4;
@@ -1899,15 +1900,7 @@ impl Qwen4ExpEngine {
         drop(tiles);
         let rows = spec::verify_rows();
         if rows > 0 {
-            // The multi-row verify path instead of one-row decode, for its own KL gate.
-            for (c, chunk) in tokens[split..].chunks(rows).enumerate() {
-                let x = self.model.forward(&mut self.state, chunk)?;
-                for row in 0..chunk.len() {
-                    let scores = self.model.row_scores(&x, row)?;
-                    on_logits(split + c * rows + row, &self.model.dev.read::<f32>(&scores)?, true)?;
-                }
-            }
-            return Ok(());
+            return self.teacher_forced_verify(tokens, split, rows, on_logits);
         }
         for (p, &token) in tokens.iter().enumerate().skip(split) {
             let scores = self.decode_device_logits(token)?;

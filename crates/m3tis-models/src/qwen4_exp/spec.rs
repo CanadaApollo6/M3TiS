@@ -24,6 +24,13 @@ pub(super) fn verify_rows() -> usize {
     std::env::var("M3TIS_QWEN4_VERIFY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
+/// `M3TIS_QWEN4_VERIFY_FRESH=1`: after each verify chunk, restore the state and advance it
+/// with one-row forwards (bit-identical to decode), so every chunk starts on the decode
+/// trajectory and the KL measures one verify step rather than accumulated state.
+fn verify_fresh() -> bool {
+    std::env::var("M3TIS_QWEN4_VERIFY_FRESH").is_ok_and(|v| v == "1")
+}
+
 /// The recurrent state a verify forward advances past the accepted rows.
 struct Snapshot {
     gdn: Vec<Option<(DeviceBuf, DeviceBuf)>>,
@@ -249,5 +256,121 @@ impl Qwen4ExpEngine {
         }
         result.decode_secs = start.elapsed().as_secs_f64();
         Ok(())
+    }
+}
+
+/// Where row `row` of one multi-row forward first departs from the matching one-row forward
+/// from the same state: the largest absolute difference at one trace point of one layer.
+#[derive(Debug, Clone)]
+pub struct LayerDrift {
+    pub layer: usize,
+    pub point: &'static str,
+    pub row: usize,
+    pub max_diff: f32,
+    pub max_abs: f32,
+    pub differing: usize,
+}
+
+impl Qwen4ExpModel {
+    /// `forward` with every intermediate read back: (layer, point, `[r, width]` values).
+    /// Routes come back as floats under the point "routes".
+    fn forward_trace(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<Vec<(usize, &'static str, Vec<f32>)>> {
+        let r = tokens.len();
+        let mut pending = Some(self.store.start(tokens, st.history)?);
+        let x = self.expand(&self.embedding(tokens)?, r)?;
+        let mut out = Vec::new();
+        for i in 0..self.layers.len() {
+            if i == 1 {
+                let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
+                self.apply_ple_rows(&x, &packed, st)?;
+                out.push((i, "ple", self.dev.read::<f32>(&x)?));
+            }
+            let d = &self.dev;
+            let l = &self.layers[i];
+            let (mixed, post) = d.mix_after(&x, &l.attn_site, r, None, None)?;
+            out.push((i, "attn_in", d.read::<f32>(&mixed)?));
+            let mixer = d.mixer(&mixed, &l.mixer, &mut st.mixers[i], r, st.position)?;
+            out.push((i, "mixer", d.read::<f32>(&mixer)?));
+            let post = post.expect("attention site post");
+            let (y, next) = d.mix_after(&x, &l.mlp_site, r, Some((post.ptr(), mixer.ptr())), None)?;
+            out.push((i, "mlp_in", d.read::<f32>(&y)?));
+            let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
+            out.push((i, "routes", routes.iter().map(|&id| id as f32).collect()));
+            out.push((i, "moe", d.read::<f32>(&o)?));
+            d.op.apply(&d.s, x.ptr(), next.expect("MLP site post").ptr(), o.ptr(), D, r * HD)?;
+            out.push((i, "x", d.read::<f32>(&x)?));
+        }
+        st.position += r;
+        Ok(out)
+    }
+}
+
+impl Qwen4ExpEngine {
+    /// Prefill like generate_stream and discard the logits.
+    fn prefill_only(&mut self, prompt: &[i32]) -> Result<()> {
+        self.reset()?;
+        for tokens in prompt.chunks(self.chunk) {
+            self.model.prefill_batch(&mut self.state, tokens)?;
+        }
+        Ok(())
+    }
+
+    /// Teacher-forced logits through eager `rows`-row forwards (see `verify_rows`).
+    pub(super) fn teacher_forced_verify(&mut self, tokens: &[i32], split: usize, rows: usize,
+                                        on_logits: &mut dyn FnMut(usize, &[f32], bool) -> Result<()>) -> Result<()> {
+        let mut snapshot = if verify_fresh() { Some(Snapshot::new(&self.model.dev, &self.state)?) } else { None };
+        for (c, chunk) in tokens[split..].chunks(rows).enumerate() {
+            if let Some(s) = snapshot.as_mut() {
+                s.save(&self.model.dev, &self.state)?;
+            }
+            let x = self.model.forward(&mut self.state, chunk)?;
+            for row in 0..chunk.len() {
+                let scores = self.model.row_scores(&x, row)?;
+                on_logits(split + c * rows + row, &self.model.dev.read::<f32>(&scores)?, true)?;
+            }
+            if let Some(s) = snapshot.as_ref() {
+                s.restore(&self.model.dev, &mut self.state)?;
+                for &token in chunk {
+                    self.model.forward(&mut self.state, &[token])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prefill `tokens[..at]`, run `tokens[at..at + rows]` once as one `rows`-row forward and
+    /// once as `rows` one-row forwards from the same state, and compare every trace point.
+    pub fn verify_layer_drift(&mut self, tokens: &[i32], at: usize, rows: usize) -> Result<Vec<LayerDrift>> {
+        if at == 0 || rows == 0 || at + rows > tokens.len() || at + rows > self.max_ctx() {
+            return Err("invalid verify drift range".into());
+        }
+        self.prefill_only(&tokens[..at])?;
+        let mut snapshot = Snapshot::new(&self.model.dev, &self.state)?;
+        snapshot.save(&self.model.dev, &self.state)?;
+        let wide = self.model.forward_trace(&mut self.state, &tokens[at..at + rows])?;
+        snapshot.restore(&self.model.dev, &mut self.state)?;
+        let mut single = Vec::with_capacity(rows);
+        for j in 0..rows {
+            single.push(self.model.forward_trace(&mut self.state, &tokens[at + j..at + j + 1])?);
+        }
+        let mut out = Vec::new();
+        for (k, (layer, point, a)) in wide.iter().enumerate() {
+            let width = a.len() / rows;
+            for (row, b) in single.iter().enumerate() {
+                let (layer_b, point_b, b) = &b[k];
+                debug_assert_eq!((layer, point), (layer_b, point_b));
+                let a = &a[row * width..(row + 1) * width];
+                let mut drift = LayerDrift { layer: *layer, point, row, max_diff: 0., max_abs: 0., differing: 0 };
+                for (x, y) in a.iter().zip(b) {
+                    if x.to_bits() != y.to_bits() {
+                        drift.differing += 1;
+                    }
+                    drift.max_diff = drift.max_diff.max((x - y).abs());
+                    drift.max_abs = drift.max_abs.max(y.abs());
+                }
+                out.push(drift);
+            }
+        }
+        Ok(out)
     }
 }
