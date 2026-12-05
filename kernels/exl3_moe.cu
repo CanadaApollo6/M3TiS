@@ -1446,8 +1446,10 @@ __global__ void __launch_bounds__(128) m3tis_exl3_rot_in_items(
 }
 
 // Packed MUL1 GEMM: one block = one 32-pair item x 64 columns x one matrix.
-// Launch: grid(N / 64, items, mats), block(128). `members[u * 32 + m]` as in compact_mul1.
+// Launch: grid(columns / 64, items, mats), block(128). `members[u * 32 + m]` as in compact_mul1.
 // Rows of `z` are pair indices (P per matrix), or item positions u * 32 + m when `zpack`.
+// The block covers weight columns from `col0` (a multiple of 64); `z` holds them from column
+// 0 with row stride `zn`, so a column chunk of the output needs only `zn` columns of `z`.
 __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     const uint4* __restrict__ xp0,
     const uint4* __restrict__ xp1,
@@ -1463,7 +1465,9 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     int32_t N,
     int32_t P,
     int32_t slots,
-    int32_t zpack
+    int32_t zpack,
+    int32_t col0,
+    int32_t zn
 ) {
     constexpr int NT = 4, W = 4, MAXM = 32;
     const int u = blockIdx.y;
@@ -1483,7 +1487,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     __syncthreads();
     // Members fill an item in order, so a second tile exists only when its first row does.
     const bool two = rows_sh[16] >= 0;
-    const int kts = K >> 4, per_warp = kts / W, kt0 = warp * per_warp, nt0 = nblock * NT;
+    const int kts = K >> 4, per_warp = kts / W, kt0 = warp * per_warp, nt0 = (col0 >> 4) + nblock * NT;
     const uint4* X = mat ? xp1 : xp0;
     const uint4* xa = X + ((size_t)(2 * u) * kts + kt0) * 32 + lane;
     const uint4* xb = xa + (size_t)kts * 32;
@@ -1532,7 +1536,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
 #pragma unroll
         for (int w = 1; w < W; ++w) s += red[w][row][col];
         const size_t zr = zpack ? (size_t)u * MAXM + row : (size_t)r;
-        z[((size_t)mat * (size_t)P + zr) * (size_t)N + (size_t)nt0 * 16 + col] = s;
+        z[((size_t)mat * (size_t)P + zr) * (size_t)zn + (size_t)(nt0 * 16 - col0) + col] = s;
     }
 }
 
@@ -1617,6 +1621,62 @@ __global__ void __launch_bounds__(128) m3tis_exl3_gateup_epilogue_items(
     }
     __syncthreads();
     m3tis_exl3::store_tile_fragments(sh, reinterpret_cast<uint4*>(xd) + ((size_t)tile * (size_t)(N / 16) + (size_t)blk * 8) * 32);
+}
+
+// `m3tis_exl3_down_combine` (sk = 1, weighted, no slot_y, out overwritten) for output columns
+// [c0, c0 + 128 * gridDim.y). `z` holds those columns from 0 with row stride `zn`. Every pair
+// must name a valid expert. Launch: grid(rows, columns / 128), block(slots * 32).
+__global__ void m3tis_exl3_down_combine_cols(
+    const float* __restrict__ z,
+    const int32_t* __restrict__ pick,
+    const half* __restrict__ svh_d,
+    const float* __restrict__ wts,
+    float* __restrict__ out,
+    int32_t zn,
+    int32_t c0,
+    int32_t D,
+    int32_t experts,
+    int32_t slots
+) {
+    __shared__ float4 part[32][32];
+    const int r = blockIdx.x;
+    const int k = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int zc = blockIdx.y * 128 + 4 * lane;
+    const int col = c0 + zc;
+    const int p = r * slots + k;
+    const int e = pick[p];
+
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (e >= 0 && e < experts) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float s = 0.0f;
+            s += z[(size_t)p * zn + zc + j];
+            v[j] = s;
+        }
+        m3tis_exl3::fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] = v[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_d[(size_t)e * D + col + j]);
+    }
+    part[k][lane] = make_float4(o[0], o[1], o[2], o[3]);
+    __syncthreads();
+    if (k != 0) return;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int q = 0; q < slots; ++q) {
+        const float w = wts[r * slots + q];
+        if (w != 0.0f) {
+            const float4 u = part[q][lane];
+            acc[0] = fmaf(w, u.x, acc[0]);
+            acc[1] = fmaf(w, u.y, acc[1]);
+            acc[2] = fmaf(w, u.z, acc[2]);
+            acc[3] = fmaf(w, u.w, acc[3]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[(size_t)r * D + col + j] = acc[j];
 }
 
 } // extern "C"

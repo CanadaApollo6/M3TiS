@@ -200,6 +200,7 @@ pub struct Exl3MoeKernels {
     rot_in_items: CudaFunction,
     compact_packed_mul1: CudaFunction,
     gateup_epilogue_items: CudaFunction,
+    down_combine_cols: CudaFunction,
 }
 
 impl Exl3MoeKernels {
@@ -229,6 +230,7 @@ impl Exl3MoeKernels {
             rot_in_items: module.function("m3tis_exl3_rot_in_items")?,
             compact_packed_mul1: module.function("m3tis_exl3_compact_packed_mul1")?,
             gateup_epilogue_items: module.function("m3tis_exl3_gateup_epilogue_items")?,
+            down_combine_cols: module.function("m3tis_exl3_down_combine_cols")?,
             _module: module,
         })
     }
@@ -1728,7 +1730,10 @@ pub struct Exl3PackedMoe {
     pub xd: CuDevicePtr,
     /// `[2, batch_items * 32, inter]` f32 gate/up outputs at item positions.
     pub z_gu: CuDevicePtr,
-    /// `[P, dims]` f32 down outputs. May alias `xg`/`xu`, which are dead by then.
+    /// Output columns per down GEMM + combine chunk: a multiple of 128 that divides `dims`.
+    pub down_cols: usize,
+    /// `[P, down_cols]` f32 down outputs of one column chunk. May alias the gate/up buffers
+    /// and the input rows, which are dead by then.
     pub z_d: CuDevicePtr,
 }
 
@@ -1736,13 +1741,15 @@ impl Exl3MoeKernels {
     /// Routed MUL1 MoE over 32-pair work items for layer-major prefill. Gate/up passes of
     /// at most `batch_items` items run `rot_in_items -> packed GEMM -> epilogue_items`. Items
     /// are in expert order, so each expert's weights are still read about once per run.
-    /// Then one down GEMM over all items and `down_combine`. Per-pair arithmetic matches
-    /// `run_moe_compact` bit for bit; every pair must map to a valid expert slot.
+    /// Then, for each chunk of `down_cols` output columns, one down GEMM over all items and
+    /// `down_combine_cols`. Per-pair arithmetic matches `run_moe_compact` bit for bit; every
+    /// pair must map to a valid expert slot.
     #[allow(clippy::too_many_arguments)]
     pub fn run_moe_packed(&self, stream: &Stream, v: &Exl3ExpertsView, b: &Exl3PackedMoe,
             x: CuDevicePtr, mapped_picks: CuDevicePtr, weights: CuDevicePtr, out: CuDevicePtr,
             rows: usize, slots: usize, items: usize) -> Result<()> {
         assert!(v.codebook == Codebook::Mul1 && items > 0 && b.batch_items > 0);
+        assert!(b.down_cols > 0 && b.down_cols % 128 == 0 && v.dims % b.down_cols == 0);
         assert!(v.dims % 128 == 0 && v.inter % 128 == 0 && (v.dims / 16) % 4 == 0 && (v.inter / 16) % 4 == 0);
         let p = rows * slots;
         let (mut p_i, mut slots_i, mut exp_i) = (p as i32, slots as i32, v.experts as i32);
@@ -1762,9 +1769,9 @@ impl Exl3MoeKernels {
                     &mut args!(xa, xs, uids, mem, su0, su1, o0, o1, dims_i, exp_i))?;
 
                 let (mut x0, mut x1, mut t0, mut t1, mut k0, mut k1) = (b.xg, b.xu, v.gt_ptrs, v.ut_ptrs, v.k2_g, v.k2_u);
-                let mut zpack = 1i32;
+                let (mut zpack, mut col0, mut zn) = (1i32, 0i32, inter_i);
                 self.compact_packed_mul1.launch(((v.inter / 64) as u32, count as u32, 2), (128, 1, 1), 0, stream,
-                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, z, dims_i, inter_i, zrows_i, slots_i, zpack))?;
+                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, z, dims_i, inter_i, zrows_i, slots_i, zpack, col0, zn))?;
 
                 let (mut svg, mut svu, mut sud) = (v.svh_g, v.svh_u, v.suh_d);
                 let mut xd = b.xd + (first * 32 * v.inter * 2) as u64;
@@ -1775,15 +1782,16 @@ impl Exl3MoeKernels {
             }
 
             let (mut x0, mut x1, mut t0, mut t1, mut k0, mut k1) = (b.xd, b.xd, v.dt_ptrs, v.dt_ptrs, v.k2_d, v.k2_d);
+            // Down GEMM and combine per column chunk, so `z_d` holds `down_cols` columns.
             let (mut uids, mut ucnt, mut mem, mut zd, mut zpack) = (b.uids, b.ucount, b.members, b.z_d, 0i32);
-            self.compact_packed_mul1.launch(((v.dims / 64) as u32, items as u32, 1), (128, 1, 1), 0, stream,
-                &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, zd, inter_i, dims_i, p_i, slots_i, zpack))?;
-
-            // Every slot is routed and weighted, so `slot_y` is never touched; pass `z_d`.
-            let (mut svd, mut sy, mut wa, mut oa) = (v.svh_d, b.z_d, weights, out);
-            let (mut sk_i, mut acc_i) = (1i32, 0i32);
-            self.down_combine.launch((rows as u32, (v.dims / 128) as u32, 1), ((slots * 32) as u32, 1, 1), 0, stream,
-                &mut args!(zd, pa, svd, sy, wa, oa, p_i, dims_i, sk_i, exp_i, slots_i, acc_i))?;
+            let (mut svd, mut wa, mut oa, mut zn) = (v.svh_d, weights, out, b.down_cols as i32);
+            for c0 in (0..v.dims).step_by(b.down_cols) {
+                let mut col0 = c0 as i32;
+                self.compact_packed_mul1.launch(((b.down_cols / 64) as u32, items as u32, 1), (128, 1, 1), 0, stream,
+                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, zd, inter_i, dims_i, p_i, slots_i, zpack, col0, zn))?;
+                self.down_combine_cols.launch((rows as u32, (b.down_cols / 128) as u32, 1), ((slots * 32) as u32, 1, 1), 0,
+                    stream, &mut args!(zd, pa, svd, wa, oa, zn, col0, dims_i, exp_i, slots_i))?;
+            }
         }
         Ok(())
     }

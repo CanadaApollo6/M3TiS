@@ -1,31 +1,34 @@
 use super::*;
 use m3tis_cuda::exl3::Exl3PackedMoe;
 
-/// Rows per routed-expert run. Larger runs read each expert's weights once for more pairs.
-pub(super) const EXPERT_ROWS: usize = 2048;
+/// Rows per routed-expert run. Larger runs read each expert's weights once for more pairs
+/// and leave fewer partial items: one 6144-row run takes ~16% less GEMM time than three
+/// 2048-row runs (target/unit5c/mb/compact_mt4.cu).
+pub(super) const EXPERT_ROWS: usize = 6144;
 const SLOTS: usize = 10;
 /// Pairs per work item: two 16-row MMA tiles that share each decoded weight tile.
 const ITEM: usize = 32;
 /// Items per gate/up pass. Bounds the packed gate/up inputs and their outputs.
 const BATCH_ITEMS: usize = 256;
+/// Output columns per down GEMM + combine chunk. Bounds the f32 down outputs.
+const DOWN_COLS: usize = 640;
 
 /// Bounded staging for layer-major routed experts. Each work item names one expert and at
 /// most 32 (row, top-k slot) pairs, all in router order. X operands are written in MMA
 /// fragment order at each pair's item position (see `Exl3MoeKernels::run_moe_packed`).
-/// One block holds a gate/up pass's packed inputs and then all down outputs.
+/// One arena holds the input rows and a gate/up pass's buffers, then one chunk of down outputs.
 pub(super) struct CompactMoe {
     rows: usize,
     offsets: DeviceBuf,
     count: DeviceBuf,
     uids: DeviceBuf,
     members: DeviceBuf,
-    input: DeviceBuf,
     weights: DeviceBuf,
     mapped: DeviceBuf,
-    /// Packed gate and up inputs of one pass, back to back; the down outputs reuse it.
-    x_gu: DeviceBuf,
+    /// `[rows, D]` f32 input | packed gate and up inputs of one pass | their f32 outputs.
+    /// The down outputs of one column chunk reuse it once all gate/up passes are queued.
+    arena: DeviceBuf,
     xd: DeviceBuf,
-    z_gu: DeviceBuf,
     pub(super) output: DeviceBuf,
 }
 
@@ -36,18 +39,17 @@ impl CompactMoe {
         let items = pairs / ITEM + 512;
         let packed_rows = items * ITEM;
         let batch_rows = BATCH_ITEMS * ITEM;
+        let gate_up = rows * D * 4 + 2 * batch_rows * D * 2 + 2 * batch_rows * 640 * 4;
         Ok(Self {
             rows,
             offsets: ctx.alloc_device(513 * 4)?,
             count: ctx.alloc_device(4)?,
             uids: ctx.alloc_device(items * 4)?,
             members: ctx.alloc_device(items * ITEM * 4)?,
-            input: ctx.alloc_device(rows * D * 4)?,
             weights: ctx.alloc_device(pairs * 4)?,
             mapped: ctx.alloc_device(pairs * 4)?,
-            x_gu: ctx.alloc_device((2 * batch_rows * D * 2).max(pairs * D * 4))?,
+            arena: ctx.alloc_device(gate_up.max(pairs * DOWN_COLS * 4))?,
             xd: ctx.alloc_device(packed_rows * 640 * 2)?,
-            z_gu: ctx.alloc_device(2 * batch_rows * 640 * 4)?,
             output: ctx.alloc_device(rows * D * 4)?,
         })
     }
@@ -61,7 +63,7 @@ impl CompactMoe {
         debug_assert_eq!(ids.len(), rows * SLOTS);
         for tile in tiles {
             let offset = tile.start - begin;
-            d.s.dtod_async(self.input.at(offset * D * 4), tile.mixed.ptr(), tile.mixed.len())?;
+            d.s.dtod_async(self.arena.at(offset * D * 4), tile.mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(self.weights.at(offset * SLOTS * 4), tile.weights.ptr(), tile.weights.len())?;
         }
         let mut counts = [0usize; 512];
@@ -70,19 +72,21 @@ impl CompactMoe {
         d.op.compact_groups(&d.s, all_picks, runtime.pool.dev_map_ptr() + (layer * 512 * 4) as u64,
             self.mapped.ptr(), self.offsets.ptr(), self.count.ptr(), self.uids.ptr(),
             self.members.ptr(), ids.len(), ITEM, 0)?;
+        let (input, batch) = (self.rows * D * 4, BATCH_ITEMS * ITEM);
         let buffers = Exl3PackedMoe {
             uids: self.uids.ptr(),
             ucount: self.count.ptr(),
             members: self.members.ptr(),
             batch_items: BATCH_ITEMS,
-            xg: self.x_gu.ptr(),
-            xu: self.x_gu.at(BATCH_ITEMS * ITEM * D * 2),
+            xg: self.arena.at(input),
+            xu: self.arena.at(input + batch * D * 2),
             xd: self.xd.ptr(),
-            z_gu: self.z_gu.ptr(),
-            z_d: self.x_gu.ptr(),
+            z_gu: self.arena.at(input + 2 * batch * D * 2),
+            down_cols: DOWN_COLS,
+            z_d: self.arena.ptr(),
         };
         d.experts.run_moe_packed(&d.s, &runtime.view(D, 640, Codebook::Mul1), &buffers,
-            self.input.ptr(), self.mapped.ptr(), self.weights.ptr(), self.output.ptr(), rows, SLOTS, items)?;
+            self.arena.ptr(), self.mapped.ptr(), self.weights.ptr(), self.output.ptr(), rows, SLOTS, items)?;
         Ok(())
     }
 }
