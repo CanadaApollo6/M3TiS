@@ -627,8 +627,51 @@ Re-encode time on this machine: exllamav3 `quantize_exl3` at K=2 takes 315 ms pe
 With forced tokens, the merge decodes 90.2 tok/s after 6K, an 11.1 ms step against 7.69 ms for the 130 tok/s floor. Misses account for about 1.8 ms of that step. Options, largest first:
 
 - Fewer misses through capacity: a 2 bpw pack for cold experts, about +8% if KL allows (table above).
-- The 9.3 ms that remains with no misses, against 8.4 ms for short chat on B's branch. That gap grows with context (attention and GDN state).
+- The 9.3 ms that remains with no misses, against 8.3 ms for short chat. The sparse graph's empty miss wave and QSA attention account for most of it (see below).
 - Pre-gating, only with a cheaper side branch and more precise hints.
+
+### Unit 5 merge
+
+`t3/qwen4-unit5-merge` starts at `700d8de` (`m6-qwen4-exp`). It merges `t3/qwen4-unit5b` at `609216f`, then worker B's `t3/qwen4-unit5b-decode` at `8806e65`. Where both branches changed a function, the merge keeps both behaviours:
+
+- `mix_after`: the INT8 tensor-core, fused and FP16 prefill HC paths, plus B's one-row shared residual add. The residual add only applies to one row, which never takes the fused path.
+- GDN mixer: B's one-row fused projection and conv/step path. Prefill rows keep the separate projections, the small-projection kernel for 64+ rows and the prefill recurrence.
+- `route`: B's fused one-row router and `route_publish`. The 128+ row tensor-core router stays on the unfused path, which now calls `softmax_topk_missing` (`softmax_topk` is that call with no map).
+- Decode graph: B's split and dense publishing and the residual fold. The pre-gate side branch joins the main stream before the carry.
+
+Full gate at `2edb2ee`: cuda 55, cuda-exl3 3, cli 29 + 31, models 25, smoke2 3, unit3 3, carry 2, the INT8 tensor-core parity test, and agent p0 to p4 with all 32 final logit rows bit-exact against tile-major and `aeb2022`. KL suite: short chat 0.000432 (top-1 1.000). Agent NLL 3.4371 (bar 3.4608), top-1 0.8699.
+
+`qwen4_kl` top-128 dumps (short, p0) check each side against its own build. With `HC_TC`, `ATTN_TC`, `DENSE_TC`, `ROUTER_TC` and `HC_HALF` set to 0, they match `8806e65` byte for byte. With `FLASH=0` they match `609216f`. `PREGATE=2`, and `FUSED_ROUTE`, `FUSED_GDN` and `FOLD_RESIDUAL` set to 0, leave them unchanged.
+
+Release CLI, default pool, `--ram-gib 38` except short chat. Builds alternate per measurement. 23.0 GiB is free before load and 1.92 GiB after.
+
+| tok/s | Merge | B `8806e65` | `609216f` |
+| --- | ---: | ---: | ---: |
+| Short chat, 8 steps (warm mean, runs 2 to 5) | 121.85 | 121.53 | 111.80 |
+| Short chat, 64 steps | 121.25 | 121.20 | 109.62 |
+| 2K decode, forced prompt text (1,984 + 64), warm | 98.73 | 100.04 | 44.01 |
+| 6K decode, forced, first request (misses per step) | 88.50 (30.5) | 86.66 (28.9) | 80.14 (30.1) |
+| 6K decode, forced, second request | 92.72 | 93.18 | 81.93 |
+| 6K prefill, second request | 2,699 | 1,343 | 2,700 |
+
+The 6K run peaks at 22,669 MiB used, leaving 1.86 GiB.
+
+### Where 6K decode exceeds short chat
+
+Two Nsight traces of the merge, both forcing a repeated newline token: the warm short chat, and decode after p0. Even this token misses at 6K. The comparison uses the four 6K steps with at most one miss. Wall time per step is 8.85 ms for short chat and 9.97 ms at 6K under tracing. Without tracing, a short-chat step takes 8.27 ms. A 6K step with no misses takes an estimated 9.3 ms (11.1 ms forced, less 1.8 ms of misses).
+
+| Extra per step at 6K | µs |
+| --- | ---: |
+| Empty miss wave in the sparse graph: per layer `wait_routes`, `rot_in`, gate/up, epilogue, down and combine at 1–2 µs each, × 48 | ~430 |
+| Top-2048 index selection (`q4_index_2048`, one block, 11.0 µs × 12) | 132 |
+| Flash split over the selected tokens (5.6 → 13.2 µs × 12) | 91 |
+| Sparse-variant rope/KV write (2.3 → 5.9 µs × 12) | 43 |
+| Index scores (3.4 µs × 12) | 41 |
+| Router with the host row published inline (8.2 → 9.5 µs × 48) | 63 |
+| Flash combine (2.4 → 4.0 µs × 12) | 19 |
+| Gap before the graph's first kernel (larger sparse graph; Nsight inflates it) | 105–170 |
+
+GDN cost does not grow with context. The candidates are skipping the miss wave when a layer has no misses (a conditional graph node on the miss mask), and a multi-block top-2048 select. Both are in worker B's kernels.
 
 ### Not verified
 
