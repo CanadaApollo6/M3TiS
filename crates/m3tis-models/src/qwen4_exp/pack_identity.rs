@@ -310,6 +310,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// `M3TIS_QWEN4_CHECK_DIR=<checkpoint or slim bundle> cargo test --release -p m3tis-models
+    /// --lib real_dir_check -- --ignored --nocapture` times the whole pre-upload check.
+    #[test]
+    #[ignore = "needs a Flash-Next checkpoint on disk"]
+    fn real_dir_check() {
+        let dir = std::path::PathBuf::from(std::env::var("M3TIS_QWEN4_CHECK_DIR").unwrap());
+        let pack = dir.join("experts.m3tis");
+        let t = std::time::Instant::now();
+        let st = SafetensorsIndex::open_dir(&dir).unwrap();
+        let opened = t.elapsed().as_secs_f64();
+        let catalog = PackCatalog::open(&pack).unwrap();
+        check(&dir, &st, &catalog, &pack).unwrap();
+        let total = t.elapsed().as_secs_f64();
+        println!("{}: shard headers {opened:.3} s, catalog + check {:.3} s", dir.display(), total - opened);
+    }
+
     #[test]
     fn stray_shards_beside_the_index_fail() {
         let dir = std::env::temp_dir().join(format!("m3tis_stray_{}", std::process::id()));
