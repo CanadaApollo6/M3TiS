@@ -29,6 +29,8 @@ use scratch::{Scratch, Temporary};
 use ngram::NgramStore;
 #[cfg(test)]
 mod parity;
+mod mtp;
+pub use mtp::MtpAcceptance;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const SELECTED_VALUE_BYTES: usize = 2 * 128 * 2080 * 4;
@@ -327,12 +329,15 @@ impl Loader<'_> {
         })
     }
     fn layer(&mut self, i: usize) -> Result<Layer> {
-        let base = format!("{PREFIX}layers.{i}");
+        self.block_weights(&format!("{PREFIX}layers.{i}"), i % 4 == 3)
+    }
+    /// One decoder block's weights under `base` (QSA attention if `attn`, else GDN).
+    fn block_weights(&mut self, base: &str, attn: bool) -> Result<Layer> {
         let lin = format!("{base}.linear_attn");
         let att = format!("{base}.self_attn");
         let mlp = format!("{base}.mlp");
         let shared = format!("{mlp}.shared_expert");
-        let mixer = if i % 4 == 3 {
+        let mixer = if attn {
             let index = format!("{att}.indexer");
             Mixer::Attn(Attn {
                 indexer: Indexer {
@@ -415,6 +420,7 @@ pub struct Qwen4ExpModel {
     moe: MoeRuntime,
     final_site: HcSite,
     head: Exl3Weight,
+    mtp: Option<mtp::MtpHead>,
     dense_bytes: usize,
     prewarm_loaded: usize,
     prewarm_ram_loaded: usize,
@@ -463,6 +469,7 @@ impl Qwen4ExpModel {
         let store = NgramStore::open(&st, dir, cfg.eos)?;
         let mut final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         let head = l.dense("lm_head", VOCAB, D)?;
+        let mut mtp = if mtp::enabled() { Some(mtp::MtpHead::load(&mut l)?) } else { None };
         l.u.sync(&s)?;
         let mut dense_bytes = l.resident;
         drop(l);
@@ -497,6 +504,7 @@ impl Qwen4ExpModel {
         let mut retired = Vec::new();
         for site in layers.iter_mut().flat_map(|layer| [&mut layer.attn_site, &mut layer.mlp_site])
             .chain(std::iter::once(&mut final_site))
+            .chain(mtp.iter_mut().flat_map(|m| [&mut m.layer.attn_site, &mut m.layer.mlp_site, &mut m.final_site]))
         {
             let before = site.bytes();
             if int8 {
@@ -517,6 +525,10 @@ impl Qwen4ExpModel {
                 dev.op.pack_projection(&dev.s, &gdn.b)?;
             }
             dev.op.pack_projection(&dev.s, &layer.moe.sg)?;
+        }
+        if let Some(m) = &mut mtp {
+            dev.op.pack_projection(&dev.s, &m.layer.moe.sg)?;
+            m.finish(&dev, opts.max_ctx)?;
         }
         let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
         let vram_gib = match opts.vram_gib {
@@ -604,6 +616,7 @@ impl Qwen4ExpModel {
             },
             final_site,
             head,
+            mtp,
             dense_bytes,
             prewarm_loaded,
             prewarm_ram_loaded,
@@ -613,6 +626,27 @@ impl Qwen4ExpModel {
     #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
         Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx)
+    }
+    fn attn_state(d: &Device, max_ctx: usize) -> Result<MixerState> {
+        Ok(MixerState::Attn {
+            kv: TieredKvLayer::alloc(
+                &d.ctx,
+                TieredKvConfig::bf16(),
+                max_ctx,
+                2,
+                256,
+                d.ds.max_rows,
+            )?,
+            index: if max_ctx > DENSE_LIMIT {
+                Some(IndexPlanes {
+                    raw: d.ctx.alloc_device(max_ctx * 128 * 2)?,
+                    pooled: d.ctx.alloc_device(max_ctx / 4 * 128 * 2)?,
+                    selected: d.ctx.alloc_device(d.ds.max_rows * 512 * 4)?,
+                })
+            } else {
+                None
+            },
+        })
     }
     fn allocate_state(d: &Device, layers: &[Layer], eos: i32, max_ctx: usize) -> Result<Qwen4ExpState> {
         if !(1..=MAX_CONTEXT).contains(&max_ctx) {
@@ -627,25 +661,7 @@ impl Qwen4ExpModel {
                 },
                 // Holds fp16 K/V (exllamav3 stores fp16). The bf16 config only sizes 2-byte rows,
                 // which is sound while no older tier is quantized; give fp16 its own config first.
-                Mixer::Attn(_) => MixerState::Attn {
-                    kv: TieredKvLayer::alloc(
-                        &d.ctx,
-                        TieredKvConfig::bf16(),
-                        max_ctx,
-                        2,
-                        256,
-                        d.ds.max_rows,
-                    )?,
-                    index: if max_ctx > DENSE_LIMIT {
-                        Some(IndexPlanes {
-                            raw: d.ctx.alloc_device(max_ctx * 128 * 2)?,
-                            pooled: d.ctx.alloc_device(max_ctx / 4 * 128 * 2)?,
-                            selected: d.ctx.alloc_device(d.ds.max_rows * 512 * 4)?,
-                        })
-                    } else {
-                        None
-                    },
-                },
+                Mixer::Attn(_) => Self::attn_state(d, max_ctx)?,
             });
         }
         Ok(Qwen4ExpState {

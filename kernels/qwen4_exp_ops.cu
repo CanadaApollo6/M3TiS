@@ -95,6 +95,20 @@ __global__ void q4_expand(const float* x, float* streams, int dim, int count) {
     if (i < count)
         streams[i] = x[(i / (4 * dim)) * dim + i % dim];
 }
+// MTP input combine: streams[row, s] = h[row, s] + e[row] (mean == 0), or the stream mean of
+// h plus e broadcast into all four streams (mean != 0). h is [rows, 4, dim], e is [rows, dim].
+__global__ void q4_mtp_combine(const float* h, const float* e, float* streams, int dim, int count, int mean) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    int row = i / (4 * dim), d = i % dim;
+    float v = h[i];
+    if (mean) {
+        const float* r = h + (size_t)row * 4 * dim + d;
+        v = (r[0] + r[dim] + r[2 * dim] + r[3 * dim]) * 0.25f;
+    }
+    streams[i] = v + e[(size_t)row * dim + d];
+}
 
 __global__ void q4_norm(const float* x, const float* w, float* y, int dim) {
     int group = blockIdx.x;

@@ -42,6 +42,7 @@ pub struct Qwen4ExpOps {
     index_pool: CudaFunction,
     index_freqs: CudaFunction,
     gdn_conv_step: CudaFunction,
+    mtp_combine: CudaFunction,
     index_stage_tab: CudaFunction,
     index_pool_tab: CudaFunction,
     index_scores: CudaFunction,
@@ -92,6 +93,7 @@ impl Qwen4ExpOps {
             index_pool: m.function("q4_index_pool")?,
             index_freqs: m.function("q4_index_freqs")?,
             gdn_conv_step: m.function("q4_gdn_conv_step")?,
+            mtp_combine: m.function("q4_mtp_combine")?,
             index_stage_tab: m.function("q4_index_stage_tab")?,
             index_pool_tab: m.function("q4_index_pool_tab")?,
             index_scores: m.function("q4_index_scores")?,
@@ -512,6 +514,23 @@ impl Qwen4ExpOps {
     /// update_state) then `gdn_step` (rows 1, 16 key and 48 value heads) in one launch, same
     /// outputs and state. `raw` is the 10,240-channel QKV row, `s` the recurrent state (updated
     /// in place), `done` 16 zeroed u32 that each launch leaves at zero.
+    /// MTP input streams from per-stream `h` `[rows, 4, dim]` and one `e` `[rows, dim]` per row:
+    /// `h + e` per stream, or (`mean`) the stream mean of `h` plus `e` in every stream.
+    pub fn mtp_combine(&self, stream: &Stream, mut h: CuDevicePtr, mut e: CuDevicePtr,
+                       mut streams: CuDevicePtr, dim: usize, rows: usize, mean: bool) -> Result<()> {
+        let count = rows * 4 * dim;
+        let grid = (count.div_ceil(256) as u32, 1, 1);
+        let (mut dim, mut count, mut mean) = (dim as i32, count as i32, mean as i32);
+        let mut args = [
+            std::ptr::addr_of_mut!(h).cast(),
+            std::ptr::addr_of_mut!(e).cast(),
+            std::ptr::addr_of_mut!(streams).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+            std::ptr::addr_of_mut!(count).cast(),
+            std::ptr::addr_of_mut!(mean).cast(),
+        ];
+        unsafe { self.mtp_combine.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_conv_step(&self, stream: &Stream, mut raw: CuDevicePtr, mut conv_w: CuDevicePtr,
                          mut conv_state: CuDevicePtr, mut a: CuDevicePtr, mut b: CuDevicePtr,
