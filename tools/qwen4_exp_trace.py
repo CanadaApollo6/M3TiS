@@ -124,7 +124,7 @@ def decode_spans(db, forwards, steps):
     """Compare sparse and dense attention over every measured generation step."""
     if steps < 1 or len(forwards) % (steps + 1):
         raise ValueError("each request must contain one prefill followed by the specified number of decode forwards")
-    attention = ("q4_index_", "m3tis_qwen4_dense_one", "m3tis_qwen35_gqa_attend_gated",
+    attention = ("q4_index_", "q4_index1_", "m3tis_qwen4_dense_one", "m3tis_qwen35_gqa_attend_gated",
                  "m3tis_qwen4_sparse_", "m3tis_qwen4_gather_values")
     print("\nMean GPU timeline milliseconds per decode forward.")
     print("| Request | Steps | Forward | Attention and index | All useful kernels | "

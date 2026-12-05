@@ -12,7 +12,8 @@ pub enum Projection {
     Ple,
 }
 
-/// One-row decode selects use a radix select in one 1,024-thread block, which emits the
+/// One-row decode selects use a radix select in one block (512 threads, or 1,024 at
+/// capacity 4096), which emits the
 /// same IDs as the block sort (`M3TIS_QWEN4_INDEX_RADIX=0`: the block sort).
 fn one_row_radix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
