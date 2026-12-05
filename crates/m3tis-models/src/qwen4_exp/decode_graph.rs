@@ -217,6 +217,13 @@ impl DecodeGraphs {
             Schedule::Layers(_) => Ok(()),
         }
     }
+
+    pub(super) fn pregate_stats(&self) -> Option<[u64; 4]> {
+        match &self.schedule {
+            Schedule::Whole(graph) => graph.pregate_stats(),
+            Schedule::Layers(_) => None,
+        }
+    }
 }
 
 

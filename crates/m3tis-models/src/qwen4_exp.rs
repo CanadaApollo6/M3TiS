@@ -1760,6 +1760,9 @@ pub struct Qwen4ExpEngine {
     state: Qwen4ExpState,
     summary: LoadSummary,
     chunk: usize,
+    /// Pre-gate counters at the last log line (serve is stopped by a signal, so the
+    /// graph's drop-time line never prints there).
+    pregate_logged: [u64; 4],
 }
 impl Qwen4ExpEngine {
     pub fn load(
@@ -1838,6 +1841,7 @@ impl Qwen4ExpEngine {
             state,
             summary,
             chunk,
+            pregate_logged: [0; 4],
         })
     }
     fn decode_device_logits(&mut self, token: i32) -> Result<Temporary> {
@@ -2060,6 +2064,14 @@ impl InferenceEngine for Qwen4ExpEngine {
                     delta.vram_hits, delta.vram_misses, delta.ram_hits, delta.disk_misses,
                     delta.htod_bytes, delta.disk_bytes);
             }
+        }
+        // Requests that reached the sparse graph log the running pre-gate counters.
+        if let Some(stats) = self.graphs.as_ref().and_then(|g| g.pregate_stats())
+            && stats != self.pregate_logged
+        {
+            let [hinted, staged, used, missed] = stats;
+            eprintln!("[qwen4 pregate so far] hint layers with non-resident picks={hinted} staged={staged} staged-then-used={used} layers still missing={missed}");
+            self.pregate_logged = stats;
         }
         Ok(result)
     }

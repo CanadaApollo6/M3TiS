@@ -93,6 +93,12 @@ impl Drop for CacheGraph {
 }
 
 impl CacheGraph {
+    /// Pre-gate counters so far: hint layers with non-resident picks, experts staged,
+    /// staged experts the layer then used, layers that still missed. None when off.
+    pub(super) fn pregate_stats(&self) -> Option<[u64; 4]> {
+        self.pregate.then_some(self.stats)
+    }
+
     pub(super) fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,
                           ple: &Ple, b: &Buffers) -> Result<Self> {
         // One row per layer, then a control row whose first word is the timeout fault.
