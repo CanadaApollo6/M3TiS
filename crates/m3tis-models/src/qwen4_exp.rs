@@ -210,6 +210,22 @@ enum NgramRows {
     Device(DeviceBuf),
 }
 
+/// The decode switches the environment leaves in effect, for the serve startup log.
+pub fn decode_settings() -> String {
+    use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
+    let on = |b: bool| if b { "on" } else { "off" };
+    let pregate = decode_graph::pregate_max();
+    format!(
+        "pregate={} radix={}/{} (1 row/2-4 rows) hc={} miss_branch={} mtp={}",
+        if pregate == 0 { "off".to_owned() } else { pregate.to_string() },
+        on(one_row_radix()),
+        on(multi_row_radix()),
+        if hc_int8() { "int8" } else { "fp16" },
+        on(decode_graph::miss_branch()),
+        on(mtp::enabled()),
+    )
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))

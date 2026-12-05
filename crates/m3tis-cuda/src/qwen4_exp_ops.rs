@@ -15,14 +15,14 @@ pub enum Projection {
 /// One-row decode selects use a radix select in one block (512 threads at capacity 1024
 /// and 2048, 1,024 at 4096 and 8192), which emits the same IDs as the sorting selects
 /// (`M3TIS_QWEN4_INDEX_RADIX=0`: the sorts).
-fn one_row_radix() -> bool {
+pub fn one_row_radix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX").map_or(true, |v| v != "0"))
 }
 
 /// Two- to four-row selects (MTP verify) run the same radix select, one block per row
 /// (`M3TIS_QWEN4_INDEX_RADIX_ROWS=0`: the sorts).
-fn multi_row_radix() -> bool {
+pub fn multi_row_radix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX_ROWS").map_or(true, |v| v != "0"))
 }

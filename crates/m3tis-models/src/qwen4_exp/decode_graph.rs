@@ -1,5 +1,6 @@
 mod cache_graph;
 use cache_graph::CacheGraph;
+pub(super) use cache_graph::{miss_branch, pregate_max};
 use super::*;
 use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
 

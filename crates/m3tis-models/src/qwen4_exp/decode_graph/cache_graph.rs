@@ -14,13 +14,13 @@ fn pregate_ranks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE_RANKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10).min(10))
 }
-fn pregate_max() -> usize {
+pub(in crate::qwen4_exp) fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
 /// The sparse graph runs each layer's miss wave on a branch beside the hit wave, with its
 /// own scratch (`M3TIS_QWEN4_MISS_BRANCH=0`: after the hit wave on the routed stream).
-fn miss_branch() -> bool {
+pub(in crate::qwen4_exp) fn miss_branch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_MISS_BRANCH").map_or(true, |v| v != "0"))
 }

@@ -2107,36 +2107,58 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ctx = CudaContext::new(0)?;
     let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
     let ls = engine.load_summary();
-    println!(
-        "[m3tis serve] loaded {} ({}) in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB ({}) | drafter={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | spec={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} zero_stall={:.2} self_spec={}/{:.2}",
-        model_name,
-        engine.arch().as_str(),
-        ls.load_secs,
-        ls.prewarm_loaded,
-        ls.prewarm_ram_loaded,
-        ls.prewarm_secs,
-        ls.dense_vram_mib,
-        if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
-        ls.drafter_vram_mib,
-        ls.expert_vram_mib,
-        ls.vram_slots,
-        ls.vram_hot_slots,
-        ls.vram_cold_slots,
-        ls.ram_slots,
-        ls.ram_hot_slots,
-        ls.ram_cold_slots,
-        ls.direct_io,
-        fwd_opts.spec_prefetch_p,
-        fwd_opts.dyn_topk_mass,
-        fwd_opts.dyn_topk_min_k,
-        fwd_opts.residency_bias,
-        fwd_opts.residency_strict_k,
-        fwd_opts.nvme_strict_k,
-        fwd_opts.nvme_mass,
-        fwd_opts.zero_stall_mass,
-        fwd_opts.self_spec_k,
-        fwd_opts.self_spec_conf
-    );
+    if engine.arch() == ModelArch::Qwen4Exp {
+        println!(
+            "[m3tis serve] loaded {} ({}) in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | {}",
+            model_name,
+            engine.arch().as_str(),
+            ls.load_secs,
+            ls.prewarm_loaded,
+            ls.prewarm_ram_loaded,
+            ls.prewarm_secs,
+            ls.dense_vram_mib,
+            ls.expert_vram_mib,
+            ls.vram_slots,
+            ls.vram_hot_slots,
+            ls.vram_cold_slots,
+            ls.ram_slots,
+            ls.ram_hot_slots,
+            ls.ram_cold_slots,
+            ls.direct_io,
+            m3tis_models::qwen4_exp::decode_settings(),
+        );
+    } else {
+        println!(
+            "[m3tis serve] loaded {} ({}) in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB ({}) | drafter={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | spec={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} zero_stall={:.2} self_spec={}/{:.2}",
+            model_name,
+            engine.arch().as_str(),
+            ls.load_secs,
+            ls.prewarm_loaded,
+            ls.prewarm_ram_loaded,
+            ls.prewarm_secs,
+            ls.dense_vram_mib,
+            if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+            ls.drafter_vram_mib,
+            ls.expert_vram_mib,
+            ls.vram_slots,
+            ls.vram_hot_slots,
+            ls.vram_cold_slots,
+            ls.ram_slots,
+            ls.ram_hot_slots,
+            ls.ram_cold_slots,
+            ls.direct_io,
+            fwd_opts.spec_prefetch_p,
+            fwd_opts.dyn_topk_mass,
+            fwd_opts.dyn_topk_min_k,
+            fwd_opts.residency_bias,
+            fwd_opts.residency_strict_k,
+            fwd_opts.nvme_strict_k,
+            fwd_opts.nvme_mass,
+            fwd_opts.zero_stall_mass,
+            fwd_opts.self_spec_k,
+            fwd_opts.self_spec_conf
+        );
+    }
 
     let eff_max_drafts = if has_flag(args, "--max-drafts") {
         max_drafts
