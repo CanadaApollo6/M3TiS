@@ -240,7 +240,8 @@ fn decode_settings(graphs: Option<&DecodeGraphs>) -> String {
         on(one_row_radix()),
         on(multi_row_radix()),
         if hc_int8() { "int8" } else { "fp16" },
-        if mtp::enabled() { "loaded (serve does not draft)" } else { "off" },
+        // generate_stream sends greedy requests with max_drafts > 0 to generate_mtp.
+        if mtp::enabled() { format!("on, k={} (greedy requests)", spec::drafts_per_round()) } else { "off".to_owned() },
     )
 }
 
