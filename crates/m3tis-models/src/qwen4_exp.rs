@@ -134,6 +134,23 @@ fn overlap() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_OVERLAP").as_deref() != Ok("0"))
 }
 
+/// A layer-major prefill leaves each tile's MoE `apply` for the next layer's attention HC site,
+/// whose norm kernel already reads the streams (the same fold decode uses), instead of one
+/// more pass over them. Layer zero (layer one's PLE reads the streams first) and the last
+/// layer apply at once. Same arithmetic in the same order; `M3TIS_QWEN4_DEFER_APPLY=0`
+/// applies every layer at once.
+fn defer_apply() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_DEFER_APPLY").as_deref() != Ok("0"))
+}
+
+/// A tile's MoE output, not yet applied to its streams with `PrefillTile::post`.
+struct Deferred {
+    sub: CuDevicePtr,
+    /// A remainder tile's routed output, kept until the next layer folds it in.
+    _keep: Option<Temporary>,
+}
+
 /// Layer one's n-gram embedding rows during a layer-major prefill.
 enum NgramRows {
     None,
@@ -1287,8 +1304,11 @@ impl Qwen4ExpModel {
     }
     /// Submit every router in the layer before reading its decisions. The mixer and MoE
     /// keep their original row geometry. One host fence now serves all tiles in this layer.
+    /// `carry` holds the previous layer's deferred applies per tile and receives this layer's.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf],
-                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, ngram_rows: &mut NgramRows, plan: Option<&m3tis_cache::LayerPrefetchPlan>) -> Result<()> {
+                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, ngram_rows: &mut NgramRows, plan: Option<&m3tis_cache::LayerPrefetchPlan>,
+                     carry: &mut [Option<Deferred>]) -> Result<()> {
         let mut packed = None;
         let mut uploaded = None;
         if layer == 1 {
@@ -1310,8 +1330,9 @@ impl Qwen4ExpModel {
             (Some(rows), _) | (None, NgramRows::Device(rows)) if layer == 1 => Some(rows.ptr()),
             _ => None,
         };
-        for (x, tile) in streams.iter().zip(workspace) {
+        for ((x, tile), pending) in streams.iter().zip(workspace).zip(carry.iter_mut()) {
             let rows = tile.rows;
+            let pending = pending.take();
             if let Some(base) = on_device {
                 let at = base + (tile.start * ngram::TOKEN_BYTES) as CuDevicePtr;
                 self.dev.ple_from_device(x, &self.ple, at, st.ple_conv.ptr(), rows)?;
@@ -1321,7 +1342,9 @@ impl Qwen4ExpModel {
             }
             let d = &self.dev;
             let l = &self.layers[layer];
-            let (mixed, post) = d.mlp_input(x, l, &mut st.mixers[layer], st.position + tile.start, rows)?;
+            let (mixed, post) = d.mlp_input_after(x, l, &mut st.mixers[layer], st.position + tile.start, rows,
+                pending.as_ref().map(|p| (tile.post.ptr(), p.sub)))?;
+            drop(pending);
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
             d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows)?;
@@ -1348,6 +1371,7 @@ impl Qwen4ExpModel {
         };
         let lease_layer = self.moe.pool.can_lease_layer(layer);
         let next = all_picks.len() >= 2048 * 10 * 4 && layer + 1 < self.layers.len();
+        let defer = defer_apply() && layer >= 1 && layer + 1 < self.layers.len();
         if lease_layer {
             d.demand(&mut self.moe, layer, &ids)?;
         }
@@ -1362,6 +1386,12 @@ impl Qwen4ExpModel {
             let end = first + count;
             let limit = workspace[end - 1].start + workspace[end - 1].rows;
             if limit - begin < CHUNK * 2 { break; }
+            // This run overwrites `compact.output`, so apply what an earlier run left behind.
+            for ((x, tile), pending) in streams.iter().zip(workspace).zip(carry.iter_mut()) {
+                if let Some(p) = pending.take() {
+                    d.op.apply(&d.s, x.ptr(), tile.post.ptr(), p.sub, D, tile.rows * HD)?;
+                }
+            }
             self.compact.run(d, &self.moe, layer, &workspace[first..end],
                 &ids[begin * 10..limit * 10], all_picks.at(begin * 10 * 4))?;
             for (index, (x, tile)) in streams[first..end].iter().zip(&workspace[first..end]).enumerate() {
@@ -1371,7 +1401,11 @@ impl Qwen4ExpModel {
                     None => d.shared(&tile.mixed, &self.layers[layer].moe, tile.rows)?,
                 };
                 d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), tile.rows, D)?;
-                d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, D, tile.rows * HD)?;
+                if defer {
+                    carry[first + index] = Some(Deferred { sub: out, _keep: None });
+                } else {
+                    d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, D, tile.rows * HD)?;
+                }
             }
             first = end;
         }
@@ -1388,7 +1422,11 @@ impl Qwen4ExpModel {
                 None => d.shared(&tile.mixed, &self.layers[layer].moe, rows)?,
             };
             d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, D)?;
-            d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
+            if defer {
+                carry[first + index] = Some(Deferred { sub: out.ptr(), _keep: Some(out) });
+            } else {
+                d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
+            }
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
         }
         if layer == 0 && overlap() { self.upload_ngram_early(ngram_rows, st)?; }
@@ -1472,13 +1510,14 @@ impl Qwen4ExpModel {
             start += rows;
         }
         let all_picks = self.dev.temp(tokens.len() * 10 * 4)?;
+        let mut carry: Vec<Option<Deferred>> = workspace.iter().map(|_| None).collect();
         let plan = if tokens.len() >= 2048 {
             self.moe.pool.start_layer_prefetch(self.layers.len())
         } else { None };
         let result = (|| -> Result<()> {
             if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, 0)?; }
             for i in 0..self.layers.len() {
-                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref())?;
+                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref(), &mut carry)?;
                 self.moe.pool.mark_compute_done(&self.dev.s)?;
             }
             Ok(())
