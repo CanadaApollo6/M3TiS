@@ -427,7 +427,7 @@ The single-pass p0 measurement at `d5137cd` used 0.920 H2D passes against 12.890
 
 ## Unit 5b
 
-Unit 5b ran on branch `t3/qwen4-unit5b` from `53c53be`. It covers INT8 hyper-connection weights for decode, a tensor-core prefill, and a host-side study of decode after a 6K prompt. Worker B's decode kernels (flash QSA and the fused router at `16dbfd2`) are on a separate branch. The pre-gating numbers below come from a scratch merge of both branches.
+Unit 5b ran on branch `t3/qwen4-unit5b` from `53c53be`. It covers INT8 hyper-connection weights for decode, a tensor-core prefill, and a host-side study of decode after a 6K prompt. Worker B's decode kernels (flash QSA and the fused router at `16dbfd2`) are on a separate branch. The pre-gating and forced-token tables below name the build they ran on: the scratch merge of both branches or this branch alone.
 
 Unless a row says otherwise, measurements use agent/p0 (6,144 tokens), the CLI with `--ram-gib 38` and 23.0 GiB free VRAM before load. A/B pairs ran in one session with identical generated tokens. Prefill rates are the second request in one process. The first request in a fresh process ran 2,440 to 2,480 tok/s at the end of the leg.
 
@@ -527,60 +527,110 @@ All non-layer-0 experts fit in RAM (24,064 RAM slots against 10,398 in VRAM), so
 - Predicting routes on the host is weak. The previous layer's routes recall 0.35 of the next layer's top 4, and the previous token's routes recall 0.19.
 - p3 (58 decode steps) shows the same order: Belady 14.97, LFU 15.76, frequency-initialized 17.53. p1 and p2 end within 3 decode steps.
 
+### Forced-token decode benchmarks
+
+Decode after p0 measured 92.9 tok/s on worker B's branch and 83.2 tok/s on the scratch merge. Both numbers are correct for their own text. The two builds round differently, so their greedy continuations differ after a few tokens, and different text routes to different experts. Over the natural continuations, B's run missed about 26 experts per step and the merge 43 to 53.
+
+`04ce91c` adds `M3TIS_QWEN4_FORCE_TOKENS=<file>` (little-endian i32). Each step still samples, so the timing is unchanged, but the emitted token comes from the file. All builds then decode the same text and route the same experts. With the exact build's 124-token continuation of p0 forced (`target/unit5c/p0-exact-cont.bin`):
+
+| Build | Misses per step | Decode, tok/s |
+| --- | ---: | ---: |
+| B alone (`16dbfd2`) | 28.9 | 89.98 |
+| Scratch merge | 30.5 | 90.19 |
+| This branch alone | 30.1 | 80.22, 80.87 |
+
+Under exact numerics on the same text, this branch's prefill changes move decode misses from 33.5 to 34.5 per step. That matches the VRAM slots they cost (10,050 to 9,890). Compare decode numbers across builds only with forced tokens.
+
 ### Pre-gating the next layer's experts
 
 The next layer's router, applied to this layer's MoE input, predicts the next layer's routes well. Offline on p0, its top 10 overlaps the real top 10 at 0.635, and at 0.538 two layers ahead.
 
-`e5067d5` adds this to the sparse decode graph behind `M3TIS_QWEN4_PREGATE=<n>` (off by default):
+`e22582c` adds this to the sparse decode graph behind `M3TIS_QWEN4_PREGATE=<n>` (off by default):
 
 1. On a side stream, each layer runs the next layer's router on its MoE input and publishes the top 10 to a hint row. The hint row has the route row's layout.
 2. After servicing a layer's routes, the host copies up to `n` hinted experts that are in RAM but not in VRAM. It flushes the device map, synchronizes the service stream and sets the hint row's ready word.
 3. Before routing the next layer, the GPU waits on that word with the same bounded wait as the route rows.
 
-Staged experts enter the normal per-layer LRU. The wait happens before routing, so routes, the hit/miss split and the combine order are unchanged. Generated tokens matched the off run in every configuration.
+Staged experts enter the normal per-layer LRU. The wait happens before routing, so routes, the hit/miss split and the combine order are unchanged. The KL suite with `M3TIS_QWEN4_PREGATE=2` matches the off run in every printed digit (20,636 positions, mean KL 0.175971, top-1 0.8692, NLL 3.43609), over about 10,000 sparse decode positions.
 
-Offline, with the engine's top-10 hint and a cap of `n` per layer:
+An earlier table here measured each configuration on its own greedy continuation and showed +3.7% for `n=2`. That gain belonged to the text, not to pre-gating. With the 124 tokens forced:
 
-| `n` | Misses per step | Staged per step | Staged and used in the same step |
-| ---: | ---: | ---: | ---: |
-| 0 | 43.5 | 0 | — |
-| 1 | 31.1 | 26.2 | 46% |
-| 2 | 26.1 | 37.8 | 45% |
-| 3 | 24.0 | 43.2 | 44% |
-| 4 | 23.0 | 45.6 | 44% |
+| Build and config | Misses per step | Staged per step (used) | Decode, tok/s |
+| --- | ---: | ---: | ---: |
+| Merge, off | 30.5 | — | 90.19 |
+| Merge, `n=2` | 19.2 | 30.4 (32%) | 90.04 |
+| This branch, off | 30.1 | — | 80.22, 80.87 |
+| This branch, `n=2` | 19.4 | 30.1 (32%) | 80.98, 81.29 |
 
-In the engine, decode of 128 tokens after p0 on the scratch merge of B's `16dbfd2` and this branch:
+Pre-gating removes a third of the demand misses but not their time. The GPU waits for the staged copies at the flag, and two thirds of them are never used. It stays off by default.
 
-| Config | Decode, tok/s |
-| --- | ---: |
-| Off | 83.22, 83.25 |
-| `n=1` | 81.09 |
-| `n=2` | 86.48, 86.43, 86.26 |
-| `n=3` | 85.17 |
-| `n=4` | 84.08 |
-| `n=2`, top 6 ranks only | 84.72 |
-| `n=4`, top 4 ranks only | 82.23 |
+A non-blocking version was built and measured, then not kept (`M3TIS_QWEN4_PREGATE_ASYNC`, about 190 lines). Its design is race-free by construction:
 
-`n=2` gains about 3.7%. It stages 37.8 experts per step, and 45% of them are used in the same step. Light staging (`n=1`) loses 2.6%, so the side branch, the wait and the flag cost at least 0.3 ms per step. Waiting on the side branch instead of the main stream measured no faster.
+- Before each sparse launch, while no graph runs, the host evicts until each partition has free slots (48 cold, 12 hot) and uploads the map. The running graph's map never names a free slot.
+- Staged copies go only into free slots. A staged expert stays unpublished until its copy lands, so no map upload can name it early, including a DMA that reads the pinned host map late.
+- A layer that routes to an expert still in flight sees a miss. Its service waits for that layer's staging event and publishes the expert before the demand.
+- The staged copy marks the copy stream busy, so a demand miss waits for it before it can evict the RAM source.
 
-On this branch alone, without B's kernels, decode runs 78.26 tok/s off and 80.30 with `n=2` (+2.6%), with identical tokens. There, 35% of staged experts are used in the same step.
+On this branch with forced tokens, it was slower in every setting:
 
-A non-blocking version that released the flag before the staged copies landed diverged at token 9 (`n=4`) and token 24 (`n=3`). `demand_inner` queues a full device-map upload from the pinned host map on the copy stream when the map is dirty, and in the all-hit case the host does not wait for it. That DMA reads the host map when it executes. A later `promote_demand` write can then publish a staged slot before its copy lands, or overwrite a victim's cleared entry with a stale slot. The kept version synchronizes before it releases the flag. Possible fixes for a non-blocking version:
+| Config | Misses per step | Staged per step (used) | Decode, tok/s |
+| --- | ---: | ---: | ---: |
+| Off | 30.1 | — | 80.87 |
+| `n=1` | 22.5 | 20.7 (33%) | 78.99 |
+| `n=2` | 21.1 | 26.8 (31%) | 80.27 |
+| `n=3` | 20.8 | 28.6 (29%) | 76.77 |
+| `n=1`, top 3 ranks | 27.4 | 5.3 (50%) | 78.41 |
+| `n=2`, top 3 ranks | 27.0 | 6.0 (50%) | 78.41 |
 
-- Keep staged tickets out of the host map until their layer's service.
-- Upload the map on its own stream, ordered after the staged copies.
-- Order victim clears after pending copies.
+With little staging (`n=1`, top 3), it still loses 3%. The side branch and the per-layer hint handling cost about 0.4 ms per step, which the used copies do not repay. Unused copies also share the in-order copy stream with demand misses. Pre-gating could pay only with a cheaper side branch (for example, the next layer's router fused into this layer's router GEMV, which is worker B's code) and more precise hints.
+
+### VRAM for expert slots
+
+The load-time budget leaves 1.92 GiB free. Peak free VRAM during prefill, sampled every 50 ms:
+
+| Prompt | Peak used | Peak free |
+| --- | ---: | ---: |
+| p0, 6,144 tokens | 22,661 MiB | 1.87 GiB |
+| p0 + p1, 8,180 tokens | 22,877 MiB | 1.66 GiB |
+
+An 8K prefill uses about 270 MiB of the 1.92 GiB, against the 401 MiB that the budget's batch term reserves. Prefill temporaries already return to the scratch list after prefill, which then trims to 64 MiB. Against the 1.5 GiB desktop reserve:
+
+- Sizing the batch term from this measurement returns about 160 MiB, about 110 cold slots.
+- Lending what prefill needs to the pool during decode returns about 360 MiB, about 240 slots. The pool would need slots that it gives back before each prefill.
+
+Dense weights take 3,393 MiB (attention and GDN 1,949 MiB, hyper-connection sites and routers, and a 455 MiB EXL3 lm head). Worker B's MTP head adds 887 MB, which B counts as about 430 slots.
+
+### Capacity estimate for 6K decode
+
+Misses per step come from the LRU simulation over the p0 route dump, scaled to the engine's 30.5 on the merge with forced tokens. Step time is 9.26 ms plus 0.060 ms per miss. The slope is the profiled 66 µs per miss times the 0.911 unprofiled-to-profiled ratio, and the intercept fits the measured 90.19 tok/s. A 2 bpw miss moves 20% fewer bytes, so it costs 0.048 ms.
+
+| Option | Slots per layer, MTP off / on | Misses per step, MTP off | Decode, tok/s, MTP off | Misses per token, MTP on | Miss time per token, MTP on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Today | 210 / 201 | 30.5 | 90 (measured) | 32.4 | 1.94 ms |
+| Batch term sized from measurement | 213 / 203 | 29.9 | 90.5 | 31.9 | 1.92 ms |
+| Lend prefill VRAM to decode | 215 / 206 | 29.5 | 91 | 31.3 | 1.88 ms |
+| Cold experts at 2 bpw | 254 / 245 | 21.4 | 97 | 23.2 | 1.12 ms |
+| All experts at 2 bpw | 276 / 267 | 17.4 | 99 | 19.1 | 0.91 ms |
+| All at 2 bpw, plus the lend | 281 / 272 | 16.7 | 99 | 18.1 | 0.87 ms |
+| No misses | — | 0 | 108 | 0 | 0 |
+
+- The profile's own intercept (9.78 ms profiled) gives 112 tok/s with no misses. Capacity alone reaches 108 to 112 tok/s after 6K, short of the 130 floor and of the 119.5 tok/s that short chat runs on B's branch.
+- The MTP-on columns assume that misses per verified token depend only on capacity. Rejected drafts route experts too, which multiplies misses per accepted token by verified over accepted tokens.
+- Re-encoding needs KL. The agent NLL headroom is 0.025 (3.4361 against 3.4608).
+
+Re-encode time on this machine: exllamav3 `quantize_exl3` at K=2 takes 315 ms per 2560×640 gate or up matrix and 281 ms per 640×2560 down matrix (batches of 16, synthetic Hessians). That is 0.91 s per expert: about 5.2 hours for the 20,480 cold experts and 6.2 hours for all 24,576, at full GPU load. Calibrated Hessians need the BF16 experts (about 230 GB, not local; 354 GB free) and a calibration pass per layer. Re-quantizing the current 2.5 bpw weights without calibration avoids the download but stacks two quantization errors.
 
 ### Decode gap after this unit
 
-At 86.3 tok/s with pre-gating, a step takes 11.6 ms against 7.69 ms for the 130 tok/s floor. On B's branch, B measured 92.9 tok/s after 6K and 119.5 for short chat, and attributed about 1.6 ms of that 2.4 ms difference to misses. Options, largest first:
+With forced tokens, the merge decodes 90.2 tok/s after 6K, an 11.1 ms step against 7.69 ms for the 130 tok/s floor. Misses account for about 1.8 ms of that step. Options, largest first:
 
-- More VRAM slots per layer. Each extra 40 slots per layer removes about 10 misses per step in the simulation. The prefill scratch reserve (about 420 MB, about 6 slots per layer) could return to the pool after prefill, worth about 4% fewer misses.
-- A race-free non-blocking pre-gate (above), to recover the 0.3 ms per step that the blocking wait costs.
-- Smaller miss payloads. Each miss moves about 1.6 MB. A lower-bit copy of cold experts would trade KL for PCIe time. This is untested.
+- Fewer misses through capacity: a 2 bpw pack for cold experts, about +8% if KL allows (table above).
+- The 9.3 ms that remains with no misses, against 8.4 ms for short chat on B's branch. That gap grows with context (attention and GDN state).
+- Pre-gating, only with a cheaper side branch and more precise hints.
 
 ### Not verified
 
 - The engine fault path of the bounded waits.
-- Pre-gating on prompts other than p0, on the tier pool, and with `M3TIS_QWEN4_PREGATE` on through the full gate. It is off by default, and with it off the captured graph is unchanged.
-- Decode after a 6K prompt on worker B's branch alone was 92.9 tok/s in B's measurement, against 83.2 for the scratch merge here. The two measurements used different harness settings, and the difference is not explained.
+- Pre-gating on prompts other than p0 and on the tier pool. It is off by default, and with it off the captured graph is unchanged.
+- The non-blocking pre-gate's exactness. It was not run through the KL suite.
+- The 2 bpw estimates. They need a re-encoded pack and the KL suite.
