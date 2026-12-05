@@ -692,6 +692,26 @@ extern "C" __global__ void q4_wait_routes(const unsigned* row, const unsigned* m
                                mapped, uids, count, members);
 }
 
+// Pre-gating: before a layer routes, wait until the host has finished prefetching
+// that layer's predicted experts and flushed the slot map. Bounded like q4_wait_routes.
+extern "C" __global__ void q4_wait_flag(const unsigned* flag, unsigned* fault,
+                                        unsigned long long timeout_ns) {
+    unsigned value;
+    asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(fault) : "memory");
+    unsigned long long start, now;
+    asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
+    while (!value) {
+        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(flag) : "memory");
+        if (value) break;
+        asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
+        if (now - start > timeout_ns) {
+            asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+            break;
+        }
+        __nanosleep(128);
+    }
+}
+
 // Reuse a 2,560-wide projection across a small row/output tile. Scheduling
 // consecutive row tiles from the same columns keeps the FP16 weights in cache.
 template<int Rows, int Outputs, class Input>

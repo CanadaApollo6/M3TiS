@@ -17,6 +17,7 @@ pub struct Qwen4ExpOps {
     expand: CudaFunction,
     publish_routes: CudaFunction,
     wait_routes: CudaFunction,
+    wait_flag: CudaFunction,
     compact_counts: CudaFunction,
     compact_members: CudaFunction,
     norm: CudaFunction,
@@ -73,6 +74,7 @@ impl Qwen4ExpOps {
             expand: m.function("q4_expand")?,
             publish_routes: m.function("q4_publish_routes")?,
             wait_routes: m.function("q4_wait_routes")?,
+            wait_flag: m.function("q4_wait_flag")?,
             compact_counts: m.function("q4_compact_counts")?,
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
@@ -164,6 +166,12 @@ impl Qwen4ExpOps {
             (&raw mut count).cast(), (&raw mut members).cast(), (&raw mut filter).cast(),
             (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
         unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Spin until the mapped `flag` word is nonzero, bounded by `timeout_ns` like `wait_routes`.
+    pub fn wait_flag(&self, stream: &Stream, mut flag: CuDevicePtr, mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
+        let mut args = [(&raw mut flag).cast(), (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
+        unsafe { self.wait_flag.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut args) }
     }
 
     /// Split fp16 [rows, 5, 128], append the raw keys, then pool newly complete blocks.

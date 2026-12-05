@@ -160,6 +160,14 @@ fn dump_routes(phase: i32, layer: usize, ids: &[i32]) {
     file.lock().unwrap().write_all(&record).expect("write M3TIS_QWEN4_ROUTE_DUMP");
 }
 
+/// `M3TIS_QWEN4_PREGATE_DUMP=1` with the route dump and `M3TIS_NO_GRAPH`: each decode
+/// layer also writes the f32 logits (as i32 bits) of the routers one and two layers ahead
+/// on its MoE input, as phases 11 and 12 under the target layer.
+fn pregate_dump() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("M3TIS_QWEN4_PREGATE_DUMP").is_some())
+}
+
 /// A tile's MoE output, not yet applied to its streams with `PrefillTile::post`.
 struct Deferred {
     sub: CuDevicePtr,
@@ -1286,6 +1294,16 @@ impl Qwen4ExpModel {
         let d = &self.dev;
         let l = &self.layers[i];
         let (y, post) = d.mlp_input(x, l, &mut st.mixers[i], pos, r)?;
+        if r == 1 && pregate_dump() {
+            // Study only: the next layers' routers on this layer's MoE input.
+            for lead in 1..=2 {
+                if let Some(next) = self.layers.get(i + lead) {
+                    let logits = d.project(&y, &next.moe.router, D, 512, 1, Projection::Plain)?;
+                    let bits: Vec<i32> = d.read::<f32>(&logits)?.iter().map(|v| v.to_bits() as i32).collect();
+                    dump_routes(10 + lead as i32, i + lead, &bits);
+                }
+            }
+        }
         let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
         d.op.apply(&d.s, x.ptr(), post.ptr(), o.ptr(), D, r * HD)?;
         Ok(routes)

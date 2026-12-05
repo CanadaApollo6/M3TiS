@@ -4,6 +4,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const WORDS: usize = 16;
 const ROUTES_READY: usize = 10;
 const SLOTS_READY: usize = 11;
+/// `M3TIS_QWEN4_PREGATE=<n>`: in the sparse graph, each layer also runs the next layer's
+/// router on its own MoE input and publishes the top ten to a hint row (same layout as a
+/// route row). After servicing a layer, the host stages up to `n` hinted experts of the
+/// next layer that are not in VRAM, flushes the map and sets the hint row's SLOTS_READY
+/// word, which the GPU waits on before that layer routes. 0 or unset turns it off.
+/// `M3TIS_QWEN4_PREGATE_RANKS=<r>` stages only from the hint's top `r` (default all ten).
+fn pregate_ranks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE_RANKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10).min(10))
+}
+fn pregate_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 /// The GPU stops waiting for a layer's slots after this long and sets the fault word.
 /// Servicing ten misses from NVMe takes milliseconds.
 const GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
@@ -15,6 +29,12 @@ pub(super) struct CacheGraph {
     dense: CudaGraphExec,
     sparse: Option<CudaGraphExec>,
     rows: PinnedHostBuf,
+    /// Pre-gating hint rows, one per layer, and the side branch's buffers.
+    hints: PinnedHostBuf,
+    _pregate: Vec<DeviceBuf>,
+    pregate: bool,
+    staged: Vec<usize>,
+    stats: [u64; 4],
     _miss: DeviceBuf,
     service: Stream,
     done: Event,
@@ -22,6 +42,8 @@ pub(super) struct CacheGraph {
 
 struct Grants<'a> {
     words: *mut u32,
+    /// The pre-gate hint rows, or null when the graph has none.
+    hints: *mut u32,
     layers: usize,
     stream: &'a Stream,
     armed: bool,
@@ -33,6 +55,10 @@ impl Grants<'_> {
         // these words are shared with the device using system-scope atomic operations.
         unsafe { AtomicU32::from_ptr(self.words.add(layer * WORDS + offset)) }
     }
+    fn hint(&self, layer: usize, offset: usize) -> &AtomicU32 {
+        // Same layout and sharing as `word`.
+        unsafe { AtomicU32::from_ptr(self.hints.add(layer * WORDS + offset)) }
+    }
 }
 
 impl Drop for Grants<'_> {
@@ -40,8 +66,20 @@ impl Drop for Grants<'_> {
         if self.armed {
             for layer in 0..self.layers {
                 self.word(layer, SLOTS_READY).store(1, Ordering::Release);
+                if !self.hints.is_null() {
+                    self.hint(layer, SLOTS_READY).store(1, Ordering::Release);
+                }
             }
             let _ = self.stream.synchronize();
+        }
+    }
+}
+
+impl Drop for CacheGraph {
+    fn drop(&mut self) {
+        if self.pregate {
+            let [hinted, staged, used, missed] = self.stats;
+            eprintln!("[qwen4 pregate] hint layers with non-resident picks={hinted} staged={staged} staged-then-used={used} layers still missing={missed}");
         }
     }
 }
@@ -54,6 +92,14 @@ impl CacheGraph {
         let mapped = rows.device_ptr()?;
         let fault = mapped + (layers.len() * WORDS * 4) as u64;
         let missing = d.ctx.alloc_device(4)?;
+        let hints = d.ctx.alloc_pinned(layers.len() * WORDS * 4)?;
+        let hinted = hints.device_ptr()?;
+        // Logits, picks, weights and a miss mask the hint publish writes but nobody reads.
+        let pregate = [d.ctx.alloc_device(512 * 4)?, d.ctx.alloc_device(10 * 4)?, d.ctx.alloc_device(10 * 4)?,
+            d.ctx.alloc_device(4)?];
+        let gate_stream = d.ctx.stream()?;
+        let gate_ready = d.ctx.event()?;
+        let gate_done = d.ctx.event()?;
         let routed = d.ctx.stream()?;
         let routes_ready = d.ctx.event()?;
         let experts_done = d.ctx.event()?;
@@ -79,6 +125,25 @@ impl CacheGraph {
                 // In the sparse regime, compute resident routes while the host
                 // fetches the rest. Both waves retain the original combine order.
                 let split = pos >= DENSE_LIMIT;
+                let gated = split && pregate_max() > 0;
+                if gated && i + 1 < layers.len() {
+                    // Side branch: the next layer's router on this layer's input. It joins
+                    // the main stream before this layer's scratch can be reused.
+                    gate_ready.record(&d.s)?;
+                    gate_stream.wait(&gate_ready)?;
+                    let [logits, picks, weights, unread] = &pregate;
+                    d.op.linear(&gate_stream, mixed.ptr(), layers[i + 1].moe.router.ptr(), logits.ptr(),
+                        D, 512, 1, Projection::Plain)?;
+                    d.q.softmax_topk(&gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, 512, 10)?;
+                    d.op.publish_routes(&gate_stream, picks.ptr(), map + (512 * 4) as u64,
+                        hinted + ((i + 1) * WORDS * 4) as u64, unread.ptr(), None)?;
+                    gate_done.record(&gate_stream)?;
+                }
+                if gated && i > 0 {
+                    // The host has staged this layer's hinted experts and flushed the map.
+                    // (Waiting on the side branch instead measured no faster.)
+                    d.op.wait_flag(&d.s, hinted + ((i * WORDS + SLOTS_READY) * 4) as u64, fault, GRANT_TIMEOUT_NS)?;
+                }
                 let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
                 d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), split.then_some(groups))?;
                 // The routed branch owns ES and the output slots. The shared
@@ -99,6 +164,9 @@ impl CacheGraph {
                 let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
                 d.s.wait(&experts_done)?;
                 d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+                if gated && i + 1 < layers.len() {
+                    d.s.wait(&gate_done)?;
+                }
                 carry = Some(post);
             }
             if let Some(post) = carry {
@@ -108,7 +176,9 @@ impl CacheGraph {
         });
         let dense = capture(0)?;
         let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1)?) } else { None };
-        Ok(Self { dense, sparse, rows, _miss: missing, service: d.ctx.stream()?, done: d.ctx.event()? })
+        let gated = sparse.is_some() && pregate_max() > 0;
+        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated, staged: Vec::new(), stats: [0; 4],
+                  _miss: missing, service: d.ctx.stream()?, done: d.ctx.event()? })
     }
 
     pub(super) fn run(&mut self, model: &mut Qwen4ExpModel, pos: usize) -> Result<()> {
@@ -116,8 +186,11 @@ impl CacheGraph {
         // The host never clears a flag from an earlier launch still using the mapped allocation.
         self.done.synchronize()?;
         self.rows.as_mut_slice().fill(0);
+        self.hints.as_mut_slice().fill(0);
         let words = self.rows.as_mut_ptr().cast::<u32>();
-        let mut grants = Grants { words, layers: model.layers.len(), stream: &d.s, armed: true };
+        let hints = self.hints.as_mut_ptr().cast::<u32>();
+        let gated = self.pregate && pos >= DENSE_LIMIT;
+        let mut grants = Grants { words, hints, layers: model.layers.len(), stream: &d.s, armed: true };
         let runtime = &mut model.moe;
         runtime.pool.flush_dev_map_if_dirty(&d.s)?;
         let graph = if pos >= DENSE_LIMIT { self.sparse.as_ref().unwrap_or(&self.dense) } else { &self.dense };
@@ -150,6 +223,10 @@ impl CacheGraph {
                 *key = layer * 512 + id;
             }
             dump_routes(1, layer, &keys.map(|k| (k - layer * 512) as i32));
+            if gated && layer > 0 {
+                self.stats[2] += self.staged.iter().filter(|k| keys.contains(k)).count() as u64;
+                self.stats[3] += u64::from(status == 2);
+            }
             if let Err(error) = runtime.pool.demand_with_scales(
                 &self.service, layer * 512, 512, &keys, &mut runtime.scales,
             ) {
@@ -164,9 +241,57 @@ impl CacheGraph {
                 self.service.synchronize()?;
                 grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
             }
+            if gated && layer + 1 < model.layers.len() {
+                self.prefetch(&grants, runtime, &d.s, layer + 1)?;
+            }
         }
         runtime.pool.mark_compute_done(&d.s)?;
         grants.armed = false;
+        Ok(())
+    }
+
+    /// Stage the hinted experts of `layer` that are not in VRAM, then release its route.
+    fn prefetch(&mut self, grants: &Grants, runtime: &mut MoeRuntime, s: &Stream, layer: usize) -> Result<()> {
+        let ready = grants.hint(layer, ROUTES_READY);
+        let started = std::time::Instant::now();
+        let mut spins = 0u32;
+        let status = loop {
+            let status = ready.load(Ordering::Acquire);
+            if status != 0 { break status; }
+            spins += 1;
+            if spins == 2048 {
+                if s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
+                    return Err("Flash-Next graph completed before publishing a layer's hints".into());
+                }
+                if started.elapsed() > ROUTE_TIMEOUT {
+                    return Err(format!("Flash-Next graph did not publish layer {layer} hints within {ROUTE_TIMEOUT:?}").into());
+                }
+                spins = 0;
+            }
+            std::hint::spin_loop();
+        };
+        self.staged.clear();
+        if status == 2 {
+            let mut keys = [0usize; 10];
+            for (slot, key) in keys.iter_mut().enumerate() {
+                let id = unsafe { grants.hints.add(layer * WORDS + slot).read_volatile() } as usize;
+                if id >= 512 { return Err("invalid Flash-Next pre-gate expert ID".into()); }
+                *key = layer * 512 + id;
+            }
+            // The map goes out only after the staged copies on the same stream, and the GPU
+            // routes this layer only after the flag. Releasing the flag before the copies land
+            // is unsafe: an unsynced map upload already queued on the copy stream reads the
+            // host map late and can publish a staged slot before its transfer.
+            let staged = runtime.pool.prefetch_vram(&keys[..pregate_ranks()], pregate_max(), &mut runtime.scales,
+                &mut self.staged)?;
+            if staged > 0 {
+                runtime.pool.flush_dev_map_if_dirty(&self.service)?;
+                self.service.synchronize()?;
+            }
+            self.stats[0] += 1;
+            self.stats[1] += staged as u64;
+        }
+        grants.hint(layer, SLOTS_READY).store(1, Ordering::Release);
         Ok(())
     }
 
@@ -218,7 +343,7 @@ mod tests {
         for early_exit in [true, false] {
             host.as_mut_slice().fill(0);
             let words = host.as_mut_ptr().cast::<u32>();
-            let mut grants = Grants { words, layers: 2, stream: &stream, armed: true };
+            let mut grants = Grants { words, hints: std::ptr::null_mut(), layers: 2, stream: &stream, armed: true };
             graph.launch(&stream)?;
             for layer in 0..2 {
                 let started = std::time::Instant::now();

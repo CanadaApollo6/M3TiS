@@ -2986,6 +2986,41 @@ impl TieredExpertPool {
         Ok(promoted)
     }
 
+    /// Pre-gating: stage up to `max` of `ranked_keys` that sit in RAM but not VRAM into
+    /// VRAM on `copy_stream`, the same way a demand miss is staged, and publish them in the
+    /// host map. Victims come from the keys' layer LRU and never from leased slots. The
+    /// caller must flush the map and fence the copy stream before the GPU routes that layer.
+    pub fn prefetch_vram(
+        &mut self,
+        ranked_keys: &[usize],
+        max: usize,
+        scales: &mut scales::Exl3ScaleBank,
+        staged: &mut Vec<usize>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        staged.clear();
+        if max == 0 {
+            return Ok(0);
+        }
+        let mut waited = false;
+        for &key in ranked_keys {
+            if staged.len() >= max {
+                break;
+            }
+            if self.vram_cache.peek(key).is_some() || staged.contains(&key) {
+                continue;
+            }
+            let Some(ram_slot) = self.ram_cache.peek(key) else { continue };
+            if !waited && self.has_prev_compute {
+                self.copy_stream.wait(&self.prev_compute_done)?;
+                waited = true;
+            }
+            let Some(ticket) = self.vram_cache.reserve(key, true)? else { continue };
+            self.promote_demand(ram_slot, ticket, Some(&mut *scales))?;
+            staged.push(key);
+        }
+        Ok(staged.len())
+    }
+
     /// Flush any deferred `dev_map` / `d_k2` updates before a zero-demand GPU pass (`DraftResident`/`WarpZeroSync`).
     pub fn flush_dev_map_if_dirty(&mut self, compute_stream: &Stream) -> Result<(), m3tis_cuda::CudaError> {
         if !self.dev_map_dirty && !self.k2_dirty && !self.bg_copy_pending {
