@@ -197,7 +197,7 @@ pub struct Exl3MoeKernels {
     dequant_tiles_chunk: CudaFunction,
     dequant_fwht_n: CudaFunction,
     dequant_fwht_k_transpose_bf16: CudaFunction,
-    rot_in_packed: CudaFunction,
+    rot_in_items: CudaFunction,
     compact_packed_mul1: CudaFunction,
     gateup_epilogue_packed: CudaFunction,
 }
@@ -226,7 +226,7 @@ impl Exl3MoeKernels {
             dequant_tiles_chunk: module.function("m3tis_exl3_dequant_tiles_chunk")?,
             dequant_fwht_n: module.function("m3tis_exl3_dequant_fwht_n")?,
             dequant_fwht_k_transpose_bf16: module.function("m3tis_exl3_dequant_fwht_k_transpose_bf16")?,
-            rot_in_packed: module.function("m3tis_exl3_rot_in_packed")?,
+            rot_in_items: module.function("m3tis_exl3_rot_in_items")?,
             compact_packed_mul1: module.function("m3tis_exl3_compact_packed_mul1")?,
             gateup_epilogue_packed: module.function("m3tis_exl3_gateup_epilogue_packed")?,
             _module: module,
@@ -1733,7 +1733,7 @@ pub struct Exl3PackedMoe {
 
 impl Exl3MoeKernels {
     /// Routed MUL1 MoE over 32-pair work items for layer-major prefill:
-    /// `rot_in_packed -> packed GEMM (gate+up) -> epilogue_packed -> packed GEMM (down) -> down_combine`.
+    /// `rot_in_items -> packed GEMM (gate+up) -> epilogue_packed -> packed GEMM (down) -> down_combine`.
     /// Bit-identical to `run_moe_compact`; every pair must map to a valid expert slot.
     #[allow(clippy::too_many_arguments)]
     pub fn run_moe_packed(&self, stream: &Stream, v: &Exl3ExpertsView, b: &Exl3PackedMoe,
@@ -1748,13 +1748,13 @@ impl Exl3MoeKernels {
         let mut pos = b.pos;
         macro_rules! args { ($($a:expr),* $(,)?) => { [$((&raw mut $a).cast::<c_void>()),*] }; }
         unsafe {
+            let (mut uids, mut ucnt, mut mem, mut z) = (b.uids, b.ucount, b.members, b.z_gu);
             let (mut xa, mut xs, mut su0, mut su1, mut o0, mut o1) =
                 (x, v.dims as i32, v.suh_g, v.suh_u, b.xg, b.xu);
-            self.rot_in_packed.launch((p as u32, (v.dims / 128) as u32, 2), (32, 1, 1), 0, stream,
-                &mut args!(xa, xs, pa, pos, su0, su1, o0, o1, dims_i, slots_i, exp_i))?;
+            self.rot_in_items.launch(((items * 2) as u32, (v.dims / 128) as u32, 1), (128, 1, 1), 0, stream,
+                &mut args!(xa, xs, uids, mem, su0, su1, o0, o1, dims_i, exp_i))?;
 
             let (mut x0, mut x1, mut t0, mut t1, mut k0, mut k1) = (b.xg, b.xu, v.gt_ptrs, v.ut_ptrs, v.k2_g, v.k2_u);
-            let (mut uids, mut ucnt, mut mem, mut z) = (b.uids, b.ucount, b.members, b.z_gu);
             self.compact_packed_mul1.launch(((v.inter / 64) as u32, items as u32, 2), (128, 1, 1), 0, stream,
                 &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, z, dims_i, inter_i, p_i, slots_i))?;
 

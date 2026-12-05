@@ -1385,35 +1385,72 @@ __device__ __forceinline__ void packed_tiles(
 
 extern "C" {
 
-// rot_in for the packed compact path: same values as `m3tis_exl3_rot_in`, stored at `pos[p]`
-// in fragment order. Launch: grid(P, K / 128, 2), block(32).
-__global__ void m3tis_exl3_rot_in_packed(
+// rot_in for the packed compact path: same values as `m3tis_exl3_rot_in`, written in fragment
+// order. One block covers one 16-row MMA tile of an item (members[tile * 16 + m]) and 128
+// columns of both matrices, so each 4 KB output block is stored whole. Empty tiles are skipped;
+// padding rows get zeros. Launch: grid(items * 2, K / 128), block(128).
+__global__ void __launch_bounds__(128) m3tis_exl3_rot_in_items(
     const float* __restrict__ x,
     int32_t x_stride,
-    const int32_t* __restrict__ pick,
-    const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ members,
     const half* __restrict__ suh0,
     const half* __restrict__ suh1,
     half* __restrict__ out0,
     half* __restrict__ out1,
     int32_t K,
-    int32_t slots,
     int32_t experts
 ) {
-    const int p = blockIdx.x;
+    const int tile = blockIdx.x;
     const int blk = blockIdx.y;
-    const int mat = blockIdx.z;
-    const int e = pick[p];
+    const int32_t* mem = members + tile * 16;
+    if (mem[0] < 0) return;
+    const int e = uids[tile >> 1];
     if (e < 0 || e >= experts) return;
-    const int lane = threadIdx.x;
-    const int row = p / slots;
-    const half* suh = (mat ? suh1 : suh0) + (size_t)e * (size_t)K + blk * 128 + 4 * lane;
-    const float* xv = x + (size_t)row * x_stride + blk * 128 + 4 * lane;
-    float v[4];
+    __shared__ __align__(16) half sh[2][16][136];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c0 = blk * 128 + 4 * lane;
+    float sg[4], su[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = xv[j] * __half2float(suh[j]);
-    m3tis_exl3::fwht128(v, lane);
-    m3tis_exl3::packed_store4(mat ? out1 : out0, pos[p], blk * 128 + 4 * lane, K, v);
+    for (int j = 0; j < 4; ++j) {
+        sg[j] = __half2float(suh0[(size_t)e * (size_t)K + c0 + j]);
+        su[j] = __half2float(suh1[(size_t)e * (size_t)K + c0 + j]);
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int m = warp * 4 + r;
+        const int member = mem[m];
+        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f}, b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (member >= 0) {
+            const float4 xv = *reinterpret_cast<const float4*>(x + (size_t)(member >> 5) * (size_t)x_stride + c0);
+            const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { a[j] = xs[j] * sg[j]; b[j] = xs[j] * su[j]; }
+            m3tis_exl3::fwht128(a, lane);
+            m3tis_exl3::fwht128(b, lane);
+        }
+        __half2* da = reinterpret_cast<__half2*>(&sh[0][m][4 * lane]);
+        __half2* db = reinterpret_cast<__half2*>(&sh[1][m][4 * lane]);
+        da[0] = __halves2half2(__float2half_rn(a[0] * m3tis_exl3::HAD_SCALE), __float2half_rn(a[1] * m3tis_exl3::HAD_SCALE));
+        da[1] = __halves2half2(__float2half_rn(a[2] * m3tis_exl3::HAD_SCALE), __float2half_rn(a[3] * m3tis_exl3::HAD_SCALE));
+        db[0] = __halves2half2(__float2half_rn(b[0] * m3tis_exl3::HAD_SCALE), __float2half_rn(b[1] * m3tis_exl3::HAD_SCALE));
+        db[1] = __halves2half2(__float2half_rn(b[2] * m3tis_exl3::HAD_SCALE), __float2half_rn(b[3] * m3tis_exl3::HAD_SCALE));
+    }
+    __syncthreads();
+    // uint4 q of k-tile kt holds lane ln's registers 0..3: rows o, o + 8 at columns c, c + 8.
+    const size_t base = ((size_t)tile * (size_t)(K / 16) + (size_t)blk * 8) * 32;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = threadIdx.x + i * 128;
+        const int mat = idx >> 8, q = idx & 255, kt = q >> 5, ln = q & 31;
+        const int o = ln >> 2, c = kt * 16 + (ln & 3) * 2;
+        uint4 v;
+        v.x = *reinterpret_cast<const uint32_t*>(&sh[mat][o][c]);
+        v.y = *reinterpret_cast<const uint32_t*>(&sh[mat][o + 8][c]);
+        v.z = *reinterpret_cast<const uint32_t*>(&sh[mat][o][c + 8]);
+        v.w = *reinterpret_cast<const uint32_t*>(&sh[mat][o + 8][c + 8]);
+        reinterpret_cast<uint4*>(mat ? out1 : out0)[base + q] = v;
+    }
 }
 
 // Packed MUL1 GEMM: one block = one 32-pair item x 64 columns x one matrix.
