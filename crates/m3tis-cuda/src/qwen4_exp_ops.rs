@@ -40,6 +40,9 @@ pub struct Qwen4ExpOps {
     ngram: CudaFunction,
     index_stage: CudaFunction,
     index_pool: CudaFunction,
+    index_freqs: CudaFunction,
+    index_stage_tab: CudaFunction,
+    index_pool_tab: CudaFunction,
     index_scores: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
@@ -84,6 +87,9 @@ impl Qwen4ExpOps {
             ngram: m.function("q4_ngram")?,
             index_stage: m.function("q4_index_stage")?,
             index_pool: m.function("q4_index_pool")?,
+            index_freqs: m.function("q4_index_freqs")?,
+            index_stage_tab: m.function("q4_index_stage_tab")?,
+            index_pool_tab: m.function("q4_index_pool_tab")?,
             index_scores: m.function("q4_index_scores")?,
             index_select: m.function("q4_index_select")?,
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
@@ -152,7 +158,7 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
     ) -> Result<()> {
-        self.index_update_ctrl(stream, qk, qw, kw, queries, raw, pooled, position, rows, 0)
+        self.index_update_ctrl(stream, qk, qw, kw, queries, raw, pooled, position, rows, 0, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -168,6 +174,7 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
         mut control: CuDevicePtr,
+        mut freqs: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -180,10 +187,11 @@ impl Qwen4ExpOps {
             (&raw mut raw).cast(),
             (&raw mut pos).cast(),
             (&raw mut control).cast(),
+            (&raw mut freqs).cast(),
         ];
+        let (stage, n) = if freqs != 0 { (&self.index_stage_tab, 7) } else { (&self.index_stage, 6) };
         unsafe {
-            self.index_stage
-                .launch((rows as u32, 5, 1), (32, 1, 1), 0, stream, &mut args)?;
+            stage.launch((rows as u32, 5, 1), (32, 1, 1), 0, stream, &mut args[..n])?;
         }
         let mut first = (position / 4) as i32;
         let count = (position + rows) / 4 - position / 4;
@@ -194,10 +202,11 @@ impl Qwen4ExpOps {
                 (&raw mut pooled).cast(),
                 (&raw mut first).cast(),
                 (&raw mut control).cast(),
+                (&raw mut freqs).cast(),
             ];
+            let (pool, n) = if freqs != 0 { (&self.index_pool_tab, 6) } else { (&self.index_pool, 5) };
             unsafe {
-                self.index_pool
-                    .launch((count.max(1) as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
+                pool.launch((count.max(1) as u32, 1, 1), (32, 1, 1), 0, stream, &mut args[..n])?;
             }
         }
         Ok(())
@@ -476,6 +485,12 @@ impl Qwen4ExpOps {
             None => (&self.hc8_norm_up_mix, &mut args[..9]),
         };
         unsafe { f.launch((80, 1, 1), (128, 1, 1), 0, stream, args) }
+    }
+
+    /// Fill the 32-entry index rotary frequency table that `index_update_ctrl` takes as `freqs`.
+    pub fn index_freqs(&self, stream: &Stream, mut freqs: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut freqs).cast()];
+        unsafe { self.index_freqs.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.

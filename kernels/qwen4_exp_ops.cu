@@ -445,6 +445,67 @@ extern "C" __global__ void q4_index_pool(const half* raw, const float* weight, h
     index_norm_rope(x, weight, pooled + block * 128, block * 4);
 }
 
+// Decode-path variants of q4_index_stage and q4_index_pool. The 32 rotary frequencies come
+// from a table q4_index_freqs fills once with qwen4_rotary_sincos's own expression for
+// (32 pairs, theta 1e7), instead of an FP64 pow per channel per launch. The angle and sincosf
+// are unchanged, so the outputs match the table-free kernels bit for bit.
+extern "C" __global__ void q4_index_freqs(float* freq) {
+    const int i = threadIdx.x;
+    freq[i] = float(1.0 / double(float(pow(double(1e7f), double(i) / double(32)))));
+}
+
+__device__ void index_norm_rope_tab(float x[4], const float* weight, half* out, int position,
+                                    const float* __restrict__ freq) {
+    const int d = 4 * threadIdx.x;
+    float square = 0;
+    for (int i = 0; i < 4; ++i)
+        square = fmaf(x[i], x[i], square);
+    const float sum = warp_sum(square);
+    const float inv = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / 128.f + 1e-6f);
+    for (int i = 0; i < 4; ++i) {
+        half v = __float2half_rn(x[i] * (1.f + weight[d + i]) * inv);
+        const half partner = __shfl_xor_sync(0xffffffff, v, 8);
+        if (d < 64) {
+            float sn, cs;
+            const double angle = remainder(double(position * freq[(d + i) % 32]), 6.2831853071795864769);
+            sincosf(float(angle), &sn, &cs);
+            v = __float2half_rn(fmaf(float(v), cs, float(partner) * (d < 32 ? -sn : sn)));
+        }
+        out[d + i] = v;
+    }
+}
+
+extern "C" __global__ void q4_index_stage_tab(const half* qk, const float* weight, half* q,
+                                                half* raw, int pos, const int* position, const float* freq) {
+    if (position) pos = *position;
+    const int row = blockIdx.x, head = blockIdx.y;
+    const int d = 4 * threadIdx.x;
+    const half* source = qk + (row * 5 + head) * 128 + d;
+    if (head == 4) {
+        for (int i = 0; i < 4; ++i)
+            raw[(pos + row) * 128 + d + i] = source[i];
+    } else {
+        float x[4];
+        for (int i = 0; i < 4; ++i) x[i] = float(source[i]);
+        index_norm_rope_tab(x, weight, q + (row * 4 + head) * 128, pos + row, freq);
+    }
+}
+
+extern "C" __global__ void q4_index_pool_tab(const half* raw, const float* weight, half* pooled,
+                                               int first_block, const int* position, const float* freq) {
+    if (position) {
+        if ((*position & 3) != 3) return;
+        first_block = *position / 4;
+    }
+    const int block = first_block + blockIdx.x;
+    float x[4] = {};
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            x[i] += float(raw[(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
+    for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
+    index_norm_rope_tab(x, weight, pooled + block * 128, block * 4, freq);
+}
+
 extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
                                             int pos, int stride, const int* position) {
     if (position) pos = *position;

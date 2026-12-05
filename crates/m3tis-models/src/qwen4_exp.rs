@@ -373,6 +373,8 @@ struct Device {
     decode_position: CuDevicePtr,
     /// Zeroed u32 that `q4_route_one` launches on `s` share (each leaves it at zero).
     route_counter: DeviceBuf,
+    /// Index rotary frequency table for the decode-path index kernels.
+    index_freqs: DeviceBuf,
     ctx: Arc<CudaContext>,
     s: Stream,
     q: Qwen35Ops,
@@ -454,11 +456,15 @@ impl Qwen4ExpModel {
         let compact = CompactMoe::new(ctx, expert_rows)?;
         let route_counter = ctx.alloc_device(4)?;
         s.memset_d32_async(route_counter.ptr(), 0, 1)?;
+        let op = Qwen4ExpOps::load(ctx)?;
+        let index_freqs = ctx.alloc_device(32 * 4)?;
+        op.index_freqs(&s, index_freqs.ptr())?;
         let dev = Device {
             decode_position: 0,
             route_counter,
+            index_freqs,
             q: Qwen35Ops::load_fp16_attention(ctx)?,
-            op: Qwen4ExpOps::load(ctx)?,
+            op,
             dense: Exl3DenseKernels::load(ctx)?,
             ds: Exl3DenseScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), 6144)?,
             linear: LinearKernels::load(ctx)?,
@@ -849,6 +855,8 @@ impl Device {
             pos,
             rows,
             self.decode_position,
+            // Decode and verify rows take the frequency table (same output as the table-free kernels).
+            if rows <= 8 { self.index_freqs.ptr() } else { 0 },
         )?;
         if pos + rows <= DENSE_LIMIT {
             return Ok(None);
