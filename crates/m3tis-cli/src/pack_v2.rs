@@ -14,6 +14,7 @@ use m3tis_format::{align_4k, PackCatalog, MAGIC_V2, SECTOR_BYTES};
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -26,6 +27,8 @@ pub struct PackV2Opts {
     pub hot_frac: f64,
     pub requant_cold_2b: bool,
     pub codebook: Codebook,
+    /// Replace a file already at `out_path`.
+    pub force: bool,
 }
 
 /// Load raw `[u64; total]` routing hit counts saved via `--save-zipf` and return `(ranks, is_hot)`
@@ -64,6 +67,18 @@ fn build_zipf_plan(total: usize, zipf_path: Option<&Path>, hot_frac: f64) -> Res
 
 pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
+    // Like `m3tis pack`: never replace a file without --force, and never one this run reads.
+    if let Ok(out) = std::fs::metadata(&opts.out_path) {
+        let input = [Some(&opts.hot_pack), opts.cold_pack.as_ref()].into_iter().flatten().any(|p| {
+            std::fs::metadata(p).is_ok_and(|m| (m.dev(), m.ino()) == (out.dev(), out.ino()))
+        });
+        if input {
+            return Err(format!("{} is an input of this pack-v2 run: write the output elsewhere.", opts.out_path.display()).into());
+        }
+        if !opts.force {
+            return Err(format!("{} already exists. Pass --force to replace it, or delete it first.", opts.out_path.display()).into());
+        }
+    }
     let hot_cat = PackCatalog::open(&opts.hot_pack)?;
     let total = hot_cat.total_experts();
     let layers = hot_cat.layers;
@@ -381,16 +396,28 @@ mod tests {
         }
         std::fs::write(&zipf_p, &zbytes).unwrap();
 
-        run_pack_v2(&PackV2Opts {
+        let opts = |out_path: &Path, force: bool| PackV2Opts {
             hot_pack: hot_p.clone(),
             cold_pack: Some(cold_p.clone()),
-            out_path: out_p.clone(),
+            out_path: out_path.to_path_buf(),
             zipf_path: Some(zipf_p.clone()),
             hot_frac: 0.25,
             requant_cold_2b: false,
             codebook: Codebook::Mcg,
-        })
-        .unwrap();
+            force,
+        };
+        run_pack_v2(&opts(&out_p, false)).unwrap();
+        // Like `m3tis pack`: an existing output is replaced only with --force, an input never.
+        let built = std::fs::read(&out_p).unwrap();
+        let err = run_pack_v2(&opts(&out_p, false)).unwrap_err().to_string();
+        assert!(err.contains("already exists. Pass --force"), "{err}");
+        assert_eq!(std::fs::read(&out_p).unwrap(), built);
+        let hot = std::fs::read(&hot_p).unwrap();
+        let err = run_pack_v2(&opts(&hot_p, true)).unwrap_err().to_string();
+        assert!(err.contains("is an input of this pack-v2 run"), "{err}");
+        assert_eq!(std::fs::read(&hot_p).unwrap(), hot);
+        run_pack_v2(&opts(&out_p, true)).unwrap();
+        assert_eq!(std::fs::read(&out_p).unwrap(), built);
 
         let cat = PackCatalog::open(&out_p).unwrap();
         assert_eq!(cat.version, PackVersion::V2MixedZipf);

@@ -105,6 +105,11 @@ impl Manifest {
         self.files.iter().map(|f| f.size).sum()
     }
 
+    /// Whether the download brings its own expert pack, so m3tis builds none after it.
+    pub fn ships_pack(&self) -> bool {
+        self.files.iter().any(|f| f.path.ends_with(".m3tis"))
+    }
+
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if !valid_sha(&self.commit) || self.files.is_empty() {
             return Err("invalid commit or empty file list in download manifest".into());
@@ -344,7 +349,7 @@ pub(super) fn remote(repo: Repo<'_>) -> Result<Arc<Manifest>, String> {
     cached_tree(repo, || fetch(repo))
 }
 
-fn cached_tree(
+pub(super) fn cached_tree(
     repo: Repo<'_>,
     load: impl FnOnce() -> Result<Manifest, Box<dyn Error>>,
 ) -> Result<Arc<Manifest>, String> {
@@ -366,6 +371,10 @@ fn cached_tree(
 
 pub(super) fn cached_size(repo: Repo<'_>) -> Option<u64> {
     slot(repo).try_lock().ok()?.as_ref().map(|m| m.total())
+}
+
+pub(super) fn cached_ships_pack(repo: Repo<'_>) -> Option<bool> {
+    slot(repo).try_lock().ok()?.as_ref().map(|m| m.ships_pack())
 }
 
 #[cfg(test)]

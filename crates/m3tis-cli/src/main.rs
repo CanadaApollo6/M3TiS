@@ -135,7 +135,7 @@ fn print_usage() {
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
-    eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30]");
+    eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--force]");
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
@@ -1877,6 +1877,7 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         hot_frac,
         requant_cold_2b,
         codebook,
+        force: has_flag(args, "--force"),
     })
 }
 
@@ -1935,6 +1936,7 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         include_lora,
         force,
         has_flag(args, "--plain"),
+        registry::PackPlan::Warn,
     )?;
     // The download itself succeeded: a pack that cannot be built here (low disk, a busy
     // directory) is a warning with the way forward, not a failed pull.

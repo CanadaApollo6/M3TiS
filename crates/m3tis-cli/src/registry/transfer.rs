@@ -528,13 +528,7 @@ pub(super) fn acquire(
     // download: count that disk too, with the build's headroom.
     // A download that brings its own pack (the slim Flash-Next bundle) needs no build.
     let builds = |named: bool, job: &Download| {
-        named
-            && !matches!(pack_plan, super::PackPlan::Skip)
-            && !job
-                .manifest
-                .files
-                .iter()
-                .any(|f| f.path.ends_with(".m3tis"))
+        named && !matches!(pack_plan, super::PackPlan::Skip) && !job.manifest.ships_pack()
     };
     let pack = |named: bool, job: &Download| {
         if builds(named, job) {

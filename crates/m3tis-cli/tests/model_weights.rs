@@ -1156,4 +1156,26 @@ fn launch_refuses_a_download_whose_expert_pack_will_not_fit() {
         "{err}"
     );
     assert!(test.calls() > 0, "{err}");
+
+    // `run owner/repo@rev` is not the catalog entry, but its launch builds the pack all the same.
+    let test = Sandbox::new();
+    let dir = test.stage(FLASH_NEXT, 1);
+    let rev_dir = dir.with_file_name("Qwen3.8-Flash-Next-M3TiS-v2@dev");
+    fs::rename(&dir, &rev_dir).unwrap();
+    let stat = rustix::fs::statvfs(&rev_dir).unwrap();
+    let size = (stat.f_bavail * stat.f_frsize).saturating_sub(FLASH_NEXT_PACK / 2);
+    let data = json!({"repo":FLASH_NEXT,"revision":"dev","commit":SHA,"files":[{"path":"weights.safetensors","size":size}]});
+    fs::write(
+        rev_dir.join(".m3tis-download.pending.json"),
+        data.to_string(),
+    )
+    .unwrap();
+    let out = test.run(&["run", &format!("{FLASH_NEXT}@dev")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("not enough space") && err.contains("expert pack built from it"),
+        "{err}"
+    );
+    assert_eq!(test.calls(), 0);
 }

@@ -15,8 +15,8 @@
 //! --force` command that rebuilds it. A bundle whose shards hold no routed experts (the slim
 //! Flash-Next bundle ships them only in its pack) uses any pack that opens.
 
-use m3tis_format::PackCatalog;
 use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::{PackCatalog, PackVersion};
 use m3tis_models::engine::{ModelArch, detect_model_arch};
 use m3tis_models::glm53::Glm53Config;
 use rustix::fs::statvfs;
@@ -173,22 +173,42 @@ fn check_shard(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The tensor-to-shard map of `model.safetensors.index.json`, which still names the tensors of
+/// shards not downloaded yet; empty without an index.
+fn weight_map(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let index = dir.join(INDEX_NAME);
+    if !index.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let map = read_json(&index)?;
+    Ok(map["weight_map"]
+        .as_object()
+        .ok_or_else(|| format!("{} has no weight_map", index.display()))?
+        .iter()
+        .filter_map(|(t, s)| Some((t.clone(), s.as_str()?.to_owned())))
+        .collect())
+}
+
 /// Refuse a partly downloaded checkpoint: every shard `model.safetensors.index.json` lists must
 /// be present, and every shard must be as long as its header says. Returns the index's
 /// tensor-to-shard map, which still names the tensors of missing shards.
 fn check_shards(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let index = dir.join(INDEX_NAME);
-    let listed: BTreeMap<String, String> = if index.is_file() {
-        let map = read_json(&index)?;
-        map["weight_map"]
-            .as_object()
-            .ok_or_else(|| format!("{} has no weight_map", index.display()))?
-            .iter()
-            .filter_map(|(t, s)| Some((t.clone(), s.as_str()?.to_owned())))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
+    let listed = weight_map(dir)?;
+    check_listed(dir, &listed)?;
+    let mut present: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .collect();
+    present.sort();
+    for shard in &present {
+        check_shard(shard)?;
+    }
+    Ok(listed)
+}
+
+/// Refuse a checkpoint missing a shard its index lists.
+fn check_listed(dir: &Path, listed: &BTreeMap<String, String>) -> Result<()> {
     let shards: BTreeSet<&String> = listed.values().collect();
     let missing: Vec<&str> = shards
         .iter()
@@ -206,16 +226,7 @@ fn check_shards(dir: &Path) -> Result<BTreeMap<String, String>> {
         )
         .into());
     }
-    let mut present: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-        .collect();
-    present.sort();
-    for shard in &present {
-        check_shard(shard)?;
-    }
-    Ok(listed)
+    Ok(())
 }
 
 impl Plan {
@@ -490,6 +501,16 @@ impl Plan {
     }
 }
 
+/// A shard changed between the stamps taken before a build read it and those taken after.
+fn shards_changed(dir: &Path) -> Box<dyn Error> {
+    format!(
+        "a shard in {} changed while the pack was read from it. Rerun once whatever is writing \
+         the shards (a download or copy) has finished",
+        dir.display()
+    )
+    .into()
+}
+
 /// Size, modification time and symlink target (a blob id in a Hugging Face cache) of each shard.
 fn shard_stamps(shards: &[PathBuf]) -> Result<Value> {
     let mut stamps = Vec::with_capacity(shards.len());
@@ -601,6 +622,13 @@ fn lock_partial(partial: &Path, pack: &Path) -> Result<File> {
         })?;
         let held = file.metadata()?;
         match fs::symlink_metadata(partial) {
+            // A partial that is also another file's name (a hard link to a pack, left by a crash
+            // in `publish`'s link fallback) would be truncated with that file: drop the name and
+            // start a fresh file.
+            Ok(now) if (now.dev(), now.ino()) == (held.dev(), held.ino()) && held.nlink() > 1 => {
+                fs::remove_file(partial)
+                    .map_err(|e| format!("cannot remove {}: {e}", partial.display()))?;
+            }
             Ok(now) if (now.dev(), now.ino()) == (held.dev(), held.ino()) => return Ok(file),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -659,7 +687,7 @@ fn publish(partial: &Path, pack: &Path, replace: bool) -> io::Result<()> {
 
 /// [`build`] under the model-directory lock. Only `replace` lets the new pack take the place of
 /// a file at `pack`. `why` is printed once the shards check out. `mid_build` runs after the
-/// shards are stamped and before their experts are read.
+/// shards are stamped and before their headers are read.
 fn build_locked(
     dir: &Path,
     pack: &Path,
@@ -669,14 +697,20 @@ fn build_locked(
     mid_build: &mut dyn FnMut(),
 ) -> Result<PathBuf> {
     let started = Instant::now();
+    // A shard replaced while the pack is planned or written (a `pull --force` in another
+    // terminal) would leave a pack that mixes old and new experts, or reads them at offsets from
+    // the old header: stamp the shards before their headers are read, and compare once written.
+    let sources = Shards::scan(dir).sources;
+    let stamps = shard_stamps(&sources)?;
+    mid_build();
     let plan = Plan::open(dir, force_indexed)?;
+    if plan.sources != sources {
+        return Err(shards_changed(dir));
+    }
     let need = plan.total_bytes();
     if let Some(why) = why {
         println!("[m3tis pack] {why}");
     }
-    // A shard rewritten while it is read (a `pull --force` in another terminal) would leave a
-    // pack that mixes old and new experts: stamp the shards now and compare once written.
-    let stamps = shard_stamps(&plan.sources)?;
     let parent = pack
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -718,36 +752,17 @@ fn build_locked(
         plan.format(),
         need as f64 / 1e9
     );
-    mid_build();
     let result = plan.write(&file, started).and_then(|written| {
         if written != need {
             return Err(format!("wrote {written} bytes, planned {need}").into());
         }
         file.sync_all()?;
         if shard_stamps(&plan.sources)? != stamps {
-            return Err(format!(
-                "a shard in {} changed while the pack was read from it. Rerun once whatever is \
-                 writing the shards (a download or copy) has finished",
-                dir.display()
-            )
-            .into());
+            return Err(shards_changed(dir));
         }
-        // Record the sources before the rename publishes the pack, keyed to the file being
-        // renamed, so the pack is never in place without its record. Without a record it counts
-        // as built elsewhere: used as it is, never checked against the shards.
-        let record = json!({
-            "m3tis_pack_sources": SOURCES_VERSION,
-            "pack": pack_identity(&file.metadata()?),
-            "source_dir": canonical_dir(dir),
-            "force_indexed": force_indexed,
-            "shards": stamps,
-        });
-        if let Err(e) = write_sources(pack, &record) {
-            eprintln!(
-                "[m3tis pack] warning: {e}. m3tis cannot tell when the shards of {} change.",
-                pack.display()
-            );
-        }
+        // The record names this file, which the rename makes the pack: a record from before,
+        // or from a pack another build put at this path, names another file and does not count.
+        let identity = pack_identity(&file.metadata()?);
         publish(&partial, pack, replace).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 format!(
@@ -760,6 +775,22 @@ fn build_locked(
         })?;
         if let Ok(d) = File::open(parent) {
             let _ = d.sync_all();
+        }
+        // Record the sources once the pack is in place, so a pack kept over this build keeps its
+        // own record. A crash before this leaves the pack without one: used as it is, never
+        // checked against the shards.
+        let record = json!({
+            "m3tis_pack_sources": SOURCES_VERSION,
+            "pack": identity,
+            "source_dir": canonical_dir(dir),
+            "force_indexed": force_indexed,
+            "shards": stamps,
+        });
+        if let Err(e) = write_sources(pack, &record) {
+            eprintln!(
+                "[m3tis pack] warning: {e}. m3tis cannot tell when the shards of {} change.",
+                pack.display()
+            );
         }
         Ok(written)
     });
@@ -792,8 +823,8 @@ fn loads_pack(dir: &Path) -> bool {
         )
 }
 
-/// What the shards of a checkpoint hold, read from the shards themselves or, for a partial
-/// download whose shards do not all open, from the shard index.
+/// What the shards of a checkpoint hold, read from the shards present and from the shard index,
+/// which also names the tensors of shards not downloaded yet.
 struct Shards {
     /// The shards holding routed-expert trellises: what a pack is built from.
     sources: Vec<PathBuf>,
@@ -801,22 +832,26 @@ struct Shards {
     routed: bool,
     /// Some tensor is an EXL3 trellis.
     exl3: bool,
+    /// Why the checkpoint is incomplete, when shards its index lists are missing.
+    incomplete: Option<String>,
 }
 
 impl Shards {
     fn scan(dir: &Path) -> Self {
         let index = SafetensorsIndex::open_dir(dir).ok();
-        let names: Vec<String> = match &index {
-            Some(i) => i.tensors.keys().cloned().collect(),
-            None => read_json(&dir.join(INDEX_NAME))
-                .ok()
-                .and_then(|m| Some(m["weight_map"].as_object()?.keys().cloned().collect()))
-                .unwrap_or_default(),
-        };
+        // A partial download of a full checkpoint may have no routed experts in the shards it
+        // has, but its index still lists them: it is not a slim bundle.
+        let listed = weight_map(dir).unwrap_or_default();
+        let names: Vec<&String> = index
+            .iter()
+            .flat_map(|i| i.tensors.keys())
+            .chain(listed.keys())
+            .collect();
         Self {
             sources: index.as_ref().map(expert_shards).unwrap_or_default(),
             routed: names.iter().any(|n| is_routed_trellis(n)),
             exl3: names.iter().any(|n| n.ends_with(".trellis")),
+            incomplete: check_listed(dir, &listed).err().map(|e| e.to_string()),
         }
     }
 
@@ -873,10 +908,25 @@ fn pack_state(dir: &Path, pack: &Path, sources: Option<&[PathBuf]>) -> Result<Pa
     let Some(record) = read_sources(pack) else {
         return Ok(PackState::Unverified);
     };
-    if record["source_dir"].as_str() != canonical_dir(dir).as_deref() {
-        return Ok(PackState::Unverified);
-    }
-    Ok(if record["shards"] == shard_stamps(sources)? {
+    let now = shard_stamps(sources)?;
+    let same = match record["source_dir"].as_str() {
+        Some(built) if Some(built) == canonical_dir(dir).as_deref() => record["shards"] == now,
+        // The folder was moved or renamed with its pack: the record still names this file, but
+        // the shards it was built from are gone from there. Compare what a move keeps.
+        Some(built) if !Path::new(built).exists() => {
+            let kept = |stamps: &Value| -> Vec<(Value, Value)> {
+                let stamps = stamps.as_array().map_or(&[][..], Vec::as_slice);
+                stamps
+                    .iter()
+                    .map(|s| (s["name"].clone(), s["bytes"].clone()))
+                    .collect()
+            };
+            kept(&record["shards"]) == kept(&now)
+        }
+        // Built in another directory that is still there: used as it is.
+        _ => return Ok(PackState::Unverified),
+    };
+    Ok(if same {
         PackState::Verified
     } else {
         PackState::Stale
@@ -892,12 +942,22 @@ fn newer_shards(pack: &Path, sources: &[PathBuf]) -> Result<usize> {
         .count())
 }
 
-/// The command that rebuilds `pack` from the shards in `dir` over the file there.
+/// The command that rebuilds `pack` from the shards in `dir` over the file there, in the same
+/// format: `--v2` keeps an indexed pack indexed even when the experts are uniform.
 fn rebuild_command(dir: &Path, pack: &Path) -> String {
+    let indexed = match PackCatalog::open(pack) {
+        Ok(c) => !matches!(c.version, PackVersion::V1Uniform),
+        Err(_) => read_sources(pack).is_some_and(|r| r["force_indexed"] == true),
+    };
+    let v2 = if indexed { " --v2" } else { "" };
     if pack == dir.join(PACK_NAME) {
-        format!("m3tis pack {} --force", dir.display())
+        format!("m3tis pack {}{v2} --force", dir.display())
     } else {
-        format!("m3tis pack {} {} --force", dir.display(), pack.display())
+        format!(
+            "m3tis pack {} {}{v2} --force",
+            dir.display(),
+            pack.display()
+        )
     }
 }
 
@@ -927,6 +987,11 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let shards = Shards::scan(dir);
+    if shards.exl3
+        && let Some(e) = &shards.incomplete
+    {
+        return Err(e.clone().into());
+    }
     // Checking a pack takes no lock: only a build holds the model directory.
     if packs_in(dir)?.is_empty() {
         if shards.slim() {
@@ -1360,6 +1425,23 @@ mod tests {
         .to_string();
         assert!(e.contains("changed while the pack was read"), "{e}");
         assert!(!pack.exists() && !partial_path(&pack).exists() && !sources_path(&pack).exists());
+
+        // A shard replaced after the stamps but before its header is read: the plan takes the
+        // new layout, the stamps the old file, and the build is discarded.
+        let first = dir.path().join("model-00001-of-00002.safetensors");
+        let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
+            let names: Vec<String> = (0..2)
+                .flat_map(|e| PROJS.map(|p| format!("model.layers.0.mlp.experts.{e}.{p}.trellis")))
+                .collect();
+            let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [2, 4, 64], 5)).collect();
+            let new = dir.path().join("replacement");
+            shard(&new, &tensors);
+            fs::rename(&new, &first).unwrap();
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("changed while the pack was read"), "{e}");
+        assert!(!pack.exists() && !partial_path(&pack).exists() && !sources_path(&pack).exists());
     }
 
     /// A pack that appears at the auto-build's path while it runs is kept: the build fails.
@@ -1369,13 +1451,145 @@ mod tests {
         let pack = dir.path().join(PACK_NAME);
         checkpoint(dir.path(), 1, 7);
         let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
-            fs::write(&pack, b"theirs").unwrap()
+            fs::write(&pack, b"theirs").unwrap();
+            fs::write(sources_path(&pack), b"their record").unwrap();
         })
         .unwrap_err()
         .to_string();
         assert!(e.contains("appeared while this build ran"), "{e}");
         assert_eq!(fs::read(&pack).unwrap(), b"theirs");
+        assert_eq!(fs::read(sources_path(&pack)).unwrap(), b"their record");
         assert!(!partial_path(&pack).exists());
+    }
+
+    /// A leftover partial that is also a pack's name (a hard link) is dropped, not truncated:
+    /// the build writes a fresh file and the pack it was linked to keeps its bytes.
+    #[test]
+    fn a_hard_linked_partial_never_overwrites_a_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        checkpoint(dir.path(), 1, 7);
+        let theirs = build(dir.path(), &out.path().join(PACK_NAME), false, false).unwrap();
+        let bytes = fs::read(&theirs).unwrap();
+        fs::hard_link(&theirs, partial_path(&dir.path().join(PACK_NAME))).unwrap();
+        let pack = ensure_pack(dir.path()).unwrap().unwrap();
+        assert_eq!(fs::read(&theirs).unwrap(), bytes);
+        assert_eq!(fs::metadata(&theirs).unwrap().nlink(), 1);
+        assert_ne!(inode(&pack), inode(&theirs));
+        assert!(!partial_path(&pack).exists());
+    }
+
+    /// The suggested rebuild keeps an indexed pack indexed.
+    #[test]
+    fn rebuild_command_keeps_the_pack_format() {
+        let dir = tempfile::tempdir().unwrap();
+        checkpoint(dir.path(), 1, 7);
+        let v1 = build(dir.path(), &dir.path().join("v1.m3tis"), false, false).unwrap();
+        let v2 = build(dir.path(), &dir.path().join("v2.m3tis"), true, false).unwrap();
+        assert_eq!(&fs::read(&v2).unwrap()[..8], b"M3TISPK2");
+        assert!(!rebuild_command(dir.path(), &v1).contains("--v2"));
+        assert!(rebuild_command(dir.path(), &v2).ends_with(" --v2 --force"));
+        // A damaged pack keeps the format its record names.
+        let record = read_sources(&v2).unwrap();
+        fs::write(&v2, b"cut short").unwrap();
+        let mut moved = record.clone();
+        moved["pack"] = pack_identity(&fs::metadata(&v2).unwrap());
+        write_sources(&v2, &moved).unwrap();
+        assert!(rebuild_command(dir.path(), &v2).ends_with(" --v2 --force"));
+    }
+
+    /// A folder moved with its pack keeps the pack verified while the shards keep their names
+    /// and sizes, and refuses it when they do not.
+    #[test]
+    fn a_moved_folder_checks_its_pack_by_shard_name_and_size() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, new) = (root.path().join("old"), root.path().join("new"));
+        fs::create_dir(&old).unwrap();
+        checkpoint(&old, 2, 7);
+        let pack = ensure_pack(&old).unwrap().unwrap();
+        let id = inode(&pack);
+        fs::rename(&old, &new).unwrap();
+        let pack = new.join(PACK_NAME);
+        assert!(matches!(
+            pack_state(&new, &pack, Some(&sources(&new))).unwrap(),
+            PackState::Verified
+        ));
+        assert_eq!(ensure_pack(&new).unwrap(), Some(pack.clone()));
+        assert_eq!(inode(&pack), id);
+
+        // A shard of another size: refused, and the pack stays.
+        let first = new.join("model-00001-of-00002.safetensors");
+        let names: Vec<String> = (0..2)
+            .flat_map(|e| PROJS.map(|p| format!("model.layers.0.mlp.experts.{e}.{p}.trellis")))
+            .collect();
+        let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [2, 4, 64], 5)).collect();
+        shard(&first, &tensors);
+        let e = err(ensure_pack(&new));
+        assert!(e.contains("have changed since"), "{e}");
+        assert_eq!(inode(&pack), id);
+
+        // While the folder it was built in still exists, the record does not speak for this one.
+        fs::create_dir(&old).unwrap();
+        assert!(matches!(
+            pack_state(&new, &pack, Some(&sources(&new))).unwrap(),
+            PackState::Unverified
+        ));
+    }
+
+    /// A partial download of a full checkpoint is not a slim bundle, even when none of the
+    /// shards it has holds a routed expert: its index lists them, and the missing shards are
+    /// reported as missing, with or without a pack.
+    #[test]
+    fn a_partial_full_checkpoint_is_not_slim() {
+        let dir = tempfile::tempdir().unwrap();
+        checkpoint(dir.path(), 2, 7);
+        let pack = ensure_pack(dir.path()).unwrap().unwrap();
+        let bytes = fs::read(&pack).unwrap();
+        let mtp = PROJS.map(|p| format!("mtp.layers.0.mlp.experts.0.{p}.trellis"));
+        let tensors: Vec<_> = mtp.iter().map(|n| (n.as_str(), [2, 4, 48], 3)).collect();
+        shard(&dir.path().join("model-mtp.safetensors"), &tensors);
+        let mut index = read_json(&dir.path().join(INDEX_NAME)).unwrap();
+        for n in &mtp {
+            index["weight_map"][n] = json!("model-mtp.safetensors");
+        }
+        fs::write(dir.path().join(INDEX_NAME), index.to_string()).unwrap();
+        for l in 1..=2 {
+            fs::remove_file(
+                dir.path()
+                    .join(format!("model-{l:05}-of-00002.safetensors")),
+            )
+            .unwrap();
+        }
+        let shards = Shards::scan(dir.path());
+        assert!(shards.routed && !shards.slim() && shards.sources.is_empty());
+        for e in [err(ensure_pack(dir.path())), err(check_pack(dir.path()))] {
+            assert!(
+                e.contains("2 of the 3 shards") && e.contains("missing"),
+                "{e}"
+            );
+            assert!(!e.contains("pull --force"), "{e}");
+        }
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+        fs::remove_file(&pack).unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(e.contains("2 of the 3 shards"), "{e}");
+        assert!(packs_in(dir.path()).unwrap().is_empty());
+    }
+
+    /// The real bundles: the slim one reads as slim with its pack, the full one as a full
+    /// checkpoint whose pack is used as it is. `cargo test -- --ignored real_bundles`.
+    #[test]
+    #[ignore = "reads ~/models"]
+    fn real_bundles() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let slim = home.join("models/Qwen3.8-Flash-Next-M3TiS-v2-slim");
+        let shards = Shards::scan(&slim);
+        assert!(shards.slim() && shards.incomplete.is_none());
+        assert_eq!(check_pack(&slim).unwrap(), Some(slim.join(PACK_NAME)));
+        let full = home.join("models/Qwen3.8-Flash-Next-exl3-2.68bpw");
+        let shards = Shards::scan(&full);
+        assert!(!shards.slim() && shards.incomplete.is_none() && shards.sources.len() == 6);
+        assert_eq!(check_pack(&full).unwrap(), Some(full.join(PACK_NAME)));
     }
 
     /// Review finding 7: the MTP head's experts are read from the shards, not the pack. A newer

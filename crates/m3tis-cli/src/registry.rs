@@ -561,6 +561,7 @@ pub fn pull_target(
     include_lora: bool,
     force: bool,
     plain: bool,
+    pack_plan: PackPlan,
 ) -> Result<PullResult, Box<dyn Error>> {
     let (hf_repo, revision, catalog) = resolve_pull_spec(target, revision_override)?;
     let repos = match catalog {
@@ -570,7 +571,7 @@ pub fn pull_target(
             revision,
         }],
     };
-    let dirs = transfer::acquire(&repos, force, plain, transfer::Prompt::None, PackPlan::Warn)?
+    let dirs = transfer::acquire(&repos, force, plain, transfer::Prompt::None, pack_plan)?
         .expect("noninteractive pull");
     let mut dirs = dirs.into_iter();
     let model_dir = dirs.next().unwrap();
@@ -651,7 +652,9 @@ pub fn resolve_lora_spec(spec: &str, auto_pull: bool) -> Result<PathBuf, Box<dyn
             return Ok(dir);
         }
         if auto_pull {
-            return Ok(pull_target(trimmed, None, false, false, false, false)?.model_dir);
+            return Ok(
+                pull_target(trimmed, None, false, false, false, false, PackPlan::Skip)?.model_dir,
+            );
         }
         let full_spec = match rev {
             Some(r) => format!("{hf_repo}@{r}"),
@@ -773,7 +776,15 @@ fn resolve_target(
                     false,
                     explicit_pack.is_none(),
                 )?,
-                None => Some(pull_target(raw, None, false, false, false, false)?.model_dir),
+                None => {
+                    // As for a catalog model: a launch builds the pack, so both must fit.
+                    let plan = if explicit_pack.is_none() {
+                        PackPlan::Build
+                    } else {
+                        PackPlan::Skip
+                    };
+                    Some(pull_target(raw, None, false, false, false, false, plan)?.model_dir)
+                }
             }
         } else {
             find_local_repo_dir_rev(&hf_repo, rev)
@@ -929,7 +940,11 @@ impl CatalogModel {
     /// in the free space of its filesystem.
     pub fn fits(&self) -> bool {
         let s = self.parts[0].status();
-        let pack = pack_demand(self.entry.hf_repo, self.parts[0].dir.as_deref());
+        let pack = if self.parts[0].ships_pack() {
+            0
+        } else {
+            pack_demand(self.entry.hf_repo, self.parts[0].dir.as_deref())
+        };
         self.checkpoint_free
             .zip(s.total())
             .is_none_or(|(free, total)| total.saturating_sub(s.present()) + pack <= free)
@@ -970,7 +985,7 @@ pub(crate) fn pack_demand(repo: &str, dir: Option<&Path>) -> u64 {
 
 /// What happens to the expert pack of a checkpoint that ships without one, once downloaded.
 #[derive(Clone, Copy)]
-pub(crate) enum PackPlan {
+pub enum PackPlan {
     /// A launch builds it next to the shards: the download and the pack must both fit.
     Build,
     /// `m3tis pull`: a pack that does not fit is a warning, as it can be built on another disk.

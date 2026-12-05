@@ -383,6 +383,20 @@ impl Located<'_> {
     pub fn needs_tree(&self) -> bool {
         self.status.total().is_none()
     }
+
+    /// Whether the download's file list includes an expert pack: the local download record's
+    /// if there is one, else the Hub file list fetched for the picker.
+    pub fn ships_pack(&self) -> bool {
+        let local = self.dir.as_deref().and_then(|dir| {
+            [PENDING, COMPLETE]
+                .iter()
+                .find_map(|name| Manifest::read(&dir.join(name), self.repo).ok())
+        });
+        local
+            .map(|m| m.ships_pack())
+            .or_else(|| manifest::cached_ships_pack(self.repo))
+            .unwrap_or(false)
+    }
 }
 
 /// Bytes of expert packs built next to a download (`m3tis pack`, or the automatic Flash-Next
@@ -1052,6 +1066,57 @@ mod tests {
         assert_eq!(pack_build_bytes(flash.hf_repo, Some(temp.path())), 0);
         assert_eq!(pack_demand(flash.hf_repo, Some(temp.path())), 0);
         assert!(model.fits());
+    }
+
+    /// A download whose file list includes a pack (the slim bundle) is not charged for a
+    /// build, as on the transfer path: the picker offers it when only the download fits.
+    #[test]
+    fn a_download_that_ships_its_pack_reserves_no_build_space() {
+        use super::super::{CatalogModel, lookup_catalog};
+        let flash = lookup_catalog("qwen3.8-flash-next").unwrap();
+        let temp = tempdir().unwrap();
+        let mut slim = manifest();
+        slim.files.push(RepoFile {
+            path: "experts.m3tis".into(),
+            size: 20,
+            etag: "0123".into(),
+            modified: None,
+            stamp: None,
+        });
+        let model = |status| CatalogModel {
+            entry: flash,
+            parts: vec![Located {
+                repo: REPO,
+                dir: Some(temp.path().to_path_buf()),
+                status,
+            }],
+            checkpoint_free: Some(32),
+        };
+        let pending = Status::Partial {
+            present: 0,
+            total: Some(slim.total()),
+        };
+        manifest().stage(temp.path()).unwrap();
+        assert!(!model(pending).parts[0].ships_pack());
+        assert!(!model(pending).fits());
+        slim.stage(temp.path()).unwrap();
+        assert!(model(pending).parts[0].ships_pack());
+        assert!(model(pending).fits());
+        // The Hub file list the picker fetched gives the same answer before any download.
+        let remote = Repo {
+            name: "example/slim-remote",
+            revision: None,
+        };
+        let empty = tempdir().unwrap();
+        let located = Located {
+            repo: remote,
+            dir: Some(empty.path().to_path_buf()),
+            status: Status::Remote(None),
+        };
+        assert!(!located.ships_pack());
+        slim.repo = remote.name.into();
+        manifest::cached_tree(remote, || Ok(slim)).unwrap();
+        assert!(located.ships_pack());
     }
 
     #[test]
