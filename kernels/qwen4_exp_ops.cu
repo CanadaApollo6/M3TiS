@@ -122,6 +122,31 @@ __global__ void q4_linear(const void* x, const half* w, float* y, int inputs, in
         y[row * outputs + o] = linear_output(v, mode);
 }
 
+// Singleton 2,560-wide q4_linear (router): four warps per block, each lane issues all 80 of its
+// strided weight loads before the same fmaf chain and warp_sum, so outputs are bit-identical.
+__global__ void __launch_bounds__(128) q4_linear_k2560(const void* x, const half* w, float* y, int inputs,
+                                                       int outputs, int mode) {
+    constexpr int K = 2560;
+    const int o = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (o >= outputs)
+        return;
+    const half* row = w + size_t(o) * K;
+    half weights[K / 32];
+    #pragma unroll
+    for (int j = 0; j < K / 32; ++j)
+        weights[j] = __ldcs(row + lane + 32 * j);
+    float v = 0;
+    #pragma unroll
+    for (int j = 0; j < K / 32; ++j) {
+        const int i = lane + 32 * j;
+        float a = mode == 3 ? __half2float(static_cast<const half*>(x)[i]) : static_cast<const float*>(x)[i];
+        v = fmaf(a, __half2float(weights[j]), v);
+    }
+    v = warp_sum(v);
+    if (!lane)
+        y[o] = linear_output(v, mode);
+}
+
 __global__ void q4_linear_tile2(const float* x, const half* w, float* y, int k, int n, int mode) {
     q4_linear_tile<2>(x, w, y, k, n, mode);
 }

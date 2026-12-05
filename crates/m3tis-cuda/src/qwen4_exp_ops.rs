@@ -21,6 +21,7 @@ pub struct Qwen4ExpOps {
     compact_members: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
+    linear_k2560: CudaFunction,
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
@@ -64,6 +65,7 @@ impl Qwen4ExpOps {
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
+            linear_k2560: m.function("q4_linear_k2560")?,
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
@@ -344,6 +346,8 @@ impl Qwen4ExpOps {
             (&self.linear_tile2, 8, rows / 4, 128)
         } else if tiled && outputs.is_multiple_of(8) {
             (&self.linear_tile8, 32, rows / 4, 128)
+        } else if rows == 1 && inputs == 2560 && router {
+            (&self.linear_k2560, 4, 1, 128)
         } else {
             (&self.linear, 8, rows, 256)
         };
