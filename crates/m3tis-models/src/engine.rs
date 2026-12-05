@@ -450,6 +450,10 @@ pub trait InferenceEngine {
     fn arch(&self) -> ModelArch;
     fn chat_template(&self) -> ChatTemplateKind;
     fn load_summary(&self) -> &LoadSummary;
+    /// The decode settings this load runs, for the serve startup log, where a backend has them.
+    fn decode_settings(&self) -> Option<String> {
+        None
+    }
     fn max_ctx(&self) -> usize;
     fn has_drafter(&self) -> bool;
     fn vision_spec(&self) -> Option<VisionSpec> {

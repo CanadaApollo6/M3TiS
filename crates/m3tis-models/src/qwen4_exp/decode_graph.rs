@@ -1,6 +1,6 @@
 mod cache_graph;
 use cache_graph::CacheGraph;
-pub(super) use cache_graph::{miss_branch, pregate_max};
+pub(super) use cache_graph::SplitUse;
 use super::*;
 use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
 
@@ -221,6 +221,14 @@ impl DecodeGraphs {
     pub(super) fn pregate_stats(&self) -> Option<[u64; 4]> {
         match &self.schedule {
             Schedule::Whole(graph) => graph.pregate_stats(),
+            Schedule::Layers(_) => None,
+        }
+    }
+
+    /// The split graphs' scope, pre-gate and miss branch. None for per-layer graphs.
+    pub(super) fn split_use(&self) -> Option<SplitUse> {
+        match &self.schedule {
+            Schedule::Whole(graph) => Some(graph.split_use()),
             Schedule::Layers(_) => None,
         }
     }

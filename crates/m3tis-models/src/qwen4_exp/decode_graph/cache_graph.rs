@@ -14,13 +14,13 @@ fn pregate_ranks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE_RANKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10).min(10))
 }
-pub(in crate::qwen4_exp) fn pregate_max() -> usize {
+fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
 /// A split graph runs each layer's miss wave on a branch beside the hit wave, with its
 /// own scratch (`M3TIS_QWEN4_MISS_BRANCH=0`: after the hit wave on the routed stream).
-pub(in crate::qwen4_exp) fn miss_branch() -> bool {
+fn miss_branch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_MISS_BRANCH").map_or(true, |v| v != "0"))
 }
@@ -30,6 +30,15 @@ pub(in crate::qwen4_exp) fn miss_branch() -> bool {
 fn short_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_SHORT_SPLIT").map_or(true, |v| v != "0"))
+}
+/// Where the captured graphs split hit and miss waves: below `DENSE_LIMIT` (`short`) and
+/// from it on (`long`). `pregate` is the experts staged per layer, 0 when none are.
+#[derive(Clone, Copy)]
+pub(in crate::qwen4_exp) struct SplitUse {
+    pub short: bool,
+    pub long: bool,
+    pub pregate: usize,
+    pub miss_branch: bool,
 }
 /// The GPU stops waiting for a layer's slots after this long and sets the fault word.
 /// Servicing ten misses from NVMe takes milliseconds.
@@ -106,6 +115,17 @@ impl CacheGraph {
     /// staged experts the layer then used, layers that still missed. None when off.
     pub(super) fn pregate_stats(&self) -> Option<[u64; 4]> {
         self.pregate.then_some(self.stats)
+    }
+
+    /// What the captured graphs run, as opposed to what the switches ask for.
+    pub(super) fn split_use(&self) -> SplitUse {
+        let split = self.dense_split || self.sparse.is_some();
+        SplitUse {
+            short: self.dense_split,
+            long: self.sparse.is_some(),
+            pregate: if self.pregate && pregate_ranks() > 0 { pregate_max() } else { 0 },
+            miss_branch: split && miss_branch(),
+        }
     }
 
     pub(super) fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,

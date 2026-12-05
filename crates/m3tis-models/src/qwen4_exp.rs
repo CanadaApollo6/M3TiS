@@ -210,19 +210,27 @@ enum NgramRows {
     Device(DeviceBuf),
 }
 
-/// The decode switches the environment leaves in effect, for the serve startup log.
-pub fn decode_settings() -> String {
+/// The decode settings in effect, for the serve startup log. Split, pre-gate and the miss
+/// branch count only where a captured graph runs them: not with `M3TIS_NO_GRAPH`, with
+/// `M3TIS_QWEN4_LAYER_GRAPHS`, or with nothing to stage (`M3TIS_QWEN4_PREGATE_RANKS=0`).
+fn decode_settings(graphs: Option<&DecodeGraphs>) -> String {
     use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
     let on = |b: bool| if b { "on" } else { "off" };
-    let pregate = decode_graph::pregate_max();
+    let split = graphs.and_then(DecodeGraphs::split_use);
+    let scope = match split {
+        Some(s) if s.short => "all positions".to_owned(),
+        Some(s) if s.long => format!("from {DENSE_LIMIT}"),
+        _ => "off".to_owned(),
+    };
+    let pregate = split.map_or(0, |s| s.pregate);
     format!(
-        "pregate={} radix={}/{} (1 row/2-4 rows) hc={} miss_branch={} mtp={}",
+        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} mtp={}",
         if pregate == 0 { "off".to_owned() } else { pregate.to_string() },
+        on(split.is_some_and(|s| s.miss_branch)),
         on(one_row_radix()),
         on(multi_row_radix()),
         if hc_int8() { "int8" } else { "fp16" },
-        on(decode_graph::miss_branch()),
-        on(mtp::enabled()),
+        if mtp::enabled() { "loaded (serve does not draft)" } else { "off" },
     )
 }
 
@@ -1941,6 +1949,9 @@ impl InferenceEngine for Qwen4ExpEngine {
     }
     fn load_summary(&self) -> &LoadSummary {
         &self.summary
+    }
+    fn decode_settings(&self) -> Option<String> {
+        Some(decode_settings(self.graphs.as_ref()))
     }
     fn max_ctx(&self) -> usize {
         self.state.max_ctx

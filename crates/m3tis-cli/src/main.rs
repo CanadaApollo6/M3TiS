@@ -2125,7 +2125,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             ls.ram_hot_slots,
             ls.ram_cold_slots,
             ls.direct_io,
-            m3tis_models::qwen4_exp::decode_settings(),
+            engine.decode_settings().unwrap_or_default(),
         );
     } else {
         println!(
