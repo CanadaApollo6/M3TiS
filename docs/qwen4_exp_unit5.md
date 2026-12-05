@@ -707,8 +707,17 @@ Branch `t3/qwen4-unit5d` from `7f0b06b`. Each change keeps the logits bit-identi
 | `6c906bd` | Radix select up to 8,192 blocks | 10.60 / 10.38 | 10.76 / 10.54 |
 
 - **Miss wave.** About 27 of 48 layers have no misses at a step. A layer's empty miss wave was serial behind its hit wave. It now runs on a side stream with its own scratch and joins before the combine. CUDA conditional nodes (driver 620.73.04, CUDA 13.5) work but cost more: about 19 µs of body launch per miss layer and 3.5 µs per test. `M3TIS_QWEN4_MISS_BRANCH=0` restores the serial wave.
-- **One-row select.** Four 8-bit radix passes find the 512th key, and one block scan emits the winners in ID order, the same IDs as the sorts. The kernel is chosen at capture from the largest position, so at the default 32K context every one-row select used the chunked 64-bit sort (630 µs per step after 6K) until `6c906bd`. Multi-row selects (MTP and DFlash verify) are unchanged, so above 16K context they still use the chunked sort. `M3TIS_QWEN4_INDEX_RADIX=0` restores the sorts (11.39 / 11.06 at 32K). The gate runs at 8K, so `QWEN4_KL_MAX_CTX=32768` reran the six KL dumps at 32K: they match byte for byte with the radix select on and off, and they match the 8K dumps.
+- **One-row select.** Four 8-bit radix passes find the 512th key, and one block scan emits the winners in ID order, the same IDs as the sorts. The kernel is chosen at capture from the largest position, so at the default 32K context every one-row select used the chunked 64-bit sort (630 µs per step after 6K) until `6c906bd`. Multi-row selects are covered by the next item. `M3TIS_QWEN4_INDEX_RADIX=0` restores the sorts (11.39 / 11.06 at 32K). The gate runs at 8K, so `QWEN4_KL_MAX_CTX=32768` reran the six KL dumps at 32K: they match byte for byte with the radix select on and off, and they match the 8K dumps.
 - **Pre-gating.** See *Pre-gating after the miss branch*.
+- **Multi-row select.** `7f1b61d` runs the same radix select for 2 to 4 rows (the 3-row MTP verify), one block per row. Each block offsets the scores, IDs and position to its row, so row r sees (pos + r + 1) / 4 blocks, as with the sorts. Selects of more than four rows (larger prefill tiles, DFlash verify) still use the sorts. `M3TIS_QWEN4_INDEX_RADIX_ROWS=0` restores the sorts for 2 to 4 rows. The parity test checks 1 to 4 rows at every capacity against a stable CPU ranking, with ties, and passes on both paths. The table times one 3-row select (`index_select_bench` under nsys, scores kernel excluded); a verify step runs twelve, one per attention layer:
+
+| Context | Live position | Sort | Radix | Per verify step |
+| ---: | ---: | ---: | ---: | ---: |
+| 8K | 6,143 | 11.9 µs | 5.7 µs | 143 → 68 µs |
+| 32K | 6,143 | 44.1 µs | 9.4 µs | 529 → 113 µs |
+| 32K | 32,000 | 205.0 µs | 15.0 µs | 2.46 → 0.18 ms |
+
+Three rows cost the same as one (15.0 against 14.9 µs at 32K live) because each row runs in its own block.
 
 ### Older-KV tier sizing
 
