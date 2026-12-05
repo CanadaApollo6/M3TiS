@@ -6,21 +6,23 @@ pub(super) const EXPERT_ROWS: usize = 2048;
 const SLOTS: usize = 10;
 /// Pairs per work item: two 16-row MMA tiles that share each decoded weight tile.
 const ITEM: usize = 32;
+/// Items per gate/up pass. Bounds the packed gate/up inputs and their outputs.
+const BATCH_ITEMS: usize = 256;
 
 /// Bounded staging for layer-major routed experts. Each work item names one expert and at
 /// most 32 (row, top-k slot) pairs, all in router order. X operands are written in MMA
 /// fragment order at each pair's item position (see `Exl3MoeKernels::run_moe_packed`).
+/// One block holds a gate/up pass's packed inputs and then all down outputs.
 pub(super) struct CompactMoe {
     rows: usize,
     offsets: DeviceBuf,
     count: DeviceBuf,
     uids: DeviceBuf,
     members: DeviceBuf,
-    pos: DeviceBuf,
     input: DeviceBuf,
     weights: DeviceBuf,
     mapped: DeviceBuf,
-    /// Packed gate and up inputs back to back; the down outputs reuse it.
+    /// Packed gate and up inputs of one pass, back to back; the down outputs reuse it.
     x_gu: DeviceBuf,
     xd: DeviceBuf,
     z_gu: DeviceBuf,
@@ -33,20 +35,19 @@ impl CompactMoe {
         // Each expert pads at most one partial item.
         let items = pairs / ITEM + 512;
         let packed_rows = items * ITEM;
-        assert!(2 * packed_rows * D * 2 >= pairs * D * 4, "down outputs must fit in the packed gate/up block");
+        let batch_rows = BATCH_ITEMS * ITEM;
         Ok(Self {
             rows,
             offsets: ctx.alloc_device(513 * 4)?,
             count: ctx.alloc_device(4)?,
             uids: ctx.alloc_device(items * 4)?,
             members: ctx.alloc_device(items * ITEM * 4)?,
-            pos: ctx.alloc_device(pairs * 4)?,
             input: ctx.alloc_device(rows * D * 4)?,
             weights: ctx.alloc_device(pairs * 4)?,
             mapped: ctx.alloc_device(pairs * 4)?,
-            x_gu: ctx.alloc_device(2 * packed_rows * D * 2)?,
+            x_gu: ctx.alloc_device((2 * batch_rows * D * 2).max(pairs * D * 4))?,
             xd: ctx.alloc_device(packed_rows * 640 * 2)?,
-            z_gu: ctx.alloc_device(2 * pairs * 640 * 4)?,
+            z_gu: ctx.alloc_device(2 * batch_rows * 640 * 4)?,
             output: ctx.alloc_device(rows * D * 4)?,
         })
     }
@@ -68,15 +69,14 @@ impl CompactMoe {
         let items = counts.iter().map(|n| n.div_ceil(ITEM)).sum();
         d.op.compact_groups(&d.s, all_picks, runtime.pool.dev_map_ptr() + (layer * 512 * 4) as u64,
             self.mapped.ptr(), self.offsets.ptr(), self.count.ptr(), self.uids.ptr(),
-            self.members.ptr(), ids.len(), ITEM, self.pos.ptr())?;
-        let packed_rows = (self.uids.len() / 4) * ITEM;
+            self.members.ptr(), ids.len(), ITEM, 0)?;
         let buffers = Exl3PackedMoe {
             uids: self.uids.ptr(),
             ucount: self.count.ptr(),
             members: self.members.ptr(),
-            pos: self.pos.ptr(),
+            batch_items: BATCH_ITEMS,
             xg: self.x_gu.ptr(),
-            xu: self.x_gu.at(packed_rows * D * 2),
+            xu: self.x_gu.at(BATCH_ITEMS * ITEM * D * 2),
             xd: self.xd.ptr(),
             z_gu: self.z_gu.ptr(),
             z_d: self.x_gu.ptr(),

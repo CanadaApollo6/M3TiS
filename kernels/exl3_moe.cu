@@ -1311,19 +1311,26 @@ namespace m3tis_exl3 {
 
 // Half index of element `c` of the row at compact position `pos` in the packed layout
 // [16-row tile][K / 16][lane][a0, a1, a2, a3] (each register a half2).
-__device__ __forceinline__ size_t packed_index(int pos, int c, int K) {
-    const int tile = pos >> 4, o = pos & 15;
-    const int lane = (o & 7) * 4 + ((c & 7) >> 1);
-    const int reg = (o >> 3) + ((c >> 3) & 1) * 2;
-    return ((((size_t)tile * (size_t)(K >> 4) + (size_t)(c >> 4)) * 32 + lane) * 4 + reg) * 2 + (c & 1);
+// Write one 16-row x 128-column fp16 tile (smem rows padded to 136) as the eight MMA
+// operand-A fragment blocks it covers: uint4 q of k-tile kt holds lane ln's registers
+// 0..3, i.e. rows o, o + 8 at columns c, c + 8. Called by all 128 threads.
+__device__ __forceinline__ void store_tile_fragments(const half (&sh)[16][136], uint4* __restrict__ out) {
+    for (int q = threadIdx.x; q < 256; q += 128) {
+        const int kt = q >> 5, ln = q & 31;
+        const int o = ln >> 2, c = kt * 16 + (ln & 3) * 2;
+        uint4 v;
+        v.x = *reinterpret_cast<const uint32_t*>(&sh[o][c]);
+        v.y = *reinterpret_cast<const uint32_t*>(&sh[o + 8][c]);
+        v.z = *reinterpret_cast<const uint32_t*>(&sh[o][c + 8]);
+        v.w = *reinterpret_cast<const uint32_t*>(&sh[o + 8][c + 8]);
+        out[q] = v;
+    }
 }
 
-// Store four consecutive columns `c..c+3` (c % 4 == 0) as two half2 words.
-__device__ __forceinline__ void packed_store4(half* out, int pos, int c, int K, const float (&v)[4]) {
-    *reinterpret_cast<__half2*>(out + packed_index(pos, c, K)) =
-        __halves2half2(__float2half_rn(v[0] * HAD_SCALE), __float2half_rn(v[1] * HAD_SCALE));
-    *reinterpret_cast<__half2*>(out + packed_index(pos, c + 2, K)) =
-        __halves2half2(__float2half_rn(v[2] * HAD_SCALE), __float2half_rn(v[3] * HAD_SCALE));
+__device__ __forceinline__ void store_row_half4(half* row, const float (&v)[4]) {
+    __half2* d = reinterpret_cast<__half2*>(row);
+    d[0] = __halves2half2(__float2half_rn(v[0] * HAD_SCALE), __float2half_rn(v[1] * HAD_SCALE));
+    d[1] = __halves2half2(__float2half_rn(v[2] * HAD_SCALE), __float2half_rn(v[3] * HAD_SCALE));
 }
 
 template <int K2, int NT, int CB>
@@ -1429,32 +1436,18 @@ __global__ void __launch_bounds__(128) m3tis_exl3_rot_in_items(
             m3tis_exl3::fwht128(a, lane);
             m3tis_exl3::fwht128(b, lane);
         }
-        __half2* da = reinterpret_cast<__half2*>(&sh[0][m][4 * lane]);
-        __half2* db = reinterpret_cast<__half2*>(&sh[1][m][4 * lane]);
-        da[0] = __halves2half2(__float2half_rn(a[0] * m3tis_exl3::HAD_SCALE), __float2half_rn(a[1] * m3tis_exl3::HAD_SCALE));
-        da[1] = __halves2half2(__float2half_rn(a[2] * m3tis_exl3::HAD_SCALE), __float2half_rn(a[3] * m3tis_exl3::HAD_SCALE));
-        db[0] = __halves2half2(__float2half_rn(b[0] * m3tis_exl3::HAD_SCALE), __float2half_rn(b[1] * m3tis_exl3::HAD_SCALE));
-        db[1] = __halves2half2(__float2half_rn(b[2] * m3tis_exl3::HAD_SCALE), __float2half_rn(b[3] * m3tis_exl3::HAD_SCALE));
+        m3tis_exl3::store_row_half4(&sh[0][m][4 * lane], a);
+        m3tis_exl3::store_row_half4(&sh[1][m][4 * lane], b);
     }
     __syncthreads();
-    // uint4 q of k-tile kt holds lane ln's registers 0..3: rows o, o + 8 at columns c, c + 8.
     const size_t base = ((size_t)tile * (size_t)(K / 16) + (size_t)blk * 8) * 32;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx = threadIdx.x + i * 128;
-        const int mat = idx >> 8, q = idx & 255, kt = q >> 5, ln = q & 31;
-        const int o = ln >> 2, c = kt * 16 + (ln & 3) * 2;
-        uint4 v;
-        v.x = *reinterpret_cast<const uint32_t*>(&sh[mat][o][c]);
-        v.y = *reinterpret_cast<const uint32_t*>(&sh[mat][o + 8][c]);
-        v.z = *reinterpret_cast<const uint32_t*>(&sh[mat][o][c + 8]);
-        v.w = *reinterpret_cast<const uint32_t*>(&sh[mat][o + 8][c + 8]);
-        reinterpret_cast<uint4*>(mat ? out1 : out0)[base + q] = v;
-    }
+    m3tis_exl3::store_tile_fragments(sh[0], reinterpret_cast<uint4*>(out0) + base);
+    m3tis_exl3::store_tile_fragments(sh[1], reinterpret_cast<uint4*>(out1) + base);
 }
 
 // Packed MUL1 GEMM: one block = one 32-pair item x 64 columns x one matrix.
 // Launch: grid(N / 64, items, mats), block(128). `members[u * 32 + m]` as in compact_mul1.
+// Rows of `z` are pair indices (P per matrix), or item positions u * 32 + m when `zpack`.
 __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     const uint4* __restrict__ xp0,
     const uint4* __restrict__ xp1,
@@ -1469,7 +1462,8 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     int32_t K,
     int32_t N,
     int32_t P,
-    int32_t slots
+    int32_t slots,
+    int32_t zpack
 ) {
     constexpr int NT = 4, W = 4, MAXM = 32;
     const int u = blockIdx.y;
@@ -1537,70 +1531,92 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
         float s = red[0][row][col];
 #pragma unroll
         for (int w = 1; w < W; ++w) s += red[w][row][col];
-        z[((size_t)mat * (size_t)P + (size_t)r) * (size_t)N + (size_t)nt0 * 16 + col] = s;
+        const size_t zr = zpack ? (size_t)u * MAXM + row : (size_t)r;
+        z[((size_t)mat * (size_t)P + zr) * (size_t)N + (size_t)nt0 * 16 + col] = s;
     }
 }
 
 // gateup_epilogue for the packed compact path (split-K = 1): same values as
-// `m3tis_exl3_gateup_epilogue`, with Xd stored at `pos[p]` in fragment order.
-__global__ void m3tis_exl3_gateup_epilogue_packed(
+// `m3tis_exl3_gateup_epilogue`. `z` rows are item positions (`zrows` per matrix); Xd is
+// written in fragment order, one 16-row tile x 128 columns per block, zeros in padding
+// rows. Launch: grid(items * 2, N / 128), block(128).
+__global__ void __launch_bounds__(128) m3tis_exl3_gateup_epilogue_items(
     const float* __restrict__ z,
-    const int32_t* __restrict__ pick,
-    const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ members,
     const half* __restrict__ svh_g,
     const half* __restrict__ svh_u,
     const half* __restrict__ suh_d,
     half* __restrict__ xd,
-    int32_t P,
+    int32_t zrows,
     int32_t N,
     int32_t experts,
     float limit,
     int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU
 ) {
-    const int p = blockIdx.x;
+    const int tile = blockIdx.x;
     const int blk = blockIdx.y;
-    const int e = pick[p];
+    const int32_t* mem = members + tile * 16;
+    if (mem[0] < 0) return;
+    const int e = uids[tile >> 1];
     if (e < 0 || e >= experts) return;
-    const int lane = threadIdx.x;
+    __shared__ __align__(16) half sh[16][136];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col = blk * 128 + 4 * lane;
-
-    float gv[4], uv[4];
+    float sg[4], su[4], sd[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        float sg = 0.0f, su = 0.0f;
-        sg += z[(size_t)p * N + col + j];
-        su += z[((size_t)P + p) * N + col + j];
-        gv[j] = sg;
-        uv[j] = su;
+        sg[j] = __half2float(svh_g[(size_t)e * N + col + j]);
+        su[j] = __half2float(svh_u[(size_t)e * N + col + j]);
+        sd[j] = __half2float(suh_d[(size_t)e * N + col + j]);
     }
-    m3tis_exl3::fwht128(gv, lane);
-    m3tis_exl3::fwht128(uv, lane);
-
-    float v[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float act;
-        if (act_mode == 0) {
-            float gg = m3tis_exl3::bf16r(gv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_g[(size_t)e * N + col + j]));
-            float uu = m3tis_exl3::bf16r(uv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_u[(size_t)e * N + col + j]));
-            if (limit > 0.0f) {
-                gg = m3tis_exl3::clamp_upper(gg, limit);
-                uu = m3tis_exl3::clamp_sym(uu, limit);
+    for (int r = 0; r < 4; ++r) {
+        const int m = warp * 4 + r;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (mem[m] >= 0) {
+            const size_t zr = (size_t)tile * 16 + m;
+            float gv[4], uv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float g = 0.0f, u = 0.0f;
+                g += z[zr * N + col + j];
+                u += z[((size_t)zrows + zr) * N + col + j];
+                gv[j] = g;
+                uv[j] = u;
             }
-            act = m3tis_exl3::bf16r(m3tis_exl3::bf16r(gg / (1.0f + expf(-gg))) * uu);
-        } else {
-            float gg = gv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_g[(size_t)e * N + col + j]);
-            float uu = uv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_u[(size_t)e * N + col + j]);
-            if (limit > 0.0f) {
-                gg = m3tis_exl3::clamp_upper(gg, limit);
-                uu = m3tis_exl3::clamp_sym(uu, limit);
+            m3tis_exl3::fwht128(gv, lane);
+            m3tis_exl3::fwht128(uv, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float act;
+                if (act_mode == 0) {
+                    float gg = m3tis_exl3::bf16r(gv[j] * m3tis_exl3::HAD_SCALE * sg[j]);
+                    float uu = m3tis_exl3::bf16r(uv[j] * m3tis_exl3::HAD_SCALE * su[j]);
+                    if (limit > 0.0f) {
+                        gg = m3tis_exl3::clamp_upper(gg, limit);
+                        uu = m3tis_exl3::clamp_sym(uu, limit);
+                    }
+                    act = m3tis_exl3::bf16r(m3tis_exl3::bf16r(gg / (1.0f + expf(-gg))) * uu);
+                } else {
+                    float gg = gv[j] * m3tis_exl3::HAD_SCALE * sg[j];
+                    float uu = uv[j] * m3tis_exl3::HAD_SCALE * su[j];
+                    if (limit > 0.0f) {
+                        gg = m3tis_exl3::clamp_upper(gg, limit);
+                        uu = m3tis_exl3::clamp_sym(uu, limit);
+                    }
+                    act = (gg / (1.0f + expf(-gg))) * uu;
+                }
+                // __fmul_rn: keep nvcc from fusing this product into the first FWHT add (the
+                // per-pair epilogue compiles without FMAs; a fused one rounds differently).
+                v[j] = __fmul_rn(act, sd[j]);
             }
-            act = (gg / (1.0f + expf(-gg))) * uu;
+            m3tis_exl3::fwht128(v, lane);
         }
-        v[j] = act * __half2float(suh_d[(size_t)e * N + col + j]);
+        m3tis_exl3::store_row_half4(&sh[m][4 * lane], v);
     }
-    m3tis_exl3::fwht128(v, lane);
-    m3tis_exl3::packed_store4(xd, pos[p], col, N, v);
+    __syncthreads();
+    m3tis_exl3::store_tile_fragments(sh, reinterpret_cast<uint4*>(xd) + ((size_t)tile * (size_t)(N / 16) + (size_t)blk * 8) * 32);
 }
 
 } // extern "C"
