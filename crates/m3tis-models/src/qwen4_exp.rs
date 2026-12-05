@@ -11,7 +11,7 @@ use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvLayer};
-use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, RouterRemapKernels, Stream};
+use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::{
     json::{JsonVal, parse_json},
     safetensors::SafetensorsIndex,
@@ -104,6 +104,27 @@ fn proj_prefill() -> bool {
 fn hc_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_HC_FUSE").as_deref() != Ok("0"))
+}
+
+/// Prefill keeps the GPU queued across its per-layer host fences. Layer one's n-gram rows go
+/// up on a side stream once layer zero's MoE is queued, ahead of layer one's expert copies
+/// (or in one copy at layer one if the worker is still reading), instead of one synchronous
+/// upload per tile behind those copies. The route read waits on an event while the first
+/// `PRE_SHARED` tiles' shared experts run. Same kernels on the same inputs, only queued
+/// earlier; `M3TIS_QWEN4_OVERLAP=0` restores the old order.
+const PRE_SHARED: usize = 6;
+fn overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_OVERLAP").as_deref() != Ok("0"))
+}
+
+/// Layer one's n-gram embedding rows during a layer-major prefill.
+enum NgramRows {
+    None,
+    /// Still on the n-gram worker thread.
+    Gathering(ngram::Pending),
+    /// On the device, copied on `Qwen4ExpModel::ple_side`'s stream; its event marks the copy done.
+    Device(DeviceBuf),
 }
 
 pub fn default_ram_gib() -> f64 {
@@ -434,6 +455,10 @@ pub struct Qwen4ExpModel {
     prewarm_loaded: usize,
     prewarm_ram_loaded: usize,
     prewarm_secs: f64,
+    /// Pinned landing buffer and completion event for the prefill route read (see `overlap`).
+    route_host: Option<(PinnedHostBuf, Event)>,
+    /// Side stream, pinned staging and completion event for the early n-gram upload.
+    ple_side: Option<(Stream, PinnedHostBuf, Event)>,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -614,6 +639,8 @@ impl Qwen4ExpModel {
             prewarm_loaded,
             prewarm_ram_loaded,
             prewarm_secs,
+            route_host: None,
+            ple_side: None,
         }, state))
     }
     #[cfg(test)]
@@ -1238,10 +1265,34 @@ impl Qwen4ExpModel {
     /// Submit every router in the layer before reading its decisions. The mixer and MoE
     /// keep their original row geometry. One host fence now serves all tiles in this layer.
     fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf],
-                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, packed: Option<&[u8]>, plan: Option<&m3tis_cache::LayerPrefetchPlan>) -> Result<()> {
+                     workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, ngram_rows: &mut NgramRows, plan: Option<&m3tis_cache::LayerPrefetchPlan>) -> Result<()> {
+        let mut packed = None;
+        let mut uploaded = None;
+        if layer == 1 {
+            match std::mem::replace(ngram_rows, NgramRows::None) {
+                NgramRows::Gathering(pending) => {
+                    let bytes = pending.finish(&mut st.history)?;
+                    if overlap() { uploaded = Some(self.dev.upload(&bytes)?); }
+                    packed = Some(bytes);
+                }
+                NgramRows::Device(rows) => {
+                    let (_, _, done) = self.ple_side.as_ref().expect("n-gram side stream");
+                    self.dev.s.wait(done)?;
+                    *ngram_rows = NgramRows::Device(rows);
+                }
+                NgramRows::None => {}
+            }
+        }
+        let on_device = match (&uploaded, &*ngram_rows) {
+            (Some(rows), _) | (None, NgramRows::Device(rows)) if layer == 1 => Some(rows.ptr()),
+            _ => None,
+        };
         for (x, tile) in streams.iter().zip(workspace) {
             let rows = tile.rows;
-            if let Some(packed) = packed {
+            if let Some(base) = on_device {
+                let at = base + (tile.start * ngram::TOKEN_BYTES) as CuDevicePtr;
+                self.dev.ple_from_device(x, &self.ple, at, st.ple_conv.ptr(), rows)?;
+            } else if let Some(packed) = &packed {
                 let start = tile.start * ngram::TOKEN_BYTES;
                 self.apply_ple_rows(x, &packed[start..start + rows * ngram::TOKEN_BYTES], st)?;
             }
@@ -1254,7 +1305,24 @@ impl Qwen4ExpModel {
             d.s.dtod_async(all_picks.at(tile.start * 10 * 4), tile.picks.ptr(), tile.picks.len())?;
         }
         let d = &self.dev;
-        let ids = d.read::<i32>(all_picks)?;
+        let pre_count = if overlap() { workspace.len().min(PRE_SHARED) } else { 0 };
+        let mut pre = Vec::with_capacity(pre_count);
+        let ids = if pre_count > 0 {
+            if self.route_host.as_ref().is_none_or(|(host, _)| host.len() < all_picks.len()) {
+                self.route_host = Some((d.ctx.alloc_pinned(all_picks.len())?, d.ctx.event()?));
+            }
+            let (host, done) = self.route_host.as_mut().expect("route landing buffer");
+            unsafe { d.s.dtoh_async(host.as_mut_ptr(), all_picks.ptr(), all_picks.len())? };
+            done.record(&d.s)?;
+            for tile in &workspace[..pre_count] {
+                pre.push(Some(d.shared(&tile.mixed, &self.layers[layer].moe, tile.rows)?));
+            }
+            done.synchronize()?;
+            host.as_slice()[..all_picks.len()].chunks_exact(4)
+                .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>()
+        } else {
+            d.read::<i32>(all_picks)?
+        };
         let lease_layer = self.moe.pool.can_lease_layer(layer);
         let next = all_picks.len() >= 2048 * 10 * 4 && layer + 1 < self.layers.len();
         if lease_layer {
@@ -1273,15 +1341,18 @@ impl Qwen4ExpModel {
             if limit - begin < CHUNK * 2 { break; }
             self.compact.run(d, &self.moe, layer, &workspace[first..end],
                 &ids[begin * 10..limit * 10], all_picks.at(begin * 10 * 4))?;
-            for (x, tile) in streams[first..end].iter().zip(&workspace[first..end]) {
+            for (index, (x, tile)) in streams[first..end].iter().zip(&workspace[first..end]).enumerate() {
                 let out = self.compact.output.at((tile.start - begin) * D * 4);
-                let (shared, sg) = d.shared(&tile.mixed, &self.layers[layer].moe, tile.rows)?;
+                let (shared, sg) = match pre.get_mut(first + index).and_then(Option::take) {
+                    Some(done) => done,
+                    None => d.shared(&tile.mixed, &self.layers[layer].moe, tile.rows)?,
+                };
                 d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), tile.rows, D)?;
                 d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, D, tile.rows * HD)?;
             }
             first = end;
         }
-        for (x, tile) in streams[first..].iter().zip(&workspace[first..]) {
+        for (index, (x, tile)) in streams[first..].iter().zip(&workspace[first..]).enumerate() {
             let rows = tile.rows;
             let route = &ids[tile.start * 10..(tile.start + rows) * 10];
             let unique = if lease_layer {
@@ -1289,11 +1360,15 @@ impl Qwen4ExpModel {
                 route.iter().filter(|&&e| !std::mem::replace(&mut seen[e as usize], true)).count()
             } else { d.demand(&mut self.moe, layer, route)? };
             let out = d.routed(&tile.mixed, &self.moe, layer, &tile.picks, &tile.weights, rows, unique)?;
-            let (shared, sg) = d.shared(&tile.mixed, &self.layers[layer].moe, rows)?;
+            let (shared, sg) = match pre.get_mut(first + index).and_then(Option::take) {
+                Some(done) => done,
+                None => d.shared(&tile.mixed, &self.layers[layer].moe, rows)?,
+            };
             d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, D)?;
             d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
         }
+        if layer == 0 && overlap() { self.upload_ngram_early(ngram_rows, st)?; }
         // Stage the next layer only after this layer's MoE kernels are queued. Issuing its
         // ~320 expert copies takes the host 1-2 ms, which would otherwise idle the GPU. The
         // copies still wait for the previous layer's `mark_compute_done`, as before.
@@ -1307,6 +1382,31 @@ impl Qwen4ExpModel {
                 self.moe.pool.stage_next_prefill_layer(layer, layer + 1, &mut self.moe.scales)?;
             }
         }
+        Ok(())
+    }
+
+    /// Copy layer one's n-gram rows up on the side stream if the worker has finished. Runs after
+    /// layer zero's MoE is queued (the host copy into pinned memory overlaps it) and before
+    /// layer one's expert copies, which would otherwise queue ahead of it on the copy engine.
+    fn upload_ngram_early(&mut self, ngram_rows: &mut NgramRows, st: &mut Qwen4ExpState) -> Result<()> {
+        let NgramRows::Gathering(pending) = std::mem::replace(ngram_rows, NgramRows::None) else { return Ok(()) };
+        let bytes = match pending.try_finish(&mut st.history)? {
+            Ok(bytes) => bytes,
+            Err(pending) => {
+                *ngram_rows = NgramRows::Gathering(pending);
+                return Ok(());
+            }
+        };
+        if self.ple_side.as_ref().is_none_or(|(_, host, _)| host.len() < bytes.len()) {
+            let ctx = &self.dev.ctx;
+            self.ple_side = Some((ctx.stream()?, ctx.alloc_pinned(bytes.len())?, ctx.event()?));
+        }
+        let (side, host, done) = self.ple_side.as_mut().expect("n-gram side stream");
+        host.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+        let rows = self.dev.ctx.alloc_device(bytes.len())?;
+        unsafe { side.htod_async(rows.ptr(), host.as_mut_ptr(), bytes.len())? };
+        done.record(side)?;
+        *ngram_rows = NgramRows::Device(rows);
         Ok(())
     }
 
@@ -1330,7 +1430,10 @@ impl Qwen4ExpModel {
         if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
-        let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
+        // Declared before `_wide` so the early n-gram buffer is freed after the trim's device wait.
+        let mut ngram_rows = if self.layers.len() > 1 {
+            NgramRows::Gathering(self.store.start(tokens, st.history)?)
+        } else { NgramRows::None };
         let _wide = self.dev.scratch.widen();
         let width = if (0..self.layers.len()).all(|i| self.moe.pool.can_lease_layer(i)) {
             self.dev.ds.max_rows / CHUNK * CHUNK
@@ -1352,10 +1455,7 @@ impl Qwen4ExpModel {
         let result = (|| -> Result<()> {
             if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, 0)?; }
             for i in 0..self.layers.len() {
-                let packed = if i == 1 {
-                    Some(pending.take().expect("layer one n-grams").finish(&mut st.history)?)
-                } else { None };
-                self.prefill_layer(st, &streams, &workspace, &all_picks, i, packed.as_deref(), plan.as_ref())?;
+                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref())?;
                 self.moe.pool.mark_compute_done(&self.dev.s)?;
             }
             Ok(())

@@ -46,6 +46,18 @@ impl Pending {
         *history = next;
         Ok(rows)
     }
+    /// `finish` if the worker is done, otherwise hand `self` back.
+    pub fn try_finish(self, history: &mut [i32; 2]) -> Result<std::result::Result<Vec<u8>, Self>> {
+        match self.0.try_recv() {
+            Ok(done) => {
+                let (rows, next) = done?;
+                *history = next;
+                Ok(Ok(rows))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(Err(self)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("n-gram worker exited".into()),
+        }
+    }
 }
 
 pub(super) struct NgramStore {
