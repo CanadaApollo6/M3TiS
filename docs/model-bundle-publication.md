@@ -187,3 +187,48 @@ The source directory was `~/models/Inkling-2-Mini`. The release directory was `~
 ## Release scope
 
 All four requested new repos are public. The existing GLM release was checked in place. The release CLI resolved each new full Hub ID to its staged model directory via `M3TIS_MODELS_DIR`. The checks cover local model loading and remote file identity. A fresh network download through the future catalog aliases, image inference, optional companion inference, and throughput measurements were outside this run.
+
+## Qwen3.8-Flash-Next slim bundle
+
+Staged, not uploaded. Target repo: [CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2](https://huggingface.co/CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2), which currently mirrors the full turboderp shards at `f2ee1f709cd42000e53c993ef39422797524eebd` without a pack.
+
+The Qwen base and the turboderp EXL3 quantization use the Qwen Community License 1.0. The bundle keeps that license and credits both. [Qwen base](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa). [turboderp 2.68bpw_h6_ng8](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/d660113325e1eba20e760a9063580139bdbdfc22).
+
+The source directory is `~/models/Qwen3.8-Flash-Next-exl3-2.68bpw`. The release directory is `~/models/Qwen3.8-Flash-Next-M3TiS-v2-slim`. The pack and the n-gram table are hardlinks to the source files.
+
+```bash
+python3 tools/m3tis_bundle.py "$source" "$source/experts.m3tis" "$staged"
+```
+
+**Layout.** The bundle drops the 73,728 language-model routed trellises (48 layers x 512 experts x 3 projections, 39,007,027,200 bytes) that `experts.m3tis` holds. It keeps 230,380 tensors (7,364,172,700 payload bytes): the MTP layer with its own 512 routed experts, the vision tower, routers, shared experts, routed expert scales and `mul1` markers. A CPU comparison read every kept tensor from both directories. All dtypes, shapes and payload bytes matched. The loader change in `qwen4_exp.rs` derives the trellis length from the pack instead of requiring the safetensors tensor. [Model loader](../crates/m3tis-models/src/qwen4_exp.rs) · [Bundle writer](../tools/m3tis_bundle.py).
+
+**GPU parity passed.** The probe loads each directory at the serve defaults: 32,768-token context, 8,192-row prefill and decode graphs. It generates 64 greedy tokens from a 30-token chat prompt, then replays prompt and output teacher forced. The dump holds 94 vectors of 248,320 FP32 logits. Both dumps are 93,369,456 bytes with SHA-256 `74280c724608e9b43aed2037745ae619a02a3e5a73c9b0f303d3d8a67ab0b9c4`. The first-step logit FNV-1a hash is `b39f5c7ad138a006` in both. A second pair with `M3TIS_QWEN4_MTP=1` loads the MTP layer from each directory and produces the same bytes.
+
+```bash
+lock=/home/riels/.t3/worktrees/Personal/t3-de068b4e-7956246dd36de669/M3TiS/target/unit5/gpu.lock
+probe=target/release/examples/qwen4_bundle_logits
+flock "$lock" timeout 600 "$probe" "$source" full.bin
+flock "$lock" timeout 600 "$probe" "$staged" slim.bin
+cmp full.bin slim.bin
+```
+
+`m3tis serve` on the staged directory loaded in 17.0 s and answered a 48-token chat request at 84.3 tok/s decode. It printed no pack build line.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `LICENSE` | 3,235 | |
+| `README.md` | 3,410 | |
+| `chat_template.jinja` | 8,952 | |
+| `config.json` | 5,081 | |
+| `experts.m3tis` | 39,008,604,160 | `83254d8666b1c1fe939c3e8da26f2d8e02287f8cdfe495c318b26abe791ff5d1` |
+| `generation_config.json` | 202 | |
+| `model-00001-of-00002.safetensors` | 4,842,093,264 | `1a5ff7608ac2bd382fa84e7d118d24da446ed1cebe9bf6afec47aca43fc74969` |
+| `model-00002-of-00002.safetensors` | 2,551,938,204 | `c015c522cced07fc28bd4f06801090277c10c62e510c3c24d9e5ba5989023b78` |
+| `model.safetensors.index.json` | 23,664,631 | |
+| `ngram_embedding.safetensors` | 51,840,275,600 | `4d3171dd6b3018264ef6cad71996c40023dd920fb91060a5f925faaa133f95cb` (same object as the mirror) |
+| `preprocessor_config.json` | 390 | |
+| `tokenizer.json` | 12,809,320 | `0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3` (same object as the mirror) |
+| `tokenizer_config.json` | 17,928 | |
+| `video_preprocessor_config.json` | 385 | |
+
+Total download is **98,279,424,762 bytes** (91.53 GiB) plus `.gitattributes`. The full mirror is 98,404,817,301 bytes on the same basis and has no pack.
