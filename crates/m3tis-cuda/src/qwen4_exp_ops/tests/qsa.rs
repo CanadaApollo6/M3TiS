@@ -461,32 +461,41 @@ fn index_select_preserves_stable_ties_at_dispatch_boundaries() {
     let Ok(ctx) = CudaContext::new(0) else { return };
     let stream = ctx.stream().unwrap();
     let ops = Qwen4ExpOps::load(&ctx).unwrap();
-    // Rows straddle a four-token block boundary. The first query ties every key,
-    // the second ranks recurring positive scores, including a large cutoff tie.
-    let mut queries = vec![0u16; 2 * 512];
-    queries[512] = 0x3c00;
-    let queries = upload(&ctx, &stream, &queries);
-    for capacity in [512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 8192] {
-        let mut keys = vec![0u16; capacity * 128];
-        for block in 0..capacity {
-            keys[block * 128] = 0x3800 + ((block * 11) % 31) as u16;
+    // Rows straddle a four-token block boundary. Even rows tie every key, odd rows rank
+    // recurring positive scores, including a large cutoff tie. Two rows take the radix
+    // selects; six rows still take the compact and chunked sorts (prefill tiles).
+    for rows in [2usize, 6] {
+        let mut queries = vec![0u16; rows * 512];
+        for r in (1..rows).step_by(2) {
+            queries[r * 512] = 0x3c00;
         }
-        let keys = upload(&ctx, &stream, &keys);
-        let scores = ctx.alloc_device(2 * capacity * 4).unwrap();
-        let ids = ctx.alloc_device(2 * 512 * 4).unwrap();
-        let position = capacity * 4 - 2;
-        ops.index_select(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(), position, 2)
-            .unwrap();
-        let selected = read::<i32>(&stream, &ids);
-        let mut tied: Vec<i32> = (0..(capacity - 1).min(512) as i32).collect();
-        tied.resize(512, -1);
-        assert_eq!(&selected[..512], tied.as_slice(), "capacity {capacity}, tied row");
-        let mut ranked: Vec<usize> = (0..capacity).collect();
-        ranked.sort_by_key(|&i| (std::cmp::Reverse((i * 11) % 31), i));
-        ranked.truncate(512);
-        ranked.sort_unstable();
-        let expected: Vec<i32> = ranked.into_iter().map(|i| i as i32).collect();
-        assert_eq!(&selected[512..], expected.as_slice(), "capacity {capacity}, ranked row");
+        let queries = upload(&ctx, &stream, &queries);
+        for capacity in [512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 8192] {
+            let mut keys = vec![0u16; capacity * 128];
+            for block in 0..capacity {
+                keys[block * 128] = 0x3800 + ((block * 11) % 31) as u16;
+            }
+            let keys = upload(&ctx, &stream, &keys);
+            let scores = ctx.alloc_device(rows * capacity * 4).unwrap();
+            let ids = ctx.alloc_device(rows * 512 * 4).unwrap();
+            let position = capacity * 4 - rows;
+            ops.index_select(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(), position, rows)
+                .unwrap();
+            let selected = read::<i32>(&stream, &ids);
+            for r in 0..rows {
+                let visible = (position + r + 1) / 4;
+                let mut ranked: Vec<usize> = (0..visible).collect();
+                if r % 2 == 1 {
+                    ranked.sort_by_key(|&i| (std::cmp::Reverse((i * 11) % 31), i));
+                }
+                ranked.truncate(512);
+                ranked.sort_unstable();
+                let mut expected: Vec<i32> = ranked.into_iter().map(|i| i as i32).collect();
+                expected.resize(512, -1);
+                assert_eq!(&selected[r * 512..][..512], expected.as_slice(),
+                    "rows {rows}, capacity {capacity}, row {r}");
+            }
+        }
     }
 }
 

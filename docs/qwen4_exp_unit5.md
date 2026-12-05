@@ -717,7 +717,7 @@ Branch `t3/qwen4-unit5d` from `7f0b06b`. Each change keeps the logits bit-identi
 | 32K | 6,143 | 44.1 µs | 9.4 µs | 529 → 113 µs |
 | 32K | 32,000 | 205.0 µs | 15.0 µs | 2.46 → 0.18 ms |
 
-Three rows cost the same as one (15.0 against 14.9 µs at 32K live) because each row runs in its own block.
+Three rows cost the same as one (15.0 against 14.9 µs at 32K live) because each row runs in its own block. The select capacity comes from `(position + rows) / 4`, which follows the context size only in a captured graph. Today's MTP verify runs eagerly with the live position, so after 6K it takes the 8K row (143 → 68 µs) at any context size, and reaches the 8,192-block kernel only past about 16K live tokens. The 32K / 6,143 row applies once a multi-row verify graph is captured at the context size.
 
 ### Older-KV tier sizing
 
