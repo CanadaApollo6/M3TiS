@@ -6,7 +6,7 @@
 //! - `GET  /v1/models`             : OpenAI model catalog
 //! - `POST /v1/chat/completions`   : OpenAI Chat Completions (streaming SSE & JSON) with `<think>`
 //!                                   -> `reasoning_content` and `<tool_call>` -> `tool_calls` support
-//! - `POST /v1/completions`        : Raw text completion endpoint
+//! - `POST /v1/completions`        : Raw text completion endpoint (streaming SSE & JSON)
 
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
@@ -2017,7 +2017,9 @@ fn handle_completions(
     let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
+    let do_stream = req.get_bool("stream").unwrap_or(false);
     let prompt_tokens = tokenizer.encode(prompt);
+    let prompt_len = prompt_tokens.len();
     if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
         let msg = format!(
             r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
@@ -2062,6 +2064,126 @@ fn handle_completions(
             stopped: false,
         })
         .collect();
+    let created = unix_now();
+    // One SSE chunk in the OpenAI `text_completion` stream shape.
+    let cmpl_chunk = |c: usize, text: &str| -> String {
+        format!(
+            "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":{c},\"text\":{},\"finish_reason\":null}}]}}\n\n",
+            json_quote(&req_id),
+            created,
+            json_quote(&req_model),
+            json_quote(text),
+        )
+    };
+
+    if do_stream {
+        let _live = crate::live_stats::begin(prompt_len);
+        if write_sse_headers(stream).is_err() {
+            cancel_all(&choice_cancels);
+            drop(tok_rx);
+            return Ok(());
+        }
+        let mut write_failed = false;
+        let mut active_choices = n_choices;
+        for (c, tok_id) in &tok_rx {
+            if c >= n_choices || accs[c].stopped {
+                continue;
+            }
+            accs[c].consumed_toks += 1;
+            crate::live_stats::token();
+            let piece = accs[c].dec.push(tokenizer, tok_id, true);
+            if piece.is_empty() {
+                continue;
+            }
+            let (ready, hit_stop) = accs[c].matcher.push(&piece);
+            if !ready.is_empty() {
+                let chunk = cmpl_chunk(c, &ready);
+                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                    write_failed = true;
+                    cancel_all(&choice_cancels);
+                    break;
+                }
+            }
+            if hit_stop {
+                accs[c].stopped = true;
+                choice_cancels[c].store(true, Ordering::Release);
+                active_choices = active_choices.saturating_sub(1);
+                if active_choices == 0 {
+                    break;
+                }
+            }
+        }
+        drop(tok_rx);
+
+        let done = match done_rx.recv() {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                if !write_failed {
+                    let err_chunk = format!(
+                        "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\n",
+                        json_quote(&e)
+                    );
+                    let _ = stream.write_all(err_chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+                return Err(e.into());
+            }
+            Err(_) => return Err("engine worker disconnected".into()),
+        };
+
+        if !write_failed {
+            let mut out = String::new();
+            let mut fin_choices_json = String::from("[");
+            let mut total_comp_toks = 0usize;
+            for (c, acc) in accs.iter_mut().enumerate() {
+                let mut tail = String::new();
+                let tail_piece = acc.dec.flush();
+                if !tail_piece.is_empty() && !acc.matcher.matched() {
+                    let (ready, _) = acc.matcher.push(&tail_piece);
+                    tail.push_str(&ready);
+                }
+                tail.push_str(&acc.matcher.finish());
+                if !tail.is_empty() {
+                    out.push_str(&cmpl_chunk(c, &tail));
+                }
+                let eng_fr = done
+                    .choices
+                    .get(c)
+                    .map(|ch| ch.finish_reason)
+                    .unwrap_or("stop");
+                let finish_reason = if acc.matcher.matched() {
+                    "stop"
+                } else {
+                    eng_fr
+                };
+                total_comp_toks += acc.consumed_toks;
+                if c > 0 {
+                    fin_choices_json.push(',');
+                }
+                fin_choices_json.push_str(&format!(
+                    "{{\"index\":{c},\"text\":\"\",\"finish_reason\":{}}}",
+                    json_quote(finish_reason)
+                ));
+            }
+            fin_choices_json.push(']');
+            // Same final-chunk layout as chat: every choice's finish_reason plus usage.
+            out.push_str(&format!(
+                "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                json_quote(&req_id),
+                created,
+                json_quote(&req_model),
+                fin_choices_json,
+                done.prompt_tokens,
+                total_comp_toks,
+                done.prompt_tokens + total_comp_toks
+            ));
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        }
+        log_request_stats(&req_id, true, &done);
+        return Ok(());
+    }
+
     let mut active_choices = n_choices;
     for (c, tok_id) in &tok_rx {
         if c >= n_choices || accs[c].stopped {
@@ -2131,7 +2253,7 @@ fn handle_completions(
     let resp = format!(
         "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
         json_quote(&req_id),
-        unix_now(),
+        created,
         json_quote(&req_model),
         choices_json,
         done.prompt_tokens,

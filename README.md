@@ -197,7 +197,7 @@ Endpoints exposed by `m3tis serve`:
 - `GET /health`
 - `GET /v1/models`
 - `POST /v1/chat/completions` (supports `stream: true` SSE, OpenAI `tools` and streaming `tool_calls`, OpenAI `image_url` data URIs on Qwen3-VL and Inkling-2 models, OpenAI `n=1..=8` with concurrent shared-prefix request coalescing, `<think>` to `reasoning_content` splitting, and `prompt_tokens_details.cached_tokens`)
-- `POST /v1/completions`
+- `POST /v1/completions` (supports `stream: true` SSE; the final chunk carries `finish_reason` and `usage`)
 
 ## `metis`: pick a model and chat with live stats
 
