@@ -22,6 +22,7 @@ Result for GLM-5.3-Flash + v2 mixed 3b/2b pack: ~98.5 GiB total (~17.0 GiB shard
 instead of ~223 GiB when keeping both full safetensors and the pack separately.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -140,11 +141,29 @@ def read_pack(path: Path):
     return n_layers, n_experts, entries
 
 
+# Sampled pack content digest for qwen4_exp bundles: SHA-256 over the first SAMPLE_BYTES of every
+# SAMPLE_STRIDE-th component in pack order (288 x 4 KiB for Flash-Next). The loader recomputes it.
+SAMPLE_STRIDE = 256
+SAMPLE_BYTES = 4096
+
+
+def pack_sample_sha256(pack: Path, entries) -> str:
+    h = hashlib.sha256()
+    comps = [c for comps in entries for c in comps]
+    with open(pack, "rb") as f:
+        for off, nbytes, _ in comps[::SAMPLE_STRIDE]:
+            f.seek(off)
+            h.update(f.read(min(nbytes, SAMPLE_BYTES)))
+    return h.hexdigest()
+
+
 def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
     """Fail unless `pack` holds exactly the dropped routed trellises, with matching lengths and widths.
 
+    Only for qwen4_exp, whose packs are a byte-for-byte regrouping of the checkpoint trellises.
+    GLM packs requantize cold experts to other widths by design, so they cannot pass this check.
     `dropped` maps (layer, expert, projection index) to (k2, nbytes, shard path, absolute offset).
-    Returns the pack's k2 per component in pack order, for the bundle's index metadata.
+    Returns the index metadata that ties the bundle to this pack.
     """
     n_layers, n_experts, entries = read_pack(pack)
     moe_layers = sorted({k[0] for k in dropped})
@@ -184,7 +203,15 @@ def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
             for sf in fds.values():
                 sf.close()
         print("Pack check: every dropped trellis matches the pack byte for byte", flush=True)
-    return widths
+    return {
+        # Checked by the loader in place of the dropped trellises (crates/m3tis-models/src/qwen4_exp/pack_identity.rs).
+        "m3tis_pack_layers": n_layers,
+        "m3tis_pack_experts": n_experts,
+        "m3tis_pack_k2": widths,
+        "m3tis_pack_sample_stride": SAMPLE_STRIDE,
+        "m3tis_pack_sample_bytes": SAMPLE_BYTES,
+        "m3tis_pack_sample_sha256": pack_sample_sha256(pack, entries),
+    }
 
 
 def write_shard(out_path: Path, items: list, src_fds: dict):
@@ -228,7 +255,12 @@ def main():
     ap.add_argument("output_dir", type=Path, help="Destination bundle directory")
     ap.add_argument("--max-shard-gib", type=float, default=4.5, help="Max safetensors shard size in GiB")
     ap.add_argument("--copy-pack", action="store_true", help="Copy the .m3tis pack (and the Flash-Next n-gram table) instead of hardlinking")
-    ap.add_argument("--verify-bytes", action="store_true", help="Also compare every dropped trellis with the pack byte for byte")
+    ap.add_argument(
+        "--no-verify-bytes",
+        dest="verify_bytes",
+        action="store_false",
+        help="qwen4_exp: skip comparing every dropped trellis with the pack byte for byte",
+    )
     args = ap.parse_args()
 
     ckpt = args.checkpoint_dir.resolve()
@@ -275,14 +307,13 @@ def main():
             else:
                 skipped_bytes += nbytes
                 skipped_count += 1
-                m = ROUTED_TRELLIS.match(name)
+                m = ROUTED_TRELLIS.match(name) if qwen4 else None
                 if m and int(m.group(1)) < num_layers:
                     key = (int(m.group(1)), int(m.group(2)), PROJ_INDEX[m.group(3)])
                     dropped[key] = (info["shape"][2] // 8, nbytes, sp, data_off + b)
 
     # The pack replaces the dropped trellises: check it before writing anything.
-    pack_k2 = check_pack(pack, dropped, args.verify_bytes)
-    n_pack_layers = len({k[0] for k in dropped})
+    pack_identity = check_pack(pack, dropped, args.verify_bytes) if qwen4 else {}
 
     kept.sort(key=lambda x: x[0])
     total_kept_bytes = sum(x[5] for x in kept)
@@ -328,10 +359,7 @@ def main():
             "total_size": total_kept_bytes,
             "m3tis_pack_file": pack.name,
             "m3tis_pack_bytes": pack.stat().st_size,
-            # Checked by the loader in place of the dropped trellises (crates/m3tis-models/src/qwen4_exp/pack_identity.rs).
-            "m3tis_pack_layers": n_pack_layers,
-            "m3tis_pack_experts": len(dropped) // 3 // n_pack_layers,
-            "m3tis_pack_k2": pack_k2,
+            **pack_identity,
         },
         "weight_map": weight_map,
     }
