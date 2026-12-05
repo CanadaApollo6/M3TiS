@@ -746,3 +746,34 @@ A WHT-Q4 older tier (table under *Older KV capacity*) frees 26, 134 and 308 slot
 - Lending the unused part of the context to the pool: at 32K context with 6K in use, 722 MiB, about 474 slots (exact, but the pool must return slots as the context grows).
 - 2 bpw cold experts: about 2,000 more slots (see *Capacity estimate for 6K decode*), if KL allows.
 
+
+## Unit 5f: split and pre-gate for short positions
+
+Branch `t3/qwen4-short-split` from `13e376d`. Positions below `DENSE_LIMIT` (2,051) run the dense graph. Before this change, that graph had no hit and miss waves and no pre-gate. Now it is captured with both, as the sparse graph is. Routes and the combine order do not change. `M3TIS_QWEN4_SHORT_SPLIT=0` restores the unsplit dense graph.
+
+Exactness: the short KL dump is byte-identical to `13e376d` (KL 0.000432, top-1 1.000). The agent KL suite is identical to `13e376d` (n=20,480, mean KL 0.177505, top-1 0.8688, NLL 3.45482). Serve completions (short JSON, p0 JSON, streamed chat) are byte-identical to the `c47cae4` build, which has the same engine code as `d067493`. Agent p0 to p4 match tile-major and `aeb2022` bit for bit (`unit4_agent_prefill`).
+
+The agent figures differ from Unit 5d (NLL 3.43713, top-1 0.8699), but `13e376d` without this change gives the same 3.45482 / 0.8688. The drift is older than this branch. NLL still passes the 3.4608 gate. Top-1 is now below INT8 (0.8702).
+
+Serve at the 32K default, 9,928 expert slots, 22,970 MiB free before load. Greedy chat, 128 tokens (256 for 6K). Tok/s, warm. *New* is the mean of five different prompts. *Repeat* is one prompt four more times. *After 6K* is three new prompts after a 6K-token prompt. *CLI* is `qwen4_exp_bench` short, 64 tokens, warm repeats at 32K.
+
+| Mode | New | Repeat | 6K | After 6K | CLI repeat |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `SHORT_SPLIT=0` (old) | 89.1 | 97.3 | 90.8 | 93.0 | 118.1 |
+| Split, `PREGATE=0` | 91.7 | 99.7 | — | — | 117.1 |
+| Split, `n=2` (default) | **94.4** | **100.1** | 91.1 | **97.7** | 106.3 |
+| Split, `n=3` | 93.8 | 98.8 | 89.9 | 96.9 | — |
+| Split, `n=4` | 93.3 | 98.5 | 89.0 | 96.1 | — |
+| `n=2`, staged at the LRU cold end | 91.0 | 97.6 | 88.1 | 94.0 | 106.1 |
+
+Misses and cost per miss on the new prompts. The zero-miss step is 8.27 ms (CLI at 8K, warm, 0 misses):
+
+| Mode | ms per step | Demand misses per step | Staged per step (used) | ms per miss |
+| --- | ---: | ---: | ---: | ---: |
+| Old | 11.23 | 35.2 | 0 | 0.084 |
+| Split, no pre-gate | 10.91 | 35.2 | 0 | 0.075 |
+| Split, `n=2` | 10.60 | 20.7 | 31.8 (14.3) | 0.067 per raw miss |
+
+- **Estimate.** The 95–102 tok/s estimate assumed the sparse graph's 0.043–0.055 ms per miss. Short positions reach 0.067. New prompts land at 94.4, just under the range; repeats (100.1) and after-6K (97.7) are inside it.
+- **Predictability.** At `n=2`, 1,216 short steps have about 34 raw misses per step. About half are in the next-layer hint's top ten, and `n=2` stages 87% of those (14.6 per step). Only 2.2 demand misses per step remain at hint ranks 2 to 9. About 17 per step are outside the hint. `n=3` and `n=4` stage 3 to 6 more experts per step to save about one demand miss, and are slower in every column.
+- **Regression.** When the whole working set fits (the CLI repeat), pre-gate's wrong guesses evict experts that the next step needs: 3 → 9 misses per step at 32K and 0 → 6 at 8K, so 118 → 106 tok/s. The split alone costs nothing there (117.1). Staging wrong guesses at the LRU cold end (`make_cold`) recovered only 8K (110 tok/s), and it cost 3.4 tok/s on new prompts and 3 tok/s at 6K, so it was not kept.

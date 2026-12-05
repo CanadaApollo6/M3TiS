@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const WORDS: usize = 16;
 const ROUTES_READY: usize = 10;
 const SLOTS_READY: usize = 11;
-/// `M3TIS_QWEN4_PREGATE=<n>`: in the sparse graph, each layer also runs the next layer's
+/// `M3TIS_QWEN4_PREGATE=<n>`: in a split graph, each layer also runs the next layer's
 /// router on its own MoE input and publishes the top ten to a hint row (same layout as a
 /// route row). After servicing a layer, the host stages up to `n` hinted experts of the
 /// next layer that are not in VRAM, flushes the map and sets the hint row's SLOTS_READY
@@ -18,11 +18,18 @@ pub(in crate::qwen4_exp) fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
-/// The sparse graph runs each layer's miss wave on a branch beside the hit wave, with its
+/// A split graph runs each layer's miss wave on a branch beside the hit wave, with its
 /// own scratch (`M3TIS_QWEN4_MISS_BRANCH=0`: after the hit wave on the routed stream).
 pub(in crate::qwen4_exp) fn miss_branch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_MISS_BRANCH").map_or(true, |v| v != "0"))
+}
+/// Short positions (below `DENSE_LIMIT`) split each layer's experts into hit and miss
+/// waves and pre-gate the next layer, as the sparse graph does. Routes and the combine
+/// order are unchanged (`M3TIS_QWEN4_SHORT_SPLIT=0`: the unsplit dense graph).
+fn short_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_SHORT_SPLIT").map_or(true, |v| v != "0"))
 }
 /// The GPU stops waiting for a layer's slots after this long and sets the fault word.
 /// Servicing ten misses from NVMe takes milliseconds.
@@ -39,6 +46,8 @@ pub(super) struct CacheGraph {
     hints: PinnedHostBuf,
     _pregate: Vec<DeviceBuf>,
     pregate: bool,
+    /// The dense graph splits and pre-gates too (`short_split`).
+    dense_split: bool,
     staged: Vec<usize>,
     stats: [u64; 4],
     _miss: DeviceBuf,
@@ -119,12 +128,12 @@ impl CacheGraph {
         let routes_ready = d.ctx.event()?;
         let published = d.ctx.event()?;
         let experts_done = d.ctx.event()?;
-        // The sparse graph's miss wave branch: stream, join event, scratch and slot IDs.
+        // The split graphs' miss wave branch: stream, join event, scratch and slot IDs.
         let miss_wave = if miss_branch() {
             Some((d.ctx.stream()?, d.ctx.event()?, Exl3MoeScratch::alloc(&d.ctx, 1, 10, D, 640, 16)?,
                   d.ctx.alloc_device(10 * 4)?))
         } else { None };
-        let mut capture = |pos| record(&d.s, || {
+        let mut capture = |pos, split: bool| record(&d.s, || {
             // The MLP site's post of the previous layer. Its apply (with b.routed) folds
             // into the next layer's first HC site, except before PLE and after the last layer.
             // So does its shared-expert residual add (shared, gate) when one is carried.
@@ -145,9 +154,8 @@ impl CacheGraph {
                 drop(carry.take());
                 let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
-                // In the sparse regime, compute resident routes while the host
-                // fetches the rest. Both waves retain the original combine order.
-                let split = pos >= DENSE_LIMIT;
+                // With `split`, compute resident routes while the host fetches the rest.
+                // Both waves retain the original combine order.
                 let gated = split && pregate_max() > 0;
                 if gated && i + 1 < layers.len() {
                     // Side branch: the next layer's router on this layer's input. It joins
@@ -238,10 +246,11 @@ impl CacheGraph {
             }
             Ok(())
         });
-        let dense = capture(0)?;
-        let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1)?) } else { None };
-        let gated = sparse.is_some() && pregate_max() > 0;
-        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated, staged: Vec::new(), stats: [0; 4],
+        let dense_split = short_split();
+        let dense = capture(0, dense_split)?;
+        let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1, true)?) } else { None };
+        let gated = (sparse.is_some() || dense_split) && pregate_max() > 0;
+        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated, dense_split, staged: Vec::new(), stats: [0; 4],
                   _miss: missing, _miss_wave: miss_wave, service: d.ctx.stream()?, done: d.ctx.event()? })
     }
 
@@ -253,7 +262,7 @@ impl CacheGraph {
         self.hints.as_mut_slice().fill(0);
         let words = self.rows.as_mut_ptr().cast::<u32>();
         let hints = self.hints.as_mut_ptr().cast::<u32>();
-        let gated = self.pregate && pos >= DENSE_LIMIT;
+        let gated = self.pregate && (pos >= DENSE_LIMIT || self.dense_split);
         let mut grants = Grants { words, hints, layers: model.layers.len(), stream: &d.s, armed: true };
         let runtime = &mut model.moe;
         runtime.pool.flush_dev_map_if_dirty(&d.s)?;
