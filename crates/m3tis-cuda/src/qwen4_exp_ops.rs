@@ -12,6 +12,13 @@ pub enum Projection {
     Ple,
 }
 
+/// One-row decode selects use a radix select in one 1,024-thread block, which emits the
+/// same IDs as the block sort (`M3TIS_QWEN4_INDEX_RADIX=0`: the block sort).
+fn one_row_radix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX").map_or(true, |v| v != "0"))
+}
+
 pub struct Qwen4ExpOps {
     _module: CudaModule,
     expand: CudaFunction,
@@ -55,6 +62,7 @@ pub struct Qwen4ExpOps {
     index_scores: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
+    one_row_index: [CudaFunction; 3],
     hc8_quantize: CudaFunction,
     hc8_dequant: CudaFunction,
     hc8_norm_down: CudaFunction,
@@ -120,6 +128,8 @@ impl Qwen4ExpOps {
             index_select: m.function("q4_index_select")?,
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
                             m.function("q4_index_4096")?],
+            one_row_index: [m.function("q4_index1_1024")?, m.function("q4_index1_2048")?,
+                            m.function("q4_index1_4096")?],
             hc8_quantize: m.function("q4_hc8_quantize")?,
             hc8_dequant: m.function("q4_hc8_dequant")?,
             hc8_norm_down: m.function("q4_hc8_norm_down")?,
@@ -317,7 +327,11 @@ impl Qwen4ExpOps {
             (&raw mut stride).cast(),
             (&raw mut control).cast(),
         ];
+        let one = rows == 1 && one_row_radix();
         let (kernel, threads) = match blocks {
+            513..=1024 if one => (&self.one_row_index[0], 512),
+            1025..=2048 if one => (&self.one_row_index[1], 512),
+            2049..=4096 if one => (&self.one_row_index[2], 1024),
             513..=1024 => (&self.compact_index[0], 256),
             1025..=2048 => (&self.compact_index[1], 256),
             2049..=4096 => (&self.compact_index[2], 256),

@@ -5,6 +5,7 @@
 #include "qwen4_rotary.cuh"
 #include "qwen4_routes.cuh"
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 
 namespace {
 __device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
@@ -593,6 +594,112 @@ Q4_INDEX_COMPACT(q4_index_1024, 4)
 Q4_INDEX_COMPACT(q4_index_2048, 8)
 Q4_INDEX_COMPACT(q4_index_4096, 16)
 #undef Q4_INDEX_COMPACT
+
+// One-row decode select: the same IDs as select_compact_index (the 512 highest scores,
+// ties to the lower ID, in ascending ID order), found by a radix select on the score
+// bits instead of a full block sort. Scores are non-negative, so their bits order like
+// the floats. Four 8-bit passes find the 512th key T and how many IDs scoring exactly
+// T to keep; one scan then places every ID above T and the lowest such tied IDs.
+// Launch: 1 block of 1024 threads, Items = capacity / 1024.
+template<int Threads, int Items>
+__device__ void select_radix_one(const float* scores, int* ids, int pos) {
+    constexpr int Keep = 512;
+    using Scan = cub::BlockScan<int, Threads>;
+    __shared__ typename Scan::TempStorage temp;
+    __shared__ unsigned hist[2][256];
+    __shared__ unsigned chosen, above, whole;
+    const int tid = threadIdx.x, visible = (pos + 1) / 4;
+    if (visible <= Keep) {
+        for (int i = tid; i < Keep; i += Threads) ids[i] = i < visible ? i : -1;
+        return;
+    }
+    unsigned keys[Items];
+    #pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int i = tid * Items + j;
+        keys[j] = i < visible ? __float_as_uint(scores[i]) : 0;
+    }
+    const unsigned lane = tid & 31;
+    unsigned prefix = 0, mask = 0;
+    int need = Keep;
+    if (tid < 256) hist[0][tid] = 0;
+    __syncthreads();
+    #pragma unroll 1
+    for (int shift = 24, b = 0; shift >= 0; shift -= 8, b ^= 1) {
+        // The other buffer was last read before the previous pass's final barrier.
+        if (tid < 256) hist[b ^ 1][tid] = 0;
+        #pragma unroll
+        for (int j = 0; j < Items; ++j) {
+            const bool live = tid * Items + j < visible && (keys[j] & mask) == prefix;
+            const unsigned digit = (keys[j] >> shift) & 255u;
+            const unsigned active = __ballot_sync(0xffffffffu, live);
+            if (live) {
+                const unsigned peers = __match_any_sync(active, digit);
+                if (lane == __ffs(peers) - 1) atomicAdd(&hist[b][digit], __popc(peers));
+            }
+        }
+        __syncthreads();
+        if (tid < 32) {
+            // Lane l holds bins 255-8l down to 248-8l; find the bin where the count of
+            // larger digits first reaches `need`.
+            unsigned bins[8], sum = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sum += bins[k] = hist[b][255 - 8 * tid - k];
+            unsigned cum = sum;
+            #pragma unroll
+            for (int delta = 1; delta < 32; delta *= 2) {
+                const unsigned x = __shfl_up_sync(0xffffffffu, cum, delta);
+                if (lane >= delta) cum += x;
+            }
+            unsigned acc = cum - sum;
+            if (acc < unsigned(need) && unsigned(need) <= cum) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (acc + bins[k] >= unsigned(need)) {
+                        chosen = 255 - 8 * tid - k; above = acc; whole = acc + bins[k] == unsigned(need);
+                        break;
+                    }
+                    acc += bins[k];
+                }
+            }
+        }
+        __syncthreads();
+        prefix |= chosen << shift;
+        mask |= 255u << shift;
+        need -= int(above);
+        // Every key left in the chosen bin is kept: the masked prefix already splits them.
+        if (whole) break;
+    }
+    // Keep every key whose masked bits exceed the prefix and the `need` lowest IDs that
+    // match it (all of them when the passes stopped early, else those scoring exactly T).
+    int counts = 0;
+    #pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const bool real = tid * Items + j < visible;
+        const unsigned top = keys[j] & mask;
+        counts += real && top > prefix ? 1 : real && top == prefix ? 1 << 16 : 0;
+    }
+    Scan(temp).ExclusiveSum(counts, counts);
+    int greater = counts & 0xffff, tied = counts >> 16;
+    #pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int i = tid * Items + j;
+        if (i >= visible) break;
+        const unsigned top = keys[j] & mask;
+        if (top > prefix) ids[greater++ + min(tied, need)] = i;
+        else if (top == prefix && tied < need) ids[greater + tied++] = i;
+        else if (top == prefix) ++tied;
+    }
+}
+
+#define Q4_INDEX_ONE(Name, Threads, Items) \
+extern "C" __global__ void __launch_bounds__(Threads) Name(const float* scores, int* ids, int pos, int, const int* position) { \
+    select_radix_one<Threads, Items>(scores, ids, position ? *position : pos); \
+}
+Q4_INDEX_ONE(q4_index1_1024, 512, 2)
+Q4_INDEX_ONE(q4_index1_2048, 512, 4)
+Q4_INDEX_ONE(q4_index1_4096, 1024, 4)
+#undef Q4_INDEX_ONE
 
 extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride, const int* position) {
     if (position) pos = *position;
