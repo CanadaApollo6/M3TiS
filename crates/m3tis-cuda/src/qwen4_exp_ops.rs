@@ -41,6 +41,7 @@ pub struct Qwen4ExpOps {
     norm: CudaFunction,
     linear: CudaFunction,
     linear_k2560: CudaFunction,
+    linear_k2560_rows: CudaFunction,
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
@@ -112,6 +113,7 @@ impl Qwen4ExpOps {
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
             linear_k2560: m.function("q4_linear_k2560")?,
+            linear_k2560_rows: m.function("q4_linear_k2560_rows")?,
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
@@ -238,6 +240,18 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut grant).cast(), (&raw mut missing).cast(), (&raw mut fault).cast(),
             (&raw mut timeout_ns).cast()];
         unsafe { self.wait_rows.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Router logits (2,560 x 512, FP16 weights) of 2 to 8 verify rows, each bit-identical to
+    /// the singleton router; the weights are read once for all rows.
+    pub fn router_rows(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr, mut y: CuDevicePtr,
+                       rows: usize) -> Result<()> {
+        assert!((1..=8).contains(&rows));
+        let mut outputs = 512i32;
+        let mut rows = rows as i32;
+        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(),
+            (&raw mut outputs).cast(), (&raw mut rows).cast()];
+        unsafe { self.linear_k2560_rows.launch((128, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Spin until the mapped `flag` word is nonzero, bounded by `timeout_ns` like `wait_routes`.

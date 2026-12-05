@@ -165,6 +165,31 @@ __global__ void __launch_bounds__(128) q4_linear_k2560(const void* x, const half
         y[o] = linear_output(v, mode);
 }
 
+// q4_linear_k2560 (Plain router) for 2 to 8 verify rows: each warp loads its weight row once and
+// runs every row's fmaf chain and warp_sum from it, so each row matches a singleton launch bit for bit.
+__global__ void __launch_bounds__(128) q4_linear_k2560_rows(const float* x, const half* w, float* y, int outputs,
+                                                            int rows) {
+    constexpr int K = 2560;
+    const int o = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (o >= outputs)
+        return;
+    const half* row = w + size_t(o) * K;
+    half weights[K / 32];
+    #pragma unroll
+    for (int j = 0; j < K / 32; ++j)
+        weights[j] = __ldcs(row + lane + 32 * j);
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + size_t(r) * K;
+        float v = 0;
+        #pragma unroll
+        for (int j = 0; j < K / 32; ++j)
+            v = fmaf(xr[lane + 32 * j], __half2float(weights[j]), v);
+        v = warp_sum(v);
+        if (!lane)
+            y[size_t(r) * outputs + o] = v;
+    }
+}
+
 __global__ void q4_linear_tile2(const float* x, const half* w, float* y, int k, int n, int mode) {
     q4_linear_tile<2>(x, w, y, k, n, mode);
 }

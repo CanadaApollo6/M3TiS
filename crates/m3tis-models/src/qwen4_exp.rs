@@ -120,6 +120,13 @@ fn router_tc() -> bool {
     *ON.get_or_init(|| hc_int8() && std::env::var("M3TIS_QWEN4_ROUTER_TC").as_deref() != Ok("0"))
 }
 
+/// Verify rows (`Device::exact_rows`) route through `Qwen4ExpOps::router_rows`, one weight read
+/// for all rows; `M3TIS_QWEN4_VERIFY_ROUTER=0` keeps the per-row q4_linear launch. Exact either way.
+fn verify_router() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_ROUTER").as_deref() != Ok("0"))
+}
+
 /// Multi-row GDN runs `Qwen4ExpOps::gdn_prefill`, which matches `gdn_step` bit for bit;
 /// `M3TIS_QWEN4_GDN_PREFILL=0` keeps `gdn_step`. Single rows (decode) always use `gdn_step`.
 fn gdn_prefill() -> bool {
@@ -1285,6 +1292,11 @@ impl Device {
         let logits = if r >= 128 && router_tc() {
             let out = self.temp(r * 512 * 4)?;
             self.op.router_tc(&self.s, x.ptr(), m.router.ptr(), out.ptr(), r)?;
+            out
+        } else if r > 1 && r <= EXACT_ROWS && self.exact_rows.get() && verify_router() {
+            // Verify rows: one router weight read for all rows, each row as the one-row router.
+            let out = self.temp(r * 512 * 4)?;
+            self.op.router_rows(&self.s, x.ptr(), m.router.ptr(), out.ptr(), r)?;
             out
         } else {
             self.project(x, &m.router, D, 512, r, Projection::Plain)?
