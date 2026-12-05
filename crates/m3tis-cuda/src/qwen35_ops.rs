@@ -25,6 +25,8 @@ pub struct Qwen35Ops {
     sparse_weighted_one: CudaFunction,
     sparse_gather_values: CudaFunction,
     sparse_weighted_gathered: CudaFunction,
+    q4_flash_split: CudaFunction,
+    q4_flash_combine: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -77,6 +79,8 @@ impl Qwen35Ops {
             sparse_weighted_one: module.function("m3tis_qwen4_sparse_weighted_one")?,
             sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
             sparse_weighted_gathered: module.function("m3tis_qwen4_sparse_weighted_gathered")?,
+            q4_flash_split: module.function("m3tis_qwen4_flash_split")?,
+            q4_flash_combine: module.function("m3tis_qwen4_flash_combine")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -777,6 +781,42 @@ impl Qwen35Ops {
             } else {
                 self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)
             }
+        }
+    }
+
+    /// Bytes of `q4_flash_decode` scratch for `rows` rows: per (row, head, split) the
+    /// chunk's unnormalized P V (256 floats) and its maximum and sum.
+    pub fn q4_flash_scratch_bytes(rows: usize) -> usize {
+        rows * 24 * Self::Q4_FLASH_SPLITS * (256 + 2) * 4
+    }
+    const Q4_FLASH_SPLITS: usize = 65;
+
+    /// Split-position (flash) decode attention for one to eight rows over the dense prefix
+    /// (`blocks` 0, every length <= 2051) or the selected sparse blocks. The grid covers the
+    /// largest visible count, so a graph captured with a device `control` position serves
+    /// every position. Not bitwise equal to the serial online-softmax paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr, mut k: CuDevicePtr,
+        mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr, scratch: CuDevicePtr,
+        rows: usize, pos: usize, cap: usize, mut control: CuDevicePtr,
+    ) -> Result<()> {
+        assert!((1..=8).contains(&rows));
+        let (mut p, mut c) = (pos as i32, cap as i32);
+        let mut partial = scratch;
+        let mut stats = scratch + (rows * 24 * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
+        let mut split = [
+            (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut blocks).cast(),
+            (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut c).cast(),
+            (&raw mut control).cast(),
+        ];
+        let mut combine = [
+            (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut p).cast(), (&raw mut control).cast(),
+        ];
+        unsafe {
+            self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (384, 1, 1), 0, stream, &mut split)?;
+            self.q4_flash_combine.launch((24, rows as u32, 1), (128, 1, 1), 0, stream, &mut combine)
         }
     }
 

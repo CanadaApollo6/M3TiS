@@ -33,6 +33,10 @@ impl Scratch {
                 idle.bytes += bytes;
             }
         }
+        // Single-row flash attention partials, dense and sparse regimes alike.
+        let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes(1);
+        idle.buffers.push_back(ctx.alloc_device(flash)?);
+        idle.bytes += flash;
         if max_ctx > super::DENSE_LIMIT {
             for bytes in [super::SELECTED_VALUE_BYTES, 24 * 2052 * 12, (max_ctx / 4).next_power_of_two() * 4] {
                 idle.buffers.push_back(ctx.alloc_device(bytes)?);

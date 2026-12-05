@@ -42,6 +42,13 @@ const CHUNK: usize = 64;
 const MIXER_ROWS: usize = 256;
 pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
+
+/// Split-position decode attention for one to eight rows (both the decode graph and DFlash
+/// verify, so their greedy paths agree). `M3TIS_QWEN4_FLASH=0` restores the serial paths.
+fn flash_decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FLASH").map_or(true, |v| v != "0"))
+}
 pub const MAX_CONTEXT: usize = 32 * 1024;
 const VOCAB: usize = 248320;
 // The packed weights occupy 36.33 GiB; the remaining space covers the pinned read-ahead ring.
@@ -946,7 +953,11 @@ impl Device {
                     self.decode_position,
                 )?;
                 let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
-                if let Some(blocks) = selection {
+                if r <= 8 && flash_decode() {
+                    let scratch = self.temp(Qwen35Ops::q4_flash_scratch_bytes(r))?;
+                    self.q.q4_flash_decode(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(), out.ptr(),
+                        selection.unwrap_or(0), scratch.ptr(), r, pos, kv.hot_cap, self.decode_position)?;
+                } else if let Some(blocks) = selection {
                     if r <= 8 {
                         let scores = self.temp(r * 24 * 2052 * 12)?;
                         let values = (r == 1).then(|| self.temp(SELECTED_VALUE_BYTES)).transpose()?;
