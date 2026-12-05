@@ -1202,9 +1202,6 @@ impl Qwen4ExpModel {
         let next = all_picks.len() >= 2048 * 10 * 4 && layer + 1 < self.layers.len();
         if lease_layer {
             d.demand(&mut self.moe, layer, &ids)?;
-            if next {
-                self.moe.pool.stage_next_prefill_layer(layer, layer + 1, &mut self.moe.scales)?;
-            }
         }
         // Leave the final partial 64-row tile on its original split-K path.
         let mut first = 0;
@@ -1239,6 +1236,12 @@ impl Qwen4ExpModel {
             d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, D)?;
             d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
+        }
+        // Stage the next layer only after this layer's MoE kernels are queued. Issuing its
+        // ~320 expert copies takes the host 1-2 ms, which would otherwise idle the GPU. The
+        // copies still wait for the previous layer's `mark_compute_done`, as before.
+        if lease_layer && next {
+            self.moe.pool.stage_next_prefill_layer(layer, layer + 1, &mut self.moe.scales)?;
         }
         if next && let Some(plan) = plan {
             // Current-layer kernels are already queued before the first wait for next-layer disk I/O.
