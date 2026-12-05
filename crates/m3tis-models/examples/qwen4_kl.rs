@@ -11,6 +11,7 @@
 //! a quality measure that does not depend on matching the reference position by position.
 //!
 //! Environment: `QWEN4_KL_VRAM_GIB` / `QWEN4_KL_RAM_GIB` (default 14.1 / 22);
+//! `QWEN4_KL_MAX_CTX` (default 8192) sizes the context, which selects the captured kernels;
 //! `QWEN4_KL_TRACE=DIR` writes `DIR/<case>.tsv` with one `position path kl top1` line each.
 use m3tis_cuda::CudaContext;
 use m3tis_models::engine::{GenerateRequest, InferenceEngine, LoadOptions};
@@ -177,7 +178,7 @@ fn main() -> Result<()> {
     let opts = LoadOptions {
         vram_gib: Some(env("QWEN4_KL_VRAM_GIB", 14.1)),
         ram_gib: env("QWEN4_KL_RAM_GIB", 22.),
-        max_ctx: 8192,
+        max_ctx: env("QWEN4_KL_MAX_CTX", 8192.) as usize,
         max_chunk_rows: 256,
         prefill_batch: m3tis_models::qwen4_exp::PREFILL_BATCH,
         prewarm_vram: true,
