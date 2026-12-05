@@ -24,6 +24,7 @@ use compact_moe::{CompactMoe, EXPERT_ROWS};
 mod decode_graph;
 use decode_graph::DecodeGraphs;
 mod ngram;
+mod pack_identity;
 mod scratch;
 use scratch::{Scratch, Temporary};
 use ngram::NgramStore;
@@ -712,6 +713,7 @@ impl Qwen4ExpModel {
         if pool.catalog.layers != 48 || pool.catalog.experts_per_layer != 512 {
             return Err("expected a 48 x 512 Qwen4 pack".into());
         }
+        let mut slim = false;
         for e in &pool.catalog.entries {
             for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
                 let c = e.components[j];
@@ -730,7 +732,9 @@ impl Qwen4ExpModel {
                 let (k, n) = if j == 2 { (640, D) } else { (D, 640) };
                 let shape = [k / 16, n / 16, c.k2 as usize * 8];
                 // Slim bundles drop the routed trellises that the pack holds; full checkpoints keep them.
-                let trellis_ok = st.tensors.get(&format!("{key}.trellis")).is_none_or(|t| {
+                let trellis = st.tensors.get(&format!("{key}.trellis"));
+                slim |= trellis.is_none();
+                let trellis_ok = trellis.is_none_or(|t| {
                     t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
                 });
                 if !trellis_ok
@@ -740,6 +744,10 @@ impl Qwen4ExpModel {
                     return Err(format!("expert pack geometry disagrees with {key}").into());
                 }
             }
+        }
+        // Without the trellises, only the bundle's recorded widths tie the pack to the shards' scales.
+        if slim {
+            pack_identity::check_dir(dir, &pool.catalog)?;
         }
         let mut scales = Exl3ScaleBank::alloc(ctx, depth * 512, pool.vram_slots(), D, 640)?;
         for i in 0..depth {
