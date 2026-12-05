@@ -1008,17 +1008,11 @@ impl Device {
         Ok((mixed, next.unwrap()))
     }
 
-    fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize) -> Result<()> {
+    /// `miss` = (layer map, mask): also store which picks the map has no slot for (r == 1).
+    fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize,
+             miss: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
         let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
-        self.q.softmax_topk(
-            &self.s,
-            logits.ptr(),
-            picks.ptr(),
-            weights.ptr(),
-            r,
-            512,
-            10,
-        )?;
+        self.q.softmax_topk_missing(&self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, 512, 10, miss)?;
         Ok(())
     }
 
@@ -1090,7 +1084,7 @@ impl Device {
         -> Result<(Temporary, Vec<i32>)> {
         let picks = self.temp(r * 10 * 4)?;
         let weights = self.temp(r * 10 * 4)?;
-        self.route(x, m, &picks, &weights, r)?;
+        self.route(x, m, &picks, &weights, r, None)?;
         let ids = self.read::<i32>(&picks)?;
         let unique = self.demand(runtime, i, &ids)?;
         let routed = self.routed(x, runtime, i, &picks, &weights, r, unique)?;
@@ -1189,7 +1183,7 @@ impl Qwen4ExpModel {
             let (mixed, post) = d.mlp_input(x, l, &mut st.mixers[layer], st.position + tile.start, rows)?;
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
-            d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows)?;
+            d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows, None)?;
             d.s.dtod_async(all_picks.at(tile.start * 10 * 4), tile.picks.ptr(), tile.picks.len())?;
         }
         let d = &self.dev;

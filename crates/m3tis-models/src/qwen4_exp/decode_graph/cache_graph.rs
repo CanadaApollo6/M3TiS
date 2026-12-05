@@ -55,7 +55,9 @@ impl CacheGraph {
         let fault = mapped + (layers.len() * WORDS * 4) as u64;
         let missing = d.ctx.alloc_device(4)?;
         let routed = d.ctx.stream()?;
+        let publisher = d.ctx.stream()?;
         let routes_ready = d.ctx.event()?;
+        let published = d.ctx.event()?;
         let experts_done = d.ctx.event()?;
         let mut capture = |pos| record(&d.s, || {
             // The MLP site's post of the previous layer. Its apply (with b.routed) folds
@@ -73,17 +75,28 @@ impl CacheGraph {
                 let pending = carry.as_ref().map(|post| (post.ptr(), b.routed.ptr()));
                 let (mixed, post) = d.mlp_input_after(&b.x, l, &mut state.mixers[i], pos, 1, pending)?;
                 drop(carry.take());
-                d.route(&mixed, &l.moe, &b.picks, &b.weights, 1)?;
                 let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
                 // In the sparse regime, compute resident routes while the host
                 // fetches the rest. Both waves retain the original combine order.
                 let split = pos >= DENSE_LIMIT;
                 let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
-                d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), split.then_some(groups))?;
+                if split {
+                    d.route(&mixed, &l.moe, &b.picks, &b.weights, 1, None)?;
+                    d.op.publish_routes(&d.s, b.picks.ptr(), map, row, missing.ptr(), Some(groups))?;
+                    routes_ready.record(&d.s)?;
+                } else {
+                    // The router stores the miss mask that wait_routes reads. The host row,
+                    // which only the host waits on, goes out on a side branch. It reads the
+                    // map before its release, so before the host can change this layer's slots.
+                    d.route(&mixed, &l.moe, &b.picks, &b.weights, 1, Some((map, missing.ptr())))?;
+                    routes_ready.record(&d.s)?;
+                    publisher.wait(&routes_ready)?;
+                    d.op.publish_routes(&publisher, b.picks.ptr(), map, row, 0, None)?;
+                    published.record(&publisher)?;
+                }
                 // The routed branch owns ES and the output slots. The shared
                 // expert uses dense scratch. Both read the same live mixed input.
-                routes_ready.record(&d.s)?;
                 routed.wait(&routes_ready)?;
                 if split {
                     d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
@@ -98,6 +111,10 @@ impl CacheGraph {
                 experts_done.record(&routed)?;
                 let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
                 d.s.wait(&experts_done)?;
+                if !split {
+                    // The next layer's router rewrites the picks this publish reads.
+                    d.s.wait(&published)?;
+                }
                 d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
                 carry = Some(post);
             }

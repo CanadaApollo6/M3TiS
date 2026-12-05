@@ -1127,27 +1127,48 @@ impl Qwen35Ops {
     pub fn softmax_topk(
         &self,
         stream: &Stream,
+        logits: CuDevicePtr,
+        out_picks: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        self.softmax_topk_missing(stream, logits, out_picks, out_wts, rows, experts, top_k, None)
+    }
+
+    /// [`Self::softmax_topk`] that also stores the bit mask of picks with no slot in `map`
+    /// (`[experts]`, negative = not resident) to `missing` (one u32). Single row only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_topk_missing(
+        &self,
+        stream: &Stream,
         mut logits: CuDevicePtr,
         mut out_picks: CuDevicePtr,
         mut out_wts: CuDevicePtr,
         rows: usize,
         experts: usize,
         top_k: usize,
+        miss: Option<(CuDevicePtr, CuDevicePtr)>,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         assert!(experts <= 1024 && top_k <= 32);
+        assert!(miss.is_none() || rows == 1);
+        let (mut map, mut missing) = miss.unwrap_or((0, 0));
         let mut r_i = rows as i32;
         let mut e_i = experts as i32;
         let mut k_i = top_k as i32;
-        let mut args: [*mut c_void; 6] = [
+        let mut args: [*mut c_void; 8] = [
             &mut logits as *mut _ as *mut c_void,
             &mut out_picks as *mut _ as *mut c_void,
             &mut out_wts as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut e_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
+            &mut map as *mut _ as *mut c_void,
+            &mut missing as *mut _ as *mut c_void,
         ];
         unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }

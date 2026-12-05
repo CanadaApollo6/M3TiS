@@ -99,6 +99,16 @@ __device__ __forceinline__ void select_top10(const float* probs, int* picks, flo
     }
 }
 
+// Warp 0, after thread 0 stored the picks: same miss mask as q4_publish_routes.
+__device__ __forceinline__ void record_misses(const int* picks, int top_k, int E, const int* map, unsigned* missing) {
+    __syncwarp();
+    const int lane = threadIdx.x & 31;
+    const unsigned e = lane < top_k ? unsigned(picks[lane]) : 0;
+    const int slot = lane < top_k && e < unsigned(E) ? map[e] : -1;
+    const unsigned miss = __ballot_sync(0xffffffffu, lane < top_k && slot < 0);
+    if (lane == 0) *missing = miss;
+}
+
 } // namespace m3tis_q35
 
 extern "C" {
@@ -1406,7 +1416,9 @@ __global__ void m3tis_qwen35_softmax_topk(
     float* __restrict__ out_wts,      // [rows, top_k]
     int32_t rows,
     int32_t E,
-    int32_t top_k
+    int32_t top_k,
+    const int32_t* __restrict__ miss_map, // optional [E] -> slot (< 0: not resident), rows == 1 only
+    uint32_t* __restrict__ missing        // bit k set when pick k has no slot
 ) {
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -1460,6 +1472,7 @@ __global__ void m3tis_qwen35_softmax_topk(
         // handling of nonfinite probabilities as well as its original tie order.
         if (__syncthreads_and(isfinite(probs[tid]) && isfinite(probs[tid + 256]))) {
             m3tis_q35::select_top10(probs, out_picks + r * 10, out_wts + r * 10);
+            if (miss_map && warp == 0) m3tis_q35::record_misses(out_picks + r * 10, top_k, E, miss_map, missing);
             return;
         }
     } else {
@@ -1518,6 +1531,7 @@ __global__ void m3tis_qwen35_softmax_topk(
             out_wts[(size_t)r * top_k + k] = chosen_val[k] * inv_w;
         }
     }
+    if (miss_map && warp == 0) m3tis_q35::record_misses(out_picks + (size_t)r * top_k, top_k, E, miss_map, missing);
 }
 
 // 7a2. Fused 1-CTA Softmax Top-K + VRAM Remap + O(P) EXL3 Grouper (+ optional stacked shared-gate split).

@@ -673,7 +673,7 @@ extern "C" __global__ void q4_publish_routes(const int* picks, const int* map, u
         reinterpret_cast<uint4*>(row)[0] = reinterpret_cast<const uint4*>(picks)[0];
         reinterpret_cast<uint4*>(row)[1] = reinterpret_cast<const uint4*>(picks)[1];
         reinterpret_cast<uint2*>(row)[4] = reinterpret_cast<const uint2*>(picks)[4];
-        *missing = misses;
+        if (missing) *missing = misses;
         const unsigned status = misses ? 2 : 1;
         asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + 10), "r"(status) : "memory");
     }
