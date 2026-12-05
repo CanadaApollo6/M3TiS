@@ -1132,53 +1132,67 @@ extern "C" __global__ void __launch_bounds__(128) q4_hc_down_tc(
 
 // q4_hc_down_tc with FP16 inputs (q4_hc_norm_inject_h) and one MMA per step instead of the hi/lo
 // pair: half the tensor work and half the input bytes, at FP16 input rounding (11 significant bits).
-extern "C" __global__ void __launch_bounds__(128) q4_hc_down_tc_h(
+// A block covers 128 rows x 64 outputs with eight warps of 32 x 32 and a three-stage cp.async ring;
+// each fragment still accumulates its K slice in ascending 16-input steps. `part` holds `padded`
+// rows, a multiple of 128; rows past `rows` come out zero.
+namespace {
+__device__ __forceinline__ void hc_cp16(void* dst, const void* src, int bytes = 16) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                 "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src), "r"(bytes) : "memory");
+}
+constexpr int HCH_BM = 128, HCH_STAGES = 3;
+}
+
+extern "C" __global__ void __launch_bounds__(256) q4_hc_down_tc_h(
         const half* __restrict__ nf, const half* __restrict__ down, float* __restrict__ part,
         int rows, int padded, int kslice) {
     constexpr int width = 10240;
-    __shared__ __align__(32) half as[HCD_BM][HCD_LD], bs[HCD_BN][HCD_LD];
+    __shared__ __align__(128) half as[HCH_STAGES][HCH_BM][HCD_LD], bs[HCH_STAGES][HCD_BN][HCD_LD];
     const int tid = threadIdx.x, warp = tid / 32;
-    const int col0 = blockIdx.x * HCD_BN, row0 = blockIdx.y * HCD_BM, k0 = blockIdx.z * kslice;
+    const int col0 = blockIdx.x * HCD_BN, row0 = blockIdx.y * HCH_BM, k0 = blockIdx.z * kslice;
     const int wm = warp / 2, wn = warp % 2;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
-    uint4 ra[2], rb[2];
-    auto gload = [&](int k) {
+    const int steps = kslice / HCD_BK;
+    auto issue = [&](int step) {
+        if (step < steps) {
+            const int k = k0 + step * HCD_BK, s = step % HCH_STAGES;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int idx = tid + i * 128, r = idx / 4, c = (idx % 4) * 8;
-            const int gr = min(row0 + r, rows - 1);
-            ra[i] = *reinterpret_cast<const uint4*>(nf + (size_t)gr * width + k + c);
-            rb[i] = *reinterpret_cast<const uint4*>(down + (size_t)(col0 + r) * width + k + c);
+            for (int i = 0; i < 2; ++i) {
+                // Rows past `rows` load zeros: clamping them to the last row sends many requests
+                // to one address, which serializes in L2.
+                const int idx = tid + i * 256, r = idx / 4, c = (idx % 4) * 8;
+                hc_cp16(&as[s][r][c], nf + (size_t)min(row0 + r, rows - 1) * width + k + c, row0 + r < rows ? 16 : 0);
+            }
+            const int r = tid / 4, c = (tid % 4) * 8;
+            hc_cp16(&bs[s][r][c], down + (size_t)(col0 + r) * width + k + c);
         }
+        asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    gload(k0);
-    for (int k = k0; k < k0 + kslice; k += HCD_BK) {
-        __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int idx = tid + i * 128, r = idx / 4, c = (idx % 4) * 8;
-            *reinterpret_cast<uint4*>(&as[r][c]) = ra[i];
-            *reinterpret_cast<uint4*>(&bs[r][c]) = rb[i];
-        }
+    for (int stage = 0; stage < HCH_STAGES - 1; ++stage) issue(stage);
+    for (int step = 0; step < steps; ++step) {
+        asm volatile("cp.async.wait_group %0;" :: "n"(HCH_STAGES - 2) : "memory");
         __syncthreads();
-        if (k + HCD_BK < k0 + kslice) gload(k + HCD_BK);
+        const int s = step % HCH_STAGES;
 #pragma unroll
         for (int kk = 0; kk < HCD_BK; kk += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[2];
 #pragma unroll
-            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &as[wm * 32 + i * 16][kk], HCD_LD);
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &as[s][wm * 32 + i * 16][kk], HCD_LD);
 #pragma unroll
-            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &bs[wn * 32 + j * 16][kk], HCD_LD);
+            for (int j = 0; j < 2; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &bs[s][wn * 32 + j * 16][kk], HCD_LD);
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+                for (int i = 0; i < 2; ++i) wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
+            }
         }
+        // The stage refilled here was last read in the previous step, before this step's barrier.
+        issue(step + HCH_STAGES - 1);
     }
     float* out = part + (size_t)blockIdx.z * padded * 320;
 #pragma unroll
@@ -1267,62 +1281,112 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_up_tc(
 }
 
 // q4_hc_up_tc for q4_hc_norm_inject_h's FP16 `norm`: `low` enters the MMA rounded to FP16 (one
-// MMA per step instead of the hi/lo pair) and the head mix reads the FP16 streams.
+// MMA per step instead of the hi/lo pair) and the head mix reads the FP16 streams. A block covers
+// 64 rows x 64 features x 4 heads; warp (wm, h) owns 32 rows of head h. `up` streams through a
+// two-stage cp.async ring and `low` through registers one step ahead; each fragment accumulates
+// K in ascending 16-input steps. The head mix runs in two passes of 32 rows through `logit`,
+// which reuses the staging memory.
+namespace {
+constexpr int HCU2_BM = 64;
+struct HcUpStageH {
+    half a[HCU2_BM][HCU_LD];
+    half b[2][4 * HCU_BF][HCU_LD];
+};
+union HcUpSmemH {
+    HcUpStageH st;
+    float logit[32][4 * HCU_BF + 4];
+};
+}
+
 extern "C" __global__ void __launch_bounds__(256) q4_hc_up_tc_h(
         const float* __restrict__ low, const half* __restrict__ up, const half* __restrict__ norm,
         float* __restrict__ mixed, int dim, int rows) {
-    __shared__ __align__(32) HcUpSmem sm;
+    __shared__ __align__(128) HcUpSmemH sm;
     const int tid = threadIdx.x, warp = tid / 32;
-    const int d0 = blockIdx.x * HCU_BF, row0 = blockIdx.y * HCU_BM;
+    const int d0 = blockIdx.x * HCU_BF, row0 = blockIdx.y * HCU2_BM;
     const int wm = warp / 4, h = warp % 4;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) wmma::fill_fragment(acc[j], 0.f);
-    for (int k = 0; k < 320; k += HCU_BK) {
-        __syncthreads();
-        {
-            const int r = tid / 8, c = (tid % 8) * 4;
-            const int gr = min(row0 + r, rows - 1);
-            const float4 v = *reinterpret_cast<const float4*>(low + (size_t)gr * 320 + k + c);
-            sm.st.ahi[r][c] = __float2half_rn(v.x);
-            sm.st.ahi[r][c + 1] = __float2half_rn(v.y);
-            sm.st.ahi[r][c + 2] = __float2half_rn(v.z);
-            sm.st.ahi[r][c + 3] = __float2half_rn(v.w);
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    float4 va[2];
+    auto load_a = [&](int k) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256, r = idx / 8, c = (idx % 8) * 4;
+            va[i] = *reinterpret_cast<const float4*>(low + (size_t)min(row0 + r, rows - 1) * 320 + k + c);
         }
+    };
+    auto store_a = [&]() {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256, r = idx / 8, c = (idx % 8) * 4;
+            sm.st.a[r][c] = __float2half_rn(va[i].x);
+            sm.st.a[r][c + 1] = __float2half_rn(va[i].y);
+            sm.st.a[r][c + 2] = __float2half_rn(va[i].z);
+            sm.st.a[r][c + 3] = __float2half_rn(va[i].w);
+        }
+    };
+    auto load_b = [&](int k, int s) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int idx = tid + i * 256, n = idx / 4, c = (idx % 4) * 8;
             const int head = n / HCU_BF, f = n % HCU_BF;
-            *reinterpret_cast<uint4*>(&sm.st.b[n][c]) =
-                *reinterpret_cast<const uint4*>(up + (size_t)(head * dim + d0 + f) * 320 + k + c);
+            hc_cp16(&sm.st.b[s][n][c], up + (size_t)(head * dim + d0 + f) * 320 + k + c);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    load_b(0, 0);
+    load_a(0);
+    store_a();
+    constexpr int steps = 320 / HCU_BK;
+    for (int step = 0; step < steps; ++step) {
+        const int s = step & 1;
+        if (step + 1 < steps) {
+            load_b((step + 1) * HCU_BK, s ^ 1);
+            load_a((step + 1) * HCU_BK);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < HCU_BK; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-            wmma::load_matrix_sync(fa, &sm.st.ahi[wm * 16][kk], HCU_LD);
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &sm.st.a[wm * 32 + i * 16][kk], HCU_LD);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
-                wmma::load_matrix_sync(fb, &sm.st.b[h * HCU_BF + j * 16][kk], HCU_LD);
-                wmma::mma_sync(acc[j], fa, fb, acc[j]);
+                wmma::load_matrix_sync(fb, &sm.st.b[s][h * HCU_BF + j * 16][kk], HCU_LD);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
             }
         }
+        __syncthreads();
+        if (step + 1 < steps) store_a();
     }
-    __syncthreads();
+    for (int pass = 0; pass < 2; ++pass) {
+        if (wm == pass) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        wmma::store_matrix_sync(&sm.logit[wm * 16][h * HCU_BF + j * 16], acc[j], 4 * HCU_BF + 4,
-                                wmma::mem_row_major);
-    __syncthreads();
-    for (int i = tid; i < HCU_BM * HCU_BF; i += 256) {
-        const int r = i / HCU_BF, f = i % HCU_BF, row = row0 + r, d = d0 + f;
-        if (row >= rows) continue;
-        float value = 0;
+            for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int hh = 0; hh < 4; ++hh)
-            value += __half2float(norm[((size_t)row * 4 + hh) * dim + d]) * sigmoid(sm.logit[r][hh * HCU_BF + f]);
-        mixed[(size_t)row * dim + d] = __half2float(__float2half_rn(value * .25f));
+                for (int j = 0; j < 4; ++j)
+                    wmma::store_matrix_sync(&sm.logit[i * 16][h * HCU_BF + j * 16], acc[i][j], 4 * HCU_BF + 4,
+                                            wmma::mem_row_major);
+        }
+        __syncthreads();
+        for (int i = tid; i < 32 * HCU_BF; i += 256) {
+            const int r = i / HCU_BF, f = i % HCU_BF, row = row0 + pass * 32 + r, d = d0 + f;
+            if (row >= rows) continue;
+            float value = 0;
+#pragma unroll
+            for (int hh = 0; hh < 4; ++hh)
+                value += __half2float(norm[((size_t)row * 4 + hh) * dim + d]) * sigmoid(sm.logit[r][hh * HCU_BF + f]);
+            mixed[(size_t)row * dim + d] = __half2float(__float2half_rn(value * .25f));
+        }
+        __syncthreads();
     }
 }
 

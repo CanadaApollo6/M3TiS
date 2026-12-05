@@ -527,7 +527,7 @@ impl Qwen4ExpOps {
     /// K slices of the tensor-core down projection; `hc_down_tc_scratch` sizes its partial sums.
     pub const HC_TC_SPLITS: usize = 8;
     pub fn hc_down_tc_scratch(rows: usize) -> usize {
-        Self::HC_TC_SPLITS * rows.next_multiple_of(64) * 320 * 4
+        Self::HC_TC_SPLITS * rows.next_multiple_of(128) * 320 * 4
     }
 
     /// Tensor-core prefill down projection with row-major FP16 `down` [320, 10,240]. FP32 inputs
@@ -541,14 +541,16 @@ impl Qwen4ExpOps {
         mut part: CuDevicePtr, mut low: CuDevicePtr, mut post: CuDevicePtr, rows: usize, half: bool,
     ) -> Result<()> {
         assert!(!half || inject == 0, "the inject dots need FP32 inputs");
-        let padded = rows.next_multiple_of(64);
+        // Row tiles: 64 for the hi/lo kernel, 128 for the FP16 one.
+        let tile = if half { 128 } else { 64 };
+        let padded = rows.next_multiple_of(tile);
         let splits = Self::HC_TC_SPLITS;
         let (mut count, mut pad, mut kslice, mut nsplit) = (rows as i32, padded as i32, (10240 / splits) as i32, splits as i32);
         let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut part).cast(),
             (&raw mut count).cast(), (&raw mut pad).cast(), (&raw mut kslice).cast()];
         unsafe {
-            self.hc_down_tc[usize::from(half)].launch((5, (padded / 64) as u32, splits as u32), (128, 1, 1), 0, stream,
-                                                      &mut args)?;
+            self.hc_down_tc[usize::from(half)].launch((5, (padded / tile) as u32, splits as u32),
+                                                      (if half { 256 } else { 128 }, 1, 1), 0, stream, &mut args)?;
         }
         let mut args = [(&raw mut part).cast(), (&raw mut low).cast(), (&raw mut count).cast(),
             (&raw mut pad).cast(), (&raw mut nsplit).cast()];
@@ -569,8 +571,9 @@ impl Qwen4ExpOps {
         let (mut size, mut count) = (dim as i32, rows as i32);
         let mut args = [(&raw mut low).cast(), (&raw mut up).cast(), (&raw mut norm).cast(),
                         (&raw mut mixed).cast(), (&raw mut size).cast(), (&raw mut count).cast()];
+        let tile = if half { 64 } else { 32 };
         unsafe {
-            self.hc_up_tc[usize::from(half)].launch(((dim / 64) as u32, rows.div_ceil(32) as u32, 1), (256, 1, 1), 0,
+            self.hc_up_tc[usize::from(half)].launch(((dim / 64) as u32, rows.div_ceil(tile) as u32, 1), (256, 1, 1), 0,
                                                     stream, &mut args)
         }
     }
