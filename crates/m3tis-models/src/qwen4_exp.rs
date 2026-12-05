@@ -5,7 +5,7 @@ use crate::glm53::{GenerateResult, LoadSummary};
 use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, upload_f32_tensor};
 use crate::weight_cache::PinnedUploader;
 use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
-use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType};
+use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType, MoePart};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};

@@ -18,6 +18,12 @@ fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
+/// The sparse graph runs each layer's miss wave on a branch beside the hit wave, with its
+/// own scratch (`M3TIS_QWEN4_MISS_BRANCH=0`: after the hit wave on the routed stream).
+fn miss_branch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_MISS_BRANCH").map_or(true, |v| v != "0"))
+}
 /// The GPU stops waiting for a layer's slots after this long and sets the fault word.
 /// Servicing ten misses from NVMe takes milliseconds.
 const GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
@@ -36,6 +42,8 @@ pub(super) struct CacheGraph {
     staged: Vec<usize>,
     stats: [u64; 4],
     _miss: DeviceBuf,
+    /// The miss wave branch the sparse graph launches into (kept alive with it).
+    _miss_wave: Option<(Stream, Event, Exl3MoeScratch, DeviceBuf)>,
     service: Stream,
     done: Event,
 }
@@ -105,6 +113,11 @@ impl CacheGraph {
         let routes_ready = d.ctx.event()?;
         let published = d.ctx.event()?;
         let experts_done = d.ctx.event()?;
+        // The sparse graph's miss wave branch: stream, join event, scratch and slot IDs.
+        let miss_wave = if miss_branch() {
+            Some((d.ctx.stream()?, d.ctx.event()?, Exl3MoeScratch::alloc(&d.ctx, 1, 10, D, 640, 16)?,
+                  d.ctx.alloc_device(10 * 4)?))
+        } else { None };
         let mut capture = |pos| record(&d.s, || {
             // The MLP site's post of the previous layer. Its apply (with b.routed) folds
             // into the next layer's first HC site, except before PLE and after the last layer.
@@ -165,16 +178,34 @@ impl CacheGraph {
                 // The routed branch owns ES and the output slots. The shared
                 // expert uses dense scratch. Both read the same live mixed input.
                 routed.wait(&routes_ready)?;
+                let view = moe.view(D, 640, Codebook::Mul1);
+                let wave = |s: &Stream, sc: &Exl3MoeScratch, mapped: CuDevicePtr, wts: CuDevicePtr, part|
+                    d.experts.run_moe_ext_pregrouped_part(s, &view, sc, mixed.ptr(), D, InputDType::F32, mapped,
+                        wts, b.routed.ptr(), 1, 10, true, 10, false, part);
+                let wait = |s: &Stream, sc: &Exl3MoeScratch, mapped: CuDevicePtr| d.op.wait_routes(s, row,
+                    missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(), mapped, sc.uids.ptr(),
+                    sc.ucount.ptr(), sc.members.ptr(), split, fault, GRANT_TIMEOUT_NS);
                 if split {
-                    d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
-                        mixed.ptr(), D, InputDType::F32, b.slots.ptr(), 0, b.routed.ptr(), 1, 10, true, 10, false)?;
+                    // The hit wave stores each resident pick's output in d.es.slot_y.
+                    wave(&routed, &d.es, b.slots.ptr(), 0, MoePart::All)?;
                 }
-                d.op.wait_routes(&routed, row, missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(),
-                    b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr(), split,
-                    fault, GRANT_TIMEOUT_NS)?;
-                d.experts.run_moe_ext_pregrouped(&routed, &moe.view(D, 640, Codebook::Mul1), &d.es,
-                    mixed.ptr(), D, InputDType::F32, b.slots.ptr(), b.weights.ptr(), b.routed.ptr(),
-                    1, 10, true, 10, false)?;
+                match (split, &miss_wave) {
+                    (true, Some((miss_stream, miss_done, miss_es, miss_slots))) => {
+                        // The miss wave waits and computes on its own scratch beside the hit wave,
+                        // so a layer with no misses no longer pays for its empty kernels in series.
+                        // The combine then reads hits from the hit wave's slot outputs as before.
+                        miss_stream.wait(&routes_ready)?;
+                        wait(miss_stream, miss_es, miss_slots.ptr())?;
+                        wave(miss_stream, miss_es, miss_slots.ptr(), b.weights.ptr(), MoePart::Compute)?;
+                        miss_done.record(miss_stream)?;
+                        routed.wait(miss_done)?;
+                        wave(&routed, miss_es, miss_slots.ptr(), b.weights.ptr(), MoePart::Combine(d.es.slot_y.ptr()))?;
+                    }
+                    _ => {
+                        wait(&routed, &d.es, b.slots.ptr())?;
+                        wave(&routed, &d.es, b.slots.ptr(), b.weights.ptr(), MoePart::All)?;
+                    }
+                }
                 experts_done.record(&routed)?;
                 let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
                 d.s.wait(&experts_done)?;
@@ -205,7 +236,7 @@ impl CacheGraph {
         let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1)?) } else { None };
         let gated = sparse.is_some() && pregate_max() > 0;
         Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated, staged: Vec::new(), stats: [0; 4],
-                  _miss: missing, service: d.ctx.stream()?, done: d.ctx.event()? })
+                  _miss: missing, _miss_wave: miss_wave, service: d.ctx.stream()?, done: d.ctx.event()? })
     }
 
     pub(super) fn run(&mut self, model: &mut Qwen4ExpModel, pos: usize) -> Result<()> {

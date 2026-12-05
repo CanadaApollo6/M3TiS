@@ -175,6 +175,18 @@ impl Exl3PrefillScratch {
     }
 }
 
+
+/// Which kernels of a routed MoE wave to launch: all of them, the expert kernels
+/// (grouping through the down GEMM), or only the down epilogue and combine. `Combine`
+/// reads the slot outputs of unmapped picks from the given `slot_y` instead of the
+/// scratch's own, so a second scratch can finish picks a first wave left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoePart {
+    All,
+    Compute,
+    Combine(CuDevicePtr),
+}
+
 pub struct Exl3MoeKernels {
     _module: CudaModule,
     group: CudaFunction,
@@ -432,6 +444,7 @@ impl Exl3MoeKernels {
             accum_out,
             false,
             rows,
+            MoePart::All,
         )
     }
 
@@ -472,7 +485,19 @@ impl Exl3MoeKernels {
             accum_out,
             true,
             rows,
+            MoePart::All,
         )
+    }
+
+    /// `run_moe_ext_pregrouped` limited to one `part`. `Compute` then `Combine(sc.slot_y)`
+    /// with the same arguments launches exactly what `All` does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_ext_pregrouped_part(&self, stream: &Stream, v: &Exl3ExpertsView, sc: &Exl3MoeScratch,
+            x_ptr: CuDevicePtr, x_stride: usize, x_dtype: InputDType, mapped_picks: CuDevicePtr,
+            wts_ptr: CuDevicePtr, out_ptr: CuDevicePtr, rows: usize, slots: usize, use_ahead: bool,
+            max_unique: usize, accum_out: bool, part: MoePart) -> Result<()> {
+        self.run_moe_ext_inner(stream, v, sc, x_ptr, x_stride, x_dtype, mapped_picks, wts_ptr, out_ptr,
+            rows, slots, use_ahead, max_unique, accum_out, true, rows, part)
     }
 
     /// Run compact 16-row work items. Each uid is a physical expert slot and its
@@ -483,7 +508,7 @@ impl Exl3MoeKernels {
             rows: usize, slots: usize, tiles: usize) -> Result<()> {
         assert!(rows >= 16 && tiles > 0 && tiles * 16 * 4 <= sc.members.len());
         self.run_moe_ext_inner(stream, v, sc, x, v.dims, InputDType::F32, mapped_picks,
-            weights, out, rows, slots, true, tiles, false, true, 16)
+            weights, out, rows, slots, true, tiles, false, true, 16, MoePart::All)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -505,6 +530,7 @@ impl Exl3MoeKernels {
         accum_out: bool,
         skip_group: bool,
         maxm: usize,
+        part: MoePart,
     ) -> Result<()> {
         assert!(rows > 0 && rows <= sc.max_rows);
         assert!(slots > 0 && slots <= sc.max_slots);
@@ -515,9 +541,10 @@ impl Exl3MoeKernels {
         let p = rows * slots;
         let nexp_max = if maxm < rows { max_unique.clamp(1, p) } else { max_unique.clamp(1, p).min(v.experts) };
         let mt = (maxm + 15) / 16;
+        let (compute, combine) = (!matches!(part, MoePart::Combine(_)), part != MoePart::Compute);
 
         // 1. Group active VRAM slots into unique expert lists (O(P) fast path when P <= 256!)
-        if !skip_group {
+        if compute && !skip_group {
             let mut pick_a = mapped_picks;
             let mut uids_a = sc.uids.ptr();
             let mut ucnt_a = sc.ucount.ptr();
@@ -542,7 +569,7 @@ impl Exl3MoeKernels {
         }
 
         // 2. Hadamard input rotation for gate (z=0) and up (z=1)
-        {
+        if compute {
             let mut xa = x_ptr;
             let mut xs = x_stride as i32;
             let mut xd = x_dtype as i32;
@@ -615,7 +642,7 @@ impl Exl3MoeKernels {
         // 3. Grouped EXL3 MCG GEMM for Gate + Up (mats = 2)
         let sk_gu = Self::pick_sk(v.dims, rows, nexp_max, sc.max_sk);
         assert!(2 * sk_gu * p * v.inter <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (gate+up)");
-        {
+        if compute {
             let mut x0 = sc.xg.ptr();
             let mut x1 = sc.xu.ptr();
             let mut tp0 = v.gt_ptrs;
@@ -662,7 +689,7 @@ impl Exl3MoeKernels {
         }
 
         // 4. Fused Gate+Up Epilogue: split-K sum -> FWHT128 -> *svh -> SwiGLU -> *suh_d -> FWHT128 -> Xd
-        {
+        if compute {
             let mut z = sc.z.ptr();
             let mut pa = mapped_picks;
             let mut svg = v.svh_g;
@@ -703,7 +730,7 @@ impl Exl3MoeKernels {
         // 5. Grouped EXL3 MCG GEMM for Down (mats = 1)
         let sk_d = Self::pick_sk(v.inter, rows, nexp_max, sc.max_sk);
         assert!(sk_d * p * v.dims <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (down)");
-        {
+        if compute {
             let mut x0 = sc.xd.ptr();
             let mut x1 = sc.xd.ptr();
             let mut tp0 = v.dt_ptrs;
@@ -750,11 +777,11 @@ impl Exl3MoeKernels {
         }
 
         // 6. Fused Down Epilogue + Weighted Slot Combine into `out[rows, dims]`
-        {
+        if combine {
             let mut z = sc.z.ptr();
             let mut pa = mapped_picks;
             let mut svd = v.svh_d;
-            let mut sy = sc.slot_y.ptr();
+            let mut sy = if let MoePart::Combine(y) = part { y } else { sc.slot_y.ptr() };
             let mut wa = wts_ptr;
             let mut oa = out_ptr;
             let mut p_i = p as i32;
