@@ -1836,6 +1836,16 @@ impl InferenceEngine for Qwen4ExpEngine {
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult> {
         let traffic = std::env::var_os("M3TIS_QWEN4_TRAFFIC").is_some();
+        // Benchmark only: `M3TIS_QWEN4_FORCE_TOKENS=<file>` (little-endian i32) replaces the
+        // sampled tokens with these, so builds with different numerics decode the same text
+        // and route the same experts. Each step still samples, so the timing is unchanged.
+        let forced: Vec<i32> = match std::env::var_os("M3TIS_QWEN4_FORCE_TOKENS") {
+            Some(path) => std::fs::read(path)?
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+            None => Vec::new(),
+        };
         let writeback_start = self.model.moe.pool.layer_writeback_bytes;
         let initial = self.pool_stats();
         let prompt = req.prompt_tokens;
@@ -1879,10 +1889,11 @@ impl InferenceEngine for Qwen4ExpEngine {
             req.seed
         };
         loop {
-            let token = match &input {
+            let sampled = match &input {
                 SamplerInput::Greedy(id) => *id,
                 SamplerInput::Scores(logits) => crate::qwen35_moe::sample_next_token(logits, req.temperature, req.top_p, &mut rng),
             };
+            let token = forced.get(result.generated_tokens.len()).copied().unwrap_or(sampled);
             if token == self.model.cfg.eos || token == 248046 {
                 result.finish_reason = "stop";
                 break;
