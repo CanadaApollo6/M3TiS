@@ -306,6 +306,15 @@ A forced bisect (`drift p0 4096 3 forced`) overwrites each stage's multi-row out
 
 Verify forwards (`Qwen4ExpModel::verify`) therefore run the INT8 site kernels with one grid row per input row, up to eight rows. Each row reads its own streams, partial sums and gates, and the weights load once for all rows. With one row the grid and the arithmetic are unchanged. The three-row bisect then finds no differing value in any layer. Teacher-forced through the verify path, short chat and all 2,048 p0 decode positions reach KL 0 and top-1 1.000 against the decode graph, with state carried from chunk to chunk. Speculative decode now emits exactly the plain greedy tokens: 128 of 128 on short chat and 239 of 239 over the fifteen g0 to g4 cuts. `M3TIS_QWEN4_VERIFY_EXACT=0` restores the batched FP16 sites for comparison.
 
+Verify forwards of 2 to 8 rows replay a captured verify graph (`decode_graph/verify_graph.rs`). Each layer publishes its routed expert IDs to a mapped row, and a host thread loads any missing experts and then grants the layer, so the graph waits only on a miss. Contexts past 2,051 tokens use a second capture at `max_ctx - rows`, which gives the attention selects the full-context capacity. Routed experts run on a side branch beside the shared expert. One router weight read serves all rows. Warm 3-row verify takes 14.35 ms at 6K and 14.79 ms at 32K, 1.59x a one-row step, against 16.68 and 17.11 ms eager. The graph is exact: KL 0 against the decode graph, and spec decode emits the plain greedy tokens on short chat and g0-g4.
+
+Switches on the MTP path:
+
+- `M3TIS_QWEN4_MTP_K` sets the drafts per round (default 2, at most 7). A request's `max_drafts` (CLI `--max-drafts`) only switches drafting on when it is above 0. Drafting also needs `temperature` 0.
+- `M3TIS_QWEN4_VERIFY_GRAPH=0` runs verify rows as eager forwards. `M3TIS_QWEN4_VERIFY_EXACT=0` and `M3TIS_QWEN4_FLASH=0` do the same with a warning, because verify graphs run only the exact per-row sites and the flash decode attention.
+- `M3TIS_QWEN4_VERIFY_OVERLAP=0` runs routed experts after the shared expert, and `M3TIS_QWEN4_VERIFY_ROUTER=0` keeps one router launch per row.
+- `M3TIS_QWEN4_FORCE_TOKENS` and `M3TIS_QWEN4_TRAFFIC` apply only to plain decode, not to the MTP path.
+
 ## Wider mixer tiles and greedy sampling
 
 The engine still visits each layer once for an 8,192-row batch. Within that visit it now groups up to 256 rows for attention, recurrent and hyper-connection kernels. At `aa7612b` the first tier-plan p0 prefill increased from 671.0 to 833.1 tok/s, or from 11.5% to 14.3% of the H2D-only roof for the measured bytes. Both requests transferred 23.90 GB of expert trellises. These are single-process observations. The repeated measurements and ranges appear in the revision table. A second carry test compares full-vocabulary outputs across 64-row splits at prompt lengths 256, 455 and 520, then feeds eight more tokens through each state.

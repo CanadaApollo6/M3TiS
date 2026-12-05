@@ -171,7 +171,6 @@ impl DecodeGraphs {
     pub fn rows(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, tokens: &[i32])
         -> Result<CuDevicePtr> {
         if let [token] = tokens {
-            self.last = 1;
             self.advance(model, state, *token)?;
             return Ok(self.buffers.x.ptr());
         }
@@ -183,6 +182,9 @@ impl DecodeGraphs {
 
     /// One decode step without the final mix and logits.
     fn advance(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<()> {
+        // `check` reads the fault word of the graph that ran last: this decode graph, not a
+        // verify graph from an earlier MTP request (plain steps come through here too).
+        self.last = 1;
         if state.position >= state.max_ctx {
             return Err("Flash-Next decode exceeds allocated context".into());
         }

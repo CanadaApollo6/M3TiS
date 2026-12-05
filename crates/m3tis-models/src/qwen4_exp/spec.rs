@@ -32,7 +32,7 @@ fn verify_fresh() -> bool {
 }
 
 /// The recurrent state a verify forward advances past the accepted rows.
-struct Snapshot {
+pub(super) struct Snapshot {
     gdn: Vec<Option<(DeviceBuf, DeviceBuf)>>,
     ple: DeviceBuf,
     history: [i32; 2],
@@ -40,7 +40,8 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(d: &Device, st: &Qwen4ExpState) -> Result<Self> {
+    /// About 115 MB in 73 buffers; the engine keeps one for generate_mtp (`mtp_snapshot`).
+    pub(super) fn new(d: &Device, st: &Qwen4ExpState) -> Result<Self> {
         let gdn = st.mixers.iter().map(|m| match m {
             MixerState::Gdn { conv, recurrent } =>
                 Ok(Some((d.ctx.alloc_device(conv.len())?, d.ctx.alloc_device(recurrent.len())?))),
@@ -87,11 +88,21 @@ fn exact_verify() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_EXACT").map_or(true, |v| v != "0"))
 }
 
-/// `M3TIS_QWEN4_VERIFY_GRAPH=0` runs verify rows as eager forwards even when decode graphs
-/// are on. Otherwise verify rows replay the decode graph (one row) or a verify graph.
+/// With decode graphs on, verify rows replay the decode graph (one row) or a verify graph.
+/// Verify graphs run only the exact per-row sites and the flash decode attention, so
+/// `M3TIS_QWEN4_VERIFY_EXACT=0` or `M3TIS_QWEN4_FLASH=0` falls back to eager verify forwards
+/// with a warning, as `M3TIS_QWEN4_VERIFY_GRAPH=0` does silently.
 fn verify_graph() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_GRAPH").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var("M3TIS_QWEN4_VERIFY_GRAPH").map_or(true, |v| v != "0");
+        let able = exact_verify() && flash_decode();
+        if asked && !able {
+            eprintln!("[qwen4 mtp] M3TIS_QWEN4_VERIFY_EXACT=0 or M3TIS_QWEN4_FLASH=0: verify rows run as \
+                       eager forwards (verify graphs need the exact sites and flash attention)");
+        }
+        asked && able
+    })
 }
 
 /// The residual stacks of verify rows: a graph's fixed output buffer (valid until that graph
@@ -183,8 +194,9 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
-    /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`, k from `M3TIS_QWEN4_MTP_K`).
-    /// Emits the same stream of tokens as greedy decode, up to the verify rows' numerics.
+    /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`, k from `M3TIS_QWEN4_MTP_K`;
+    /// a request's `max_drafts` only switches drafting on). Emits the same tokens as greedy
+    /// decode. `M3TIS_QWEN4_FORCE_TOKENS` and `M3TIS_QWEN4_TRAFFIC` do not apply here.
     pub(super) fn generate_mtp(&mut self, prompt: &[i32], limit: usize, on_token: &mut dyn FnMut(i32) -> bool,
                                result: &mut GenerateResult) -> Result<()> {
         let k = drafts_per_round();
@@ -233,7 +245,9 @@ impl Qwen4ExpEngine {
         result.prefill_secs = start.elapsed().as_secs_f64();
         let start = Instant::now();
         let stats = &mut result.spec_stats;
-        let mut snapshot = Snapshot::new(&self.model.dev, &self.state)?;
+        if self.mtp_snapshot.is_none() {
+            self.mtp_snapshot = Some(Snapshot::new(&self.model.dev, &self.state)?);
+        }
         // The pending MTP input: trunk stacks and the tokens after them, from position `from`.
         let mut drafts = {
             let t = Instant::now();
@@ -263,7 +277,7 @@ impl Qwen4ExpEngine {
             let position = self.state.position;
             let t = Instant::now();
             if drafted > 0 {
-                snapshot.save(&self.model.dev, &self.state)?;
+                self.mtp_snapshot.as_mut().expect("MTP snapshot").save(&self.model.dev, &self.state)?;
             }
             let x = self.verify_rows(&rows)?;
             let mut accepted = 0;
@@ -283,7 +297,7 @@ impl Qwen4ExpEngine {
             result.decode_steps += 1;
             if accepted < drafted {
                 let t = Instant::now();
-                snapshot.restore(&self.model.dev, &mut self.state)?;
+                self.mtp_snapshot.as_ref().expect("MTP snapshot").restore(&self.model.dev, &mut self.state)?;
                 // A narrower width than the verify, so its graph leaves the verify stacks intact.
                 self.verify_rows(&rows[..accepted + 1])?;
                 stats.commit_secs += t.elapsed().as_secs_f64();

@@ -128,15 +128,15 @@ impl MtpHead {
 }
 
 impl Qwen4ExpModel {
-    /// MTP rows at positions `pos..pos + r`: `stack` holds r pre-mixer stream stacks
-    /// (`[r, HD]` f32, from the trunk or a previous MTP row) and `tokens` the r tokens that
-    /// follow them. Returns the MTP output stacks (the next chained draft's input) and, with
-    /// `draft`, the last row's greedy draft.
     /// Cache positions the MTP block can still write at and after `pos`.
     pub(super) fn mtp_room(&self, pos: usize) -> usize {
         self.mtp.as_ref().map_or(0, |m| m.capacity().saturating_sub(pos + position_shift()))
     }
 
+    /// MTP rows at positions `pos..pos + r`: `stack` holds r pre-mixer stream stacks
+    /// (`[r, HD]` f32, from the trunk or a previous MTP row) and `tokens` the r tokens that
+    /// follow them. Returns the MTP output stacks (the next chained draft's input) and, with
+    /// `draft`, the last row's greedy draft.
     pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize, draft: bool)
         -> Result<(DeviceBuf, Option<i32>)> {
         let r = tokens.len();

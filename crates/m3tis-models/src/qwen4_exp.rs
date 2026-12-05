@@ -1774,6 +1774,8 @@ pub struct Qwen4ExpEngine {
     /// Pre-gate counters at the last log line (serve is stopped by a signal, so the
     /// graph's drop-time line never prints there).
     pregate_logged: [u64; 4],
+    /// generate_mtp's rollback snapshot, allocated once at load when the MTP head is.
+    mtp_snapshot: Option<spec::Snapshot>,
 }
 impl Qwen4ExpEngine {
     pub fn load(
@@ -1803,6 +1805,7 @@ impl Qwen4ExpEngine {
         } else {
             Some(DecodeGraphs::capture(&mut model, &mut state)?)
         };
+        let mtp_snapshot = if model.mtp.is_some() { Some(spec::Snapshot::new(&model.dev, &state)?) } else { None };
         let state_bytes = state.ple_conv.len()
             + state
                 .mixers
@@ -1853,6 +1856,7 @@ impl Qwen4ExpEngine {
             summary,
             chunk,
             pregate_logged: [0; 4],
+            mtp_snapshot,
         })
     }
     fn decode_device_logits(&mut self, token: i32) -> Result<Temporary> {
