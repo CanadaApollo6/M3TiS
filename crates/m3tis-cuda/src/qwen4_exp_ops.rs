@@ -12,9 +12,9 @@ pub enum Projection {
     Ple,
 }
 
-/// One-row decode selects use a radix select in one block (512 threads, or 1,024 at
-/// capacity 4096), which emits the
-/// same IDs as the block sort (`M3TIS_QWEN4_INDEX_RADIX=0`: the block sort).
+/// One-row decode selects use a radix select in one block (512 threads at capacity 1024
+/// and 2048, 1,024 at 4096 and 8192), which emits the same IDs as the sorting selects
+/// (`M3TIS_QWEN4_INDEX_RADIX=0`: the sorts).
 fn one_row_radix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX").map_or(true, |v| v != "0"))
@@ -63,7 +63,7 @@ pub struct Qwen4ExpOps {
     index_scores: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
-    one_row_index: [CudaFunction; 3],
+    one_row_index: [CudaFunction; 4],
     hc8_quantize: CudaFunction,
     hc8_dequant: CudaFunction,
     hc8_norm_down: CudaFunction,
@@ -130,7 +130,7 @@ impl Qwen4ExpOps {
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
                             m.function("q4_index_4096")?],
             one_row_index: [m.function("q4_index1_1024")?, m.function("q4_index1_2048")?,
-                            m.function("q4_index1_4096")?],
+                            m.function("q4_index1_4096")?, m.function("q4_index1_8192")?],
             hc8_quantize: m.function("q4_hc8_quantize")?,
             hc8_dequant: m.function("q4_hc8_dequant")?,
             hc8_norm_down: m.function("q4_hc8_norm_down")?,
@@ -333,6 +333,7 @@ impl Qwen4ExpOps {
             513..=1024 if one => (&self.one_row_index[0], 512),
             1025..=2048 if one => (&self.one_row_index[1], 512),
             2049..=4096 if one => (&self.one_row_index[2], 1024),
+            4097..=8192 if one => (&self.one_row_index[3], 1024),
             513..=1024 => (&self.compact_index[0], 256),
             1025..=2048 => (&self.compact_index[1], 256),
             2049..=4096 => (&self.compact_index[2], 256),

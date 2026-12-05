@@ -504,7 +504,7 @@ fn one_row_radix_select_matches_stable_order() {
     }
     let queries = upload(&ctx, &stream, &queries);
     let control = ctx.alloc_device(4).unwrap();
-    for capacity in [513, 1024, 1025, 2048, 2049, 4096] {
+    for capacity in [513, 1024, 1025, 2048, 2049, 4096, 4097, 8192] {
         let mut keys = vec![0u16; capacity * 128];
         for block in 0..capacity {
             keys[block * 128] = 0x3800 + ((block * 11) % 31) as u16;

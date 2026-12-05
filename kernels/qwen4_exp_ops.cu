@@ -700,6 +700,7 @@ extern "C" __global__ void __launch_bounds__(Threads) Name(const float* scores, 
 Q4_INDEX_ONE(q4_index1_1024, 512, 2)
 Q4_INDEX_ONE(q4_index1_2048, 512, 4)
 Q4_INDEX_ONE(q4_index1_4096, 1024, 4)
+Q4_INDEX_ONE(q4_index1_8192, 1024, 8)
 #undef Q4_INDEX_ONE
 
 extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride, const int* position) {
