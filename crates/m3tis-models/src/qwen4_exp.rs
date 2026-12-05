@@ -25,6 +25,7 @@ mod decode_graph;
 use decode_graph::{DecodeGraphs, MAX_VERIFY_GRAPH_ROWS};
 mod ngram;
 mod pack_identity;
+mod prefix_cache;
 mod scratch;
 use scratch::{Scratch, Temporary};
 use ngram::NgramStore;
@@ -594,6 +595,8 @@ pub struct Qwen4ExpModel {
     route_host: Option<(PinnedHostBuf, Event)>,
     /// Side stream, pinned staging and completion event for the early n-gram upload.
     ple_side: Option<(Stream, PinnedHostBuf, Event)>,
+    /// File metadata captured when the expert pool opened, for TOCTOU-checked prefix cache keys.
+    pack_meta: Option<std::fs::Metadata>,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -749,6 +752,7 @@ impl Qwen4ExpModel {
             opts.sqpoll,
             10,
         )?;
+        let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
         if pool.catalog.file_bytes != catalog_bytes {
             return Err(format!("{} changed while loading", pack.display()).into());
         }
@@ -790,6 +794,7 @@ impl Qwen4ExpModel {
             prewarm_secs,
             route_host: None,
             ple_side: None,
+            pack_meta,
         }, state))
     }
     #[cfg(test)]
@@ -1794,6 +1799,8 @@ pub struct Qwen4ExpEngine {
     pregate_logged: [u64; 4],
     /// generate_mtp's rollback snapshot, allocated once at load when the MTP head is.
     mtp_snapshot: Option<spec::Snapshot>,
+    /// Live, host-RAM, and persistent NVMe prefix cache.
+    prefix_cache: prefix_cache::PrefixCache,
 }
 impl Qwen4ExpEngine {
     pub fn load(
@@ -1810,14 +1817,30 @@ impl Qwen4ExpEngine {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
         let (model, state) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
-        Self::from_parts(model, state, opts, start)
+        let disk = prefix_cache::open_disk_store(
+            dir,
+            pack,
+            model.pack_meta.as_ref(),
+            &model,
+            opts.max_ctx,
+            opts.prefix_cache_dir.as_deref(),
+            opts.prefix_cache_max_gib,
+            "",
+        );
+        Self::from_parts(model, state, opts, start, disk)
     }
     #[cfg(test)]
     fn from_model(model: Qwen4ExpModel, opts: &LoadOptions, start: Instant) -> Result<Self> {
         let state = model.new_state(opts.max_ctx)?;
-        Self::from_parts(model, state, opts, start)
+        Self::from_parts(model, state, opts, start, None)
     }
-    fn from_parts(mut model: Qwen4ExpModel, mut state: Qwen4ExpState, opts: &LoadOptions, start: Instant) -> Result<Self> {
+    fn from_parts(
+        mut model: Qwen4ExpModel,
+        mut state: Qwen4ExpState,
+        opts: &LoadOptions,
+        start: Instant,
+        disk: Option<crate::prefix_disk::DiskPrefixStore>,
+    ) -> Result<Self> {
         let graphs = if std::env::var_os("M3TIS_NO_GRAPH").is_some() {
             None
         } else {
@@ -1875,6 +1898,7 @@ impl Qwen4ExpEngine {
             chunk,
             pregate_logged: [0; 4],
             mtp_snapshot,
+            prefix_cache: prefix_cache::PrefixCache::new(opts.prefix_cache_slots, disk),
         })
     }
     fn decode_device_logits(&mut self, token: i32) -> Result<Temporary> {
@@ -1955,6 +1979,7 @@ impl Qwen4ExpEngine {
     }
 
     fn reset(&mut self) -> Result<()> {
+        self.prefix_cache.invalidate_live();
         let s = &self.model.dev.s;
         let clear = |b: &DeviceBuf| s.memset_d32_async(b.ptr(), 0, b.len() / 4);
         clear(&self.state.ple_conv)?;
@@ -2049,74 +2074,174 @@ impl InferenceEngine for Qwen4ExpEngine {
         }
         let greedy = req.temperature <= 1e-5;
         if greedy && req.max_drafts > 0 && self.model.mtp.is_some() {
-            self.generate_mtp(prompt, limit, req.max_drafts, on_token, &mut result)?;
+            let res = self.generate_mtp(prompt, limit, req.max_drafts, on_token, &mut result);
+            if res.is_err() {
+                self.prefix_cache.invalidate_live();
+            }
+            res?;
             return Ok(result);
         }
+        let use_cache = forced.is_empty() && self.prefix_cache.enabled();
         let start = Instant::now();
-        self.reset()?;
-        let mut first = None;
-        for tokens in prompt.chunks(self.chunk) {
-            let x = self.model.prefill_batch(&mut self.state, tokens)?;
-            if self.state.position == prompt.len() {
-                let last_rows = (tokens.len() - 1) % CHUNK + 1;
-                let scores = self.model.last_device_logits(&x, last_rows)?;
-                first = Some(self.sampler_input(&scores, greedy)?);
-            }
-        }
-        let mut input = first.expect("nonempty Flash-Next prompt");
-        result.prefill_secs = start.elapsed().as_secs_f64();
-        let after_prefill = self.pool_stats();
-        let start = Instant::now();
-        let mut rng = if req.seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            req.seed
-        };
-        loop {
-            let sampled = match &input {
-                SamplerInput::Greedy(id) => *id,
-                SamplerInput::Scores(logits) => crate::qwen35_moe::sample_next_token(logits, req.temperature, req.top_p, &mut rng),
+        let run_res: Result<()> = (|| {
+            let hit = if use_cache {
+                self.prefix_cache
+                    .prepare_prefix(&mut self.model, &mut self.state, prompt, req.vision_spans, false)?
+            } else {
+                prefix_cache::PrefixHit {
+                    cached_len: 0,
+                    from_disk: false,
+                    rope_delta: 0,
+                    last_logits: None,
+                    last_stack: None,
+                }
             };
-            let token = forced.get(result.generated_tokens.len()).copied().unwrap_or(sampled);
-            if token == self.model.cfg.eos || token == 248046 {
-                result.finish_reason = "stop";
-                break;
+            result.prefix_cached_tokens = hit.cached_len;
+            result.prefix_from_disk = hit.from_disk;
+            let mut input = if hit.cached_len == prompt.len() {
+                let logits = hit.last_logits.expect("exact prefix hit must include last_logits");
+                if greedy {
+                    SamplerInput::Greedy(argmax_host(&logits))
+                } else {
+                    SamplerInput::Scores(logits)
+                }
+            } else {
+                if hit.cached_len == 0 {
+                    self.reset()?;
+                }
+                let mut first = None;
+                let suffix = &prompt[hit.cached_len..];
+                for tokens in suffix.chunks(self.chunk) {
+                    let x = self.model.prefill_batch(&mut self.state, tokens)?;
+                    if self.state.position == prompt.len() {
+                        let last_rows = (tokens.len() - 1) % CHUNK + 1;
+                        let scores = self.model.last_device_logits(&x, last_rows)?;
+                        if use_cache {
+                            let host_logits = self.model.dev.read::<f32>(&scores)?;
+                            first = Some(if greedy {
+                                SamplerInput::Greedy(argmax_host(&host_logits))
+                            } else {
+                                SamplerInput::Scores(host_logits.clone())
+                            });
+                            self.prefix_cache.record_live_after_prefill(
+                                prompt,
+                                &[],
+                                0,
+                                Some(host_logits.clone()),
+                                None,
+                                None,
+                            );
+                            self.prefix_cache.save_current(
+                                &self.model,
+                                &self.state,
+                                prompt,
+                                &[],
+                                0,
+                                Some(host_logits),
+                                None,
+                                None,
+                            )?;
+                        } else {
+                            first = Some(self.sampler_input(&scores, greedy)?);
+                        }
+                    }
+                }
+                first.expect("nonempty Flash-Next prompt")
+            };
+            result.prefill_secs = start.elapsed().as_secs_f64();
+            let after_prefill = self.pool_stats();
+            let start = Instant::now();
+            let mut rng = if req.seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                req.seed
+            };
+            loop {
+                let sampled = match &input {
+                    SamplerInput::Greedy(id) => *id,
+                    SamplerInput::Scores(logits) => {
+                        crate::qwen35_moe::sample_next_token(logits, req.temperature, req.top_p, &mut rng)
+                    }
+                };
+                let token = forced.get(result.generated_tokens.len()).copied().unwrap_or(sampled);
+                if token == self.model.cfg.eos || token == 248046 {
+                    result.finish_reason = "stop";
+                    break;
+                }
+                result.generated_tokens.push(token);
+                if !on_token(token) {
+                    result.finish_reason = "stop";
+                    break;
+                }
+                if result.generated_tokens.len() == limit {
+                    break;
+                }
+                let scores = self.decode_device_logits(token)?;
+                input = self.sampler_input(&scores, greedy)?;
+                self.check_decode()?;
+                if use_cache {
+                    self.prefix_cache.push_live_token(token);
+                }
+                result.decode_steps += 1;
             }
-            result.generated_tokens.push(token);
-            if !on_token(token) {
-                result.finish_reason = "stop";
-                break;
+            if use_cache
+                && self.prefix_cache.live_is_exact
+                && self.prefix_cache.live_tokens.len() > prompt.len()
+            {
+                let live_toks = self.prefix_cache.live_tokens.clone();
+                let live_vis = self.prefix_cache.live_vision.clone();
+                let live_rd = self.prefix_cache.live_rope_delta;
+                let _ = self.prefix_cache.save_current(
+                    &self.model,
+                    &self.state,
+                    &live_toks,
+                    &live_vis,
+                    live_rd,
+                    None,
+                    None,
+                    None,
+                );
             }
-            if result.generated_tokens.len() == limit {
-                break;
+            result.decode_secs = start.elapsed().as_secs_f64();
+            if traffic {
+                let writeback = self.model.moe.pool.layer_writeback_bytes - writeback_start;
+                eprintln!("[qwen4 traffic prefill writeback] dtoh_bytes={writeback}");
+                for (phase, end, begin) in [
+                    ("prefill", after_prefill, initial),
+                    ("decode", self.pool_stats(), after_prefill),
+                ] {
+                    let delta = crate::engine::pool_stats_delta(end, begin);
+                    eprintln!("[qwen4 traffic {phase}] hits={} misses={} ram={} disk={} htod_bytes={} disk_bytes={}",
+                        delta.vram_hits, delta.vram_misses, delta.ram_hits, delta.disk_misses,
+                        delta.htod_bytes, delta.disk_bytes);
+                }
             }
-            let scores = self.decode_device_logits(token)?;
-            input = self.sampler_input(&scores, greedy)?;
-            self.check_decode()?;
-            result.decode_steps += 1;
+            // Requests that reached the sparse graph log the running pre-gate counters.
+            if let Some(stats) = self.graphs.as_ref().and_then(|g| g.pregate_stats())
+                && stats != self.pregate_logged
+            {
+                let [hinted, staged, used, missed] = stats;
+                eprintln!("[qwen4 pregate so far] hint layers with non-resident picks={hinted} staged={staged} staged-then-used={used} layers still missing={missed}");
+                self.pregate_logged = stats;
+            }
+            Ok(())
+        })();
+        if run_res.is_err() {
+            self.prefix_cache.invalidate_live();
         }
-        result.decode_secs = start.elapsed().as_secs_f64();
-        if traffic {
-            let writeback = self.model.moe.pool.layer_writeback_bytes - writeback_start;
-            eprintln!("[qwen4 traffic prefill writeback] dtoh_bytes={writeback}");
-            for (phase, end, begin) in [
-                ("prefill", after_prefill, initial),
-                ("decode", self.pool_stats(), after_prefill),
-            ] {
-                let delta = crate::engine::pool_stats_delta(end, begin);
-                eprintln!("[qwen4 traffic {phase}] hits={} misses={} ram={} disk={} htod_bytes={} disk_bytes={}",
-                    delta.vram_hits, delta.vram_misses, delta.ram_hits, delta.disk_misses,
-                    delta.htod_bytes, delta.disk_bytes);
-            }
-        }
-        // Requests that reached the sparse graph log the running pre-gate counters.
-        if let Some(stats) = self.graphs.as_ref().and_then(|g| g.pregate_stats())
-            && stats != self.pregate_logged
-        {
-            let [hinted, staged, used, missed] = stats;
-            eprintln!("[qwen4 pregate so far] hint layers with non-resident picks={hinted} staged={staged} staged-then-used={used} layers still missing={missed}");
-            self.pregate_logged = stats;
-        }
+        run_res?;
         Ok(result)
     }
+}
+
+pub(self) fn argmax_host(logits: &[f32]) -> i32 {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx as i32
 }

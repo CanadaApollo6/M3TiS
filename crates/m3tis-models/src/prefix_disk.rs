@@ -70,7 +70,7 @@ fn is_staging_tmp_filename(name: &str) -> bool {
     else {
         return false;
     };
-    if !matches!(tag, "glm53" | "qwen35" | "inkling2")
+    if !matches!(tag, "glm53" | "qwen35" | "inkling2" | "qwen4exp")
         || !is_lower_hex(fp_hex, 16)
         || !is_lower_hex(kh_hex, 16)
         || !is_ascii_digits(len_dec)
@@ -127,7 +127,7 @@ impl DiskEngineKind {
             Self::Glm53 => "glm53",
             Self::Qwen35 => "qwen35",
             Self::Inkling2 => "inkling2",
-            Self::Qwen4Exp => "qwen4_exp",
+            Self::Qwen4Exp => "qwen4exp",
         }
     }
 }

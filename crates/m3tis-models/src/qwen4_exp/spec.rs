@@ -204,49 +204,127 @@ impl Qwen4ExpEngine {
                                on_token: &mut dyn FnMut(i32) -> bool,
                                result: &mut GenerateResult) -> Result<()> {
         let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, MAX_K);
-        let start = Instant::now();
-        self.reset()?;
         self.prepare_verify(k + 1)?;
+        let start = Instant::now();
+        let use_cache = self.prefix_cache.enabled();
+        let hit = if use_cache {
+            self.prefix_cache
+                .prepare_prefix(&mut self.model, &mut self.state, prompt, &[], true)?
+        } else {
+            prefix_cache::PrefixHit {
+                cached_len: 0,
+                from_disk: false,
+                rope_delta: 0,
+                last_logits: None,
+                last_stack: None,
+            }
+        };
+        result.prefix_cached_tokens = hit.cached_len;
+        result.prefix_from_disk = hit.from_disk;
+        if hit.cached_len == 0 {
+            self.reset()?;
+        }
         let n = prompt.len();
         // Prefill the way generate_stream does, keeping every row's stack for the MTP block.
         let last_stack = self.model.dev.ctx.alloc_device(HD * 4)?;
-        let mut first = None;
-        let mut base = 0;
-        for tokens in prompt.chunks(self.chunk) {
-            let tiles = if tokens.len() <= CHUNK {
-                vec![self.model.forward(&mut self.state, tokens)?]
-            } else {
-                self.model.prefill_streams(&mut self.state, tokens)?
-            };
-            let mut row = base;
-            for x in &tiles {
-                let rows = x.len() / (HD * 4);
-                // Rows whose next token is still in the prompt; the last prompt row waits for
-                // the first generated token.
-                let ready = rows.min(n - 1 - row);
-                let mut p = 0;
-                while p < ready {
-                    let r = (ready - p).min(CHUNK);
-                    self.model.mtp_forward(x.at(p * HD * 4), &prompt[row + p + 1..row + p + 1 + r], row + p, false)?;
-                    p += r;
+        let mut token = if hit.cached_len == n {
+            let logits = hit.last_logits.expect("exact MTP prefix hit must include last_logits");
+            let stack_host = hit.last_stack.expect("exact MTP prefix hit must include last_stack");
+            unsafe {
+                self.model.dev.s.htod_async(
+                    last_stack.ptr(),
+                    stack_host.as_ptr().cast(),
+                    HD * 4,
+                )?;
+            }
+            self.model.dev.s.synchronize()?;
+            argmax_host(&logits)
+        } else {
+            if hit.cached_len > 0 {
+                // Bridge the cached boundary row (`cached_len - 1`) paired with `prompt[cached_len]`.
+                let stack_host = hit.last_stack.expect("partial MTP prefix hit must include last_stack");
+                unsafe {
+                    self.model.dev.s.htod_async(
+                        last_stack.ptr(),
+                        stack_host.as_ptr().cast(),
+                        HD * 4,
+                    )?;
                 }
-                row += rows;
+                self.model.dev.s.synchronize()?;
+                self.model.mtp_forward(
+                    last_stack.ptr(),
+                    &prompt[hit.cached_len..hit.cached_len + 1],
+                    hit.cached_len - 1,
+                    false,
+                )?;
             }
-            base += tokens.len();
-            if self.state.position == n {
-                let last = tiles.last().expect("prefill tile");
-                let rows = last.len() / (HD * 4);
-                // prefill_batch hands the last partial tile (not the whole stream) to the head.
-                let tail_rows = (tokens.len() - 1) % CHUNK + 1;
-                let tail = self.model.dev.ctx.alloc_device(tail_rows * HD * 4)?;
-                self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * HD * 4), tail_rows * HD * 4)?;
-                let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
-                first = Some(self.model.greedy_row(&mixed, tail_rows - 1)?);
-                self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * HD * 4), HD * 4)?;
+            let mut first = None;
+            let mut base = hit.cached_len;
+            for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
+                let tiles = if tokens.len() <= CHUNK {
+                    vec![self.model.forward(&mut self.state, tokens)?]
+                } else {
+                    self.model.prefill_streams(&mut self.state, tokens)?
+                };
+                let mut row = base;
+                for x in &tiles {
+                    let rows = x.len() / (HD * 4);
+                    // Rows whose next token is still in the prompt; the last prompt row waits for
+                    // the first generated token.
+                    let ready = rows.min(n - 1 - row);
+                    let mut p = 0;
+                    while p < ready {
+                        let r = (ready - p).min(CHUNK);
+                        self.model.mtp_forward(x.at(p * HD * 4), &prompt[row + p + 1..row + p + 1 + r], row + p, false)?;
+                        p += r;
+                    }
+                    row += rows;
+                }
+                base += tokens.len();
+                if self.state.position == n {
+                    let last = tiles.last().expect("prefill tile");
+                    let rows = last.len() / (HD * 4);
+                    // prefill_batch hands the last partial tile (not the whole stream) to the head.
+                    let tail_rows = (tokens.len() - 1) % CHUNK + 1;
+                    let tail = self.model.dev.ctx.alloc_device(tail_rows * HD * 4)?;
+                    self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * HD * 4), tail_rows * HD * 4)?;
+                    let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
+                    self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * HD * 4), HD * 4)?;
+                    if use_cache {
+                        let scores = self.model.device_logits_row(&mixed, tail_rows - 1)?;
+                        let host_logits = self.model.dev.read::<f32>(&scores)?;
+                        let stack_host = self.model.dev.read::<f32>(&last_stack)?;
+                        let mtp_pos = n.saturating_sub(1) + mtp::position_shift();
+                        first = Some(argmax_host(&host_logits));
+                        self.prefix_cache.record_live_after_prefill(
+                            prompt,
+                            &[],
+                            0,
+                            Some(host_logits.clone()),
+                            Some(stack_host.clone()),
+                            Some(mtp_pos),
+                        );
+                        self.prefix_cache.save_current(
+                            &self.model,
+                            &self.state,
+                            prompt,
+                            &[],
+                            0,
+                            Some(host_logits),
+                            Some(stack_host),
+                            Some(mtp_pos),
+                        )?;
+                    } else {
+                        first = Some(self.model.greedy_row(&mixed, tail_rows - 1)?);
+                    }
+                }
             }
-        }
-        let mut token = first.expect("nonempty Flash-Next prompt");
+            first.expect("nonempty Flash-Next prompt")
+        };
         result.prefill_secs = start.elapsed().as_secs_f64();
+        // Once speculative drafts advance the MTP KV past the prompt boundary, invalidate live
+        // state (the clean post-prefill snapshot remains cached in RAM and on NVMe disk).
+        self.prefix_cache.invalidate_live();
         let start = Instant::now();
         let stats = &mut result.spec_stats;
         if self.mtp_snapshot.is_none() {

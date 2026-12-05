@@ -12,10 +12,10 @@ use m3tis_cuda::exl3::Exl3ExpertsView;
 pub(super) fn enabled() -> bool {
     std::env::var("M3TIS_QWEN4_MTP").is_ok_and(|v| v == "1")
 }
-fn mean_tap() -> bool {
+pub(super) fn mean_tap() -> bool {
     std::env::var("M3TIS_QWEN4_MTP_TAP").is_ok_and(|v| v == "mean")
 }
-fn position_shift() -> usize {
+pub(super) fn position_shift() -> usize {
     std::env::var("M3TIS_QWEN4_MTP_POS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
@@ -99,6 +99,14 @@ impl MtpHead {
     pub(super) fn extra_weight_bytes(&self) -> usize {
         self.tables.iter().map(|b| b.len()).sum::<usize>()
             + self.scales.iter().map(|b| b.len()).sum::<usize>()
+    }
+
+    pub(super) fn state_ref(&self) -> Option<&MixerState> {
+        self.state.as_ref()
+    }
+
+    pub(super) fn state_mut(&mut self) -> Option<&mut MixerState> {
+        self.state.as_mut()
     }
 
     /// Positions the MTP block's KV cache and index planes hold (the trunk's `max_ctx`).

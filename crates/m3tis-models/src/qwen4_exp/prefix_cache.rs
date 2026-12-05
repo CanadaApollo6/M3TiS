@@ -1,0 +1,1129 @@
+//! Live, host-RAM, and persistent NVMe (`M3TISPFX` v2) prefix caching for `qwen4_exp`.
+//!
+//! Snapshots the full exact recurrent, PLE, n-gram, QSA FP16 KV, QSA index planes, and optional
+//! MTP drafter state at a prompt or turn boundary. Lookup prefers Live > RAM > Disk on ties and
+//! falls back cleanly to cold prefill on any invalid or corrupt disk entry.
+
+use super::{mtp, MixerState, Qwen4ExpModel, Qwen4ExpState, Result, DENSE_LIMIT, HD, VOCAB};
+use crate::prefix_disk::{
+    digest_file_full, digest_pack_identity, max_bytes_from_gib, read_blob, read_f32_vec,
+    read_i32_le, read_tiered_kv_snapshot, read_u32_le, read_u64_le, read_u8, write_blob,
+    write_f32_slice, write_i32_le, write_tiered_kv_snapshot, write_u32_le, write_u64_le, write_u8,
+    DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader, StreamingHasher,
+    MAX_DISK_BLOB_BYTES,
+};
+use crate::vision::{
+    validate_vision_span_keys, vision_prefix_keys_compatible, VisionEmbedSpan, VisionSpanKey,
+};
+use m3tis_cuda::tiered_kv::TieredKvSnapshot;
+use m3tis_cuda::Stream;
+use std::io;
+use std::path::Path;
+
+const INDEX_ROW_BYTES: usize = 128 * 2;
+const MIN_DISK_PREFIX_TOKENS: usize = 16;
+
+pub(super) fn env_enabled() -> bool {
+    std::env::var("M3TIS_QWEN4_PREFIX_CACHE").map_or(true, |v| v != "0")
+}
+
+/// Optional MTP state captured at the end of a prompt of length `P`:
+/// `kv` and index planes cover rows `0..mtp_pos`, and `last_stack` holds row `P - 1`'s trunk
+/// residual stack (`[HD]` f32) needed to draft or bridge a suffix into `mtp_forward`.
+#[derive(Clone)]
+pub(super) struct MtpPrefixSnapshot {
+    pub kv: TieredKvSnapshot,
+    pub index_raw: Vec<u8>,
+    pub index_pooled: Vec<u8>,
+    pub mtp_pos: usize,
+    pub last_stack: Vec<f32>,
+}
+
+/// Exact Qwen4-Exp state snapshot at `tokens.len()` tokens.
+#[derive(Clone)]
+pub(super) struct Qwen4PrefixSnapshot {
+    pub tokens: Vec<i32>,
+    pub vision_spans: Vec<VisionSpanKey>,
+    pub rope_delta: i32,
+    pub history: [i32; 2],
+    pub ple_conv: Vec<u8>,
+    pub gdn_conv: Vec<Vec<u8>>,
+    pub gdn_recurrent: Vec<Vec<u8>>,
+    pub attn_kv: Vec<TieredKvSnapshot>,
+    pub attn_index_raw: Vec<Vec<u8>>,
+    pub attn_index_pooled: Vec<Vec<u8>>,
+    pub mtp: Option<MtpPrefixSnapshot>,
+    pub last_logits: Option<Vec<f32>>,
+}
+
+struct Qwen4DiskBody {
+    rope_delta: i32,
+    history: [i32; 2],
+    ple_conv: Vec<u8>,
+    gdn_conv: Vec<Vec<u8>>,
+    gdn_recurrent: Vec<Vec<u8>>,
+    attn_kv: Vec<TieredKvSnapshot>,
+    attn_index_raw: Vec<Vec<u8>>,
+    attn_index_pooled: Vec<Vec<u8>>,
+    mtp: Option<MtpPrefixSnapshot>,
+    last_logits: Option<Vec<f32>>,
+}
+
+fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Result<()> {
+    let mut flags = 0u8;
+    if snap.last_logits.is_some() {
+        flags |= 1 << 0;
+    }
+    if snap.mtp.is_some() {
+        flags |= 1 << 1;
+    }
+    write_u8(w, flags)?;
+    write_i32_le(w, snap.rope_delta)?;
+    write_i32_le(w, snap.history[0])?;
+    write_i32_le(w, snap.history[1])?;
+    write_blob(w, &snap.ple_conv)?;
+    write_u32_le(w, snap.gdn_conv.len() as u32)?;
+    write_u32_le(w, snap.attn_kv.len() as u32)?;
+    for b in &snap.gdn_conv {
+        write_blob(w, b)?;
+    }
+    for b in &snap.gdn_recurrent {
+        write_blob(w, b)?;
+    }
+    for kv in &snap.attn_kv {
+        write_tiered_kv_snapshot(w, kv)?;
+    }
+    for raw in &snap.attn_index_raw {
+        write_blob(w, raw)?;
+    }
+    for pooled in &snap.attn_index_pooled {
+        write_blob(w, pooled)?;
+    }
+    if let Some(ref m) = snap.mtp {
+        write_u64_le(w, m.mtp_pos as u64)?;
+        write_tiered_kv_snapshot(w, &m.kv)?;
+        write_blob(w, &m.index_raw)?;
+        write_blob(w, &m.index_pooled)?;
+        write_f32_slice(w, &m.last_stack)?;
+    }
+    if let Some(ref logits) = snap.last_logits {
+        write_f32_slice(w, logits)?;
+    }
+    Ok(())
+}
+
+fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
+    let flags = read_u8(r)?;
+    let has_logits = (flags & (1 << 0)) != 0;
+    let has_mtp = (flags & (1 << 1)) != 0;
+    let rope_delta = read_i32_le(r)?;
+    let h0 = read_i32_le(r)?;
+    let h1 = read_i32_le(r)?;
+    let ple_conv = read_blob(r, 4 * 1024 * 1024)?;
+    let n_gdn = read_u32_le(r)? as usize;
+    let n_attn = read_u32_le(r)? as usize;
+    if n_gdn > 256 || n_attn > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid Qwen4 snapshot layer counts gdn={n_gdn} attn={n_attn}"),
+        ));
+    }
+    let mut gdn_conv = Vec::with_capacity(n_gdn);
+    for _ in 0..n_gdn {
+        gdn_conv.push(read_blob(r, 16 * 1024 * 1024)?);
+    }
+    let mut gdn_recurrent = Vec::with_capacity(n_gdn);
+    for _ in 0..n_gdn {
+        gdn_recurrent.push(read_blob(r, 64 * 1024 * 1024)?);
+    }
+    let mut attn_kv = Vec::with_capacity(n_attn);
+    for _ in 0..n_attn {
+        attn_kv.push(read_tiered_kv_snapshot(r)?);
+    }
+    let mut attn_index_raw = Vec::with_capacity(n_attn);
+    for _ in 0..n_attn {
+        attn_index_raw.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+    }
+    let mut attn_index_pooled = Vec::with_capacity(n_attn);
+    for _ in 0..n_attn {
+        attn_index_pooled.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+    }
+    let mtp = if has_mtp {
+        let mtp_pos = usize::try_from(read_u64_le(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "MTP snapshot pos overflow")
+        })?;
+        let kv = read_tiered_kv_snapshot(r)?;
+        let index_raw = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+        let index_pooled = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+        let last_stack = read_f32_vec(r, 1_048_576)?;
+        Some(MtpPrefixSnapshot {
+            kv,
+            index_raw,
+            index_pooled,
+            mtp_pos,
+            last_stack,
+        })
+    } else {
+        None
+    };
+    let last_logits = if has_logits {
+        Some(read_f32_vec(r, 1_048_576)?)
+    } else {
+        None
+    };
+    Ok(Qwen4DiskBody {
+        rope_delta,
+        history: [h0, h1],
+        ple_conv,
+        gdn_conv,
+        gdn_recurrent,
+        attn_kv,
+        attn_index_raw,
+        attn_index_pooled,
+        mtp,
+        last_logits,
+    })
+}
+
+/// Result of resolving the best reusable prefix before prefilling a prompt.
+pub(super) struct PrefixHit {
+    pub cached_len: usize,
+    pub from_disk: bool,
+    #[allow(dead_code)]
+    pub rope_delta: i32,
+    pub last_logits: Option<Vec<f32>>,
+    pub last_stack: Option<Vec<f32>>,
+}
+
+/// Manages live GPU prefix tracking, bounded host-RAM snapshots, and optional NVMe persistence.
+pub(super) struct PrefixCache {
+    slots: usize,
+    snapshots: Vec<Qwen4PrefixSnapshot>,
+    disk: Option<DiskPrefixStore>,
+    pub live_tokens: Vec<i32>,
+    pub live_vision: Vec<VisionSpanKey>,
+    pub live_rope_delta: i32,
+    pub live_logits: Option<Vec<f32>>,
+    pub live_logits_tokens: Vec<i32>,
+    pub live_last_stack: Option<Vec<f32>>,
+    pub live_mtp_pos: Option<usize>,
+    pub live_is_exact: bool,
+}
+
+impl PrefixCache {
+    pub(super) fn new(slots: usize, disk: Option<DiskPrefixStore>) -> Self {
+        Self {
+            slots,
+            snapshots: Vec::new(),
+            disk,
+            live_tokens: Vec::new(),
+            live_vision: Vec::new(),
+            live_rope_delta: 0,
+            live_logits: None,
+            live_logits_tokens: Vec::new(),
+            live_last_stack: None,
+            live_mtp_pos: None,
+            live_is_exact: false,
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        env_enabled() && (self.slots > 0 || self.disk.is_some())
+    }
+
+    pub(super) fn invalidate_live(&mut self) {
+        self.live_tokens.clear();
+        self.live_vision.clear();
+        self.live_rope_delta = 0;
+        self.live_logits = None;
+        self.live_logits_tokens.clear();
+        self.live_last_stack = None;
+        self.live_mtp_pos = None;
+        self.live_is_exact = false;
+    }
+
+    pub(super) fn record_live_after_prefill(
+        &mut self,
+        tokens: &[i32],
+        vision_spans: &[VisionSpanKey],
+        rope_delta: i32,
+        last_logits: Option<Vec<f32>>,
+        last_stack: Option<Vec<f32>>,
+        mtp_pos: Option<usize>,
+    ) {
+        self.live_tokens = tokens.to_vec();
+        self.live_vision = vision_spans.to_vec();
+        self.live_rope_delta = rope_delta;
+        self.live_logits_tokens = if last_logits.is_some() {
+            tokens.to_vec()
+        } else {
+            Vec::new()
+        };
+        self.live_logits = last_logits;
+        self.live_last_stack = last_stack;
+        self.live_mtp_pos = mtp_pos;
+        self.live_is_exact = true;
+    }
+
+    pub(super) fn push_live_token(&mut self, token: i32) {
+        if self.live_is_exact {
+            self.live_tokens.push(token);
+            self.live_logits = None;
+            self.live_logits_tokens.clear();
+            self.live_last_stack = None;
+            self.live_mtp_pos = None;
+        }
+    }
+
+    fn persist_to_disk(&mut self, snap: &Qwen4PrefixSnapshot) {
+        let Some(ref mut disk) = self.disk else {
+            return;
+        };
+        if snap.tokens.len() < MIN_DISK_PREFIX_TOKENS {
+            return;
+        }
+        let meta = DiskPrefixMeta {
+            tokens: &snap.tokens,
+            vision_spans: &snap.vision_spans,
+            pos: snap.tokens.len(),
+            has_logits: snap.last_logits.is_some(),
+            has_drafter: snap.mtp.is_some(),
+            has_tiered_kv: false,
+        };
+        if let Err(e) = disk.save_stream(&meta, |w| write_payload(w, snap)) {
+            eprintln!("[prefix-disk] warning: failed to persist Qwen4Exp snapshot: {e}");
+        }
+    }
+
+    fn push_ram(&mut self, snap: Qwen4PrefixSnapshot) {
+        if self.slots == 0 {
+            return;
+        }
+        if let Some(existing) = self.snapshots.iter_mut().find(|s| {
+            s.tokens == snap.tokens
+                && s.vision_spans == snap.vision_spans
+                && s.mtp.is_some() == snap.mtp.is_some()
+        }) {
+            if existing.last_logits.is_none() && snap.last_logits.is_some() {
+                existing.last_logits = snap.last_logits;
+            }
+            return;
+        }
+        if self.snapshots.len() >= self.slots {
+            // Keep snapshot[0] when it is a shorter shared system prefix.
+            let evict = if self.snapshots.len() > 1
+                && self.snapshots[0].tokens.len() < self.snapshots[1].tokens.len()
+            {
+                1
+            } else {
+                0
+            };
+            self.snapshots.remove(evict);
+        }
+        self.snapshots.push(snap);
+    }
+
+    /// Capture live GPU state into RAM and/or NVMe disk at the current `state.position`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn save_current(
+        &mut self,
+        model: &Qwen4ExpModel,
+        state: &Qwen4ExpState,
+        tokens: &[i32],
+        vision_spans: &[VisionSpanKey],
+        rope_delta: i32,
+        last_logits: Option<Vec<f32>>,
+        last_stack: Option<Vec<f32>>,
+        mtp_pos: Option<usize>,
+    ) -> Result<()> {
+        if !self.enabled()
+            || !self.live_is_exact
+            || state.position == 0
+            || tokens.len() != state.position
+            || state.position >= state.max_ctx
+        {
+            return Ok(());
+        }
+        let want_mtp = mtp_pos.is_some() && model.mtp.is_some() && last_stack.is_some();
+        if let Some(idx) = self.snapshots.iter().position(|s| {
+            s.tokens == tokens
+                && s.vision_spans == vision_spans
+                && s.mtp.is_some() == want_mtp
+        }) {
+            if self.snapshots[idx].last_logits.is_none() && last_logits.is_some() {
+                self.snapshots[idx].last_logits = last_logits;
+            }
+            let clone_for_disk = if self.disk.is_some() && tokens.len() >= MIN_DISK_PREFIX_TOKENS {
+                Some(self.snapshots[idx].clone())
+            } else {
+                None
+            };
+            if let Some(ref s) = clone_for_disk {
+                self.persist_to_disk(s);
+            }
+            return Ok(());
+        }
+        if self.slots == 0 && tokens.len() < MIN_DISK_PREFIX_TOKENS {
+            return Ok(());
+        }
+
+        let snap = capture_snapshot(
+            &model.dev.s,
+            model,
+            state,
+            tokens,
+            vision_spans,
+            rope_delta,
+            last_logits,
+            if want_mtp { last_stack } else { None },
+            if want_mtp { mtp_pos } else { None },
+        )?;
+        self.persist_to_disk(&snap);
+        self.push_ram(snap);
+        Ok(())
+    }
+
+    /// Find and restore the longest valid prefix matching `prompt` (Live > RAM > Disk).
+    /// When `cached_len == 0`, the caller must reset state before prefilling from position 0.
+    pub(super) fn prepare_prefix(
+        &mut self,
+        model: &mut Qwen4ExpModel,
+        state: &mut Qwen4ExpState,
+        prompt: &[i32],
+        vision_spans: &[VisionEmbedSpan<'_>],
+        need_mtp: bool,
+    ) -> Result<PrefixHit> {
+        if !self.enabled() || prompt.is_empty() {
+            return Ok(PrefixHit {
+                cached_len: 0,
+                from_disk: false,
+                rope_delta: 0,
+                last_logits: None,
+                last_stack: None,
+            });
+        }
+        let req_vision: Vec<VisionSpanKey> =
+            vision_spans.iter().map(VisionSpanKey::from_span).collect();
+        let expected_mtp_pos = |n: usize| n.saturating_sub(1) + mtp::position_shift();
+
+        let mut best_cached = 0usize;
+        let mut best_ram: Option<usize> = None;
+        let mut live_exact = false;
+
+        if self.slots > 0
+            && self.live_is_exact
+            && !self.live_tokens.is_empty()
+            && self.live_tokens.len() <= prompt.len()
+            && self.live_tokens.len() == state.position
+            && prompt.starts_with(&self.live_tokens)
+            && vision_prefix_keys_compatible(
+                self.live_tokens.len(),
+                &self.live_vision,
+                &req_vision,
+            )
+        {
+            let n = self.live_tokens.len();
+            let mtp_ok = !need_mtp
+                || (self.live_last_stack.is_some()
+                    && self.live_mtp_pos == Some(expected_mtp_pos(n)));
+            let logits_ok = n < prompt.len()
+                || (self.live_logits.is_some() && self.live_logits_tokens == prompt);
+            if mtp_ok && logits_ok {
+                best_cached = n;
+                live_exact = true;
+            }
+        }
+
+        for (idx, snap) in self.snapshots.iter().enumerate() {
+            let n = snap.tokens.len();
+            let mtp_ok = !need_mtp
+                || snap
+                    .mtp
+                    .as_ref()
+                    .is_some_and(|m| m.mtp_pos == expected_mtp_pos(n));
+            let usable = n < prompt.len() || (n == prompt.len() && snap.last_logits.is_some());
+            if mtp_ok
+                && usable
+                && n > best_cached
+                && prompt.starts_with(&snap.tokens)
+                && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision)
+            {
+                best_cached = n;
+                best_ram = Some(idx);
+                live_exact = false;
+            }
+        }
+
+        let disk_best = self.disk.as_ref().and_then(|d| {
+            d.find_best_keys(
+                prompt,
+                &req_vision,
+                state.max_ctx.saturating_sub(1),
+                true,
+            )
+        });
+        let disk_len = disk_best.map_or(0, |(_, n)| n);
+
+        if disk_len > best_cached {
+            let (d_idx, _) = disk_best.unwrap();
+            match self
+                .disk
+                .as_mut()
+                .unwrap()
+                .load_stream(d_idx, read_payload)
+            {
+                Ok((meta, body)) => {
+                    let snap = Qwen4PrefixSnapshot {
+                        tokens: meta.tokens,
+                        vision_spans: meta.vision_spans,
+                        rope_delta: body.rope_delta,
+                        history: body.history,
+                        ple_conv: body.ple_conv,
+                        gdn_conv: body.gdn_conv,
+                        gdn_recurrent: body.gdn_recurrent,
+                        attn_kv: body.attn_kv,
+                        attn_index_raw: body.attn_index_raw,
+                        attn_index_pooled: body.attn_index_pooled,
+                        mtp: body.mtp,
+                        last_logits: body.last_logits,
+                    };
+                    let mtp_ok = !need_mtp
+                        || snap
+                            .mtp
+                            .as_ref()
+                            .is_some_and(|m| m.mtp_pos == expected_mtp_pos(snap.tokens.len()));
+                    let usable = snap.tokens.len() < prompt.len()
+                        || (snap.tokens.len() == prompt.len() && snap.last_logits.is_some());
+                    if mtp_ok && usable {
+                        match restore_snapshot(model, state, need_mtp, &snap) {
+                            Ok(()) => {
+                                let cached_len = snap.tokens.len();
+                                let rope_delta = snap.rope_delta;
+                                let last_logits = snap.last_logits.clone();
+                                let last_stack = snap.mtp.as_ref().map(|m| m.last_stack.clone());
+                                let mtp_pos = snap.mtp.as_ref().map(|m| m.mtp_pos);
+                                self.record_live_after_prefill(
+                                    &snap.tokens,
+                                    &snap.vision_spans,
+                                    rope_delta,
+                                    last_logits.clone(),
+                                    last_stack.clone(),
+                                    mtp_pos,
+                                );
+                                self.push_ram(snap);
+                                return Ok(PrefixHit {
+                                    cached_len,
+                                    from_disk: true,
+                                    rope_delta,
+                                    last_logits,
+                                    last_stack,
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[prefix-disk] warning: ignoring invalid Qwen4Exp snapshot: {e}"
+                                );
+                                if let Some(d) = self.disk.as_mut() {
+                                    d.drop_entry(d_idx);
+                                }
+                            }
+                        }
+                    } else if let Some(d) = self.disk.as_mut() {
+                        // Incompatible entry (e.g. missing logits for exact match); skip cleanly.
+                        if snap.tokens.len() == prompt.len() && snap.last_logits.is_none() {
+                            d.set_entry_has_logits(d_idx, false);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[prefix-disk] warning: failed loading Qwen4Exp snapshot: {e}");
+                    if let Some(d) = self.disk.as_mut() {
+                        d.drop_entry(d_idx);
+                    }
+                }
+            }
+        }
+
+        if live_exact && best_cached > 0 {
+            return Ok(PrefixHit {
+                cached_len: best_cached,
+                from_disk: false,
+                rope_delta: self.live_rope_delta,
+                last_logits: if best_cached == prompt.len() {
+                    self.live_logits.clone()
+                } else {
+                    None
+                },
+                last_stack: self.live_last_stack.clone(),
+            });
+        }
+
+        if let Some(idx) = best_ram {
+            let snap = self.snapshots[idx].clone();
+            restore_snapshot(model, state, need_mtp, &snap)?;
+            let cached_len = snap.tokens.len();
+            let rope_delta = snap.rope_delta;
+            let last_logits = snap.last_logits.clone();
+            let last_stack = snap.mtp.as_ref().map(|m| m.last_stack.clone());
+            let mtp_pos = snap.mtp.as_ref().map(|m| m.mtp_pos);
+            self.record_live_after_prefill(
+                &snap.tokens,
+                &snap.vision_spans,
+                rope_delta,
+                last_logits.clone(),
+                last_stack.clone(),
+                mtp_pos,
+            );
+            return Ok(PrefixHit {
+                cached_len,
+                from_disk: false,
+                rope_delta,
+                last_logits: if cached_len == prompt.len() {
+                    last_logits
+                } else {
+                    None
+                },
+                last_stack,
+            });
+        }
+
+        Ok(PrefixHit {
+            cached_len: 0,
+            from_disk: false,
+            rope_delta: 0,
+            last_logits: None,
+            last_stack: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_snapshot(
+    stream: &Stream,
+    model: &Qwen4ExpModel,
+    state: &Qwen4ExpState,
+    tokens: &[i32],
+    vision_spans: &[VisionSpanKey],
+    rope_delta: i32,
+    last_logits: Option<Vec<f32>>,
+    last_stack: Option<Vec<f32>>,
+    mtp_pos: Option<usize>,
+) -> Result<Qwen4PrefixSnapshot> {
+    let pos = state.position;
+    let mut ple_conv = vec![0u8; state.ple_conv.len()];
+    let mut gdn_conv = Vec::new();
+    let mut gdn_recurrent = Vec::new();
+    let mut attn_kv = Vec::new();
+    let mut attn_index_raw = Vec::new();
+    let mut attn_index_pooled = Vec::new();
+    let mut mtp_snap = None;
+
+    let copy_res: Result<()> = (|| {
+        unsafe {
+            stream.dtoh_async(ple_conv.as_mut_ptr(), state.ple_conv.ptr(), ple_conv.len())?;
+        }
+        for mixer in &state.mixers {
+            match mixer {
+                MixerState::Gdn { conv, recurrent } => {
+                    gdn_conv.push(vec![0u8; conv.len()]);
+                    gdn_recurrent.push(vec![0u8; recurrent.len()]);
+                    let cb = gdn_conv.last_mut().unwrap();
+                    let rb = gdn_recurrent.last_mut().unwrap();
+                    unsafe {
+                        stream.dtoh_async(cb.as_mut_ptr(), conv.ptr(), cb.len())?;
+                        stream.dtoh_async(rb.as_mut_ptr(), recurrent.ptr(), rb.len())?;
+                    }
+                }
+                MixerState::Attn { kv, index } => {
+                    attn_kv.push(kv.snapshot(stream, pos)?);
+                    if let Some(planes) = index {
+                        let raw_bytes = pos * INDEX_ROW_BYTES;
+                        let pooled_bytes = (pos / 4) * INDEX_ROW_BYTES;
+                        let mut raw = vec![0u8; raw_bytes];
+                        let mut pooled = vec![0u8; pooled_bytes];
+                        if raw_bytes > 0 {
+                            unsafe {
+                                stream.dtoh_async(raw.as_mut_ptr(), planes.raw.ptr(), raw_bytes)?;
+                            }
+                        }
+                        if pooled_bytes > 0 {
+                            unsafe {
+                                stream.dtoh_async(
+                                    pooled.as_mut_ptr(),
+                                    planes.pooled.ptr(),
+                                    pooled_bytes,
+                                )?;
+                            }
+                        }
+                        attn_index_raw.push(raw);
+                        attn_index_pooled.push(pooled);
+                    } else {
+                        attn_index_raw.push(Vec::new());
+                        attn_index_pooled.push(Vec::new());
+                    }
+                }
+            }
+        }
+        if let (Some(m), Some(m_pos), Some(stack)) = (&model.mtp, mtp_pos, last_stack) {
+            if let Some(MixerState::Attn { kv, index }) = m.state_ref() {
+                let kv_snap = kv.snapshot(stream, m_pos)?;
+                let (index_raw, index_pooled) = if let Some(planes) = index {
+                    let raw_bytes = m_pos * INDEX_ROW_BYTES;
+                    let pooled_bytes = (m_pos / 4) * INDEX_ROW_BYTES;
+                    let mut raw = vec![0u8; raw_bytes];
+                    let mut pooled = vec![0u8; pooled_bytes];
+                    if raw_bytes > 0 {
+                        unsafe {
+                            stream.dtoh_async(raw.as_mut_ptr(), planes.raw.ptr(), raw_bytes)?;
+                        }
+                    }
+                    if pooled_bytes > 0 {
+                        unsafe {
+                            stream.dtoh_async(
+                                pooled.as_mut_ptr(),
+                                planes.pooled.ptr(),
+                                pooled_bytes,
+                            )?;
+                        }
+                    }
+                    (raw, pooled)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                mtp_snap = Some(MtpPrefixSnapshot {
+                    kv: kv_snap,
+                    index_raw,
+                    index_pooled,
+                    mtp_pos: m_pos,
+                    last_stack: stack,
+                });
+            }
+        }
+        Ok(())
+    })();
+    let sync_res = stream.synchronize();
+    copy_res?;
+    sync_res?;
+
+    Ok(Qwen4PrefixSnapshot {
+        tokens: tokens.to_vec(),
+        vision_spans: vision_spans.to_vec(),
+        rope_delta,
+        history: state.history,
+        ple_conv,
+        gdn_conv,
+        gdn_recurrent,
+        attn_kv,
+        attn_index_raw,
+        attn_index_pooled,
+        mtp: mtp_snap,
+        last_logits,
+    })
+}
+
+fn validate_snapshot(
+    model: &Qwen4ExpModel,
+    state: &Qwen4ExpState,
+    need_mtp: bool,
+    snap: &Qwen4PrefixSnapshot,
+) -> std::result::Result<(), String> {
+    let pos = snap.tokens.len();
+    if pos == 0 || pos >= state.max_ctx {
+        return Err(format!(
+            "invalid Qwen4Exp snapshot len {pos} for max_ctx {}",
+            state.max_ctx
+        ));
+    }
+    validate_vision_span_keys(pos, &snap.vision_spans)?;
+    if snap.ple_conv.len() != state.ple_conv.len() {
+        return Err(format!(
+            "Qwen4Exp ple_conv len {} != {}",
+            snap.ple_conv.len(),
+            state.ple_conv.len()
+        ));
+    }
+    let mut gdn_i = 0usize;
+    let mut attn_i = 0usize;
+    for mixer in &state.mixers {
+        match mixer {
+            MixerState::Gdn { conv, recurrent } => {
+                if gdn_i >= snap.gdn_conv.len() || gdn_i >= snap.gdn_recurrent.len() {
+                    return Err("Qwen4Exp GDN layer count mismatch".to_owned());
+                }
+                if snap.gdn_conv[gdn_i].len() != conv.len()
+                    || snap.gdn_recurrent[gdn_i].len() != recurrent.len()
+                {
+                    return Err(format!("Qwen4Exp GDN[{gdn_i}] buffer size mismatch"));
+                }
+                gdn_i += 1;
+            }
+            MixerState::Attn { kv, index } => {
+                if attn_i >= snap.attn_kv.len()
+                    || attn_i >= snap.attn_index_raw.len()
+                    || attn_i >= snap.attn_index_pooled.len()
+                {
+                    return Err("Qwen4Exp Attn layer count mismatch".to_owned());
+                }
+                kv.validate_snapshot(&snap.attn_kv[attn_i], pos)
+                    .map_err(|e| format!("Qwen4Exp KV[{attn_i}] invalid: {e}"))?;
+                let (want_raw, want_pooled) = if index.is_some() {
+                    (pos * INDEX_ROW_BYTES, (pos / 4) * INDEX_ROW_BYTES)
+                } else {
+                    (0, 0)
+                };
+                if snap.attn_index_raw[attn_i].len() != want_raw
+                    || snap.attn_index_pooled[attn_i].len() != want_pooled
+                {
+                    return Err(format!("Qwen4Exp index[{attn_i}] byte length mismatch"));
+                }
+                attn_i += 1;
+            }
+        }
+    }
+    if gdn_i != snap.gdn_conv.len()
+        || gdn_i != snap.gdn_recurrent.len()
+        || attn_i != snap.attn_kv.len()
+        || attn_i != snap.attn_index_raw.len()
+        || attn_i != snap.attn_index_pooled.len()
+    {
+        return Err("Qwen4Exp snapshot has extra layers".to_owned());
+    }
+    if need_mtp {
+        let Some(ref ms) = snap.mtp else {
+            return Err("Qwen4Exp snapshot lacks MTP state".to_owned());
+        };
+        let Some(ref m) = model.mtp else {
+            return Err("MTP head not loaded".to_owned());
+        };
+        if ms.last_stack.len() != HD {
+            return Err(format!("MTP last_stack len {} != {HD}", ms.last_stack.len()));
+        }
+        let Some(MixerState::Attn { kv, index }) = m.state_ref() else {
+            return Err("MTP head missing attention state".to_owned());
+        };
+        kv.validate_snapshot(&ms.kv, ms.mtp_pos)
+            .map_err(|e| format!("MTP KV invalid: {e}"))?;
+        let (want_raw, want_pooled) = if index.is_some() {
+            (
+                ms.mtp_pos * INDEX_ROW_BYTES,
+                (ms.mtp_pos / 4) * INDEX_ROW_BYTES,
+            )
+        } else {
+            (0, 0)
+        };
+        if ms.index_raw.len() != want_raw || ms.index_pooled.len() != want_pooled {
+            return Err("MTP index plane byte length mismatch".to_owned());
+        }
+    }
+    if let Some(ref logits) = snap.last_logits {
+        if logits.len() != VOCAB {
+            return Err(format!(
+                "Qwen4Exp snapshot logits len {} != {VOCAB}",
+                logits.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_snapshot(
+    model: &mut Qwen4ExpModel,
+    state: &mut Qwen4ExpState,
+    need_mtp: bool,
+    snap: &Qwen4PrefixSnapshot,
+) -> Result<()> {
+    validate_snapshot(model, state, need_mtp, snap)?;
+    let pos = snap.tokens.len();
+    let stream = &model.dev.s;
+    let copy_res: Result<()> = (|| {
+        unsafe {
+            stream.htod_async(
+                state.ple_conv.ptr(),
+                snap.ple_conv.as_ptr(),
+                snap.ple_conv.len(),
+            )?;
+        }
+        let mut gdn_i = 0usize;
+        let mut attn_i = 0usize;
+        for mixer in &mut state.mixers {
+            match mixer {
+                MixerState::Gdn { conv, recurrent } => {
+                    unsafe {
+                        stream.htod_async(
+                            conv.ptr(),
+                            snap.gdn_conv[gdn_i].as_ptr(),
+                            snap.gdn_conv[gdn_i].len(),
+                        )?;
+                        stream.htod_async(
+                            recurrent.ptr(),
+                            snap.gdn_recurrent[gdn_i].as_ptr(),
+                            snap.gdn_recurrent[gdn_i].len(),
+                        )?;
+                    }
+                    gdn_i += 1;
+                }
+                MixerState::Attn { kv, index } => {
+                    kv.restore(stream, &snap.attn_kv[attn_i], pos)?;
+                    if let Some(planes) = index {
+                        let raw = &snap.attn_index_raw[attn_i];
+                        let pooled = &snap.attn_index_pooled[attn_i];
+                        if !raw.is_empty() {
+                            unsafe {
+                                stream.htod_async(planes.raw.ptr(), raw.as_ptr(), raw.len())?;
+                            }
+                        }
+                        if !pooled.is_empty() {
+                            unsafe {
+                                stream.htod_async(
+                                    planes.pooled.ptr(),
+                                    pooled.as_ptr(),
+                                    pooled.len(),
+                                )?;
+                            }
+                        }
+                    }
+                    attn_i += 1;
+                }
+            }
+        }
+        if need_mtp {
+            if let (Some(ms), Some(m)) = (&snap.mtp, &mut model.mtp) {
+                if let Some(MixerState::Attn { kv, index }) = m.state_mut() {
+                    kv.restore(stream, &ms.kv, ms.mtp_pos)?;
+                    if let Some(planes) = index {
+                        if !ms.index_raw.is_empty() {
+                            unsafe {
+                                stream.htod_async(
+                                    planes.raw.ptr(),
+                                    ms.index_raw.as_ptr(),
+                                    ms.index_raw.len(),
+                                )?;
+                            }
+                        }
+                        if !ms.index_pooled.is_empty() {
+                            unsafe {
+                                stream.htod_async(
+                                    planes.pooled.ptr(),
+                                    ms.index_pooled.as_ptr(),
+                                    ms.index_pooled.len(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    let sync_res = stream.synchronize();
+    copy_res?;
+    sync_res?;
+    state.position = pos;
+    state.history = snap.history;
+    Ok(())
+}
+
+/// Open a `DiskPrefixStore` for `qwen4_exp` when `prefix_cache_dir` is configured.
+pub(super) fn open_disk_store(
+    dir: &Path,
+    pack: &Path,
+    pack_initial_meta: Option<&std::fs::Metadata>,
+    model: &Qwen4ExpModel,
+    max_ctx: usize,
+    prefix_cache_dir: Option<&Path>,
+    prefix_cache_max_gib: f64,
+    vision_tag: &str,
+) -> Option<DiskPrefixStore> {
+    if !env_enabled() {
+        return None;
+    }
+    let cache_dir = prefix_cache_dir?;
+    let max_bytes = max_bytes_from_gib(prefix_cache_max_gib)?;
+    let fp = compute_fingerprint(dir, pack, pack_initial_meta, model, max_ctx, vision_tag);
+    match DiskPrefixStore::open(
+        cache_dir.to_path_buf(),
+        DiskEngineKind::Qwen4Exp,
+        fp,
+        max_bytes,
+    ) {
+        Ok(store) => {
+            if !store.is_empty() {
+                eprintln!(
+                    "[prefix-disk] qwen4_exp loaded {} cached entries ({:.1} MiB / {:.1} GiB cap) from {}",
+                    store.len(),
+                    store.total_bytes() as f64 / (1024.0 * 1024.0),
+                    prefix_cache_max_gib,
+                    cache_dir.display(),
+                );
+            }
+            Some(store)
+        }
+        Err(e) => {
+            eprintln!(
+                "[prefix-disk] warning: disabling qwen4_exp disk cache at {}: {e}",
+                cache_dir.display()
+            );
+            None
+        }
+    }
+}
+
+fn compute_fingerprint(
+    dir: &Path,
+    pack: &Path,
+    pack_initial_meta: Option<&std::fs::Metadata>,
+    model: &Qwen4ExpModel,
+    max_ctx: usize,
+    vision_tag: &str,
+) -> u64 {
+    let mut h = StreamingHasher::new();
+    h.update(b"M3TISPFX_QWEN4_V1");
+    if let Ok(cfg_digest) = digest_file_full(&dir.join("config.json")) {
+        h.update(&cfg_digest.to_le_bytes());
+    }
+    if let Ok(idx_digest) = digest_file_full(&dir.join("model.safetensors.index.json")) {
+        h.update(&idx_digest.to_le_bytes());
+    }
+    if let Some(meta) = pack_initial_meta {
+        if let Ok(pack_digest) =
+            digest_pack_identity(pack, model.moe.pool.pack_fd(), meta, &model.moe.pool.catalog)
+        {
+            h.update(&pack_digest.to_le_bytes());
+        }
+    }
+    let flags: [u8; 10] = [
+        u8::from(max_ctx > DENSE_LIMIT),
+        u8::from(super::hc_int8()),
+        u8::from(super::hc_tc()),
+        u8::from(super::hc_half()),
+        u8::from(super::attn_tc()),
+        u8::from(super::dense_tc()),
+        u8::from(super::router_tc()),
+        u8::from(super::flash_decode()),
+        u8::from(model.mtp.is_some()),
+        u8::from(mtp::mean_tap()),
+    ];
+    h.update(&flags);
+    h.update(&(mtp::position_shift() as u64).to_le_bytes());
+    h.update(&(model.layers.len() as u64).to_le_bytes());
+    h.update(vision_tag.as_bytes());
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_kv(pos: usize) -> TieredKvSnapshot {
+        let row_bytes = 2 * 256 * 2;
+        TieredKvSnapshot {
+            cold_end: 0,
+            hot_k: vec![0x3c; pos * row_bytes],
+            hot_v: vec![0x40; pos * row_bytes],
+            sink_k: Vec::new(),
+            sink_v: Vec::new(),
+            cold_k_q: Vec::new(),
+            cold_k_s: Vec::new(),
+            cold_v_q: Vec::new(),
+            cold_v_s: Vec::new(),
+        }
+    }
+
+    fn sample_snapshot(with_mtp: bool, with_logits: bool) -> Qwen4PrefixSnapshot {
+        let pos = 20usize;
+        Qwen4PrefixSnapshot {
+            tokens: (100..120).collect(),
+            vision_spans: Vec::new(),
+            rope_delta: -3,
+            history: [118, 119],
+            ple_conv: vec![7u8; 64],
+            gdn_conv: vec![vec![1u8; 32], vec![2u8; 32]],
+            gdn_recurrent: vec![vec![3u8; 64], vec![4u8; 64]],
+            attn_kv: vec![sample_kv(pos)],
+            attn_index_raw: vec![vec![5u8; pos * INDEX_ROW_BYTES]],
+            attn_index_pooled: vec![vec![6u8; (pos / 4) * INDEX_ROW_BYTES]],
+            mtp: with_mtp.then(|| MtpPrefixSnapshot {
+                kv: sample_kv(pos - 1),
+                index_raw: vec![8u8; (pos - 1) * INDEX_ROW_BYTES],
+                index_pooled: vec![9u8; ((pos - 1) / 4) * INDEX_ROW_BYTES],
+                mtp_pos: pos - 1,
+                last_stack: vec![0.25; 16],
+            }),
+            last_logits: with_logits.then(|| vec![1.5f32; 32]),
+        }
+    }
+
+    #[test]
+    fn disk_prefix_store_qwen4_roundtrip_with_and_without_mtp() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_qwen4_pfx_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (idx, (with_mtp, with_logits)) in
+            [(false, true), (true, true), (true, false)].into_iter().enumerate()
+        {
+            let fp = 0x4444_0000_0000_0001u64 + idx as u64;
+            let snap = sample_snapshot(with_mtp, with_logits);
+            {
+                let mut store =
+                    DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20)
+                        .unwrap();
+                let meta = DiskPrefixMeta {
+                    tokens: &snap.tokens,
+                    vision_spans: &snap.vision_spans,
+                    pos: snap.tokens.len(),
+                    has_logits: snap.last_logits.is_some(),
+                    has_drafter: snap.mtp.is_some(),
+                    has_tiered_kv: false,
+                };
+                store
+                    .save_stream(&meta, |w| write_payload(w, &snap))
+                    .unwrap();
+            }
+            let mut reopened =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+            let mut query = snap.tokens.clone();
+            if !with_logits {
+                assert!(
+                    reopened.find_best(&snap.tokens, &[], 4096, true).is_none(),
+                    "exact match without logits must not be selected"
+                );
+                query.push(999);
+            }
+            let (entry_idx, matched) = reopened
+                .find_best(&query, &[], 4096, true)
+                .expect("expected persisted Qwen4Exp entry");
+            assert_eq!(matched, snap.tokens.len());
+            let (loaded_meta, body) = reopened.load_stream(entry_idx, read_payload).unwrap();
+            assert_eq!(loaded_meta.tokens, snap.tokens);
+            assert_eq!(loaded_meta.has_logits, with_logits);
+            assert_eq!(loaded_meta.has_drafter, with_mtp);
+            assert_eq!(body.rope_delta, snap.rope_delta);
+            assert_eq!(body.history, snap.history);
+            assert_eq!(body.ple_conv, snap.ple_conv);
+            assert_eq!(body.gdn_conv, snap.gdn_conv);
+            assert_eq!(body.gdn_recurrent, snap.gdn_recurrent);
+            assert_eq!(body.attn_kv[0].hot_k, snap.attn_kv[0].hot_k);
+            assert_eq!(body.attn_index_raw, snap.attn_index_raw);
+            assert_eq!(body.attn_index_pooled, snap.attn_index_pooled);
+            assert_eq!(body.last_logits, snap.last_logits);
+            match (&body.mtp, &snap.mtp) {
+                (Some(got), Some(want)) => {
+                    assert_eq!(got.mtp_pos, want.mtp_pos);
+                    assert_eq!(got.kv.hot_k, want.kv.hot_k);
+                    assert_eq!(got.index_raw, want.index_raw);
+                    assert_eq!(got.index_pooled, want.index_pooled);
+                    assert_eq!(got.last_stack, want.last_stack);
+                }
+                (None, None) => {}
+                _ => panic!("MTP snapshot presence mismatch"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
