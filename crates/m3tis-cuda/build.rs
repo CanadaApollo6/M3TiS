@@ -18,6 +18,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_sparse_decode.cuh").display());
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_rotary.cuh").display());
+    println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_routes.cuh").display());
 
     for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "vision_ops"] {
         let src = root.join(format!("kernels/{name}.cu"));
