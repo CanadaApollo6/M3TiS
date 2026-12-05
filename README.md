@@ -2,12 +2,13 @@
 
 M3TiS is a zero-dependency Rust, C++, and CUDA inference engine for large sparse Mixture-of-Experts and dense hybrid language models on single-GPU consumer workstations. For sparse MoE checkpoints, it treats GPU VRAM, pinned host RAM, and raw NVMe storage (`O_DIRECT` via dual Linux `io_uring` rings) as one exclusive 3-tier expert residency pool.
 
-On one NVIDIA RTX 3090 (24 GiB VRAM), Intel i5-13600K, 64 GiB DDR5, and one Samsung 990 PRO NVMe drive, M3TiS runs four model families with native streaming vision encoders (Qwen3-VL and Inkling-2, 0 MiB idle VRAM), shared-prefix lockstep batched decode (`B=2..8`), direct `cp.async` EXL3 dense execution (`1b..8b` MCG and `mul1`), a unified NVMe disk prefix cache (`M3TISPFX` v2), and a persistent pre-packed NVMe dense weight cache (`M3TISWGT` v1):
+On one NVIDIA RTX 3090 (24 GiB VRAM), Intel i5-13600K, 64 GiB DDR5, and one Samsung 990 PRO NVMe drive, M3TiS runs five model families with native streaming vision encoders (Qwen3-VL and Inkling-2, 0 MiB idle VRAM), shared-prefix lockstep batched decode (`B=2..8`), direct `cp.async` EXL3 dense execution (`1b..8b` MCG and `mul1`), a unified NVMe disk prefix cache (`M3TISPFX` v2), and a persistent pre-packed NVMe dense weight cache (`M3TISWGT` v1):
 
 - **GLM-5.3-Flash** (320B total parameters, 18B active, EXL3 MCG 3-bit and 2-bit routed experts with DFlash2 and CUDA Driver Graphs). It reaches **79.7 tok/s** median (**82.5 tok/s** peak) on 512-token Rust edits, **73.8 tok/s** on novel Rust code generation, **59.5 tok/s** median (**65.2 tok/s** peak) on prose, **679.9 tok/s** cold prefill at 128K context, **0.21 s** time to first token from a 128K NVMe prefix cache, **40.0x** cross-restart `M3TISPFX` v2 prefix reload, and **9.58 s** warm startup from `M3TISWGT` v1 (**4.62x** faster than 44.27 s cold BF16 packing).
 - **Qwen3.5-MoE and Ornith-1.5** (EXL3 `mul1` routed experts with DFlash v1 and DFlash2, plus native on-demand `Qwen3_5VisionModel` with 3D M-RoPE). `Ornith-1.5-35B-A3B` runs with CUDA Driver Graphs, swapped-operand `sm_86` Tensor Core kernels, stacked projections, and an exact 6-gram prompt-copy proposer ahead of DFlash v1, reaching **365.6 tok/s** on novel Rust code (quiet GPU, 7.72 ms unpreempted `nsys` round median), **416.6 to 426.4 tok/s** on code edits, **654.0 tok/s** aggregate shared-prefix `B=8` batched decode (**2.83x** over `B=1` serial), **4,677.8 tok/s** cold macro-batch prefill (**4,589.0 tok/s** on 5.5K WHT-Q4 cold KV), **9.5 ms** live-repeat prefix hits, **7.0x** cross-restart NVMe prefix reload, and **0.50 to 0.77 s** warm dense weight cache reload. `Ornith-1.5-122B` reaches **1,158.3 tok/s** cold 8K prefill, **92.7 to 106.7 tok/s** warm Rust decode under `--preset warp` (**54.2 to 58.5 tok/s** under `--preset exact`), and **1,015.4 tok/s** prefill with **42.0 to 50.4 tok/s** decode in live 7.5K to 10.3K Pi tool-calling sessions with zero NVMe misses.
 - **Qwen3.8-27B** (`qwen3_5`, dense 27B hybrid with 48 GatedDeltaNet layers, 16 gated GQA layers, dense SwiGLU `FF=17408`, direct `cp.async` EXL3 dense execution on unmodified trellis weights, 256-module GPU-fused `harness-hub/Qwen3.8-27B-pi-adapted` thinking LoRA, double-buffered `cp.async` Q4 Tensor Core decode, CUDA Driver Graphs, `incoai/Qwen3.8-27B-DFlash2`, and native on-demand `Qwen3_5VisionModel` at `0.999537` cosine parity against Hugging Face `transformers 5.24.0`). With `--no-lora`, direct EXL3 cuts cold startup from 25.62 s to **7.52 to 8.98 s** (**2.9 to 3.4x** faster, zero weight cache required), saves **1.40 GiB** VRAM (`13.46` to `12.06 GiB` dense), and raises median serial decode by **+6.4%** (**31.75** vs 29.85 tok/s across 5 interleaved runs). With Pi LoRA active, warm `M3TISWGT` v1 startup drops from 31.80 s to **13.34 s**. It fits Q4 target, Q4 DFlash2, and 64K WHT-Q4 KV in **16.16 GiB** VRAM (or Q3 target, Q3 DFlash2, and 128K WHT-Q4 KV in **14.37 GiB** VRAM), reaching **166.0 tok/s** on Rust code edits, **116.6 to 137.0 tok/s** on novel Rust code generation, **86.5 to 90.7 tok/s** on prose, **272.1 tok/s** aggregate `B=8` batched decode (**5.51x** over `B=1` serial), **458.8 tok/s** cold prefill on a 14K cold-archive needle prompt, and **12.7x** cross-restart NVMe prefix reload with Pi LoRA and vision.
 - **Inkling-2-Mini** (`inkling2_loop`, 24 physical layers unrolled to 48 logical visits, LUT-vectorized 8-lane `uint4` NVFP4 and MXFP8 routed experts, `K % 256` `cp.async` Q4 TC `m8`, full 48-visit and SConv CUDA Driver Graphs, `incoai/Inkling-2-Mini-DFlash2` as the default drafter alongside native `mtp.safetensors` DSpark fallback, load-time fused `harness-hub/Inkling-2-Mini-pi-adapted` thinking LoRA, and native on-demand `Inkling2VisionModel` Perception-Encoder ViT). It loads 100% VRAM-resident on RTX 3090 in **8.26 s** warm with `M3TISWGT` v1 (**3.34x** faster than 27.55 s baseline cold load, with 667.3 MiB dense in 0.42 s and 211.3 MiB DFlash2 in 0.13 s), reaching **125.7 tok/s** on code edits, **99.1 tok/s** in live `m3tis serve` Rust code generation (**85.9 tok/s** interleaved steady-state on a shared desktop GPU, **91.6 tok/s** uncontended serial), **242.2 tok/s** aggregate `B=8` batched decode (**2.50x** over `B=1` serial), **798.7 to 886.7 tok/s** fused `sm_86` Tensor Core NVFP4 and MXFP8 prefill, **4.4x** cross-restart NVMe prefix reload, and 128K context with 24/24 lossless experts in VRAM via WHT-Q4 tiered KV.
+- **Qwen3.8-Flash-Next** (`qwen4_exp`, 125B total parameters, about 6B active, turboderp EXL3 2.68 bpw routed experts in a VRAM and pinned-RAM cache, the 48 GiB PLE n-gram table read from NVMe, four fp32 hyper-connection streams, QSA sparse attention, and exact INT8 decode CUDA Graphs). In `m3tis serve` at the default 32K context it reaches **94.4 tok/s** warm short chat on new prompts (**100.1 tok/s** on repeats), **91 to 98 tok/s** decode after a 6K prompt, and **2.3K to 2.7K tok/s** 6K prefill. An opt-in MTP draft head (`M3TIS_QWEN4_MTP=1`) verifies 3 rows in **14.3 ms** at 6K context (1.6x one decode step) and matches greedy output token for token.
 
 ![M3TiS RTX 3090 Benchmarks](docs/assets/benchmarks.png)
 
@@ -88,6 +89,18 @@ Measured with `thinkingmachines/Inkling-2-Mini` (24 physical layers unrolled to 
 | Native streaming vision (`Inkling2VisionModel`) | Perception-Encoder ViT + CLS + LayerScale, OpenAI `image_url` and `--image` | Streams 1 ViT block at a time, 0 MiB idle VRAM | Verified live on RTX 3090 via CLI and HTTP server with SHA-256 multimodal prefix caching |
 | 33.7K cold-archive needle at 128K ctx (`max_ctx=131072`, shared GPU) | `--kv-tier q4` (default), TC cold prefill | **275.2 tok/s** prefill, **33.2 to 34.9 tok/s** DSpark decode | Fits **128K context plus 24/24 lossless native experts** in VRAM with 0.70 GiB spare; exact verbatim recall (`M3TIS-SAPPHIRE-9042-DELTA`) |
 
+### Qwen3.8-Flash-Next (`qwen4_exp`)
+
+Measured with `CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2` (turboderp EXL3 2.68 bpw: 36.3 GiB `experts.m3tis` pack, 48.3 GiB n-gram table) under the catalog defaults: 32K context, 10,675 expert slots in VRAM and 24,064 in pinned RAM, short-context hit/miss split and pre-gating on.
+
+| Workload | Configuration | Throughput | Verification |
+| --- | --- | --- | --- |
+| Short chat, new prompts (warm) | `m3tis serve qwen3.8-flash-next` | **94.4 tok/s** (**100.1 tok/s** on repeated prompts) | Six-case KL gate unchanged from the exact build (mean KL 0.176167, top-1 0.8699, NLL 3.43713) |
+| Decode after a 6K prompt | Same | **91 to 98 tok/s** | Same KL gate |
+| 6K prompt prefill | Same | **2.3K to 2.7K tok/s** | Agent prompts p0 to p4: logits bit-identical to the tile-major reference |
+| MTP 3-row verify | `M3TIS_QWEN4_MTP=1`, exact multi-row verify CUDA Graph | **14.3 ms** at 6K, **14.7 ms** at 32K (1.6x one decode step); 2.72 tokens per verify on short chat | Speculative output equals greedy, 298/298 tokens |
+| Slim bundle load | Stripped shards plus shipped pack | **16.6 s** warm load | Logits bit-identical to the full checkpoint |
+
 ## Architecture
 
 M3TiS uses zero third-party Rust crates. The workspace contains six crates and fifteen kernel files.
@@ -143,24 +156,25 @@ The build produces `./target/release/m3tis`.
 
 ## Quick start
 
-List built-in catalog models (`glm-5.3-flash`, `ornith-1.5-35b`, `ornith-1.5-122b`, `ornith-1.5-397b`, `inkling-2-mini`, and `qwen3.8-27b`):
+List built-in catalog models (`glm-5.3-flash`, `qwen3.8-flash-next`, `ornith-1.5-35b`, `ornith-1.5-122b`, `ornith-1.5-397b`, `inkling-2-mini`, and `qwen3.8-27b`):
 
 ```bash
 ./target/release/m3tis models
 ```
 
-1. Pull a model and its companion drafter or default Pi LoRA adapter (for example `qwen3.8-27b`, `inkling-2-mini`, `ornith-1.5-35b`, `ornith-1.5-122b`, or `glm-5.3-flash`):
+1. Pull a model and its companion drafter or default Pi LoRA adapter (for example `qwen3.8-27b`, `inkling-2-mini`, `ornith-1.5-35b`, `ornith-1.5-122b`, `qwen3.8-flash-next`, or `glm-5.3-flash`):
 
 ```bash
 ./target/release/m3tis pull qwen3.8-27b
 ./target/release/m3tis pull inkling-2-mini
 ./target/release/m3tis pull ornith-1.5-35b
+./target/release/m3tis pull qwen3.8-flash-next
 # Or pull Ornith-1.5-122B + 122B-DFlash2, or GLM-5.3-Flash + DFlash2:
 ./target/release/m3tis pull ornith-1.5-122b
 ./target/release/m3tis pull glm-5.3-flash
 ```
 
-2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically, after a free-disk check, for Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) and GLM-5.3 EXL3 checkpoints that ship without one. In the catalog, those are `qwen3.8-flash-next` (39 GB, about a minute) and `ornith-1.5-397b` (168 GB, on top of its 179 GB download), and the download size check counts the pack and 1 GiB of build headroom too: `serve` and `run` refuse to start a download whose pack will not fit, while `m3tis pull` warns and downloads. `forward-check` and `bench-moe` never build a pack:
+2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically, after a free-disk check, for Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) and GLM-5.3 EXL3 checkpoints that ship without one. In the catalog, only `ornith-1.5-397b` needs one (168 GB, on top of its 179 GB download): the `qwen3.8-flash-next` bundle ships its 39 GB pack, and turboderp's upstream Flash-Next shards get one built in about a minute. The download size check counts the pack and 1 GiB of build headroom too: `serve` and `run` refuse to start a download whose pack will not fit, while `m3tis pull` warns and downloads. `forward-check` and `bench-moe` never build a pack:
 
 ```bash
 ./target/release/m3tis pack /path/to/model-dir   # writes /path/to/model-dir/experts.m3tis
