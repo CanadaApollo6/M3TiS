@@ -690,6 +690,50 @@ GDN cost does not grow with context. The candidates are skipping the miss wave w
 ### Not verified
 
 - The engine fault path of the bounded waits.
-- Pre-gating on prompts other than p0 and on the tier pool. It is off by default, and with it off the captured graph is unchanged.
+- Pre-gating on the tier pool. The KL dumps cover p0 to p4, and the server check covers p0 and p3.
 - The non-blocking pre-gate's exactness. It was not run through the KL suite.
 - The 2 bpw estimates. They need a re-encoded pack and the KL suite.
+
+## Unit 5d: the 6K decode gap
+
+Branch `t3/qwen4-unit5d` from `7f0b06b`. Each change keeps the logits bit-identical: agent p0 to p4 bit-exact, and the KL suite unchanged (short 0.000432, agent NLL 3.43713, top-1 0.8699). Timings decode p0 with the 124 tokens forced (`p0-exact-cont.bin`), in ms per step, first request / warm.
+
+| Commit | Change | 8K context | 32K context (default) |
+| --- | --- | ---: | ---: |
+| `7f0b06b` | Merge | 11.04 / 10.75 | — |
+| `4014623` | Miss wave on its own stream beside the hit wave | 10.77 / 10.56 | — |
+| `333fb9d` | Radix select for one-row indexes up to 4,096 blocks | 10.80 / 10.50 | 11.51 / 11.25 |
+| `5ba63f2` | Pre-gating at `n=2` by default | 10.50 / 10.42 | 11.25 / 11.03 |
+| `6c906bd` | Radix select up to 8,192 blocks | 10.60 / 10.38 | 10.76 / 10.54 |
+
+- **Miss wave.** About 27 of 48 layers have no misses at a step. A layer's empty miss wave was serial behind its hit wave. It now runs on a side stream with its own scratch and joins before the combine. CUDA conditional nodes (driver 620.73.04, CUDA 13.5) work but cost more: about 19 µs of body launch per miss layer and 3.5 µs per test. `M3TIS_QWEN4_MISS_BRANCH=0` restores the serial wave.
+- **One-row select.** Four 8-bit radix passes find the 512th key, and one block scan emits the winners in ID order, the same IDs as the sorts. The kernel is chosen at capture from the largest position, so at the default 32K context every one-row select used the chunked 64-bit sort (630 µs per step after 6K) until `6c906bd`. Multi-row selects (MTP and DFlash verify) are unchanged, so above 16K context they still use the chunked sort. `M3TIS_QWEN4_INDEX_RADIX=0` restores the sorts (11.39 / 11.06 at 32K). The gate runs at 8K, so `QWEN4_KL_MAX_CTX=32768` reran the six KL dumps at 32K: they match byte for byte with the radix select on and off, and they match the 8K dumps.
+- **Pre-gating.** See *Pre-gating after the miss branch*.
+
+### Older-KV tier sizing
+
+Measured at load (`state+kv`, which includes about 116 MiB of GDN and other fixed state):
+
+| Context | `state+kv` | Fp16 K and V | Index planes | VRAM experts |
+| ---: | ---: | ---: | ---: | ---: |
+| 6,272 | 286 MiB | 147 MiB | 23 MiB | 10,430 |
+| 8,192 | 338 MiB | 192 MiB | 30 MiB | 10,368 |
+| 16,384 | 560 MiB | 384 MiB | 60 MiB | 10,219 |
+| 32,768 | 1,004 MiB | 768 MiB | 120 MiB | 9,928 |
+
+Each context token costs 27.75 KiB over the twelve attention layers: 24 KiB of K and V and 3.75 KiB of index planes. One expert slot is 1.52 MiB.
+
+Sweeping the expert budget at 8K context (10,398, 10,079, 9,739 and 9,400 slots) gives the marginal value of a slot after 6K:
+
+| Pre-gating | Misses per step per 1,000 slots | ms per step per 1,000 slots | ms per miss |
+| --- | ---: | ---: | ---: |
+| Off | 4.9 | 0.34 | 0.069 |
+| `n=2` | 3.9 | 0.21 | 0.055 |
+
+The 32K default holds 440 fewer slots than 8K. The fit predicts 1.7 more misses per step, and the run measures 1.6 (20.8 against 19.2).
+
+A WHT-Q4 older tier (table under *Older KV capacity*) frees 26, 134 and 308 slots at 6K, 16K and 32K context. With `n=2` that is 0.1, 0.5 and 1.2 fewer misses per step, and 6, 29 and 66 µs per step (at most 0.6%). It also needs FP16-compatible packing, sparse attention that reads quantized rows, and a KL pass. Its use is a longer context in the same VRAM, not 6K decode speed. Larger levers for 6K decode:
+
+- Lending the unused part of the context to the pool: at 32K context with 6K in use, 722 MiB, about 474 slots (exact, but the pool must return slots as the context grows).
+- 2 bpw cold experts: about 2,000 more slots (see *Capacity estimate for 6K decode*), if KL allows.
+
