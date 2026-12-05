@@ -18,6 +18,60 @@ fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
+/// Gate pre-gating on rolling miss pressure so warm working sets skip speculative staging
+/// (`M3TIS_QWEN4_PREGATE_ADAPTIVE=0` keeps static always-on staging).
+fn pregate_adaptive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE_ADAPTIVE").map_or(true, |v| v != "0"))
+}
+
+/// Hysteresis controller for adaptive pre-gating.
+///
+/// Tracks `raw_miss_signal = step_miss_layers + step_staged_used` so useful pre-gating does not
+/// mask its own demand signal and oscillate. Starts inactive when adaptive so warm repeats never
+/// pay wrong-guess eviction thrash, activates immediately when miss pressure rises, and pauses
+/// after two consecutive low-miss steps.
+#[derive(Clone, Copy, Debug)]
+struct AdaptivePregate {
+    enabled: bool,
+    active: bool,
+    low_streak: u8,
+}
+
+impl AdaptivePregate {
+    const HIGH_THRESHOLD: usize = 8;
+    const LOW_THRESHOLD: usize = 5;
+    const LOW_STREAK_OFF: u8 = 2;
+
+    fn new(adaptive: bool) -> Self {
+        Self { enabled: adaptive, active: !adaptive, low_streak: 0 }
+    }
+
+    fn should_stage(&self) -> bool {
+        !self.enabled || self.active
+    }
+
+    fn observe_step(&mut self, miss_layers: usize, staged_used: usize) {
+        if !self.enabled {
+            return;
+        }
+        let raw_signal = miss_layers + staged_used;
+        if !self.active {
+            if raw_signal >= Self::HIGH_THRESHOLD {
+                self.active = true;
+                self.low_streak = 0;
+            }
+        } else if raw_signal <= Self::LOW_THRESHOLD {
+            self.low_streak = self.low_streak.saturating_add(1);
+            if self.low_streak >= Self::LOW_STREAK_OFF {
+                self.active = false;
+                self.low_streak = 0;
+            }
+        } else {
+            self.low_streak = 0;
+        }
+    }
+}
 /// A split graph runs each layer's miss wave on a branch beside the hit wave, with its
 /// own scratch (`M3TIS_QWEN4_MISS_BRANCH=0`: after the hit wave on the routed stream).
 fn miss_branch() -> bool {
@@ -55,6 +109,7 @@ pub(super) struct CacheGraph {
     hints: PinnedHostBuf,
     _pregate: Vec<DeviceBuf>,
     pregate: bool,
+    adaptive: AdaptivePregate,
     /// The dense graph splits and pre-gates too (`short_split`).
     dense_split: bool,
     staged: Vec<usize>,
@@ -270,7 +325,8 @@ impl CacheGraph {
         let dense = capture(0, dense_split)?;
         let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1, true)?) } else { None };
         let gated = (sparse.is_some() || dense_split) && pregate_max() > 0;
-        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated, dense_split, staged: Vec::new(), stats: [0; 4],
+        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated,
+                  adaptive: AdaptivePregate::new(pregate_adaptive()), dense_split, staged: Vec::new(), stats: [0; 4],
                   _miss: missing, _miss_wave: miss_wave, service: d.ctx.stream()?, done: d.ctx.event()? })
     }
 
@@ -283,6 +339,9 @@ impl CacheGraph {
         let words = self.rows.as_mut_ptr().cast::<u32>();
         let hints = self.hints.as_mut_ptr().cast::<u32>();
         let gated = self.pregate && (pos >= DENSE_LIMIT || self.dense_split);
+        let stage_this_step = gated && self.adaptive.should_stage();
+        let mut step_miss_layers = 0usize;
+        let mut step_staged_used = 0usize;
         let mut grants = Grants { words, hints, layers: model.layers.len(), stream: &d.s, armed: true };
         let runtime = &mut model.moe;
         runtime.pool.flush_dev_map_if_dirty(&d.s)?;
@@ -317,8 +376,11 @@ impl CacheGraph {
             }
             dump_routes(1, layer, &keys.map(|k| (k - layer * 512) as i32));
             if gated && layer > 0 {
-                self.stats[2] += self.staged.iter().filter(|k| keys.contains(k)).count() as u64;
+                let used = self.staged.iter().filter(|k| keys.contains(k)).count();
+                self.stats[2] += used as u64;
                 self.stats[3] += u64::from(status == 2);
+                step_staged_used += used;
+                step_miss_layers += usize::from(status == 2);
             }
             if let Err(error) = runtime.pool.demand_with_scales(
                 &self.service, layer * 512, 512, &keys, &mut runtime.scales,
@@ -335,7 +397,7 @@ impl CacheGraph {
                 grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
             }
             if gated && layer + 1 < model.layers.len() {
-                if let Err(error) = self.prefetch(&grants, runtime, &d.s, layer + 1) {
+                if let Err(error) = self.prefetch(&grants, runtime, &d.s, layer + 1, stage_this_step) {
                     // As for a failed demand: finish partially submitted transfers before the
                     // guard releases the graph.
                     let _ = runtime.pool.copy_stream.synchronize();
@@ -344,13 +406,16 @@ impl CacheGraph {
                 }
             }
         }
+        if gated {
+            self.adaptive.observe_step(step_miss_layers, step_staged_used);
+        }
         runtime.pool.mark_compute_done(&d.s)?;
         grants.armed = false;
         Ok(())
     }
 
     /// Stage the hinted experts of `layer` that are not in VRAM, then release its route.
-    fn prefetch(&mut self, grants: &Grants, runtime: &mut MoeRuntime, s: &Stream, layer: usize) -> Result<()> {
+    fn prefetch(&mut self, grants: &Grants, runtime: &mut MoeRuntime, s: &Stream, layer: usize, stage: bool) -> Result<()> {
         let ready = grants.hint(layer, ROUTES_READY);
         let started = std::time::Instant::now();
         let mut spins = 0u32;
@@ -370,7 +435,7 @@ impl CacheGraph {
             std::hint::spin_loop();
         };
         self.staged.clear();
-        if status == 2 {
+        if status == 2 && stage {
             let mut keys = [0usize; 10];
             for (slot, key) in keys.iter_mut().enumerate() {
                 let id = unsafe { grants.hints.add(layer * WORDS + slot).read_volatile() } as usize;
@@ -410,6 +475,33 @@ impl CacheGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_pregate_hysteresis_protects_warm_repeats_and_activates_on_misses() {
+        let mut ctrl = AdaptivePregate::new(true);
+        assert!(!ctrl.should_stage(), "starts paused so warm repeats do not thrash VRAM");
+        for _ in 0..5 {
+            ctrl.observe_step(2, 0);
+            assert!(!ctrl.should_stage());
+        }
+        // Cold prompt arrives: activates immediately on first high-miss step.
+        ctrl.observe_step(18, 0);
+        assert!(ctrl.should_stage());
+        // Staged hits keep raw miss signal high even when demand misses drop.
+        ctrl.observe_step(4, 6);
+        assert!(ctrl.should_stage());
+        // Single low-miss dip does not flip off (hysteresis streak = 2).
+        ctrl.observe_step(3, 1);
+        assert!(ctrl.should_stage());
+        ctrl.observe_step(2, 0);
+        assert!(!ctrl.should_stage(), "turns off after two consecutive low-miss steps");
+
+        let mut static_ctrl = AdaptivePregate::new(false);
+        assert!(static_ctrl.should_stage());
+        static_ctrl.observe_step(0, 0);
+        static_ctrl.observe_step(0, 0);
+        assert!(static_ctrl.should_stage(), "non-adaptive mode stays always on");
+    }
 
     #[test]
     #[ignore = "requires CUDA mapped host memory and a physical graph replay"]

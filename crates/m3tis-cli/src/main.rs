@@ -1361,8 +1361,12 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
-        let eff_max_drafts = if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
+        let eff_max_drafts = if has_flag(args, "--no-drafter") {
+            0
+        } else if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
             max_drafts
+        } else if engine.arch() == ModelArch::Qwen4Exp && engine.has_drafter() {
+            2
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -2199,8 +2203,12 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         );
     }
 
-    let eff_max_drafts = if has_flag(args, "--max-drafts") {
+    let eff_max_drafts = if no_drafter {
+        0
+    } else if has_flag(args, "--max-drafts") {
         max_drafts
+    } else if engine.arch() == ModelArch::Qwen4Exp {
+        if engine.has_drafter() { 2 } else { 0 }
     } else if engine.arch() == ModelArch::Inkling2Loop || engine.arch() == ModelArch::Qwen35Dense {
         7
     } else if engine.arch() == ModelArch::Qwen35Moe {

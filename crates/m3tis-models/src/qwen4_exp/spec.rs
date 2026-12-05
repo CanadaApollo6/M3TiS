@@ -14,8 +14,12 @@ use super::*;
 const DEFAULT_K: usize = 2;
 const MAX_K: usize = 7;
 
+fn env_mtp_k() -> Option<usize> {
+    std::env::var("M3TIS_QWEN4_MTP_K").ok().and_then(|v| v.parse().ok())
+}
+
 pub(super) fn drafts_per_round() -> usize {
-    std::env::var("M3TIS_QWEN4_MTP_K").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_K).clamp(1, MAX_K)
+    env_mtp_k().unwrap_or(DEFAULT_K).clamp(1, MAX_K)
 }
 
 /// `M3TIS_QWEN4_VERIFY_ROWS=n` (n > 0): teacher_forced runs its decode positions as eager
@@ -194,12 +198,12 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
-    /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`, k from `M3TIS_QWEN4_MTP_K`;
-    /// a request's `max_drafts` only switches drafting on). Emits the same tokens as greedy
-    /// decode. `M3TIS_QWEN4_FORCE_TOKENS` and `M3TIS_QWEN4_TRAFFIC` do not apply here.
-    pub(super) fn generate_mtp(&mut self, prompt: &[i32], limit: usize, on_token: &mut dyn FnMut(i32) -> bool,
+    /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`; k comes from `M3TIS_QWEN4_MTP_K` if set,
+    /// else `max_drafts` clamped to `1..=MAX_K`). Emits the same tokens as greedy decode.
+    pub(super) fn generate_mtp(&mut self, prompt: &[i32], limit: usize, max_drafts: usize,
+                               on_token: &mut dyn FnMut(i32) -> bool,
                                result: &mut GenerateResult) -> Result<()> {
-        let k = drafts_per_round();
+        let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, MAX_K);
         let start = Instant::now();
         self.reset()?;
         self.prepare_verify(k + 1)?;

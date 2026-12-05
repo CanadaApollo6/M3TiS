@@ -223,7 +223,7 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
         base_url: base_url.clone(),
         extra_model_id: cat.is_none().then(|| served.clone()),
         context_window: max_ctx,
-        max_tokens: cat.map_or(16_384, |c| c.max_output_tokens),
+        max_tokens: cat.map_or(16_384, |_| 32_768),
     })?;
     let ext = write_asset("metis-stats.ts", STATS_EXTENSION)?;
     let theme = write_asset("metis.json", PI_THEME)?;

@@ -586,6 +586,7 @@ pub struct Qwen4ExpModel {
     head: Exl3Weight,
     mtp: Option<mtp::MtpHead>,
     dense_bytes: usize,
+    mtp_bytes: usize,
     prewarm_loaded: usize,
     prewarm_ram_loaded: usize,
     prewarm_secs: f64,
@@ -642,9 +643,11 @@ impl Qwen4ExpModel {
         let store = NgramStore::open(&st, dir, cfg.eos)?;
         let mut final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         let head = l.dense("lm_head", VOCAB, D)?;
+        let before_mtp = l.resident;
         let mut mtp = if mtp::enabled() { Some(mtp::MtpHead::load(&mut l)?) } else { None };
+        let mut mtp_bytes = l.resident - before_mtp;
         l.u.sync(&s)?;
-        let mut dense_bytes = l.resident;
+        let mut dense_bytes = before_mtp;
         drop(l);
         let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
         let compact = CompactMoe::new(ctx, expert_rows)?;
@@ -679,7 +682,6 @@ impl Qwen4ExpModel {
         let mut retired = Vec::new();
         for site in layers.iter_mut().flat_map(|layer| [&mut layer.attn_site, &mut layer.mlp_site])
             .chain(std::iter::once(&mut final_site))
-            .chain(mtp.iter_mut().flat_map(|m| [&mut m.layer.attn_site, &mut m.layer.mlp_site, &mut m.final_site]))
         {
             let before = site.bytes();
             if int8 {
@@ -690,6 +692,20 @@ impl Qwen4ExpModel {
             dense_bytes = dense_bytes + site.bytes() - before;
             if let Some(inject) = &site.inject {
                 dev.op.pack_projection(&dev.s, inject)?;
+            }
+        }
+        if let Some(m) = &mut mtp {
+            for site in [&mut m.layer.attn_site, &mut m.layer.mlp_site, &mut m.final_site] {
+                let before = site.bytes();
+                if int8 {
+                    site.quantize(&dev, &mut retired)?;
+                } else if let HcWeights::Half { down, .. } = &site.weights {
+                    dev.op.pack_projection(&dev.s, down)?;
+                }
+                mtp_bytes = mtp_bytes + site.bytes() - before;
+                if let Some(inject) = &site.inject {
+                    dev.op.pack_projection(&dev.s, inject)?;
+                }
             }
         }
         dev.s.synchronize()?;
@@ -704,6 +720,7 @@ impl Qwen4ExpModel {
         if let Some(m) = &mut mtp {
             dev.op.pack_projection(&dev.s, &m.layer.moe.sg)?;
             m.finish(&dev, opts.max_ctx)?;
+            mtp_bytes += m.extra_weight_bytes();
         }
         let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
         let vram_gib = match opts.vram_gib {
@@ -767,6 +784,7 @@ impl Qwen4ExpModel {
             head,
             mtp,
             dense_bytes,
+            mtp_bytes,
             prewarm_loaded,
             prewarm_ram_loaded,
             prewarm_secs,
@@ -1829,7 +1847,7 @@ impl Qwen4ExpEngine {
             dense_vram_mib: model.dense_bytes as f64 / mib,
             state_vram_mib: state_bytes as f64 / mib,
             expert_vram_mib: pool.expert_vram_bytes() as f64 / mib,
-            drafter_vram_mib: 0.,
+            drafter_vram_mib: model.mtp_bytes as f64 / mib,
             vram_slots: pool.vram_slots(),
             vram_hot_slots,
             vram_cold_slots,
@@ -1968,7 +1986,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         self.state.max_ctx
     }
     fn has_drafter(&self) -> bool {
-        false
+        self.model.mtp.is_some()
     }
     fn pool_stats(&self) -> m3tis_cache::PoolStats {
         self.model.moe.pool.stats
@@ -1980,7 +1998,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         let p = &self.model.moe.pool;
         EngineHealth {
             arch: self.arch().as_str(),
-            drafter: false,
+            drafter: self.model.mtp.is_some(),
             vision: false,
             max_ctx: self.max_ctx(),
             vram_slots: self.summary.vram_slots,
@@ -2031,7 +2049,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         }
         let greedy = req.temperature <= 1e-5;
         if greedy && req.max_drafts > 0 && self.model.mtp.is_some() {
-            self.generate_mtp(prompt, limit, on_token, &mut result)?;
+            self.generate_mtp(prompt, limit, req.max_drafts, on_token, &mut result)?;
             return Ok(result);
         }
         let start = Instant::now();

@@ -95,6 +95,12 @@ impl MtpHead {
         Ok(())
     }
 
+    /// Pointer/width/scale tables allocated in `finish()` (excluding per-sequence KV state).
+    pub(super) fn extra_weight_bytes(&self) -> usize {
+        self.tables.iter().map(|b| b.len()).sum::<usize>()
+            + self.scales.iter().map(|b| b.len()).sum::<usize>()
+    }
+
     /// Positions the MTP block's KV cache and index planes hold (the trunk's `max_ctx`).
     fn capacity(&self) -> usize {
         match &self.state {

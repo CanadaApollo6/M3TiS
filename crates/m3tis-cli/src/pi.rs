@@ -450,7 +450,28 @@ mod tests {
             digits.parse::<usize>().unwrap()
         };
         assert_eq!(field("\"contextWindow\""), 32_768);
-        assert_eq!(field("\"maxTokens\""), 2048);
+        assert_eq!(field("\"maxTokens\""), 8_192);
         assert!(json.contains("131072"), "uncapped models keep the configured window");
+
+        let launch_opts = PiSetupOpts {
+            models_json_path: PathBuf::from("/tmp/models.json"),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: None,
+            context_window: 32_768,
+            max_tokens: 32_768,
+        };
+        let launch_parsed =
+            parse_json(build_m3tis_provider_json(&launch_opts).to_json_pretty().as_bytes()).unwrap();
+        let models = launch_parsed.get("models").unwrap().as_arr().unwrap();
+        let max_for = |id: &str| {
+            models
+                .iter()
+                .find(|m| m.get_str("id") == Some(id))
+                .and_then(|m| m.get_f64("maxTokens"))
+                .map(|v| v as usize)
+        };
+        assert_eq!(max_for("qwen3.8-flash-next"), Some(8_192));
+        assert_eq!(max_for("qwen3.8-27b"), Some(32_768));
+        assert_eq!(max_for("glm-5.3-flash"), Some(16_384));
     }
 }
