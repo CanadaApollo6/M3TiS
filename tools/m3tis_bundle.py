@@ -24,6 +24,7 @@ instead of ~223 GiB when keeping both full safetensors and the pack separately.
 import argparse
 import json
 import os
+import re
 import shutil
 import struct
 import time
@@ -99,6 +100,93 @@ def link_or_copy(src: Path, dst: Path, copy: bool):
         shutil.copy2(src, dst)
 
 
+ROUTED_TRELLIS = re.compile(
+    r"^(?:model\.language_model\.|model\.)layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.trellis$"
+)
+PROJ_INDEX = {"gate": 0, "up": 1, "down": 2}
+
+
+def read_pack(path: Path):
+    """Return (layers, experts, [(offset, len, k2) x 3 per expert in pack order]) for M3TISPK1/2/3."""
+    with open(path, "rb") as f:
+        hdr = f.read(4096)
+        magic = hdr[:8]
+        if magic == b"M3TISPK1":
+            _, n_layers, n_experts, *rest = struct.unpack_from("<8sIIQQQQQQ", hdr, 0)
+            strides, lens = rest[:3], rest[3:]
+            entries = []
+            off = 4096
+            for _ in range(n_layers * n_experts):
+                comps = []
+                for j in range(3):
+                    # tools/m3tis_pack.py writes PK1 only for uniform 3-bit trellises (k2 = 6).
+                    comps.append((off, lens[j], 6))
+                    off += strides[j]
+                entries.append(comps)
+            return n_layers, n_experts, entries
+        if magic not in (b"M3TISPK2", b"M3TISPK3"):
+            raise SystemExit(f"{path} is not an M3TiS expert pack (magic {magic!r})")
+        _, n_layers, n_experts, toc_off, toc_bytes = struct.unpack_from("<8sIIQQ", hdr, 0)
+        if toc_bytes != n_layers * n_experts * 64:
+            raise SystemExit(f"{path}: TOC holds {toc_bytes} bytes for {n_layers} x {n_experts} experts")
+        f.seek(toc_off)
+        toc = f.read(toc_bytes)
+    entries = []
+    for i in range(n_layers * n_experts):
+        r = struct.unpack_from("<QQQIIIIIIIBBB", toc, i * 64)
+        widths = r[10:13]
+        k2 = widths if magic == b"M3TISPK3" else tuple(w * 2 for w in widths)
+        entries.append([(r[j], r[3 + j], k2[j]) for j in range(3)])
+    return n_layers, n_experts, entries
+
+
+def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
+    """Fail unless `pack` holds exactly the dropped routed trellises, with matching lengths and widths.
+
+    `dropped` maps (layer, expert, projection index) to (k2, nbytes, shard path, absolute offset).
+    Returns the pack's k2 per component in pack order, for the bundle's index metadata.
+    """
+    n_layers, n_experts, entries = read_pack(pack)
+    moe_layers = sorted({k[0] for k in dropped})
+    if len(moe_layers) != n_layers or len(dropped) != n_layers * n_experts * 3:
+        raise SystemExit(
+            f"{pack} holds {n_layers} x {n_experts} experts, but the bundle drops "
+            f"{len(dropped)} routed trellises in {len(moe_layers)} layers"
+        )
+    widths = []
+    for key, comps in enumerate(entries):
+        layer, expert = moe_layers[key // n_experts], key % n_experts
+        for j, (off, nbytes, k2) in enumerate(comps):
+            want = dropped.get((layer, expert, j))
+            if want is None:
+                raise SystemExit(f"{pack}: no dropped trellis for layer {layer} expert {expert} projection {j}")
+            if (want[0], want[1]) != (k2, nbytes):
+                raise SystemExit(
+                    f"{pack}: layer {layer} expert {expert} projection {j} has k2={k2}, {nbytes} bytes; "
+                    f"the checkpoint trellis has k2={want[0]}, {want[1]} bytes"
+                )
+            widths.append(k2)
+    print(f"Pack check: {pack.name} holds all {len(dropped)} dropped trellises (lengths and k2 match)", flush=True)
+    if verify_bytes:
+        fds = {}
+        try:
+            with open(pack, "rb") as pf:
+                for key, comps in enumerate(entries):
+                    layer, expert = moe_layers[key // n_experts], key % n_experts
+                    for j, (off, nbytes, _) in enumerate(comps):
+                        _, _, sp, src_off = dropped[(layer, expert, j)]
+                        sf = fds.get(sp) or fds.setdefault(sp, open(sp, "rb"))
+                        sf.seek(src_off)
+                        pf.seek(off)
+                        if sf.read(nbytes) != pf.read(nbytes):
+                            raise SystemExit(f"{pack}: layer {layer} expert {expert} projection {j} bytes differ")
+        finally:
+            for sf in fds.values():
+                sf.close()
+        print("Pack check: every dropped trellis matches the pack byte for byte", flush=True)
+    return widths
+
+
 def write_shard(out_path: Path, items: list, src_fds: dict):
     header = {"__metadata__": {"format": "pt", "bundled_by": "m3tis_bundle.py"}}
     offset = 0
@@ -140,6 +228,7 @@ def main():
     ap.add_argument("output_dir", type=Path, help="Destination bundle directory")
     ap.add_argument("--max-shard-gib", type=float, default=4.5, help="Max safetensors shard size in GiB")
     ap.add_argument("--copy-pack", action="store_true", help="Copy the .m3tis pack (and the Flash-Next n-gram table) instead of hardlinking")
+    ap.add_argument("--verify-bytes", action="store_true", help="Also compare every dropped trellis with the pack byte for byte")
     args = ap.parse_args()
 
     ckpt = args.checkpoint_dir.resolve()
@@ -163,6 +252,7 @@ def main():
         raise SystemExit(f"Missing {QWEN4_NGRAM} in {ckpt}")
 
     kept = []
+    dropped = {}
     skipped_bytes = 0
     skipped_count = 0
     for sp in sorted(ckpt.glob("*.safetensors")):
@@ -185,6 +275,14 @@ def main():
             else:
                 skipped_bytes += nbytes
                 skipped_count += 1
+                m = ROUTED_TRELLIS.match(name)
+                if m and int(m.group(1)) < num_layers:
+                    key = (int(m.group(1)), int(m.group(2)), PROJ_INDEX[m.group(3)])
+                    dropped[key] = (info["shape"][2] // 8, nbytes, sp, data_off + b)
+
+    # The pack replaces the dropped trellises: check it before writing anything.
+    pack_k2 = check_pack(pack, dropped, args.verify_bytes)
+    n_pack_layers = len({k[0] for k in dropped})
 
     kept.sort(key=lambda x: x[0])
     total_kept_bytes = sum(x[5] for x in kept)
@@ -230,6 +328,10 @@ def main():
             "total_size": total_kept_bytes,
             "m3tis_pack_file": pack.name,
             "m3tis_pack_bytes": pack.stat().st_size,
+            # Checked by the loader in place of the dropped trellises (crates/m3tis-models/src/qwen4_exp/pack_identity.rs).
+            "m3tis_pack_layers": n_pack_layers,
+            "m3tis_pack_experts": len(dropped) // 3 // n_pack_layers,
+            "m3tis_pack_k2": pack_k2,
         },
         "weight_map": weight_map,
     }
