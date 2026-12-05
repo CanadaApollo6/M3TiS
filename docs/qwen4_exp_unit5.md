@@ -424,3 +424,163 @@ sha256sum target/unit5/stock-tail-goldens/p?.bin
 ```
 
 The single-pass p0 measurement at `d5137cd` used 0.920 H2D passes against 12.890 at the baseline. The baseline's median 135.9 prefill tok/s across five isolated cold CLI processes was 49.0% of its H2D-only ceiling. Its median 25.3 decode tok/s was 24.3% of the combined device-memory and exposed-PCIe ceiling. The repeated short-chat baseline was 51.3 tok/s, or 28.3% of its zero-miss device-memory ceiling.
+
+## Unit 5b
+
+Unit 5b ran on branch `t3/qwen4-unit5b` from `53c53be`. It covers INT8 hyper-connection weights for decode, a tensor-core prefill, and a host-side study of decode after a 6K prompt. Worker B's decode kernels (flash QSA and the fused router at `16dbfd2`) are on a separate branch. The pre-gating numbers below come from a scratch merge of both branches.
+
+Unless a row says otherwise, measurements use agent/p0 (6,144 tokens), the CLI with `--ram-gib 38` and 23.0 GiB free VRAM before load. A/B pairs ran in one session with identical generated tokens. Prefill rates are the second request in one process. The first request in a fresh process ran 2,440 to 2,480 tok/s at the end of the leg.
+
+### Correctness budget
+
+The reference is the exact build at `53c53be`. `qwen4_kl` dumps its top-128 log-probs and scores a candidate teacher-forced over short chat and agent p0 to p4. It reports mean KL, p99 KL, top-1 agreement and true-token NLL. INT8 weights alone already move KL to about 0.10 and top-1 to about 0.90 on the agent prompts, so KL cannot rank later precision changes there. The agent bar is therefore true-token NLL ≤ 3.4608, which is the worse one-ulp control plus 0.005.
+
+Six kept changes alter rounding: `4f2057f`, `90947dc`, `fa95492`, `b354893`, `9770bef` and `44ee240`. Every other kept change is bit-exact on the agent p0 logits against tile-major execution and `aeb2022`. The full gate at `5b721d6` passed every step: cuda 55, cuda-exl3 3, cli-weights 29, cli-bin 30, models 25, smoke2 3, unit3 3, carry 2, the INT8 tensor-core parity test, and agent p0 to p4 with all 32 final logit rows bit-exact.
+
+| KL suite at `5b721d6` | Positions | Mean KL | Top-1 | True-token NLL |
+| --- | ---: | ---: | ---: | ---: |
+| Short chat | 156 | 0.000506 (p99 0.0071, max 0.0100) | 1.0000 | — |
+| Agent prefill rows | 10,268 | 0.1568 | 0.8780 | 3.3993 |
+| Agent decode rows | 10,368 | 0.1950 | 0.8605 | 3.4725 |
+| Agent, all | 20,636 | 0.1760 | 0.8692 | 3.4361 |
+
+Short chat meets KL ≤ 0.005 and top-1 ≥ 99%. Agent NLL 3.4361 passes the 3.4608 bar. Agent top-1 is 0.8692, against 0.8702 for the INT8 weights alone and 0.9015 and 0.9007 for the one-ulp controls. `M3TIS_QWEN4_EXACT` and the per-feature flags in the table below restore the exact kernels.
+
+### Decode changes
+
+Warm short chat, tier pool (14.1/22 GiB).
+
+| Commit | Change | Exact | 8 steps, tok/s | 64 steps, tok/s |
+| --- | --- | --- | ---: | ---: |
+| `4f2057f` | INT8 HC weights with the site norm fused | KL | 94.63 → 101.38 | 86.76 → 91.85 |
+| `92ae5c7` | HC norm loads issued before the INT8 weights | yes | 101.38 → 106.92 | 91.85 → 96.50 |
+| `5e17d90` | One launch for singleton dense projections | yes | 106.92 → 110.78 | 96.50 → 99.06 |
+| `46b3a82` | Previous layer's stream apply folded into the next INT8 HC site | yes | 110.9 → 111.7 (default pool) | 105.4 → 106.7 (default pool) |
+
+`4bb48e8` bounds both route waits. The GPU stops waiting for slots after 2 s and sets a fault word. The host stops waiting for routes after 10 s. A graph-level test covers the GPU timeout. The fault path through the full engine is not tested.
+
+Decode kernels moved to worker B after `46b3a82`.
+
+### Prefill changes
+
+| Commit | Change | Exact | 6K prefill, tok/s |
+| --- | --- | --- | ---: |
+| `90947dc` | Tensor-core HC projections (`M3TIS_QWEN4_HC_TC`) | KL | 1,109 → 1,305 * |
+| `fa95492` | Tensor-core sparse-index attention (`M3TIS_QWEN4_ATTN_TC`) | KL | 1,301 → 1,471 * |
+| `66c77a0` | Packed routed experts, 32-pair items over 2,048-row runs | yes | 1,764 → 1,990 |
+| `c3719c3` | Packed input rotation per 16-row tile | yes | 1,999.9 → 2,040.2 |
+| `0f1c1c8` | Gate/up in passes of 256 items (returns 144 expert slots) | yes | 2,040.2 → 2,038.5 |
+| `e7464a4` | Next layer staged after this layer's MoE launches | yes | 2,029.1 → 2,085.0 |
+| `588d0e8` | Routed MoE over 6,144-row runs | yes | 2,081.3 → 2,149.8 |
+| `2cf4e1a` | Prefill GDN with a parallel prepass and warp-local recurrence | yes | 2,151.3 → 2,253.7 |
+| `b354893` | Tensor-core attention for dense prefill tiles | KL | 2,253.9 → 2,346.8 |
+| `16c186f` | Smem-tiled PLE and GDN a/b projections | yes | 2,340.4 → 2,385.8 |
+| `333ba29` | HC apply, norm and inject fused per tensor-core site | yes | 2,387.6 → 2,429.3 |
+| `cc762c9` | Scratch pool holds idle buffers for the whole prefill | yes | 2,435.3 → 2,475.7 |
+| `f1d96ab` | Route fence overlapped with shared experts (`M3TIS_QWEN4_OVERLAP`) | yes | 2,475.1 → 2,496.5 |
+| `9770bef` | Tensor-core router logits (`M3TIS_QWEN4_ROUTER_TC`) | KL | 2,496.5 → 2,546.4 |
+| `44ee240` | FP16 activations for the HC projections (`M3TIS_QWEN4_HC_HALF`) | KL | 2,555.1 → 2,639.6 |
+| `cbdecc0` | 128-row HC down and 64-row HC up tiles | yes | 2,634.9 → 2,684.0 |
+| `5b721d6` | MoE apply folded into the next HC site (`M3TIS_QWEN4_DEFER_APPLY`) | yes | 2,689.7 → 2,704.9 |
+
+\* One run per side while the desktop kept the GPU 24 to 37% busy, with the RAM pool sized from free memory. Later rows use `--ram-gib 38` on an idle desktop.
+
+6K prefill ends at 2,705 tok/s, 135% of the 2,000 floor. The `cc762c9` change matters beyond its own gain: each `cuMemFree` waits for every stream, including expert copies in flight, so freeing scratch inside a layer stalled the GPU. GPU idle time in the 6K profile fell from 888 ms to 81 ms with the fix.
+
+Dropped prefill ideas, with saved patches where they exist:
+
+- Tensor-core router and PLE projections at `fa95492`: +2.6%, but short-chat top-1 fell to 0.9872 (`target/unit5c/linear-tc.patch`). The later `9770bef` router keeps short-chat tiles under 128 rows on the exact path.
+- 64-row dense tiles: 0.65 to 1.00× (`target/unit5c/dropped-pf64.patch`).
+- 64-pair routed items: 4.25 ms against 3.60 ms at 2,048 rows.
+- 16-bit accumulation in the routed GEMM: 3.54 ms against 3.28 ms for the exact kernel.
+- Register prefetch, 16-column blocks and a two-token pipeline in the GDN step: exact, not faster.
+
+Peak VRAM during the 6K prefill is 22,661 MiB used of 24,576 MiB, with 1,109 MiB of that on the idle desktop. That leaves 1.87 GiB free, above the 1.5 GiB reserve. The pool loads 10,398 expert VRAM slots before and after the last prefill batch, with 1.92 GiB of VRAM left after load, so the wider prefill scratch does not take decode slots.
+
+### Follow-up: prefill expert GEMM copy (parked)
+
+This is parked because 6K prefill already runs at 135% of its floor and decode after a 6K prompt is the M6 gap.
+
+- A microbenchmark measures about 162 TFLOPS for FP16 `mma.m16n8k16` on this RTX 3090, with FP32 accumulation as fast as FP16 accumulation. cuBLAS reaches 126 TFLOPS on the same shapes. Earlier notes in this unit that called the dense GEMMs "near peak" used a 71 TFLOPS peak and are wrong.
+- The shared EXL3 prefill kernel `dense_pf` (32×128 tiles, K step 16) reaches about 35% of that peak at 6K, and the compact routed GEMM about 33%. `dense_pf` took 594 ms of the last 6K profile.
+- Plan: copy the kernel into `kernels/qwen4_exp_ops.cu`, because the shared kernel belongs to the decode owner. Use 64- or 128-row tiles and a 3-stage `cp.async` K ring. Keep each output's K order so the result stays bit-exact. Then pack the compact routed rows so tiles are full.
+- Profile the current 6K prefill first to size the gain.
+
+### Decode after a 6K prompt
+
+An Nsight trace of the second request's 32 decode steps after p0 (`5b721d6`) gives about 30.4 expert misses per step. That is about 48 MB of trellises and scales per step. H2D copies take 2.15 ms per step at about 22 GB/s, and the graph waits 1.64 ms per step for them. Host service adds about 11 µs per waiting layer. Over 128 steps the miss rate rises to 37 per step on average, because decode keeps reaching experts that prefill evicted.
+
+All non-layer-0 experts fit in RAM (24,064 RAM slots against 10,398 in VRAM), so every miss is a RAM-to-VRAM copy. Layer 0 holds all 512 experts. The other layers share the VRAM slots through per-layer LRU at about 210 slots each.
+
+`9d62499` adds `M3TIS_QWEN4_ROUTE_DUMP`, which writes every layer's routed IDs. Simulations over those dumps (p0, 128 steps, 210 slots per layer, LRU at 36.84 misses per step) show that decode is capacity-bound:
+
+| Policy or capacity | Misses per step |
+| --- | ---: |
+| LRU, 210 slots per layer (engine) | 36.84 |
+| Best online policy found (LFU with decay and a prefill prior) | 34.13 |
+| Belady (future-optimal) | 27.45 |
+| LRU, 190 / 230 / 260 slots | 42.07 / 32.00 / 24.56 |
+| LRU, 300 / 350 / 420 slots | 16.90 / 8.76 / 2.01 |
+
+- Eviction policy is worth at most 7% online and 25% even with perfect knowledge of the future. Capacity dominates.
+- Per-layer quotas fitted to one prompt gain at most 3.8% with oracle fitting and lose on other prompts.
+- Predicting routes on the host is weak. The previous layer's routes recall 0.35 of the next layer's top 4, and the previous token's routes recall 0.19.
+- p3 (58 decode steps) shows the same order: Belady 14.97, LFU 15.76, frequency-initialized 17.53. p1 and p2 end within 3 decode steps.
+
+### Pre-gating the next layer's experts
+
+The next layer's router, applied to this layer's MoE input, predicts the next layer's routes well. Offline on p0, its top 10 overlaps the real top 10 at 0.635, and at 0.538 two layers ahead.
+
+`e5067d5` adds this to the sparse decode graph behind `M3TIS_QWEN4_PREGATE=<n>` (off by default):
+
+1. On a side stream, each layer runs the next layer's router on its MoE input and publishes the top 10 to a hint row. The hint row has the route row's layout.
+2. After servicing a layer's routes, the host copies up to `n` hinted experts that are in RAM but not in VRAM. It flushes the device map, synchronizes the service stream and sets the hint row's ready word.
+3. Before routing the next layer, the GPU waits on that word with the same bounded wait as the route rows.
+
+Staged experts enter the normal per-layer LRU. The wait happens before routing, so routes, the hit/miss split and the combine order are unchanged. Generated tokens matched the off run in every configuration.
+
+Offline, with the engine's top-10 hint and a cap of `n` per layer:
+
+| `n` | Misses per step | Staged per step | Staged and used in the same step |
+| ---: | ---: | ---: | ---: |
+| 0 | 43.5 | 0 | — |
+| 1 | 31.1 | 26.2 | 46% |
+| 2 | 26.1 | 37.8 | 45% |
+| 3 | 24.0 | 43.2 | 44% |
+| 4 | 23.0 | 45.6 | 44% |
+
+In the engine, decode of 128 tokens after p0 on the scratch merge of B's `16dbfd2` and this branch:
+
+| Config | Decode, tok/s |
+| --- | ---: |
+| Off | 83.22, 83.25 |
+| `n=1` | 81.09 |
+| `n=2` | 86.48, 86.43, 86.26 |
+| `n=3` | 85.17 |
+| `n=4` | 84.08 |
+| `n=2`, top 6 ranks only | 84.72 |
+| `n=4`, top 4 ranks only | 82.23 |
+
+`n=2` gains about 3.7%. It stages 37.8 experts per step, and 45% of them are used in the same step. Light staging (`n=1`) loses 2.6%, so the side branch, the wait and the flag cost at least 0.3 ms per step. Waiting on the side branch instead of the main stream measured no faster.
+
+On this branch alone, without B's kernels, decode runs 78.26 tok/s off and 80.30 with `n=2` (+2.6%), with identical tokens. There, 35% of staged experts are used in the same step.
+
+A non-blocking version that released the flag before the staged copies landed diverged at token 9 (`n=4`) and token 24 (`n=3`). `demand_inner` queues a full device-map upload from the pinned host map on the copy stream when the map is dirty, and in the all-hit case the host does not wait for it. That DMA reads the host map when it executes. A later `promote_demand` write can then publish a staged slot before its copy lands, or overwrite a victim's cleared entry with a stale slot. The kept version synchronizes before it releases the flag. Possible fixes for a non-blocking version:
+
+- Keep staged tickets out of the host map until their layer's service.
+- Upload the map on its own stream, ordered after the staged copies.
+- Order victim clears after pending copies.
+
+### Decode gap after this unit
+
+At 86.3 tok/s with pre-gating, a step takes 11.6 ms against 7.69 ms for the 130 tok/s floor. On B's branch, B measured 92.9 tok/s after 6K and 119.5 for short chat, and attributed about 1.6 ms of that 2.4 ms difference to misses. Options, largest first:
+
+- More VRAM slots per layer. Each extra 40 slots per layer removes about 10 misses per step in the simulation. The prefill scratch reserve (about 420 MB, about 6 slots per layer) could return to the pool after prefill, worth about 4% fewer misses.
+- A race-free non-blocking pre-gate (above), to recover the 0.3 ms per step that the blocking wait costs.
+- Smaller miss payloads. Each miss moves about 1.6 MB. A lower-bit copy of cold experts would trade KL for PCIe time. This is untested.
+
+### Not verified
+
+- The engine fault path of the bounded waits.
+- Pre-gating on prompts other than p0, on the tier pool, and with `M3TIS_QWEN4_PREGATE` on through the full gate. It is off by default, and with it off the captured graph is unchanged.
+- Decode after a 6K prompt on worker B's branch alone was 92.9 tok/s in B's measurement, against 83.2 for the scratch merge here. The two measurements used different harness settings, and the difference is not explained.
