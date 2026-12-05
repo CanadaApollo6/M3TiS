@@ -6,6 +6,11 @@ and a packed `.m3tis` routed-expert container.
 For Qwen3.5 MoE, retain the vision tower, router, expert scales, and codebook marker.
 The supplied pack contains the routed trellises. The separate MTP network is unused.
 
+For Qwen3.8-Flash-Next (`qwen4_exp`), drop only the language-model routed trellises. Keep the
+MTP layer with its own routed experts, the vision tower, routers, shared experts, routed
+expert scales and `mul1` markers. Hardlink the pack and the PLE n-gram table
+(`ngram_embedding.safetensors`) into the bundle unchanged.
+
 For GLM, strips redundant routed expert `.trellis` weights (already stored in the `.m3tis` file),
 unused MTP layer (`layers.45.*`), and vision weights (`model.visual.*`), keeping only:
   - Non-routed language model weights for layers 0..44 (`embed_tokens`, `norm`, `lm_head`,
@@ -66,6 +71,34 @@ def keep_qwen_moe_tensor(name: str) -> bool:
     return name.endswith((".suh", ".svh", ".layers.0.mlp.experts.0.gate_proj.mul1"))
 
 
+def keep_qwen4_tensor(name: str) -> bool:
+    # The pack holds exactly the 48 x 512 language-model routed trellises. MTP experts are not in it.
+    return not (
+        name.startswith("model.language_model.layers.")
+        and ".mlp.experts." in name
+        and name.endswith(".trellis")
+    )
+
+
+# Hardlinked whole into qwen4_exp bundles; the loader reads it by this name.
+QWEN4_NGRAM = "ngram_embedding.safetensors"
+
+
+def link_or_copy(src: Path, dst: Path, copy: bool):
+    if dst.exists():
+        dst.unlink()
+    if copy:
+        print(f"Copying {src.name}...", flush=True)
+        shutil.copy2(src, dst)
+        return
+    try:
+        os.link(src, dst)
+        print(f"Hardlinked {src} -> {dst}")
+    except OSError:
+        print(f"Cross-device link unavailable; copying {src.name}...", flush=True)
+        shutil.copy2(src, dst)
+
+
 def write_shard(out_path: Path, items: list, src_fds: dict):
     header = {"__metadata__": {"format": "pt", "bundled_by": "m3tis_bundle.py"}}
     offset = 0
@@ -106,7 +139,7 @@ def main():
     ap.add_argument("pack_file", type=Path, help="Packed .m3tis routed-expert container")
     ap.add_argument("output_dir", type=Path, help="Destination bundle directory")
     ap.add_argument("--max-shard-gib", type=float, default=4.5, help="Max safetensors shard size in GiB")
-    ap.add_argument("--copy-pack", action="store_true", help="Copy .m3tis instead of hardlinking when on same filesystem")
+    ap.add_argument("--copy-pack", action="store_true", help="Copy the .m3tis pack (and the Flash-Next n-gram table) instead of hardlinking")
     args = ap.parse_args()
 
     ckpt = args.checkpoint_dir.resolve()
@@ -123,20 +156,30 @@ def main():
     num_layers = int(text_cfg.get("num_hidden_layers", 45))
 
     qwen_moe = cfg.get("model_type") == "qwen3_5_moe"
-    if qwen_moe and out_dir.exists() and any(out_dir.iterdir()):
+    qwen4 = cfg.get("model_type") == "qwen4_exp"
+    if (qwen_moe or qwen4) and out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit("Use a new or empty Qwen MoE bundle directory")
+    if qwen4 and not (ckpt / QWEN4_NGRAM).is_file():
+        raise SystemExit(f"Missing {QWEN4_NGRAM} in {ckpt}")
 
     kept = []
     skipped_bytes = 0
     skipped_count = 0
     for sp in sorted(ckpt.glob("*.safetensors")):
+        if qwen4 and sp.name == QWEN4_NGRAM:
+            continue
         meta, data_off = read_st_header(sp)
         for name, info in meta.items():
             if name == "__metadata__":
                 continue
             b, e = info["data_offsets"]
             nbytes = e - b
-            keep = keep_qwen_moe_tensor(name) if qwen_moe else should_keep_tensor(name, num_layers)
+            if qwen4:
+                keep = keep_qwen4_tensor(name)
+            elif qwen_moe:
+                keep = keep_qwen_moe_tensor(name)
+            else:
+                keep = should_keep_tensor(name, num_layers)
             if keep:
                 kept.append((name, info["dtype"], info["shape"], sp, data_off + b, nbytes))
             else:
@@ -194,7 +237,7 @@ def main():
         json.dumps(index_obj, indent=2) + "\n"
     )
 
-    if qwen_moe:
+    if qwen_moe or qwen4:
         shutil.copy2(ckpt / "config.json", out_dir / "config.json")
     else:
         # Write clean config.json with updated M3TiS quantization metadata
@@ -222,33 +265,29 @@ def main():
         "generation_config.json",
         "LICENSE",
     ]
-    if qwen_moe:
+    if qwen_moe or qwen4:
         aux_files.append("preprocessor_config.json")
+    if qwen4:
+        aux_files.append("video_preprocessor_config.json")
     for fname in aux_files:
         src_f = ckpt / fname
         if src_f.exists():
             shutil.copy2(src_f, out_dir / fname)
 
-    dst_pack = out_dir / pack.name
-    if dst_pack.exists():
-        dst_pack.unlink()
-    if args.copy_pack:
-        print(f"Copying {pack.name}...", flush=True)
-        shutil.copy2(pack, dst_pack)
-    else:
-        try:
-            os.link(pack, dst_pack)
-            print(f"Hardlinked {pack} -> {dst_pack}")
-        except OSError:
-            print(f"Cross-device link unavailable; copying {pack.name}...", flush=True)
-            shutil.copy2(pack, dst_pack)
+    link_or_copy(pack, out_dir / pack.name, args.copy_pack)
+    extra = 0
+    if qwen4:
+        link_or_copy(ckpt / QWEN4_NGRAM, out_dir / QWEN4_NGRAM, args.copy_pack)
+        extra = (ckpt / QWEN4_NGRAM).stat().st_size
 
     dt = time.monotonic() - t0
-    total_bundle = total_kept_bytes + pack.stat().st_size
+    total_bundle = total_kept_bytes + pack.stat().st_size + extra
     print(
         f"DONE in {dt:.1f}s | Bundle: {out_dir} | "
         f"Safetensors: {total_kept_bytes / (1 << 30):.2f} GiB ({len(shards)} shards) + "
-        f"Pack: {pack.stat().st_size / (1 << 30):.2f} GiB = {total_bundle / (1 << 30):.2f} GiB total"
+        f"Pack: {pack.stat().st_size / (1 << 30):.2f} GiB"
+        + (f" + n-gram table: {extra / (1 << 30):.2f} GiB" if extra else "")
+        + f" = {total_bundle / (1 << 30):.2f} GiB total"
     )
 
 
