@@ -55,6 +55,8 @@ pub struct Qwen4ExpOps {
     hc8_norm_up_mix_apply: CudaFunction,
     gdn_prep: CudaFunction,
     gdn_prefill: CudaFunction,
+    project_exact_f16: CudaFunction,
+    project_exact_packed: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -106,6 +108,8 @@ impl Qwen4ExpOps {
             hc8_norm_up_mix_apply: m.function("q4_hc8_norm_up_mix_apply")?,
             gdn_prep: m.function("q4_gdn_prep")?,
             gdn_prefill: m.function("q4_gdn_prefill")?,
+            project_exact_f16: m.function("q4_project_exact_f16")?,
+            project_exact_packed: m.function("q4_project_exact_packed")?,
             _module: m,
         })
     }
@@ -400,6 +404,37 @@ impl Qwen4ExpOps {
             (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut channels).cast()];
         unsafe { self.small_projection.launch((columns.div_ceil(4) as u32, rows as u32, 1),
                                               (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// `linear` for the PLE key/value projections on prefill rows (`rows >= 16`, a multiple of 8),
+    /// bit-identical to the `q4_project_rows8` / `q4_project_ple_rows4` it replaces there.
+    pub fn ple_project_prefill(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr, mut y: CuDevicePtr,
+                               outputs: usize, rows: usize) -> Result<()> {
+        assert!(outputs.is_multiple_of(16));
+        let (mut r, mut n, mut mode) = (rows as i32, outputs as i32, Projection::Ple as i32);
+        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut r).cast(),
+                        (&raw mut n).cast(), (&raw mut mode).cast()];
+        unsafe {
+            self.project_exact_f16.launch((rows.div_ceil(16) as u32, (outputs / 16) as u32, 1), (128, 1, 1), 0,
+                                          stream, &mut args)
+        }
+    }
+
+    /// `small_projections` with both matrices (GDN a/b) for prefill rows, bit-identical to it.
+    /// Faster from about 64 rows; slower below 32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn small_projections_prefill(
+        &self, stream: &Stream, mut x: CuDevicePtr, mut weights: [CuDevicePtr; 2],
+        mut outputs: [CuDevicePtr; 2], channels: usize, rows: usize,
+    ) -> Result<()> {
+        assert!(weights[1] != 0 && channels.is_multiple_of(16));
+        let (mut r, mut n) = (rows as i32, channels as i32);
+        let mut args = [(&raw mut x).cast(), (&raw mut weights[0]).cast(), (&raw mut weights[1]).cast(),
+            (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut r).cast(), (&raw mut n).cast()];
+        unsafe {
+            self.project_exact_packed.launch((rows.div_ceil(16) as u32, (2 * channels / 16) as u32, 1), (128, 1, 1),
+                                             0, stream, &mut args)
+        }
     }
 
     /// Prefill GatedDeltaNet over `rows` tokens, bit-identical to `Qwen35Ops::gdn_step` (same

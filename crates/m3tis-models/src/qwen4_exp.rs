@@ -90,6 +90,14 @@ fn gdn_prefill() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_GDN_PREFILL").as_deref() != Ok("0"))
 }
 
+/// Prefill PLE key/value and GDN a/b projections run `Qwen4ExpOps::ple_project_prefill` and
+/// `small_projections_prefill`, which match the old kernels bit for bit;
+/// `M3TIS_QWEN4_PROJ_PREFILL=0` keeps the old kernels.
+fn proj_prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_PROJ_PREFILL").as_deref() != Ok("0"))
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
@@ -711,8 +719,15 @@ impl Device {
         mode: Projection,
     ) -> Result<Temporary> {
         let out = self.temp(r * n * 4)?;
-        self.op
-            .linear(&self.s, x.ptr(), w.ptr(), out.ptr(), k, n, r, mode)?;
+        // The cases where `linear` picks q4_project_rows8 / q4_project_ple_rows4 for PLE.
+        let ple_scatter = matches!(mode, Projection::Ple) && k == D && matches!(n, D | HD)
+            && r >= 16 && r.is_multiple_of(8);
+        if ple_scatter && proj_prefill() {
+            self.op.ple_project_prefill(&self.s, x.ptr(), w.ptr(), out.ptr(), n, r)?;
+        } else {
+            self.op
+                .linear(&self.s, x.ptr(), w.ptr(), out.ptr(), k, n, r, mode)?;
+        }
         Ok(out)
     }
     fn exl(
@@ -891,8 +906,13 @@ impl Device {
                 let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
                 let a = self.temp(r * 48 * 4)?;
                 let b = self.temp(r * 48 * 4)?;
-                self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
-                    [a.ptr(), b.ptr()], 48, r)?;
+                if r >= 64 && proj_prefill() {
+                    self.op.small_projections_prefill(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
+                        [a.ptr(), b.ptr()], 48, r)?;
+                } else {
+                    self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
+                        [a.ptr(), b.ptr()], 48, r)?;
+                }
                 let cv = self.temp(r * HD * 2)?;
                 self.q.conv1d_silu(
                     &self.s,

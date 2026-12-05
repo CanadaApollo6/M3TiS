@@ -1561,3 +1561,125 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdn_prefill(
         for (int j = 0; j < 32; ++j) s_out[s_base + (size_t)(ty * 32 + j) * 128 + v_col] = s_reg[j];
     }
 }
+
+// Prefill PLE key/value and GDN a/b projections over 2,560 inputs, bit-identical to
+// q4_project_scattered and q4_small_projections: lane L of a warp still sums k = L, L + 32, ...
+// in one FMA chain per output, and the 32 chains still meet in the lower-lane-first tree of
+// q4_reduce_outputs (the same tree as warp_sum). The old kernels keep one (GDN) or 32 (PLE)
+// chains in flight per warp and reload x and the weights for every step. Here a block stages a
+// 16-row x 256-input slice of x and of 16 weight rows in shared memory (double buffered), and
+// each lane runs 64 chains (8 rows x 8 outputs) from registers. The router (512 outputs) stays
+// on q4_project_rows8: at 16 x 16 tiles its x and weight reads from L2 cost as much as the old
+// kernel's.
+namespace q4proj {
+constexpr int K = 2560, CH = 256, BR = 16, BC = 16;
+template <class In> struct Smem {
+    In x[2][BR][CH];
+    half w[2][BC][CH];   // lane-major: w[c][lane * 8 + i] = weight[c][chunk + 32 * i + lane]
+};
+}  // namespace q4proj
+
+// y[r][c] = sum_k x[r][k] w[c][k]. Outputs [0, n) come from w0 into y0 and, with w1, [n, 2n)
+// from w1 into y1 (n a multiple of 16 then); both are [rows][n]. `Packed` weights use the
+// q4_small_projections layout, which is already lane-major per 256 inputs; row-major weights
+// are transposed while staging. Grid (ceil(rows / 16), ceil(outputs / 16)), block 128.
+template <class In, bool Packed>
+__device__ __forceinline__ void q4_project_exact(const In* __restrict__ x, const half* __restrict__ w0,
+        const half* __restrict__ w1, float* __restrict__ y0, float* __restrict__ y1, int rows, int n, int mode) {
+    using namespace q4proj;
+    __shared__ __align__(16) Smem<In> sm;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int row0 = blockIdx.x * BR, col0 = blockIdx.y * BC;
+    const bool second = w1 != nullptr && col0 >= n;
+    const half* __restrict__ w = second ? w1 : w0;
+    float* __restrict__ y = second ? y1 : y0;
+    const int c0 = second ? col0 - n : col0;
+    constexpr int XV = 16 / sizeof(In);
+    auto stage_x = [&](int ch, int buf) {
+        for (int i = tid; i < BR * CH / XV; i += 128) {
+            const int r = i / (CH / XV), q = i % (CH / XV);
+            In* dst = &sm.x[buf][r][q * XV];
+            if (row0 + r < rows) q4attn::cp16(dst, x + size_t(row0 + r) * K + ch * CH + q * XV);
+            else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }
+    };
+    uint4 wr[Packed ? 1 : BC * 32 / 128];   // row-major weights in flight: thread owns (output warp + 4j, lane)
+    auto load_w = [&](int ch, int buf) {
+        #pragma unroll
+        for (int j = 0; j < BC * 32 / 128; ++j) {
+            const int c = warp + 4 * j;
+            if constexpr (Packed) {
+                half* dst = &sm.w[buf][c][lane * 8];
+                if (c0 + c < n) q4attn::cp16(dst, w + size_t(c0 + c) * K + ch * CH + lane * 8);
+                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            } else {
+                half h[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    h[i] = c0 + c < n ? w[size_t(c0 + c) * K + ch * CH + 32 * i + lane] : __float2half(0.f);
+                wr[j] = *reinterpret_cast<const uint4*>(h);
+            }
+        }
+    };
+    auto store_w = [&](int buf) {
+        if constexpr (!Packed) {
+            #pragma unroll
+            for (int j = 0; j < BC * 32 / 128; ++j)
+                *reinterpret_cast<uint4*>(&sm.w[buf][warp + 4 * j][lane * 8]) = wr[j];
+        }
+    };
+    stage_x(0, 0);
+    load_w(0, 0);
+    store_w(0);
+    asm volatile("cp.async.wait_all;\n" ::);
+    __syncthreads();
+    const int wr0 = (warp & 1) * 8, wc0 = (warp >> 1) * 8;
+    float acc[64];
+    #pragma unroll
+    for (int j = 0; j < 64; ++j) acc[j] = 0.f;
+    for (int ch = 0; ch < K / CH; ++ch) {
+        const int buf = ch & 1;
+        if (ch + 1 < K / CH) {
+            stage_x(ch + 1, buf ^ 1);
+            load_w(ch + 1, buf ^ 1);
+        }
+        uint4 wv[8];
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) wv[c] = *reinterpret_cast<const uint4*>(&sm.w[buf][wc0 + c][lane * 8]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float xv[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) xv[r] = float(sm.x[buf][wr0 + r][32 * i + lane]);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float wf = __half2float(reinterpret_cast<const half*>(&wv[c])[i]);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) acc[r * 8 + c] = fmaf(xv[r], wf, acc[r * 8 + c]);
+            }
+        }
+        if (ch + 1 < K / CH) store_w(buf ^ 1);
+        asm volatile("cp.async.wait_all;\n" ::);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int half_ = 0; half_ < 2; ++half_) {
+        float s[32];
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) s[j] = acc[half_ * 32 + j];
+        q4_reduce_outputs<32>(s, lane);   // lane L now holds output (row 4 * half_ + L / 8, column L % 8)
+        const int row = row0 + wr0 + half_ * 4 + lane / 8, col = c0 + wc0 + lane % 8;
+        if (row < rows && col < n) y[size_t(row) * n + col] = linear_output(s[0], mode);
+    }
+}
+
+// PLE key/value: FP16 x, row-major weights, mode 3 (as q4_project_rows8 / q4_project_ple_rows4).
+extern "C" __global__ void __launch_bounds__(128) q4_project_exact_f16(
+    const half* x, const half* w, float* y, int rows, int n, int mode) {
+    q4_project_exact<half, false>(x, w, nullptr, y, nullptr, rows, n, mode);
+}
+// GDN a/b: FP32 x, packed weights, raw sums (as q4_small_projections).
+extern "C" __global__ void __launch_bounds__(128) q4_project_exact_packed(
+    const float* x, const half* w0, const half* w1, float* y0, float* y1, int rows, int n) {
+    q4_project_exact<float, true>(x, w0, w1, y0, y1, rows, n, 0);
+}
