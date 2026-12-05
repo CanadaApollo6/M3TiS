@@ -505,6 +505,7 @@ pub(super) fn acquire(
     force: bool,
     plain: bool,
     prompt: Prompt,
+    pack_plan: super::PackPlan,
 ) -> Result<Option<Vec<PathBuf>>, Box<dyn Error>> {
     let locals: Vec<_> = repos.iter().copied().map(locate).collect();
     let mut jobs = Vec::new();
@@ -524,9 +525,10 @@ pub(super) fn acquire(
         }
     }
     // A checkpoint that ships without its expert pack gets one built next to it after the
-    // download: count that disk too.
+    // download: count that disk too, with the build's headroom.
+    let builds = |named: bool| named && !matches!(pack_plan, super::PackPlan::Skip);
     let pack = |named: bool, job: &Download| {
-        if named {
+        if builds(named) {
             super::pack_build_bytes(&job.manifest.repo, Some(&job.dir))
         } else {
             0
@@ -534,7 +536,11 @@ pub(super) fn acquire(
     };
     let demand = |with_pack: bool| {
         jobs.iter().map(move |(named, job)| {
-            let pack = if with_pack { pack(*named, job) } else { 0 };
+            let pack = if with_pack && builds(*named) {
+                super::pack_demand(&job.manifest.repo, Some(&job.dir))
+            } else {
+                0
+            };
             (
                 job.dir.as_path(),
                 job.needed.saturating_sub(job.reclaimable) + pack,
@@ -542,12 +548,18 @@ pub(super) fn acquire(
         })
     };
     if let Err(e) = check_space(demand(true)) {
-        // A launch needs the pack. A plain `m3tis pull` may still fetch a checkpoint whose pack
-        // the user builds on another disk.
-        if !matches!(prompt, Prompt::None) {
-            return Err(e);
-        }
+        // Without the pack the download alone may not fit: that error says it all.
         check_space(demand(false))?;
+        // A launch builds the pack, so both must fit before the first byte. A plain
+        // `m3tis pull` may still fetch a checkpoint whose pack the user builds on another disk.
+        if !matches!(pack_plan, super::PackPlan::Warn) {
+            return Err(format!(
+                "{e} for the download plus the expert pack built from it. Free some space, or \
+                 download it with 'm3tis pull', build the pack on another disk with 'm3tis pack \
+                 <model dir> <dir>/' and pass the pack path after the model."
+            )
+            .into());
+        }
         eprintln!(
             "[m3tis pull] warning: {e} for the download plus its expert pack. The download fits: \
              build the pack on another disk with 'm3tis pack <model dir> <dir>/' and pass its path after the model."

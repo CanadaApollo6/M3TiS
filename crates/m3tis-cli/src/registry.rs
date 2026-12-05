@@ -570,7 +570,7 @@ pub fn pull_target(
             revision,
         }],
     };
-    let dirs = transfer::acquire(&repos, force, plain, transfer::Prompt::None)?
+    let dirs = transfer::acquire(&repos, force, plain, transfer::Prompt::None, PackPlan::Warn)?
         .expect("noninteractive pull");
     let mut dirs = dirs.into_iter();
     let model_dir = dirs.next().unwrap();
@@ -586,12 +586,15 @@ pub fn pull_target(
     })
 }
 
+/// Download what launching `entry` needs. `build_pack` is false when the launch was given a pack
+/// path, so no expert pack is built next to the checkpoint.
 pub fn prepare_launch(
     entry: &CatalogEntry,
     drafter: bool,
     lora: bool,
     plain: bool,
     ask: bool,
+    build_pack: bool,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let repos = entry.repos(drafter, lora);
     use transfer::Prompt;
@@ -600,7 +603,12 @@ pub fn prepare_launch(
     } else {
         Prompt::None
     };
-    let Some(mut paths) = transfer::acquire(&repos[..1], false, plain, prompt)? else {
+    let pack = if build_pack {
+        PackPlan::Build
+    } else {
+        PackPlan::Skip
+    };
+    let Some(mut paths) = transfer::acquire(&repos[..1], false, plain, prompt, pack)? else {
         return Ok(None);
     };
     let checkpoint = paths.pop();
@@ -615,7 +623,13 @@ pub fn prepare_launch(
         } else {
             Prompt::None
         };
-        match transfer::acquire(std::slice::from_ref(repo), false, plain, prompt) {
+        match transfer::acquire(
+            std::slice::from_ref(repo),
+            false,
+            plain,
+            prompt,
+            PackPlan::Skip,
+        ) {
             Ok(Some(_)) => {}
             Ok(None) => eprintln!("Skipped optional {kind} {} (download declined).", repo.name),
             Err(e) => eprintln!("Skipped optional {kind} {}: {e}", repo.name),
@@ -751,9 +765,14 @@ fn resolve_target(
         }
         let local = if auto_pull {
             match maybe_cat {
-                Some(entry) => {
-                    prepare_launch(entry, allow_auto_drafter, allow_auto_lora, false, false)?
-                }
+                Some(entry) => prepare_launch(
+                    entry,
+                    allow_auto_drafter,
+                    allow_auto_lora,
+                    false,
+                    false,
+                    explicit_pack.is_none(),
+                )?,
                 None => Some(pull_target(raw, None, false, false, false, false)?.model_dir),
             }
         } else {
@@ -800,15 +819,15 @@ fn resolve_target(
 
     let pack_path = match explicit_pack {
         Some(p) => p,
-        // Flash-Next checkpoints ship without a pack: build it once from the shards, and
-        // rebuild one m3tis built when its shards changed.
+        // Flash-Next checkpoints ship without a pack: build it once from the shards. A stale
+        // or damaged pack is refused, never replaced.
         None => {
-            if build_pack {
-                crate::exl3_pack::ensure_pack(&ckpt_dir)?;
+            let chosen = if build_pack {
+                crate::exl3_pack::ensure_pack(&ckpt_dir)?
             } else {
-                crate::exl3_pack::check_pack(&ckpt_dir)?;
-            }
-            match discover_pack_in_dir(&ckpt_dir) {
+                crate::exl3_pack::check_pack(&ckpt_dir)?
+            };
+            match chosen.map_or_else(|| discover_pack_in_dir(&ckpt_dir), Ok) {
                 Ok(p) => p,
                 Err(e) => {
                     // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3.8-27B EXL3) do not require a `.m3tis` pack.
@@ -910,7 +929,7 @@ impl CatalogModel {
     /// in the free space of its filesystem.
     pub fn fits(&self) -> bool {
         let s = self.parts[0].status();
-        let pack = pack_build_bytes(self.entry.hf_repo, self.parts[0].dir.as_deref());
+        let pack = pack_demand(self.entry.hf_repo, self.parts[0].dir.as_deref());
         self.checkpoint_free
             .zip(s.total())
             .is_none_or(|(free, total)| total.saturating_sub(s.present()) + pack <= free)
@@ -930,6 +949,34 @@ pub(crate) fn pack_build_bytes(repo: &str, dir: Option<&Path>) -> u64 {
             entries.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "m3tis")))
         });
     if has_pack { 0 } else { planned }
+}
+
+/// What the expert pack build after downloading `repo` adds to the disk demand: the pack plus
+/// the build's headroom, less the space an interrupted build's partial already takes (the
+/// build reuses it).
+pub(crate) fn pack_demand(repo: &str, dir: Option<&Path>) -> u64 {
+    match pack_build_bytes(repo, dir) {
+        0 => 0,
+        pack => {
+            let partial = dir
+                .and_then(|d| {
+                    fs::metadata(d.join(format!("{}.partial", crate::exl3_pack::PACK_NAME))).ok()
+                })
+                .map_or(0, |m| m.len());
+            (pack + crate::exl3_pack::DISK_MARGIN).saturating_sub(partial)
+        }
+    }
+}
+
+/// What happens to the expert pack of a checkpoint that ships without one, once downloaded.
+#[derive(Clone, Copy)]
+pub(crate) enum PackPlan {
+    /// A launch builds it next to the shards: the download and the pack must both fit.
+    Build,
+    /// `m3tis pull`: a pack that does not fit is a warning, as it can be built on another disk.
+    Warn,
+    /// The launch has a pack path, or the repository is a companion: nothing is built.
+    Skip,
 }
 
 pub fn catalog_models(drafter: bool, lora: bool) -> Vec<CatalogModel> {

@@ -8,9 +8,11 @@
 //! accepts only `*.m3tis` files, so an interrupted build never leaves a pack it would read.
 //!
 //! A build holds the model-directory lock that `m3tis pull` and `m3tis rm` take, refuses a
-//! checkpoint with missing or short shards, and records the shards it read in `<pack>.src`.
-//! [`ensure_pack`] rebuilds a pack with such a record when it is damaged or its shards changed,
-//! and never replaces a pack that m3tis did not build.
+//! checkpoint with missing or short shards or shards that change while it reads them, and
+//! records the shards it read in `<pack>.src`. [`ensure_pack`] builds a pack only where none
+//! exists. It never deletes, truncates or replaces a `*.m3tis` file: a pack that m3tis built
+//! from shards that changed since, or one that does not open, is refused with the `m3tis pack
+//! --force` command that rebuilds it.
 
 use m3tis_format::PackCatalog;
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -31,10 +33,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const PACK_NAME: &str = "experts.m3tis";
 const INDEX_NAME: &str = "model.safetensors.index.json";
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
-/// Free space kept beyond the pack itself.
-const DISK_MARGIN: u64 = 1 << 30;
+/// Free space a build keeps beyond the pack itself. Download fit checks count it too.
+pub const DISK_MARGIN: u64 = 1 << 30;
 const TOC_RECORD: usize = 64;
-const SOURCES_VERSION: u64 = 1;
+const SOURCES_VERSION: u64 = 2;
 /// The tensor prefix the GLM-5.3 loader reads.
 const GLM_PREFIX: &str = "model.language_model.";
 
@@ -96,8 +98,12 @@ fn open_index(dir: &Path) -> Result<SafetensorsIndex> {
     })
 }
 
+/// A routed expert's trellis in a decoder layer. The MTP head's experts (`mtp.layers.N.mlp.
+/// experts.*`) are read from the shards, not the pack.
 fn is_routed_trellis(name: &str) -> bool {
-    name.contains(".mlp.experts.") && name.ends_with(".trellis")
+    name.contains(".mlp.experts.")
+        && name.ends_with(".trellis")
+        && !name.split('.').any(|c| c == "mtp")
 }
 
 /// The layer number of `<prefix>layers.<n>.mlp.experts...`.
@@ -509,16 +515,30 @@ fn mtime_ns(m: &fs::Metadata) -> i128 {
     m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
 }
 
-/// The source record of `pack` when m3tis built it: present, readable, and naming the pack's
-/// own inode and creation time, so a pack put in place of a CLI-built one is not mistaken for
-/// it, while a CLI-built pack damaged in place still is.
+/// What a pack's source record is keyed to. A replacement changes the inode or the creation
+/// time; a copy over the pack, or any write to it, changes its size or modification time.
+fn pack_identity(m: &fs::Metadata) -> Value {
+    json!({
+        "inode": m.ino(),
+        "btime_ns": btime_ns(m),
+        "bytes": m.len(),
+        "mtime_ns": mtime_ns(m).to_string(),
+    })
+}
+
+/// The source record of `pack` when m3tis built it and nothing has written to it since: the
+/// record names the pack file's own identity.
 fn read_sources(pack: &Path) -> Option<Value> {
     let record: Value = serde_json::from_str(&fs::read_to_string(sources_path(pack)).ok()?).ok()?;
-    let m = fs::symlink_metadata(pack).ok()?;
-    (record["m3tis_pack_sources"] == SOURCES_VERSION
-        && record["pack_inode"] == m.ino()
-        && record["pack_btime_ns"] == json!(btime_ns(&m)))
-    .then_some(record)
+    let m = fs::metadata(pack).ok()?;
+    (record["m3tis_pack_sources"] == SOURCES_VERSION && record["pack"] == pack_identity(&m))
+        .then_some(record)
+}
+
+fn canonical_dir(dir: &Path) -> Option<String> {
+    fs::canonicalize(dir)
+        .ok()
+        .map(|d| d.to_string_lossy().into_owned())
 }
 
 fn write_sources(pack: &Path, record: &Value) -> Result<()> {
@@ -599,22 +619,49 @@ pub fn pack_path(dir: &Path, out: Option<&str>) -> PathBuf {
     }
 }
 
-/// Build the routed-expert pack of the EXL3 checkpoint in `dir` at `pack`, replacing any file
-/// there only once the new one is complete. `force_indexed` writes `M3TISPK2` even for uniform
-/// 3-bit experts (`m3tis_pack.py --v2`).
-pub fn build(dir: &Path, pack: &Path, force_indexed: bool) -> Result<PathBuf> {
+/// Build the routed-expert pack of the EXL3 checkpoint in `dir` at `pack` (`m3tis pack`). A
+/// file already at `pack` is replaced only with `force`, and only once the new pack is complete.
+/// `force_indexed` writes `M3TISPK2` even for uniform 3-bit experts (`m3tis_pack.py --v2`).
+pub fn build(dir: &Path, pack: &Path, force_indexed: bool, force: bool) -> Result<PathBuf> {
     let _lock = lock_dir(dir)?;
-    build_locked(dir, pack, force_indexed, false, None)
+    if !force && fs::symlink_metadata(pack).is_ok() {
+        return Err(format!(
+            "{} already exists. Pass --force to replace it once the new pack is built, or delete it first.",
+            pack.display()
+        )
+        .into());
+    }
+    build_locked(dir, pack, force_indexed, force, None, &mut || {})
 }
 
-/// [`build`] under the model-directory lock. `replace` removes the pack already at `pack` once
-/// the shards check out, to free its space before the disk check. `why` is printed then too.
+/// Move the finished partial onto `pack`. Without `replace`, a file that appeared at `pack`
+/// while the build ran (another `m3tis pack` into this directory) stays, and this fails.
+fn publish(partial: &Path, pack: &Path, replace: bool) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    if replace {
+        return fs::rename(partial, pack);
+    }
+    match renameat_with(CWD, partial, CWD, pack, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        // A filesystem without RENAME_NOREPLACE: a hard link never replaces a file either.
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
+            fs::hard_link(partial, pack)?;
+            fs::remove_file(partial)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`build`] under the model-directory lock. Only `replace` lets the new pack take the place of
+/// a file at `pack`. `why` is printed once the shards check out. `mid_build` runs after the
+/// shards are stamped and before their experts are read.
 fn build_locked(
     dir: &Path,
     pack: &Path,
     force_indexed: bool,
     replace: bool,
     why: Option<String>,
+    mid_build: &mut dyn FnMut(),
 ) -> Result<PathBuf> {
     let started = Instant::now();
     let plan = Plan::open(dir, force_indexed)?;
@@ -622,10 +669,9 @@ fn build_locked(
     if let Some(why) = why {
         println!("[m3tis pack] {why}");
     }
-    if replace {
-        fs::remove_file(pack).map_err(|e| format!("cannot remove {}: {e}", pack.display()))?;
-        let _ = fs::remove_file(sources_path(pack));
-    }
+    // A shard rewritten while it is read (a `pull --force` in another terminal) would leave a
+    // pack that mixes old and new experts: stamp the shards now and compare once written.
+    let stamps = shard_stamps(&plan.sources)?;
     let parent = pack
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -643,7 +689,7 @@ fn build_locked(
         drop(file);
         return Err(format!(
             "building {} needs {:.1} GB of free disk ({:.1} GB pack + 1 GiB headroom), but {} has {:.1} GB free. \
-             Free some space and rerun, or build elsewhere with 'm3tis pack {} <dir>' and pass the pack path after the model.",
+             Free some space and rerun, or build it on another disk with 'm3tis pack {} <dir>/' and pass the pack path after the model.",
             pack.display(),
             (need + DISK_MARGIN) as f64 / 1e9,
             need as f64 / 1e9,
@@ -667,37 +713,48 @@ fn build_locked(
         plan.format(),
         need as f64 / 1e9
     );
+    mid_build();
     let result = plan.write(&file, started).and_then(|written| {
         if written != need {
             return Err(format!("wrote {written} bytes, planned {need}").into());
         }
         file.sync_all()?;
-        let shards = shard_stamps(&plan.sources)?;
-        fs::rename(&partial, pack)?;
-        if let Ok(d) = File::open(parent) {
-            let _ = d.sync_all();
+        if shard_stamps(&plan.sources)? != stamps {
+            return Err(format!(
+                "a shard in {} changed while the pack was read from it. Rerun once whatever is \
+                 writing the shards (a download or copy) has finished",
+                dir.display()
+            )
+            .into());
         }
-        // Without this record the pack counts as built elsewhere: used as it is, never rebuilt.
-        let recorded = fs::symlink_metadata(pack)
-            .map_err(Into::into)
-            .and_then(|m| {
-                write_sources(
-                    pack,
-                    &json!({
-                        "m3tis_pack_sources": SOURCES_VERSION,
-                        "pack_inode": m.ino(),
-                        "pack_btime_ns": btime_ns(&m),
-                        "pack_bytes": written,
-                        "force_indexed": force_indexed,
-                        "shards": shards,
-                    }),
-                )
-            });
-        if let Err(e) = recorded {
+        // Record the sources before the rename publishes the pack, keyed to the file being
+        // renamed, so the pack is never in place without its record. Without a record it counts
+        // as built elsewhere: used as it is, never checked against the shards.
+        let record = json!({
+            "m3tis_pack_sources": SOURCES_VERSION,
+            "pack": pack_identity(&file.metadata()?),
+            "source_dir": canonical_dir(dir),
+            "force_indexed": force_indexed,
+            "shards": stamps,
+        });
+        if let Err(e) = write_sources(pack, &record) {
             eprintln!(
-                "[m3tis pack] warning: {e}. m3tis will not rebuild {} when its shards change.",
+                "[m3tis pack] warning: {e}. m3tis cannot tell when the shards of {} change.",
                 pack.display()
             );
+        }
+        publish(&partial, pack, replace).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} appeared while this build ran, and was kept",
+                    pack.display()
+                )
+            } else {
+                e.to_string()
+            }
+        })?;
+        if let Ok(d) = File::open(parent) {
+            let _ = d.sync_all();
         }
         Ok(written)
     });
@@ -747,31 +804,81 @@ fn packs_in(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(packs)
 }
 
-/// Make sure an EXL3 MoE checkpoint has a usable expert pack, under the model-directory lock:
-/// - no `*.m3tis` file: build `experts.m3tis` next to the shards;
-/// - a pack m3tis built (it has a matching `<pack>.src`): rebuild it when it is damaged or its
-///   shards changed since;
-/// - any other pack: never touched. A damaged one is an error; one older than its shards gets a
-///   warning.
+/// What a `*.m3tis` file next to the shards is good for.
+enum PackState {
+    /// m3tis built it from these shards as they are now.
+    Verified,
+    /// It opens, but m3tis has no record of building it from these shards: it was built in
+    /// another directory, copied in, or written to since. Used as it is.
+    Unverified,
+    /// m3tis built it from these shards, and they changed since.
+    Stale,
+    /// It does not open as an expert pack.
+    Broken(String),
+}
+
+fn pack_state(dir: &Path, pack: &Path, sources: &[PathBuf]) -> Result<PackState> {
+    if let Err(e) = PackCatalog::open(pack) {
+        return Ok(PackState::Broken(e.to_string()));
+    }
+    let Some(record) = read_sources(pack) else {
+        return Ok(PackState::Unverified);
+    };
+    if record["source_dir"].as_str() != canonical_dir(dir).as_deref() {
+        return Ok(PackState::Unverified);
+    }
+    Ok(if record["shards"] == shard_stamps(sources)? {
+        PackState::Verified
+    } else {
+        PackState::Stale
+    })
+}
+
+/// How many of `sources` were modified after `pack`.
+fn newer_shards(pack: &Path, sources: &[PathBuf]) -> Result<usize> {
+    let built = fs::metadata(pack).map(|m| mtime_ns(&m))?;
+    Ok(sources
+        .iter()
+        .filter(|s| fs::metadata(s).is_ok_and(|m| mtime_ns(&m) > built))
+        .count())
+}
+
+/// The command that rebuilds `pack` from the shards in `dir` over the file there.
+fn rebuild_command(dir: &Path, pack: &Path) -> String {
+    if pack == dir.join(PACK_NAME) {
+        format!("m3tis pack {} --force", dir.display())
+    } else {
+        format!("m3tis pack {} {} --force", dir.display(), pack.display())
+    }
+}
+
+/// Make sure an EXL3 MoE checkpoint has an expert pack the loader can use:
+/// - no `*.m3tis` file: build `experts.m3tis` next to the shards, under the model-directory
+///   lock;
+/// - a pack m3tis built here from shards that changed since: refuse;
+/// - packs that do not open: refuse when no other pack opens, otherwise warn and skip them;
+/// - any other pack: used as it is, with a warning when shards are newer than it.
 ///
-/// Returns the path of a pack it built.
+/// It never deletes, truncates or replaces a pack: a refusal names the `m3tis pack --force`
+/// command. Returns the pack to load when exactly one is usable, and `None` for checkpoints
+/// without a pack loader or expert trellises, or when several packs leave the choice to the
+/// loader.
 pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
     check_or_build(dir, true)
 }
 
-/// [`ensure_pack`] for diagnostics (`forward-check`, `bench-moe`): where it would build or
-/// rebuild a pack, fail with the `m3tis pack` command instead.
-pub fn check_pack(dir: &Path) -> Result<()> {
-    check_or_build(dir, false).map(drop)
+/// [`ensure_pack`] for diagnostics (`forward-check`, `bench-moe`): where it would build a pack,
+/// fail with the `m3tis pack` command instead.
+pub fn check_pack(dir: &Path) -> Result<Option<PathBuf>> {
+    check_or_build(dir, false)
 }
 
 fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
     if !loads_pack(dir) {
         return Ok(None);
     }
-    let _lock = lock_dir(dir)?;
-    let packs = packs_in(dir)?;
-    if packs.is_empty() {
+    // Checking a pack takes no lock: only a build holds the model directory.
+    if packs_in(dir)?.is_empty() {
         if !has_expert_trellises(dir) {
             // Not an EXL3 expert checkpoint: the loader reports what it needs.
             return Ok(None);
@@ -783,68 +890,88 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
             )
             .into());
         }
-        let why = format!(
-            "{} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
-            dir.display()
-        );
-        return build_locked(dir, &dir.join(PACK_NAME), false, false, Some(why)).map(Some);
+        let _lock = lock_dir(dir)?;
+        // Another build may have finished while this one waited for the lock.
+        if packs_in(dir)?.is_empty() {
+            let why = format!(
+                "{} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
+                dir.display()
+            );
+            return build_locked(
+                dir,
+                &dir.join(PACK_NAME),
+                false,
+                false,
+                Some(why),
+                &mut || {},
+            )
+            .map(Some);
+        }
     }
-    let sources = SafetensorsIndex::open_dir(dir)
+    choose_pack(dir)
+}
+
+/// The shards a pack in `dir` is built from, as the index lists them now.
+fn pack_sources(dir: &Path) -> Vec<PathBuf> {
+    SafetensorsIndex::open_dir(dir)
         .map(|i| expert_shards(&i))
-        .unwrap_or_default();
-    for pack in packs {
-        let record = read_sources(&pack);
-        let catalog = PackCatalog::open(&pack);
-        let reason = match (&record, &catalog) {
-            (Some(r), Ok(c))
-                if r["shards"] == shard_stamps(&sources)? && r["pack_bytes"] == c.file_bytes =>
-            {
-                continue;
+        .unwrap_or_default()
+}
+
+fn choose_pack(dir: &Path) -> Result<Option<PathBuf>> {
+    let sources = pack_sources(dir);
+    let (mut usable, mut unverified, mut broken) = (Vec::new(), Vec::new(), Vec::new());
+    for pack in packs_in(dir)? {
+        match pack_state(dir, &pack, &sources)? {
+            PackState::Verified => usable.push(pack),
+            PackState::Unverified => {
+                unverified.push(pack.clone());
+                usable.push(pack);
             }
-            (Some(_), Ok(_)) => "was built from shards that have changed since".to_owned(),
-            (Some(_), Err(e)) => format!("is damaged ({e})"),
-            (None, Err(e)) => {
+            PackState::Stale => {
                 return Err(format!(
-                    "{pack} is not a usable expert pack ({e}). m3tis did not build it, so it will not \
-                     replace it: delete it, or rebuild it with 'm3tis pack {dir} {pack}'.",
+                    "{pack} was built by m3tis from the shards in {dir}, and they have changed since, \
+                     so its experts may not match them. m3tis does not replace packs: rebuild it with \
+                     '{cmd}', or delete it and rerun.",
                     pack = pack.display(),
                     dir = dir.display(),
+                    cmd = rebuild_command(dir, &pack),
                 )
                 .into());
             }
-            (None, Ok(_)) => {
-                let built = fs::metadata(&pack).map(|m| mtime_ns(&m))?;
-                let newer = sources
-                    .iter()
-                    .filter(|s| fs::metadata(s).is_ok_and(|m| mtime_ns(&m) > built))
-                    .count();
-                if newer > 0 {
-                    eprintln!(
-                        "[m3tis pack] warning: {newer} shard(s) in {dir} are newer than {pack}, which m3tis \
-                         did not build. If the shards changed, rebuild it with 'm3tis pack {dir} {pack}'.",
-                        pack = pack.display(),
-                        dir = dir.display(),
-                    );
-                }
-                continue;
-            }
-        };
-        if !build {
+            PackState::Broken(e) => broken.push((pack, e)),
+        }
+    }
+    for (pack, e) in &broken {
+        let (pack, cmd) = (pack.display(), rebuild_command(dir, pack));
+        if usable.is_empty() {
             return Err(format!(
-                "{pack} {reason}. Rebuild it first with 'm3tis pack {dir} {pack}'.",
-                pack = pack.display(),
-                dir = dir.display()
+                "{pack} is not a usable expert pack ({e}). m3tis does not replace packs: rebuild \
+                 it with '{cmd}', or delete it and rerun."
             )
             .into());
         }
-        let why = format!(
-            "{} {reason}; rebuilding it from the EXL3 shards",
-            pack.display()
+        eprintln!(
+            "[m3tis pack] warning: skipped {pack}, which is not a usable expert pack ({e}). \
+             Delete it, or rebuild it with '{cmd}'."
         );
-        let force_indexed = record.is_some_and(|r| r["force_indexed"] == true);
-        return build_locked(dir, &pack, force_indexed, true, Some(why)).map(Some);
     }
-    Ok(None)
+    for pack in &unverified {
+        let newer = newer_shards(pack, &sources)?;
+        if newer > 0 {
+            eprintln!(
+                "[m3tis pack] warning: {newer} shard(s) in {dir} are newer than {pack}, which m3tis \
+                 did not build from them. If the shards changed, rebuild it with '{cmd}'.",
+                pack = pack.display(),
+                dir = dir.display(),
+                cmd = rebuild_command(dir, pack),
+            );
+        }
+    }
+    Ok(match usable.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -925,7 +1052,9 @@ mod tests {
             shard(&dir.path().join("model.safetensors"), &tensors);
             let built = ensure_pack(dir.path()).unwrap();
             assert_eq!(built.is_some(), builds, "{model_type} {suffix}");
-            assert!(ensure_pack(dir.path()).unwrap().is_none());
+            let inode = built.as_ref().map(|p| fs::metadata(p).unwrap().ino());
+            assert_eq!(ensure_pack(dir.path()).unwrap(), built);
+            assert_eq!(built.map(|p| fs::metadata(p).unwrap().ino()), inode);
         }
     }
 
@@ -955,7 +1084,7 @@ mod tests {
             ));
         }
         shard(&dir.path().join("model.safetensors"), &tensors);
-        let pack = build(dir.path(), &dir.path().join(PACK_NAME), false).unwrap();
+        let pack = build(dir.path(), &dir.path().join(PACK_NAME), false, false).unwrap();
         assert!(!partial_path(&pack).exists());
         assert!(read_sources(&pack).is_some());
         let bytes = fs::read(&pack).unwrap();
@@ -1031,49 +1160,204 @@ mod tests {
         assert!(!partial_path(&dir.path().join(PACK_NAME)).exists());
     }
 
-    /// A CLI-built pack is rebuilt when its shards change or it is damaged; a pack m3tis did not
-    /// build is never replaced.
+    fn inode(path: &Path) -> u64 {
+        fs::metadata(path).unwrap().ino()
+    }
+
+    /// Nothing replaces a pack but `m3tis pack --force`: a CLI-built pack whose shards changed,
+    /// or one damaged in place, is refused with that command, and stays as it is.
     #[test]
-    fn stale_or_damaged_packs() {
+    fn stale_or_damaged_packs_are_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join(PACK_NAME);
+        let force = format!("m3tis pack {} --force", dir.path().display());
         checkpoint(dir.path(), 2, 7);
         assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
-        let first = fs::read(&pack).unwrap();
-        assert_eq!(ensure_pack(dir.path()).unwrap(), None);
+        let (first, ino) = (fs::read(&pack).unwrap(), inode(&pack));
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
 
         // `pull --force` rewrote the shards: same geometry, new trellises.
         std::thread::sleep(Duration::from_millis(20));
         checkpoint(dir.path(), 2, 9);
-        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        for _ in 0..2 {
+            let e = err(ensure_pack(dir.path()));
+            assert!(
+                e.contains("have changed since") && e.contains(&force),
+                "{e}"
+            );
+            assert_eq!(
+                (fs::read(&pack).unwrap(), inode(&pack)),
+                (first.clone(), ino)
+            );
+        }
+
+        // `m3tis pack` refuses to overwrite without --force; with it, it rebuilds.
+        let e = build(dir.path(), &pack, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already exists") && e.contains("--force"), "{e}");
+        build(dir.path(), &pack, false, true).unwrap();
         let second = fs::read(&pack).unwrap();
-        assert_eq!(first.len(), second.len());
-        assert!(first[4096..].contains(&7) && !second[4096..].contains(&7));
-        assert!(second[4096..].contains(&9));
-        assert_eq!(ensure_pack(dir.path()).unwrap(), None);
-
-        // A truncated CLI-built pack is rebuilt.
-        fs::write(&pack, &second[..second.len() / 2]).unwrap();
-        assert!(read_sources(&pack).is_some());
+        assert!(!second[4096..].contains(&7) && second[4096..].contains(&9));
         assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
-        assert_eq!(fs::read(&pack).unwrap(), second);
 
-        // A pack copied over it is someone else's: a broken one is an error and stays put,
-        // a valid one is used as it is.
-        fs::remove_file(&pack).unwrap();
-        fs::write(&pack, b"not a pack").unwrap();
+        // A CLI-built pack damaged in place is refused, not rebuilt.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&pack, &second[..second.len() / 2]).unwrap();
         let e = err(ensure_pack(dir.path()));
         assert!(
-            e.contains("m3tis did not build it") && e.contains("m3tis pack"),
+            e.contains("not a usable expert pack") && e.contains(&force),
+            "{e}"
+        );
+        assert_eq!(fs::read(&pack).unwrap(), &second[..second.len() / 2]);
+    }
+
+    /// Review finding 1: `cp` over a CLI-built pack keeps its inode and creation time, but not
+    /// its modification time: the copy counts as built elsewhere. A valid one is used as it is,
+    /// a broken one is refused; neither is deleted or rebuilt.
+    #[test]
+    fn a_pack_copied_over_a_cli_pack_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 2, 9);
+        ensure_pack(dir.path()).unwrap();
+        let ino = inode(&pack);
+        let other = tempfile::tempdir().unwrap();
+        checkpoint(other.path(), 2, 7);
+        let valid = build(other.path(), &other.path().join(PACK_NAME), false, false).unwrap();
+        let broken = other.path().join("broken");
+        fs::write(&broken, b"not a pack").unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+        let cp = |from: &Path| {
+            assert!(
+                std::process::Command::new("cp")
+                    .arg(from)
+                    .arg(&pack)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(inode(&pack), ino);
+        };
+        cp(&valid);
+        assert!(read_sources(&pack).is_none());
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        assert_eq!(fs::read(&pack).unwrap(), fs::read(&valid).unwrap());
+        cp(&broken);
+        let e = err(ensure_pack(dir.path()));
+        assert!(
+            e.contains("not a usable expert pack") && e.contains("--force"),
             "{e}"
         );
         assert_eq!(fs::read(&pack).unwrap(), b"not a pack");
-        fs::remove_file(&pack).unwrap();
-        fs::write(&pack, &first).unwrap();
+    }
+
+    /// Review finding 2: a pack built from A into B records A, so B's own shards never mark it
+    /// stale: it is used as it is, not rebuilt from B.
+    #[test]
+    fn a_pack_built_from_another_directory_is_not_rebuilt() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        checkpoint(a.path(), 2, 7);
+        checkpoint(b.path(), 2, 9);
+        let pack = b.path().join(PACK_NAME);
+        build(a.path(), &pack, false, false).unwrap();
+        let (bytes, ino) = (fs::read(&pack).unwrap(), inode(&pack));
+        assert!(read_sources(&pack).is_some());
         std::thread::sleep(Duration::from_millis(20));
-        checkpoint(dir.path(), 2, 5);
-        assert_eq!(ensure_pack(dir.path()).unwrap(), None);
-        assert_eq!(fs::read(&pack).unwrap(), first);
+        checkpoint(b.path(), 2, 5);
+        assert_eq!(ensure_pack(b.path()).unwrap(), Some(pack.clone()));
+        assert_eq!(check_pack(b.path()).unwrap(), Some(pack.clone()));
+        assert_eq!((fs::read(&pack).unwrap(), inode(&pack)), (bytes, ino));
+        // It still checks against A, where it was built from.
+        assert!(matches!(
+            pack_state(a.path(), &pack, &pack_sources(a.path())).unwrap(),
+            PackState::Verified
+        ));
+    }
+
+    /// Review finding 4: a shard rewritten while the build reads it fails the build, and leaves
+    /// neither a pack nor a partial behind.
+    #[test]
+    fn a_shard_changed_mid_build_fails_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 2, 7);
+        let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
+            std::thread::sleep(Duration::from_millis(20));
+            checkpoint(dir.path(), 2, 9);
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("changed while the pack was read"), "{e}");
+        assert!(!pack.exists() && !partial_path(&pack).exists() && !sources_path(&pack).exists());
+    }
+
+    /// A pack that appears at the auto-build's path while it runs is kept: the build fails.
+    #[test]
+    fn a_build_never_replaces_a_pack_that_appeared_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 1, 7);
+        let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
+            fs::write(&pack, b"theirs").unwrap()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("appeared while this build ran"), "{e}");
+        assert_eq!(fs::read(&pack).unwrap(), b"theirs");
+        assert!(!partial_path(&pack).exists());
+    }
+
+    /// Review finding 7: the MTP head's experts are read from the shards, not the pack. A newer
+    /// shard holding only them neither warns about a pack built elsewhere nor marks a CLI-built
+    /// pack stale.
+    #[test]
+    fn mtp_expert_shards_are_not_pack_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 2, 7);
+        ensure_pack(dir.path()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let names = PROJS.map(|p| format!("mtp.layers.0.mlp.experts.0.{p}.trellis"));
+        let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [2, 4, 48], 3)).collect();
+        shard(&dir.path().join("model-mtp.safetensors"), &tensors);
+        let index = dir.path().join(INDEX_NAME);
+        let mut map = read_json(&index).unwrap();
+        for n in &names {
+            map["weight_map"][n] = json!("model-mtp.safetensors");
+        }
+        fs::write(&index, map.to_string()).unwrap();
+        assert!(!is_routed_trellis(&names[0]));
+        assert_eq!(pack_sources(dir.path()).len(), 2);
+        assert!(matches!(
+            pack_state(dir.path(), &pack, &pack_sources(dir.path())).unwrap(),
+            PackState::Verified
+        ));
+        // The same pack, built elsewhere: no shard it was built from is newer.
+        fs::remove_file(sources_path(&pack)).unwrap();
+        assert_eq!(newer_shards(&pack, &pack_sources(dir.path())).unwrap(), 0);
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        checkpoint(dir.path(), 2, 7);
+        assert_eq!(newer_shards(&pack, &pack_sources(dir.path())).unwrap(), 2);
+    }
+
+    /// Review finding 9: a broken leftover pack does not block a good one next to it.
+    #[test]
+    fn a_broken_leftover_does_not_block_a_good_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 1, 7);
+        let leftover = dir.path().join("old.m3tis");
+        fs::write(&leftover, b"half a pack").unwrap();
+        // With only the leftover, nothing is built over it or next to it.
+        let e = err(ensure_pack(dir.path()));
+        assert!(e.contains("old.m3tis is not a usable expert pack"), "{e}");
+        assert!(!pack.exists());
+        build(dir.path(), &pack, false, false).unwrap();
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        assert_eq!(check_pack(dir.path()).unwrap(), Some(pack));
+        assert_eq!(fs::read(&leftover).unwrap(), b"half a pack");
     }
 
     /// A build holds the lock `m3tis pull` and `m3tis rm` take on the model directory, so `rm`
@@ -1087,7 +1371,7 @@ mod tests {
         other.try_lock().unwrap();
         let e = err(ensure_pack(dir.path()));
         assert!(e.contains("is busy"), "{e}");
-        assert!(build(dir.path(), &dir.path().join(PACK_NAME), false).is_err());
+        assert!(build(dir.path(), &dir.path().join(PACK_NAME), false, false).is_err());
         assert!(packs_in(dir.path()).unwrap().is_empty());
         drop(other);
 
@@ -1097,7 +1381,14 @@ mod tests {
             Err(TryLockError::WouldBlock)
         ));
         drop(held);
-        assert!(ensure_pack(dir.path()).unwrap().is_some());
+        let pack = ensure_pack(dir.path()).unwrap();
+        assert!(pack.is_some());
+
+        // Review finding 10: checking a valid pack takes no lock, so a `pull` or another
+        // `serve` holding the directory does not make it busy.
+        let other = File::open(dir.path()).unwrap();
+        other.try_lock().unwrap();
+        assert_eq!(ensure_pack(dir.path()).unwrap(), pack);
     }
 
     /// One shard with tiny 2-bit trellises for `experts` experts of each of `layers`.
@@ -1193,7 +1484,7 @@ mod tests {
         checkpoint(dir.path(), 2, 9);
         let e = check_pack(dir.path()).unwrap_err().to_string();
         assert!(
-            e.contains("have changed since") && e.contains("m3tis pack"),
+            e.contains("have changed since") && e.contains("m3tis pack") && e.contains("--force"),
             "{e}"
         );
         assert_eq!(fs::read(&pack).unwrap(), built);
@@ -1219,7 +1510,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         checkpoint(dir.path(), 1, 7);
         let out = dir.path().join("elsewhere/deeper").join(PACK_NAME);
-        build(dir.path(), &out, false).unwrap();
+        build(dir.path(), &out, false, false).unwrap();
         assert!(PackCatalog::open(&out).is_ok());
     }
 }

@@ -160,13 +160,13 @@ List built-in catalog models (`glm-5.3-flash`, `ornith-1.5-35b`, `ornith-1.5-122
 ./target/release/m3tis pull glm-5.3-flash
 ```
 
-2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically, after a free-disk check, for Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) and GLM-5.3 EXL3 checkpoints that ship without one. In the catalog, those are `qwen3.8-flash-next` (39 GB, about a minute) and `ornith-1.5-397b` (168 GB, on top of its 179 GB download), and the download size check counts the pack too. `forward-check` and `bench-moe` never build a pack:
+2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically, after a free-disk check, for Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) and GLM-5.3 EXL3 checkpoints that ship without one. In the catalog, those are `qwen3.8-flash-next` (39 GB, about a minute) and `ornith-1.5-397b` (168 GB, on top of its 179 GB download), and the download size check counts the pack and 1 GiB of build headroom too: `serve` and `run` refuse to start a download whose pack will not fit, while `m3tis pull` warns and downloads. `forward-check` and `bench-moe` never build a pack:
 
 ```bash
 ./target/release/m3tis pack /path/to/model-dir   # writes /path/to/model-dir/experts.m3tis
 ```
 
-The build refuses a checkpoint with missing or short shards, and records the shards it read in `experts.m3tis.src`. When those shards change (for example after `m3tis pull --force`), the next `serve` or `run` rebuilds the pack. A pack that m3tis did not build is never replaced.
+The build refuses a checkpoint with missing or short shards, fails if a shard changes while it runs, and records the shards it read in `experts.m3tis.src`. A pack is built automatically only when the directory has none; m3tis never deletes or replaces an existing `*.m3tis` on its own. If the shards of a pack that m3tis built there change (for example after `m3tis pull --force`), or a pack does not open, `serve` and `run` refuse to load it and print the command that rebuilds it, `m3tis pack <dir> --force`; you can also delete the pack. A broken leftover pack next to a good one only gets a warning. A pack built in another directory, or copied in, is used as it is, with a warning when shards are newer than it. `m3tis pack` replaces an existing output file only with `--force`.
 
 3. Start the OpenAI-compatible HTTP and SSE server. Named catalog models configure their preset, context window, RAM pool, drafter, default Pi LoRA, and NVMe prefix cache automatically:
 
@@ -269,7 +269,7 @@ m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora
 m3tis run <model|owner/repo[@rev]|dir> [--host 127.0.0.1] [--port 8080] [--lora <dir|repo[@rev]> | --no-lora] [--kv-tier q4|int8|bf16] [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [options]
 m3tis serve <model|owner/repo[@rev]|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo[@rev]> | --no-lora] [--dense-q3] [--drafter-q3] [--dense-exl3 | --no-dense-exl3] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048] [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [options]
 m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]
-m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2]
+m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force]
 m3tis info <pack.m3tis>
 m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]

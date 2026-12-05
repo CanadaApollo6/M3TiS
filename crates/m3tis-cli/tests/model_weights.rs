@@ -1092,3 +1092,49 @@ fn dangling_download_symlink_reports_the_link_and_missing_target() {
         "{err}"
     );
 }
+
+const FLASH_NEXT: &str = "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2";
+/// Flash-Next's expert pack plus the build's 1 GiB headroom.
+const FLASH_NEXT_PACK: u64 = 39_008_604_160 + (1 << 30);
+
+/// Stage a Flash-Next download that fits the sandbox's disk on its own, but not with the expert
+/// pack built after it.
+fn stage_flash_next_without_room_for_its_pack(test: &Sandbox) {
+    let dir = test.stage(FLASH_NEXT, 1);
+    let stat = rustix::fs::statvfs(&dir).unwrap();
+    let free = stat.f_bavail * stat.f_frsize;
+    test.stage(FLASH_NEXT, free.saturating_sub(FLASH_NEXT_PACK / 2).max(1));
+}
+
+/// Review finding 3: a launch builds the expert pack after the download, so `run` refuses before
+/// the first transfer when the download fits but the pack does not. With a pack path nothing is
+/// built and the download starts; a plain `pull` warns and downloads.
+#[test]
+fn launch_refuses_a_download_whose_expert_pack_will_not_fit() {
+    let test = Sandbox::new();
+    stage_flash_next_without_room_for_its_pack(&test);
+    let out = test.run(&["run", "qwen3.8-flash-next"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("not enough space") && err.contains("expert pack built from it"),
+        "{err}"
+    );
+    assert_eq!(test.calls(), 0);
+
+    let pack = test.0.path().join("elsewhere.m3tis");
+    let out = test.run(&["run", "qwen3.8-flash-next", pack.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("not enough space"), "{err}");
+    assert!(test.calls() > 0, "{err}");
+
+    let test = Sandbox::new();
+    stage_flash_next_without_room_for_its_pack(&test);
+    let out = test.run(&["pull", "qwen3.8-flash-next"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning") && err.contains("for the download plus its expert pack"),
+        "{err}"
+    );
+    assert!(test.calls() > 0, "{err}");
+}

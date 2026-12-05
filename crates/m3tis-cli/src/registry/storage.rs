@@ -1012,17 +1012,21 @@ mod tests {
         assert!(!model.fits());
     }
 
-    /// A checkpoint that ships without its expert pack fits only with room for the pack too,
-    /// unless its directory already holds one.
+    /// A checkpoint that ships without its expert pack fits only with room for the pack and the
+    /// build's 1 GiB headroom too, less an interrupted build's partial, unless its directory
+    /// already holds a pack.
     #[test]
     fn pack_less_checkpoint_needs_room_for_its_pack() {
-        use super::super::{CatalogModel, lookup_catalog, pack_build_bytes};
+        use super::super::{CatalogModel, lookup_catalog, pack_build_bytes, pack_demand};
         let flash = lookup_catalog("qwen3.8-flash-next").unwrap();
         let pack = flash.pack_build_bytes;
         assert_eq!(pack, 39_008_604_160);
         assert_eq!(pack_build_bytes(flash.hf_repo, None), pack);
+        let need = pack + crate::exl3_pack::DISK_MARGIN;
+        assert_eq!(pack_demand(flash.hf_repo, None), need);
         let glm = lookup_catalog("glm-5.3-flash").unwrap();
         assert_eq!(pack_build_bytes(glm.hf_repo, None), 0);
+        assert_eq!(pack_demand(glm.hf_repo, None), 0);
         assert_eq!(pack_build_bytes("someone/else", None), 0);
 
         let temp = tempdir().unwrap();
@@ -1033,14 +1037,20 @@ mod tests {
                 dir: Some(temp.path().to_path_buf()),
                 status: Status::Remote(Some(100)),
             }],
-            checkpoint_free: Some(100 + pack - 1),
+            checkpoint_free: Some(100 + need - 1),
         };
         assert!(!model.fits());
-        model.checkpoint_free = Some(100 + pack);
+        model.checkpoint_free = Some(100 + need);
+        assert!(model.fits());
+        // The build reuses an interrupted build's partial, whose space is already taken.
+        fs::write(temp.path().join("experts.m3tis.partial"), [0; 10]).unwrap();
+        assert_eq!(pack_demand(flash.hf_repo, Some(temp.path())), need - 10);
+        model.checkpoint_free = Some(100 + need - 10);
         assert!(model.fits());
         model.checkpoint_free = Some(100);
         fs::write(temp.path().join("experts.m3tis"), []).unwrap();
         assert_eq!(pack_build_bytes(flash.hf_repo, Some(temp.path())), 0);
+        assert_eq!(pack_demand(flash.hf_repo, Some(temp.path())), 0);
         assert!(model.fits());
     }
 

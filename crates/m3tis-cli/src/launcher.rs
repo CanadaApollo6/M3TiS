@@ -150,6 +150,7 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
                 lora,
                 flags.iter().any(|f| f == "--plain"),
                 true,
+                true,
             )?
             else {
                 return Ok(());
