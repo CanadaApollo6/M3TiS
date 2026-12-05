@@ -1,40 +1,153 @@
-//! Pack identity for slim bundles. A slim bundle drops the routed trellises from its shards, so
-//! the loader cannot compare the pack with them. `tools/m3tis_bundle.py` records the pack it was
+//! Ties the expert pack to the checkpoint's routed expert scales before anything is uploaded.
+//!
+//! A full checkpoint keeps the routed trellises, so each pack component is compared with its
+//! tensor's shape. A slim bundle drops them, so `tools/m3tis_bundle.py` records the pack it was
 //! built against in the `metadata` of `model.safetensors.index.json` instead:
-//! `m3tis_pack_bytes`, `m3tis_pack_layers`, `m3tis_pack_experts` and `m3tis_pack_k2` (one EXL3
-//! half-bit width per component, gate/up/down for each expert in pack order). The shards' expert
-//! scales only fit a pack with exactly these widths.
-use super::Result;
+//! `m3tis_pack_bytes`, `m3tis_pack_layers`, `m3tis_pack_experts`, `m3tis_pack_k2` (one EXL3
+//! half-bit width per component, gate/up/down for each expert in pack order), and a SHA-256 of
+//! the first `m3tis_pack_sample_bytes` of every `m3tis_pack_sample_stride`-th component.
+use super::{D, PREFIX, Result};
 use m3tis_format::PackCatalog;
+use m3tis_format::image::Sha256;
 use m3tis_format::json::{JsonVal, parse_json};
+use m3tis_format::safetensors::SafetensorsIndex;
+use std::collections::HashSet;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-pub(super) const INDEX: &str = "model.safetensors.index.json";
+const INDEX: &str = "model.safetensors.index.json";
+/// Read by `NgramStore` by name; the EXL3 index does not list it.
+const NGRAM_FILE: &str = "ngram_embedding.safetensors";
+/// Skipped by `SafetensorsIndex::open_dir` when model shards are present.
+const UNLOADED_FILES: [&str; 2] = ["mtp.safetensors", "adapter_model.safetensors"];
 
-/// Check the pack against the identity recorded in `dir`'s index metadata.
-pub(super) fn check_dir(dir: &Path, catalog: &PackCatalog) -> Result<()> {
+/// Check `pack` against the checkpoint in `dir`: geometry per component, and for a slim bundle
+/// the identity its index records.
+pub(super) fn check(dir: &Path, st: &SafetensorsIndex, catalog: &PackCatalog, pack: &Path) -> Result<()> {
+    let index = read_index(dir)?;
+    if let Some(index) = &index {
+        check_shards(dir, index)?;
+    }
+    if catalog.layers != 48 || catalog.experts_per_layer != 512 {
+        return Err("expected a 48 x 512 Qwen4 pack".into());
+    }
+    let (mut present, mut first_missing) = (0usize, None);
+    for e in &catalog.entries {
+        for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
+            let c = e.components[j];
+            // Grouped expert kernels are compiled for whole-bit widths plus 2.5 bpw (k2 = 5).
+            if c.k2 % 2 == 1 && c.k2 != 5 {
+                return Err(format!(
+                    "qwen4_exp layer {} expert {} {projection}: no grouped EXL3 kernel for k2={}",
+                    e.layer, e.expert, c.k2
+                )
+                .into());
+            }
+            let key = format!("{PREFIX}layers.{}.mlp.experts.{}.{projection}_proj", e.layer, e.expert);
+            let (k, n) = if j == 2 { (640, D) } else { (D, 640) };
+            let shape = [k / 16, n / 16, c.k2 as usize * 8];
+            // Slim bundles drop the routed trellises that the pack holds; full checkpoints keep them.
+            let trellis_ok = match st.tensors.get(&format!("{key}.trellis")) {
+                Some(t) => {
+                    present += 1;
+                    t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
+                }
+                None => {
+                    first_missing.get_or_insert_with(|| format!("{key}.trellis"));
+                    true
+                }
+            };
+            if !trellis_ok
+                || c.len != shape.iter().product::<usize>() * 2
+                || !st.tensors.contains_key(&format!("{key}.mul1"))
+            {
+                return Err(format!("expert pack geometry disagrees with {key}").into());
+            }
+        }
+    }
+    let Some(missing) = first_missing else { return Ok(()) };
+    if present > 0 {
+        return Err(format!(
+            "missing tensor: {missing}. {} holds {present} other routed trellises, so it is neither a \
+             full checkpoint nor a slim bundle",
+            dir.display()
+        )
+        .into());
+    }
+    // Without the trellises, only the bundle's recorded identity ties the pack to the shards' scales.
     let path = dir.join(INDEX);
-    let raw = std::fs::read(&path).map_err(|e| {
-        format!("slim bundle without routed trellises needs {}: {e}", path.display())
-    })?;
-    let root = parse_json(&raw).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
-    check(root.get("metadata").unwrap_or(&JsonVal::Null), catalog)
-        .map_err(|e| format!("{}: {e}", path.display()).into())
+    let index = index.ok_or_else(|| format!("slim bundle without routed trellises needs {}", path.display()))?;
+    let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
+    let at = |e: String| format!("{}: {e}", path.display());
+    check_meta(meta, catalog).map_err(at)?;
+    check_sample(meta, catalog, pack).map_err(at)?;
+    Ok(())
 }
 
-pub(super) fn check(meta: &JsonVal, catalog: &PackCatalog) -> std::result::Result<(), String> {
-    let int = |key: &str| {
-        meta.get(key)
-            .and_then(JsonVal::as_f64)
-            .filter(|v| *v >= 0. && v.fract() == 0.)
-            .map(|v| v as u64)
-            .ok_or_else(|| format!("slim bundle metadata lacks {key}; rebuild it with tools/m3tis_bundle.py"))
+fn read_index(dir: &Path) -> Result<Option<JsonVal>> {
+    let path = dir.join(INDEX);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
     };
-    let (bytes, layers, experts) = (int("m3tis_pack_bytes")?, int("m3tis_pack_layers")?, int("m3tis_pack_experts")?);
-    let k2 = meta
-        .get("m3tis_pack_k2")
-        .and_then(JsonVal::as_arr)
-        .ok_or("slim bundle metadata lacks m3tis_pack_k2; rebuild it with tools/m3tis_bundle.py")?;
+    Ok(Some(parse_json(&raw).map_err(|e| format!("cannot parse {}: {e}", path.display()))?))
+}
+
+/// `SafetensorsIndex::open_dir` loads every shard in the directory, not just the ones the index
+/// names, so a stale full shard beside a slim index would mix its tensors into the load.
+fn check_shards(dir: &Path, index: &JsonVal) -> Result<()> {
+    let listed: HashSet<&str> = index
+        .get("weight_map")
+        .and_then(JsonVal::as_obj)
+        .ok_or_else(|| format!("{} has no weight_map", dir.join(INDEX).display()))?
+        .iter()
+        .filter_map(|(_, file)| file.as_str())
+        .collect();
+    let mut stray = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".safetensors")
+            && !listed.contains(name.as_str())
+            && name != NGRAM_FILE
+            && !UNLOADED_FILES.contains(&name.as_str())
+        {
+            stray.push(name);
+        }
+    }
+    if stray.is_empty() {
+        return Ok(());
+    }
+    stray.sort();
+    Err(format!(
+        "{} holds safetensors files its {INDEX} does not list: {}. The loader reads every shard, so \
+         move them out of the directory",
+        dir.display(),
+        stray.join(", ")
+    )
+    .into())
+}
+
+fn field<'a>(meta: &'a JsonVal, key: &str) -> std::result::Result<&'a JsonVal, String> {
+    meta.get(key)
+        .ok_or_else(|| format!("slim bundle metadata lacks {key}; rebuild it with tools/m3tis_bundle.py"))
+}
+
+fn uint(meta: &JsonVal, key: &str) -> std::result::Result<u64, String> {
+    field(meta, key)?
+        .as_f64()
+        .filter(|v| *v >= 0. && v.fract() == 0.)
+        .map(|v| v as u64)
+        .ok_or_else(|| format!("slim bundle metadata has the wrong type for {key}: expected a non-negative integer"))
+}
+
+pub(super) fn check_meta(meta: &JsonVal, catalog: &PackCatalog) -> std::result::Result<(), String> {
+    let (bytes, layers, experts) =
+        (uint(meta, "m3tis_pack_bytes")?, uint(meta, "m3tis_pack_layers")?, uint(meta, "m3tis_pack_experts")?);
+    let k2 = field(meta, "m3tis_pack_k2")?
+        .as_arr()
+        .ok_or("slim bundle metadata has the wrong type for m3tis_pack_k2: expected an array")?;
     if (layers as usize, experts as usize) != (catalog.layers, catalog.experts_per_layer) {
         return Err(format!(
             "bundle expects a {layers} x {experts} pack, found {} x {}",
@@ -63,6 +176,35 @@ pub(super) fn check(meta: &JsonVal, catalog: &PackCatalog) -> std::result::Resul
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// Recompute the sampled content digest; it catches a pack with the right widths but other bytes.
+pub(super) fn check_sample(meta: &JsonVal, catalog: &PackCatalog, pack: &Path) -> std::result::Result<(), String> {
+    let stride = uint(meta, "m3tis_pack_sample_stride")? as usize;
+    let bytes = uint(meta, "m3tis_pack_sample_bytes")? as usize;
+    let want = field(meta, "m3tis_pack_sample_sha256")?
+        .as_str()
+        .ok_or("slim bundle metadata has the wrong type for m3tis_pack_sample_sha256: expected a string")?;
+    if stride == 0 || bytes == 0 || bytes > 1 << 20 {
+        return Err(format!("m3tis_pack_sample_stride {stride} / m3tis_pack_sample_bytes {bytes} out of range"));
+    }
+    let f = File::open(pack).map_err(|e| format!("cannot open {}: {e}", pack.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; bytes];
+    let components = catalog.entries.iter().flat_map(|e| e.components.iter());
+    for c in components.step_by(stride) {
+        let n = c.len.min(bytes);
+        f.read_exact_at(&mut buf[..n], c.offset).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
+        h.update(&buf[..n]);
+    }
+    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        return Err(format!(
+            "{} content differs from the pack this bundle was built with (sampled SHA-256 {got}, expected {want})",
+            pack.display()
+        ));
     }
     Ok(())
 }
@@ -102,12 +244,12 @@ mod tests {
 
     #[test]
     fn matching_pack_passes() {
-        check(&meta(GOOD), &catalog(&[5, 5, 5, 6, 6, 6])).unwrap();
+        check_meta(&meta(GOOD), &catalog(&[5, 5, 5, 6, 6, 6])).unwrap();
     }
 
     #[test]
     fn wrong_width_pack_with_same_geometry_fails() {
-        let err = check(&meta(GOOD), &catalog(&[5, 5, 5, 6, 5, 6])).unwrap_err();
+        let err = check_meta(&meta(GOOD), &catalog(&[5, 5, 5, 6, 5, 6])).unwrap_err();
         assert!(err.contains("expert 1 projection 1"), "{err}");
     }
 
@@ -115,23 +257,71 @@ mod tests {
     fn size_and_shape_mismatches_fail() {
         let mut other = catalog(&[5, 5, 5, 6, 6, 6]);
         other.file_bytes += 4096;
-        assert!(check(&meta(GOOD), &other).unwrap_err().contains("12288-byte"));
+        assert!(check_meta(&meta(GOOD), &other).unwrap_err().contains("12288-byte"));
         let mut other = catalog(&[5, 5, 5, 6, 6, 6]);
         other.layers = 2;
-        assert!(check(&meta(GOOD), &other).unwrap_err().contains("1 x 2 pack"));
+        assert!(check_meta(&meta(GOOD), &other).unwrap_err().contains("1 x 2 pack"));
         let short = GOOD.replace("[5,5,5,6,6,6]", "[5,5,5]");
-        assert!(check(&meta(&short), &catalog(&[5, 5, 5, 6, 6, 6])).unwrap_err().contains("3 widths"));
+        assert!(check_meta(&meta(&short), &catalog(&[5, 5, 5, 6, 6, 6])).unwrap_err().contains("3 widths"));
     }
 
     #[test]
-    fn missing_metadata_fails() {
+    fn missing_and_mistyped_metadata_fail_with_distinct_messages() {
         let pack = catalog(&[5, 5, 5, 6, 6, 6]);
         for key in ["m3tis_pack_bytes", "m3tis_pack_layers", "m3tis_pack_experts", "m3tis_pack_k2"] {
-            let json = meta(GOOD);
-            let JsonVal::Obj(fields) = json else { unreachable!() };
-            let without = JsonVal::Obj(fields.into_iter().filter(|(k, _)| k != key).collect());
-            assert!(check(&without, &pack).unwrap_err().contains(key), "{key}");
+            let JsonVal::Obj(fields) = meta(GOOD) else { unreachable!() };
+            let without = JsonVal::Obj(fields.iter().filter(|(k, _)| k != key).cloned().collect());
+            let err = check_meta(&without, &pack).unwrap_err();
+            assert!(err.contains("lacks") && err.contains(key), "{err}");
+            let mistyped = JsonVal::Obj(
+                fields.into_iter().map(|(k, v)| if k == key { (k, JsonVal::Str("5".into())) } else { (k, v) }).collect(),
+            );
+            let err = check_meta(&mistyped, &pack).unwrap_err();
+            assert!(err.contains("wrong type") && err.contains(key), "{err}");
         }
-        assert!(check(&JsonVal::Null, &pack).is_err());
+        assert!(check_meta(&JsonVal::Null, &pack).is_err());
+    }
+
+    #[test]
+    fn sample_digest_catches_same_width_wrong_bytes() {
+        let path = std::env::temp_dir().join(format!("m3tis_pack_identity_{}.bin", std::process::id()));
+        let mut data = vec![0u8; 4096 + 3 * 4096];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 31 % 251) as u8;
+        }
+        std::fs::write(&path, &data).unwrap();
+        let mut cat = catalog(&[6, 6, 6]);
+        for (j, c) in cat.entries[0].components.iter_mut().enumerate() {
+            c.offset = 4096 + 4096 * j as u64;
+        }
+        // Stride 2 samples components 0 and 2, 1 KiB each.
+        let mut h = Sha256::new();
+        h.update(&data[4096..5120]);
+        h.update(&data[12288..13312]);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let good = meta(&format!(
+            r#"{{"m3tis_pack_sample_stride":2,"m3tis_pack_sample_bytes":1024,"m3tis_pack_sample_sha256":"{hex}"}}"#
+        ));
+        check_sample(&good, &cat, &path).unwrap();
+        data[12288 + 7] ^= 1;
+        std::fs::write(&path, &data).unwrap();
+        let err = check_sample(&good, &cat, &path).unwrap_err();
+        assert!(err.contains("content differs"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stray_shards_beside_the_index_fail() {
+        let dir = std::env::temp_dir().join(format!("m3tis_stray_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = meta(r#"{"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#);
+        for name in ["model-00001-of-00001.safetensors", NGRAM_FILE, "mtp.safetensors"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        check_shards(&dir, &index).unwrap();
+        std::fs::write(dir.join("model-00003-of-00006.safetensors"), b"").unwrap();
+        let err = check_shards(&dir, &index).unwrap_err().to_string();
+        assert!(err.contains("model-00003-of-00006.safetensors"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

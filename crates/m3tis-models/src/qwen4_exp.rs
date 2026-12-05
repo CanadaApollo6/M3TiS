@@ -591,6 +591,11 @@ impl Qwen4ExpModel {
             return Err("invalid Flash-Next trunk depth".into());
         }
         let st = SafetensorsIndex::open_dir(dir)?;
+        // Tie the pack to the checkpoint's expert scales before any weights are uploaded.
+        let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
+        pack_identity::check(dir, &st, &catalog, pack)?;
+        let catalog_bytes = catalog.file_bytes;
+        drop(catalog);
         let s = ctx.stream()?;
         let mut l = Loader {
             ctx,
@@ -710,44 +715,8 @@ impl Qwen4ExpModel {
             opts.sqpoll,
             10,
         )?;
-        if pool.catalog.layers != 48 || pool.catalog.experts_per_layer != 512 {
-            return Err("expected a 48 x 512 Qwen4 pack".into());
-        }
-        let mut slim = false;
-        for e in &pool.catalog.entries {
-            for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
-                let c = e.components[j];
-                // Grouped expert kernels are compiled for whole-bit widths plus 2.5 bpw (k2 = 5).
-                if c.k2 % 2 == 1 && c.k2 != 5 {
-                    return Err(format!(
-                        "qwen4_exp layer {} expert {} {projection}: no grouped EXL3 kernel for k2={}",
-                        e.layer, e.expert, c.k2
-                    )
-                    .into());
-                }
-                let key = format!(
-                    "{PREFIX}layers.{}.mlp.experts.{}.{projection}_proj",
-                    e.layer, e.expert
-                );
-                let (k, n) = if j == 2 { (640, D) } else { (D, 640) };
-                let shape = [k / 16, n / 16, c.k2 as usize * 8];
-                // Slim bundles drop the routed trellises that the pack holds; full checkpoints keep them.
-                let trellis = st.tensors.get(&format!("{key}.trellis"));
-                slim |= trellis.is_none();
-                let trellis_ok = trellis.is_none_or(|t| {
-                    t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
-                });
-                if !trellis_ok
-                    || c.len != shape.iter().product::<usize>() * 2
-                    || !st.tensors.contains_key(&format!("{key}.mul1"))
-                {
-                    return Err(format!("expert pack geometry disagrees with {key}").into());
-                }
-            }
-        }
-        // Without the trellises, only the bundle's recorded widths tie the pack to the shards' scales.
-        if slim {
-            pack_identity::check_dir(dir, &pool.catalog)?;
+        if pool.catalog.file_bytes != catalog_bytes {
+            return Err(format!("{} changed while loading", pack.display()).into());
         }
         let mut scales = Exl3ScaleBank::alloc(ctx, depth * 512, pool.vram_slots(), D, 640)?;
         for i in 0..depth {
