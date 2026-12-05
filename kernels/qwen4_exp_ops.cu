@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <math.h>
 #include "qwen4_rotary.cuh"
 #include "qwen4_routes.cuh"
@@ -1117,4 +1118,139 @@ extern "C" __global__ void q4_hc8_norm_up_mix_apply_sr(const float* __restrict__
                                                        const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
                                                        const float* __restrict__ pre_shared, const float* __restrict__ pre_gate) {
     hc8_norm_up_mix<2>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub, pre_shared, pre_gate);
+}
+
+// Single-row GatedDeltaNet step with the causal conv folded in: m3tis_qwen35_conv1d_silu
+// (rows 1, update_state) then m3tis_qwen35_gdn_step (rows 1, nh_k 16, nh_v 48), in one
+// launch of the same grid(48, 4) x block(32, 4). Each block computes the conv outputs it
+// reads with the conv kernel's expressions and bf16 store, and otherwise runs gdn_step's
+// code (its helpers copied below), so outputs and state match bit for bit.
+// The conv state shift waits for every reader of a channel. A v channel has one reader
+// block, which shifts it after its last sync. The 12 blocks of key head hk read its q and
+// k channels; each counts in on done[hk] and the last one shifts them and resets done[hk].
+namespace q4gdn {
+constexpr float INV_SQRT_128 = 0.08838834764831845f;
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+__device__ __forceinline__ float silu_f32(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid_f32(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float softplus_f32(float x) { return (x > 20.0f) ? x : log1pf(expf(x)); }
+__device__ __forceinline__ float conv_one(const __nv_bfloat16* __restrict__ raw, const __nv_bfloat16* __restrict__ w,
+                                          const __nv_bfloat16* st, int c, int C) {
+    const float w0 = __bfloat162float(w[(size_t)c * 4 + 0]);
+    const float w1 = __bfloat162float(w[(size_t)c * 4 + 1]);
+    const float w2 = __bfloat162float(w[(size_t)c * 4 + 2]);
+    const float w3 = __bfloat162float(w[(size_t)c * 4 + 3]);
+    const float s0 = __bfloat162float(st[(size_t)0 * C + c]);
+    const float s1 = __bfloat162float(st[(size_t)1 * C + c]);
+    const float s2 = __bfloat162float(st[(size_t)2 * C + c]);
+    const float x = __bfloat162float(raw[c]);
+    const float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
+    return __bfloat162float(__float2bfloat16_rn(silu_f32(acc)));
+}
+__device__ __forceinline__ void conv_shift(const __nv_bfloat16* __restrict__ raw, __nv_bfloat16* st, int c, int C) {
+    const __nv_bfloat16 b1 = st[(size_t)1 * C + c], b2 = st[(size_t)2 * C + c];
+    st[(size_t)0 * C + c] = b1;
+    st[(size_t)1 * C + c] = b2;
+    st[(size_t)2 * C + c] = raw[c];
+}
+} // namespace q4gdn
+
+extern "C" __global__ void __launch_bounds__(128) q4_gdn_conv_step(
+    const __nv_bfloat16* __restrict__ raw, const __nv_bfloat16* __restrict__ cw, __nv_bfloat16* conv_state,
+    const float* __restrict__ a_f32, const float* __restrict__ b_f32, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, float* s, float* __restrict__ out_f32, unsigned* done) {
+    constexpr int nh_v = 48, groups = 3, key_dim = 16 * 128, C = 2 * key_dim + nh_v * 128;
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int v_col = v_blk * 32 + tx;
+    const int hk = hv / groups;
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) s_reg[j] = s[s_base + (size_t)(ty * 32 + j) * 128 + v_col];
+
+    __shared__ float q_sh[128];
+    __shared__ float k_sh[128];
+    __shared__ float red[4][32];
+    __shared__ float red_o[4][32];
+    __shared__ float scalars[2];
+    __shared__ bool last;
+
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+
+    const float qv = q4gdn::conv_one(raw, cw, conv_state, hk * 128 + tid, C);
+    const float kv = q4gdn::conv_one(raw, cw, conv_state, key_dim + hk * 128 + tid, C);
+    const float v_val = q4gdn::conv_one(raw, cw, conv_state, 2 * key_dim + hv * 128 + v_col, C);
+
+    const float q2 = q4gdn::warp_sum(qv * qv);
+    const float k2 = q4gdn::warp_sum(kv * kv);
+    if (tx == 0) {
+        red[ty][0] = q2;
+        red[ty][1] = k2;
+    }
+    if (tid == 0) {
+        const float a_val = a_f32[hv];
+        const float b_val = b_f32[hv];
+        const float g = neg_exp_a * q4gdn::softplus_f32(a_val + dt_b);
+        scalars[0] = expf(g);
+        scalars[1] = q4gdn::sigmoid_f32(b_val);
+    }
+    __syncthreads();
+
+    const float q_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f) * q4gdn::INV_SQRT_128;
+    const float k_norm = rsqrtf(red[0][1] + red[1][1] + red[2][1] + red[3][1] + 1e-6f);
+    q_sh[tid] = qv * q_norm;
+    k_sh[tid] = kv * k_norm;
+    __syncthreads();
+
+    const float decay = scalars[0];
+    const float beta = scalars[1];
+    float kv_part = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        s_reg[j] *= decay;
+        kv_part = fmaf(s_reg[j], k_sh[ty * 32 + j], kv_part);
+    }
+    red[ty][tx] = kv_part;
+    __syncthreads();
+
+    const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+    const float delta = (v_val - kv_mem) * beta;
+
+    float o_part = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = fmaf(k_sh[k_idx], delta, s_reg[j]);
+        o_part = fmaf(s_reg[j], q_sh[k_idx], o_part);
+    }
+    red_o[ty][tx] = o_part;
+    __syncthreads();
+
+    if (ty == 0) out_f32[(size_t)hv * 128 + v_col] = red_o[0][tx] + red_o[1][tx] + red_o[2][tx] + red_o[3][tx];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) s[s_base + (size_t)(ty * 32 + j) * 128 + v_col] = s_reg[j];
+
+    // Every thread's conv reads were consumed before the syncs above.
+    if (ty == 0) q4gdn::conv_shift(raw, conv_state, 2 * key_dim + hv * 128 + v_col, C);
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(done + hk, 1u) == groups * 4 - 1;
+    }
+    __syncthreads();
+    if (last) {
+        __threadfence();
+        q4gdn::conv_shift(raw, conv_state, hk * 128 + tid, C);
+        q4gdn::conv_shift(raw, conv_state, key_dim + hk * 128 + tid, C);
+        if (tid == 0) done[hk] = 0;
+    }
 }

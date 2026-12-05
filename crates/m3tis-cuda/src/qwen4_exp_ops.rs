@@ -41,6 +41,7 @@ pub struct Qwen4ExpOps {
     index_stage: CudaFunction,
     index_pool: CudaFunction,
     index_freqs: CudaFunction,
+    gdn_conv_step: CudaFunction,
     index_stage_tab: CudaFunction,
     index_pool_tab: CudaFunction,
     index_scores: CudaFunction,
@@ -90,6 +91,7 @@ impl Qwen4ExpOps {
             index_stage: m.function("q4_index_stage")?,
             index_pool: m.function("q4_index_pool")?,
             index_freqs: m.function("q4_index_freqs")?,
+            gdn_conv_step: m.function("q4_gdn_conv_step")?,
             index_stage_tab: m.function("q4_index_stage_tab")?,
             index_pool_tab: m.function("q4_index_pool_tab")?,
             index_scores: m.function("q4_index_scores")?,
@@ -504,6 +506,22 @@ impl Qwen4ExpOps {
     pub fn index_freqs(&self, stream: &Stream, mut freqs: CuDevicePtr) -> Result<()> {
         let mut args = [(&raw mut freqs).cast()];
         unsafe { self.index_freqs.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// One-row GatedDeltaNet step with its causal conv: `Qwen35Ops::conv1d_silu` (rows 1,
+    /// update_state) then `gdn_step` (rows 1, 16 key and 48 value heads) in one launch, same
+    /// outputs and state. `raw` is the 10,240-channel QKV row, `s` the recurrent state (updated
+    /// in place), `done` 16 zeroed u32 that each launch leaves at zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_step(&self, stream: &Stream, mut raw: CuDevicePtr, mut conv_w: CuDevicePtr,
+                         mut conv_state: CuDevicePtr, mut a: CuDevicePtr, mut b: CuDevicePtr,
+                         mut a_log: CuDevicePtr, mut dt_bias: CuDevicePtr, mut s: CuDevicePtr,
+                         mut out: CuDevicePtr, mut done: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut raw).cast(), (&raw mut conv_w).cast(), (&raw mut conv_state).cast(),
+                        (&raw mut a).cast(), (&raw mut b).cast(), (&raw mut a_log).cast(),
+                        (&raw mut dt_bias).cast(), (&raw mut s).cast(), (&raw mut out).cast(),
+                        (&raw mut done).cast()];
+        unsafe { self.gdn_conv_step.launch((48, 4, 1), (32, 4, 1), 0, stream, &mut args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.

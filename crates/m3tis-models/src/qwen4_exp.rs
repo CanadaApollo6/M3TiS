@@ -48,6 +48,12 @@ fn fused_route() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FUSED_ROUTE").map_or(true, |v| v != "0"))
 }
+/// One-row GDN mixers run the causal conv inside the recurrent step's launch
+/// (`M3TIS_QWEN4_FUSED_GDN=0`: separate `conv1d_silu` and `gdn_step`).
+fn fused_gdn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FUSED_GDN").map_or(true, |v| v != "0"))
+}
 /// The decode graph folds a layer's shared-expert residual add into the next layer's
 /// first HC site (`M3TIS_QWEN4_FOLD_RESIDUAL=0`: separate `shared_residual_add`).
 fn fold_residual() -> bool {
@@ -381,6 +387,8 @@ struct Device {
     route_counter: DeviceBuf,
     /// Index rotary frequency table for the decode-path index kernels.
     index_freqs: DeviceBuf,
+    /// Zeroed per-key-head counters that `q4_gdn_conv_step` launches share (each leaves them at zero).
+    gdn_done: DeviceBuf,
     ctx: Arc<CudaContext>,
     s: Stream,
     q: Qwen35Ops,
@@ -465,10 +473,13 @@ impl Qwen4ExpModel {
         let op = Qwen4ExpOps::load(ctx)?;
         let index_freqs = ctx.alloc_device(32 * 4)?;
         op.index_freqs(&s, index_freqs.ptr())?;
+        let gdn_done = ctx.alloc_device(16 * 4)?;
+        s.memset_d32_async(gdn_done.ptr(), 0, 16)?;
         let dev = Device {
             decode_position: 0,
             route_counter,
             index_freqs,
+            gdn_done,
             q: Qwen35Ops::load_fp16_attention(ctx)?,
             op,
             dense: Exl3DenseKernels::load(ctx)?,
@@ -908,6 +919,15 @@ impl Device {
                         [a.ptr(), b.ptr()], 48, r)?;
                     [qkv, z]
                 };
+                if r == 1 && fused_gdn() {
+                    let o = self.temp(6144 * 4)?;
+                    self.op.gdn_conv_step(&self.s, raw.ptr(), g.conv.ptr(), conv.ptr(), a.ptr(), b.ptr(),
+                        g.a_log.ptr(), g.dt.ptr(), recurrent.ptr(), o.ptr(), self.gdn_done.ptr())?;
+                    let gated = self.temp(6144 * 2)?;
+                    self.q.rmsnorm_gated_mode(&self.s, o.ptr(), z.ptr(), g.norm.ptr(), gated.ptr(), 48, 48, 6144,
+                        1e-6, true)?;
+                    return self.exl(gated.ptr(), InputDType::Bf16, &g.out, 1, InputDType::F32);
+                }
                 let cv = self.temp(r * HD * 2)?;
                 self.q.conv1d_silu(
                     &self.s,
