@@ -3,6 +3,8 @@
 //! Used across M3TiS for OpenAI HTTP request/response handling, GLM-5.3 tool-call
 //! formatting, and idempotent Pi `models.json` configuration updates.
 
+use std::collections::HashMap;
+
 /// Minimal JSON value preserving object key order (`Vec<(String, JsonVal)>`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonVal {
@@ -250,6 +252,8 @@ pub fn json_quote(s: &str) -> String {
 }
 
 const MAX_JSON_DEPTH: usize = 128;
+/// Objects with more keys than this check duplicates through a hash map instead of a scan.
+const OBJECT_SCAN_LIMIT: usize = 32;
 
 pub fn parse_json(raw: &[u8]) -> Result<JsonVal, String> {
     let mut pos = 0usize;
@@ -276,7 +280,10 @@ fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVal, String>
                 return Err(format!("JSON nesting depth exceeds {MAX_JSON_DEPTH} at {}", *pos));
             }
             *pos += 1;
-            let mut entries = Vec::new();
+            let mut entries: Vec<(String, JsonVal)> = Vec::new();
+            // Duplicate keys keep the first position and the last value. Small objects scan;
+            // large ones (a 230K-entry safetensors weight_map) switch to a key -> slot map.
+            let mut slots: Option<HashMap<String, usize>> = None;
             loop {
                 skip_ws(b, pos);
                 if b.get(*pos) == Some(&b'}') {
@@ -290,10 +297,21 @@ fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVal, String>
                 }
                 *pos += 1;
                 let v = parse_val(b, pos, depth + 1)?;
-                if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| ek == &k) {
-                    *existing = v;
-                } else {
-                    entries.push((k, v));
+                if slots.is_none() && entries.len() >= OBJECT_SCAN_LIMIT {
+                    slots = Some(entries.iter().enumerate().map(|(i, (ek, _))| (ek.clone(), i)).collect());
+                }
+                let existing = match &slots {
+                    Some(map) => map.get(&k).copied(),
+                    None => entries.iter().position(|(ek, _)| ek == &k),
+                };
+                match existing {
+                    Some(i) => entries[i].1 = v,
+                    None => {
+                        if let Some(map) = &mut slots {
+                            map.insert(k.clone(), entries.len());
+                        }
+                        entries.push((k, v));
+                    }
                 }
                 skip_ws(b, pos);
                 if b.get(*pos) == Some(&b',') {
@@ -437,6 +455,28 @@ mod tests {
         let pretty = parsed.to_json_pretty();
         let reparsed = parse_json(pretty.as_bytes()).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn large_objects_parse_in_linear_time_and_keep_duplicate_semantics() {
+        let n = 200_000;
+        let mut raw = String::from("{");
+        for i in 0..n {
+            raw.push_str(&format!("\"model.layers.{i}.mlp.experts.trellis\":\"model-00001-of-00002.safetensors\","));
+        }
+        // A late duplicate of an early key overwrites the value and keeps the first position.
+        raw.push_str("\"model.layers.3.mlp.experts.trellis\":7}");
+        let t = std::time::Instant::now();
+        let v = parse_json(raw.as_bytes()).unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        let obj = v.as_obj().unwrap();
+        assert_eq!(obj.len(), n);
+        assert_eq!(obj[3], ("model.layers.3.mlp.experts.trellis".into(), JsonVal::Num(7.0)));
+        // Quadratic duplicate scanning took about a minute here; linear parsing takes well under 1 s
+        // even in a debug build.
+        assert!(secs < 1.0, "parsed {n} keys in {secs:.2} s");
+        let small = parse_json(br#"{"a":1,"b":2,"a":3}"#).unwrap();
+        assert_eq!(small, JsonVal::Obj(vec![("a".into(), JsonVal::Num(3.0)), ("b".into(), JsonVal::Num(2.0))]));
     }
 
     #[test]
