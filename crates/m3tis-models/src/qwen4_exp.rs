@@ -75,6 +75,14 @@ fn attn_tc() -> bool {
     *ON.get_or_init(|| hc_int8() && std::env::var("M3TIS_QWEN4_ATTN_TC").as_deref() != Ok("0"))
 }
 
+/// Dense prefill attention (every row within `DENSE_LIMIT` tokens) also runs
+/// `q4_sparse_prefill_tc`, whose token map is the identity there: the same rounding-level change
+/// as `attn_tc`, which it requires. `M3TIS_QWEN4_DENSE_TC=0` keeps `gqa_attend_gated`.
+fn dense_tc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| attn_tc() && std::env::var("M3TIS_QWEN4_DENSE_TC").as_deref() != Ok("0"))
+}
+
 /// Multi-row GDN runs `Qwen4ExpOps::gdn_prefill`, which matches `gdn_step` bit for bit;
 /// `M3TIS_QWEN4_GDN_PREFILL=0` keeps `gdn_step`. Single rows (decode) always use `gdn_step`.
 fn gdn_prefill() -> bool {
@@ -989,6 +997,9 @@ impl Device {
                 } else if self.decode_position != 0 {
                     self.q.q4_dense_one(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
                         out.ptr(), self.decode_position, kv.hot_cap)?;
+                } else if r >= 16 && pos + r <= DENSE_LIMIT && dense_tc() {
+                    self.op.sparse_prefill_tc(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
+                        out.ptr(), 0, r, pos, kv.hot_cap)?;
                 } else {
                     self.q.gqa_attend_gated(
                         &self.s,
