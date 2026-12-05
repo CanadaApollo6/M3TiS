@@ -48,6 +48,12 @@ fn fused_route() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FUSED_ROUTE").map_or(true, |v| v != "0"))
 }
+/// The decode graph folds a layer's shared-expert residual add into the next layer's
+/// first HC site (`M3TIS_QWEN4_FOLD_RESIDUAL=0`: separate `shared_residual_add`).
+fn fold_residual() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FOLD_RESIDUAL").map_or(true, |v| v != "0"))
+}
 /// Split-position decode attention for one to eight rows (both the decode graph and DFlash
 /// verify, so their greedy paths agree). `M3TIS_QWEN4_FLASH=0` restores the serial paths.
 fn flash_decode() -> bool {
@@ -760,12 +766,14 @@ impl Device {
         Ok(out)
     }
     fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
-        self.mix_after(x, h, r, None)
+        self.mix_after(x, h, r, None, None)
     }
     /// `pending` = (post, sub) of the previous site's `apply`, not yet run on `x`. The
     /// singleton INT8 kernels fold it in and store the updated streams; other paths run it first.
-    fn mix_after(&self, x: &DeviceBuf, h: &HcSite, r: usize, pending: Option<(CuDevicePtr, CuDevicePtr)>)
-        -> Result<(Temporary, Option<Temporary>)> {
+    /// `shared` = (shared, gate) of a one-row `shared_residual_add` not yet run on `sub`.
+    fn mix_after(&self, x: &DeviceBuf, h: &HcSite, r: usize, pending: Option<(CuDevicePtr, CuDevicePtr)>,
+                 shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<(Temporary, Option<Temporary>)> {
+        debug_assert!(shared.is_none() || (pending.is_some() && r == 1));
         let inject = h.inject.as_ref().map_or(0, |w| w.ptr());
         if let (1, HcWeights::Int8 { down, down_scales, up, up_scales }) = (r, &h.weights) {
             // The norm runs inside both kernels; the result matches the separate q4_norm bit for bit.
@@ -775,11 +783,14 @@ impl Device {
             let isum = isum.as_ref().map_or(0, |sums| sums.ptr());
             let inv = self.temp(4 * 4)?;
             self.op.hc8_norm_down(&self.s, x.ptr(), h.norm.ptr(), down.ptr(), down_scales.ptr(), inject,
-                partial.ptr(), isum, inv.ptr(), pending)?;
+                partial.ptr(), isum, inv.ptr(), pending, shared)?;
             let mixed = self.temp(D * 4)?;
             self.op.hc8_norm_up_mix(&self.s, partial.ptr(), up.ptr(), up_scales.ptr(), x.ptr(), h.norm.ptr(),
-                inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending)?;
+                inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending, shared)?;
             return Ok((mixed, post));
+        }
+        if let (Some((_, sub)), Some((sh, gate))) = (pending, shared) {
+            self.q.shared_residual_add(&self.s, sub, sh, gate, 1, D)?;
         }
         if let Some((post, sub)) = pending {
             self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;
@@ -1024,16 +1035,19 @@ impl Device {
     }
     fn mlp_input(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize)
         -> Result<(Temporary, Temporary)> {
-        self.mlp_input_after(x, layer, state, pos, r, None)
+        self.mlp_input_after(x, layer, state, pos, r, None, None)
     }
-    /// `pending` carries the previous layer's MLP `apply` into this layer's first HC site.
+    /// `pending` carries the previous layer's MLP `apply` into this layer's first HC site,
+    /// and `shared` that layer's shared-expert residual add (see `mix_after`).
     /// The mixer's own `apply` always folds into the MLP site.
+    #[allow(clippy::too_many_arguments)]
     fn mlp_input_after(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize,
-                       pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<(Temporary, Temporary)> {
-        let (mixed, post) = self.mix_after(x, &layer.attn_site, r, pending)?;
+                       pending: Option<(CuDevicePtr, CuDevicePtr)>, shared: Option<(CuDevicePtr, CuDevicePtr)>)
+        -> Result<(Temporary, Temporary)> {
+        let (mixed, post) = self.mix_after(x, &layer.attn_site, r, pending, shared)?;
         let out = self.mixer(&mixed, &layer.mixer, state, r, pos)?;
         let post = post.unwrap();
-        let (mixed, next) = self.mix_after(x, &layer.mlp_site, r, Some((post.ptr(), out.ptr())))?;
+        let (mixed, next) = self.mix_after(x, &layer.mlp_site, r, Some((post.ptr(), out.ptr())), None)?;
         Ok((mixed, next.unwrap()))
     }
 

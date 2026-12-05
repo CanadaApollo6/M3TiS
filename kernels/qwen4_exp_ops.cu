@@ -874,11 +874,14 @@ extern "C" __global__ void q4_hc8_dequant(const signed char* q, const half* scal
 // i = 0..9, then block_sum), so inv and nf match the separate norm kernel bit for bit.
 // Apply folds in the previous site's q4_apply: x reads become fmaf(pre_post[h], pre_sub[d], x),
 // the FFMA q4_apply stores, and q4_hc8_norm_up_mix_apply writes the updated streams back.
-template<bool Apply>
+// Apply == 2 also folds in the shared expert's residual add before that: sub[d] becomes
+// fmaf(sigmoid(pre_gate[0]), pre_shared[d], pre_sub[d]), the FFMA shared_residual_add stores.
+template<int Apply>
 __device__ __forceinline__ void hc8_norm_down(
     const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
     const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
-    const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
+    const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
+    const float* __restrict__ pre_shared = nullptr, const float* __restrict__ pre_gate = nullptr) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     // Normalized stream h. Lane l of step it reads 16-float chunk c = 32 it + l as four
     // float4 slots, swizzled by (c >> 1) & 3 so each 8-lane phase hits distinct banks.
@@ -893,8 +896,15 @@ __device__ __forceinline__ void hc8_norm_down(
     }
     if (Apply) {
         pp = pre_post[h];
-        #pragma unroll
-        for (int i = 0; i < 10; ++i) sv[i] = pre_sub[threadIdx.x + i * 256];
+        if (Apply == 2) {
+            const float g = sigmoid(pre_gate[0]);
+            #pragma unroll
+            for (int i = 0; i < 10; ++i)
+                sv[i] = fmaf(g, pre_shared[threadIdx.x + i * 256], pre_sub[threadIdx.x + i * 256]);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) sv[i] = pre_sub[threadIdx.x + i * 256];
+        }
     }
     int4 w[2][5];
     half sc[2][5];
@@ -975,14 +985,22 @@ __device__ __forceinline__ void hc8_norm_down(
 extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down(
     const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
     const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out) {
-    hc8_norm_down<false>(x, nw, q, scales, inject, partial, isum, inv_out, nullptr, nullptr);
+    hc8_norm_down<0>(x, nw, q, scales, inject, partial, isum, inv_out, nullptr, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply(
     const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
     const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
     const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
-    hc8_norm_down<true>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub);
+    hc8_norm_down<1>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply_sr(
+    const float* __restrict__ x, const float* __restrict__ nw, const signed char* __restrict__ q,
+    const half* __restrict__ scales, const half* __restrict__ inject, float* partial, float* isum, float* inv_out,
+    const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
+    const float* __restrict__ pre_shared, const float* __restrict__ pre_gate) {
+    hc8_norm_down<2>(x, nw, q, scales, inject, partial, isum, inv_out, pre_post, pre_sub, pre_shared, pre_gate);
 }
 
 // Singleton INT8 up projection and four-stream mix. A block owns 32 features; warp h
@@ -992,12 +1010,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_hc8_norm_down_apply(
 // gates post[o] = 2 sigmoid(v / 4), v the eight chains of q4_hc8_norm_down added in order.
 // Apply (see q4_hc8_norm_down) rebuilds the block's own 4 x 32 updated stream values and
 // stores them; no other block reads them.
-template<bool Apply>
+template<int Apply>
 __device__ __forceinline__ void hc8_norm_up_mix(const float* __restrict__ partial, const signed char* __restrict__ q,
                                                 const half* __restrict__ scales, float* x,
                                                 const float* __restrict__ nw, const float* __restrict__ inv,
                                                 float* mixed, const float* __restrict__ isum, float* post,
-                                                const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
+                                                const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
+                                                const float* __restrict__ pre_shared = nullptr,
+                                                const float* __restrict__ pre_gate = nullptr) {
     __shared__ float low[320];
     __shared__ float gates[4][32];
     const int head = threadIdx.x / 32, lane = threadIdx.x % 32, tile = blockIdx.x;
@@ -1018,7 +1038,7 @@ __device__ __forceinline__ void hc8_norm_up_mix(const float* __restrict__ partia
             im[h] = inv[h];
         }
         if (Apply) {
-            sv = pre_sub[d];
+            sv = Apply == 2 ? fmaf(sigmoid(pre_gate[0]), pre_shared[d], pre_sub[d]) : pre_sub[d];
             #pragma unroll
             for (int h = 0; h < 4; ++h) pm[h] = pre_post[h];
         }
@@ -1079,7 +1099,7 @@ extern "C" __global__ void q4_hc8_norm_up_mix(const float* __restrict__ partial,
                                               const half* __restrict__ scales, float* x,
                                               const float* __restrict__ nw, const float* __restrict__ inv,
                                               float* mixed, const float* __restrict__ isum, float* post) {
-    hc8_norm_up_mix<false>(partial, q, scales, x, nw, inv, mixed, isum, post, nullptr, nullptr);
+    hc8_norm_up_mix<0>(partial, q, scales, x, nw, inv, mixed, isum, post, nullptr, nullptr);
 }
 
 extern "C" __global__ void q4_hc8_norm_up_mix_apply(const float* __restrict__ partial, const signed char* __restrict__ q,
@@ -1087,5 +1107,14 @@ extern "C" __global__ void q4_hc8_norm_up_mix_apply(const float* __restrict__ pa
                                                     const float* __restrict__ nw, const float* __restrict__ inv,
                                                     float* mixed, const float* __restrict__ isum, float* post,
                                                     const float* __restrict__ pre_post, const float* __restrict__ pre_sub) {
-    hc8_norm_up_mix<true>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub);
+    hc8_norm_up_mix<1>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub);
+}
+
+extern "C" __global__ void q4_hc8_norm_up_mix_apply_sr(const float* __restrict__ partial, const signed char* __restrict__ q,
+                                                       const half* __restrict__ scales, float* x,
+                                                       const float* __restrict__ nw, const float* __restrict__ inv,
+                                                       float* mixed, const float* __restrict__ isum, float* post,
+                                                       const float* __restrict__ pre_post, const float* __restrict__ pre_sub,
+                                                       const float* __restrict__ pre_shared, const float* __restrict__ pre_gate) {
+    hc8_norm_up_mix<2>(partial, q, scales, x, nw, inv, mixed, isum, post, pre_post, pre_sub, pre_shared, pre_gate);
 }
