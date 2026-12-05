@@ -317,6 +317,53 @@ fn repair_message(dir: &Path, file: &str, m: &Manifest, change: TrackedChange) -
     }
 }
 
+/// Remove the files that the completed download recorded in `dir` and `new`, the revision
+/// replacing it, no longer lists, printing one line per file. Only files m3tis downloaded and
+/// nobody changed since go: a file the record does not name (an adopted directory, a file the
+/// user added, a pack built here) is never touched, and a changed one stays with a note.
+pub(super) fn remove_dropped(dir: &Path, new: &Manifest, label: &Path) -> io::Result<()> {
+    let repo = Repo {
+        name: &new.repo,
+        revision: Some(&new.revision),
+    };
+    let Ok(old) = Manifest::read(&dir.join(COMPLETE), repo) else {
+        return Ok(());
+    };
+    let marker = fs::metadata(dir.join(COMPLETE))?;
+    let listed: HashSet<&str> = new.files.iter().map(|f| f.path.as_str()).collect();
+    for file in old
+        .files
+        .iter()
+        .filter(|f| !listed.contains(f.path.as_str()))
+    {
+        let shown = label.join(&file.path);
+        match tracked_change(dir, file, &marker) {
+            None => match fs::remove_file(dir.join(&file.path)) {
+                Ok(()) => println!(
+                    "Removed {}: {}@{} no longer has it",
+                    shown.display(),
+                    new.repo,
+                    new.revision
+                ),
+                Err(e) => eprintln!(
+                    "warning: cannot remove {}, which {}@{} no longer has: {e}",
+                    shown.display(),
+                    new.repo,
+                    new.revision
+                ),
+            },
+            Some(TrackedChange::Missing) => {}
+            Some(TrackedChange::Edited) => println!(
+                "Kept {}: {}@{} no longer has it, but it changed after m3tis downloaded it",
+                shown.display(),
+                new.repo,
+                new.revision
+            ),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_edits(dir: &Path, repo: Repo<'_>) -> Result<(), Box<dyn Error>> {
     if let Ok(m) = Manifest::read(&dir.join(COMPLETE), repo) {
         let marker = fs::metadata(dir.join(COMPLETE))?;

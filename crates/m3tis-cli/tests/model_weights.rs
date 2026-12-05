@@ -1179,3 +1179,76 @@ fn launch_refuses_a_download_whose_expert_pack_will_not_fit() {
     );
     assert_eq!(test.calls(), 0);
 }
+
+/// A revision that drops files (the slim Flash-Next bundle drops the six full shards and adds a
+/// pack): `pull --force` removes the files the previous download recorded and the new revision
+/// no longer lists, one line each, and keeps what the user added, packs included.
+#[test]
+fn a_pull_removes_the_files_the_new_revision_dropped() {
+    let test = Sandbox::new();
+    // This hf writes every requested file, for any commit.
+    fs::write(
+        test.0.path().join("hf"),
+        "#!/bin/sh\nset -eu\necho transfer >> \"$HOME/calls\"\nwhile test \"$1\" != --; do shift; done\nshift 2\nfor f in \"$@\"; do printf 1234 > \"$f\"; done\n",
+    )
+    .unwrap();
+    let tree = |files: &[String]| {
+        let files: Vec<_> = files
+            .iter()
+            .map(|f| json!({"type":"file","oid":format!("oid-{f}"),"size":4,"path":f}))
+            .collect();
+        json!(files)
+    };
+    let pull = |sha: &str, files: &[String], force: bool| {
+        let mut cmd = test.command(&["pull", "example/store"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.env_remove("HF_HUB_OFFLINE");
+        let out = with_hub(cmd, &[json!({ "sha": sha }), tree(files)], "");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let index = "model.safetensors.index.json".to_owned();
+    let mut first: Vec<String> = (1..=6)
+        .map(|i| format!("model-{i:05}-of-00006.safetensors"))
+        .collect();
+    first.extend([index.clone(), "old.m3tis".to_owned()]);
+    let mut second: Vec<String> = (1..=2)
+        .map(|i| format!("model-{i:05}-of-00002.safetensors"))
+        .collect();
+    second.extend([index, "experts.m3tis".to_owned()]);
+    pull(&"a".repeat(40), &first, false);
+    let dir = test.0.path().join("weights/example--store");
+    assert!(first.iter().all(|f| dir.join(f).is_file()));
+    // The user's own files, a pack built here among them, are not in the record.
+    fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    fs::write(dir.join("mine.m3tis"), b"mine").unwrap();
+
+    let out = pull(&"b".repeat(40), &second, true);
+    assert_eq!(out.matches("Removed ").count(), 7, "{out}");
+    assert!(
+        out.contains("old.m3tis: example/store@main no longer has it"),
+        "{out}"
+    );
+    let mut left: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    left.sort();
+    let mut want = second.clone();
+    want.extend(["notes.txt".to_owned(), "mine.m3tis".to_owned()]);
+    want.sort();
+    assert_eq!(left, want);
+    assert_eq!(fs::read(dir.join("mine.m3tis")).unwrap(), b"mine");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(".m3tis-download.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["commit"], "b".repeat(40));
+    assert!(!dir.join(".m3tis-download.pending.json").exists());
+}

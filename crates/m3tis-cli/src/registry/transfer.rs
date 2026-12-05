@@ -1,7 +1,7 @@
 use super::manifest::{self, COMPLETE, FileStamp, Manifest, PENDING};
 use super::storage::{
     bytes, check_download_directory, check_edits, check_owner, clean_incomplete, confirm,
-    filesystem, incomplete_files, locate, measure_progress, progress,
+    filesystem, incomplete_files, locate, measure_progress, progress, remove_dropped,
 };
 use super::{Located, Repo};
 use crate::style;
@@ -310,6 +310,14 @@ impl Download {
             f.modified = Some(meta.modified()?);
             f.stamp = Some(stamp);
         }
+        // A revision that dropped files (the slim Flash-Next bundle drops the full shards)
+        // leaves them behind, where the loader refuses them. Remove those the previous download
+        // recorded, with this revision staged as the transfer staged it (a pull that downloaded
+        // nothing staged none), so an interrupted removal resumes as this revision.
+        let mut pending = staged.clone();
+        pending.refresh = self.refreshing;
+        pending.stage(&self.dir)?;
+        remove_dropped(&self.dir, &staged, &label)?;
         staged.publish(&self.dir)?;
         println!("Verified {} ({})", m.repo, bytes(m.total()));
         Ok(())
