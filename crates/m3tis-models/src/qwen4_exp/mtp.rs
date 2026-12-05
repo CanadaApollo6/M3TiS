@@ -119,23 +119,13 @@ impl MtpHead {
     }
 }
 
-fn argmax(v: &[f32]) -> i32 {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as i32
-}
-
 impl Qwen4ExpModel {
     /// MTP rows at positions `pos..pos + r`: `stack` holds r pre-mixer stream stacks
     /// (`[r, HD]` f32, from the trunk or a previous MTP row) and `tokens` the r tokens that
-    /// follow them. Returns the MTP output stacks (the next chained draft's input) and the
-    /// greedy draft of each row.
-    pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize)
-        -> Result<(DeviceBuf, Vec<i32>)> {
+    /// follow them. Returns the MTP output stacks (the next chained draft's input) and, with
+    /// `draft`, the last row's greedy draft.
+    pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize, draft: bool)
+        -> Result<(DeviceBuf, Option<i32>)> {
         let r = tokens.len();
         let emb = self.embedding(tokens)?;
         let d = &self.dev;
@@ -160,13 +150,27 @@ impl Qwen4ExpModel {
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, D)?;
         d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, r * HD)?;
-        let (mixed, _) = d.mix(&x, &mtp.final_site, r)?;
-        let mut drafts = Vec::with_capacity(r);
-        for row in 0..r {
-            let scores = self.device_logits_row(&mixed, row)?;
-            drafts.push(argmax(&self.dev.read::<f32>(&scores)?));
+        if !draft {
+            return Ok((x, None));
         }
-        Ok((x, drafts))
+        let last = d.temp(HD * 4)?;
+        d.s.dtod_async(last.ptr(), x.at((r - 1) * HD * 4), HD * 4)?;
+        let (mixed, _) = d.mix(&last, &mtp.final_site, 1)?;
+        let token = self.greedy_row(&mixed, 0)?;
+        Ok((x, Some(token)))
+    }
+    /// Device argmax of one row's logits, the way greedy decode picks its token.
+    pub(super) fn greedy_row(&self, mixed: &DeviceBuf, row: usize) -> Result<i32> {
+        self.greedy(&*self.device_logits_row(mixed, row)?)
+    }
+    pub(super) fn greedy(&self, scores: &DeviceBuf) -> Result<i32> {
+        let d = &self.dev;
+        let values = d.temp(32 * 4)?;
+        let indices = d.temp(32 * 4)?;
+        let winner = d.temp(4)?;
+        d.q.argmax_f32(&d.s, scores.ptr(), values.ptr(), indices.ptr(), winner.ptr(), 1, VOCAB)?;
+        let id = d.read::<i32>(&winner)?[0];
+        Ok(if (0..VOCAB as i32).contains(&id) { id } else { 0 })
     }
 }
 
@@ -206,8 +210,7 @@ impl Qwen4ExpEngine {
             let (mixed, _) = self.model.dev.mix(x, &self.model.final_site, rows)?;
             for row in 0..rows {
                 if row0 + row > start {
-                    let scores = self.model.device_logits_row(&mixed, row)?;
-                    targets[row0 + row] = argmax(&self.model.dev.read::<f32>(&scores)?);
+                    targets[row0 + row] = self.model.greedy_row(&mixed, row)?;
                 }
             }
             row0 += rows;
@@ -216,22 +219,22 @@ impl Qwen4ExpEngine {
         let mut p = 0;
         while p < start {
             let r = (start - p).min(CHUNK);
-            self.model.mtp_forward(stacks.at(p * HD * 4), &tokens[p + 1..p + 1 + r], p)?;
+            self.model.mtp_forward(stacks.at(p * HD * 4), &tokens[p + 1..p + 1 + r], p, false)?;
             p += r;
         }
         let mut out = MtpAcceptance { positions: end - start, accepted: vec![0; depth] };
         for t in start..end {
-            let (mut x, drafts) = self.model.mtp_forward(stacks.at(t * HD * 4), &tokens[t + 1..t + 2], t)?;
-            let mut draft = drafts[0];
+            let (mut x, first) = self.model.mtp_forward(stacks.at(t * HD * 4), &tokens[t + 1..t + 2], t, true)?;
+            let mut draft = first.expect("MTP draft");
             for j in 0..depth {
                 if draft != targets[t + 1 + j] {
                     break;
                 }
                 out.accepted[j] += 1;
                 if j + 1 < depth {
-                    let (next, drafts) = self.model.mtp_forward(x.ptr(), &[draft], t + 1 + j)?;
+                    let (next, chained) = self.model.mtp_forward(x.ptr(), &[draft], t + 1 + j, true)?;
                     x = next;
-                    draft = drafts[0];
+                    draft = chained.expect("MTP draft");
                 }
             }
         }

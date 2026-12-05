@@ -1,0 +1,253 @@
+//! Greedy speculative decode with the MTP head (eager reference version).
+//!
+//! Each round verifies the pending token plus up to k MTP drafts as one multi-row trunk
+//! forward, keeps the drafts that match the trunk's greedy picks plus one bonus token, and
+//! catches the MTP block up on the accepted rows, which also drafts the next round.
+//! A rejected draft leaves stale rows past the accepted position: attention KV and the
+//! index's raw keys are indexed by position and rewritten later, and a pooled index block is
+//! rebuilt from raw keys once its fourth row lands. The GDN conv and recurrent states, the
+//! PLE conv and the n-gram history roll forward with every row, so a partial accept restores
+//! them from a snapshot taken before the verify and runs the accepted rows again.
+use super::*;
+
+/// Drafts per round when `M3TIS_QWEN4_MTP_K` is unset.
+const DEFAULT_K: usize = 2;
+const MAX_K: usize = 7;
+
+pub(super) fn drafts_per_round() -> usize {
+    std::env::var("M3TIS_QWEN4_MTP_K").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_K).clamp(1, MAX_K)
+}
+
+/// `M3TIS_QWEN4_VERIFY_ROWS=n` (n > 0): teacher_forced runs its decode positions as eager
+/// n-row verify forwards instead of decode graph steps, so the KL tool can gate that path.
+pub(super) fn verify_rows() -> usize {
+    std::env::var("M3TIS_QWEN4_VERIFY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// The recurrent state a verify forward advances past the accepted rows.
+struct Snapshot {
+    gdn: Vec<Option<(DeviceBuf, DeviceBuf)>>,
+    ple: DeviceBuf,
+    history: [i32; 2],
+    position: usize,
+}
+
+impl Snapshot {
+    fn new(d: &Device, st: &Qwen4ExpState) -> Result<Self> {
+        let gdn = st.mixers.iter().map(|m| match m {
+            MixerState::Gdn { conv, recurrent } =>
+                Ok(Some((d.ctx.alloc_device(conv.len())?, d.ctx.alloc_device(recurrent.len())?))),
+            MixerState::Attn { .. } => Ok(None),
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Self { gdn, ple: d.ctx.alloc_device(st.ple_conv.len())?, history: st.history, position: st.position })
+    }
+
+    fn copy(d: &Device, st: &Qwen4ExpState, snap: &Snapshot, save: bool) -> Result<()> {
+        let pair = |live: &DeviceBuf, saved: &DeviceBuf| if save {
+            d.s.dtod_async(saved.ptr(), live.ptr(), live.len())
+        } else {
+            d.s.dtod_async(live.ptr(), saved.ptr(), live.len())
+        };
+        for (m, saved) in st.mixers.iter().zip(&snap.gdn) {
+            if let (MixerState::Gdn { conv, recurrent }, Some((c, r))) = (m, saved) {
+                pair(conv, c)?;
+                pair(recurrent, r)?;
+            }
+        }
+        pair(&st.ple_conv, &snap.ple)?;
+        Ok(())
+    }
+
+    fn save(&mut self, d: &Device, st: &Qwen4ExpState) -> Result<()> {
+        Self::copy(d, st, self, true)?;
+        self.history = st.history;
+        self.position = st.position;
+        Ok(())
+    }
+
+    fn restore(&self, d: &Device, st: &mut Qwen4ExpState) -> Result<()> {
+        Self::copy(d, st, self, false)?;
+        st.history = self.history;
+        st.position = self.position;
+        Ok(())
+    }
+}
+
+impl Qwen4ExpModel {
+    /// Logits of one row of a verify forward. The final site mixes it alone, through the same
+    /// one-row kernels as decode, so this step matches decode bit for bit.
+    pub(super) fn row_scores(&self, x: &DeviceBuf, row: usize) -> Result<Temporary> {
+        let d = &self.dev;
+        let one = d.temp(HD * 4)?;
+        d.s.dtod_async(one.ptr(), x.at(row * HD * 4), HD * 4)?;
+        let (mixed, _) = d.mix(&one, &self.final_site, 1)?;
+        self.device_logits_row(&mixed, 0)
+    }
+
+    /// Catch the MTP block up on `tokens.len()` rows starting at `pos` (`stacks` are the
+    /// trunk stacks of those rows; `tokens` the tokens after them), then chain `k - 1` more
+    /// drafts from its own output. Returns the k drafts.
+    fn mtp_drafts(&mut self, stacks: CuDevicePtr, tokens: &[i32], pos: usize, k: usize) -> Result<Vec<i32>> {
+        let mut drafts = Vec::with_capacity(k);
+        let mut done = 0;
+        let mut last = None;
+        while done < tokens.len() {
+            let r = (tokens.len() - done).min(CHUNK);
+            let end = done + r == tokens.len();
+            let (x, draft) = self.mtp_forward(stacks + (done * HD * 4) as u64, &tokens[done..done + r], pos + done, end)?;
+            last = Some((x, r));
+            if end {
+                drafts.push(draft.expect("MTP draft"));
+            }
+            done += r;
+        }
+        let (mut x, mut r) = last.ok_or("empty MTP catch-up")?;
+        let mut at = pos + tokens.len();
+        while drafts.len() < k {
+            let previous = *drafts.last().unwrap();
+            let (next, draft) = self.mtp_forward(x.at((r - 1) * HD * 4), &[previous], at, true)?;
+            drafts.push(draft.expect("MTP draft"));
+            x = next;
+            r = 1;
+            at += 1;
+        }
+        Ok(drafts)
+    }
+}
+
+impl Qwen4ExpEngine {
+    /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`, k from `M3TIS_QWEN4_MTP_K`).
+    /// Emits the same stream of tokens as greedy decode, up to the verify rows' numerics.
+    pub(super) fn generate_mtp(&mut self, prompt: &[i32], limit: usize, on_token: &mut dyn FnMut(i32) -> bool,
+                               result: &mut GenerateResult) -> Result<()> {
+        let k = drafts_per_round();
+        let start = Instant::now();
+        self.reset()?;
+        let n = prompt.len();
+        // Prefill the way generate_stream does, keeping every row's stack for the MTP block.
+        let last_stack = self.model.dev.ctx.alloc_device(HD * 4)?;
+        let mut first = None;
+        let mut base = 0;
+        for tokens in prompt.chunks(self.chunk) {
+            let tiles = if tokens.len() <= CHUNK {
+                vec![self.model.forward(&mut self.state, tokens)?]
+            } else {
+                self.model.prefill_streams(&mut self.state, tokens)?
+            };
+            let mut row = base;
+            for x in &tiles {
+                let rows = x.len() / (HD * 4);
+                // Rows whose next token is still in the prompt; the last prompt row waits for
+                // the first generated token.
+                let ready = rows.min(n - 1 - row);
+                let mut p = 0;
+                while p < ready {
+                    let r = (ready - p).min(CHUNK);
+                    self.model.mtp_forward(x.at(p * HD * 4), &prompt[row + p + 1..row + p + 1 + r], row + p, false)?;
+                    p += r;
+                }
+                row += rows;
+            }
+            base += tokens.len();
+            if self.state.position == n {
+                let last = tiles.last().expect("prefill tile");
+                let rows = last.len() / (HD * 4);
+                // prefill_batch hands the last partial tile (not the whole stream) to the head.
+                let tail_rows = (tokens.len() - 1) % CHUNK + 1;
+                let tail = self.model.dev.ctx.alloc_device(tail_rows * HD * 4)?;
+                self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * HD * 4), tail_rows * HD * 4)?;
+                let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
+                first = Some(self.model.greedy_row(&mixed, tail_rows - 1)?);
+                self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * HD * 4), HD * 4)?;
+            }
+        }
+        let mut token = first.expect("nonempty Flash-Next prompt");
+        result.prefill_secs = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let stats = &mut result.spec_stats;
+        let mut snapshot = Snapshot::new(&self.model.dev, &self.state)?;
+        // The pending MTP input: trunk stacks and the tokens after them, from position `from`.
+        let mut drafts = {
+            let t = Instant::now();
+            let drafts = self.model.mtp_drafts(last_stack.ptr(), &[token], n - 1, k)?;
+            stats.draft_secs += t.elapsed().as_secs_f64();
+            drafts
+        };
+        loop {
+            if token == self.model.cfg.eos || token == 248046 {
+                result.finish_reason = "stop";
+                break;
+            }
+            result.generated_tokens.push(token);
+            if !on_token(token) {
+                result.finish_reason = "stop";
+                break;
+            }
+            if result.generated_tokens.len() == limit {
+                break;
+            }
+            // Verify the pending token and as many drafts as the limit and context leave room for.
+            let room = (limit - result.generated_tokens.len()).min(self.max_ctx() - self.state.position - 1);
+            let drafted = drafts.len().min(room);
+            let mut rows = Vec::with_capacity(drafted + 1);
+            rows.push(token);
+            rows.extend_from_slice(&drafts[..drafted]);
+            let position = self.state.position;
+            let t = Instant::now();
+            if drafted > 0 {
+                snapshot.save(&self.model.dev, &self.state)?;
+            }
+            let x = self.model.forward(&mut self.state, &rows)?;
+            let mut accepted = 0;
+            let bonus = loop {
+                let pick = self.model.greedy(&*self.model.row_scores(&x, accepted)?)?;
+                if accepted < drafted && pick == drafts[accepted] {
+                    accepted += 1;
+                } else {
+                    break pick;
+                }
+            };
+            stats.verify_secs += t.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            stats.total_drafted += drafted;
+            stats.total_accepted += accepted;
+            result.decode_steps += 1;
+            if accepted < drafted {
+                let t = Instant::now();
+                snapshot.restore(&self.model.dev, &mut self.state)?;
+                self.model.forward(&mut self.state, &rows[..accepted + 1])?;
+                stats.commit_secs += t.elapsed().as_secs_f64();
+            }
+            // Emit the accepted drafts; the bonus becomes the next pending token.
+            let mut stopped = false;
+            for &draft in &drafts[..accepted] {
+                if draft == self.model.cfg.eos || draft == 248046 {
+                    result.finish_reason = "stop";
+                    stopped = true;
+                    break;
+                }
+                result.generated_tokens.push(draft);
+                if !on_token(draft) {
+                    result.finish_reason = "stop";
+                    stopped = true;
+                    break;
+                }
+                if result.generated_tokens.len() == limit {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+            token = bonus;
+            let t = Instant::now();
+            let mut next = rows[1..accepted + 1].to_vec();
+            next.push(bonus);
+            drafts = self.model.mtp_drafts(x.ptr(), &next, position, k)?;
+            stats.draft_secs += t.elapsed().as_secs_f64();
+        }
+        result.decode_secs = start.elapsed().as_secs_f64();
+        Ok(())
+    }
+}

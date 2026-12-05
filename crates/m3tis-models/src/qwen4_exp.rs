@@ -31,6 +31,7 @@ use ngram::NgramStore;
 #[cfg(test)]
 mod parity;
 mod mtp;
+mod spec;
 pub use mtp::MtpAcceptance;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -1896,6 +1897,18 @@ impl Qwen4ExpEngine {
             start += rows;
         }
         drop(tiles);
+        let rows = spec::verify_rows();
+        if rows > 0 {
+            // The multi-row verify path instead of one-row decode, for its own KL gate.
+            for (c, chunk) in tokens[split..].chunks(rows).enumerate() {
+                let x = self.model.forward(&mut self.state, chunk)?;
+                for row in 0..chunk.len() {
+                    let scores = self.model.row_scores(&x, row)?;
+                    on_logits(split + c * rows + row, &self.model.dev.read::<f32>(&scores)?, true)?;
+                }
+            }
+            return Ok(());
+        }
         for (p, &token) in tokens.iter().enumerate().skip(split) {
             let scores = self.decode_device_logits(token)?;
             let logits = self.model.dev.read::<f32>(&scores)?;
@@ -1998,9 +2011,13 @@ impl InferenceEngine for Qwen4ExpEngine {
         if limit == 0 {
             return Ok(result);
         }
+        let greedy = req.temperature <= 1e-5;
+        if greedy && req.max_drafts > 0 && self.model.mtp.is_some() {
+            self.generate_mtp(prompt, limit, on_token, &mut result)?;
+            return Ok(result);
+        }
         let start = Instant::now();
         self.reset()?;
-        let greedy = req.temperature <= 1e-5;
         let mut first = None;
         for tokens in prompt.chunks(self.chunk) {
             let x = self.model.prefill_batch(&mut self.state, tokens)?;
