@@ -22,6 +22,7 @@ pub struct Qwen4ExpOps {
     compact_members: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
+    linear_k2560: CudaFunction,
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
@@ -46,6 +47,11 @@ pub struct Qwen4ExpOps {
     ngram: CudaFunction,
     index_stage: CudaFunction,
     index_pool: CudaFunction,
+    index_freqs: CudaFunction,
+    gdn_conv_step: CudaFunction,
+    mtp_combine: CudaFunction,
+    index_stage_tab: CudaFunction,
+    index_pool_tab: CudaFunction,
     index_scores: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
@@ -53,6 +59,7 @@ pub struct Qwen4ExpOps {
     hc8_dequant: CudaFunction,
     hc8_norm_down: CudaFunction,
     hc8_norm_down_apply: CudaFunction,
+    hc8_norm_down_apply_sr: CudaFunction,
     hc8_norm_up_mix: CudaFunction,
     hc8_norm_up_mix_apply: CudaFunction,
     gdn_prep: CudaFunction,
@@ -62,6 +69,7 @@ pub struct Qwen4ExpOps {
     /// FP32 then FP16 normalized streams.
     hc_norm_inject: [CudaFunction; 2],
     router_tc: CudaFunction,
+    hc8_norm_up_mix_apply_sr: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -79,6 +87,7 @@ impl Qwen4ExpOps {
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
+            linear_k2560: m.function("q4_linear_k2560")?,
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
@@ -102,6 +111,11 @@ impl Qwen4ExpOps {
             ngram: m.function("q4_ngram")?,
             index_stage: m.function("q4_index_stage")?,
             index_pool: m.function("q4_index_pool")?,
+            index_freqs: m.function("q4_index_freqs")?,
+            gdn_conv_step: m.function("q4_gdn_conv_step")?,
+            mtp_combine: m.function("q4_mtp_combine")?,
+            index_stage_tab: m.function("q4_index_stage_tab")?,
+            index_pool_tab: m.function("q4_index_pool_tab")?,
             index_scores: m.function("q4_index_scores")?,
             index_select: m.function("q4_index_select")?,
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
@@ -110,6 +124,7 @@ impl Qwen4ExpOps {
             hc8_dequant: m.function("q4_hc8_dequant")?,
             hc8_norm_down: m.function("q4_hc8_norm_down")?,
             hc8_norm_down_apply: m.function("q4_hc8_norm_down_apply")?,
+            hc8_norm_down_apply_sr: m.function("q4_hc8_norm_down_apply_sr")?,
             hc8_norm_up_mix: m.function("q4_hc8_norm_up_mix")?,
             hc8_norm_up_mix_apply: m.function("q4_hc8_norm_up_mix_apply")?,
             gdn_prep: m.function("q4_gdn_prep")?,
@@ -118,6 +133,7 @@ impl Qwen4ExpOps {
             project_exact_packed: m.function("q4_project_exact_packed")?,
             hc_norm_inject: [m.function("q4_hc_norm_inject")?, m.function("q4_hc_norm_inject_h")?],
             router_tc: m.function("q4_router_tc")?,
+            hc8_norm_up_mix_apply_sr: m.function("q4_hc8_norm_up_mix_apply_sr")?,
             _module: m,
         })
     }
@@ -188,7 +204,7 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
     ) -> Result<()> {
-        self.index_update_ctrl(stream, qk, qw, kw, queries, raw, pooled, position, rows, 0)
+        self.index_update_ctrl(stream, qk, qw, kw, queries, raw, pooled, position, rows, 0, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -204,6 +220,7 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
         mut control: CuDevicePtr,
+        mut freqs: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -216,10 +233,11 @@ impl Qwen4ExpOps {
             (&raw mut raw).cast(),
             (&raw mut pos).cast(),
             (&raw mut control).cast(),
+            (&raw mut freqs).cast(),
         ];
+        let (stage, n) = if freqs != 0 { (&self.index_stage_tab, 7) } else { (&self.index_stage, 6) };
         unsafe {
-            self.index_stage
-                .launch((rows as u32, 5, 1), (32, 1, 1), 0, stream, &mut args)?;
+            stage.launch((rows as u32, 5, 1), (32, 1, 1), 0, stream, &mut args[..n])?;
         }
         let mut first = (position / 4) as i32;
         let count = (position + rows) / 4 - position / 4;
@@ -230,10 +248,11 @@ impl Qwen4ExpOps {
                 (&raw mut pooled).cast(),
                 (&raw mut first).cast(),
                 (&raw mut control).cast(),
+                (&raw mut freqs).cast(),
             ];
+            let (pool, n) = if freqs != 0 { (&self.index_pool_tab, 6) } else { (&self.index_pool, 5) };
             unsafe {
-                self.index_pool
-                    .launch((count.max(1) as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)?;
+                pool.launch((count.max(1) as u32, 1, 1), (32, 1, 1), 0, stream, &mut args[..n])?;
             }
         }
         Ok(())
@@ -382,6 +401,8 @@ impl Qwen4ExpOps {
             (&self.linear_tile2, 8, rows / 4, 128)
         } else if tiled && outputs.is_multiple_of(8) {
             (&self.linear_tile8, 32, rows / 4, 128)
+        } else if rows == 1 && inputs == 2560 && router {
+            (&self.linear_k2560, 4, 1, 128)
         } else {
             (&self.linear, 8, rows, 256)
         };
@@ -628,18 +649,24 @@ impl Qwen4ExpOps {
     /// inverse RMS values to `inv`, and with `inject` the 32 inject chain sums to `isum`, all
     /// for `hc8_norm_up_mix`. `pending` = (post, sub) of an `apply` not yet run on `x`: the
     /// kernel reads the updated streams and `hc8_norm_up_mix` with the same `pending` stores them.
+    /// `shared` = (shared, gate logit) of a `shared_residual_add` not yet run on `sub`
+    /// (only with `pending`); both kernels then fold it into their `sub` reads.
     #[allow(clippy::too_many_arguments)]
     pub fn hc8_norm_down(&self, stream: &Stream, mut x: CuDevicePtr, mut nw: CuDevicePtr, mut q: CuDevicePtr,
                          mut scales: CuDevicePtr, mut inject: CuDevicePtr, mut partial: CuDevicePtr,
                          mut isum: CuDevicePtr, mut inv: CuDevicePtr,
-                         pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+                         pending: Option<(CuDevicePtr, CuDevicePtr)>,
+                         shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
         let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
+        let (mut pre_shared, mut pre_gate) = shared.unwrap_or((0, 0));
         let mut args = [(&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
                         (&raw mut inject).cast(), (&raw mut partial).cast(), (&raw mut isum).cast(),
-                        (&raw mut inv).cast(), (&raw mut pre_post).cast(), (&raw mut pre_sub).cast()];
-        let (f, args) = match pending {
-            Some(_) => (&self.hc8_norm_down_apply, &mut args[..]),
-            None => (&self.hc8_norm_down, &mut args[..8]),
+                        (&raw mut inv).cast(), (&raw mut pre_post).cast(), (&raw mut pre_sub).cast(),
+                        (&raw mut pre_shared).cast(), (&raw mut pre_gate).cast()];
+        let (f, args) = match (pending, shared) {
+            (Some(_), Some(_)) => (&self.hc8_norm_down_apply_sr, &mut args[..]),
+            (Some(_), None) => (&self.hc8_norm_down_apply, &mut args[..10]),
+            (None, _) => (&self.hc8_norm_down, &mut args[..8]),
         };
         unsafe { f.launch((80, 1, 1), (256, 1, 1), 0, stream, args) }
     }
@@ -652,17 +679,59 @@ impl Qwen4ExpOps {
     pub fn hc8_norm_up_mix(&self, stream: &Stream, mut partial: CuDevicePtr, mut q: CuDevicePtr,
                            mut scales: CuDevicePtr, mut x: CuDevicePtr, mut nw: CuDevicePtr,
                            mut inv: CuDevicePtr, mut mixed: CuDevicePtr, mut isum: CuDevicePtr,
-                           mut post: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+                           mut post: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>,
+                           shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
         let (mut pre_post, mut pre_sub) = pending.unwrap_or((0, 0));
+        let (mut pre_shared, mut pre_gate) = shared.unwrap_or((0, 0));
         let mut args = [(&raw mut partial).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
                         (&raw mut x).cast(), (&raw mut nw).cast(), (&raw mut inv).cast(), (&raw mut mixed).cast(),
                         (&raw mut isum).cast(), (&raw mut post).cast(), (&raw mut pre_post).cast(),
-                        (&raw mut pre_sub).cast()];
-        let (f, args) = match pending {
-            Some(_) => (&self.hc8_norm_up_mix_apply, &mut args[..]),
-            None => (&self.hc8_norm_up_mix, &mut args[..9]),
+                        (&raw mut pre_sub).cast(), (&raw mut pre_shared).cast(), (&raw mut pre_gate).cast()];
+        let (f, args) = match (pending, shared) {
+            (Some(_), Some(_)) => (&self.hc8_norm_up_mix_apply_sr, &mut args[..]),
+            (Some(_), None) => (&self.hc8_norm_up_mix_apply, &mut args[..11]),
+            (None, _) => (&self.hc8_norm_up_mix, &mut args[..9]),
         };
         unsafe { f.launch((80, 1, 1), (128, 1, 1), 0, stream, args) }
+    }
+
+    /// Fill the 32-entry index rotary frequency table that `index_update_ctrl` takes as `freqs`.
+    pub fn index_freqs(&self, stream: &Stream, mut freqs: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut freqs).cast()];
+        unsafe { self.index_freqs.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// One-row GatedDeltaNet step with its causal conv: `Qwen35Ops::conv1d_silu` (rows 1,
+    /// update_state) then `gdn_step` (rows 1, 16 key and 48 value heads) in one launch, same
+    /// outputs and state. `raw` is the 10,240-channel QKV row, `s` the recurrent state (updated
+    /// in place), `done` 16 zeroed u32 that each launch leaves at zero.
+    /// MTP input streams from per-stream `h` `[rows, 4, dim]` and one `e` `[rows, dim]` per row:
+    /// `h + e` per stream, or (`mean`) the stream mean of `h` plus `e` in every stream.
+    pub fn mtp_combine(&self, stream: &Stream, mut h: CuDevicePtr, mut e: CuDevicePtr,
+                       mut streams: CuDevicePtr, dim: usize, rows: usize, mean: bool) -> Result<()> {
+        let count = rows * 4 * dim;
+        let grid = (count.div_ceil(256) as u32, 1, 1);
+        let (mut dim, mut count, mut mean) = (dim as i32, count as i32, mean as i32);
+        let mut args = [
+            std::ptr::addr_of_mut!(h).cast(),
+            std::ptr::addr_of_mut!(e).cast(),
+            std::ptr::addr_of_mut!(streams).cast(),
+            std::ptr::addr_of_mut!(dim).cast(),
+            std::ptr::addr_of_mut!(count).cast(),
+            std::ptr::addr_of_mut!(mean).cast(),
+        ];
+        unsafe { self.mtp_combine.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_step(&self, stream: &Stream, mut raw: CuDevicePtr, mut conv_w: CuDevicePtr,
+                         mut conv_state: CuDevicePtr, mut a: CuDevicePtr, mut b: CuDevicePtr,
+                         mut a_log: CuDevicePtr, mut dt_bias: CuDevicePtr, mut s: CuDevicePtr,
+                         mut out: CuDevicePtr, mut done: CuDevicePtr) -> Result<()> {
+        let mut args = [(&raw mut raw).cast(), (&raw mut conv_w).cast(), (&raw mut conv_state).cast(),
+                        (&raw mut a).cast(), (&raw mut b).cast(), (&raw mut a_log).cast(),
+                        (&raw mut dt_bias).cast(), (&raw mut s).cast(), (&raw mut out).cast(),
+                        (&raw mut done).cast()];
+        unsafe { self.gdn_conv_step.launch((48, 4, 1), (32, 4, 1), 0, stream, &mut args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.

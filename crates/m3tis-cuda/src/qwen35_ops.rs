@@ -25,11 +25,14 @@ pub struct Qwen35Ops {
     sparse_weighted_one: CudaFunction,
     sparse_gather_values: CudaFunction,
     sparse_weighted_gathered: CudaFunction,
+    q4_flash_split: CudaFunction,
+    q4_flash_combine: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
     gqa_flash_tc_gated: CudaFunction,
     softmax_topk: CudaFunction,
+    q4_route_one: CudaFunction,
     route_remap_group: CudaFunction,
     softmax_topk_biased: CudaFunction,
     moe_residual_add: CudaFunction,
@@ -77,11 +80,14 @@ impl Qwen35Ops {
             sparse_weighted_one: module.function("m3tis_qwen4_sparse_weighted_one")?,
             sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
             sparse_weighted_gathered: module.function("m3tis_qwen4_sparse_weighted_gathered")?,
+            q4_flash_split: module.function("m3tis_qwen4_flash_split")?,
+            q4_flash_combine: module.function("m3tis_qwen4_flash_combine")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
+            q4_route_one: module.function("m3tis_qwen4_route_one")?,
             route_remap_group: module.function("m3tis_qwen35_route_remap_group")?,
             softmax_topk_biased: module.function("m3tis_qwen35_softmax_topk_biased")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
@@ -780,6 +786,42 @@ impl Qwen35Ops {
         }
     }
 
+    /// Bytes of `q4_flash_decode` scratch for `rows` rows: per (row, head, split) the
+    /// chunk's unnormalized P V (256 floats) and its maximum and sum.
+    pub fn q4_flash_scratch_bytes(rows: usize) -> usize {
+        rows * 24 * Self::Q4_FLASH_SPLITS * (256 + 2) * 4
+    }
+    const Q4_FLASH_SPLITS: usize = 65;
+
+    /// Split-position (flash) decode attention for one to eight rows over the dense prefix
+    /// (`blocks` 0, every length <= 2051) or the selected sparse blocks. The grid covers the
+    /// largest visible count, so a graph captured with a device `control` position serves
+    /// every position. Not bitwise equal to the serial online-softmax paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr, mut k: CuDevicePtr,
+        mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr, scratch: CuDevicePtr,
+        rows: usize, pos: usize, cap: usize, mut control: CuDevicePtr,
+    ) -> Result<()> {
+        assert!((1..=8).contains(&rows));
+        let (mut p, mut c) = (pos as i32, cap as i32);
+        let mut partial = scratch;
+        let mut stats = scratch + (rows * 24 * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
+        let mut split = [
+            (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut blocks).cast(),
+            (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut c).cast(),
+            (&raw mut control).cast(),
+        ];
+        let mut combine = [
+            (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut p).cast(), (&raw mut control).cast(),
+        ];
+        unsafe {
+            self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (384, 1, 1), 0, stream, &mut split)?;
+            self.q4_flash_combine.launch((24, rows as u32, 1), (128, 1, 1), 0, stream, &mut combine)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn q4_dense_one(&self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
         mut k: CuDevicePtr, mut v: CuDevicePtr, mut out: CuDevicePtr, mut position: CuDevicePtr,
@@ -1127,29 +1169,82 @@ impl Qwen35Ops {
     pub fn softmax_topk(
         &self,
         stream: &Stream,
+        logits: CuDevicePtr,
+        out_picks: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        self.softmax_topk_missing(stream, logits, out_picks, out_wts, rows, experts, top_k, None)
+    }
+
+    /// [`Self::softmax_topk`] that also stores the bit mask of picks with no slot in `map`
+    /// (`[experts]`, negative = not resident) to `missing` (one u32). Single row only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_topk_missing(
+        &self,
+        stream: &Stream,
         mut logits: CuDevicePtr,
         mut out_picks: CuDevicePtr,
         mut out_wts: CuDevicePtr,
         rows: usize,
         experts: usize,
         top_k: usize,
+        miss: Option<(CuDevicePtr, CuDevicePtr)>,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         assert!(experts <= 1024 && top_k <= 32);
+        assert!(miss.is_none() || rows == 1);
+        let (mut map, mut missing) = miss.unwrap_or((0, 0));
         let mut r_i = rows as i32;
         let mut e_i = experts as i32;
         let mut k_i = top_k as i32;
-        let mut args: [*mut c_void; 6] = [
+        let mut args: [*mut c_void; 8] = [
             &mut logits as *mut _ as *mut c_void,
             &mut out_picks as *mut _ as *mut c_void,
             &mut out_wts as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut e_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
+            &mut map as *mut _ as *mut c_void,
+            &mut missing as *mut _ as *mut c_void,
         ];
         unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Qwen4 decode router for one row in one launch, bit-identical to the plain 2,560 -> 512
+    /// FP16 projection (`q4_linear_k2560`) followed by [`Self::softmax_topk_missing`] with
+    /// `map`. `x` is the f32 input, `w` the `[512, 2560]` router and `logits` 512 f32 of
+    /// scratch. `counter` is a u32 that is zero before the first launch and that every
+    /// launch leaves at zero, so launches sharing it must be stream-ordered. With
+    /// `publish = (row, [mapped, uids, count, members])` it also does what
+    /// `q4_publish_routes` does with `missing` and those groups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_route_one(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut logits: CuDevicePtr,
+        mut picks: CuDevicePtr,
+        mut wts: CuDevicePtr,
+        mut map: CuDevicePtr,
+        mut missing: CuDevicePtr,
+        mut counter: CuDevicePtr,
+        publish: Option<(CuDevicePtr, [CuDevicePtr; 4])>,
+    ) -> Result<()> {
+        assert!(map != 0 && missing != 0 && counter != 0);
+        let (mut row, [mut mapped, mut uids, mut count, mut members]) = publish.unwrap_or((0, [0; 4]));
+        let mut args = [
+            (&raw mut x).cast(), (&raw mut w).cast(), (&raw mut logits).cast(), (&raw mut picks).cast(),
+            (&raw mut wts).cast(), (&raw mut map).cast(), (&raw mut missing).cast(), (&raw mut counter).cast(),
+            (&raw mut row).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(),
+            (&raw mut members).cast(),
+        ];
+        unsafe { self.q4_route_one.launch((64, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]

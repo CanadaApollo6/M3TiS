@@ -176,17 +176,7 @@ __device__ __forceinline__ void decode_tile_smem(
 // When sk > 1, writes partial sums to `z_part[split, rows, N]` for deterministic reduction.
 // Launch: grid(N / 128, sk, 1), block(128, 1, 1)
 // =================================================================================================
-// Fused singleton inputs. The block rotates its split's K range itself and the last block
-// to finish a 128-column segment reduces it, so one launch replaces rot_in, m1 and reduce_svh.
-struct FusedIo {
-    const void* x;      // [K] raw input row
-    int x_dtype;        // 0 fp16, 1 bf16, 2 fp32 (as rotate_input)
-    const half* suh;    // [K] fp16
-    unsigned* counters; // [N / 128] zero; each segment's last block resets its counter
-};
-constexpr int FUSED_X = 1408; // largest chunk-aligned split range: 1280 + 128
-
-template <int K2, int CB, bool OneRow = false, bool Fused = false>
+template <int K2, int CB, bool OneRow = false>
 __device__ __forceinline__ void dense_m8_impl(
     const half* __restrict__ x_hat,       // [rows, K] fp16 (contiguous stride K)
     const uint32_t* __restrict__ trellis, // [K/16, N/16, 4*K2] u32
@@ -198,10 +188,8 @@ __device__ __forceinline__ void dense_m8_impl(
     int32_t N,
     int32_t K,
     int32_t sk,
-    int32_t out_dtype,
-    FusedIo io = {}
+    int32_t out_dtype
 ) {
-    static_assert(!Fused || OneRow, "the fused path is singleton only");
     constexpr int NT = OneRow ? 2 : 8;
     constexpr int COLS = 16 * NT;
     constexpr int TW = tile_words<K2>();
@@ -269,32 +257,6 @@ __device__ __forceinline__ void dense_m8_impl(
         }
     }
 
-    // Fused: rotate the 128-input chunks covering this split, exactly as rotate_input does,
-    // while the first two weight stages are in flight.
-    __shared__ __align__(16) half sh_xr[Fused ? FUSED_X : 2];
-    int xr0 = 0;
-    if constexpr (Fused) {
-        const int k_lo = split * n_iters * 64;
-        const int c0 = k_lo / 128, c1 = (k_lo + n_iters * 64 + 127) / 128;
-        xr0 = c0 * 128;
-        for (int c = c0 + warp; c < c1; c += 4) {
-            const int col = c * 128 + 4 * lane;
-            float v[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float value;
-                if (io.x_dtype == 2) value = static_cast<const float*>(io.x)[col + j];
-                else if (io.x_dtype == 1) value = __bfloat162float(static_cast<const __nv_bfloat16*>(io.x)[col + j]);
-                else value = __half2float(static_cast<const half*>(io.x)[col + j]);
-                v[j] = value * __half2float(io.suh[col + j]);
-            }
-            fwht128(v, lane);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) sh_xr[col - xr0 + j] = __float2half_rn(v[j] * HAD_SCALE);
-        }
-        __syncthreads();
-    }
-
     for (int iter = 0; iter < n_iters; ++iter) {
         const int cur = iter & 1;
         if (iter + 1 < n_iters) {
@@ -307,7 +269,7 @@ __device__ __forceinline__ void dense_m8_impl(
         uint32_t bx[2];
         if constexpr (OneRow) {
             const int xi = (kt_base + iter * 4) * 16 + 2 * t;
-            const half* row = Fused ? sh_xr + (xi - xr0) : x_hat + xi;
+            const half* row = x_hat + xi;
             bx[0] = g ? 0u : *reinterpret_cast<const uint32_t*>(row);
             bx[1] = g ? 0u : *reinterpret_cast<const uint32_t*>(row + 8);
         } else {
@@ -349,43 +311,6 @@ __device__ __forceinline__ void dense_m8_impl(
     __syncthreads();
 
     const int col = 4 * lane;
-    if constexpr (Fused) {
-        // Write this tile's partial sums, then the segment's last block runs reduce_output.
-        if (warp == 0 && col < COLS) {
-            const float4 s0 = *reinterpret_cast<const float4*>(&smem.sh_red[0][0][col]);
-            const float4 s1 = *reinterpret_cast<const float4*>(&smem.sh_red[1][0][col]);
-            const float4 s2 = *reinterpret_cast<const float4*>(&smem.sh_red[2][0][col]);
-            const float4 s3 = *reinterpret_cast<const float4*>(&smem.sh_red[3][0][col]);
-            float* dst = z_part + (size_t)split * (size_t)N + (size_t)(n0 + col);
-            *reinterpret_cast<float4*>(dst) = make_float4(
-                s0.x + s1.x + s2.x + s3.x, s0.y + s1.y + s2.y + s3.y,
-                s0.z + s1.z + s2.z + s3.z, s0.w + s1.w + s2.w + s3.w);
-        }
-        __threadfence();
-        __syncthreads();
-        __shared__ bool last;
-        const int seg = n0 / 128;
-        if (threadIdx.x == 0)
-            last = atomicAdd(io.counters + seg, 1u) == unsigned(128 / COLS * sk - 1);
-        __syncthreads();
-        if (!last || warp) return;
-        const int scol = seg * 128 + col;
-        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int s = 0; s < sk; ++s) {
-            const float4 p = __ldcg(reinterpret_cast<const float4*>(z_part + (size_t)s * (size_t)N + scol));
-            v[0] += p.x;
-            v[1] += p.y;
-            v[2] += p.z;
-            v[3] += p.w;
-        }
-        fwht128(v, lane);
-        const half* sv = svh + scol;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            store_dense(out, (size_t)scol + j, v[j] * HAD_SCALE * __half2float(sv[j]), out_dtype);
-        if (lane == 0) io.counters[seg] = 0;
-        return;
-    }
     // OneRow writes partial sums for a 32-column tile. The existing 128-column
     // reduction completes its split-K and Hadamard transform in the original order.
     if (OneRow && col >= COLS) return;
@@ -412,6 +337,248 @@ __device__ __forceinline__ void dense_m8_impl(
             *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
         }
     }
+}
+
+// Fused singleton inputs (see dense_m1f_impl).
+struct FusedIo {
+    const void* x;      // [K] raw input row
+    int x_dtype;        // 0 fp16, 1 bf16, 2 fp32 (as rotate_input)
+    const half* suh;    // [K] fp16
+    unsigned* counters; // [N / 128] zero; each segment's last block resets its counter
+};
+constexpr int FUSED_X = 1408; // largest chunk-aligned split range: 1280 + 128
+
+// Fused singleton (rows == 1): one launch replaces rot_in + m1 + reduce_svh with the same
+// arithmetic in the same order. Block (nblock, split) covers 32 columns and one K split:
+//   1. load the split's 128-input chunks (x * suh) into registers, then start STAGES - 1 weight
+//      stages, then FWHT128 the chunks into shared memory while the weights stream in;
+//   2. each warp walks every 4th 16-row k-tile through a STAGES-deep cp.async ring;
+//   3. the block's partial goes to z_part; the last block of each 128-column segment (counter)
+//      sums the sk partials in split order, runs FWHT128 * HAD_SCALE * svh and resets the counter.
+// `io.x` must be 16-byte aligned for fp32 and 8-byte aligned for fp16/bf16.
+template <int K2, int CB, int STAGES>
+__device__ __forceinline__ void dense_m1f_impl(
+    const uint32_t* __restrict__ trellis, // [K/16, N/16, 4*K2] u32
+    const half* __restrict__ svh,         // [N] fp16
+    float* __restrict__ z_part,           // [sk, N] fp32
+    void* __restrict__ out,               // [N] bf16, f32 or f16
+    int32_t N,
+    int32_t K,
+    int32_t sk,
+    int32_t out_dtype,
+    FusedIo io,
+    int nblock,
+    int split
+) {
+    constexpr int NT = 2;
+    constexpr int COLS = 16 * NT;
+    constexpr int TW = tile_words<K2>();
+    constexpr int VEC16_PER_WARP = NT * TW / 4;
+    constexpr int RR = (FUSED_X / 128 + 3) / 4; // input chunks per warp
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int ntiles = N >> 4;
+    const int nt0 = nblock * NT;
+    const int n0 = nblock * COLS;
+    const int n_iters = (K >> 6) / sk;
+    const int kt_base = split * (n_iters * 4) + warp;
+    const size_t kstride_u32 = (size_t)ntiles * (size_t)TW;
+
+    union Smem {
+        uint32_t sh_t[STAGES][4][NT * TW];
+        float sh_red[4][COLS];
+    };
+    __shared__ __align__(16) Smem smem;
+    __shared__ __align__(16) half sh_xr[FUSED_X];
+
+    auto issue_stage = [&](int stage, int iter) {
+        const int kt = kt_base + iter * 4;
+        const uint32_t* src_t = trellis + (size_t)kt * kstride_u32 + (size_t)nt0 * (size_t)TW;
+        uint32_t* dst_t = smem.sh_t[stage][warp];
+#pragma unroll
+        for (int idx = lane; idx < VEC16_PER_WARP; idx += 32) cp_async_cg_16(dst_t + idx * 4, src_t + idx * 4);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const int k_lo = split * n_iters * 64;
+    const int c0 = k_lo / 128, c1 = (k_lo + n_iters * 64 + 127) / 128;
+    const int xr0 = c0 * 128;
+    float v[RR][4];
+#pragma unroll
+    for (int r = 0; r < RR; ++r) {
+        const int c = c0 + warp + 4 * r;
+        if (c < c1) {
+            const int col = c * 128 + 4 * lane;
+            if (io.x_dtype == 2) {
+                const float4 f = *reinterpret_cast<const float4*>(static_cast<const float*>(io.x) + col);
+                v[r][0] = f.x;
+                v[r][1] = f.y;
+                v[r][2] = f.z;
+                v[r][3] = f.w;
+            } else {
+                const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(io.x) + col);
+                const uint32_t w[2] = {u.x, u.y};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint16_t b = (w[j >> 1] >> (16 * (j & 1))) & 0xffffu;
+                    v[r][j] = io.x_dtype == 1 ? __bfloat162float(__ushort_as_bfloat16(b))
+                                              : __half2float(__ushort_as_half(b));
+                }
+            }
+            const uint2 su = *reinterpret_cast<const uint2*>(io.suh + col);
+            const half2 s01 = *reinterpret_cast<const half2*>(&su.x);
+            const half2 s23 = *reinterpret_cast<const half2*>(&su.y);
+            v[r][0] *= __low2float(s01);
+            v[r][1] *= __high2float(s01);
+            v[r][2] *= __low2float(s23);
+            v[r][3] *= __high2float(s23);
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < n_iters) issue_stage(s, s);
+        else asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+#pragma unroll
+    for (int r = 0; r < RR; ++r) {
+        const int c = c0 + warp + 4 * r;
+        if (c < c1) { // warp-uniform
+            fwht128(v[r], lane);
+            const int col = c * 128 + 4 * lane;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sh_xr[col - xr0 + j] = __float2half_rn(v[r][j] * HAD_SCALE);
+        }
+    }
+    __syncthreads();
+
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[j][c] = 0.0f;
+
+    for (int iter = 0; iter < n_iters; ++iter) {
+        const int cur = iter % STAGES;
+        if (iter + STAGES - 1 < n_iters) {
+            // The slot refilled here was consumed by this warp in iteration iter - 1.
+            __syncwarp();
+            issue_stage((iter + STAGES - 1) % STAGES, iter + STAGES - 1);
+        } else {
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 1) : "memory");
+        __syncwarp();
+
+        const half* row = sh_xr + (kt_base + iter * 4) * 16 + 2 * t - xr0;
+        uint32_t bx[2];
+        bx[0] = g ? 0u : *reinterpret_cast<const uint32_t*>(row);
+        bx[1] = g ? 0u : *reinterpret_cast<const uint32_t*>(row + 8);
+        const uint32_t* base_t = smem.sh_t[cur][warp];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            uint32_t b0[2], b1[2];
+            decode_tile_smem<K2, CB>(base_t + j * TW, lane, b0, b1);
+            const uint32_t aw[4] = {b0[0], b1[0], b0[1], b1[1]};
+            mma_m16n8k16_f16(acc[j], aw, bx);
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    // Every warp finished reading smem.sh_t before the unioned smem.sh_red is written.
+    __syncthreads();
+
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        if (t == 0) {
+            smem.sh_red[warp][j * 16 + g] = acc[j][0];
+            smem.sh_red[warp][j * 16 + g + 8] = acc[j][2];
+        }
+    }
+    __syncthreads();
+
+    const int col = 4 * lane;
+    if (warp == 0 && col < COLS) {
+        const float4 s0 = *reinterpret_cast<const float4*>(&smem.sh_red[0][col]);
+        const float4 s1 = *reinterpret_cast<const float4*>(&smem.sh_red[1][col]);
+        const float4 s2 = *reinterpret_cast<const float4*>(&smem.sh_red[2][col]);
+        const float4 s3 = *reinterpret_cast<const float4*>(&smem.sh_red[3][col]);
+        float* dst = z_part + (size_t)split * (size_t)N + (size_t)(n0 + col);
+        *reinterpret_cast<float4*>(dst) = make_float4(
+            s0.x + s1.x + s2.x + s3.x, s0.y + s1.y + s2.y + s3.y,
+            s0.z + s1.z + s2.z + s3.z, s0.w + s1.w + s2.w + s3.w);
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ bool last;
+    const int seg = n0 / 128;
+    if (threadIdx.x == 0) last = atomicAdd(io.counters + seg, 1u) == unsigned(128 / COLS * sk - 1);
+    __syncthreads();
+    if (!last || warp) return;
+    const int scol = seg * 128 + col;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < sk; ++s) {
+        const float4 p = __ldcg(reinterpret_cast<const float4*>(z_part + (size_t)s * (size_t)N + scol));
+        sum[0] += p.x;
+        sum[1] += p.y;
+        sum[2] += p.z;
+        sum[3] += p.w;
+    }
+    fwht128(sum, lane);
+    const half* sv = svh + scol;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        store_dense(out, (size_t)scol + j, sum[j] * HAD_SCALE * __half2float(sv[j]), out_dtype);
+    if (lane == 0) io.counters[seg] = 0;
+}
+
+// Up to four singleton projections of one input in one launch (GDN qkv + z, attention q + k + v).
+// Projection i owns `blocks = n / 32 * sk` consecutive blocks laid out as its own (n / 32, sk) grid,
+// its own partial range and its own n / 128 counters.
+struct M1fProj {
+    const uint32_t* trellis;
+    const half* suh;
+    const half* svh;
+    float* partial;
+    void* out;
+    unsigned* counters;
+    int n, sk, out_dtype, blocks;
+};
+constexpr int M1F_MAX_PROJ = 4;
+// Optional FP16 dot products of the same F32 input run as the launch's first `blocks` blocks
+// (GDN a + b). Bit-identical to q4_small_projections: weights pre-permuted so lane l of chunk
+// `start` holds inputs start + i * 32 + l in its eight packed halves; one warp per output.
+struct M1fSmall {
+    const half* first;
+    const half* second;
+    float* out_first;
+    float* out_second;
+    int channels, blocks;
+};
+struct M1fMulti {
+    M1fProj p[M1F_MAX_PROJ];
+    int count;
+    M1fSmall small;
+};
+
+__device__ __forceinline__ void m1f_small(const float* x, const M1fSmall& s, int block) {
+    const int lane = threadIdx.x % 32;
+    const int output = block * 4 + threadIdx.x / 32;
+    if (output >= s.channels * (s.second ? 2 : 1)) return;
+    const bool other = output >= s.channels;
+    const int col = other ? output - s.channels : output;
+    const half* weights = (other ? s.second : s.first) + col * 2560;
+    float sum = 0;
+    for (int start = 0; start < 2560; start += 256) {
+        uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            sum = fmaf(x[start + i * 32 + lane], __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
+    }
+    for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if (!lane) (other ? s.out_second : s.out_first)[col] = sum;
 }
 
 // =================================================================================================
@@ -590,14 +757,35 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1_k12_cb2(
         x, trellis, svh, partial, out, out_stride, rows, n, k, sk, dtype);
 }
 
-// One-launch singleton projection: rotation, split-K product and reduction (see FusedIo).
+// One-launch singleton projection: rotation, split-K product and reduction (see dense_m1f_impl).
 // Launch: grid(N / 32, sk, 1), block(128, 1, 1); `counters` holds N / 128 zeros.
 __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1f_k12_cb2(
     const void* x, int x_dtype, const half* suh, const uint32_t* trellis, const half* svh,
     float* partial, void* out, unsigned* counters, int n, int k, int sk, int dtype) {
-    m3tis_exl3_dense::dense_m8_impl<12, 2, true, true>(
-        nullptr, trellis, svh, partial, out, n, 1, n, k, sk, dtype,
-        m3tis_exl3_dense::FusedIo{x, x_dtype, suh, counters});
+    m3tis_exl3_dense::dense_m1f_impl<12, 2, 3>(
+        trellis, svh, partial, out, n, k, sk, dtype,
+        m3tis_exl3_dense::FusedIo{x, x_dtype, suh, counters}, blockIdx.x, blockIdx.y);
+}
+
+// Several singleton projections of one input (see M1fMulti).
+// Launch: grid(sum of blocks, 1, 1), block(128, 1, 1).
+__global__ void __launch_bounds__(128) m3tis_exl3_multi_m1f(
+    const void* x, int x_dtype, int k, m3tis_exl3_dense::M1fMulti m) {
+    int b = blockIdx.x, i = 0;
+    if (b < m.small.blocks) {
+        m3tis_exl3_dense::m1f_small(static_cast<const float*>(x), m.small, b);
+        return;
+    }
+    b -= m.small.blocks;
+    while (i + 1 < m.count && b >= m.p[i].blocks) {
+        b -= m.p[i].blocks;
+        ++i;
+    }
+    const m3tis_exl3_dense::M1fProj& p = m.p[i];
+    const int nb = p.n / 32;
+    m3tis_exl3_dense::dense_m1f_impl<12, 2, 3>(
+        p.trellis, p.svh, p.partial, p.out, p.n, k, p.sk, p.out_dtype,
+        m3tis_exl3_dense::FusedIo{x, x_dtype, p.suh, p.counters}, b % nb, b / nb);
 }
 
 
@@ -736,10 +924,11 @@ __global__ __launch_bounds__(128) void m3tis_exl3_pair_m1f(
     const uint32_t* tr_b, const half* sv_a, const half* sv_b, float* partial, void* out_a,
     void* out_b, unsigned* counters, int n, int k, int splits, int out_dtype) {
     const int plane = blockIdx.z;
-    m3tis_exl3_dense::dense_m8_impl<12, 2, true, true>(
-        nullptr, plane ? tr_b : tr_a, plane ? sv_b : sv_a, partial + plane * n * splits,
-        plane ? out_b : out_a, n, 1, n, k, splits, out_dtype,
-        m3tis_exl3_dense::FusedIo{input, x_dtype, plane ? su_b : su_a, counters + plane * (n / 128)});
+    m3tis_exl3_dense::dense_m1f_impl<12, 2, 3>(
+        plane ? tr_b : tr_a, plane ? sv_b : sv_a, partial + plane * n * splits,
+        plane ? out_b : out_a, n, k, splits, out_dtype,
+        m3tis_exl3_dense::FusedIo{input, x_dtype, plane ? su_b : su_a, counters + plane * (n / 128)},
+        blockIdx.x, blockIdx.y);
 }
 
 __global__ void m3tis_exl3_pair_reduce(
