@@ -526,9 +526,18 @@ pub(super) fn acquire(
     }
     // A checkpoint that ships without its expert pack gets one built next to it after the
     // download: count that disk too, with the build's headroom.
-    let builds = |named: bool| named && !matches!(pack_plan, super::PackPlan::Skip);
+    // A download that brings its own pack (the slim Flash-Next bundle) needs no build.
+    let builds = |named: bool, job: &Download| {
+        named
+            && !matches!(pack_plan, super::PackPlan::Skip)
+            && !job
+                .manifest
+                .files
+                .iter()
+                .any(|f| f.path.ends_with(".m3tis"))
+    };
     let pack = |named: bool, job: &Download| {
-        if builds(named) {
+        if builds(named, job) {
             super::pack_build_bytes(&job.manifest.repo, Some(&job.dir))
         } else {
             0
@@ -536,7 +545,7 @@ pub(super) fn acquire(
     };
     let demand = |with_pack: bool| {
         jobs.iter().map(move |(named, job)| {
-            let pack = if with_pack && builds(*named) {
+            let pack = if with_pack && builds(*named, job) {
                 super::pack_demand(&job.manifest.repo, Some(&job.dir))
             } else {
                 0

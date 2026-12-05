@@ -1128,6 +1128,25 @@ fn launch_refuses_a_download_whose_expert_pack_will_not_fit() {
     assert!(!err.contains("not enough space"), "{err}");
     assert!(test.calls() > 0, "{err}");
 
+    // The slim bundle ships its pack: nothing is built, so the download alone must fit.
+    let test = Sandbox::new();
+    stage_flash_next_without_room_for_its_pack(&test);
+    let pending = test
+        .0
+        .path()
+        .join("weights/Qwen3.8-Flash-Next-M3TiS-v2/.m3tis-download.pending.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pending).unwrap()).unwrap();
+    manifest["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path": "experts.m3tis", "size": 1}));
+    fs::write(&pending, manifest.to_string()).unwrap();
+    let out = test.run(&["run", "qwen3.8-flash-next"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("not enough space"), "{err}");
+    assert!(test.calls() > 0, "{err}");
+
     let test = Sandbox::new();
     stage_flash_next_without_room_for_its_pack(&test);
     let out = test.run(&["pull", "qwen3.8-flash-next"]);

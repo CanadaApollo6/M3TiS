@@ -12,7 +12,8 @@
 //! records the shards it read in `<pack>.src`. [`ensure_pack`] builds a pack only where none
 //! exists. It never deletes, truncates or replaces a `*.m3tis` file: a pack that m3tis built
 //! from shards that changed since, or one that does not open, is refused with the `m3tis pack
-//! --force` command that rebuilds it.
+//! --force` command that rebuilds it. A bundle whose shards hold no routed experts (the slim
+//! Flash-Next bundle ships them only in its pack) uses any pack that opens.
 
 use m3tis_format::PackCatalog;
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -98,12 +99,16 @@ fn open_index(dir: &Path) -> Result<SafetensorsIndex> {
     })
 }
 
-/// A routed expert's trellis in a decoder layer. The MTP head's experts (`mtp.layers.N.mlp.
-/// experts.*`) are read from the shards, not the pack.
+/// Where the language model's decoder layers live: Qwen3.5-MoE, GLM-5.3, then Flash-Next.
+const EXPERT_PREFIXES: [&str; 2] = ["model.language_model.", "model."];
+
+/// A routed expert's trellis in a decoder layer, `<prefix>layers.N.mlp.experts.*.trellis`: what
+/// a pack holds. The MTP head's experts (`mtp.layers.N.mlp.experts.*`) stay in the shards.
 fn is_routed_trellis(name: &str) -> bool {
-    name.contains(".mlp.experts.")
-        && name.ends_with(".trellis")
-        && !name.split('.').any(|c| c == "mtp")
+    name.ends_with(".trellis")
+        && EXPERT_PREFIXES
+            .iter()
+            .any(|p| expert_layer(name, p).is_some())
 }
 
 /// The layer number of `<prefix>layers.<n>.mlp.experts...`.
@@ -258,7 +263,7 @@ impl Plan {
         }
         let listed = check_shards(dir)?;
         let index = open_index(dir)?;
-        let prefix = ["model.language_model.", "model."]
+        let prefix = EXPERT_PREFIXES
             .into_iter()
             .find(|p| {
                 index
@@ -787,11 +792,50 @@ fn loads_pack(dir: &Path) -> bool {
         )
 }
 
-/// True when the shards, or the shard index of a partial download, hold routed-expert trellises.
-fn has_expert_trellises(dir: &Path) -> bool {
-    SafetensorsIndex::open_dir(dir).is_ok_and(|i| i.tensors.keys().any(|n| is_routed_trellis(n)))
-        || fs::read_to_string(dir.join(INDEX_NAME))
-            .is_ok_and(|t| t.contains(".mlp.experts.") && t.contains("gate_proj.trellis"))
+/// What the shards of a checkpoint hold, read from the shards themselves or, for a partial
+/// download whose shards do not all open, from the shard index.
+struct Shards {
+    /// The shards holding routed-expert trellises: what a pack is built from.
+    sources: Vec<PathBuf>,
+    /// Some tensor is a routed expert's trellis.
+    routed: bool,
+    /// Some tensor is an EXL3 trellis.
+    exl3: bool,
+}
+
+impl Shards {
+    fn scan(dir: &Path) -> Self {
+        let index = SafetensorsIndex::open_dir(dir).ok();
+        let names: Vec<String> = match &index {
+            Some(i) => i.tensors.keys().cloned().collect(),
+            None => read_json(&dir.join(INDEX_NAME))
+                .ok()
+                .and_then(|m| Some(m["weight_map"].as_object()?.keys().cloned().collect()))
+                .unwrap_or_default(),
+        };
+        Self {
+            sources: index.as_ref().map(expert_shards).unwrap_or_default(),
+            routed: names.iter().any(|n| is_routed_trellis(n)),
+            exl3: names.iter().any(|n| n.ends_with(".trellis")),
+        }
+    }
+
+    /// An EXL3 bundle whose routed experts ship only in its pack (the slim Flash-Next bundle):
+    /// there is nothing to build a pack from, or to check one against.
+    fn slim(&self) -> bool {
+        self.exl3 && !self.routed
+    }
+}
+
+/// How to name `dir` to `m3tis pull`: its catalog id, else the repository it was downloaded from.
+fn pull_name(dir: &Path) -> String {
+    let repo = [".m3tis-download.json", ".m3tis-download.pending.json"]
+        .iter()
+        .find_map(|n| Some(read_json(&dir.join(n)).ok()?["repo"].as_str()?.to_owned()));
+    match repo {
+        Some(r) => crate::registry::lookup_catalog(&r).map_or(r, |e| e.id.to_owned()),
+        None => "<model>".to_owned(),
+    }
 }
 
 fn packs_in(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -817,10 +861,15 @@ enum PackState {
     Broken(String),
 }
 
-fn pack_state(dir: &Path, pack: &Path, sources: &[PathBuf]) -> Result<PackState> {
+/// The state of `pack` against `sources`, the shards it would be built from; with no shards to
+/// check against (`None`), any pack that opens.
+fn pack_state(dir: &Path, pack: &Path, sources: Option<&[PathBuf]>) -> Result<PackState> {
     if let Err(e) = PackCatalog::open(pack) {
         return Ok(PackState::Broken(e.to_string()));
     }
+    let Some(sources) = sources else {
+        return Ok(PackState::Verified);
+    };
     let Some(record) = read_sources(pack) else {
         return Ok(PackState::Unverified);
     };
@@ -877,9 +926,19 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
     if !loads_pack(dir) {
         return Ok(None);
     }
+    let shards = Shards::scan(dir);
     // Checking a pack takes no lock: only a build holds the model directory.
     if packs_in(dir)?.is_empty() {
-        if !has_expert_trellises(dir) {
+        if shards.slim() {
+            return Err(format!(
+                "{} has no expert pack, and its shards hold no routed experts to build one from: \
+                 the pack comes with the download. Download it again with 'm3tis pull --force {}'.",
+                dir.display(),
+                pull_name(dir)
+            )
+            .into());
+        }
+        if !shards.routed {
             // Not an EXL3 expert checkpoint: the loader reports what it needs.
             return Ok(None);
         }
@@ -908,21 +967,27 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
             .map(Some);
         }
     }
-    choose_pack(dir)
+    choose_pack(dir, &shards)
 }
 
-/// The shards a pack in `dir` is built from, as the index lists them now.
-fn pack_sources(dir: &Path) -> Vec<PathBuf> {
-    SafetensorsIndex::open_dir(dir)
-        .map(|i| expert_shards(&i))
-        .unwrap_or_default()
-}
-
-fn choose_pack(dir: &Path) -> Result<Option<PathBuf>> {
-    let sources = pack_sources(dir);
+/// Pick the pack to load among the `*.m3tis` files in `dir`. Without routed experts in the
+/// shards (a slim bundle), any pack that opens is used: there is nothing to check it against,
+/// and a source record left from when the shards held them does not count.
+fn choose_pack(dir: &Path, shards: &Shards) -> Result<Option<PathBuf>> {
+    let sources = shards.routed.then_some(shards.sources.as_slice());
+    let fix = |pack: &Path| {
+        if shards.slim() {
+            format!(
+                "download it again with 'm3tis pull --force {}'",
+                pull_name(dir)
+            )
+        } else {
+            format!("rebuild it with '{}'", rebuild_command(dir, pack))
+        }
+    };
     let (mut usable, mut unverified, mut broken) = (Vec::new(), Vec::new(), Vec::new());
     for pack in packs_in(dir)? {
-        match pack_state(dir, &pack, &sources)? {
+        match pack_state(dir, &pack, sources)? {
             PackState::Verified => usable.push(pack),
             PackState::Unverified => {
                 unverified.push(pack.clone());
@@ -943,21 +1008,21 @@ fn choose_pack(dir: &Path) -> Result<Option<PathBuf>> {
         }
     }
     for (pack, e) in &broken {
-        let (pack, cmd) = (pack.display(), rebuild_command(dir, pack));
+        let (fix, pack) = (fix(pack), pack.display());
         if usable.is_empty() {
             return Err(format!(
-                "{pack} is not a usable expert pack ({e}). m3tis does not replace packs: rebuild \
-                 it with '{cmd}', or delete it and rerun."
+                "{pack} is not a usable expert pack ({e}). m3tis does not replace packs: {fix}, \
+                 or delete it and rerun."
             )
             .into());
         }
         eprintln!(
             "[m3tis pack] warning: skipped {pack}, which is not a usable expert pack ({e}). \
-             Delete it, or rebuild it with '{cmd}'."
+             Delete it, or {fix}."
         );
     }
     for pack in &unverified {
-        let newer = newer_shards(pack, &sources)?;
+        let newer = newer_shards(pack, &shards.sources)?;
         if newer > 0 {
             eprintln!(
                 "[m3tis pack] warning: {newer} shard(s) in {dir} are newer than {pack}, which m3tis \
@@ -1160,6 +1225,10 @@ mod tests {
         assert!(!partial_path(&dir.path().join(PACK_NAME)).exists());
     }
 
+    fn sources(dir: &Path) -> Vec<PathBuf> {
+        Shards::scan(dir).sources
+    }
+
     fn inode(path: &Path) -> u64 {
         fs::metadata(path).unwrap().ino()
     }
@@ -1271,7 +1340,7 @@ mod tests {
         assert_eq!((fs::read(&pack).unwrap(), inode(&pack)), (bytes, ino));
         // It still checks against A, where it was built from.
         assert!(matches!(
-            pack_state(a.path(), &pack, &pack_sources(a.path())).unwrap(),
+            pack_state(a.path(), &pack, Some(&sources(a.path()))).unwrap(),
             PackState::Verified
         ));
     }
@@ -1328,18 +1397,97 @@ mod tests {
             map["weight_map"][n] = json!("model-mtp.safetensors");
         }
         fs::write(&index, map.to_string()).unwrap();
-        assert!(!is_routed_trellis(&names[0]));
-        assert_eq!(pack_sources(dir.path()).len(), 2);
+        for (name, routed) in [
+            ("model.layers.0.mlp.experts.0.gate_proj.trellis", true),
+            (
+                "model.language_model.layers.3.mlp.experts.1.up_proj.trellis",
+                true,
+            ),
+            ("mtp.layers.0.mlp.experts.0.gate_proj.trellis", false),
+            ("model.mtp.layers.0.mlp.experts.0.gate_proj.trellis", false),
+            ("model.layers.0.mlp.shared_expert.gate_proj.trellis", false),
+            ("model.layers.0.mlp.experts.0.gate_proj.weight", false),
+        ] {
+            assert_eq!(is_routed_trellis(name), routed, "{name}");
+        }
+        assert_eq!(sources(dir.path()).len(), 2);
         assert!(matches!(
-            pack_state(dir.path(), &pack, &pack_sources(dir.path())).unwrap(),
+            pack_state(dir.path(), &pack, Some(&sources(dir.path()))).unwrap(),
             PackState::Verified
         ));
         // The same pack, built elsewhere: no shard it was built from is newer.
         fs::remove_file(sources_path(&pack)).unwrap();
-        assert_eq!(newer_shards(&pack, &pack_sources(dir.path())).unwrap(), 0);
+        assert_eq!(newer_shards(&pack, &sources(dir.path())).unwrap(), 0);
         assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
         checkpoint(dir.path(), 2, 7);
-        assert_eq!(newer_shards(&pack, &pack_sources(dir.path())).unwrap(), 2);
+        assert_eq!(newer_shards(&pack, &sources(dir.path())).unwrap(), 2);
+    }
+
+    /// A slim bundle (the Flash-Next Hub bundle) keeps the MTP head's expert trellises and ships
+    /// its routed experts only in the pack. Any pack that opens is used, with no source or mtime
+    /// check, even with a source record left from when the shards held routed experts. A broken
+    /// or missing pack points at downloading it again, not at `m3tis pack`, and nothing is built.
+    #[test]
+    fn slim_bundle_uses_its_shipped_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 2, 7);
+        ensure_pack(dir.path()).unwrap();
+        assert!(read_sources(&pack).is_some());
+        let bytes = fs::read(&pack).unwrap();
+
+        // Slim it: the routed shards go, a newer shard holds the MTP experts.
+        std::thread::sleep(Duration::from_millis(20));
+        for l in 1..=2 {
+            fs::remove_file(
+                dir.path()
+                    .join(format!("model-{l:05}-of-00002.safetensors")),
+            )
+            .unwrap();
+        }
+        let names = PROJS.map(|p| format!("mtp.layers.0.mlp.experts.0.{p}.trellis"));
+        let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [2, 4, 48], 3)).collect();
+        shard(
+            &dir.path().join("model-00001-of-00001.safetensors"),
+            &tensors,
+        );
+        let weight_map: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|n| (n.clone(), json!("model-00001-of-00001.safetensors")))
+            .collect();
+        fs::write(
+            dir.path().join(INDEX_NAME),
+            json!({"weight_map": weight_map}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".m3tis-download.json"),
+            json!({"repo": "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2"}).to_string(),
+        )
+        .unwrap();
+        let shards = Shards::scan(dir.path());
+        assert!(shards.slim() && shards.sources.is_empty());
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        assert_eq!(check_pack(dir.path()).unwrap(), Some(pack.clone()));
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+
+        let pull = "m3tis pull --force qwen3.8-flash-next";
+        fs::write(&pack, b"cut short").unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(
+            e.contains("not a usable expert pack") && e.contains(pull),
+            "{e}"
+        );
+        assert!(!e.contains("m3tis pack "), "{e}");
+        assert_eq!(fs::read(&pack).unwrap(), b"cut short");
+
+        fs::remove_file(&pack).unwrap();
+        for e in [err(ensure_pack(dir.path())), err(check_pack(dir.path()))] {
+            assert!(e.contains("has no expert pack") && e.contains(pull), "{e}");
+            assert!(!e.contains("m3tis pack "), "{e}");
+        }
+        assert!(packs_in(dir.path()).unwrap().is_empty());
+        assert!(!partial_path(&pack).exists());
     }
 
     /// Review finding 9: a broken leftover pack does not block a good one next to it.
