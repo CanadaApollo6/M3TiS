@@ -595,13 +595,14 @@ Q4_INDEX_COMPACT(q4_index_2048, 8)
 Q4_INDEX_COMPACT(q4_index_4096, 16)
 #undef Q4_INDEX_COMPACT
 
-// One-row decode select: the same IDs as select_compact_index (the 512 highest scores,
+// Decode and verify select: the same IDs as select_compact_index (the 512 highest scores,
 // ties to the lower ID, in ascending ID order), found by a radix select on the score
 // bits instead of a full block sort. Scores are non-negative, so their bits order like
 // the floats. Four 8-bit passes find the 512th key T and how many IDs scoring exactly
 // T to keep; one scan then places every ID above T and the lowest such tied IDs.
-// Launch: 1 block of Threads threads (512 for capacity 1024 and 2048, 1024 for 4096 and 8192),
-// Items = capacity / Threads.
+// Launch: one block of Threads threads per row (512 for capacity 1024 and 2048, 1024 for
+// 4096 and 8192), Items = capacity / Threads. The kernels offset `scores`, `ids` and `pos`
+// to the block's row, so row r sees (pos + r + 1) / 4 blocks as the sorting selects do.
 template<int Threads, int Items>
 __device__ void select_radix_one(const float* scores, int* ids, int pos) {
     constexpr int Keep = 512;
@@ -694,8 +695,9 @@ __device__ void select_radix_one(const float* scores, int* ids, int pos) {
 }
 
 #define Q4_INDEX_ONE(Name, Threads, Items) \
-extern "C" __global__ void __launch_bounds__(Threads) Name(const float* scores, int* ids, int pos, int, const int* position) { \
-    select_radix_one<Threads, Items>(scores, ids, position ? *position : pos); \
+extern "C" __global__ void __launch_bounds__(Threads) Name(const float* scores, int* ids, int pos, int stride, const int* position) { \
+    const int row = blockIdx.x; \
+    select_radix_one<Threads, Items>(scores + row * stride, ids + row * 512, (position ? *position : pos) + row); \
 }
 Q4_INDEX_ONE(q4_index1_1024, 512, 2)
 Q4_INDEX_ONE(q4_index1_2048, 512, 4)

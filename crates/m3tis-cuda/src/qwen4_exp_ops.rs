@@ -20,6 +20,13 @@ fn one_row_radix() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX").map_or(true, |v| v != "0"))
 }
 
+/// Two- to four-row selects (MTP verify) run the same radix select, one block per row
+/// (`M3TIS_QWEN4_INDEX_RADIX_ROWS=0`: the sorts).
+fn multi_row_radix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX_ROWS").map_or(true, |v| v != "0"))
+}
+
 pub struct Qwen4ExpOps {
     _module: CudaModule,
     expand: CudaFunction,
@@ -328,12 +335,12 @@ impl Qwen4ExpOps {
             (&raw mut stride).cast(),
             (&raw mut control).cast(),
         ];
-        let one = rows == 1 && one_row_radix();
+        let radix = if rows == 1 { one_row_radix() } else { rows <= 4 && multi_row_radix() };
         let (kernel, threads) = match blocks {
-            513..=1024 if one => (&self.one_row_index[0], 512),
-            1025..=2048 if one => (&self.one_row_index[1], 512),
-            2049..=4096 if one => (&self.one_row_index[2], 1024),
-            4097..=8192 if one => (&self.one_row_index[3], 1024),
+            513..=1024 if radix => (&self.one_row_index[0], 512),
+            1025..=2048 if radix => (&self.one_row_index[1], 512),
+            2049..=4096 if radix => (&self.one_row_index[2], 1024),
+            4097..=8192 if radix => (&self.one_row_index[3], 1024),
             513..=1024 => (&self.compact_index[0], 256),
             1025..=2048 => (&self.compact_index[1], 256),
             2049..=4096 => (&self.compact_index[2], 256),

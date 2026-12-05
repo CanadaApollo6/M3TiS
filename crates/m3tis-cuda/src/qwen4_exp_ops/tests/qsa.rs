@@ -491,18 +491,18 @@ fn index_select_preserves_stable_ties_at_dispatch_boundaries() {
 }
 
 #[test]
-fn one_row_radix_select_matches_stable_order() {
+fn radix_select_matches_stable_order() {
     let Ok(ctx) = CudaContext::new(0) else { return };
     let stream = ctx.stream().unwrap();
     let ops = Qwen4ExpOps::load(&ctx).unwrap();
-    // Query 0 ties every key at zero, 1 ranks 31 recurring scores (a large tie at the
-    // cutoff), 2 gives nearly distinct scores with some exact repeats.
-    let mut queries = vec![0u16; 3 * 512];
-    queries[512] = 0x3c00;
-    for (d, q) in queries[1024..1024 + 128].iter_mut().enumerate() {
+    // Query kind 0 ties every key at zero, 1 ranks 31 recurring scores (a large tie at the
+    // cutoff), 2 gives nearly distinct scores with some exact repeats. Row r of a launch
+    // with kinds starting at k uses kind (k + r) % 3.
+    let mut kinds = vec![0u16; 3 * 512];
+    kinds[512] = 0x3c00;
+    for (d, q) in kinds[1024..1024 + 128].iter_mut().enumerate() {
         *q = half_data(d + 5);
     }
-    let queries = upload(&ctx, &stream, &queries);
     let control = ctx.alloc_device(4).unwrap();
     for capacity in [513, 1024, 1025, 2048, 2049, 4096, 4097, 8192] {
         let mut keys = vec![0u16; capacity * 128];
@@ -513,48 +513,63 @@ fn one_row_radix_select_matches_stable_order() {
             }
         }
         let keys = upload(&ctx, &stream, &keys);
-        let scores = ctx.alloc_device(capacity * 4).unwrap();
-        let ids = ctx.alloc_device(512 * 4).unwrap();
-        // The decode graph captures the largest position and reads the live one from
-        // `control`, so also select fewer visible blocks than the kernel holds.
-        for visible in [capacity, capacity - 1, capacity * 3 / 4 + 1, 513] {
-            let live = (visible * 4 - 1) as i32;
-            unsafe { stream.htod_async(control.ptr(), (&raw const live).cast(), 4).unwrap() };
-            for q in 0..3 {
-                ops.index_select_ctrl(&stream, queries.ptr() + (q * 512 * 2) as u64, keys.ptr(),
-                    scores.ptr(), ids.ptr(), capacity * 4 - 1, 1, control.ptr()).unwrap();
-                let got = read::<i32>(&stream, &ids);
-                let bits: Vec<u32> = read::<f32>(&stream, &scores)[..visible].iter().map(|s| s.to_bits()).collect();
-                let mut ranked: Vec<usize> = (0..visible).collect();
-                ranked.sort_by_key(|&i| (std::cmp::Reverse(bits[i]), i));
-                ranked.truncate(512);
-                ranked.sort_unstable();
-                let mut expected: Vec<i32> = ranked.into_iter().map(|i| i as i32).collect();
-                expected.resize(512, -1);
-                assert_eq!(got, expected, "capacity {capacity}, visible {visible}, query {q}");
+        for rows in 1..=4 {
+            let scores = ctx.alloc_device(rows * capacity * 4).unwrap();
+            let ids = ctx.alloc_device(rows * 512 * 4).unwrap();
+            // The decode graph captures the largest position and reads the live one from
+            // `control`, so also select fewer visible blocks than the kernel holds. With
+            // several rows the last row sees `visible` blocks and the first row one fewer.
+            for visible in [capacity, capacity - 1, capacity * 3 / 4 + 1, 513] {
+                let live = (visible * 4 - rows) as i32;
+                unsafe { stream.htod_async(control.ptr(), (&raw const live).cast(), 4).unwrap() };
+                for k in 0..3 {
+                    let queries: Vec<u16> =
+                        (0..rows).flat_map(|r| kinds[(k + r) % 3 * 512..][..512].to_vec()).collect();
+                    let queries = upload(&ctx, &stream, &queries);
+                    ops.index_select_ctrl(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(),
+                        capacity * 4 - rows, rows, control.ptr()).unwrap();
+                    let got = read::<i32>(&stream, &ids);
+                    let all = read::<f32>(&stream, &scores);
+                    for r in 0..rows {
+                        let seen = (live as usize + r + 1) / 4;
+                        let bits: Vec<u32> = all[r * capacity..][..seen].iter().map(|s| s.to_bits()).collect();
+                        let mut ranked: Vec<usize> = (0..seen).collect();
+                        ranked.sort_by_key(|&i| (std::cmp::Reverse(bits[i]), i));
+                        ranked.truncate(512);
+                        ranked.sort_unstable();
+                        let mut expected: Vec<i32> = ranked.into_iter().map(|i| i as i32).collect();
+                        expected.resize(512, -1);
+                        assert_eq!(got[r * 512..][..512], expected[..],
+                                   "capacity {capacity}, rows {rows}, row {r}, visible {seen}, kind {}", (k + r) % 3);
+                    }
+                }
             }
         }
     }
 }
 
-/// Launch timing for the one-row select at 6K context (run under nsys).
+/// Launch timing for the index select (run under nsys).
 #[test]
 #[ignore]
-fn one_row_select_bench() {
+fn index_select_bench() {
+    // SELECT_BENCH_ROWS, _CAPACITY and _LIVE pick the shape (default: one row, capacity 2048, live 6143).
+    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (rows, capacity, live) =
+        (env("SELECT_BENCH_ROWS", 1), env("SELECT_BENCH_CAPACITY", 2048), env("SELECT_BENCH_LIVE", 6143) as i32);
     let Ok(ctx) = CudaContext::new(0) else { return };
     let stream = ctx.stream().unwrap();
     let ops = Qwen4ExpOps::load(&ctx).unwrap();
-    let queries: Vec<u16> = (0..512).map(|d| half_data(d + 5)).collect();
+    let queries: Vec<u16> = (0..rows * 512).map(|d| half_data(d + 5)).collect();
     let queries = upload(&ctx, &stream, &queries);
-    let keys: Vec<u16> = (0..2048 * 128).map(|i| half_data(i * 3 + 1)).collect();
+    let keys: Vec<u16> = (0..capacity * 128).map(|i| half_data(i * 3 + 1)).collect();
     let keys = upload(&ctx, &stream, &keys);
-    let scores = ctx.alloc_device(2048 * 4).unwrap();
-    let ids = ctx.alloc_device(512 * 4).unwrap();
+    let scores = ctx.alloc_device(rows * capacity * 4).unwrap();
+    let ids = ctx.alloc_device(rows * 512 * 4).unwrap();
     let control = ctx.alloc_device(4).unwrap();
-    let live = 6143i32;
     unsafe { stream.htod_async(control.ptr(), (&raw const live).cast(), 4).unwrap() };
     for _ in 0..500 {
-        ops.index_select_ctrl(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(), 8191, 1, control.ptr())
+        ops.index_select_ctrl(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(), capacity * 4 - rows, rows,
+                              control.ptr())
             .unwrap();
     }
     stream.synchronize().unwrap();
