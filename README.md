@@ -160,7 +160,7 @@ List built-in catalog models (`glm-5.3-flash`, `ornith-1.5-35b`, `ornith-1.5-122
 ./target/release/m3tis pull glm-5.3-flash
 ```
 
-2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically for `qwen3.8-flash-next` (39 GB, about a minute, after a free-disk check):
+2. If you pulled an upstream EXL3 MoE safetensors checkpoint without a pre-packed `experts.m3tis`, pack its routed experts once (`qwen3.8-27b` and `inkling-2-mini` load safetensors directly without a `.m3tis` pack). `m3tis pull` and the first `serve` or `run` do this automatically, after a free-disk check, for checkpoints that ship without one: `qwen3.8-flash-next` (39 GB, about a minute) and `ornith-1.5-397b` (168 GB, on top of its 179 GB download):
 
 ```bash
 ./target/release/m3tis pack /path/to/model-dir   # writes /path/to/model-dir/experts.m3tis

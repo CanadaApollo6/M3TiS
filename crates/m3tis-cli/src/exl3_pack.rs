@@ -1,5 +1,6 @@
 //! Builds an EXL3 checkpoint's routed-expert pack (`experts.m3tis`) from its safetensors shards
-//! (`m3tis pack`, and automatically for Flash-Next checkpoints that ship without one).
+//! (`m3tis pack`, and automatically for EXL3 MoE checkpoints that ship without one, such as
+//! Flash-Next and the Ornith-1.5-397B mirror).
 //!
 //! The output matches `tools/m3tis_pack.py` byte for byte: `M3TISPK1` for uniform 3-bit experts,
 //! `M3TISPK2` for mixed whole-bit widths and `M3TISPK3` for half-bit widths. The pack is written
@@ -330,10 +331,28 @@ fn has_pack(dir: &Path) -> Result<bool> {
         .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("m3tis")))
 }
 
-/// Flash-Next (qwen4_exp) checkpoints ship without a pack: build `experts.m3tis` next to the
-/// shards when the directory has no `*.m3tis` file. Returns the new pack's path.
+/// True when `dir` is an EXL3 MoE checkpoint whose loader reads routed experts from a `.m3tis`
+/// pack: Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) or GLM-5.3, with expert trellises in
+/// its shards. Other checkpoints keep the loader's missing-pack error.
+fn builds_pack(dir: &Path) -> bool {
+    dir.join("config.json").is_file()
+        && matches!(
+            detect_model_arch(dir),
+            Ok(ModelArch::Qwen4Exp | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
+        )
+        && SafetensorsIndex::open_dir(dir).is_ok_and(|index| {
+            index
+                .tensors
+                .keys()
+                .any(|n| n.ends_with(".mlp.experts.0.gate_proj.trellis"))
+        })
+}
+
+/// Some checkpoints ship without a pack (Flash-Next, the Ornith-1.5-397B mirror): build
+/// `experts.m3tis` next to the shards when the directory has no `*.m3tis` file. Returns the new
+/// pack's path.
 pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
-    if !matches!(detect_model_arch(dir), Ok(ModelArch::Qwen4Exp)) || has_pack(dir)? {
+    if has_pack(dir)? || !builds_pack(dir) {
         return Ok(None);
     }
     println!(
@@ -363,6 +382,30 @@ mod tests {
         out.extend(header);
         out.extend(data);
         fs::write(path, out).unwrap();
+    }
+
+    /// Only pack-loading MoE architectures with expert trellises get a pack built, and only once.
+    #[test]
+    fn auto_build_needs_a_pack_loader_and_trellises() {
+        for (model_type, suffix, builds) in [
+            ("qwen3_5_moe", "trellis", true),
+            ("qwen4_exp", "trellis", true),
+            ("qwen3_5", "trellis", false),
+            ("qwen3_5_moe", "weight", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join("config.json"),
+                format!(r#"{{"text_config": {{"model_type": "{model_type}", "num_hidden_layers": 2, "num_experts": 1}}}}"#),
+            )
+            .unwrap();
+            let names = PROJS.map(|p| format!("model.layers.1.mlp.experts.0.{p}.{suffix}"));
+            let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [2, 4, 48], 7)).collect();
+            shard(&dir.path().join("model.safetensors"), &tensors);
+            let built = ensure_pack(dir.path()).unwrap();
+            assert_eq!(built.is_some(), builds, "{model_type} {suffix}");
+            assert!(ensure_pack(dir.path()).unwrap().is_none());
+        }
     }
 
     /// Two MoE layers (1 and 2) of two experts, 3- and 4-bit widths: an `M3TISPK2` pack with
