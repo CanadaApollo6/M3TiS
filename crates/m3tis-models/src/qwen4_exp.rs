@@ -83,6 +83,14 @@ fn dense_tc() -> bool {
     *ON.get_or_init(|| attn_tc() && std::env::var("M3TIS_QWEN4_DENSE_TC").as_deref() != Ok("0"))
 }
 
+/// Router logits for prefill tiles of 128+ rows run `Qwen4ExpOps::router_tc` (rounding-level
+/// change, about 2e-6 against a double reference vs 8e-7 for `q4_project_rows8`), on with the
+/// INT8 sites (`hc_int8`); `M3TIS_QWEN4_ROUTER_TC=0` keeps `q4_project_rows8`.
+fn router_tc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hc_int8() && std::env::var("M3TIS_QWEN4_ROUTER_TC").as_deref() != Ok("0"))
+}
+
 /// Multi-row GDN runs `Qwen4ExpOps::gdn_prefill`, which matches `gdn_step` bit for bit;
 /// `M3TIS_QWEN4_GDN_PREFILL=0` keeps `gdn_step`. Single rows (decode) always use `gdn_step`.
 fn gdn_prefill() -> bool {
@@ -1097,7 +1105,13 @@ impl Device {
     }
 
     fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize) -> Result<()> {
-        let logits = self.project(x, &m.router, D, 512, r, Projection::Plain)?;
+        let logits = if r >= 128 && router_tc() {
+            let out = self.temp(r * 512 * 4)?;
+            self.op.router_tc(&self.s, x.ptr(), m.router.ptr(), out.ptr(), r)?;
+            out
+        } else {
+            self.project(x, &m.router, D, 512, r, Projection::Plain)?
+        };
         self.q.softmax_topk(
             &self.s,
             logits.ptr(),

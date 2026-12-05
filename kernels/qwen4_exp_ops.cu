@@ -1738,3 +1738,103 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject(
     sum = warp_sum(sum);
     if (!lane) post[4 * row + warp] = linear_output(sum, 2);
 }
+
+// Tensor-core router logits for prefill tiles: y [rows][512] = x [rows][2560] (FP32) times the
+// row-major FP16 router [512][2560]^T. Like q4_hc_down_tc, x enters the MMA as an FP16 pair
+// x = hi + lo (about 22 significant bits). Each 16-input step starts its MMA from zero and is added
+// to the running sum with an ordinary FP32 add: chaining MMAs instead truncates the accumulator
+// once per step, which biased the logits by up to 4e-5 against a double reference (the exact
+// kernel: 8e-7; this one: 2e-6). The logits match q4_project_rows8 to rounding, not bit for
+// bit. A block owns 32 rows x 64 logits; warp w owns
+// rows 16 (w & 1) .. +16 and logits 32 (w >> 1) .. +32. The next 64-input chunk loads (weights by
+// cp.async, x through registers) while the current one feeds the MMAs.
+// Grid (512 / 64, ceil(rows / 32)), block 128.
+namespace q4router {
+constexpr int K = 2560, N = 512, BM = 32, BN = 64, KC = 64, LD = KC + 8;
+struct Smem {
+    half hi[2][BM][LD], lo[2][BM][LD], w[2][BN][LD];
+};
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const half* p) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+}  // namespace q4router
+
+extern "C" __global__ void __launch_bounds__(128) q4_router_tc(
+    const float* __restrict__ x, const half* __restrict__ w, float* __restrict__ y, int rows) {
+    using namespace q4router;
+    __shared__ __align__(16) Smem sm;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
+    const int n0 = blockIdx.x * BN, r0 = blockIdx.y * BM;
+    const int wm = (warp & 1) * 16, wn = (warp >> 1) * 32;
+    float4 xr[4];
+    auto load_x = [&](int chunk) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = tid + j * 128, r = i / 16, c = (i % 16) * 4;
+            xr[j] = r0 + r < rows ? *reinterpret_cast<const float4*>(x + size_t(r0 + r) * K + chunk * KC + c)
+                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store_x = [&](int buf) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = tid + j * 128, r = i / 16, c = (i % 16) * 4;
+            const float v[4] = {xr[j].x, xr[j].y, xr[j].z, xr[j].w};
+            half h[4], l[4];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                h[e] = __float2half_rn(v[e]);
+                l[e] = __float2half_rn(v[e] - __half2float(h[e]));
+            }
+            *reinterpret_cast<uint2*>(&sm.hi[buf][r][c]) = *reinterpret_cast<const uint2*>(h);
+            *reinterpret_cast<uint2*>(&sm.lo[buf][r][c]) = *reinterpret_cast<const uint2*>(l);
+        }
+    };
+    auto load_w = [&](int chunk, int buf) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = tid + j * 128, n = i / 8, c = (i % 8) * 8;
+            q4attn::cp16(&sm.w[buf][n][c], w + size_t(n0 + n) * K + chunk * KC + c);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float acc[4][4] = {};
+    load_w(0, 0);
+    load_x(0);
+    store_x(0);
+    constexpr int CHUNKS = K / KC;
+    for (int chunk = 0; chunk < CHUNKS; ++chunk) {
+        const int cur = chunk & 1;
+        asm volatile("cp.async.wait_all;\n" ::);
+        __syncthreads();
+        if (chunk + 1 < CHUNKS) {
+            load_w(chunk + 1, cur ^ 1);
+            load_x(chunk + 1);
+        }
+        #pragma unroll
+        for (int ks = 0; ks < KC / 16; ++ks) {
+            uint32_t ah[4], al[4];
+            ldsm_x4(ah, &sm.hi[cur][wm + lane % 16][ks * 16 + (lane / 16) * 8]);
+            ldsm_x4(al, &sm.lo[cur][wm + lane % 16][ks * 16 + (lane / 16) * 8]);
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const half* b = &sm.w[cur][wn + nt * 8 + g][ks * 16 + 2 * t];
+                const uint32_t b0 = q4attn::u32(b), b1 = q4attn::u32(b + 8);
+                float part[4] = {};
+                q4attn::mma(part, al, b0, b1);
+                q4attn::mma(part, ah, b0, b1);
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) acc[nt][e] += part[e];
+            }
+        }
+        if (chunk + 1 < CHUNKS) store_x(cur ^ 1);
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int col = n0 + wn + nt * 8 + 2 * t, row = r0 + wm + g;
+        if (row < rows) *reinterpret_cast<float2*>(y + size_t(row) * N + col) = make_float2(acc[nt][0], acc[nt][1]);
+        if (row + 8 < rows) *reinterpret_cast<float2*>(y + size_t(row + 8) * N + col) = make_float2(acc[nt][2], acc[nt][3]);
+    }
+}

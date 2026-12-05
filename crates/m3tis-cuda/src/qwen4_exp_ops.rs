@@ -58,6 +58,7 @@ pub struct Qwen4ExpOps {
     project_exact_f16: CudaFunction,
     project_exact_packed: CudaFunction,
     hc_norm_inject: CudaFunction,
+    router_tc: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -112,6 +113,7 @@ impl Qwen4ExpOps {
             project_exact_f16: m.function("q4_project_exact_f16")?,
             project_exact_packed: m.function("q4_project_exact_packed")?,
             hc_norm_inject: m.function("q4_hc_norm_inject")?,
+            router_tc: m.function("q4_router_tc")?,
             _module: m,
         })
     }
@@ -406,6 +408,18 @@ impl Qwen4ExpOps {
             (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut channels).cast()];
         unsafe { self.small_projection.launch((columns.div_ceil(4) as u32, rows as u32, 1),
                                               (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Router logits `y [rows][512]` for prefill rows from FP32 `x [rows][2560]` and the row-major
+    /// FP16 router, on tensor cores (rounding-level change against `linear`).
+    pub fn router_tc(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr, mut y: CuDevicePtr,
+                     rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut count = rows as i32;
+        let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut count).cast()];
+        unsafe { self.router_tc.launch((512 / 64, rows.div_ceil(32) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// One HC site's `apply` (when `pending` = (post, sub)), `norm` (streams `x` -> `y`, D = 2560)
