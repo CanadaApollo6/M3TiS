@@ -33,6 +33,9 @@ pub struct Qwen4ExpOps {
     publish_routes: CudaFunction,
     wait_routes: CudaFunction,
     wait_flag: CudaFunction,
+    /// Verify graph route rows (q4_publish_rows, q4_wait_rows).
+    publish_rows: CudaFunction,
+    wait_rows: CudaFunction,
     compact_counts: CudaFunction,
     compact_members: CudaFunction,
     norm: CudaFunction,
@@ -67,6 +70,7 @@ pub struct Qwen4ExpOps {
     mtp_combine: CudaFunction,
     index_stage_tab: CudaFunction,
     index_pool_tab: CudaFunction,
+    index_pool_rows_tab: CudaFunction,
     index_scores: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
@@ -101,6 +105,8 @@ impl Qwen4ExpOps {
             publish_routes: m.function("q4_publish_routes")?,
             wait_routes: m.function("q4_wait_routes")?,
             wait_flag: m.function("q4_wait_flag")?,
+            publish_rows: m.function("q4_publish_rows")?,
+            wait_rows: m.function("q4_wait_rows")?,
             compact_counts: m.function("q4_compact_counts")?,
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
@@ -134,6 +140,7 @@ impl Qwen4ExpOps {
             mtp_combine: m.function("q4_mtp_combine")?,
             index_stage_tab: m.function("q4_index_stage_tab")?,
             index_pool_tab: m.function("q4_index_pool_tab")?,
+            index_pool_rows_tab: m.function("q4_index_pool_rows_tab")?,
             index_scores: m.function("q4_index_scores")?,
             index_select: m.function("q4_index_select")?,
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
@@ -212,6 +219,27 @@ impl Qwen4ExpOps {
         unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 
+    /// Verify graph: copy `count` routed expert IDs (10 per row, at most 96) to the layer's
+    /// mapped `row` and release its status word (1, or 2 when `map` has no slot for one);
+    /// `missing` keeps whether any expert was missing for `wait_rows`.
+    pub fn publish_rows(&self, stream: &Stream, mut picks: CuDevicePtr, mut map: CuDevicePtr,
+                        mut row: CuDevicePtr, mut missing: CuDevicePtr, count: usize) -> Result<()> {
+        assert!(count <= 96);
+        let mut count = count as i32;
+        let mut args = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut row).cast(),
+            (&raw mut missing).cast(), (&raw mut count).cast()];
+        unsafe { self.publish_rows.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Verify graph: when `publish_rows` found a missing expert, spin until the mapped `grant`
+    /// word is nonzero, bounded by `timeout_ns` like `wait_routes`.
+    pub fn wait_rows(&self, stream: &Stream, mut grant: CuDevicePtr, mut missing: CuDevicePtr,
+                     mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
+        let mut args = [(&raw mut grant).cast(), (&raw mut missing).cast(), (&raw mut fault).cast(),
+            (&raw mut timeout_ns).cast()];
+        unsafe { self.wait_rows.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut args) }
+    }
+
     /// Spin until the mapped `flag` word is nonzero, bounded by `timeout_ns` like `wait_routes`.
     pub fn wait_flag(&self, stream: &Stream, mut flag: CuDevicePtr, mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
         let mut args = [(&raw mut flag).cast(), (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
@@ -266,6 +294,15 @@ impl Qwen4ExpOps {
         let (stage, n) = if freqs != 0 { (&self.index_stage_tab, 7) } else { (&self.index_stage, 6) };
         unsafe {
             stage.launch((rows as u32, 5, 1), (32, 1, 1), 0, stream, &mut args[..n])?;
+        }
+        if control != 0 && rows > 1 {
+            // Verify graph rows: the kernel finds the blocks they complete from the device position.
+            assert!(freqs != 0, "multi-row device-position index pooling needs the frequency table");
+            let mut rows = rows as i32;
+            let mut args = [(&raw mut raw).cast(), (&raw mut kw).cast(), (&raw mut pooled).cast(),
+                (&raw mut rows).cast(), (&raw mut control).cast(), (&raw mut freqs).cast()];
+            let grid = (rows as u32 + 3) / 4;
+            return unsafe { self.index_pool_rows_tab.launch((grid, 1, 1), (32, 1, 1), 0, stream, &mut args) };
         }
         let mut first = (position / 4) as i32;
         let count = (position + rows) / 4 - position / 4;

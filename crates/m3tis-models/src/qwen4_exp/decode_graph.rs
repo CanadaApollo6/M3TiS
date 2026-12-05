@@ -1,6 +1,9 @@
 mod cache_graph;
+mod verify_graph;
 use cache_graph::CacheGraph;
 pub(super) use cache_graph::SplitUse;
+use verify_graph::VerifyGraph;
+pub(super) use verify_graph::MAX_ROWS as MAX_VERIFY_GRAPH_ROWS;
 use super::*;
 use m3tis_cuda::{CudaGraphExec, Event, PinnedHostBuf};
 
@@ -65,6 +68,10 @@ pub(super) struct DecodeGraphs {
     position: DeviceBuf,
     buffers: Buffers,
     _scratch: Scratch,
+    /// Verify graphs by width (index `rows - 2`), captured on first use.
+    verify: Vec<Option<VerifyGraph>>,
+    /// Width of the last `rows` call, so `check` reads that graph's fault word.
+    last: usize,
 }
 
 enum Schedule {
@@ -125,10 +132,57 @@ impl DecodeGraphs {
         };
         d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
-        Ok(Self { schedule: result?, position, buffers, host_embedding, host_packed, input_done, _scratch: scratch })
+        Ok(Self { schedule: result?, position, buffers, host_embedding, host_packed, input_done, _scratch: scratch,
+                  verify: Vec::new(), last: 1 })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
+        self.advance(model, state, token)?;
+        model.last_device_logits(&self.buffers.x, 1)
+    }
+
+    /// Capture the verify graphs of `widths` now rather than on first use.
+    pub fn prepare_verify(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState,
+                          widths: impl IntoIterator<Item = usize>) -> Result<()> {
+        for rows in widths {
+            self.verify_graph(model, state, rows)?;
+        }
+        Ok(())
+    }
+
+    fn verify_graph(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, rows: usize)
+        -> Result<&mut VerifyGraph> {
+        if !(2..=verify_graph::MAX_ROWS).contains(&rows) {
+            return Err(format!("no Flash-Next verify graph for {rows} rows").into());
+        }
+        if self.verify.len() < rows - 1 {
+            self.verify.resize_with(rows - 1, || None);
+        }
+        let slot = &mut self.verify[rows - 2];
+        if slot.is_none() {
+            *slot = Some(VerifyGraph::capture(model, state, rows)?);
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+
+    /// Advance `state` by `tokens`: one row through the decode graph, or 2 to 8 verify rows
+    /// through that width's verify graph. Returns the rows' residual stacks, valid until the
+    /// next call; call `check` after reading anything computed from them.
+    pub fn rows(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, tokens: &[i32])
+        -> Result<CuDevicePtr> {
+        if let [token] = tokens {
+            self.last = 1;
+            self.advance(model, state, *token)?;
+            return Ok(self.buffers.x.ptr());
+        }
+        self.last = tokens.len();
+        let graph = self.verify_graph(model, state, tokens.len())?;
+        graph.run(model, state, tokens)?;
+        Ok(graph.stacks())
+    }
+
+    /// One decode step without the final mix and logits.
+    fn advance(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<()> {
         if state.position >= state.max_ctx {
             return Err("Flash-Next decode exceeds allocated context".into());
         }
@@ -152,7 +206,7 @@ impl DecodeGraphs {
             }
             graph.run(model, state.position)?;
             state.position += 1;
-            return model.last_device_logits(&b.x, 1);
+            return Ok(());
         }
         let Schedule::Layers(layers) = &mut self.schedule else { unreachable!() };
         for i in 0..model.layers.len() {
@@ -206,12 +260,15 @@ impl DecodeGraphs {
             model.moe.pool.mark_compute_done(&d.s)?;
         }
         state.position += 1;
-        model.last_device_logits(&b.x, 1)
+        Ok(())
     }
 
     /// Call after the step's logits have been read. Fails a step whose graph stopped
     /// waiting for the host to load its experts.
     pub fn check(&self) -> Result<()> {
+        if self.last > 1 {
+            return self.verify[self.last - 2].as_ref().map_or(Ok(()), |graph| graph.check());
+        }
         match &self.schedule {
             Schedule::Whole(graph) => graph.check_fault(),
             Schedule::Layers(_) => Ok(()),

@@ -523,6 +523,22 @@ extern "C" __global__ void q4_index_pool_tab(const half* raw, const float* weigh
     index_norm_rope_tab(x, weight, pooled + block * 128, block * 4, freq);
 }
 
+// Verify-graph variant of q4_index_pool_tab for `rows` rows from the device position: pools
+// every block one of the rows completes (block b at row position 4b + 3). The grid covers
+// the most blocks `rows` rows can complete; the rest return. The decode kernels take one row.
+extern "C" __global__ void q4_index_pool_rows_tab(const half* raw, const float* weight, half* pooled,
+                                                    int rows, const int* position, const float* freq) {
+    const int pos = *position, first = pos / 4;
+    if (int(blockIdx.x) >= (pos + rows) / 4 - first) return;
+    const int block = first + blockIdx.x;
+    float x[4] = {};
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            x[i] += float(raw[(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
+    for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
+    index_norm_rope_tab(x, weight, pooled + block * 128, block * 4, freq);
+}
+
 extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
                                             int pos, int stride, const int* position) {
     if (position) pos = *position;
@@ -896,6 +912,49 @@ extern "C" __global__ void q4_wait_flag(const unsigned* flag, unsigned* fault,
     asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
     while (!value) {
         asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(flag) : "memory");
+        if (value) break;
+        asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
+        if (now - start > timeout_ns) {
+            asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+            break;
+        }
+        __nanosleep(128);
+    }
+}
+
+// Verify graph route rows: a layer's mapped row holds `count` (10 per verify row, at most
+// 96) expert IDs, then the status word at Q4_VERIFY_STATUS (1, or 2 when an expert has no
+// VRAM slot) and the host's grant at Q4_VERIFY_GRANT. One block of 128 threads.
+#define Q4_VERIFY_STATUS 96
+extern "C" __global__ void q4_publish_rows(const int* picks, const int* map, unsigned* row,
+                                           unsigned* missing, int count) {
+    const int i = threadIdx.x;
+    bool miss = false;
+    if (i < count) {
+        const unsigned expert = unsigned(picks[i]);
+        miss = expert >= 512 || map[expert] < 0;
+        row[i] = expert;
+        __threadfence_system();
+    }
+    miss = __syncthreads_or(miss);
+    if (!i) {
+        *missing = miss;
+        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + Q4_VERIFY_STATUS), "r"(miss ? 2u : 1u) : "memory");
+    }
+}
+#undef Q4_VERIFY_STATUS
+
+// Verify graph: when q4_publish_rows found a missing expert, wait for the host's grant.
+// Bounded and fault-reporting like q4_wait_routes.
+extern "C" __global__ void q4_wait_rows(const unsigned* grant, const unsigned* missing, unsigned* fault,
+                                        unsigned long long timeout_ns) {
+    if (!*missing) return;
+    unsigned value;
+    asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(fault) : "memory");
+    unsigned long long start, now;
+    asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
+    while (!value) {
+        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(grant) : "memory");
         if (value) break;
         asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
         if (now - start > timeout_ns) {

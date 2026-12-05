@@ -38,6 +38,7 @@ pub type CuDevicePtr = u64;
 const CUDA_SUCCESS: CuResult = 0;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
 const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
+const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 2;
 const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 2;
@@ -488,6 +489,17 @@ impl Stream {
         unsafe {
             self.ctx.api.check(
                 (self.ctx.api.cuStreamBeginCapture_v2)(self.raw, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+                "cuStreamBeginCapture_v2",
+            )
+        }
+    }
+
+    /// Begin relaxed CUDA stream capture: the capturing thread may still allocate device
+    /// memory, for instance scratch sized by the captured work itself.
+    pub fn begin_capture_relaxed(&self) -> Result<()> {
+        unsafe {
+            self.ctx.api.check(
+                (self.ctx.api.cuStreamBeginCapture_v2)(self.raw, CU_STREAM_CAPTURE_MODE_RELAXED),
                 "cuStreamBeginCapture_v2",
             )
         }

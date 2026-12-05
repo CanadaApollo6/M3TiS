@@ -87,6 +87,29 @@ fn exact_verify() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_EXACT").map_or(true, |v| v != "0"))
 }
 
+/// `M3TIS_QWEN4_VERIFY_GRAPH=0` runs verify rows as eager forwards even when decode graphs
+/// are on. Otherwise verify rows replay the decode graph (one row) or a verify graph.
+fn verify_graph() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_VERIFY_GRAPH").map_or(true, |v| v != "0"))
+}
+
+/// The residual stacks of verify rows: a graph's fixed output buffer (valid until that graph
+/// runs again) or an eager forward's own buffer.
+pub(super) enum Stacks {
+    Graph(CuDevicePtr),
+    Eager(DeviceBuf),
+}
+
+impl Stacks {
+    pub(super) fn ptr(&self) -> CuDevicePtr {
+        match self {
+            Stacks::Graph(ptr) => *ptr,
+            Stacks::Eager(x) => x.ptr(),
+        }
+    }
+}
+
 impl Qwen4ExpModel {
     /// `forward` for verify rows: INT8 hyper-connection sites run the one-row kernels per row
     /// (see `Device::exact_rows`), so every row matches a one-row decode forward bit for bit.
@@ -99,10 +122,10 @@ impl Qwen4ExpModel {
 
     /// Logits of one row of a verify forward. The final site mixes it alone, through the same
     /// one-row kernels as decode, so this step matches decode bit for bit.
-    pub(super) fn row_scores(&self, x: &DeviceBuf, row: usize) -> Result<Temporary> {
+    pub(super) fn row_scores(&self, x: CuDevicePtr, row: usize) -> Result<Temporary> {
         let d = &self.dev;
         let one = d.temp(HD * 4)?;
-        d.s.dtod_async(one.ptr(), x.at(row * HD * 4), HD * 4)?;
+        d.s.dtod_async(one.ptr(), x + (row * HD * 4) as CuDevicePtr, HD * 4)?;
         let (mixed, _) = d.mix(&one, &self.final_site, 1)?;
         self.device_logits_row(&mixed, 0)
     }
@@ -142,6 +165,24 @@ impl Qwen4ExpModel {
 }
 
 impl Qwen4ExpEngine {
+    /// Advance the state by verify rows (see `verify_graph`). Call `check_decode` after
+    /// reading anything computed from the stacks.
+    pub(super) fn verify_rows(&mut self, tokens: &[i32]) -> Result<Stacks> {
+        match &mut self.graphs {
+            Some(graphs) if verify_graph() && tokens.len() <= MAX_VERIFY_GRAPH_ROWS =>
+                Ok(Stacks::Graph(graphs.rows(&mut self.model, &mut self.state, tokens)?)),
+            _ => Ok(Stacks::Eager(self.model.verify(&mut self.state, tokens)?)),
+        }
+    }
+
+    /// Capture the verify graphs up to `widest` rows before a timed section.
+    fn prepare_verify(&mut self, widest: usize) -> Result<()> {
+        if let (Some(graphs), true) = (&mut self.graphs, verify_graph()) {
+            graphs.prepare_verify(&mut self.model, &mut self.state, 2..=widest.min(MAX_VERIFY_GRAPH_ROWS))?;
+        }
+        Ok(())
+    }
+
     /// Greedy decode with MTP drafts (`M3TIS_QWEN4_MTP=1`, k from `M3TIS_QWEN4_MTP_K`).
     /// Emits the same stream of tokens as greedy decode, up to the verify rows' numerics.
     pub(super) fn generate_mtp(&mut self, prompt: &[i32], limit: usize, on_token: &mut dyn FnMut(i32) -> bool,
@@ -149,6 +190,7 @@ impl Qwen4ExpEngine {
         let k = drafts_per_round();
         let start = Instant::now();
         self.reset()?;
+        self.prepare_verify(k + 1)?;
         let n = prompt.len();
         // Prefill the way generate_stream does, keeping every row's stack for the MTP block.
         let last_stack = self.model.dev.ctx.alloc_device(HD * 4)?;
@@ -223,16 +265,17 @@ impl Qwen4ExpEngine {
             if drafted > 0 {
                 snapshot.save(&self.model.dev, &self.state)?;
             }
-            let x = self.model.verify(&mut self.state, &rows)?;
+            let x = self.verify_rows(&rows)?;
             let mut accepted = 0;
             let bonus = loop {
-                let pick = self.model.greedy(&*self.model.row_scores(&x, accepted)?)?;
+                let pick = self.model.greedy(&*self.model.row_scores(x.ptr(), accepted)?)?;
                 if accepted < drafted && pick == drafts[accepted] {
                     accepted += 1;
                 } else {
                     break pick;
                 }
             };
+            self.check_decode()?;
             stats.verify_secs += t.elapsed().as_secs_f64();
             stats.rounds += 1;
             stats.total_drafted += drafted;
@@ -241,7 +284,8 @@ impl Qwen4ExpEngine {
             if accepted < drafted {
                 let t = Instant::now();
                 snapshot.restore(&self.model.dev, &mut self.state)?;
-                self.model.verify(&mut self.state, &rows[..accepted + 1])?;
+                // A narrower width than the verify, so its graph leaves the verify stacks intact.
+                self.verify_rows(&rows[..accepted + 1])?;
                 stats.commit_secs += t.elapsed().as_secs_f64();
             }
             // Emit the accepted drafts; the bonus becomes the next pending token.
@@ -271,6 +315,8 @@ impl Qwen4ExpEngine {
             let mut next = rows[1..accepted + 1].to_vec();
             next.push(bonus);
             drafts = self.model.mtp_drafts(x.ptr(), &next, position, k)?;
+            // The drafts were read back after any commit replay finished.
+            self.check_decode()?;
             stats.draft_secs += t.elapsed().as_secs_f64();
         }
         result.decode_secs = start.elapsed().as_secs_f64();
@@ -367,11 +413,12 @@ impl Qwen4ExpEngine {
             if let Some(s) = snapshot.as_mut() {
                 s.save(&self.model.dev, &self.state)?;
             }
-            let x = self.model.verify(&mut self.state, chunk)?;
+            let x = self.verify_rows(chunk)?;
             for row in 0..chunk.len() {
-                let scores = self.model.row_scores(&x, row)?;
+                let scores = self.model.row_scores(x.ptr(), row)?;
                 on_logits(split + c * rows + row, &self.model.dev.read::<f32>(&scores)?, true)?;
             }
+            self.check_decode()?;
             if let Some(s) = snapshot.as_ref() {
                 s.restore(&self.model.dev, &mut self.state)?;
                 for &token in chunk {
@@ -384,7 +431,8 @@ impl Qwen4ExpEngine {
 
     /// Prefill `tokens[..at]`, then time `n` verify forwards of each width in `widths` from that
     /// same state: the trunk forward, every row's final mix and logits, and a device argmax.
-    /// Each width runs after a 200 ms idle gap so a trace can split the phases.
+    /// One untimed forward per width first loads its experts. Each width runs after a 200 ms idle
+    /// gap so a trace can split the phases.
     /// Returns the mean wall milliseconds per forward for each width.
     pub fn verify_timing(&mut self, tokens: &[i32], at: usize, n: usize, widths: &[usize]) -> Result<Vec<f64>> {
         let widest = widths.iter().copied().max().unwrap_or(1);
@@ -392,6 +440,7 @@ impl Qwen4ExpEngine {
             return Err("invalid verify timing range".into());
         }
         self.prefill_only(&tokens[..at])?;
+        self.prepare_verify(widest)?;
         let mut snapshot = Snapshot::new(&self.model.dev, &self.state)?;
         snapshot.save(&self.model.dev, &self.state)?;
         let mut out = Vec::with_capacity(widths.len());
@@ -399,17 +448,20 @@ impl Qwen4ExpEngine {
             self.model.dev.s.synchronize()?;
             std::thread::sleep(std::time::Duration::from_millis(200));
             let mut total = 0.;
-            for _ in 0..n {
+            for i in 0..=n {
                 snapshot.restore(&self.model.dev, &mut self.state)?;
                 self.model.dev.s.synchronize()?;
                 let start = std::time::Instant::now();
-                let x = self.model.verify(&mut self.state, &tokens[at..at + rows])?;
+                let x = self.verify_rows(&tokens[at..at + rows])?;
                 for row in 0..rows {
-                    let scores = self.model.row_scores(&x, row)?;
+                    let scores = self.model.row_scores(x.ptr(), row)?;
                     self.model.greedy(&scores)?;
                 }
                 self.model.dev.s.synchronize()?;
-                total += start.elapsed().as_secs_f64() * 1e3;
+                self.check_decode()?;
+                if i > 0 {
+                    total += start.elapsed().as_secs_f64() * 1e3;
+                }
             }
             out.push(total / n as f64);
         }

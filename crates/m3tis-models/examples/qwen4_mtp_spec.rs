@@ -9,8 +9,10 @@
 //! one-row forwards from the same state after prefilling AT tokens of CASE (`short`, `p0`..),
 //! and prints every layer's trace points that differ, row by row. `forced` feeds each stage the
 //! one-row results of the previous one, so only stages that differ per row show up.
-//! `qwen4_mtp_spec time CASE AT N WIDTH...` times N eager verify forwards of each width.
-//! Environment: QWEN4_KL_VRAM_GIB / QWEN4_KL_RAM_GIB as for qwen4_kl.
+//! `qwen4_mtp_spec time CASE AT N WIDTH...` times N verify forwards of each width (graphs unless
+//! `M3TIS_QWEN4_VERIFY_GRAPH=0`; width 1 is a decode step). CASE `long` is the five agent
+//! transcripts back to back, then p0 again, for positions past 30K (set QWEN4_MTP_CTX=32768).
+//! Environment: QWEN4_KL_VRAM_GIB / QWEN4_KL_RAM_GIB as for qwen4_kl, QWEN4_MTP_CTX (default 8192).
 use m3tis_cuda::CudaContext;
 use m3tis_models::engine::{GenerateRequest, InferenceEngine, LoadOptions};
 use m3tis_models::glm53::{ForwardOpts, GenerateResult};
@@ -52,7 +54,7 @@ fn main() -> Result<()> {
     let opts = LoadOptions {
         vram_gib: Some(env("QWEN4_KL_VRAM_GIB", 11.)),
         ram_gib: env("QWEN4_KL_RAM_GIB", 22.),
-        max_ctx: 8192,
+        max_ctx: env("QWEN4_MTP_CTX", 8192.) as usize,
         max_chunk_rows: 256,
         prefill_batch: m3tis_models::qwen4_exp::PREFILL_BATCH,
         prewarm_vram: true,
@@ -63,13 +65,23 @@ fn main() -> Result<()> {
     let mut engine = Qwen4ExpEngine::load(&ctx, &weights, &weights.join("experts.m3tis"), &opts)?;
     let root = PathBuf::from(std::env::var("HOME")?).join(".cache/m3tis/reference/qwen4_exp");
     if cases[0] == "time" {
-        let fixture = if cases[1] == "short" { "smoke2/p0".to_string() } else { format!("agent/p{}", &cases[1][1..]) };
-        let tokens = npy_i32(&root.join(fixture).join("tokens.npy"))?;
+        let tokens = if cases[1] == "long" {
+            let mut tokens = Vec::new();
+            for p in [0, 1, 2, 3, 4, 0] {
+                tokens.extend(npy_i32(&root.join(format!("agent/p{p}")).join("tokens.npy"))?);
+            }
+            tokens
+        } else {
+            let fixture = if cases[1] == "short" { "smoke2/p0".to_string() } else { format!("agent/p{}", &cases[1][1..]) };
+            npy_i32(&root.join(fixture).join("tokens.npy"))?
+        };
         let (at, n): (usize, usize) = (cases[2].parse()?, cases[3].parse()?);
         let widths: Vec<usize> = cases[4..].iter().map(|w| w.parse()).collect::<std::result::Result<_, _>>()?;
         let ms = engine.verify_timing(&tokens, at, n, &widths)?;
+        let one = widths.iter().zip(&ms).find(|(w, _)| **w == 1).map(|(_, ms)| *ms);
         for (rows, ms) in widths.iter().zip(ms) {
-            println!("rows {rows}: {ms:.3} ms per eager verify forward");
+            let ratio = one.map_or(String::new(), |one| format!(" ({:.2}x one row)", ms / one));
+            println!("rows {rows} at {at}: {ms:.3} ms per verify forward{ratio}");
         }
         return Ok(());
     }

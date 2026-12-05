@@ -22,7 +22,7 @@ use std::{cell::RefCell, error::Error, path::Path, sync::Arc};
 mod compact_moe;
 use compact_moe::{CompactMoe, EXPERT_ROWS};
 mod decode_graph;
-use decode_graph::DecodeGraphs;
+use decode_graph::{DecodeGraphs, MAX_VERIFY_GRAPH_ROWS};
 mod ngram;
 mod pack_identity;
 mod scratch;

@@ -19,11 +19,19 @@ struct Idle {
     bytes: usize,
     fixed: bool,
     wide: bool,
+    /// Never free: every buffer handed out stays owned (see `Scratch::growing`).
+    keep: bool,
 }
 
 impl Idle {
     fn limits(&self) -> (usize, usize) {
-        if self.wide { (PREFILL_IDLE_BUFFERS, PREFILL_IDLE_BYTES) } else { (MAX_IDLE_BUFFERS, MAX_IDLE_BYTES) }
+        if self.keep {
+            (usize::MAX, usize::MAX)
+        } else if self.wide {
+            (PREFILL_IDLE_BUFFERS, PREFILL_IDLE_BYTES)
+        } else {
+            (MAX_IDLE_BUFFERS, MAX_IDLE_BYTES)
+        }
     }
     /// Free the oldest buffers until `incoming` more bytes fit.
     fn trim(&mut self, incoming: usize) {
@@ -67,6 +75,17 @@ impl Scratch {
         Ok(Self(Rc::new(RefCell::new(idle))))
     }
 
+    /// Scratch for a graph whose temporaries scale with its rows: a capture allocates each
+    /// size it lacks (the capture must allow allocation) and nothing is freed until the
+    /// scratch drops, so every captured pointer stays live. `seal` stops further growth.
+    pub fn growing() -> Self {
+        Self(Rc::new(RefCell::new(Idle { keep: true, ..Idle::default() })))
+    }
+
+    pub fn seal(&self) {
+        self.0.borrow_mut().fixed = true;
+    }
+
     /// Keep up to the prefill cap of idle buffers until the guard drops. The drop returns to
     /// the decode cap, and freeing the surplus waits for the device.
     pub fn widen(&self) -> Wide {
@@ -83,7 +102,7 @@ impl Scratch {
             return Err(format!("decode graph needs more scratch buffers of {bytes} bytes").into());
         } else {
             match ctx.alloc_device(bytes) {
-                Err(e) if e.code == 2 && !idle.buffers.is_empty() => {
+                Err(e) if e.code == 2 && !idle.buffers.is_empty() && !idle.keep => {
                     // Release differently sized scratch before retrying CUDA_ERROR_OUT_OF_MEMORY.
                     idle.buffers.clear();
                     idle.bytes = 0;
