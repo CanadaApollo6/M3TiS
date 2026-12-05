@@ -727,11 +727,14 @@ impl Qwen4ExpModel {
                     "{PREFIX}layers.{}.mlp.experts.{}.{projection}_proj",
                     e.layer, e.expert
                 );
-                let t = st.get(&format!("{key}.trellis"))?;
                 let (k, n) = if j == 2 { (640, D) } else { (D, 640) };
-                if t.shape != [k / 16, n / 16, c.k2 as usize * 8]
-                    || t.dtype != "I16"
-                    || t.nbytes != c.len
+                let shape = [k / 16, n / 16, c.k2 as usize * 8];
+                // Slim bundles drop the routed trellises that the pack holds; full checkpoints keep them.
+                let trellis_ok = st.tensors.get(&format!("{key}.trellis")).is_none_or(|t| {
+                    t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
+                });
+                if !trellis_ok
+                    || c.len != shape.iter().product::<usize>() * 2
                     || !st.tensors.contains_key(&format!("{key}.mul1"))
                 {
                     return Err(format!("expert pack geometry disagrees with {key}").into());
