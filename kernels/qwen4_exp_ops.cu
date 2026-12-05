@@ -1683,3 +1683,58 @@ extern "C" __global__ void __launch_bounds__(128) q4_project_exact_packed(
     const float* x, const half* w0, const half* w1, float* y0, float* y1, int rows, int n) {
     q4_project_exact<float, true>(x, w0, w1, y0, y1, rows, n, 0);
 }
+
+// One prefill row of an HC site in one pass: the pending q4_apply (x += post * sub), q4_norm of
+// the four streams, and the q4_hc_inject_rows dot products, bit-identical to running those three
+// kernels. Separately they read the 40 KB of streams three times and write them twice; here the
+// row stays in registers and shared memory. Thread t keeps q4_norm's elements d = t + 256 j, so
+// each stream's sum of squares runs the same chain into the same block_sum; the inject warps
+// read the normalized row back in hc_dot's order. Grid rows, block 256; dim is 2560.
+extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject(
+    float* __restrict__ x, const float* __restrict__ pending_post, const float* __restrict__ pending_sub,
+    const float* __restrict__ w, float* __restrict__ y, const half* __restrict__ inject, float* __restrict__ post) {
+    constexpr int dim = 2560, per = dim / 256;
+    __shared__ __align__(16) float row_nf[4 * dim];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    for (int h = 0; h < 4; ++h) {
+        float* xs = x + ((size_t)row * 4 + h) * dim;
+        float v[per];
+        #pragma unroll
+        for (int j = 0; j < per; ++j) v[j] = xs[tid + 256 * j];
+        if (pending_post) {
+            const float p = pending_post[row * 4 + h];
+            const float* sub = pending_sub + (size_t)row * dim;
+            #pragma unroll
+            for (int j = 0; j < per; ++j) {
+                v[j] += p * sub[tid + 256 * j];
+                xs[tid + 256 * j] = v[j];
+            }
+        }
+        float sq = 0;
+        #pragma unroll
+        for (int j = 0; j < per; ++j) sq += v[j] * v[j];
+        const float inv = rsqrtf(block_sum(sq) / dim + 1e-6f);
+        __syncthreads();   // every thread has read block_sum's result before the next stream reuses it
+        #pragma unroll
+        for (int j = 0; j < per; ++j) {
+            const int d = tid + 256 * j;
+            const float o = v[j] * inv * (1.f + w[h * dim + d]);
+            y[((size_t)row * 4 + h) * dim + d] = o;
+            row_nf[h * dim + d] = o;
+        }
+    }
+    if (inject == nullptr) return;
+    __syncthreads();
+    const int warp = tid / 32, lane = tid % 32;
+    if (warp >= 4) return;
+    const half* weights = inject + warp * 10240;
+    float sum = 0;
+    for (int start = 0; start < 10240; start += 256) {
+        uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            sum = fmaf(row_nf[start + i * 32 + lane], __half2float(reinterpret_cast<const half*>(&packed)[i]), sum);
+    }
+    sum = warp_sum(sum);
+    if (!lane) post[4 * row + warp] = linear_output(sum, 2);
+}

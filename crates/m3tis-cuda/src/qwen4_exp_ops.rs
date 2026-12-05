@@ -57,6 +57,7 @@ pub struct Qwen4ExpOps {
     gdn_prefill: CudaFunction,
     project_exact_f16: CudaFunction,
     project_exact_packed: CudaFunction,
+    hc_norm_inject: CudaFunction,
 }
 
 impl Qwen4ExpOps {
@@ -110,6 +111,7 @@ impl Qwen4ExpOps {
             gdn_prefill: m.function("q4_gdn_prefill")?,
             project_exact_f16: m.function("q4_project_exact_f16")?,
             project_exact_packed: m.function("q4_project_exact_packed")?,
+            hc_norm_inject: m.function("q4_hc_norm_inject")?,
             _module: m,
         })
     }
@@ -404,6 +406,21 @@ impl Qwen4ExpOps {
             (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut channels).cast()];
         unsafe { self.small_projection.launch((columns.div_ceil(4) as u32, rows as u32, 1),
                                               (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// One HC site's `apply` (when `pending` = (post, sub)), `norm` (streams `x` -> `y`, D = 2560)
+    /// and, with `inject`, the `hc_inject_rows` dots into `post`, bit-identical to those kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_norm_inject(&self, stream: &Stream, mut x: CuDevicePtr, pending: Option<(CuDevicePtr, CuDevicePtr)>,
+                          mut w: CuDevicePtr, mut y: CuDevicePtr, mut inject: CuDevicePtr, mut post: CuDevicePtr,
+                          rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pending_post, mut pending_sub) = pending.unwrap_or((0, 0));
+        let mut args = [(&raw mut x).cast(), (&raw mut pending_post).cast(), (&raw mut pending_sub).cast(),
+                        (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut inject).cast(), (&raw mut post).cast()];
+        unsafe { self.hc_norm_inject.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
 
     /// `linear` for the PLE key/value projections on prefill rows (`rows >= 16`, a multiple of 8),

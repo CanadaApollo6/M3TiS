@@ -98,6 +98,14 @@ fn proj_prefill() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_PROJ_PREFILL").as_deref() != Ok("0"))
 }
 
+/// Tensor-core HC sites fold the pending `apply`, the `norm` and the inject dots into
+/// `Qwen4ExpOps::hc_norm_inject`, bit-identical to the separate kernels;
+/// `M3TIS_QWEN4_HC_FUSE=0` keeps them separate.
+fn hc_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_HC_FUSE").as_deref() != Ok("0"))
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
@@ -789,11 +797,12 @@ impl Device {
                 inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending)?;
             return Ok((mixed, post));
         }
-        if let Some((post, sub)) = pending {
+        let tc = r > 16 && matches!(h.weights, HcWeights::Int8 { .. }) && hc_tc();
+        let fuse = tc && hc_fuse();
+        if let (false, Some((post, sub))) = (fuse, pending) {
             self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;
         }
-        let nf = self.norm(x, &h.norm, r)?;
-        let tc = r > 16 && matches!(h.weights, HcWeights::Int8 { .. }) && hc_tc();
+        let nf = if fuse { self.temp(r * HD * 4)? } else { self.norm(x, &h.norm, r)? };
         let (down, up) = match &h.weights {
             HcWeights::Half { down, up } => (down.ptr(), up.ptr()),
             HcWeights::Int8 { .. } => self.expand_hc(h, tc)?,
@@ -801,9 +810,13 @@ impl Device {
         let low = self.temp(r * 320 * 4)?;
         let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
         let post_ptr = post.as_ref().map_or(0, |out| out.ptr());
+        if fuse {
+            self.op.hc_norm_inject(&self.s, x.ptr(), pending, h.norm.ptr(), nf.ptr(), inject, post_ptr, r)?;
+        }
         if tc {
             let part = self.temp(Qwen4ExpOps::hc_down_tc_scratch(r))?;
-            self.op.hc_down_tc(&self.s, nf.ptr(), down, inject, part.ptr(), low.ptr(), post_ptr, r)?;
+            self.op.hc_down_tc(&self.s, nf.ptr(), down, if fuse { 0 } else { inject }, part.ptr(), low.ptr(),
+                post_ptr, r)?;
         } else {
             self.op.hc_down(&self.s, nf.ptr(), down, inject, low.ptr(), post_ptr, r)?;
         }
