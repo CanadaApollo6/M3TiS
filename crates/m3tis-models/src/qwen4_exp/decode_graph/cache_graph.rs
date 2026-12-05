@@ -149,6 +149,7 @@ impl CacheGraph {
                 if id >= 512 { return Err("invalid Flash-Next graph expert ID".into()); }
                 *key = layer * 512 + id;
             }
+            dump_routes(1, layer, &keys.map(|k| (k - layer * 512) as i32));
             if let Err(error) = runtime.pool.demand_with_scales(
                 &self.service, layer * 512, 512, &keys, &mut runtime.scales,
             ) {

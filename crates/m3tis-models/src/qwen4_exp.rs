@@ -144,6 +144,22 @@ fn defer_apply() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_DEFER_APPLY").as_deref() != Ok("0"))
 }
 
+/// `M3TIS_QWEN4_ROUTE_DUMP=<path>` appends each layer's routed expert IDs as little-endian
+/// i32 records `[phase (0 prefill, 1 decode), layer, count, ids...]`, for expert pool studies.
+fn dump_routes(phase: i32, layer: usize, ids: &[i32]) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| std::env::var_os("M3TIS_QWEN4_ROUTE_DUMP").map(|path| {
+        std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .expect("open M3TIS_QWEN4_ROUTE_DUMP"))
+    })) else { return };
+    let mut record = Vec::with_capacity(12 + ids.len() * 4);
+    for v in [phase, layer as i32, ids.len() as i32].iter().chain(ids) {
+        record.extend_from_slice(&v.to_le_bytes());
+    }
+    file.lock().unwrap().write_all(&record).expect("write M3TIS_QWEN4_ROUTE_DUMP");
+}
+
 /// A tile's MoE output, not yet applied to its streams with `PrefillTile::post`.
 struct Deferred {
     sub: CuDevicePtr,
@@ -1220,6 +1236,7 @@ impl Device {
         let weights = self.temp(r * 10 * 4)?;
         self.route(x, m, &picks, &weights, r)?;
         let ids = self.read::<i32>(&picks)?;
+        dump_routes(0, i, &ids);
         let unique = self.demand(runtime, i, &ids)?;
         let routed = self.routed(x, runtime, i, &picks, &weights, r, unique)?;
         runtime.pool.mark_compute_done(&self.s)?;
@@ -1369,6 +1386,7 @@ impl Qwen4ExpModel {
         } else {
             d.read::<i32>(all_picks)?
         };
+        dump_routes(0, layer, &ids);
         let lease_layer = self.moe.pool.can_lease_layer(layer);
         let next = all_picks.len() >= 2048 * 10 * 4 && layer + 1 < self.layers.len();
         let defer = defer_apply() && layer >= 1 && layer + 1 < self.layers.len();
