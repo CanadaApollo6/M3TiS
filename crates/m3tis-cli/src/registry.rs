@@ -772,10 +772,11 @@ pub fn resolve_model_target(
 
     let pack_path = match explicit_pack {
         Some(p) => p,
-        // Flash-Next checkpoints ship without a pack: build it once from the shards.
-        None => match crate::exl3_pack::ensure_pack(&ckpt_dir)? {
-            Some(built) => built,
-            None => match discover_pack_in_dir(&ckpt_dir) {
+        // Flash-Next checkpoints ship without a pack: build it once from the shards, and
+        // rebuild one m3tis built when its shards changed.
+        None => {
+            crate::exl3_pack::ensure_pack(&ckpt_dir)?;
+            match discover_pack_in_dir(&ckpt_dir) {
                 Ok(p) => p,
                 Err(e) => {
                     // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3.8-27B EXL3) do not require a `.m3tis` pack.
@@ -789,8 +790,8 @@ pub fn resolve_model_target(
                         return Err(e);
                     }
                 }
-            },
-        },
+            }
+        }
     };
 
     let default_model_name = catalog.map(|c| c.id.to_owned()).unwrap_or_else(|| {

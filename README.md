@@ -166,6 +166,8 @@ List built-in catalog models (`glm-5.3-flash`, `ornith-1.5-35b`, `ornith-1.5-122
 ./target/release/m3tis pack /path/to/model-dir   # writes /path/to/model-dir/experts.m3tis
 ```
 
+The build refuses a checkpoint with missing or short shards, and records the shards it read in `experts.m3tis.src`. When those shards change (for example after `m3tis pull --force`), the next `serve` or `run` rebuilds the pack. A pack that m3tis did not build is never replaced.
+
 3. Start the OpenAI-compatible HTTP and SSE server. Named catalog models configure their preset, context window, RAM pool, drafter, default Pi LoRA, and NVMe prefix cache automatically:
 
 ```bash
@@ -267,7 +269,7 @@ m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora
 m3tis run <model|owner/repo[@rev]|dir> [--host 127.0.0.1] [--port 8080] [--lora <dir|repo[@rev]> | --no-lora] [--kv-tier q4|int8|bf16] [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [options]
 m3tis serve <model|owner/repo[@rev]|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo[@rev]> | --no-lora] [--dense-q3] [--drafter-q3] [--dense-exl3 | --no-dense-exl3] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048] [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [options]
 m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]
-m3tis pack <checkpoint_dir> [out.m3tis] [--v2]
+m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2]
 m3tis info <pack.m3tis>
 m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]

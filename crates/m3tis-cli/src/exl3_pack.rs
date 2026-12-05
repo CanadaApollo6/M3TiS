@@ -6,32 +6,57 @@
 //! `M3TISPK2` for mixed whole-bit widths and `M3TISPK3` for half-bit widths. The pack is written
 //! to `<pack>.partial` and renamed into place only once it is complete and synced. The loader
 //! accepts only `*.m3tis` files, so an interrupted build never leaves a pack it would read.
+//!
+//! A build holds the model-directory lock that `m3tis pull` and `m3tis rm` take, refuses a
+//! checkpoint with missing or short shards, and records the shards it read in `<pack>.src`.
+//! [`ensure_pack`] rebuilds a pack with such a record when it is damaged or its shards changed,
+//! and never replaces a pack that m3tis did not build.
 
+use m3tis_format::PackCatalog;
 use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_models::engine::{ModelArch, detect_model_arch};
-use rustix::fs::{FlockOperation, flock, statvfs};
-use std::collections::BTreeSet;
+use rustix::fs::statvfs;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub const PACK_NAME: &str = "experts.m3tis";
+const INDEX_NAME: &str = "model.safetensors.index.json";
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 /// Free space kept beyond the pack itself.
 const DISK_MARGIN: u64 = 1 << 30;
 const TOC_RECORD: usize = 64;
+const SOURCES_VERSION: u64 = 1;
 
 fn align4k(n: u64) -> u64 {
     (n + 4095) & !4095
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn partial_path(pack: &Path) -> PathBuf {
+    with_suffix(pack, ".partial")
+}
+
+/// The record of the shards a CLI-built pack was read from.
+fn sources_path(pack: &Path) -> PathBuf {
+    with_suffix(pack, ".src")
+}
+
 /// One expert projection's trellis inside a shard.
 struct Trellis {
+    name: String,
     shard: usize,
     offset: u64,
     bytes: u64,
@@ -41,6 +66,8 @@ struct Trellis {
 /// Where every routed expert's trellises are, and the pack layout they get.
 struct Plan {
     shards: Vec<PathBuf>,
+    /// The shards that hold routed-expert trellises: the pack's sources.
+    sources: Vec<PathBuf>,
     layers: usize,
     experts: usize,
     /// One entry per expert, layer-major: gate, up and down.
@@ -50,42 +77,222 @@ struct Plan {
     half_bit: bool,
 }
 
+fn read_json(path: &Path) -> Result<Value> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?)
+}
+
+fn open_index(dir: &Path) -> Result<SafetensorsIndex> {
+    SafetensorsIndex::open_dir(dir).map_err(|e| {
+        format!(
+            "cannot read the safetensors shards in {}: {e}",
+            dir.display()
+        )
+        .into()
+    })
+}
+
+fn is_routed_trellis(name: &str) -> bool {
+    name.contains(".mlp.experts.") && name.ends_with(".trellis")
+}
+
+/// The layer number of `<prefix>layers.<n>.mlp.experts...`.
+fn expert_layer(name: &str, prefix: &str) -> Option<usize> {
+    let rest = name.strip_prefix(prefix)?.strip_prefix("layers.")?;
+    let (layer, rest) = rest.split_once('.')?;
+    rest.starts_with("mlp.experts.")
+        .then(|| layer.parse().ok())?
+}
+
+/// The shards holding routed-expert trellises, in index order.
+fn expert_shards(index: &SafetensorsIndex) -> Vec<PathBuf> {
+    let used: BTreeSet<usize> = index
+        .tensors
+        .iter()
+        .filter(|(name, _)| is_routed_trellis(name))
+        .map(|(_, loc)| loc.shard_idx)
+        .collect();
+    used.into_iter().map(|i| index.shards[i].clone()).collect()
+}
+
+/// Check that a shard is as long as its header says. A download cut short keeps its header but
+/// loses the tail, and the experts read from it would be garbage.
+fn check_shard(path: &Path) -> Result<()> {
+    let damaged = |what: String| -> Box<dyn Error> {
+        format!(
+            "{} is incomplete or damaged: {what}. Download it again, then retry.",
+            path.display()
+        )
+        .into()
+    };
+    let mut f = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let len = f.metadata()?.len();
+    if len < 8 {
+        return Err(damaged(format!("it has only {len} bytes")));
+    }
+    let mut n = [0u8; 8];
+    f.read_exact(&mut n)?;
+    let header_len = u64::from_le_bytes(n);
+    if header_len > 256 << 20 || 8 + header_len > len {
+        return Err(damaged(format!(
+            "it has {len} bytes, but its header alone claims {header_len}"
+        )));
+    }
+    let mut header = vec![0u8; header_len as usize];
+    f.read_exact(&mut header)
+        .map_err(|e| format!("cannot read the header of {}: {e}", path.display()))?;
+    let header: serde_json::Map<String, Value> = serde_json::from_slice(&header)
+        .map_err(|e| damaged(format!("its header does not parse ({e})")))?;
+    let end = header
+        .iter()
+        .filter(|(name, _)| *name != "__metadata__")
+        .filter_map(|(_, t)| t["data_offsets"][1].as_u64())
+        .max()
+        .unwrap_or(0);
+    let need = 8 + header_len + end;
+    if len < need {
+        return Err(damaged(format!(
+            "it has {len} bytes, but its header needs {need}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a partly downloaded checkpoint: every shard `model.safetensors.index.json` lists must
+/// be present, and every shard must be as long as its header says. Returns the index's
+/// tensor-to-shard map, which still names the tensors of missing shards.
+fn check_shards(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let index = dir.join(INDEX_NAME);
+    let listed: BTreeMap<String, String> = if index.is_file() {
+        let map = read_json(&index)?;
+        map["weight_map"]
+            .as_object()
+            .ok_or_else(|| format!("{} has no weight_map", index.display()))?
+            .iter()
+            .filter_map(|(t, s)| Some((t.clone(), s.as_str()?.to_owned())))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let shards: BTreeSet<&String> = listed.values().collect();
+    let missing: Vec<&str> = shards
+        .iter()
+        .filter(|s| !dir.join(s).is_file())
+        .map(|s| s.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} is incomplete: {} of the {} shards that {INDEX_NAME} lists are missing ({}). \
+             Finish the download (for example 'm3tis pull'), then retry.",
+            dir.display(),
+            missing.len(),
+            shards.len(),
+            missing.join(", ")
+        )
+        .into());
+    }
+    let mut present: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .collect();
+    present.sort();
+    for shard in &present {
+        check_shard(shard)?;
+    }
+    Ok(listed)
+}
+
 impl Plan {
     fn open(dir: &Path, force_indexed: bool) -> Result<Self> {
-        let cfg: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("config.json"))?)?;
+        let config = dir.join("config.json");
+        let cfg = read_json(&config)?;
         let text = cfg.get("text_config").unwrap_or(&cfg);
         let n_layers = text["num_hidden_layers"]
             .as_u64()
-            .ok_or("config.json has no num_hidden_layers")? as usize;
+            .ok_or_else(|| format!("{} has no num_hidden_layers", config.display()))?
+            as usize;
         let experts = text
             .get("n_routed_experts")
             .or_else(|| text.get("num_experts"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(256) as usize;
-        let index = SafetensorsIndex::open_dir(dir)?;
-        let routed = |name: &str, prefix: &str| {
-            name.starts_with(&format!("{prefix}layers."))
-                && name.contains(".mlp.experts.")
-                && name.ends_with(".trellis")
-        };
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                format!(
+                    "{} has no num_experts or n_routed_experts",
+                    config.display()
+                )
+            })? as usize;
+        let listed = check_shards(dir)?;
+        let index = open_index(dir)?;
         let prefix = ["model.language_model.", "model."]
             .into_iter()
-            .find(|p| index.tensors.keys().any(|n| routed(n, p)))
+            .find(|p| {
+                index
+                    .tensors
+                    .keys()
+                    .any(|n| n.starts_with(p) && is_routed_trellis(n))
+            })
             .ok_or_else(|| {
                 format!(
                     "no routed-expert .trellis tensors in {}; is this an EXL3 MoE checkpoint?",
                     dir.display()
                 )
             })?;
+        // Every layer the config makes sparse: all of them, except GLM-5.3's leading dense
+        // layers and any `mlp_only_layers`. Layers the shard index lists experts for count too.
+        let first_sparse = text["first_k_dense_replace"].as_u64().unwrap_or(
+            if matches!(detect_model_arch(dir), Ok(ModelArch::Glm5Next)) {
+                3
+            } else {
+                0
+            },
+        ) as usize;
+        let dense: BTreeSet<u64> = text["mlp_only_layers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let moe: BTreeSet<usize> = (first_sparse..n_layers)
+            .filter(|l| !dense.contains(&(*l as u64)))
+            .chain(
+                listed
+                    .keys()
+                    .chain(index.tensors.keys())
+                    .filter(|n| is_routed_trellis(n))
+                    .filter_map(|n| expert_layer(n, prefix)),
+            )
+            .collect();
         let name = |layer: usize, expert: usize, proj: &str| {
             format!("{prefix}layers.{layer}.mlp.experts.{expert}.{proj}.trellis")
         };
-        let moe: Vec<usize> = (0..n_layers)
-            .filter(|&l| index.tensors.contains_key(&name(l, 0, PROJS[0])))
+        let missing: Vec<String> = moe
+            .iter()
+            .flat_map(|&l| (0..experts).flat_map(move |e| PROJS.map(|p| name(l, e, p))))
+            .filter(|n| !index.tensors.contains_key(n))
             .collect();
-        if moe.is_empty() {
-            return Err(format!("no MoE layers detected in {}", dir.display()).into());
+        if !missing.is_empty() {
+            let shards: BTreeSet<&str> = missing
+                .iter()
+                .filter_map(|n| listed.get(n).map(String::as_str))
+                .collect();
+            let held = if shards.is_empty() {
+                "no shard has them".to_owned()
+            } else {
+                format!(
+                    "{INDEX_NAME} puts them in {}",
+                    shards.into_iter().collect::<Vec<_>>().join(", ")
+                )
+            };
+            return Err(format!(
+                "{} is incomplete: {} of the {} routed-expert trellises for {} MoE layers x {experts} \
+                 experts are missing, for example {} ({held}).",
+                dir.display(),
+                missing.len(),
+                moe.len() * experts * 3,
+                moe.len(),
+                missing[0],
+            )
+            .into());
         }
         let mut tensors = Vec::with_capacity(moe.len() * experts);
         let (mut max_lens, mut min_lens) = ([0u64; 3], [u64::MAX; 3]);
@@ -94,10 +301,7 @@ impl Plan {
             for expert in 0..experts {
                 let mut trellis = |p: usize| -> Result<Trellis> {
                     let n = name(layer, expert, PROJS[p]);
-                    let loc = index
-                        .tensors
-                        .get(&n)
-                        .ok_or_else(|| format!("missing tensor {n}"))?;
+                    let loc = &index.tensors[&n];
                     let s = &loc.shape;
                     if s.len() != 3 || s[2] % 8 != 0 || !(16..=128).contains(&s[2]) {
                         return Err(format!("invalid EXL3 trellis shape for {n}: {s:?}").into());
@@ -107,6 +311,7 @@ impl Plan {
                     min_lens[p] = min_lens[p].min(bytes);
                     widths.insert(k2);
                     Ok(Trellis {
+                        name: n,
                         shard: loc.shard_idx,
                         offset: loc.file_offset,
                         bytes,
@@ -118,6 +323,7 @@ impl Plan {
         }
         Ok(Self {
             shards: index.shards.clone(),
+            sources: expert_shards(&index),
             layers: moe.len(),
             experts,
             tensors,
@@ -154,8 +360,8 @@ impl Plan {
         let shards = self
             .shards
             .iter()
-            .map(File::open)
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .map(|s| File::open(s).map_err(|e| format!("cannot open {}: {e}", s.display())))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut w = BufWriter::with_capacity(16 << 20, out);
         let strides = self.max_lens.map(align4k);
         let zeros = [0u8; 4096];
@@ -183,7 +389,17 @@ impl Plan {
             let mut record = [0u8; TOC_RECORD];
             for (p, t) in expert.iter().enumerate() {
                 buf.resize(t.bytes as usize, 0);
-                shards[t.shard].read_exact_at(&mut buf, t.offset)?;
+                shards[t.shard]
+                    .read_exact_at(&mut buf, t.offset)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read {} ({} bytes at offset {}) from {}: {e}",
+                            t.name,
+                            t.bytes,
+                            t.offset,
+                            self.shards[t.shard].display()
+                        )
+                    })?;
                 w.write_all(&buf)?;
                 let stride = if self.uniform {
                     strides[p]
@@ -232,47 +448,162 @@ impl Plan {
     }
 }
 
-fn partial_path(pack: &Path) -> PathBuf {
-    let mut name = pack.as_os_str().to_owned();
-    name.push(".partial");
-    PathBuf::from(name)
+/// Size, modification time and symlink target (a blob id in a Hugging Face cache) of each shard.
+fn shard_stamps(shards: &[PathBuf]) -> Result<Value> {
+    let mut stamps = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let m = fs::metadata(shard).map_err(|e| format!("cannot stat {}: {e}", shard.display()))?;
+        stamps.push(json!({
+            "name": shard.file_name().map(|n| n.to_string_lossy()),
+            "bytes": m.len(),
+            "mtime_ns": mtime_ns(&m).to_string(),
+            "link": fs::read_link(shard).ok().map(|l| l.to_string_lossy().into_owned()),
+        }));
+    }
+    Ok(Value::Array(stamps))
+}
+
+/// The creation time, where the filesystem keeps one: with the inode it names one file object,
+/// which a write keeps and a replacement does not.
+fn btime_ns(m: &fs::Metadata) -> Option<String> {
+    let t = m
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(t.as_nanos().to_string())
+}
+
+fn mtime_ns(m: &fs::Metadata) -> i128 {
+    m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
+}
+
+/// The source record of `pack` when m3tis built it: present, readable, and naming the pack's
+/// own inode and creation time, so a pack put in place of a CLI-built one is not mistaken for
+/// it, while a CLI-built pack damaged in place still is.
+fn read_sources(pack: &Path) -> Option<Value> {
+    let record: Value = serde_json::from_str(&fs::read_to_string(sources_path(pack)).ok()?).ok()?;
+    let m = fs::symlink_metadata(pack).ok()?;
+    (record["m3tis_pack_sources"] == SOURCES_VERSION
+        && record["pack_inode"] == m.ino()
+        && record["pack_btime_ns"] == json!(btime_ns(&m)))
+    .then_some(record)
+}
+
+fn write_sources(pack: &Path, record: &Value) -> Result<()> {
+    let path = sources_path(pack);
+    let tmp = with_suffix(&path, ".tmp");
+    let result = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(record)?.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("cannot write {}: {e}", path.display()).into())
+}
+
+/// Take the exclusive lock that `m3tis pull` and `m3tis rm` hold on a model directory, so no
+/// download or removal runs under a build. Waits up to two seconds for a short holder.
+fn lock_dir(dir: &Path) -> Result<File> {
+    let lock = File::open(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+    for _ in 0..20 {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(100)),
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", dir.display()).into());
+            }
+        }
+    }
+    Err(format!(
+        "{} is busy: another m3tis pull, rm or pack is using it. Retry when it finishes.",
+        dir.display()
+    )
+    .into())
+}
+
+/// Open and lock `<pack>.partial`. A build that finishes renames its partial onto the pack, so a
+/// lock taken through a descriptor opened just before that rename would sit on the published
+/// pack: check that the path still names the locked file, and reopen if it does not.
+fn lock_partial(partial: &Path, pack: &Path) -> Result<File> {
+    for _ in 0..10 {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(partial)
+            .map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+        file.try_lock().map_err(|_| {
+            format!(
+                "another m3tis process is already building {}",
+                pack.display()
+            )
+        })?;
+        let held = file.metadata()?;
+        match fs::symlink_metadata(partial) {
+            Ok(now) if (now.dev(), now.ino()) == (held.dev(), held.ino()) => return Ok(file),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot stat {}: {e}", partial.display()).into()),
+        }
+    }
+    Err(format!(
+        "{} keeps being replaced; is another build running?",
+        partial.display()
+    )
+    .into())
+}
+
+/// Where `m3tis pack <dir> [out]` writes: `out`, or `experts.m3tis` inside it when `out` is a
+/// directory (or ends in `/`), or next to the shards without `out`.
+pub fn pack_path(dir: &Path, out: Option<&str>) -> PathBuf {
+    match out {
+        None => dir.join(PACK_NAME),
+        Some(o) if o.ends_with('/') || Path::new(o).is_dir() => Path::new(o).join(PACK_NAME),
+        Some(o) => PathBuf::from(o),
+    }
 }
 
 /// Build the routed-expert pack of the EXL3 checkpoint in `dir` at `pack`, replacing any file
 /// there only once the new one is complete. `force_indexed` writes `M3TISPK2` even for uniform
 /// 3-bit experts (`m3tis_pack.py --v2`).
 pub fn build(dir: &Path, pack: &Path, force_indexed: bool) -> Result<PathBuf> {
+    let _lock = lock_dir(dir)?;
+    build_locked(dir, pack, force_indexed, false)
+}
+
+/// [`build`] under the model-directory lock. `replace` removes the pack already at `pack` once
+/// the shards check out, to free its space before the disk check.
+fn build_locked(dir: &Path, pack: &Path, force_indexed: bool, replace: bool) -> Result<PathBuf> {
     let started = Instant::now();
     let plan = Plan::open(dir, force_indexed)?;
     let need = plan.total_bytes();
-    let partial = partial_path(pack);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&partial)
-        .map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-    flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-        format!(
-            "another m3tis process is already building {}",
-            pack.display()
-        )
-    })?;
-    // A stale partial from an interrupted build is dead space: drop it before measuring.
-    file.set_len(0)?;
+    if replace {
+        fs::remove_file(pack).map_err(|e| format!("cannot remove {}: {e}", pack.display()))?;
+        let _ = fs::remove_file(sources_path(pack));
+    }
     let parent = pack
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let stat = statvfs(parent)?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let partial = partial_path(pack);
+    let file = lock_partial(&partial, pack)?;
+    // A stale partial from an interrupted build is dead space: drop it before measuring.
+    file.set_len(0)?;
+    let stat = statvfs(parent).map_err(|e| format!("cannot stat {}: {e}", parent.display()))?;
     let free = stat.f_bavail * stat.f_frsize;
     if free < need + DISK_MARGIN {
-        drop(file);
+        // Remove the partial while it is still locked, so no other build's file goes with it.
         let _ = fs::remove_file(&partial);
+        drop(file);
         return Err(format!(
             "building {} needs {:.1} GB of free disk ({:.1} GB pack + 1 GiB headroom), but {} has {:.1} GB free. \
-             Free some space and rerun, or build elsewhere with 'm3tis pack {} <dir>/{PACK_NAME}' and pass that path after the model.",
+             Free some space and rerun, or build elsewhere with 'm3tis pack {} <dir>' and pass the pack path after the model.",
             pack.display(),
             (need + DISK_MARGIN) as f64 / 1e9,
             need as f64 / 1e9,
@@ -301,9 +632,32 @@ pub fn build(dir: &Path, pack: &Path, force_indexed: bool) -> Result<PathBuf> {
             return Err(format!("wrote {written} bytes, planned {need}").into());
         }
         file.sync_all()?;
+        let shards = shard_stamps(&plan.sources)?;
         fs::rename(&partial, pack)?;
         if let Ok(d) = File::open(parent) {
             let _ = d.sync_all();
+        }
+        // Without this record the pack counts as built elsewhere: used as it is, never rebuilt.
+        let recorded = fs::symlink_metadata(pack)
+            .map_err(Into::into)
+            .and_then(|m| {
+                write_sources(
+                    pack,
+                    &json!({
+                        "m3tis_pack_sources": SOURCES_VERSION,
+                        "pack_inode": m.ino(),
+                        "pack_btime_ns": btime_ns(&m),
+                        "pack_bytes": written,
+                        "force_indexed": force_indexed,
+                        "shards": shards,
+                    }),
+                )
+            });
+        if let Err(e) = recorded {
+            eprintln!(
+                "[m3tis pack] warning: {e}. m3tis will not rebuild {} when its shards change.",
+                pack.display()
+            );
         }
         Ok(written)
     });
@@ -325,41 +679,107 @@ pub fn build(dir: &Path, pack: &Path, force_indexed: bool) -> Result<PathBuf> {
     }
 }
 
-fn has_pack(dir: &Path) -> Result<bool> {
-    Ok(fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("m3tis")))
-}
-
 /// True when `dir` is an EXL3 MoE checkpoint whose loader reads routed experts from a `.m3tis`
-/// pack: Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) or GLM-5.3, with expert trellises in
-/// its shards. Other checkpoints keep the loader's missing-pack error.
-fn builds_pack(dir: &Path) -> bool {
+/// pack: Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) or GLM-5.3. Other checkpoints keep
+/// the loader's own pack handling.
+fn loads_pack(dir: &Path) -> bool {
     dir.join("config.json").is_file()
         && matches!(
             detect_model_arch(dir),
             Ok(ModelArch::Qwen4Exp | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
         )
-        && SafetensorsIndex::open_dir(dir).is_ok_and(|index| {
-            index
-                .tensors
-                .keys()
-                .any(|n| n.ends_with(".mlp.experts.0.gate_proj.trellis"))
-        })
 }
 
-/// Some checkpoints ship without a pack (Flash-Next, the Ornith-1.5-397B mirror): build
-/// `experts.m3tis` next to the shards when the directory has no `*.m3tis` file. Returns the new
-/// pack's path.
+/// True when the shards, or the shard index of a partial download, hold routed-expert trellises.
+fn has_expert_trellises(dir: &Path) -> bool {
+    SafetensorsIndex::open_dir(dir).is_ok_and(|i| i.tensors.keys().any(|n| is_routed_trellis(n)))
+        || fs::read_to_string(dir.join(INDEX_NAME))
+            .is_ok_and(|t| t.contains(".mlp.experts.") && t.contains("gate_proj.trellis"))
+}
+
+fn packs_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut packs: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("m3tis"))
+        .collect();
+    packs.sort();
+    Ok(packs)
+}
+
+/// Make sure an EXL3 MoE checkpoint has a usable expert pack, under the model-directory lock:
+/// - no `*.m3tis` file: build `experts.m3tis` next to the shards;
+/// - a pack m3tis built (it has a matching `<pack>.src`): rebuild it when it is damaged or its
+///   shards changed since;
+/// - any other pack: never touched. A damaged one is an error; one older than its shards gets a
+///   warning.
+///
+/// Returns the path of a pack it built.
 pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
-    if has_pack(dir)? || !builds_pack(dir) {
+    if !loads_pack(dir) {
         return Ok(None);
     }
-    println!(
-        "[m3tis pack] {} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
-        dir.display()
-    );
-    build(dir, &dir.join(PACK_NAME), false).map(Some)
+    let _lock = lock_dir(dir)?;
+    let packs = packs_in(dir)?;
+    if packs.is_empty() {
+        if !has_expert_trellises(dir) {
+            // Not an EXL3 expert checkpoint: the loader reports what it needs.
+            return Ok(None);
+        }
+        println!(
+            "[m3tis pack] {} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
+            dir.display()
+        );
+        return build_locked(dir, &dir.join(PACK_NAME), false, false).map(Some);
+    }
+    let sources = SafetensorsIndex::open_dir(dir)
+        .map(|i| expert_shards(&i))
+        .unwrap_or_default();
+    for pack in packs {
+        let record = read_sources(&pack);
+        let catalog = PackCatalog::open(&pack);
+        let reason = match (&record, &catalog) {
+            (Some(r), Ok(c))
+                if r["shards"] == shard_stamps(&sources)? && r["pack_bytes"] == c.file_bytes =>
+            {
+                continue;
+            }
+            (Some(_), Ok(_)) => "was built from shards that have changed since".to_owned(),
+            (Some(_), Err(e)) => format!("is damaged ({e})"),
+            (None, Err(e)) => {
+                return Err(format!(
+                    "{pack} is not a usable expert pack ({e}). m3tis did not build it, so it will not \
+                     replace it: delete it, or rebuild it with 'm3tis pack {dir} {pack}'.",
+                    pack = pack.display(),
+                    dir = dir.display(),
+                )
+                .into());
+            }
+            (None, Ok(_)) => {
+                let built = fs::metadata(&pack).map(|m| mtime_ns(&m))?;
+                let newer = sources
+                    .iter()
+                    .filter(|s| fs::metadata(s).is_ok_and(|m| mtime_ns(&m) > built))
+                    .count();
+                if newer > 0 {
+                    eprintln!(
+                        "[m3tis pack] warning: {newer} shard(s) in {dir} are newer than {pack}, which m3tis \
+                         did not build. If the shards changed, rebuild it with 'm3tis pack {dir} {pack}'.",
+                        pack = pack.display(),
+                        dir = dir.display(),
+                    );
+                }
+                continue;
+            }
+        };
+        println!(
+            "[m3tis pack] {} {reason}; rebuilding it from the EXL3 shards",
+            pack.display()
+        );
+        let force_indexed = record.is_some_and(|r| r["force_indexed"] == true);
+        return build_locked(dir, &pack, force_indexed, true).map(Some);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -384,6 +804,42 @@ mod tests {
         fs::write(path, out).unwrap();
     }
 
+    /// A Flash-Next-shaped checkpoint: `layers` MoE layers of two experts in one shard per
+    /// layer, listed in `model.safetensors.index.json`. Expert trellises are filled with `fill`.
+    fn checkpoint(dir: &Path, layers: usize, fill: u8) {
+        fs::write(
+            dir.join("config.json"),
+            format!(r#"{{"model_type": "qwen4_exp", "text_config": {{"num_hidden_layers": {layers}, "num_experts": 2}}}}"#),
+        )
+        .unwrap();
+        let mut weight_map = serde_json::Map::new();
+        for l in 0..layers {
+            let file = format!("model-{:05}-of-{layers:05}.safetensors", l + 1);
+            let names: Vec<String> = (0..2)
+                .flat_map(|e| {
+                    PROJS.map(|p| format!("model.layers.{l}.mlp.experts.{e}.{p}.trellis"))
+                })
+                .collect();
+            for n in &names {
+                weight_map.insert(n.clone(), json!(file));
+            }
+            let tensors: Vec<_> = names
+                .iter()
+                .map(|n| (n.as_str(), [2, 4, 48], fill))
+                .collect();
+            shard(&dir.join(&file), &tensors);
+        }
+        fs::write(
+            dir.join(INDEX_NAME),
+            serde_json::to_vec(&json!({"weight_map": weight_map})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn err(r: Result<Option<PathBuf>>) -> String {
+        r.expect_err("expected an error").to_string()
+    }
+
     /// Only pack-loading MoE architectures with expert trellises get a pack built, and only once.
     #[test]
     fn auto_build_needs_a_pack_loader_and_trellises() {
@@ -396,10 +852,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             fs::write(
                 dir.path().join("config.json"),
-                format!(r#"{{"text_config": {{"model_type": "{model_type}", "num_hidden_layers": 2, "num_experts": 1}}}}"#),
+                format!(r#"{{"text_config": {{"model_type": "{model_type}", "num_hidden_layers": 1, "num_experts": 1}}}}"#),
             )
             .unwrap();
-            let names = PROJS.map(|p| format!("model.layers.1.mlp.experts.0.{p}.{suffix}"));
+            let names = PROJS.map(|p| format!("model.layers.0.mlp.experts.0.{p}.{suffix}"));
             let tensors: Vec<_> = names.iter().map(|n| (n.as_str(), [2, 4, 48], 7)).collect();
             shard(&dir.path().join("model.safetensors"), &tensors);
             let built = ensure_pack(dir.path()).unwrap();
@@ -408,18 +864,18 @@ mod tests {
         }
     }
 
-    /// Two MoE layers (1 and 2) of two experts, 3- and 4-bit widths: an `M3TISPK2` pack with
-    /// each trellis 4K-aligned, the TOC after the slabs, and no partial file left behind.
+    /// Two MoE layers of two experts, 3- and 4-bit widths: an `M3TISPK2` pack with each trellis
+    /// 4K-aligned, the TOC after the slabs, a source record, and no partial file left behind.
     #[test]
     fn indexed_pack_layout() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.json"),
-            r#"{"model_type": "qwen4_exp", "text_config": {"num_hidden_layers": 3, "num_experts": 2}}"#,
+            r#"{"model_type": "qwen4_exp", "text_config": {"num_hidden_layers": 2, "num_experts": 2}}"#,
         )
         .unwrap();
         let mut tensors = Vec::new();
-        let names: Vec<String> = (1..3)
+        let names: Vec<String> = (0..2)
             .flat_map(|l| {
                 (0..2).flat_map(move |e| {
                     PROJS.map(|p| format!("model.layers.{l}.mlp.experts.{e}.{p}.trellis"))
@@ -436,6 +892,7 @@ mod tests {
         shard(&dir.path().join("model.safetensors"), &tensors);
         let pack = build(dir.path(), &dir.path().join(PACK_NAME), false).unwrap();
         assert!(!partial_path(&pack).exists());
+        assert!(read_sources(&pack).is_some());
         let bytes = fs::read(&pack).unwrap();
         assert_eq!(&bytes[..8], b"M3TISPK2");
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
@@ -472,5 +929,133 @@ mod tests {
                 key as u32
             );
         }
+    }
+
+    /// A half-downloaded checkpoint never gets a pack: a shard the index lists is missing, a
+    /// shard is shorter than its header says, or a configured layer has no experts.
+    #[test]
+    fn incomplete_checkpoint_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        checkpoint(dir.path(), 3, 7);
+        let second = dir.path().join("model-00002-of-00003.safetensors");
+        let bytes = fs::read(&second).unwrap();
+
+        fs::remove_file(&second).unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(
+            e.contains("1 of the 3 shards") && e.contains("model-00002-of-00003"),
+            "{e}"
+        );
+
+        fs::write(&second, &bytes[..bytes.len() - 10]).unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(
+            e.contains("model-00002-of-00003.safetensors is incomplete"),
+            "{e}"
+        );
+
+        // Without an index, a shard with no layer-1 experts still leaves the configured layer short.
+        fs::remove_file(dir.path().join(INDEX_NAME)).unwrap();
+        fs::remove_file(&second).unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(
+            e.contains("6 of the 18 routed-expert trellises") && e.contains("layers.1."),
+            "{e}"
+        );
+        assert!(packs_in(dir.path()).unwrap().is_empty());
+        assert!(!partial_path(&dir.path().join(PACK_NAME)).exists());
+    }
+
+    /// A CLI-built pack is rebuilt when its shards change or it is damaged; a pack m3tis did not
+    /// build is never replaced.
+    #[test]
+    fn stale_or_damaged_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join(PACK_NAME);
+        checkpoint(dir.path(), 2, 7);
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        let first = fs::read(&pack).unwrap();
+        assert_eq!(ensure_pack(dir.path()).unwrap(), None);
+
+        // `pull --force` rewrote the shards: same geometry, new trellises.
+        std::thread::sleep(Duration::from_millis(20));
+        checkpoint(dir.path(), 2, 9);
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        let second = fs::read(&pack).unwrap();
+        assert_eq!(first.len(), second.len());
+        assert!(first[4096..].contains(&7) && !second[4096..].contains(&7));
+        assert!(second[4096..].contains(&9));
+        assert_eq!(ensure_pack(dir.path()).unwrap(), None);
+
+        // A truncated CLI-built pack is rebuilt.
+        fs::write(&pack, &second[..second.len() / 2]).unwrap();
+        assert!(read_sources(&pack).is_some());
+        assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+        assert_eq!(fs::read(&pack).unwrap(), second);
+
+        // A pack copied over it is someone else's: a broken one is an error and stays put,
+        // a valid one is used as it is.
+        fs::remove_file(&pack).unwrap();
+        fs::write(&pack, b"not a pack").unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(
+            e.contains("m3tis did not build it") && e.contains("m3tis pack"),
+            "{e}"
+        );
+        assert_eq!(fs::read(&pack).unwrap(), b"not a pack");
+        fs::remove_file(&pack).unwrap();
+        fs::write(&pack, &first).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        checkpoint(dir.path(), 2, 5);
+        assert_eq!(ensure_pack(dir.path()).unwrap(), None);
+        assert_eq!(fs::read(&pack).unwrap(), first);
+    }
+
+    /// A build holds the lock `m3tis pull` and `m3tis rm` take on the model directory, so `rm`
+    /// cannot run during a build and a build cannot start during a pull.
+    #[test]
+    fn builds_hold_the_model_directory_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        checkpoint(dir.path(), 2, 7);
+        // What `m3tis rm` and `m3tis pull` do: an exclusive flock on the directory.
+        let other = File::open(dir.path()).unwrap();
+        other.try_lock().unwrap();
+        let e = err(ensure_pack(dir.path()));
+        assert!(e.contains("is busy"), "{e}");
+        assert!(build(dir.path(), &dir.path().join(PACK_NAME), false).is_err());
+        assert!(packs_in(dir.path()).unwrap().is_empty());
+        drop(other);
+
+        let held = lock_dir(dir.path()).unwrap();
+        assert!(matches!(
+            File::open(dir.path()).unwrap().try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(held);
+        assert!(ensure_pack(dir.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn pack_path_accepts_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(pack_path(dir.path(), None), dir.path().join(PACK_NAME));
+        assert_eq!(pack_path(dir.path(), Some(d)), dir.path().join(PACK_NAME));
+        assert_eq!(
+            pack_path(dir.path(), Some(&format!("{d}/new/"))),
+            dir.path().join("new").join(PACK_NAME)
+        );
+        let file = format!("{d}/x.m3tis");
+        assert_eq!(pack_path(dir.path(), Some(&file)), PathBuf::from(&file));
+    }
+
+    /// `m3tis pack` into a missing directory creates it and builds there.
+    #[test]
+    fn build_creates_a_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        checkpoint(dir.path(), 1, 7);
+        let out = dir.path().join("elsewhere/deeper").join(PACK_NAME);
+        build(dir.path(), &out, false).unwrap();
+        assert!(PackCatalog::open(&out).is_ok());
     }
 }

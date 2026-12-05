@@ -1819,13 +1819,13 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
 /// Milestone 3C `.m3tis` v2 Mixed-Bitwidth (`3b` hot / `2b` cold) Zipf Packer.
 fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: m3tis pack <checkpoint_dir> [out.m3tis] [--v2]";
+    let usage = "usage: m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2]";
     let mut paths = args.iter().filter(|a| *a != "--v2");
     if let Some(bad) = args.iter().find(|a| a.starts_with('-') && *a != "--v2") {
         return Err(format!("unexpected pack argument: {bad}\n{usage}").into());
     }
     let dir = PathBuf::from(paths.next().ok_or(usage)?);
-    let out = paths.next().map_or_else(|| dir.join(exl3_pack::PACK_NAME), PathBuf::from);
+    let out = exl3_pack::pack_path(&dir, paths.next().map(String::as_str));
     if let Some(extra) = paths.next() {
         return Err(format!("unexpected pack argument: {extra}\n{usage}").into());
     }
@@ -1925,8 +1925,18 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         force,
         has_flag(args, "--plain"),
     )?;
-    exl3_pack::ensure_pack(&res.model_dir)?;
-    println!("[m3tis pull] ready: {}", res.model_dir.display());
+    // The download itself succeeded: a pack that cannot be built here (low disk, a busy
+    // directory) is a warning with the way forward, not a failed pull.
+    match exl3_pack::ensure_pack(&res.model_dir) {
+        Ok(_) => println!("[m3tis pull] ready: {}", res.model_dir.display()),
+        Err(e) => {
+            eprintln!("[m3tis pull] warning: {e}");
+            println!(
+                "[m3tis pull] downloaded: {} (expert pack not built here; serve builds it when it can, or pass a pack path after the model)",
+                res.model_dir.display()
+            );
+        }
+    }
     if let Some(dr) = res.drafter_dir {
         println!("[m3tis pull] drafter: {}", dr.display());
     }
