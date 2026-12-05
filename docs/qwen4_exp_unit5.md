@@ -547,7 +547,7 @@ Under exact numerics on the same text, this branch's prefill changes move decode
 
 The next layer's router, applied to this layer's MoE input, predicts the next layer's routes well. Offline on p0, its top 10 overlaps the real top 10 at 0.635, and at 0.538 two layers ahead.
 
-`e22582c` adds this to the sparse decode graph behind `M3TIS_QWEN4_PREGATE=<n>` (off by default):
+`e22582c` adds this to the sparse decode graph behind `M3TIS_QWEN4_PREGATE=<n>` (off by default until the miss branch, then `n=2`, see below):
 
 1. On a side stream, each layer runs the next layer's router on its MoE input and publishes the top 10 to a hint row. The hint row has the route row's layout.
 2. After servicing a layer's routes, the host copies up to `n` hinted experts that are in RAM but not in VRAM. It flushes the device map, synchronizes the service stream and sets the hint row's ready word.
@@ -564,7 +564,7 @@ An earlier table here measured each configuration on its own greedy continuation
 | This branch, off | 30.1 | — | 80.22, 80.87 |
 | This branch, `n=2` | 19.4 | 30.1 (32%) | 80.98, 81.29 |
 
-Pre-gating removes a third of the demand misses but not their time. The GPU waits for the staged copies at the flag, and two thirds of them are never used. It stays off by default.
+Pre-gating removes a third of the demand misses but not their time. The GPU waits for the staged copies at the flag, and two thirds of them are never used. It stayed off by default until the miss branch.
 
 A non-blocking version was built and measured, then not kept (`M3TIS_QWEN4_PREGATE_ASYNC`, about 190 lines). Its design is race-free by construction:
 
@@ -585,6 +585,20 @@ On this branch with forced tokens, it was slower in every setting:
 | `n=2`, top 3 ranks | 27.0 | 6.0 (50%) | 78.41 |
 
 With little staging (`n=1`, top 3), it still loses 3%. The side branch and the per-layer hint handling cost about 0.4 ms per step, which the used copies do not repay. Unused copies also share the in-order copy stream with demand misses. Pre-gating could pay only with a cheaper side branch (for example, the next layer's router fused into this layer's router GEMV, which is worker B's code) and more precise hints.
+
+#### Pre-gating after the miss branch
+
+`4014623` runs each layer's miss wave on its own stream beside the hit wave. On top of it, `n=2` is faster in every paired run. The runs decode p0 with the 124 tokens forced, at several VRAM expert budgets (ms per step, first request / warm, misses per step):
+
+| VRAM experts | Off | `n=2` |
+| ---: | ---: | ---: |
+| 10,398 (automatic) | 10.80 / 10.50 (30.5) | 10.50 / 10.42 (19.2) |
+| 10,079 | 10.96 / 10.62 (31.8) | 10.72 / 10.45 (20.2) |
+| 9,739 | 11.01 / 10.75 (33.6) | 10.76 / 10.53 (21.5) |
+| 9,400 | 11.07 / 10.83 (35.3) | 10.96 / 10.63 (23.1) |
+| 9,928 (32K context) | 11.51 / 11.25 (32.6) | 11.31 / 11.03 (20.8) |
+
+One server with a shared pool ran p0, p3, short and p0 again, 64 greedy steps each. It returned the same text with and without pre-gating. Decode went from 80.9, 99.0, 81.4 and 83.0 tok/s to 83.9, 97.8, 82.0 and 90.5 tok/s. Short chat runs the dense graph, so pre-gating does not touch it: 8 and 64 steps are within 0.5%, and peak VRAM is the same. The `qwen4_kl` dumps of all six KL cases match the off run byte for byte. `n=2` is now the default. `M3TIS_QWEN4_PREGATE=0` turns it off.
 
 ### VRAM for expert slots
 

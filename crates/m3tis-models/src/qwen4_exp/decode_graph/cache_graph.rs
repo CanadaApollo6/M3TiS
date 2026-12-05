@@ -8,7 +8,7 @@ const SLOTS_READY: usize = 11;
 /// router on its own MoE input and publishes the top ten to a hint row (same layout as a
 /// route row). After servicing a layer, the host stages up to `n` hinted experts of the
 /// next layer that are not in VRAM, flushes the map and sets the hint row's SLOTS_READY
-/// word, which the GPU waits on before that layer routes. 0 or unset turns it off.
+/// word, which the GPU waits on before that layer routes. Default 2; 0 turns it off.
 /// `M3TIS_QWEN4_PREGATE_RANKS=<r>` stages only from the hint's top `r` (default all ten).
 fn pregate_ranks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -16,7 +16,7 @@ fn pregate_ranks() -> usize {
 }
 fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
 /// The sparse graph runs each layer's miss wave on a branch beside the hit wave, with its
 /// own scratch (`M3TIS_QWEN4_MISS_BRANCH=0`: after the hit wave on the routed stream).
