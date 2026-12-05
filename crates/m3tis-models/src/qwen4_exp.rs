@@ -106,6 +106,14 @@ fn proj_prefill() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_PROJ_PREFILL").as_deref() != Ok("0"))
 }
 
+/// Fused tensor-core HC sites store the normalized streams in FP16 and run the FP16 down and up
+/// projections (one MMA per step instead of an FP32 hi/lo pair; rounding-level change), on with
+/// the INT8 sites (`hc_int8`); `M3TIS_QWEN4_HC_HALF=0` keeps the hi/lo kernels.
+fn hc_half() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hc_int8() && std::env::var("M3TIS_QWEN4_HC_HALF").as_deref() != Ok("0"))
+}
+
 /// Tensor-core HC sites fold the pending `apply`, the `norm` and the inject dots into
 /// `Qwen4ExpOps::hc_norm_inject`, bit-identical to the separate kernels;
 /// `M3TIS_QWEN4_HC_FUSE=0` keeps them separate.
@@ -834,10 +842,11 @@ impl Device {
         }
         let tc = r > 16 && matches!(h.weights, HcWeights::Int8 { .. }) && hc_tc();
         let fuse = tc && hc_fuse();
+        let half = fuse && hc_half();
         if let (false, Some((post, sub))) = (fuse, pending) {
             self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;
         }
-        let nf = if fuse { self.temp(r * HD * 4)? } else { self.norm(x, &h.norm, r)? };
+        let nf = if fuse { self.temp(r * HD * if half { 2 } else { 4 })? } else { self.norm(x, &h.norm, r)? };
         let (down, up) = match &h.weights {
             HcWeights::Half { down, up } => (down.ptr(), up.ptr()),
             HcWeights::Int8 { .. } => self.expand_hc(h, tc)?,
@@ -846,18 +855,18 @@ impl Device {
         let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
         let post_ptr = post.as_ref().map_or(0, |out| out.ptr());
         if fuse {
-            self.op.hc_norm_inject(&self.s, x.ptr(), pending, h.norm.ptr(), nf.ptr(), inject, post_ptr, r)?;
+            self.op.hc_norm_inject(&self.s, x.ptr(), pending, h.norm.ptr(), nf.ptr(), inject, post_ptr, r, half)?;
         }
         if tc {
             let part = self.temp(Qwen4ExpOps::hc_down_tc_scratch(r))?;
             self.op.hc_down_tc(&self.s, nf.ptr(), down, if fuse { 0 } else { inject }, part.ptr(), low.ptr(),
-                post_ptr, r)?;
+                post_ptr, r, half)?;
         } else {
             self.op.hc_down(&self.s, nf.ptr(), down, inject, low.ptr(), post_ptr, r)?;
         }
         let mixed = self.temp(r * D * 4)?;
         if tc {
-            self.op.up_mix_tc(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r)?;
+            self.op.up_mix_tc(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r, half)?;
         } else if r == 1 {
             self.op.up_mix(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D)?;
         } else if r >= 16 && r.is_multiple_of(8) {

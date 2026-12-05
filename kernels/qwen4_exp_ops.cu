@@ -1130,6 +1130,65 @@ extern "C" __global__ void __launch_bounds__(128) q4_hc_down_tc(
                                     acc[i][j], 320, wmma::mem_row_major);
 }
 
+// q4_hc_down_tc with FP16 inputs (q4_hc_norm_inject_h) and one MMA per step instead of the hi/lo
+// pair: half the tensor work and half the input bytes, at FP16 input rounding (11 significant bits).
+extern "C" __global__ void __launch_bounds__(128) q4_hc_down_tc_h(
+        const half* __restrict__ nf, const half* __restrict__ down, float* __restrict__ part,
+        int rows, int padded, int kslice) {
+    constexpr int width = 10240;
+    __shared__ __align__(32) half as[HCD_BM][HCD_LD], bs[HCD_BN][HCD_LD];
+    const int tid = threadIdx.x, warp = tid / 32;
+    const int col0 = blockIdx.x * HCD_BN, row0 = blockIdx.y * HCD_BM, k0 = blockIdx.z * kslice;
+    const int wm = warp / 2, wn = warp % 2;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    uint4 ra[2], rb[2];
+    auto gload = [&](int k) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128, r = idx / 4, c = (idx % 4) * 8;
+            const int gr = min(row0 + r, rows - 1);
+            ra[i] = *reinterpret_cast<const uint4*>(nf + (size_t)gr * width + k + c);
+            rb[i] = *reinterpret_cast<const uint4*>(down + (size_t)(col0 + r) * width + k + c);
+        }
+    };
+    gload(k0);
+    for (int k = k0; k < k0 + kslice; k += HCD_BK) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128, r = idx / 4, c = (idx % 4) * 8;
+            *reinterpret_cast<uint4*>(&as[r][c]) = ra[i];
+            *reinterpret_cast<uint4*>(&bs[r][c]) = rb[i];
+        }
+        __syncthreads();
+        if (k + HCD_BK < k0 + kslice) gload(k + HCD_BK);
+#pragma unroll
+        for (int kk = 0; kk < HCD_BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &as[wm * 32 + i * 16][kk], HCD_LD);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &bs[wn * 32 + j * 16][kk], HCD_LD);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+    }
+    float* out = part + (size_t)blockIdx.z * padded * 320;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            wmma::store_matrix_sync(out + (size_t)(row0 + wm * 32 + i * 16) * 320 + col0 + wn * 32 + j * 16,
+                                    acc[i][j], 320, wmma::mem_row_major);
+}
+
 // low = linear_output(sum of the K slices in order, 1).
 extern "C" __global__ void q4_hc_down_reduce(const float* __restrict__ part, float* __restrict__ low,
                                              int rows, int padded, int splits) {
@@ -1203,6 +1262,66 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_up_tc(
 #pragma unroll
         for (int hh = 0; hh < 4; ++hh)
             value += norm[((size_t)row * 4 + hh) * dim + d] * sigmoid(sm.logit[r][hh * HCU_BF + f]);
+        mixed[(size_t)row * dim + d] = __half2float(__float2half_rn(value * .25f));
+    }
+}
+
+// q4_hc_up_tc for q4_hc_norm_inject_h's FP16 `norm`: `low` enters the MMA rounded to FP16 (one
+// MMA per step instead of the hi/lo pair) and the head mix reads the FP16 streams.
+extern "C" __global__ void __launch_bounds__(256) q4_hc_up_tc_h(
+        const float* __restrict__ low, const half* __restrict__ up, const half* __restrict__ norm,
+        float* __restrict__ mixed, int dim, int rows) {
+    __shared__ __align__(32) HcUpSmem sm;
+    const int tid = threadIdx.x, warp = tid / 32;
+    const int d0 = blockIdx.x * HCU_BF, row0 = blockIdx.y * HCU_BM;
+    const int wm = warp / 4, h = warp % 4;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wmma::fill_fragment(acc[j], 0.f);
+    for (int k = 0; k < 320; k += HCU_BK) {
+        __syncthreads();
+        {
+            const int r = tid / 8, c = (tid % 8) * 4;
+            const int gr = min(row0 + r, rows - 1);
+            const float4 v = *reinterpret_cast<const float4*>(low + (size_t)gr * 320 + k + c);
+            sm.st.ahi[r][c] = __float2half_rn(v.x);
+            sm.st.ahi[r][c + 1] = __float2half_rn(v.y);
+            sm.st.ahi[r][c + 2] = __float2half_rn(v.z);
+            sm.st.ahi[r][c + 3] = __float2half_rn(v.w);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 256, n = idx / 4, c = (idx % 4) * 8;
+            const int head = n / HCU_BF, f = n % HCU_BF;
+            *reinterpret_cast<uint4*>(&sm.st.b[n][c]) =
+                *reinterpret_cast<const uint4*>(up + (size_t)(head * dim + d0 + f) * 320 + k + c);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < HCU_BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sm.st.ahi[wm * 16][kk], HCU_LD);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sm.st.b[h * HCU_BF + j * 16][kk], HCU_LD);
+                wmma::mma_sync(acc[j], fa, fb, acc[j]);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        wmma::store_matrix_sync(&sm.logit[wm * 16][h * HCU_BF + j * 16], acc[j], 4 * HCU_BF + 4,
+                                wmma::mem_row_major);
+    __syncthreads();
+    for (int i = tid; i < HCU_BM * HCU_BF; i += 256) {
+        const int r = i / HCU_BF, f = i % HCU_BF, row = row0 + r, d = d0 + f;
+        if (row >= rows) continue;
+        float value = 0;
+#pragma unroll
+        for (int hh = 0; hh < 4; ++hh)
+            value += __half2float(norm[((size_t)row * 4 + hh) * dim + d]) * sigmoid(sm.logit[r][hh * HCU_BF + f]);
         mixed[(size_t)row * dim + d] = __half2float(__float2half_rn(value * .25f));
     }
 }
@@ -1690,9 +1809,16 @@ extern "C" __global__ void __launch_bounds__(128) q4_project_exact_packed(
 // row stays in registers and shared memory. Thread t keeps q4_norm's elements d = t + 256 j, so
 // each stream's sum of squares runs the same chain into the same block_sum; the inject warps
 // read the normalized row back in hc_dot's order. Grid rows, block 256; dim is 2560.
-extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject(
+// q4_hc_norm_inject_h stores y in FP16 for the FP16 tensor-core projections (q4_hc_down_tc_h,
+// q4_hc_up_tc_h); the inject dots still read the FP32 row.
+namespace {
+__device__ __forceinline__ void hc_put(float* p, float v) { *p = v; }
+__device__ __forceinline__ void hc_put(half* p, float v) { *p = __float2half_rn(v); }
+
+template <typename Y>
+__device__ __forceinline__ void hc_norm_inject_row(
     float* __restrict__ x, const float* __restrict__ pending_post, const float* __restrict__ pending_sub,
-    const float* __restrict__ w, float* __restrict__ y, const half* __restrict__ inject, float* __restrict__ post) {
+    const float* __restrict__ w, Y* __restrict__ y, const half* __restrict__ inject, float* __restrict__ post) {
     constexpr int dim = 2560, per = dim / 256;
     __shared__ __align__(16) float row_nf[4 * dim];
     const int row = blockIdx.x, tid = threadIdx.x;
@@ -1719,7 +1845,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject(
         for (int j = 0; j < per; ++j) {
             const int d = tid + 256 * j;
             const float o = v[j] * inv * (1.f + w[h * dim + d]);
-            y[((size_t)row * 4 + h) * dim + d] = o;
+            hc_put(&y[((size_t)row * 4 + h) * dim + d], o);
             row_nf[h * dim + d] = o;
         }
     }
@@ -1737,6 +1863,19 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject(
     }
     sum = warp_sum(sum);
     if (!lane) post[4 * row + warp] = linear_output(sum, 2);
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject(
+    float* __restrict__ x, const float* __restrict__ pending_post, const float* __restrict__ pending_sub,
+    const float* __restrict__ w, float* __restrict__ y, const half* __restrict__ inject, float* __restrict__ post) {
+    hc_norm_inject_row(x, pending_post, pending_sub, w, y, inject, post);
+}
+
+extern "C" __global__ void __launch_bounds__(256) q4_hc_norm_inject_h(
+    float* __restrict__ x, const float* __restrict__ pending_post, const float* __restrict__ pending_sub,
+    const float* __restrict__ w, half* __restrict__ y, const half* __restrict__ inject, float* __restrict__ post) {
+    hc_norm_inject_row(x, pending_post, pending_sub, w, y, inject, post);
 }
 
 // Tensor-core router logits for prefill tiles: y [rows][512] = x [rows][2560] (FP32) times the
