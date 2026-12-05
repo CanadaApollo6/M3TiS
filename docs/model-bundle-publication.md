@@ -197,10 +197,12 @@ The Qwen base and the turboderp EXL3 quantization use the Qwen Community License
 The source directory is `~/models/Qwen3.8-Flash-Next-exl3-2.68bpw`. The release directory is `~/models/Qwen3.8-Flash-Next-M3TiS-v2-slim`. The pack and the n-gram table are hardlinks to the source files.
 
 ```bash
-python3 tools/m3tis_bundle.py "$source" "$source/experts.m3tis" "$staged"
+python3 tools/m3tis_bundle.py "$source" "$source/experts.m3tis" "$staged" --verify-bytes
 ```
 
 **Layout.** The bundle drops the 73,728 language-model routed trellises (48 layers x 512 experts x 3 projections, 39,007,027,200 bytes) that `experts.m3tis` holds. It keeps 230,380 tensors (7,364,172,700 payload bytes): the MTP layer with its own 512 routed experts, the vision tower, routers, shared experts, routed expert scales and `mul1` markers. A CPU comparison read every kept tensor from both directories. All dtypes, shapes and payload bytes matched. The loader change in `qwen4_exp.rs` derives the trellis length from the pack instead of requiring the safetensors tensor. [Model loader](../crates/m3tis-models/src/qwen4_exp.rs) · [Bundle writer](../tools/m3tis_bundle.py).
+
+**Pack identity.** Without the trellises, nothing in the shards ties the pack to the scales, so a pack with the same geometry but other widths would load and produce wrong logits. Before writing, `m3tis_bundle.py` checks that the pack holds every trellis it drops, with the same layer, expert, projection, byte length and k2. With `--verify-bytes` it also compares the bytes. The index metadata records `m3tis_pack_bytes`, `m3tis_pack_layers`, `m3tis_pack_experts` and `m3tis_pack_k2`, which has one width per pack component (61,440 at k2=5 and 12,288 at k2=6). When any routed trellis is missing, the loader requires these keys and checks them against the pack. On copies of the staged directory, the loader stopped with an error when the index had no `m3tis_pack_k2` (`slim bundle metadata lacks m3tis_pack_k2`) and when one width was flipped (`layer 1 expert 88 projection 2: bundle scales are for k2=5, pack has k2=6`). Re-staging with the metadata changed only the index; both shards stayed byte-identical.
 
 **GPU parity passed.** The probe loads each directory at the serve defaults: 32,768-token context, 8,192-row prefill and decode graphs. It generates 64 greedy tokens from a 30-token chat prompt, then replays prompt and output teacher forced. The dump holds 94 vectors of 248,320 FP32 logits. Both dumps are 93,369,456 bytes with SHA-256 `74280c724608e9b43aed2037745ae619a02a3e5a73c9b0f303d3d8a67ab0b9c4`. The first-step logit FNV-1a hash is `b39f5c7ad138a006` in both. A second pair with `M3TIS_QWEN4_MTP=1` loads the MTP layer from each directory and produces the same bytes.
 
@@ -216,6 +218,7 @@ cmp full.bin slim.bin
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
+| `.gitattributes` | 1,740 | `96b9b3291e92a9534dfd7f8ed9170c6679aba6a455e19ba374d00be8bf655ae3` (the mirror's file plus `*.m3tis filter=lfs diff=lfs merge=lfs -text`) |
 | `LICENSE` | 3,235 | |
 | `README.md` | 3,410 | |
 | `chat_template.jinja` | 8,952 | |
@@ -224,11 +227,11 @@ cmp full.bin slim.bin
 | `generation_config.json` | 202 | |
 | `model-00001-of-00002.safetensors` | 4,842,093,264 | `1a5ff7608ac2bd382fa84e7d118d24da446ed1cebe9bf6afec47aca43fc74969` |
 | `model-00002-of-00002.safetensors` | 2,551,938,204 | `c015c522cced07fc28bd4f06801090277c10c62e510c3c24d9e5ba5989023b78` |
-| `model.safetensors.index.json` | 23,664,631 | |
+| `model.safetensors.index.json` | 24,328,272 | `6d864b74889e810cbb984bfcbee7d83e1bc90379ee444bc9b6aa3f200201f086` |
 | `ngram_embedding.safetensors` | 51,840,275,600 | `4d3171dd6b3018264ef6cad71996c40023dd920fb91060a5f925faaa133f95cb` (same object as the mirror) |
 | `preprocessor_config.json` | 390 | |
 | `tokenizer.json` | 12,809,320 | `0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3` (same object as the mirror) |
 | `tokenizer_config.json` | 17,928 | |
 | `video_preprocessor_config.json` | 385 | |
 
-Total download is **98,279,424,762 bytes** (91.53 GiB) plus `.gitattributes`. The full mirror is 98,404,817,301 bytes on the same basis and has no pack.
+Total download is **98,280,088,403 bytes** (91.53 GiB) plus `.gitattributes`. The full mirror is 98,404,817,301 bytes on the same basis and has no pack.
