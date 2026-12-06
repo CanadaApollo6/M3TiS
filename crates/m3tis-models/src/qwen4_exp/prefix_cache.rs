@@ -15,7 +15,7 @@ use crate::prefix_disk::{
 use crate::vision::{
     validate_vision_span_keys, vision_prefix_keys_compatible, VisionEmbedSpan, VisionSpanKey,
 };
-use m3tis_cuda::tiered_kv::TieredKvSnapshot;
+use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvSnapshot};
 use m3tis_cuda::Stream;
 use std::io;
 use std::path::Path;
@@ -322,7 +322,7 @@ impl PrefixCache {
         }
     }
 
-    fn persist_to_disk(&mut self, snap: &Qwen4PrefixSnapshot) {
+    fn persist_to_disk(&mut self, snap: &Qwen4PrefixSnapshot, has_tiered_kv: bool) {
         let Some(ref mut disk) = self.disk else {
             return;
         };
@@ -335,7 +335,7 @@ impl PrefixCache {
             pos: snap.tokens.len(),
             has_logits: snap.last_logits.is_some(),
             has_drafter: snap.mtp.is_some() || snap.dflash.is_some(),
-            has_tiered_kv: false,
+            has_tiered_kv,
         };
         if let Err(e) = disk.save_stream(&meta, |w| write_payload(w, snap)) {
             eprintln!("[prefix-disk] warning: failed to persist Qwen4Exp snapshot: {e}");
@@ -422,7 +422,7 @@ impl PrefixCache {
                 None
             };
             if let Some(ref s) = clone_for_disk {
-                self.persist_to_disk(s);
+                self.persist_to_disk(s, state.tiered_kv.is_active_for(state.max_ctx));
             }
             return Ok(());
         }
@@ -442,7 +442,7 @@ impl PrefixCache {
             if want_mtp { mtp_pos } else { None },
             dflash,
         )?;
-        self.persist_to_disk(&snap);
+        self.persist_to_disk(&snap, state.tiered_kv.is_active_for(state.max_ctx));
         self.push_ram(snap);
         Ok(())
     }
@@ -910,6 +910,9 @@ fn validate_snapshot(
                 {
                     return Err("Qwen4Exp Attn layer count mismatch".to_owned());
                 }
+                if snap.attn_kv[attn_i].cold_end != snap.attn_kv[0].cold_end {
+                    return Err("Qwen4Exp trunk KV frontiers differ".to_owned());
+                }
                 kv.validate_snapshot(&snap.attn_kv[attn_i], pos)
                     .map_err(|e| format!("Qwen4Exp KV[{attn_i}] invalid: {e}"))?;
                 let (want_raw, want_pooled) = if index.is_some() {
@@ -1170,6 +1173,8 @@ fn fingerprint_from_identities(
     shards_meta_digest: u64,
     pack_digest: u64,
     max_ctx: usize,
+    tiered_kv: TieredKvConfig,
+    max_chunk_rows: usize,
     has_mtp: bool,
     num_layers: usize,
     vision_tag: &str,
@@ -1196,6 +1201,16 @@ fn fingerprint_from_identities(
         u8::from(mtp::mean_tap()),
     ];
     h.update(&flags);
+    h.update(&[u8::from(tiered_kv.is_active_for(max_ctx)),
+        u8::from(tiered_kv.hot_dtype == m3tis_cuda::tiered_kv::KvHotDtype::Fp16)]);
+    h.update(tiered_kv.cold_fmt.as_str().as_bytes());
+    if tiered_kv.is_active_for(max_ctx) {
+        // The snapshot stores live hot rows at their physical ring offsets.
+        h.update(&(max_chunk_rows as u64).to_le_bytes());
+    }
+    for size in [tiered_kv.n_sink, tiered_kv.hot_window, tiered_kv.flush_block] {
+        h.update(&(size as u64).to_le_bytes());
+    }
     h.update(&(mtp::position_shift() as u64).to_le_bytes());
     h.update(&(num_layers as u64).to_le_bytes());
     h.update(vision_tag.as_bytes());
@@ -1238,6 +1253,8 @@ fn compute_fingerprint(
         model.shards_meta_digest,
         pack_digest,
         max_ctx,
+        model.tiered_kv,
+        model.dev.ds.max_rows.max(super::MAX_VERIFY_GRAPH_ROWS),
         model.mtp.is_some(),
         model.layers.len(),
         vision_tag,
@@ -1409,12 +1426,87 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_isolates_tiered_kv_layouts() {
+        use m3tis_cuda::tiered_kv::ColdKvFormat::{Int8, WhtQ4};
+        let q4 = TieredKvConfig::tiered(WhtQ4, 64, 2048).with_fp16();
+        let hash = |cfg, ctx, chunk| fingerprint_from_identities("qwen4_exp", 2560,
+            11, 22, 33, 44, ctx, cfg, chunk, true, 48, "v", None);
+        let configs = [
+            TieredKvConfig::fp16(), q4, TieredKvConfig { cold_fmt: Int8, ..q4 },
+            TieredKvConfig { hot_window: 3072, ..q4 }, TieredKvConfig { n_sink: 0, ..q4 },
+            TieredKvConfig { flush_block: 256, ..q4 }, TieredKvConfig::tiered(WhtQ4, 64, 2048),
+        ];
+        let unique: std::collections::HashSet<_> = configs.map(|cfg| hash(cfg, 8192, 64)).into();
+        assert_eq!(unique.len(), configs.len());
+        assert_ne!(hash(q4, 2100, 64), hash(q4, 8192, 64));
+        assert_ne!(hash(q4, 8192, 64), hash(q4, 8192, 256));
+    }
+
+    #[test]
+    fn disk_roundtrip_restores_fp16_trunk_and_mtp_after_ring_wrap() {
+        use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvKernels, TieredKvLayer};
+        use m3tis_cuda::CudaContext;
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let kernels = TieredKvKernels::load(&ctx).unwrap();
+        let dir = std::env::temp_dir().join(format!("m3tis_qwen4_tiered_{}", std::process::id()));
+        let pos = 2563;
+        for fmt in [ColdKvFormat::Int8, ColdKvFormat::WhtQ4] {
+            let cfg = TieredKvConfig::tiered(fmt, 65, 2048).with_fp16();
+            let alloc = || TieredKvLayer::alloc(&ctx, cfg, 4096, 2, 256, 16).unwrap();
+            let mut snap = sample_snapshot(true, false);
+            snap.tokens = (0..pos as i32).collect();
+            let mut trunk = alloc();
+            let mut mtp = alloc();
+            for (layer, length, marker) in [(&mut trunk, pos, 0x3c00u32), (&mut mtp, pos-1, 0x4000)] {
+                let mut start = 0;
+                while start < length {
+                    let slot = start % layer.hot_cap;
+                    let rows = (length-start).min(16).min(layer.hot_cap-slot);
+                    let data = marker + (start % 997) as u32;
+                    stream.memset_d32_async(layer.hot_k.at(slot*1024), data | (data << 16), rows*256).unwrap();
+                    stream.memset_d32_async(layer.hot_v.at(slot*1024), (data | (data << 16)) ^ 0x80008000, rows*256).unwrap();
+                    layer.on_kv_written(&kernels, &stream, start, rows).unwrap();
+                    start += rows;
+                    layer.maybe_evict(&kernels, &stream, start).unwrap();
+                }
+            }
+            assert!(pos > trunk.hot_cap && trunk.cold_end() > 0);
+            snap.attn_kv[0] = trunk.snapshot(&stream, pos).unwrap();
+            let m = snap.mtp.as_mut().unwrap();
+            m.mtp_pos = pos - 1;
+            m.kv = mtp.snapshot(&stream, pos-1).unwrap();
+            stream.synchronize().unwrap();
+            let store = || DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fmt as u64, 64 << 20).unwrap();
+            PrefixCache::new(0, Some(store())).persist_to_disk(&snap, true);
+            let mut reopened = store();
+            let (meta, body) = reopened.load_stream(0, read_payload).unwrap();
+            assert!(meta.has_tiered_kv && meta.has_drafter);
+            for (written, stored, length) in [(&snap.attn_kv[0], &body.attn_kv[0], pos),
+                (&snap.mtp.as_ref().unwrap().kv, &body.mtp.as_ref().unwrap().kv, pos-1)] {
+                let mut fresh = alloc();
+                fresh.restore(&stream, stored, length).unwrap();
+                let restored = fresh.snapshot(&stream, length).unwrap();
+                stream.synchronize().unwrap();
+                assert_eq!(written.cold_end, restored.cold_end);
+                for (a,b) in [(&written.sink_k, &restored.sink_k), (&written.sink_v, &restored.sink_v),
+                    (&written.hot_k, &restored.hot_k), (&written.hot_v, &restored.hot_v),
+                    (&written.cold_k_q, &restored.cold_k_q), (&written.cold_v_q, &restored.cold_v_q),
+                    (&written.cold_k_s, &restored.cold_k_s), (&written.cold_v_s, &restored.cold_v_s)] {
+                    assert!(!a.is_empty() && a == b);
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fingerprint_changes_when_dense_shards_change_and_ram_upgrades_to_mtp() {
-        let fp1 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 33, 44, 8192, true, 48, "v", None);
-        let fp2 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 34, 44, 8192, true, 48, "v", None);
-        let fp3 = fingerprint_from_identities("qwen4_exp", 2560, 12, 22, 33, 44, 8192, true, 48, "v", None);
-        let fp4 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, true, 40, "v", None);
-        let fp5 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, false, 40, "v", Some((100, 200, 1)));
+        let fp1 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, true, 48, "v", None);
+        let fp2 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 34, 44, 8192, TieredKvConfig::fp16(), 64, true, 48, "v", None);
+        let fp3 = fingerprint_from_identities("qwen4_exp", 2560, 12, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, true, 48, "v", None);
+        let fp4 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, true, 40, "v", None);
+        let fp5 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, false, 40, "v", Some((100, 200, 1)));
         assert_ne!(fp1, fp4, "different Qwen4 architectures must have distinct prefix fingerprints");
         assert_ne!(fp4, fp5, "attaching a DFlash2 drafter must change the prefix fingerprint");
         assert_ne!(

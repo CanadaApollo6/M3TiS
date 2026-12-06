@@ -34,6 +34,7 @@ pub(super) struct MtpHead {
     /// Pre-allocated small-batch staging (`r <= MAX_VERIFY_GRAPH_ROWS`) so chained MTP drafts
     /// perform zero `cuMemAlloc`/`cuMemFree` device syncs in the hot decode loop.
     draft_host_emb: Option<PinnedHostBuf>,
+    draft_upload_done: Option<m3tis_cuda::Event>,
     draft_dev_emb: Option<DeviceBuf>,
     draft_x: Option<[DeviceBuf; 2]>,
     draft_ping: usize,
@@ -61,6 +62,7 @@ impl MtpHead {
             scales: Vec::new(),
             state: None,
             draft_host_emb: None,
+            draft_upload_done: None,
             draft_dev_emb: None,
             draft_x: None,
             draft_ping: 0,
@@ -97,6 +99,7 @@ impl MtpHead {
             scales: Vec::new(),
             state: None,
             draft_host_emb: None,
+            draft_upload_done: None,
             draft_dev_emb: None,
             draft_x: None,
             draft_ping: 0,
@@ -105,7 +108,7 @@ impl MtpHead {
 
     /// Pointer, width and packed scale tables for the grouped kernels (all experts resident,
     /// slot = expert id), and the attention state.
-    pub(super) fn finish(&mut self, d: &Device, max_ctx: usize) -> Result<()> {
+    pub(super) fn finish(&mut self, d: &Device, max_ctx: usize, cfg: TieredKvConfig) -> Result<()> {
         let dims = d.dims;
         for j in 0..3 {
             let ptrs: Vec<u64> = self.experts.iter().map(|e| e[j].trellis.ptr()).collect();
@@ -129,9 +132,10 @@ impl MtpHead {
             }
             self.scales.push(packed);
         }
-        self.state = Some(Qwen4ExpModel::attn_state(d, max_ctx)?);
-        self.zero_shifted_prefix(&d.s)?;
+        self.state = Some(Qwen4ExpModel::attn_state(d, max_ctx, cfg)?);
+        self.reset_kv(d)?;
         let max_r = MAX_VERIFY_GRAPH_ROWS;
+        self.draft_upload_done = Some(d.ctx.event()?);
         self.draft_host_emb = Some(d.ctx.alloc_pinned(max_r * dims.d * 4)?);
         self.draft_dev_emb = Some(d.ctx.alloc_device(max_r * dims.d * 4)?);
         self.draft_x = Some([
@@ -143,26 +147,42 @@ impl MtpHead {
         Ok(())
     }
 
+    fn tile_rows(&self, pos: usize, rows: usize) -> usize {
+        match &self.state {
+            Some(MixerState::Attn { kv, .. }) => kv.next_eviction_boundary(pos)
+                .map_or(rows, |end| rows.min(end - pos)),
+            _ => rows,
+        }
+    }
+
+    pub(super) fn reset_kv(&mut self, d: &Device) -> Result<()> {
+        if let Some(MixerState::Attn { kv, .. }) = &mut self.state { kv.reset(); }
+        self.zero_shifted_prefix(d)
+    }
+
     /// Zero any skipped leading KV / raw-index rows `[0..position_shift())` when `M3TIS_QWEN4_MTP_POS > 0`
     /// so shifted-position drafting and prefix snapshots never depend on uninitialized device memory.
-    pub(super) fn zero_shifted_prefix(&self, stream: &Stream) -> Result<()> {
-        let shift = position_shift();
+    pub(super) fn zero_shifted_prefix(&mut self, d: &Device) -> Result<()> {
+        let stream = &d.s;
+        let shift = position_shift().min(self.capacity());
         if shift == 0 {
             return Ok(());
         }
-        if let Some(MixerState::Attn { kv, index }) = &self.state {
+        if let Some(MixerState::Attn { kv, index }) = &mut self.state {
             let rows = shift.min(kv.hot_cap);
             let kv_words = (rows * 2 * 256 * 2) / 4;
             if kv_words > 0 {
                 stream.memset_d32_async(kv.hot_k.ptr(), 0, kv_words)?;
                 stream.memset_d32_async(kv.hot_v.ptr(), 0, kv_words)?;
             }
+            kv.on_kv_written(&d.tkv, stream, 0, shift)?;
+            kv.maybe_evict(&d.tkv, stream, shift)?;
             if let Some(planes) = index {
-                let raw_words = (rows * 128 * 2) / 4;
+                let raw_words = (shift * 128 * 2) / 4;
                 if raw_words > 0 {
                     stream.memset_d32_async(planes.raw.ptr(), 0, raw_words)?;
                 }
-                let pooled_words = ((rows / 4) * 128 * 2) / 4;
+                let pooled_words = ((shift / 4) * 128 * 2) / 4;
                 if pooled_words > 0 {
                     stream.memset_d32_async(planes.pooled.ptr(), 0, pooled_words)?;
                 }
@@ -188,7 +208,7 @@ impl MtpHead {
     /// Positions the MTP block's KV cache and index planes hold (the trunk's `max_ctx`).
     fn capacity(&self) -> usize {
         match &self.state {
-            Some(MixerState::Attn { kv, .. }) => kv.hot_cap,
+            Some(MixerState::Attn { kv, .. }) => kv.max_ctx,
             _ => 0,
         }
     }
@@ -220,16 +240,16 @@ impl MtpHead {
 impl Qwen4ExpModel {
     /// Cache positions the MTP block can still write at and after `pos`.
     pub(super) fn mtp_room(&self, pos: usize) -> usize {
-        self.mtp.as_ref().map_or(0, |m| m.capacity().saturating_sub(pos + position_shift()))
+        self.mtp.as_ref().map_or(0, |m| m.capacity().saturating_sub(pos.saturating_add(position_shift())))
     }
 
     /// MTP rows at positions `pos..pos + r`: `stack` holds r pre-mixer stream stacks
     /// (`[r, HD]` f32, from the trunk or a previous MTP row) and `tokens` the r tokens that
     /// follow them. Returns the MTP output stacks (the next chained draft's input) and, with
     /// `draft`, the last row's greedy draft.
-    pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize, draft: bool)
+    pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize, draft: bool, commit_kv: bool)
         -> Result<(DeviceBuf, Option<i32>)> {
-        self.mtp_forward_multimodal(stack, tokens, pos, 0, &[], None, draft)
+        self.mtp_forward_multimodal(stack, tokens, pos, 0, &[], None, draft, commit_kv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -242,8 +262,24 @@ impl Qwen4ExpModel {
         vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
         mrope_pos: Option<&[i32]>,
         draft: bool,
+        commit_kv: bool,
     ) -> Result<(DeviceBuf, Option<i32>)> {
         let r = tokens.len();
+        if r > self.mtp_room(pos) { return Err("MTP rows exceed the MTP cache".into()); }
+        let at = pos + position_shift();
+        let first = self.mtp.as_ref().ok_or("MTP head not loaded")?.tile_rows(at, r);
+        if commit_kv && first < r {
+            let row_bytes = self.dev.dims.hd * 4;
+            let (a, _) = self.mtp_forward_multimodal(stack, &tokens[..first], pos, embed_pos0,
+                vision_spans, mrope_pos.map(|mp| &mp[..first * 3]), false, true)?;
+            let (b, token) = self.mtp_forward_multimodal(stack + (first * row_bytes) as u64,
+                &tokens[first..], pos + first, embed_pos0 + first, vision_spans,
+                mrope_pos.map(|mp| &mp[first * 3..]), draft, true)?;
+            let joined = self.dev.ctx.alloc_device(r * row_bytes)?;
+            self.dev.s.dtod_async(joined.ptr(), a.ptr(), a.len())?;
+            self.dev.s.dtod_async(joined.at(a.len()), b.ptr(), b.len())?;
+            return Ok((joined, token));
+        }
         let emb = self.embedding_with_vision(tokens, embed_pos0, vision_spans)?;
         let d_mrope = match mrope_pos {
             Some(mp) => Some(self.dev.upload(mp)?),
@@ -253,9 +289,6 @@ impl Qwen4ExpModel {
         let dims = d.dims;
         let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
         // M3TIS_QWEN4_MTP_POS shifts every row's cache position.
-        if pos + position_shift() + r > mtp.capacity() {
-            return Err("MTP rows exceed the MTP cache".into());
-        }
         let normed = d.temp(r * dims.hd * 4)?;
         d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), dims.d, r * 4)?;
         let h = d.exl(normed.ptr(), InputDType::F32, &mtp.fc_hidden, 4 * r, InputDType::F32)?;
@@ -279,6 +312,7 @@ impl Qwen4ExpModel {
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
         d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
+        if commit_kv { state.commit_kv(&d.tkv, &d.s, at, r)?; }
         if !draft {
             return Ok((x, None));
         }
@@ -298,23 +332,39 @@ impl Qwen4ExpModel {
         pos: usize,
         draft_greedy: bool,
         want_logits: bool,
+        commit_kv: bool,
     ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>)> {
         let r = tokens.len();
         if r == 0 || r > MAX_VERIFY_GRAPH_ROWS {
             return Err(format!("mtp_forward_fast expects 1..={MAX_VERIFY_GRAPH_ROWS} rows, got {r}").into());
         }
+        if r > self.mtp_room(pos) { return Err("MTP rows exceed the MTP cache".into()); }
+        let at = pos + position_shift();
+        let first = self.mtp.as_ref().ok_or("MTP head not loaded")?.tile_rows(at, r);
+        if commit_kv && first < r {
+            let row_bytes = self.dev.dims.hd * 4;
+            let (before, _) = self.mtp_forward(stack, &tokens[..first], pos, false, true)?;
+            let (after, token, logits) = self.mtp_forward_fast(stack + (first * row_bytes) as u64,
+                &tokens[first..], pos + first, draft_greedy, want_logits, true)?;
+            let mtp = self.mtp.as_mut().unwrap();
+            let joined = mtp.draft_x.as_ref().unwrap()[mtp.draft_ping & 1].ptr();
+            mtp.draft_ping ^= 1;
+            self.dev.s.dtod_async(joined, before.ptr(), before.len())?;
+            self.dev.s.dtod_async(joined + before.len() as u64, after, (r - first) * row_bytes)?;
+            return Ok((joined, token, logits));
+        }
         let d = &self.dev;
         let dims = d.dims;
         let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
-        if pos + position_shift() + r > mtp.capacity() {
-            return Err("MTP rows exceed the MTP cache".into());
-        }
         let host_emb = mtp.draft_host_emb.as_mut().expect("MTP draft staging");
         let dev_emb = mtp.draft_dev_emb.as_ref().expect("MTP draft dev emb");
+        let upload_done = mtp.draft_upload_done.as_ref().expect("MTP draft upload event");
+        upload_done.synchronize()?;
         self.embed.gather_f32(tokens, &mut host_emb.as_f32_mut()[..r * dims.d]);
         unsafe {
             d.s.htod_async(dev_emb.ptr(), host_emb.as_ptr(), r * dims.d * 4)?;
         }
+        upload_done.record(&d.s)?;
         let ping = mtp.draft_ping & 1;
         mtp.draft_ping ^= 1;
         let x_buf = &mtp.draft_x.as_ref().expect("MTP draft ping-pong")[ping];
@@ -338,6 +388,7 @@ impl Qwen4ExpModel {
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
         d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
+        if commit_kv { state.commit_kv(&d.tkv, &d.s, at, r)?; }
         if !draft_greedy && !want_logits {
             return Ok((x_ptr, None, None));
         }
@@ -405,37 +456,36 @@ impl Qwen4ExpEngine {
             return Err("invalid MTP acceptance range".into());
         }
         self.reset()?;
-        let seq = &tokens[..n];
-        let tiles = if seq.len() <= CHUNK {
-            vec![self.model.forward(&mut self.state, seq)?]
-        } else {
-            self.model.prefill_streams(&mut self.state, seq)?
-        };
-        let hd = self.model.dev.dims.hd;
-        let stacks = self.model.dev.ctx.alloc_device(n * hd * 4)?;
+        let row_bytes = self.model.dev.dims.hd * 4;
+        let stacks = self.model.dev.ctx.alloc_device((end - start) * row_bytes)?;
         let mut targets = vec![-1; n];
-        let mut row0 = 0;
-        for x in &tiles {
-            let rows = x.len() / (hd * 4);
-            self.model.dev.s.dtod_async(stacks.at(row0 * hd * 4), x.ptr(), x.len())?;
-            let (mixed, _) = self.model.dev.mix(x, &self.model.final_site, rows)?;
-            for row in 0..rows {
-                if row0 + row > start {
-                    targets[row0 + row] = self.model.greedy_row(&mixed, row)?;
+        self.visit_prefill_tiles(&tokens[..n], |engine, row0, tile, rows| {
+            // Consume prompt rows once. Only the draft interval needs retained trunk stacks.
+            let prompt_rows = start.saturating_sub(row0).min(rows);
+            for offset in (0..prompt_rows).step_by(CHUNK) {
+                let pos = row0 + offset;
+                let count = (prompt_rows - offset).min(CHUNK);
+                engine.model.mtp_forward(tile.at(offset * row_bytes),
+                    &tokens[pos + 1..pos + 1 + count], pos, false, true)?;
+            }
+            let first = row0.max(start);
+            let last = (row0 + rows).min(end);
+            if first < last {
+                engine.model.dev.s.dtod_async(stacks.at((first - start) * row_bytes),
+                    tile.at((first - row0) * row_bytes), (last - first) * row_bytes)?;
+            }
+            let first_target = (start + 1).saturating_sub(row0);
+            if first_target < rows {
+                let (mixed, _) = engine.model.dev.mix(tile, &engine.model.final_site, rows)?;
+                for row in first_target..rows {
+                    targets[row0 + row] = engine.model.greedy_row(&mixed, row)?;
                 }
             }
-            row0 += rows;
-        }
-        drop(tiles);
-        let mut p = 0;
-        while p < start {
-            let r = (start - p).min(CHUNK);
-            self.model.mtp_forward(stacks.at(p * hd * 4), &tokens[p + 1..p + 1 + r], p, false)?;
-            p += r;
-        }
+            Ok(())
+        })?;
         let mut out = MtpAcceptance { positions: end - start, accepted: vec![0; depth] };
         for t in start..end {
-            let (mut x, first) = self.model.mtp_forward(stacks.at(t * hd * 4), &tokens[t + 1..t + 2], t, true)?;
+            let (mut x, first) = self.model.mtp_forward(stacks.at((t - start) * row_bytes), &tokens[t + 1..t + 2], t, true, true)?;
             let mut draft = first.expect("MTP draft");
             for j in 0..depth {
                 if draft != targets[t + 1 + j] {
@@ -443,7 +493,7 @@ impl Qwen4ExpEngine {
                 }
                 out.accepted[j] += 1;
                 if j + 1 < depth {
-                    let (next, chained) = self.model.mtp_forward(x.ptr(), &[draft], t + 1 + j, true)?;
+                    let (next, chained) = self.model.mtp_forward(x.ptr(), &[draft], t + 1 + j, true, false)?;
                     x = next;
                     draft = chained.expect("MTP draft");
                 }

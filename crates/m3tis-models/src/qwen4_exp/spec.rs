@@ -379,7 +379,7 @@ impl Qwen4ExpModel {
     /// (see `Device::exact_rows`), so every row matches a one-row decode forward bit for bit.
     pub(super) fn verify(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
         self.dev.exact_rows.set(exact_verify());
-        let x = self.forward(st, tokens);
+        let x = self.forward_inner(st, tokens, &[], None, false, |_, _| {});
         self.dev.exact_rows.set(false);
         x
     }
@@ -449,7 +449,7 @@ impl Qwen4ExpModel {
         }
         let mut drafts = Vec::with_capacity(k);
         let (mut cur_ptr, mut cur_r) = if tokens.len() <= MAX_VERIFY_GRAPH_ROWS {
-            let (ptr, draft, _) = self.mtp_forward_fast(stacks, tokens, pos, true, false)?;
+            let (ptr, draft, _) = self.mtp_forward_fast(stacks, tokens, pos, true, false, true)?;
             drafts.push(draft.expect("MTP draft"));
             (ptr, tokens.len())
         } else {
@@ -458,7 +458,7 @@ impl Qwen4ExpModel {
             while done < tokens.len() {
                 let r = (tokens.len() - done).min(CHUNK);
                 let end = done + r == tokens.len();
-                let (x, draft) = self.mtp_forward(stacks + (done * hd * 4) as u64, &tokens[done..done + r], pos + done, end)?;
+                let (x, draft) = self.mtp_forward(stacks + (done * hd * 4) as u64, &tokens[done..done + r], pos + done, end, true)?;
                 last = Some((x, r));
                 if end {
                     drafts.push(draft.expect("MTP draft"));
@@ -469,7 +469,7 @@ impl Qwen4ExpModel {
             let mut at = pos + tokens.len();
             if drafts.len() < k && self.mtp_room(at) > 0 {
                 let previous = *drafts.last().unwrap();
-                let (ptr, draft, _) = self.mtp_forward_fast(x.at((r - 1) * hd * 4), &[previous], at, true, false)?;
+                let (ptr, draft, _) = self.mtp_forward_fast(x.at((r - 1) * hd * 4), &[previous], at, true, false, false)?;
                 drafts.push(draft.expect("MTP draft"));
                 at += 1;
                 return self.mtp_chain_greedy(ptr, drafts, at, k);
@@ -485,6 +485,7 @@ impl Qwen4ExpModel {
                 at,
                 true,
                 false,
+                false,
             )?;
             drafts.push(draft.expect("MTP draft"));
             cur_ptr = next_ptr;
@@ -497,7 +498,7 @@ impl Qwen4ExpModel {
     fn mtp_chain_greedy(&mut self, mut cur_ptr: CuDevicePtr, mut drafts: Vec<i32>, mut at: usize, k: usize) -> Result<Vec<i32>> {
         while drafts.len() < k && self.mtp_room(at) > 0 {
             let prev = *drafts.last().unwrap();
-            let (next_ptr, draft, _) = self.mtp_forward_fast(cur_ptr, &[prev], at, true, false)?;
+            let (next_ptr, draft, _) = self.mtp_forward_fast(cur_ptr, &[prev], at, true, false, false)?;
             drafts.push(draft.expect("MTP draft"));
             cur_ptr = next_ptr;
             at += 1;
@@ -523,7 +524,7 @@ impl Qwen4ExpModel {
         }
         let mut drafts = Vec::with_capacity(k);
         let mut probs = Vec::with_capacity(k);
-        let (mut cur_ptr, _, logits) = self.mtp_forward_fast(stacks, tokens, pos, false, true)?;
+        let (mut cur_ptr, _, logits) = self.mtp_forward_fast(stacks, tokens, pos, false, true, true)?;
         let q0 = filtered_softmax(&logits.expect("MTP draft logits"), temperature, top_p);
         let d0 = sample_from_probs(&q0, rng);
         drafts.push(d0);
@@ -538,6 +539,7 @@ impl Qwen4ExpModel {
                 at,
                 false,
                 true,
+                false,
             )?;
             let q = filtered_softmax(&logits.expect("MTP draft logits"), temperature, top_p);
             let dj = sample_from_probs(&q, rng);
@@ -560,6 +562,22 @@ impl Qwen4ExpEngine {
                 Ok(Stacks::Graph(graphs.rows(&mut self.model, &mut self.state, tokens)?)),
             _ => Ok(Stacks::Eager(self.model.verify(&mut self.state, tokens)?)),
         }
+    }
+
+    /// Restore recurrent state for a partial acceptance, then archive only the consumed KV rows.
+    fn commit_verified(&mut self, pos: usize, rows: &[i32], keep: usize, graph: bool) -> Result<()> {
+        let accepted = &rows[..keep];
+        if keep < rows.len() {
+            self.mtp_snapshot.as_ref().expect("speculative snapshot")
+                .restore(&self.model.dev, &mut self.state)?;
+            let replayed = if graph {
+                self.graphs.as_ref().expect("verify graph")
+                    .replay_commit(&self.model, &mut self.state, rows.len(), accepted)?
+            } else { false };
+            if !replayed { self.verify_rows(accepted)?; }
+            self.check_decode()?;
+        }
+        self.state.commit_kv(&self.model.dev.tkv, &self.model.dev.s, pos, keep)
     }
 
     /// Capture the verify graphs up to `widest` rows before a timed section.
@@ -809,6 +827,7 @@ impl Qwen4ExpEngine {
 
             let room = (limit - result.generated_tokens.len())
                 .min(self.max_ctx().saturating_sub(self.state.position).saturating_sub(1));
+            let room = self.state.tile_rows(self.state.position, room + 1) - 1;
             let want_k = k.min(room);
             let position = self.state.position;
             let (drafts, draft_dists) = if want_k > 0 {
@@ -906,13 +925,12 @@ impl Qwen4ExpEngine {
                     break;
                 }
             }
-            if stopped {
-                result.decode_steps += round_steps;
-                break;
-            }
-            result.decode_steps += accepted + 1;
+            // The terminal draft was produced by the previous input row. Keep exactly
+            // the inputs that a serial decode would have consumed before stopping.
+            let keep = if stopped { round_steps } else { accepted + 1 };
+            result.decode_steps += keep;
 
-            // Ingest the accepted target taps `[0..accepted+1]` BEFORE any eager fallback could
+            // Ingest the consumed target taps `[0..keep]` BEFORE any eager fallback could
             // overwrite `taps`. When `taps` is a fixed graph buffer, `ingest_taps_async` runs
             // inside a zero-sync CUDA Graph on the same stream right before the next `propose`.
             let t_ing = Instant::now();
@@ -923,7 +941,7 @@ impl Qwen4ExpEngine {
                         &self.model.dev.s,
                         &self.model.dev.linear,
                         *ptr,
-                        accepted + 1,
+                        keep,
                         position,
                         None,
                     )?;
@@ -933,7 +951,7 @@ impl Qwen4ExpEngine {
                         &self.model.dev.s,
                         &self.model.dev.linear,
                         buf.ptr(),
-                        accepted + 1,
+                        keep,
                         position,
                         None,
                     )?;
@@ -941,34 +959,10 @@ impl Qwen4ExpEngine {
             }
             stats.draft_secs += t_ing.elapsed().as_secs_f64();
 
-            if accepted < drafted {
-                let t_c = Instant::now();
-                self.mtp_snapshot
-                    .as_ref()
-                    .expect("DFlash snapshot")
-                    .restore(&self.model.dev, &mut self.state)?;
-                let replayed = if used_verify_graph {
-                    self.graphs
-                        .as_ref()
-                        .map(|g| {
-                            g.replay_commit(
-                                &self.model,
-                                &mut self.state,
-                                rows.len(),
-                                &rows[..accepted + 1],
-                            )
-                        })
-                        .transpose()?
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                if !replayed {
-                    self.verify_rows(&rows[..accepted + 1])?;
-                    self.check_decode()?;
-                }
-                stats.commit_secs += t_c.elapsed().as_secs_f64();
-            }
+            let t_c = Instant::now();
+            self.commit_verified(position, &rows, keep, used_verify_graph)?;
+            stats.commit_secs += t_c.elapsed().as_secs_f64();
+            if stopped { break; }
             token = bonus;
         }
         result.decode_secs = start.elapsed().as_secs_f64();
@@ -1092,6 +1086,7 @@ impl Qwen4ExpEngine {
                     vision_spans,
                     bridge_mr,
                     false,
+                    true,
                 )?;
             }
             let mut first = None;
@@ -1134,6 +1129,7 @@ impl Qwen4ExpEngine {
                             vision_spans,
                             mtp_mr,
                             false,
+                            true,
                         )?;
                         p += r;
                     }
@@ -1143,14 +1139,10 @@ impl Qwen4ExpEngine {
                 if self.state.position == n {
                     self.state.rope_delta = final_rope_delta;
                     self.model.dev.rope_delta.set(final_rope_delta);
-                    let last = tiles.last().expect("prefill tile");
-                    let rows = last.len() / (hd * 4);
-                    // prefill_batch hands the last partial tile (not the whole stream) to the head.
-                    let tail_rows = (tokens.len() - 1) % CHUNK + 1;
-                    let tail = self.model.dev.ctx.alloc_device(tail_rows * hd * 4)?;
-                    self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * hd * 4), tail_rows * hd * 4)?;
+                    let tail = self.model.prefill_tail(tiles, tokens.len())?;
+                    let tail_rows = tail.len() / (hd * 4);
                     let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
-                    self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * hd * 4), hd * 4)?;
+                    self.model.dev.s.dtod_async(last_stack.ptr(), tail.at((tail_rows - 1) * hd * 4), hd * 4)?;
                     if use_cache || !greedy {
                         let scores = self.model.device_logits_row(&mixed, tail_rows - 1)?;
                         let host_logits = self.model.dev.read::<f32>(&scores)?;
@@ -1284,6 +1276,7 @@ impl Qwen4ExpEngine {
                                 &pause_tokens[..catch - 1],
                                 pause_start_pos,
                                 false,
+                                true,
                             )?;
                         }
                         self.model.mtp_drafts_stochastic(
@@ -1307,6 +1300,7 @@ impl Qwen4ExpEngine {
             // Verify the pending token and as many drafts as the limit and context leave room for.
             let room = (limit - result.generated_tokens.len())
                 .min(self.max_ctx().saturating_sub(self.state.position).saturating_sub(1));
+            let room = self.state.tile_rows(self.state.position, room + 1) - 1;
             let drafted = drafts.len().min(room);
             let mut rows = Vec::with_capacity(drafted + 1);
             rows.push(token);
@@ -1348,24 +1342,6 @@ impl Qwen4ExpEngine {
             stats.rounds += 1;
             stats.total_drafted += drafted;
             stats.total_accepted += accepted;
-            if accepted < drafted {
-                let t = Instant::now();
-                self.mtp_snapshot.as_ref().expect("MTP snapshot").restore(&self.model.dev, &mut self.state)?;
-                let replayed = if used_verify_graph {
-                    self.graphs
-                        .as_ref()
-                        .map(|g| g.replay_commit(&self.model, &mut self.state, rows.len(), &rows[..accepted + 1]))
-                        .transpose()?
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                if !replayed {
-                    // Fallback (eager / replay disabled): narrower verify width leaves x intact.
-                    self.verify_rows(&rows[..accepted + 1])?;
-                }
-                stats.commit_secs += t.elapsed().as_secs_f64();
-            }
             // Emit the accepted drafts; the bonus becomes the next pending token.
             // Count actual decode steps executed under the scalar convention (includes any
             // terminal EOS-producing step).
@@ -1389,11 +1365,12 @@ impl Qwen4ExpEngine {
                     break;
                 }
             }
-            if stopped {
-                result.decode_steps += round_steps;
-                break;
-            }
-            result.decode_steps += accepted + 1;
+            let keep = if stopped { round_steps } else { accepted + 1 };
+            let t = Instant::now();
+            self.commit_verified(position, &rows, keep, used_verify_graph)?;
+            stats.commit_secs += t.elapsed().as_secs_f64();
+            result.decode_steps += keep;
+            if stopped { break; }
             if drafted > 0 {
                 adaptive.observe_round(accepted, position >= DENSE_LIMIT);
             }
@@ -1404,7 +1381,7 @@ impl Qwen4ExpEngine {
             if adaptive.is_paused() {
                 // Keep MTP caught up through the accepted rows + bonus before entering serial pause.
                 if next.len() <= self.model.mtp_room(position) {
-                    self.model.mtp_forward_fast(x.ptr(), &next, position, false, false)?;
+                    self.model.mtp_forward_fast(x.ptr(), &next, position, false, false, true)?;
                 }
                 drafts.clear();
                 draft_probs.clear();
@@ -1518,14 +1495,18 @@ impl Qwen4ExpEngine {
     pub(super) fn teacher_forced_verify(&mut self, tokens: &[i32], split: usize, rows: usize,
                                         on_logits: &mut dyn FnMut(usize, &[f32], bool) -> Result<()>) -> Result<()> {
         let mut snapshot = if verify_fresh() { Some(Snapshot::new(&self.model.dev, &self.state)?) } else { None };
-        for (c, chunk) in tokens[split..].chunks(rows).enumerate() {
+        let mut start = split;
+        while start < tokens.len() {
+            let pos = self.state.position;
+            let n = self.state.tile_rows(pos, (tokens.len() - start).min(rows));
+            let chunk = &tokens[start..start + n];
             if let Some(s) = snapshot.as_mut() {
                 s.save(&self.model.dev, &self.state)?;
             }
             let x = self.verify_rows(chunk)?;
             for row in 0..chunk.len() {
                 let scores = self.model.row_scores(x.ptr(), row)?;
-                on_logits(split + c * rows + row, &self.model.dev.read::<f32>(&scores)?, true)?;
+                on_logits(start + row, &self.model.dev.read::<f32>(&scores)?, true)?;
             }
             self.check_decode()?;
             if let Some(s) = snapshot.as_ref() {
@@ -1533,7 +1514,10 @@ impl Qwen4ExpEngine {
                 for &token in chunk {
                     self.model.forward(&mut self.state, &[token])?;
                 }
+            } else {
+                self.state.commit_kv(&self.model.dev.tkv, &self.model.dev.s, pos, n)?;
             }
+            start += n;
         }
         Ok(())
     }
@@ -1620,6 +1604,98 @@ impl Qwen4ExpEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Flash-Next weights, GPU and M3TIS_QWEN4_MTP=1"]
+    fn tiered_speculation_commits_only_kept_rows_and_resets_both_caches() -> Result<()> {
+        use m3tis_cuda::tiered_kv::ColdKvFormat;
+        let cfg = TieredKvConfig::tiered(ColdKvFormat::WhtQ4, 65, 2048);
+        let opts = LoadOptions {
+            max_ctx: 4096, prefill_batch: 256, vram_gib: Some(1.8), ram_gib: 1.0,
+            tiered_kv: cfg, ..Default::default()
+        };
+        let (model, opts) = super::super::parity::load_model_with(4, opts)?;
+        let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+        let mtp_frontier = |model: &Qwen4ExpModel| {
+            let MixerState::Attn { kv, .. } = model.mtp.as_ref().unwrap().state_ref().unwrap()
+                else { panic!("MTP needs a KV cache") };
+            (kv.hot_cap, kv.cold_end())
+        };
+        let (cap, _) = mtp_frontier(&engine.model);
+        assert!(cap < opts.max_ctx);
+        assert_eq!(engine.model.mtp_room(cap), opts.max_ctx - cap - mtp::position_shift());
+
+        let boundary = cfg.n_sink + cfg.hot_window + cfg.flush_block;
+        let pos = boundary - 2;
+        let prompt = vec![42; pos];
+        let tiles = engine.model.prefill_streams(&mut engine.state, &prompt)?;
+        let stride = engine.model.dev.dims.hd * 4;
+        let mut off = 0;
+        for tile in tiles {
+            let rows = tile.len() / stride;
+            for j in (0..rows).step_by(CHUNK) {
+                let n = CHUNK.min(rows-j);
+                engine.model.mtp_forward(tile.at(j*stride), &prompt[off+j..off+j+n], off+j, false, true)?;
+            }
+            off += rows;
+        }
+        assert_eq!(engine.state.tile_rows(pos, 8), 2);
+        assert_eq!(engine.state.tile_rows(boundary, 256), cfg.flush_block);
+        assert_eq!(engine.state.first_kv().unwrap().cold_end(), 0);
+        assert_eq!(mtp_frontier(&engine.model).1, 0);
+        let rows = [42; 8];
+        engine.mtp_snapshot.as_mut().unwrap().save(&engine.model.dev, &engine.state)?;
+        let x = engine.verify_rows(&rows)?;
+        engine.check_decode()?;
+        assert_eq!(engine.state.first_kv().unwrap().cold_end(), 0);
+        engine.model.mtp_forward_fast(x.ptr(), &rows, pos, false, false, false)?;
+        assert_eq!(mtp_frontier(&engine.model).1, 0);
+        let graph = matches!(x, Stacks::Graph(_));
+        engine.commit_verified(pos, &rows, 1, graph)?;
+        assert_eq!(engine.state.position, boundary - 1);
+        assert_eq!(engine.state.first_kv().unwrap().cold_end(), 0);
+        let stack = engine.model.forward(&mut engine.state, &rows[..1])?;
+        let end = cfg.n_sink + cfg.flush_block;
+        assert_eq!(engine.state.first_kv().unwrap().cold_end(), end);
+        engine.model.mtp_forward_fast(x.ptr(), &rows[..2], pos, false, false, true)?;
+        assert_eq!(mtp_frontier(&engine.model).1, end);
+        assert_eq!(stack.len(), stride);
+        engine.reset()?;
+        assert_eq!(engine.state.first_kv().unwrap().cold_end(), 0);
+        assert_eq!(mtp_frontier(&engine.model).1, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Flash-Next weights, GPU and M3TIS_QWEN4_MTP=1"]
+    fn tiered_teacher_forced_and_mtp_acceptance_span_prefill_batches() -> Result<()> {
+        use m3tis_cuda::tiered_kv::ColdKvFormat;
+        let split = PREFILL_BATCH + 1;
+        let tokens = vec![42; split + 3];
+        let opts = LoadOptions {
+            max_ctx: tokens.len() + 8, prefill_batch: 256, vram_gib: Some(1.8), ram_gib: 1.0,
+            tiered_kv: TieredKvConfig::tiered(ColdKvFormat::Int8, 65, 2048),
+            ..Default::default()
+        };
+        let (model, opts) = super::super::parity::load_model_with(4, opts)?;
+        let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+        let mut seen = Vec::new();
+        engine.teacher_forced(&tokens, split, PREFILL_BATCH, &mut |pos, logits, decode| {
+            assert_eq!(logits.len(), VOCAB);
+            assert!(logits.iter().all(|v| v.is_finite()));
+            seen.push((pos, decode));
+            Ok(())
+        })?;
+        assert_eq!(seen, [(PREFILL_BATCH - 1, false), (split, true), (split + 1, true), (split + 2, true)]);
+        let sample = engine.mtp_acceptance(&tokens, split - 2, split + 1, 2)?;
+        assert_eq!(sample.positions, 3);
+        assert_eq!(sample.accepted.len(), 2);
+        assert!(sample.accepted[1] <= sample.accepted[0] && sample.accepted[0] <= sample.positions);
+        let Some(MixerState::Attn { kv, .. }) = engine.model.mtp.as_ref().and_then(|mtp| mtp.state_ref())
+            else { panic!("expected MTP KV") };
+        assert!(kv.cold_end() > 0 && engine.state.first_kv().unwrap().cold_end() > 0);
+        Ok(())
+    }
 
     #[test]
     fn adaptive_mtp_pauses_on_low_acceptance_and_reprobes() {

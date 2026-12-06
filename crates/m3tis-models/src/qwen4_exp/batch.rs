@@ -656,24 +656,32 @@ impl Qwen4ExpEngine {
                         }
                     }
 
-                    d.q.q4_flash_decode_shared(
-                        &d.s,
-                        q.ptr(),
-                        qg.ptr(),
-                        prefix_kv.hot_k.ptr(),
-                        prefix_kv.hot_v.ptr(),
-                        ws.kv_k[attn_i].ptr(),
-                        ws.kv_v[attn_i].ptr(),
-                        ws.d_attn_out.ptr(),
-                        selected_ptr,
-                        ws.d_flash_sc.ptr(),
-                        ws.d_slot_map.ptr(),
-                        ws.d_row_lengths.ptr(),
-                        b,
-                        ws.prefix_len,
-                        ws.suffix_cap,
-                        prefix_kv.hot_cap,
-                    )?;
+                    if let Some(view) = prefix_kv.f16_view().filter(|kv| kv.cold_end > 0) {
+                        d.q.q4_flash_decode_shared_tiered(
+                            &d.s, q.ptr(), qg.ptr(), view, ws.kv_k[attn_i].ptr(), ws.kv_v[attn_i].ptr(),
+                            ws.d_attn_out.ptr(), selected_ptr, ws.d_flash_sc.ptr(), ws.d_slot_map.ptr(),
+                            ws.d_row_lengths.ptr(), b, ws.prefix_len, ws.suffix_cap,
+                        )?;
+                    } else {
+                        d.q.q4_flash_decode_shared(
+                            &d.s,
+                            q.ptr(),
+                            qg.ptr(),
+                            prefix_kv.hot_k.ptr(),
+                            prefix_kv.hot_v.ptr(),
+                            ws.kv_k[attn_i].ptr(),
+                            ws.kv_v[attn_i].ptr(),
+                            ws.d_attn_out.ptr(),
+                            selected_ptr,
+                            ws.d_flash_sc.ptr(),
+                            ws.d_slot_map.ptr(),
+                            ws.d_row_lengths.ptr(),
+                            b,
+                            ws.prefix_len,
+                            ws.suffix_cap,
+                            prefix_kv.max_ctx,
+                        )?;
+                    }
                     attn_i += 1;
                     d.exl(ws.d_attn_out.ptr(), InputDType::F16, &a.out, b, InputDType::F32)?
                 }

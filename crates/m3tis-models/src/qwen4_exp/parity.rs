@@ -148,7 +148,7 @@ fn smoke2_trunk() -> super::Result<()> {
                     }
                     _ => {
                         let layer = if module == 2 { 0 } else { module - 3 };
-                        let picked = model.block(&input, &mut st, layer, 0, r)?;
+                        let picked = model.block(&input, &mut st, layer, 0, r, 0)?;
                         let reference = &ref_routes[layer * r * 10..(layer + 1) * r * 10];
                         let overlap = route_overlap(&picked, reference);
                         assert!(
@@ -276,7 +276,7 @@ fn load_model(depth: usize) -> super::Result<(super::Qwen4ExpModel, super::LoadO
     load_model_with(depth, opts)
 }
 
-fn load_model_with(depth: usize, opts: super::LoadOptions) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
+pub(super) fn load_model_with(depth: usize, opts: super::LoadOptions) -> super::Result<(super::Qwen4ExpModel, super::LoadOptions)> {
     use super::*;
     let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap())
@@ -394,7 +394,7 @@ fn smoke2_all_modules() -> super::Result<()> {
                     52 => head_rows(&model, &x, r)?,
                     _ => {
                         let layer = if module == 2 { 0 } else { module - 3 };
-                        let picked = model.block(&x, &mut st, layer, 0, r)?;
+                        let picked = model.block(&x, &mut st, layer, 0, r, 0)?;
                         overlap = Some(route_overlap(
                             &picked,
                             &routes[layer * r * 10..(layer + 1) * r * 10],

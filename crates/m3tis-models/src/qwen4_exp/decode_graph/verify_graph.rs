@@ -608,6 +608,7 @@ impl VerifyGraph {
         } else {
             None
         };
+        state.write_graph_position(&model.dev.s, &self.position)?;
         if self.resident {
             debug_assert!(model.all_experts_vram_resident());
             self.input_done.synchronize()?;
@@ -618,8 +619,6 @@ impl VerifyGraph {
             }
             let d = &model.dev;
             let dims = self.dims;
-            d.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
-            d.s.memset_d32_async(self.position.at(5 * 4), state.rope_delta as u32, 1)?;
             unsafe {
                 d.s.htod_async(self.embedding.ptr(), self.host_embedding.as_ptr(), self.embedding.len())?;
                 if self.has_ple {
@@ -640,8 +639,6 @@ impl VerifyGraph {
         self.input_done.synchronize()?;
         model.embed.gather_f32(tokens, self.host_embedding.as_f32_mut());
         let d = &model.dev;
-        d.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
-        d.s.memset_d32_async(self.position.at(5 * 4), state.rope_delta as u32, 1)?;
         let dims = self.dims;
         unsafe { d.s.htod_async(self.embedding.ptr(), self.host_embedding.as_ptr(), self.embedding.len())?; }
         self.input_done.record(&d.s)?;

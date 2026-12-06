@@ -156,7 +156,9 @@ impl DecodeGraphs {
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
+        let pos = state.position;
         self.advance(model, state, token)?;
+        state.commit_kv(&model.dev.tkv, &model.dev.s, pos, 1)?;
         model.last_device_logits(&self.buffers.x, 1)
     }
 
@@ -230,7 +232,9 @@ impl DecodeGraphs {
         state: &mut Qwen4ExpState,
         token: i32,
     ) -> Result<(Temporary, CuDevicePtr)> {
+        let pos = state.position;
         self.advance(model, state, token)?;
+        state.commit_kv(&model.dev.tkv, &model.dev.s, pos, 1)?;
         let stack = self.buffers.x.ptr();
         let logits = model.last_device_logits(&self.buffers.x, 1)?;
         Ok((logits, stack))
@@ -245,8 +249,7 @@ impl DecodeGraphs {
             return Err("Flash-Next decode exceeds allocated context".into());
         }
         let b = &self.buffers;
-        model.dev.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
-        model.dev.s.memset_d32_async(self.position.at(5 * 4), state.rope_delta as u32, 1)?;
+        state.write_graph_position(&model.dev.s, &self.position)?;
         let mut pending = if model.layers.len() > 1 { Some(model.store.start(&[token], state.history)?) } else { None };
         if !(0..VOCAB as i32).contains(&token) { return Err("invalid Flash-Next decode token".into()); }
         // A previous call can return early. Fence both host inputs before writing them again.

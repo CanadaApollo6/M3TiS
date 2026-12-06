@@ -434,7 +434,7 @@ mod tests {
             models_json_path: PathBuf::from("/tmp/models.json"),
             base_url: DEFAULT_BASE_URL.into(),
             extra_model_id: None,
-            context_window: 131_072,
+            context_window: 524_288,
             max_tokens: 16_384,
         };
         let json = build_m3tis_provider_json(&opts).to_json_pretty();
@@ -449,9 +449,9 @@ mod tests {
                 .collect();
             digits.parse::<usize>().unwrap()
         };
-        assert_eq!(field("\"contextWindow\""), 32_768);
+        assert_eq!(field("\"contextWindow\""), 262_144);
         assert_eq!(field("\"maxTokens\""), 8_192);
-        assert!(json.contains("131072"), "uncapped models keep the configured window");
+        assert!(json.contains("524288"), "uncapped models keep the configured window");
 
         let launch_opts = PiSetupOpts {
             models_json_path: PathBuf::from("/tmp/models.json"),

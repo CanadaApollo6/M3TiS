@@ -11,7 +11,7 @@ use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, Sma
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
-use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvLayer};
+use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::{
     json::{JsonVal, parse_json},
@@ -140,7 +140,7 @@ fn flash_decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FLASH").map_or(true, |v| v != "0"))
 }
-pub const MAX_CONTEXT: usize = 32 * 1024;
+pub const MAX_CONTEXT: usize = 256 * 1024;
 const VOCAB: usize = 248320;
 // The packed weights occupy 36.33 GiB; the remaining space covers the pinned read-ahead ring.
 pub const MAX_AUTO_RAM_GIB: f64 = 38.;
@@ -527,12 +527,56 @@ struct IndexPlanes {
     selected: DeviceBuf,
 }
 pub struct Qwen4ExpState {
+    tiered_kv: TieredKvConfig,
     mixers: Vec<MixerState>,
     ple_conv: DeviceBuf,
     history: [i32; 2],
     position: usize,
     rope_delta: i32,
     max_ctx: usize,
+}
+
+impl MixerState {
+    fn commit_kv(&mut self, kernels: &TieredKvKernels, s: &Stream, pos: usize, rows: usize) -> Result<()> {
+        if let Self::Attn { kv, .. } = self {
+            kv.on_kv_written(kernels, s, pos, rows)?;
+            kv.maybe_evict(kernels, s, pos + rows)?;
+        }
+        Ok(())
+    }
+}
+
+impl Qwen4ExpState {
+    fn first_kv(&self) -> Option<&TieredKvLayer> {
+        self.mixers.iter().find_map(|state| match state {
+            MixerState::Attn { kv, .. } => Some(kv),
+            _ => None,
+        })
+    }
+
+    fn tile_rows(&self, pos: usize, rows: usize) -> usize {
+        if !self.tiered_kv.is_active_for(self.max_ctx) { return rows; }
+        self.first_kv().and_then(|kv| kv.next_eviction_boundary(pos))
+            .map_or(rows, |end| rows.min(end - pos))
+    }
+
+    fn commit_kv(&mut self, kernels: &TieredKvKernels, s: &Stream, pos: usize, rows: usize) -> Result<()> {
+        if self.tiered_kv.is_active_for(self.max_ctx) {
+            for mixer in &mut self.mixers { mixer.commit_kv(kernels, s, pos, rows)?; }
+        }
+        Ok(())
+    }
+
+    fn write_graph_position(&self, s: &Stream, control: &DeviceBuf) -> Result<()> {
+        s.memset_d32_async(control.ptr(), self.position as u32, 1)?;
+        if self.tiered_kv.is_active_for(self.max_ctx) && let Some(kv) = self.first_kv() {
+            s.memset_d32_async(control.at(4), kv.cold_len() as u32, 1)?;
+            s.memset_d32_async(control.at(8), kv.cold_end() as u32, 1)?;
+            s.memset_d32_async(control.at(12), kv.cfg.n_sink as u32, 1)?;
+        }
+        s.memset_d32_async(control.at(20), self.rope_delta as u32, 1)?;
+        Ok(())
+    }
 }
 
 struct Loader<'a> {
@@ -696,6 +740,7 @@ impl Drop for MropeGuard<'_> {
 }
 
 struct Device {
+    tkv: TieredKvKernels,
     dims: Qwen4Dims,
     // Nonzero only while recording graph kernels that read the current decode position.
     decode_position: CuDevicePtr,
@@ -735,6 +780,7 @@ struct Device {
 /// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
 const EXACT_ROWS: usize = 8;
 pub struct Qwen4ExpModel {
+    tiered_kv: TieredKvConfig,
     compact: CompactMoe,
     cfg: Qwen4ExpConfig,
     dev: Device,
@@ -848,7 +894,13 @@ impl Qwen4ExpModel {
         op.index_freqs(&s, index_freqs.ptr())?;
         let gdn_done = ctx.alloc_device(16 * 4)?;
         s.memset_d32_async(gdn_done.ptr(), 0, 16)?;
+        let tiered_kv = opts.tiered_kv.with_fp16().with_min_hot_window(2048);
+        if tiered_kv.is_active_for(opts.max_ctx) {
+            eprintln!("[tiered-kv] {} FP16 sinks={} hot_window={} flush_block={}",
+                tiered_kv.cold_fmt.as_str(), tiered_kv.n_sink, tiered_kv.hot_window, tiered_kv.flush_block);
+        }
         let dev = Device {
+            tkv: TieredKvKernels::load(ctx)?,
             dims,
             decode_position: 0,
             mrope_pos: std::cell::Cell::new(0),
@@ -977,10 +1029,10 @@ impl Qwen4ExpModel {
                         let mut dense = weight_cache::read_dense(&mut reader, &dev, depth, int8, with_mtp)?;
                         let dense_secs = t_d.elapsed().as_secs_f64();
                         if let Some(m) = &mut dense.mtp {
-                            m.finish(&dev, opts.max_ctx)?;
+                            m.finish(&dev, opts.max_ctx, tiered_kv)?;
                             dense.mtp_bytes += m.extra_weight_bytes();
                         }
-                        let state = Self::allocate_state(&dev, &dense.layers, cfg.eos, opts.max_ctx)?;
+                        let state = Self::allocate_state(&dev, &dense.layers, cfg.eos, opts.max_ctx, tiered_kv)?;
                         let (pool, pack_meta, mut scales) = open_pool_and_scales()?;
                         let t_sc = Instant::now();
                         weight_cache::read_scales(&mut reader, &mut scales)?;
@@ -1114,10 +1166,10 @@ impl Qwen4ExpModel {
                 }
                 if let Some(m) = &mut mtp {
                     dev.op.pack_projection(&dev.s, &m.layer.moe.sg)?;
-                    m.finish(&dev, opts.max_ctx)?;
+                    m.finish(&dev, opts.max_ctx, tiered_kv)?;
                     mtp_bytes += m.extra_weight_bytes();
                 }
-                let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
+                let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx, tiered_kv)?;
                 if timing {
                     eprintln!("[load-timing] cold_dense+quant+state: {:.2}s", t_cold_dense.elapsed().as_secs_f64());
                 }
@@ -1198,6 +1250,7 @@ impl Qwen4ExpModel {
         // Final shared check after prewarming and weight-cache save across both warm and cold paths.
         verify_unchanged()?;
         Ok((Self {
+            tiered_kv,
             compact,
             cfg,
             dev,
@@ -1233,17 +1286,17 @@ impl Qwen4ExpModel {
     }
     #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
-        Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx)
+        Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx, self.tiered_kv)
     }
-    fn attn_state(d: &Device, max_ctx: usize) -> Result<MixerState> {
+    fn attn_state(d: &Device, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<MixerState> {
         Ok(MixerState::Attn {
             kv: TieredKvLayer::alloc(
                 &d.ctx,
-                TieredKvConfig::bf16(),
+                tiered_kv,
                 max_ctx,
                 2,
                 256,
-                d.ds.max_rows,
+                d.ds.max_rows.max(decode_graph::MAX_VERIFY_GRAPH_ROWS),
             )?,
             index: if max_ctx > DENSE_LIMIT {
                 Some(IndexPlanes {
@@ -1256,7 +1309,7 @@ impl Qwen4ExpModel {
             },
         })
     }
-    fn allocate_state(d: &Device, layers: &[Layer], eos: i32, max_ctx: usize) -> Result<Qwen4ExpState> {
+    fn allocate_state(d: &Device, layers: &[Layer], eos: i32, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<Qwen4ExpState> {
         if !(1..=MAX_CONTEXT).contains(&max_ctx) {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
@@ -1268,12 +1321,11 @@ impl Qwen4ExpModel {
                     conv: d.zeros(3 * dims.hd * 2)?,
                     recurrent: d.zeros(dims.gdn_v_heads * 128 * 128 * 4)?,
                 },
-                // Holds fp16 K/V (exllamav3 stores fp16). The bf16 config only sizes 2-byte rows,
-                // which is sound while no older tier is quantized; give fp16 its own config first.
-                Mixer::Attn(_) => Self::attn_state(d, max_ctx)?,
+                Mixer::Attn(_) => Self::attn_state(d, max_ctx, tiered_kv)?,
             });
         }
         Ok(Qwen4ExpState {
+            tiered_kv,
             mixers,
             ple_conv: d.zeros(dims.hd * 9 * 2)?,
             history: [eos; 2],
@@ -1719,7 +1771,20 @@ impl Device {
                     )?;
                 }
                 let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
-                if r <= 8 && flash_decode() {
+                let tiered = kv.f16_view().filter(|v| v.cold_end > 0 || self.decode_position != 0);
+                if let (Some(view), Some(blocks)) = (tiered, selection) {
+                    if r <= 8 && flash_decode() {
+                        let scratch = self.temp(self.q.q4_flash_scratch_bytes_for(r))?;
+                        self.q.q4_flash_decode_tiered(&self.s, q.ptr(), qg.ptr(), view, out.ptr(),
+                            blocks, scratch.ptr(), r, pos, self.decode_position)?;
+                    } else if r >= 16 && attn_tc() {
+                        self.op.sparse_prefill_tc_tiered(&self.s, q.ptr(), qg.ptr(), view, out.ptr(),
+                            blocks, r, pos, self.decode_position)?;
+                    } else {
+                        self.q.sparse_gqa_tiered(&self.s, q.ptr(), qg.ptr(), view, out.ptr(),
+                            blocks, r, pos, self.decode_position)?;
+                    }
+                } else if r <= 8 && flash_decode() {
                     let scratch = self.temp(self.q.q4_flash_scratch_bytes_for(r))?;
                     self.q.q4_flash_decode(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(), out.ptr(),
                         selection.unwrap_or(0), scratch.ptr(), r, pos, kv.hot_cap, self.decode_position)?;
@@ -2029,11 +2094,12 @@ impl Qwen4ExpModel {
         i: usize,
         pos: usize,
         r: usize,
+        row_offset: usize,
     ) -> Result<Vec<i32>> {
         let d = &self.dev;
         let dims = d.dims;
         let l = &self.layers[i];
-        let (y, post) = d.mlp_input_layer(x, l, i, 0, &mut st.mixers[i], pos, r)?;
+        let (y, post) = d.mlp_input_layer(x, l, i, row_offset, &mut st.mixers[i], pos, r)?;
         if r == 1 && pregate_dump() {
             // Study only: the next layers' routers on this layer's MoE input.
             for lead in 1..=2 {
@@ -2058,37 +2124,21 @@ impl Qwen4ExpModel {
         vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
         mrope_pos: Option<&[i32]>,
     ) -> Result<DeviceBuf> {
-        let r = tokens.len();
-        if !(1..=CHUNK).contains(&r) {
-            return Err(format!("Flash-Next chunk must be in 1..={CHUNK}").into());
-        }
-        if st.position + r > st.max_ctx {
-            return Err("Qwen4 context exceeded".into());
-        }
-        let d_mrope = match mrope_pos {
-            Some(mp) => Some(self.dev.upload(mp)?),
-            None => None,
-        };
-        let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
-        let x = self.expand(&self.embedding_with_vision(tokens, st.position, vision_spans)?, r)?;
-        for i in 0..self.layers.len() {
-            if i == 1 {
-                let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
-                self.apply_ple_rows(&x, &packed, st)?;
-            }
-            self.dev.mrope_pos.set(d_mrope.as_ref().map_or(0, DeviceBuf::ptr));
-            let res = self.block(&x, st, i, st.position, r);
-            self.dev.mrope_pos.set(0);
-            let _routes = res?;
-        }
-        st.position += r;
-        Ok(x)
+        self.forward_inner(st, tokens, vision_spans, mrope_pos, true, |_, _| {})
     }
     fn forward_with_routes(
         &mut self,
         st: &mut Qwen4ExpState,
         tokens: &[i32],
-        mut observe: impl FnMut(usize, &[i32]),
+        observe: impl FnMut(usize, &[i32]),
+    ) -> Result<DeviceBuf> {
+        self.forward_inner(st, tokens, &[], None, true, observe)
+    }
+
+    fn forward_inner(
+        &mut self, st: &mut Qwen4ExpState, tokens: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>], mrope_pos: Option<&[i32]>,
+        commit_kv: bool, mut observe: impl FnMut(usize, &[i32]),
     ) -> Result<DeviceBuf> {
         let r = tokens.len();
         if !(1..=CHUNK).contains(&r) {
@@ -2097,18 +2147,38 @@ impl Qwen4ExpModel {
         if st.position + r > st.max_ctx {
             return Err("Qwen4 context exceeded".into());
         }
-        let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
-        let x = self.expand(&self.embedding(tokens)?, r)?;
-        for i in 0..self.layers.len() {
-            if i == 1 {
-                let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
-                self.apply_ple_rows(&x, &packed, st)?;
+        let d_mrope = mrope_pos.map(|mp| self.dev.upload(mp)).transpose()?;
+        let width = |st: &Qwen4ExpState, remaining| {
+            if commit_kv { st.tile_rows(st.position, remaining) } else { remaining }
+        };
+        let split = width(st, r) < r;
+        let output = split.then(|| self.dev.ctx.alloc_device(r * self.dev.dims.hd * 4)).transpose()?;
+        let mut routes_by_layer = if split { vec![Vec::new(); self.layers.len()] } else { Vec::new() };
+        let mut offset = 0;
+        while offset < r {
+            let n = width(st, r - offset);
+            let pos = st.position;
+            let part = &tokens[offset..offset + n];
+            let mut pending = if self.layers.len() > 1 { Some(self.store.start(part, st.history)?) } else { None };
+            let x = self.expand(&self.embedding_with_vision(part, pos, vision_spans)?, n)?;
+            for i in 0..self.layers.len() {
+                if i == 1 {
+                    let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
+                    self.apply_ple_rows(&x, &packed, st)?;
+                }
+                self.dev.mrope_pos.set(d_mrope.as_ref().map_or(0, |b| b.at(offset * 12)));
+                let routes = self.block(&x, st, i, pos, n, offset);
+                self.dev.mrope_pos.set(0);
+                if split { routes_by_layer[i].extend(routes?); } else { observe(i, &routes?); }
             }
-            let routes = self.block(&x, st, i, st.position, r)?;
-            observe(i, &routes);
+            if commit_kv { st.commit_kv(&self.dev.tkv, &self.dev.s, pos, n)?; }
+            st.position += n;
+            let Some(dest) = &output else { return Ok(x) };
+            self.dev.s.dtod_async(dest.at(offset * self.dev.dims.hd * 4), x.ptr(), x.len())?;
+            offset += n;
         }
-        st.position += r;
-        Ok(x)
+        for (layer, routes) in routes_by_layer.iter().enumerate() { observe(layer, routes); }
+        Ok(output.expect("split forward output"))
     }
     /// Submit every router in the layer before reading its decisions. The mixer and MoE
     /// keep their original row geometry. One host fence now serves all tiles in this layer.
@@ -2160,6 +2230,7 @@ impl Qwen4ExpModel {
                 d.mlp_input_after_layer(x, l, layer, tile.start, &mut st.mixers[layer], st.position + tile.start, rows,
                     pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None)?
             };
+            st.mixers[layer].commit_kv(&d.tkv, &d.s, st.position + tile.start, rows)?;
             drop(pending);
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
@@ -2304,12 +2375,20 @@ impl Qwen4ExpModel {
         if tokens.len() <= CHUNK {
             return self.forward_multimodal(st, tokens, vision_spans, mrope_pos);
         }
-        let mut streams = self.prefill_streams_multimodal(st, tokens, vision_spans, mrope_pos)?;
-        let last = streams.pop().expect("nonempty prefill batch");
-        let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * self.dev.dims.hd * 4;
-        if last.len() == tail_bytes { return Ok(last); }
-        let tail = self.dev.ctx.alloc_device(tail_bytes)?;
-        self.dev.s.dtod_async(tail.ptr(), last.at(last.len() - tail_bytes), tail_bytes)?;
+        let streams = self.prefill_streams_multimodal(st, tokens, vision_spans, mrope_pos)?;
+        self.prefill_tail(streams, tokens.len())
+    }
+
+    fn prefill_tail(&self, mut tiles: Vec<DeviceBuf>, rows: usize) -> Result<DeviceBuf> {
+        let mut remaining = ((rows - 1) % CHUNK + 1) * self.dev.dims.hd * 4;
+        if tiles.last().is_some_and(|t| t.len() == remaining) { return Ok(tiles.pop().unwrap()); }
+        let tail = self.dev.ctx.alloc_device(remaining)?;
+        for tile in tiles.iter().rev() {
+            let len = remaining.min(tile.len());
+            remaining -= len;
+            self.dev.s.dtod_async(tail.at(remaining), tile.at(tile.len() - len), len)?;
+            if remaining == 0 { break; }
+        }
         Ok(tail)
     }
 
@@ -2346,6 +2425,7 @@ impl Qwen4ExpModel {
         while start < tokens.len() {
             let remaining = tokens.len() - start;
             let rows = if remaining < CHUNK { remaining } else { remaining.min(width) / CHUNK * CHUNK };
+            let rows = st.tile_rows(st.position + start, rows);
             streams.push(self.expand(
                 &self.embedding_with_vision(&tokens[start..start + rows], st.position + start, vision_spans)?,
                 rows,
@@ -2642,8 +2722,29 @@ impl Qwen4ExpEngine {
             Ok(SamplerInput::Scores(d.read(logits)?))
         }
     }
-    /// Teacher-forced next-token logits for quality checks. Prefills `tokens[..split]` in one
-    /// batch and reports the logits of every prompt row `p` with `p % stride == stride - 1`
+    /// Consume completed diagnostic tiles before allocating the next prefill batch.
+    fn visit_prefill_tiles(&mut self, tokens: &[i32],
+        mut visit: impl FnMut(&mut Self, usize, &DeviceBuf, usize) -> Result<()>,
+    ) -> Result<()> {
+        let row_bytes = self.model.dev.dims.hd * 4;
+        let mut start = 0;
+        for batch in tokens.chunks(PREFILL_BATCH) {
+            let tiles = if batch.len() <= CHUNK {
+                vec![self.model.forward(&mut self.state, batch)?]
+            } else {
+                self.model.prefill_streams(&mut self.state, batch)?
+            };
+            for tile in tiles {
+                let rows = tile.len() / row_bytes;
+                visit(self, start, &tile, rows)?;
+                start += rows;
+            }
+        }
+        Ok(())
+    }
+
+    /// Teacher-forced next-token logits for quality checks. Prefills `tokens[..split]`
+    /// and reports the logits of every prompt row `p` with `p % stride == stride - 1`
     /// (row `p` predicts token `p + 1`). Then feeds `tokens[split..]` one at a time through the
     /// decode path and reports the logits after each. `on_logits(p, logits, decode_path)`.
     pub fn teacher_forced(&mut self, tokens: &[i32], split: usize, stride: usize,
@@ -2653,27 +2754,17 @@ impl Qwen4ExpEngine {
             return Err("invalid teacher-forced request".into());
         }
         self.reset()?;
-        let prompt = &tokens[..split];
-        let tiles = if prompt.len() <= CHUNK {
-            vec![self.model.forward(&mut self.state, prompt)?]
-        } else {
-            self.model.prefill_streams(&mut self.state, prompt)?
-        };
-        let mut start = 0;
-        let hd = self.model.dev.dims.hd;
-        for x in &tiles {
-            let rows = x.len() / (hd * 4);
-            let (mixed, _) = self.model.dev.mix(x, &self.model.final_site, rows)?;
+        self.visit_prefill_tiles(&tokens[..split], |engine, start, x, rows| {
+            let (mixed, _) = engine.model.dev.mix(x, &engine.model.final_site, rows)?;
             for row in 0..rows {
                 let p = start + row;
                 if p % stride == stride - 1 {
-                    let scores = self.model.device_logits_row(&mixed, row)?;
-                    on_logits(p, &self.model.dev.read::<f32>(&scores)?, false)?;
+                    let scores = engine.model.device_logits_row(&mixed, row)?;
+                    on_logits(p, &engine.model.dev.read::<f32>(&scores)?, false)?;
                 }
             }
-            start += rows;
-        }
-        drop(tiles);
+            Ok(())
+        })?;
         let rows = spec::verify_rows();
         if rows > 0 {
             return self.teacher_forced_verify(tokens, split, rows, on_logits);
@@ -2692,18 +2783,18 @@ impl Qwen4ExpEngine {
         let s = &self.model.dev.s;
         let clear = |b: &DeviceBuf| s.memset_d32_async(b.ptr(), 0, b.len() / 4);
         clear(&self.state.ple_conv)?;
-        for state in &self.state.mixers {
-            if let MixerState::Gdn { conv, recurrent } = state {
-                clear(conv)?;
-                clear(recurrent)?;
+        for mixer in &mut self.state.mixers {
+            match mixer {
+                MixerState::Gdn { conv, recurrent } => { clear(conv)?; clear(recurrent)?; }
+                MixerState::Attn { kv, .. } => kv.reset(),
             }
         }
         self.state.position = 0;
         self.state.rope_delta = 0;
         self.model.dev.rope_delta.set(0);
         self.state.history = [self.model.cfg.eos; 2];
-        if let Some(ref m) = self.model.mtp {
-            m.zero_shifted_prefix(&self.model.dev.s)?;
+        if let Some(m) = &mut self.model.mtp {
+            m.reset_kv(&self.model.dev)?;
         }
         if let Some(ref mut dr) = self.drafter {
             dr.reset(0);
