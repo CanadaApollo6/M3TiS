@@ -1174,6 +1174,7 @@ impl DFlashGenDrafter {
 
     /// Zero-sync decode variant of `ingest_taps`: uses CUDA Graph capture/replay (`rows <= 16`) and
     /// stages `ctx` into pinned `h_ctx_stage` asynchronously (flushed after the next `propose` sync!).
+    /// Callers must pass a stable device buffer address (`taps_bf16`) that outlives the request.
     pub fn ingest_taps_async(
         &mut self,
         stream: &Stream,
@@ -1217,7 +1218,7 @@ impl DFlashGenDrafter {
             let m = (rows - off).min(self.max_ingest);
             let src = taps_bf16 + (off * concat_d * 2) as u64;
             let cur_pos = pos0 + off;
-            let can_graph = self.graphs_enabled && m <= 16 && m <= self.min_ring_cap;
+            let can_graph = defer_ctx_copy && self.graphs_enabled && m <= 16 && m <= self.min_ring_cap;
             if can_graph {
                 unsafe {
                     *(self.h_ingest_ctrl.as_mut_ptr() as *mut i64) = cur_pos as i64;
@@ -1627,7 +1628,7 @@ impl DFlashGenDrafter {
     }
 
     /// Propose greedy (`rng_state = None`) or stochastic (`rng_state = Some(...)`) speculative draft tokens
-    /// without an extra GPU input transform hook, returning `(draft_tokens, draft_top16_dists)`.
+    /// without an extra GPU input transform hook, returning `(draft_tokens, draft_top16_f64_dists)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose_sampled<G, H>(
         &mut self,
@@ -1642,7 +1643,7 @@ impl DFlashGenDrafter {
         temperature: f32,
         top_p: f32,
         rng_state: Option<&mut u64>,
-    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f32)>>), Box<dyn Error>>
+    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f64)>>), Box<dyn Error>>
     where
         G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
@@ -1682,7 +1683,18 @@ impl DFlashGenDrafter {
         let n_draft = self.run_propose_gpu(
             stream, lin, gather_bf16, Some(prepare_x), apply_lm_head, anchor, pos, max_drafts,
         )?;
-        Ok(self.select_draft_path(anchor, n_draft, conf_threshold, temperature, top_p, rng_state))
+        let (drafts, dists_f64) =
+            self.select_draft_path(anchor, n_draft, conf_threshold, temperature, top_p, rng_state);
+        let dists_f32 = dists_f64
+            .into_iter()
+            .map(|d| d.into_iter().map(|(id, p)| (id, p as f32)).collect())
+            .collect();
+        Ok((drafts, dists_f32))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingest_graph_count(&self) -> usize {
+        self.ingest_graphs.len()
     }
 
     fn select_draft_path(
@@ -1693,7 +1705,7 @@ impl DFlashGenDrafter {
         temperature: f32,
         top_p: f32,
         mut rng_state: Option<&mut u64>,
-    ) -> (Vec<i32>, Vec<Vec<(usize, f32)>>) {
+    ) -> (Vec<i32>, Vec<Vec<(usize, f64)>>) {
         #[inline]
         fn softcap(v: f32, cap: Option<f32>) -> f32 {
             if !v.is_finite() {
@@ -1703,19 +1715,6 @@ impl DFlashGenDrafter {
                 Some(c) if c > 0.0 => c * (v / c).tanh(),
                 _ => v,
             }
-        }
-        #[inline]
-        fn next_u01(rng: &mut u64) -> f32 {
-            let mut x = *rng;
-            if x == 0 {
-                x = 0x9E37_79B9_7F4A_7C15u64;
-            }
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            *rng = x;
-            (((x.wrapping_mul(0x2545_F491_4F6C_DD1Du64) >> 11) as f64)
-                * (1.0 / ((1u64 << 53) as f64))) as f32
         }
 
         let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * TOPK];
@@ -1780,38 +1779,16 @@ impl DFlashGenDrafter {
                 }
                 cum_prob *= prob;
                 let chosen = if stochastic {
-                    let inv_t = 1.0f32 / temperature.max(1e-5);
-                    let mut pairs: Vec<(usize, f32)> = (0..TOPK)
-                        .filter(|&m| c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && scores[m].is_finite())
-                        .map(|m| (c_ids[m] as usize, ((scores[m] - scores[best]) * inv_t).exp()))
-                        .collect();
-                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let sum: f32 = pairs.iter().map(|&(_, p)| p).sum();
-                    let inv_sum = 1.0f32 / sum.max(1e-20);
-                    let mut cum = 0.0f32;
-                    let mut kept = Vec::with_capacity(TOPK);
-                    for (id, p) in pairs {
-                        let pn = p * inv_sum;
-                        kept.push((id, pn));
-                        cum += pn;
-                        if cum >= top_p {
-                            break;
-                        }
-                    }
-                    let renorm = 1.0f32 / cum.max(1e-20);
-                    for &mut (_, ref mut pn) in &mut kept {
-                        *pn *= renorm;
-                    }
-                    let u = next_u01(rng_state.as_deref_mut().unwrap());
-                    let mut acc = 0.0f32;
-                    let mut picked = kept.last().map_or(c_ids[best].max(0), |&(id, _)| id as i32);
-                    for &(id, pn) in &kept {
-                        acc += pn;
-                        if acc >= u {
-                            picked = id as i32;
-                            break;
-                        }
-                    }
+                    let u = next_u01_f64(rng_state.as_deref_mut().unwrap());
+                    let (picked, kept) = sample_candidates_top_p_f64(
+                        c_ids,
+                        &scores,
+                        best,
+                        valid_vocab,
+                        temperature,
+                        top_p,
+                        u,
+                    );
                     dists.push(kept);
                     picked
                 } else {
@@ -1844,45 +1821,22 @@ impl DFlashGenDrafter {
                         }
                     }
                     let prob = 1.0 / z.max(1.0);
-                    if t > 0 && cum_prob * prob < conf_threshold {
+                    if t > 0 && conf_threshold > 0.0 && cum_prob * prob < conf_threshold {
                         break;
                     }
                     cum_prob *= prob;
                 }
                 let chosen = if stochastic {
-                    let inv_t = 1.0f32 / temperature.max(1e-5);
-                    let max_v = scores[best];
-                    let mut pairs: Vec<(usize, f32)> = (0..TOPK)
-                        .filter(|&m| c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && scores[m].is_finite())
-                        .map(|m| (c_ids[m] as usize, ((scores[m] - max_v) * inv_t).exp()))
-                        .collect();
-                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let sum: f32 = pairs.iter().map(|&(_, p)| p).sum();
-                    let inv_sum = 1.0f32 / sum.max(1e-20);
-                    let mut cum = 0.0f32;
-                    let mut kept = Vec::with_capacity(TOPK);
-                    for (id, p) in pairs {
-                        let pn = p * inv_sum;
-                        kept.push((id, pn));
-                        cum += pn;
-                        if cum >= top_p {
-                            break;
-                        }
-                    }
-                    let renorm = 1.0f32 / cum.max(1e-20);
-                    for &mut (_, ref mut pn) in &mut kept {
-                        *pn *= renorm;
-                    }
-                    let u = next_u01(rng_state.as_deref_mut().unwrap());
-                    let mut acc = 0.0f32;
-                    let mut picked = kept.last().map_or(c_ids[best].max(0), |&(id, _)| id as i32);
-                    for &(id, pn) in &kept {
-                        acc += pn;
-                        if acc >= u {
-                            picked = id as i32;
-                            break;
-                        }
-                    }
+                    let u = next_u01_f64(rng_state.as_deref_mut().unwrap());
+                    let (picked, kept) = sample_candidates_top_p_f64(
+                        c_ids,
+                        &scores,
+                        best,
+                        valid_vocab,
+                        temperature,
+                        top_p,
+                        u,
+                    );
                     dists.push(kept);
                     picked
                 } else {
@@ -1893,6 +1847,75 @@ impl DFlashGenDrafter {
         }
         (drafts, dists)
     }
+}
+
+/// 53-bit uniform draw in `[0, 1)`.
+#[inline]
+fn next_u01_f64(rng: &mut u64) -> f64 {
+    let mut x = *rng;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15u64;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1Du64) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Normalize candidate scores in `f64` with `temperature` + `top_p`, and draw one token
+/// using a 53-bit `u in [0, 1)` from those exact normalized `f64` weights.
+fn sample_candidates_top_p_f64(
+    c_ids: &[i32],
+    scores: &[f32],
+    best: usize,
+    valid_vocab: usize,
+    temperature: f32,
+    top_p: f32,
+    u: f64,
+) -> (i32, Vec<(usize, f64)>) {
+    let inv_t = 1.0f64 / (temperature as f64).max(1e-5);
+    let max_v = scores[best] as f64;
+    let mut pairs: Vec<(usize, f64)> = (0..c_ids.len())
+        .filter(|&m| c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && scores[m].is_finite())
+        .map(|m| (c_ids[m] as usize, (((scores[m] as f64) - max_v) * inv_t).exp()))
+        .collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let sum: f64 = pairs.iter().map(|&(_, p)| p).sum();
+    if pairs.is_empty() || sum <= 0.0 {
+        let fallback = c_ids[best].max(0);
+        return (fallback, vec![(fallback as usize, 1.0)]);
+    }
+    let inv_sum = 1.0f64 / sum;
+    let top_p_f64 = (top_p as f64).clamp(0.0, 1.0);
+    let mut cum = 0.0f64;
+    let mut kept = Vec::with_capacity(pairs.len());
+    for (id, p) in pairs {
+        let pn = p * inv_sum;
+        kept.push((id, pn));
+        cum += pn;
+        if cum >= top_p_f64 {
+            break;
+        }
+    }
+    let renorm = 1.0f64 / cum;
+    for &mut (_, ref mut pn) in &mut kept {
+        *pn *= renorm;
+    }
+    let total: f64 = kept.iter().map(|&(_, pn)| pn).sum();
+    let target = u.clamp(0.0, 1.0) * total;
+    let mut acc = 0.0f64;
+    let mut picked = kept
+        .last()
+        .map_or(c_ids[best].max(0), |&(id, _)| id as i32);
+    for &(id, pn) in &kept {
+        acc += pn;
+        if target < acc {
+            picked = id as i32;
+            break;
+        }
+    }
+    (picked, kept)
 }
 
 #[cfg(test)]
@@ -1981,5 +2004,78 @@ mod tests {
         assert_eq!(cfg.final_logit_softcapping, Some(30.0));
         assert!(cfg.selector_softcap_after_correction);
         assert_eq!(cfg.layer_sliding_windows, vec![2048; 5]);
+    }
+
+    #[test]
+    fn sample_candidates_top_p_f64_preserves_53bit_draw_boundary() {
+        // Two equally weighted tokens: 53-bit draw `0.5000000037252903` rounds to `0.5f32`,
+        // which used to pick token 10 instead of token 20. Exact f64 sampling must pick 20
+        // and emit the exact same normalized f64 weights consumed by the verifier.
+        let c_ids = [10i32, 20];
+        let scores = [0.0f32, 0.0];
+        let u_just_above_half = 0.5000000037252903f64;
+        assert_eq!(u_just_above_half as f32, 0.5f32);
+        let (picked, dist) =
+            sample_candidates_top_p_f64(&c_ids, &scores, 0, 100, 1.0, 1.0, u_just_above_half);
+        assert_eq!(picked, 20);
+        assert_eq!(dist, vec![(10, 0.5f64), (20, 0.5f64)]);
+
+        let (picked_half, _) = sample_candidates_top_p_f64(&c_ids, &scores, 0, 100, 1.0, 1.0, 0.5);
+        assert_eq!(picked_half, 20);
+        let (picked_below, _) = sample_candidates_top_p_f64(
+            &c_ids,
+            &scores,
+            0,
+            100,
+            1.0,
+            1.0,
+            0.5 - (1.0 / ((1u64 << 53) as f64)),
+        );
+        assert_eq!(picked_below, 10);
+    }
+
+    #[test]
+    fn gpu_ingest_taps_does_not_leak_graphs_on_temporary_addresses() {
+        let dir = Path::new("/home/riels/models/Qwen4-35B-A3B-Dflash2");
+        if !dir.join("config.json").is_file() {
+            return;
+        }
+        let ctx = m3tis_cuda::CudaContext::new(0).expect("CUDA context");
+        let stream = ctx.stream().expect("stream");
+        let lin = LinearKernels::load(&ctx).expect("linear kernels");
+        let mut dr = DFlashGenDrafter::load(
+            &ctx,
+            &stream,
+            &lin,
+            dir,
+            true,
+            false,
+            64,
+            16,
+            None,
+            0.0,
+        )
+        .expect("load drafter");
+        let row_bytes = dr.cfg.target_layer_ids.len() * dr.cfg.hidden_size * 2;
+        let mut bufs = Vec::with_capacity(8);
+        for i in 0..8usize {
+            let b = ctx.alloc_device(row_bytes).expect("temp taps");
+            stream.memset_d32_async(b.ptr(), 0, row_bytes / 4).unwrap();
+            dr.ingest_taps(&stream, &lin, b.ptr(), 1, i, None).unwrap();
+            bufs.push(b);
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(
+            dr.ingest_graph_count(),
+            0,
+            "synchronous ingest_taps must not cache CUDA graphs on temporary addresses"
+        );
+        // Stable decode buffer via ingest_taps_async captures once and reuses.
+        let stable = ctx.alloc_device(row_bytes).expect("stable taps");
+        stream.memset_d32_async(stable.ptr(), 0, row_bytes / 4).unwrap();
+        dr.ingest_taps_async(&stream, &lin, stable.ptr(), 1, 8, None).unwrap();
+        dr.ingest_taps_async(&stream, &lin, stable.ptr(), 1, 9, None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(dr.ingest_graph_count(), 1);
     }
 }

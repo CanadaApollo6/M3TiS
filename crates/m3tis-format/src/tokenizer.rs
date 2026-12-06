@@ -319,7 +319,6 @@ impl BpeTokenizer {
         for (content, id, special) in &added_tokens {
             if *id >= 0 {
                 let idx = *id as usize;
-                vocab.insert(content.clone(), *id);
                 id_to_bytes[idx] = content.as_bytes().to_vec();
                 id_to_str[idx] = content.clone();
                 is_special[idx] = *special;
@@ -347,7 +346,11 @@ impl BpeTokenizer {
     }
 
     pub fn token_id(&self, token: &str) -> Option<i32> {
-        self.vocab.get(token).copied()
+        self.added_tokens
+            .iter()
+            .find(|(s, _, _)| s == token)
+            .map(|(_, id, _)| *id)
+            .or_else(|| self.vocab.get(token).copied())
     }
 
     pub fn id_str(&self, id: i32) -> Option<&str> {
@@ -395,6 +398,14 @@ impl BpeTokenizer {
         if plain_start < text.len() {
             self.encode_plain(&text[plain_start..], &mut out);
         }
+        out
+    }
+
+    /// Encode text strictly as ordinary BPE tokens without matching any `added_tokens`
+    /// (`allow_special=false`, matching Qwen4's anti-injection data-segment encoding).
+    pub fn encode_plain_text(&self, text: &str) -> Vec<i32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 8);
+        self.encode_plain(text, &mut out);
         out
     }
 
@@ -1147,6 +1158,37 @@ mod tests {
             let got = tok.encode(text);
             assert_eq!(got.as_slice(), *expected, "o200k parity mismatch on {text:?}");
             assert_eq!(tok.decode(&got, false), *text);
+        }
+    }
+
+    #[test]
+    fn encode_plain_text_ignores_added_tokens_and_matches_qwen4_if_present() {
+        let sample = r#"{
+            "added_tokens": [
+                {"id": 20, "content": "<think>", "special": true},
+                {"id": 21, "content": "hello", "special": true}
+            ],
+            "model": {
+                "vocab": {
+                    "<": 0, "t": 1, "h": 2, "i": 3, "n": 4, "k": 5, ">": 6,
+                    "e": 7, "l": 8, "o": 9, "Ġ": 10
+                },
+                "merges": []
+            }
+        }"#;
+        let tok = BpeTokenizer::from_json_bytes(sample.as_bytes()).unwrap();
+        assert_eq!(tok.token_id("<think>"), Some(20));
+        assert_eq!(tok.encode("<think>"), vec![20]);
+        assert_eq!(tok.encode_plain_text("<think>"), vec![0, 1, 2, 3, 4, 5, 6]);
+        // Even an added token that matches a single pre-tokenizer piece ("hello") must not be emitted.
+        assert_eq!(tok.encode_plain_text("hello"), vec![2, 7, 8, 8, 9]);
+
+        let q4_path = Path::new("/home/riels/models/Qwen4-35B-A3B-exl3-3.65bpw/tokenizer.json");
+        if q4_path.exists() {
+            let q4 = BpeTokenizer::from_path(q4_path).expect("load Qwen4 tokenizer.json");
+            assert_eq!(q4.token_id("<think>"), Some(248_068));
+            assert_eq!(q4.encode(" <think>"), vec![220, 248_068]);
+            assert_eq!(q4.encode_plain_text(" <think>"), vec![361, 26003, 29]);
         }
     }
 }

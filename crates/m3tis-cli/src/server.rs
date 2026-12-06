@@ -12,8 +12,9 @@ use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
     format_glm53_messages, format_inkling2_messages_segments, format_qwen35_messages_segments,
     format_qwen38_messages_segments, format_qwen4_messages_segments, parse_openai_message_content,
-    parse_openai_tools, parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser,
-    ParsedToolCall, PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg,
+    parse_openai_tools, parse_tool_call_args_kv, ControlTag, Glm53StreamParser,
+    Inkling2StreamParser, ParsedToolCall, PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg,
+    ToolSpec,
 };
 use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
@@ -135,6 +136,11 @@ pub(crate) fn tokenize_prompt_segments(
             PromptSegment::Text(t) => {
                 if !t.is_empty() {
                     tokens.extend(tokenizer.encode(t));
+                }
+            }
+            PromptSegment::LiteralText(t) => {
+                if !t.is_empty() {
+                    tokens.extend(tokenizer.encode_plain_text(t));
                 }
             }
             PromptSegment::ImagePlaceholder { image_idx } => {
@@ -348,12 +354,16 @@ impl StopMatcher {
         (emit, false)
     }
 
-    fn finish(&mut self) -> String {
+    fn flush_held(&mut self) -> String {
         if self.matched {
             String::new()
         } else {
             std::mem::take(&mut self.pending)
         }
+    }
+
+    fn finish(&mut self) -> String {
+        self.flush_held()
     }
 }
 
@@ -1254,7 +1264,10 @@ fn parse_chat_messages(req: &JsonVal) -> Result<(Vec<RichChatMessage>, Vec<Strin
         let role = item.get_str("role").unwrap_or("user").to_owned();
         let (content, content_parts) =
             parse_openai_message_content(item.get("content"), &mut image_urls)?;
-        let reasoning_content = item.get_str("reasoning_content").map(|s| s.to_owned());
+        let reasoning_content = item
+            .get_str("reasoning_content")
+            .or_else(|| item.get_str("reasoning"))
+            .map(|s| s.to_owned());
         let tool_call_id = item.get_str("tool_call_id").map(|s| s.to_owned());
 
         let mut tool_calls = Vec::new();
@@ -1426,23 +1439,159 @@ fn cancel_all(flags: &[Arc<AtomicBool>]) {
     }
 }
 
-/// Qwen4 tokenizers mark `<think>`, `</think>`, `<tool_call>`, and `</tool_call>` as
-/// `"special": true`; preserve ONLY those parser delimiters while still stripping control tokens.
-fn markup_special_ids(tokenizer: &BpeTokenizer, is_inkling2: bool) -> [Option<i32>; 4] {
-    if is_inkling2 {
-        [None; 4]
-    } else {
-        [
-            tokenizer.token_id("<think>"),
-            tokenizer.token_id("</think>"),
-            tokenizer.token_id("<tool_call>"),
-            tokenizer.token_id("</tool_call>"),
-        ]
+/// Dedicated control token IDs driving Qwen4's reasoning/tool-call parser transitions.
+/// Ordinary BPE tokens spelling `<think>`/`<tool_call>` stay literal data.
+#[derive(Debug, Clone, Copy, Default)]
+struct Qwen4ControlIds {
+    think_open: Option<i32>,
+    think_close: Option<i32>,
+    tool_open: Option<i32>,
+    tool_close: Option<i32>,
+}
+
+impl Qwen4ControlIds {
+    fn from_tokenizer(tokenizer: &BpeTokenizer) -> Self {
+        Self {
+            think_open: tokenizer.token_id("<think>"),
+            think_close: tokenizer.token_id("</think>"),
+            tool_open: tokenizer.token_id("<tool_call>"),
+            tool_close: tokenizer.token_id("</tool_call>"),
+        }
+    }
+
+    fn classify(&self, tid: i32) -> Option<ControlTag> {
+        if self.think_open == Some(tid) {
+            Some(ControlTag::ThinkOpen)
+        } else if self.think_close == Some(tid) {
+            Some(ControlTag::ThinkClose)
+        } else if self.tool_open == Some(tid) {
+            Some(ControlTag::ToolCallOpen)
+        } else if self.tool_close == Some(tid) {
+            Some(ControlTag::ToolCallClose)
+        } else {
+            None
+        }
     }
 }
 
-fn should_skip_special(skip_special_decode: bool, markup_ids: &[Option<i32>; 4], tid: i32) -> bool {
-    skip_special_decode && !markup_ids.iter().any(|&m| m == Some(tid))
+/// Per-choice token decoder + stop matcher + reasoning/tool parser shared by both SSE and JSON paths.
+struct ChoiceDecoder {
+    dec: StreamDecoder,
+    matcher: StopMatcher,
+    glm_parser: Option<Glm53StreamParser>,
+    ink_parser: Option<Inkling2StreamParser>,
+    qwen4_controls: Option<Qwen4ControlIds>,
+    skip_special_decode: bool,
+    consumed_toks: usize,
+    stopped: bool,
+}
+
+impl ChoiceDecoder {
+    fn new(
+        chat_template: ChatTemplateKind,
+        tokenizer: &BpeTokenizer,
+        enable_thinking: bool,
+        tools: &[ToolSpec],
+        stop_seqs: Vec<String>,
+        call_prefix: &str,
+    ) -> Self {
+        let is_inkling2 = chat_template == ChatTemplateKind::Inkling2;
+        let qwen4_controls = (chat_template == ChatTemplateKind::ChatMlQwen4)
+            .then(|| Qwen4ControlIds::from_tokenizer(tokenizer));
+        Self {
+            dec: StreamDecoder::new(),
+            matcher: StopMatcher::new(stop_seqs),
+            glm_parser: (!is_inkling2)
+                .then(|| Glm53StreamParser::new(enable_thinking, tools, call_prefix)),
+            ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(call_prefix)),
+            qwen4_controls,
+            skip_special_decode: !is_inkling2,
+            consumed_toks: 0,
+            stopped: false,
+        }
+    }
+
+    fn feed_text(&mut self, text: &str, literal: bool, out: &mut Vec<StreamDelta>) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ref mut p) = self.ink_parser {
+            out.extend(p.push(text));
+        } else if literal {
+            out.extend(self.glm_parser.as_mut().unwrap().push_literal(text));
+        } else {
+            out.extend(self.glm_parser.as_mut().unwrap().push(text));
+        }
+    }
+
+    fn push_token(&mut self, tokenizer: &BpeTokenizer, tok_id: i32) -> (Vec<StreamDelta>, bool) {
+        self.consumed_toks += 1;
+        let mut deltas = Vec::new();
+        if let Some(ctrl) = self.qwen4_controls {
+            if let Some(tag) = ctrl.classify(tok_id) {
+                let tail = self.dec.flush();
+                if !tail.is_empty() && !self.matcher.matched() {
+                    let (ready, hit_stop) = self.matcher.push(&tail);
+                    self.feed_text(&ready, true, &mut deltas);
+                    if hit_stop {
+                        self.stopped = true;
+                        return (deltas, true);
+                    }
+                }
+                let held = self.matcher.flush_held();
+                self.feed_text(&held, true, &mut deltas);
+                deltas.extend(self.glm_parser.as_mut().unwrap().push_control_tag(tag));
+                return (deltas, false);
+            }
+            let piece = self.dec.push(tokenizer, tok_id, true);
+            if piece.is_empty() {
+                return (deltas, false);
+            }
+            let (ready, hit_stop) = self.matcher.push(&piece);
+            self.feed_text(&ready, true, &mut deltas);
+            if hit_stop {
+                self.stopped = true;
+            }
+            return (deltas, hit_stop);
+        }
+
+        let piece = self.dec.push(tokenizer, tok_id, self.skip_special_decode);
+        if piece.is_empty() {
+            return (deltas, false);
+        }
+        let (ready, hit_stop) = self.matcher.push(&piece);
+        self.feed_text(&ready, false, &mut deltas);
+        if hit_stop {
+            self.stopped = true;
+        }
+        (deltas, hit_stop)
+    }
+
+    fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut deltas = Vec::new();
+        let literal = self.qwen4_controls.is_some();
+        let tail_piece = self.dec.flush();
+        if !tail_piece.is_empty() && !self.matcher.matched() {
+            let (ready, _) = self.matcher.push(&tail_piece);
+            self.feed_text(&ready, literal, &mut deltas);
+        }
+        let tail = self.matcher.finish();
+        self.feed_text(&tail, literal, &mut deltas);
+        if let Some(ref mut p) = self.ink_parser {
+            deltas.extend(p.finish());
+        } else {
+            deltas.extend(self.glm_parser.as_mut().unwrap().finish());
+        }
+        deltas
+    }
+
+    fn tool_call_count(&self) -> usize {
+        if let Some(ref p) = self.ink_parser {
+            p.tool_call_count()
+        } else {
+            self.glm_parser.as_ref().unwrap().tool_call_count()
+        }
+    }
 }
 
 fn handle_chat_completions(
@@ -1593,9 +1742,6 @@ fn handle_chat_completions(
         }
     };
 
-    let is_inkling2 = meta.chat_template == ChatTemplateKind::Inkling2;
-    let skip_special_decode = !is_inkling2;
-    let markup_ids = markup_special_ids(tokenizer, is_inkling2);
     let (prompt_tokens, image_spans) =
         tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
     let prompt_len = prompt_tokens.len();
@@ -1653,77 +1799,44 @@ fn handle_chat_completions(
             }
         }
 
-        struct SseChoiceState {
-            dec: StreamDecoder,
-            matcher: StopMatcher,
-            glm_parser: Option<Glm53StreamParser>,
-            ink_parser: Option<Inkling2StreamParser>,
-            consumed_toks: usize,
-            stopped: bool,
-        }
-        let mut states: Vec<SseChoiceState> = (0..n_choices)
+        let mut states: Vec<ChoiceDecoder> = (0..n_choices)
             .map(|c| {
                 let cp = if n_choices == 1 {
                     call_prefix.clone()
                 } else {
                     format!("{call_prefix}_{c}")
                 };
-                SseChoiceState {
-                    dec: StreamDecoder::new(),
-                    matcher: StopMatcher::new(stop_seqs.clone()),
-                    glm_parser: (!is_inkling2)
-                        .then(|| Glm53StreamParser::new(enable_thinking, &tools, &cp)),
-                    ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(&cp)),
-                    consumed_toks: 0,
-                    stopped: false,
-                }
+                ChoiceDecoder::new(
+                    meta.chat_template,
+                    tokenizer,
+                    enable_thinking,
+                    &tools,
+                    stop_seqs.clone(),
+                    &cp,
+                )
             })
             .collect();
         let mut write_failed = false;
-
-        let emit_choice_text = |st: &mut SseChoiceState,
-                                choice_idx: usize,
-                                text: &str,
-                                stream: &mut TcpStream|
-         -> bool {
-            if text.is_empty() {
-                return true;
-            }
-            let deltas = if let Some(ref mut p) = st.ink_parser {
-                p.push(text)
-            } else {
-                st.glm_parser.as_mut().unwrap().push(text)
-            };
-            for delta in deltas {
-                let chunk = format_sse_delta(&req_id, created, &req_model, choice_idx, &delta);
-                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-                    return false;
-                }
-            }
-            true
-        };
 
         let mut active_choices = n_choices;
         for (c, tok_id) in &tok_rx {
             if c >= n_choices || states[c].stopped {
                 continue;
             }
-            states[c].consumed_toks += 1;
             crate::live_stats::token();
-            let piece = states[c]
-                .dec
-                .push(tokenizer, tok_id, should_skip_special(skip_special_decode, &markup_ids, tok_id));
-            if piece.is_empty() {
-                continue;
+            let (deltas, hit_stop) = states[c].push_token(tokenizer, tok_id);
+            for delta in deltas {
+                let chunk = format_sse_delta(&req_id, created, &req_model, c, &delta);
+                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                    write_failed = true;
+                    break;
+                }
             }
-            let (ready, hit_stop) = states[c].matcher.push(&piece);
-            if !emit_choice_text(&mut states[c], c, &ready, stream) {
-                write_failed = true;
+            if write_failed {
                 cancel_all(&choice_cancels);
                 break;
             }
             if hit_stop {
-                states[c].stopped = true;
                 choice_cancels[c].store(true, Ordering::Release);
                 active_choices = active_choices.saturating_sub(1);
                 if active_choices == 0 {
@@ -1753,29 +1866,11 @@ fn handle_chat_completions(
             let mut fin_choices_json = String::from("[");
             let mut total_comp_toks = 0usize;
             for (c, st) in states.iter_mut().enumerate() {
-                let tail_piece = st.dec.flush();
-                if !tail_piece.is_empty() && !st.matcher.matched() {
-                    let (ready, _) = st.matcher.push(&tail_piece);
-                    let _ = emit_choice_text(st, c, &ready, stream);
-                }
-                let tail = st.matcher.finish();
-                if !tail.is_empty() {
-                    let _ = emit_choice_text(st, c, &tail, stream);
-                }
-                let fin_deltas = if let Some(ref mut p) = st.ink_parser {
-                    p.finish()
-                } else {
-                    st.glm_parser.as_mut().unwrap().finish()
-                };
-                for delta in fin_deltas {
+                for delta in st.finish() {
                     let chunk = format_sse_delta(&req_id, created, &req_model, c, &delta);
                     let _ = stream.write_all(chunk.as_bytes());
                 }
-                let n_calls = if let Some(ref p) = st.ink_parser {
-                    p.tool_call_count()
-                } else {
-                    st.glm_parser.as_ref().unwrap().tool_call_count()
-                };
+                let n_calls = st.tool_call_count();
                 let eng_fr = done
                     .choices
                     .get(c)
@@ -1815,37 +1910,47 @@ fn handle_chat_completions(
         log_request_stats(&req_id, true, &done);
     } else {
         struct JsonChoiceAccum {
-            dec: StreamDecoder,
-            matcher: StopMatcher,
-            full_text: String,
-            consumed_toks: usize,
-            stopped: bool,
+            decoder: ChoiceDecoder,
+            reasoning: String,
+            content: String,
+            tool_calls: Vec<ParsedToolCall>,
         }
         let mut accs: Vec<JsonChoiceAccum> = (0..n_choices)
-            .map(|_| JsonChoiceAccum {
-                dec: StreamDecoder::new(),
-                matcher: StopMatcher::new(stop_seqs.clone()),
-                full_text: String::new(),
-                consumed_toks: 0,
-                stopped: false,
+            .map(|c| {
+                let cp = if n_choices == 1 {
+                    call_prefix.clone()
+                } else {
+                    format!("{call_prefix}_{c}")
+                };
+                JsonChoiceAccum {
+                    decoder: ChoiceDecoder::new(
+                        meta.chat_template,
+                        tokenizer,
+                        enable_thinking,
+                        &tools,
+                        stop_seqs.clone(),
+                        &cp,
+                    ),
+                    reasoning: String::new(),
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                }
             })
             .collect();
         let mut active_choices = n_choices;
         for (c, tok_id) in &tok_rx {
-            if c >= n_choices || accs[c].stopped {
+            if c >= n_choices || accs[c].decoder.stopped {
                 continue;
             }
-            accs[c].consumed_toks += 1;
-            let piece = accs[c]
-                .dec
-                .push(tokenizer, tok_id, should_skip_special(skip_special_decode, &markup_ids, tok_id));
-            if piece.is_empty() {
-                continue;
+            let (deltas, hit_stop) = accs[c].decoder.push_token(tokenizer, tok_id);
+            for delta in deltas {
+                match delta {
+                    StreamDelta::Reasoning(s) => accs[c].reasoning.push_str(&s),
+                    StreamDelta::Content(s) => accs[c].content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => accs[c].tool_calls.push(tc),
+                }
             }
-            let (ready, hit_stop) = accs[c].matcher.push(&piece);
-            accs[c].full_text.push_str(&ready);
             if hit_stop {
-                accs[c].stopped = true;
                 choice_cancels[c].store(true, Ordering::Release);
                 active_choices = active_choices.saturating_sub(1);
                 if active_choices == 0 {
@@ -1870,53 +1975,27 @@ fn handle_chat_completions(
         let mut choices_json = String::from("[");
         let mut total_comp_toks = 0usize;
         for (c, acc) in accs.iter_mut().enumerate() {
-            let tail_piece = acc.dec.flush();
-            if !tail_piece.is_empty() && !acc.matcher.matched() {
-                let (ready, _) = acc.matcher.push(&tail_piece);
-                acc.full_text.push_str(&ready);
-            }
-            acc.full_text.push_str(&acc.matcher.finish());
-
-            let cp = if n_choices == 1 {
-                call_prefix.clone()
-            } else {
-                format!("{call_prefix}_{c}")
-            };
-            let mut reasoning = String::new();
-            let mut content = String::new();
-            let mut tool_calls = Vec::new();
-            let deltas: Vec<StreamDelta> = if is_inkling2 {
-                let mut p = Inkling2StreamParser::new(&cp);
-                let mut d = p.push(&acc.full_text);
-                d.extend(p.finish());
-                d
-            } else {
-                let mut p = Glm53StreamParser::new(enable_thinking, &tools, &cp);
-                let mut d = p.push(&acc.full_text);
-                d.extend(p.finish());
-                d
-            };
-            for delta in deltas {
+            for delta in acc.decoder.finish() {
                 match delta {
-                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
-                    StreamDelta::Content(s) => content.push_str(&s),
-                    StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+                    StreamDelta::Reasoning(s) => acc.reasoning.push_str(&s),
+                    StreamDelta::Content(s) => acc.content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => acc.tool_calls.push(tc),
                 }
             }
 
-            let reasoning_trimmed = reasoning.trim();
+            let reasoning_trimmed = acc.reasoning.trim();
             let reasoning_field = if !reasoning_trimmed.is_empty() {
                 format!(",\"reasoning_content\":{}", json_quote(reasoning_trimmed))
             } else {
                 String::new()
             };
-            let content_json = if content.is_empty() && !tool_calls.is_empty() {
+            let content_json = if acc.content.is_empty() && !acc.tool_calls.is_empty() {
                 "null".to_owned()
             } else {
-                json_quote(&content)
+                json_quote(&acc.content)
             };
-            let tool_calls_field = if !tool_calls.is_empty() {
-                format!(",\"tool_calls\":{}", format_tool_calls_json(&tool_calls))
+            let tool_calls_field = if !acc.tool_calls.is_empty() {
+                format!(",\"tool_calls\":{}", format_tool_calls_json(&acc.tool_calls))
             } else {
                 String::new()
             };
@@ -1925,14 +2004,14 @@ fn handle_chat_completions(
                 .get(c)
                 .map(|ch| ch.finish_reason)
                 .unwrap_or("stop");
-            let finish_reason = if !tool_calls.is_empty() {
+            let finish_reason = if !acc.tool_calls.is_empty() {
                 "tool_calls"
-            } else if acc.matcher.matched() {
+            } else if acc.decoder.matcher.matched() {
                 "stop"
             } else {
                 eng_fr
             };
-            total_comp_toks += acc.consumed_toks;
+            total_comp_toks += acc.decoder.consumed_toks;
             if c > 0 {
                 choices_json.push(',');
             }
@@ -3252,7 +3331,13 @@ mod tests {
             "model": {
                 "vocab": {
                     "plan": 0,
-                    "answer": 1
+                    "answer": 1,
+                    "TheĠtextĠ": 2,
+                    "<": 3,
+                    "think": 4,
+                    ">": 5,
+                    "ĠisĠliteral.": 6,
+                    "<think": 7
                 },
                 "merges": []
             },
@@ -3268,29 +3353,103 @@ mod tests {
         let tok = BpeTokenizer::from_path(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        let markup_ids = markup_special_ids(&tok, false);
-        let mut dec = StreamDecoder::new();
-        let mut full = String::new();
-        // Simulated Qwen4 generation: reasoning text + `</think>` + stray `<|im_start|>` + answer
-        for tid in [0, 12, 10, 1] {
-            full.push_str(&dec.push(&tok, tid, should_skip_special(true, &markup_ids, tid)));
-        }
-        full.push_str(&dec.flush());
-        assert_eq!(full, "plan</think>answer");
-
-        let mut parser = Glm53StreamParser::new(true, &[], "call_0");
-        let mut deltas = parser.push(&full);
-        deltas.extend(parser.finish());
+        // 1. Dedicated control token `12` (`</think>`) switches Reasoning -> Content, stray
+        //    special `10` (`<|im_start|>`) is stripped, and ordinary BPE tokens `[3,4,5]` spelling
+        //    `"<think>"` stay literal content (never switching back to Reasoning!).
+        let mut dec = ChoiceDecoder::new(
+            ChatTemplateKind::ChatMlQwen4,
+            &tok,
+            true,
+            &[],
+            Vec::new(),
+            "call_0",
+        );
         let mut reasoning = String::new();
         let mut content = String::new();
-        for d in deltas {
+        for tid in [0, 12, 10, 2, 3, 4, 5, 6] {
+            let (deltas, hit_stop) = dec.push_token(&tok, tid);
+            assert!(!hit_stop);
+            for d in deltas {
+                match d {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                    StreamDelta::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+        }
+        for d in dec.finish() {
             match d {
                 StreamDelta::Reasoning(s) => reasoning.push_str(&s),
                 StreamDelta::Content(s) => content.push_str(&s),
-                StreamDelta::ToolCall(_) => {}
+                StreamDelta::ToolCall(_) => panic!("unexpected tool call"),
             }
         }
         assert_eq!(reasoning, "plan");
-        assert_eq!(content, "answer");
+        assert_eq!(content, "The text <think> is literal.");
+
+        // 2. Starting in Content (`enable_thinking=false`): ordinary BPE tokens spelling
+        //    `"The text <think> is literal."` stay completely in content.
+        let mut dec_off = ChoiceDecoder::new(
+            ChatTemplateKind::ChatMlQwen4,
+            &tok,
+            false,
+            &[],
+            Vec::new(),
+            "call_1",
+        );
+        let mut r_off = String::new();
+        let mut c_off = String::new();
+        for tid in [2, 3, 4, 5, 6] {
+            let (deltas, _) = dec_off.push_token(&tok, tid);
+            for d in deltas {
+                match d {
+                    StreamDelta::Reasoning(s) => r_off.push_str(&s),
+                    StreamDelta::Content(s) => c_off.push_str(&s),
+                    StreamDelta::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+        }
+        for d in dec_off.finish() {
+            match d {
+                StreamDelta::Reasoning(s) => r_off.push_str(&s),
+                StreamDelta::Content(s) => c_off.push_str(&s),
+                StreamDelta::ToolCall(_) => panic!("unexpected tool call"),
+            }
+        }
+        assert_eq!(r_off, "");
+        assert_eq!(c_off, "The text <think> is literal.");
+
+        // 3. Anti-injection prompt tokenization: `LiteralText` encodes `"<think>"` via ordinary BPE.
+        let segs = vec![
+            PromptSegment::Text("<|im_start|>".into()),
+            PromptSegment::LiteralText("<think>".into()),
+        ];
+        let (ids, spans) = tokenize_prompt_segments(&tok, &segs, &[], 0);
+        assert!(spans.is_empty());
+        assert_eq!(ids, vec![10, 7, 5]);
+
+        // 4. End-to-end check on real Qwen4-35B-A3B tokenizer if present on disk.
+        let q4_tok_path = std::path::Path::new("/home/riels/models/Qwen4-35B-A3B-exl3-3.65bpw/tokenizer.json");
+        if q4_tok_path.exists() {
+            let q4 = BpeTokenizer::from_path(q4_tok_path).unwrap();
+            let user_msgs = vec![RichChatMessage {
+                role: "user".into(),
+                content: "Explain <think>".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            }];
+            let q4_segs = format_qwen4_messages_segments(&user_msgs, &[], true, None).unwrap();
+            let (q4_ids, _) = tokenize_prompt_segments(&q4, &q4_segs, &[], 0);
+            // User's `" <think>"` must encode to ordinary IDs `[361, 26003, 29]`, never control `248068`.
+            assert!(
+                q4_ids.windows(3).any(|w| w == [361, 26003, 29]),
+                "expected ordinary BPE [361, 26003, 29] for user literal ' <think>', got {q4_ids:?}"
+            );
+            // Only the final generation prompt should emit control `<think>` (248068).
+            assert_eq!(q4_ids.iter().filter(|&&id| id == 248_068).count(), 1);
+            assert_eq!(*q4_ids.last().unwrap(), 248_068);
+        }
     }
 }

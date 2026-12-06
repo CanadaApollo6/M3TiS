@@ -2836,6 +2836,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 mrope_all.as_ref(),
                 limit,
                 req.max_drafts,
+                req.conf_threshold,
                 req.temperature,
                 req.top_p,
                 req.seed,

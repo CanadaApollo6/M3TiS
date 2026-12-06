@@ -651,7 +651,10 @@ impl EmbedTable {
             }
             let groups = sg_loc.shape[0];
             let row_words = tr_loc.shape[1];
-            if groups == 0 || groups * 256 < hidden || row_words % groups != 0 {
+            let expected_signs = groups
+                .checked_mul(256)
+                .ok_or("EXL3 embedding signs element count overflow")?;
+            if groups == 0 || expected_signs < hidden || row_words % groups != 0 {
                 return Err(format!(
                     "incompatible EXL3 embedding geometry: groups={groups} row_words={row_words} hidden={hidden}"
                 )
@@ -668,20 +671,65 @@ impl EmbedTable {
             if !(1..=8).contains(&k_bits) {
                 return Err(format!("unsupported EXL3 embedding k_bits={k_bits}").into());
             }
-            let mut trellis = vec![0u16; vocab * row_words];
+            let expected_trellis_elems = vocab
+                .checked_mul(row_words)
+                .ok_or("EXL3 embedding trellis element count overflow")?;
+            let expected_trellis_bytes = expected_trellis_elems
+                .checked_mul(std::mem::size_of::<u16>())
+                .ok_or("EXL3 embedding trellis byte size overflow")?;
+            if tr_loc.nbytes != expected_trellis_bytes {
+                return Err(format!(
+                    "EXL3 embedding trellis byte count mismatch: metadata has {} bytes, expected {} ({}x{} I16)",
+                    tr_loc.nbytes, expected_trellis_bytes, vocab, row_words
+                )
+                .into());
+            }
+            let sg_elem_bytes: usize = match sg_loc.dtype.as_str() {
+                "F16" | "BF16" => 2,
+                "F32" => 4,
+                other => {
+                    return Err(format!("unsupported EXL3 embedding signs dtype: {other}").into());
+                }
+            };
+            let expected_sg_bytes = expected_signs
+                .checked_mul(sg_elem_bytes)
+                .ok_or("EXL3 embedding signs byte size overflow")?;
+            if sg_loc.nbytes != expected_sg_bytes {
+                return Err(format!(
+                    "EXL3 embedding signs byte count mismatch: metadata has {} bytes, expected {} ({}x256 {})",
+                    sg_loc.nbytes, expected_sg_bytes, groups, sg_loc.dtype
+                )
+                .into());
+            }
+            let mut trellis = vec![0u16; expected_trellis_elems];
             if cfg!(target_endian = "little") {
+                let dst_bytes = trellis.len() * std::mem::size_of::<u16>();
                 let dst = unsafe {
-                    std::slice::from_raw_parts_mut(trellis.as_mut_ptr() as *mut u8, tr_loc.nbytes)
+                    std::slice::from_raw_parts_mut(trellis.as_mut_ptr() as *mut u8, dst_bytes)
                 };
                 st.read_into(&tr_name, dst)?;
             } else {
                 let raw = st.read_vec(&tr_name)?;
+                if raw.len() != expected_trellis_bytes {
+                    return Err("EXL3 embedding trellis short read".into());
+                }
                 for (dst, chunk) in trellis.iter_mut().zip(raw.chunks_exact(2)) {
                     *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
                 }
             }
             let sg_raw = st.read_vec(&sg_name)?;
+            if sg_raw.len() != expected_sg_bytes {
+                return Err("EXL3 embedding signs short read".into());
+            }
             let signs = bytes_to_f32_vec(&sg_raw, &sg_loc.dtype)?;
+            if signs.len() != expected_signs {
+                return Err(format!(
+                    "EXL3 embedding signs decoded len {} != expected {}",
+                    signs.len(),
+                    expected_signs
+                )
+                .into());
+            }
             let mut codebook = vec![0.0f32; 65536].into_boxed_slice();
             for s in 0..65536u32 {
                 codebook[s as usize] = m3tis_format::exl3_ref::decode_mul1_state(s);
@@ -9085,6 +9133,39 @@ mod tests {
                 let norm: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
                 assert!((norm - 0.20239).abs() < 1e-4, "token 0 norm={norm}");
             }
+        }
+    }
+
+    #[test]
+    fn embed_table_exl3_trellis_rejects_mismatched_byte_counts() {
+        let vocab = 2usize;
+        let hidden = 256usize;
+        let wpg = 97usize;
+        let tr_len = vocab * wpg * 2;
+        let sg_len = 256 * 2;
+
+        for (case, tr_end, sg_start, sg_end) in [
+            ("trellis_oversized", tr_len + 16, tr_len + 16, tr_len + 16 + sg_len),
+            ("trellis_truncated", tr_len - 4, tr_len - 4, tr_len - 4 + sg_len),
+            ("signs_mismatched", tr_len, tr_len, tr_len + sg_len + 8),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "m3tis_embed_bad_{case}_{}.safetensors",
+                std::process::id()
+            ));
+            let hdr = format!(
+                "{{\"p.embed_tokens.trellis\":{{\"dtype\":\"I16\",\"shape\":[{vocab},{wpg}],\"data_offsets\":[0,{tr_end}]}},\"p.embed_tokens.signs\":{{\"dtype\":\"F16\",\"shape\":[1,256],\"data_offsets\":[{sg_start},{sg_end}]}}}}\n"
+            );
+            let hb = hdr.as_bytes();
+            let mut raw = Vec::with_capacity(8 + hb.len() + sg_end);
+            raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            raw.extend_from_slice(hb);
+            raw.resize(8 + hb.len() + sg_end, 0u8);
+            std::fs::write(&path, &raw).unwrap();
+            let st = SafetensorsIndex::open_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let res = EmbedTable::load(&st, "p.", vocab, hidden);
+            assert!(res.is_err(), "expected metadata byte-count error for case {case}");
         }
     }
 }

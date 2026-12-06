@@ -130,7 +130,7 @@ fn sample_from_probs_with_u(probs: &[f64], u01: f64) -> i32 {
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.0 {
             acc += p;
-            if acc >= target {
+            if target < acc {
                 return i as i32;
             }
         }
@@ -174,7 +174,7 @@ fn speculative_reject_sample(
                 residual[i] = d;
                 rsum += d;
             }
-            let bonus = if rsum > 1e-12 {
+            let bonus = if rsum > 0.0 {
                 sample_from_probs(&residual, rng)
             } else {
                 sample_from_probs(&p, rng)
@@ -191,10 +191,10 @@ fn speculative_reject_sample(
 }
 
 /// Exact speculative rejection step (Leviathan / Chen) for sparse top-K draft distributions
-/// (`DFlashGenDrafter`), where `q` is given as `(token_id, prob)` pairs normalized in `f64`.
+/// (`DFlashGenDrafter`), where `q` is given as normalized `(token_id, prob)` pairs in `f64`.
 fn speculative_reject_sample_sparse(
     drafts: &[i32],
-    draft_dists: &[Vec<(usize, f32)>],
+    draft_dists: &[Vec<(usize, f64)>],
     target_logits_flat: &[f32],
     vocab: usize,
     temperature: f32,
@@ -209,14 +209,14 @@ fn speculative_reject_sample_sparse(
             top_p,
         );
         let q_raw = &draft_dists[j];
-        let q_sum: f64 = q_raw.iter().map(|&(_, v)| (v as f64).max(0.0)).sum();
+        let q_sum: f64 = q_raw.iter().map(|&(_, v)| v.max(0.0)).sum();
         let inv_q = if q_sum > 0.0 { 1.0 / q_sum } else { 0.0 };
         let tok = drafts[j] as usize;
         let pt = p.get(tok).copied().unwrap_or(0.0);
         let qt = q_raw
             .iter()
             .filter(|&&(id, _)| id == tok)
-            .map(|&(_, v)| (v as f64).max(0.0) * inv_q)
+            .map(|&(_, v)| v.max(0.0) * inv_q)
             .sum::<f64>();
         let accept = if qt <= 0.0 {
             false
@@ -229,11 +229,18 @@ fn speculative_reject_sample_sparse(
             let mut residual = p.clone();
             for &(id, qv) in q_raw {
                 if id < vocab {
-                    residual[id] = (residual[id] - (qv as f64).max(0.0) * inv_q).max(0.0);
+                    residual[id] -= qv.max(0.0) * inv_q;
                 }
             }
-            let rsum: f64 = residual.iter().sum();
-            let bonus = if rsum > 1e-12 {
+            let mut rsum = 0.0f64;
+            for r in &mut residual {
+                if *r > 0.0 {
+                    rsum += *r;
+                } else {
+                    *r = 0.0;
+                }
+            }
+            let bonus = if rsum > 0.0 {
                 sample_from_probs(&residual, rng)
             } else {
                 sample_from_probs(&p, rng)
@@ -253,11 +260,10 @@ fn env_dflash_k() -> Option<usize> {
     std::env::var("M3TIS_QWEN4_DFLASH_K").ok().and_then(|v| v.parse().ok())
 }
 
-fn env_dflash_conf() -> f64 {
+fn env_dflash_conf() -> Option<f64> {
     std::env::var("M3TIS_QWEN4_DFLASH_CONF")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0)
 }
 
 /// `M3TIS_QWEN4_VERIFY_ROWS=n` (n > 0): teacher_forced runs its decode positions as eager
@@ -601,6 +607,7 @@ impl Qwen4ExpEngine {
         mrope_all: Option<&(Vec<i32>, i32)>,
         limit: usize,
         max_drafts: usize,
+        conf_threshold: f64,
         temperature: f32,
         top_p: f32,
         seed: u64,
@@ -619,8 +626,14 @@ impl Qwen4ExpEngine {
         };
         let max_k = block_size.saturating_sub(1).clamp(1, MAX_VERIFY_GRAPH_ROWS - 1);
         let k = env_dflash_k().unwrap_or(max_drafts).clamp(1, max_k);
-        let conf_threshold = env_dflash_conf();
-        self.prepare_verify_width(k + 1)?;
+        let conf_threshold = env_dflash_conf().unwrap_or(conf_threshold).max(0.0);
+        let max_room = limit
+            .saturating_sub(1)
+            .min(self.max_ctx().saturating_sub(prompt.len()).saturating_sub(1));
+        let prep_k = k.min(max_room);
+        if prep_k > 0 {
+            self.prepare_verify_width(prep_k + 1)?;
+        }
         let start = Instant::now();
         let use_cache = self.prefix_cache.enabled();
         let req_vision_keys: Vec<crate::vision::VisionSpanKey> = vision_spans
@@ -773,7 +786,7 @@ impl Qwen4ExpEngine {
         self.prefix_cache.invalidate_live();
         let start = Instant::now();
         let stats = &mut result.spec_stats;
-        if self.mtp_snapshot.is_none() {
+        if prep_k > 0 && self.mtp_snapshot.is_none() {
             self.mtp_snapshot = Some(Snapshot::new(&self.model.dev, &self.state)?);
         }
 
@@ -987,7 +1000,13 @@ impl Qwen4ExpEngine {
             seed
         };
         let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, MAX_K);
-        self.prepare_verify(k + 1)?;
+        let max_room = limit
+            .saturating_sub(1)
+            .min(self.max_ctx().saturating_sub(prompt.len()).saturating_sub(1));
+        let prep_k = k.min(max_room);
+        if prep_k > 0 {
+            self.prepare_verify(prep_k + 1)?;
+        }
         let start = Instant::now();
         let use_cache = self.prefix_cache.enabled();
         let req_vision_keys: Vec<crate::vision::VisionSpanKey> = vision_spans
@@ -1177,7 +1196,7 @@ impl Qwen4ExpEngine {
         self.prefix_cache.invalidate_live();
         let start = Instant::now();
         let stats = &mut result.spec_stats;
-        if self.mtp_snapshot.is_none() {
+        if prep_k > 0 && self.mtp_snapshot.is_none() {
             self.mtp_snapshot = Some(Snapshot::new(&self.model.dev, &self.state)?);
         }
         let mut adaptive = AdaptiveMtp::new(mtp_adaptive() && self.graphs.is_some());
@@ -1719,7 +1738,7 @@ mod tests {
             0.25f32.ln(), 0.5f32.ln(), 0.25f32.ln(),
         ];
         // Draft puts mass only on top-2 tokens [0, 1] (`q = [0.25, 0.75]`, zero on token 2).
-        let q_sparse = vec![(0usize, 0.25f32), (1usize, 0.75f32)];
+        let q_sparse = vec![(0usize, 0.25f64), (1usize, 0.75f64)];
         let q_dense = vec![0.25f64, 0.75, 0.0];
         let mut counts = [0usize; 3];
         let mut rng = 0x5555_1234_ABCD_EF01u64;
@@ -1749,7 +1768,7 @@ mod tests {
         let zero_target = vec![f32::NEG_INFINITY, 0.0, 0.0, f32::NEG_INFINITY];
         let (acc, bonus) = speculative_reject_sample_sparse(
             &[0],
-            &[vec![(0usize, 1.0f32)]],
+            &[vec![(0usize, 1.0f64)]],
             &zero_target,
             2,
             1.0,
@@ -1758,5 +1777,72 @@ mod tests {
         );
         assert_eq!(acc, 0);
         assert_eq!(bonus, 1);
+    }
+
+    #[test]
+    fn speculative_rejection_samples_tiny_positive_residual_without_zero_mass_fallback() {
+        // Target p = [0.5, 0.5]; draft q puts 5.68e-14 extra mass on token 0 so residual is
+        // [0.0, 5.68e-14] (positive exclusively on token 1, well below 1e-12).
+        // Whenever token 0 is rejected, the bonus token MUST be token 1, never token 0.
+        let eps = 5.68e-14f64;
+        let q0 = 0.5 + eps;
+        let q1 = 0.5 - eps;
+        let target_logits = vec![
+            0.0f32, 0.0, // row 0: p = [0.5, 0.5]
+            0.0, 0.0,    // row 1
+        ];
+        // Invert xorshift64(13, 7, 17) so the first draw is `(2^53 - 1) / 2^53` (guaranteed to
+        // reject token 0 because `u * (0.5 + 5.68e-14) > 0.5`), while varying the low 11 bits
+        // explores different second draws (including draws `< 0.5` where fallback to `p` returns 0).
+        fn inv_xorshift64(mut y: u64) -> u64 {
+            y ^= y << 17;
+            y ^= y << 34;
+            y ^= y >> 7;
+            y ^= y >> 14;
+            y ^= y >> 28;
+            y ^= y >> 56;
+            y ^= y << 13;
+            y ^= y << 26;
+            y ^= y << 52;
+            y
+        }
+        let mut saw_low_second_draw = false;
+        for low in 0u64..128 {
+            let seed = inv_xorshift64(u64::MAX - low);
+            let mut probe = seed;
+            let u1 = next_rand_f64(&mut probe);
+            let u2 = next_rand_f64(&mut probe);
+            assert!(u1 * q0 >= 0.5, "first draw must reject token 0");
+            if u2 < 0.5 {
+                saw_low_second_draw = true;
+            }
+
+            let mut rng_s = seed;
+            let (acc_s, bonus_s) = speculative_reject_sample_sparse(
+                &[0],
+                &[vec![(0usize, q0), (1usize, q1)]],
+                &target_logits,
+                2,
+                1.0,
+                1.0,
+                &mut rng_s,
+            );
+            assert_eq!(acc_s, 0);
+            assert_eq!(bonus_s, 1, "sparse rejection emitted zero-residual token 0");
+
+            let mut rng_d = seed;
+            let (acc_d, bonus_d) = speculative_reject_sample(
+                &[0],
+                &[vec![q0, q1]],
+                &target_logits,
+                2,
+                1.0,
+                1.0,
+                &mut rng_d,
+            );
+            assert_eq!(acc_d, 0);
+            assert_eq!(bonus_d, 1, "dense rejection emitted zero-residual token 0");
+        }
+        assert!(saw_low_second_draw, "must cover bonus draws < 0.5 that would trigger fallback bug");
     }
 }

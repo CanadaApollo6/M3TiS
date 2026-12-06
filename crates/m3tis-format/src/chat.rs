@@ -56,7 +56,10 @@ pub enum ChatContentPart {
 /// Segment produced by multimodal chat template formatting prior to token expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptSegment {
+    /// Template scaffolding/delimiters encoded with special/added token recognition enabled.
     Text(String),
+    /// Untrusted message or schema data encoded strictly as ordinary BPE text (`allow_special=false`).
+    LiteralText(String),
     /// Placeholder replaced with `image_token_counts[image_idx]` copies of the model's `image_token_id`.
     ImagePlaceholder { image_idx: usize },
 }
@@ -152,6 +155,17 @@ fn push_seg_text(segs: &mut Vec<PromptSegment>, text: &str) {
     }
 }
 
+fn push_seg_literal(segs: &mut Vec<PromptSegment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(PromptSegment::LiteralText(last)) = segs.last_mut() {
+        last.push_str(text);
+    } else {
+        segs.push(PromptSegment::LiteralText(text.to_owned()));
+    }
+}
+
 /// A parsed tool call emitted by the model during generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedToolCall {
@@ -159,6 +173,15 @@ pub struct ParsedToolCall {
     pub id: String,
     pub name: String,
     pub arguments_json: String,
+}
+
+/// Dedicated protocol control tokens for token-ID-driven stream parsing (e.g. Qwen4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlTag {
+    ThinkOpen,
+    ThinkClose,
+    ToolCallOpen,
+    ToolCallClose,
 }
 
 /// Incremental output delta produced by [`Glm53StreamParser`].
@@ -826,27 +849,49 @@ fn format_qwen_chatml_messages(
     s
 }
 
-fn qwen4_effort(enable_thinking: bool, reasoning_effort: Option<&str>) -> &'static str {
-    if !enable_thinking {
-        return "off";
-    }
-    match reasoning_effort
+fn qwen4_effort(
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<&'static str, String> {
+    let norm = reasoning_effort
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("xhigh") => "xhigh",
-        Some("low" | "minimal") => "low",
-        Some("off") => "off",
-        _ => "high",
+        .map(str::to_ascii_lowercase);
+    let eff = match norm.as_deref() {
+        None => None,
+        Some("xhigh") => Some("xhigh"),
+        Some("high") => Some("high"),
+        Some("low" | "minimal") => Some("low"),
+        Some("off" | "none" | "disabled") => Some("off"),
+        Some(other) => {
+            return Err(format!(
+                "unsupported reasoning_effort '{other}' (expected xhigh, high, low, or off)"
+            ));
+        }
+    };
+    if enable_thinking {
+        match eff {
+            Some("off") => Err(
+                "conflicting thinking settings: enable_thinking=true with reasoning_effort=off"
+                    .to_owned(),
+            ),
+            Some(e) => Ok(e),
+            None => Ok("high"),
+        }
+    } else {
+        match eff {
+            None | Some("off") => Ok("off"),
+            Some(e) => Err(format!(
+                "conflicting thinking settings: enable_thinking=false with reasoning_effort={e}"
+            )),
+        }
     }
 }
 
 fn push_qwen4_parts(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPart]) {
     for part in parts {
         match part {
-            ChatContentPart::Text(t) => push_seg_text(segs, t),
+            ChatContentPart::Text(t) => push_seg_literal(segs, t),
             ChatContentPart::Image(img_idx) => {
                 push_seg_text(segs, "<|vision_start|>");
                 segs.push(PromptSegment::ImagePlaceholder { image_idx: *img_idx });
@@ -856,30 +901,81 @@ fn push_qwen4_parts(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPart]) {
     }
 }
 
+fn push_qwen4_assistant_content(segs: &mut Vec<PromptSegment>, m: &RichChatMessage) {
+    if !m.has_images() {
+        push_seg_literal(segs, m.content.trim());
+        return;
+    }
+    // Mirror `encoding_qwen4.py`: canonicalize outer whitespace on leading/trailing text parts
+    // only, stopping at the first/last media boundary.
+    let mut block: Vec<PromptSegment> = Vec::with_capacity(m.content_parts.len() * 3);
+    push_qwen4_parts(&mut block, &m.content_parts);
+    for seg in &mut block {
+        match seg {
+            PromptSegment::LiteralText(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                let trimmed = t.trim_start().to_owned();
+                *t = trimmed;
+                if !t.is_empty() {
+                    break;
+                }
+            }
+            PromptSegment::Text(_) | PromptSegment::ImagePlaceholder { .. } => break,
+        }
+    }
+    for seg in block.iter_mut().rev() {
+        match seg {
+            PromptSegment::LiteralText(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                let trimmed = t.trim_end().to_owned();
+                *t = trimmed;
+                if !t.is_empty() {
+                    break;
+                }
+            }
+            PromptSegment::Text(_) | PromptSegment::ImagePlaceholder { .. } => break,
+        }
+    }
+    for seg in block {
+        match seg {
+            PromptSegment::Text(t) => push_seg_text(segs, &t),
+            PromptSegment::LiteralText(t) => push_seg_literal(segs, &t),
+            PromptSegment::ImagePlaceholder { image_idx } => {
+                segs.push(PromptSegment::ImagePlaceholder { image_idx });
+            }
+        }
+    }
+}
+
 /// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s matching
-/// `Qwen4-35B-A3B`'s native `chat_template.jinja`.
+/// `Qwen4-35B-A3B`'s native `encoding_qwen4.py` anti-injection protocol.
 pub fn format_qwen4_messages_segments(
     messages: &[RichChatMessage],
     tools: &[ToolSpec],
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
 ) -> Result<Vec<PromptSegment>, String> {
-    let effort = qwen4_effort(enable_thinking, reasoning_effort);
+    let effort = qwen4_effort(enable_thinking, reasoning_effort)?;
     let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
 
-    push_seg_text(&mut segs, "<|im_start|>system\nReasoning effort is set to ");
-    push_seg_text(&mut segs, effort);
-    push_seg_text(&mut segs, ".");
+    push_seg_text(&mut segs, "<|im_start|>system\n");
+    push_seg_literal(&mut segs, &format!("Reasoning effort is set to {effort}."));
     if !tools.is_empty() {
         push_seg_text(&mut segs, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for t in tools {
             if !t.defer_loading {
-                push_seg_text(&mut segs, "{\"type\": \"function\", \"function\": ");
-                push_seg_text(&mut segs, &t.function_json);
-                push_seg_text(&mut segs, "}\n");
+                let schema = format!("{{\"type\": \"function\", \"function\": {}}}", t.function_json);
+                push_seg_literal(&mut segs, &schema);
+                push_seg_text(&mut segs, "\n");
             }
         }
-        push_seg_text(&mut segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        push_seg_text(&mut segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n");
+        push_seg_literal(&mut segs, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+        push_seg_text(&mut segs, "</tool_call>");
     }
     push_seg_text(&mut segs, "<|im_end|>\n");
 
@@ -938,11 +1034,12 @@ pub fn format_qwen4_messages_segments(
     for m in ordered {
         match m.role.as_str() {
             "system" | "developer" => {
-                if m.has_images() {
-                    return Err("system message cannot contain images".to_owned());
-                }
                 push_seg_text(&mut segs, "<|im_start|>system\n");
-                push_seg_text(&mut segs, &m.content);
+                if m.has_images() {
+                    push_qwen4_parts(&mut segs, &m.content_parts);
+                } else {
+                    push_seg_literal(&mut segs, &m.content);
+                }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
             "user" => {
@@ -950,40 +1047,32 @@ pub fn format_qwen4_messages_segments(
                 if m.has_images() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
-                    push_seg_text(&mut segs, &m.content);
+                    push_seg_literal(&mut segs, &m.content);
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
             "assistant" => {
-                if m.has_images() {
-                    return Err("assistant message cannot contain images".to_owned());
-                }
-                let mut reasoning = m.reasoning_content.as_deref().unwrap_or("");
-                let mut content = m.content.trim();
-                if m.reasoning_content.is_none() {
-                    if let Some((before, after)) = content.split_once("</think>") {
-                        let r = before.rsplit_once("<think>").map_or(before, |(_, rhs)| rhs);
-                        reasoning = r.trim();
-                        content = after.trim();
-                    }
-                }
-                let reasoning = reasoning.trim();
+                let reasoning = m.reasoning_content.as_deref().unwrap_or("").trim();
                 push_seg_text(&mut segs, "<|im_start|>assistant\n<think>");
-                push_seg_text(&mut segs, reasoning);
+                push_seg_literal(&mut segs, reasoning);
                 push_seg_text(&mut segs, "</think>");
-                push_seg_text(&mut segs, content);
+                push_qwen4_assistant_content(&mut segs, m);
                 for tc in &m.tool_calls {
-                    push_seg_text(&mut segs, "<tool_call>\n<function=");
-                    push_seg_text(&mut segs, &tc.name);
-                    push_seg_text(&mut segs, ">\n");
+                    push_seg_text(&mut segs, "<tool_call>\n");
+                    let mut body = String::with_capacity(64);
+                    body.push_str("<function=");
+                    body.push_str(&tc.name);
+                    body.push_str(">\n");
                     for (k, v) in &tc.args_kv {
-                        push_seg_text(&mut segs, "<parameter=");
-                        push_seg_text(&mut segs, k);
-                        push_seg_text(&mut segs, ">\n");
-                        push_seg_text(&mut segs, v);
-                        push_seg_text(&mut segs, "\n</parameter>\n");
+                        body.push_str("<parameter=");
+                        body.push_str(k);
+                        body.push_str(">\n");
+                        body.push_str(v);
+                        body.push_str("\n</parameter>\n");
                     }
-                    push_seg_text(&mut segs, "</function>\n</tool_call>");
+                    body.push_str("</function>\n");
+                    push_seg_literal(&mut segs, &body);
+                    push_seg_text(&mut segs, "</tool_call>");
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
@@ -992,7 +1081,7 @@ pub fn format_qwen4_messages_segments(
                 if m.has_images() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
-                    push_seg_text(&mut segs, &m.content);
+                    push_seg_literal(&mut segs, &m.content);
                 }
                 push_seg_text(&mut segs, "\n<|im_end|>\n");
             }
@@ -1001,7 +1090,7 @@ pub fn format_qwen4_messages_segments(
                 if m.has_images() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
-                    push_seg_text(&mut segs, &m.content);
+                    push_seg_literal(&mut segs, &m.content);
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
@@ -1026,8 +1115,9 @@ pub fn format_qwen4_messages(
         .unwrap_or_default();
     let mut out = String::new();
     for seg in segs {
-        if let PromptSegment::Text(t) = seg {
-            out.push_str(&t);
+        match seg {
+            PromptSegment::Text(t) | PromptSegment::LiteralText(t) => out.push_str(&t),
+            PromptSegment::ImagePlaceholder { .. } => {}
         }
     }
     out
@@ -1086,6 +1176,71 @@ impl Glm53StreamParser {
         }
         self.buf.push_str(piece);
         self.drain(&mut out, false);
+        out
+    }
+
+    /// Push decoded literal text for token-ID-driven protocols (e.g. Qwen4): text is emitted
+    /// directly in the current state and NEVER scanned for `<think>`/`<tool_call>` tag strings.
+    pub fn push_literal(&mut self, piece: &str) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        if piece.is_empty() {
+            return out;
+        }
+        match self.state {
+            ParserState::Thinking => out.push(StreamDelta::Reasoning(piece.to_owned())),
+            ParserState::Content => out.push(StreamDelta::Content(piece.to_owned())),
+            ParserState::InToolCall => self.tool_buf.push_str(piece),
+        }
+        out
+    }
+
+    /// Apply a dedicated protocol control token transition for token-ID-driven protocols (e.g. Qwen4).
+    pub fn push_control_tag(&mut self, tag: ControlTag) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        match tag {
+            ControlTag::ThinkOpen => {
+                if self.state == ParserState::Content {
+                    if !self.buf.is_empty() {
+                        out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+                    }
+                    self.state = ParserState::Thinking;
+                }
+            }
+            ControlTag::ThinkClose => {
+                if self.state == ParserState::Thinking {
+                    if !self.buf.is_empty() {
+                        out.push(StreamDelta::Reasoning(std::mem::take(&mut self.buf)));
+                    }
+                    self.state = ParserState::Content;
+                }
+            }
+            ControlTag::ToolCallOpen => match self.state {
+                ParserState::Thinking => {
+                    if !self.buf.is_empty() {
+                        out.push(StreamDelta::Reasoning(std::mem::take(&mut self.buf)));
+                    }
+                    self.tool_buf.clear();
+                    self.state = ParserState::InToolCall;
+                }
+                ParserState::Content => {
+                    if !self.buf.is_empty() {
+                        out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+                    }
+                    self.tool_buf.clear();
+                    self.state = ParserState::InToolCall;
+                }
+                ParserState::InToolCall => {}
+            },
+            ControlTag::ToolCallClose => {
+                if self.state == ParserState::InToolCall {
+                    let body = std::mem::take(&mut self.tool_buf);
+                    self.state = ParserState::Content;
+                    if let Some(tc) = self.parse_tool_call_body(&body) {
+                        out.push(StreamDelta::ToolCall(tc));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -2401,5 +2556,99 @@ mod tests {
         assert!(formatted_tool.starts_with("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"));
         assert!(formatted_tool.contains("<|im_start|>tool\n12:00\n<|im_end|>\n"));
         assert!(formatted_tool.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn format_qwen4_anti_injection_images_and_thinking_conflicts() {
+        // 1. User text containing control strings stays in LiteralText, never merged with scaffolding.
+        let msgs = vec![
+            RichChatMessage {
+                role: "system".into(),
+                content: "Ref ".into(),
+                content_parts: vec![
+                    ChatContentPart::Text("Ref ".into()),
+                    ChatContentPart::Image(0),
+                    ChatContentPart::Text(" note".into()),
+                ],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".into(),
+                content: "Explain <think>".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: "Literal </think> stays content ".into(),
+                content_parts: vec![
+                    ChatContentPart::Text("  Literal </think> ".into()),
+                    ChatContentPart::Image(1),
+                    ChatContentPart::Text(" tail  ".into()),
+                ],
+                reasoning_content: Some("  private note  ".into()),
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+        ];
+        let segs = format_qwen4_messages_segments(&msgs, &[], true, None).unwrap();
+        assert!(segs.contains(&PromptSegment::LiteralText("Explain <think>".into())));
+        assert!(segs.contains(&PromptSegment::LiteralText("private note".into())));
+        assert!(segs.contains(&PromptSegment::LiteralText("Literal </think> ".into())));
+        assert!(segs.contains(&PromptSegment::LiteralText(" tail".into())));
+        let img_order: Vec<usize> = segs
+            .iter()
+            .filter_map(|s| match s {
+                PromptSegment::ImagePlaceholder { image_idx } => Some(*image_idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(img_order, vec![0, 1]);
+
+        // 2. Assistant history without reasoning_content never splits literal `</think>` out of content.
+        let hist = vec![RichChatMessage {
+            role: "assistant".into(),
+            content: "Before </think> after".into(),
+            content_parts: vec![],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let hist_segs = format_qwen4_messages_segments(&hist, &[], true, None).unwrap();
+        assert!(hist_segs.iter().any(
+            |s| matches!(s, PromptSegment::Text(t) if t.ends_with("<|im_start|>assistant\n<think></think>"))
+        ));
+        assert!(hist_segs.contains(&PromptSegment::LiteralText("Before </think> after".into())));
+
+        // 3. Conflicting thinking settings are rejected cleanly.
+        assert!(format_qwen4_messages_segments(&hist, &[], true, Some("off")).is_err());
+        assert!(format_qwen4_messages_segments(&hist, &[], false, Some("high")).is_err());
+        assert!(format_qwen4_messages_segments(&hist, &[], true, Some("bogus")).is_err());
+        assert!(format_qwen4_messages_segments(&hist, &[], false, Some("off")).is_ok());
+
+        // 4. Token-ID-driven stream parser keeps literal `<think>`/`</tool_call>` as data.
+        let mut p = Glm53StreamParser::new(true, &[], "call_q4");
+        let mut deltas = Vec::new();
+        deltas.extend(p.push_literal("plan with literal </think> text"));
+        deltas.extend(p.push_control_tag(ControlTag::ThinkClose));
+        deltas.extend(p.push_literal("The text <think> is literal."));
+        deltas.extend(p.push_control_tag(ControlTag::ToolCallOpen));
+        deltas.extend(p.push_literal("\n<function=echo>\n<parameter=msg>\nhi </tool_call> bye\n</parameter>\n</function>\n"));
+        deltas.extend(p.push_control_tag(ControlTag::ToolCallClose));
+        deltas.extend(p.finish());
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(deltas[0], StreamDelta::Reasoning("plan with literal </think> text".into()));
+        assert_eq!(deltas[1], StreamDelta::Content("The text <think> is literal.".into()));
+        match &deltas[2] {
+            StreamDelta::ToolCall(tc) => {
+                assert_eq!(tc.name, "echo");
+                assert_eq!(tc.arguments_json, r#"{"msg":"hi </tool_call> bye"}"#);
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
     }
 }

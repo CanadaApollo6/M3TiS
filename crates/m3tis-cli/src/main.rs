@@ -27,7 +27,7 @@ use m3tis_cuda::{CudaContext, RouterRemapKernels};
 use m3tis_format::chat::{
     format_inkling2_messages, format_inkling2_messages_segments, format_qwen35_messages,
     format_qwen35_messages_segments, format_qwen38_messages, format_qwen38_messages_segments,
-    format_qwen4_messages, format_qwen4_messages_segments, ChatContentPart, RichChatMessage,
+    format_qwen4_messages_segments, ChatContentPart, RichChatMessage,
 };
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::image::{decode_image_file, DecodedImage};
@@ -1151,28 +1151,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         Vec::new()
     } else if !prompt_text.is_empty() {
         let tok = tokenizer.as_ref().unwrap();
-        let formatted = match arch.default_chat_template() {
-            ChatTemplateKind::Glm5 => tok.format_glm53_chat(
-                &[ChatMessage {
-                    role: "user".to_string(),
-                    content: prompt_text.clone(),
-                }],
-                thinking,
-                None,
-            ),
-            ChatTemplateKind::ChatMl => format_qwen35_messages(
-                &[RichChatMessage {
-                    role: "user".to_string(),
-                    content: prompt_text.clone(),
-                    content_parts: vec![],
-                    reasoning_content: None,
-                    tool_calls: vec![],
-                    tool_call_id: None,
-                }],
-                &[],
-                thinking,
-            ),
-            ChatTemplateKind::ChatMlQwen38 => format_qwen38_messages(
+        if arch.default_chat_template() == ChatTemplateKind::ChatMlQwen4 {
+            let segs = format_qwen4_messages_segments(
                 &[RichChatMessage {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
@@ -1184,35 +1164,60 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 &[],
                 thinking,
                 None,
-            ),
-            ChatTemplateKind::ChatMlQwen4 => format_qwen4_messages(
-                &[RichChatMessage {
-                    role: "user".to_string(),
-                    content: prompt_text.clone(),
-                    content_parts: vec![],
-                    reasoning_content: None,
-                    tool_calls: vec![],
-                    tool_call_id: None,
-                }],
-                &[],
-                thinking,
-                None,
-            ),
-            ChatTemplateKind::Inkling2 => format_inkling2_messages(
-                &[RichChatMessage {
-                    role: "user".to_string(),
-                    content: prompt_text.clone(),
-                    content_parts: vec![],
-                    reasoning_content: None,
-                    tool_calls: vec![],
-                    tool_call_id: None,
-                }],
-                &[],
-                thinking,
-                None,
-            ),
-        };
-        tok.encode(&formatted)
+            )?;
+            server::tokenize_prompt_segments(tok, &segs, &[], 0).0
+        } else {
+            let formatted = match arch.default_chat_template() {
+                ChatTemplateKind::Glm5 => tok.format_glm53_chat(
+                    &[ChatMessage {
+                        role: "user".to_string(),
+                        content: prompt_text.clone(),
+                    }],
+                    thinking,
+                    None,
+                ),
+                ChatTemplateKind::ChatMl => format_qwen35_messages(
+                    &[RichChatMessage {
+                        role: "user".to_string(),
+                        content: prompt_text.clone(),
+                        content_parts: vec![],
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    &[],
+                    thinking,
+                ),
+                ChatTemplateKind::ChatMlQwen38 => format_qwen38_messages(
+                    &[RichChatMessage {
+                        role: "user".to_string(),
+                        content: prompt_text.clone(),
+                        content_parts: vec![],
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    &[],
+                    thinking,
+                    None,
+                ),
+                ChatTemplateKind::Inkling2 => format_inkling2_messages(
+                    &[RichChatMessage {
+                        role: "user".to_string(),
+                        content: prompt_text.clone(),
+                        content_parts: vec![],
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    &[],
+                    thinking,
+                    None,
+                ),
+                ChatTemplateKind::ChatMlQwen4 => unreachable!(),
+            };
+            tok.encode(&formatted)
+        }
     } else {
         return Err("missing --tokens <csv>, --prompt <text>, or --prompt-file <path>".into());
     };
