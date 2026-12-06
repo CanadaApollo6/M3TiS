@@ -1139,6 +1139,7 @@ pub struct Glm53StreamParser {
     call_counter: usize,
     id_prefix: String,
     trim_leading_content_nl: bool,
+    truncated_tool_call: bool,
 }
 
 impl Glm53StreamParser {
@@ -1159,11 +1160,27 @@ impl Glm53StreamParser {
             call_counter: 0,
             id_prefix: id_prefix.into(),
             trim_leading_content_nl: false,
+            truncated_tool_call: false,
         }
     }
 
     pub fn tool_call_count(&self) -> usize {
         self.call_counter
+    }
+
+    pub fn has_truncated_tool_call(&self) -> bool {
+        self.truncated_tool_call
+    }
+
+    /// Whether `tag` is rendered verbatim as text (rather than triggering a state transition)
+    /// in the parser's current state under token-ID-driven Qwen4 semantics.
+    pub fn renders_control_as_data(&self, tag: ControlTag) -> bool {
+        !matches!(
+            (self.state, tag),
+            (ParserState::Thinking, ControlTag::ThinkClose)
+                | (ParserState::Content, ControlTag::ToolCallOpen)
+                | (ParserState::InToolCall, ControlTag::ToolCallClose)
+        )
     }
 
     /// Push one decoded text fragment and return all complete deltas ready to emit now.
@@ -1224,7 +1241,12 @@ impl Glm53StreamParser {
                     self.tool_buf.clear();
                     self.state = ParserState::InToolCall;
                 }
-                ControlTag::ThinkOpen | ControlTag::ThinkClose | ControlTag::ToolCallClose => {}
+                ControlTag::ThinkOpen | ControlTag::ThinkClose | ControlTag::ToolCallClose => {
+                    if !self.buf.is_empty() {
+                        out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+                    }
+                    out.push(StreamDelta::Content(tag.as_str().to_owned()));
+                }
             },
             ParserState::InToolCall => match tag {
                 ControlTag::ToolCallClose => {
@@ -1243,7 +1265,8 @@ impl Glm53StreamParser {
     }
 
     /// Finalize token-ID-driven parsing at end-of-generation: flush any buffered literal text
-    /// without promoting an unclosed `<tool_call>` block to a tool call (preserving `length`).
+    /// without promoting an unclosed `<tool_call>` block to a tool call (recording truncation so
+    /// callers preserve `finish_reason="length"` even after earlier completed calls).
     pub fn finish_literal(&mut self) -> Vec<StreamDelta> {
         let mut out = Vec::new();
         match self.state {
@@ -1258,6 +1281,7 @@ impl Glm53StreamParser {
                 }
             }
             ParserState::InToolCall => {
+                self.truncated_tool_call = true;
                 self.buf.clear();
                 self.tool_buf.clear();
                 self.state = ParserState::Content;
@@ -1266,24 +1290,50 @@ impl Glm53StreamParser {
         out
     }
 
-    /// Strict line-delimited Qwen4 XML tool-call parser matching `encoding_qwen4.py` (`_CALL_RE` / `_ARG_RE`)
-    /// and `qwen4_detector.py`: requires `\n<function=NAME>\n...\n</function>\n` (CRLF accepted)
-    /// and line-anchored `<parameter=KEY>\nVALUE\n</parameter>` delimiters so inline `</parameter>`
-    /// or `</function>` inside argument values stay intact.
+    /// Strict line-delimited Qwen4 XML tool-call parser matching `encoding_qwen4.py` (`_CALL_RE` / `_ARG_RE`):
+    /// accepts `\r?\n` in markup delimiters while extracting argument values directly from `body` so
+    /// embedded `\r\n`, inline `</parameter>`, and inline `</function>` stay verbatim.
     fn parse_qwen4_tool_call_body(&mut self, body: &str) -> Option<ParsedToolCall> {
-        let norm: std::borrow::Cow<'_, str> = if body.contains('\r') {
-            std::borrow::Cow::Owned(body.replace("\r\n", "\n"))
-        } else {
-            std::borrow::Cow::Borrowed(body)
-        };
-        let rest = norm.strip_prefix('\n')?;
+        fn strip_leading_nl(s: &str) -> Option<&str> {
+            s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
+        }
+        fn strip_trailing_fn_close(s: &str) -> Option<&str> {
+            s.strip_suffix("</function>\r\n")
+                .or_else(|| s.strip_suffix("</function>\n"))
+        }
+        fn find_gt_nl(s: &str) -> Option<(usize, usize)> {
+            let mut off = 0usize;
+            while let Some(rel) = s[off..].find('>') {
+                let pos = off + rel;
+                let after = &s[pos + 1..];
+                if after.starts_with("\r\n") {
+                    return Some((pos, pos + 3));
+                }
+                if after.starts_with('\n') {
+                    return Some((pos, pos + 2));
+                }
+                off = pos + 1;
+            }
+            None
+        }
+        fn find_nl_param_close(s: &str) -> Option<(usize, usize)> {
+            let pos = s.find("\n</parameter>")?;
+            let val_end = if pos > 0 && s.as_bytes()[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            Some((val_end, pos + "\n</parameter>".len()))
+        }
+
+        let rest = strip_leading_nl(body)?;
         let after_fn = rest.strip_prefix("<function=")?;
-        let gt_nl = after_fn.find(">\n")?;
-        let name = after_fn[..gt_nl].trim();
+        let (gt_pos, after_fn_nl) = find_gt_nl(after_fn)?;
+        let name = after_fn[..gt_pos].trim();
         if name.is_empty() {
             return None;
         }
-        let inner = after_fn[gt_nl + 2..].strip_suffix("</function>\n")?;
+        let inner = strip_trailing_fn_close(&after_fn[after_fn_nl..])?;
 
         let schema_types = self.tool_types.get(name);
         let mut args_json = String::from("{");
@@ -1300,16 +1350,16 @@ impl Glm53StreamParser {
                 break;
             };
             let after_peq = &cur[ps + "<parameter=".len()..];
-            let Some(pgt) = after_peq.find(">\n") else {
+            let Some((pgt, after_param_nl)) = find_gt_nl(after_peq) else {
                 break;
             };
             let key = &after_peq[..pgt];
-            let after_open = &after_peq[pgt + 2..];
-            let Some(pe) = after_open.find("\n</parameter>") else {
+            let after_open = &after_peq[after_param_nl..];
+            let Some((val_end, after_close)) = find_nl_param_close(after_open) else {
                 break;
             };
-            let raw_val = &after_open[..pe];
-            cur = &after_open[pe + "\n</parameter>".len()..];
+            let raw_val = &after_open[..val_end];
+            cur = &after_open[after_close..];
             at_line_start = false;
             if !first {
                 args_json.push(',');
@@ -2768,10 +2818,14 @@ mod tests {
         deltas.extend(p.push_control_tag(ControlTag::ToolCallClose));
         deltas.extend(p.push_literal(" after"));
         deltas.extend(p.push_control_tag(ControlTag::ThinkClose));
-        deltas.extend(p.push_literal("The text <think> is literal."));
+        deltas.extend(p.push_literal("Show "));
+        deltas.extend(p.push_control_tag(ControlTag::ThinkOpen));
+        deltas.extend(p.push_literal("here"));
+        deltas.extend(p.push_control_tag(ControlTag::ThinkClose));
+        deltas.extend(p.push_literal(" please."));
         deltas.extend(p.push_control_tag(ControlTag::ToolCallOpen));
         deltas.extend(p.push_literal(
-            "\n<function=echo>\n<parameter=a>\nwrite </parameter> verbatim\n</parameter>\n<parameter=b>\ninline </function> ok\n</parameter>\n</function>\n",
+            "\r\n<function=echo>\r\n<parameter=a>\r\nwrite </parameter> verbatim\r\n</parameter>\r\n<parameter=b>\r\ninline </function> ok\r\n</parameter>\r\n<parameter=c>\r\none\r\ntwo\r\n</parameter>\r\n</function>\r\n",
         ));
         deltas.extend(p.push_control_tag(ControlTag::ToolCallClose));
         deltas.extend(p.finish_literal());
@@ -2786,19 +2840,27 @@ mod tests {
             }
         }
         assert!(r.contains("<tool_call>") && r.contains("weather") && r.ends_with(" after"));
-        assert_eq!(c, "The text <think> is literal.");
+        assert_eq!(c, "Show <think>here</think> please.");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "echo");
         assert_eq!(
             calls[0].arguments_json,
-            r#"{"a":"write </parameter> verbatim","b":"inline </function> ok"}"#
+            r#"{"a":"write </parameter> verbatim","b":"inline </function> ok","c":"one\r\ntwo"}"#
         );
+        assert!(!p.has_truncated_tool_call());
 
-        // Unclosed `<tool_call>` cut off at max_tokens emits zero calls on finish_literal().
+        // Unclosed `<tool_call>` cut off at max_tokens emits zero calls on finish_literal()
+        // and sets `has_truncated_tool_call()` even when an earlier tool call completed.
         let mut p_cut = Glm53StreamParser::new(false, &[], "call_cut");
         assert!(p_cut.push_control_tag(ControlTag::ToolCallOpen).is_empty());
-        assert!(p_cut.push_literal("\n<function=weather>\n<parameter=city>\nPar").is_empty());
+        assert!(p_cut
+            .push_literal("\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n")
+            .is_empty());
+        assert_eq!(p_cut.push_control_tag(ControlTag::ToolCallClose).len(), 1);
+        assert!(p_cut.push_control_tag(ControlTag::ToolCallOpen).is_empty());
+        assert!(p_cut.push_literal("\n<function=weather>\n<parameter=city>\nLon").is_empty());
         assert!(p_cut.finish_literal().is_empty());
-        assert_eq!(p_cut.tool_call_count(), 0);
+        assert_eq!(p_cut.tool_call_count(), 1);
+        assert!(p_cut.has_truncated_tool_call());
     }
 }

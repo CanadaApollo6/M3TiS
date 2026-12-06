@@ -287,6 +287,8 @@ fn parse_n_param(req: &JsonVal) -> Result<usize, String> {
 enum StopItem {
     Literal(String),
     Control(ControlTag),
+    /// Unmatched prefix of a control token cut off by a stop match starting inside it.
+    ControlPrefix(ControlTag, String),
 }
 
 impl StopItem {
@@ -294,6 +296,7 @@ impl StopItem {
         match self {
             StopItem::Literal(s) => s.as_str(),
             StopItem::Control(tag) => tag.as_str(),
+            StopItem::ControlPrefix(_, s) => s.as_str(),
         }
     }
 }
@@ -377,9 +380,15 @@ impl StopMatcher {
         (emit, false)
     }
 
-    /// Drain up to `byte_budget` bytes from `pending_items` without splitting a `Control` item.
-    /// Returns `(emitted_items, drained_bytes)`.
-    fn drain_items_prefix(&mut self, mut byte_budget: usize) -> (Vec<StopItem>, usize) {
+    /// Drain up to `byte_budget` bytes from `pending_items`. When `allow_control_prefix` is false
+    /// (streaming hold), stops before splitting a `Control` item so `pending` stays in sync with
+    /// `pending_items`. When `allow_control_prefix` is true (terminal stop match at `cut`), emits
+    /// any unmatched prefix of a cut `Control` item as `StopItem::ControlPrefix`.
+    fn drain_items_prefix(
+        &mut self,
+        mut byte_budget: usize,
+        allow_control_prefix: bool,
+    ) -> (Vec<StopItem>, usize) {
         let mut out = Vec::new();
         let mut drained = 0usize;
         while byte_budget > 0 {
@@ -404,15 +413,24 @@ impl StopMatcher {
                     }
                 }
                 StopItem::Control(tag) => {
-                    let tlen = tag.as_str().len();
-                    if tlen <= byte_budget {
-                        byte_budget -= tlen;
-                        drained += tlen;
+                    let tag = *tag;
+                    let tstr = tag.as_str();
+                    if tstr.len() <= byte_budget {
+                        byte_budget -= tstr.len();
+                        drained += tstr.len();
                         out.push(self.pending_items.pop_front().unwrap());
                     } else {
+                        if allow_control_prefix {
+                            out.push(StopItem::ControlPrefix(
+                                tag,
+                                tstr[..byte_budget].to_owned(),
+                            ));
+                            drained += byte_budget;
+                        }
                         break;
                     }
                 }
+                StopItem::ControlPrefix(_, _) => break,
             }
         }
         (out, drained)
@@ -434,7 +452,7 @@ impl StopMatcher {
         self.pending.push_str(item.as_str());
         self.pending_items.push_back(item);
         if let Some(cut) = self.earliest_match() {
-            let (emit, _) = self.drain_items_prefix(cut);
+            let (emit, _) = self.drain_items_prefix(cut, true);
             self.pending.clear();
             self.pending_items.clear();
             self.matched = true;
@@ -442,7 +460,7 @@ impl StopMatcher {
         }
         let hold = self.suffix_hold_bytes();
         let emit_len = self.pending.len() - hold;
-        let (emit, drained) = self.drain_items_prefix(emit_len);
+        let (emit, drained) = self.drain_items_prefix(emit_len, false);
         self.pending.drain(..drained);
         (emit, false)
     }
@@ -1310,7 +1328,8 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Resolve thinking toggle across OpenAI (`reasoning_effort`), Z.AI/DeepSeek (`thinking.type`),
-/// Qwen (`enable_thinking`), and `chat_template_kwargs.enable_thinking`, validating supplied types.
+/// Qwen (`enable_thinking`), and `chat_template_kwargs.enable_thinking`, validating ALL supplied
+/// fields before applying alias precedence.
 fn resolve_thinking_mode(
     req: &JsonVal,
     default_thinking: bool,
@@ -1334,30 +1353,43 @@ fn resolve_thinking_mode(
         }
     };
 
-    if let Some(thinking_v) = req.get("thinking") {
-        match thinking_v {
-            JsonVal::Bool(b) => return Ok((*b, effort)),
-            JsonVal::Str(s) => {
-                let on = !matches!(s.to_ascii_lowercase().as_str(), "off" | "disabled" | "none" | "false");
-                return Ok((on, effort));
-            }
-            JsonVal::Obj(_) => {
-                if let Some(t) = thinking_v.get_str("type") {
-                    let on = !matches!(t.to_ascii_lowercase().as_str(), "disabled" | "off" | "none");
-                    return Ok((on, effort));
-                }
-            }
-            JsonVal::Null => {}
-            _ => return Err("invalid thinking parameter".to_owned()),
+    let top_enable = parse_opt_bool(req.get("enable_thinking"), "enable_thinking")?;
+    let kw_enable = match req.get("chat_template_kwargs") {
+        None | Some(JsonVal::Null) => None,
+        Some(kw @ JsonVal::Obj(_)) => parse_opt_bool(
+            kw.get("enable_thinking"),
+            "chat_template_kwargs.enable_thinking",
+        )?,
+        Some(_) => {
+            return Err("invalid chat_template_kwargs: expected object or null".to_owned());
         }
+    };
+    let thinking_field = match req.get("thinking") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Bool(b)) => Some(*b),
+        Some(JsonVal::Str(s)) => Some(!matches!(
+            s.to_ascii_lowercase().as_str(),
+            "off" | "disabled" | "none" | "false"
+        )),
+        Some(thinking_v @ JsonVal::Obj(_)) => match thinking_v.get("type") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Str(t)) => Some(!matches!(
+                t.to_ascii_lowercase().as_str(),
+                "disabled" | "off" | "none"
+            )),
+            Some(_) => return Err("invalid thinking.type: expected string".to_owned()),
+        },
+        Some(_) => return Err("invalid thinking parameter".to_owned()),
+    };
+
+    if let Some(on) = thinking_field {
+        return Ok((on, effort));
     }
-    if let Some(b) = parse_opt_bool(req.get("enable_thinking"), "enable_thinking")? {
+    if let Some(b) = top_enable {
         return Ok((b, effort));
     }
-    if let Some(kw) = req.get("chat_template_kwargs") {
-        if let Some(b) = parse_opt_bool(kw.get("enable_thinking"), "chat_template_kwargs.enable_thinking")? {
-            return Ok((b, effort));
-        }
+    if let Some(b) = kw_enable {
+        return Ok((b, effort));
     }
     if let Some(ref eff) = effort {
         let low = eff.trim().to_ascii_lowercase();
@@ -1647,6 +1679,11 @@ impl ChoiceDecoder {
             match item {
                 StopItem::Literal(s) => out.extend(parser.push_literal(&s)),
                 StopItem::Control(tag) => out.extend(parser.push_control_tag(tag)),
+                StopItem::ControlPrefix(tag, prefix) => {
+                    if parser.renders_control_as_data(tag) {
+                        out.extend(parser.push_literal(&prefix));
+                    }
+                }
             }
         }
     }
@@ -1729,6 +1766,28 @@ impl ChoiceDecoder {
             p.tool_call_count()
         } else {
             self.glm_parser.as_ref().unwrap().tool_call_count()
+        }
+    }
+
+    fn has_truncated_tool_call(&self) -> bool {
+        self.glm_parser
+            .as_ref()
+            .is_some_and(Glm53StreamParser::has_truncated_tool_call)
+    }
+
+    fn finish_reason<'a>(&self, eng_fr: &'a str) -> &'a str {
+        if self.has_truncated_tool_call() {
+            if self.matcher.matched() {
+                "stop"
+            } else {
+                eng_fr
+            }
+        } else if self.tool_call_count() > 0 {
+            "tool_calls"
+        } else if self.matcher.matched() {
+            "stop"
+        } else {
+            eng_fr
         }
     }
 }
@@ -2019,19 +2078,12 @@ fn handle_chat_completions(
                     let chunk = format_sse_delta(&req_id, created, &req_model, c, &delta);
                     let _ = stream.write_all(chunk.as_bytes());
                 }
-                let n_calls = st.tool_call_count();
                 let eng_fr = done
                     .choices
                     .get(c)
                     .map(|ch| ch.finish_reason)
                     .unwrap_or("stop");
-                let finish_reason = if n_calls > 0 {
-                    "tool_calls"
-                } else if st.matcher.matched() {
-                    "stop"
-                } else {
-                    eng_fr
-                };
+                let finish_reason = st.finish_reason(eng_fr);
                 total_comp_toks += st.consumed_toks;
                 if c > 0 {
                     fin_choices_json.push(',');
@@ -2153,13 +2205,7 @@ fn handle_chat_completions(
                 .get(c)
                 .map(|ch| ch.finish_reason)
                 .unwrap_or("stop");
-            let finish_reason = if !acc.tool_calls.is_empty() {
-                "tool_calls"
-            } else if acc.decoder.matcher.matched() {
-                "stop"
-            } else {
-                eng_fr
-            };
+            let finish_reason = acc.decoder.finish_reason(eng_fr);
             total_comp_toks += acc.decoder.consumed_toks;
             if c > 0 {
                 choices_json.push(',');
@@ -2719,6 +2765,15 @@ mod tests {
 
         let bad_think_type = parse_json(br#"{"enable_thinking":42}"#).unwrap();
         assert!(resolve_thinking_mode(&bad_think_type, true).is_err());
+
+        // Precedence must never bypass validation of another supplied invalid boolean field.
+        let bad_paired1 = parse_json(br#"{"thinking":false,"enable_thinking":42}"#).unwrap();
+        assert!(resolve_thinking_mode(&bad_paired1, true).is_err());
+
+        let bad_paired2 =
+            parse_json(br#"{"enable_thinking":true,"chat_template_kwargs":{"enable_thinking":42}}"#)
+                .unwrap();
+        assert!(resolve_thinking_mode(&bad_paired2, true).is_err());
     }
 
     #[test]
@@ -3593,6 +3648,63 @@ mod tests {
         assert!(h1, "stop='</think>' must match dedicated closing control token");
         assert!(d1.is_empty());
         assert!(dec_stop.finish().is_empty());
+        assert_eq!(dec_stop.finish_reason("length"), "stop");
+
+        // 3b. Stop starting inside a control token rendered as data in reasoning (e.g. `<tool_call>`
+        //     with `stop="call>"`) preserves the unmatched prefix `<tool_` in reasoning.
+        let mut dec_partial = ChoiceDecoder::new(
+            ChatTemplateKind::ChatMlQwen4,
+            &tok,
+            true,
+            &[],
+            vec!["call>".into()],
+            "call_part",
+        );
+        let mut r_part = String::new();
+        let (dp0, hp0) = dec_partial.push_token(&tok, 0);
+        assert!(!hp0);
+        for d in dp0 {
+            if let StreamDelta::Reasoning(s) = d {
+                r_part.push_str(&s);
+            }
+        }
+        let (dp1, hp1) = dec_partial.push_token(&tok, 13);
+        assert!(hp1, "stop='call>' must match inside <tool_call>");
+        for d in dp1 {
+            if let StreamDelta::Reasoning(s) = d {
+                r_part.push_str(&s);
+            }
+        }
+        assert_eq!(r_part, "plan<tool_");
+
+        // 3c. Truncated second tool call preserves engine `length` finish_reason even after a
+        //     completed first call.
+        let mut dec_trunc = ChoiceDecoder::new(
+            ChatTemplateKind::ChatMlQwen4,
+            &tok,
+            false,
+            &[],
+            Vec::new(),
+            "call_trunc",
+        );
+        // Simulate first completed call via parser directly, then open a second call via token 13.
+        dec_trunc.glm_parser.as_mut().unwrap().push_control_tag(ControlTag::ToolCallOpen);
+        dec_trunc
+            .glm_parser
+            .as_mut()
+            .unwrap()
+            .push_literal("\n<function=weather>\n</function>\n");
+        let done_one = dec_trunc
+            .glm_parser
+            .as_mut()
+            .unwrap()
+            .push_control_tag(ControlTag::ToolCallClose);
+        assert_eq!(done_one.len(), 1);
+        let (_, _) = dec_trunc.push_token(&tok, 13);
+        let (_, _) = dec_trunc.push_token(&tok, 0);
+        assert!(dec_trunc.finish().is_empty());
+        assert_eq!(dec_trunc.tool_call_count(), 1);
+        assert_eq!(dec_trunc.finish_reason("length"), "length");
 
         // 4. Anti-injection prompt tokenization: `LiteralText` encodes `"<think>"` via ordinary BPE.
         let segs = vec![
