@@ -19,6 +19,7 @@ use m3tis_format::{
 use std::time::Instant;
 use std::{cell::RefCell, error::Error, path::{Path, PathBuf}, sync::Arc};
 
+mod batch;
 mod compact_moe;
 use compact_moe::{CompactMoe, EXPERT_ROWS};
 mod decode_graph;
@@ -2673,6 +2674,13 @@ impl InferenceEngine for Qwen4ExpEngine {
         }
         run_res?;
         Ok(result)
+    }
+    fn generate_batch_shared_prefix(
+        &mut self,
+        req: &crate::engine::SharedPrefixBatchRequest<'_>,
+        on_event: &mut dyn FnMut(crate::engine::BatchEvent<'_>) -> bool,
+    ) -> Result<crate::engine::SharedPrefixBatchResult> {
+        self.generate_batch_shared_prefix_impl(req, on_event)
     }
 }
 

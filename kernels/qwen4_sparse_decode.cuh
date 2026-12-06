@@ -442,3 +442,153 @@ __global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine(
     const half2 g = reinterpret_cast<const half2*>(gate)[(row * 24 + head) * 256 + 128 + pair];
     reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
 }
+
+// Shared-prefix + per-branch suffix Flash-Next split-KV attention (B=1..8 lockstep branches).
+// Bitwise identical to `m3tis_qwen4_flash_split` + `m3tis_qwen4_flash_combine` in both dense
+// (length <= 2051) and sparse (length > 2051) regimes.
+__global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
+    const half* q, const half* prefix_k, const half* prefix_v,
+    const half* branch_k, const half* branch_v,
+    const int* blocks, float* partial, float2* stats,
+    const int* slot_map, const int* row_lengths,
+    int prefix_len, int suffix_cap, int capacity) {
+    const int split = blockIdx.x, kv = blockIdx.y, row = blockIdx.z;
+    const int length = row_lengths[row], count = q4_visible_count(length);
+    const int start = split * q4_flash_chunk;
+    if (start >= count) return;
+    const int n = min(q4_flash_chunk, count - start);
+    const int b_slot = slot_map[row];
+    __shared__ __align__(16) float qs[12][256];
+    __shared__ __align__(16) half ks[q4_flash_chunk][264];
+    __shared__ __align__(16) half vs[q4_flash_chunk][256];
+    __shared__ __align__(16) float ps[q4_flash_chunk][12];
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const int* rb = blocks ? blocks + row * 512 : nullptr;
+    constexpr int per = (q4_flash_chunk * 32 + 383) / 384;
+    uint4 kk[per], vv[per];
+    #pragma unroll
+    for (int i = 0; i < per; ++i) {
+        const int e = t + i * 384, j = e / 32, c = e % 32;
+        kk[i] = vv[i] = make_uint4(0, 0, 0, 0);
+        if (e < q4_flash_chunk * 32 && j < n) {
+            const int token = q4_cache_token(rb, start + j, length, capacity);
+            if (token < prefix_len) {
+                const size_t offset = (size_t(token) * 2 + kv) * 32 + c;
+                kk[i] = reinterpret_cast<const uint4*>(prefix_k)[offset];
+                vv[i] = reinterpret_cast<const uint4*>(prefix_v)[offset];
+            } else {
+                const int sidx = token - prefix_len;
+                const size_t offset = ((size_t(b_slot) * size_t(suffix_cap) + size_t(sidx)) * 2 + kv) * 32 + c;
+                kk[i] = reinterpret_cast<const uint4*>(branch_k)[offset];
+                vv[i] = reinterpret_cast<const uint4*>(branch_v)[offset];
+            }
+        }
+    }
+    const uint4 u = reinterpret_cast<const uint4*>(q)[(row * 24 + kv * 12) * 32 + t];
+    {
+        const half2* h2 = reinterpret_cast<const half2*>(&u);
+        float* dst = &qs[0][0] + t * 8;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(h2[i]);
+            dst[2 * i] = f.x * (1.f / 16);
+            dst[2 * i + 1] = f.y * (1.f / 16);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < per; ++i) {
+        const int e = t + i * 384, j = e / 32, c = e % 32;
+        if (e < q4_flash_chunk * 32) {
+            *reinterpret_cast<uint4*>(&ks[j][c * 8]) = kk[i];
+            *reinterpret_cast<uint4*>(&vs[j][c * 8]) = vv[i];
+        }
+    }
+    __syncthreads();
+    float part[4] = {};
+    #pragma unroll 8
+    for (int c = 0; c < 32; ++c) {
+        const uint4 key = *reinterpret_cast<const uint4*>(&ks[lane][c * 8]);
+        const half2* k2 = reinterpret_cast<const half2*>(&key);
+        const float4 qa = *reinterpret_cast<const float4*>(&qs[warp][c * 8]);
+        const float4 qb = *reinterpret_cast<const float4*>(&qs[warp][c * 8 + 4]);
+        float& acc = part[c % 4];
+        float2 f = __half22float2(k2[0]); acc = fmaf(qa.x, f.x, acc); acc = fmaf(qa.y, f.y, acc);
+        f = __half22float2(k2[1]); acc = fmaf(qa.z, f.x, acc); acc = fmaf(qa.w, f.y, acc);
+        f = __half22float2(k2[2]); acc = fmaf(qb.x, f.x, acc); acc = fmaf(qb.y, f.y, acc);
+        f = __half22float2(k2[3]); acc = fmaf(qb.z, f.x, acc); acc = fmaf(qb.w, f.y, acc);
+    }
+    float s = (part[0] + part[1]) + (part[2] + part[3]);
+    s = lane < n ? s : -1e30f;
+    float m = s;
+    #pragma unroll
+    for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float p = lane < n ? __expf(s - m) : 0.f;
+    float l = p;
+    #pragma unroll
+    for (int o = 16; o; o /= 2) l += __shfl_xor_sync(0xffffffffu, l, o);
+    ps[lane][warp] = p;
+    const size_t head_slot = (size_t(row) * 24 + kv * 12 + warp) * q4_flash_splits + split;
+    if (!lane) stats[head_slot] = make_float2(m, l);
+    __syncthreads();
+    const int group = t / 128, pair = t % 128;
+    float acc[8] = {};
+    for (int j = 0; j < n; ++j) {
+        const float2 val = __half22float2(*reinterpret_cast<const half2*>(&vs[j][2 * pair]));
+        const float4 w = *reinterpret_cast<const float4*>(&ps[j][group * 4]);
+        acc[0] = fmaf(w.x, val.x, acc[0]); acc[1] = fmaf(w.x, val.y, acc[1]);
+        acc[2] = fmaf(w.y, val.x, acc[2]); acc[3] = fmaf(w.y, val.y, acc[3]);
+        acc[4] = fmaf(w.z, val.x, acc[4]); acc[5] = fmaf(w.z, val.y, acc[5]);
+        acc[6] = fmaf(w.w, val.x, acc[6]); acc[7] = fmaf(w.w, val.y, acc[7]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const size_t slot = (size_t(row) * 24 + kv * 12 + group * 4 + i) * q4_flash_splits + split;
+        reinterpret_cast<float2*>(partial)[slot * 128 + pair] = make_float2(acc[2 * i], acc[2 * i + 1]);
+    }
+}
+
+__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_shared(
+    const float* partial, const float2* stats, const half* gate, half* out, const int* row_lengths) {
+    const int head = blockIdx.x, row = blockIdx.y, pair = threadIdx.x;
+    const int length = row_lengths[row], splits = (q4_visible_count(length) + q4_flash_chunk - 1) / q4_flash_chunk;
+    const size_t base = (size_t(row) * 24 + head) * q4_flash_splits;
+    __shared__ float weight[q4_flash_splits + 3];
+    __shared__ float total;
+    const float2 ml = pair < splits ? stats[base + pair] : make_float2(-1e30f, 0.f);
+    float top = ml.x;
+    #pragma unroll
+    for (int o = 16; o; o /= 2) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    __shared__ float tops[4];
+    if (pair % 32 == 0) tops[pair / 32] = top;
+    __syncthreads();
+    top = fmaxf(fmaxf(tops[0], tops[1]), fmaxf(tops[2], tops[3]));
+    const float w = pair < splits ? __expf(ml.x - top) : 0.f;
+    if (pair < q4_flash_splits) weight[pair] = w;
+    float d = w * ml.y;
+    #pragma unroll
+    for (int o = 16; o; o /= 2) d += __shfl_xor_sync(0xffffffffu, d, o);
+    __syncthreads();
+    if (pair % 32 == 0) tops[pair / 32] = d;
+    __syncthreads();
+    if (!pair) total = (tops[0] + tops[1]) + (tops[2] + tops[3]);
+    __syncthreads();
+    const float2* src = reinterpret_cast<const float2*>(partial) + base * 128 + pair;
+    float x[4] = {}, y[4] = {};
+    int s = 0;
+    for (; s + 4 <= splits; s += 4) {
+        float2 a[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] = src[(s + i) * 128];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { x[i] = fmaf(weight[s + i], a[i].x, x[i]); y[i] = fmaf(weight[s + i], a[i].y, y[i]); }
+    }
+    for (; s < splits; ++s) {
+        const float2 a = src[s * 128];
+        x[0] = fmaf(weight[s], a.x, x[0]);
+        y[0] = fmaf(weight[s], a.y, y[0]);
+    }
+    const float inv = total > 0.f ? 1.f / total : 0.f;
+    const float xs = (x[0] + x[1]) + (x[2] + x[3]), ys = (y[0] + y[1]) + (y[2] + y[3]);
+    const half2 g = reinterpret_cast<const half2*>(gate)[(row * 24 + head) * 256 + 128 + pair];
+    reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
+}

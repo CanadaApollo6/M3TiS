@@ -93,6 +93,15 @@ impl Scratch {
         Wide(Rc::clone(&self.0))
     }
 
+    /// Release all non-fixed cached scratch buffers (caller must synchronize the stream first).
+    pub fn clear(&self) {
+        let mut idle = self.0.borrow_mut();
+        if !idle.fixed && !idle.keep {
+            idle.buffers.clear();
+            idle.bytes = 0;
+        }
+    }
+
     pub fn take(&self, ctx: &Arc<CudaContext>, bytes: usize) -> Result<Temporary> {
         let mut idle = self.0.borrow_mut();
         let buffer = if let Some(index) = idle.buffers.iter().rposition(|b| b.len() == bytes) {

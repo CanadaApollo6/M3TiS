@@ -2383,15 +2383,18 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step_batched(
 // 11c. Batched Q/K zero-centered norm + partial RoPE (per-row `row_rope_pos[r]`) + per-branch suffix KV store.
 // branch_k, branch_v: [max_slots, suffix_cap, nh_kv, 256] BF16.
 // Launch: grid(batch, nh_q + nh_kv, 1), block(256, 1, 1)
-__global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
-    const __nv_bfloat16* __restrict__ qg_raw,
-    const __nv_bfloat16* __restrict__ k_raw,
-    const __nv_bfloat16* __restrict__ v_raw,
+} // extern "C"
+
+template <typename T>
+__device__ __forceinline__ void qkv_prep_rope_kv_batched(
+    const T* __restrict__ qg_raw,
+    const T* __restrict__ k_raw,
+    const T* __restrict__ v_raw,
     const __nv_bfloat16* __restrict__ q_norm_w,
     const __nv_bfloat16* __restrict__ k_norm_w,
-    __nv_bfloat16* __restrict__ q_out,         // [batch, nh_q, 256]
-    __nv_bfloat16* __restrict__ branch_k,      // [max_slots, suffix_cap, nh_kv, 256]
-    __nv_bfloat16* __restrict__ branch_v,      // [max_slots, suffix_cap, nh_kv, 256]
+    T* __restrict__ q_out,                     // [batch, nh_q, 256]
+    T* __restrict__ branch_k,                  // [max_slots, suffix_cap, nh_kv, 256]
+    T* __restrict__ branch_v,                  // [max_slots, suffix_cap, nh_kv, 256]
     const int32_t* __restrict__ slot_map,      // [batch]
     const int32_t* __restrict__ row_rope_pos,  // [batch] (already includes prefix rope_delta)
     const int32_t* __restrict__ row_suffix_idx,// [batch] (0..suffix_cap-1)
@@ -2403,7 +2406,8 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
     float rope_theta,
     float eps,
     int32_t qg_stride,
-    int32_t kv_stride
+    int32_t kv_stride,
+    int32_t prefix_len
 ) {
     const int r = blockIdx.x;
     const int head_blk = blockIdx.y;
@@ -2420,12 +2424,12 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
     const __nv_bfloat16* norm_w;
     if (is_q) {
         const size_t off = (size_t)r * (size_t)qg_stride + (size_t)head_blk * 512 + d;
-        xv = __bfloat162float(qg_raw[off]);
+        xv = float(qg_raw[off]);
         norm_w = q_norm_w;
     } else {
         const int kh = head_blk - nh_q;
         const size_t off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
-        xv = __bfloat162float(k_raw[off]);
+        xv = float(k_raw[off]);
         norm_w = k_norm_w;
     }
 
@@ -2440,18 +2444,22 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
     __syncthreads();
 
     const float normed = xv * smem[0] * (1.0f + __bfloat162float(norm_w[d]));
-    x_sh[d] = __bfloat162float(__float2bfloat16_rn(normed));
+    x_sh[d] = float(T(normed));
     __syncthreads();
 
     float out_v = x_sh[d];
     const int half_rot = rotary_dim >> 1;
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
-        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
-        double ang = (double)row_rope_pos[r] * (double)inv_freq;
-        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
         float s, c;
-        sincosf((float)ang, &s, &c);
+        if (std::is_same_v<T, half> && prefix_len + row_suffix_idx[r] >= QWEN4_DENSE_LIMIT) {
+            qwen4_rotary_sincos(row_rope_pos[r], pair_i, half_rot, rope_theta, &s, &c);
+        } else {
+            const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+            double ang = (double)row_rope_pos[r] * (double)inv_freq;
+            ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+            sincosf((float)ang, &s, &c);
+        }
         if (d < half_rot) {
             out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
         } else {
@@ -2460,7 +2468,7 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
     }
 
     if (is_q) {
-        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = __float2bfloat16_rn(out_v);
+        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = T(out_v);
     } else {
         const int kh = head_blk - nh_q;
         const int slot = slot_map[r];
@@ -2468,9 +2476,69 @@ __global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
         if (sidx < 0 || sidx >= suffix_cap) return;
         const size_t dst_off = (((size_t)slot * (size_t)suffix_cap + (size_t)sidx) * (size_t)nh_kv + (size_t)kh) * 256 + d;
         const size_t src_off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
-        branch_k[dst_off] = __float2bfloat16_rn(out_v);
+        branch_k[dst_off] = T(out_v);
         branch_v[dst_off] = v_raw[src_off];
     }
+}
+
+extern "C" {
+__global__ void m3tis_qwen35_qkv_prep_rope_kv_batched(
+    const __nv_bfloat16* __restrict__ qg_raw,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ branch_k,
+    __nv_bfloat16* __restrict__ branch_v,
+    const int32_t* __restrict__ slot_map,
+    const int32_t* __restrict__ row_rope_pos,
+    const int32_t* __restrict__ row_suffix_idx,
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t rotary_dim,
+    int32_t suffix_cap,
+    float rope_theta,
+    float eps,
+    int32_t qg_stride,
+    int32_t kv_stride
+) {
+    qkv_prep_rope_kv_batched<__nv_bfloat16>(
+        qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, q_out, branch_k, branch_v,
+        slot_map, row_rope_pos, row_suffix_idx, batch, nh_q, nh_kv, rotary_dim,
+        suffix_cap, rope_theta, eps, qg_stride, kv_stride, 0
+    );
+}
+
+__global__ void m3tis_qwen35_qkv_prep_rope_kv_batched_f16(
+    const half* __restrict__ qg_raw,
+    const half* __restrict__ k_raw,
+    const half* __restrict__ v_raw,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    half* __restrict__ q_out,
+    half* __restrict__ branch_k,
+    half* __restrict__ branch_v,
+    const int32_t* __restrict__ slot_map,
+    const int32_t* __restrict__ row_rope_pos,
+    const int32_t* __restrict__ row_suffix_idx,
+    int32_t batch,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t rotary_dim,
+    int32_t suffix_cap,
+    float rope_theta,
+    float eps,
+    int32_t qg_stride,
+    int32_t kv_stride,
+    int32_t prefix_len
+) {
+    qkv_prep_rope_kv_batched<half>(
+        qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, q_out, branch_k, branch_v,
+        slot_map, row_rope_pos, row_suffix_idx, batch, nh_q, nh_kv, rotary_dim,
+        suffix_cap, rope_theta, eps, qg_stride, kv_stride, prefix_len
+    );
 }
 
 // 11d. 4-Row-Tiled Split-KV Shared-Prefix Attention Phase 1 over read-only BF16 hot prefix `[kv_start..prefix_len)`.

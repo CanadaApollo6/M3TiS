@@ -564,6 +564,53 @@ extern "C" __global__ void q4_index_pool_rows_tab(const half* raw, const float* 
     index_norm_rope_tab(x, weight, pooled + block * 128, block * 4, freq);
 }
 
+// Batched shared-prefix QSA indexer stage + pool across B=1..8 independent branches.
+// `branch_raw` holds `[max_slots, raw_cap, 128]` starting at logical token `raw_base_pos`
+// (aligned to a 4-token block boundary); `branch_pooled` holds `[max_slots, pooled_cap, 128]`.
+extern "C" __global__ void q4_index_stage_batched(
+    const half* qk, const float* q_weight, half* q_out,
+    half* branch_raw, const int* slot_map, const int* row_pos,
+    int raw_base_pos, int raw_cap, const float* freq) {
+    const int row = blockIdx.x, head = blockIdx.y;
+    const int pos = row_pos[row];
+    const int d = 4 * threadIdx.x;
+    const half* source = qk + (row * 5 + head) * 128 + d;
+    if (head == 4) {
+        const int slot = slot_map[row];
+        const int ridx = pos - raw_base_pos;
+        if (ridx < 0 || ridx >= raw_cap) return;
+        const size_t dst = ((size_t)slot * (size_t)raw_cap + (size_t)ridx) * 128 + d;
+        for (int i = 0; i < 4; ++i) branch_raw[dst + i] = source[i];
+    } else {
+        float x[4];
+        for (int i = 0; i < 4; ++i) x[i] = float(source[i]);
+        index_norm_rope_tab(x, q_weight, q_out + (row * 4 + head) * 128, pos, freq);
+    }
+}
+
+extern "C" __global__ void q4_index_pool_batched(
+    const half* branch_raw, const float* k_weight, half* branch_pooled,
+    const int* slot_map, const int* row_pos,
+    int raw_base_pos, int raw_cap, int pooled_cap, const float* freq) {
+    const int row = blockIdx.x;
+    const int pos = row_pos[row];
+    if ((pos & 3) != 3) return;
+    const int slot = slot_map[row];
+    const int block = pos / 4;
+    if (block < 0 || block >= pooled_cap) return;
+    const int r0 = block * 4 - raw_base_pos;
+    if (r0 < 0 || r0 + 3 >= raw_cap) return;
+    float x[4] = {};
+    const size_t raw_base = (size_t)slot * (size_t)raw_cap + (size_t)r0;
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            x[i] += float(branch_raw[(raw_base + (size_t)j) * 128 + 4 * threadIdx.x + i]);
+    for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
+    index_norm_rope_tab(
+        x, k_weight, branch_pooled + ((size_t)slot * (size_t)pooled_cap + (size_t)block) * 128,
+        block * 4, freq);
+}
+
 extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
                                             int pos, int stride, const int* position) {
     if (position) pos = *position;

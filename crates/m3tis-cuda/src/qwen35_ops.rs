@@ -27,6 +27,8 @@ pub struct Qwen35Ops {
     sparse_weighted_gathered: CudaFunction,
     q4_flash_split: CudaFunction,
     q4_flash_combine: CudaFunction,
+    q4_flash_split_shared: CudaFunction,
+    q4_flash_combine_shared: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
@@ -46,6 +48,7 @@ pub struct Qwen35Ops {
     conv1d_silu_batched: CudaFunction,
     gdn_step_batched: CudaFunction,
     qkv_prep_rope_kv_batched: CudaFunction,
+    qkv_prep_rope_kv_batched_f16: CudaFunction,
     gqa_split_part_shared_prefix: CudaFunction,
     gqa_suffix_part_batched: CudaFunction,
 }
@@ -82,6 +85,8 @@ impl Qwen35Ops {
             sparse_weighted_gathered: module.function("m3tis_qwen4_sparse_weighted_gathered")?,
             q4_flash_split: module.function("m3tis_qwen4_flash_split")?,
             q4_flash_combine: module.function("m3tis_qwen4_flash_combine")?,
+            q4_flash_split_shared: module.function("m3tis_qwen4_flash_split_shared")?,
+            q4_flash_combine_shared: module.function("m3tis_qwen4_flash_combine_shared")?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
@@ -101,6 +106,7 @@ impl Qwen35Ops {
             conv1d_silu_batched: module.function("m3tis_qwen35_conv1d_silu_batched")?,
             gdn_step_batched: module.function("m3tis_qwen35_gdn_step_batched")?,
             qkv_prep_rope_kv_batched: module.function("m3tis_qwen35_qkv_prep_rope_kv_batched")?,
+            qkv_prep_rope_kv_batched_f16: module.function("m3tis_qwen35_qkv_prep_rope_kv_batched_f16")?,
             gqa_split_part_shared_prefix: module.function("m3tis_qwen35_gqa_split_part_shared_prefix")?,
             gqa_suffix_part_batched: module.function("m3tis_qwen35_gqa_suffix_part_batched")?,
             _module: module,
@@ -819,6 +825,72 @@ impl Qwen35Ops {
         unsafe {
             self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (384, 1, 1), 0, stream, &mut split)?;
             self.q4_flash_combine.launch((24, rows as u32, 1), (128, 1, 1), 0, stream, &mut combine)
+        }
+    }
+
+    /// Shared-prefix + per-branch suffix Flash-Next split-KV attention for `rows` (`1..=8`)
+    /// independent lockstep branches (bit-identical to `q4_flash_decode` in both dense & sparse regimes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode_shared(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut gate: CuDevicePtr,
+        mut prefix_k: CuDevicePtr,
+        mut prefix_v: CuDevicePtr,
+        mut branch_k: CuDevicePtr,
+        mut branch_v: CuDevicePtr,
+        mut out: CuDevicePtr,
+        mut blocks: CuDevicePtr,
+        scratch: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_lengths: CuDevicePtr,
+        rows: usize,
+        prefix_len: usize,
+        suffix_cap: usize,
+        cap: usize,
+    ) -> Result<()> {
+        assert!((1..=8).contains(&rows));
+        let (mut pl, mut sc, mut c) = (prefix_len as i32, suffix_cap as i32, cap as i32);
+        let mut partial = scratch;
+        let mut stats = scratch + (rows * 24 * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
+        let mut split = [
+            (&raw mut q).cast(),
+            (&raw mut prefix_k).cast(),
+            (&raw mut prefix_v).cast(),
+            (&raw mut branch_k).cast(),
+            (&raw mut branch_v).cast(),
+            (&raw mut blocks).cast(),
+            (&raw mut partial).cast(),
+            (&raw mut stats).cast(),
+            (&raw mut slot_map).cast(),
+            (&raw mut row_lengths).cast(),
+            (&raw mut pl).cast(),
+            (&raw mut sc).cast(),
+            (&raw mut c).cast(),
+        ];
+        let mut combine = [
+            (&raw mut partial).cast(),
+            (&raw mut stats).cast(),
+            (&raw mut gate).cast(),
+            (&raw mut out).cast(),
+            (&raw mut row_lengths).cast(),
+        ];
+        unsafe {
+            self.q4_flash_split_shared.launch(
+                (Self::Q4_FLASH_SPLITS as u32, 2, rows as u32),
+                (384, 1, 1),
+                0,
+                stream,
+                &mut split,
+            )?;
+            self.q4_flash_combine_shared.launch(
+                (24, rows as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut combine,
+            )
         }
     }
 
@@ -1672,6 +1744,79 @@ impl Qwen35Ops {
         ];
         unsafe {
             self.qkv_prep_rope_kv_batched.launch(
+                (batch as u32, (nh_q + nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// FP16 variant of `qkv_prep_rope_kv_batched` for Flash-Next (`qwen4_exp`), matching
+    /// `qkv_prep_rope_kv_f16` bit-for-bit across both dense (`< 2051`) and sparse (`>= 2051`) positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_batched_f16(
+        &self,
+        stream: &Stream,
+        mut qg_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_norm_w: CuDevicePtr,
+        mut k_norm_w: CuDevicePtr,
+        mut q_out: CuDevicePtr,
+        mut branch_k: CuDevicePtr,
+        mut branch_v: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_rope_pos: CuDevicePtr,
+        mut row_suffix_idx: CuDevicePtr,
+        batch: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        suffix_cap: usize,
+        mut rope_theta: f32,
+        mut eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+        prefix_len: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut b_i = batch as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut sc_i = suffix_cap as i32;
+        let mut qgs_i = qg_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut pl_i = prefix_len as i32;
+        let mut args: [*mut c_void; 21] = [
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut q_norm_w as *mut _ as *mut c_void,
+            &mut k_norm_w as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut branch_k as *mut _ as *mut c_void,
+            &mut branch_v as *mut _ as *mut c_void,
+            &mut slot_map as *mut _ as *mut c_void,
+            &mut row_rope_pos as *mut _ as *mut c_void,
+            &mut row_suffix_idx as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut rd_i as *mut _ as *mut c_void,
+            &mut sc_i as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut pl_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_rope_kv_batched_f16.launch(
                 (batch as u32, (nh_q + nh_kv) as u32, 1),
                 (256, 1, 1),
                 0,
@@ -3117,6 +3262,158 @@ mod tests {
             let cs = cos_sim(&fb, &fr);
             let max_d = fb.iter().zip(fr.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(cs > 0.99999 && max_d < 5e-3, "step={step} batched tiered shared-prefix cos={cs} max_d={max_d}");
+        }
+    }
+
+    #[test]
+    fn gpu_qwen4_shared_prefix_flash_batched_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load_fp16_attention(&ctx).unwrap();
+
+        let f32_to_f16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = bits & 0x7fffff;
+            if exp <= 0 {
+                return sign;
+            }
+            if exp >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+        };
+
+        let mut seed = 0x7171_4E4E_1234_5678u64;
+        let (nh_q, nh_kv, max_slots, batch, suffix_cap) = (24usize, 2usize, 4usize, 3usize, 16usize);
+        let qg_dim = nh_q * 512;
+        let kv_dim = nh_kv * 256;
+        let qn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.2)).collect();
+        let kn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.2)).collect();
+        let d_qn = ctx.alloc_device(qn_w.len() * 2).unwrap();
+        let d_kn = ctx.alloc_device(kn_w.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_qn.ptr(), qn_w.as_ptr() as *const u8, qn_w.len() * 2).unwrap();
+            stream.htod_async(d_kn.ptr(), kn_w.as_ptr() as *const u8, kn_w.len() * 2).unwrap();
+        }
+
+        // Test BOTH dense (prefix_len=64) AND sparse (prefix_len=2060 > DENSE_LIMIT=2051).
+        for (prefix_len, cap, rope_delta) in [(64usize, 256usize, -5i32), (2060usize, 2112usize, 0i32)] {
+            let pref_k: Vec<u16> = (0..prefix_len * kv_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.4)).collect();
+            let pref_v: Vec<u16> = (0..prefix_len * kv_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.4)).collect();
+            let d_pk = ctx.alloc_device(cap * kv_dim * 2).unwrap();
+            let d_pv = ctx.alloc_device(cap * kv_dim * 2).unwrap();
+            unsafe {
+                stream.htod_async(d_pk.ptr(), pref_k.as_ptr() as *const u8, pref_k.len() * 2).unwrap();
+                stream.htod_async(d_pv.ptr(), pref_v.as_ptr() as *const u8, pref_v.len() * 2).unwrap();
+            }
+
+            // Independent per-branch full caches for exact B=1 reference.
+            let mut ref_k = Vec::new();
+            let mut ref_v = Vec::new();
+            for _ in 0..batch {
+                let rk = ctx.alloc_device(cap * kv_dim * 2).unwrap();
+                let rv = ctx.alloc_device(cap * kv_dim * 2).unwrap();
+                stream.dtod_async(rk.ptr(), d_pk.ptr(), pref_k.len() * 2).unwrap();
+                stream.dtod_async(rv.ptr(), d_pv.ptr(), pref_v.len() * 2).unwrap();
+                ref_k.push(rk);
+                ref_v.push(rv);
+            }
+
+            let d_bk = ctx.alloc_device(max_slots * suffix_cap * kv_dim * 2).unwrap();
+            let d_bv = ctx.alloc_device(max_slots * suffix_cap * kv_dim * 2).unwrap();
+            let slot_map: [i32; 3] = [0, 2, 3];
+            let d_slot = ctx.alloc_device(batch * 4).unwrap();
+            let d_rpos = ctx.alloc_device(batch * 4).unwrap();
+            let d_sidx = ctx.alloc_device(batch * 4).unwrap();
+            let d_rlen = ctx.alloc_device(batch * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_slot.ptr(), slot_map.as_ptr() as *const u8, batch * 4).unwrap();
+            }
+
+            let d_qg = ctx.alloc_device(batch * qg_dim * 2).unwrap();
+            let d_k = ctx.alloc_device(batch * kv_dim * 2).unwrap();
+            let d_v = ctx.alloc_device(batch * kv_dim * 2).unwrap();
+            let d_q_bat = ctx.alloc_device(batch * nh_q * 256 * 2).unwrap();
+            let d_q_ref = ctx.alloc_device(nh_q * 256 * 2).unwrap();
+            let d_out_bat = ctx.alloc_device(batch * nh_q * 256 * 2).unwrap();
+            let d_out_ref = ctx.alloc_device(batch * nh_q * 256 * 2).unwrap();
+            let d_sc_bat = ctx.alloc_device(Qwen35Ops::q4_flash_scratch_bytes(batch)).unwrap();
+            let d_sc_ref = ctx.alloc_device(Qwen35Ops::q4_flash_scratch_bytes(1)).unwrap();
+
+            let d_blocks = if prefix_len > 2051 {
+                // Select 512 distinct blocks per branch, including blocks near the prefix boundary AND suffix!
+                let mut blks = vec![0i32; batch * 512];
+                for r in 0..batch {
+                    for j in 0..512 {
+                        blks[r * 512 + j] = (j + r) as i32;
+                    }
+                }
+                let db = ctx.alloc_device(blks.len() * 4).unwrap();
+                unsafe {
+                    stream.htod_async(db.ptr(), blks.as_ptr() as *const u8, blks.len() * 4).unwrap();
+                }
+                Some(db)
+            } else {
+                None
+            };
+
+            for step in 0..5usize {
+                let qg: Vec<u16> = (0..batch * qg_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.5)).collect();
+                let kk: Vec<u16> = (0..batch * kv_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.5)).collect();
+                let vv: Vec<u16> = (0..batch * kv_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.5)).collect();
+                let rpos: Vec<i32> = (0..batch).map(|_| (prefix_len + step) as i32 + rope_delta).collect();
+                let sidx: Vec<i32> = vec![step as i32; batch];
+                let rlen: Vec<i32> = vec![(prefix_len + step + 1) as i32; batch];
+                unsafe {
+                    stream.htod_async(d_qg.ptr(), qg.as_ptr() as *const u8, qg.len() * 2).unwrap();
+                    stream.htod_async(d_k.ptr(), kk.as_ptr() as *const u8, kk.len() * 2).unwrap();
+                    stream.htod_async(d_v.ptr(), vv.as_ptr() as *const u8, vv.len() * 2).unwrap();
+                    stream.htod_async(d_rpos.ptr(), rpos.as_ptr() as *const u8, batch * 4).unwrap();
+                    stream.htod_async(d_sidx.ptr(), sidx.as_ptr() as *const u8, batch * 4).unwrap();
+                    stream.htod_async(d_rlen.ptr(), rlen.as_ptr() as *const u8, batch * 4).unwrap();
+                }
+
+                // Batched FP16 RoPE + shared-prefix flash decode.
+                ops.qkv_prep_rope_kv_batched_f16(
+                    &stream, d_qg.ptr(), d_k.ptr(), d_v.ptr(), d_qn.ptr(), d_kn.ptr(),
+                    d_q_bat.ptr(), d_bk.ptr(), d_bv.ptr(),
+                    d_slot.ptr(), d_rpos.ptr(), d_sidx.ptr(),
+                    batch, nh_q, nh_kv, 64, suffix_cap, 10_000_000.0, 1e-6, qg_dim, kv_dim, prefix_len,
+                ).unwrap();
+                ops.q4_flash_decode_shared(
+                    &stream, d_q_bat.ptr(), d_qg.ptr(), d_pk.ptr(), d_pv.ptr(),
+                    d_bk.ptr(), d_bv.ptr(), d_out_bat.ptr(),
+                    d_blocks.as_ref().map_or(0, crate::DeviceBuf::ptr),
+                    d_sc_bat.ptr(), d_slot.ptr(), d_rlen.ptr(),
+                    batch, prefix_len, suffix_cap, cap,
+                ).unwrap();
+
+                // Exact B=1 reference per branch.
+                for r in 0..batch {
+                    ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                        &stream, d_qg.at(r * qg_dim * 2), d_k.at(r * kv_dim * 2), d_v.at(r * kv_dim * 2),
+                        d_qn.ptr(), d_kn.ptr(), d_q_ref.ptr(), ref_k[r].ptr(), ref_v[r].ptr(),
+                        1, nh_q, nh_kv, 64, prefix_len + step, cap, 10_000_000.0, 1e-6, qg_dim, kv_dim, 0, rope_delta,
+                    ).unwrap();
+                    ops.q4_flash_decode(
+                        &stream, d_q_ref.ptr(), d_qg.at(r * qg_dim * 2), ref_k[r].ptr(), ref_v[r].ptr(),
+                        d_out_ref.at(r * nh_q * 256 * 2),
+                        d_blocks.as_ref().map_or(0, |b| b.at(r * 512 * 4)),
+                        d_sc_ref.ptr(), 1, prefix_len + step, cap, 0,
+                    ).unwrap();
+                }
+
+                let mut hb = vec![0u16; batch * nh_q * 256];
+                let mut hr = vec![0u16; batch * nh_q * 256];
+                unsafe {
+                    stream.dtoh_async(hb.as_mut_ptr() as *mut u8, d_out_bat.ptr(), hb.len() * 2).unwrap();
+                    stream.dtoh_async(hr.as_mut_ptr() as *mut u8, d_out_ref.ptr(), hr.len() * 2).unwrap();
+                }
+                stream.synchronize().unwrap();
+                assert_eq!(hb, hr, "prefix_len={prefix_len} step={step}: batched FP16 shared-prefix flash decode must match B=1 bit-for-bit");
+            }
         }
     }
 }

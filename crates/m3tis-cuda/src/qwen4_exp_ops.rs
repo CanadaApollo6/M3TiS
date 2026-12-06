@@ -73,6 +73,8 @@ pub struct Qwen4ExpOps {
     mtp_combine: CudaFunction,
     index_stage_tab: CudaFunction,
     index_pool_tab: CudaFunction,
+    index_stage_batched: CudaFunction,
+    index_pool_batched: CudaFunction,
     index_pool_rows_tab: CudaFunction,
     index_scores: CudaFunction,
     index_select: CudaFunction,
@@ -146,6 +148,8 @@ impl Qwen4ExpOps {
             mtp_combine: m.function("q4_mtp_combine")?,
             index_stage_tab: m.function("q4_index_stage_tab")?,
             index_pool_tab: m.function("q4_index_pool_tab")?,
+            index_stage_batched: m.function("q4_index_stage_batched")?,
+            index_pool_batched: m.function("q4_index_pool_batched")?,
             index_pool_rows_tab: m.function("q4_index_pool_rows_tab")?,
             index_scores: m.function("q4_index_scores")?,
             index_select: m.function("q4_index_select")?,
@@ -377,6 +381,73 @@ impl Qwen4ExpOps {
             }
         }
         Ok(())
+    }
+
+    /// Batched QSA indexer stage + pool across `batch` independent lockstep branches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_update_batched(
+        &self,
+        stream: &Stream,
+        mut qk: CuDevicePtr,
+        mut qw: CuDevicePtr,
+        mut kw: CuDevicePtr,
+        mut queries: CuDevicePtr,
+        mut branch_raw: CuDevicePtr,
+        mut branch_pooled: CuDevicePtr,
+        mut slot_map: CuDevicePtr,
+        mut row_pos: CuDevicePtr,
+        batch: usize,
+        raw_base_pos: usize,
+        raw_cap: usize,
+        pooled_cap: usize,
+        mut freqs: CuDevicePtr,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut base_i = raw_base_pos as i32;
+        let mut rcap_i = raw_cap as i32;
+        let mut pcap_i = pooled_cap as i32;
+        let mut stage_args = [
+            (&raw mut qk).cast(),
+            (&raw mut qw).cast(),
+            (&raw mut queries).cast(),
+            (&raw mut branch_raw).cast(),
+            (&raw mut slot_map).cast(),
+            (&raw mut row_pos).cast(),
+            (&raw mut base_i).cast(),
+            (&raw mut rcap_i).cast(),
+            (&raw mut freqs).cast(),
+        ];
+        unsafe {
+            self.index_stage_batched.launch(
+                (batch as u32, 5, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut stage_args,
+            )?;
+        }
+        let mut pool_args = [
+            (&raw mut branch_raw).cast(),
+            (&raw mut kw).cast(),
+            (&raw mut branch_pooled).cast(),
+            (&raw mut slot_map).cast(),
+            (&raw mut row_pos).cast(),
+            (&raw mut base_i).cast(),
+            (&raw mut rcap_i).cast(),
+            (&raw mut pcap_i).cast(),
+            (&raw mut freqs).cast(),
+        ];
+        unsafe {
+            self.index_pool_batched.launch(
+                (batch as u32, 1, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut pool_args,
+            )
+        }
     }
 
     /// Score visible complete blocks for each row and emit the winning IDs in ascending order.
