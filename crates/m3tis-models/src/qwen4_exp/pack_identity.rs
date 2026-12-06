@@ -24,8 +24,28 @@ const UNLOADED_FILES: [&str; 2] = ["mtp.safetensors", "adapter_model.safetensors
 
 /// Check `pack` against the checkpoint in `dir`: geometry per component, and for a slim bundle
 /// the identity its index records.
+#[cfg(test)]
 pub(super) fn check(dir: &Path, st: &SafetensorsIndex, catalog: &PackCatalog, pack: &Path) -> Result<()> {
-    let index = read_index(dir)?;
+    let raw = read_index_bytes(dir)?;
+    check_with_index_bytes(dir, st, catalog, pack, raw.as_deref())
+}
+
+/// Same as [`check`], but parses caller-supplied `model.safetensors.index.json` bytes so the
+/// loader can hash and validate the exact same buffer without reopening the pathname.
+pub(super) fn check_with_index_bytes(
+    dir: &Path,
+    st: &SafetensorsIndex,
+    catalog: &PackCatalog,
+    pack: &Path,
+    index_raw: Option<&[u8]>,
+) -> Result<()> {
+    let path = dir.join(INDEX);
+    let index = match index_raw {
+        Some(raw) => Some(
+            parse_json(raw).map_err(|e| format!("cannot parse {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
     if let Some(index) = &index {
         check_shards(dir, index)?;
     }
@@ -85,14 +105,13 @@ pub(super) fn check(dir: &Path, st: &SafetensorsIndex, catalog: &PackCatalog, pa
     Ok(())
 }
 
-fn read_index(dir: &Path) -> Result<Option<JsonVal>> {
+pub(super) fn read_index_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
     let path = dir.join(INDEX);
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
-    };
-    Ok(Some(parse_json(&raw).map_err(|e| format!("cannot parse {}: {e}", path.display()))?))
+    match std::fs::read(&path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display()).into()),
+    }
 }
 
 /// `SafetensorsIndex::open_dir` loads every shard in the directory, not just the ones the index

@@ -346,6 +346,31 @@ pub fn detect_vision_spec(ckpt_dir: &Path) -> Result<Option<VisionSpec>, Box<dyn
         return Ok(None);
     }
     let st = SafetensorsIndex::open_dir(ckpt_dir)?;
+    detect_vision_spec_from_parsed(ckpt_dir, &root, &st)
+}
+
+/// Detect whether `<ckpt_dir>` has an active, weight-backed vision tower using caller-supplied
+/// `config.json` bytes and an already-opened [`SafetensorsIndex`] (avoids reopening either path).
+pub fn detect_vision_spec_from_loaded(
+    ckpt_dir: &Path,
+    cfg_raw: &[u8],
+    st: &SafetensorsIndex,
+) -> Result<Option<VisionSpec>, Box<dyn Error>> {
+    let root = parse_json(cfg_raw)?;
+    detect_vision_spec_from_parsed(ckpt_dir, &root, st)
+}
+
+fn detect_vision_spec_from_parsed(
+    ckpt_dir: &Path,
+    root: &JsonVal,
+    st: &SafetensorsIndex,
+) -> Result<Option<VisionSpec>, Box<dyn Error>> {
+    let Some(vc) = root.get("vision_config") else {
+        return Ok(None);
+    };
+    if matches!(vc, JsonVal::Null) {
+        return Ok(None);
+    }
 
     let vtype = vc.get_str("model_type").unwrap_or("");
     let root_type = root.get_str("model_type").unwrap_or("");
@@ -357,7 +382,7 @@ pub fn detect_vision_spec(ckpt_dir: &Path) -> Result<Option<VisionSpec>, Box<dyn
         {
             return Ok(None);
         }
-        let cfg = Inkling2VisionConfig::from_dir(ckpt_dir, &root, vc)?;
+        let cfg = Inkling2VisionConfig::from_dir(ckpt_dir, root, vc)?;
         return Ok(Some(VisionSpec::Inkling2(cfg)));
     }
 
@@ -375,7 +400,7 @@ pub fn detect_vision_spec(ckpt_dir: &Path) -> Result<Option<VisionSpec>, Box<dyn
         if !st.tensors.contains_key("model.visual.patch_embed.proj.weight") {
             return Ok(None);
         }
-        let cfg = Qwen3VlVisionConfig::from_dir(ckpt_dir, &root, vc)?;
+        let cfg = Qwen3VlVisionConfig::from_dir(ckpt_dir, root, vc)?;
         return Ok(Some(VisionSpec::Qwen3Vl(cfg)));
     }
 

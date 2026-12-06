@@ -260,12 +260,11 @@ pub struct Qwen4ExpConfig {
     pub config_digest: u64,
 }
 impl Qwen4ExpConfig {
-    pub fn load(dir: &Path) -> Result<Self> {
-        let raw = std::fs::read(dir.join("config.json"))?;
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
         let mut h = crate::prefix_disk::StreamingHasher::new();
-        h.update(&raw);
+        h.update(raw);
         let config_digest = h.finish();
-        let root = parse_json(&raw)?;
+        let root = parse_json(raw)?;
         let t = root.get("text_config").ok_or("missing text_config")?;
         for (name, value) in [
             ("hidden_size", D),
@@ -649,21 +648,31 @@ impl Qwen4ExpModel {
         pack: &Path,
         opts: &LoadOptions,
         depth: usize,
-    ) -> Result<(Self, Qwen4ExpState)> {
-        let cfg = Qwen4ExpConfig::load(dir)?;
+    ) -> Result<(Self, Qwen4ExpState, Option<crate::vision::VisionSpec>)> {
+        let hash_bytes = |raw: &[u8]| -> u64 {
+            let mut h = crate::prefix_disk::StreamingHasher::new();
+            h.update(raw);
+            h.finish()
+        };
+        // Read config.json once and reuse the exact buffer for config parsing, vision detection,
+        // and cache fingerprinting so no rollback window can feed different bytes to validation.
+        let cfg_raw = std::fs::read(dir.join("config.json"))?;
+        let cfg = Qwen4ExpConfig::from_bytes(&cfg_raw)?;
         if depth == 0 || depth > cfg.num_layers {
             return Err("invalid Flash-Next trunk depth".into());
         }
         let st = SafetensorsIndex::open_dir(dir)?;
-        // Pin checkpoint shard and index metadata before the first tensor read (embed/ngram/dense/scales).
+        // Pin checkpoint shard and index bytes before the first tensor read (embed/ngram/dense/scales).
         let st_meta_pre = st.shards_meta_digest()?;
-        let idx_digest =
-            crate::prefix_disk::digest_file_full(&dir.join("model.safetensors.index.json")).ok();
-        // Tie the pack to the checkpoint's expert scales before any weights are uploaded.
+        let idx_raw = pack_identity::read_index_bytes(dir)?;
+        let idx_digest = idx_raw.as_deref().map(hash_bytes);
+        // Tie the pack to the checkpoint's expert scales using the exact same index buffer.
         let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
-        pack_identity::check(dir, &st, &catalog, pack)?;
+        pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref())?;
         let catalog_bytes = catalog.file_bytes;
         drop(catalog);
+        // Detect vision from the already-parsed config buffer and open shard index (zero path reopens).
+        let vision = crate::vision::detect_vision_spec_from_loaded(dir, &cfg_raw, &st)?;
         let t_load0 = Instant::now();
         let timing = std::env::var_os("M3TIS_QWEN4_LOAD_TIMING").is_some();
         let s = ctx.stream()?;
@@ -788,17 +797,19 @@ impl Qwen4ExpModel {
                     match warm_res {
                         Ok((dense, state, pool, pack_meta, scales, cache_io_secs)) => {
                             drop(reader);
-                            if st.shards_meta_digest()? != st_meta_pre
-                                || idx_digest.is_some_and(|d| {
-                                    crate::prefix_disk::digest_file_full(
-                                        &dir.join("model.safetensors.index.json"),
-                                    )
+                            let idx_changed = idx_digest.is_some_and(|d| {
+                                std::fs::read(dir.join("model.safetensors.index.json"))
                                     .ok()
-                                        != Some(d)
-                                })
-                            {
+                                    .map(|b| hash_bytes(&b))
+                                    != Some(d)
+                            });
+                            let cfg_changed = std::fs::read(dir.join("config.json"))
+                                .ok()
+                                .map(|b| hash_bytes(&b))
+                                != Some(cfg.config_digest);
+                            if st.shards_meta_digest()? != st_meta_pre || idx_changed || cfg_changed {
                                 return Err(format!(
-                                    "checkpoint shards in {} changed while loading",
+                                    "checkpoint files in {} changed while loading",
                                     dir.display()
                                 )
                                 .into());
@@ -942,17 +953,19 @@ impl Qwen4ExpModel {
                 if timing {
                     eprintln!("[load-timing] cold_scales: {:.2}s", t_cold_sc.elapsed().as_secs_f64());
                 }
-                if st.shards_meta_digest()? != st_meta_pre
-                    || idx_digest.is_some_and(|d| {
-                        crate::prefix_disk::digest_file_full(
-                            &dir.join("model.safetensors.index.json"),
-                        )
+                let idx_changed = idx_digest.is_some_and(|d| {
+                    std::fs::read(dir.join("model.safetensors.index.json"))
                         .ok()
-                            != Some(d)
-                    })
-                {
+                        .map(|b| hash_bytes(&b))
+                        != Some(d)
+                });
+                let cfg_changed = std::fs::read(dir.join("config.json"))
+                    .ok()
+                    .map(|b| hash_bytes(&b))
+                    != Some(cfg.config_digest);
+                if st.shards_meta_digest()? != st_meta_pre || idx_changed || cfg_changed {
                     return Err(format!(
-                        "checkpoint shards in {} changed while loading",
+                        "checkpoint files in {} changed while loading",
                         dir.display()
                     )
                     .into());
@@ -1042,7 +1055,7 @@ impl Qwen4ExpModel {
             pack_meta,
             shards_meta_digest: st_meta_pre,
             index_digest: idx_digest,
-        }, state))
+        }, state, vision))
     }
     #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
@@ -2198,14 +2211,7 @@ impl Qwen4ExpEngine {
         if !(1..=MAX_CONTEXT).contains(&opts.max_ctx) {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
-        let (model, state) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
-        let vision = crate::vision::detect_vision_spec(dir)?;
-        let cfg_bytes_post = std::fs::read(dir.join("config.json"))?;
-        let mut cfg_post_h = crate::prefix_disk::StreamingHasher::new();
-        cfg_post_h.update(&cfg_bytes_post);
-        if cfg_post_h.finish() != model.cfg.config_digest {
-            return Err(format!("config.json in {} changed while loading", dir.display()).into());
-        }
+        let (model, state, vision) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
         if let Some(ref v) = vision {
             eprintln!("[vision] detected {} (0 MiB idle VRAM)", v.arch_name());
         }

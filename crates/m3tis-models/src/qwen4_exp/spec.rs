@@ -164,7 +164,7 @@ fn speculative_reject_sample(
         } else if pt >= qt {
             true
         } else {
-            next_rand_f64(rng) * qt <= pt
+            next_rand_f64(rng) * qt < pt
         };
         if !accept {
             let mut residual = vec![0.0f64; vocab];
@@ -1173,5 +1173,31 @@ mod tests {
         // Check a point inside the last 725 tokens is reachable cleanly.
         let near_end_u = ((VOCAB - 10) as f64 + 0.5) / (VOCAB as f64);
         assert_eq!(sample_from_probs_with_u(&probs, near_end_u), (VOCAB - 10) as i32);
+    }
+
+    #[test]
+    fn speculative_rejection_never_accepts_zero_target_prob_on_zero_draw() {
+        // RNG state `0xbe6df32f185a864d` produces an exact 0.0 draw from `next_rand_f64`.
+        // Strict `<` in `u * qt < pt` must reject a drafted token whose target probability is 0.
+        let mut probe = 0xbe6df32f_185a864du64;
+        assert_eq!(next_rand_f64(&mut probe), 0.0);
+
+        let target_logits = vec![
+            f32::NEG_INFINITY, 0.0, // row 0: p = [0.0, 1.0]
+            0.0, f32::NEG_INFINITY, // row 1 (bonus row if accepted)
+        ];
+        let q0 = vec![1.0f64, 0.0];
+        let mut rng = 0xbe6df32f_185a864du64;
+        let (acc, bonus) = speculative_reject_sample(
+            &[0],
+            &[q0],
+            &target_logits,
+            2,
+            1.0,
+            1.0,
+            &mut rng,
+        );
+        assert_eq!(acc, 0, "zero target-probability token must never be accepted on u == 0");
+        assert_eq!(bonus, 1);
     }
 }

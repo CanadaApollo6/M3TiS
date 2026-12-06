@@ -281,7 +281,7 @@ fn load_model_with(depth: usize, opts: super::LoadOptions) -> super::Result<(sup
             .into_os_string()
     }));
     let ctx = CudaContext::new(0)?;
-    let (model, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
+    let (model, _, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
     Ok((model, opts))
 }
 
