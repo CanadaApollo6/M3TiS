@@ -1,3 +1,7 @@
+extern "C++" {
+#include "tiered_kv_common.cuh"
+}
+
 // Qwen4 sparse attention for one to eight rows (24 Q heads for qwen4_exp, 16 Q heads for qwen4_moe).
 // Each query sees 512 blocks of four tokens and the partial final block. Round the score stride to four.
 constexpr int q4_score_stride = 2052;
@@ -350,10 +354,11 @@ constexpr int q4_flash_chunk = 32;
 constexpr int q4_flash_splits = (2051 + q4_flash_chunk - 1) / q4_flash_chunk;  // 65
 
 extern "C++" {
-template<int NH_Q>
+template<int NH_Q, int MODE = 0>
 __device__ __forceinline__ void q4_flash_split_impl(
     const half* q, const half* k, const half* v, const int* blocks, float* partial, float2* stats,
-    int pos, int capacity, const int* position) {
+    int pos, int capacity, const int* position, m3tis_tkv::F16View view = {}) {
+    if constexpr (MODE) view.control(position);
     constexpr int H_PER_KV = NH_Q / 2;
     constexpr int THREADS = H_PER_KV * 32;
     if (position) pos = *position;
@@ -375,10 +380,16 @@ __device__ __forceinline__ void q4_flash_split_impl(
         const int e = t + i * THREADS, j = e / 32, c = e % 32;
         kk[i] = vv[i] = make_uint4(0, 0, 0, 0);
         if (e < q4_flash_chunk * 32 && j < n) {
-            const int token = q4_cache_token(rb, start + j, length, capacity);
-            const size_t offset = (size_t(token) * 2 + kv) * 32 + c;
-            kk[i] = reinterpret_cast<const uint4*>(k)[offset];
-            vv[i] = reinterpret_cast<const uint4*>(v)[offset];
+            const int token = MODE ? m3tis_tkv::q4_cache_token_abs(rb, start + j, length)
+                                   : q4_cache_token(rb, start + j, length, capacity);
+            if constexpr (MODE) {
+                kk[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, false>(view, token, kv, lane);
+                vv[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, true>(view, token, kv, lane);
+            } else {
+                const size_t offset = (size_t(token) * 2 + kv) * 32 + c;
+                kk[i] = reinterpret_cast<const uint4*>(k)[offset];
+                vv[i] = reinterpret_cast<const uint4*>(v)[offset];
+            }
         }
     }
     const uint4 u = reinterpret_cast<const uint4*>(q)[(row * NH_Q + kv * H_PER_KV) * 32 + t];
@@ -492,13 +503,13 @@ __device__ __forceinline__ void q4_flash_combine_impl(
     reinterpret_cast<half2*>(out)[(row * NH_Q + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
 }
 
-template<int NH_Q>
+template<int NH_Q, int MODE = 0>
 __device__ __forceinline__ void q4_flash_split_shared_impl(
     const half* q, const half* prefix_k, const half* prefix_v,
     const half* branch_k, const half* branch_v,
     const int* blocks, float* partial, float2* stats,
     const int* slot_map, const int* row_lengths,
-    int prefix_len, int suffix_cap, int capacity) {
+    int prefix_len, int suffix_cap, int capacity, m3tis_tkv::F16View view = {}) {
     constexpr int H_PER_KV = NH_Q / 2;
     constexpr int THREADS = H_PER_KV * 32;
     const int split = blockIdx.x, kv = blockIdx.y, row = blockIdx.z;
@@ -520,11 +531,17 @@ __device__ __forceinline__ void q4_flash_split_shared_impl(
         const int e = t + i * THREADS, j = e / 32, c = e % 32;
         kk[i] = vv[i] = make_uint4(0, 0, 0, 0);
         if (e < q4_flash_chunk * 32 && j < n) {
-            const int token = q4_cache_token(rb, start + j, length, capacity);
+            const int token = MODE ? m3tis_tkv::q4_cache_token_abs(rb, start + j, length)
+                                   : q4_cache_token(rb, start + j, length, capacity);
             if (token < prefix_len) {
-                const size_t offset = (size_t(token) * 2 + kv) * 32 + c;
-                kk[i] = reinterpret_cast<const uint4*>(prefix_k)[offset];
-                vv[i] = reinterpret_cast<const uint4*>(prefix_v)[offset];
+                if constexpr (MODE) {
+                    kk[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, false>(view, token, kv, lane);
+                    vv[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, true>(view, token, kv, lane);
+                } else {
+                    const size_t offset = (size_t(token) * 2 + kv) * 32 + c;
+                    kk[i] = reinterpret_cast<const uint4*>(prefix_k)[offset];
+                    vv[i] = reinterpret_cast<const uint4*>(prefix_v)[offset];
+                }
             } else {
                 const int sidx = token - prefix_len;
                 const size_t offset = ((size_t(b_slot) * size_t(suffix_cap) + size_t(sidx)) * 2 + kv) * 32 + c;
@@ -691,3 +708,63 @@ __global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_shared_h16(
     const float* partial, const float2* stats, const half* gate, half* out, const int* row_lengths) {
     q4_flash_combine_shared_impl<16>(partial, stats, gate, out, row_lengths);
 }
+
+extern "C++" {
+template<int NH_Q, int MODE>
+__device__ void q4_sparse_prefill_tiered_impl(const half* q, const half* gate, half* out,
+        const int* blocks, int pos, m3tis_tkv::F16View view, const int* position) {
+    if (position) pos = position[0];
+    view.control(position);
+    const int row = blockIdx.x, head = blockIdx.y * 8 + threadIdx.y, lane = threadIdx.x;
+    const int kh = head / (NH_Q / 2), length = pos + row + 1;
+    const size_t base = size_t(row) * NH_Q + head;
+    float qr[8], acc[8] = {};
+    m3tis_tkv::load_f16_vec<8>(q + base * 256, qr, lane);
+    float maximum = -1e30f, total = 0.f;
+    for (int i = 0; i < q4_visible_count(length); ++i) {
+        const int token = m3tis_tkv::q4_cache_token_abs(blocks + row * 512, i, length);
+        float key[8], val[8], dot = 0.f;
+        m3tis_tkv::load_tiered_kv_token_f32<256, MODE, false>(view, token, kh, lane, key);
+        m3tis_tkv::load_tiered_kv_token_f32<256, MODE, true>(view, token, kh, lane, val);
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) dot = fmaf(qr[d] * (1.f / 16), key[d], dot);
+        dot = m3tis_q35::warp_sum(dot);
+        const float next = fmaxf(maximum, dot), alpha = __expf(maximum - next), weight = __expf(dot - next);
+        maximum = next;
+        total = total * alpha + weight;
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) acc[d] = fmaf(weight, val[d], acc[d] * alpha);
+    }
+    const float inv = total > 0.f ? 1.f / total : 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int pair = lane * 4 + i;
+        reinterpret_cast<half2*>(out)[base * 128 + pair] = gate_attention(
+            acc[2*i] * inv, acc[2*i+1] * inv, reinterpret_cast<const half2*>(gate)[base * 256 + 128 + pair],
+            length / 4 > 512);
+    }
+}
+}
+
+#define Q4_TIERED_KERNELS(FMT, MODE, SUFFIX, NH) __global__ __launch_bounds__(NH / 2 * 32) void m3tis_qwen4_flash_split_tiered_##FMT##SUFFIX( \
+        const half* q, const int* blocks, float* partial, float2* stats, int pos, \
+        m3tis_tkv::F16View view, const int* position) { \
+    q4_flash_split_impl<NH, MODE>(q, nullptr, nullptr, blocks, partial, stats, pos, view.hot_cap, position, view); \
+} \
+__global__ __launch_bounds__(NH / 2 * 32) void m3tis_qwen4_flash_split_shared_tiered_##FMT##SUFFIX( \
+        const half* q, const half* branch_k, const half* branch_v, const int* blocks, \
+        float* partial, float2* stats, const int* slots, const int* lengths, int prefix_len, \
+        int suffix_cap, m3tis_tkv::F16View view) { \
+    q4_flash_split_shared_impl<NH, MODE>(q, nullptr, nullptr, branch_k, branch_v, blocks, partial, stats, \
+        slots, lengths, prefix_len, suffix_cap, view.hot_cap, view); \
+} \
+__global__ void m3tis_qwen4_sparse_prefill_tiered_##FMT##SUFFIX( \
+        const half* q, const half* gate, half* out, const int* blocks, int pos, \
+        m3tis_tkv::F16View view, const int* position) { \
+    q4_sparse_prefill_tiered_impl<NH, MODE>(q, gate, out, blocks, pos, view, position); \
+}
+Q4_TIERED_KERNELS(q4, 1, , 24)
+Q4_TIERED_KERNELS(q4, 1, _h16, 16)
+Q4_TIERED_KERNELS(int8, 2, , 24)
+Q4_TIERED_KERNELS(int8, 2, _h16, 16)
+#undef Q4_TIERED_KERNELS

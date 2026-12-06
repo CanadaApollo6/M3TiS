@@ -1,5 +1,6 @@
 //! Clean-room Rust host wrappers and GPU unit tests for Qwen3.5-MoE CUDA kernels (`qwen35_ops.cu`).
 
+use crate::tiered_kv::TieredKvF16View;
 use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ pub struct Qwen35Ops {
     gqa_attend_gated: CudaFunction,
     sparse_gqa: CudaFunction,
     sparse_prefill: CudaFunction,
+    sparse_prefill_tiered: [CudaFunction; 2],
     q4_dense_one: CudaFunction,
     sparse_dots: CudaFunction,
     sparse_coefficients: CudaFunction,
@@ -27,8 +29,10 @@ pub struct Qwen35Ops {
     sparse_gather_values: CudaFunction,
     sparse_weighted_gathered: CudaFunction,
     q4_flash_split: CudaFunction,
+    q4_flash_split_tiered: [CudaFunction; 2],
     q4_flash_combine: CudaFunction,
     q4_flash_split_shared: CudaFunction,
+    q4_flash_split_shared_tiered: [CudaFunction; 2],
     q4_flash_combine_shared: CudaFunction,
     gqa_split_part: CudaFunction,
     gqa_split_part_m4: CudaFunction,
@@ -93,6 +97,10 @@ impl Qwen35Ops {
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: q4f(format!("m3tis_qwen4_sparse_gqa{h_suf}"))?,
             sparse_prefill: q4f(format!("m3tis_qwen4_sparse_prefill{h_suf}"))?,
+            sparse_prefill_tiered: [
+                q4f(format!("m3tis_qwen4_sparse_prefill_tiered_q4{h_suf}"))?,
+                q4f(format!("m3tis_qwen4_sparse_prefill_tiered_int8{h_suf}"))?,
+            ],
             q4_dense_one: q4f(format!("m3tis_qwen4_dense_one{h_suf}"))?,
             sparse_dots: q4f(format!("m3tis_qwen4_sparse_dots{h_suf}"))?,
             sparse_coefficients: q4f(format!("m3tis_qwen4_sparse_coefficients{h_suf}"))?,
@@ -101,8 +109,16 @@ impl Qwen35Ops {
             sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
             sparse_weighted_gathered: q4f(format!("m3tis_qwen4_sparse_weighted_gathered{h_suf}"))?,
             q4_flash_split: q4f(format!("m3tis_qwen4_flash_split{h_suf}"))?,
+            q4_flash_split_tiered: [
+                q4f(format!("m3tis_qwen4_flash_split_tiered_q4{h_suf}"))?,
+                q4f(format!("m3tis_qwen4_flash_split_tiered_int8{h_suf}"))?,
+            ],
             q4_flash_combine: q4f(format!("m3tis_qwen4_flash_combine{h_suf}"))?,
             q4_flash_split_shared: q4f(format!("m3tis_qwen4_flash_split_shared{h_suf}"))?,
+            q4_flash_split_shared_tiered: [
+                q4f(format!("m3tis_qwen4_flash_split_shared_tiered_q4{h_suf}"))?,
+                q4f(format!("m3tis_qwen4_flash_split_shared_tiered_int8{h_suf}"))?,
+            ],
             q4_flash_combine_shared: q4f(format!("m3tis_qwen4_flash_combine_shared{h_suf}"))?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
@@ -748,6 +764,23 @@ impl Qwen35Ops {
         unsafe { kernel.launch((rows as u32, (self.q4_nh_q / 8) as u32, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_tiered(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut view: TieredKvF16View, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
+        rows: usize, pos: usize, mut control: CuDevicePtr,
+    ) -> Result<()> {
+        if rows == 0 { return Ok(()); }
+        let mut pos = pos as i32;
+        let mut args = [
+            (&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut blocks).cast(), (&raw mut pos).cast(), (&raw mut view).cast(),
+            (&raw mut control).cast(),
+        ];
+        unsafe { view.kernel(&self.sparse_prefill_tiered).launch(
+            (rows as u32, (self.q4_nh_q / 8) as u32, 1), (32, 8, 1), 0, stream, &mut args) }
+    }
+
     /// Compute per-token QK scores concurrently, then consume V in original token order.
     /// Workspace holds one score and two softmax coefficients for 2,052 tokens per query head.
     #[allow(clippy::too_many_arguments)]
@@ -828,9 +861,27 @@ impl Qwen35Ops {
     /// every position. Not bitwise equal to the serial online-softmax paths.
     #[allow(clippy::too_many_arguments)]
     pub fn q4_flash_decode(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr, k: CuDevicePtr,
+        v: CuDevicePtr, out: CuDevicePtr, blocks: CuDevicePtr, scratch: CuDevicePtr,
+        rows: usize, pos: usize, cap: usize, control: CuDevicePtr,
+    ) -> Result<()> {
+        self.q4_flash_decode_impl(stream, q, gate, k, v, out, blocks, scratch, rows, pos, cap, control, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode_tiered(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr, view: TieredKvF16View, out: CuDevicePtr, blocks: CuDevicePtr, scratch: CuDevicePtr,
+        rows: usize, pos: usize, control: CuDevicePtr,
+    ) -> Result<()> {
+        self.q4_flash_decode_impl(stream, q, gate, view.hot_k, view.hot_v, out, blocks, scratch, rows, pos, view.hot_cap as usize, control, Some(view))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q4_flash_decode_impl(
         &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr, mut k: CuDevicePtr,
         mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr, scratch: CuDevicePtr,
         rows: usize, pos: usize, cap: usize, mut control: CuDevicePtr,
+        view: Option<TieredKvF16View>,
     ) -> Result<()> {
         assert!((1..=8).contains(&rows));
         let nh = self.q4_nh_q;
@@ -838,17 +889,26 @@ impl Qwen35Ops {
         let (mut p, mut c) = (pos as i32, cap as i32);
         let mut partial = scratch;
         let mut stats = scratch + (rows * nh * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
-        let mut split = [
-            (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut blocks).cast(),
-            (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut c).cast(),
-            (&raw mut control).cast(),
-        ];
         let mut combine = [
             (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
             (&raw mut p).cast(), (&raw mut control).cast(),
         ];
         unsafe {
-            self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (split_threads, 1, 1), 0, stream, &mut split)?;
+            if let Some(mut view) = view {
+                let mut split = [
+                    (&raw mut q).cast(), (&raw mut blocks).cast(), (&raw mut partial).cast(),
+                    (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut view).cast(),
+                    (&raw mut control).cast(),
+                ];
+                view.kernel(&self.q4_flash_split_tiered).launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (split_threads, 1, 1), 0, stream, &mut split)?;
+            } else {
+                let mut split = [
+                    (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut blocks).cast(),
+                    (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut c).cast(),
+                    (&raw mut control).cast(),
+                ];
+                self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (split_threads, 1, 1), 0, stream, &mut split)?;
+            }
             self.q4_flash_combine.launch((nh as u32, rows as u32, 1), (128, 1, 1), 0, stream, &mut combine)
         }
     }
@@ -857,6 +917,50 @@ impl Qwen35Ops {
     /// independent lockstep branches (bit-identical to `q4_flash_decode` in both dense & sparse regimes).
     #[allow(clippy::too_many_arguments)]
     pub fn q4_flash_decode_shared(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        gate: CuDevicePtr,
+        prefix_k: CuDevicePtr,
+        prefix_v: CuDevicePtr,
+        branch_k: CuDevicePtr,
+        branch_v: CuDevicePtr,
+        out: CuDevicePtr,
+        blocks: CuDevicePtr,
+        scratch: CuDevicePtr,
+        slot_map: CuDevicePtr,
+        row_lengths: CuDevicePtr,
+        rows: usize,
+        prefix_len: usize,
+        suffix_cap: usize,
+        cap: usize,
+    ) -> Result<()> {
+        self.q4_flash_decode_shared_impl(stream, q, gate, prefix_k, prefix_v, branch_k, branch_v, out, blocks, scratch, slot_map, row_lengths, rows, prefix_len, suffix_cap, cap, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode_shared_tiered(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        gate: CuDevicePtr,
+        view: TieredKvF16View,
+        branch_k: CuDevicePtr,
+        branch_v: CuDevicePtr,
+        out: CuDevicePtr,
+        blocks: CuDevicePtr,
+        scratch: CuDevicePtr,
+        slot_map: CuDevicePtr,
+        row_lengths: CuDevicePtr,
+        rows: usize,
+        prefix_len: usize,
+        suffix_cap: usize,
+    ) -> Result<()> {
+        self.q4_flash_decode_shared_impl(stream, q, gate, view.hot_k, view.hot_v, branch_k, branch_v, out, blocks, scratch, slot_map, row_lengths, rows, prefix_len, suffix_cap, view.hot_cap as usize, Some(view))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q4_flash_decode_shared_impl(
         &self,
         stream: &Stream,
         mut q: CuDevicePtr,
@@ -874,6 +978,7 @@ impl Qwen35Ops {
         prefix_len: usize,
         suffix_cap: usize,
         cap: usize,
+        view: Option<TieredKvF16View>,
     ) -> Result<()> {
         assert!((1..=8).contains(&rows));
         let nh = self.q4_nh_q;
@@ -881,21 +986,6 @@ impl Qwen35Ops {
         let (mut pl, mut sc, mut c) = (prefix_len as i32, suffix_cap as i32, cap as i32);
         let mut partial = scratch;
         let mut stats = scratch + (rows * nh * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
-        let mut split = [
-            (&raw mut q).cast(),
-            (&raw mut prefix_k).cast(),
-            (&raw mut prefix_v).cast(),
-            (&raw mut branch_k).cast(),
-            (&raw mut branch_v).cast(),
-            (&raw mut blocks).cast(),
-            (&raw mut partial).cast(),
-            (&raw mut stats).cast(),
-            (&raw mut slot_map).cast(),
-            (&raw mut row_lengths).cast(),
-            (&raw mut pl).cast(),
-            (&raw mut sc).cast(),
-            (&raw mut c).cast(),
-        ];
         let mut combine = [
             (&raw mut partial).cast(),
             (&raw mut stats).cast(),
@@ -904,13 +994,44 @@ impl Qwen35Ops {
             (&raw mut row_lengths).cast(),
         ];
         unsafe {
-            self.q4_flash_split_shared.launch(
-                (Self::Q4_FLASH_SPLITS as u32, 2, rows as u32),
-                (split_threads, 1, 1),
-                0,
-                stream,
-                &mut split,
-            )?;
+            if let Some(mut view) = view {
+                let mut split = [
+                    (&raw mut q).cast(), (&raw mut branch_k).cast(), (&raw mut branch_v).cast(),
+                    (&raw mut blocks).cast(), (&raw mut partial).cast(), (&raw mut stats).cast(),
+                    (&raw mut slot_map).cast(), (&raw mut row_lengths).cast(), (&raw mut pl).cast(),
+                    (&raw mut sc).cast(), (&raw mut view).cast(),
+                ];
+                view.kernel(&self.q4_flash_split_shared_tiered).launch(
+                    (Self::Q4_FLASH_SPLITS as u32, 2, rows as u32),
+                    (split_threads, 1, 1),
+                    0,
+                    stream,
+                    &mut split,
+                )?;
+            } else {
+                let mut split = [
+                    (&raw mut q).cast(),
+                    (&raw mut prefix_k).cast(),
+                    (&raw mut prefix_v).cast(),
+                    (&raw mut branch_k).cast(),
+                    (&raw mut branch_v).cast(),
+                    (&raw mut blocks).cast(),
+                    (&raw mut partial).cast(),
+                    (&raw mut stats).cast(),
+                    (&raw mut slot_map).cast(),
+                    (&raw mut row_lengths).cast(),
+                    (&raw mut pl).cast(),
+                    (&raw mut sc).cast(),
+                    (&raw mut c).cast(),
+                ];
+                self.q4_flash_split_shared.launch(
+                    (Self::Q4_FLASH_SPLITS as u32, 2, rows as u32),
+                    (split_threads, 1, 1),
+                    0,
+                    stream,
+                    &mut split,
+                )?;
+            }
             self.q4_flash_combine_shared.launch(
                 (nh as u32, rows as u32, 1),
                 (128, 1, 1),
@@ -3143,6 +3264,7 @@ mod tests {
             n_sink: 8,
             hot_window: 64,
             flush_block: 32,
+            ..TieredKvConfig::default()
         };
         let mut shared_kv = TieredKvLayer::alloc(&ctx, tkv_cfg, 256, nh_kv, 256, 32).unwrap();
         assert!(shared_kv.is_tiered());

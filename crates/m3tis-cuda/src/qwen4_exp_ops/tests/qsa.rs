@@ -470,10 +470,11 @@ fn index_select_preserves_stable_ties_at_dispatch_boundaries() {
             queries[r * 512] = 0x3c00;
         }
         let queries = upload(&ctx, &stream, &queries);
-        for capacity in [512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 8192] {
+        for capacity in [512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 8192, 65_536] {
+            let score_rank = |block: usize| (block * 11) % 31 + 32 * usize::from(block >= 65_000);
             let mut keys = vec![0u16; capacity * 128];
             for block in 0..capacity {
-                keys[block * 128] = 0x3800 + ((block * 11) % 31) as u16;
+                keys[block * 128] = 0x3800 + score_rank(block) as u16;
             }
             let keys = upload(&ctx, &stream, &keys);
             let scores = ctx.alloc_device(rows * capacity * 4).unwrap();
@@ -486,7 +487,7 @@ fn index_select_preserves_stable_ties_at_dispatch_boundaries() {
                 let visible = (position + r + 1) / 4;
                 let mut ranked: Vec<usize> = (0..visible).collect();
                 if r % 2 == 1 {
-                    ranked.sort_by_key(|&i| (std::cmp::Reverse((i * 11) % 31), i));
+                    ranked.sort_by_key(|&i| (std::cmp::Reverse(score_rank(i)), i));
                 }
                 ranked.truncate(512);
                 ranked.sort_unstable();

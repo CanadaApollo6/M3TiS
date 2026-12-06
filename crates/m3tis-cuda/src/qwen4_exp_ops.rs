@@ -1,3 +1,4 @@
+use crate::tiered_kv::TieredKvF16View;
 use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
 use std::sync::Arc;
 
@@ -66,6 +67,7 @@ pub struct Qwen4ExpOps {
     hc_inject_rows: CudaFunction,
     hc_up_tc: [CudaFunction; 2],
     sparse_prefill_tc: CudaFunction,
+    sparse_prefill_tc_tiered: [CudaFunction; 2],
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -162,6 +164,10 @@ impl Qwen4ExpOps {
             hc_inject_rows: f(format!("q4_hc_inject_rows{d_suf}"))?,
             hc_up_tc: [f(format!("q4_hc_up_tc{r_suf}"))?, f(format!("q4_hc_up_tc_h{r_suf}"))?],
             sparse_prefill_tc: f(format!("q4_sparse_prefill_tc{h_suf}"))?,
+            sparse_prefill_tc_tiered: [
+                f(format!("q4_sparse_prefill_tc_tiered_q4{h_suf}"))?,
+                f(format!("q4_sparse_prefill_tc_tiered_int8{h_suf}"))?,
+            ],
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
@@ -848,6 +854,23 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(), (&raw mut v).cast(),
                         (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast()];
         unsafe { self.sparse_prefill_tc.launch((rows as u32, 2, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_prefill_tc_tiered(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut view: TieredKvF16View, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
+        rows: usize, pos: usize, mut control: CuDevicePtr,
+    ) -> Result<()> {
+        if rows == 0 { return Ok(()); }
+        let mut pos = pos as i32;
+        let mut args = [
+            (&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
+            (&raw mut blocks).cast(), (&raw mut pos).cast(), (&raw mut view).cast(),
+            (&raw mut control).cast(),
+        ];
+        unsafe { view.kernel(&self.sparse_prefill_tc_tiered).launch(
+            (rows as u32, 2, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Quantize a row-major FP16 `[rows, k]` matrix to INT8 with one FP16 scale per 64 inputs.

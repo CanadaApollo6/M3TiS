@@ -20,293 +20,17 @@
 //      4-row-tiled non-causal prefill pass over BF16 sinks + cold archive, writing initial
 //      `(init_m [rows, nh_q], init_l [rows, nh_q], init_o [rows, nh_q, D])` for the hot prefill kernel.
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <stdint.h>
-#include <math.h>
+#include "tiered_kv_common.cuh"
 
 namespace m3tis_tkv {
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float rht_sign(int i) {
-    uint32_t h = (uint32_t)(i + 1) * 0x9E3779B1u;
-    h ^= h >> 15;
-    h *= 0x85EBCA6Bu;
-    h ^= h >> 13;
-    return (h & 1u) ? -1.0f : 1.0f;
-}
-
-// In-register normalized Walsh-Hadamard transform of length `D = 32 * E` across one 32-lane warp.
-// Satisfies `H_D^T = H_D` and `H_D * H_D = I_D`.
-template <int E>
-__device__ __forceinline__ void wht_warp(float x[E], int lane) {
-    // Intra-lane butterflies (size E in {2, 4, 8})
-#pragma unroll
-    for (int j = 0; j < E; j += 2) {
-        const float a = x[j];
-        const float b = x[j + 1];
-        x[j]     = a + b;
-        x[j + 1] = a - b;
-    }
-    if constexpr (E >= 4) {
-#pragma unroll
-        for (int j = 0; j < E; j += 4) {
-            const float a0 = x[j],     a1 = x[j + 1];
-            const float b0 = x[j + 2], b1 = x[j + 3];
-            x[j]     = a0 + b0;
-            x[j + 1] = a1 + b1;
-            x[j + 2] = a0 - b0;
-            x[j + 3] = a1 - b1;
-        }
-    }
-    if constexpr (E >= 8) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float a = x[j];
-            const float b = x[j + 4];
-            x[j]     = a + b;
-            x[j + 4] = a - b;
-        }
-    }
-
-    // Inter-lane butterflies (size 32)
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const bool hi = (lane & off) != 0;
-#pragma unroll
-        for (int j = 0; j < E; ++j) {
-            const float other = __shfl_xor_sync(0xffffffffu, x[j], off);
-            x[j] = hi ? (other - x[j]) : (x[j] + other);
-        }
-    }
-
-    constexpr float inv_sqrt_d = (E == 2) ? 0.125f : ((E == 4) ? 0.08838834764831845f : 0.0625f);
-#pragma unroll
-    for (int j = 0; j < E; ++j) {
-        x[j] *= inv_sqrt_d;
-    }
-}
-
-// Forward Randomized Hadamard Transform: `y = H_D (S x)`
-template <int E>
-__device__ __forceinline__ void rht_fwd(float x[E], int lane) {
-    const int base = lane * E;
-#pragma unroll
-    for (int j = 0; j < E; ++j) {
-        x[j] *= rht_sign(base + j);
-    }
-    wht_warp<E>(x, lane);
-}
-
-// Inverse Randomized Hadamard Transform: `x = S (H_D y)` (exact inverse since `H_D^2 = I` and `S^2 = I`)
-template <int E>
-__device__ __forceinline__ void rht_inv(float x[E], int lane) {
-    wht_warp<E>(x, lane);
-    const int base = lane * E;
-#pragma unroll
-    for (int j = 0; j < E; ++j) {
-        x[j] *= rht_sign(base + j);
-    }
-}
-
-template <int E>
-__device__ __forceinline__ void load_bf16_vec(const __nv_bfloat16* src, float out[E], int lane) {
-    const __nv_bfloat16* p = src + lane * E;
-    if constexpr (E == 2) {
-        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(p);
-        const float2 f = __bfloat1622float2(b2);
-        out[0] = f.x;
-        out[1] = f.y;
-    } else if constexpr (E == 4) {
-        const uint2 u = *reinterpret_cast<const uint2*>(p);
-        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
-        const float2 f0 = __bfloat1622float2(b2[0]);
-        const float2 f1 = __bfloat1622float2(b2[1]);
-        out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
-    } else {
-        const uint4 u = *reinterpret_cast<const uint4*>(p);
-        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f = __bfloat1622float2(b2[i]);
-            out[2 * i]     = f.x;
-            out[2 * i + 1] = f.y;
-        }
-    }
-}
-
-// Quantize one rotated warp vector `x[E]` into per-group-32 affine Q4 (`gs = 32`).
-// `D = 32 * E`, `G = E` groups of 32 elements (`32 / E` consecutive lanes per group).
-template <int D>
-__device__ __forceinline__ void pack_q4_gs32(
-    const float x[D / 32],
-    uint8_t* __restrict__ q_dst,   // [D / 2] bytes for this (slot, kv_head)
-    half2* __restrict__ s_dst,     // [D / 32] half2 for this (slot, kv_head)
-    int lane
-) {
-    constexpr int E = D / 32;              // 2, 4, 8
-    constexpr int LANES_PER_G = 32 / E;    // 16, 8, 4
-    const int grp = lane / LANES_PER_G;    // 0 .. E-1
-    const int sub = lane & (LANES_PER_G - 1);
-
-    float mn = x[0];
-    float mx = x[0];
-#pragma unroll
-    for (int j = 1; j < E; ++j) {
-        mn = fminf(mn, x[j]);
-        mx = fmaxf(mx, x[j]);
-    }
-#pragma unroll
-    for (int off = LANES_PER_G >> 1; off >= 1; off >>= 1) {
-        mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, off));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-    }
-
-    const float span = mx - mn;
-    const half h_sc = __float2half_rn((span > 0.0f) ? (span * (1.0f / 15.0f)) : 0.0f);
-    const half h_zr = __float2half_rn(mn);
-    const float f_sc = __half2float(h_sc);
-    const float f_zr = __half2float(h_zr);
-    const float inv_sc = (f_sc > 0.0f) ? (1.0f / f_sc) : 0.0f;
-
-    uint32_t packed = 0u;
-#pragma unroll
-    for (int j = 0; j < E; ++j) {
-        int q = (inv_sc > 0.0f) ? __float2int_rn(fminf(15.0f, fmaxf(0.0f, (x[j] - f_zr) * inv_sc))) : 0;
-        packed |= ((uint32_t)(q & 0xF)) << (j * 4);
-    }
-
-    if constexpr (E == 2) {
-        q_dst[lane] = (uint8_t)packed;
-    } else if constexpr (E == 4) {
-        reinterpret_cast<uint16_t*>(q_dst)[lane] = (uint16_t)packed;
-    } else {
-        reinterpret_cast<uint32_t*>(q_dst)[lane] = packed;
-    }
-    if (sub == 0) {
-        s_dst[grp] = __halves2half2(h_sc, h_zr);
-    }
-}
-
-template <int D>
-__device__ __forceinline__ void dequant_q4_gs32(
-    const uint8_t* __restrict__ q_src,
-    const half2* __restrict__ s_src,
-    float out[D / 32],
-    int lane
-) {
-    constexpr int E = D / 32;
-    constexpr int LANES_PER_G = 32 / E;
-    const int grp = lane / LANES_PER_G;
-
-    uint32_t packed;
-    if constexpr (E == 2) {
-        packed = (uint32_t)__ldg(q_src + lane);
-    } else if constexpr (E == 4) {
-        packed = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(q_src) + lane);
-    } else {
-        packed = __ldg(reinterpret_cast<const uint32_t*>(q_src) + lane);
-    }
-    const half2 sz = __ldg(s_src + grp);
-    const float sc = __low2float(sz);
-    const float zr = __high2float(sz);
-
-#pragma unroll
-    for (int j = 0; j < E; ++j) {
-        const float q = (float)((packed >> (j * 4)) & 0xFu);
-        out[j] = fmaf(q, sc, zr);
-    }
-}
-
-template <int D>
-__device__ __forceinline__ void pack_int8_vec(
-    const float x[D / 32],
-    int8_t* __restrict__ q_dst, // [D] int8
-    float* __restrict__ s_dst,  // [1] f32
-    int lane
-) {
-    constexpr int E = D / 32;
-    float amax = fabsf(x[0]);
-#pragma unroll
-    for (int j = 1; j < E; ++j) amax = fmaxf(amax, fabsf(x[j]));
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    }
-    const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
-    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-
-    int8_t* dst = q_dst + lane * E;
-    if constexpr (E == 2) {
-        int q0 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, x[0] * inv_sc)));
-        int q1 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, x[1] * inv_sc)));
-        uint16_t w = (uint16_t)((uint8_t)(int8_t)q0) | ((uint16_t)((uint8_t)(int8_t)q1) << 8);
-        *reinterpret_cast<uint16_t*>(dst) = w;
-    } else if constexpr (E == 4) {
-        uint32_t w = 0u;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int q = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, x[j] * inv_sc)));
-            w |= ((uint32_t)(uint8_t)(int8_t)q) << (j * 8);
-        }
-        *reinterpret_cast<uint32_t*>(dst) = w;
-    } else {
-        uint32_t w0 = 0u, w1 = 0u;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int q0 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, x[j] * inv_sc)));
-            int q1 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, x[j + 4] * inv_sc)));
-            w0 |= ((uint32_t)(uint8_t)(int8_t)q0) << (j * 8);
-            w1 |= ((uint32_t)(uint8_t)(int8_t)q1) << (j * 8);
-        }
-        *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
-    }
-    if (lane == 0) *s_dst = sc;
-}
-
-template <int D>
-__device__ __forceinline__ void dequant_int8_vec(
-    const int8_t* __restrict__ q_src,
-    float sc,
-    float out[D / 32],
-    int lane
-) {
-    constexpr int E = D / 32;
-    const int8_t* src = q_src + lane * E;
-    if constexpr (E == 2) {
-        uint16_t w = __ldg(reinterpret_cast<const uint16_t*>(src));
-        out[0] = (float)(int8_t)(w & 0xFFu) * sc;
-        out[1] = (float)(int8_t)(w >> 8) * sc;
-    } else if constexpr (E == 4) {
-        uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(src));
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            out[j] = (float)(int8_t)((w >> (j * 8)) & 0xFFu) * sc;
-        }
-    } else {
-        uint2 w = __ldg(reinterpret_cast<const uint2*>(src));
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            out[j]     = (float)(int8_t)((w.x >> (j * 8)) & 0xFFu) * sc;
-            out[j + 4] = (float)(int8_t)((w.y >> (j * 8)) & 0xFFu) * sc;
-        }
-    }
-}
 
 // ============================================================================
 // Templated Eviction (Hot BF16 Ring -> Cold WhtQ4 or Int8 Archive)
 // ============================================================================
-template <int D, bool USE_Q4>
+template <int D, bool USE_Q4, typename T>
 __device__ __forceinline__ void evict_impl(
-    const __nv_bfloat16* __restrict__ hot_k,
-    const __nv_bfloat16* __restrict__ hot_v,
+    const T* __restrict__ hot_k,
+    const T* __restrict__ hot_v,
     void* __restrict__ cold_k_q,
     void* __restrict__ cold_k_s,
     void* __restrict__ cold_v_q,
@@ -329,8 +53,13 @@ __device__ __forceinline__ void evict_impl(
     const size_t h_off = ((size_t)h_slot * (size_t)nh_kv + (size_t)kh) * (size_t)D;
 
     float k_reg[E], v_reg[E];
-    load_bf16_vec<E>(hot_k + h_off, k_reg, lane);
-    load_bf16_vec<E>(hot_v + h_off, v_reg, lane);
+    if constexpr (std::is_same_v<T, half>) {
+        load_f16_vec<E>(hot_k + h_off, k_reg, lane);
+        load_f16_vec<E>(hot_v + h_off, v_reg, lane);
+    } else {
+        load_bf16_vec<E>(hot_k + h_off, k_reg, lane);
+        load_bf16_vec<E>(hot_v + h_off, v_reg, lane);
+    }
 
     const size_t c_idx = (size_t)c_slot * (size_t)nh_kv + (size_t)kh;
     if constexpr (USE_Q4) {
@@ -1008,13 +737,13 @@ __device__ __forceinline__ void attend_cold_tc_impl(
 
 extern "C" {
 
-// 1. Copy BF16 sink tokens (`pos < n_sink`) from hot circular buffer into pinned `sink_k`/`sink_v`.
+// 1. Copy raw 16-bit sink tokens (`pos < n_sink`) from hot circular buffer into pinned `sink_k`/`sink_v`.
 // Launch: grid(count, nh_kv, 1), block(min(256, D), 1, 1)
 __global__ void __launch_bounds__(256) m3tis_tiered_kv_copy_sinks(
-    const __nv_bfloat16* __restrict__ hot_k,
-    const __nv_bfloat16* __restrict__ hot_v,
-    __nv_bfloat16* __restrict__ sink_k,
-    __nv_bfloat16* __restrict__ sink_v,
+    const uint16_t* __restrict__ hot_k,
+    const uint16_t* __restrict__ hot_v,
+    uint16_t* __restrict__ sink_k,
+    uint16_t* __restrict__ sink_v,
     int32_t pos0,
     int32_t count,
     int32_t nh_kv,
@@ -1035,10 +764,10 @@ __global__ void __launch_bounds__(256) m3tis_tiered_kv_copy_sinks(
 
 // 2. Evict hot BF16 ring slots -> cold archive (WhtQ4 or Int8) for D in {64, 128, 256}.
 // Launch: grid(n_evict, nh_kv, 1), block(32, 1, 1)
-#define DEFINE_EVICT(NAME, D, USE_Q4) \
+#define DEFINE_EVICT(NAME, D, USE_Q4, T) \
 __global__ void __launch_bounds__(32) NAME( \
-    const __nv_bfloat16* __restrict__ hot_k, \
-    const __nv_bfloat16* __restrict__ hot_v, \
+    const T* __restrict__ hot_k, \
+    const T* __restrict__ hot_v, \
     void* __restrict__ cold_k_q, \
     void* __restrict__ cold_k_s, \
     void* __restrict__ cold_v_q, \
@@ -1054,12 +783,18 @@ __global__ void __launch_bounds__(32) NAME( \
         evict_pos0, n_evict, n_sink, nh_kv, hot_cap); \
 }
 
-DEFINE_EVICT(m3tis_tiered_kv_evict_q4_64,    64,  true)
-DEFINE_EVICT(m3tis_tiered_kv_evict_q4_128,   128, true)
-DEFINE_EVICT(m3tis_tiered_kv_evict_q4_256,   256, true)
-DEFINE_EVICT(m3tis_tiered_kv_evict_int8_64,  64,  false)
-DEFINE_EVICT(m3tis_tiered_kv_evict_int8_128, 128, false)
-DEFINE_EVICT(m3tis_tiered_kv_evict_int8_256, 256, false)
+DEFINE_EVICT(m3tis_tiered_kv_evict_q4_64,    64,  true, __nv_bfloat16)
+DEFINE_EVICT(m3tis_tiered_kv_evict_q4_128,   128, true, __nv_bfloat16)
+DEFINE_EVICT(m3tis_tiered_kv_evict_q4_256,   256, true, __nv_bfloat16)
+DEFINE_EVICT(m3tis_tiered_kv_evict_int8_64,  64,  false, __nv_bfloat16)
+DEFINE_EVICT(m3tis_tiered_kv_evict_int8_128, 128, false, __nv_bfloat16)
+DEFINE_EVICT(m3tis_tiered_kv_evict_int8_256, 256, false, __nv_bfloat16)
+DEFINE_EVICT(m3tis_tiered_kv_evict_f16_q4_64,    64,  true, half)
+DEFINE_EVICT(m3tis_tiered_kv_evict_f16_q4_128,   128, true, half)
+DEFINE_EVICT(m3tis_tiered_kv_evict_f16_q4_256,   256, true, half)
+DEFINE_EVICT(m3tis_tiered_kv_evict_f16_int8_64,  64,  false, half)
+DEFINE_EVICT(m3tis_tiered_kv_evict_f16_int8_128, 128, false, half)
+DEFINE_EVICT(m3tis_tiered_kv_evict_f16_int8_256, 256, false, half)
 
 // 3. 4-Row-Tiled Split-K Cold + Sink Attention for D in {64, 128, 256} (both Decode & Prefill!).
 // Launch: grid(n_cold_splits, (nh_q + 3) / 4, (rows + 3) / 4), block(32, 4, 1)

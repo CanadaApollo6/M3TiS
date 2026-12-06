@@ -16,6 +16,7 @@ fn main() {
     });
     let arch = env::var("M3TIS_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
+    println!("cargo:rerun-if-changed={}", root.join("kernels/tiered_kv_common.cuh").display());
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_sparse_decode.cuh").display());
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_rotary.cuh").display());
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_routes.cuh").display());

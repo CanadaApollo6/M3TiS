@@ -8830,6 +8830,7 @@ mod tests {
             n_sink: 64,
             hot_window: 2048,
             flush_block: 128,
+            ..TieredKvConfig::default()
         };
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
         let uniq = std::time::SystemTime::now()

@@ -3,6 +3,7 @@
 #include <mma.h>
 #include <math.h>
 #include "qwen4_rotary.cuh"
+#include "tiered_kv_common.cuh"
 #include "qwen4_routes.cuh"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
@@ -535,7 +536,7 @@ extern "C" __global__ void q4_index_stage(const half* qk, const float* weight, h
     const half* source = qk + (row * 5 + head) * 128 + d;
     if (head == 4) {
         for (int i = 0; i < 4; ++i)
-            raw[(pos + row) * 128 + d + i] = source[i];
+            raw[size_t(pos + row) * 128 + d + i] = source[i];
     } else {
         float x[4];
         for (int i = 0; i < 4; ++i) x[i] = float(source[i]);
@@ -553,9 +554,9 @@ extern "C" __global__ void q4_index_pool(const half* raw, const float* weight, h
     float x[4] = {};
     for (int j = 0; j < 4; ++j)
         for (int i = 0; i < 4; ++i)
-            x[i] += float(raw[(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
+            x[i] += float(raw[size_t(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
     for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
-    index_norm_rope(x, weight, pooled + block * 128, block * 4);
+    index_norm_rope(x, weight, pooled + size_t(block) * 128, block * 4);
 }
 
 // Decode-path variants of q4_index_stage and q4_index_pool. The 32 rotary frequencies come
@@ -596,7 +597,7 @@ extern "C" __global__ void q4_index_stage_tab(const half* qk, const float* weigh
     const half* source = qk + (row * 5 + head) * 128 + d;
     if (head == 4) {
         for (int i = 0; i < 4; ++i)
-            raw[(pos + row) * 128 + d + i] = source[i];
+            raw[size_t(pos + row) * 128 + d + i] = source[i];
     } else {
         float x[4];
         for (int i = 0; i < 4; ++i) x[i] = float(source[i]);
@@ -614,9 +615,9 @@ extern "C" __global__ void q4_index_pool_tab(const half* raw, const float* weigh
     float x[4] = {};
     for (int j = 0; j < 4; ++j)
         for (int i = 0; i < 4; ++i)
-            x[i] += float(raw[(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
+            x[i] += float(raw[size_t(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
     for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
-    index_norm_rope_tab(x, weight, pooled + block * 128, block * 4, freq);
+    index_norm_rope_tab(x, weight, pooled + size_t(block) * 128, block * 4, freq);
 }
 
 // Verify-graph variant of q4_index_pool_tab for `rows` rows from the device position: pools
@@ -630,9 +631,9 @@ extern "C" __global__ void q4_index_pool_rows_tab(const half* raw, const float* 
     float x[4] = {};
     for (int j = 0; j < 4; ++j)
         for (int i = 0; i < 4; ++i)
-            x[i] += float(raw[(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
+            x[i] += float(raw[size_t(block * 4 + j) * 128 + 4 * threadIdx.x + i]);
     for (int i = 0; i < 4; ++i) x[i] = float(__float2half_rn(x[i] * .25f));
-    index_norm_rope_tab(x, weight, pooled + block * 128, block * 4, freq);
+    index_norm_rope_tab(x, weight, pooled + size_t(block) * 128, block * 4, freq);
 }
 
 // Batched shared-prefix QSA indexer stage + pool across B=1..8 independent branches.
@@ -691,10 +692,10 @@ extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, fl
     for (int h = 0; h < 4; ++h) {
         float dot = 0.f;
         for (int d = threadIdx.x; d < 128; d += 32)
-            dot = fmaf(float(q[(row * 4 + h) * 128 + d]), float(pooled[block * 128 + d]), dot);
+            dot = fmaf(float(q[(row * 4 + h) * 128 + d]), float(pooled[size_t(block) * 128 + d]), dot);
         score += fmaxf(warp_sum(dot), 0.f);
     }
-    if (!threadIdx.x) scores[row * stride + block] = score * rsqrtf(128.f);
+    if (!threadIdx.x) scores[size_t(row) * stride + block] = score * rsqrtf(128.f);
 }
 
 template<int Threads, int Items>
@@ -883,7 +884,7 @@ extern "C" __global__ void q4_index_select(const float* scores, int* ids, int po
             const int slot = threadIdx.x * 8 + i;
             if (slot >= 512) {
                 const int id = start + slot - 512;
-                keys[i] = id < visible ? (Key(__float_as_uint(scores[row * stride + id])) << 32)
+                keys[i] = id < visible ? (Key(__float_as_uint(scores[size_t(row) * stride + id])) << 32)
                                          | unsigned(~id) : 0;
             }
         }
@@ -2275,10 +2276,11 @@ __device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const void* p) {
 __device__ __forceinline__ uint32_t u32(const half* p) { return *reinterpret_cast<const uint32_t*>(p); }
 }  // namespace q4attn
 
-template<int NH_Q>
+template<int NH_Q, int MODE = 0>
 __device__ __forceinline__ void q4_sparse_prefill_tc_impl(
     const half* __restrict__ q, const half* __restrict__ gate, const half* __restrict__ k,
-    const half* __restrict__ v, half* __restrict__ out, const int* __restrict__ blocks, int pos, int capacity) {
+    const half* __restrict__ v, half* __restrict__ out, const int* __restrict__ blocks, int pos, int capacity,
+    m3tis_tkv::F16View view = {}) {
     using namespace q4attn;
     constexpr int H_PER_KV = NH_Q / 2;
     constexpr int WARP_H = H_PER_KV / 4;
@@ -2320,15 +2322,23 @@ __device__ __forceinline__ void q4_sparse_prefill_tc_impl(
         for (int j = 0; j < 8; ++j) {
             const int i = tid + j * 128, key = i / 32, c = (i % 32) * 8, idx = start + key;
             if (idx < count) {
-                const size_t off = (size_t(cache_token(sel, idx, length, capacity)) * 2 + kh) * 256 + c;
-                cp16(&sm.k[key][c], k + off);
-                cp16(&sm.v[key][c], v + off);
+                if constexpr (MODE) {
+                    const int token = m3tis_tkv::q4_cache_token_abs(sel, idx, length);
+                    *reinterpret_cast<uint4*>(&sm.k[key][c]) =
+                        m3tis_tkv::load_tiered_kv_token_f16<256, MODE, false>(view, token, kh, lane);
+                    *reinterpret_cast<uint4*>(&sm.v[key][c]) =
+                        m3tis_tkv::load_tiered_kv_token_f16<256, MODE, true>(view, token, kh, lane);
+                } else {
+                    const size_t off = (size_t(cache_token(sel, idx, length, capacity)) * 2 + kh) * 256 + c;
+                    cp16(&sm.k[key][c], k + off);
+                    cp16(&sm.v[key][c], v + off);
+                }
             } else {
                 *reinterpret_cast<uint4*>(&sm.k[key][c]) = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(&sm.v[key][c]) = make_uint4(0, 0, 0, 0);
             }
         }
-        asm volatile("cp.async.wait_all;\n" ::);
+        if constexpr (!MODE) asm volatile("cp.async.wait_all;\n" ::);
         __syncthreads();
         {
             float s[4] = {};
@@ -2418,6 +2428,20 @@ extern "C" __global__ void __launch_bounds__(128, 2) q4_sparse_prefill_tc_h16(
     const half* __restrict__ v, half* __restrict__ out, const int* __restrict__ blocks, int pos, int capacity) {
     q4_sparse_prefill_tc_impl<16>(q, gate, k, v, out, blocks, pos, capacity);
 }
+
+
+#define Q4_TC_TIERED(FMT, MODE, SUFFIX, NH) extern "C" __global__ __launch_bounds__(128, 2) void q4_sparse_prefill_tc_tiered_##FMT##SUFFIX( \
+        const half* q, const half* gate, half* out, const int* blocks, int pos, \
+        m3tis_tkv::F16View view, const int* position) { \
+    if (position) pos = position[0]; \
+    view.control(position); \
+    q4_sparse_prefill_tc_impl<NH, MODE>(q, gate, nullptr, nullptr, out, blocks, pos, view.hot_cap, view); \
+}
+Q4_TC_TIERED(q4, 1, , 24)
+Q4_TC_TIERED(q4, 1, _h16, 16)
+Q4_TC_TIERED(int8, 2, , 24)
+Q4_TC_TIERED(int8, 2, _h16, 16)
+#undef Q4_TC_TIERED
 
 // Prefill-only GatedDeltaNet recurrence, bit-identical to m3tis_qwen35_gdn_step (qwen35_ops.cu,
 // left untouched for decode). The step kernel spends most of each token waiting: it loads q/k,

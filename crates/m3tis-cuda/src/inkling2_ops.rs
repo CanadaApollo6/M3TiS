@@ -1891,6 +1891,7 @@ mod tests {
             n_sink: 8,
             hot_window: rel_ext,
             flush_block: 32,
+            ..TieredKvConfig::default()
         };
         let mut shared_kv = TieredKvLayer::alloc(&ctx, tkv_cfg, 256, nh_kv, hd, 32).unwrap();
         let mut ref_kvs: Vec<TieredKvLayer> = (0..batch)

@@ -1,17 +1,16 @@
-//! Shared clean-room Apache-2.0 Tiered KV Cache (`BF16 Sinks + Compressed Cold Archive + BF16 Hot Window`).
+//! Shared clean-room Apache-2.0 tiered KV cache with native BF16 or FP16 hot rows and pinned sinks.
 //!
 //! Designed for global-attention layers across all M3TiS engines (`Inkling-2-Mini`, `Inkling-2-DSpark`,
-//! `Qwen3.5-MoE`, `Qwen3.8-27B`, `LFM2.5-24B-A2B`) with `head_dim in {64, 128, 256}`.
+//! `Qwen3.5-MoE`, `Qwen3.8-27B`, `Qwen4`, `LFM2.5-24B-A2B`) with `head_dim in {64, 128, 256}`.
 //!
 //! Layout invariants:
 //! - While `cold_end == 0` (`cur_pos < n_sink + hot_window + flush_block`):
-//!   all tokens `0 .. cur_pos` live contiguously in `hot_k`/`hot_v` (BF16). Existing BF16 attention
-//!   kernels run unmodified with zero overhead.
+//!   all tokens `0 .. cur_pos` live contiguously in `hot_k`/`hot_v` in the model's native dtype.
 //! - Once `cold_end > 0`:
-//!   - Sinks: `0 .. n_sink` pinned in BF16 (`sink_k`, `sink_v`).
+//!   - Sinks: `0 .. n_sink` pinned at native precision (`sink_k`, `sink_v`).
 //!   - Cold: `n_sink .. cold_end` compressed as `WhtQ4` (Randomized Hadamard + per-group-32 affine Q4,
 //!     `5.0 bits/elem` = `3.20x` compression) or symmetric per-head-token `Int8` (`~1.94x` compression).
-//!   - Hot: `hot_start (= cold_end) .. cur_pos` in circular BF16 ring buffer (`hot_k`, `hot_v`).
+//!   - Hot: `hot_start (= cold_end) .. cur_pos` in the circular native-precision ring (`hot_k`, `hot_v`).
 //!   - `hot_cap = n_sink + hot_window + flush_block + max_chunk_rows` guarantees no wrap-around overwrite.
 
 use std::ffi::c_void;
@@ -22,8 +21,9 @@ use crate::{CuDevicePtr, CudaContext, CudaError, CudaFunction, CudaModule, Devic
 static TIERED_KV_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tiered_kv.cubin"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
 pub enum ColdKvFormat {
-    /// Uniform BF16 across the full context window (no cold tier).
+    /// Uniform storage in the model's hot dtype across the full context window.
     Bf16,
     /// Per-head-token symmetric INT8 + FP32 scale (~1.94x compression).
     Int8,
@@ -50,12 +50,48 @@ impl ColdKvFormat {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum KvHotDtype {
+    #[default]
+    Bf16,
+    Fp16,
+}
+
+/// By-value kernel argument for Qwen4 sparse attention. Matches m3tis_tkv::F16View.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TieredKvF16View {
+    pub hot_k: CuDevicePtr,
+    pub hot_v: CuDevicePtr,
+    pub sink_k: CuDevicePtr,
+    pub sink_v: CuDevicePtr,
+    pub cold_k_q: CuDevicePtr,
+    pub cold_k_s: CuDevicePtr,
+    pub cold_v_q: CuDevicePtr,
+    pub cold_v_s: CuDevicePtr,
+    pub hot_cap: i32,
+    pub n_sink: i32,
+    pub cold_end: i32,
+    pub cold_fmt: ColdKvFormat,
+}
+
+impl TieredKvF16View {
+    pub(crate) fn kernel<'a>(&self, pair: &'a [CudaFunction; 2]) -> &'a CudaFunction {
+        match self.cold_fmt {
+            ColdKvFormat::WhtQ4 => &pair[0],
+            ColdKvFormat::Int8 => &pair[1],
+            ColdKvFormat::Bf16 => unreachable!("uniform cache has no tiered view"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TieredKvConfig {
+    pub hot_dtype: KvHotDtype,
     pub cold_fmt: ColdKvFormat,
-    /// Pinned BF16 sink tokens at the start of the sequence (default: 64).
+    /// Pinned lossless sink tokens at the start of the sequence (default: 64).
     pub n_sink: usize,
-    /// Active BF16 hot sliding window tail (default: 2048).
+    /// Active lossless hot sliding window tail (default: 2048).
     pub hot_window: usize,
     /// Eviction block granularity (default: 128).
     pub flush_block: usize,
@@ -64,6 +100,7 @@ pub struct TieredKvConfig {
 impl Default for TieredKvConfig {
     fn default() -> Self {
         Self {
+            hot_dtype: KvHotDtype::Bf16,
             cold_fmt: ColdKvFormat::Bf16,
             n_sink: 64,
             hot_window: 2048,
@@ -73,12 +110,22 @@ impl Default for TieredKvConfig {
 }
 
 impl TieredKvConfig {
+    pub fn with_fp16(mut self) -> Self {
+        self.hot_dtype = KvHotDtype::Fp16;
+        self
+    }
+
+    pub fn fp16() -> Self {
+        Self::default().with_fp16()
+    }
+
     pub fn bf16() -> Self {
         Self::default()
     }
 
     pub fn tiered(cold_fmt: ColdKvFormat, n_sink: usize, hot_window: usize) -> Self {
         Self {
+            hot_dtype: KvHotDtype::Bf16,
             cold_fmt,
             n_sink,
             hot_window: hot_window.max(256),
@@ -147,6 +194,12 @@ pub struct TieredKvKernels {
     evict_int8_64: CudaFunction,
     evict_int8_128: CudaFunction,
     evict_int8_256: CudaFunction,
+    evict_f16_q4_64: CudaFunction,
+    evict_f16_q4_128: CudaFunction,
+    evict_f16_q4_256: CudaFunction,
+    evict_f16_int8_64: CudaFunction,
+    evict_f16_int8_128: CudaFunction,
+    evict_f16_int8_256: CudaFunction,
     attend_q4_64: CudaFunction,
     attend_q4_128: CudaFunction,
     attend_q4_256: CudaFunction,
@@ -173,6 +226,12 @@ impl TieredKvKernels {
             evict_int8_64: module.function("m3tis_tiered_kv_evict_int8_64")?,
             evict_int8_128: module.function("m3tis_tiered_kv_evict_int8_128")?,
             evict_int8_256: module.function("m3tis_tiered_kv_evict_int8_256")?,
+            evict_f16_q4_64: module.function("m3tis_tiered_kv_evict_f16_q4_64")?,
+            evict_f16_q4_128: module.function("m3tis_tiered_kv_evict_f16_q4_128")?,
+            evict_f16_q4_256: module.function("m3tis_tiered_kv_evict_f16_q4_256")?,
+            evict_f16_int8_64: module.function("m3tis_tiered_kv_evict_f16_int8_64")?,
+            evict_f16_int8_128: module.function("m3tis_tiered_kv_evict_f16_int8_128")?,
+            evict_f16_int8_256: module.function("m3tis_tiered_kv_evict_f16_int8_256")?,
             attend_q4_64: module.function("m3tis_tiered_kv_attend_q4_64")?,
             attend_q4_128: module.function("m3tis_tiered_kv_attend_q4_128")?,
             attend_q4_256: module.function("m3tis_tiered_kv_attend_q4_256")?,
@@ -240,6 +299,28 @@ impl TieredKvKernels {
         stream: &Stream,
         fmt: ColdKvFormat,
         head_dim: usize,
+        hot_k: CuDevicePtr,
+        hot_v: CuDevicePtr,
+        cold_k_q: CuDevicePtr,
+        cold_k_s: CuDevicePtr,
+        cold_v_q: CuDevicePtr,
+        cold_v_s: CuDevicePtr,
+        evict_pos0: usize,
+        n_evict: usize,
+        n_sink: usize,
+        nh_kv: usize,
+        hot_cap: usize,
+    ) -> Result<()> {
+        self.evict_typed(KvHotDtype::Bf16, stream, fmt, head_dim, hot_k, hot_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, evict_pos0, n_evict, n_sink, nh_kv, hot_cap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evict_typed(
+        &self,
+        dtype: KvHotDtype,
+        stream: &Stream,
+        fmt: ColdKvFormat,
+        head_dim: usize,
         mut hot_k: CuDevicePtr,
         mut hot_v: CuDevicePtr,
         mut cold_k_q: CuDevicePtr,
@@ -255,13 +336,19 @@ impl TieredKvKernels {
         if n_evict == 0 {
             return Ok(());
         }
-        let func = match (fmt, head_dim) {
-            (ColdKvFormat::WhtQ4, 64) => &self.evict_q4_64,
-            (ColdKvFormat::WhtQ4, 128) => &self.evict_q4_128,
-            (ColdKvFormat::WhtQ4, 256) => &self.evict_q4_256,
-            (ColdKvFormat::Int8, 64) => &self.evict_int8_64,
-            (ColdKvFormat::Int8, 128) => &self.evict_int8_128,
-            (ColdKvFormat::Int8, 256) => &self.evict_int8_256,
+        let func = match (dtype, fmt, head_dim) {
+            (KvHotDtype::Bf16, ColdKvFormat::WhtQ4, 64) => &self.evict_q4_64,
+            (KvHotDtype::Bf16, ColdKvFormat::WhtQ4, 128) => &self.evict_q4_128,
+            (KvHotDtype::Bf16, ColdKvFormat::WhtQ4, 256) => &self.evict_q4_256,
+            (KvHotDtype::Bf16, ColdKvFormat::Int8, 64) => &self.evict_int8_64,
+            (KvHotDtype::Bf16, ColdKvFormat::Int8, 128) => &self.evict_int8_128,
+            (KvHotDtype::Bf16, ColdKvFormat::Int8, 256) => &self.evict_int8_256,
+            (KvHotDtype::Fp16, ColdKvFormat::WhtQ4, 64) => &self.evict_f16_q4_64,
+            (KvHotDtype::Fp16, ColdKvFormat::WhtQ4, 128) => &self.evict_f16_q4_128,
+            (KvHotDtype::Fp16, ColdKvFormat::WhtQ4, 256) => &self.evict_f16_q4_256,
+            (KvHotDtype::Fp16, ColdKvFormat::Int8, 64) => &self.evict_f16_int8_64,
+            (KvHotDtype::Fp16, ColdKvFormat::Int8, 128) => &self.evict_f16_int8_128,
+            (KvHotDtype::Fp16, ColdKvFormat::Int8, 256) => &self.evict_f16_int8_256,
             _ => panic!("unsupported tiered KV evict ({fmt:?}, head_dim={head_dim})"),
         };
         let mut ep_i = evict_pos0 as i32;
@@ -512,6 +599,7 @@ struct ColdStorage {
 
 /// Single-owner KV state for one global-attention layer (either uniform BF16 or tiered Sinks+Cold+Hot).
 pub struct TieredKvLayer {
+    pub max_ctx: usize,
     pub cfg: TieredKvConfig,
     pub nh_kv: usize,
     pub head_dim: usize,
@@ -539,7 +627,8 @@ impl TieredKvLayer {
             let hot_v = ctx.alloc_device(max_ctx * kv_dim * 2)?;
             let vram_bytes = hot_k.len() + hot_v.len();
             return Ok(Self {
-                cfg: TieredKvConfig::bf16(),
+                max_ctx,
+                cfg: TieredKvConfig { hot_dtype: cfg.hot_dtype, ..TieredKvConfig::bf16() },
                 nh_kv,
                 head_dim,
                 hot_cap: max_ctx,
@@ -581,6 +670,7 @@ impl TieredKvLayer {
             + cold_v_s.len();
 
         Ok(Self {
+            max_ctx,
             cfg,
             nh_kv,
             head_dim,
@@ -609,6 +699,18 @@ impl TieredKvLayer {
     #[inline]
     pub fn is_tiered(&self) -> bool {
         self.cold.is_some()
+    }
+
+    pub fn f16_view(&self) -> Option<TieredKvF16View> {
+        let cold = self.cold.as_ref()?;
+        (self.cfg.hot_dtype == KvHotDtype::Fp16).then(|| TieredKvF16View {
+            hot_k: self.hot_k.ptr(), hot_v: self.hot_v.ptr(),
+            sink_k: cold.sink_k.ptr(), sink_v: cold.sink_v.ptr(),
+            cold_k_q: cold.cold_k_q.ptr(), cold_k_s: cold.cold_k_s.ptr(),
+            cold_v_q: cold.cold_v_q.ptr(), cold_v_s: cold.cold_v_s.ptr(),
+            hot_cap: self.hot_cap as i32, n_sink: self.cfg.n_sink as i32,
+            cold_end: self.cold_end as i32, cold_fmt: self.cfg.cold_fmt,
+        })
     }
 
     #[inline]
@@ -701,7 +803,8 @@ impl TieredKvLayer {
         }
         let n_evict = new_cold_end - evict_pos0;
         debug_assert!(new_cold_end - self.cfg.n_sink <= cold.cold_cap);
-        kernels.evict(
+        kernels.evict_typed(
+            self.cfg.hot_dtype,
             stream,
             self.cfg.cold_fmt,
             self.head_dim,
