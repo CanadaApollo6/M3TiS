@@ -6,11 +6,10 @@
 
 use super::{mtp, MixerState, Qwen4ExpModel, Qwen4ExpState, Result, DENSE_LIMIT, HD, VOCAB};
 use crate::prefix_disk::{
-    digest_file_full, digest_pack_identity, max_bytes_from_gib, read_blob, read_f32_vec,
-    read_i32_le, read_tiered_kv_snapshot, read_u32_le, read_u64_le, read_u8, write_blob,
-    write_f32_slice, write_i32_le, write_tiered_kv_snapshot, write_u32_le, write_u64_le, write_u8,
-    DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader, StreamingHasher,
-    MAX_DISK_BLOB_BYTES,
+    digest_pack_identity, max_bytes_from_gib, read_blob, read_f32_vec, read_i32_le,
+    read_tiered_kv_snapshot, read_u32_le, read_u64_le, read_u8, write_blob, write_f32_slice,
+    write_i32_le, write_tiered_kv_snapshot, write_u32_le, write_u64_le, write_u8, DiskEngineKind,
+    DiskPrefixMeta, DiskPrefixStore, PayloadReader, StreamingHasher, MAX_DISK_BLOB_BYTES,
 };
 use crate::vision::{
     validate_vision_span_keys, vision_prefix_keys_compatible, VisionEmbedSpan, VisionSpanKey,
@@ -964,7 +963,6 @@ fn copy_snapshot_to_device(
 
 /// Open a `DiskPrefixStore` for `qwen4_exp` when `prefix_cache_dir` is configured.
 pub(super) fn open_disk_store(
-    dir: &Path,
     pack: &Path,
     pack_initial_meta: Option<&std::fs::Metadata>,
     model: &Qwen4ExpModel,
@@ -978,7 +976,7 @@ pub(super) fn open_disk_store(
     }
     let cache_dir = prefix_cache_dir?;
     let max_bytes = max_bytes_from_gib(prefix_cache_max_gib)?;
-    let fp = match compute_fingerprint(dir, pack, pack_initial_meta, model, max_ctx, vision_tag) {
+    let fp = match compute_fingerprint(pack, pack_initial_meta, model, max_ctx, vision_tag) {
         Ok(fp) => fp,
         Err(e) => {
             eprintln!(
@@ -1051,15 +1049,18 @@ fn fingerprint_from_identities(
 }
 
 fn compute_fingerprint(
-    dir: &Path,
     pack: &Path,
     pack_initial_meta: Option<&std::fs::Metadata>,
     model: &Qwen4ExpModel,
     max_ctx: usize,
     vision_tag: &str,
 ) -> io::Result<u64> {
-    let cfg_digest = digest_file_full(&dir.join("config.json"))?;
-    let idx_digest = digest_file_full(&dir.join("model.safetensors.index.json"))?;
+    let idx_digest = model.index_digest.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing pinned model.safetensors.index.json digest",
+        )
+    })?;
     let meta = pack_initial_meta.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1069,7 +1070,7 @@ fn compute_fingerprint(
     let pack_digest =
         digest_pack_identity(pack, model.moe.pool.pack_fd(), meta, &model.moe.pool.catalog)?;
     Ok(fingerprint_from_identities(
-        cfg_digest,
+        model.cfg.config_digest,
         idx_digest,
         model.shards_meta_digest,
         pack_digest,
@@ -1201,9 +1202,14 @@ mod tests {
     fn fingerprint_changes_when_dense_shards_change_and_ram_upgrades_to_mtp() {
         let fp1 = fingerprint_from_identities(11, 22, 33, 44, 8192, true, 48, "v");
         let fp2 = fingerprint_from_identities(11, 22, 34, 44, 8192, true, 48, "v");
+        let fp3 = fingerprint_from_identities(12, 22, 33, 44, 8192, true, 48, "v");
         assert_ne!(
             fp1, fp2,
             "replacing a dense/embed/ngram shard must invalidate the NVMe prefix fingerprint"
+        );
+        assert_ne!(
+            fp1, fp3,
+            "changing the parsed config.json bytes (e.g. eos_token_id) must change the prefix fingerprint"
         );
 
         let mut cache = PrefixCache::new(2, None);

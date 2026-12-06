@@ -17,7 +17,6 @@ use super::{
     mtp::MtpHead, Attn, Device, Gdn, HcSite, HcWeights, Indexer, Layer, Mixer, Moe, Ple, Result, D,
     HD, VOCAB,
 };
-use crate::prefix_disk::digest_file_full;
 use crate::weight_cache::{
     compute_weight_fingerprint, weight_cache_data_err, WeightCacheReader, WeightCacheStore,
     WeightCacheWriter,
@@ -38,9 +37,12 @@ pub(super) fn env_enabled() -> bool {
 }
 
 /// Open the `WeightCacheStore` for `qwen4_exp` when `weight_cache_dir` is configured and enabled,
-/// using a `st_meta_pre` shard digest captured before any checkpoint tensor read.
+/// using the pre-parsed `config_digest`, `idx_digest`, and `st_meta_pre` captured before any
+/// checkpoint tensor read.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_store(
-    dir: &Path,
+    config_digest: u64,
+    idx_digest: Option<u64>,
     st_meta_pre: u64,
     depth: usize,
     int8: bool,
@@ -52,31 +54,24 @@ pub(super) fn open_store(
         return None;
     }
     let wdir = weight_cache_dir?;
-    let fp_res: std::io::Result<u64> = (|| {
-        let cfg_digest = digest_file_full(&dir.join("config.json"))?;
-        let idx_digest = digest_file_full(&dir.join("model.safetensors.index.json"))?;
-        let fp = compute_weight_fingerprint(&[
-            b"qwen4_exp_wgt_v1",
-            &cfg_digest.to_le_bytes(),
-            &idx_digest.to_le_bytes(),
-            &st_meta_pre.to_le_bytes(),
-            &(depth as u64).to_le_bytes(),
-            &[u8::from(int8), u8::from(with_mtp)],
-        ]);
-        Ok(fp)
-    })();
-    match fp_res {
-        Ok(fp) => match WeightCacheStore::open(wdir, "qwen4_exp", fp, weight_cache_max_gib) {
-            Ok(store) => store,
-            Err(e) => {
-                eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
-                None
-            }
-        },
+    let Some(idx_digest) = idx_digest else {
+        eprintln!(
+            "[weight-cache] warning: missing model.safetensors.index.json digest; disabling weight cache"
+        );
+        return None;
+    };
+    let fp = compute_weight_fingerprint(&[
+        b"qwen4_exp_wgt_v2",
+        &config_digest.to_le_bytes(),
+        &idx_digest.to_le_bytes(),
+        &st_meta_pre.to_le_bytes(),
+        &(depth as u64).to_le_bytes(),
+        &[u8::from(int8), u8::from(with_mtp)],
+    ]);
+    match WeightCacheStore::open(wdir, "qwen4_exp", fp, weight_cache_max_gib) {
+        Ok(store) => store,
         Err(e) => {
-            eprintln!(
-                "[weight-cache] warning: could not fingerprint Flash-Next checkpoint ({e}); disabling weight cache"
-            );
+            eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
             None
         }
     }

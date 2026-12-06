@@ -566,9 +566,13 @@ impl VerifyGraph {
         self.words.as_mut_slice().fill(0);
         let words = self.words.as_mut_ptr().cast::<u32>();
         let layers = model.layers.len();
-        let mut release = Release { words, layers, stream: &d.s, service: &self.service, armed: true };
         let runtime = &mut model.moe;
-        runtime.pool.flush_dev_map_if_dirty(&d.s)?;
+        if let Err(error) = runtime.pool.flush_dev_map_if_dirty(&d.s) {
+            let _ = runtime.pool.copy_stream.synchronize();
+            let _ = d.s.synchronize();
+            return Err(error.into());
+        }
+        let mut release = Release { words, layers, stream: &d.s, service: &self.service, armed: true };
         let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };
         graph.launch(&d.s)?;
         self.done.record(&d.s)?;

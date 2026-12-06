@@ -815,6 +815,16 @@ pub struct DiskPrefixStore {
     pub disk_saves: u64,
 }
 
+/// Returns `true` when an existing verified on-disk record `(disk_l, disk_d)` should be kept
+/// instead of replaced by `(new_l, new_d)`: either it already satisfies all requested capabilities,
+/// or replacing it would discard existing cached logits or drafter state.
+#[inline]
+fn should_keep_existing_record(disk_l: bool, disk_d: bool, new_l: bool, new_d: bool) -> bool {
+    let disk_covers_new = (disk_l || !new_l) && (disk_d || !new_d);
+    let would_lose_capability = (disk_l && !new_l) || (disk_d && !new_d);
+    disk_covers_new || would_lose_capability
+}
+
 impl DiskPrefixStore {
     pub fn open(
         dir: PathBuf,
@@ -1423,36 +1433,46 @@ impl DiskPrefixStore {
             .iter()
             .position(|e| e.tokens == meta.tokens && e.vision_spans == meta.vision_spans);
         if let Some(idx) = existing_idx {
-            if (self.entries[idx].has_logits || !meta.has_logits)
-                && (self.entries[idx].has_drafter || !meta.has_drafter)
-            {
+            if should_keep_existing_record(
+                self.entries[idx].has_logits,
+                self.entries[idx].has_drafter,
+                meta.has_logits,
+                meta.has_drafter,
+            ) {
                 let _lock = DirLock::acquire_at(dir_fd)?;
                 if let Some((on_disk_sz, on_disk_logits, on_disk_drafter)) = self
                     .verify_existing_record(
                         &fname,
                         meta.tokens,
                         meta.vision_spans,
-                        meta.has_logits,
-                        meta.has_drafter,
+                        false,
+                        false,
                     )
                 {
-                    if on_disk_sz <= self.max_bytes {
-                        self.upsert_entry(
-                            fname.clone(),
-                            meta,
-                            on_disk_logits,
-                            on_disk_drafter,
-                            on_disk_sz,
-                            Some(idx),
-                        );
-                        self.enforce_quota_locked(Some(&fname));
-                        return Ok(());
+                    if should_keep_existing_record(
+                        on_disk_logits,
+                        on_disk_drafter,
+                        meta.has_logits,
+                        meta.has_drafter,
+                    ) {
+                        if on_disk_sz <= self.max_bytes {
+                            self.upsert_entry(
+                                fname.clone(),
+                                meta,
+                                on_disk_logits,
+                                on_disk_drafter,
+                                on_disk_sz,
+                                Some(idx),
+                            );
+                            self.enforce_quota_locked(Some(&fname));
+                            return Ok(());
+                        }
+                        // Verified sibling record exceeds this writer's quota: evict the oversized file,
+                        // clear the stale index entry, and fall through to write our within-quota copy!
+                        self.drop_entry(idx);
+                        self.enforce_quota_locked(None);
+                        existing_idx = None;
                     }
-                    // Verified sibling record exceeds this writer's quota: evict the oversized file,
-                    // clear the stale index entry, and fall through to write our within-quota copy!
-                    self.drop_entry(idx);
-                    self.enforce_quota_locked(None);
-                    existing_idx = None;
                 } else {
                     // Evicted or corrupted on disk since we indexed it -> drop stale slot and rewrite!
                     self.drop_entry(idx);
@@ -1555,20 +1575,21 @@ impl DiskPrefixStore {
             }
         };
 
-        // Never downgrade a verified, within-quota on-disk record that already satisfies our
-        // required capabilities and carries extra logits or drafter state we lack.
+        // Never downgrade or discard capabilities from a verified, within-quota on-disk record
+        // (e.g. a drafter-only save must never discard cached logits from a logits-only record,
+        // and a scalar save must never discard drafter state from an MTP record).
         // Corrupt, truncated, or over-quota existing files fail this check and are replaced!
         if !meta.has_logits || !meta.has_drafter {
             if let Some((on_disk_sz, on_disk_logits, on_disk_drafter)) = self.verify_existing_record(
                 &fname,
                 meta.tokens,
                 meta.vision_spans,
-                meta.has_logits,
-                meta.has_drafter,
+                false,
+                false,
             ) {
-                let strictly_better = (on_disk_logits && !meta.has_logits)
+                let would_lose_capability = (on_disk_logits && !meta.has_logits)
                     || (on_disk_drafter && !meta.has_drafter);
-                if strictly_better && on_disk_sz <= self.max_bytes {
+                if on_disk_sz <= self.max_bytes && would_lose_capability {
                     let _ = unlinkat_name(dir_fd, &tmp_name);
                     drop(locked_tmp_file);
                     self.upsert_entry(
@@ -2294,7 +2315,22 @@ mod tests {
                     .is_none()
             );
 
-            // Saving MTP-capable A must upgrade the existing scalar-only record.
+            // A drafter-only save (has_logits=false, has_drafter=true) must NOT overwrite a
+            // logits-only record and discard exact-hit logits.
+            let meta_a_drafter_only = DiskPrefixMeta {
+                has_logits: false,
+                has_drafter: true,
+                ..meta_a_scalar
+            };
+            store.save_stream(&meta_a_drafter_only, |w| write_blob(w, b"drafter-no-logits")).unwrap();
+            let (ia_exact, _) = store
+                .find_best(&toks_a, &[], 128, true)
+                .expect("exact logits-bearing record must survive drafter-only save");
+            let (loaded_exact, payload_exact) = store.load_stream(ia_exact, |r| read_blob(r, 1024)).unwrap();
+            assert!(loaded_exact.has_logits);
+            assert_eq!(payload_exact, b"scalar-a");
+
+            // Saving MTP-capable A WITH logits must upgrade the existing scalar-only record.
             let meta_a_mtp = DiskPrefixMeta {
                 has_drafter: true,
                 ..meta_a_scalar

@@ -392,6 +392,16 @@ impl SafetensorsIndex {
         })
     }
 
+    /// Borrow the already-open shard `File` descriptor hashed by `shards_meta_digest()`.
+    pub fn shard_file(&self, shard_idx: usize) -> io::Result<&File> {
+        self.files.get(shard_idx).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("safetensors shard_idx {shard_idx} out of range"),
+            )
+        })
+    }
+
     fn read_exact_fast(&self, shard_idx: usize, abs_off: u64, dst: &mut [u8]) -> io::Result<()> {
         const DIRECT_THRESHOLD: usize = 4 * 1024 * 1024;
         const STAGE_CHUNK: usize = 8 * 1024 * 1024;

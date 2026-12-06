@@ -226,7 +226,7 @@ enum NgramRows {
 /// The decode settings in effect, for the serve startup log. Split, pre-gate and the miss
 /// branch count only where a captured graph runs them: not with `M3TIS_NO_GRAPH`, with
 /// `M3TIS_QWEN4_LAYER_GRAPHS`, or with nothing to stage (`M3TIS_QWEN4_PREGATE_RANKS=0`).
-fn decode_settings(graphs: Option<&DecodeGraphs>) -> String {
+fn decode_settings(graphs: Option<&DecodeGraphs>, has_mtp: bool) -> String {
     use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
     let on = |b: bool| if b { "on" } else { "off" };
     let split = graphs.and_then(DecodeGraphs::split_use);
@@ -244,7 +244,7 @@ fn decode_settings(graphs: Option<&DecodeGraphs>) -> String {
         on(multi_row_radix()),
         if hc_int8() { "int8" } else { "fp16" },
         // generate_stream routes requests with max_drafts > 0 to generate_mtp (greedy + stochastic).
-        if mtp::enabled() { format!("on, k={} (greedy+stochastic)", spec::drafts_per_round()) } else { "off".to_owned() },
+        if has_mtp { format!("on, k={} (greedy+stochastic)", spec::drafts_per_round()) } else { "off".to_owned() },
     )
 }
 
@@ -256,10 +256,16 @@ pub fn default_ram_gib() -> f64 {
 pub struct Qwen4ExpConfig {
     pub num_layers: usize,
     pub eos: i32,
+    /// Streaming digest of the exact `config.json` bytes parsed to construct this config.
+    pub config_digest: u64,
 }
 impl Qwen4ExpConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let root = parse_json(&std::fs::read(dir.join("config.json"))?)?;
+        let raw = std::fs::read(dir.join("config.json"))?;
+        let mut h = crate::prefix_disk::StreamingHasher::new();
+        h.update(&raw);
+        let config_digest = h.finish();
+        let root = parse_json(&raw)?;
         let t = root.get("text_config").ok_or("missing text_config")?;
         for (name, value) in [
             ("hidden_size", D),
@@ -321,6 +327,7 @@ impl Qwen4ExpConfig {
         Ok(Self {
             num_layers: types.len(),
             eos: i32::try_from(t.get_i64("eos_token_id").ok_or("missing eos_token_id")?)?,
+            config_digest,
         })
     }
 }
@@ -632,6 +639,8 @@ pub struct Qwen4ExpModel {
     pack_meta: Option<std::fs::Metadata>,
     /// Pre-load safetensors shard metadata digest captured before the first tensor read.
     shards_meta_digest: u64,
+    /// Pre-load `model.safetensors.index.json` digest captured before loading dense weights.
+    index_digest: Option<u64>,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -646,8 +655,10 @@ impl Qwen4ExpModel {
             return Err("invalid Flash-Next trunk depth".into());
         }
         let st = SafetensorsIndex::open_dir(dir)?;
-        // Pin checkpoint shard metadata before the first tensor read (embed/ngram/dense/scales).
+        // Pin checkpoint shard and index metadata before the first tensor read (embed/ngram/dense/scales).
         let st_meta_pre = st.shards_meta_digest()?;
+        let idx_digest =
+            crate::prefix_disk::digest_file_full(&dir.join("model.safetensors.index.json")).ok();
         // Tie the pack to the checkpoint's expert scales before any weights are uploaded.
         let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
         pack_identity::check(dir, &st, &catalog, pack)?;
@@ -669,7 +680,8 @@ impl Qwen4ExpModel {
         let int8 = hc_int8();
         let with_mtp = !opts.disable_drafter && mtp::enabled();
         let wgt_store = weight_cache::open_store(
-            dir,
+            cfg.config_digest,
+            idx_digest,
             st_meta_pre,
             depth,
             int8,
@@ -776,7 +788,15 @@ impl Qwen4ExpModel {
                     match warm_res {
                         Ok((dense, state, pool, pack_meta, scales, cache_io_secs)) => {
                             drop(reader);
-                            if st.shards_meta_digest()? != st_meta_pre {
+                            if st.shards_meta_digest()? != st_meta_pre
+                                || idx_digest.is_some_and(|d| {
+                                    crate::prefix_disk::digest_file_full(
+                                        &dir.join("model.safetensors.index.json"),
+                                    )
+                                    .ok()
+                                        != Some(d)
+                                })
+                            {
                                 return Err(format!(
                                     "checkpoint shards in {} changed while loading",
                                     dir.display()
@@ -922,7 +942,15 @@ impl Qwen4ExpModel {
                 if timing {
                     eprintln!("[load-timing] cold_scales: {:.2}s", t_cold_sc.elapsed().as_secs_f64());
                 }
-                if st.shards_meta_digest()? != st_meta_pre {
+                if st.shards_meta_digest()? != st_meta_pre
+                    || idx_digest.is_some_and(|d| {
+                        crate::prefix_disk::digest_file_full(
+                            &dir.join("model.safetensors.index.json"),
+                        )
+                        .ok()
+                            != Some(d)
+                    })
+                {
                     return Err(format!(
                         "checkpoint shards in {} changed while loading",
                         dir.display()
@@ -1013,6 +1041,7 @@ impl Qwen4ExpModel {
             ple_side: None,
             pack_meta,
             shards_meta_digest: st_meta_pre,
+            index_digest: idx_digest,
         }, state))
     }
     #[cfg(test)]
@@ -2171,6 +2200,12 @@ impl Qwen4ExpEngine {
         }
         let (model, state) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
         let vision = crate::vision::detect_vision_spec(dir)?;
+        let cfg_bytes_post = std::fs::read(dir.join("config.json"))?;
+        let mut cfg_post_h = crate::prefix_disk::StreamingHasher::new();
+        cfg_post_h.update(&cfg_bytes_post);
+        if cfg_post_h.finish() != model.cfg.config_digest {
+            return Err(format!("config.json in {} changed while loading", dir.display()).into());
+        }
         if let Some(ref v) = vision {
             eprintln!("[vision] detected {} (0 MiB idle VRAM)", v.arch_name());
         }
@@ -2179,7 +2214,6 @@ impl Qwen4ExpEngine {
             .map(crate::vision::VisionSpec::fingerprint_tag)
             .unwrap_or_default();
         let disk = prefix_cache::open_disk_store(
-            dir,
             pack,
             model.pack_meta.as_ref(),
             &model,
@@ -2375,7 +2409,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         &self.summary
     }
     fn decode_settings(&self) -> Option<String> {
-        Some(decode_settings(self.graphs.as_ref()))
+        Some(decode_settings(self.graphs.as_ref(), self.model.mtp.is_some()))
     }
     fn max_ctx(&self) -> usize {
         self.state.max_ctx

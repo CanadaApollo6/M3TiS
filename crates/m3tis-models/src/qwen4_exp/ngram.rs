@@ -3,8 +3,7 @@ use m3tis_format::safetensors::SafetensorsIndex;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::File,
-    os::unix::fs::FileExt,
+    os::unix::{fs::FileExt, io::AsRawFd},
     path::Path,
 };
 
@@ -75,8 +74,8 @@ impl NgramStore {
     pub fn open(st: &SafetensorsIndex, dir: &Path, eos: i32) -> Result<Self> {
         let base = format!("{PLE}.{TABLE}");
         let path = dir.join("ngram_embedding.safetensors");
-        let file = DirectFile::open(&path)?;
-        let mut shards = Vec::new();
+        let mut shards = Vec::with_capacity(128);
+        let mut ngram_shard_idx: Option<usize> = None;
         for i in 0..128 {
             let loc = st.get(&format!("{base}.shard_{i}.trellis"))?;
             if loc.shape != [SHARD_ROWS, 81]
@@ -85,8 +84,19 @@ impl NgramStore {
             {
                 return Err(format!("invalid n-gram shard {i}").into());
             }
+            if let Some(prev) = ngram_shard_idx {
+                if prev != loc.shard_idx {
+                    return Err(format!("n-gram shard {i} spans multiple files").into());
+                }
+            } else {
+                ngram_shard_idx = Some(loc.shard_idx);
+            }
             shards.push(loc.file_offset);
         }
+        let st_file = st.shard_file(ngram_shard_idx.ok_or("missing n-gram shards")?)?;
+        // Reopen O_DIRECT from the already-indexed shard fd so both the worker ring and tail
+        // reads are pinned to the exact inode hashed by `st.shards_meta_digest()`.
+        let file = DirectFile::open_from_fd(st_file.as_raw_fd())?;
         fn params<const N: usize>(st: &SafetensorsIndex, name: String) -> Result<[i64; N]> {
             let loc = st.get(&name)?;
             if loc.shape != [N] || loc.dtype != "I64" {
@@ -109,10 +119,13 @@ impl NgramStore {
                 return Err("n-gram head outside table".into());
             }
         }
-        // O_DIRECT cannot return a full page past EOF. Keep the final partial page once.
+        // O_DIRECT cannot return a full page past EOF. Keep the final partial page once from
+        // the same indexed descriptor (no pathname reopen).
         let mut tail = vec![0; file.len as usize % PAGE];
         let tail_start = file.len - tail.len() as u64;
-        File::open(path)?.read_exact_at(&mut tail, tail_start)?;
+        if !tail.is_empty() {
+            st_file.read_exact_at(&mut tail, tail_start)?;
+        }
         let mult = params(st, format!("{base}.layer_multipliers"))?;
         let (tx, rx) = std::sync::mpsc::sync_channel::<Request>(1);
         let (ready, started) = std::sync::mpsc::sync_channel(1);

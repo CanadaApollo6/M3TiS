@@ -84,22 +84,23 @@ impl AdaptiveMtp {
     }
 }
 
-fn next_rand_f32(rng: &mut u64) -> f32 {
+/// 53-bit uniform draw in `[0, 1)` matching scalar `qwen35_moe::sample_next_token`.
+fn next_rand_f64(rng: &mut u64) -> f64 {
     *rng ^= *rng << 13;
     *rng ^= *rng >> 7;
     *rng ^= *rng << 17;
-    ((*rng >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+    ((*rng >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
 /// Filtered softmax distribution (`temperature` + `top_p`) built from the exact same
 /// `top_p_candidates` helper as scalar `sample_next_token`, so scalar decode, adaptive pause
-/// fallback, draft `q`, and target `p` always share one identical target distribution.
-fn filtered_softmax(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
+/// fallback, draft `q`, and target `p` always share one identical target distribution in `f64`.
+fn filtered_softmax(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f64> {
     let n = logits.len();
     if n == 0 {
         return Vec::new();
     }
-    let mut probs = vec![0.0f32; n];
+    let mut probs = vec![0.0f64; n];
     let (cands, cum) = crate::qwen35_moe::top_p_candidates(logits, temperature, top_p);
     if cands.is_empty() || cum <= 0.0 {
         probs[argmax_host(logits) as usize] = 1.0;
@@ -107,30 +108,44 @@ fn filtered_softmax(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
     }
     let inv_cum = 1.0 / cum;
     for (idx, p) in cands {
-        probs[idx] = ((p as f64) * inv_cum) as f32;
+        probs[idx] = (p as f64) * inv_cum;
     }
     probs
 }
 
-fn sample_from_probs(probs: &[f32], rng: &mut u64) -> i32 {
-    let mut u = next_rand_f32(rng);
+fn sample_from_probs_with_u(probs: &[f64], u01: f64) -> i32 {
+    let mut total = 0.0f64;
     let mut last_nonzero = 0usize;
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.0 {
+            total += p;
             last_nonzero = i;
-            if u <= p {
+        }
+    }
+    if total <= 0.0 {
+        return 0;
+    }
+    let target = u01.clamp(0.0, 1.0) * total;
+    let mut acc = 0.0f64;
+    for (i, &p) in probs.iter().enumerate() {
+        if p > 0.0 {
+            acc += p;
+            if acc >= target {
                 return i as i32;
             }
-            u -= p;
         }
     }
     last_nonzero as i32
 }
 
+fn sample_from_probs(probs: &[f64], rng: &mut u64) -> i32 {
+    sample_from_probs_with_u(probs, next_rand_f64(rng))
+}
+
 /// Exact speculative rejection step (Leviathan / Chen): returns `(accepted, bonus_token)`.
 fn speculative_reject_sample(
     drafts: &[i32],
-    draft_probs: &[Vec<f32>],
+    draft_probs: &[Vec<f64>],
     target_logits_flat: &[f32],
     vocab: usize,
     temperature: f32,
@@ -149,21 +164,17 @@ fn speculative_reject_sample(
         } else if pt >= qt {
             true
         } else {
-            next_rand_f32(rng) * qt <= pt
+            next_rand_f64(rng) * qt <= pt
         };
         if !accept {
-            let mut residual = vec![0.0f32; vocab];
+            let mut residual = vec![0.0f64; vocab];
             let mut rsum = 0.0f64;
             for i in 0..vocab {
                 let d = (p[i] - q[i]).max(0.0);
                 residual[i] = d;
-                rsum += d as f64;
+                rsum += d;
             }
             let bonus = if rsum > 1e-12 {
-                let inv = (1.0 / rsum) as f32;
-                for v in &mut residual {
-                    *v *= inv;
-                }
                 sample_from_probs(&residual, rng)
             } else {
                 sample_from_probs(&p, rng)
@@ -397,7 +408,7 @@ impl Qwen4ExpModel {
         temperature: f32,
         top_p: f32,
         rng: &mut u64,
-    ) -> Result<(Vec<i32>, Vec<Vec<f32>>)> {
+    ) -> Result<(Vec<i32>, Vec<Vec<f64>>)> {
         if tokens.len() > self.mtp_room(pos) || tokens.len() > MAX_VERIFY_GRAPH_ROWS {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -1107,7 +1118,7 @@ mod tests {
             0.6f32.ln(), 0.3f32.ln(), 0.1f32.ln(),
             0.25f32.ln(), 0.5f32.ln(), 0.25f32.ln(),
         ];
-        let q0 = vec![0.2f32, 0.5, 0.3];
+        let q0 = vec![0.2f64, 0.5, 0.3];
         let mut counts = [0usize; 3];
         let mut rng = 0x1234_5678_9ABC_DEF0u64;
         let trials = 40_000usize;
@@ -1143,11 +1154,24 @@ mod tests {
         let mut logits = vec![tail_logit; vocab];
         logits[0] = 0.0;
         let probs = filtered_softmax(&logits, 1.0, 0.95);
-        let tail_mass: f64 = probs[1..].iter().map(|&p| p as f64).sum();
+        let tail_mass: f64 = probs[1..].iter().sum();
         let expected_tail = 0.15 / 0.95;
         assert!(
             (tail_mass - expected_tail).abs() < 1e-3,
             "flat-tail mass {tail_mass:.5} diverged from scalar top_p {expected_tail:.5}"
         );
+    }
+
+    #[test]
+    fn sample_from_probs_reaches_final_tokens_on_uniform_full_vocab() {
+        let logits = vec![0.0f32; VOCAB];
+        let probs = filtered_softmax(&logits, 1.0, 1.0);
+        // Largest 53-bit draw `(2^53 - 1) / 2^53` must select the final token (`VOCAB - 1`),
+        // not truncate short of the last 725 tokens due to f32 subtraction drift.
+        let max_u = ((1u64 << 53) - 1) as f64 / ((1u64 << 53) as f64);
+        assert_eq!(sample_from_probs_with_u(&probs, max_u), (VOCAB - 1) as i32);
+        // Check a point inside the last 725 tokens is reachable cleanly.
+        let near_end_u = ((VOCAB - 10) as f64 + 0.5) / (VOCAB as f64);
+        assert_eq!(sample_from_probs_with_u(&probs, near_end_u), (VOCAB - 10) as i32);
     }
 }

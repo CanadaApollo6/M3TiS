@@ -116,6 +116,27 @@ impl DirectFile {
         Ok(Self { fd, len, direct })
     }
 
+    /// Open an independent `O_DIRECT` (with buffered fallback) descriptor referring to the exact
+    /// same underlying inode as `src_fd` via `/proc/self/fd/<fd>`, immune to path or symlink swaps,
+    /// and verify its `(dev, ino, len)` identity against `src_fd`.
+    pub fn open_from_fd(src_fd: RawFd) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let proc_path = std::path::PathBuf::from(format!("/proc/self/fd/{src_fd}"));
+        let expected = std::fs::metadata(&proc_path)?;
+        let df = Self::open(&proc_path)?;
+        let actual = std::fs::metadata(format!("/proc/self/fd/{}", df.fd))?;
+        if actual.dev() != expected.dev()
+            || actual.ino() != expected.ino()
+            || actual.len() != expected.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DirectFile::open_from_fd inode identity mismatch",
+            ));
+        }
+        Ok(df)
+    }
+
     #[inline]
     pub fn fd(&self) -> RawFd {
         self.fd
@@ -641,5 +662,42 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn direct_file_open_from_fd_stays_pinned_across_symlink_swap() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let base = std::env::temp_dir().join(format!("m3tis_df_swap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let f1_path = base.join("v1.bin");
+        let f2_path = base.join("v2.bin");
+        let link_path = base.join("active.bin");
+        std::fs::File::create(&f1_path).unwrap().write_all(&vec![1u8; SECTOR_BYTES]).unwrap();
+        std::fs::File::create(&f2_path).unwrap().write_all(&vec![2u8; SECTOR_BYTES]).unwrap();
+        std::os::unix::fs::symlink(&f1_path, &link_path).unwrap();
+
+        let opened = std::fs::File::open(&link_path).unwrap();
+        // Swap symlink to v2.bin after `opened` was captured.
+        std::fs::remove_file(&link_path).unwrap();
+        std::os::unix::fs::symlink(&f2_path, &link_path).unwrap();
+
+        let df = DirectFile::open_from_fd(opened.as_raw_fd()).unwrap();
+        let mut io = DualRingIo::new(8, false).unwrap();
+        #[repr(align(4096))]
+        struct AlignedPage([u8; SECTOR_BYTES]);
+        let mut dst = Box::new(AlignedPage([0u8; SECTOR_BYTES]));
+        let ops = [ReadOp {
+            fd: df.fd(),
+            offset: 0,
+            dst: dst.0.as_mut_ptr(),
+            len: SECTOR_BYTES,
+            user_data: 1,
+            fixed_buf_idx: -1,
+        }];
+        io.read_demand(&ops).unwrap();
+        assert_eq!(dst.0[0], 1, "open_from_fd must stay pinned to original inode v1.bin");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
