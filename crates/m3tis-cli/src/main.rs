@@ -322,6 +322,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--nvme-prune-row",
     "--nvme-strict-k",
     "--nvme-tail-row",
+    "--plain",
     "--policy",
     "--port",
     "--prefill-batch",
@@ -2365,6 +2366,7 @@ mod tests {
 
         for bad in [
             &["--drafter"][..],
+            &["--drafter", "--plain"][..],
             &["--drafter", "--port", "8080"][..],
             &["--drafter", "   "][..],
         ] {
