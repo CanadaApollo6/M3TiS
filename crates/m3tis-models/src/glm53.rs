@@ -214,6 +214,8 @@ pub struct Glm53LoadOptions {
     pub prefill_batch: usize,
     /// Optional DFlash2 speculative drafter directory (`GLM-5.3-Flash-DFlash2`).
     pub drafter_dir: Option<PathBuf>,
+    /// Disable built-in/in-checkpoint drafter allocation (e.g. Flash-Next MTP) before model load.
+    pub disable_drafter: bool,
     /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
     /// fused directly into BF16 dense weights on GPU at load time (zero runtime overhead).
     pub lora_dir: Option<PathBuf>,
@@ -257,6 +259,7 @@ impl Default for Glm53LoadOptions {
             max_chunk_rows: 64,
             prefill_batch: 2048,
             drafter_dir: None,
+            disable_drafter: false,
             lora_dir: None,
             pack_drafter_q4: true,
             pack_drafter_q3: false,

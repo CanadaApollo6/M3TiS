@@ -1069,26 +1069,43 @@ extern "C" __global__ void q4_wait_rows_split(
     unsigned* fault, unsigned long long timeout_ns) {
     const int i = threadIdx.x;
     const bool any = (*missing != 0u);
-    if (!i && any) {
-        unsigned value;
-        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(fault) : "memory");
-        unsigned long long start, now;
-        asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
-        while (!value) {
-            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(grant) : "memory");
-            if (value) break;
-            asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
-            if (now - start > timeout_ns) {
-                asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
-                break;
+    __shared__ unsigned granted_ok;
+    if (!i) {
+        granted_ok = 0u;
+        if (any) {
+            unsigned f = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(f) : "l"(fault) : "memory");
+            if (!f) {
+                unsigned long long start, now;
+                asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
+                for (;;) {
+                    unsigned g = 0u;
+                    asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(g) : "l"(grant) : "memory");
+                    if (g == 1u) {
+                        granted_ok = 1u;
+                        break;
+                    }
+                    if (g != 0u) {
+                        // Host signaled abort (e.g. g == 2u): suppress all unresolved miss-wave reads.
+                        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+                        break;
+                    }
+                    asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(f) : "l"(fault) : "memory");
+                    if (f) break;
+                    asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
+                    if (now - start > timeout_ns) {
+                        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+                        break;
+                    }
+                    __nanosleep(128);
+                }
             }
-            __nanosleep(128);
         }
     }
     __syncthreads();
     if (i < count) {
         int slot = -1;
-        if (any && miss_flags[i]) {
+        if (any && granted_ok && miss_flags[i]) {
             const unsigned expert = unsigned(picks[i]);
             const int s = expert < 512 ? map[expert] : -1;
             if (s >= 0 && s < vram_slots) slot = s;

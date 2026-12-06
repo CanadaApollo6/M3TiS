@@ -294,16 +294,21 @@ impl PrefixCache {
         }
     }
 
-    fn push_ram(&mut self, snap: Qwen4PrefixSnapshot) {
+    fn push_ram(&mut self, mut snap: Qwen4PrefixSnapshot) {
         if self.slots == 0 {
             return;
         }
-        if let Some(existing) = self.snapshots.iter_mut().find(|s| {
-            s.tokens == snap.tokens
-                && s.vision_spans == snap.vision_spans
-                && s.mtp.is_some() == snap.mtp.is_some()
-        }) {
-            if existing.last_logits.is_none() && snap.last_logits.is_some() {
+        if let Some(existing) = self
+            .snapshots
+            .iter_mut()
+            .find(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
+        {
+            if existing.mtp.is_none() && snap.mtp.is_some() {
+                if snap.last_logits.is_none() {
+                    snap.last_logits = existing.last_logits.take();
+                }
+                *existing = snap;
+            } else if existing.last_logits.is_none() && snap.last_logits.is_some() {
                 existing.last_logits = snap.last_logits;
             }
             return;
@@ -347,7 +352,7 @@ impl PrefixCache {
         if let Some(idx) = self.snapshots.iter().position(|s| {
             s.tokens == tokens
                 && s.vision_spans == vision_spans
-                && s.mtp.is_some() == want_mtp
+                && (s.mtp.is_some() || !want_mtp)
         }) {
             if self.snapshots[idx].last_logits.is_none() && last_logits.is_some() {
                 self.snapshots[idx].last_logits = last_logits;
@@ -454,11 +459,12 @@ impl PrefixCache {
         }
 
         let disk_best = self.disk.as_ref().and_then(|d| {
-            d.find_best_keys(
+            d.find_best_keys_filtered(
                 prompt,
                 &req_vision,
                 state.max_ctx.saturating_sub(1),
                 true,
+                need_mtp,
             )
         });
         let disk_len = disk_best.map_or(0, |(_, n)| n);
@@ -494,56 +500,70 @@ impl PrefixCache {
                     let usable = snap.tokens.len() < prompt.len()
                         || (snap.tokens.len() == prompt.len() && snap.last_logits.is_some());
                     if mtp_ok && usable {
-                        match restore_snapshot(model, state, need_mtp, &snap) {
-                            Ok(()) => {
-                                let cached_len = snap.tokens.len();
-                                let rope_delta = snap.rope_delta;
-                                let last_logits = snap.last_logits.clone();
-                                let last_stack = snap.mtp.as_ref().map(|m| m.last_stack.clone());
-                                let mtp_pos = snap.mtp.as_ref().map(|m| m.mtp_pos);
-                                self.record_live_after_prefill(
-                                    &snap.tokens,
-                                    &snap.vision_spans,
-                                    rope_delta,
-                                    last_logits.clone(),
-                                    last_stack.clone(),
-                                    mtp_pos,
-                                );
-                                self.push_ram(snap);
-                                return Ok(PrefixHit {
-                                    cached_len,
-                                    from_disk: true,
-                                    rope_delta,
-                                    last_logits,
-                                    last_stack,
-                                });
+                        if let Err(e) = validate_snapshot(model, state, need_mtp, &snap) {
+                            eprintln!(
+                                "[prefix-disk] warning: ignoring invalid Qwen4Exp snapshot: {e}"
+                            );
+                            if let Some(d) = self.disk.as_mut() {
+                                d.drop_entry(d_idx);
                             }
-                            Err(e) => {
-                                eprintln!(
-                                    "[prefix-disk] warning: ignoring invalid Qwen4Exp snapshot: {e}"
-                                );
-                                if let Some(d) = self.disk.as_mut() {
-                                    d.drop_entry(d_idx);
-                                }
-                            }
+                        } else {
+                            // Clear live eligibility before the first GPU write so a mid-copy CUDA
+                            // error can never leave stale live state marked valid.
+                            self.invalidate_live();
+                            copy_snapshot_to_device(model, state, need_mtp, &snap)?;
+                            let cached_len = snap.tokens.len();
+                            let rope_delta = snap.rope_delta;
+                            let last_logits = snap.last_logits.clone();
+                            let (last_stack, mtp_pos) = if need_mtp {
+                                (
+                                    snap.mtp.as_ref().map(|m| m.last_stack.clone()),
+                                    snap.mtp.as_ref().map(|m| m.mtp_pos),
+                                )
+                            } else {
+                                (None, None)
+                            };
+                            self.record_live_after_prefill(
+                                &snap.tokens,
+                                &snap.vision_spans,
+                                rope_delta,
+                                last_logits.clone(),
+                                last_stack.clone(),
+                                mtp_pos,
+                            );
+                            self.push_ram(snap);
+                            return Ok(PrefixHit {
+                                cached_len,
+                                from_disk: true,
+                                rope_delta,
+                                last_logits: if cached_len == prompt.len() {
+                                    last_logits
+                                } else {
+                                    None
+                                },
+                                last_stack,
+                            });
                         }
                     } else if let Some(d) = self.disk.as_mut() {
-                        // Incompatible entry (e.g. missing logits for exact match); skip cleanly.
+                        // Incompatible entry (e.g. missing logits for exact match or drafter); skip cleanly.
                         if snap.tokens.len() == prompt.len() && snap.last_logits.is_none() {
                             d.set_entry_has_logits(d_idx, false);
+                        }
+                        if !mtp_ok {
+                            d.set_entry_has_drafter(d_idx, false);
                         }
                     }
                 }
                 Err(e) => {
+                    // `DiskPrefixStore::load_stream` already dropped `d_idx` on error.
                     eprintln!("[prefix-disk] warning: failed loading Qwen4Exp snapshot: {e}");
-                    if let Some(d) = self.disk.as_mut() {
-                        d.drop_entry(d_idx);
-                    }
                 }
             }
         }
 
         if live_exact && best_cached > 0 {
+            state.rope_delta = self.live_rope_delta;
+            model.dev.rope_delta.set(self.live_rope_delta);
             return Ok(PrefixHit {
                 cached_len: best_cached,
                 from_disk: false,
@@ -553,18 +573,30 @@ impl PrefixCache {
                 } else {
                     None
                 },
-                last_stack: self.live_last_stack.clone(),
+                last_stack: if need_mtp {
+                    self.live_last_stack.clone()
+                } else {
+                    None
+                },
             });
         }
 
         if let Some(idx) = best_ram {
             let snap = self.snapshots[idx].clone();
-            restore_snapshot(model, state, need_mtp, &snap)?;
+            validate_snapshot(model, state, need_mtp, &snap)?;
+            self.invalidate_live();
+            copy_snapshot_to_device(model, state, need_mtp, &snap)?;
             let cached_len = snap.tokens.len();
             let rope_delta = snap.rope_delta;
             let last_logits = snap.last_logits.clone();
-            let last_stack = snap.mtp.as_ref().map(|m| m.last_stack.clone());
-            let mtp_pos = snap.mtp.as_ref().map(|m| m.mtp_pos);
+            let (last_stack, mtp_pos) = if need_mtp {
+                (
+                    snap.mtp.as_ref().map(|m| m.last_stack.clone()),
+                    snap.mtp.as_ref().map(|m| m.mtp_pos),
+                )
+            } else {
+                (None, None)
+            };
             self.record_live_after_prefill(
                 &snap.tokens,
                 &snap.vision_spans,
@@ -797,6 +829,13 @@ fn validate_snapshot(
         if ms.last_stack.len() != HD {
             return Err(format!("MTP last_stack len {} != {HD}", ms.last_stack.len()));
         }
+        let expected_mtp = pos.saturating_sub(1) + mtp::position_shift();
+        if ms.mtp_pos != expected_mtp {
+            return Err(format!(
+                "MTP mtp_pos {} != expected {expected_mtp}",
+                ms.mtp_pos
+            ));
+        }
         let Some(MixerState::Attn { kv, index }) = m.state_ref() else {
             return Err("MTP head missing attention state".to_owned());
         };
@@ -825,13 +864,12 @@ fn validate_snapshot(
     Ok(())
 }
 
-fn restore_snapshot(
+fn copy_snapshot_to_device(
     model: &mut Qwen4ExpModel,
     state: &mut Qwen4ExpState,
     need_mtp: bool,
     snap: &Qwen4PrefixSnapshot,
 ) -> Result<()> {
-    validate_snapshot(model, state, need_mtp, snap)?;
     let pos = snap.tokens.len();
     let stream = &model.dev.s;
     let copy_res: Result<()> = (|| {
@@ -920,6 +958,7 @@ fn restore_snapshot(
     state.position = pos;
     state.history = snap.history;
     state.rope_delta = snap.rope_delta;
+    model.dev.rope_delta.set(snap.rope_delta);
     Ok(())
 }
 
@@ -939,7 +978,15 @@ pub(super) fn open_disk_store(
     }
     let cache_dir = prefix_cache_dir?;
     let max_bytes = max_bytes_from_gib(prefix_cache_max_gib)?;
-    let fp = compute_fingerprint(dir, pack, pack_initial_meta, model, max_ctx, vision_tag);
+    let fp = match compute_fingerprint(dir, pack, pack_initial_meta, model, max_ctx, vision_tag) {
+        Ok(fp) => fp,
+        Err(e) => {
+            eprintln!(
+                "[prefix-disk] warning: could not fingerprint qwen4_exp checkpoint ({e}); disabling disk cache"
+            );
+            return None;
+        }
+    };
     match DiskPrefixStore::open(
         cache_dir.to_path_buf(),
         DiskEngineKind::Qwen4Exp,
@@ -968,29 +1015,22 @@ pub(super) fn open_disk_store(
     }
 }
 
-fn compute_fingerprint(
-    dir: &Path,
-    pack: &Path,
-    pack_initial_meta: Option<&std::fs::Metadata>,
-    model: &Qwen4ExpModel,
+fn fingerprint_from_identities(
+    cfg_digest: u64,
+    idx_digest: u64,
+    shards_meta_digest: u64,
+    pack_digest: u64,
     max_ctx: usize,
+    has_mtp: bool,
+    num_layers: usize,
     vision_tag: &str,
 ) -> u64 {
     let mut h = StreamingHasher::new();
-    h.update(b"M3TISPFX_QWEN4_V1");
-    if let Ok(cfg_digest) = digest_file_full(&dir.join("config.json")) {
-        h.update(&cfg_digest.to_le_bytes());
-    }
-    if let Ok(idx_digest) = digest_file_full(&dir.join("model.safetensors.index.json")) {
-        h.update(&idx_digest.to_le_bytes());
-    }
-    if let Some(meta) = pack_initial_meta {
-        if let Ok(pack_digest) =
-            digest_pack_identity(pack, model.moe.pool.pack_fd(), meta, &model.moe.pool.catalog)
-        {
-            h.update(&pack_digest.to_le_bytes());
-        }
-    }
+    h.update(b"M3TISPFX_QWEN4_V2");
+    h.update(&cfg_digest.to_le_bytes());
+    h.update(&idx_digest.to_le_bytes());
+    h.update(&shards_meta_digest.to_le_bytes());
+    h.update(&pack_digest.to_le_bytes());
     let flags: [u8; 10] = [
         u8::from(max_ctx > DENSE_LIMIT),
         u8::from(super::hc_int8()),
@@ -1000,14 +1040,44 @@ fn compute_fingerprint(
         u8::from(super::dense_tc()),
         u8::from(super::router_tc()),
         u8::from(super::flash_decode()),
-        u8::from(model.mtp.is_some()),
+        u8::from(has_mtp),
         u8::from(mtp::mean_tap()),
     ];
     h.update(&flags);
     h.update(&(mtp::position_shift() as u64).to_le_bytes());
-    h.update(&(model.layers.len() as u64).to_le_bytes());
+    h.update(&(num_layers as u64).to_le_bytes());
     h.update(vision_tag.as_bytes());
     h.finish()
+}
+
+fn compute_fingerprint(
+    dir: &Path,
+    pack: &Path,
+    pack_initial_meta: Option<&std::fs::Metadata>,
+    model: &Qwen4ExpModel,
+    max_ctx: usize,
+    vision_tag: &str,
+) -> io::Result<u64> {
+    let cfg_digest = digest_file_full(&dir.join("config.json"))?;
+    let idx_digest = digest_file_full(&dir.join("model.safetensors.index.json"))?;
+    let meta = pack_initial_meta.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing initial expert pack metadata",
+        )
+    })?;
+    let pack_digest =
+        digest_pack_identity(pack, model.moe.pool.pack_fd(), meta, &model.moe.pool.catalog)?;
+    Ok(fingerprint_from_identities(
+        cfg_digest,
+        idx_digest,
+        model.shards_meta_digest,
+        pack_digest,
+        max_ctx,
+        model.mtp.is_some(),
+        model.layers.len(),
+        vision_tag,
+    ))
 }
 
 #[cfg(test)]
@@ -1125,5 +1195,30 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_dense_shards_change_and_ram_upgrades_to_mtp() {
+        let fp1 = fingerprint_from_identities(11, 22, 33, 44, 8192, true, 48, "v");
+        let fp2 = fingerprint_from_identities(11, 22, 34, 44, 8192, true, 48, "v");
+        assert_ne!(
+            fp1, fp2,
+            "replacing a dense/embed/ngram shard must invalidate the NVMe prefix fingerprint"
+        );
+
+        let mut cache = PrefixCache::new(2, None);
+        let scalar = sample_snapshot(false, true);
+        cache.push_ram(scalar);
+        assert_eq!(cache.snapshots.len(), 1);
+        assert!(cache.snapshots[0].mtp.is_none());
+
+        let mtp = sample_snapshot(true, false);
+        cache.push_ram(mtp);
+        assert_eq!(cache.snapshots.len(), 1, "MTP snapshot must upgrade scalar entry in place");
+        assert!(cache.snapshots[0].mtp.is_some());
+        assert!(
+            cache.snapshots[0].last_logits.is_some(),
+            "upgrading to MTP must preserve cached logits"
+        );
     }
 }

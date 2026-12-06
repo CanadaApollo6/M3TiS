@@ -172,6 +172,40 @@ impl Qwen3VlVisionConfig {
     }
 }
 
+/// Validate Qwen3-VL / Qwen3.5 / Qwen3.8-Flash-Next image grid geometry against `token_len`
+/// before prefix cache lookup or M-RoPE position calculation.
+pub fn validate_qwen3_vision_span_grids(
+    spans: &[VisionEmbedSpan<'_>],
+    spatial_merge_size: usize,
+) -> std::result::Result<(), String> {
+    if spatial_merge_size == 0 {
+        return Err("vision spatial_merge_size must be positive".to_owned());
+    }
+    for (i, sp) in spans.iter().enumerate() {
+        let [t, h, w] = sp.grid_thw;
+        if t == 0 || h == 0 || w == 0 {
+            return Err(format!(
+                "vision span {i} has non-positive grid_thw [{t}, {h}, {w}]"
+            ));
+        }
+        if h % spatial_merge_size != 0 || w % spatial_merge_size != 0 {
+            return Err(format!(
+                "vision span {i} grid_thw [{t}, {h}, {w}] is not divisible by spatial_merge_size {spatial_merge_size}"
+            ));
+        }
+        let expected = t
+            .checked_mul(h / spatial_merge_size)
+            .and_then(|v| v.checked_mul(w / spatial_merge_size));
+        if expected != Some(sp.token_len) {
+            return Err(format!(
+                "vision span {i} grid_thw [{t}, {h}, {w}] with spatial_merge_size {spatial_merge_size} implies {:?} tokens, got token_len {}",
+                expected, sp.token_len
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Exact match to HuggingFace `Qwen3_5Model.get_rope_index`:
 /// returns `(mrope_pos [prompt_len * 3] i32, rope_delta: i32)`.
 ///
@@ -858,5 +892,39 @@ mod tests {
         assert_eq!(&pos[27..33], &[6, 6, 6, 7, 7, 7]);
         // max_pos = 7, prompt_len = 11 -> rope_delta = 8 - 11 = -3!
         assert_eq!(delta, -3);
+    }
+
+    #[test]
+    fn validate_qwen3_vision_span_grids_rejects_mismatched_geometry() {
+        let dummy4 = vec![0u16; 4];
+        let ok_span = VisionEmbedSpan {
+            token_start: 1,
+            token_len: 4,
+            grid_thw: [1, 4, 4],
+            embeds_bf16: &dummy4,
+            content_sha256: [0u8; 32],
+        };
+        assert!(validate_qwen3_vision_span_grids(&[ok_span], 2).is_ok());
+
+        // [1, 2, 4] with merge=2 implies 2 tokens, not 4.
+        let bad_count = VisionEmbedSpan {
+            grid_thw: [1, 2, 4],
+            ..ok_span
+        };
+        assert!(validate_qwen3_vision_span_grids(&[bad_count], 2).is_err());
+
+        // Non-divisible height.
+        let bad_div = VisionEmbedSpan {
+            grid_thw: [1, 3, 4],
+            ..ok_span
+        };
+        assert!(validate_qwen3_vision_span_grids(&[bad_div], 2).is_err());
+
+        // Zero dimension.
+        let bad_zero = VisionEmbedSpan {
+            grid_thw: [0, 4, 4],
+            ..ok_span
+        };
+        assert!(validate_qwen3_vision_span_grids(&[bad_zero], 2).is_err());
     }
 }

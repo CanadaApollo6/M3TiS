@@ -97,12 +97,17 @@ fn record_relaxed(s: &Stream, operations: impl FnOnce() -> Result<()>) -> Result
     Ok(s.end_capture_instantiate()?)
 }
 
-/// Releases every layer's grant and the PLE flag if the host stops servicing a replay early,
-/// then waits for the stream to drain.
+/// Abort sentinel distinct from `1` (successful grant): releases waiting kernels while instructing
+/// `q4_wait_rows_split` to suppress unresolved miss-wave reads instead of trusting unpublished map slots.
+const GRANT_ABORT: u32 = 2;
+
+/// Releases every layer's grant and the PLE flag with abort status if the host stops servicing
+/// a replay early, draining service and graph streams before returning.
 struct Release<'a> {
     words: *mut u32,
     layers: usize,
     stream: &'a Stream,
+    service: &'a Stream,
     armed: bool,
 }
 
@@ -121,9 +126,11 @@ impl Release<'_> {
 impl Drop for Release<'_> {
     fn drop(&mut self) {
         if self.armed {
+            let _ = self.service.synchronize();
+            self.ctrl(CTRL_FAULT).store(1, Ordering::Release);
             self.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
             for layer in 0..self.layers {
-                self.word(layer, GRANT).store(1, Ordering::Release);
+                self.word(layer, GRANT).store(GRANT_ABORT, Ordering::Release);
             }
             let _ = self.stream.synchronize();
         }
@@ -559,7 +566,7 @@ impl VerifyGraph {
         self.words.as_mut_slice().fill(0);
         let words = self.words.as_mut_ptr().cast::<u32>();
         let layers = model.layers.len();
-        let mut release = Release { words, layers, stream: &d.s, armed: true };
+        let mut release = Release { words, layers, stream: &d.s, service: &self.service, armed: true };
         let runtime = &mut model.moe;
         runtime.pool.flush_dev_map_if_dirty(&d.s)?;
         let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };
@@ -619,8 +626,13 @@ impl VerifyGraph {
                 return Err(error);
             }
             if status == 2 {
-                runtime.pool.flush_dev_map_if_dirty(&self.service)?;
-                self.service.synchronize()?;
+                if let Err(error) = runtime.pool.flush_dev_map_if_dirty(&self.service)
+                    .and_then(|_| self.service.synchronize())
+                {
+                    let _ = runtime.pool.copy_stream.synchronize();
+                    let _ = self.service.synchronize();
+                    return Err(error.into());
+                }
                 release.word(layer, GRANT).store(1, Ordering::Release);
             }
         }

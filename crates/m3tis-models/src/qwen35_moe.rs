@@ -8216,20 +8216,17 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
-    if temperature <= 1e-5 {
-        let mut best_i = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        return best_i as i32;
+/// Build the exact truncated `top_p` candidate distribution `(kept_cands, total_mass)` shared by
+/// both scalar `sample_next_token` and stochastic speculative rejection sampling.
+pub(crate) fn top_p_candidates(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+) -> (Vec<(usize, f32)>, f64) {
+    if logits.is_empty() {
+        return (Vec::new(), 0.0);
     }
-
-    let inv_t = 1.0f32 / temperature;
+    let inv_t = 1.0f32 / temperature.max(1e-6);
     let mut max_v = f32::NEG_INFINITY;
     for &v in logits {
         if v > max_v {
@@ -8247,7 +8244,7 @@ pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rn
         }
     }
     if cands.is_empty() || sum <= 0.0 {
-        return 0;
+        return (Vec::new(), 0.0);
     }
     cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     let cutoff = (top_p.clamp(0.01, 1.0) as f64) * sum;
@@ -8260,15 +8257,36 @@ pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rn
             break;
         }
     }
+    cands.truncate(kept);
+    (cands, cum)
+}
+
+pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
+    if temperature <= 1e-5 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as i32;
+    }
+
+    let (cands, cum) = top_p_candidates(logits, temperature, top_p);
+    if cands.is_empty() || cum <= 0.0 {
+        return 0;
+    }
     let u = ((xorshift64(rng) >> 11) as f64) / ((1u64 << 53) as f64) * cum;
     let mut acc = 0.0f64;
-    for &(idx, p) in &cands[..kept] {
+    for &(idx, p) in &cands {
         acc += p as f64;
         if acc >= u {
             return idx as i32;
         }
     }
-    cands[kept - 1].0 as i32
+    cands[cands.len() - 1].0 as i32
 }
 
 /// Unified [`InferenceEngine`] wrapper owning both `Qwen35MoeModel` and `Qwen35MoeState`.

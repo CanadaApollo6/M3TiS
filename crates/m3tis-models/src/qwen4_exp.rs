@@ -630,6 +630,8 @@ pub struct Qwen4ExpModel {
     ple_side: Option<(Stream, PinnedHostBuf, Event)>,
     /// File metadata captured when the expert pool opened, for TOCTOU-checked prefix cache keys.
     pack_meta: Option<std::fs::Metadata>,
+    /// Pre-load safetensors shard metadata digest captured before the first tensor read.
+    shards_meta_digest: u64,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -644,6 +646,8 @@ impl Qwen4ExpModel {
             return Err("invalid Flash-Next trunk depth".into());
         }
         let st = SafetensorsIndex::open_dir(dir)?;
+        // Pin checkpoint shard metadata before the first tensor read (embed/ngram/dense/scales).
+        let st_meta_pre = st.shards_meta_digest()?;
         // Tie the pack to the checkpoint's expert scales before any weights are uploaded.
         let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
         pack_identity::check(dir, &st, &catalog, pack)?;
@@ -663,10 +667,10 @@ impl Qwen4ExpModel {
         }
         let t_dev = Instant::now();
         let int8 = hc_int8();
-        let with_mtp = mtp::enabled();
-        let (wgt_store, wgt_st_meta_pre) = weight_cache::open_store(
+        let with_mtp = !opts.disable_drafter && mtp::enabled();
+        let wgt_store = weight_cache::open_store(
             dir,
-            &st,
+            st_meta_pre,
             depth,
             int8,
             with_mtp,
@@ -748,7 +752,6 @@ impl Qwen4ExpModel {
             Ok((pool, pack_meta, scales))
         };
 
-        let mut discard_wgt_store = false;
         let warm_loaded = if let Some(ref store) = wgt_store {
             match store.open_reader(ctx) {
                 Ok(Some(mut reader)) => {
@@ -773,25 +776,20 @@ impl Qwen4ExpModel {
                     match warm_res {
                         Ok((dense, state, pool, pack_meta, scales, cache_io_secs)) => {
                             drop(reader);
-                            let meta_unchanged = wgt_st_meta_pre.is_some()
-                                && st.shards_meta_digest().ok() == wgt_st_meta_pre;
-                            if !meta_unchanged {
-                                eprintln!(
-                                    "[weight-cache] checkpoint shards changed during warm load of {}; falling back to cold load",
-                                    store.filename()
-                                );
-                                discard_wgt_store = true;
-                                drop((dense, state, pool, pack_meta, scales));
-                                None
-                            } else {
-                                eprintln!(
-                                    "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
-                                    store.filename(),
-                                    flen as f64 / (1024.0 * 1024.0),
-                                    cache_io_secs,
-                                );
-                                Some((dense, state, pool, pack_meta, scales))
+                            if st.shards_meta_digest()? != st_meta_pre {
+                                return Err(format!(
+                                    "checkpoint shards in {} changed while loading",
+                                    dir.display()
+                                )
+                                .into());
                             }
+                            eprintln!(
+                                "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                flen as f64 / (1024.0 * 1024.0),
+                                cache_io_secs,
+                            );
+                            Some((dense, state, pool, pack_meta, scales))
                         }
                         Err(e) => {
                             if crate::weight_cache::is_cache_data_error(e.as_ref()) {
@@ -924,50 +922,46 @@ impl Qwen4ExpModel {
                 if timing {
                     eprintln!("[load-timing] cold_scales: {:.2}s", t_cold_sc.elapsed().as_secs_f64());
                 }
-                if !discard_wgt_store {
-                    if let Some(ref store) = wgt_store {
-                        let meta_unchanged = wgt_st_meta_pre.is_some()
-                            && st.shards_meta_digest().ok() == wgt_st_meta_pre;
-                        if meta_unchanged {
-                            let t_save = Instant::now();
-                            match weight_cache::save(
-                                store,
-                                &dev,
-                                depth,
-                                int8,
-                                &layers,
-                                &ple,
-                                &final_site,
-                                &head,
-                                mtp.as_ref(),
-                                &scales,
-                                wgt_st_meta_pre.unwrap_or(0),
-                            ) {
-                                Ok((true, total_bytes)) => {
-                                    eprintln!(
-                                        "[weight-cache] SAVED {} ({:.1} MiB in {:.2}s)",
-                                        store.filename(),
-                                        total_bytes as f64 / (1024.0 * 1024.0),
-                                        t_save.elapsed().as_secs_f64(),
-                                    );
-                                }
-                                Ok((false, needed)) => {
-                                    eprintln!(
-                                        "[weight-cache] skipped {} ({:.1} MiB exceeds {:.1} GiB quota)",
-                                        store.filename(),
-                                        needed as f64 / (1024.0 * 1024.0),
-                                        opts.weight_cache_max_gib,
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!("[weight-cache] warning: save failed ({e})");
-                                }
-                            }
-                        } else {
+                if st.shards_meta_digest()? != st_meta_pre {
+                    return Err(format!(
+                        "checkpoint shards in {} changed while loading",
+                        dir.display()
+                    )
+                    .into());
+                }
+                if let Some(ref store) = wgt_store {
+                    let t_save = Instant::now();
+                    match weight_cache::save(
+                        store,
+                        &dev,
+                        depth,
+                        int8,
+                        &layers,
+                        &ple,
+                        &final_site,
+                        &head,
+                        mtp.as_ref(),
+                        &scales,
+                        st_meta_pre,
+                    ) {
+                        Ok((true, total_bytes)) => {
                             eprintln!(
-                                "[weight-cache] skipped save of {}: checkpoint shards changed during load",
-                                store.filename()
+                                "[weight-cache] SAVED {} ({:.1} MiB in {:.2}s)",
+                                store.filename(),
+                                total_bytes as f64 / (1024.0 * 1024.0),
+                                t_save.elapsed().as_secs_f64(),
                             );
+                        }
+                        Ok((false, needed)) => {
+                            eprintln!(
+                                "[weight-cache] skipped {} ({:.1} MiB exceeds {:.1} GiB quota)",
+                                store.filename(),
+                                needed as f64 / (1024.0 * 1024.0),
+                                opts.weight_cache_max_gib,
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[weight-cache] warning: save failed ({e})");
                         }
                     }
                 }
@@ -1018,6 +1012,7 @@ impl Qwen4ExpModel {
             route_host: None,
             ple_side: None,
             pack_meta,
+            shards_meta_digest: st_meta_pre,
         }, state))
     }
     #[cfg(test)]
@@ -2363,6 +2358,9 @@ impl Qwen4ExpEngine {
         self.state.rope_delta = 0;
         self.model.dev.rope_delta.set(0);
         self.state.history = [self.model.cfg.eos; 2];
+        if let Some(ref m) = self.model.mtp {
+            m.zero_shifted_prefix(&self.model.dev.s)?;
+        }
         Ok(())
     }
 }
@@ -2452,21 +2450,19 @@ impl InferenceEngine for Qwen4ExpEngine {
         {
             return Err("invalid Flash-Next prompt length or token id".into());
         }
-        if !req.vision_spans.is_empty() {
-            if self.vision.is_none() {
-                return Err("Flash-Next checkpoint has no vision tower weights".into());
-            }
-            crate::vision::validate_vision_spans(prompt.len(), D, req.vision_spans)?;
-        }
         let mrope_all: Option<(Vec<i32>, i32)> = if !req.vision_spans.is_empty() {
-            let spatial_merge = match self.vision.as_ref() {
-                Some(crate::vision::VisionSpec::Qwen3Vl(c)) => c.spatial_merge_size,
-                _ => 2,
+            let Some(crate::vision::VisionSpec::Qwen3Vl(ref vcfg)) = self.vision else {
+                return Err("Flash-Next checkpoint has no vision tower weights".into());
             };
+            crate::vision::validate_vision_spans(prompt.len(), D, req.vision_spans)?;
+            crate::vision::qwen3_vl::validate_qwen3_vision_span_grids(
+                req.vision_spans,
+                vcfg.spatial_merge_size,
+            )?;
             Some(crate::vision::qwen3_vl::compute_qwen3_mrope_positions(
                 prompt.len(),
                 req.vision_spans,
-                spatial_merge,
+                vcfg.spatial_merge_size,
             ))
         } else {
             None
@@ -2539,6 +2535,10 @@ impl InferenceEngine for Qwen4ExpEngine {
             } else {
                 if hit.cached_len == 0 {
                     self.reset()?;
+                } else {
+                    self.prefix_cache.invalidate_live();
+                    self.state.rope_delta = hit.rope_delta;
+                    self.model.dev.rope_delta.set(hit.rope_delta);
                 }
                 let mut first = None;
                 let suffix = &prompt[hit.cached_len..];

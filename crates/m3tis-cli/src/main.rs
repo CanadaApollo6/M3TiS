@@ -1250,8 +1250,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         "clock" => EvictionPolicy::PlainClock,
         _ => EvictionPolicy::TwoQLfu,
     };
+    let no_drafter = has_flag(args, "--no-drafter");
     let drafter_str: String = parse_flag(args, "--drafter", String::new());
-    let drafter_dir = if has_flag(args, "--no-drafter") {
+    let drafter_dir = if no_drafter {
         None
     } else if !drafter_str.is_empty() {
         Some(PathBuf::from(drafter_str))
@@ -1315,6 +1316,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ram_policy,
         sqpoll: has_flag(args, "--sqpoll"),
         drafter_dir,
+        disable_drafter: no_drafter,
         lora_dir,
         prefix_cache_slots,
         prefix_cache_dir: prefix_cache_dir.clone(),
@@ -2142,6 +2144,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         ram_policy: EvictionPolicy::TwoQLfu,
         sqpoll: has_flag(args, "--sqpoll"),
         drafter_dir,
+        disable_drafter: no_drafter,
         lora_dir,
         prewarm_vram: tuning.prewarm_vram,
         prewarm_ram: tuning.prewarm_ram,

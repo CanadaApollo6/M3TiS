@@ -160,6 +160,7 @@ struct DiskEntry {
     vision_spans: Vec<VisionSpanKey>,
     pos: usize,
     has_logits: bool,
+    has_drafter: bool,
     file_size: u64,
     last_used: u64,
 }
@@ -884,6 +885,7 @@ impl DiskPrefixStore {
                 vision_spans,
                 pos: hdr.pos,
                 has_logits: (hdr.flags & FLAG_HAS_LOGITS) != 0,
+                has_drafter: (hdr.flags & FLAG_HAS_DRAFTER) != 0,
                 file_size,
                 last_used: mtime,
             });
@@ -944,10 +946,26 @@ impl DiskPrefixStore {
         max_pos: usize,
         allow_exact_with_logits: bool,
     ) -> Option<(usize, usize)> {
+        self.find_best_keys_filtered(prompt, req_keys, max_pos, allow_exact_with_logits, false)
+    }
+
+    /// Find the longest vision-compatible on-disk prefix matching `prompt` with optional drafter
+    /// requirement (`require_drafter`). Returns `(entry_idx, matched_len)`.
+    pub fn find_best_keys_filtered(
+        &self,
+        prompt: &[i32],
+        req_keys: &[VisionSpanKey],
+        max_pos: usize,
+        allow_exact_with_logits: bool,
+        require_drafter: bool,
+    ) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
             if n == 0 || n > prompt.len() || e.pos > max_pos {
+                continue;
+            }
+            if require_drafter && !e.has_drafter {
                 continue;
             }
             if n == prompt.len() && (!allow_exact_with_logits || !e.has_logits) {
@@ -992,6 +1010,13 @@ impl DiskPrefixStore {
         }
     }
 
+    /// Update an index entry's cached `has_drafter` flag (e.g. after observing an incompatible entry).
+    pub fn set_entry_has_drafter(&mut self, idx: usize, has_drafter: bool) {
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.has_drafter = has_drafter;
+        }
+    }
+
     /// Reclaim abandoned staging files left by crashed writers without touching unrelated files or
     /// files locked by live writers. Must be called while holding `DirLock`.
     fn cleanup_abandoned_tmp_files_locked(&self) {
@@ -1026,16 +1051,17 @@ impl DiskPrefixStore {
     }
 
     /// Verify that an existing on-disk record `name` inside `self.dir_fd` matches
-    /// `(engine_kind, fingerprint, tokens, vision_spans)`, satisfies `require_logits`, has exact
-    /// file length, and passes whole-record digest verification without allocating payload buffers.
-    /// Returns `Some((file_size, has_logits))`.
+    /// `(engine_kind, fingerprint, tokens, vision_spans)`, satisfies `require_logits` and
+    /// `require_drafter`, has exact file length, and passes whole-record digest verification
+    /// without allocating payload buffers. Returns `Some((file_size, has_logits, has_drafter))`.
     fn verify_existing_record(
         &self,
         name: &str,
         tokens: &[i32],
         vision_spans: &[VisionSpanKey],
         require_logits: bool,
-    ) -> Option<(u64, bool)> {
+        require_drafter: bool,
+    ) -> Option<(u64, bool, bool)> {
         let f = openat_nofollow(self.dir_fd.as_raw_fd(), name, O_RDONLY, 0).ok()?;
         let meta = f.metadata().ok()?;
         if !meta.is_file() {
@@ -1045,12 +1071,14 @@ impl DiskPrefixStore {
         let mut r = BufReader::with_capacity(65536, f);
         let hdr = read_envelope(&mut r).ok()?;
         let has_logits = (hdr.flags & FLAG_HAS_LOGITS) != 0;
+        let has_drafter = (hdr.flags & FLAG_HAS_DRAFTER) != 0;
         if hdr.engine_kind != self.engine_kind
             || hdr.fingerprint != self.fingerprint
             || hdr.pos != tokens.len()
             || hdr.num_tokens != tokens.len()
             || hdr.num_vision_spans != vision_spans.len()
             || (require_logits && !has_logits)
+            || (require_drafter && !has_drafter)
         {
             return None;
         }
@@ -1084,7 +1112,7 @@ impl DiskPrefixStore {
         if hasher.finish() != hdr.content_digest {
             return None;
         }
-        Some((file_size, has_logits))
+        Some((file_size, has_logits, has_drafter))
     }
 
     fn upsert_entry(
@@ -1092,6 +1120,7 @@ impl DiskPrefixStore {
         name: String,
         meta: &DiskPrefixMeta<'_>,
         has_logits: bool,
+        has_drafter: bool,
         file_size: u64,
         existing_idx: Option<usize>,
     ) {
@@ -1104,6 +1133,7 @@ impl DiskPrefixStore {
                 .saturating_add(file_size);
             self.entries[idx].name = name;
             self.entries[idx].has_logits = has_logits;
+            self.entries[idx].has_drafter = has_drafter;
             self.entries[idx].file_size = file_size;
             self.entries[idx].last_used = self.clock;
         } else {
@@ -1118,6 +1148,7 @@ impl DiskPrefixStore {
                 vision_spans: meta.vision_spans.to_vec(),
                 pos: meta.pos,
                 has_logits,
+                has_drafter,
                 file_size,
                 last_used: self.clock,
             });
@@ -1346,6 +1377,7 @@ impl DiskPrefixStore {
                 self.total_bytes = self.total_bytes.saturating_sub(old_sz).saturating_add(meta.file_size);
                 self.entries[idx].file_size = meta.file_size;
                 self.entries[idx].has_logits = meta.has_logits;
+                self.entries[idx].has_drafter = meta.has_drafter;
                 self.entries[idx].last_used = self.clock;
                 self.disk_hits += 1;
                 Ok((meta, payload))
@@ -1391,16 +1423,28 @@ impl DiskPrefixStore {
             .iter()
             .position(|e| e.tokens == meta.tokens && e.vision_spans == meta.vision_spans);
         if let Some(idx) = existing_idx {
-            if self.entries[idx].has_logits || !meta.has_logits {
+            if (self.entries[idx].has_logits || !meta.has_logits)
+                && (self.entries[idx].has_drafter || !meta.has_drafter)
+            {
                 let _lock = DirLock::acquire_at(dir_fd)?;
-                if let Some((on_disk_sz, on_disk_logits)) = self.verify_existing_record(
-                    &fname,
-                    meta.tokens,
-                    meta.vision_spans,
-                    meta.has_logits,
-                ) {
+                if let Some((on_disk_sz, on_disk_logits, on_disk_drafter)) = self
+                    .verify_existing_record(
+                        &fname,
+                        meta.tokens,
+                        meta.vision_spans,
+                        meta.has_logits,
+                        meta.has_drafter,
+                    )
+                {
                     if on_disk_sz <= self.max_bytes {
-                        self.upsert_entry(fname.clone(), meta, on_disk_logits, on_disk_sz, Some(idx));
+                        self.upsert_entry(
+                            fname.clone(),
+                            meta,
+                            on_disk_logits,
+                            on_disk_drafter,
+                            on_disk_sz,
+                            Some(idx),
+                        );
                         self.enforce_quota_locked(Some(&fname));
                         return Ok(());
                     }
@@ -1511,16 +1555,30 @@ impl DiskPrefixStore {
             }
         };
 
-        // Never downgrade a verified, within-quota on-disk with-logits snapshot to no-logits.
+        // Never downgrade a verified, within-quota on-disk record that already satisfies our
+        // required capabilities and carries extra logits or drafter state we lack.
         // Corrupt, truncated, or over-quota existing files fail this check and are replaced!
-        if !meta.has_logits {
-            if let Some((on_disk_sz, true)) =
-                self.verify_existing_record(&fname, meta.tokens, meta.vision_spans, true)
-            {
-                if on_disk_sz <= self.max_bytes {
+        if !meta.has_logits || !meta.has_drafter {
+            if let Some((on_disk_sz, on_disk_logits, on_disk_drafter)) = self.verify_existing_record(
+                &fname,
+                meta.tokens,
+                meta.vision_spans,
+                meta.has_logits,
+                meta.has_drafter,
+            ) {
+                let strictly_better = (on_disk_logits && !meta.has_logits)
+                    || (on_disk_drafter && !meta.has_drafter);
+                if strictly_better && on_disk_sz <= self.max_bytes {
                     let _ = unlinkat_name(dir_fd, &tmp_name);
                     drop(locked_tmp_file);
-                    self.upsert_entry(fname.clone(), meta, true, on_disk_sz, existing_idx);
+                    self.upsert_entry(
+                        fname.clone(),
+                        meta,
+                        on_disk_logits,
+                        on_disk_drafter,
+                        on_disk_sz,
+                        existing_idx,
+                    );
                     self.enforce_quota_locked(Some(&fname));
                     return Ok(());
                 }
@@ -1535,7 +1593,14 @@ impl DiskPrefixStore {
         drop(locked_tmp_file);
 
         self.disk_saves += 1;
-        self.upsert_entry(fname.clone(), meta, meta.has_logits, file_size, existing_idx);
+        self.upsert_entry(
+            fname.clone(),
+            meta,
+            meta.has_logits,
+            meta.has_drafter,
+            file_size,
+            existing_idx,
+        );
         self.enforce_quota_locked(Some(&fname));
         Ok(())
     }
@@ -2183,6 +2248,92 @@ mod tests {
             let _ = fs::remove_dir_all(&pin_dir);
             let _ = fs::remove_dir_all(&moved_dir);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drafter_upgrade_filter_and_single_drop_on_corrupt_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_pfx_drafter_test_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let fp = 0x5555_0000_0000_0001u64;
+        let toks_a = [10, 11, 12, 13];
+        let toks_b = [20, 21, 22, 23];
+
+        {
+            let mut store =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+            // Save scalar-only A (has_logits=true, has_drafter=false) and healthy B.
+            let meta_a_scalar = DiskPrefixMeta {
+                tokens: &toks_a,
+                vision_spans: &[],
+                pos: toks_a.len(),
+                has_logits: true,
+                has_drafter: false,
+                has_tiered_kv: false,
+            };
+            store.save_stream(&meta_a_scalar, |w| write_blob(w, b"scalar-a")).unwrap();
+            let meta_b = DiskPrefixMeta {
+                tokens: &toks_b,
+                vision_spans: &[],
+                pos: toks_b.len(),
+                has_logits: true,
+                has_drafter: true,
+                has_tiered_kv: false,
+            };
+            store.save_stream(&meta_b, |w| write_blob(w, b"mtp-b")).unwrap();
+
+            // MTP query must skip scalar-only A.
+            assert!(
+                store
+                    .find_best_keys_filtered(&toks_a, &[], 128, true, true)
+                    .is_none()
+            );
+
+            // Saving MTP-capable A must upgrade the existing scalar-only record.
+            let meta_a_mtp = DiskPrefixMeta {
+                has_drafter: true,
+                ..meta_a_scalar
+            };
+            store.save_stream(&meta_a_mtp, |w| write_blob(w, b"mtp-a")).unwrap();
+            let (ia, matched) = store
+                .find_best_keys_filtered(&toks_a, &[], 128, true, true)
+                .expect("upgraded MTP entry must be selectable");
+            assert_eq!(matched, toks_a.len());
+            let (loaded, payload) = store.load_stream(ia, |r| read_blob(r, 1024)).unwrap();
+            assert!(loaded.has_drafter);
+            assert!(loaded.has_logits);
+            assert_eq!(payload, b"mtp-a");
+
+            // A later scalar-only save must NOT downgrade the MTP-capable on-disk record.
+            store.save_stream(&meta_a_scalar, |w| write_blob(w, b"scalar-downgrade")).unwrap();
+        }
+
+        // Reopen across restart: A must still be MTP-capable and retain b"mtp-a".
+        let mut reopened =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+        assert_eq!(reopened.len(), 2);
+        let (ia, _) = reopened
+            .find_best_keys_filtered(&toks_a, &[], 128, true, true)
+            .expect("MTP entry must survive restart and resist scalar downgrade");
+        let (loaded_a, payload_a) = reopened.load_stream(ia, |r| read_blob(r, 1024)).unwrap();
+        assert!(loaded_a.has_drafter);
+        assert_eq!(payload_a, b"mtp-a");
+
+        // Corrupt entry 0 on disk; load_stream must drop ONLY entry 0 and keep entry 1 intact.
+        let corrupt_name = reopened.entries[0].name.clone();
+        let healthy_tokens = reopened.entries[1].tokens.clone();
+        fs::write(dir.join(&corrupt_name), b"corrupt-bytes").unwrap();
+        assert!(reopened.load_stream(0, |r| read_blob(r, 1024)).is_err());
+        assert_eq!(reopened.len(), 1);
+        let (ih, _) = reopened
+            .find_best_keys_filtered(&healthy_tokens, &[], 128, true, true)
+            .expect("unrelated healthy entry must remain indexed after corrupt load_stream");
+        assert!(reopened.load_stream(ih, |r| read_blob(r, 1024)).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

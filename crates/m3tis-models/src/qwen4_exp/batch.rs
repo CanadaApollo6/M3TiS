@@ -18,8 +18,8 @@
 use super::*;
 use crate::engine::{
     aggregate_batch_metrics, alloc_wave_with_oom_backoff, branch_max_suffix_steps,
-    derive_branch_seed, pool_stats_delta, BatchEvent, BatchSeqResult, BatchSeqSpec,
-    SharedPrefixBatchRequest, SharedPrefixBatchResult, WaveAllocOutcome,
+    pool_stats_delta, BatchEvent, BatchSeqResult, BatchSeqSpec, SharedPrefixBatchRequest,
+    SharedPrefixBatchResult, WaveAllocOutcome,
 };
 use crate::glm53::SpecDecodeStats;
 use m3tis_cache::PoolStats;
@@ -32,7 +32,20 @@ fn is_stop_token(tok: i32, eos: i32) -> bool {
     tok == eos || tok == 248046
 }
 
-/// Conservative upper bound on the ephemeral GPU bytes a `wave_b`-branch workspace allocates.
+/// Scalar-equivalent output token allowance for a branch (`min(requested, max_ctx - full_prompt)`).
+#[inline]
+fn effective_branch_max_tokens(
+    prefix_len: usize,
+    suffix_len: usize,
+    requested_max_tokens: usize,
+    max_ctx: usize,
+) -> usize {
+    let full_len = prefix_len.saturating_add(suffix_len);
+    requested_max_tokens.min(max_ctx.saturating_sub(full_len))
+}
+
+/// Conservative upper bound on the ephemeral GPU bytes a `wave_b`-branch workspace allocates,
+/// including pre-allocated attention partials, index selection buffers, and output-head logits.
 fn qwen4_wave_peak_vram_bytes(
     wave_b: usize,
     suffix_cap: usize,
@@ -41,20 +54,34 @@ fn qwen4_wave_peak_vram_bytes(
     n_attn: usize,
     need_index: bool,
 ) -> usize {
+    let suffix_cap = suffix_cap.max(1);
     let gdn_per_slot = n_gdn * (3 * HD * 2 + 48 * 128 * 128 * 4);
     let ple_per_slot = HD * 9 * 2;
     let kv_per_slot = n_attn * 2 * suffix_cap * KV_ROW_BYTES;
     let idx_per_slot = if need_index {
         let raw_cap = 3 + suffix_cap;
-        let pooled_cap = (prefix_len + suffix_cap) / 4;
+        let pooled_cap = ((prefix_len + suffix_cap) / 4).max(1);
         n_attn * (raw_cap + pooled_cap) * INDEX_ROW_BYTES
     } else {
         0
     };
-    let scratch_overhead = 24usize << 20;
+    let step_flash = Qwen35Ops::q4_flash_scratch_bytes(wave_b);
+    let step_logits = wave_b.saturating_mul(VOCAB * 4);
+    let step_attn_out = wave_b.saturating_mul(6144 * 2);
+    let step_idx = if need_index {
+        let max_blocks = ((prefix_len + suffix_cap) / 4).next_power_of_two().max(1);
+        wave_b.saturating_mul(512 * 4).saturating_add(max_blocks * 4)
+    } else {
+        0
+    };
+    let small_temp_margin = 16usize << 20;
     wave_b
         .saturating_mul(gdn_per_slot + ple_per_slot + kv_per_slot + idx_per_slot)
-        .saturating_add(scratch_overhead)
+        .saturating_add(step_flash)
+        .saturating_add(step_logits)
+        .saturating_add(step_attn_out)
+        .saturating_add(step_idx)
+        .saturating_add(small_temp_margin)
 }
 
 /// Cap lockstep wave width against the tiered expert pool's VRAM/RAM slot counts so `wave_b * 10`
@@ -93,6 +120,11 @@ struct BatchWorkspace {
     d_emb: DeviceBuf,
     d_x: DeviceBuf,
     d_packed: DeviceBuf,
+    d_attn_out: DeviceBuf,
+    d_flash_sc: DeviceBuf,
+    d_scores: DeviceBuf,
+    d_selected: Option<DeviceBuf>,
+    d_index_scores: Option<DeviceBuf>,
     host_emb: PinnedHostBuf,
     host_packed: PinnedHostBuf,
 }
@@ -183,6 +215,18 @@ impl BatchWorkspace {
         let d_emb = ctx.alloc_device(wave_b * D * 4)?;
         let d_x = ctx.alloc_device(wave_b * HD * 4)?;
         let d_packed = ctx.alloc_device(wave_b * ngram::TOKEN_BYTES)?;
+        let d_attn_out = ctx.alloc_device(wave_b * 6144 * 2)?;
+        let d_flash_sc = ctx.alloc_device(Qwen35Ops::q4_flash_scratch_bytes(wave_b))?;
+        let d_scores = ctx.alloc_device(wave_b * VOCAB * 4)?;
+        let (d_selected, d_index_scores) = if need_index {
+            let max_blocks = ((prefix_len + suffix_cap) / 4).next_power_of_two().max(1);
+            (
+                Some(ctx.alloc_device(wave_b * 512 * 4)?),
+                Some(ctx.alloc_device(max_blocks * 4)?),
+            )
+        } else {
+            (None, None)
+        };
         let host_emb = ctx.alloc_pinned(wave_b * D * 4)?;
         let host_packed = ctx.alloc_pinned(wave_b * ngram::TOKEN_BYTES)?;
         s.synchronize()?;
@@ -210,6 +254,11 @@ impl BatchWorkspace {
             d_emb,
             d_x,
             d_packed,
+            d_attn_out,
+            d_flash_sc,
+            d_scores,
+            d_selected,
+            d_index_scores,
             host_emb,
             host_packed,
         })
@@ -238,6 +287,7 @@ impl Drop for ExactRowsGuard<'_> {
 struct BranchState<'a> {
     orig_idx: usize,
     spec: BatchSeqSpec<'a>,
+    effective_max_tokens: usize,
     rng: u64,
     suffix_consumed: usize,
     suffix_len: usize,
@@ -306,6 +356,10 @@ impl Qwen4ExpEngine {
         }
         if hit.cached_len == 0 {
             self.reset()?;
+        } else {
+            self.prefix_cache.invalidate_live();
+            self.state.rope_delta = hit.rope_delta;
+            self.model.dev.rope_delta.set(hit.rope_delta);
         }
         let mut first_logits: Option<Vec<f32>> = None;
         let mut base = hit.cached_len;
@@ -538,7 +592,7 @@ impl Qwen4ExpEngine {
                         ws.prefix_len,
                     )?;
 
-                    let mut selected_buf: Option<Temporary> = None;
+                    let mut selected_ptr: CuDevicePtr = 0;
                     if ws.need_index {
                         let qk = d.exl(
                             mixed.ptr(),
@@ -566,19 +620,24 @@ impl Qwen4ExpEngine {
                         )?;
                         let any_sparse = row_lengths.iter().any(|&len| len as usize > DENSE_LIMIT);
                         if any_sparse {
-                            let sel = d.temp(b * 512 * 4)?;
+                            let sel = ws
+                                .d_selected
+                                .as_ref()
+                                .expect("need_index workspace must allocate d_selected");
+                            let idx_scores = ws
+                                .d_index_scores
+                                .as_ref()
+                                .expect("need_index workspace must allocate d_index_scores");
                             for k in 0..b {
                                 if (row_lengths[k] as usize) > DENSE_LIMIT {
                                     let slot = slot_map[k] as usize;
                                     let pos = row_pos[k] as usize;
-                                    let n_blocks = ((pos + 1) / 4).next_power_of_two();
-                                    let scores = d.temp(n_blocks * 4)?;
                                     d.op.index_select_ctrl(
                                         &d.s,
                                         queries.at(k * 4 * 128 * 2),
                                         ws.idx_pooled[attn_i]
                                             .at(slot * ws.pooled_cap * INDEX_ROW_BYTES),
-                                        scores.ptr(),
+                                        idx_scores.ptr(),
                                         sel.at(k * 512 * 4),
                                         pos,
                                         1,
@@ -586,12 +645,10 @@ impl Qwen4ExpEngine {
                                     )?;
                                 }
                             }
-                            selected_buf = Some(sel);
+                            selected_ptr = sel.ptr();
                         }
                     }
 
-                    let attn_out = d.temp(b * 6144 * 2)?;
-                    let flash_sc = d.temp(Qwen35Ops::q4_flash_scratch_bytes(b))?;
                     d.q.q4_flash_decode_shared(
                         &d.s,
                         q.ptr(),
@@ -600,9 +657,9 @@ impl Qwen4ExpEngine {
                         prefix_kv.hot_v.ptr(),
                         ws.kv_k[attn_i].ptr(),
                         ws.kv_v[attn_i].ptr(),
-                        attn_out.ptr(),
-                        selected_buf.as_ref().map_or(0, |s| s.ptr()),
-                        flash_sc.ptr(),
+                        ws.d_attn_out.ptr(),
+                        selected_ptr,
+                        ws.d_flash_sc.ptr(),
                         ws.d_slot_map.ptr(),
                         ws.d_row_lengths.ptr(),
                         b,
@@ -611,7 +668,7 @@ impl Qwen4ExpEngine {
                         prefix_kv.hot_cap,
                     )?;
                     attn_i += 1;
-                    d.exl(attn_out.ptr(), InputDType::F16, &a.out, b, InputDType::F32)?
+                    d.exl(ws.d_attn_out.ptr(), InputDType::F16, &a.out, b, InputDType::F32)?
                 }
                 _ => return Err("mixer state mismatch in shared-prefix batch".into()),
             };
@@ -634,12 +691,31 @@ impl Qwen4ExpEngine {
 
         let d = &self.model.dev;
         let (final_mixed, _) = d.mix(&ws.d_x, &self.model.final_site, b)?;
-        let scores = d.exl(final_mixed.ptr(), InputDType::F32, &self.model.head, b, InputDType::F32)?;
+        d.dense.linear_exl3_typed(
+            &d.s,
+            &d.ds,
+            final_mixed.ptr(),
+            self.model.head.k,
+            InputDType::F32,
+            &self.model.head,
+            ws.d_scores.ptr(),
+            self.model.head.n,
+            b,
+            InputDType::F32,
+        )?;
         if all_greedy {
-            let picks = self.model.greedy_batch(&scores, b)?;
+            let picks = self.model.greedy_batch(&ws.d_scores, b)?;
             Ok(StepOutputs::Greedy(picks))
         } else {
-            let logits = d.read::<f32>(&scores)?;
+            let mut logits = vec![0f32; b * VOCAB];
+            unsafe {
+                d.s.dtoh_async(
+                    logits.as_mut_ptr().cast(),
+                    ws.d_scores.ptr(),
+                    b * VOCAB * 4,
+                )?;
+            }
+            d.s.synchronize()?;
             Ok(StepOutputs::Logits(logits))
         }
     }
@@ -662,10 +738,14 @@ impl Qwen4ExpEngine {
             return Err("invalid Flash-Next shared_prefix_tokens".into());
         }
         if !req.shared_vision_spans.is_empty() {
-            if self.vision.is_none() {
+            let Some(crate::vision::VisionSpec::Qwen3Vl(ref vcfg)) = self.vision else {
                 return Err("Flash-Next checkpoint has no vision tower weights".into());
-            }
+            };
             crate::vision::validate_vision_spans(prefix_len, D, req.shared_vision_spans)?;
+            crate::vision::qwen3_vl::validate_qwen3_vision_span_grids(
+                req.shared_vision_spans,
+                vcfg.spatial_merge_size,
+            )?;
         }
         let max_ctx = self.max_ctx();
         for (i, spec) in req.seqs.iter().enumerate() {
@@ -679,7 +759,7 @@ impl Qwen4ExpEngine {
             let full_len = prefix_len
                 .checked_add(spec.suffix_tokens.len())
                 .ok_or("batch prompt length overflow")?;
-            if full_len > max_ctx || (spec.max_tokens > 0 && full_len >= max_ctx) {
+            if full_len > max_ctx {
                 return Err(format!(
                     "batch sequence {i} prompt length {full_len} exceeds max_ctx {max_ctx}"
                 )
@@ -690,6 +770,12 @@ impl Qwen4ExpEngine {
         // Single-sequence batches delegate straight to `generate_stream` (keeps CUDA graphs + MTP!).
         if req.seqs.len() == 1 {
             let spec = req.seqs[0];
+            let eff_max = effective_branch_max_tokens(
+                prefix_len,
+                spec.suffix_tokens.len(),
+                spec.max_tokens,
+                max_ctx,
+            );
             let owned_prompt: Vec<i32>;
             let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
                 prefix
@@ -716,11 +802,7 @@ impl Qwen4ExpEngine {
                 })
             })?;
             let agg_cached = res.prefix_cached_tokens.min(prefix_len);
-            let pf_toks = if spec.max_tokens == 0 {
-                0
-            } else {
-                res.prompt_tokens
-            };
+            let pf_toks = if eff_max == 0 { 0 } else { res.prompt_tokens };
             let seq_res = BatchSeqResult {
                 executed_steps: res.decode_steps,
                 generated_tokens: res.generated_tokens,
@@ -756,12 +838,15 @@ impl Qwen4ExpEngine {
                 prefill_secs: res.prefill_secs,
                 decode_secs: res.decode_secs,
                 native_batched: false,
-                wave_count: usize::from(spec.max_tokens > 0),
+                wave_count: usize::from(eff_max > 0),
             });
         }
 
-        // All max_tokens == 0: emit empty completions without running prefill.
-        if req.seqs.iter().all(|s| s.max_tokens == 0) {
+        // All effective token budgets == 0: emit empty completions without running prefill.
+        if req.seqs.iter().all(|s| {
+            effective_branch_max_tokens(prefix_len, s.suffix_tokens.len(), s.max_tokens, max_ctx)
+                == 0
+        }) {
             let pool_now = self.pool_stats();
             let mut seqs = Vec::with_capacity(req.seqs.len());
             for (idx, spec) in req.seqs.iter().enumerate() {
@@ -819,21 +904,32 @@ impl Qwen4ExpEngine {
         let (free_vram_pre, _) = self.model.dev.ctx.mem_info()?;
         let hard_floor_pre = free_vram_pre.saturating_sub(64 << 20);
         let branch_needs_wave = |spec: &BatchSeqSpec<'_>| -> bool {
-            spec.max_tokens > 0
-                && !(spec.suffix_tokens.is_empty()
-                    && (spec.max_tokens <= 1 || prefix_len + 1 >= max_ctx))
+            let eff_max = effective_branch_max_tokens(
+                prefix_len,
+                spec.suffix_tokens.len(),
+                spec.max_tokens,
+                max_ctx,
+            );
+            eff_max > 0 && !(spec.suffix_tokens.is_empty() && eff_max <= 1)
         };
         let any_needs_wave = req.seqs.iter().any(branch_needs_wave);
-        let single_slot_fits_all = (!any_needs_wave || max_cache_wave_b >= 2)
+        let single_slot_fits_all = flash_decode()
+            && (!any_needs_wave || max_cache_wave_b >= 2)
             && req.seqs.iter().all(|spec| {
                 if !branch_needs_wave(spec) {
                     return true;
                 }
+                let eff_max = effective_branch_max_tokens(
+                    prefix_len,
+                    spec.suffix_tokens.len(),
+                    spec.max_tokens,
+                    max_ctx,
+                );
                 let init_gen = usize::from(spec.suffix_tokens.is_empty());
                 let need = branch_max_suffix_steps(
                     prefix_len,
                     spec.suffix_tokens.len(),
-                    spec.max_tokens,
+                    eff_max,
                     init_gen,
                     max_ctx,
                 );
@@ -845,6 +941,12 @@ impl Qwen4ExpEngine {
             let mut results = Vec::with_capacity(req.seqs.len());
             let mut executed_waves = 0usize;
             for (idx, spec) in req.seqs.iter().enumerate() {
+                let eff_max = effective_branch_max_tokens(
+                    prefix_len,
+                    spec.suffix_tokens.len(),
+                    spec.max_tokens,
+                    max_ctx,
+                );
                 let owned_prompt: Vec<i32>;
                 let prompt_slice: &[i32] = if spec.suffix_tokens.is_empty() {
                     prefix
@@ -870,7 +972,7 @@ impl Qwen4ExpEngine {
                         token: tok,
                     })
                 })?;
-                if spec.max_tokens > 0 {
+                if eff_max > 0 {
                     executed_waves += 1;
                 }
                 let seq_res = BatchSeqResult {
@@ -886,7 +988,7 @@ impl Qwen4ExpEngine {
                     shared_prefill_pool_delta: PoolStats::default(),
                     wave_prefill_tokens: 0,
                     wave_prefill_secs: 0.0,
-                    scalar_prefill_tokens: if spec.max_tokens == 0 {
+                    scalar_prefill_tokens: if eff_max == 0 {
                         0
                     } else {
                         res.prompt_tokens
@@ -976,10 +1078,21 @@ impl Qwen4ExpEngine {
         let pool_after_pf = self.pool_stats();
 
         for (orig_idx, &spec) in req.seqs.iter().enumerate() {
-            let mut rng = derive_branch_seed(spec.seed, orig_idx);
+            let effective_max_tokens = effective_branch_max_tokens(
+                prefix_len,
+                spec.suffix_tokens.len(),
+                spec.max_tokens,
+                max_ctx,
+            );
+            let mut rng = if spec.seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                spec.seed
+            };
             let mut br = BranchState {
                 orig_idx,
                 spec,
+                effective_max_tokens,
                 rng,
                 suffix_consumed: 0,
                 suffix_len: 0,
@@ -989,7 +1102,7 @@ impl Qwen4ExpEngine {
                 executed_steps: 0,
                 finish_reason: "length",
             };
-            if spec.max_tokens == 0 {
+            if br.effective_max_tokens == 0 {
                 finalize_branch(
                     &br,
                     0,
@@ -1032,7 +1145,7 @@ impl Qwen4ExpEngine {
                     );
                     continue;
                 }
-                if spec.max_tokens == 1 || prefix_len + 1 >= max_ctx {
+                if br.effective_max_tokens == 1 {
                     br.generated.push(first_tok);
                     let keep = on_event(BatchEvent::Token {
                         seq_idx: orig_idx,
@@ -1079,7 +1192,7 @@ impl Qwen4ExpEngine {
                         branch_max_suffix_steps(
                             prefix_len,
                             br.spec.suffix_tokens.len(),
-                            br.spec.max_tokens,
+                            br.effective_max_tokens,
                             init_gen,
                             max_ctx,
                         )
@@ -1324,9 +1437,8 @@ impl Qwen4ExpEngine {
                         br.suffix_len += 1;
                         if was_suffix {
                             br.suffix_consumed += 1;
-                        } else {
-                            br.executed_steps += 1;
                         }
+                        br.executed_steps += 1;
                         if !needs_logits_mask[row] {
                             next_active.push((slot, bi));
                             continue;
@@ -1371,7 +1483,7 @@ impl Qwen4ExpEngine {
                             seq_idx: br.orig_idx,
                             token: sampled,
                         });
-                        let at_limit = br.generated.len() >= br.spec.max_tokens
+                        let at_limit = br.generated.len() >= br.effective_max_tokens
                             || prefix_len + br.suffix_len >= max_ctx;
                         if !keep {
                             br.finish_reason = "stop";
@@ -1452,8 +1564,23 @@ mod tests {
         let dense_1 = qwen4_wave_peak_vram_bytes(1, 128, 512, 36, 12, false);
         let dense_8 = qwen4_wave_peak_vram_bytes(8, 128, 512, 36, 12, false);
         let sparse_8 = qwen4_wave_peak_vram_bytes(8, 128, 6144, 36, 12, true);
+        let step_reserve_8 =
+            Qwen35Ops::q4_flash_scratch_bytes(8) + 8 * VOCAB * 4 + 8 * 6144 * 2;
         assert!(dense_1 > 100 * 1024 * 1024 && dense_1 < 160 * 1024 * 1024);
         assert!(dense_8 > dense_1 * 6);
+        assert!(dense_8 > step_reserve_8);
         assert!(sparse_8 > dense_8);
+    }
+
+    #[test]
+    fn effective_branch_max_tokens_matches_scalar_context_limit() {
+        // max_ctx=8, prefix=6, suffix=1, requested=2 -> full prompt=7 -> permits only 1 output.
+        assert_eq!(effective_branch_max_tokens(6, 1, 2, 8), 1);
+        // max_ctx=8, prefix=6, suffix=2, requested=4 -> full prompt=8 -> permits 0 outputs cleanly.
+        assert_eq!(effective_branch_max_tokens(6, 2, 4, 8), 0);
+        // max_ctx=8, prefix=7, suffix=0, requested=2 -> full prompt=7 -> permits 1 output.
+        assert_eq!(effective_branch_max_tokens(7, 0, 2, 8), 1);
+        // Requested limit smaller than remaining context stays intact.
+        assert_eq!(effective_branch_max_tokens(4, 1, 2, 8), 2);
     }
 }

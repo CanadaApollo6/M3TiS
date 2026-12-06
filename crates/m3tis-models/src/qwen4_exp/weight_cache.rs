@@ -26,7 +26,6 @@ use m3tis_cache::scales::{Exl3ScaleBank, NUM_SCALES};
 use m3tis_cuda::exl3::Codebook;
 use m3tis_cuda::exl3_dense::Exl3Weight;
 use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
-use m3tis_format::safetensors::SafetensorsIndex;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,51 +37,47 @@ pub(super) fn env_enabled() -> bool {
     std::env::var("M3TIS_QWEN4_WEIGHT_CACHE").map_or(true, |v| v != "0")
 }
 
-/// Open the `WeightCacheStore` for `qwen4_exp` when `weight_cache_dir` is configured and enabled.
-/// Returns `(Option<WeightCacheStore>, Option<u64>)` where the second value is the pre-load
-/// `shards_meta_digest` for TOCTOU validation before accepting or publishing a cache entry.
+/// Open the `WeightCacheStore` for `qwen4_exp` when `weight_cache_dir` is configured and enabled,
+/// using a `st_meta_pre` shard digest captured before any checkpoint tensor read.
 pub(super) fn open_store(
     dir: &Path,
-    st: &SafetensorsIndex,
+    st_meta_pre: u64,
     depth: usize,
     int8: bool,
     with_mtp: bool,
     weight_cache_dir: Option<&Path>,
     weight_cache_max_gib: f64,
-) -> (Option<WeightCacheStore>, Option<u64>) {
+) -> Option<WeightCacheStore> {
     if !env_enabled() {
-        return (None, None);
+        return None;
     }
-    let Some(wdir) = weight_cache_dir else {
-        return (None, None);
-    };
-    let fp_res: std::io::Result<(u64, u64)> = (|| {
+    let wdir = weight_cache_dir?;
+    let fp_res: std::io::Result<u64> = (|| {
         let cfg_digest = digest_file_full(&dir.join("config.json"))?;
         let idx_digest = digest_file_full(&dir.join("model.safetensors.index.json"))?;
-        let st_meta = st.shards_meta_digest()?;
         let fp = compute_weight_fingerprint(&[
             b"qwen4_exp_wgt_v1",
             &cfg_digest.to_le_bytes(),
             &idx_digest.to_le_bytes(),
-            &st_meta.to_le_bytes(),
+            &st_meta_pre.to_le_bytes(),
             &(depth as u64).to_le_bytes(),
             &[u8::from(int8), u8::from(with_mtp)],
         ]);
-        Ok((fp, st_meta))
+        Ok(fp)
     })();
     match fp_res {
-        Ok((fp, st_meta)) => match WeightCacheStore::open(wdir, "qwen4_exp", fp, weight_cache_max_gib) {
-            Ok(store) => (store, Some(st_meta)),
+        Ok(fp) => match WeightCacheStore::open(wdir, "qwen4_exp", fp, weight_cache_max_gib) {
+            Ok(store) => store,
             Err(e) => {
                 eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
-                (None, None)
+                None
             }
         },
         Err(e) => {
             eprintln!(
                 "[weight-cache] warning: could not fingerprint Flash-Next checkpoint ({e}); disabling weight cache"
             );
-            (None, None)
+            None
         }
     }
 }

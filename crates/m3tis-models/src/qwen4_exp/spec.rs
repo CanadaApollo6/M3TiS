@@ -91,59 +91,23 @@ fn next_rand_f32(rng: &mut u64) -> f32 {
     ((*rng >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
 }
 
-/// Filtered softmax distribution (`temperature` + `top_p`) matching `sample_next_token`, used
-/// by exact speculative rejection sampling (`temperature > 0`).
+/// Filtered softmax distribution (`temperature` + `top_p`) built from the exact same
+/// `top_p_candidates` helper as scalar `sample_next_token`, so scalar decode, adaptive pause
+/// fallback, draft `q`, and target `p` always share one identical target distribution.
 fn filtered_softmax(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
     let n = logits.len();
     if n == 0 {
         return Vec::new();
     }
-    let inv_t = 1.0 / temperature.max(1e-6);
-    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut probs = vec![0.0f32; n];
-    let mut sum = 0.0f64;
-    for (p, &l) in probs.iter_mut().zip(logits) {
-        let v = ((l - max_l) * inv_t).exp();
-        let v = if v.is_finite() { v } else { 0.0 };
-        *p = v;
-        sum += v as f64;
-    }
-    if sum <= 0.0 {
+    let (cands, cum) = crate::qwen35_moe::top_p_candidates(logits, temperature, top_p);
+    if cands.is_empty() || cum <= 0.0 {
         probs[argmax_host(logits) as usize] = 1.0;
         return probs;
     }
-    let inv_s = (1.0 / sum) as f32;
-    for p in &mut probs {
-        *p *= inv_s;
-    }
-    if top_p > 0.0 && top_p < 0.9999 {
-        // Keep only entries above a fast floor before sorting so vocab=248K stays fast (~0.2 ms).
-        let mut active: Vec<(usize, f32)> = probs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| (p > 1e-6).then_some((i, p)))
-            .collect();
-        if active.is_empty() {
-            let best = argmax_host(logits) as usize;
-            probs.fill(0.0);
-            probs[best] = 1.0;
-            return probs;
-        }
-        active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        let mut cum = 0.0f32;
-        let mut keep = 0usize;
-        for &(_, p) in &active {
-            cum += p;
-            keep += 1;
-            if cum >= top_p {
-                break;
-            }
-        }
-        probs.fill(0.0);
-        let norm = 1.0 / cum.max(1e-12);
-        for &(i, p) in &active[..keep] {
-            probs[i] = p * norm;
-        }
+    let inv_cum = 1.0 / cum;
+    for (idx, p) in cands {
+        probs[idx] = ((p as f64) * inv_cum) as f32;
     }
     probs
 }
@@ -564,6 +528,9 @@ impl Qwen4ExpEngine {
         } else {
             let shift = mtp::position_shift();
             if hit.cached_len > 0 {
+                self.prefix_cache.invalidate_live();
+                self.state.rope_delta = hit.rope_delta;
+                self.model.dev.rope_delta.set(hit.rope_delta);
                 // Bridge the cached boundary row (`cached_len - 1`) paired with `prompt[cached_len]`.
                 let stack_host = hit.last_stack.expect("partial MTP prefix hit must include last_stack");
                 unsafe {
@@ -579,7 +546,6 @@ impl Qwen4ExpEngine {
                     let s0 = bridge_pos + shift;
                     (s0 < n).then(|| &mp[s0 * 3..(s0 + 1) * 3])
                 });
-                self.model.dev.rope_delta.set(hit.rope_delta);
                 self.model.mtp_forward_multimodal(
                     last_stack.ptr(),
                     &prompt[hit.cached_len..hit.cached_len + 1],
@@ -861,8 +827,12 @@ impl Qwen4ExpEngine {
                 stats.commit_secs += t.elapsed().as_secs_f64();
             }
             // Emit the accepted drafts; the bonus becomes the next pending token.
+            // Count actual decode steps executed under the scalar convention (includes any
+            // terminal EOS-producing step).
             let mut stopped = false;
+            let mut round_steps = 0usize;
             for &draft in &drafts[..accepted] {
+                round_steps += 1;
                 if draft == self.model.cfg.eos || draft == 248046 {
                     result.finish_reason = "stop";
                     stopped = true;
@@ -880,8 +850,10 @@ impl Qwen4ExpEngine {
                 }
             }
             if stopped {
+                result.decode_steps += round_steps;
                 break;
             }
+            result.decode_steps += accepted + 1;
             if drafted > 0 {
                 adaptive.observe_round(accepted, position >= DENSE_LIMIT);
             }
@@ -915,7 +887,6 @@ impl Qwen4ExpEngine {
             self.check_decode()?;
             stats.draft_secs += t.elapsed().as_secs_f64();
         }
-        result.decode_steps = result.generated_tokens.len().saturating_sub(1);
         result.decode_secs = start.elapsed().as_secs_f64();
         Ok(())
     }
@@ -1160,5 +1131,23 @@ mod tests {
         assert!((f0 - 0.6).abs() < 0.015, "p[0]={f0:.4}");
         assert!((f1 - 0.3).abs() < 0.015, "p[1]={f1:.4}");
         assert!((f2 - 0.1).abs() < 0.015, "p[2]={f2:.4}");
+    }
+
+    #[test]
+    fn filtered_softmax_matches_scalar_top_p_on_flat_tail() {
+        // Exact scenario: token 0 has mass 0.80, remaining 0.20 spread uniformly over 248,319
+        // tail tokens at temperature=1.0, top_p=0.95 -> tail mass after truncation must be
+        // 0.15 / 0.95 = 15.79%, matching scalar `sample_next_token`.
+        let vocab = VOCAB;
+        let tail_logit = ((0.2f64 / (vocab - 1) as f64) / 0.8f64).ln() as f32;
+        let mut logits = vec![tail_logit; vocab];
+        logits[0] = 0.0;
+        let probs = filtered_softmax(&logits, 1.0, 0.95);
+        let tail_mass: f64 = probs[1..].iter().map(|&p| p as f64).sum();
+        let expected_tail = 0.15 / 0.95;
+        assert!(
+            (tail_mass - expected_tail).abs() < 1e-3,
+            "flat-tail mass {tail_mass:.5} diverged from scalar top_p {expected_tail:.5}"
+        );
     }
 }

@@ -128,6 +128,7 @@ impl MtpHead {
             self.scales.push(packed);
         }
         self.state = Some(Qwen4ExpModel::attn_state(d, max_ctx)?);
+        self.zero_shifted_prefix(&d.s)?;
         let max_r = MAX_VERIFY_GRAPH_ROWS;
         self.draft_host_emb = Some(d.ctx.alloc_pinned(max_r * D * 4)?);
         self.draft_dev_emb = Some(d.ctx.alloc_device(max_r * D * 4)?);
@@ -137,6 +138,34 @@ impl MtpHead {
         ]);
         self.draft_ping = 0;
         d.s.synchronize()?;
+        Ok(())
+    }
+
+    /// Zero any skipped leading KV / raw-index rows `[0..position_shift())` when `M3TIS_QWEN4_MTP_POS > 0`
+    /// so shifted-position drafting and prefix snapshots never depend on uninitialized device memory.
+    pub(super) fn zero_shifted_prefix(&self, stream: &Stream) -> Result<()> {
+        let shift = position_shift();
+        if shift == 0 {
+            return Ok(());
+        }
+        if let Some(MixerState::Attn { kv, index }) = &self.state {
+            let rows = shift.min(kv.hot_cap);
+            let kv_words = (rows * 2 * 256 * 2) / 4;
+            if kv_words > 0 {
+                stream.memset_d32_async(kv.hot_k.ptr(), 0, kv_words)?;
+                stream.memset_d32_async(kv.hot_v.ptr(), 0, kv_words)?;
+            }
+            if let Some(planes) = index {
+                let raw_words = (rows * 128 * 2) / 4;
+                if raw_words > 0 {
+                    stream.memset_d32_async(planes.raw.ptr(), 0, raw_words)?;
+                }
+                let pooled_words = ((rows / 4) * 128 * 2) / 4;
+                if pooled_words > 0 {
+                    stream.memset_d32_async(planes.pooled.ptr(), 0, pooled_words)?;
+                }
+            }
+        }
         Ok(())
     }
 
