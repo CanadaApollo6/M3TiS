@@ -213,17 +213,17 @@ impl VerifyGraph {
             None
         };
 
-        let taps = match &model.dflash_target_layers {
-            Some(ids) => Some(d.ctx.alloc_device(rows * ids.len() * dims.d * 2)?),
+        let taps = match &model.dflash_taps {
+            Some(capture) => Some(d.ctx.alloc_device(rows * capture.layers.len() * dims.d * 2)?),
             None => None,
         };
         let old = std::mem::replace(&mut d.scratch, Scratch::growing());
         d.decode_position = position.ptr();
         d.exact_rows.set(true);
-        if let (Some(t), Some(ids)) = (&taps, &model.dflash_target_layers) {
+        if let (Some(t), Some(capture)) = (&taps, &model.dflash_taps) {
             *d.tap_capture.borrow_mut() = Some(TapCapture::new(
                 t.ptr(),
-                ids,
+                capture,
                 layers,
             ));
         }
@@ -258,6 +258,7 @@ impl VerifyGraph {
                         let weights = d.temp(rows * dims.top_k * 4)?;
                         d.route(&mixed, &l.moe, &picks, &weights, rows, None)?;
                         let map = model.moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
+                        let row = mapped + (i * WORDS * 4) as u64;
                         if resident {
                             if let Some((stream, slots, routed)) = &branch {
                                 routes_ready.record(&d.s)?;
@@ -283,10 +284,7 @@ impl VerifyGraph {
                                 d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
                                 d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
                             }
-                            continue;
-                        }
-                        let row = mapped + (i * WORDS * 4) as u64;
-                        if let (
+                        } else if let (
                             Some((routed_stream, hit_slots, routed_out)),
                             Some((miss_stream, miss_done, miss_es, miss_slots, miss_flags)),
                         ) = (&branch, &split_branch)
@@ -378,30 +376,31 @@ impl VerifyGraph {
                             d.s.wait(&experts_done)?;
                             d.q.shared_residual_add(&d.s, routed_out.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
                             d.op.apply(&d.s, x.ptr(), post.ptr(), routed_out.ptr(), dims.d, rows * dims.hd)?;
-                            continue;
+                        } else {
+                            d.op.publish_rows(&d.s, picks.ptr(), map, row, missing.ptr(), rows * dims.top_k)?;
+                            if let Some((stream, slots, routed)) = &branch {
+                                routes_ready.record(&d.s)?;
+                                stream.wait(&routes_ready)?;
+                                d.op.wait_rows(stream, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
+                                d.remap.remap_i32(stream, picks.ptr(), slots.ptr(), map, (rows * dims.top_k) as i32,
+                                    dims.num_experts as i32, dims.num_experts as i32, vram_slots as i32)?;
+                                d.experts.run_moe_ext(stream, &view, &d.es, mixed.ptr(), dims.d,
+                                    InputDType::F32, slots.ptr(), weights.ptr(), routed.ptr(), rows, dims.top_k, true,
+                                    rows * dims.top_k, false)?;
+                                experts_done.record(stream)?;
+                                let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
+                                d.s.wait(&experts_done)?;
+                                d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                                d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
+                            } else {
+                                let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
+                                d.op.wait_rows(&d.s, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
+                                let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * dims.top_k)?;
+                                d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                                d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
+                            }
                         }
-                        d.op.publish_rows(&d.s, picks.ptr(), map, row, missing.ptr(), rows * dims.top_k)?;
-                        if let Some((stream, slots, routed)) = &branch {
-                            routes_ready.record(&d.s)?;
-                            stream.wait(&routes_ready)?;
-                            d.op.wait_rows(stream, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
-                            d.remap.remap_i32(stream, picks.ptr(), slots.ptr(), map, (rows * dims.top_k) as i32,
-                                dims.num_experts as i32, dims.num_experts as i32, vram_slots as i32)?;
-                            d.experts.run_moe_ext(stream, &view, &d.es, mixed.ptr(), dims.d,
-                                InputDType::F32, slots.ptr(), weights.ptr(), routed.ptr(), rows, dims.top_k, true,
-                                rows * dims.top_k, false)?;
-                            experts_done.record(stream)?;
-                            let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
-                            d.s.wait(&experts_done)?;
-                            d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
-                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
-                            continue;
-                        }
-                        let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
-                        d.op.wait_rows(&d.s, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
-                        let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * dims.top_k)?;
-                        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
-                        d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
+                        d.maybe_capture_completed_tap(i, x.ptr(), 0, rows)?;
                     }
                     Ok(())
                 })

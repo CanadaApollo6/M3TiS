@@ -130,16 +130,16 @@ impl DecodeGraphs {
         // The shared RoPE control also reads the rotary offset from word five.
         let position = d.ctx.alloc_device(6 * 4)?;
         d.s.memset_d32_async(position.ptr(), 0, 6)?;
-        let taps = match &model.dflash_target_layers {
-            Some(ids) => Some(d.ctx.alloc_device(ids.len() * dims.d * 2)?),
+        let taps = match &model.dflash_taps {
+            Some(capture) => Some(d.ctx.alloc_device(capture.layers.len() * dims.d * 2)?),
             None => None,
         };
         let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx, dims, state.max_ctx)?);
         d.decode_position = position.ptr();
-        if let (Some(t), Some(ids)) = (&taps, &model.dflash_target_layers) {
+        if let (Some(t), Some(capture)) = (&taps, &model.dflash_taps) {
             *d.tap_capture.borrow_mut() = Some(TapCapture::new(
                 t.ptr(),
-                ids,
+                capture,
                 model.layers.len(),
             ));
         }
@@ -272,6 +272,8 @@ impl DecodeGraphs {
             return Ok(());
         }
         let Schedule::Layers(layers) = &mut self.schedule else { unreachable!() };
+        let completed_taps = self.taps.as_ref().zip(model.dflash_taps.as_ref())
+            .filter(|(_, taps)| taps.source == TapSource::CompletedHcMean);
         let top_k = dims.top_k;
         let num_experts = dims.num_experts;
         for i in 0..model.layers.len() {
@@ -324,6 +326,12 @@ impl DecodeGraphs {
             } else {
                 d.demand(runtime, i, &ids[..top_k])?;
                 layers.tail[i].launch(&d.s)?;
+            }
+            if let Some((dst, taps)) = completed_taps
+                && let Some(slot) = taps.layers.iter().position(|&layer| layer == i)
+            {
+                d.op.tap_copy_bf16(&d.s, b.x.ptr(), dst.ptr(), 1, dims.d,
+                    taps.layers.len(), slot, taps.source.kernel_mode())?;
             }
             model.moe.pool.mark_compute_done(&d.s)?;
         }

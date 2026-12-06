@@ -191,7 +191,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         display_name: "Qwen3.8-Flash-Next (125B-A6B EXL3)",
         hf_repo: "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2",
         hf_revision: None,
-        drafter_hf_repo: None,
+        drafter_hf_repo: Some("CanadaApollo6/Qwen3.8-Flash-Next-DFlash2"),
         default_lora_hf_repo: None,
         default_preset: "exact",
         default_max_ctx: 32_768,
@@ -706,7 +706,7 @@ pub struct ResolvedModelTarget {
 pub fn resolve_model_target(
     args: &[String],
     auto_pull: bool,
-    allow_auto_drafter: bool,
+    allow_auto_drafter: impl Fn(&CatalogEntry) -> bool,
     allow_auto_lora: bool,
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
     resolve_target(args, auto_pull, allow_auto_drafter, allow_auto_lora, true)
@@ -717,13 +717,13 @@ pub fn resolve_model_target(
 pub fn resolve_model_target_no_build(
     args: &[String],
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
-    resolve_target(args, false, false, false, false)
+    resolve_target(args, false, |_| false, false, false)
 }
 
 fn resolve_target(
     args: &[String],
     auto_pull: bool,
-    allow_auto_drafter: bool,
+    allow_auto_drafter: impl Fn(&CatalogEntry) -> bool,
     allow_auto_lora: bool,
     build_pack: bool,
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
@@ -748,12 +748,9 @@ fn resolve_target(
             storage::check_launch_files(&as_path, &m)?;
         }
         let cat = lookup_catalog_by_dir(&as_path);
-        let dr = if allow_auto_drafter {
-            cat.and_then(|c| c.drafter_hf_repo)
-                .and_then(find_local_repo_dir)
-        } else {
-            None
-        };
+        let dr = cat.filter(|c| allow_auto_drafter(c))
+            .and_then(|c| c.drafter_hf_repo)
+            .and_then(find_local_repo_dir);
         let lr = if allow_auto_lora {
             cat.and_then(|c| c.default_lora_hf_repo)
                 .and_then(find_local_repo_dir)
@@ -790,6 +787,7 @@ fn resolve_target(
                 return Err(format!("Found a matching local directory for '{raw}'. Use 'metis serve {}' to launch it.", dir.display()).into());
             }
         }
+        let allow_auto_drafter = maybe_cat.is_some_and(allow_auto_drafter);
         let local = if auto_pull {
             match maybe_cat {
                 Some(entry) => prepare_launch(
@@ -1197,6 +1195,7 @@ mod tests {
         );
         assert_eq!(flash.hf_repo, "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2");
         assert_eq!(flash.hf_revision, None);
+        assert_eq!(flash.drafter_hf_repo, Some("CanadaApollo6/Qwen3.8-Flash-Next-DFlash2"));
         for entry in CATALOG {
             for repo in [
                 Some(entry.hf_repo),
@@ -1252,7 +1251,7 @@ mod tests {
             fs::create_dir(&path).unwrap();
             fs::write(path.join("experts.m3tis"), []).unwrap();
             let model =
-                resolve_model_target(&[path.display().to_string()], false, true, true).unwrap();
+                resolve_model_target(&[path.display().to_string()], false, |_| true, true).unwrap();
             let cat = model.catalog.unwrap();
             assert_eq!(cat.id, id);
             assert_eq!(

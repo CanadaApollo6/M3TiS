@@ -1923,6 +1923,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_flash_next_dflash2_config() {
+        let dir = std::env::temp_dir().join(format!("m3tis_dfg_flash_next_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 2560,
+            "intermediate_size": 7680,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "is_causal": false,
+            "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
+            "sliding_window": 2048,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+                            "sliding_attention", "sliding_attention"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 248077,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [5, 15, 25, 35, 45]
+            }
+        }"#).unwrap();
+        let cfg = DFlashGenConfig::from_dir(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        let cfg = cfg.unwrap();
+
+        assert!(cfg.is_dflash2);
+        assert_eq!(cfg.hidden_size, 2560);
+        assert_eq!(cfg.num_attention_heads, 32);
+        assert_eq!(cfg.num_key_value_heads, 8);
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.q_dim(), 4096);
+        assert_eq!(cfg.kv_dim(), 1024);
+        assert_eq!(cfg.rope_theta, 10_000.0);
+        assert_eq!(cfg.layer_is_causal, vec![false; 5]);
+        assert_eq!(cfg.layer_sliding_windows, vec![2048; 5]);
+        assert_eq!(cfg.block_size, 8);
+        assert_eq!(cfg.target_layer_ids, vec![5, 15, 25, 35, 45]);
+    }
+
+    #[test]
     fn parse_inkling2_dflash2_config_fixture() {
         let dir = std::env::temp_dir().join(format!("m3tis_dfg_cfg_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

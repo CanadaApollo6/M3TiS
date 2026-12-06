@@ -44,7 +44,7 @@ use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout};
 use std::env;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 struct Rng(u64);
@@ -142,6 +142,48 @@ fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn 
     // Diagnostics run on the pack as it is: they never build one.
     let resolved = registry::resolve_model_target_no_build(args)?;
     Ok((resolved.ckpt_dir, resolved.pack_path))
+}
+
+struct DrafterChoice {
+    disabled: bool,
+    explicit: Option<PathBuf>,
+    qwen4_mtp: bool,
+}
+
+impl DrafterChoice {
+    fn from_args(args: &[String], qwen4_mtp: bool) -> Self {
+        let explicit: String = parse_flag(args, "--drafter", String::new());
+        Self {
+            disabled: has_flag(args, "--no-drafter"),
+            explicit: (!explicit.is_empty()).then(|| PathBuf::from(explicit)),
+            qwen4_mtp,
+        }
+    }
+
+    fn prefers_mtp(&self, is_flash_next: bool) -> bool {
+        is_flash_next && self.qwen4_mtp && !self.disabled && self.explicit.is_none()
+    }
+
+    fn allow_catalog(&self, entry: &registry::CatalogEntry) -> bool {
+        !self.disabled
+            && self.explicit.is_none()
+            && !self.prefers_mtp(entry.id == "qwen3.8-flash-next")
+    }
+
+    fn dir(
+        &self,
+        arch: Option<ModelArch>,
+        ckpt_dir: &Path,
+        catalog_dir: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if self.disabled || self.prefers_mtp(arch == Some(ModelArch::Qwen4Exp)) {
+            return None;
+        }
+        self.explicit.clone().or_else(catalog_dir).or_else(|| {
+            (!arch.is_some_and(ModelArch::is_qwen4) && ckpt_dir.join("mtp.safetensors").exists())
+                .then(|| ckpt_dir.to_path_buf())
+        })
+    }
 }
 
 fn parse_dense_exl3_mode(args: &[String]) -> Result<DenseExl3Mode, Box<dyn std::error::Error>> {
@@ -1105,7 +1147,8 @@ fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Milestone 3A/3B end-to-end GLM-5.3-Flash 320B-A18B forward & decode verification on RTX 3090.
 fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let (ckpt_dir, pack_path) = resolve_ckpt_and_pack(args)?;
+    let resolved = registry::resolve_model_target_no_build(args)?;
+    let (ckpt_dir, pack_path) = (resolved.ckpt_dir, resolved.pack_path);
     let tokens_csv: String = parse_flag(args, "--tokens", String::new());
     let prompt_file: String = parse_flag(args, "--prompt-file", String::new());
     let prompt_text: String = if !prompt_file.is_empty() {
@@ -1272,22 +1315,17 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         "clock" => EvictionPolicy::PlainClock,
         _ => EvictionPolicy::TwoQLfu,
     };
-    let no_drafter = has_flag(args, "--no-drafter");
-    let drafter_str: String = parse_flag(args, "--drafter", String::new());
-    let drafter_dir = if no_drafter {
-        None
-    } else if !drafter_str.is_empty() {
-        Some(PathBuf::from(drafter_str))
-    } else if matches!(arch, ModelArch::Inkling2Loop | ModelArch::Qwen4Moe) {
-        registry::lookup_catalog_by_dir(&ckpt_dir)
-            .and_then(|c| c.drafter_hf_repo)
-            .and_then(registry::find_local_repo_dir)
-            .or_else(|| ckpt_dir.join("mtp.safetensors").exists().then(|| ckpt_dir.clone()))
-    } else if ckpt_dir.join("mtp.safetensors").exists() {
-        Some(ckpt_dir.clone())
-    } else {
-        None
-    };
+    let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled());
+    let no_drafter = drafter.disabled;
+    let drafter_dir = drafter.dir(Some(arch), &ckpt_dir, || {
+        if arch.is_qwen4() || arch == ModelArch::Inkling2Loop {
+            resolved.catalog
+                .and_then(|c| c.drafter_hf_repo)
+                .and_then(registry::find_local_repo_dir)
+        } else {
+            None
+        }
+    });
     let lora_str: String = parse_flag(args, "--lora", String::new());
     let lora_dir = if has_flag(args, "--no-lora") {
         None
@@ -1350,6 +1388,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
     let ctx = CudaContext::new(0)?;
     let (free0, tot0) = ctx.mem_info()?;
+    let builtin_mtp = arch.is_qwen4() && !no_drafter && load_opts.drafter_dir.is_none()
+        && drafter.qwen4_mtp;
     println!(
         "[m3tis forward-check] GPU={} | start VRAM {:.2}/{:.2} GiB free | dense={} q4_head={} drafter={}{} lora={} adapt={} cpu_hyb={}/{} prewarm={}/{} ram={:.1}G spec={} la={} dyn={:.2}/{} rbias={:.3}/{} nvme_strict={} nvme_mass={:.2} tail_row={}",
         ctx.name,
@@ -1357,8 +1397,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         tot0 as f64 / (1u64 << 30) as f64,
         if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
-        load_opts.drafter_dir.is_some(),
-        if load_opts.pack_drafter_q3 { "(q3)" } else { "" },
+        if builtin_mtp { "MTP" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
+        if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
         load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
         fwd_opts.cpu_hybrid_max,
@@ -1385,7 +1425,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
-        let eff_max_drafts = if has_flag(args, "--no-drafter") {
+        let eff_max_drafts = if no_drafter {
             0
         } else if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
             max_drafts
@@ -1605,8 +1645,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     let tok_rd = (res.spec_stats.rounds + res.spec_stats.total_accepted) as f64
                         / res.spec_stats.rounds as f64;
                     let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
+                    let spec_name = if builtin_mtp { "MTP" } else { "DFlash" };
                     format!(
-                        " | DFlash={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
+                        " | {spec_name}={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
                         res.spec_stats.rounds,
                         res.spec_stats.draft_secs,
                         res.spec_stats.verify_secs,
@@ -2043,20 +2084,20 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
-    let no_drafter = has_flag(args, "--no-drafter");
+    let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled());
+    let no_drafter = drafter.disabled;
     let no_lora = has_flag(args, "--no-lora");
-    let drafter_str: String = parse_flag(args, "--drafter", String::new());
     let lora_str: String = parse_flag(args, "--lora", String::new());
     let resolved = registry::resolve_model_target(
         args,
         auto_pull,
-        !no_drafter && drafter_str.is_empty(),
+        |entry| drafter.allow_catalog(entry),
         !no_lora && lora_str.is_empty(),
     )?;
     let ckpt_dir = resolved.ckpt_dir;
     let pack_path = resolved.pack_path;
     let cat = resolved.catalog;
-    // Only picks Qwen4 defaults; engine load reports an unreadable config after flag validation.
+    // Pick architecture-specific defaults here and let engine load report unreadable configs.
     let detected_arch = detect_model_arch(&ckpt_dir).ok();
     let is_qwen4 = detected_arch.is_some_and(ModelArch::is_qwen4);
 
@@ -2109,17 +2150,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else {
         cat.map_or(false, |c| c.default_thinking)
     };
-    let drafter_dir = if no_drafter {
-        None
-    } else if !drafter_str.is_empty() {
-        Some(PathBuf::from(drafter_str))
-    } else if resolved.auto_drafter.is_some() {
-        resolved.auto_drafter
-    } else if ckpt_dir.join("mtp.safetensors").exists() {
-        Some(ckpt_dir.clone())
-    } else {
-        None
-    };
+    let drafter_dir = drafter.dir(detected_arch, &ckpt_dir, || resolved.auto_drafter);
     let lora_dir = if no_lora {
         None
     } else if !lora_str.is_empty() {
@@ -2282,6 +2313,44 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flash_next_drafter_precedence() {
+        let ckpt = tempfile::tempdir().unwrap();
+        std::fs::write(ckpt.path().join("mtp.safetensors"), []).unwrap();
+        let entry = registry::lookup_catalog("flash-next").unwrap();
+        let moe = registry::lookup_catalog("qwen4-35b-a3b").unwrap();
+        let local = PathBuf::from("Qwen3.8-Flash-Next-DFlash2");
+        let cases: &[(&[&str], bool, bool, Option<&Path>)] = &[
+            (&["--no-drafter", "--drafter", "manual"], true, false, None),
+            (&["--drafter", "manual"], true, false, Some(Path::new("manual"))),
+            (&[], true, false, None),
+            (&[], false, true, Some(&local)),
+        ];
+        for &(flags, mtp, allow_catalog, want) in cases {
+            let args = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let choice = DrafterChoice::from_args(&args, mtp);
+            assert_eq!(choice.disabled, flags.contains(&"--no-drafter"));
+            assert_eq!(choice.allow_catalog(entry), allow_catalog);
+            let dir = choice.dir(Some(ModelArch::Qwen4Exp), ckpt.path(), || {
+                assert!(allow_catalog);
+                Some(local.clone())
+            });
+            assert_eq!(dir.as_deref(), want);
+        }
+        let mtp = DrafterChoice::from_args(&[], true);
+        assert!(mtp.allow_catalog(moe));
+        assert_eq!(
+            mtp.dir(Some(ModelArch::Qwen4Moe), ckpt.path(), || Some(PathBuf::from("moe-drafter"))),
+            Some(PathBuf::from("moe-drafter"))
+        );
+        let auto = DrafterChoice::from_args(&[], false);
+        assert_eq!(auto.dir(Some(ModelArch::Qwen4Exp), ckpt.path(), || None), None);
+        assert_eq!(
+            auto.dir(Some(ModelArch::Glm5Next), ckpt.path(), || None).as_deref(),
+            Some(ckpt.path())
+        );
+    }
 
     #[test]
     fn parse_flag_checked_rejects_missing_and_tuning_flag_values() {

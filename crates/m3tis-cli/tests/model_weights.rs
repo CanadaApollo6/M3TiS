@@ -1100,6 +1100,7 @@ const FLASH_NEXT_PACK: u64 = 39_008_604_160 + (1 << 30);
 /// Stage a Flash-Next download that fits the sandbox's disk on its own, but not with the expert
 /// pack built after it.
 fn stage_flash_next_without_room_for_its_pack(test: &Sandbox) {
+    test.stage("CanadaApollo6/Qwen3.8-Flash-Next-DFlash2", 4);
     let dir = test.stage(FLASH_NEXT, 1);
     let stat = rustix::fs::statvfs(&dir).unwrap();
     let free = stat.f_bavail * stat.f_frsize;

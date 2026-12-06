@@ -252,13 +252,19 @@ impl CacheGraph {
                     experts_done.record(&routed)?;
                     let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
                     d.s.wait(&experts_done)?;
-                    let residual = if fold_residual() && i != 0 && i + 1 < layers.len() {
+                    let tap_completed = d.captures_completed_tap(i);
+                    let residual = if fold_residual() && i != 0 && i + 1 < layers.len() && !tap_completed {
                         Some((shared, gate))
                     } else {
                         d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, dims.d)?;
                         None
                     };
-                    carry = Some((post, residual));
+                    if tap_completed {
+                        d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
+                        d.maybe_capture_completed_tap(i, b.x.ptr(), 0, 1)?;
+                    } else {
+                        carry = Some((post, residual));
+                    }
                 }
                 if let Some((post, _)) = carry {
                     d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
@@ -415,9 +421,9 @@ impl CacheGraph {
                     // The next layer's router rewrites the picks this publish reads.
                     d.s.wait(&published)?;
                 }
-                // Layer 0's carry is applied before PLE and the last one after the loop, both
-                // by the plain apply, so those two keep the separate residual add.
-                let residual = if fold_residual() && i != 0 && i + 1 < layers.len() {
+                // Plain apply needs the separate residual add before PLE, at a tap, or at the end.
+                let tap_completed = d.captures_completed_tap(i);
+                let residual = if fold_residual() && i != 0 && i + 1 < layers.len() && !tap_completed {
                     Some((shared, gate))
                 } else {
                     d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, dims.d)?;
@@ -427,7 +433,12 @@ impl CacheGraph {
                     // The pre-gate side branch reads this layer's MoE input.
                     d.s.wait(&gate_done)?;
                 }
-                carry = Some((post, residual));
+                if tap_completed {
+                    d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
+                    d.maybe_capture_completed_tap(i, b.x.ptr(), 0, 1)?;
+                } else {
+                    carry = Some((post, residual));
+                }
             }
             if let Some((post, _)) = carry {
                 d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;

@@ -1119,7 +1119,7 @@ pub(super) fn open_disk_store(
     prefix_cache_dir: Option<&Path>,
     prefix_cache_max_gib: f64,
     vision_tag: &str,
-    dflash_id: Option<(u64, u64, u8)>,
+    dflash_id: Option<(u64, u64, u8, u8)>,
 ) -> Option<DiskPrefixStore> {
     if !env_enabled() {
         return None;
@@ -1178,7 +1178,7 @@ fn fingerprint_from_identities(
     has_mtp: bool,
     num_layers: usize,
     vision_tag: &str,
-    dflash_id: Option<(u64, u64, u8)>,
+    dflash_id: Option<(u64, u64, u8, u8)>,
 ) -> u64 {
     let mut h = StreamingHasher::new();
     h.update(b"M3TISPFX_QWEN4_V2");
@@ -1214,11 +1214,15 @@ fn fingerprint_from_identities(
     h.update(&(mtp::position_shift() as u64).to_le_bytes());
     h.update(&(num_layers as u64).to_le_bytes());
     h.update(vision_tag.as_bytes());
-    if let Some((df_cfg, df_content, df_pack)) = dflash_id {
+    if let Some((df_cfg, df_content, df_pack, tap_tag)) = dflash_id {
         h.update(b"DFLASH2");
         h.update(&df_cfg.to_le_bytes());
         h.update(&df_content.to_le_bytes());
         h.update(&[df_pack]);
+        // Original DFlash2 snapshots already use NextAttnMix (tag 0).
+        if tap_tag != 0 {
+            h.update(&[tap_tag]);
+        }
     }
     h.finish()
 }
@@ -1229,7 +1233,7 @@ fn compute_fingerprint(
     model: &Qwen4ExpModel,
     max_ctx: usize,
     vision_tag: &str,
-    dflash_id: Option<(u64, u64, u8)>,
+    dflash_id: Option<(u64, u64, u8, u8)>,
 ) -> io::Result<u64> {
     let idx_digest = model.index_digest.ok_or_else(|| {
         io::Error::new(
@@ -1506,9 +1510,7 @@ mod tests {
         let fp2 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 34, 44, 8192, TieredKvConfig::fp16(), 64, true, 48, "v", None);
         let fp3 = fingerprint_from_identities("qwen4_exp", 2560, 12, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, true, 48, "v", None);
         let fp4 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, true, 40, "v", None);
-        let fp5 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, TieredKvConfig::fp16(), 64, false, 40, "v", Some((100, 200, 1)));
         assert_ne!(fp1, fp4, "different Qwen4 architectures must have distinct prefix fingerprints");
-        assert_ne!(fp4, fp5, "attaching a DFlash2 drafter must change the prefix fingerprint");
         assert_ne!(
             fp1, fp2,
             "replacing a dense/embed/ngram shard must invalidate the NVMe prefix fingerprint"
@@ -1531,6 +1533,23 @@ mod tests {
         assert!(
             cache.snapshots[0].last_logits.is_some(),
             "upgrading to MTP must preserve cached logits"
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_with_dflash_tap_source() {
+        use super::super::TapSource;
+
+        let fingerprint = |source: Option<TapSource>| {
+            fingerprint_from_identities(
+                "qwen4_exp", 2560, 11, 22, 33, 44, 8192, TieredKvConfig::fp16(),
+                64, false, 48, "v", source.map(|s| (100, 200, 1, s.fingerprint_tag())),
+            )
+        };
+        assert_ne!(fingerprint(None), fingerprint(Some(TapSource::NextAttnMix)));
+        assert_ne!(
+            fingerprint(Some(TapSource::NextAttnMix)),
+            fingerprint(Some(TapSource::CompletedHcMean))
         );
     }
 }

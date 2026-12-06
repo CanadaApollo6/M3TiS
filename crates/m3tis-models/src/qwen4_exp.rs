@@ -37,6 +37,7 @@ mod parity;
 mod mtp;
 mod spec;
 pub use mtp::MtpAcceptance;
+pub use mtp::mtp_enabled;
 pub use spec::LayerDrift;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -241,9 +242,8 @@ fn overlap() -> bool {
 
 /// A layer-major prefill leaves each tile's MoE `apply` for the next layer's attention HC site,
 /// whose norm kernel already reads the streams (the same fold decode uses), instead of one
-/// more pass over them. Layer zero (layer one's PLE reads the streams first) and the last
-/// layer apply at once. Same arithmetic in the same order; `M3TIS_QWEN4_DEFER_APPLY=0`
-/// applies every layer at once.
+/// more pass over them. Layer zero, the last layer, and layers with completed-output taps
+/// apply at once. `M3TIS_QWEN4_DEFER_APPLY=0` applies every layer at once.
 fn defer_apply() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_DEFER_APPLY").as_deref() != Ok("0"))
@@ -690,28 +690,131 @@ trait DeviceScalar: Copy + Default {}
 impl DeviceScalar for f32 {}
 impl DeviceScalar for i32 {}
 
-/// Active DFlash2 hidden-state tap capture target attached to `Device` during prefill or graph capture.
-/// Captures the single-stream mixed attention input (`layer[l + 1].attn_hyper_connection.mix`) for
-/// each `l` in `target_layer_ids`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TapSource {
+    NextAttnMix,
+    CompletedHcMean,
+}
+
+impl TapSource {
+    pub(super) fn for_arch(arch: ModelArch) -> Self {
+        match arch {
+            ModelArch::Qwen4Moe => Self::NextAttnMix,
+            ModelArch::Qwen4Exp => Self::CompletedHcMean,
+            _ => unreachable!("DFlash tap source is only defined here for Qwen4 models"),
+        }
+    }
+
+    pub(super) fn fingerprint_tag(self) -> u8 {
+        match self {
+            Self::NextAttnMix => 0,
+            Self::CompletedHcMean => 1,
+        }
+    }
+
+    fn capture_layer(self, target_layer: usize) -> Option<usize> {
+        match self {
+            Self::NextAttnMix => target_layer.checked_add(1),
+            Self::CompletedHcMean => Some(target_layer),
+        }
+    }
+
+    fn kernel_mode(self) -> i32 {
+        match self {
+            Self::NextAttnMix => 0,
+            Self::CompletedHcMean => 1,
+        }
+    }
+}
+
+struct DFlashTaps {
+    layers: Vec<usize>,
+    source: TapSource,
+}
+
+impl DFlashTaps {
+    fn new(layers: Vec<usize>, source: TapSource, depth: usize) -> Result<Self> {
+        for (i, &layer) in layers.iter().enumerate() {
+            if !source.capture_layer(layer).is_some_and(|l| l < depth) {
+                return Err(format!(
+                    "drafter target_layer_id={layer} out of range for depth={depth} ({source:?})"
+                ).into());
+            }
+            if layers[..i].contains(&layer) {
+                return Err(format!("drafter target_layer_ids contains duplicate layer {layer}").into());
+            }
+        }
+        Ok(Self { layers, source })
+    }
+}
+
+/// Active DFlash2 capture destination and per-layer slots in checkpoint order.
 pub(super) struct TapCapture {
-    pub dst: CuDevicePtr,
-    pub n_taps: usize,
-    pub attn_slots: Vec<Option<usize>>,
+    dst: CuDevicePtr,
+    n_taps: usize,
+    source: TapSource,
+    slots: Vec<Option<usize>>,
 }
 
 impl TapCapture {
-    pub(super) fn new(dst: CuDevicePtr, target_layers: &[usize], num_layers: usize) -> Self {
-        let mut attn_slots = vec![None; num_layers];
-        for (slot, &tid) in target_layers.iter().enumerate() {
-            if tid + 1 < num_layers {
-                attn_slots[tid + 1] = Some(slot);
-            }
+    fn new(dst: CuDevicePtr, taps: &DFlashTaps, num_layers: usize) -> Self {
+        let mut slots = vec![None; num_layers];
+        for (slot, &tid) in taps.layers.iter().enumerate() {
+            let layer = taps.source.capture_layer(tid).expect("validated tap layer");
+            slots[layer] = Some(slot);
         }
         Self {
             dst,
-            n_taps: target_layers.len(),
-            attn_slots,
+            n_taps: taps.layers.len(),
+            source: taps.source,
+            slots,
         }
+    }
+
+    fn slot(&self, source: TapSource, layer_idx: usize) -> Option<usize> {
+        if self.source != source {
+            return None;
+        }
+        self.slots.get(layer_idx).copied().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+
+    #[test]
+    fn tap_source_and_slots_match_the_checkpoint_architecture() {
+        let cases = [
+            (ModelArch::Qwen4Moe, TapSource::NextAttnMix, [None, None, Some(1), Some(0)]),
+            (ModelArch::Qwen4Exp, TapSource::CompletedHcMean, [None, Some(1), Some(0), None]),
+        ];
+        for (arch, source, slots) in cases {
+            assert_eq!(TapSource::for_arch(arch), source);
+            let taps = DFlashTaps::new(vec![2, 1], source, 4).unwrap();
+            let capture = TapCapture::new(0, &taps, 4);
+            assert_eq!(capture.n_taps, 2);
+            for (layer, slot) in slots.into_iter().enumerate() {
+                assert_eq!(capture.slot(source, layer), slot);
+                let other = match source {
+                    TapSource::NextAttnMix => TapSource::CompletedHcMean,
+                    TapSource::CompletedHcMean => TapSource::NextAttnMix,
+                };
+                assert_eq!(capture.slot(other, layer), None);
+            }
+        }
+    }
+
+    #[test]
+    fn tap_bounds_allow_the_last_layer_only_for_completed_outputs() {
+        let completed = TapSource::CompletedHcMean;
+        let next_attn = TapSource::NextAttnMix;
+        assert!(DFlashTaps::new(vec![47], completed, 48).is_ok());
+        assert!(DFlashTaps::new(vec![48], completed, 48).is_err());
+        assert!(DFlashTaps::new(vec![46], next_attn, 48).is_ok());
+        assert!(DFlashTaps::new(vec![47], next_attn, 48).is_err());
+        assert!(DFlashTaps::new(vec![usize::MAX], next_attn, 48).is_err());
+        assert!(DFlashTaps::new(vec![5, 5], completed, 48).is_err());
     }
 }
 
@@ -792,7 +895,7 @@ pub struct Qwen4ExpModel {
     final_site: HcSite,
     head: Exl3Weight,
     mtp: Option<mtp::MtpHead>,
-    dflash_target_layers: Option<Vec<usize>>,
+    dflash_taps: Option<DFlashTaps>,
     dense_bytes: usize,
     mtp_bytes: usize,
     prewarm_loaded: usize,
@@ -873,7 +976,7 @@ impl Qwen4ExpModel {
         } else {
             opts.drafter_dir.as_deref().filter(|d| is_dflash_dir(d))
         };
-        let with_mtp = !opts.disable_drafter && dflash_dir.is_none() && mtp::enabled();
+        let with_mtp = !opts.disable_drafter && dflash_dir.is_none() && mtp_enabled();
         let wgt_store = weight_cache::open_store(
             dims,
             cfg.config_digest,
@@ -959,26 +1062,14 @@ impl Qwen4ExpModel {
                     )
                     .into());
                 }
-                for (i, &l) in dr.cfg.target_layer_ids.iter().enumerate() {
-                    if l + 1 >= depth {
-                        return Err(format!(
-                            "drafter target_layer_id={l} out of range for depth={depth}"
-                        )
-                        .into());
-                    }
-                    if dr.cfg.target_layer_ids[..i].contains(&l) {
-                        return Err(format!(
-                            "drafter target_layer_ids contains duplicate layer {l}"
-                        )
-                        .into());
-                    }
-                }
                 dr.set_valid_vocab_size(VOCAB);
                 Some(dr)
             }
             None => None,
         };
-        let dflash_target_layers = drafter.as_ref().map(|d| d.cfg.target_layer_ids.clone());
+        let dflash_taps = drafter.as_ref().map(|d| {
+            DFlashTaps::new(d.cfg.target_layer_ids.clone(), TapSource::for_arch(dims.arch), depth)
+        }).transpose()?;
 
         let open_pool_and_scales = || -> Result<(TieredExpertPool, Option<std::fs::Metadata>, Exl3ScaleBank)> {
             let t_pool = Instant::now();
@@ -1266,7 +1357,7 @@ impl Qwen4ExpModel {
             final_site,
             head,
             mtp,
-            dflash_target_layers,
+            dflash_taps,
             dense_bytes,
             mtp_bytes,
             prewarm_loaded,
@@ -1848,17 +1939,44 @@ impl Device {
         row_offset: usize,
         r: usize,
     ) -> Result<()> {
+        self.maybe_capture_tap(TapSource::NextAttnMix, layer_idx, mixed, row_offset, r)
+    }
+
+    fn captures_completed_tap(&self, layer_idx: usize) -> bool {
+        self.tap_capture.borrow().as_ref()
+            .and_then(|tc| tc.slot(TapSource::CompletedHcMean, layer_idx))
+            .is_some()
+    }
+
+    fn maybe_capture_completed_tap(
+        &self,
+        layer_idx: usize,
+        x: CuDevicePtr,
+        row_offset: usize,
+        r: usize,
+    ) -> Result<()> {
+        self.maybe_capture_tap(TapSource::CompletedHcMean, layer_idx, x, row_offset, r)
+    }
+
+    fn maybe_capture_tap(
+        &self,
+        source: TapSource,
+        layer_idx: usize,
+        src: CuDevicePtr,
+        row_offset: usize,
+        r: usize,
+    ) -> Result<()> {
         let tc_ref = self.tap_capture.borrow();
         let Some(tc) = tc_ref.as_ref() else {
             return Ok(());
         };
-        let Some(slot) = tc.attn_slots.get(layer_idx).copied().flatten() else {
+        let Some(slot) = tc.slot(source, layer_idx) else {
             return Ok(());
         };
         let d = self.dims.d;
         let dst = tc.dst + (row_offset * tc.n_taps * d * 2) as u64;
         self.op
-            .tap_copy_bf16(&self.s, mixed, dst, r, d, tc.n_taps, slot, 0)?;
+            .tap_copy_bf16(&self.s, src, dst, r, d, tc.n_taps, slot, source.kernel_mode())?;
         Ok(())
     }
 
@@ -2112,6 +2230,7 @@ impl Qwen4ExpModel {
         }
         let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
         d.op.apply(&d.s, x.ptr(), post.ptr(), o.ptr(), dims.d, r * dims.hd)?;
+        d.maybe_capture_completed_tap(i, x.ptr(), row_offset, r)?;
         Ok(routes)
     }
     fn forward(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
@@ -2259,7 +2378,8 @@ impl Qwen4ExpModel {
         dump_routes(0, layer, &ids);
         let lease_layer = self.moe.pool.can_lease_layer(layer);
         let next = all_picks.len() >= 2048 * dims.top_k * 4 && layer + 1 < self.layers.len();
-        let defer = defer_apply() && layer >= 1 && layer + 1 < self.layers.len();
+        let tap_completed = d.captures_completed_tap(layer);
+        let defer = defer_apply() && layer >= 1 && layer + 1 < self.layers.len() && !tap_completed;
         if lease_layer {
             d.demand(&mut self.moe, layer, &ids)?;
         }
@@ -2293,6 +2413,7 @@ impl Qwen4ExpModel {
                     carry[first + index] = Some(Deferred { sub: out, _keep: None });
                 } else {
                     d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, dims.d, tile.rows * dims.hd)?;
+                    d.maybe_capture_completed_tap(layer, x.ptr(), tile.start, tile.rows)?;
                 }
             }
             first = end;
@@ -2314,6 +2435,7 @@ impl Qwen4ExpModel {
                 carry[first + index] = Some(Deferred { sub: out.ptr(), _keep: Some(out) });
             } else {
                 d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), dims.d, rows * dims.hd)?;
+                d.maybe_capture_completed_tap(layer, x.ptr(), tile.start, rows)?;
             }
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
         }
@@ -2458,18 +2580,17 @@ impl Qwen4ExpModel {
         vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
         mrope_pos: Option<&[i32]>,
     ) -> Result<(DeviceBuf, DeviceBuf)> {
-        let ids = self
-            .dflash_target_layers
+        let capture = self
+            .dflash_taps
             .as_ref()
-            .ok_or("prefill_batch_multimodal_with_taps called without DFlash target layers")?
-            .clone();
+            .ok_or("prefill_batch_multimodal_with_taps called without DFlash target layers")?;
         let taps = self
             .dev
             .ctx
-            .alloc_device(tokens.len() * ids.len() * self.dev.dims.d * 2)?;
+            .alloc_device(tokens.len() * capture.layers.len() * self.dev.dims.d * 2)?;
         *self.dev.tap_capture.borrow_mut() = Some(TapCapture::new(
             taps.ptr(),
-            &ids,
+            capture,
             self.layers.len(),
         ));
         let res = self.prefill_batch_multimodal(st, tokens, vision_spans, mrope_pos);
@@ -2590,9 +2711,9 @@ impl Qwen4ExpEngine {
             .as_ref()
             .map(crate::vision::VisionSpec::fingerprint_tag)
             .unwrap_or_default();
-        let dflash_id = drafter
-            .as_ref()
-            .map(|d| (d.cfg.config_digest, d.content_digest, d.pack_mode));
+        let dflash_id = drafter.as_ref().zip(model.dflash_taps.as_ref()).map(|(d, taps)| {
+            (d.cfg.config_digest, d.content_digest, d.pack_mode, taps.source.fingerprint_tag())
+        });
         let disk = prefix_cache::open_disk_store(
             pack,
             model.pack_meta.as_ref(),

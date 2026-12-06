@@ -389,18 +389,17 @@ impl Qwen4ExpModel {
         st: &mut Qwen4ExpState,
         tokens: &[i32],
     ) -> Result<(DeviceBuf, DeviceBuf)> {
-        let ids = self
-            .dflash_target_layers
+        let capture = self
+            .dflash_taps
             .as_ref()
-            .ok_or("verify_with_taps called without DFlash target layers")?
-            .clone();
+            .ok_or("verify_with_taps called without DFlash target layers")?;
         let taps = self
             .dev
             .ctx
-            .alloc_device(tokens.len() * ids.len() * self.dev.dims.d * 2)?;
+            .alloc_device(tokens.len() * capture.layers.len() * self.dev.dims.d * 2)?;
         *self.dev.tap_capture.borrow_mut() = Some(TapCapture::new(
             taps.ptr(),
-            &ids,
+            capture,
             self.layers.len(),
         ));
         let res = self.verify(st, tokens);

@@ -9,7 +9,8 @@
 use super::*;
 use m3tis_cuda::exl3::Exl3ExpertsView;
 
-pub(super) fn enabled() -> bool {
+/// Whether the environment requests the built-in Qwen4 MTP head.
+pub fn mtp_enabled() -> bool {
     std::env::var("M3TIS_QWEN4_MTP").is_ok_and(|v| v == "1")
 }
 pub(super) fn mean_tap() -> bool {
