@@ -28,6 +28,7 @@ mod pack_identity;
 mod prefix_cache;
 mod scratch;
 use scratch::{Scratch, Temporary};
+mod weight_cache;
 use ngram::NgramStore;
 #[cfg(test)]
 mod parity;
@@ -628,42 +629,30 @@ impl Qwen4ExpModel {
         pack_identity::check(dir, &st, &catalog, pack)?;
         let catalog_bytes = catalog.file_bytes;
         drop(catalog);
+        let t_load0 = Instant::now();
+        let timing = std::env::var_os("M3TIS_QWEN4_LOAD_TIMING").is_some();
         let s = ctx.stream()?;
-        let mut l = Loader {
-            ctx,
-            s: &s,
-            st: &st,
-            u: PinnedUploader::new(ctx)?,
-            resident: 0,
-        };
         let embed_loc = st.get(&format!("{PREFIX}embed_tokens.weight"))?;
         if embed_loc.shape != [VOCAB, D] || embed_loc.dtype != "BF16" {
             return Err("invalid Qwen4 embedding".into());
         }
         let embed = EmbedTable::load(&st, PREFIX, VOCAB, D)?;
-        let mut layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
-        let ple = Ple {
-            key: l.tensor(&format!("{PLE}.key_proj.weight"), &[HD, D], "F16")?,
-            value: l.tensor(&format!("{PLE}.value_proj.weight"), &[D, D], "F16")?,
-            nk: l.floats(&format!("{PLE}.norm_key.weight"), HD)?,
-            nq: l.floats(&format!("{PLE}.norm_query.weight"), HD)?,
-            nc: l.floats(&format!("{PLE}.norm_conv.weight"), HD)?,
-            conv: l.tensor(&format!("{PLE}.conv1d.weight"), &[HD, 1, 4], "F16")?,
-            bias: l.tensor(
-                &format!("{PLE}.{}.head_bias", ngram::TABLE),
-                &[16, 160],
-                "F16",
-            )?,
-        };
         let store = NgramStore::open(&st, dir, cfg.eos)?;
-        let mut final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
-        let head = l.dense("lm_head", VOCAB, D)?;
-        let before_mtp = l.resident;
-        let mut mtp = if mtp::enabled() { Some(mtp::MtpHead::load(&mut l)?) } else { None };
-        let mut mtp_bytes = l.resident - before_mtp;
-        l.u.sync(&s)?;
-        let mut dense_bytes = before_mtp;
-        drop(l);
+        if timing {
+            eprintln!("[load-timing] embed+ngram: {:.2}s", t_load0.elapsed().as_secs_f64());
+        }
+        let t_dev = Instant::now();
+        let int8 = hc_int8();
+        let with_mtp = mtp::enabled();
+        let (wgt_store, wgt_st_meta_pre) = weight_cache::open_store(
+            dir,
+            &st,
+            depth,
+            int8,
+            with_mtp,
+            opts.weight_cache_dir.as_deref(),
+            opts.weight_cache_max_gib,
+        );
         let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
         let compact = CompactMoe::new(ctx, expert_rows)?;
         let route_counter = ctx.alloc_device(4)?;
@@ -694,87 +683,286 @@ impl Qwen4ExpModel {
             ctx: ctx.clone(),
             s,
         };
-        let int8 = hc_int8();
-        let mut retired = Vec::new();
-        for site in layers.iter_mut().flat_map(|layer| [&mut layer.attn_site, &mut layer.mlp_site])
-            .chain(std::iter::once(&mut final_site))
-        {
-            let before = site.bytes();
-            if int8 {
-                site.quantize(&dev, &mut retired)?;
-            } else if let HcWeights::Half { down, .. } = &site.weights {
-                dev.op.pack_projection(&dev.s, down)?;
-            }
-            dense_bytes = dense_bytes + site.bytes() - before;
-            if let Some(inject) = &site.inject {
-                dev.op.pack_projection(&dev.s, inject)?;
-            }
+        if timing {
+            eprintln!("[load-timing] cuda_modules+scratch: {:.2}s", t_dev.elapsed().as_secs_f64());
         }
-        if let Some(m) = &mut mtp {
-            for site in [&mut m.layer.attn_site, &mut m.layer.mlp_site, &mut m.final_site] {
-                let before = site.bytes();
-                if int8 {
-                    site.quantize(&dev, &mut retired)?;
-                } else if let HcWeights::Half { down, .. } = &site.weights {
-                    dev.op.pack_projection(&dev.s, down)?;
+
+        let open_pool_and_scales = || -> Result<(TieredExpertPool, Option<std::fs::Metadata>, Exl3ScaleBank)> {
+            let t_pool = Instant::now();
+            let vram_gib = match opts.vram_gib {
+                Some(explicit) => explicit,
+                None => {
+                    let (free, _) = ctx.mem_info()?;
+                    // Dense weights, CUDA modules, operator scratch and KV already exist. Leave
+                    // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
+                    let batch = opts.prefill_batch.clamp(CHUNK, PREFILL_BATCH).min(opts.max_ctx);
+                    let headroom = (1536 + 128) << 20;
+                    let available = free.saturating_sub(headroom + batch * ((HD + D) * 4 + 136));
+                    // Per expert: 19,200 scale bytes plus pointers. Budget against the smaller trellis.
+                    let gib = available as f64 / (1u64 << 30) as f64 / 1.013;
+                    if gib < 2.0 {
+                        return Err("insufficient free VRAM for Flash-Next expert slabs and desktop headroom".into());
+                    }
+                    gib
                 }
-                mtp_bytes = mtp_bytes + site.bytes() - before;
-                if let Some(inject) = &site.inject {
-                    dev.op.pack_projection(&dev.s, inject)?;
-                }
+            };
+            let pool = TieredExpertPool::open_layer_lru(
+                ctx,
+                pack,
+                vram_gib,
+                opts.ram_gib,
+                opts.ram_policy,
+                opts.sqpoll,
+                10,
+            )?;
+            let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
+            if pool.catalog.file_bytes != catalog_bytes {
+                return Err(format!("{} changed while loading", pack.display()).into());
             }
-        }
-        dev.s.synchronize()?;
-        drop(retired);
-        for layer in &layers {
-            if let Mixer::Gdn(gdn) = &layer.mixer {
-                dev.op.pack_projection(&dev.s, &gdn.a)?;
-                dev.op.pack_projection(&dev.s, &gdn.b)?;
+            let scales = Exl3ScaleBank::alloc(ctx, depth * 512, pool.vram_slots(), D, 640)?;
+            if timing {
+                eprintln!("[load-timing] open_pool_and_scales: {:.2}s", t_pool.elapsed().as_secs_f64());
             }
-            dev.op.pack_projection(&dev.s, &layer.moe.sg)?;
-        }
-        if let Some(m) = &mut mtp {
-            dev.op.pack_projection(&dev.s, &m.layer.moe.sg)?;
-            m.finish(&dev, opts.max_ctx)?;
-            mtp_bytes += m.extra_weight_bytes();
-        }
-        let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
-        let vram_gib = match opts.vram_gib {
-            Some(explicit) => explicit,
-            None => {
-                let (free, _) = ctx.mem_info()?;
-                // Dense weights, CUDA modules, operator scratch and KV already exist. Leave
-                // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
-                let batch = opts.prefill_batch.clamp(CHUNK, PREFILL_BATCH).min(opts.max_ctx);
-                let headroom = (1536 + 128) << 20;
-                let available = free.saturating_sub(headroom + batch * ((HD + D) * 4 + 136));
-                // Per expert: 19,200 scale bytes plus pointers. Budget against the smaller trellis.
-                let gib = available as f64 / (1u64 << 30) as f64 / 1.013;
-                if gib < 2.0 {
-                    return Err("insufficient free VRAM for Flash-Next expert slabs and desktop headroom".into());
-                }
-                gib
-            }
+            Ok((pool, pack_meta, scales))
         };
-        let mut pool = TieredExpertPool::open_layer_lru(
-            ctx,
-            pack,
-            vram_gib,
-            opts.ram_gib,
-            opts.ram_policy,
-            opts.sqpoll,
-            10,
-        )?;
-        let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
-        if pool.catalog.file_bytes != catalog_bytes {
-            return Err(format!("{} changed while loading", pack.display()).into());
-        }
-        let mut scales = Exl3ScaleBank::alloc(ctx, depth * 512, pool.vram_slots(), D, 640)?;
-        for i in 0..depth {
-            for e in 0..512 {
-                scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * 512 + e)?;
+
+        let mut discard_wgt_store = false;
+        let warm_loaded = if let Some(ref store) = wgt_store {
+            match store.open_reader(ctx) {
+                Ok(Some(mut reader)) => {
+                    let flen = reader.file_len();
+                    let (rdev, rino) = reader.file_identity();
+                    let warm_res = (|| -> Result<_> {
+                        let t_d = Instant::now();
+                        let mut dense = weight_cache::read_dense(&mut reader, &dev, depth, int8, with_mtp)?;
+                        let dense_secs = t_d.elapsed().as_secs_f64();
+                        if let Some(m) = &mut dense.mtp {
+                            m.finish(&dev, opts.max_ctx)?;
+                            dense.mtp_bytes += m.extra_weight_bytes();
+                        }
+                        let state = Self::allocate_state(&dev, &dense.layers, cfg.eos, opts.max_ctx)?;
+                        let (pool, pack_meta, mut scales) = open_pool_and_scales()?;
+                        let t_sc = Instant::now();
+                        weight_cache::read_scales(&mut reader, &mut scales)?;
+                        reader.finish_verify(&dev.s)?;
+                        let scales_secs = t_sc.elapsed().as_secs_f64();
+                        Ok((dense, state, pool, pack_meta, scales, dense_secs + scales_secs))
+                    })();
+                    match warm_res {
+                        Ok((dense, state, pool, pack_meta, scales, cache_io_secs)) => {
+                            drop(reader);
+                            let meta_unchanged = wgt_st_meta_pre.is_some()
+                                && st.shards_meta_digest().ok() == wgt_st_meta_pre;
+                            if !meta_unchanged {
+                                eprintln!(
+                                    "[weight-cache] checkpoint shards changed during warm load of {}; falling back to cold load",
+                                    store.filename()
+                                );
+                                discard_wgt_store = true;
+                                drop((dense, state, pool, pack_meta, scales));
+                                None
+                            } else {
+                                eprintln!(
+                                    "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
+                                    store.filename(),
+                                    flen as f64 / (1024.0 * 1024.0),
+                                    cache_io_secs,
+                                );
+                                Some((dense, state, pool, pack_meta, scales))
+                            }
+                        }
+                        Err(e) => {
+                            if crate::weight_cache::is_cache_data_error(e.as_ref()) {
+                                eprintln!(
+                                    "[weight-cache] invalid entry {} ({e}); rebuilding from safetensors",
+                                    store.filename()
+                                );
+                                store.invalidate_if_same(rdev, rino);
+                            } else {
+                                eprintln!(
+                                    "[weight-cache] warm load aborted by runtime error ({e}); falling back without deleting cache"
+                                );
+                            }
+                            drop(reader);
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("[weight-cache] open failed ({e}); loading cold from safetensors");
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
+
+        let (layers, ple, final_site, head, mtp, dense_bytes, mtp_bytes, state, mut pool, pack_meta, mut scales) =
+            if let Some((dense, state, pool, pack_meta, scales)) = warm_loaded {
+                (
+                    dense.layers,
+                    dense.ple,
+                    dense.final_site,
+                    dense.head,
+                    dense.mtp,
+                    dense.dense_bytes,
+                    dense.mtp_bytes,
+                    state,
+                    pool,
+                    pack_meta,
+                    scales,
+                )
+            } else {
+                let t_cold_dense = Instant::now();
+                let mut l = Loader {
+                    ctx,
+                    s: &dev.s,
+                    st: &st,
+                    u: PinnedUploader::new(ctx)?,
+                    resident: 0,
+                };
+                let mut layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
+                let ple = Ple {
+                    key: l.tensor(&format!("{PLE}.key_proj.weight"), &[HD, D], "F16")?,
+                    value: l.tensor(&format!("{PLE}.value_proj.weight"), &[D, D], "F16")?,
+                    nk: l.floats(&format!("{PLE}.norm_key.weight"), HD)?,
+                    nq: l.floats(&format!("{PLE}.norm_query.weight"), HD)?,
+                    nc: l.floats(&format!("{PLE}.norm_conv.weight"), HD)?,
+                    conv: l.tensor(&format!("{PLE}.conv1d.weight"), &[HD, 1, 4], "F16")?,
+                    bias: l.tensor(
+                        &format!("{PLE}.{}.head_bias", ngram::TABLE),
+                        &[16, 160],
+                        "F16",
+                    )?,
+                };
+                let mut final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
+                let head = l.dense("lm_head", VOCAB, D)?;
+                let before_mtp = l.resident;
+                let mut mtp = if with_mtp { Some(mtp::MtpHead::load(&mut l)?) } else { None };
+                let mut mtp_bytes = l.resident - before_mtp;
+                l.u.sync(&dev.s)?;
+                let mut dense_bytes = before_mtp;
+                drop(l);
+                let mut retired = Vec::new();
+                for site in layers.iter_mut().flat_map(|layer| [&mut layer.attn_site, &mut layer.mlp_site])
+                    .chain(std::iter::once(&mut final_site))
+                {
+                    let before = site.bytes();
+                    if int8 {
+                        site.quantize(&dev, &mut retired)?;
+                    } else if let HcWeights::Half { down, .. } = &site.weights {
+                        dev.op.pack_projection(&dev.s, down)?;
+                    }
+                    dense_bytes = dense_bytes + site.bytes() - before;
+                    if let Some(inject) = &site.inject {
+                        dev.op.pack_projection(&dev.s, inject)?;
+                    }
+                }
+                if let Some(m) = &mut mtp {
+                    for site in [&mut m.layer.attn_site, &mut m.layer.mlp_site, &mut m.final_site] {
+                        let before = site.bytes();
+                        if int8 {
+                            site.quantize(&dev, &mut retired)?;
+                        } else if let HcWeights::Half { down, .. } = &site.weights {
+                            dev.op.pack_projection(&dev.s, down)?;
+                        }
+                        mtp_bytes = mtp_bytes + site.bytes() - before;
+                        if let Some(inject) = &site.inject {
+                            dev.op.pack_projection(&dev.s, inject)?;
+                        }
+                    }
+                }
+                dev.s.synchronize()?;
+                drop(retired);
+                for layer in &layers {
+                    if let Mixer::Gdn(gdn) = &layer.mixer {
+                        dev.op.pack_projection(&dev.s, &gdn.a)?;
+                        dev.op.pack_projection(&dev.s, &gdn.b)?;
+                    }
+                    dev.op.pack_projection(&dev.s, &layer.moe.sg)?;
+                }
+                if let Some(m) = &mut mtp {
+                    dev.op.pack_projection(&dev.s, &m.layer.moe.sg)?;
+                    m.finish(&dev, opts.max_ctx)?;
+                    mtp_bytes += m.extra_weight_bytes();
+                }
+                let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx)?;
+                if timing {
+                    eprintln!("[load-timing] cold_dense+quant+state: {:.2}s", t_cold_dense.elapsed().as_secs_f64());
+                }
+                let (pool, pack_meta, mut scales) = open_pool_and_scales()?;
+                let t_cold_sc = Instant::now();
+                for i in 0..depth {
+                    for e in 0..512 {
+                        scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * 512 + e)?;
+                    }
+                }
+                dev.s.synchronize()?;
+                if timing {
+                    eprintln!("[load-timing] cold_scales: {:.2}s", t_cold_sc.elapsed().as_secs_f64());
+                }
+                if !discard_wgt_store {
+                    if let Some(ref store) = wgt_store {
+                        let meta_unchanged = wgt_st_meta_pre.is_some()
+                            && st.shards_meta_digest().ok() == wgt_st_meta_pre;
+                        if meta_unchanged {
+                            let t_save = Instant::now();
+                            match weight_cache::save(
+                                store,
+                                &dev,
+                                depth,
+                                int8,
+                                &layers,
+                                &ple,
+                                &final_site,
+                                &head,
+                                mtp.as_ref(),
+                                &scales,
+                                wgt_st_meta_pre.unwrap_or(0),
+                            ) {
+                                Ok((true, total_bytes)) => {
+                                    eprintln!(
+                                        "[weight-cache] SAVED {} ({:.1} MiB in {:.2}s)",
+                                        store.filename(),
+                                        total_bytes as f64 / (1024.0 * 1024.0),
+                                        t_save.elapsed().as_secs_f64(),
+                                    );
+                                }
+                                Ok((false, needed)) => {
+                                    eprintln!(
+                                        "[weight-cache] skipped {} ({:.1} MiB exceeds {:.1} GiB quota)",
+                                        store.filename(),
+                                        needed as f64 / (1024.0 * 1024.0),
+                                        opts.weight_cache_max_gib,
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("[weight-cache] warning: save failed ({e})");
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "[weight-cache] skipped save of {}: checkpoint shards changed during load",
+                                store.filename()
+                            );
+                        }
+                    }
+                }
+                (
+                    layers,
+                    ple,
+                    final_site,
+                    head,
+                    mtp,
+                    dense_bytes,
+                    mtp_bytes,
+                    state,
+                    pool,
+                    pack_meta,
+                    scales,
+                )
+            };
         let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &dev.s, 6)?;
         dev.s.synchronize()?;
         let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram && depth == cfg.num_layers {

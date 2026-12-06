@@ -20,14 +20,14 @@ pub(super) fn position_shift() -> usize {
 }
 
 pub(super) struct MtpHead {
-    norm_hidden: DeviceBuf,
+    pub(super) norm_hidden: DeviceBuf,
     /// The embedding norm repeated per stream, so `q4_norm` can take one row per group.
-    norm_embed: DeviceBuf,
-    fc_hidden: Exl3Weight,
-    fc_embedding: Exl3Weight,
+    pub(super) norm_embed: DeviceBuf,
+    pub(super) fc_hidden: Exl3Weight,
+    pub(super) fc_embedding: Exl3Weight,
     pub(super) layer: Layer,
     pub(super) final_site: HcSite,
-    experts: Vec<[Exl3Weight; 3]>,
+    pub(super) experts: Vec<[Exl3Weight; 3]>,
     tables: Vec<DeviceBuf>,
     scales: Vec<DeviceBuf>,
     state: Option<MixerState>,
@@ -40,6 +40,33 @@ pub(super) struct MtpHead {
 }
 
 impl MtpHead {
+    pub(super) fn from_cached(
+        norm_hidden: DeviceBuf,
+        norm_embed: DeviceBuf,
+        fc_hidden: Exl3Weight,
+        fc_embedding: Exl3Weight,
+        layer: Layer,
+        final_site: HcSite,
+        experts: Vec<[Exl3Weight; 3]>,
+    ) -> Self {
+        Self {
+            norm_hidden,
+            norm_embed,
+            fc_hidden,
+            fc_embedding,
+            layer,
+            final_site,
+            experts,
+            tables: Vec::new(),
+            scales: Vec::new(),
+            state: None,
+            draft_host_emb: None,
+            draft_dev_emb: None,
+            draft_x: None,
+            draft_ping: 0,
+        }
+    }
+
     pub(super) fn load(l: &mut Loader) -> Result<Self> {
         let norm_hidden = l.floats("mtp.pre_fc_norm_hidden.weight", HD)?;
         let embed = l.floats("mtp.pre_fc_norm_embedding.weight", D)?;

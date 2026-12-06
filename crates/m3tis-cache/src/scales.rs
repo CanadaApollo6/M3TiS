@@ -195,6 +195,18 @@ impl Exl3ScaleBank {
             .collect()
     }
 
+    #[inline]
+    pub fn ram_slice(&self, idx: usize) -> &[u8] {
+        self.ram[idx].as_slice()
+    }
+
+    /// Full mutable byte slice for one host-resident scale slab (`idx` in `0..NUM_SCALES`),
+    /// used for bulk sequential hydration (e.g., `M3TISWGT` weight cache). Clears VRAM mirrors.
+    pub fn ram_slice_mut(&mut self, idx: usize) -> &mut [u8] {
+        self.slot_owner.fill(-1);
+        self.ram[idx].as_mut_slice()
+    }
+
     /// Mutable byte slice for one expert's host-resident scale tensor (`idx` in `0..NUM_SCALES`).
     /// Invalidates any active VRAM mirror for `global_key` so subsequent syncs re-upload fresh bytes.
     /// Forms the mutable slice strictly over `global_key`'s byte range without aliasing other experts.

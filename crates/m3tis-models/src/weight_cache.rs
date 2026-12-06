@@ -903,6 +903,43 @@ impl WeightCacheReader {
         Ok(out)
     }
 
+    /// Stream an exact-sized `HostBlob` entry straight into caller-provided memory (e.g., pinned RAM
+    /// scale slabs) without intermediate heap allocation.
+    pub fn read_host_bytes_into(
+        &mut self,
+        expected_key: &str,
+        dst: &mut [u8],
+    ) -> Result<(), Box<dyn Error>> {
+        let ent = self.next_entry(expected_key)?;
+        if ent.kind != WeightEntryKind::HostBlob || ent.buf1_len != 0 {
+            return Err(Box::new(WeightCacheDataError(format!(
+                "M3TISWGT entry '{expected_key}' is not HostBlob"
+            ))));
+        }
+        let len = usize::try_from(ent.buf0_len)
+            .map_err(|e| WeightCacheDataError(format!("M3TISWGT host blob length overflow: {e}")))?;
+        if len != dst.len() {
+            return Err(Box::new(WeightCacheDataError(format!(
+                "M3TISWGT host blob '{expected_key}' length mismatch: got {len}, expected {}",
+                dst.len()
+            ))));
+        }
+        let mut off = 0usize;
+        while off < len {
+            if self.buf_pos == self.buf_len {
+                self.refill_chunk()?;
+            }
+            let s = self.slot;
+            let avail = self.buf_len - self.buf_pos;
+            let take = (len - off).min(avail);
+            dst[off..off + take]
+                .copy_from_slice(&self.pinned[s].as_slice()[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            off += take;
+        }
+        Ok(())
+    }
+
     /// Drain all pending DMA transfers, verify every TOC entry was consumed, verify the whole-file
     /// streaming integrity digest, refresh LRU mtime, and release OS page cache.
     /// Borrows `&mut self` so callers keep the underlying `File` open across `invalidate_if_same`
