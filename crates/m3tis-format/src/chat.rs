@@ -100,7 +100,6 @@ pub fn parse_openai_message_content(
         JsonVal::Arr(arr) => {
             let mut text_concat = String::new();
             let mut parts = Vec::with_capacity(arr.len());
-            let mut saw_image = false;
             for item in arr {
                 if let JsonVal::Str(s) = item {
                     text_concat.push_str(s);
@@ -126,7 +125,6 @@ pub fn parse_openai_message_content(
                     let idx = image_urls.len();
                     image_urls.push(url.to_owned());
                     parts.push(ChatContentPart::Image(idx));
-                    saw_image = true;
                 } else if ptype.is_none() || matches!(ptype, Some("text" | "input_text")) {
                     if let Some(t) = item.get_str("text") {
                         text_concat.push_str(t);
@@ -134,11 +132,7 @@ pub fn parse_openai_message_content(
                     }
                 }
             }
-            if saw_image {
-                Ok((text_concat, parts))
-            } else {
-                Ok((text_concat, Vec::new()))
-            }
+            Ok((text_concat, parts))
         }
         _ => Err("message.content must be a string, array, or null".to_owned()),
     }
@@ -156,12 +150,7 @@ fn push_seg_text(segs: &mut Vec<PromptSegment>, text: &str) {
 }
 
 fn push_seg_literal(segs: &mut Vec<PromptSegment>, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    if let Some(PromptSegment::LiteralText(last)) = segs.last_mut() {
-        last.push_str(text);
-    } else {
+    if !text.is_empty() {
         segs.push(PromptSegment::LiteralText(text.to_owned()));
     }
 }
@@ -182,6 +171,17 @@ pub enum ControlTag {
     ThinkClose,
     ToolCallOpen,
     ToolCallClose,
+}
+
+impl ControlTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlTag::ThinkOpen => "<think>",
+            ControlTag::ThinkClose => "</think>",
+            ControlTag::ToolCallOpen => "<tool_call>",
+            ControlTag::ToolCallClose => "</tool_call>",
+        }
+    }
 }
 
 /// Incremental output delta produced by [`Glm53StreamParser`].
@@ -853,21 +853,19 @@ fn qwen4_effort(
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
 ) -> Result<&'static str, String> {
-    let norm = reasoning_effort
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let eff = match norm.as_deref() {
+    let eff = match reasoning_effort {
         None => None,
-        Some("xhigh") => Some("xhigh"),
-        Some("high") => Some("high"),
-        Some("low" | "minimal") => Some("low"),
-        Some("off" | "none" | "disabled") => Some("off"),
-        Some(other) => {
-            return Err(format!(
-                "unsupported reasoning_effort '{other}' (expected xhigh, high, low, or off)"
-            ));
-        }
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "xhigh" => Some("xhigh"),
+            "high" => Some("high"),
+            "low" | "minimal" => Some("low"),
+            "off" | "none" | "disabled" => Some("off"),
+            other => {
+                return Err(format!(
+                    "unsupported reasoning_effort '{other}' (expected xhigh, high, low, or off)"
+                ));
+            }
+        },
     };
     if enable_thinking {
         match eff {
@@ -902,7 +900,7 @@ fn push_qwen4_parts(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPart]) {
 }
 
 fn push_qwen4_assistant_content(segs: &mut Vec<PromptSegment>, m: &RichChatMessage) {
-    if !m.has_images() {
+    if m.content_parts.is_empty() {
         push_seg_literal(segs, m.content.trim());
         return;
     }
@@ -1035,7 +1033,7 @@ pub fn format_qwen4_messages_segments(
         match m.role.as_str() {
             "system" | "developer" => {
                 push_seg_text(&mut segs, "<|im_start|>system\n");
-                if m.has_images() {
+                if !m.content_parts.is_empty() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
                     push_seg_literal(&mut segs, &m.content);
@@ -1044,7 +1042,7 @@ pub fn format_qwen4_messages_segments(
             }
             "user" => {
                 push_seg_text(&mut segs, "<|im_start|>user\n");
-                if m.has_images() {
+                if !m.content_parts.is_empty() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
                     push_seg_literal(&mut segs, &m.content);
@@ -1078,7 +1076,7 @@ pub fn format_qwen4_messages_segments(
             }
             "tool" => {
                 push_seg_text(&mut segs, "<|im_start|>tool\n");
-                if m.has_images() {
+                if !m.content_parts.is_empty() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
                     push_seg_literal(&mut segs, &m.content);
@@ -1087,7 +1085,7 @@ pub fn format_qwen4_messages_segments(
             }
             _ => {
                 push_seg_text(&mut segs, "<|im_start|>user\n");
-                if m.has_images() {
+                if !m.content_parts.is_empty() {
                     push_qwen4_parts(&mut segs, &m.content_parts);
                 } else {
                     push_seg_literal(&mut segs, &m.content);
@@ -1195,53 +1193,146 @@ impl Glm53StreamParser {
     }
 
     /// Apply a dedicated protocol control token transition for token-ID-driven protocols (e.g. Qwen4).
+    ///
+    /// Matches `encoding_qwen4.py`:
+    /// - Reasoning stays active until the dedicated `</think>` token (control tags inside reasoning
+    ///   remain part of `reasoning_content` and never open tool calls).
+    /// - Tool calls open only from `Content` on `<tool_call>` and emit only on dedicated `</tool_call>`
+    ///   with strict line-delimited `<function=...> / <parameter=...>` parsing.
     pub fn push_control_tag(&mut self, tag: ControlTag) -> Vec<StreamDelta> {
         let mut out = Vec::new();
-        match tag {
-            ControlTag::ThinkOpen => {
-                if self.state == ParserState::Content {
-                    if !self.buf.is_empty() {
-                        out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
-                    }
-                    self.state = ParserState::Thinking;
-                }
-            }
-            ControlTag::ThinkClose => {
-                if self.state == ParserState::Thinking {
+        match self.state {
+            ParserState::Thinking => match tag {
+                ControlTag::ThinkClose => {
                     if !self.buf.is_empty() {
                         out.push(StreamDelta::Reasoning(std::mem::take(&mut self.buf)));
                     }
                     self.state = ParserState::Content;
                 }
-            }
-            ControlTag::ToolCallOpen => match self.state {
-                ParserState::Thinking => {
+                ControlTag::ThinkOpen | ControlTag::ToolCallOpen | ControlTag::ToolCallClose => {
                     if !self.buf.is_empty() {
                         out.push(StreamDelta::Reasoning(std::mem::take(&mut self.buf)));
                     }
-                    self.tool_buf.clear();
-                    self.state = ParserState::InToolCall;
+                    out.push(StreamDelta::Reasoning(tag.as_str().to_owned()));
                 }
-                ParserState::Content => {
+            },
+            ParserState::Content => match tag {
+                ControlTag::ToolCallOpen => {
                     if !self.buf.is_empty() {
                         out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
                     }
                     self.tool_buf.clear();
                     self.state = ParserState::InToolCall;
                 }
-                ParserState::InToolCall => {}
+                ControlTag::ThinkOpen | ControlTag::ThinkClose | ControlTag::ToolCallClose => {}
             },
-            ControlTag::ToolCallClose => {
-                if self.state == ParserState::InToolCall {
+            ParserState::InToolCall => match tag {
+                ControlTag::ToolCallClose => {
                     let body = std::mem::take(&mut self.tool_buf);
                     self.state = ParserState::Content;
-                    if let Some(tc) = self.parse_tool_call_body(&body) {
+                    if let Some(tc) = self.parse_qwen4_tool_call_body(&body) {
                         out.push(StreamDelta::ToolCall(tc));
                     }
                 }
+                ControlTag::ThinkOpen | ControlTag::ThinkClose | ControlTag::ToolCallOpen => {
+                    self.tool_buf.push_str(tag.as_str());
+                }
+            },
+        }
+        out
+    }
+
+    /// Finalize token-ID-driven parsing at end-of-generation: flush any buffered literal text
+    /// without promoting an unclosed `<tool_call>` block to a tool call (preserving `length`).
+    pub fn finish_literal(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        match self.state {
+            ParserState::Thinking => {
+                if !self.buf.is_empty() {
+                    out.push(StreamDelta::Reasoning(std::mem::take(&mut self.buf)));
+                }
+            }
+            ParserState::Content => {
+                if !self.buf.is_empty() {
+                    out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+                }
+            }
+            ParserState::InToolCall => {
+                self.buf.clear();
+                self.tool_buf.clear();
+                self.state = ParserState::Content;
             }
         }
         out
+    }
+
+    /// Strict line-delimited Qwen4 XML tool-call parser matching `encoding_qwen4.py` (`_CALL_RE` / `_ARG_RE`)
+    /// and `qwen4_detector.py`: requires `\n<function=NAME>\n...\n</function>\n` (CRLF accepted)
+    /// and line-anchored `<parameter=KEY>\nVALUE\n</parameter>` delimiters so inline `</parameter>`
+    /// or `</function>` inside argument values stay intact.
+    fn parse_qwen4_tool_call_body(&mut self, body: &str) -> Option<ParsedToolCall> {
+        let norm: std::borrow::Cow<'_, str> = if body.contains('\r') {
+            std::borrow::Cow::Owned(body.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(body)
+        };
+        let rest = norm.strip_prefix('\n')?;
+        let after_fn = rest.strip_prefix("<function=")?;
+        let gt_nl = after_fn.find(">\n")?;
+        let name = after_fn[..gt_nl].trim();
+        if name.is_empty() {
+            return None;
+        }
+        let inner = after_fn[gt_nl + 2..].strip_suffix("</function>\n")?;
+
+        let schema_types = self.tool_types.get(name);
+        let mut args_json = String::from("{");
+        let mut first = true;
+        let mut cur = inner;
+        let mut at_line_start = true;
+        while !cur.is_empty() {
+            let param_start = if at_line_start && cur.starts_with("<parameter=") {
+                Some(0usize)
+            } else {
+                cur.find("\n<parameter=").map(|idx| idx + 1)
+            };
+            let Some(ps) = param_start else {
+                break;
+            };
+            let after_peq = &cur[ps + "<parameter=".len()..];
+            let Some(pgt) = after_peq.find(">\n") else {
+                break;
+            };
+            let key = &after_peq[..pgt];
+            let after_open = &after_peq[pgt + 2..];
+            let Some(pe) = after_open.find("\n</parameter>") else {
+                break;
+            };
+            let raw_val = &after_open[..pe];
+            cur = &after_open[pe + "\n</parameter>".len()..];
+            at_line_start = false;
+            if !first {
+                args_json.push(',');
+            }
+            first = false;
+            args_json.push_str(&json_quote(key));
+            args_json.push(':');
+            let expected = schema_types
+                .and_then(|m| m.get(key))
+                .copied()
+                .unwrap_or(ToolParamType::Any);
+            args_json.push_str(&format_typed_arg_value(raw_val, expected));
+        }
+        args_json.push('}');
+        let index = self.call_counter;
+        self.call_counter += 1;
+        let id = format!("{}_{}", self.id_prefix, index + 1);
+        Some(ParsedToolCall {
+            index,
+            id,
+            name: name.to_owned(),
+            arguments_json: args_json,
+        })
     }
 
     /// Flush all buffered text at end-of-generation.
@@ -2500,7 +2591,7 @@ mod tests {
             parse_openai_message_content(Some(&hist_val), &mut hist_urls).unwrap();
         assert_eq!(hist_text, "Allowed prefix.");
         assert!(hist_urls.is_empty());
-        assert!(hist_parts.is_empty());
+        assert_eq!(hist_parts, vec![ChatContentPart::Text("Allowed prefix.".into())]);
     }
 
     #[test]
@@ -2624,31 +2715,90 @@ mod tests {
         ));
         assert!(hist_segs.contains(&PromptSegment::LiteralText("Before </think> after".into())));
 
-        // 3. Conflicting thinking settings are rejected cleanly.
+        // 3. Conflicting and invalid thinking settings are rejected cleanly.
         assert!(format_qwen4_messages_segments(&hist, &[], true, Some("off")).is_err());
         assert!(format_qwen4_messages_segments(&hist, &[], false, Some("high")).is_err());
         assert!(format_qwen4_messages_segments(&hist, &[], true, Some("bogus")).is_err());
+        assert!(format_qwen4_messages_segments(&hist, &[], true, Some("")).is_err());
+        assert!(format_qwen4_messages_segments(&hist, &[], true, Some("   ")).is_err());
         assert!(format_qwen4_messages_segments(&hist, &[], false, Some("off")).is_ok());
 
-        // 4. Token-ID-driven stream parser keeps literal `<think>`/`</tool_call>` as data.
+        // 4. Multipart text arrays preserve part boundaries (both text-only and with images).
+        let split_json = parse_json(
+            br#"[{"type":"text","text":"hel"},{"type":"text","text":"lo"}]"#,
+        )
+        .unwrap();
+        let mut urls = Vec::new();
+        let (txt, parts) = parse_openai_message_content(Some(&split_json), &mut urls).unwrap();
+        assert_eq!(txt, "hello");
+        assert_eq!(
+            parts,
+            vec![
+                ChatContentPart::Text("hel".into()),
+                ChatContentPart::Text("lo".into()),
+            ]
+        );
+        let split_msg = vec![RichChatMessage {
+            role: "user".into(),
+            content: txt,
+            content_parts: parts,
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let split_segs = format_qwen4_messages_segments(&split_msg, &[], false, None).unwrap();
+        let hel_pos = split_segs
+            .iter()
+            .position(|s| s == &PromptSegment::LiteralText("hel".into()))
+            .expect("must keep 'hel' segment separate");
+        assert_eq!(
+            split_segs.get(hel_pos + 1),
+            Some(&PromptSegment::LiteralText("lo".into()))
+        );
+
+        // 5. Token-ID-driven stream parser:
+        //    - `<tool_call>` inside reasoning stays in reasoning until `</think>` (S11)
+        //    - literal `<think>`/`</tool_call>`/`</parameter>`/`</function>` stay intact (S4, S15)
+        //    - unclosed `<tool_call>` at EOF is never promoted to a call (S4)
         let mut p = Glm53StreamParser::new(true, &[], "call_q4");
         let mut deltas = Vec::new();
-        deltas.extend(p.push_literal("plan with literal </think> text"));
+        deltas.extend(p.push_literal("before "));
+        deltas.extend(p.push_control_tag(ControlTag::ToolCallOpen));
+        deltas.extend(p.push_literal("\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n"));
+        deltas.extend(p.push_control_tag(ControlTag::ToolCallClose));
+        deltas.extend(p.push_literal(" after"));
         deltas.extend(p.push_control_tag(ControlTag::ThinkClose));
         deltas.extend(p.push_literal("The text <think> is literal."));
         deltas.extend(p.push_control_tag(ControlTag::ToolCallOpen));
-        deltas.extend(p.push_literal("\n<function=echo>\n<parameter=msg>\nhi </tool_call> bye\n</parameter>\n</function>\n"));
+        deltas.extend(p.push_literal(
+            "\n<function=echo>\n<parameter=a>\nwrite </parameter> verbatim\n</parameter>\n<parameter=b>\ninline </function> ok\n</parameter>\n</function>\n",
+        ));
         deltas.extend(p.push_control_tag(ControlTag::ToolCallClose));
-        deltas.extend(p.finish());
-        assert_eq!(deltas.len(), 3);
-        assert_eq!(deltas[0], StreamDelta::Reasoning("plan with literal </think> text".into()));
-        assert_eq!(deltas[1], StreamDelta::Content("The text <think> is literal.".into()));
-        match &deltas[2] {
-            StreamDelta::ToolCall(tc) => {
-                assert_eq!(tc.name, "echo");
-                assert_eq!(tc.arguments_json, r#"{"msg":"hi </tool_call> bye"}"#);
+        deltas.extend(p.finish_literal());
+        let mut r = String::new();
+        let mut c = String::new();
+        let mut calls = Vec::new();
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(s) => r.push_str(&s),
+                StreamDelta::Content(s) => c.push_str(&s),
+                StreamDelta::ToolCall(tc) => calls.push(tc),
             }
-            other => panic!("expected tool call, got {other:?}"),
         }
+        assert!(r.contains("<tool_call>") && r.contains("weather") && r.ends_with(" after"));
+        assert_eq!(c, "The text <think> is literal.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "echo");
+        assert_eq!(
+            calls[0].arguments_json,
+            r#"{"a":"write </parameter> verbatim","b":"inline </function> ok"}"#
+        );
+
+        // Unclosed `<tool_call>` cut off at max_tokens emits zero calls on finish_literal().
+        let mut p_cut = Glm53StreamParser::new(false, &[], "call_cut");
+        assert!(p_cut.push_control_tag(ControlTag::ToolCallOpen).is_empty());
+        assert!(p_cut.push_literal("\n<function=weather>\n<parameter=city>\nPar").is_empty());
+        assert!(p_cut.finish_literal().is_empty());
+        assert_eq!(p_cut.tool_call_count(), 0);
     }
 }

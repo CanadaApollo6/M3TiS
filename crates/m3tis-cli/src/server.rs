@@ -283,13 +283,29 @@ fn parse_n_param(req: &JsonVal) -> Result<usize, String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StopItem {
+    Literal(String),
+    Control(ControlTag),
+}
+
+impl StopItem {
+    fn as_str(&self) -> &str {
+        match self {
+            StopItem::Literal(s) => s.as_str(),
+            StopItem::Control(tag) => tag.as_str(),
+        }
+    }
+}
+
 /// Incremental stop-sequence matcher that holds back the longest suffix matching any stop prefix
-/// so stops inside a single token piece, across multiple pieces, and at EOF are handled identically
-/// across SSE streaming, non-streaming chat, and `/v1/completions`.
+/// so stops inside a single token piece, across multiple pieces, across control tokens, and at EOF
+/// are handled identically across SSE streaming, non-streaming chat, and `/v1/completions`.
 struct StopMatcher {
     stops: Vec<String>,
     max_stop_bytes: usize,
     pending: String,
+    pending_items: VecDeque<StopItem>,
     matched: bool,
 }
 
@@ -301,12 +317,43 @@ impl StopMatcher {
             stops,
             max_stop_bytes,
             pending: String::new(),
+            pending_items: VecDeque::new(),
             matched: false,
         }
     }
 
     fn matched(&self) -> bool {
         self.matched
+    }
+
+    fn earliest_match(&self) -> Option<usize> {
+        let mut earliest: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.pending.find(s.as_str()) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        earliest
+    }
+
+    fn suffix_hold_bytes(&self) -> usize {
+        let mut start = self
+            .pending
+            .len()
+            .saturating_sub(self.max_stop_bytes.saturating_sub(1));
+        while start < self.pending.len() && !self.pending.is_char_boundary(start) {
+            start += 1;
+        }
+        for (rel_off, _) in self.pending[start..].char_indices() {
+            let suf = &self.pending[start + rel_off..];
+            if self.stops.iter().any(|s| s.starts_with(suf)) {
+                return suf.len();
+            }
+        }
+        0
     }
 
     fn push(&mut self, piece: &str) -> (String, bool) {
@@ -317,53 +364,105 @@ impl StopMatcher {
             return (piece.to_owned(), false);
         }
         self.pending.push_str(piece);
-        let mut earliest: Option<usize> = None;
-        for s in &self.stops {
-            if let Some(pos) = self.pending.find(s.as_str()) {
-                earliest = Some(match earliest {
-                    Some(cur) => cur.min(pos),
-                    None => pos,
-                });
-            }
-        }
-        if let Some(cut) = earliest {
+        if let Some(cut) = self.earliest_match() {
             let emit = self.pending[..cut].to_owned();
             self.pending.clear();
             self.matched = true;
             return (emit, true);
         }
-
-        let mut start = self
-            .pending
-            .len()
-            .saturating_sub(self.max_stop_bytes.saturating_sub(1));
-        while start < self.pending.len() && !self.pending.is_char_boundary(start) {
-            start += 1;
-        }
-        let mut hold = 0usize;
-        for (rel_off, _) in self.pending[start..].char_indices() {
-            let suf = &self.pending[start + rel_off..];
-            if self.stops.iter().any(|s| s.starts_with(suf)) {
-                hold = suf.len();
-                break;
-            }
-        }
+        let hold = self.suffix_hold_bytes();
         let emit_len = self.pending.len() - hold;
         let emit = self.pending[..emit_len].to_owned();
         self.pending.drain(..emit_len);
         (emit, false)
     }
 
-    fn flush_held(&mut self) -> String {
+    /// Drain up to `byte_budget` bytes from `pending_items` without splitting a `Control` item.
+    /// Returns `(emitted_items, drained_bytes)`.
+    fn drain_items_prefix(&mut self, mut byte_budget: usize) -> (Vec<StopItem>, usize) {
+        let mut out = Vec::new();
+        let mut drained = 0usize;
+        while byte_budget > 0 {
+            let Some(front) = self.pending_items.front_mut() else {
+                break;
+            };
+            match front {
+                StopItem::Literal(s) => {
+                    if s.len() <= byte_budget {
+                        let len = s.len();
+                        byte_budget -= len;
+                        drained += len;
+                        out.push(self.pending_items.pop_front().unwrap());
+                    } else {
+                        let head = s[..byte_budget].to_owned();
+                        s.drain(..byte_budget);
+                        drained += byte_budget;
+                        if !head.is_empty() {
+                            out.push(StopItem::Literal(head));
+                        }
+                        byte_budget = 0;
+                    }
+                }
+                StopItem::Control(tag) => {
+                    let tlen = tag.as_str().len();
+                    if tlen <= byte_budget {
+                        byte_budget -= tlen;
+                        drained += tlen;
+                        out.push(self.pending_items.pop_front().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        (out, drained)
+    }
+
+    /// Push a typed `Literal` or `Control` item through stop matching while preserving exact
+    /// item boundaries so control tokens like `</think>` can match stop sequences cleanly without
+    /// ever confusing literal text for control tokens.
+    fn push_item(&mut self, item: StopItem) -> (Vec<StopItem>, bool) {
+        if self.matched {
+            return (Vec::new(), true);
+        }
+        if item.as_str().is_empty() {
+            return (Vec::new(), false);
+        }
+        if self.stops.is_empty() {
+            return (vec![item], false);
+        }
+        self.pending.push_str(item.as_str());
+        self.pending_items.push_back(item);
+        if let Some(cut) = self.earliest_match() {
+            let (emit, _) = self.drain_items_prefix(cut);
+            self.pending.clear();
+            self.pending_items.clear();
+            self.matched = true;
+            return (emit, true);
+        }
+        let hold = self.suffix_hold_bytes();
+        let emit_len = self.pending.len() - hold;
+        let (emit, drained) = self.drain_items_prefix(emit_len);
+        self.pending.drain(..drained);
+        (emit, false)
+    }
+
+    fn finish_items(&mut self) -> Vec<StopItem> {
+        self.pending.clear();
+        if self.matched {
+            self.pending_items.clear();
+            Vec::new()
+        } else {
+            self.pending_items.drain(..).collect()
+        }
+    }
+
+    fn finish(&mut self) -> String {
         if self.matched {
             String::new()
         } else {
             std::mem::take(&mut self.pending)
         }
-    }
-
-    fn finish(&mut self) -> String {
-        self.flush_held()
     }
 }
 
@@ -1211,43 +1310,63 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Resolve thinking toggle across OpenAI (`reasoning_effort`), Z.AI/DeepSeek (`thinking.type`),
-/// Qwen (`enable_thinking`), and `chat_template_kwargs.enable_thinking`.
-fn resolve_thinking_mode(req: &JsonVal, default_thinking: bool) -> (bool, Option<String>) {
-    let effort = req.get_str("reasoning_effort").map(|s| s.to_owned());
+/// Qwen (`enable_thinking`), and `chat_template_kwargs.enable_thinking`, validating supplied types.
+fn resolve_thinking_mode(
+    req: &JsonVal,
+    default_thinking: bool,
+) -> Result<(bool, Option<String>), String> {
+    let effort = match req.get("reasoning_effort") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Str(s)) => {
+            if s.trim().is_empty() {
+                return Err("invalid reasoning_effort: must be a non-empty string".to_owned());
+            }
+            Some(s.clone())
+        }
+        Some(_) => return Err("invalid reasoning_effort: expected string or null".to_owned()),
+    };
+
+    let parse_opt_bool = |v: Option<&JsonVal>, field: &str| -> Result<Option<bool>, String> {
+        match v {
+            None | Some(JsonVal::Null) => Ok(None),
+            Some(JsonVal::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("invalid {field}: expected boolean or null")),
+        }
+    };
 
     if let Some(thinking_v) = req.get("thinking") {
         match thinking_v {
-            JsonVal::Bool(b) => return (*b, effort),
+            JsonVal::Bool(b) => return Ok((*b, effort)),
             JsonVal::Str(s) => {
                 let on = !matches!(s.to_ascii_lowercase().as_str(), "off" | "disabled" | "none" | "false");
-                return (on, effort);
+                return Ok((on, effort));
             }
             JsonVal::Obj(_) => {
                 if let Some(t) = thinking_v.get_str("type") {
                     let on = !matches!(t.to_ascii_lowercase().as_str(), "disabled" | "off" | "none");
-                    return (on, effort);
+                    return Ok((on, effort));
                 }
             }
-            _ => {}
+            JsonVal::Null => {}
+            _ => return Err("invalid thinking parameter".to_owned()),
         }
     }
-    if let Some(b) = req.get_bool("enable_thinking") {
-        return (b, effort);
+    if let Some(b) = parse_opt_bool(req.get("enable_thinking"), "enable_thinking")? {
+        return Ok((b, effort));
     }
-    if let Some(b) = req
-        .get("chat_template_kwargs")
-        .and_then(|kw| kw.get_bool("enable_thinking"))
-    {
-        return (b, effort);
+    if let Some(kw) = req.get("chat_template_kwargs") {
+        if let Some(b) = parse_opt_bool(kw.get("enable_thinking"), "chat_template_kwargs.enable_thinking")? {
+            return Ok((b, effort));
+        }
     }
     if let Some(ref eff) = effort {
-        let low = eff.to_ascii_lowercase();
+        let low = eff.trim().to_ascii_lowercase();
         if matches!(low.as_str(), "none" | "off" | "disabled") {
-            return (false, None);
+            return Ok((false, None));
         }
-        return (true, effort);
+        return Ok((true, effort));
     }
-    (default_thinking, None)
+    Ok((default_thinking, None))
 }
 
 fn parse_chat_messages(req: &JsonVal) -> Result<(Vec<RichChatMessage>, Vec<String>), String> {
@@ -1511,16 +1630,24 @@ impl ChoiceDecoder {
         }
     }
 
-    fn feed_text(&mut self, text: &str, literal: bool, out: &mut Vec<StreamDelta>) {
+    fn feed_text(&mut self, text: &str, out: &mut Vec<StreamDelta>) {
         if text.is_empty() {
             return;
         }
         if let Some(ref mut p) = self.ink_parser {
             out.extend(p.push(text));
-        } else if literal {
-            out.extend(self.glm_parser.as_mut().unwrap().push_literal(text));
         } else {
             out.extend(self.glm_parser.as_mut().unwrap().push(text));
+        }
+    }
+
+    fn feed_stop_items(&mut self, items: Vec<StopItem>, out: &mut Vec<StreamDelta>) {
+        let parser = self.glm_parser.as_mut().unwrap();
+        for item in items {
+            match item {
+                StopItem::Literal(s) => out.extend(parser.push_literal(&s)),
+                StopItem::Control(tag) => out.extend(parser.push_control_tag(tag)),
+            }
         }
     }
 
@@ -1531,24 +1658,26 @@ impl ChoiceDecoder {
             if let Some(tag) = ctrl.classify(tok_id) {
                 let tail = self.dec.flush();
                 if !tail.is_empty() && !self.matcher.matched() {
-                    let (ready, hit_stop) = self.matcher.push(&tail);
-                    self.feed_text(&ready, true, &mut deltas);
+                    let (items, hit_stop) = self.matcher.push_item(StopItem::Literal(tail));
+                    self.feed_stop_items(items, &mut deltas);
                     if hit_stop {
                         self.stopped = true;
                         return (deltas, true);
                     }
                 }
-                let held = self.matcher.flush_held();
-                self.feed_text(&held, true, &mut deltas);
-                deltas.extend(self.glm_parser.as_mut().unwrap().push_control_tag(tag));
-                return (deltas, false);
+                let (items, hit_stop) = self.matcher.push_item(StopItem::Control(tag));
+                self.feed_stop_items(items, &mut deltas);
+                if hit_stop {
+                    self.stopped = true;
+                }
+                return (deltas, hit_stop);
             }
             let piece = self.dec.push(tokenizer, tok_id, true);
             if piece.is_empty() {
                 return (deltas, false);
             }
-            let (ready, hit_stop) = self.matcher.push(&piece);
-            self.feed_text(&ready, true, &mut deltas);
+            let (items, hit_stop) = self.matcher.push_item(StopItem::Literal(piece));
+            self.feed_stop_items(items, &mut deltas);
             if hit_stop {
                 self.stopped = true;
             }
@@ -1560,7 +1689,7 @@ impl ChoiceDecoder {
             return (deltas, false);
         }
         let (ready, hit_stop) = self.matcher.push(&piece);
-        self.feed_text(&ready, false, &mut deltas);
+        self.feed_text(&ready, &mut deltas);
         if hit_stop {
             self.stopped = true;
         }
@@ -1569,14 +1698,24 @@ impl ChoiceDecoder {
 
     fn finish(&mut self) -> Vec<StreamDelta> {
         let mut deltas = Vec::new();
-        let literal = self.qwen4_controls.is_some();
+        if self.qwen4_controls.is_some() {
+            let tail_piece = self.dec.flush();
+            if !tail_piece.is_empty() && !self.matcher.matched() {
+                let (items, _) = self.matcher.push_item(StopItem::Literal(tail_piece));
+                self.feed_stop_items(items, &mut deltas);
+            }
+            let tail_items = self.matcher.finish_items();
+            self.feed_stop_items(tail_items, &mut deltas);
+            deltas.extend(self.glm_parser.as_mut().unwrap().finish_literal());
+            return deltas;
+        }
         let tail_piece = self.dec.flush();
         if !tail_piece.is_empty() && !self.matcher.matched() {
             let (ready, _) = self.matcher.push(&tail_piece);
-            self.feed_text(&ready, literal, &mut deltas);
+            self.feed_text(&ready, &mut deltas);
         }
         let tail = self.matcher.finish();
-        self.feed_text(&tail, literal, &mut deltas);
+        self.feed_text(&tail, &mut deltas);
         if let Some(ref mut p) = self.ink_parser {
             deltas.extend(p.finish());
         } else {
@@ -1645,7 +1784,17 @@ fn handle_chat_completions(
     let temperature = req.get_f64("temperature").unwrap_or(0.0) as f32;
     let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
     let do_stream = req.get_bool("stream").unwrap_or(false);
-    let (enable_thinking, reasoning_effort) = resolve_thinking_mode(&req, cfg.default_thinking);
+    let (enable_thinking, reasoning_effort) = match resolve_thinking_mode(&req, cfg.default_thinking) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+            return Ok(());
+        }
+    };
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
     let tools = parse_openai_tools(req.get("tools"));
@@ -2514,7 +2663,7 @@ mod tests {
             ]
         }"#;
         let req = parse_json(body).unwrap();
-        let (think, effort) = resolve_thinking_mode(&req, false);
+        let (think, effort) = resolve_thinking_mode(&req, false).unwrap();
         assert!(think);
         assert_eq!(effort, None);
 
@@ -2554,13 +2703,22 @@ mod tests {
     #[test]
     fn thinking_dialect_off_overrides_default() {
         let req1 = parse_json(br#"{"thinking":{"type":"disabled"}}"#).unwrap();
-        assert_eq!(resolve_thinking_mode(&req1, true), (false, None));
+        assert_eq!(resolve_thinking_mode(&req1, true).unwrap(), (false, None));
 
         let req2 = parse_json(br#"{"reasoning_effort":"none"}"#).unwrap();
-        assert_eq!(resolve_thinking_mode(&req2, true), (false, None));
+        assert_eq!(resolve_thinking_mode(&req2, true).unwrap(), (false, None));
 
         let req3 = parse_json(br#"{"chat_template_kwargs":{"enable_thinking":true}}"#).unwrap();
-        assert_eq!(resolve_thinking_mode(&req3, false), (true, None));
+        assert_eq!(resolve_thinking_mode(&req3, false).unwrap(), (true, None));
+
+        let bad_empty = parse_json(br#"{"reasoning_effort":""}"#).unwrap();
+        assert!(resolve_thinking_mode(&bad_empty, true).is_err());
+
+        let bad_num = parse_json(br#"{"reasoning_effort":42}"#).unwrap();
+        assert!(resolve_thinking_mode(&bad_num, true).is_err());
+
+        let bad_think_type = parse_json(br#"{"enable_thinking":42}"#).unwrap();
+        assert!(resolve_thinking_mode(&bad_think_type, true).is_err());
     }
 
     #[test]
@@ -3419,7 +3577,24 @@ mod tests {
         assert_eq!(r_off, "");
         assert_eq!(c_off, "The text <think> is literal.");
 
-        // 3. Anti-injection prompt tokenization: `LiteralText` encodes `"<think>"` via ordinary BPE.
+        // 3. Stop sequence matching `</think>` stops right at the control token before content.
+        let mut dec_stop = ChoiceDecoder::new(
+            ChatTemplateKind::ChatMlQwen4,
+            &tok,
+            true,
+            &[],
+            vec!["</think>".into()],
+            "call_stop",
+        );
+        let (d0, h0) = dec_stop.push_token(&tok, 0);
+        assert!(!h0);
+        assert_eq!(d0, vec![StreamDelta::Reasoning("plan".into())]);
+        let (d1, h1) = dec_stop.push_token(&tok, 12);
+        assert!(h1, "stop='</think>' must match dedicated closing control token");
+        assert!(d1.is_empty());
+        assert!(dec_stop.finish().is_empty());
+
+        // 4. Anti-injection prompt tokenization: `LiteralText` encodes `"<think>"` via ordinary BPE.
         let segs = vec![
             PromptSegment::Text("<|im_start|>".into()),
             PromptSegment::LiteralText("<think>".into()),
@@ -3428,7 +3603,7 @@ mod tests {
         assert!(spans.is_empty());
         assert_eq!(ids, vec![10, 7, 5]);
 
-        // 4. End-to-end check on real Qwen4-35B-A3B tokenizer if present on disk.
+        // 5. End-to-end check on real Qwen4-35B-A3B tokenizer if present on disk.
         let q4_tok_path = std::path::Path::new("/home/riels/models/Qwen4-35B-A3B-exl3-3.65bpw/tokenizer.json");
         if q4_tok_path.exists() {
             let q4 = BpeTokenizer::from_path(q4_tok_path).unwrap();
@@ -3450,6 +3625,20 @@ mod tests {
             // Only the final generation prompt should emit control `<think>` (248068).
             assert_eq!(q4_ids.iter().filter(|&&id| id == 248_068).count(), 1);
             assert_eq!(*q4_ids.last().unwrap(), 248_068);
+
+            // Multipart text array ["hel", "lo"] must encode to [47473, 379], not [14556].
+            let mp_req = parse_json(
+                br#"{"messages":[{"role":"user","content":[{"type":"text","text":"hel"},{"type":"text","text":"lo"}]}]}"#,
+            )
+            .unwrap();
+            let (mp_msgs, _) = parse_chat_messages(&mp_req).unwrap();
+            let mp_segs = format_qwen4_messages_segments(&mp_msgs, &[], false, None).unwrap();
+            let (mp_ids, _) = tokenize_prompt_segments(&q4, &mp_segs, &[], 0);
+            assert!(
+                mp_ids.windows(2).any(|w| w == [47_473, 379]),
+                "expected separate part IDs [47473, 379], got {mp_ids:?}"
+            );
+            assert!(!mp_ids.contains(&14_556));
         }
     }
 }
