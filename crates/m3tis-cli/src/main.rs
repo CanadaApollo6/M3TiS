@@ -144,27 +144,39 @@ fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn 
     Ok((resolved.ckpt_dir, resolved.pack_path))
 }
 
-struct DrafterChoice {
+pub(crate) struct DrafterChoice {
     disabled: bool,
     explicit: Option<PathBuf>,
     qwen4_mtp: bool,
 }
 
 impl DrafterChoice {
-    fn from_args(args: &[String], qwen4_mtp: bool) -> Self {
-        let explicit: String = parse_flag(args, "--drafter", String::new());
-        Self {
-            disabled: has_flag(args, "--no-drafter"),
-            explicit: (!explicit.is_empty()).then(|| PathBuf::from(explicit)),
+    pub(crate) fn from_args(
+        args: &[String],
+        qwen4_mtp: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let disabled = has_flag(args, "--no-drafter");
+        let explicit = if !disabled && has_flag(args, "--drafter") {
+            let path: String = parse_flag_checked(args, "--drafter", String::new())?;
+            if path.trim().is_empty() {
+                return Err("missing value for --drafter".into());
+            }
+            Some(PathBuf::from(path))
+        } else {
+            None
+        };
+        Ok(Self {
+            disabled,
+            explicit,
             qwen4_mtp,
-        }
+        })
     }
 
     fn prefers_mtp(&self, is_flash_next: bool) -> bool {
         is_flash_next && self.qwen4_mtp && !self.disabled && self.explicit.is_none()
     }
 
-    fn allow_catalog(&self, entry: &registry::CatalogEntry) -> bool {
+    pub(crate) fn allow_catalog(&self, entry: &registry::CatalogEntry) -> bool {
         !self.disabled
             && self.explicit.is_none()
             && !self.prefers_mtp(entry.id == "qwen3.8-flash-next")
@@ -1315,7 +1327,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         "clock" => EvictionPolicy::PlainClock,
         _ => EvictionPolicy::TwoQLfu,
     };
-    let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled());
+    let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
     let no_drafter = drafter.disabled;
     let drafter_dir = drafter.dir(Some(arch), &ckpt_dir, || {
         if arch.is_qwen4() || arch == ModelArch::Inkling2Loop {
@@ -2084,7 +2096,7 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
-    let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled());
+    let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
     let no_drafter = drafter.disabled;
     let no_lora = has_flag(args, "--no-lora");
     let lora_str: String = parse_flag(args, "--lora", String::new());
@@ -2329,7 +2341,7 @@ mod tests {
         ];
         for &(flags, mtp, allow_catalog, want) in cases {
             let args = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            let choice = DrafterChoice::from_args(&args, mtp);
+            let choice = DrafterChoice::from_args(&args, mtp).unwrap();
             assert_eq!(choice.disabled, flags.contains(&"--no-drafter"));
             assert_eq!(choice.allow_catalog(entry), allow_catalog);
             let dir = choice.dir(Some(ModelArch::Qwen4Exp), ckpt.path(), || {
@@ -2338,18 +2350,41 @@ mod tests {
             });
             assert_eq!(dir.as_deref(), want);
         }
-        let mtp = DrafterChoice::from_args(&[], true);
+        let mtp = DrafterChoice::from_args(&[], true).unwrap();
         assert!(mtp.allow_catalog(moe));
         assert_eq!(
             mtp.dir(Some(ModelArch::Qwen4Moe), ckpt.path(), || Some(PathBuf::from("moe-drafter"))),
             Some(PathBuf::from("moe-drafter"))
         );
-        let auto = DrafterChoice::from_args(&[], false);
+        let auto = DrafterChoice::from_args(&[], false).unwrap();
         assert_eq!(auto.dir(Some(ModelArch::Qwen4Exp), ckpt.path(), || None), None);
         assert_eq!(
             auto.dir(Some(ModelArch::Glm5Next), ckpt.path(), || None).as_deref(),
             Some(ckpt.path())
         );
+
+        for bad in [
+            &["--drafter"][..],
+            &["--drafter", "--port", "8080"][..],
+            &["--drafter", "   "][..],
+        ] {
+            let args = bad.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let err = DrafterChoice::from_args(&args, false).err().unwrap();
+            assert!(err.to_string().contains("missing value"), "unexpected err for {bad:?}: {err}");
+        }
+        let no_dr_trailing = DrafterChoice::from_args(
+            &["--no-drafter".into(), "--drafter".into()],
+            false,
+        )
+        .unwrap();
+        assert!(no_dr_trailing.disabled);
+        assert!(!no_dr_trailing.allow_catalog(entry));
+
+        let models = registry::catalog_models(|e| mtp.allow_catalog(e), false);
+        let flash_model = models.iter().find(|m| m.entry.id == "qwen3.8-flash-next").unwrap();
+        assert_eq!(flash_model.parts.len(), 1, "MTP mode must omit Flash-Next's DFlash2 companion");
+        let moe_model = models.iter().find(|m| m.entry.id == "qwen4-35b-a3b").unwrap();
+        assert_eq!(moe_model.parts.len(), 2, "MTP mode must still include Qwen4-35B's DFlash2 companion");
     }
 
     #[test]

@@ -163,9 +163,12 @@ fn read_key() -> Key {
 }
 
 /// Draws the picker until the user chooses. Quit, Ctrl-C and EOF return `None`.
-pub fn pick(drafter: bool, lora: bool) -> std::io::Result<Option<Choice>> {
+pub fn pick(
+    allow_drafter: impl Fn(&registry::CatalogEntry) -> bool,
+    lora: bool,
+) -> std::io::Result<Option<Choice>> {
     use crate::style::{self, accent, bg, bold, dim, fg};
-    let models = registry::catalog_models(drafter, lora);
+    let models = registry::catalog_models(allow_drafter, lora);
     let root = registry::default_models_root();
     let free = root
         .as_deref()

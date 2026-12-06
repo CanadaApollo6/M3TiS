@@ -136,17 +136,15 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     }
-    let drafter = !flags
-        .iter()
-        .any(|f| matches!(f.as_str(), "--drafter" | "--no-drafter"));
+    let drafter = crate::DrafterChoice::from_args(flags, m3tis_models::qwen4_exp::mtp_enabled())?;
     let lora = !flags
         .iter()
         .any(|f| matches!(f.as_str(), "--lora" | "--no-lora"));
-    let (target, label) = match picker::pick(drafter, lora)? {
+    let (target, label) = match picker::pick(|entry| drafter.allow_catalog(entry), lora)? {
         Some(Choice::Model(entry)) => {
             let Some(dir) = registry::prepare_launch(
                 entry,
-                drafter,
+                drafter.allow_catalog(entry),
                 lora,
                 flags.iter().any(|f| f == "--plain"),
                 true,

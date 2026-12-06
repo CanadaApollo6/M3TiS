@@ -1016,12 +1016,15 @@ pub enum PackPlan {
     Skip,
 }
 
-pub fn catalog_models(drafter: bool, lora: bool) -> Vec<CatalogModel> {
+pub fn catalog_models(
+    allow_drafter: impl Fn(&CatalogEntry) -> bool,
+    lora: bool,
+) -> Vec<CatalogModel> {
     CATALOG
         .iter()
         .map(|entry| {
             let parts: Vec<_> = entry
-                .repos(drafter, lora)
+                .repos(allow_drafter(entry), lora)
                 .into_iter()
                 .map(storage::locate)
                 .collect();
@@ -1042,7 +1045,7 @@ pub fn catalog_models(drafter: bool, lora: bool) -> Vec<CatalogModel> {
 }
 
 pub fn print_model_sizes() -> Result<(), Box<dyn Error>> {
-    let models = catalog_models(true, true);
+    let models = catalog_models(|_| true, true);
     let mut seen = std::collections::HashSet::new();
     let mut usage = storage::DiskUsage::default();
     let mut total = 0;
