@@ -260,6 +260,10 @@ pub struct Qwen4ExpConfig {
     pub config_digest: u64,
 }
 impl Qwen4ExpConfig {
+    pub fn load(dir: &Path) -> Result<Self> {
+        Self::from_bytes(&std::fs::read(dir.join("config.json"))?)
+    }
+
     pub fn from_bytes(raw: &[u8]) -> Result<Self> {
         let mut h = crate::prefix_disk::StreamingHasher::new();
         h.update(raw);
@@ -666,6 +670,21 @@ impl Qwen4ExpModel {
         let st_meta_pre = st.shards_meta_digest()?;
         let idx_raw = pack_identity::read_index_bytes(dir)?;
         let idx_digest = idx_raw.as_deref().map(hash_bytes);
+        let verify_unchanged = || -> Result<()> {
+            let cur_idx_digest = pack_identity::read_index_bytes(dir)?.as_deref().map(hash_bytes);
+            let cur_cfg_digest = hash_bytes(&std::fs::read(dir.join("config.json"))?);
+            if st.shards_meta_digest()? != st_meta_pre
+                || cur_idx_digest != idx_digest
+                || cur_cfg_digest != cfg.config_digest
+            {
+                return Err(format!(
+                    "checkpoint files in {} changed while loading",
+                    dir.display()
+                )
+                .into());
+            }
+            Ok(())
+        };
         // Tie the pack to the checkpoint's expert scales using the exact same index buffer.
         let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
         pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref())?;
@@ -797,23 +816,7 @@ impl Qwen4ExpModel {
                     match warm_res {
                         Ok((dense, state, pool, pack_meta, scales, cache_io_secs)) => {
                             drop(reader);
-                            let idx_changed = idx_digest.is_some_and(|d| {
-                                std::fs::read(dir.join("model.safetensors.index.json"))
-                                    .ok()
-                                    .map(|b| hash_bytes(&b))
-                                    != Some(d)
-                            });
-                            let cfg_changed = std::fs::read(dir.join("config.json"))
-                                .ok()
-                                .map(|b| hash_bytes(&b))
-                                != Some(cfg.config_digest);
-                            if st.shards_meta_digest()? != st_meta_pre || idx_changed || cfg_changed {
-                                return Err(format!(
-                                    "checkpoint files in {} changed while loading",
-                                    dir.display()
-                                )
-                                .into());
-                            }
+                            verify_unchanged()?;
                             eprintln!(
                                 "[weight-cache] HIT {} ({:.1} MiB in {:.2}s)",
                                 store.filename(),
@@ -953,23 +956,7 @@ impl Qwen4ExpModel {
                 if timing {
                     eprintln!("[load-timing] cold_scales: {:.2}s", t_cold_sc.elapsed().as_secs_f64());
                 }
-                let idx_changed = idx_digest.is_some_and(|d| {
-                    std::fs::read(dir.join("model.safetensors.index.json"))
-                        .ok()
-                        .map(|b| hash_bytes(&b))
-                        != Some(d)
-                });
-                let cfg_changed = std::fs::read(dir.join("config.json"))
-                    .ok()
-                    .map(|b| hash_bytes(&b))
-                    != Some(cfg.config_digest);
-                if st.shards_meta_digest()? != st_meta_pre || idx_changed || cfg_changed {
-                    return Err(format!(
-                        "checkpoint files in {} changed while loading",
-                        dir.display()
-                    )
-                    .into());
-                }
+                verify_unchanged()?;
                 if let Some(ref store) = wgt_store {
                     let t_save = Instant::now();
                     match weight_cache::save(
@@ -1029,6 +1016,8 @@ impl Qwen4ExpModel {
             let count = pool.prewarm_first_layer(&dev.s, &mut scales)?;
             (count, 0, if count == 0 { 0. } else { warm.elapsed().as_secs_f64() })
         };
+        // Final shared check after prewarming and weight-cache save across both warm and cold paths.
+        verify_unchanged()?;
         Ok((Self {
             compact,
             cfg,
