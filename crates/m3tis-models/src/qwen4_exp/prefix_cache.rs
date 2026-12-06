@@ -189,7 +189,6 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
 pub(super) struct PrefixHit {
     pub cached_len: usize,
     pub from_disk: bool,
-    #[allow(dead_code)]
     pub rope_delta: i32,
     pub last_logits: Option<Vec<f32>>,
     pub last_stack: Option<Vec<f32>>,
@@ -920,6 +919,7 @@ fn restore_snapshot(
     sync_res?;
     state.position = pos;
     state.history = snap.history;
+    state.rope_delta = snap.rope_delta;
     Ok(())
 }
 

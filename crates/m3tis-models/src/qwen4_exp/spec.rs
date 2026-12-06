@@ -494,6 +494,8 @@ impl Qwen4ExpEngine {
     pub(super) fn generate_mtp(
         &mut self,
         prompt: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_all: Option<&(Vec<i32>, i32)>,
         limit: usize,
         max_drafts: usize,
         temperature: f32,
@@ -512,9 +514,13 @@ impl Qwen4ExpEngine {
         self.prepare_verify(k + 1)?;
         let start = Instant::now();
         let use_cache = self.prefix_cache.enabled();
+        let req_vision_keys: Vec<crate::vision::VisionSpanKey> = vision_spans
+            .iter()
+            .map(crate::vision::VisionSpanKey::from_span)
+            .collect();
         let hit = if use_cache {
             self.prefix_cache
-                .prepare_prefix(&mut self.model, &mut self.state, prompt, &[], true)?
+                .prepare_prefix(&mut self.model, &mut self.state, prompt, vision_spans, true)?
         } else {
             prefix_cache::PrefixHit {
                 cached_len: 0,
@@ -530,9 +536,16 @@ impl Qwen4ExpEngine {
             self.reset()?;
         }
         let n = prompt.len();
+        let final_rope_delta = if hit.cached_len == n {
+            hit.rope_delta
+        } else {
+            mrope_all.map_or(0, |(_, d)| *d)
+        };
         // Prefill the way generate_stream does, keeping every row's stack for the MTP block.
         let last_stack = self.model.dev.ctx.alloc_device(HD * 4)?;
         let mut token = if hit.cached_len == n {
+            self.state.rope_delta = final_rope_delta;
+            self.model.dev.rope_delta.set(final_rope_delta);
             let logits = hit.last_logits.expect("exact MTP prefix hit must include last_logits");
             let stack_host = hit.last_stack.expect("exact MTP prefix hit must include last_stack");
             unsafe {
@@ -549,6 +562,7 @@ impl Qwen4ExpEngine {
                 crate::qwen35_moe::sample_next_token(&logits, temperature, top_p, &mut rng)
             }
         } else {
+            let shift = mtp::position_shift();
             if hit.cached_len > 0 {
                 // Bridge the cached boundary row (`cached_len - 1`) paired with `prompt[cached_len]`.
                 let stack_host = hit.last_stack.expect("partial MTP prefix hit must include last_stack");
@@ -560,20 +574,40 @@ impl Qwen4ExpEngine {
                     )?;
                 }
                 self.model.dev.s.synchronize()?;
-                self.model.mtp_forward(
+                let bridge_pos = hit.cached_len - 1;
+                let bridge_mr = mrope_all.and_then(|(mp, _)| {
+                    let s0 = bridge_pos + shift;
+                    (s0 < n).then(|| &mp[s0 * 3..(s0 + 1) * 3])
+                });
+                self.model.dev.rope_delta.set(hit.rope_delta);
+                self.model.mtp_forward_multimodal(
                     last_stack.ptr(),
                     &prompt[hit.cached_len..hit.cached_len + 1],
-                    hit.cached_len - 1,
+                    bridge_pos,
+                    hit.cached_len,
+                    vision_spans,
+                    bridge_mr,
                     false,
                 )?;
             }
             let mut first = None;
             let mut base = hit.cached_len;
             for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
+                let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let tiles = if tokens.len() <= CHUNK {
-                    vec![self.model.forward(&mut self.state, tokens)?]
+                    vec![self.model.forward_multimodal(
+                        &mut self.state,
+                        tokens,
+                        vision_spans,
+                        chunk_mr,
+                    )?]
                 } else {
-                    self.model.prefill_streams(&mut self.state, tokens)?
+                    self.model.prefill_streams_multimodal(
+                        &mut self.state,
+                        tokens,
+                        vision_spans,
+                        chunk_mr,
+                    )?
                 };
                 let mut row = base;
                 for x in &tiles {
@@ -584,13 +618,27 @@ impl Qwen4ExpEngine {
                     let mut p = 0;
                     while p < ready {
                         let r = (ready - p).min(CHUNK);
-                        self.model.mtp_forward(x.at(p * HD * 4), &prompt[row + p + 1..row + p + 1 + r], row + p, false)?;
+                        let mtp_mr = mrope_all.and_then(|(mp, _)| {
+                            let s0 = row + p + shift;
+                            (s0 + r <= n).then(|| &mp[s0 * 3..(s0 + r) * 3])
+                        });
+                        self.model.mtp_forward_multimodal(
+                            x.at(p * HD * 4),
+                            &prompt[row + p + 1..row + p + 1 + r],
+                            row + p,
+                            row + p + 1,
+                            vision_spans,
+                            mtp_mr,
+                            false,
+                        )?;
                         p += r;
                     }
                     row += rows;
                 }
                 base += tokens.len();
                 if self.state.position == n {
+                    self.state.rope_delta = final_rope_delta;
+                    self.model.dev.rope_delta.set(final_rope_delta);
                     let last = tiles.last().expect("prefill tile");
                     let rows = last.len() / (HD * 4);
                     // prefill_batch hands the last partial tile (not the whole stream) to the head.
@@ -609,11 +657,11 @@ impl Qwen4ExpEngine {
                         });
                         if use_cache {
                             let stack_host = self.model.dev.read::<f32>(&last_stack)?;
-                            let mtp_pos = n.saturating_sub(1) + mtp::position_shift();
+                            let mtp_pos = n.saturating_sub(1) + shift;
                             self.prefix_cache.record_live_after_prefill(
                                 prompt,
-                                &[],
-                                0,
+                                &req_vision_keys,
+                                final_rope_delta,
                                 Some(host_logits.clone()),
                                 Some(stack_host.clone()),
                                 Some(mtp_pos),
@@ -622,8 +670,8 @@ impl Qwen4ExpEngine {
                                 &self.model,
                                 &self.state,
                                 prompt,
-                                &[],
-                                0,
+                                &req_vision_keys,
+                                final_rope_delta,
                                 Some(host_logits),
                                 Some(stack_host),
                                 Some(mtp_pos),

@@ -681,22 +681,25 @@ DEFINE_QKV_PREP_ROPE_KV(m3tis_qwen35_qkv_prep_rope_kv, __nv_bfloat16)
 DEFINE_QKV_PREP_ROPE_KV(m3tis_qwen35_qkv_prep_rope_kv_f16, half)
 #undef DEFINE_QKV_PREP_ROPE_KV
 
-// 5b. Fused Full-Attention Q/K zero-centered norm + 3D Interleaved M-RoPE + BF16 KV cache write.
+// 5b. Fused Full-Attention Q/K zero-centered norm + 3D Interleaved M-RoPE + BF16/FP16 KV cache write.
 // Used during multimodal prefill when image tokens carry 3D `(t, h, w)` positions while KV cache
 // writes remain sequential at `(pos0 + r) % max_seq`.
 // mrope_pos: [rows, 3] i32 = (t, h, w) per row.
 // mrope_h, mrope_w: section counts for H and W (e.g. 11, 10 for mrope_section=[11, 11, 10]).
 // Launch: grid(rows, nh_q + nh_kv, 1), block(256, 1, 1)
-__global__ void m3tis_qwen35_qkv_prep_mrope_kv(
-    const __nv_bfloat16* __restrict__ qg_raw,
-    const __nv_bfloat16* __restrict__ k_raw,
-    const __nv_bfloat16* __restrict__ v_raw,
+} // extern "C"
+
+template <typename T>
+__device__ __forceinline__ void qkv_prep_mrope_kv(
+    const T* __restrict__ qg_raw,
+    const T* __restrict__ k_raw,
+    const T* __restrict__ v_raw,
     const __nv_bfloat16* __restrict__ q_norm_w,
     const __nv_bfloat16* __restrict__ k_norm_w,
     const int32_t* __restrict__ mrope_pos, // [rows, 3]
-    __nv_bfloat16* __restrict__ q_out,     // [rows, nh_q, 256]
-    __nv_bfloat16* __restrict__ k_cache,   // [max_seq, nh_kv, 256]
-    __nv_bfloat16* __restrict__ v_cache,   // [max_seq, nh_kv, 256]
+    T* __restrict__ q_out,                 // [rows, nh_q, 256]
+    T* __restrict__ k_cache,               // [max_seq, nh_kv, 256]
+    T* __restrict__ v_cache,               // [max_seq, nh_kv, 256]
     int32_t rows,
     int32_t nh_q,
     int32_t nh_kv,
@@ -725,12 +728,12 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
     const __nv_bfloat16* norm_w;
     if (is_q) {
         const size_t off = (size_t)r * (size_t)qg_stride + (size_t)head_blk * 512 + d;
-        xv = __bfloat162float(qg_raw[off]);
+        xv = float(qg_raw[off]);
         norm_w = q_norm_w;
     } else {
         const int kh = head_blk - nh_q;
         const size_t off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
-        xv = __bfloat162float(k_raw[off]);
+        xv = float(k_raw[off]);
         norm_w = k_norm_w;
     }
 
@@ -745,7 +748,7 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
     __syncthreads();
 
     const float normed = xv * smem[0] * (1.0f + __bfloat162float(norm_w[d]));
-    x_sh[d] = __bfloat162float(__float2bfloat16_rn(normed));
+    x_sh[d] = float(T(normed));
     __syncthreads();
 
     float out_v = x_sh[d];
@@ -758,11 +761,15 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
         } else if ((pair_i % 3) == 2 && pair_i < mrope_w * 3) {
             pos_axis = mrope_pos[r * 3 + 2]; // W
         }
-        const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
-        double ang = (double)pos_axis * (double)inv_freq;
-        ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
         float s, c;
-        sincosf((float)ang, &s, &c);
+        if (std::is_same_v<T, half> && pos0 + r >= QWEN4_DENSE_LIMIT) {
+            qwen4_rotary_sincos(pos_axis, pair_i, half_rot, rope_theta, &s, &c);
+        } else {
+            const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
+            double ang = (double)pos_axis * (double)inv_freq;
+            ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+            sincosf((float)ang, &s, &c);
+        }
         if (d < half_rot) {
             out_v = x_sh[d] * c - x_sh[d + half_rot] * s;
         } else {
@@ -771,16 +778,46 @@ __global__ void m3tis_qwen35_qkv_prep_mrope_kv(
     }
 
     if (is_q) {
-        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = __float2bfloat16_rn(out_v);
+        q_out[((size_t)r * nh_q + head_blk) * 256 + d] = T(out_v);
     } else {
         const int kh = head_blk - nh_q;
         const int pos = (pos0 + r) % max_seq;
         const size_t dst_off = ((size_t)pos * nh_kv + kh) * 256 + d;
         const size_t src_off = (size_t)r * (size_t)kv_stride + (size_t)kh * 256 + d;
-        k_cache[dst_off] = __float2bfloat16_rn(out_v);
+        k_cache[dst_off] = T(out_v);
         v_cache[dst_off] = v_raw[src_off];
     }
 }
+
+extern "C" {
+#define DEFINE_QKV_PREP_MROPE_KV(NAME, T) \
+__global__ void NAME( \
+    const T* __restrict__ qg_raw, \
+    const T* __restrict__ k_raw, \
+    const T* __restrict__ v_raw, \
+    const __nv_bfloat16* __restrict__ q_norm_w, \
+    const __nv_bfloat16* __restrict__ k_norm_w, \
+    const int32_t* __restrict__ mrope_pos, \
+    T* __restrict__ q_out, \
+    T* __restrict__ k_cache, \
+    T* __restrict__ v_cache, \
+    int32_t rows, \
+    int32_t nh_q, \
+    int32_t nh_kv, \
+    int32_t rotary_dim, \
+    int32_t pos0, \
+    int32_t max_seq, \
+    float rope_theta, \
+    float eps, \
+    int32_t qg_stride, \
+    int32_t kv_stride, \
+    int32_t mrope_h, \
+    int32_t mrope_w) { \
+    qkv_prep_mrope_kv<T>(qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, mrope_pos, q_out, k_cache, v_cache, rows, nh_q, nh_kv, rotary_dim, pos0, max_seq, rope_theta, eps, qg_stride, kv_stride, mrope_h, mrope_w); \
+}
+DEFINE_QKV_PREP_MROPE_KV(m3tis_qwen35_qkv_prep_mrope_kv, __nv_bfloat16)
+DEFINE_QKV_PREP_MROPE_KV(m3tis_qwen35_qkv_prep_mrope_kv_f16, half)
+#undef DEFINE_QKV_PREP_MROPE_KV
 
 // 6a. Warp-per-Q-head, zero-barrier, uint4-vectorized Online-Softmax Causal GQA + Sigmoid Gate (head_dim = 256).
 // 8 warps/CTA handle 8 Q heads sharing the same KV head (L1-broadcast K/V, 0 __syncthreads() in KV loop!).

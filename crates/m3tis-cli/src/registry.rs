@@ -199,7 +199,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: m3tis_models::qwen4_exp::MAX_AUTO_RAM_GIB,
         default_thinking: true,
-        supports_vision: false,
+        supports_vision: true,
         max_output_tokens: 8_192,
         max_ctx_ceiling: Some(m3tis_models::qwen4_exp::MAX_CONTEXT),
         pack_build_bytes: 39_008_604_160,

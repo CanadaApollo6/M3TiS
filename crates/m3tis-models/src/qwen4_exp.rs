@@ -17,7 +17,7 @@ use m3tis_format::{
     safetensors::SafetensorsIndex,
 };
 use std::time::Instant;
-use std::{cell::RefCell, error::Error, path::Path, sync::Arc};
+use std::{cell::RefCell, error::Error, path::{Path, PathBuf}, sync::Arc};
 
 mod compact_moe;
 use compact_moe::{CompactMoe, EXPERT_ROWS};
@@ -434,6 +434,7 @@ pub struct Qwen4ExpState {
     ple_conv: DeviceBuf,
     history: [i32; 2],
     position: usize,
+    rope_delta: i32,
     max_ctx: usize,
 }
 
@@ -555,9 +556,27 @@ pub(super) struct ReplayCapture {
     pub gdn_cursor: usize,
 }
 
+/// RAII guard restoring `Device::mrope_pos` to zero on scope exit (including early error returns).
+pub(super) struct MropeGuard<'a>(&'a std::cell::Cell<CuDevicePtr>);
+impl<'a> MropeGuard<'a> {
+    pub(super) fn set(cell: &'a std::cell::Cell<CuDevicePtr>, ptr: CuDevicePtr) -> Self {
+        cell.set(ptr);
+        Self(cell)
+    }
+}
+impl Drop for MropeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(0);
+    }
+}
+
 struct Device {
     // Nonzero only while recording graph kernels that read the current decode position.
     decode_position: CuDevicePtr,
+    /// Nonzero only during a multimodal prefill tile (`[rows, 3]` i32 `(t, h, w)` device buffer).
+    mrope_pos: std::cell::Cell<CuDevicePtr>,
+    /// 1D RoPE delta applied to eager attention (`decode_position == 0` and `mrope_pos == 0`).
+    rope_delta: std::cell::Cell<i32>,
     /// Zeroed u32 that `q4_route_one` launches on `s` share (each leaves it at zero).
     route_counter: DeviceBuf,
     /// Index rotary frequency table for the decode-path index kernels.
@@ -664,6 +683,8 @@ impl Qwen4ExpModel {
         s.memset_d32_async(gdn_done.ptr(), 0, 16)?;
         let dev = Device {
             decode_position: 0,
+            mrope_pos: std::cell::Cell::new(0),
+            rope_delta: std::cell::Cell::new(0),
             route_counter,
             index_freqs,
             gdn_done,
@@ -1044,6 +1065,7 @@ impl Qwen4ExpModel {
             ple_conv: d.zeros(HD * 9 * 2)?,
             history: [eos; 2],
             position: 0,
+            rope_delta: 0,
             max_ctx,
         })
     }
@@ -1419,28 +1441,57 @@ impl Device {
                 };
                 let q = self.temp(r * 6144 * 2)?;
                 let out = self.temp(r * 6144 * 2)?;
-                self.q.qkv_prep_rope_kv_strided_ctrl(
-                    &self.s,
-                    qg.ptr(),
-                    k.ptr(),
-                    v.ptr(),
-                    a.qn.ptr(),
-                    a.kn.ptr(),
-                    q.ptr(),
-                    kv.hot_k.ptr(),
-                    kv.hot_v.ptr(),
-                    r,
-                    24,
-                    2,
-                    64,
-                    pos,
-                    kv.hot_cap,
-                    1e7,
-                    1e-6,
-                    24 * 512,
-                    2 * 256,
-                    self.decode_position,
-                )?;
+                let mrope_ptr = self.mrope_pos.get();
+                if mrope_ptr != 0 {
+                    self.q.qkv_prep_mrope_kv_strided(
+                        &self.s,
+                        qg.ptr(),
+                        k.ptr(),
+                        v.ptr(),
+                        a.qn.ptr(),
+                        a.kn.ptr(),
+                        mrope_ptr,
+                        q.ptr(),
+                        kv.hot_k.ptr(),
+                        kv.hot_v.ptr(),
+                        r,
+                        24,
+                        2,
+                        64,
+                        pos,
+                        kv.hot_cap,
+                        1e7,
+                        1e-6,
+                        24 * 512,
+                        2 * 256,
+                        11,
+                        10,
+                    )?;
+                } else {
+                    self.q.qkv_prep_rope_kv_strided_ctrl_delta(
+                        &self.s,
+                        qg.ptr(),
+                        k.ptr(),
+                        v.ptr(),
+                        a.qn.ptr(),
+                        a.kn.ptr(),
+                        q.ptr(),
+                        kv.hot_k.ptr(),
+                        kv.hot_v.ptr(),
+                        r,
+                        24,
+                        2,
+                        64,
+                        pos,
+                        kv.hot_cap,
+                        1e7,
+                        1e-6,
+                        24 * 512,
+                        2 * 256,
+                        self.decode_position,
+                        self.rope_delta.get(),
+                    )?;
+                }
                 let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
                 if r <= 8 && flash_decode() {
                     let scratch = self.temp(Qwen35Ops::q4_flash_scratch_bytes(r))?;
@@ -1638,6 +1689,14 @@ impl Device {
 }
 impl Qwen4ExpModel {
     fn embedding(&self, tokens: &[i32]) -> Result<DeviceBuf> {
+        self.embedding_with_vision(tokens, 0, &[])
+    }
+    fn embedding_with_vision(
+        &self,
+        tokens: &[i32],
+        pos0: usize,
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+    ) -> Result<DeviceBuf> {
         if tokens.is_empty()
             || tokens.len() > self.dev.ds.max_rows
             || tokens.iter().any(|&i| !(0..VOCAB as i32).contains(&i))
@@ -1646,6 +1705,23 @@ impl Qwen4ExpModel {
         }
         let mut x = vec![0.; tokens.len() * D];
         self.embed.gather_f32(tokens, &mut x);
+        if !vision_spans.is_empty() {
+            let end = pos0 + tokens.len();
+            for sp in vision_spans {
+                let sp_end = sp.token_start + sp.token_len;
+                let lo = pos0.max(sp.token_start);
+                let hi = end.min(sp_end);
+                if lo < hi {
+                    for tok in lo..hi {
+                        let dst_off = (tok - pos0) * D;
+                        let src_off = (tok - sp.token_start) * D;
+                        for j in 0..D {
+                            x[dst_off + j] = crate::vision::bf16_to_f32(sp.embeds_bf16[src_off + j]);
+                        }
+                    }
+                }
+            }
+        }
         self.dev.upload(&x)
     }
     fn expand(&self, x: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
@@ -1694,6 +1770,39 @@ impl Qwen4ExpModel {
     fn forward(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
         self.forward_with_routes(st, tokens, |_, _| {})
     }
+    fn forward_multimodal(
+        &mut self,
+        st: &mut Qwen4ExpState,
+        tokens: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_pos: Option<&[i32]>,
+    ) -> Result<DeviceBuf> {
+        let r = tokens.len();
+        if !(1..=CHUNK).contains(&r) {
+            return Err(format!("Flash-Next chunk must be in 1..={CHUNK}").into());
+        }
+        if st.position + r > st.max_ctx {
+            return Err("Qwen4 context exceeded".into());
+        }
+        let d_mrope = match mrope_pos {
+            Some(mp) => Some(self.dev.upload(mp)?),
+            None => None,
+        };
+        let mut pending = if self.layers.len() > 1 { Some(self.store.start(tokens, st.history)?) } else { None };
+        let x = self.expand(&self.embedding_with_vision(tokens, st.position, vision_spans)?, r)?;
+        for i in 0..self.layers.len() {
+            if i == 1 {
+                let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
+                self.apply_ple_rows(&x, &packed, st)?;
+            }
+            self.dev.mrope_pos.set(d_mrope.as_ref().map_or(0, DeviceBuf::ptr));
+            let res = self.block(&x, st, i, st.position, r);
+            self.dev.mrope_pos.set(0);
+            let _routes = res?;
+        }
+        st.position += r;
+        Ok(x)
+    }
     fn forward_with_routes(
         &mut self,
         st: &mut Qwen4ExpState,
@@ -1726,7 +1835,7 @@ impl Qwen4ExpModel {
     #[allow(clippy::too_many_arguments)]
     fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf],
                      workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, ngram_rows: &mut NgramRows, plan: Option<&m3tis_cache::LayerPrefetchPlan>,
-                     carry: &mut [Option<Deferred>]) -> Result<()> {
+                     carry: &mut [Option<Deferred>], d_mrope: Option<&DeviceBuf>) -> Result<()> {
         let mut packed = None;
         let mut uploaded = None;
         if layer == 1 {
@@ -1760,8 +1869,14 @@ impl Qwen4ExpModel {
             }
             let d = &self.dev;
             let l = &self.layers[layer];
-            let (mixed, post) = d.mlp_input_after(x, l, &mut st.mixers[layer], st.position + tile.start, rows,
-                pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None)?;
+            let (mixed, post) = {
+                let _mr = MropeGuard::set(
+                    &d.mrope_pos,
+                    d_mrope.map_or(0, |mr| mr.at(tile.start * 3 * 4)),
+                );
+                d.mlp_input_after(x, l, &mut st.mixers[layer], st.position + tile.start, rows,
+                    pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None)?
+            };
             drop(pending);
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
@@ -1893,10 +2008,20 @@ impl Qwen4ExpModel {
     /// Visit all tiles in token order within each layer. Each recurrent, KV and PLE state sees
     /// exactly the same rows as in successive calls to forward(). Only residuals span tiles.
     fn prefill_batch(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
+        self.prefill_batch_multimodal(st, tokens, &[], None)
+    }
+
+    fn prefill_batch_multimodal(
+        &mut self,
+        st: &mut Qwen4ExpState,
+        tokens: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_pos: Option<&[i32]>,
+    ) -> Result<DeviceBuf> {
         if tokens.len() <= CHUNK {
-            return self.forward(st, tokens);
+            return self.forward_multimodal(st, tokens, vision_spans, mrope_pos);
         }
-        let mut streams = self.prefill_streams(st, tokens)?;
+        let mut streams = self.prefill_streams_multimodal(st, tokens, vision_spans, mrope_pos)?;
         let last = streams.pop().expect("nonempty prefill batch");
         let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * HD * 4;
         if last.len() == tail_bytes { return Ok(last); }
@@ -1907,9 +2032,23 @@ impl Qwen4ExpModel {
 
     /// Run a multi-tile prefill and return every tile's residual streams in token order.
     fn prefill_streams(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<Vec<DeviceBuf>> {
+        self.prefill_streams_multimodal(st, tokens, &[], None)
+    }
+
+    fn prefill_streams_multimodal(
+        &mut self,
+        st: &mut Qwen4ExpState,
+        tokens: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_pos: Option<&[i32]>,
+    ) -> Result<Vec<DeviceBuf>> {
         if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
+        let d_mrope = match mrope_pos {
+            Some(mp) => Some(self.dev.upload(mp)?),
+            None => None,
+        };
         // Declared before `_wide` so the early n-gram buffer is freed after the trim's device wait.
         let mut ngram_rows = if self.layers.len() > 1 {
             NgramRows::Gathering(self.store.start(tokens, st.history)?)
@@ -1924,7 +2063,10 @@ impl Qwen4ExpModel {
         while start < tokens.len() {
             let remaining = tokens.len() - start;
             let rows = if remaining < CHUNK { remaining } else { remaining.min(width) / CHUNK * CHUNK };
-            streams.push(self.expand(&self.embedding(&tokens[start..start + rows])?, rows)?);
+            streams.push(self.expand(
+                &self.embedding_with_vision(&tokens[start..start + rows], st.position + start, vision_spans)?,
+                rows,
+            )?);
             workspace.push(PrefillTile::new(&self.dev, start, rows)?);
             start += rows;
         }
@@ -1936,7 +2078,7 @@ impl Qwen4ExpModel {
         let result = (|| -> Result<()> {
             if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, 0)?; }
             for i in 0..self.layers.len() {
-                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref(), &mut carry)?;
+                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref(), &mut carry, d_mrope.as_ref())?;
                 self.moe.pool.mark_compute_done(&self.dev.s)?;
             }
             Ok(())
@@ -2007,6 +2149,8 @@ pub struct Qwen4ExpEngine {
     state: Qwen4ExpState,
     summary: LoadSummary,
     chunk: usize,
+    ckpt_dir: PathBuf,
+    vision: Option<crate::vision::VisionSpec>,
     /// Pre-gate counters at the last log line (serve is stopped by a signal, so the
     /// graph's drop-time line never prints there).
     pregate_logged: [u64; 4],
@@ -2030,6 +2174,14 @@ impl Qwen4ExpEngine {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
         let (model, state) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
+        let vision = crate::vision::detect_vision_spec(dir)?;
+        if let Some(ref v) = vision {
+            eprintln!("[vision] detected {} (0 MiB idle VRAM)", v.arch_name());
+        }
+        let vision_tag = vision
+            .as_ref()
+            .map(crate::vision::VisionSpec::fingerprint_tag)
+            .unwrap_or_default();
         let disk = prefix_cache::open_disk_store(
             dir,
             pack,
@@ -2038,14 +2190,14 @@ impl Qwen4ExpEngine {
             opts.max_ctx,
             opts.prefix_cache_dir.as_deref(),
             opts.prefix_cache_max_gib,
-            "",
+            &vision_tag,
         );
-        Self::from_parts(model, state, opts, start, disk)
+        Self::from_parts(model, state, opts, start, disk, dir.to_path_buf(), vision)
     }
     #[cfg(test)]
     fn from_model(model: Qwen4ExpModel, opts: &LoadOptions, start: Instant) -> Result<Self> {
         let state = model.new_state(opts.max_ctx)?;
-        Self::from_parts(model, state, opts, start, None)
+        Self::from_parts(model, state, opts, start, None, PathBuf::new(), None)
     }
     fn from_parts(
         mut model: Qwen4ExpModel,
@@ -2053,6 +2205,8 @@ impl Qwen4ExpEngine {
         opts: &LoadOptions,
         start: Instant,
         disk: Option<crate::prefix_disk::DiskPrefixStore>,
+        ckpt_dir: PathBuf,
+        vision: Option<crate::vision::VisionSpec>,
     ) -> Result<Self> {
         let graphs = if std::env::var_os("M3TIS_NO_GRAPH").is_some() {
             None
@@ -2109,6 +2263,8 @@ impl Qwen4ExpEngine {
             state,
             summary,
             chunk,
+            ckpt_dir,
+            vision,
             pregate_logged: [0; 4],
             mtp_snapshot,
             prefix_cache: prefix_cache::PrefixCache::new(opts.prefix_cache_slots, disk),
@@ -2203,6 +2359,8 @@ impl Qwen4ExpEngine {
             }
         }
         self.state.position = 0;
+        self.state.rope_delta = 0;
+        self.model.dev.rope_delta.set(0);
         self.state.history = [self.model.cfg.eos; 2];
         Ok(())
     }
@@ -2237,13 +2395,33 @@ impl InferenceEngine for Qwen4ExpEngine {
         EngineHealth {
             arch: self.arch().as_str(),
             drafter: self.model.mtp.is_some(),
-            vision: false,
+            vision: self.vision.is_some(),
             max_ctx: self.max_ctx(),
             vram_slots: self.summary.vram_slots,
             ram_slots: self.summary.ram_slots,
             vram_am_pinned: p.vram_cache.protected_count(),
             ram_am_pinned: p.ram_cache.protected_count(),
         }
+    }
+    fn vision_spec(&self) -> Option<crate::vision::VisionSpec> {
+        self.vision.clone()
+    }
+    fn encode_images(
+        &mut self,
+        images: &[m3tis_format::image::DecodedImage],
+    ) -> Result<Vec<crate::vision::EncodedImage>> {
+        let Some(ref spec) = self.vision else {
+            return Err("Flash-Next checkpoint has no vision tower weights".into());
+        };
+        crate::vision::encode_images_on_demand(
+            spec,
+            &self.model.dev.ctx,
+            &self.model.dev.s,
+            &self.model.dev.linear,
+            Some(&self.model.dev.experts),
+            &self.ckpt_dir,
+            images,
+        )
     }
     fn think_token_ids(&self) -> Option<(i32, i32)> {
         Some((248068, 248069))
@@ -2274,8 +2452,24 @@ impl InferenceEngine for Qwen4ExpEngine {
             return Err("invalid Flash-Next prompt length or token id".into());
         }
         if !req.vision_spans.is_empty() {
-            return Err("Flash-Next currently supports text prompts only".into());
+            if self.vision.is_none() {
+                return Err("Flash-Next checkpoint has no vision tower weights".into());
+            }
+            crate::vision::validate_vision_spans(prompt.len(), D, req.vision_spans)?;
         }
+        let mrope_all: Option<(Vec<i32>, i32)> = if !req.vision_spans.is_empty() {
+            let spatial_merge = match self.vision.as_ref() {
+                Some(crate::vision::VisionSpec::Qwen3Vl(c)) => c.spatial_merge_size,
+                _ => 2,
+            };
+            Some(crate::vision::qwen3_vl::compute_qwen3_mrope_positions(
+                prompt.len(),
+                req.vision_spans,
+                spatial_merge,
+            ))
+        } else {
+            None
+        };
         let mut result = GenerateResult {
             prompt_tokens: prompt.len(),
             finish_reason: "length",
@@ -2289,6 +2483,8 @@ impl InferenceEngine for Qwen4ExpEngine {
         if req.max_drafts > 0 && self.model.mtp.is_some() && forced.is_empty() {
             let res = self.generate_mtp(
                 prompt,
+                req.vision_spans,
+                mrope_all.as_ref(),
                 limit,
                 req.max_drafts,
                 req.temperature,
@@ -2304,6 +2500,11 @@ impl InferenceEngine for Qwen4ExpEngine {
             return Ok(result);
         }
         let use_cache = forced.is_empty() && self.prefix_cache.enabled();
+        let req_vision_keys: Vec<crate::vision::VisionSpanKey> = req
+            .vision_spans
+            .iter()
+            .map(crate::vision::VisionSpanKey::from_span)
+            .collect();
         let start = Instant::now();
         let run_res: Result<()> = (|| {
             let hit = if use_cache {
@@ -2320,7 +2521,14 @@ impl InferenceEngine for Qwen4ExpEngine {
             };
             result.prefix_cached_tokens = hit.cached_len;
             result.prefix_from_disk = hit.from_disk;
+            let final_rope_delta = if hit.cached_len == prompt.len() {
+                hit.rope_delta
+            } else {
+                mrope_all.as_ref().map_or(0, |(_, d)| *d)
+            };
             let mut input = if hit.cached_len == prompt.len() {
+                self.state.rope_delta = final_rope_delta;
+                self.model.dev.rope_delta.set(final_rope_delta);
                 let logits = hit.last_logits.expect("exact prefix hit must include last_logits");
                 if greedy {
                     SamplerInput::Greedy(argmax_host(&logits))
@@ -2333,9 +2541,21 @@ impl InferenceEngine for Qwen4ExpEngine {
                 }
                 let mut first = None;
                 let suffix = &prompt[hit.cached_len..];
+                let mut base = hit.cached_len;
                 for tokens in suffix.chunks(self.chunk) {
-                    let x = self.model.prefill_batch(&mut self.state, tokens)?;
+                    let chunk_mr = mrope_all
+                        .as_ref()
+                        .map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
+                    let x = self.model.prefill_batch_multimodal(
+                        &mut self.state,
+                        tokens,
+                        req.vision_spans,
+                        chunk_mr,
+                    )?;
+                    base += tokens.len();
                     if self.state.position == prompt.len() {
+                        self.state.rope_delta = final_rope_delta;
+                        self.model.dev.rope_delta.set(final_rope_delta);
                         let last_rows = (tokens.len() - 1) % CHUNK + 1;
                         let scores = self.model.last_device_logits(&x, last_rows)?;
                         if use_cache {
@@ -2347,8 +2567,8 @@ impl InferenceEngine for Qwen4ExpEngine {
                             });
                             self.prefix_cache.record_live_after_prefill(
                                 prompt,
-                                &[],
-                                0,
+                                &req_vision_keys,
+                                final_rope_delta,
                                 Some(host_logits.clone()),
                                 None,
                                 None,
@@ -2357,8 +2577,8 @@ impl InferenceEngine for Qwen4ExpEngine {
                                 &self.model,
                                 &self.state,
                                 prompt,
-                                &[],
-                                0,
+                                &req_vision_keys,
+                                final_rope_delta,
                                 Some(host_logits),
                                 None,
                                 None,

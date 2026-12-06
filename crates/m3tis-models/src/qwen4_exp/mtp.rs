@@ -198,8 +198,26 @@ impl Qwen4ExpModel {
     /// `draft`, the last row's greedy draft.
     pub(super) fn mtp_forward(&mut self, stack: CuDevicePtr, tokens: &[i32], pos: usize, draft: bool)
         -> Result<(DeviceBuf, Option<i32>)> {
+        self.mtp_forward_multimodal(stack, tokens, pos, 0, &[], None, draft)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mtp_forward_multimodal(
+        &mut self,
+        stack: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        embed_pos0: usize,
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_pos: Option<&[i32]>,
+        draft: bool,
+    ) -> Result<(DeviceBuf, Option<i32>)> {
         let r = tokens.len();
-        let emb = self.embedding(tokens)?;
+        let emb = self.embedding_with_vision(tokens, embed_pos0, vision_spans)?;
+        let d_mrope = match mrope_pos {
+            Some(mp) => Some(self.dev.upload(mp)?),
+            None => None,
+        };
         let d = &self.dev;
         let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
         // M3TIS_QWEN4_MTP_POS shifts every row's cache position.
@@ -216,7 +234,10 @@ impl Qwen4ExpModel {
         d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x.ptr(), D, r, mean_tap())?;
         let view = mtp.view();
         let state = mtp.state.as_mut().expect("MTP state");
-        let (y, post) = d.mlp_input(&x, &mtp.layer, state, pos + position_shift(), r)?;
+        let (y, post) = {
+            let _mr = MropeGuard::set(&d.mrope_pos, d_mrope.as_ref().map_or(0, DeviceBuf::ptr));
+            d.mlp_input(&x, &mtp.layer, state, pos + position_shift(), r)?
+        };
         let picks = d.temp(r * 10 * 4)?;
         let weights = d.temp(r * 10 * 4)?;
         d.route(&y, &mtp.layer.moe, &picks, &weights, r, None)?;

@@ -69,7 +69,7 @@ impl Qwen35Ops {
             gdn_step: module.function("m3tis_qwen35_gdn_step")?,
             rmsnorm_gated: module.function("m3tis_qwen35_rmsnorm_gated")?,
             qkv_prep_rope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_rope_kv_f16" } else { "m3tis_qwen35_qkv_prep_rope_kv" })?,
-            qkv_prep_mrope_kv: module.function("m3tis_qwen35_qkv_prep_mrope_kv")?,
+            qkv_prep_mrope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_mrope_kv_f16" } else { "m3tis_qwen35_qkv_prep_mrope_kv" })?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: module.function("m3tis_qwen4_sparse_gqa")?,
             sparse_prefill: module.function("m3tis_qwen4_sparse_prefill")?,
@@ -2686,6 +2686,156 @@ mod tests {
             }
         }
         assert!(max_err < 1.5e-2, "3D interleaved M-RoPE max_err={max_err}");
+    }
+
+    #[test]
+    fn gpu_qwen4_mrope_f16_matches_1d_and_fp64_reference() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load_fp16_attention(&ctx).unwrap();
+
+        let f32_to_f16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = bits & 0x7fffff;
+            if exp <= 0 {
+                return sign;
+            }
+            if exp >= 31 {
+                return sign | 0x7c00;
+            }
+            sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+        };
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = ((h & 0x8000) as u32) << 16;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let frac = (h & 0x03ff) as u32;
+            if exp == 0 {
+                if frac == 0 {
+                    return f32::from_bits(sign);
+                }
+                let mut e = -14i32;
+                let mut f = frac;
+                while (f & 0x0400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x03ff;
+                return f32::from_bits(sign | (((e + 127) as u32) << 23) | (f << 13));
+            }
+            if exp == 31 {
+                return f32::from_bits(sign | 0x7f80_0000 | (frac << 13));
+            }
+            f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13))
+        };
+
+        let mut seed = 0x51A5_4E32_CAFE_9001u64;
+        let (rows, nh_q, nh_kv, max_seq) = (6usize, 4usize, 2usize, 4096usize);
+        let qg_dim = nh_q * 512;
+        let kv_dim = nh_kv * 256;
+        let qg_raw: Vec<u16> = (0..rows * qg_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.7)).collect();
+        let k_raw: Vec<u16> = (0..rows * kv_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.7)).collect();
+        let v_raw: Vec<u16> = (0..rows * kv_dim).map(|_| f32_to_f16(lcg(&mut seed) * 0.7)).collect();
+        let qn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.2)).collect();
+        let kn_w: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.2)).collect();
+
+        let d_qg = ctx.alloc_device(qg_raw.len() * 2).unwrap();
+        let d_k = ctx.alloc_device(k_raw.len() * 2).unwrap();
+        let d_v = ctx.alloc_device(v_raw.len() * 2).unwrap();
+        let d_qn = ctx.alloc_device(qn_w.len() * 2).unwrap();
+        let d_kn = ctx.alloc_device(kn_w.len() * 2).unwrap();
+        let d_q_mr = ctx.alloc_device(rows * nh_q * 256 * 2).unwrap();
+        let d_q_1d = ctx.alloc_device(nh_q * 256 * 2).unwrap();
+        let d_kc = ctx.alloc_device(max_seq * nh_kv * 256 * 2).unwrap();
+        let d_vc = ctx.alloc_device(max_seq * nh_kv * 256 * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_qg.ptr(), qg_raw.as_ptr() as *const u8, qg_raw.len() * 2).unwrap();
+            stream.htod_async(d_k.ptr(), k_raw.as_ptr() as *const u8, k_raw.len() * 2).unwrap();
+            stream.htod_async(d_v.ptr(), v_raw.as_ptr() as *const u8, v_raw.len() * 2).unwrap();
+            stream.htod_async(d_qn.ptr(), qn_w.as_ptr() as *const u8, qn_w.len() * 2).unwrap();
+            stream.htod_async(d_kn.ptr(), kn_w.as_ptr() as *const u8, kn_w.len() * 2).unwrap();
+        }
+
+        // Test both below and straddling QWEN4_DENSE_LIMIT (2051).
+        for pos0 in [0usize, 2049usize] {
+            let delta = -3i32;
+            let mrope_pos: Vec<i32> = vec![
+                pos0 as i32, pos0 as i32, pos0 as i32,
+                pos0 as i32 + 1, pos0 as i32 + 1, pos0 as i32 + 1,
+                pos0 as i32 + 2, pos0 as i32 + 3, pos0 as i32 + 4, // 3D image token
+                pos0 as i32 + 2, pos0 as i32 + 4, pos0 as i32 + 5, // 3D image token
+                pos0 as i32 + 4 + delta, pos0 as i32 + 4 + delta, pos0 as i32 + 4 + delta, // post-image text
+                pos0 as i32 + 5 + delta, pos0 as i32 + 5 + delta, pos0 as i32 + 5 + delta, // post-image text
+            ];
+            let d_mpos = ctx.alloc_device(mrope_pos.len() * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_mpos.ptr(), mrope_pos.as_ptr() as *const u8, mrope_pos.len() * 4).unwrap();
+            }
+            ops.qkv_prep_mrope_kv_strided(
+                &stream, d_qg.ptr(), d_k.ptr(), d_v.ptr(), d_qn.ptr(), d_kn.ptr(), d_mpos.ptr(),
+                d_q_mr.ptr(), d_kc.ptr(), d_vc.ptr(),
+                rows, nh_q, nh_kv, 64, pos0, max_seq, 10_000_000.0, 1e-6, qg_dim, kv_dim, 11, 10,
+            ).unwrap();
+            // Compare post-image text row 4 against 1D RoPE + delta (must be bit-identical in both dense & sparse regimes!).
+            ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                &stream, d_qg.at(4 * qg_dim * 2), d_k.at(4 * kv_dim * 2), d_v.at(4 * kv_dim * 2),
+                d_qn.ptr(), d_kn.ptr(), d_q_1d.ptr(), d_kc.ptr(), d_vc.ptr(),
+                1, nh_q, nh_kv, 64, pos0 + 4, max_seq, 10_000_000.0, 1e-6, qg_dim, kv_dim, 0, delta,
+            ).unwrap();
+            let mut h_mr = vec![0u16; rows * nh_q * 256];
+            let mut h_1d = vec![0u16; nh_q * 256];
+            unsafe {
+                stream.dtoh_async(h_mr.as_mut_ptr() as *mut u8, d_q_mr.ptr(), h_mr.len() * 2).unwrap();
+                stream.dtoh_async(h_1d.as_mut_ptr() as *mut u8, d_q_1d.ptr(), h_1d.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(
+                &h_mr[4 * nh_q * 256..5 * nh_q * 256],
+                &h_1d[..],
+                "FP16 M-RoPE post-image text row must match 1D FP16 RoPE+delta bit-for-bit at pos0={pos0}"
+            );
+
+            // Verify 3D image row 2 against FP64 reference.
+            let r = 2usize;
+            let mut max_err = 0.0f64;
+            for h in 0..nh_q {
+                let mut sum_sq = 0.0f64;
+                let mut raw_x = [0.0f64; 256];
+                for d in 0..256 {
+                    let v = f16_to_f32(qg_raw[r * qg_dim + h * 512 + d]) as f64;
+                    raw_x[d] = v;
+                    sum_sq += v * v;
+                }
+                let rrms = 1.0 / (sum_sq / 256.0 + 1e-6).sqrt();
+                let mut xn = [0.0f64; 256];
+                for d in 0..256 {
+                    let n = raw_x[d] * rrms * (1.0 + bf16_to_f32(qn_w[d]) as f64);
+                    xn[d] = f16_to_f32(f32_to_f16(n as f32)) as f64;
+                }
+                for d in 0..64 {
+                    let pair_i = if d < 32 { d } else { d - 32 };
+                    let axis = if pair_i % 3 == 1 && pair_i < 33 {
+                        1
+                    } else if pair_i % 3 == 2 && pair_i < 30 {
+                        2
+                    } else {
+                        0
+                    };
+                    let pos_v = mrope_pos[r * 3 + axis] as f64;
+                    let inv_f = 1.0 / (10_000_000.0f64.powf(2.0 * pair_i as f64 / 64.0));
+                    let (s, c) = (pos_v * inv_f).sin_cos();
+                    let ref_v = if d < 32 {
+                        xn[d] * c - xn[d + 32] * s
+                    } else {
+                        xn[d] * c + xn[d - 32] * s
+                    };
+                    let got_v = f16_to_f32(h_mr[(r * nh_q + h) * 256 + d]) as f64;
+                    max_err = max_err.max((got_v - ref_v).abs());
+                }
+            }
+            assert!(max_err < 3e-3, "FP16 3D M-RoPE max_err={max_err} at pos0={pos0}");
+        }
     }
 
     #[test]

@@ -223,6 +223,7 @@ impl DecodeGraphs {
         }
         let b = &self.buffers;
         model.dev.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
+        model.dev.s.memset_d32_async(self.position.at(5 * 4), state.rope_delta as u32, 1)?;
         let mut pending = if model.layers.len() > 1 { Some(model.store.start(&[token], state.history)?) } else { None };
         if !(0..VOCAB as i32).contains(&token) { return Err("invalid Flash-Next decode token".into()); }
         // A previous call can return early. Fence both host inputs before writing them again.

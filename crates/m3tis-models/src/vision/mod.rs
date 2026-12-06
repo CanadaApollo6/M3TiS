@@ -363,8 +363,14 @@ pub fn detect_vision_spec(ckpt_dir: &Path) -> Result<Option<VisionSpec>, Box<dyn
 
     if matches!(
         vtype,
-        "qwen3_5" | "qwen3_5_moe_vision" | "qwen3_5_vision" | "qwen3_vl" | "qwen3_vl_moe"
-    ) || matches!(root_type, "qwen3_5" | "qwen3_5_moe")
+        "qwen3_5"
+            | "qwen3_5_moe_vision"
+            | "qwen3_5_vision"
+            | "qwen3_vl"
+            | "qwen3_vl_moe"
+            | "qwen4_exp"
+            | "qwen4_exp_vision"
+    ) || matches!(root_type, "qwen3_5" | "qwen3_5_moe" | "qwen4_exp")
     {
         if !st.tensors.contains_key("model.visual.patch_embed.proj.weight") {
             return Ok(None);
