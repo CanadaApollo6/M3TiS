@@ -284,10 +284,10 @@ __global__ void m3tis_dfg_conv(
     *o = add ? m3tis_dfg::tobf(m3tis_dfg::bf(*o) + m3tis_dfg::bf(m3tis_dfg::tobf(y))) : m3tis_dfg::tobf(y);
 }
 
-// Chunked GQA sliding/full-window + bidirectional block attention (Part 1).
-// Supports arbitrary M (block_size <= 16), QH=32, KVH=8 (gqa_groups=4), HD=128, CH=16.
+// Chunked GQA sliding/full-window + causal/bidirectional block attention (Part 1).
+// Supports arbitrary M (block_size <= 16), arbitrary QH/KVH (any GQA ratio via 4-head tiles), HD=128, CH=16.
 // If `sliding_win > 0`, clamps context lookback to `p - (sliding_win - 1)`; if `0`, attends full cached range `[from_pos..start_pos)`.
-// Launch: grid(kvh, CH=16, (M + 7) / 8), block(256, 1, 1)  (8 warps handle 8 block rows)
+// Launch: grid(kvh * ceil((qh/kvh)/4), CH=16, (M + 7) / 8), block(256, 1, 1)  (8 warps handle 8 block rows)
 __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
     const __nv_bfloat16* __restrict__ q,      // [M, qh, 128]
     const __nv_bfloat16* __restrict__ kb,     // [M, kvh, 128]
@@ -309,7 +309,10 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
     int32_t vb_stride,
     const int64_t* __restrict__ ctrl_ptr
 ) {
-    const int kh = blockIdx.x;
+    const int gqa = qh / kvh;
+    const int gqa_tiles = (gqa + 3) / 4;
+    const int kh = blockIdx.x / gqa_tiles;
+    const int h0 = (blockIdx.x % gqa_tiles) * 4;
     const int c = blockIdx.y;
     const int j = blockIdx.z * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -321,7 +324,6 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
 
     const int qw = qh * 128;
     const int kvw = kvh * 128;
-    const int gqa = qh / kvh; // 4 for all Qwen3 DFlash drafters (32/8)
 
     const int64_t p = start_pos + j;
     int64_t lo = from_pos;
@@ -344,8 +346,8 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
     float qv[4][4], m[4], l[4], acc[4][4];
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        if (h < gqa) {
-            const __nv_bfloat16* qh_ptr = q + (size_t)j * qw + (kh * gqa + h) * 128 + lane * 4;
+        if (h0 + h < gqa) {
+            const __nv_bfloat16* qh_ptr = q + (size_t)j * qw + (kh * gqa + h0 + h) * 128 + lane * 4;
 #pragma unroll
             for (int i = 0; i < 4; ++i) qv[h][i] = m3tis_dfg::bf(qh_ptr[i]) * scale;
         }
@@ -376,7 +378,7 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
         const float2 vf1 = __bfloat1622float2(v_b2[1]);
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            if (h >= gqa) break;
+            if (h0 + h >= gqa) break;
             float d = fmaf(qv[h][0], kf0.x, fmaf(qv[h][1], kf0.y, fmaf(qv[h][2], kf1.x, qv[h][3] * kf1.y)));
             d = m3tis_dfg::warp_sum(d);
             const float mn = fmaxf(m[h], d);
@@ -393,8 +395,8 @@ __global__ void __launch_bounds__(256) m3tis_dfg_attn_part(
 
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        if (h >= gqa) break;
-        const size_t at = ((size_t)j * qh + kh * gqa + h) * m3tis_dfg::CH + c;
+        if (h0 + h >= gqa) break;
+        const size_t at = ((size_t)j * qh + kh * gqa + h0 + h) * m3tis_dfg::CH + c;
         float* pa = pacc + at * 128 + lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) pa[i] = acc[h][i];

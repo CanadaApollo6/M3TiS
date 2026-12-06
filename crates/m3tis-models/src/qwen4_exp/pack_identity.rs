@@ -6,7 +6,7 @@
 //! `m3tis_pack_bytes`, `m3tis_pack_layers`, `m3tis_pack_experts`, `m3tis_pack_k2` (one EXL3
 //! half-bit width per component, gate/up/down for each expert in pack order), and a SHA-256 of
 //! the first `m3tis_pack_sample_bytes` of every `m3tis_pack_sample_stride`-th component.
-use super::{D, PREFIX, Result};
+use super::{PREFIX, Qwen4Dims, Result};
 use m3tis_format::PackCatalog;
 use m3tis_format::image::Sha256;
 use m3tis_format::json::{JsonVal, parse_json};
@@ -25,9 +25,15 @@ const UNLOADED_FILES: [&str; 2] = ["mtp.safetensors", "adapter_model.safetensors
 /// Check `pack` against the checkpoint in `dir`: geometry per component, and for a slim bundle
 /// the identity its index records.
 #[cfg(test)]
-pub(super) fn check(dir: &Path, st: &SafetensorsIndex, catalog: &PackCatalog, pack: &Path) -> Result<()> {
+pub(super) fn check(
+    dir: &Path,
+    st: &SafetensorsIndex,
+    catalog: &PackCatalog,
+    pack: &Path,
+    dims: Qwen4Dims,
+) -> Result<()> {
     let raw = read_index_bytes(dir)?;
-    check_with_index_bytes(dir, st, catalog, pack, raw.as_deref())
+    check_with_index_bytes(dir, st, catalog, pack, raw.as_deref(), dims)
 }
 
 /// Same as [`check`], but parses caller-supplied `model.safetensors.index.json` bytes so the
@@ -38,6 +44,7 @@ pub(super) fn check_with_index_bytes(
     catalog: &PackCatalog,
     pack: &Path,
     index_raw: Option<&[u8]>,
+    dims: Qwen4Dims,
 ) -> Result<()> {
     let path = dir.join(INDEX);
     let index = match index_raw {
@@ -49,23 +56,27 @@ pub(super) fn check_with_index_bytes(
     if let Some(index) = &index {
         check_shards(dir, index)?;
     }
-    if catalog.layers != 48 || catalog.experts_per_layer != 512 {
-        return Err("expected a 48 x 512 Qwen4 pack".into());
+    if catalog.layers != dims.num_layers || catalog.experts_per_layer != dims.num_experts {
+        return Err(format!(
+            "expected a {} x {} Qwen4 pack, found {} x {}",
+            dims.num_layers, dims.num_experts, catalog.layers, catalog.experts_per_layer
+        )
+        .into());
     }
     let (mut present, mut first_missing) = (0usize, None);
     for e in &catalog.entries {
         for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
             let c = e.components[j];
-            // Grouped expert kernels are compiled for whole-bit widths plus 2.5 bpw (k2 = 5).
-            if c.k2 % 2 == 1 && c.k2 != 5 {
+            // Grouped expert kernels are compiled for whole-bit widths plus 2.5 bpw (k2=5) and 3.5 bpw (k2=7).
+            if c.k2 % 2 == 1 && !matches!(c.k2, 5 | 7) {
                 return Err(format!(
-                    "qwen4_exp layer {} expert {} {projection}: no grouped EXL3 kernel for k2={}",
-                    e.layer, e.expert, c.k2
+                    "{} layer {} expert {} {projection}: no grouped EXL3 kernel for k2={}",
+                    dims.arch.as_str(), e.layer, e.expert, c.k2
                 )
                 .into());
             }
             let key = format!("{PREFIX}layers.{}.mlp.experts.{}.{projection}_proj", e.layer, e.expert);
-            let (k, n) = if j == 2 { (640, D) } else { (D, 640) };
+            let (k, n) = if j == 2 { (dims.moe_inter, dims.d) } else { (dims.d, dims.moe_inter) };
             let shape = [k / 16, n / 16, c.k2 as usize * 8];
             // Slim bundles drop the routed trellises that the pack holds; full checkpoints keep them.
             let trellis_ok = match st.tensors.get(&format!("{key}.trellis")) {
@@ -339,8 +350,9 @@ mod tests {
         let t = std::time::Instant::now();
         let st = SafetensorsIndex::open_dir(&dir).unwrap();
         let opened = t.elapsed().as_secs_f64();
+        let cfg = crate::qwen4_exp::Qwen4ExpConfig::load(&dir).unwrap();
         let catalog = PackCatalog::open(&pack).unwrap();
-        check(&dir, &st, &catalog, &pack).unwrap();
+        check(&dir, &st, &catalog, &pack, cfg.dims).unwrap();
         let total = t.elapsed().as_secs_f64();
         println!("{}: shard headers {opened:.3} s, catalog + check {:.3} s", dir.display(), total - opened);
     }

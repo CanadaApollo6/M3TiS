@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const D: usize = 2560;
+const HD: usize = 4 * D;
+
 struct Array {
     shape: Vec<usize>,
     bytes: Vec<u8>,
@@ -281,7 +284,7 @@ fn load_model_with(depth: usize, opts: super::LoadOptions) -> super::Result<(sup
             .into_os_string()
     }));
     let ctx = CudaContext::new(0)?;
-    let (model, _, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, depth)?;
+    let (model, _, _, _) = Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, Some(depth))?;
     Ok((model, opts))
 }
 

@@ -14,8 +14,8 @@
 //!    `Exl3ScaleBank`.
 
 use super::{
-    mtp::MtpHead, Attn, Device, Gdn, HcSite, HcWeights, Indexer, Layer, Mixer, Moe, Ple, Result, D,
-    HD, VOCAB,
+    mtp::MtpHead, Attn, Device, Gdn, HcSite, HcWeights, Indexer, Layer, Mixer, Moe, Ple,
+    Qwen4Dims, Result, VOCAB,
 };
 use crate::weight_cache::{
     compute_weight_fingerprint, weight_cache_data_err, WeightCacheReader, WeightCacheStore,
@@ -36,11 +36,12 @@ pub(super) fn env_enabled() -> bool {
     std::env::var("M3TIS_QWEN4_WEIGHT_CACHE").map_or(true, |v| v != "0")
 }
 
-/// Open the `WeightCacheStore` for `qwen4_exp` when `weight_cache_dir` is configured and enabled,
-/// using the pre-parsed `config_digest`, `idx_digest`, and `st_meta_pre` captured before any
-/// checkpoint tensor read.
+/// Open the `WeightCacheStore` for a Qwen4 variant when `weight_cache_dir` is configured and
+/// enabled, using the pre-parsed `config_digest`, `idx_digest`, and `st_meta_pre` captured before
+/// any checkpoint tensor read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_store(
+    dims: Qwen4Dims,
     config_digest: u64,
     idx_digest: Option<u64>,
     st_meta_pre: u64,
@@ -60,15 +61,18 @@ pub(super) fn open_store(
         );
         return None;
     };
+    let arch = dims.arch.as_str();
     let fp = compute_weight_fingerprint(&[
         b"qwen4_exp_wgt_v2",
+        arch.as_bytes(),
+        &(dims.d as u64).to_le_bytes(),
         &config_digest.to_le_bytes(),
         &idx_digest.to_le_bytes(),
         &st_meta_pre.to_le_bytes(),
         &(depth as u64).to_le_bytes(),
         &[u8::from(int8), u8::from(with_mtp)],
     ]);
-    match WeightCacheStore::open(wdir, "qwen4_exp", fp, weight_cache_max_gib) {
+    match WeightCacheStore::open(wdir, arch, fp, weight_cache_max_gib) {
         Ok(store) => store,
         Err(e) => {
             eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
@@ -276,34 +280,38 @@ fn write_site(w: &mut WeightCacheWriter<'_>, s: &Stream, pfx: &str, site: &HcSit
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_site(
     r: &mut WeightCacheReader,
     ctx: &Arc<CudaContext>,
     s: &Stream,
+    dims: Qwen4Dims,
     pfx: &str,
     int8: bool,
     has_inject: bool,
     bytes: &mut usize,
 ) -> Result<HcSite> {
+    let lr = dims.hc_lowrank;
+    let hd = dims.hd;
     let weights = if int8 {
         HcWeights::Int8 {
-            down: read_buf(r, ctx, s, &format!("{pfx}.d"), 320 * HD, bytes)?,
-            down_scales: read_buf(r, ctx, s, &format!("{pfx}.ds"), 320 * (HD / 64) * 2, bytes)?,
-            up: read_buf(r, ctx, s, &format!("{pfx}.u"), HD * 320, bytes)?,
-            up_scales: read_buf(r, ctx, s, &format!("{pfx}.us"), HD * (320 / 64) * 2, bytes)?,
+            down: read_buf(r, ctx, s, &format!("{pfx}.d"), lr * hd, bytes)?,
+            down_scales: read_buf(r, ctx, s, &format!("{pfx}.ds"), lr * (hd / 64) * 2, bytes)?,
+            up: read_buf(r, ctx, s, &format!("{pfx}.u"), hd * lr, bytes)?,
+            up_scales: read_buf(r, ctx, s, &format!("{pfx}.us"), hd * (lr / 64) * 2, bytes)?,
         }
     } else {
         HcWeights::Half {
-            down: read_buf(r, ctx, s, &format!("{pfx}.d"), 320 * HD * 2, bytes)?,
-            up: read_buf(r, ctx, s, &format!("{pfx}.u"), HD * 320 * 2, bytes)?,
+            down: read_buf(r, ctx, s, &format!("{pfx}.d"), lr * hd * 2, bytes)?,
+            up: read_buf(r, ctx, s, &format!("{pfx}.u"), hd * lr * 2, bytes)?,
         }
     };
     let inject = if has_inject {
-        Some(read_buf(r, ctx, s, &format!("{pfx}.inj"), 4 * HD * 2, bytes)?)
+        Some(read_buf(r, ctx, s, &format!("{pfx}.inj"), 4 * hd * 2, bytes)?)
     } else {
         None
     };
-    let norm = read_buf(r, ctx, s, &format!("{pfx}.norm"), HD * 4, bytes)?;
+    let norm = read_buf(r, ctx, s, &format!("{pfx}.norm"), hd * 4, bytes)?;
     Ok(HcSite {
         weights,
         inject,
@@ -346,51 +354,53 @@ fn write_layer(w: &mut WeightCacheWriter<'_>, s: &Stream, pfx: &str, layer: &Lay
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_layer(
     r: &mut WeightCacheReader,
     ctx: &Arc<CudaContext>,
     s: &Stream,
+    dims: Qwen4Dims,
     pfx: &str,
     is_attn: bool,
     int8: bool,
     k2c: &mut K2Cursor,
     bytes: &mut usize,
 ) -> Result<Layer> {
-    let attn_site = read_site(r, ctx, s, &format!("{pfx}.as"), int8, true, bytes)?;
+    let attn_site = read_site(r, ctx, s, dims, &format!("{pfx}.as"), int8, true, bytes)?;
     let mixer = if is_attn {
         Mixer::Attn(Attn {
             indexer: Indexer {
-                projection: read_exl3(r, ctx, s, &format!("{pfx}.a.idx.p"), 640, D, k2c, bytes)?,
+                projection: read_exl3(r, ctx, s, &format!("{pfx}.a.idx.p"), 640, dims.d, k2c, bytes)?,
                 query_norm: read_buf(r, ctx, s, &format!("{pfx}.a.idx.qn"), 128 * 4, bytes)?,
                 key_norm: read_buf(r, ctx, s, &format!("{pfx}.a.idx.kn"), 128 * 4, bytes)?,
             },
-            q: read_exl3(r, ctx, s, &format!("{pfx}.a.q"), 12288, D, k2c, bytes)?,
-            k: read_exl3(r, ctx, s, &format!("{pfx}.a.k"), 512, D, k2c, bytes)?,
-            v: read_exl3(r, ctx, s, &format!("{pfx}.a.v"), 512, D, k2c, bytes)?,
+            q: read_exl3(r, ctx, s, &format!("{pfx}.a.q"), dims.qg_dim, dims.d, k2c, bytes)?,
+            k: read_exl3(r, ctx, s, &format!("{pfx}.a.k"), 512, dims.d, k2c, bytes)?,
+            v: read_exl3(r, ctx, s, &format!("{pfx}.a.v"), 512, dims.d, k2c, bytes)?,
             qn: read_buf(r, ctx, s, &format!("{pfx}.a.qn"), 256 * 2, bytes)?,
             kn: read_buf(r, ctx, s, &format!("{pfx}.a.kn"), 256 * 2, bytes)?,
-            out: read_exl3(r, ctx, s, &format!("{pfx}.a.out"), D, 6144, k2c, bytes)?,
+            out: read_exl3(r, ctx, s, &format!("{pfx}.a.out"), dims.d, dims.q_dim, k2c, bytes)?,
         })
     } else {
         Mixer::Gdn(Gdn {
-            qkv: read_exl3(r, ctx, s, &format!("{pfx}.g.qkv"), HD, D, k2c, bytes)?,
-            z: read_exl3(r, ctx, s, &format!("{pfx}.g.z"), 6144, D, k2c, bytes)?,
-            a: read_buf(r, ctx, s, &format!("{pfx}.g.a"), 48 * D * 2, bytes)?,
-            b: read_buf(r, ctx, s, &format!("{pfx}.g.b"), 48 * D * 2, bytes)?,
-            conv: read_buf(r, ctx, s, &format!("{pfx}.g.conv"), HD * 4 * 2, bytes)?,
-            a_log: read_buf(r, ctx, s, &format!("{pfx}.g.alog"), 48 * 4, bytes)?,
-            dt: read_buf(r, ctx, s, &format!("{pfx}.g.dt"), 48 * 4, bytes)?,
+            qkv: read_exl3(r, ctx, s, &format!("{pfx}.g.qkv"), dims.hd, dims.d, k2c, bytes)?,
+            z: read_exl3(r, ctx, s, &format!("{pfx}.g.z"), dims.gdn_v_dim, dims.d, k2c, bytes)?,
+            a: read_buf(r, ctx, s, &format!("{pfx}.g.a"), dims.gdn_v_heads * dims.d * 2, bytes)?,
+            b: read_buf(r, ctx, s, &format!("{pfx}.g.b"), dims.gdn_v_heads * dims.d * 2, bytes)?,
+            conv: read_buf(r, ctx, s, &format!("{pfx}.g.conv"), dims.hd * 4 * 2, bytes)?,
+            a_log: read_buf(r, ctx, s, &format!("{pfx}.g.alog"), dims.gdn_v_heads * 4, bytes)?,
+            dt: read_buf(r, ctx, s, &format!("{pfx}.g.dt"), dims.gdn_v_heads * 4, bytes)?,
             norm: read_buf(r, ctx, s, &format!("{pfx}.g.norm"), 128 * 2, bytes)?,
-            out: read_exl3(r, ctx, s, &format!("{pfx}.g.out"), D, 6144, k2c, bytes)?,
+            out: read_exl3(r, ctx, s, &format!("{pfx}.g.out"), dims.d, dims.gdn_v_dim, k2c, bytes)?,
         })
     };
-    let mlp_site = read_site(r, ctx, s, &format!("{pfx}.ms"), int8, true, bytes)?;
+    let mlp_site = read_site(r, ctx, s, dims, &format!("{pfx}.ms"), int8, true, bytes)?;
     let moe = Moe {
-        router: read_buf(r, ctx, s, &format!("{pfx}.m.r"), 512 * D * 2, bytes)?,
-        sg: read_buf(r, ctx, s, &format!("{pfx}.m.sg"), D * 2, bytes)?,
-        gate: read_exl3(r, ctx, s, &format!("{pfx}.m.g"), 640, D, k2c, bytes)?,
-        up: read_exl3(r, ctx, s, &format!("{pfx}.m.u"), 640, D, k2c, bytes)?,
-        down: read_exl3(r, ctx, s, &format!("{pfx}.m.d"), D, 640, k2c, bytes)?,
+        router: read_buf(r, ctx, s, &format!("{pfx}.m.r"), dims.num_experts * dims.d * 2, bytes)?,
+        sg: read_buf(r, ctx, s, &format!("{pfx}.m.sg"), dims.d * 2, bytes)?,
+        gate: read_exl3(r, ctx, s, &format!("{pfx}.m.g"), dims.moe_inter, dims.d, k2c, bytes)?,
+        up: read_exl3(r, ctx, s, &format!("{pfx}.m.u"), dims.moe_inter, dims.d, k2c, bytes)?,
+        down: read_exl3(r, ctx, s, &format!("{pfx}.m.d"), dims.d, dims.moe_inter, k2c, bytes)?,
     };
     Ok(Layer {
         attn_site,
@@ -409,6 +419,7 @@ pub(super) fn read_dense(
     int8: bool,
     with_mtp: bool,
 ) -> Result<CachedDense> {
+    let dims = dev.dims;
     let meta = reader.read_host_bytes("q4.meta", 64 * 1024)?;
     let mut k2c = decode_meta(&meta, depth, int8, with_mtp)?;
     let ctx = &dev.ctx;
@@ -421,6 +432,7 @@ pub(super) fn read_dense(
             reader,
             ctx,
             s,
+            dims,
             &format!("l{i}"),
             i % 4 == 3,
             int8,
@@ -430,31 +442,31 @@ pub(super) fn read_dense(
     }
 
     let ple = Ple {
-        key: read_buf(reader, ctx, s, "ple.k", HD * D * 2, &mut dense_bytes)?,
-        value: read_buf(reader, ctx, s, "ple.v", D * D * 2, &mut dense_bytes)?,
-        nk: read_buf(reader, ctx, s, "ple.nk", HD * 4, &mut dense_bytes)?,
-        nq: read_buf(reader, ctx, s, "ple.nq", HD * 4, &mut dense_bytes)?,
-        nc: read_buf(reader, ctx, s, "ple.nc", HD * 4, &mut dense_bytes)?,
-        conv: read_buf(reader, ctx, s, "ple.conv", HD * 4 * 2, &mut dense_bytes)?,
-        bias: read_buf(reader, ctx, s, "ple.bias", 16 * 160 * 2, &mut dense_bytes)?,
+        key: read_buf(reader, ctx, s, "ple.k", dims.hd * dims.d * 2, &mut dense_bytes)?,
+        value: read_buf(reader, ctx, s, "ple.v", dims.d * dims.d * 2, &mut dense_bytes)?,
+        nk: read_buf(reader, ctx, s, "ple.nk", dims.hd * 4, &mut dense_bytes)?,
+        nq: read_buf(reader, ctx, s, "ple.nq", dims.hd * 4, &mut dense_bytes)?,
+        nc: read_buf(reader, ctx, s, "ple.nc", dims.hd * 4, &mut dense_bytes)?,
+        conv: read_buf(reader, ctx, s, "ple.conv", dims.hd * 4 * 2, &mut dense_bytes)?,
+        bias: read_buf(reader, ctx, s, "ple.bias", 16 * dims.ngram_head_dim * 2, &mut dense_bytes)?,
     };
-    let final_site = read_site(reader, ctx, s, "final", int8, false, &mut dense_bytes)?;
-    let head = read_exl3(reader, ctx, s, "head", VOCAB, D, &mut k2c, &mut dense_bytes)?;
+    let final_site = read_site(reader, ctx, s, dims, "final", int8, false, &mut dense_bytes)?;
+    let head = read_exl3(reader, ctx, s, "head", VOCAB, dims.d, &mut k2c, &mut dense_bytes)?;
 
     let mut mtp_bytes = 0usize;
     let mtp = if with_mtp {
-        let norm_hidden = read_buf(reader, ctx, s, "mtp.nh", HD * 4, &mut mtp_bytes)?;
-        let norm_embed = read_buf(reader, ctx, s, "mtp.ne", HD * 4, &mut mtp_bytes)?;
-        let fc_hidden = read_exl3(reader, ctx, s, "mtp.fch", D, D, &mut k2c, &mut mtp_bytes)?;
-        let fc_embedding = read_exl3(reader, ctx, s, "mtp.fce", D, D, &mut k2c, &mut mtp_bytes)?;
-        let layer = read_layer(reader, ctx, s, "mtp.l0", true, int8, &mut k2c, &mut mtp_bytes)?;
-        let mtp_final = read_site(reader, ctx, s, "mtp.final", int8, false, &mut mtp_bytes)?;
-        let mut experts = Vec::with_capacity(512);
-        for e in 0..512 {
+        let norm_hidden = read_buf(reader, ctx, s, "mtp.nh", dims.hd * 4, &mut mtp_bytes)?;
+        let norm_embed = read_buf(reader, ctx, s, "mtp.ne", dims.hd * 4, &mut mtp_bytes)?;
+        let fc_hidden = read_exl3(reader, ctx, s, "mtp.fch", dims.d, dims.d, &mut k2c, &mut mtp_bytes)?;
+        let fc_embedding = read_exl3(reader, ctx, s, "mtp.fce", dims.d, dims.d, &mut k2c, &mut mtp_bytes)?;
+        let layer = read_layer(reader, ctx, s, dims, "mtp.l0", true, int8, &mut k2c, &mut mtp_bytes)?;
+        let mtp_final = read_site(reader, ctx, s, dims, "mtp.final", int8, false, &mut mtp_bytes)?;
+        let mut experts = Vec::with_capacity(dims.num_experts);
+        for e in 0..dims.num_experts {
             experts.push([
-                read_exl3(reader, ctx, s, &format!("mtp.e{e}.g"), 640, D, &mut k2c, &mut mtp_bytes)?,
-                read_exl3(reader, ctx, s, &format!("mtp.e{e}.u"), 640, D, &mut k2c, &mut mtp_bytes)?,
-                read_exl3(reader, ctx, s, &format!("mtp.e{e}.d"), D, 640, &mut k2c, &mut mtp_bytes)?,
+                read_exl3(reader, ctx, s, &format!("mtp.e{e}.g"), dims.moe_inter, dims.d, &mut k2c, &mut mtp_bytes)?,
+                read_exl3(reader, ctx, s, &format!("mtp.e{e}.u"), dims.moe_inter, dims.d, &mut k2c, &mut mtp_bytes)?,
+                read_exl3(reader, ctx, s, &format!("mtp.e{e}.d"), dims.d, dims.moe_inter, &mut k2c, &mut mtp_bytes)?,
             ]);
         }
         Some(MtpHead::from_cached(
@@ -594,19 +606,20 @@ mod tests {
             .unwrap()
             .expect("store enabled");
 
+        let dims = Qwen4Dims::EXP_125B;
         // Build synthetic INT8 HC site, EXL3 weight, and 4-expert scale bank.
         let site = HcSite {
             weights: HcWeights::Int8 {
-                down: pattern_dev(&ctx, &s, 320 * HD, 11),
-                down_scales: pattern_dev(&ctx, &s, 320 * (HD / 64) * 2, 12),
-                up: pattern_dev(&ctx, &s, HD * 320, 13),
-                up_scales: pattern_dev(&ctx, &s, HD * (320 / 64) * 2, 14),
+                down: pattern_dev(&ctx, &s, dims.hc_lowrank * dims.hd, 11),
+                down_scales: pattern_dev(&ctx, &s, dims.hc_lowrank * (dims.hd / 64) * 2, 12),
+                up: pattern_dev(&ctx, &s, dims.hd * dims.hc_lowrank, 13),
+                up_scales: pattern_dev(&ctx, &s, dims.hd * (dims.hc_lowrank / 64) * 2, 14),
             },
-            inject: Some(pattern_dev(&ctx, &s, 4 * HD * 2, 15)),
-            norm: pattern_dev(&ctx, &s, HD * 4, 16),
+            inject: Some(pattern_dev(&ctx, &s, 4 * dims.hd * 2, 15)),
+            norm: pattern_dev(&ctx, &s, dims.hd * 4, 16),
         };
-        let exl = synth_exl3(&ctx, &s, 640, D, 6, 33);
-        let mut scales = Exl3ScaleBank::alloc(&ctx, 4, 2, D, 640).unwrap();
+        let exl = synth_exl3(&ctx, &s, dims.moe_inter, dims.d, 6, 33);
+        let mut scales = Exl3ScaleBank::alloc(&ctx, 4, 2, dims.d, dims.moe_inter).unwrap();
         for sc in 0..NUM_SCALES {
             let sl = scales.ram_slice_mut(sc);
             for (i, b) in sl.iter_mut().enumerate() {
@@ -636,10 +649,10 @@ mod tests {
         let meta_read = reader.read_host_bytes("q4.meta", 4096).unwrap();
         let mut k2c = decode_meta(&meta_read, 1, true, false).unwrap();
         let mut got_bytes = 0usize;
-        let site2 = read_site(&mut reader, &ctx, &s, "site0", true, true, &mut got_bytes).unwrap();
-        let exl2 = read_exl3(&mut reader, &ctx, &s, "exl0", 640, D, &mut k2c, &mut got_bytes).unwrap();
+        let site2 = read_site(&mut reader, &ctx, &s, dims, "site0", true, true, &mut got_bytes).unwrap();
+        let exl2 = read_exl3(&mut reader, &ctx, &s, "exl0", dims.moe_inter, dims.d, &mut k2c, &mut got_bytes).unwrap();
         k2c.finish().unwrap();
-        let mut scales2 = Exl3ScaleBank::alloc(&ctx, 4, 2, D, 640).unwrap();
+        let mut scales2 = Exl3ScaleBank::alloc(&ctx, 4, 2, dims.d, dims.moe_inter).unwrap();
         read_scales(&mut reader, &mut scales2).unwrap();
         reader.finish_verify(&s).unwrap();
 

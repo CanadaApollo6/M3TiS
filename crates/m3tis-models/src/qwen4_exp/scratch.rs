@@ -54,20 +54,50 @@ pub(super) struct Temporary {
 impl Scratch {
     /// Captured pointers must remain live for every replay, including intervening prefill.
     /// Each size is an output or intermediate of a single-row GDN, router or MoE launch.
-    pub fn for_graph(ctx: &Arc<CudaContext>, max_ctx: usize) -> Result<Self> {
+    pub fn for_graph(ctx: &Arc<CudaContext>, dims: super::Qwen4Dims, max_ctx: usize) -> Result<Self> {
         let mut idle = Idle { fixed: true, ..Idle::default() };
-        for bytes in [4, 16, 40, 128, 192, 1024, 1280, 2048, 5120, 10240, 12288, 20480, 24576, 40960] {
-            for _ in 0..6 {
+        let mut sizes = vec![
+            4,
+            16,
+            dims.top_k * 4,
+            128,
+            dims.gdn_v_heads * 4,
+            1024,
+            1280,
+            dims.moe_inter * 2,
+            dims.hc_lowrank * 4,
+            dims.num_experts * 4,
+            dims.d * 2,
+            4 * dims.hc_lowrank * 4,
+            dims.d * 4,
+            dims.q_dim * 2,
+            dims.gdn_v_dim * 2,
+            dims.hd * 2,
+            dims.qg_dim * 2,
+            dims.gdn_v_dim * 4,
+            dims.hd * 4,
+        ];
+        sizes.sort_unstable();
+        sizes.dedup();
+        for bytes in sizes {
+            // Multiple tensors share a byte size at D=2048 (e.g. 1024, 8192, 16384); allocate enough
+            // distinct slots so simultaneous live temporaries never exhaust the fixed pool.
+            let copies = if bytes <= 16384 { 10 } else { 6 };
+            for _ in 0..copies {
                 idle.buffers.push_back(ctx.alloc_device(bytes)?);
                 idle.bytes += bytes;
             }
         }
         // Single-row flash attention partials, dense and sparse regimes alike.
-        let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes(1);
+        let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes_for_heads(1, dims.attn_heads);
         idle.buffers.push_back(ctx.alloc_device(flash)?);
         idle.bytes += flash;
         if max_ctx > super::DENSE_LIMIT {
-            for bytes in [super::SELECTED_VALUE_BYTES, 24 * 2052 * 12, (max_ctx / 4).next_power_of_two() * 4] {
+            for bytes in [
+                super::SELECTED_VALUE_BYTES,
+                dims.attn_heads * 2052 * 12,
+                (max_ctx / 4).next_power_of_two() * 4,
+            ] {
                 idle.buffers.push_back(ctx.alloc_device(bytes)?);
                 idle.bytes += bytes;
             }

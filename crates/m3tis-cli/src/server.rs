@@ -11,9 +11,9 @@
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
     format_glm53_messages, format_inkling2_messages_segments, format_qwen35_messages_segments,
-    format_qwen38_messages_segments, parse_openai_message_content, parse_openai_tools,
-    parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall,
-    PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg,
+    format_qwen38_messages_segments, format_qwen4_messages_segments, parse_openai_message_content,
+    parse_openai_tools, parse_tool_call_args_kv, Glm53StreamParser, Inkling2StreamParser,
+    ParsedToolCall, PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg,
 };
 use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
@@ -1426,6 +1426,25 @@ fn cancel_all(flags: &[Arc<AtomicBool>]) {
     }
 }
 
+/// Qwen4 tokenizers mark `<think>`, `</think>`, `<tool_call>`, and `</tool_call>` as
+/// `"special": true`; preserve ONLY those parser delimiters while still stripping control tokens.
+fn markup_special_ids(tokenizer: &BpeTokenizer, is_inkling2: bool) -> [Option<i32>; 4] {
+    if is_inkling2 {
+        [None; 4]
+    } else {
+        [
+            tokenizer.token_id("<think>"),
+            tokenizer.token_id("</think>"),
+            tokenizer.token_id("<tool_call>"),
+            tokenizer.token_id("</tool_call>"),
+        ]
+    }
+}
+
+fn should_skip_special(skip_special_decode: bool, markup_ids: &[Option<i32>; 4], tid: i32) -> bool {
+    skip_special_decode && !markup_ids.iter().any(|&m| m == Some(tid))
+}
+
 fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &[u8],
@@ -1549,6 +1568,12 @@ fn handle_chat_completions(
             enable_thinking,
             reasoning_effort.as_deref(),
         ),
+        ChatTemplateKind::ChatMlQwen4 => format_qwen4_messages_segments(
+            &messages,
+            &tools,
+            enable_thinking,
+            reasoning_effort.as_deref(),
+        ),
         ChatTemplateKind::Inkling2 => format_inkling2_messages_segments(
             &messages,
             &tools,
@@ -1570,6 +1595,7 @@ fn handle_chat_completions(
 
     let is_inkling2 = meta.chat_template == ChatTemplateKind::Inkling2;
     let skip_special_decode = !is_inkling2;
+    let markup_ids = markup_special_ids(tokenizer, is_inkling2);
     let (prompt_tokens, image_spans) =
         tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
     let prompt_len = prompt_tokens.len();
@@ -1684,7 +1710,9 @@ fn handle_chat_completions(
             }
             states[c].consumed_toks += 1;
             crate::live_stats::token();
-            let piece = states[c].dec.push(tokenizer, tok_id, skip_special_decode);
+            let piece = states[c]
+                .dec
+                .push(tokenizer, tok_id, should_skip_special(skip_special_decode, &markup_ids, tok_id));
             if piece.is_empty() {
                 continue;
             }
@@ -1808,7 +1836,9 @@ fn handle_chat_completions(
                 continue;
             }
             accs[c].consumed_toks += 1;
-            let piece = accs[c].dec.push(tokenizer, tok_id, skip_special_decode);
+            let piece = accs[c]
+                .dec
+                .push(tokenizer, tok_id, should_skip_special(skip_special_decode, &markup_ids, tok_id));
             if piece.is_empty() {
                 continue;
             }
@@ -3204,5 +3234,63 @@ mod tests {
             assert_eq!(server_ids, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn qwen4_special_marked_think_and_tool_tags_split_reasoning_and_strip_control_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_q4_special_tok_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_json = r#"{
+            "model": {
+                "vocab": {
+                    "plan": 0,
+                    "answer": 1
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|im_start|>", "special": true},
+                {"id": 11, "content": "<think>", "special": true},
+                {"id": 12, "content": "</think>", "special": true},
+                {"id": 13, "content": "<tool_call>", "special": true},
+                {"id": 14, "content": "</tool_call>", "special": true}
+            ]
+        }"#;
+        std::fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
+        let tok = BpeTokenizer::from_path(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let markup_ids = markup_special_ids(&tok, false);
+        let mut dec = StreamDecoder::new();
+        let mut full = String::new();
+        // Simulated Qwen4 generation: reasoning text + `</think>` + stray `<|im_start|>` + answer
+        for tid in [0, 12, 10, 1] {
+            full.push_str(&dec.push(&tok, tid, should_skip_special(true, &markup_ids, tid)));
+        }
+        full.push_str(&dec.flush());
+        assert_eq!(full, "plan</think>answer");
+
+        let mut parser = Glm53StreamParser::new(true, &[], "call_0");
+        let mut deltas = parser.push(&full);
+        deltas.extend(parser.finish());
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                StreamDelta::Content(s) => content.push_str(&s),
+                StreamDelta::ToolCall(_) => {}
+            }
+        }
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "answer");
     }
 }

@@ -4,12 +4,13 @@
 //! MTP drafter state at a prompt or turn boundary. Lookup prefers Live > RAM > Disk on ties and
 //! falls back cleanly to cold prefill on any invalid or corrupt disk entry.
 
-use super::{mtp, MixerState, Qwen4ExpModel, Qwen4ExpState, Result, DENSE_LIMIT, HD, VOCAB};
+use super::{mtp, MixerState, Qwen4ExpModel, Qwen4ExpState, Result, DENSE_LIMIT, VOCAB};
 use crate::prefix_disk::{
     digest_pack_identity, max_bytes_from_gib, read_blob, read_f32_vec, read_i32_le,
-    read_tiered_kv_snapshot, read_u32_le, read_u64_le, read_u8, write_blob, write_f32_slice,
-    write_i32_le, write_tiered_kv_snapshot, write_u32_le, write_u64_le, write_u8, DiskEngineKind,
-    DiskPrefixMeta, DiskPrefixStore, PayloadReader, StreamingHasher, MAX_DISK_BLOB_BYTES,
+    read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
+    write_f32_slice, write_i32_le, write_tiered_kv_snapshot, write_u16_slice, write_u32_le,
+    write_u64_le, write_u8, DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader,
+    StreamingHasher, MAX_DISK_BLOB_BYTES,
 };
 use crate::vision::{
     validate_vision_span_keys, vision_prefix_keys_compatible, VisionEmbedSpan, VisionSpanKey,
@@ -38,6 +39,23 @@ pub(super) struct MtpPrefixSnapshot {
     pub last_stack: Vec<f32>,
 }
 
+/// Optional DFlash / DFlash2 drafter fused-context tail captured at a prefix boundary:
+/// `drafter_ctx` holds `[rows, D]` BF16 vectors covering positions `drafter_from_pos..pos`
+/// (up to the drafter's ring capacity) so the drafter KV rings replay in < 0.5 ms on hit.
+#[derive(Clone)]
+pub(super) struct DFlashPrefixSnapshot {
+    pub drafter_ctx: Vec<u16>,
+    pub drafter_from_pos: usize,
+}
+
+/// Which drafter state a prefix lookup requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrafterNeed {
+    None,
+    Mtp,
+    DFlash(usize),
+}
+
 /// Exact Qwen4-Exp state snapshot at `tokens.len()` tokens.
 #[derive(Clone)]
 pub(super) struct Qwen4PrefixSnapshot {
@@ -52,6 +70,7 @@ pub(super) struct Qwen4PrefixSnapshot {
     pub attn_index_raw: Vec<Vec<u8>>,
     pub attn_index_pooled: Vec<Vec<u8>>,
     pub mtp: Option<MtpPrefixSnapshot>,
+    pub dflash: Option<DFlashPrefixSnapshot>,
     pub last_logits: Option<Vec<f32>>,
 }
 
@@ -65,6 +84,7 @@ struct Qwen4DiskBody {
     attn_index_raw: Vec<Vec<u8>>,
     attn_index_pooled: Vec<Vec<u8>>,
     mtp: Option<MtpPrefixSnapshot>,
+    dflash: Option<DFlashPrefixSnapshot>,
     last_logits: Option<Vec<f32>>,
 }
 
@@ -75,6 +95,9 @@ fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Resul
     }
     if snap.mtp.is_some() {
         flags |= 1 << 1;
+    }
+    if snap.dflash.is_some() {
+        flags |= 1 << 2;
     }
     write_u8(w, flags)?;
     write_i32_le(w, snap.rope_delta)?;
@@ -108,6 +131,10 @@ fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Resul
     if let Some(ref logits) = snap.last_logits {
         write_f32_slice(w, logits)?;
     }
+    if let Some(ref df) = snap.dflash {
+        write_u64_le(w, df.drafter_from_pos as u64)?;
+        write_u16_slice(w, &df.drafter_ctx)?;
+    }
     Ok(())
 }
 
@@ -115,6 +142,7 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
     let flags = read_u8(r)?;
     let has_logits = (flags & (1 << 0)) != 0;
     let has_mtp = (flags & (1 << 1)) != 0;
+    let has_dflash = (flags & (1 << 2)) != 0;
     let rope_delta = read_i32_le(r)?;
     let h0 = read_i32_le(r)?;
     let h1 = read_i32_le(r)?;
@@ -170,6 +198,18 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
     } else {
         None
     };
+    let dflash = if has_dflash {
+        let drafter_from_pos = usize::try_from(read_u64_le(r)?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "DFlash drafter_from_pos overflow")
+        })?;
+        let drafter_ctx = read_u16_vec(r, MAX_DISK_BLOB_BYTES / 2)?;
+        Some(DFlashPrefixSnapshot {
+            drafter_ctx,
+            drafter_from_pos,
+        })
+    } else {
+        None
+    };
     Ok(Qwen4DiskBody {
         rope_delta,
         history: [h0, h1],
@@ -180,6 +220,7 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
         attn_index_raw,
         attn_index_pooled,
         mtp,
+        dflash,
         last_logits,
     })
 }
@@ -191,6 +232,7 @@ pub(super) struct PrefixHit {
     pub rope_delta: i32,
     pub last_logits: Option<Vec<f32>>,
     pub last_stack: Option<Vec<f32>>,
+    pub dflash: Option<DFlashPrefixSnapshot>,
 }
 
 /// Manages live GPU prefix tracking, bounded host-RAM snapshots, and optional NVMe persistence.
@@ -205,6 +247,7 @@ pub(super) struct PrefixCache {
     pub live_logits_tokens: Vec<i32>,
     pub live_last_stack: Option<Vec<f32>>,
     pub live_mtp_pos: Option<usize>,
+    pub live_dflash: Option<DFlashPrefixSnapshot>,
     pub live_is_exact: bool,
 }
 
@@ -221,6 +264,7 @@ impl PrefixCache {
             live_logits_tokens: Vec::new(),
             live_last_stack: None,
             live_mtp_pos: None,
+            live_dflash: None,
             live_is_exact: false,
         }
     }
@@ -237,9 +281,11 @@ impl PrefixCache {
         self.live_logits_tokens.clear();
         self.live_last_stack = None;
         self.live_mtp_pos = None;
+        self.live_dflash = None;
         self.live_is_exact = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_live_after_prefill(
         &mut self,
         tokens: &[i32],
@@ -248,6 +294,7 @@ impl PrefixCache {
         last_logits: Option<Vec<f32>>,
         last_stack: Option<Vec<f32>>,
         mtp_pos: Option<usize>,
+        dflash: Option<DFlashPrefixSnapshot>,
     ) {
         self.live_tokens = tokens.to_vec();
         self.live_vision = vision_spans.to_vec();
@@ -260,6 +307,7 @@ impl PrefixCache {
         self.live_logits = last_logits;
         self.live_last_stack = last_stack;
         self.live_mtp_pos = mtp_pos;
+        self.live_dflash = dflash;
         self.live_is_exact = true;
     }
 
@@ -270,6 +318,7 @@ impl PrefixCache {
             self.live_logits_tokens.clear();
             self.live_last_stack = None;
             self.live_mtp_pos = None;
+            self.live_dflash = None;
         }
     }
 
@@ -285,7 +334,7 @@ impl PrefixCache {
             vision_spans: &snap.vision_spans,
             pos: snap.tokens.len(),
             has_logits: snap.last_logits.is_some(),
-            has_drafter: snap.mtp.is_some(),
+            has_drafter: snap.mtp.is_some() || snap.dflash.is_some(),
             has_tiered_kv: false,
         };
         if let Err(e) = disk.save_stream(&meta, |w| write_payload(w, snap)) {
@@ -302,9 +351,17 @@ impl PrefixCache {
             .iter_mut()
             .find(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
         {
-            if existing.mtp.is_none() && snap.mtp.is_some() {
+            if (existing.mtp.is_none() && snap.mtp.is_some())
+                || (existing.dflash.is_none() && snap.dflash.is_some())
+            {
                 if snap.last_logits.is_none() {
                     snap.last_logits = existing.last_logits.take();
+                }
+                if snap.mtp.is_none() {
+                    snap.mtp = existing.mtp.take();
+                }
+                if snap.dflash.is_none() {
+                    snap.dflash = existing.dflash.take();
                 }
                 *existing = snap;
             } else if existing.last_logits.is_none() && snap.last_logits.is_some() {
@@ -338,6 +395,7 @@ impl PrefixCache {
         last_logits: Option<Vec<f32>>,
         last_stack: Option<Vec<f32>>,
         mtp_pos: Option<usize>,
+        dflash: Option<DFlashPrefixSnapshot>,
     ) -> Result<()> {
         if !self.enabled()
             || !self.live_is_exact
@@ -348,10 +406,12 @@ impl PrefixCache {
             return Ok(());
         }
         let want_mtp = mtp_pos.is_some() && model.mtp.is_some() && last_stack.is_some();
+        let want_dflash = dflash.is_some();
         if let Some(idx) = self.snapshots.iter().position(|s| {
             s.tokens == tokens
                 && s.vision_spans == vision_spans
                 && (s.mtp.is_some() || !want_mtp)
+                && (s.dflash.is_some() || !want_dflash)
         }) {
             if self.snapshots[idx].last_logits.is_none() && last_logits.is_some() {
                 self.snapshots[idx].last_logits = last_logits;
@@ -380,6 +440,7 @@ impl PrefixCache {
             last_logits,
             if want_mtp { last_stack } else { None },
             if want_mtp { mtp_pos } else { None },
+            dflash,
         )?;
         self.persist_to_disk(&snap);
         self.push_ram(snap);
@@ -394,7 +455,7 @@ impl PrefixCache {
         state: &mut Qwen4ExpState,
         prompt: &[i32],
         vision_spans: &[VisionEmbedSpan<'_>],
-        need_mtp: bool,
+        need: DrafterNeed,
     ) -> Result<PrefixHit> {
         if !self.enabled() || prompt.is_empty() {
             return Ok(PrefixHit {
@@ -403,11 +464,23 @@ impl PrefixCache {
                 rope_delta: 0,
                 last_logits: None,
                 last_stack: None,
+                dflash: None,
             });
         }
+        let d = model.dev.dims.d;
+        let need_mtp = matches!(need, DrafterNeed::Mtp);
+        let need_drafter = !matches!(need, DrafterNeed::None);
         let req_vision: Vec<VisionSpanKey> =
             vision_spans.iter().map(VisionSpanKey::from_span).collect();
         let expected_mtp_pos = |n: usize| n.saturating_sub(1) + mtp::position_shift();
+        let dflash_valid = |df: &DFlashPrefixSnapshot, n: usize, cap: usize| -> bool {
+            if df.drafter_ctx.len() % d != 0 {
+                return false;
+            }
+            let rows = df.drafter_ctx.len() / d;
+            let req_rows = n.min(cap.max(1));
+            rows >= req_rows && df.drafter_from_pos.checked_add(rows) == Some(n)
+        };
 
         let mut best_cached = 0usize;
         let mut best_ram: Option<usize> = None;
@@ -426,12 +499,20 @@ impl PrefixCache {
             )
         {
             let n = self.live_tokens.len();
-            let mtp_ok = !need_mtp
-                || (self.live_last_stack.is_some()
-                    && self.live_mtp_pos == Some(expected_mtp_pos(n)));
+            let dr_ok = match need {
+                DrafterNeed::None => true,
+                DrafterNeed::Mtp => {
+                    self.live_last_stack.is_some()
+                        && self.live_mtp_pos == Some(expected_mtp_pos(n))
+                }
+                DrafterNeed::DFlash(cap) => self
+                    .live_dflash
+                    .as_ref()
+                    .is_some_and(|df| dflash_valid(df, n, cap)),
+            };
             let logits_ok = n < prompt.len()
                 || (self.live_logits.is_some() && self.live_logits_tokens == prompt);
-            if mtp_ok && logits_ok {
+            if dr_ok && logits_ok {
                 best_cached = n;
                 live_exact = true;
             }
@@ -439,13 +520,19 @@ impl PrefixCache {
 
         for (idx, snap) in self.snapshots.iter().enumerate() {
             let n = snap.tokens.len();
-            let mtp_ok = !need_mtp
-                || snap
+            let dr_ok = match need {
+                DrafterNeed::None => true,
+                DrafterNeed::Mtp => snap
                     .mtp
                     .as_ref()
-                    .is_some_and(|m| m.mtp_pos == expected_mtp_pos(n));
+                    .is_some_and(|m| m.mtp_pos == expected_mtp_pos(n)),
+                DrafterNeed::DFlash(cap) => snap
+                    .dflash
+                    .as_ref()
+                    .is_some_and(|df| dflash_valid(df, n, cap)),
+            };
             let usable = n < prompt.len() || (n == prompt.len() && snap.last_logits.is_some());
-            if mtp_ok
+            if dr_ok
                 && usable
                 && n > best_cached
                 && prompt.starts_with(&snap.tokens)
@@ -463,7 +550,7 @@ impl PrefixCache {
                 &req_vision,
                 state.max_ctx.saturating_sub(1),
                 true,
-                need_mtp,
+                need_drafter,
             )
         });
         let disk_len = disk_best.map_or(0, |(_, n)| n);
@@ -489,17 +576,24 @@ impl PrefixCache {
                         attn_index_raw: body.attn_index_raw,
                         attn_index_pooled: body.attn_index_pooled,
                         mtp: body.mtp,
+                        dflash: body.dflash,
                         last_logits: body.last_logits,
                     };
-                    let mtp_ok = !need_mtp
-                        || snap
+                    let n = snap.tokens.len();
+                    let dr_ok = match need {
+                        DrafterNeed::None => true,
+                        DrafterNeed::Mtp => snap
                             .mtp
                             .as_ref()
-                            .is_some_and(|m| m.mtp_pos == expected_mtp_pos(snap.tokens.len()));
-                    let usable = snap.tokens.len() < prompt.len()
-                        || (snap.tokens.len() == prompt.len() && snap.last_logits.is_some());
-                    if mtp_ok && usable {
-                        if let Err(e) = validate_snapshot(model, state, need_mtp, &snap) {
+                            .is_some_and(|m| m.mtp_pos == expected_mtp_pos(n)),
+                        DrafterNeed::DFlash(cap) => snap
+                            .dflash
+                            .as_ref()
+                            .is_some_and(|df| dflash_valid(df, n, cap)),
+                    };
+                    let usable = n < prompt.len() || (n == prompt.len() && snap.last_logits.is_some());
+                    if dr_ok && usable {
+                        if let Err(e) = validate_snapshot(model, state, need, &snap) {
                             eprintln!(
                                 "[prefix-disk] warning: ignoring invalid Qwen4Exp snapshot: {e}"
                             );
@@ -522,6 +616,11 @@ impl PrefixCache {
                             } else {
                                 (None, None)
                             };
+                            let df_snap = if matches!(need, DrafterNeed::DFlash(_)) {
+                                snap.dflash.clone()
+                            } else {
+                                None
+                            };
                             self.record_live_after_prefill(
                                 &snap.tokens,
                                 &snap.vision_spans,
@@ -529,6 +628,7 @@ impl PrefixCache {
                                 last_logits.clone(),
                                 last_stack.clone(),
                                 mtp_pos,
+                                df_snap.clone(),
                             );
                             self.push_ram(snap);
                             return Ok(PrefixHit {
@@ -541,6 +641,7 @@ impl PrefixCache {
                                     None
                                 },
                                 last_stack,
+                                dflash: df_snap,
                             });
                         }
                     } else if let Some(d) = self.disk.as_mut() {
@@ -548,7 +649,7 @@ impl PrefixCache {
                         if snap.tokens.len() == prompt.len() && snap.last_logits.is_none() {
                             d.set_entry_has_logits(d_idx, false);
                         }
-                        if !mtp_ok {
+                        if !dr_ok {
                             d.set_entry_has_drafter(d_idx, false);
                         }
                     }
@@ -577,12 +678,17 @@ impl PrefixCache {
                 } else {
                     None
                 },
+                dflash: if matches!(need, DrafterNeed::DFlash(_)) {
+                    self.live_dflash.clone()
+                } else {
+                    None
+                },
             });
         }
 
         if let Some(idx) = best_ram {
             let snap = self.snapshots[idx].clone();
-            validate_snapshot(model, state, need_mtp, &snap)?;
+            validate_snapshot(model, state, need, &snap)?;
             self.invalidate_live();
             copy_snapshot_to_device(model, state, need_mtp, &snap)?;
             let cached_len = snap.tokens.len();
@@ -596,6 +702,11 @@ impl PrefixCache {
             } else {
                 (None, None)
             };
+            let df_snap = if matches!(need, DrafterNeed::DFlash(_)) {
+                snap.dflash.clone()
+            } else {
+                None
+            };
             self.record_live_after_prefill(
                 &snap.tokens,
                 &snap.vision_spans,
@@ -603,6 +714,7 @@ impl PrefixCache {
                 last_logits.clone(),
                 last_stack.clone(),
                 mtp_pos,
+                df_snap.clone(),
             );
             return Ok(PrefixHit {
                 cached_len,
@@ -614,6 +726,7 @@ impl PrefixCache {
                     None
                 },
                 last_stack,
+                dflash: df_snap,
             });
         }
 
@@ -623,6 +736,7 @@ impl PrefixCache {
             rope_delta: 0,
             last_logits: None,
             last_stack: None,
+            dflash: None,
         })
     }
 }
@@ -638,6 +752,7 @@ fn capture_snapshot(
     last_logits: Option<Vec<f32>>,
     last_stack: Option<Vec<f32>>,
     mtp_pos: Option<usize>,
+    dflash: Option<DFlashPrefixSnapshot>,
 ) -> Result<Qwen4PrefixSnapshot> {
     let pos = state.position;
     let mut ple_conv = vec![0u8; state.ple_conv.len()];
@@ -747,6 +862,7 @@ fn capture_snapshot(
         attn_index_raw,
         attn_index_pooled,
         mtp: mtp_snap,
+        dflash,
         last_logits,
     })
 }
@@ -754,7 +870,7 @@ fn capture_snapshot(
 fn validate_snapshot(
     model: &Qwen4ExpModel,
     state: &Qwen4ExpState,
-    need_mtp: bool,
+    need: DrafterNeed,
     snap: &Qwen4PrefixSnapshot,
 ) -> std::result::Result<(), String> {
     let pos = snap.tokens.len();
@@ -818,38 +934,67 @@ fn validate_snapshot(
     {
         return Err("Qwen4Exp snapshot has extra layers".to_owned());
     }
-    if need_mtp {
-        let Some(ref ms) = snap.mtp else {
-            return Err("Qwen4Exp snapshot lacks MTP state".to_owned());
-        };
-        let Some(ref m) = model.mtp else {
-            return Err("MTP head not loaded".to_owned());
-        };
-        if ms.last_stack.len() != HD {
-            return Err(format!("MTP last_stack len {} != {HD}", ms.last_stack.len()));
+    match need {
+        DrafterNeed::None => {}
+        DrafterNeed::Mtp => {
+            let Some(ref ms) = snap.mtp else {
+                return Err("Qwen4Exp snapshot lacks MTP state".to_owned());
+            };
+            let Some(ref m) = model.mtp else {
+                return Err("MTP head not loaded".to_owned());
+            };
+            let hd = model.dev.dims.hd;
+            if ms.last_stack.len() != hd {
+                return Err(format!("MTP last_stack len {} != {hd}", ms.last_stack.len()));
+            }
+            let expected_mtp = pos.saturating_sub(1) + mtp::position_shift();
+            if ms.mtp_pos != expected_mtp {
+                return Err(format!(
+                    "MTP mtp_pos {} != expected {expected_mtp}",
+                    ms.mtp_pos
+                ));
+            }
+            let Some(MixerState::Attn { kv, index }) = m.state_ref() else {
+                return Err("MTP head missing attention state".to_owned());
+            };
+            kv.validate_snapshot(&ms.kv, ms.mtp_pos)
+                .map_err(|e| format!("MTP KV invalid: {e}"))?;
+            let (want_raw, want_pooled) = if index.is_some() {
+                (
+                    ms.mtp_pos * INDEX_ROW_BYTES,
+                    (ms.mtp_pos / 4) * INDEX_ROW_BYTES,
+                )
+            } else {
+                (0, 0)
+            };
+            if ms.index_raw.len() != want_raw || ms.index_pooled.len() != want_pooled {
+                return Err("MTP index plane byte length mismatch".to_owned());
+            }
         }
-        let expected_mtp = pos.saturating_sub(1) + mtp::position_shift();
-        if ms.mtp_pos != expected_mtp {
-            return Err(format!(
-                "MTP mtp_pos {} != expected {expected_mtp}",
-                ms.mtp_pos
-            ));
-        }
-        let Some(MixerState::Attn { kv, index }) = m.state_ref() else {
-            return Err("MTP head missing attention state".to_owned());
-        };
-        kv.validate_snapshot(&ms.kv, ms.mtp_pos)
-            .map_err(|e| format!("MTP KV invalid: {e}"))?;
-        let (want_raw, want_pooled) = if index.is_some() {
-            (
-                ms.mtp_pos * INDEX_ROW_BYTES,
-                (ms.mtp_pos / 4) * INDEX_ROW_BYTES,
-            )
-        } else {
-            (0, 0)
-        };
-        if ms.index_raw.len() != want_raw || ms.index_pooled.len() != want_pooled {
-            return Err("MTP index plane byte length mismatch".to_owned());
+        DrafterNeed::DFlash(cap) => {
+            let Some(ref df) = snap.dflash else {
+                return Err("Qwen4Exp snapshot lacks DFlash state".to_owned());
+            };
+            let d = model.dev.dims.d;
+            if df.drafter_ctx.len() % d != 0 {
+                return Err(format!(
+                    "DFlash drafter_ctx len {} not divisible by d={d}",
+                    df.drafter_ctx.len()
+                ));
+            }
+            let rows = df.drafter_ctx.len() / d;
+            let req_rows = pos.min(cap.max(1));
+            if rows < req_rows {
+                return Err(format!(
+                    "DFlash drafter_ctx rows {rows} < required {req_rows} (pos={pos}, cap={cap})"
+                ));
+            }
+            if df.drafter_from_pos.checked_add(rows) != Some(pos) {
+                return Err(format!(
+                    "DFlash drafter_ctx span {}..+{} != pos {pos}",
+                    df.drafter_from_pos, rows
+                ));
+            }
         }
     }
     if let Some(ref logits) = snap.last_logits {
@@ -962,6 +1107,7 @@ fn copy_snapshot_to_device(
 }
 
 /// Open a `DiskPrefixStore` for `qwen4_exp` when `prefix_cache_dir` is configured.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_disk_store(
     pack: &Path,
     pack_initial_meta: Option<&std::fs::Metadata>,
@@ -970,13 +1116,14 @@ pub(super) fn open_disk_store(
     prefix_cache_dir: Option<&Path>,
     prefix_cache_max_gib: f64,
     vision_tag: &str,
+    dflash_id: Option<(u64, u64, u8)>,
 ) -> Option<DiskPrefixStore> {
     if !env_enabled() {
         return None;
     }
     let cache_dir = prefix_cache_dir?;
     let max_bytes = max_bytes_from_gib(prefix_cache_max_gib)?;
-    let fp = match compute_fingerprint(pack, pack_initial_meta, model, max_ctx, vision_tag) {
+    let fp = match compute_fingerprint(pack, pack_initial_meta, model, max_ctx, vision_tag, dflash_id) {
         Ok(fp) => fp,
         Err(e) => {
             eprintln!(
@@ -985,6 +1132,7 @@ pub(super) fn open_disk_store(
             return None;
         }
     };
+    let arch = model.cfg.dims.arch.as_str();
     match DiskPrefixStore::open(
         cache_dir.to_path_buf(),
         DiskEngineKind::Qwen4Exp,
@@ -994,7 +1142,7 @@ pub(super) fn open_disk_store(
         Ok(store) => {
             if !store.is_empty() {
                 eprintln!(
-                    "[prefix-disk] qwen4_exp loaded {} cached entries ({:.1} MiB / {:.1} GiB cap) from {}",
+                    "[prefix-disk] {arch} loaded {} cached entries ({:.1} MiB / {:.1} GiB cap) from {}",
                     store.len(),
                     store.total_bytes() as f64 / (1024.0 * 1024.0),
                     prefix_cache_max_gib,
@@ -1005,7 +1153,7 @@ pub(super) fn open_disk_store(
         }
         Err(e) => {
             eprintln!(
-                "[prefix-disk] warning: disabling qwen4_exp disk cache at {}: {e}",
+                "[prefix-disk] warning: disabling {arch} disk cache at {}: {e}",
                 cache_dir.display()
             );
             None
@@ -1013,7 +1161,10 @@ pub(super) fn open_disk_store(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fingerprint_from_identities(
+    arch_name: &str,
+    hidden_dim: usize,
     cfg_digest: u64,
     idx_digest: u64,
     shards_meta_digest: u64,
@@ -1022,9 +1173,12 @@ fn fingerprint_from_identities(
     has_mtp: bool,
     num_layers: usize,
     vision_tag: &str,
+    dflash_id: Option<(u64, u64, u8)>,
 ) -> u64 {
     let mut h = StreamingHasher::new();
     h.update(b"M3TISPFX_QWEN4_V2");
+    h.update(arch_name.as_bytes());
+    h.update(&(hidden_dim as u64).to_le_bytes());
     h.update(&cfg_digest.to_le_bytes());
     h.update(&idx_digest.to_le_bytes());
     h.update(&shards_meta_digest.to_le_bytes());
@@ -1045,6 +1199,12 @@ fn fingerprint_from_identities(
     h.update(&(mtp::position_shift() as u64).to_le_bytes());
     h.update(&(num_layers as u64).to_le_bytes());
     h.update(vision_tag.as_bytes());
+    if let Some((df_cfg, df_content, df_pack)) = dflash_id {
+        h.update(b"DFLASH2");
+        h.update(&df_cfg.to_le_bytes());
+        h.update(&df_content.to_le_bytes());
+        h.update(&[df_pack]);
+    }
     h.finish()
 }
 
@@ -1054,6 +1214,7 @@ fn compute_fingerprint(
     model: &Qwen4ExpModel,
     max_ctx: usize,
     vision_tag: &str,
+    dflash_id: Option<(u64, u64, u8)>,
 ) -> io::Result<u64> {
     let idx_digest = model.index_digest.ok_or_else(|| {
         io::Error::new(
@@ -1070,6 +1231,8 @@ fn compute_fingerprint(
     let pack_digest =
         digest_pack_identity(pack, model.moe.pool.pack_fd(), meta, &model.moe.pool.catalog)?;
     Ok(fingerprint_from_identities(
+        model.cfg.dims.arch.as_str(),
+        model.cfg.dims.d,
         model.cfg.config_digest,
         idx_digest,
         model.shards_meta_digest,
@@ -1078,6 +1241,7 @@ fn compute_fingerprint(
         model.mtp.is_some(),
         model.layers.len(),
         vision_tag,
+        dflash_id,
     ))
 }
 
@@ -1120,6 +1284,7 @@ mod tests {
                 mtp_pos: pos - 1,
                 last_stack: vec![0.25; 16],
             }),
+            dflash: None,
             last_logits: with_logits.then(|| vec![1.5f32; 32]),
         }
     }
@@ -1199,10 +1364,59 @@ mod tests {
     }
 
     #[test]
+    fn disk_prefix_store_qwen4_roundtrip_with_dflash() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_qwen4_pfx_df_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fp = 0x4444_0000_0000_0099u64;
+        let mut snap = sample_snapshot(false, true);
+        snap.dflash = Some(DFlashPrefixSnapshot {
+            drafter_ctx: (0..20 * 16).map(|i| (0x3c00u16).wrapping_add(i as u16)).collect(),
+            drafter_from_pos: 0,
+        });
+        {
+            let mut store =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+            let meta = DiskPrefixMeta {
+                tokens: &snap.tokens,
+                vision_spans: &snap.vision_spans,
+                pos: snap.tokens.len(),
+                has_logits: true,
+                has_drafter: true,
+                has_tiered_kv: false,
+            };
+            store.save_stream(&meta, |w| write_payload(w, &snap)).unwrap();
+        }
+        let mut reopened =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+        let (idx, matched) = reopened
+            .find_best_keys_filtered(&snap.tokens, &[], 4096, true, true)
+            .expect("expected persisted DFlash entry");
+        assert_eq!(matched, snap.tokens.len());
+        let (meta, body) = reopened.load_stream(idx, read_payload).unwrap();
+        assert!(meta.has_drafter);
+        let got = body.dflash.expect("expected dflash snapshot");
+        let want = snap.dflash.as_ref().unwrap();
+        assert_eq!(got.drafter_from_pos, want.drafter_from_pos);
+        assert_eq!(got.drafter_ctx, want.drafter_ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fingerprint_changes_when_dense_shards_change_and_ram_upgrades_to_mtp() {
-        let fp1 = fingerprint_from_identities(11, 22, 33, 44, 8192, true, 48, "v");
-        let fp2 = fingerprint_from_identities(11, 22, 34, 44, 8192, true, 48, "v");
-        let fp3 = fingerprint_from_identities(12, 22, 33, 44, 8192, true, 48, "v");
+        let fp1 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 33, 44, 8192, true, 48, "v", None);
+        let fp2 = fingerprint_from_identities("qwen4_exp", 2560, 11, 22, 34, 44, 8192, true, 48, "v", None);
+        let fp3 = fingerprint_from_identities("qwen4_exp", 2560, 12, 22, 33, 44, 8192, true, 48, "v", None);
+        let fp4 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, true, 40, "v", None);
+        let fp5 = fingerprint_from_identities("qwen4_moe", 2048, 11, 22, 33, 44, 8192, false, 40, "v", Some((100, 200, 1)));
+        assert_ne!(fp1, fp4, "different Qwen4 architectures must have distinct prefix fingerprints");
+        assert_ne!(fp4, fp5, "attaching a DFlash2 drafter must change the prefix fingerprint");
         assert_ne!(
             fp1, fp2,
             "replacing a dense/embed/ngram shard must invalidate the NVMe prefix fingerprint"

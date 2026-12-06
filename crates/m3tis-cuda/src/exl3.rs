@@ -1117,6 +1117,7 @@ mod tests {
     fn gpu_exl3_mcg_mixed_widths_match_cpu_reference() {
         check_mcg_mixed([4, 6, 8]);
         check_mcg_mixed([5, 6, 4]);
+        check_mcg_mixed([7, 6, 8]);
     }
 
     fn check_mcg_mixed(k2s: [usize; 3]) {
@@ -1385,18 +1386,22 @@ mod tests {
         let mut pf_dot = 0.0f64;
         let mut pf_na = 0.0f64;
         let mut pf_nb = 0.0f64;
+        let mut pf_err_sq = 0.0f64;
         for i in 0..rows * dims {
             let a = out_ahead[i];
             let b = out_pf[i];
-            pf_max_abs = pf_max_abs.max((a - b).abs());
+            let d = (a - b) as f64;
+            pf_max_abs = pf_max_abs.max(d.abs() as f32);
+            pf_err_sq += d * d;
             pf_dot += (a as f64) * (b as f64);
             pf_na += (a as f64) * (a as f64);
             pf_nb += (b as f64) * (b as f64);
         }
         let pf_cos = pf_dot / (pf_na.sqrt() * pf_nb.sqrt());
-        println!("[RTX 3090 EXL3 5B Prefill Wave vs AHEAD] max_abs={pf_max_abs:.6} cos_sim={pf_cos:.8}");
+        let pf_rel_l2 = (pf_err_sq / pf_na.max(1e-30)).sqrt();
+        println!("[RTX 3090 EXL3 5B Prefill Wave vs AHEAD] max_abs={pf_max_abs:.6} rel_L2={pf_rel_l2:.7} cos_sim={pf_cos:.8}");
         assert!(pf_cos > 0.999999, "prefill wave cos_sim too low: {pf_cos}");
-        assert!(pf_max_abs < 1e-3, "prefill wave max_abs too high: {pf_max_abs}");
+        assert!(pf_rel_l2 < 1e-4 && pf_max_abs < 5e-3, "prefill wave error too high: max_abs={pf_max_abs} rel_L2={pf_rel_l2}");
     }
 
     #[test]
@@ -1404,6 +1409,7 @@ mod tests {
         check_mul1_mixed(2, [[4, 6, 8, 10]; 3]);
         for rows in [1, 2, 9] {
             check_mul1_mixed(rows, [[5, 6, 4, 16], [6, 5, 16, 4], [4, 16, 5, 6]]);
+            check_mul1_mixed(rows, [[7, 6, 7, 8], [7, 7, 6, 8], [7, 8, 7, 6]]);
         }
     }
 

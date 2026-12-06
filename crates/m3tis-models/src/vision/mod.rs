@@ -395,7 +395,9 @@ fn detect_vision_spec_from_parsed(
             | "qwen3_vl_moe"
             | "qwen4_exp"
             | "qwen4_exp_vision"
-    ) || matches!(root_type, "qwen3_5" | "qwen3_5_moe" | "qwen4_exp")
+            | "qwen4_moe"
+            | "qwen4_moe_vision"
+    ) || matches!(root_type, "qwen3_5" | "qwen3_5_moe" | "qwen4_exp" | "qwen4_moe")
     {
         if !st.tensors.contains_key("model.visual.patch_embed.proj.weight") {
             return Ok(None);

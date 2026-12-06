@@ -8,6 +8,7 @@ const QWEN35_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen35
 
 pub struct Qwen35Ops {
     _module: CudaModule,
+    q4_nh_q: usize,
     rmsnorm: CudaFunction,
     conv1d_silu: CudaFunction,
     conv1d_commit: CudaFunction,
@@ -55,17 +56,33 @@ pub struct Qwen35Ops {
 
 impl Qwen35Ops {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
-        Self::load_attention(ctx, false)
+        Self::load_attention(ctx, false, 24)
     }
 
-    /// Flash-Next projects Q/K/V, stores KV and gates the attention output in fp16.
+    /// Flash-Next (`qwen4_exp`, 24 Q heads) projects Q/K/V, stores KV and gates the attention output in fp16.
     pub fn load_fp16_attention(ctx: &Arc<CudaContext>) -> Result<Self> {
-        Self::load_attention(ctx, true)
+        Self::load_attention(ctx, true, 24)
     }
 
-    fn load_attention(ctx: &Arc<CudaContext>, fp16: bool) -> Result<Self> {
+    /// Qwen4 FP16 attention + Q4 sparse/flash/router kernels specialized for `nh_q` (`24` for `qwen4_exp`, `16` for `qwen4_moe`).
+    pub fn load_fp16_attention_heads(ctx: &Arc<CudaContext>, nh_q: usize) -> Result<Self> {
+        Self::load_attention(ctx, true, nh_q)
+    }
+
+    fn load_attention(ctx: &Arc<CudaContext>, fp16: bool, q4_nh_q: usize) -> Result<Self> {
+        let (h_suf, r_suf) = match q4_nh_q {
+            24 => ("", ""),
+            16 => ("_h16", "_e256"),
+            _ => return Err(crate::CudaError {
+                op: "Qwen35Ops::load_fp16_attention_heads",
+                code: -1,
+                msg: format!("unsupported Qwen4 query head count: {q4_nh_q}"),
+            }),
+        };
         let module = ctx.load_module(QWEN35_OPS_CUBIN)?;
+        let q4f = |name: String| module.function(&name);
         Ok(Self {
+            q4_nh_q,
             rmsnorm: module.function("m3tis_qwen35_rmsnorm")?,
             conv1d_silu: module.function("m3tis_qwen35_conv1d_silu")?,
             conv1d_commit: module.function("m3tis_qwen35_conv1d_commit")?,
@@ -74,25 +91,25 @@ impl Qwen35Ops {
             qkv_prep_rope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_rope_kv_f16" } else { "m3tis_qwen35_qkv_prep_rope_kv" })?,
             qkv_prep_mrope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_mrope_kv_f16" } else { "m3tis_qwen35_qkv_prep_mrope_kv" })?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
-            sparse_gqa: module.function("m3tis_qwen4_sparse_gqa")?,
-            sparse_prefill: module.function("m3tis_qwen4_sparse_prefill")?,
-            q4_dense_one: module.function("m3tis_qwen4_dense_one")?,
-            sparse_dots: module.function("m3tis_qwen4_sparse_dots")?,
-            sparse_coefficients: module.function("m3tis_qwen4_sparse_coefficients")?,
-            sparse_weighted: module.function("m3tis_qwen4_sparse_weighted")?,
-            sparse_weighted_one: module.function("m3tis_qwen4_sparse_weighted_one")?,
+            sparse_gqa: q4f(format!("m3tis_qwen4_sparse_gqa{h_suf}"))?,
+            sparse_prefill: q4f(format!("m3tis_qwen4_sparse_prefill{h_suf}"))?,
+            q4_dense_one: q4f(format!("m3tis_qwen4_dense_one{h_suf}"))?,
+            sparse_dots: q4f(format!("m3tis_qwen4_sparse_dots{h_suf}"))?,
+            sparse_coefficients: q4f(format!("m3tis_qwen4_sparse_coefficients{h_suf}"))?,
+            sparse_weighted: q4f(format!("m3tis_qwen4_sparse_weighted{h_suf}"))?,
+            sparse_weighted_one: q4f(format!("m3tis_qwen4_sparse_weighted_one{h_suf}"))?,
             sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
-            sparse_weighted_gathered: module.function("m3tis_qwen4_sparse_weighted_gathered")?,
-            q4_flash_split: module.function("m3tis_qwen4_flash_split")?,
-            q4_flash_combine: module.function("m3tis_qwen4_flash_combine")?,
-            q4_flash_split_shared: module.function("m3tis_qwen4_flash_split_shared")?,
-            q4_flash_combine_shared: module.function("m3tis_qwen4_flash_combine_shared")?,
+            sparse_weighted_gathered: q4f(format!("m3tis_qwen4_sparse_weighted_gathered{h_suf}"))?,
+            q4_flash_split: q4f(format!("m3tis_qwen4_flash_split{h_suf}"))?,
+            q4_flash_combine: q4f(format!("m3tis_qwen4_flash_combine{h_suf}"))?,
+            q4_flash_split_shared: q4f(format!("m3tis_qwen4_flash_split_shared{h_suf}"))?,
+            q4_flash_combine_shared: q4f(format!("m3tis_qwen4_flash_combine_shared{h_suf}"))?,
             gqa_split_part: module.function("m3tis_qwen35_gqa_split_part")?,
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
-            q4_route_one: module.function("m3tis_qwen4_route_one")?,
+            q4_route_one: q4f(format!("m3tis_qwen4_route_one{r_suf}"))?,
             route_remap_group: module.function("m3tis_qwen35_route_remap_group")?,
             softmax_topk_biased: module.function("m3tis_qwen35_softmax_topk_biased")?,
             moe_residual_add: module.function("m3tis_qwen35_moe_residual_add")?,
@@ -728,7 +745,7 @@ impl Qwen35Ops {
             (&raw mut c).cast(),
         ];
         let kernel = if rows >= 16 { &self.sparse_prefill } else { &self.sparse_gqa };
-        unsafe { kernel.launch((rows as u32, 3, 1), (32, 8, 1), 0, stream, &mut args) }
+        unsafe { kernel.launch((rows as u32, (self.q4_nh_q / 8) as u32, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
     /// Compute per-token QK scores concurrently, then consume V in original token order.
@@ -764,7 +781,8 @@ impl Qwen35Ops {
     ) -> Result<()> {
         if rows == 0 { return Ok(()); }
         let (mut p, mut c) = (pos as i32, cap as i32);
-        let mut coefficients = scores + (rows * 24 * 2052 * 4) as u64;
+        let nh = self.q4_nh_q;
+        let mut coefficients = scores + (rows * nh * 2052 * 4) as u64;
         let mut dots = [
             (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut blocks).cast(), (&raw mut scores).cast(),
             (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast(),
@@ -779,23 +797,28 @@ impl Qwen35Ops {
             (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast(), (&raw mut control).cast(),
         ];
         unsafe {
-            self.sparse_dots.launch((257, 24, rows as u32), (32, 8, 1), 0, stream, &mut dots)?;
-            self.sparse_coefficients.launch((rows as u32, 24, 1), (256, 1, 1), 0, stream, &mut prefix)?;
+            self.sparse_dots.launch((257, nh as u32, rows as u32), (32, 8, 1), 0, stream, &mut dots)?;
+            self.sparse_coefficients.launch((rows as u32, nh as u32, 1), (256, 1, 1), 0, stream, &mut prefix)?;
             if transposed {
                 self.sparse_gather_values.launch((4, 65, 2), (32, 8, 1), 0, stream, &mut gather)?;
-                self.sparse_weighted_gathered.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
+                self.sparse_weighted_gathered.launch((16, nh as u32, 1), (64, 1, 1), 0, stream, &mut weighted)
             } else if rows == 1 {
-                self.sparse_weighted_one.launch((16, 24, 1), (64, 1, 1), 0, stream, &mut weighted)
+                self.sparse_weighted_one.launch((16, nh as u32, 1), (64, 1, 1), 0, stream, &mut weighted)
             } else {
-                self.sparse_weighted.launch((rows as u32, 24, 1), (128, 1, 1), 0, stream, &mut weighted)
+                self.sparse_weighted.launch((rows as u32, nh as u32, 1), (128, 1, 1), 0, stream, &mut weighted)
             }
         }
     }
 
-    /// Bytes of `q4_flash_decode` scratch for `rows` rows: per (row, head, split) the
-    /// chunk's unnormalized P V (256 floats) and its maximum and sum.
+    /// Bytes of `q4_flash_decode` scratch for `rows` rows (24 Q heads; use `_for_heads` for 16 Q heads).
     pub fn q4_flash_scratch_bytes(rows: usize) -> usize {
-        rows * 24 * Self::Q4_FLASH_SPLITS * (256 + 2) * 4
+        Self::q4_flash_scratch_bytes_for_heads(rows, 24)
+    }
+    pub fn q4_flash_scratch_bytes_for_heads(rows: usize, nh_q: usize) -> usize {
+        rows * nh_q * Self::Q4_FLASH_SPLITS * (256 + 2) * 4
+    }
+    pub fn q4_flash_scratch_bytes_for(&self, rows: usize) -> usize {
+        Self::q4_flash_scratch_bytes_for_heads(rows, self.q4_nh_q)
     }
     const Q4_FLASH_SPLITS: usize = 65;
 
@@ -810,9 +833,11 @@ impl Qwen35Ops {
         rows: usize, pos: usize, cap: usize, mut control: CuDevicePtr,
     ) -> Result<()> {
         assert!((1..=8).contains(&rows));
+        let nh = self.q4_nh_q;
+        let split_threads = ((nh / 2) * 32) as u32;
         let (mut p, mut c) = (pos as i32, cap as i32);
         let mut partial = scratch;
-        let mut stats = scratch + (rows * 24 * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
+        let mut stats = scratch + (rows * nh * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
         let mut split = [
             (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut blocks).cast(),
             (&raw mut partial).cast(), (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut c).cast(),
@@ -823,8 +848,8 @@ impl Qwen35Ops {
             (&raw mut p).cast(), (&raw mut control).cast(),
         ];
         unsafe {
-            self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (384, 1, 1), 0, stream, &mut split)?;
-            self.q4_flash_combine.launch((24, rows as u32, 1), (128, 1, 1), 0, stream, &mut combine)
+            self.q4_flash_split.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (split_threads, 1, 1), 0, stream, &mut split)?;
+            self.q4_flash_combine.launch((nh as u32, rows as u32, 1), (128, 1, 1), 0, stream, &mut combine)
         }
     }
 
@@ -851,9 +876,11 @@ impl Qwen35Ops {
         cap: usize,
     ) -> Result<()> {
         assert!((1..=8).contains(&rows));
+        let nh = self.q4_nh_q;
+        let split_threads = ((nh / 2) * 32) as u32;
         let (mut pl, mut sc, mut c) = (prefix_len as i32, suffix_cap as i32, cap as i32);
         let mut partial = scratch;
-        let mut stats = scratch + (rows * 24 * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
+        let mut stats = scratch + (rows * nh * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
         let mut split = [
             (&raw mut q).cast(),
             (&raw mut prefix_k).cast(),
@@ -879,13 +906,13 @@ impl Qwen35Ops {
         unsafe {
             self.q4_flash_split_shared.launch(
                 (Self::Q4_FLASH_SPLITS as u32, 2, rows as u32),
-                (384, 1, 1),
+                (split_threads, 1, 1),
                 0,
                 stream,
                 &mut split,
             )?;
             self.q4_flash_combine_shared.launch(
-                (24, rows as u32, 1),
+                (nh as u32, rows as u32, 1),
                 (128, 1, 1),
                 0,
                 stream,
@@ -901,7 +928,7 @@ impl Qwen35Ops {
         let mut capacity = capacity as i32;
         let mut args = [(&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(),
             (&raw mut v).cast(), (&raw mut out).cast(), (&raw mut position).cast(), (&raw mut capacity).cast()];
-        unsafe { self.q4_dense_one.launch((1, 3, 1), (32, 8, 1), 0, stream, &mut args) }
+        unsafe { self.q4_dense_one.launch((1, (self.q4_nh_q / 8) as u32, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1308,15 +1335,16 @@ impl Qwen35Ops {
         mut counter: CuDevicePtr,
         publish: Option<(CuDevicePtr, [CuDevicePtr; 4])>,
     ) -> Result<()> {
-        assert!(map != 0 && missing != 0 && counter != 0);
+        assert!(map != 0 && counter != 0);
         let (mut row, [mut mapped, mut uids, mut count, mut members]) = publish.unwrap_or((0, [0; 4]));
+        let blocks = if self.q4_nh_q == 16 { 32u32 } else { 64u32 };
         let mut args = [
             (&raw mut x).cast(), (&raw mut w).cast(), (&raw mut logits).cast(), (&raw mut picks).cast(),
             (&raw mut wts).cast(), (&raw mut map).cast(), (&raw mut missing).cast(), (&raw mut counter).cast(),
             (&raw mut row).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(),
             (&raw mut members).cast(),
         ];
-        unsafe { self.q4_route_one.launch((64, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+        unsafe { self.q4_route_one.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -563,15 +563,15 @@ struct M1fMulti {
     M1fSmall small;
 };
 
-__device__ __forceinline__ void m1f_small(const float* x, const M1fSmall& s, int block) {
+__device__ __forceinline__ void m1f_small(const float* x, const M1fSmall& s, int block, int k) {
     const int lane = threadIdx.x % 32;
     const int output = block * 4 + threadIdx.x / 32;
     if (output >= s.channels * (s.second ? 2 : 1)) return;
     const bool other = output >= s.channels;
     const int col = other ? output - s.channels : output;
-    const half* weights = (other ? s.second : s.first) + col * 2560;
+    const half* weights = (other ? s.second : s.first) + (size_t)col * (size_t)k;
     float sum = 0;
-    for (int start = 0; start < 2560; start += 256) {
+    for (int start = 0; start < k; start += 256) {
         uint4 packed = *reinterpret_cast<const uint4*>(weights + start + lane * 8);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -757,6 +757,13 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1_k12_cb2(
         x, trellis, svh, partial, out, out_stride, rows, n, k, sk, dtype);
 }
 
+__global__ void __launch_bounds__(128) m3tis_exl3_dense_m1_k14_cb2(
+    const half* x, const uint32_t* trellis, const half* svh, float* partial, void* out,
+    int out_stride, int rows, int n, int k, int sk, int dtype) {
+    m3tis_exl3_dense::dense_m8_impl<14, 2, true>(
+        x, trellis, svh, partial, out, out_stride, rows, n, k, sk, dtype);
+}
+
 // One-launch singleton projection: rotation, split-K product and reduction (see dense_m1f_impl).
 // Launch: grid(N / 32, sk, 1), block(128, 1, 1); `counters` holds N / 128 zeros.
 __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1f_k12_cb2(
@@ -767,13 +774,21 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_m1f_k12_cb2(
         m3tis_exl3_dense::FusedIo{x, x_dtype, suh, counters}, blockIdx.x, blockIdx.y);
 }
 
+__global__ void __launch_bounds__(128) m3tis_exl3_dense_m1f_k14_cb2(
+    const void* x, int x_dtype, const half* suh, const uint32_t* trellis, const half* svh,
+    float* partial, void* out, unsigned* counters, int n, int k, int sk, int dtype) {
+    m3tis_exl3_dense::dense_m1f_impl<14, 2, 3>(
+        trellis, svh, partial, out, n, k, sk, dtype,
+        m3tis_exl3_dense::FusedIo{x, x_dtype, suh, counters}, blockIdx.x, blockIdx.y);
+}
+
 // Several singleton projections of one input (see M1fMulti).
 // Launch: grid(sum of blocks, 1, 1), block(128, 1, 1).
 __global__ void __launch_bounds__(128) m3tis_exl3_multi_m1f(
     const void* x, int x_dtype, int k, m3tis_exl3_dense::M1fMulti m) {
     int b = blockIdx.x, i = 0;
     if (b < m.small.blocks) {
-        m3tis_exl3_dense::m1f_small(static_cast<const float*>(x), m.small, b);
+        m3tis_exl3_dense::m1f_small(static_cast<const float*>(x), m.small, b, k);
         return;
     }
     b -= m.small.blocks;
@@ -784,6 +799,25 @@ __global__ void __launch_bounds__(128) m3tis_exl3_multi_m1f(
     const m3tis_exl3_dense::M1fProj& p = m.p[i];
     const int nb = p.n / 32;
     m3tis_exl3_dense::dense_m1f_impl<12, 2, 3>(
+        p.trellis, p.svh, p.partial, p.out, p.n, k, p.sk, p.out_dtype,
+        m3tis_exl3_dense::FusedIo{x, x_dtype, p.suh, p.counters}, b % nb, b / nb);
+}
+
+__global__ void __launch_bounds__(128) m3tis_exl3_multi_m1f_k14(
+    const void* x, int x_dtype, int k, m3tis_exl3_dense::M1fMulti m) {
+    int b = blockIdx.x, i = 0;
+    if (b < m.small.blocks) {
+        m3tis_exl3_dense::m1f_small(static_cast<const float*>(x), m.small, b, k);
+        return;
+    }
+    b -= m.small.blocks;
+    while (i + 1 < m.count && b >= m.p[i].blocks) {
+        b -= m.p[i].blocks;
+        ++i;
+    }
+    const m3tis_exl3_dense::M1fProj& p = m.p[i];
+    const int nb = p.n / 32;
+    m3tis_exl3_dense::dense_m1f_impl<14, 2, 3>(
         p.trellis, p.svh, p.partial, p.out, p.n, k, p.sk, p.out_dtype,
         m3tis_exl3_dense::FusedIo{x, x_dtype, p.suh, p.counters}, b % nb, b / nb);
 }
@@ -917,6 +951,27 @@ __global__ __launch_bounds__(128) void m3tis_exl3_pair_mul1(
     }
 }
 
+__global__ __launch_bounds__(128) void m3tis_exl3_pair_mul1_k14(
+    const half* rotated, const uint32_t* tr_a, const uint32_t* tr_b,
+    const half* sv_a, const half* sv_b, float* partial, void* out_a, void* out_b,
+    int rows, int n, int k, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    const half* x = rotated + plane * rows * k;
+    const uint32_t* tr = plane ? tr_b : tr_a;
+    const half* sv = plane ? sv_b : sv_a;
+    void* out = plane ? out_b : out_a;
+    if (rows > 8) {
+        m3tis_exl3_dense::dense_pf_impl<14, 2>(x, tr, sv, out, n, rows, n, k, out_dtype);
+    } else {
+        float* z = partial + plane * rows * n * splits;
+        if (rows == 1) {
+            m3tis_exl3_dense::dense_m8_impl<14, 2, true>(x, tr, sv, z, out, n, rows, n, k, splits, out_dtype);
+        } else {
+            m3tis_exl3_dense::dense_m8_impl<14, 2>(x, tr, sv, z, out, n, rows, n, k, splits, out_dtype);
+        }
+    }
+}
+
 // Fused singleton pair: plane z rotates the shared input with its own suh and reduces
 // into its own output. `counters` holds 2 * N / 128 zeros.
 __global__ __launch_bounds__(128) void m3tis_exl3_pair_m1f(
@@ -925,6 +980,18 @@ __global__ __launch_bounds__(128) void m3tis_exl3_pair_m1f(
     void* out_b, unsigned* counters, int n, int k, int splits, int out_dtype) {
     const int plane = blockIdx.z;
     m3tis_exl3_dense::dense_m1f_impl<12, 2, 3>(
+        plane ? tr_b : tr_a, plane ? sv_b : sv_a, partial + plane * n * splits,
+        plane ? out_b : out_a, n, k, splits, out_dtype,
+        m3tis_exl3_dense::FusedIo{input, x_dtype, plane ? su_b : su_a, counters + plane * (n / 128)},
+        blockIdx.x, blockIdx.y);
+}
+
+__global__ __launch_bounds__(128) void m3tis_exl3_pair_m1f_k14(
+    const void* input, int x_dtype, const half* su_a, const half* su_b, const uint32_t* tr_a,
+    const uint32_t* tr_b, const half* sv_a, const half* sv_b, float* partial, void* out_a,
+    void* out_b, unsigned* counters, int n, int k, int splits, int out_dtype) {
+    const int plane = blockIdx.z;
+    m3tis_exl3_dense::dense_m1f_impl<14, 2, 3>(
         plane ? tr_b : tr_a, plane ? sv_b : sv_a, partial + plane * n * splits,
         plane ? out_b : out_a, n, k, splits, out_dtype,
         m3tis_exl3_dense::FusedIo{input, x_dtype, plane ? su_b : su_a, counters + plane * (n / 128)},

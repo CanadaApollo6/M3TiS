@@ -190,6 +190,76 @@ fn speculative_reject_sample(
     (drafted, sample_from_probs(&p_last, rng))
 }
 
+/// Exact speculative rejection step (Leviathan / Chen) for sparse top-K draft distributions
+/// (`DFlashGenDrafter`), where `q` is given as `(token_id, prob)` pairs normalized in `f64`.
+fn speculative_reject_sample_sparse(
+    drafts: &[i32],
+    draft_dists: &[Vec<(usize, f32)>],
+    target_logits_flat: &[f32],
+    vocab: usize,
+    temperature: f32,
+    top_p: f32,
+    rng: &mut u64,
+) -> (usize, i32) {
+    let drafted = drafts.len();
+    for j in 0..drafted {
+        let p = filtered_softmax(
+            &target_logits_flat[j * vocab..(j + 1) * vocab],
+            temperature,
+            top_p,
+        );
+        let q_raw = &draft_dists[j];
+        let q_sum: f64 = q_raw.iter().map(|&(_, v)| (v as f64).max(0.0)).sum();
+        let inv_q = if q_sum > 0.0 { 1.0 / q_sum } else { 0.0 };
+        let tok = drafts[j] as usize;
+        let pt = p.get(tok).copied().unwrap_or(0.0);
+        let qt = q_raw
+            .iter()
+            .filter(|&&(id, _)| id == tok)
+            .map(|&(_, v)| (v as f64).max(0.0) * inv_q)
+            .sum::<f64>();
+        let accept = if qt <= 0.0 {
+            false
+        } else if pt >= qt {
+            true
+        } else {
+            next_rand_f64(rng) * qt < pt
+        };
+        if !accept {
+            let mut residual = p.clone();
+            for &(id, qv) in q_raw {
+                if id < vocab {
+                    residual[id] = (residual[id] - (qv as f64).max(0.0) * inv_q).max(0.0);
+                }
+            }
+            let rsum: f64 = residual.iter().sum();
+            let bonus = if rsum > 1e-12 {
+                sample_from_probs(&residual, rng)
+            } else {
+                sample_from_probs(&p, rng)
+            };
+            return (j, bonus);
+        }
+    }
+    let p_last = filtered_softmax(
+        &target_logits_flat[drafted * vocab..(drafted + 1) * vocab],
+        temperature,
+        top_p,
+    );
+    (drafted, sample_from_probs(&p_last, rng))
+}
+
+fn env_dflash_k() -> Option<usize> {
+    std::env::var("M3TIS_QWEN4_DFLASH_K").ok().and_then(|v| v.parse().ok())
+}
+
+fn env_dflash_conf() -> f64 {
+    std::env::var("M3TIS_QWEN4_DFLASH_CONF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0)
+}
+
 /// `M3TIS_QWEN4_VERIFY_ROWS=n` (n > 0): teacher_forced runs its decode positions as eager
 /// n-row verify forwards instead of decode graph steps, so the KL tool can gate that path.
 pub(super) fn verify_rows() -> usize {
@@ -293,6 +363,11 @@ impl Stacks {
     }
 }
 
+pub(super) enum Taps {
+    Graph(CuDevicePtr),
+    Eager(DeviceBuf),
+}
+
 impl Qwen4ExpModel {
     /// `forward` for verify rows: INT8 hyper-connection sites run the one-row kernels per row
     /// (see `Device::exact_rows`), so every row matches a one-row decode forward bit for bit.
@@ -303,22 +378,48 @@ impl Qwen4ExpModel {
         x
     }
 
+    pub(super) fn verify_with_taps(
+        &mut self,
+        st: &mut Qwen4ExpState,
+        tokens: &[i32],
+    ) -> Result<(DeviceBuf, DeviceBuf)> {
+        let ids = self
+            .dflash_target_layers
+            .as_ref()
+            .ok_or("verify_with_taps called without DFlash target layers")?
+            .clone();
+        let taps = self
+            .dev
+            .ctx
+            .alloc_device(tokens.len() * ids.len() * self.dev.dims.d * 2)?;
+        *self.dev.tap_capture.borrow_mut() = Some(TapCapture::new(
+            taps.ptr(),
+            &ids,
+            self.layers.len(),
+        ));
+        let res = self.verify(st, tokens);
+        *self.dev.tap_capture.borrow_mut() = None;
+        Ok((res?, taps))
+    }
+
     /// Logits of one row of a verify forward. The final site mixes it alone, through the same
     /// one-row kernels as decode, so this step matches decode bit for bit.
     pub(super) fn row_scores(&self, x: CuDevicePtr, row: usize) -> Result<Temporary> {
         let d = &self.dev;
-        let one = d.temp(HD * 4)?;
-        d.s.dtod_async(one.ptr(), x + (row * HD * 4) as CuDevicePtr, HD * 4)?;
+        let hd = d.dims.hd;
+        let one = d.temp(hd * 4)?;
+        d.s.dtod_async(one.ptr(), x + (row * hd * 4) as CuDevicePtr, hd * 4)?;
         let (mixed, _) = d.mix(&one, &self.final_site, 1)?;
         self.device_logits_row(&mixed, 0)
     }
 
     /// Batched logits for `rows` verify rows (`1..=MAX_VERIFY_GRAPH_ROWS`): runs exact per-row
-    /// final HC mix and reads the 477 MB `lm_head` ONCE for all `rows` rows simultaneously.
+    /// final HC mix and reads `lm_head` ONCE for all `rows` rows simultaneously.
     pub(super) fn verify_scores_batch(&self, x: CuDevicePtr, rows: usize) -> Result<Temporary> {
         let d = &self.dev;
-        let buf = d.temp(rows * HD * 4)?;
-        d.s.dtod_async(buf.ptr(), x, rows * HD * 4)?;
+        let hd = d.dims.hd;
+        let buf = d.temp(rows * hd * 4)?;
+        d.s.dtod_async(buf.ptr(), x, rows * hd * 4)?;
         let prev = d.exact_rows.replace(exact_verify());
         let mixed = d.mix(&buf, &self.final_site, rows);
         d.exact_rows.set(prev);
@@ -336,6 +437,7 @@ impl Qwen4ExpModel {
     /// trunk stacks of those rows; `tokens` the tokens after them), then chain `k - 1` more
     /// drafts from its own output using pre-allocated zero-alloc buffers.
     fn mtp_drafts(&mut self, stacks: CuDevicePtr, tokens: &[i32], pos: usize, k: usize) -> Result<Vec<i32>> {
+        let hd = self.dev.dims.hd;
         if tokens.len() > self.mtp_room(pos) {
             return Ok(Vec::new());
         }
@@ -350,7 +452,7 @@ impl Qwen4ExpModel {
             while done < tokens.len() {
                 let r = (tokens.len() - done).min(CHUNK);
                 let end = done + r == tokens.len();
-                let (x, draft) = self.mtp_forward(stacks + (done * HD * 4) as u64, &tokens[done..done + r], pos + done, end)?;
+                let (x, draft) = self.mtp_forward(stacks + (done * hd * 4) as u64, &tokens[done..done + r], pos + done, end)?;
                 last = Some((x, r));
                 if end {
                     drafts.push(draft.expect("MTP draft"));
@@ -361,7 +463,7 @@ impl Qwen4ExpModel {
             let mut at = pos + tokens.len();
             if drafts.len() < k && self.mtp_room(at) > 0 {
                 let previous = *drafts.last().unwrap();
-                let (ptr, draft, _) = self.mtp_forward_fast(x.at((r - 1) * HD * 4), &[previous], at, true, false)?;
+                let (ptr, draft, _) = self.mtp_forward_fast(x.at((r - 1) * hd * 4), &[previous], at, true, false)?;
                 drafts.push(draft.expect("MTP draft"));
                 at += 1;
                 return self.mtp_chain_greedy(ptr, drafts, at, k);
@@ -372,7 +474,7 @@ impl Qwen4ExpModel {
         while drafts.len() < k && self.mtp_room(at) > 0 {
             let previous = *drafts.last().unwrap();
             let (next_ptr, draft, _) = self.mtp_forward_fast(
-                cur_ptr + ((cur_r - 1) * HD * 4) as CuDevicePtr,
+                cur_ptr + ((cur_r - 1) * hd * 4) as CuDevicePtr,
                 &[previous],
                 at,
                 true,
@@ -409,6 +511,7 @@ impl Qwen4ExpModel {
         top_p: f32,
         rng: &mut u64,
     ) -> Result<(Vec<i32>, Vec<Vec<f64>>)> {
+        let hd = self.dev.dims.hd;
         if tokens.len() > self.mtp_room(pos) || tokens.len() > MAX_VERIFY_GRAPH_ROWS {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -424,7 +527,7 @@ impl Qwen4ExpModel {
         while drafts.len() < k && self.mtp_room(at) > 0 {
             let prev = *drafts.last().unwrap();
             let (next_ptr, _, logits) = self.mtp_forward_fast(
-                cur_ptr + ((cur_r - 1) * HD * 4) as CuDevicePtr,
+                cur_ptr + ((cur_r - 1) * hd * 4) as CuDevicePtr,
                 &[prev],
                 at,
                 false,
@@ -461,6 +564,404 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
+    /// Advance the state by verify rows (see `verify_graph`), also returning DFlash2 target taps.
+    fn verify_rows_with_taps(&mut self, tokens: &[i32]) -> Result<(Stacks, Taps)> {
+        match &mut self.graphs {
+            Some(graphs) if verify_graph() && tokens.len() <= MAX_VERIFY_GRAPH_ROWS => {
+                let (stacks, taps) = graphs.rows_with_taps(&mut self.model, &mut self.state, tokens)?;
+                let taps_ptr = taps.ok_or("DFlash2 graph missing tap buffer")?;
+                Ok((Stacks::Graph(stacks), Taps::Graph(taps_ptr)))
+            }
+            _ => {
+                let (x, taps) = self.model.verify_with_taps(&mut self.state, tokens)?;
+                Ok((Stacks::Eager(x), Taps::Eager(taps)))
+            }
+        }
+    }
+
+    /// Capture only the verify graph of exact width `width` before a timed section.
+    fn prepare_verify_width(&mut self, width: usize) -> Result<()> {
+        if let (Some(graphs), true) = (&mut self.graphs, verify_graph()) {
+            if (2..=MAX_VERIFY_GRAPH_ROWS).contains(&width) {
+                graphs.prepare_verify(&mut self.model, &mut self.state, std::iter::once(width))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Speculative decode with an external DFlash / DFlash2 standalone block-diffusion drafter
+    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`, `block_size=8`). Supports bit-exact greedy and
+    /// exact 53-bit `f64` stochastic rejection sampling, zero-sync resident `VerifyGraph` + GDN/PLE
+    /// replay commit, multimodal vision prompts, and RAM + NVMe prefix caching.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn generate_dflash(
+        &mut self,
+        prompt: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_all: Option<&(Vec<i32>, i32)>,
+        limit: usize,
+        max_drafts: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        on_token: &mut dyn FnMut(i32) -> bool,
+        result: &mut GenerateResult,
+    ) -> Result<()> {
+        let greedy = temperature <= 1e-5;
+        let mut rng = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
+        let (block_size, ring_cap) = {
+            let dr = self.drafter.as_ref().expect("generate_dflash requires drafter");
+            (dr.cfg.block_size, dr.max_ring_cap())
+        };
+        let max_k = block_size.saturating_sub(1).clamp(1, MAX_VERIFY_GRAPH_ROWS - 1);
+        let k = env_dflash_k().unwrap_or(max_drafts).clamp(1, max_k);
+        let conf_threshold = env_dflash_conf();
+        self.prepare_verify_width(k + 1)?;
+        let start = Instant::now();
+        let use_cache = self.prefix_cache.enabled();
+        let req_vision_keys: Vec<crate::vision::VisionSpanKey> = vision_spans
+            .iter()
+            .map(crate::vision::VisionSpanKey::from_span)
+            .collect();
+        let hit = if use_cache {
+            self.prefix_cache.prepare_prefix(
+                &mut self.model,
+                &mut self.state,
+                prompt,
+                vision_spans,
+                prefix_cache::DrafterNeed::DFlash(ring_cap),
+            )?
+        } else {
+            prefix_cache::PrefixHit {
+                cached_len: 0,
+                from_disk: false,
+                rope_delta: 0,
+                last_logits: None,
+                last_stack: None,
+                dflash: None,
+            }
+        };
+        result.prefix_cached_tokens = hit.cached_len;
+        result.prefix_from_disk = hit.from_disk;
+        if hit.cached_len == 0 {
+            self.reset()?;
+        } else {
+            let df_snap = hit
+                .dflash
+                .expect("DFlash prefix hit must include drafter snapshot");
+            self.drafter_ctx_log = df_snap.drafter_ctx.clone();
+            let dr = self.drafter.as_mut().expect("dflash drafter");
+            dr.reset(df_snap.drafter_from_pos as i64);
+            dr.ingest_saved_ctx_host(
+                &self.model.dev.s,
+                &self.model.dev.linear,
+                &df_snap.drafter_ctx,
+                df_snap.drafter_from_pos,
+            )?;
+        }
+        let n = prompt.len();
+        let final_rope_delta = if hit.cached_len == n {
+            hit.rope_delta
+        } else {
+            mrope_all.map_or(0, |(_, d)| *d)
+        };
+        let d_dim = self.model.dev.dims.d;
+        let mut token = if hit.cached_len == n {
+            self.state.rope_delta = final_rope_delta;
+            self.model.dev.rope_delta.set(final_rope_delta);
+            let logits = hit
+                .last_logits
+                .expect("exact DFlash prefix hit must include last_logits");
+            if greedy {
+                argmax_host(&logits)
+            } else {
+                crate::qwen35_moe::sample_next_token(&logits, temperature, top_p, &mut rng)
+            }
+        } else {
+            if hit.cached_len > 0 {
+                self.prefix_cache.invalidate_live();
+                self.state.rope_delta = hit.rope_delta;
+                self.model.dev.rope_delta.set(hit.rope_delta);
+            }
+            let mut first = None;
+            let mut base = hit.cached_len;
+            for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
+                let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
+                let (x, taps) = self.model.prefill_batch_multimodal_with_taps(
+                    &mut self.state,
+                    tokens,
+                    vision_spans,
+                    chunk_mr,
+                )?;
+                let dr = self.drafter.as_mut().expect("dflash drafter");
+                dr.ingest_taps(
+                    &self.model.dev.s,
+                    &self.model.dev.linear,
+                    taps.ptr(),
+                    tokens.len(),
+                    base,
+                    if use_cache {
+                        Some(&mut self.drafter_ctx_log)
+                    } else {
+                        None
+                    },
+                )?;
+                drop(taps);
+                base += tokens.len();
+                if self.state.position == n {
+                    self.state.rope_delta = final_rope_delta;
+                    self.model.dev.rope_delta.set(final_rope_delta);
+                    let last_rows = (tokens.len() - 1) % CHUNK + 1;
+                    let scores = self.model.last_device_logits(&x, last_rows)?;
+                    if use_cache || !greedy {
+                        let host_logits = self.model.dev.read::<f32>(&scores)?;
+                        first = Some(if greedy {
+                            argmax_host(&host_logits)
+                        } else {
+                            crate::qwen35_moe::sample_next_token(
+                                &host_logits,
+                                temperature,
+                                top_p,
+                                &mut rng,
+                            )
+                        });
+                        if use_cache {
+                            let dr = self.drafter.as_mut().expect("dflash drafter");
+                            dr.flush_ctx_log(&mut self.drafter_ctx_log);
+                            let logged_rows = self.drafter_ctx_log.len() / d_dim;
+                            let keep_rows = logged_rows.min(ring_cap).min(n);
+                            let df_snap = (keep_rows > 0).then(|| prefix_cache::DFlashPrefixSnapshot {
+                                drafter_ctx: self.drafter_ctx_log
+                                    [(logged_rows - keep_rows) * d_dim..]
+                                    .to_vec(),
+                                drafter_from_pos: n - keep_rows,
+                            });
+                            self.prefix_cache.record_live_after_prefill(
+                                prompt,
+                                &req_vision_keys,
+                                final_rope_delta,
+                                Some(host_logits.clone()),
+                                None,
+                                None,
+                                df_snap.clone(),
+                            );
+                            self.prefix_cache.save_current(
+                                &self.model,
+                                &self.state,
+                                prompt,
+                                &req_vision_keys,
+                                final_rope_delta,
+                                Some(host_logits),
+                                None,
+                                None,
+                                df_snap,
+                            )?;
+                        }
+                    } else {
+                        let (mixed, _) = self.model.dev.mix(&x, &self.model.final_site, last_rows)?;
+                        first = Some(self.model.greedy_row(&mixed, last_rows - 1)?);
+                    }
+                }
+            }
+            first.expect("nonempty Qwen4 prompt")
+        };
+        result.prefill_secs = start.elapsed().as_secs_f64();
+        self.prefix_cache.invalidate_live();
+        let start = Instant::now();
+        let stats = &mut result.spec_stats;
+        if self.mtp_snapshot.is_none() {
+            self.mtp_snapshot = Some(Snapshot::new(&self.model.dev, &self.state)?);
+        }
+
+        loop {
+            if token == self.model.cfg.eos || token == 248046 {
+                result.finish_reason = "stop";
+                break;
+            }
+            result.generated_tokens.push(token);
+            if !on_token(token) {
+                result.finish_reason = "stop";
+                break;
+            }
+            if result.generated_tokens.len() == limit {
+                break;
+            }
+            if self.state.position >= self.max_ctx() {
+                break;
+            }
+
+            let room = (limit - result.generated_tokens.len())
+                .min(self.max_ctx().saturating_sub(self.state.position).saturating_sub(1));
+            let want_k = k.min(room);
+            let position = self.state.position;
+            let (drafts, draft_dists) = if want_k > 0 {
+                let t = Instant::now();
+                let dr = self.drafter.as_mut().expect("dflash drafter");
+                let d = &self.model.dev;
+                let head = &self.model.head;
+                let embed = &self.model.embed;
+                let mask_id = dr.cfg.mask_token_id;
+                let pair = dr.propose_sampled(
+                    &d.s,
+                    &d.linear,
+                    |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                    |s, hn_ptr, logits_ptr, rows| {
+                        d.dense
+                            .linear_exl3(s, &d.ds, hn_ptr, d_dim, head, logits_ptr, VOCAB, rows, true)
+                            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+                    },
+                    token,
+                    position,
+                    want_k,
+                    conf_threshold,
+                    temperature,
+                    top_p,
+                    if greedy { None } else { Some(&mut rng) },
+                )?;
+                stats.draft_secs += t.elapsed().as_secs_f64();
+                pair
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let drafted = drafts.len().min(room);
+            let mut rows = Vec::with_capacity(drafted + 1);
+            rows.push(token);
+            rows.extend_from_slice(&drafts[..drafted]);
+
+            let t = Instant::now();
+            if drafted > 0 {
+                self.mtp_snapshot
+                    .as_mut()
+                    .expect("DFlash snapshot")
+                    .save(&self.model.dev, &self.state)?;
+            }
+            let (x, taps) = self.verify_rows_with_taps(&rows)?;
+            let used_verify_graph = matches!(x, Stacks::Graph(_)) && rows.len() >= 2;
+            let (accepted, bonus) = if greedy {
+                let picks = self.model.verify_greedy_picks(x.ptr(), rows.len())?;
+                let mut acc = 0usize;
+                let b = loop {
+                    let pick = picks[acc];
+                    if acc < drafted && pick == drafts[acc] {
+                        acc += 1;
+                    } else {
+                        break pick;
+                    }
+                };
+                (acc, b)
+            } else {
+                let scores = self.model.verify_scores_batch(x.ptr(), rows.len())?;
+                let flat = self.model.dev.read::<f32>(&scores)?;
+                speculative_reject_sample_sparse(
+                    &drafts[..drafted],
+                    &draft_dists[..drafted],
+                    &flat,
+                    VOCAB,
+                    temperature,
+                    top_p,
+                    &mut rng,
+                )
+            };
+            self.check_decode()?;
+            stats.verify_secs += t.elapsed().as_secs_f64();
+            stats.rounds += 1;
+            stats.total_drafted += drafted;
+            stats.total_accepted += accepted;
+
+            let mut stopped = false;
+            let mut round_steps = 0usize;
+            for &draft in &drafts[..accepted] {
+                round_steps += 1;
+                if draft == self.model.cfg.eos || draft == 248046 {
+                    result.finish_reason = "stop";
+                    stopped = true;
+                    break;
+                }
+                result.generated_tokens.push(draft);
+                if !on_token(draft) {
+                    result.finish_reason = "stop";
+                    stopped = true;
+                    break;
+                }
+                if result.generated_tokens.len() == limit {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                result.decode_steps += round_steps;
+                break;
+            }
+            result.decode_steps += accepted + 1;
+
+            // Ingest the accepted target taps `[0..accepted+1]` BEFORE any eager fallback could
+            // overwrite `taps`. When `taps` is a fixed graph buffer, `ingest_taps_async` runs
+            // inside a zero-sync CUDA Graph on the same stream right before the next `propose`.
+            let t_ing = Instant::now();
+            let dr = self.drafter.as_mut().expect("dflash drafter");
+            match &taps {
+                Taps::Graph(ptr) => {
+                    dr.ingest_taps_async(
+                        &self.model.dev.s,
+                        &self.model.dev.linear,
+                        *ptr,
+                        accepted + 1,
+                        position,
+                        None,
+                    )?;
+                }
+                Taps::Eager(buf) => {
+                    dr.ingest_taps(
+                        &self.model.dev.s,
+                        &self.model.dev.linear,
+                        buf.ptr(),
+                        accepted + 1,
+                        position,
+                        None,
+                    )?;
+                }
+            }
+            stats.draft_secs += t_ing.elapsed().as_secs_f64();
+
+            if accepted < drafted {
+                let t_c = Instant::now();
+                self.mtp_snapshot
+                    .as_ref()
+                    .expect("DFlash snapshot")
+                    .restore(&self.model.dev, &mut self.state)?;
+                let replayed = if used_verify_graph {
+                    self.graphs
+                        .as_ref()
+                        .map(|g| {
+                            g.replay_commit(
+                                &self.model,
+                                &mut self.state,
+                                rows.len(),
+                                &rows[..accepted + 1],
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !replayed {
+                    self.verify_rows(&rows[..accepted + 1])?;
+                    self.check_decode()?;
+                }
+                stats.commit_secs += t_c.elapsed().as_secs_f64();
+            }
+            token = bonus;
+        }
+        result.decode_secs = start.elapsed().as_secs_f64();
+        Ok(())
+    }
+
     /// Speculative decode with MTP drafts (`M3TIS_QWEN4_MTP=1`; k comes from `M3TIS_QWEN4_MTP_K`
     /// if set, else `max_drafts` clamped to `1..=MAX_K`). Supports both bit-exact greedy
     /// (`temperature <= 1e-5`) and exact stochastic rejection sampling (`temperature > 1e-5`),
@@ -494,8 +995,13 @@ impl Qwen4ExpEngine {
             .map(crate::vision::VisionSpanKey::from_span)
             .collect();
         let hit = if use_cache {
-            self.prefix_cache
-                .prepare_prefix(&mut self.model, &mut self.state, prompt, vision_spans, true)?
+            self.prefix_cache.prepare_prefix(
+                &mut self.model,
+                &mut self.state,
+                prompt,
+                vision_spans,
+                prefix_cache::DrafterNeed::Mtp,
+            )?
         } else {
             prefix_cache::PrefixHit {
                 cached_len: 0,
@@ -503,6 +1009,7 @@ impl Qwen4ExpEngine {
                 rope_delta: 0,
                 last_logits: None,
                 last_stack: None,
+                dflash: None,
             }
         };
         result.prefix_cached_tokens = hit.cached_len;
@@ -516,8 +1023,9 @@ impl Qwen4ExpEngine {
         } else {
             mrope_all.map_or(0, |(_, d)| *d)
         };
+        let hd = self.model.dev.dims.hd;
         // Prefill the way generate_stream does, keeping every row's stack for the MTP block.
-        let last_stack = self.model.dev.ctx.alloc_device(HD * 4)?;
+        let last_stack = self.model.dev.ctx.alloc_device(hd * 4)?;
         let mut token = if hit.cached_len == n {
             self.state.rope_delta = final_rope_delta;
             self.model.dev.rope_delta.set(final_rope_delta);
@@ -527,7 +1035,7 @@ impl Qwen4ExpEngine {
                 self.model.dev.s.htod_async(
                     last_stack.ptr(),
                     stack_host.as_ptr().cast(),
-                    HD * 4,
+                    hd * 4,
                 )?;
             }
             self.model.dev.s.synchronize()?;
@@ -548,7 +1056,7 @@ impl Qwen4ExpEngine {
                     self.model.dev.s.htod_async(
                         last_stack.ptr(),
                         stack_host.as_ptr().cast(),
-                        HD * 4,
+                        hd * 4,
                     )?;
                 }
                 self.model.dev.s.synchronize()?;
@@ -588,7 +1096,7 @@ impl Qwen4ExpEngine {
                 };
                 let mut row = base;
                 for x in &tiles {
-                    let rows = x.len() / (HD * 4);
+                    let rows = x.len() / (hd * 4);
                     // Rows whose next token is still in the prompt; the last prompt row waits for
                     // the first generated token.
                     let ready = rows.min(n - 1 - row);
@@ -600,7 +1108,7 @@ impl Qwen4ExpEngine {
                             (s0 + r <= n).then(|| &mp[s0 * 3..(s0 + r) * 3])
                         });
                         self.model.mtp_forward_multimodal(
-                            x.at(p * HD * 4),
+                            x.at(p * hd * 4),
                             &prompt[row + p + 1..row + p + 1 + r],
                             row + p,
                             row + p + 1,
@@ -617,13 +1125,13 @@ impl Qwen4ExpEngine {
                     self.state.rope_delta = final_rope_delta;
                     self.model.dev.rope_delta.set(final_rope_delta);
                     let last = tiles.last().expect("prefill tile");
-                    let rows = last.len() / (HD * 4);
+                    let rows = last.len() / (hd * 4);
                     // prefill_batch hands the last partial tile (not the whole stream) to the head.
                     let tail_rows = (tokens.len() - 1) % CHUNK + 1;
-                    let tail = self.model.dev.ctx.alloc_device(tail_rows * HD * 4)?;
-                    self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * HD * 4), tail_rows * HD * 4)?;
+                    let tail = self.model.dev.ctx.alloc_device(tail_rows * hd * 4)?;
+                    self.model.dev.s.dtod_async(tail.ptr(), last.at((rows - tail_rows) * hd * 4), tail_rows * hd * 4)?;
                     let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
-                    self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * HD * 4), HD * 4)?;
+                    self.model.dev.s.dtod_async(last_stack.ptr(), last.at((rows - 1) * hd * 4), hd * 4)?;
                     if use_cache || !greedy {
                         let scores = self.model.device_logits_row(&mixed, tail_rows - 1)?;
                         let host_logits = self.model.dev.read::<f32>(&scores)?;
@@ -642,6 +1150,7 @@ impl Qwen4ExpEngine {
                                 Some(host_logits.clone()),
                                 Some(stack_host.clone()),
                                 Some(mtp_pos),
+                                None,
                             );
                             self.prefix_cache.save_current(
                                 &self.model,
@@ -652,6 +1161,7 @@ impl Qwen4ExpEngine {
                                 Some(host_logits),
                                 Some(stack_host),
                                 Some(mtp_pos),
+                                None,
                             )?;
                         }
                     } else {
@@ -717,7 +1227,7 @@ impl Qwen4ExpEngine {
                             self.model
                                 .dev
                                 .ctx
-                                .alloc_device(AdaptiveMtp::PAUSE_TOKENS * HD * 4)?,
+                                .alloc_device(AdaptiveMtp::PAUSE_TOKENS * hd * 4)?,
                         );
                     }
                 }
@@ -732,8 +1242,8 @@ impl Qwen4ExpEngine {
                 };
                 self.check_decode()?;
                 let slot = pause_tokens.len();
-                let dst = pause_stacks.as_ref().unwrap().at(slot * HD * 4);
-                self.model.dev.s.dtod_async(dst, stack_ptr, HD * 4)?;
+                let dst = pause_stacks.as_ref().unwrap().at(slot * hd * 4);
+                self.model.dev.s.dtod_async(dst, stack_ptr, hd * 4)?;
                 pause_tokens.push(next_tok);
                 result.decode_steps += 1;
                 token = next_tok;
@@ -758,7 +1268,7 @@ impl Qwen4ExpEngine {
                             )?;
                         }
                         self.model.mtp_drafts_stochastic(
-                            buf + ((catch - 1) * HD * 4) as CuDevicePtr,
+                            buf + ((catch - 1) * hd * 4) as CuDevicePtr,
                             &pause_tokens[catch - 1..],
                             pause_start_pos + catch - 1,
                             k,
@@ -944,30 +1454,31 @@ impl Qwen4ExpModel {
             }
             Ok(())
         };
+        let dims = self.dev.dims;
         for i in 0..self.layers.len() {
             if i == 1 {
                 let packed = pending.take().expect("layer one n-grams").finish(&mut st.history)?;
                 self.apply_ple_rows(&x, &packed, st)?;
-                point(&mut out, i, "ple", x.ptr(), r * HD)?;
+                point(&mut out, i, "ple", x.ptr(), r * dims.hd)?;
             }
             let d = &self.dev;
             let l = &self.layers[i];
             let (mixed, post) = d.mix_after(&x, &l.attn_site, r, None, None)?;
             let post = post.expect("attention site post");
-            point(&mut out, i, "attn_in", mixed.ptr(), r * D)?;
+            point(&mut out, i, "attn_in", mixed.ptr(), r * dims.d)?;
             point(&mut out, i, "attn_post", post.ptr(), r * 4)?;
             let mixer = d.mixer(&mixed, &l.mixer, &mut st.mixers[i], r, st.position)?;
-            point(&mut out, i, "mixer", mixer.ptr(), r * D)?;
+            point(&mut out, i, "mixer", mixer.ptr(), r * dims.d)?;
             let (y, next) = d.mix_after(&x, &l.mlp_site, r, Some((post.ptr(), mixer.ptr())), None)?;
             let next = next.expect("MLP site post");
-            point(&mut out, i, "x_mid", x.ptr(), r * HD)?;
-            point(&mut out, i, "mlp_in", y.ptr(), r * D)?;
+            point(&mut out, i, "x_mid", x.ptr(), r * dims.hd)?;
+            point(&mut out, i, "mlp_in", y.ptr(), r * dims.d)?;
             point(&mut out, i, "mlp_post", next.ptr(), r * 4)?;
             let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
             out.push((i, "routes", routes.iter().map(|&id| id as f32).collect()));
-            point(&mut out, i, "moe", o.ptr(), r * D)?;
-            d.op.apply(&d.s, x.ptr(), next.ptr(), o.ptr(), D, r * HD)?;
-            point(&mut out, i, "x", x.ptr(), r * HD)?;
+            point(&mut out, i, "moe", o.ptr(), r * dims.d)?;
+            d.op.apply(&d.s, x.ptr(), next.ptr(), o.ptr(), dims.d, r * dims.hd)?;
+            point(&mut out, i, "x", x.ptr(), r * dims.hd)?;
         }
         st.position += r;
         Ok(out)
@@ -1198,6 +1709,54 @@ mod tests {
             &mut rng,
         );
         assert_eq!(acc, 0, "zero target-probability token must never be accepted on u == 0");
+        assert_eq!(bonus, 1);
+    }
+
+    #[test]
+    fn sparse_speculative_rejection_preserves_target_distribution_and_rejects_zero_prob() {
+        let target_logits = vec![
+            0.6f32.ln(), 0.3f32.ln(), 0.1f32.ln(),
+            0.25f32.ln(), 0.5f32.ln(), 0.25f32.ln(),
+        ];
+        // Draft puts mass only on top-2 tokens [0, 1] (`q = [0.25, 0.75]`, zero on token 2).
+        let q_sparse = vec![(0usize, 0.25f32), (1usize, 0.75f32)];
+        let q_dense = vec![0.25f64, 0.75, 0.0];
+        let mut counts = [0usize; 3];
+        let mut rng = 0x5555_1234_ABCD_EF01u64;
+        let trials = 40_000usize;
+        for _ in 0..trials {
+            let d = sample_from_probs(&q_dense, &mut rng);
+            let (acc, bonus) = speculative_reject_sample_sparse(
+                &[d],
+                &[q_sparse.clone()],
+                &target_logits,
+                3,
+                1.0,
+                1.0,
+                &mut rng,
+            );
+            let tok0 = if acc >= 1 { d } else { bonus };
+            counts[tok0 as usize] += 1;
+        }
+        let f0 = counts[0] as f64 / trials as f64;
+        let f1 = counts[1] as f64 / trials as f64;
+        let f2 = counts[2] as f64 / trials as f64;
+        assert!((f0 - 0.6).abs() < 0.015, "p[0]={f0:.4}");
+        assert!((f1 - 0.3).abs() < 0.015, "p[1]={f1:.4}");
+        assert!((f2 - 0.1).abs() < 0.015, "p[2]={f2:.4}");
+
+        let mut zero_rng = 0xbe6df32f_185a864du64;
+        let zero_target = vec![f32::NEG_INFINITY, 0.0, 0.0, f32::NEG_INFINITY];
+        let (acc, bonus) = speculative_reject_sample_sparse(
+            &[0],
+            &[vec![(0usize, 1.0f32)]],
+            &zero_target,
+            2,
+            1.0,
+            1.0,
+            &mut zero_rng,
+        );
+        assert_eq!(acc, 0);
         assert_eq!(bonus, 1);
     }
 }

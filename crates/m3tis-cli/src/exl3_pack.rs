@@ -819,7 +819,7 @@ fn loads_pack(dir: &Path) -> bool {
     dir.join("config.json").is_file()
         && matches!(
             detect_model_arch(dir),
-            Ok(ModelArch::Qwen4Exp | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
+            Ok(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
         )
 }
 

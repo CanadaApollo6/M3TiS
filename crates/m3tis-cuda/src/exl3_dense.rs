@@ -146,11 +146,16 @@ pub struct Exl3DenseKernels {
     // Indexed by [codebook][k2 - 2].
     m8: [Vec<CudaFunction>; 2],
     m1_k12_mul1: CudaFunction,
+    m1_k14_mul1: CudaFunction,
     m1f_k12_mul1: CudaFunction,
+    m1f_k14_mul1: CudaFunction,
     multi_m1f: CudaFunction,
+    multi_m1f_k14: CudaFunction,
     pair_m1f: CudaFunction,
+    pair_m1f_k14: CudaFunction,
     pair_rotate: CudaFunction,
     pair_mul1: CudaFunction,
+    pair_mul1_k14: CudaFunction,
     pair_reduce: CudaFunction,
     pf: [Vec<CudaFunction>; 2],
 }
@@ -176,15 +181,21 @@ impl Exl3DenseKernels {
             load_set("m3tis_exl3_dense_pf", 2)?,
         ];
         let m1_k12_mul1 = module.function("m3tis_exl3_dense_m1_k12_cb2")?;
+        let m1_k14_mul1 = module.function("m3tis_exl3_dense_m1_k14_cb2")?;
         Ok(Self {
             m1f_k12_mul1: module.function("m3tis_exl3_dense_m1f_k12_cb2")?,
+            m1f_k14_mul1: module.function("m3tis_exl3_dense_m1f_k14_cb2")?,
             multi_m1f: module.function("m3tis_exl3_multi_m1f")?,
+            multi_m1f_k14: module.function("m3tis_exl3_multi_m1f_k14")?,
             pair_m1f: module.function("m3tis_exl3_pair_m1f")?,
+            pair_m1f_k14: module.function("m3tis_exl3_pair_m1f_k14")?,
             pair_rotate: module.function("m3tis_exl3_pair_rotate")?,
             pair_mul1: module.function("m3tis_exl3_pair_mul1")?,
+            pair_mul1_k14: module.function("m3tis_exl3_pair_mul1_k14")?,
             pair_reduce: module.function("m3tis_exl3_pair_reduce")?,
             _module: module,
             m1_k12_mul1,
+            m1_k14_mul1,
             rot_in,
             reduce_svh,
             m8,
@@ -212,10 +223,18 @@ impl Exl3DenseKernels {
         1
     }
 
-    /// Use the narrower singleton kernel only for measured split-K Flash-Next shapes.
+    /// Use the narrower singleton kernel only for measured split-K Qwen4 shapes.
     fn singleton(w: &Exl3Weight, scratch: &Exl3DenseScratch) -> bool {
-        Self::choose_split_k(w.n, w.k, scratch.max_z_elems) > 1 && w.cb == Codebook::Mul1 && w.k2 == 12
-            && matches!((w.k, w.n), (2560, 512 | 640 | 6144 | 10240 | 12288) | (640 | 6144, 2560))
+        Self::choose_split_k(w.n, w.k, scratch.max_z_elems) > 1
+            && w.cb == Codebook::Mul1
+            && matches!(w.k2, 12 | 14)
+            && matches!(
+                (w.k, w.n),
+                (2560, 512 | 640 | 6144 | 10240 | 12288)
+                    | (640 | 6144, 2560)
+                    | (2048, 512 | 640 | 4096 | 8192)
+                    | (512 | 4096, 2048)
+            )
     }
 
     #[inline]
@@ -307,8 +326,9 @@ impl Exl3DenseKernels {
     ) -> Result<()> {
         let [a, b] = weights;
         let splits = Self::choose_split_k(a.n, a.k, scratch.max_z_elems);
-        if rows == 0 || a.k != 2560 || !matches!(a.n, 512 | 640) || a.n != b.n || a.k != b.k
-            || [a, b].iter().any(|w| w.k2 != 12 || w.cb != Codebook::Mul1)
+        let pair_shape = matches!((a.k, a.n), (2560, 512 | 640) | (2048, 512));
+        if rows == 0 || !pair_shape || a.n != b.n || a.k != b.k || a.k2 != b.k2
+            || !matches!(a.k2, 12 | 14) || a.cb != Codebook::Mul1 || b.cb != Codebook::Mul1
             || splits <= 1 || rows > scratch.max_rows
             || 2 * rows * a.k * 2 > scratch.x_hat.len()
             || (rows <= 8 && 2 * rows * a.n * splits > scratch.max_z_elems)
@@ -345,15 +365,17 @@ impl Exl3DenseKernels {
                 (&raw mut sv[0]).cast(), (&raw mut sv[1]).cast(), (&raw mut partial).cast(),
                 (&raw mut outputs[0]).cast(), (&raw mut outputs[1]).cast(), (&raw mut counters).cast(),
                 (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut split_count).cast(), (&raw mut dest_type).cast()];
+            let kernel = if a.k2 == 14 { &self.pair_m1f_k14 } else { &self.pair_m1f };
             return unsafe {
-                self.pair_m1f.launch(((a.n / 32) as u32, splits as u32, 2), (128, 1, 1), 0, stream, &mut args)
+                kernel.launch(((a.n / 32) as u32, splits as u32, 2), (128, 1, 1), 0, stream, &mut args)
             };
         }
         let cols = if rows == 1 { 32 } else { 128 };
         let groups = if rows <= 8 { splits } else { rows.div_ceil(32) };
+        let pair_mul = if a.k2 == 14 { &self.pair_mul1_k14 } else { &self.pair_mul1 };
         unsafe {
             self.pair_rotate.launch(((a.k / 128) as u32, rows as u32, 2), (32, 1, 1), 0, stream, &mut rotate_args)?;
-            self.pair_mul1.launch(((a.n / cols) as u32, groups as u32, 2), (128, 1, 1), 0, stream, &mut mul_args)?;
+            pair_mul.launch(((a.n / cols) as u32, groups as u32, 2), (128, 1, 1), 0, stream, &mut mul_args)?;
             if rows <= 8 {
                 self.pair_reduce.launch(((a.n / 128) as u32, rows as u32, 2), (32, 1, 1), 0, stream, &mut reduce_args)?;
             }
@@ -364,7 +386,7 @@ impl Exl3DenseKernels {
     /// Singleton projections of one input in one launch (GDN qkv + z, attention q + k + v),
     /// bit-identical to one [`Self::linear_exl3_typed`] per weight, which it falls back to when
     /// a weight, the input or the scratch does not fit the fused singleton kernel.
-    /// `small` (F32 input of width 2,560 only) joins the launch when it fits; returns whether
+    /// `small` (F32 input of width 2,048 or 2,560) joins the launch when it fits; returns whether
     /// it ran, so the caller runs it separately otherwise.
     pub fn linear_multi(
         &self, stream: &Stream, scratch: &Exl3DenseScratch, mut x: CuDevicePtr, dtype: InputDType,
@@ -374,13 +396,14 @@ impl Exl3DenseKernels {
         assert_eq!(weights.len(), outputs.len());
         let mut multi = M1fMulti { count: weights.len() as i32, ..Default::default() };
         let (mut partials, mut counters, mut blocks) = (0usize, 0usize, 0usize);
-        let mut fits = fused_singleton() && fused_input(x) && weights.len() <= M1F_MAX_PROJ;
+        let mut fits = fused_singleton() && fused_input(x) && !weights.is_empty() && weights.len() <= M1F_MAX_PROJ;
         for (i, (w, &out)) in weights.iter().zip(outputs).enumerate() {
             if !fits {
                 break;
             }
             let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
-            fits = w.k == weights[0].k && Self::singleton(w, scratch) && fused_range(w.k, sk) <= FUSED_X;
+            fits = w.k == weights[0].k && w.k2 == weights[0].k2
+                && Self::singleton(w, scratch) && fused_range(w.k, sk) <= FUSED_X;
             multi.p[i] = M1fProj {
                 trellis: w.trellis.ptr(),
                 suh: w.suh.ptr(),
@@ -404,7 +427,7 @@ impl Exl3DenseKernels {
             return Ok(false);
         }
         let folded = match small {
-            Some(s) if dtype == InputDType::F32 && weights[0].k == 2560 => {
+            Some(s) if dtype == InputDType::F32 && matches!(weights[0].k, 2048 | 2560) => {
                 let outputs = s.channels * if s.weights[1] == 0 { 1 } else { 2 };
                 multi.small = M1fSmall {
                     first: s.weights[0],
@@ -421,7 +444,8 @@ impl Exl3DenseKernels {
         };
         let (mut x_dtype, mut k) = (dtype as i32, weights[0].k as i32);
         let mut args = [(&raw mut x).cast(), (&raw mut x_dtype).cast(), (&raw mut k).cast(), (&raw mut multi).cast()];
-        unsafe { self.multi_m1f.launch((blocks as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)? };
+        let kernel = if weights[0].k2 == 14 { &self.multi_m1f_k14 } else { &self.multi_m1f };
+        unsafe { kernel.launch((blocks as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)? };
         Ok(folded)
     }
 
@@ -449,8 +473,9 @@ impl Exl3DenseKernels {
                     (&raw mut tr).cast(), (&raw mut svh).cast(), (&raw mut z).cast(), (&raw mut out_ptr).cast(),
                     (&raw mut counters).cast(), (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut sk_i).cast(),
                     (&raw mut out_dtype).cast()];
+                let kernel = if w.k2 == 14 { &self.m1f_k14_mul1 } else { &self.m1f_k12_mul1 };
                 return unsafe {
-                    self.m1f_k12_mul1.launch(((w.n / 32) as u32, sk as u32, 1), (128, 1, 1), 0, stream, &mut args)
+                    kernel.launch(((w.n / 32) as u32, sk as u32, 1), (128, 1, 1), 0, stream, &mut args)
                 };
             }
         }
@@ -504,8 +529,11 @@ impl Exl3DenseKernels {
                 &mut out_dtype_i as *mut _ as *mut c_void,
             ];
             let singleton = rows == 1 && Self::singleton(w, scratch);
-            let (kernel, cols) = if singleton { (&self.m1_k12_mul1, 32) }
-                else { (&self.m8[cb_idx][b_idx], 128) };
+            let (kernel, cols) = if singleton {
+                (if w.k2 == 14 { &self.m1_k14_mul1 } else { &self.m1_k12_mul1 }, 32)
+            } else {
+                (&self.m8[cb_idx][b_idx], 128)
+            };
             unsafe {
                 kernel.launch(
                     ((w.n / cols) as u32, sk as u32, 1),
@@ -956,6 +984,96 @@ mod tests {
         for i in 0..h_eager.len() {
             assert_eq!(h_eager[i].to_bits(), h_graph[i].to_bits(), "graph vs eager mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn gpu_exl3_fused_k14_d2048_matches_unfused_bitwise() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let op = crate::qwen4_exp_ops::Qwen4ExpOps::load_for_dim(&ctx, 2048).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 16, 4096).unwrap();
+
+        let mut seed = 0x51a7_35b0_2048_0001u64;
+        let x: Vec<f32> = (0..2048)
+            .map(|_| ((next_rng(&mut seed) % 2049) as f32 / 1024.0) - 1.0)
+            .collect();
+        let d_x = ctx.alloc_device(2048 * 4).unwrap();
+        unsafe { stream.htod_async(d_x.ptr(), x.as_ptr().cast(), 2048 * 4).unwrap(); }
+
+        let w_qkv = make_synthetic_exl3_weight(&ctx, &stream, 8192, 2048, 14, Codebook::Mul1, 101);
+        let w_z = make_synthetic_exl3_weight(&ctx, &stream, 4096, 2048, 14, Codebook::Mul1, 102);
+        let w_g = make_synthetic_exl3_weight(&ctx, &stream, 512, 2048, 14, Codebook::Mul1, 103);
+        let w_u = make_synthetic_exl3_weight(&ctx, &stream, 512, 2048, 14, Codebook::Mul1, 104);
+
+        // Pre-permuted small projection weights (32 x 2048 FP16) for GDN a/b.
+        let mut h_a = vec![0u16; 32 * 2048];
+        let mut h_b = vec![0u16; 32 * 2048];
+        for v in h_a.iter_mut().chain(h_b.iter_mut()) {
+            let f = ((next_rng(&mut seed) % 513) as f32 / 256.0) - 1.0;
+            *v = f32_to_f16(f);
+        }
+        let d_wa = ctx.alloc_device(32 * 2048 * 2).unwrap();
+        let d_wb = ctx.alloc_device(32 * 2048 * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_wa.ptr(), h_a.as_ptr().cast(), d_wa.len()).unwrap();
+            stream.htod_async(d_wb.ptr(), h_b.as_ptr().cast(), d_wb.len()).unwrap();
+        }
+        op.pack_projection(&stream, &d_wa).unwrap();
+        op.pack_projection(&stream, &d_wb).unwrap();
+
+        let d_qkv_m = ctx.alloc_device(8192 * 2).unwrap();
+        let d_z_m = ctx.alloc_device(4096 * 2).unwrap();
+        let d_oa_m = ctx.alloc_device(32 * 4).unwrap();
+        let d_ob_m = ctx.alloc_device(32 * 4).unwrap();
+        let small = SmallProjections {
+            weights: [d_wa.ptr(), d_wb.ptr()],
+            outputs: [d_oa_m.ptr(), d_ob_m.ptr()],
+            channels: 32,
+        };
+        let folded = dense
+            .linear_multi(
+                &stream,
+                &scratch,
+                d_x.ptr(),
+                InputDType::F32,
+                &[&w_qkv, &w_z],
+                &[d_qkv_m.ptr(), d_z_m.ptr()],
+                InputDType::Bf16,
+                Some(&small),
+            )
+            .unwrap();
+        assert!(folded, "k2=14 K=2048 linear_multi must fold SmallProjections");
+
+        let d_qkv_s = ctx.alloc_device(8192 * 2).unwrap();
+        let d_z_s = ctx.alloc_device(4096 * 2).unwrap();
+        let d_oa_s = ctx.alloc_device(32 * 4).unwrap();
+        let d_ob_s = ctx.alloc_device(32 * 4).unwrap();
+        dense.linear_exl3_typed(&stream, &scratch, d_x.ptr(), 2048, InputDType::F32, &w_qkv, d_qkv_s.ptr(), 8192, 1, InputDType::Bf16).unwrap();
+        dense.linear_exl3_typed(&stream, &scratch, d_x.ptr(), 2048, InputDType::F32, &w_z, d_z_s.ptr(), 4096, 1, InputDType::Bf16).unwrap();
+        op.small_projections(&stream, d_x.ptr(), [d_wa.ptr(), d_wb.ptr()], [d_oa_s.ptr(), d_ob_s.ptr()], 32, 1).unwrap();
+
+        // Also test linear_pair on (K=2048, N=512, k2=14).
+        let d_g_p = ctx.alloc_device(512 * 2).unwrap();
+        let d_u_p = ctx.alloc_device(512 * 2).unwrap();
+        let d_g_s = ctx.alloc_device(512 * 2).unwrap();
+        let d_u_s = ctx.alloc_device(512 * 2).unwrap();
+        dense.linear_pair(&stream, &scratch, d_x.ptr(), [&w_g, &w_u], [d_g_p.ptr(), d_u_p.ptr()], 1, InputDType::Bf16).unwrap();
+        dense.linear_exl3_typed(&stream, &scratch, d_x.ptr(), 2048, InputDType::F32, &w_g, d_g_s.ptr(), 512, 1, InputDType::Bf16).unwrap();
+        dense.linear_exl3_typed(&stream, &scratch, d_x.ptr(), 2048, InputDType::F32, &w_u, d_u_s.ptr(), 512, 1, InputDType::Bf16).unwrap();
+
+        let read_bytes = |buf: &DeviceBuf| -> Vec<u8> {
+            let mut v = vec![0u8; buf.len()];
+            unsafe { stream.dtoh_async(v.as_mut_ptr(), buf.ptr(), buf.len()).unwrap(); }
+            stream.synchronize().unwrap();
+            v
+        };
+        assert_eq!(read_bytes(&d_qkv_m), read_bytes(&d_qkv_s), "multi vs single qkv k2=14");
+        assert_eq!(read_bytes(&d_z_m), read_bytes(&d_z_s), "multi vs single z k2=14");
+        assert_eq!(read_bytes(&d_oa_m), read_bytes(&d_oa_s), "folded vs separate small_proj a K=2048");
+        assert_eq!(read_bytes(&d_ob_m), read_bytes(&d_ob_s), "folded vs separate small_proj b K=2048");
+        assert_eq!(read_bytes(&d_g_p), read_bytes(&d_g_s), "pair vs single gate k2=14");
+        assert_eq!(read_bytes(&d_u_p), read_bytes(&d_u_s), "pair vs single up k2=14");
     }
 
     #[test]

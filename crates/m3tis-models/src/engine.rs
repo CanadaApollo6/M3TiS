@@ -29,6 +29,7 @@ pub enum ModelArch {
     Qwen35Dense,
     Qwen35Moe,
     Qwen4Exp,
+    Qwen4Moe,
     MiMoV2,
     Inkling2Loop,
 }
@@ -40,15 +41,21 @@ impl ModelArch {
             ModelArch::Qwen35Dense => "qwen3_5",
             ModelArch::Qwen35Moe => "qwen3_5_moe",
             ModelArch::Qwen4Exp => "qwen4_exp",
+            ModelArch::Qwen4Moe => "qwen4_moe",
             ModelArch::MiMoV2 => "mimo_v2",
             ModelArch::Inkling2Loop => "inkling2_loop",
         }
+    }
+
+    pub fn is_qwen4(self) -> bool {
+        matches!(self, ModelArch::Qwen4Exp | ModelArch::Qwen4Moe)
     }
 
     pub fn default_chat_template(self) -> ChatTemplateKind {
         match self {
             ModelArch::Glm5Next => ChatTemplateKind::Glm5,
             ModelArch::Qwen35Dense | ModelArch::Qwen4Exp => ChatTemplateKind::ChatMlQwen38,
+            ModelArch::Qwen4Moe => ChatTemplateKind::ChatMlQwen4,
             ModelArch::Qwen35Moe
             | ModelArch::MiMoV2 => ChatTemplateKind::ChatMl,
             ModelArch::Inkling2Loop => ChatTemplateKind::Inkling2,
@@ -65,6 +72,8 @@ pub enum ChatTemplateKind {
     ChatMl,
     /// Qwen3.8 dense ChatML `<|im_start|>/<|im_end|>` with `reasoning_effort` system instructions (`xhigh` / `medium` / `low`).
     ChatMlQwen38,
+    /// Qwen4 MoE ChatML `<|im_start|>/<|im_end|>` (`Reasoning effort is set to ...`, `<|im_start|>tool`, `<think>` without trailing newline).
+    ChatMlQwen4,
     /// Inkling-2 `<|message_system|>/<|message_user|>/<|message_model|>/<|content_thinking|>/<|content_invoke_tool_json|>`.
     Inkling2,
 }
@@ -725,6 +734,7 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
             "qwen3_5_moe" | "qwen3_5_moe_text" => return Ok(ModelArch::Qwen35Moe),
             "qwen3_5" | "qwen3_5_text" => return Ok(ModelArch::Qwen35Dense),
             "qwen4_exp" | "qwen4_exp_text" => return Ok(ModelArch::Qwen4Exp),
+            "qwen4_moe" | "qwen4_moe_text" => return Ok(ModelArch::Qwen4Moe),
             "mimo_v2" => return Ok(ModelArch::MiMoV2),
             "inkling2_loop" | "inkling2_loop_text" => return Ok(ModelArch::Inkling2Loop),
             _ => {}
@@ -751,7 +761,9 @@ pub fn open_engine(
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?))
         }
-        ModelArch::Qwen4Exp => Ok(Box::new(crate::qwen4_exp::Qwen4ExpEngine::load(ctx, ckpt_dir, pack_path, opts)?)),
+        ModelArch::Qwen4Exp | ModelArch::Qwen4Moe => {
+            Ok(Box::new(crate::qwen4_exp::Qwen4ExpEngine::load(ctx, ckpt_dir, pack_path, opts)?))
+        }
         ModelArch::Inkling2Loop => Ok(Box::new(Inkling2LoopEngine::load(ctx, ckpt_dir, opts)?)),
         other => Err(format!(
             "detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",
@@ -786,6 +798,11 @@ mod tests {
         assert_eq!(
             detect_model_arch_from_json(r#"{"text_config":{"model_type":"qwen4_exp_text"}}"#).unwrap(),
             ModelArch::Qwen4Exp
+        );
+        assert_eq!(
+            detect_model_arch_from_json(r#"{"text_config":{"model_type":"qwen4_moe_text"},"model_type":"qwen4_moe"}"#)
+                .unwrap(),
+            ModelArch::Qwen4Moe
         );
         assert_eq!(
             detect_model_arch_from_json(r#"{"model_type":"mimo_v2"}"#).unwrap(),

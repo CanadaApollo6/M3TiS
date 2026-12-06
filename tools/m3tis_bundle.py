@@ -277,7 +277,7 @@ def main():
     num_layers = int(text_cfg.get("num_hidden_layers", 45))
 
     qwen_moe = cfg.get("model_type") == "qwen3_5_moe"
-    qwen4 = cfg.get("model_type") == "qwen4_exp"
+    qwen4 = cfg.get("model_type") in ("qwen4_exp", "qwen4_moe")
     if (qwen_moe or qwen4) and out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit("Use a new or empty Qwen MoE bundle directory")
     if qwen4 and not (ckpt / QWEN4_NGRAM).is_file():

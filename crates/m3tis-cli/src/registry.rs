@@ -205,6 +205,30 @@ pub const CATALOG: &[CatalogEntry] = &[
         pack_build_bytes: 39_008_604_160,
     },
     CatalogEntry {
+        id: "qwen4-35b-a3b",
+        aliases: &["qwen4-35b-a3b", "qwen4-35b", "qwen4", "35b-a3b"],
+        directory_aliases: &[
+            "Qwen4-35B-A3B-exl3-3.65bpw",
+            "Qwen4-35B-A3B-exl3@3.65bpw_h5_ng8",
+        ],
+        adopted_dirs: &["Qwen4-35B-A3B-exl3-3.65bpw"],
+        display_name: "Qwen4-35B-A3B (EXL3 3.65bpw + DFlash2)",
+        hf_repo: "CanadaApollo6/Qwen4-35B-A3B-M3TiS-v2",
+        hf_revision: None,
+        drafter_hf_repo: Some("CanadaApollo6/Qwen4-35B-A3B-Dflash2"),
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: m3tis_models::qwen4_exp::MAX_CONTEXT,
+        default_prefill_batch: m3tis_models::qwen4_exp::PREFILL_BATCH,
+        default_kv_int8: false,
+        default_ram_gib: 0.0,
+        default_thinking: true,
+        supports_vision: true,
+        max_output_tokens: 16_384,
+        max_ctx_ceiling: Some(m3tis_models::qwen4_exp::MAX_CONTEXT),
+        pack_build_bytes: 14_093_520_896,
+    },
+    CatalogEntry {
         id: "qwen3.8-27b",
         aliases: &["qwen3.8-27b", "qwen38-27b", "qwen38", "qwen3.8", "27b"],
         directory_aliases: &["Qwen3.8-27B-exl3@4.00bpw"],
@@ -1386,5 +1410,26 @@ mod tests {
             "Qwen3.8-Flash-Next-exl3@2.68bpw_h6_ng8"
         );
         assert!(lookup_catalog("nonexistent-model").is_none());
+        let q4 = lookup_catalog("qwen4-35b-a3b").expect("qwen4-35b-a3b catalog entry");
+        assert_eq!(q4.id, "qwen4-35b-a3b");
+        assert_eq!(lookup_catalog("qwen4").map(|c| c.id), Some("qwen4-35b-a3b"));
+        assert_eq!(q4.hf_repo, "CanadaApollo6/Qwen4-35B-A3B-M3TiS-v2");
+        assert_eq!(q4.hf_revision, None);
+        assert_eq!(
+            q4.drafter_hf_repo,
+            Some("CanadaApollo6/Qwen4-35B-A3B-Dflash2")
+        );
+        assert_eq!(q4.default_ram_gib, 0.0);
+        assert!(q4.supports_vision);
+        assert_eq!(
+            lookup_catalog_by_dir(Path::new("/home/riels/models/Qwen4-35B-A3B-exl3-3.65bpw"))
+                .map(|c| c.id),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(
+            lookup_catalog_by_dir(Path::new("/home/riels/models/Qwen4-35B-A3B-exl3@3.65bpw_h5_ng8"))
+                .map(|c| c.id),
+            Some("qwen4-35b-a3b")
+        );
     }
 }

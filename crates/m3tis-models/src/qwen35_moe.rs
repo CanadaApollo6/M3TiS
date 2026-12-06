@@ -572,12 +572,26 @@ impl DenseWeight {
     }
 }
 
-/// Host-RAM embedding table supporting BF16, grouped INT4 (`vllm-quantpack`), and per-row INT8.
+/// Host-RAM embedding table supporting BF16, EXL3 trellis rings (`embed_tokens.trellis` + `.signs`),
+/// grouped INT4 (`vllm-quantpack`), and per-row INT8.
 pub(crate) enum EmbedTable {
     Bf16 {
         data: Vec<u16>,
         hidden: usize,
         vocab: usize,
+    },
+    Exl3Trellis {
+        /// Packed little-endian `u16` words (`[vocab, row_words]`, `I16` in safetensors).
+        trellis: Vec<u16>,
+        /// Per-group sign vectors (`[groups, 256]`, `F32`).
+        signs: Vec<f32>,
+        /// Precomputed 65,536-entry MUL1 codebook (`decode_mul1_state`).
+        codebook: Box<[f32; 65536]>,
+        hidden: usize,
+        vocab: usize,
+        groups: usize,
+        words_per_group: usize,
+        k_bits: usize,
     },
     Int4 {
         qweight: Vec<u8>,
@@ -599,6 +613,13 @@ impl EmbedTable {
     pub(crate) fn load(st: &SafetensorsIndex, prefix: &str, vocab: usize, hidden: usize) -> Result<Self, Box<dyn Error>> {
         let w_name = format!("{prefix}embed_tokens.weight");
         if let Ok(loc) = st.get(&w_name) {
+            if loc.shape != [vocab, hidden] {
+                return Err(format!(
+                    "invalid {w_name} shape {:?}, expected [{vocab}, {hidden}]",
+                    loc.shape
+                )
+                .into());
+            }
             if loc.dtype == "BF16" && loc.nbytes % 2 == 0 && cfg!(target_endian = "little") {
                 let mut data = vec![0u16; loc.nbytes / 2];
                 let dst = unsafe {
@@ -610,6 +631,72 @@ impl EmbedTable {
             let raw = st.read_vec(&w_name)?;
             let data = bytes_to_bf16_vec(&raw, &loc.dtype)?;
             return Ok(EmbedTable::Bf16 { data, hidden, vocab });
+        }
+
+        let tr_name = format!("{prefix}embed_tokens.trellis");
+        let sg_name = format!("{prefix}embed_tokens.signs");
+        if let Ok(tr_loc) = st.get(&tr_name) {
+            let sg_loc = st.get(&sg_name)?;
+            if tr_loc.dtype != "I16"
+                || tr_loc.shape.len() != 2
+                || tr_loc.shape[0] != vocab
+                || sg_loc.shape.len() != 2
+                || sg_loc.shape[1] != 256
+            {
+                return Err(format!(
+                    "invalid EXL3 embedding tensors: {tr_name} {:?} {}, {sg_name} {:?} {}",
+                    tr_loc.shape, tr_loc.dtype, sg_loc.shape, sg_loc.dtype
+                )
+                .into());
+            }
+            let groups = sg_loc.shape[0];
+            let row_words = tr_loc.shape[1];
+            if groups == 0 || groups * 256 < hidden || row_words % groups != 0 {
+                return Err(format!(
+                    "incompatible EXL3 embedding geometry: groups={groups} row_words={row_words} hidden={hidden}"
+                )
+                .into());
+            }
+            let words_per_group = row_words / groups;
+            if words_per_group < 17 || (words_per_group - 1) % 16 != 0 {
+                return Err(format!(
+                    "invalid EXL3 embedding ring words_per_group={words_per_group}"
+                )
+                .into());
+            }
+            let k_bits = (words_per_group - 1) / 16;
+            if !(1..=8).contains(&k_bits) {
+                return Err(format!("unsupported EXL3 embedding k_bits={k_bits}").into());
+            }
+            let mut trellis = vec![0u16; vocab * row_words];
+            if cfg!(target_endian = "little") {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(trellis.as_mut_ptr() as *mut u8, tr_loc.nbytes)
+                };
+                st.read_into(&tr_name, dst)?;
+            } else {
+                let raw = st.read_vec(&tr_name)?;
+                for (dst, chunk) in trellis.iter_mut().zip(raw.chunks_exact(2)) {
+                    *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+                }
+            }
+            let sg_raw = st.read_vec(&sg_name)?;
+            let signs = bytes_to_f32_vec(&sg_raw, &sg_loc.dtype)?;
+            let mut codebook = vec![0.0f32; 65536].into_boxed_slice();
+            for s in 0..65536u32 {
+                codebook[s as usize] = m3tis_format::exl3_ref::decode_mul1_state(s);
+            }
+            let codebook: Box<[f32; 65536]> = codebook.try_into().unwrap();
+            return Ok(EmbedTable::Exl3Trellis {
+                trellis,
+                signs,
+                codebook,
+                hidden,
+                vocab,
+                groups,
+                words_per_group,
+                k_bits,
+            });
         }
 
         let qw_name = format!("{prefix}embed_tokens.qweight");
@@ -654,6 +741,72 @@ impl EmbedTable {
                     let out = &mut dst[r * h..(r + 1) * h];
                     for i in 0..h {
                         out[i] = f32::from_bits((src[i] as u32) << 16);
+                    }
+                }
+            }
+            EmbedTable::Exl3Trellis {
+                trellis,
+                signs,
+                codebook,
+                hidden,
+                vocab,
+                groups,
+                words_per_group,
+                k_bits,
+            } => {
+                let h = *hidden;
+                let gcnt = *groups;
+                let wpg = *words_per_group;
+                let row_words = gcnt * wpg;
+                let k = *k_bits;
+                let stream_words = 16 * k;
+                let mask = (1u32 << k) - 1;
+                let steps = (15 + k) / k;
+                let mut syms = [0u32; 256];
+                let mut buf = [0.0f32; 256];
+                for (r, &tok) in tokens.iter().enumerate() {
+                    let tid = (tok.max(0) as usize).min(vocab - 1);
+                    let trow = &trellis[tid * row_words..(tid + 1) * row_words];
+                    let out = &mut dst[r * h..(r + 1) * h];
+                    for g in 0..gcnt {
+                        let ring = &trow[g * wpg..(g + 1) * wpg];
+                        let scale = m3tis_format::exl3_ref::f16_to_f32(ring[0]);
+                        let stream = &ring[1..];
+                        for i in 0..256usize {
+                            let bit = i * k;
+                            let w_idx = bit >> 4;
+                            let w0 = stream[w_idx] as u32;
+                            let w1 = stream[(w_idx + 1) % stream_words] as u32;
+                            syms[i] = ((w0 | (w1 << 16)) >> (bit & 15)) & mask;
+                        }
+                        for i in 0..256usize {
+                            let mut state = 0u32;
+                            for j in 0..steps {
+                                state |= syms[(i + 256 - j) & 255] << (j * k);
+                            }
+                            buf[i] = codebook[(state & 0xFFFF) as usize] * scale;
+                        }
+                        let mut step = 1usize;
+                        while step < 256 {
+                            let mut base = 0usize;
+                            while base < 256 {
+                                for j in 0..step {
+                                    let a = buf[base + j];
+                                    let b = buf[base + step + j];
+                                    buf[base + j] = a + b;
+                                    buf[base + step + j] = a - b;
+                                }
+                                base += 2 * step;
+                            }
+                            step <<= 1;
+                        }
+                        let svec = &signs[g * 256..(g + 1) * 256];
+                        let col0 = g * 256;
+                        let take = (h - col0).min(256);
+                        for i in 0..take {
+                            let v = buf[i] * (1.0f32 / 16.0f32) * svec[i];
+                            out[col0 + i] = m3tis_format::exl3_ref::f32_to_f16_round(v);
+                        }
                     }
                 }
             }
@@ -709,7 +862,7 @@ impl EmbedTable {
         }
     }
 
-    fn gather_bf16(
+    pub(crate) fn gather_bf16(
         &self,
         tokens: &[i32],
         mask_id: i32,
@@ -718,6 +871,7 @@ impl EmbedTable {
     ) {
         let h = match self {
             EmbedTable::Bf16 { hidden, .. }
+            | EmbedTable::Exl3Trellis { hidden, .. }
             | EmbedTable::Int4 { hidden, .. }
             | EmbedTable::Int8 { hidden, .. } => *hidden,
         };
@@ -8857,5 +9011,80 @@ mod tests {
         // Zero dimension must return Err cleanly.
         let st_zero = mk_st("zero", 0, 8, 64, 0, 0, 128 * 2);
         assert!(validate_exl3_dense_headers(&st_zero, "w", 128, 0).is_err());
+    }
+
+    #[test]
+    fn embed_table_exl3_trellis_decodes_synthetic_and_matches_35b_reference_when_present() {
+        // Synthetic roundtrip: 2 tokens, hidden=256 (1 group), K=6 (wpg=97 i16 words).
+        // Zero trellis words with all-+1 signs decode to a finite deterministic vector, and
+        // flipping signs negates the corresponding coordinates identically in f32 and bf16.
+        let path = std::env::temp_dir().join(format!(
+            "m3tis_embed_trellis_test_{}.safetensors",
+            std::process::id()
+        ));
+        let vocab = 2usize;
+        let hidden = 256usize;
+        let wpg = 97usize;
+        let tr_len = vocab * wpg * 2;
+        let sg_len = 1 * 256 * 2;
+        let hdr = format!(
+            "{{\"p.embed_tokens.trellis\":{{\"dtype\":\"I16\",\"shape\":[{vocab},{wpg}],\"data_offsets\":[0,{tr_len}]}},\"p.embed_tokens.signs\":{{\"dtype\":\"F16\",\"shape\":[1,256],\"data_offsets\":[{tr_len},{}]}}}}\n",
+            tr_len + sg_len
+        );
+        let hb = hdr.as_bytes();
+        let mut raw = Vec::with_capacity(8 + hb.len() + tr_len + sg_len);
+        raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        raw.extend_from_slice(hb);
+        // Token 0: scale=1.0 (0x3c00), payload words 1..97 = 0x1234
+        // Token 1: scale=0.5 (0x3800), payload words 1..97 = 0x1234 -> exact 0.5x of token 0 (within f16 rounding)
+        for tok in 0..vocab {
+            let scale_bits: u16 = if tok == 0 { 0x3c00 } else { 0x3800 };
+            raw.extend_from_slice(&scale_bits.to_le_bytes());
+            for _ in 1..wpg {
+                raw.extend_from_slice(&0x1234u16.to_le_bytes());
+            }
+        }
+        // Signs: alternating +1.0 (0x3c00) / -1.0 (0xbc00)
+        for j in 0..256 {
+            let bits: u16 = if j % 2 == 0 { 0x3c00 } else { 0xbc00 };
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        std::fs::write(&path, &raw).unwrap();
+        let st = SafetensorsIndex::open_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let tbl = EmbedTable::load(&st, "p.", vocab, hidden).unwrap();
+        let mut f32_out = vec![0.0f32; 2 * hidden];
+        let mut bf16_out = vec![0u16; 2 * hidden];
+        tbl.gather_f32(&[0, 1], &mut f32_out);
+        tbl.gather_bf16(&[0, 1], -1, None, &mut bf16_out);
+        let norm0: f32 = f32_out[..hidden].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(norm0.is_finite() && norm0 > 0.1, "decoded norm0={norm0}");
+        for j in 0..hidden {
+            let ratio_diff = (f32_out[j] * 0.5 - f32_out[hidden + j]).abs();
+            assert!(ratio_diff < 2e-3, "j={j} tok0={} tok1={}", f32_out[j], f32_out[hidden + j]);
+            let bf_val = crate::vision::bf16_to_f32(bf16_out[j]);
+            assert!((bf_val - f32_out[j]).abs() <= f32_out[j].abs() * 0.01 + 1e-4);
+        }
+
+        // If the real Qwen4-35B-A3B checkpoint is present on disk, verify bit-exact parity
+        // against ExLlamaV3's `ngram_codec.py` reference values for token 0.
+        if let Some(home) = std::env::var_os("HOME") {
+            let ckpt = std::path::PathBuf::from(home).join("models/Qwen4-35B-A3B-exl3-3.65bpw");
+            if ckpt.join("config.json").exists() {
+                let st35 = SafetensorsIndex::open_dir(&ckpt).unwrap();
+                let tbl35 = EmbedTable::load(&st35, "model.language_model.", 248_320, 2048).unwrap();
+                let mut row = vec![0.0f32; 2048];
+                tbl35.gather_f32(&[0], &mut row);
+                let expected_first4 = [
+                    0.0007457733154296875f32,
+                    0.00095367431640625,
+                    -0.00399017333984375,
+                    0.006229400634765625,
+                ];
+                assert_eq!(&row[..4], &expected_first4, "token 0 must match ExLlamaV3 bit-for-bit");
+                let norm: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                assert!((norm - 0.20239).abs() < 1e-4, "token 0 norm={norm}");
+            }
+        }
     }
 }

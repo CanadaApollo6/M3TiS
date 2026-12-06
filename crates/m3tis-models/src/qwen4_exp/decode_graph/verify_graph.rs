@@ -64,12 +64,15 @@ struct SplitBranch {
 }
 
 pub(super) struct VerifyGraph {
+    dims: Qwen4Dims,
+    resident: bool,
     rows: usize,
     has_ple: bool,
     dense: CudaGraphExec,
     sparse: Option<CudaGraphExec>,
     /// The rows' residual stacks: input embeddings expanded in place, output stacks after a run.
     x: DeviceBuf,
+    taps: Option<DeviceBuf>,
     embedding: DeviceBuf,
     packed: DeviceBuf,
     position: DeviceBuf,
@@ -147,30 +150,32 @@ impl VerifyGraph {
         }
         let layers = model.layers.len();
         let has_ple = layers > 1;
+        let resident = cache_graph::resident_graph_enabled() && model.all_experts_vram_resident();
         let n_gdn = model
             .layers
             .iter()
             .filter(|l| matches!(l.mixer, Mixer::Gdn(_)))
             .count();
         let d = &mut model.dev;
-        let x = d.ctx.alloc_device(rows * HD * 4)?;
-        let embedding = d.ctx.alloc_device(rows * D * 4)?;
-        let packed = d.ctx.alloc_device(rows * ngram::TOKEN_BYTES)?;
+        let dims = d.dims;
+        let x = d.ctx.alloc_device(rows * dims.hd * 4)?;
+        let embedding = d.ctx.alloc_device(rows * dims.d * 4)?;
+        let packed = d.ctx.alloc_device(rows * dims.ngram_token_bytes)?;
         // Word five is the rotary offset the shared RoPE control also reads; it stays zero.
         let position = d.ctx.alloc_device(6 * 4)?;
         d.s.memset_d32_async(position.ptr(), 0, 6)?;
-        let words = d.ctx.alloc_pinned((layers + 1) * WORDS * 4)?;
+        let words = d.ctx.alloc_pinned(if resident { 4 } else { (layers + 1) * WORDS * 4 })?;
         let mapped = words.device_ptr()?;
         let fault = mapped + ((layers * WORDS + CTRL_FAULT) * 4) as u64;
         let ple_flag = mapped + ((layers * WORDS + CTRL_PLE_READY) * 4) as u64;
         let missing = d.ctx.alloc_device(4)?;
         let use_overlap = overlap();
-        let use_split = use_overlap && verify_split();
+        let use_split = !resident && use_overlap && verify_split();
         let branch = if use_overlap {
             Some((
                 d.ctx.stream()?,
-                d.ctx.alloc_device(rows * 10 * 4)?,
-                d.ctx.alloc_device(rows * D * 4)?,
+                d.ctx.alloc_device(rows * dims.top_k * 4)?,
+                d.ctx.alloc_device(rows * dims.d * 4)?,
             ))
         } else {
             None
@@ -179,9 +184,9 @@ impl VerifyGraph {
             Some((
                 d.ctx.stream()?,
                 d.ctx.event()?,
-                Exl3MoeScratch::alloc(&d.ctx, rows, 10, D, 640, 16)?,
-                d.ctx.alloc_device(rows * 10 * 4)?,
-                d.ctx.alloc_device((rows * 10).next_multiple_of(128))?,
+                Exl3MoeScratch::alloc(&d.ctx, rows, dims.top_k, dims.d, dims.moe_inter, 16)?,
+                d.ctx.alloc_device(rows * dims.top_k * 4)?,
+                d.ctx.alloc_device((rows * dims.top_k).next_multiple_of(128))?,
             ))
         } else {
             None
@@ -190,27 +195,38 @@ impl VerifyGraph {
 
         // Allocate compact GDN + PLE replay buffers when replay commit is enabled.
         let replay_bufs = if verify_replay() {
-            let ple_norm = d.ctx.alloc_device(rows * HD * 4)?;
+            let ple_norm = d.ctx.alloc_device(rows * dims.hd * 4)?;
             let mut gdn_raw = Vec::with_capacity(n_gdn);
             let mut gdn_a = Vec::with_capacity(n_gdn);
             let mut gdn_b = Vec::with_capacity(n_gdn);
             for _ in 0..n_gdn {
-                gdn_raw.push(d.ctx.alloc_device(rows * HD * 2)?);
-                gdn_a.push(d.ctx.alloc_device(rows * 48 * 4)?);
-                gdn_b.push(d.ctx.alloc_device(rows * 48 * 4)?);
+                gdn_raw.push(d.ctx.alloc_device(rows * dims.hd * 2)?);
+                gdn_a.push(d.ctx.alloc_device(rows * dims.gdn_v_heads * 4)?);
+                gdn_b.push(d.ctx.alloc_device(rows * dims.gdn_v_heads * 4)?);
             }
-            let dummy_ple = d.ctx.alloc_device(rows * HD * 4)?;
-            let gdn_cv = d.ctx.alloc_device(rows * HD * 2)?;
-            let gdn_o = d.ctx.alloc_device(rows * 6144 * 4)?;
-            let gdn_pf_sc = d.ctx.alloc_device(rows * (16 * 256 + 48 * 2) * 4)?;
+            let dummy_ple = d.ctx.alloc_device(rows * dims.hd * 4)?;
+            let gdn_cv = d.ctx.alloc_device(rows * dims.hd * 2)?;
+            let gdn_o = d.ctx.alloc_device(rows * dims.gdn_v_dim * 4)?;
+            let gdn_pf_sc = d.ctx.alloc_device(rows * (16 * 256 + dims.gdn_v_heads * 2) * 4)?;
             Some((ple_norm, gdn_raw, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc))
         } else {
             None
         };
 
+        let taps = match &model.dflash_target_layers {
+            Some(ids) => Some(d.ctx.alloc_device(rows * ids.len() * dims.d * 2)?),
+            None => None,
+        };
         let old = std::mem::replace(&mut d.scratch, Scratch::growing());
         d.decode_position = position.ptr();
         d.exact_rows.set(true);
+        if let (Some(t), Some(ids)) = (&taps, &model.dflash_target_layers) {
+            *d.tap_capture.borrow_mut() = Some(TapCapture::new(
+                t.ptr(),
+                ids,
+                layers,
+            ));
+        }
         if let Some((ref ple_norm, ref gdn_raw, ref gdn_a, ref gdn_b, ..)) = replay_bufs {
             *d.replay_capture.borrow_mut() = Some(ReplayCapture {
                 ple_norm: if has_ple { ple_norm.ptr() } else { 0 },
@@ -224,7 +240,7 @@ impl VerifyGraph {
         let graphs = (|| {
             let d = &model.dev;
             let vram_slots = model.moe.pool.vram_slots();
-            let view = model.moe.view(D, 640, Codebook::Mul1);
+            let view = model.moe.view(dims.d, dims.moe_inter, Codebook::Mul1);
             let mut capture = |pos: usize| {
                 if let Some(rc) = d.replay_capture.borrow_mut().as_mut() {
                     rc.gdn_cursor = 0;
@@ -232,14 +248,43 @@ impl VerifyGraph {
                 record_relaxed(&d.s, || {
                     for (i, l) in model.layers.iter().enumerate() {
                         if i == 1 {
-                            d.op.wait_flag(&d.s, ple_flag, fault, GRANT_TIMEOUT_NS)?;
+                            if !resident {
+                                d.op.wait_flag(&d.s, ple_flag, fault, GRANT_TIMEOUT_NS)?;
+                            }
                             d.ple_from_device(&x, &model.ple, packed.ptr(), state.ple_conv.ptr(), rows)?;
                         }
-                        let (mixed, post) = d.mlp_input(&x, l, &mut state.mixers[i], pos, rows)?;
-                        let picks = d.temp(rows * 10 * 4)?;
-                        let weights = d.temp(rows * 10 * 4)?;
+                        let (mixed, post) = d.mlp_input_layer(&x, l, i, 0, &mut state.mixers[i], pos, rows)?;
+                        let picks = d.temp(rows * dims.top_k * 4)?;
+                        let weights = d.temp(rows * dims.top_k * 4)?;
                         d.route(&mixed, &l.moe, &picks, &weights, rows, None)?;
-                        let map = model.moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
+                        let map = model.moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
+                        if resident {
+                            if let Some((stream, slots, routed)) = &branch {
+                                routes_ready.record(&d.s)?;
+                                stream.wait(&routes_ready)?;
+                                d.remap.remap_i32(
+                                    stream, picks.ptr(), slots.ptr(), map,
+                                    (rows * dims.top_k) as i32, dims.num_experts as i32,
+                                    dims.num_experts as i32, vram_slots as i32,
+                                )?;
+                                d.experts.run_moe_ext(
+                                    stream, &view, &d.es, mixed.ptr(), dims.d, InputDType::F32,
+                                    slots.ptr(), weights.ptr(), routed.ptr(), rows, dims.top_k,
+                                    true, rows * dims.top_k, false,
+                                )?;
+                                experts_done.record(stream)?;
+                                let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
+                                d.s.wait(&experts_done)?;
+                                d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                                d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
+                            } else {
+                                let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
+                                let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * dims.top_k)?;
+                                d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                                d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
+                            }
+                            continue;
+                        }
                         let row = mapped + (i * WORDS * 4) as u64;
                         if let (
                             Some((routed_stream, hit_slots, routed_out)),
@@ -257,7 +302,7 @@ impl VerifyGraph {
                                 hit_slots.ptr(),
                                 miss_flags.ptr(),
                                 vram_slots,
-                                rows * 10,
+                                rows * dims.top_k,
                             )?;
                             routes_ready.record(&d.s)?;
                             routed_stream.wait(&routes_ready)?;
@@ -266,15 +311,15 @@ impl VerifyGraph {
                                 &view,
                                 &d.es,
                                 mixed.ptr(),
-                                D,
+                                dims.d,
                                 InputDType::F32,
                                 hit_slots.ptr(),
                                 0,
                                 routed_out.ptr(),
                                 rows,
-                                10,
+                                dims.top_k,
                                 true,
-                                rows * 10,
+                                rows * dims.top_k,
                                 false,
                                 MoePart::All,
                             )?;
@@ -288,7 +333,7 @@ impl VerifyGraph {
                                 miss_flags.ptr(),
                                 miss_slots.ptr(),
                                 vram_slots,
-                                rows * 10,
+                                rows * dims.top_k,
                                 fault,
                                 GRANT_TIMEOUT_NS,
                             )?;
@@ -297,15 +342,15 @@ impl VerifyGraph {
                                 &view,
                                 miss_es,
                                 mixed.ptr(),
-                                D,
+                                dims.d,
                                 InputDType::F32,
                                 miss_slots.ptr(),
                                 weights.ptr(),
                                 routed_out.ptr(),
                                 rows,
-                                10,
+                                dims.top_k,
                                 true,
-                                rows * 10,
+                                rows * dims.top_k,
                                 false,
                                 MoePart::Compute,
                             )?;
@@ -316,46 +361,47 @@ impl VerifyGraph {
                                 &view,
                                 miss_es,
                                 mixed.ptr(),
-                                D,
+                                dims.d,
                                 InputDType::F32,
                                 miss_slots.ptr(),
                                 weights.ptr(),
                                 routed_out.ptr(),
                                 rows,
-                                10,
+                                dims.top_k,
                                 true,
-                                rows * 10,
+                                rows * dims.top_k,
                                 false,
                                 MoePart::Combine(d.es.slot_y.ptr()),
                             )?;
                             experts_done.record(routed_stream)?;
                             let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
                             d.s.wait(&experts_done)?;
-                            d.q.shared_residual_add(&d.s, routed_out.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
-                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed_out.ptr(), D, rows * HD)?;
+                            d.q.shared_residual_add(&d.s, routed_out.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed_out.ptr(), dims.d, rows * dims.hd)?;
                             continue;
                         }
-                        d.op.publish_rows(&d.s, picks.ptr(), map, row, missing.ptr(), rows * 10)?;
+                        d.op.publish_rows(&d.s, picks.ptr(), map, row, missing.ptr(), rows * dims.top_k)?;
                         if let Some((stream, slots, routed)) = &branch {
                             routes_ready.record(&d.s)?;
                             stream.wait(&routes_ready)?;
                             d.op.wait_rows(stream, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
-                            d.remap.remap_i32(stream, picks.ptr(), slots.ptr(), map, (rows * 10) as i32, 512, 512,
-                                vram_slots as i32)?;
-                            d.experts.run_moe_ext(stream, &view, &d.es, mixed.ptr(), D,
-                                InputDType::F32, slots.ptr(), weights.ptr(), routed.ptr(), rows, 10, true, rows * 10, false)?;
+                            d.remap.remap_i32(stream, picks.ptr(), slots.ptr(), map, (rows * dims.top_k) as i32,
+                                dims.num_experts as i32, dims.num_experts as i32, vram_slots as i32)?;
+                            d.experts.run_moe_ext(stream, &view, &d.es, mixed.ptr(), dims.d,
+                                InputDType::F32, slots.ptr(), weights.ptr(), routed.ptr(), rows, dims.top_k, true,
+                                rows * dims.top_k, false)?;
                             experts_done.record(stream)?;
                             let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
                             d.s.wait(&experts_done)?;
-                            d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
-                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, rows * HD)?;
+                            d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                            d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
                             continue;
                         }
                         let (shared, gate) = d.shared(&mixed, &l.moe, rows)?;
                         d.op.wait_rows(&d.s, row + (GRANT * 4) as u64, missing.ptr(), fault, GRANT_TIMEOUT_NS)?;
-                        let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * 10)?;
-                        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, D)?;
-                        d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, rows * HD)?;
+                        let routed = d.routed(&mixed, &model.moe, i, &picks, &weights, rows, rows * dims.top_k)?;
+                        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), rows, dims.d)?;
+                        d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, rows * dims.hd)?;
                     }
                     Ok(())
                 })
@@ -370,6 +416,7 @@ impl VerifyGraph {
         })();
 
         let d = &mut model.dev;
+        *d.tap_capture.borrow_mut() = None;
         *d.replay_capture.borrow_mut() = None;
         d.exact_rows.set(false);
         d.decode_position = 0;
@@ -391,7 +438,7 @@ impl VerifyGraph {
                             ple_norm.ptr(),
                             model.ple.conv.ptr(),
                             state.ple_conv.ptr(),
-                            HD,
+                            dims.hd,
                             keep,
                         )?;
                     }
@@ -420,7 +467,7 @@ impl VerifyGraph {
                                     conv.ptr(),
                                     gdn_cv.ptr(),
                                     keep,
-                                    HD,
+                                    dims.hd,
                                     true,
                                 )?;
                                 if keep > 1 && gdn_prefill() {
@@ -436,7 +483,7 @@ impl VerifyGraph {
                                         gdn_pf_sc.ptr(),
                                         keep,
                                         16,
-                                        48,
+                                        dims.gdn_v_heads,
                                     )?;
                                 } else {
                                     d.q.gdn_step(
@@ -451,7 +498,7 @@ impl VerifyGraph {
                                         gdn_o.ptr(),
                                         keep,
                                         16,
-                                        48,
+                                        dims.gdn_v_heads,
                                     )?;
                                 }
                             }
@@ -479,16 +526,19 @@ impl VerifyGraph {
 
         let d = &model.dev;
         Ok(Self {
+            dims,
+            resident,
             rows,
             has_ple,
             dense,
             sparse,
             x,
+            taps,
             embedding,
             packed,
             position,
-            host_embedding: d.ctx.alloc_pinned(rows * D * 4)?,
-            host_packed: d.ctx.alloc_pinned(rows * ngram::TOKEN_BYTES)?,
+            host_embedding: d.ctx.alloc_pinned(rows * dims.d * 4)?,
+            host_packed: d.ctx.alloc_pinned(rows * dims.ngram_token_bytes)?,
             words,
             _missing: missing,
             _routed: branch,
@@ -506,6 +556,11 @@ impl VerifyGraph {
     /// The rows' output stacks of the last run.
     pub(super) fn stacks(&self) -> CuDevicePtr {
         self.x.ptr()
+    }
+
+    /// Fixed `[rows, n_taps * D]` BF16 DFlash2 tap buffer captured inside the verify graph.
+    pub(super) fn taps(&self) -> Option<CuDevicePtr> {
+        self.taps.as_ref().map(DeviceBuf::ptr)
     }
 
     /// Replay only the GDN + PLE recurrent transitions for `accepted_tokens` after `Snapshot::restore`.
@@ -553,6 +608,33 @@ impl VerifyGraph {
         } else {
             None
         };
+        if self.resident {
+            debug_assert!(model.all_experts_vram_resident());
+            self.input_done.synchronize()?;
+            model.embed.gather_f32(tokens, self.host_embedding.as_f32_mut());
+            if let Some(p) = pending.take() {
+                let packed = p.finish(&mut state.history)?;
+                self.host_packed.as_mut_slice().copy_from_slice(&packed);
+            }
+            let d = &model.dev;
+            let dims = self.dims;
+            d.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
+            d.s.memset_d32_async(self.position.at(5 * 4), state.rope_delta as u32, 1)?;
+            unsafe {
+                d.s.htod_async(self.embedding.ptr(), self.host_embedding.as_ptr(), self.embedding.len())?;
+                if self.has_ple {
+                    d.s.htod_async(self.packed.ptr(), self.host_packed.as_ptr(), self.packed.len())?;
+                }
+            }
+            self.input_done.record(&d.s)?;
+            d.op.expand(&d.s, self.embedding.ptr(), self.x.ptr(), dims.d, rows * dims.hd)?;
+            model.moe.pool.flush_dev_map_if_dirty(&d.s)?;
+            let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };
+            graph.launch(&d.s)?;
+            model.moe.pool.stats.vram_hits += (model.layers.len() * rows * dims.top_k) as u64;
+            state.position += rows;
+            return Ok(());
+        }
         // A previous run's host inputs and mapped rows must be idle before they are rewritten.
         self.done.synchronize()?;
         self.input_done.synchronize()?;
@@ -560,9 +642,10 @@ impl VerifyGraph {
         let d = &model.dev;
         d.s.memset_d32_async(self.position.ptr(), state.position as u32, 1)?;
         d.s.memset_d32_async(self.position.at(5 * 4), state.rope_delta as u32, 1)?;
+        let dims = self.dims;
         unsafe { d.s.htod_async(self.embedding.ptr(), self.host_embedding.as_ptr(), self.embedding.len())?; }
         self.input_done.record(&d.s)?;
-        d.op.expand(&d.s, self.embedding.ptr(), self.x.ptr(), D, rows * HD)?;
+        d.op.expand(&d.s, self.embedding.ptr(), self.x.ptr(), dims.d, rows * dims.hd)?;
         self.words.as_mut_slice().fill(0);
         let words = self.words.as_mut_ptr().cast::<u32>();
         let layers = model.layers.len();
@@ -612,18 +695,20 @@ impl VerifyGraph {
                 std::hint::spin_loop();
             };
             // As `Device::demand`: distinct experts, ordered by their last use in row order.
+            let num_experts = dims.num_experts;
+            let top_k = dims.top_k;
             let mut seen = [false; 512];
-            let mut keys = Vec::with_capacity(rows * 10);
-            for slot in (0..rows * 10).rev() {
+            let mut keys = Vec::with_capacity(rows * top_k);
+            for slot in (0..rows * top_k).rev() {
                 // Only the GPU writes the IDs, before releasing this layer's status word.
                 let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
-                if id >= 512 { return Err("invalid Flash-Next verify expert ID".into()); }
+                if id >= num_experts { return Err("invalid Flash-Next verify expert ID".into()); }
                 if !std::mem::replace(&mut seen[id], true) {
-                    keys.push(layer * 512 + id);
+                    keys.push(layer * num_experts + id);
                 }
             }
             keys.reverse();
-            if let Err(error) = runtime.pool.demand_with_scales(&self.service, layer * 512, 512, &keys, &mut runtime.scales) {
+            if let Err(error) = runtime.pool.demand_with_scales(&self.service, layer * num_experts, num_experts, &keys, &mut runtime.scales) {
                 // Finish partially submitted transfers before the guard releases the graph.
                 let _ = runtime.pool.copy_stream.synchronize();
                 let _ = self.service.synchronize();
@@ -648,6 +733,9 @@ impl VerifyGraph {
 
     /// After the replay completes: fail a run whose graph stopped waiting for expert slots.
     pub(super) fn check(&self) -> Result<()> {
+        if self.resident {
+            return Ok(());
+        }
         let layers = self.words.len() / (WORDS * 4) - 1;
         // The GPU stores the word with system-scope release before the replay completes.
         let word = unsafe { AtomicU32::from_ptr(self.words.as_ptr().cast::<u32>().add(layers * WORDS + CTRL_FAULT).cast_mut()) };

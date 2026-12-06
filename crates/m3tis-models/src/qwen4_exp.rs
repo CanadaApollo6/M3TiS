@@ -1,3 +1,4 @@
+use crate::dflash_gen::{is_dflash_dir, DFlashGenDrafter};
 use crate::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
 };
@@ -42,8 +43,73 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const SELECTED_VALUE_BYTES: usize = 2 * 128 * 2080 * 4;
 const PREFIX: &str = "model.language_model.";
 const PLE: &str = "model.language_model.layers.1.ple";
-const D: usize = 2560;
-const HD: usize = 4 * D;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Qwen4Dims {
+    pub arch: ModelArch,
+    pub model_type: &'static str,
+    pub d: usize,
+    pub hd: usize,
+    pub hc_lowrank: usize,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub moe_inter: usize,
+    pub attn_heads: usize,
+    pub q_dim: usize,
+    pub qg_dim: usize,
+    pub gdn_v_heads: usize,
+    pub gdn_v_dim: usize,
+    pub ngram_head_dim: usize,
+    pub ngram_row_words: usize,
+    pub ngram_row_bytes: usize,
+    pub ngram_token_bytes: usize,
+    pub compact_down_cols: usize,
+}
+impl Qwen4Dims {
+    pub const EXP_125B: Self = Self {
+        arch: ModelArch::Qwen4Exp,
+        model_type: "qwen4_exp_text",
+        d: 2560,
+        hd: 10240,
+        hc_lowrank: 320,
+        num_layers: 48,
+        num_experts: 512,
+        top_k: 10,
+        moe_inter: 640,
+        attn_heads: 24,
+        q_dim: 6144,
+        qg_dim: 12288,
+        gdn_v_heads: 48,
+        gdn_v_dim: 6144,
+        ngram_head_dim: 160,
+        ngram_row_words: 81,
+        ngram_row_bytes: 162,
+        ngram_token_bytes: 16 * 162,
+        compact_down_cols: 640,
+    };
+
+    pub const MOE_35B: Self = Self {
+        arch: ModelArch::Qwen4Moe,
+        model_type: "qwen4_moe_text",
+        d: 2048,
+        hd: 8192,
+        hc_lowrank: 256,
+        num_layers: 40,
+        num_experts: 256,
+        top_k: 8,
+        moe_inter: 512,
+        attn_heads: 16,
+        q_dim: 4096,
+        qg_dim: 8192,
+        gdn_v_heads: 32,
+        gdn_v_dim: 4096,
+        ngram_head_dim: 128,
+        ngram_row_words: 65,
+        ngram_row_bytes: 130,
+        ngram_token_bytes: 16 * 130,
+        compact_down_cols: 512,
+    };
+}
 // Arithmetic kernels retain the unit-4 tile shape. A prefill batch keeps several tiles'
 // residual streams resident while visiting each layer once.
 const CHUNK: usize = 64;
@@ -226,10 +292,25 @@ enum NgramRows {
 /// The decode settings in effect, for the serve startup log. Split, pre-gate and the miss
 /// branch count only where a captured graph runs them: not with `M3TIS_NO_GRAPH`, with
 /// `M3TIS_QWEN4_LAYER_GRAPHS`, or with nothing to stage (`M3TIS_QWEN4_PREGATE_RANKS=0`).
-fn decode_settings(graphs: Option<&DecodeGraphs>, has_mtp: bool) -> String {
+fn decode_settings(graphs: Option<&DecodeGraphs>, has_mtp: bool, dflash_block: Option<usize>) -> String {
     use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
     let on = |b: bool| if b { "on" } else { "off" };
+    let draft_desc = if let Some(block) = dflash_block {
+        format!("dflash2=on, block={block} (greedy+stochastic)")
+    } else if has_mtp {
+        format!("mtp=on, k={} (greedy+stochastic)", spec::drafts_per_round())
+    } else {
+        "mtp=off".to_owned()
+    };
     let split = graphs.and_then(DecodeGraphs::split_use);
+    if split.is_some_and(|s| s.resident) {
+        return format!(
+            "resident=on (zero-sync graph) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}",
+            on(one_row_radix()),
+            on(multi_row_radix()),
+            if hc_int8() { "int8" } else { "fp16" },
+        );
+    }
     let scope = match split {
         Some(s) if s.short => "all positions".to_owned(),
         Some(s) if s.long => format!("from {DENSE_LIMIT}"),
@@ -237,14 +318,12 @@ fn decode_settings(graphs: Option<&DecodeGraphs>, has_mtp: bool) -> String {
     };
     let pregate = split.map_or(0, |s| s.pregate);
     format!(
-        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} mtp={}",
+        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}",
         if pregate == 0 { "off".to_owned() } else { pregate.to_string() },
         on(split.is_some_and(|s| s.miss_branch)),
         on(one_row_radix()),
         on(multi_row_radix()),
         if hc_int8() { "int8" } else { "fp16" },
-        // generate_stream routes requests with max_drafts > 0 to generate_mtp (greedy + stochastic).
-        if has_mtp { format!("on, k={} (greedy+stochastic)", spec::drafts_per_round()) } else { "off".to_owned() },
     )
 }
 
@@ -254,6 +333,7 @@ pub fn default_ram_gib() -> f64 {
 }
 
 pub struct Qwen4ExpConfig {
+    pub(super) dims: Qwen4Dims,
     pub num_layers: usize,
     pub eos: i32,
     /// Streaming digest of the exact `config.json` bytes parsed to construct this config.
@@ -270,16 +350,21 @@ impl Qwen4ExpConfig {
         let config_digest = h.finish();
         let root = parse_json(raw)?;
         let t = root.get("text_config").ok_or("missing text_config")?;
+        let dims = match t.get_str("model_type") {
+            Some("qwen4_exp_text") => Qwen4Dims::EXP_125B,
+            Some("qwen4_moe_text") => Qwen4Dims::MOE_35B,
+            other => return Err(format!("unsupported qwen4 text_config.model_type: {other:?}").into()),
+        };
         for (name, value) in [
-            ("hidden_size", D),
+            ("hidden_size", dims.d),
             ("hc_count", 4),
-            ("hc_lowrank", 320),
-            ("num_hidden_layers", 48),
-            ("num_experts", 512),
-            ("num_experts_per_tok", 10),
-            ("moe_intermediate_size", 640),
-            ("shared_expert_intermediate_size", 640),
-            ("num_attention_heads", 24),
+            ("hc_lowrank", dims.hc_lowrank),
+            ("num_hidden_layers", dims.num_layers),
+            ("num_experts", dims.num_experts),
+            ("num_experts_per_tok", dims.top_k),
+            ("moe_intermediate_size", dims.moe_inter),
+            ("shared_expert_intermediate_size", dims.moe_inter),
+            ("num_attention_heads", dims.attn_heads),
             ("num_key_value_heads", 2),
             ("head_dim", 256),
             ("indexer_n_heads", 4),
@@ -289,7 +374,7 @@ impl Qwen4ExpConfig {
             ("indexer_budget", 2048),
             ("full_attention_interval", 4),
             ("linear_num_key_heads", 16),
-            ("linear_num_value_heads", 48),
+            ("linear_num_value_heads", dims.gdn_v_heads),
             ("linear_key_head_dim", 128),
             ("linear_value_head_dim", 128),
             ("linear_conv_kernel_dim", 4),
@@ -297,11 +382,11 @@ impl Qwen4ExpConfig {
             ("heads_per_ngram", 8),
             ("split_ngram_parts", 128),
             ("ple_conv_kernel_size", 4),
-            ("ple_embed_dim", 2560),
+            ("ple_embed_dim", dims.d),
             ("vocab_size", VOCAB),
         ] {
             if t.get_f64(name) != Some(value as f64) {
-                return Err(format!("unsupported qwen4_exp {name}, expected {value}").into());
+                return Err(format!("unsupported {} {name}, expected {value}", dims.arch.as_str()).into());
             }
         }
         let types = t
@@ -309,12 +394,12 @@ impl Qwen4ExpConfig {
             .and_then(JsonVal::as_arr)
             .ok_or("missing layer_types")?;
         let rope = t.get("rope_parameters").ok_or("missing rope_parameters")?;
-        if t.get_str("model_type") != Some("qwen4_exp_text")
+        if t.get_str("model_type") != Some(dims.model_type)
             || t.get_str("output_gate_type") != Some("sigmoid")
             || t.get_f64("rms_norm_eps") != Some(1e-6)
             || rope.get_f64("partial_rotary_factor") != Some(0.25)
             || rope.get_f64("rope_theta") != Some(1e7)
-            || types.len() != 48
+            || types.len() != dims.num_layers
             || types.iter().enumerate().any(|(i, x)| {
                 x.as_str()
                     != Some(if i % 4 == 3 {
@@ -325,9 +410,10 @@ impl Qwen4ExpConfig {
             })
             || !matches!(t.get("ple_layer_ids").and_then(JsonVal::as_arr),Some([id]) if id.as_i64()==Some(2))
         {
-            return Err("unsupported qwen4_exp attention, PLE or stream geometry".into());
+            return Err(format!("unsupported {} attention, PLE or stream geometry", dims.arch.as_str()).into());
         }
         Ok(Self {
+            dims,
             num_layers: types.len(),
             eos: i32::try_from(t.get_i64("eos_token_id").ok_or("missing eos_token_id")?)?,
             config_digest,
@@ -358,8 +444,8 @@ impl HcSite {
             dev.op.hc8_quantize(&dev.s, w.ptr(), q.ptr(), scales.ptr(), rows, k, tiled)?;
             Ok((q, scales))
         };
-        let (down, down_scales) = int8(down, 320, HD, false)?;
-        let (up, up_scales) = int8(up, HD, 320, true)?;
+        let (down, down_scales) = int8(down, dev.dims.hc_lowrank, dev.dims.hd, false)?;
+        let (up, up_scales) = int8(up, dev.dims.hd, dev.dims.hc_lowrank, true)?;
         let int8 = HcWeights::Int8 { down, down_scales, up, up_scales };
         if let HcWeights::Half { down, up } = std::mem::replace(&mut self.weights, int8) {
             retired.extend([down, up]);
@@ -450,6 +536,7 @@ pub struct Qwen4ExpState {
 }
 
 struct Loader<'a> {
+    dims: Qwen4Dims,
     ctx: &'a Arc<CudaContext>,
     s: &'a Stream,
     st: &'a SafetensorsIndex,
@@ -483,21 +570,22 @@ impl Loader<'_> {
         Ok(w)
     }
     fn site(&mut self, name: &str, inject: bool) -> Result<HcSite> {
+        let dims = self.dims;
         Ok(HcSite {
             weights: HcWeights::Half {
-                down: self.tensor(&format!("{name}.input_mix_weight_down.weight"), &[320, HD], "F16")?,
-                up: self.tensor(&format!("{name}.input_mix_weight_up.weight"), &[HD, 320], "F16")?,
+                down: self.tensor(&format!("{name}.input_mix_weight_down.weight"), &[dims.hc_lowrank, dims.hd], "F16")?,
+                up: self.tensor(&format!("{name}.input_mix_weight_up.weight"), &[dims.hd, dims.hc_lowrank], "F16")?,
             },
             inject: if inject {
                 Some(self.tensor(
                     &format!("{name}.block_inject_weight.weight"),
-                    &[4, HD],
+                    &[4, dims.hd],
                     "F16",
                 )?)
             } else {
                 None
             },
-            norm: self.floats(&format!("{name}.hc_norm.weight"), HD)?,
+            norm: self.floats(&format!("{name}.hc_norm.weight"), dims.hd)?,
         })
     }
     fn layer(&mut self, i: usize) -> Result<Layer> {
@@ -505,6 +593,7 @@ impl Loader<'_> {
     }
     /// One decoder block's weights under `base` (QSA attention if `attn`, else GDN).
     fn block_weights(&mut self, base: &str, attn: bool) -> Result<Layer> {
+        let dims = self.dims;
         let lin = format!("{base}.linear_attn");
         let att = format!("{base}.self_attn");
         let mlp = format!("{base}.mlp");
@@ -513,28 +602,28 @@ impl Loader<'_> {
             let index = format!("{att}.indexer");
             Mixer::Attn(Attn {
                 indexer: Indexer {
-                    projection: self.dense(&format!("{index}.index_qk_proj"), 640, D)?,
+                    projection: self.dense(&format!("{index}.index_qk_proj"), 640, dims.d)?,
                     query_norm: self.floats(&format!("{index}.q_layernorm.weight"), 128)?,
                     key_norm: self.floats(&format!("{index}.k_layernorm.weight"), 128)?,
                 },
-                q: self.dense(&format!("{att}.q_proj"), 12288, D)?,
-                k: self.dense(&format!("{att}.k_proj"), 512, D)?,
-                v: self.dense(&format!("{att}.v_proj"), 512, D)?,
+                q: self.dense(&format!("{att}.q_proj"), dims.qg_dim, dims.d)?,
+                k: self.dense(&format!("{att}.k_proj"), 512, dims.d)?,
+                v: self.dense(&format!("{att}.v_proj"), 512, dims.d)?,
                 qn: self.tensor(&format!("{att}.q_norm.weight"), &[256], "BF16")?,
                 kn: self.tensor(&format!("{att}.k_norm.weight"), &[256], "BF16")?,
-                out: self.dense(&format!("{att}.o_proj"), D, 6144)?,
+                out: self.dense(&format!("{att}.o_proj"), dims.d, dims.q_dim)?,
             })
         } else {
             Mixer::Gdn(Gdn {
-                qkv: self.dense(&format!("{lin}.in_proj_qkv"), HD, D)?,
-                z: self.dense(&format!("{lin}.in_proj_z"), 6144, D)?,
-                a: self.tensor(&format!("{lin}.in_proj_a.weight"), &[48, D], "F16")?,
-                b: self.tensor(&format!("{lin}.in_proj_b.weight"), &[48, D], "F16")?,
-                conv: self.tensor(&format!("{lin}.conv1d.weight"), &[HD, 1, 4], "BF16")?,
-                a_log: self.floats(&format!("{lin}.A_log"), 48)?,
-                dt: self.floats(&format!("{lin}.dt_bias"), 48)?,
+                qkv: self.dense(&format!("{lin}.in_proj_qkv"), dims.hd, dims.d)?,
+                z: self.dense(&format!("{lin}.in_proj_z"), dims.gdn_v_dim, dims.d)?,
+                a: self.tensor(&format!("{lin}.in_proj_a.weight"), &[dims.gdn_v_heads, dims.d], "F16")?,
+                b: self.tensor(&format!("{lin}.in_proj_b.weight"), &[dims.gdn_v_heads, dims.d], "F16")?,
+                conv: self.tensor(&format!("{lin}.conv1d.weight"), &[dims.hd, 1, 4], "BF16")?,
+                a_log: self.floats(&format!("{lin}.A_log"), dims.gdn_v_heads)?,
+                dt: self.floats(&format!("{lin}.dt_bias"), dims.gdn_v_heads)?,
                 norm: self.tensor(&format!("{lin}.norm.weight"), &[128], "BF16")?,
-                out: self.dense(&format!("{lin}.out_proj"), D, 6144)?,
+                out: self.dense(&format!("{lin}.out_proj"), dims.d, dims.gdn_v_dim)?,
             })
         };
         Ok(Layer {
@@ -542,11 +631,11 @@ impl Loader<'_> {
             attn_site: self.site(&format!("{base}.attn_hyper_connection"), true)?,
             mlp_site: self.site(&format!("{base}.mlp_hyper_connection"), true)?,
             moe: Moe {
-                router: self.tensor(&format!("{mlp}.gate.weight"), &[512, D], "F16")?,
-                sg: self.tensor(&format!("{mlp}.shared_expert_gate.weight"), &[1, D], "F16")?,
-                gate: self.dense(&format!("{shared}.gate_proj"), 640, D)?,
-                up: self.dense(&format!("{shared}.up_proj"), 640, D)?,
-                down: self.dense(&format!("{shared}.down_proj"), D, 640)?,
+                router: self.tensor(&format!("{mlp}.gate.weight"), &[dims.num_experts, dims.d], "F16")?,
+                sg: self.tensor(&format!("{mlp}.shared_expert_gate.weight"), &[1, dims.d], "F16")?,
+                gate: self.dense(&format!("{shared}.gate_proj"), dims.moe_inter, dims.d)?,
+                up: self.dense(&format!("{shared}.up_proj"), dims.moe_inter, dims.d)?,
+                down: self.dense(&format!("{shared}.down_proj"), dims.d, dims.moe_inter)?,
             },
         })
     }
@@ -556,6 +645,31 @@ impl Loader<'_> {
 trait DeviceScalar: Copy + Default {}
 impl DeviceScalar for f32 {}
 impl DeviceScalar for i32 {}
+
+/// Active DFlash2 hidden-state tap capture target attached to `Device` during prefill or graph capture.
+/// Captures the single-stream mixed attention input (`layer[l + 1].attn_hyper_connection.mix`) for
+/// each `l` in `target_layer_ids`.
+pub(super) struct TapCapture {
+    pub dst: CuDevicePtr,
+    pub n_taps: usize,
+    pub attn_slots: Vec<Option<usize>>,
+}
+
+impl TapCapture {
+    pub(super) fn new(dst: CuDevicePtr, target_layers: &[usize], num_layers: usize) -> Self {
+        let mut attn_slots = vec![None; num_layers];
+        for (slot, &tid) in target_layers.iter().enumerate() {
+            if tid + 1 < num_layers {
+                attn_slots[tid + 1] = Some(slot);
+            }
+        }
+        Self {
+            dst,
+            n_taps: target_layers.len(),
+            attn_slots,
+        }
+    }
+}
 
 /// Device pointers filled during `VerifyGraph::capture` so partial MTP acceptance can replay
 /// only the 36 GDN + 1 PLE recurrent updates instead of re-running all 48 layers of the trunk.
@@ -582,6 +696,7 @@ impl Drop for MropeGuard<'_> {
 }
 
 struct Device {
+    dims: Qwen4Dims,
     // Nonzero only while recording graph kernels that read the current decode position.
     decode_position: CuDevicePtr,
     /// Nonzero only during a multimodal prefill tile (`[rows, 3]` i32 `(t, h, w)` device buffer).
@@ -613,6 +728,8 @@ struct Device {
     exact_rows: std::cell::Cell<bool>,
     /// Active only during `VerifyGraph::capture` to tee GDN/PLE inputs into replay buffers.
     replay_capture: RefCell<Option<ReplayCapture>>,
+    /// Active during DFlash2 prefill, eager verify, and graph capture to tee target layer taps.
+    tap_capture: RefCell<Option<TapCapture>>,
 }
 
 /// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
@@ -629,6 +746,7 @@ pub struct Qwen4ExpModel {
     final_site: HcSite,
     head: Exl3Weight,
     mtp: Option<mtp::MtpHead>,
+    dflash_target_layers: Option<Vec<usize>>,
     dense_bytes: usize,
     mtp_bytes: usize,
     prewarm_loaded: usize,
@@ -651,8 +769,8 @@ impl Qwen4ExpModel {
         dir: &Path,
         pack: &Path,
         opts: &LoadOptions,
-        depth: usize,
-    ) -> Result<(Self, Qwen4ExpState, Option<crate::vision::VisionSpec>)> {
+        depth: Option<usize>,
+    ) -> Result<(Self, Qwen4ExpState, Option<crate::vision::VisionSpec>, Option<DFlashGenDrafter>)> {
         let hash_bytes = |raw: &[u8]| -> u64 {
             let mut h = crate::prefix_disk::StreamingHasher::new();
             h.update(raw);
@@ -662,8 +780,10 @@ impl Qwen4ExpModel {
         // and cache fingerprinting so no rollback window can feed different bytes to validation.
         let cfg_raw = std::fs::read(dir.join("config.json"))?;
         let cfg = Qwen4ExpConfig::from_bytes(&cfg_raw)?;
+        let dims = cfg.dims;
+        let depth = depth.unwrap_or(cfg.num_layers);
         if depth == 0 || depth > cfg.num_layers {
-            return Err("invalid Flash-Next trunk depth".into());
+            return Err("invalid Qwen4 trunk depth".into());
         }
         let st = SafetensorsIndex::open_dir(dir)?;
         // Pin checkpoint shard and index bytes before the first tensor read (embed/ngram/dense/scales).
@@ -687,7 +807,7 @@ impl Qwen4ExpModel {
         };
         // Tie the pack to the checkpoint's expert scales using the exact same index buffer.
         let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
-        pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref())?;
+        pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref(), dims)?;
         let catalog_bytes = catalog.file_bytes;
         drop(catalog);
         // Detect vision from the already-parsed config buffer and open shard index (zero path reopens).
@@ -695,19 +815,21 @@ impl Qwen4ExpModel {
         let t_load0 = Instant::now();
         let timing = std::env::var_os("M3TIS_QWEN4_LOAD_TIMING").is_some();
         let s = ctx.stream()?;
-        let embed_loc = st.get(&format!("{PREFIX}embed_tokens.weight"))?;
-        if embed_loc.shape != [VOCAB, D] || embed_loc.dtype != "BF16" {
-            return Err("invalid Qwen4 embedding".into());
-        }
-        let embed = EmbedTable::load(&st, PREFIX, VOCAB, D)?;
-        let store = NgramStore::open(&st, dir, cfg.eos)?;
+        let embed = EmbedTable::load(&st, PREFIX, VOCAB, dims.d)?;
+        let store = NgramStore::open(&st, dir, cfg.eos, dims)?;
         if timing {
             eprintln!("[load-timing] embed+ngram: {:.2}s", t_load0.elapsed().as_secs_f64());
         }
         let t_dev = Instant::now();
         let int8 = hc_int8();
-        let with_mtp = !opts.disable_drafter && mtp::enabled();
+        let dflash_dir = if opts.disable_drafter {
+            None
+        } else {
+            opts.drafter_dir.as_deref().filter(|d| is_dflash_dir(d))
+        };
+        let with_mtp = !opts.disable_drafter && dflash_dir.is_none() && mtp::enabled();
         let wgt_store = weight_cache::open_store(
+            dims,
             cfg.config_digest,
             idx_digest,
             st_meta_pre,
@@ -718,40 +840,93 @@ impl Qwen4ExpModel {
             opts.weight_cache_max_gib,
         );
         let expert_rows = opts.prefill_batch.clamp(CHUNK, EXPERT_ROWS);
-        let compact = CompactMoe::new(ctx, expert_rows)?;
+        let compact = CompactMoe::new(ctx, dims, expert_rows)?;
         let route_counter = ctx.alloc_device(4)?;
         s.memset_d32_async(route_counter.ptr(), 0, 1)?;
-        let op = Qwen4ExpOps::load(ctx)?;
+        let op = Qwen4ExpOps::load_for_dim(ctx, dims.d)?;
         let index_freqs = ctx.alloc_device(32 * 4)?;
         op.index_freqs(&s, index_freqs.ptr())?;
         let gdn_done = ctx.alloc_device(16 * 4)?;
         s.memset_d32_async(gdn_done.ptr(), 0, 16)?;
         let dev = Device {
+            dims,
             decode_position: 0,
             mrope_pos: std::cell::Cell::new(0),
             rope_delta: std::cell::Cell::new(0),
             route_counter,
             index_freqs,
             gdn_done,
-            q: Qwen35Ops::load_fp16_attention(ctx)?,
+            q: Qwen35Ops::load_fp16_attention_heads(ctx, dims.attn_heads)?,
             op,
             dense: Exl3DenseKernels::load(ctx)?,
-            ds: Exl3DenseScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), 6144)?,
+            ds: Exl3DenseScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), dims.q_dim.max(dims.gdn_v_dim))?,
             linear: LinearKernels::load(ctx)?,
             experts: Exl3MoeKernels::load(ctx)?,
             // Routed tiles outside the compact path have at most MIXER_ROWS rows.
-            es: Exl3MoeScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), 10, D, 640, 16)?,
+            es: Exl3MoeScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), dims.top_k, dims.d, dims.moe_inter, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
             scratch: Scratch::default(),
             hc_expanded: RefCell::new(Vec::new()),
             exact_rows: std::cell::Cell::new(false),
             replay_capture: RefCell::new(None),
+            tap_capture: RefCell::new(None),
             ctx: ctx.clone(),
             s,
         };
         if timing {
             eprintln!("[load-timing] cuda_modules+scratch: {:.2}s", t_dev.elapsed().as_secs_f64());
         }
+
+        // Load optional external DFlash / DFlash2 drafter BEFORE TieredExpertPool so expert VRAM
+        // budgeting automatically accounts for the drafter's weights and KV rings.
+        let drafter = match dflash_dir {
+            Some(dr_dir) => {
+                let mut dr = DFlashGenDrafter::load(
+                    ctx,
+                    &dev.s,
+                    &dev.linear,
+                    dr_dir,
+                    opts.pack_drafter_q4,
+                    opts.pack_drafter_q3,
+                    opts.max_ctx,
+                    CHUNK,
+                    opts.weight_cache_dir.as_deref(),
+                    opts.weight_cache_max_gib,
+                )?;
+                if dr.cfg.hidden_size != dims.d {
+                    return Err(format!(
+                        "drafter hidden_size={} does not match target hidden_size={}",
+                        dr.cfg.hidden_size, dims.d
+                    )
+                    .into());
+                }
+                if dr.cfg.vocab_size != VOCAB {
+                    return Err(format!(
+                        "drafter vocab_size={} does not match target vocab_size={VOCAB}",
+                        dr.cfg.vocab_size
+                    )
+                    .into());
+                }
+                for (i, &l) in dr.cfg.target_layer_ids.iter().enumerate() {
+                    if l + 1 >= depth {
+                        return Err(format!(
+                            "drafter target_layer_id={l} out of range for depth={depth}"
+                        )
+                        .into());
+                    }
+                    if dr.cfg.target_layer_ids[..i].contains(&l) {
+                        return Err(format!(
+                            "drafter target_layer_ids contains duplicate layer {l}"
+                        )
+                        .into());
+                    }
+                }
+                dr.set_valid_vocab_size(VOCAB);
+                Some(dr)
+            }
+            None => None,
+        };
+        let dflash_target_layers = drafter.as_ref().map(|d| d.cfg.target_layer_ids.clone());
 
         let open_pool_and_scales = || -> Result<(TieredExpertPool, Option<std::fs::Metadata>, Exl3ScaleBank)> {
             let t_pool = Instant::now();
@@ -763,11 +938,11 @@ impl Qwen4ExpModel {
                     // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
                     let batch = opts.prefill_batch.clamp(CHUNK, PREFILL_BATCH).min(opts.max_ctx);
                     let headroom = (1536 + 128) << 20;
-                    let available = free.saturating_sub(headroom + batch * ((HD + D) * 4 + 136));
-                    // Per expert: 19,200 scale bytes plus pointers. Budget against the smaller trellis.
+                    let available = free.saturating_sub(headroom + batch * ((dims.hd + dims.d) * 4 + 136));
+                    // Per expert: scale bytes plus pointers. Budget against the smaller trellis.
                     let gib = available as f64 / (1u64 << 30) as f64 / 1.013;
                     if gib < 2.0 {
-                        return Err("insufficient free VRAM for Flash-Next expert slabs and desktop headroom".into());
+                        return Err("insufficient free VRAM for Qwen4 expert slabs and desktop headroom".into());
                     }
                     gib
                 }
@@ -779,13 +954,13 @@ impl Qwen4ExpModel {
                 opts.ram_gib,
                 opts.ram_policy,
                 opts.sqpoll,
-                10,
+                dims.top_k,
             )?;
             let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
             if pool.catalog.file_bytes != catalog_bytes {
                 return Err(format!("{} changed while loading", pack.display()).into());
             }
-            let scales = Exl3ScaleBank::alloc(ctx, depth * 512, pool.vram_slots(), D, 640)?;
+            let scales = Exl3ScaleBank::alloc(ctx, depth * dims.num_experts, pool.vram_slots(), dims.d, dims.moe_inter)?;
             if timing {
                 eprintln!("[load-timing] open_pool_and_scales: {:.2}s", t_pool.elapsed().as_secs_f64());
             }
@@ -870,6 +1045,7 @@ impl Qwen4ExpModel {
             } else {
                 let t_cold_dense = Instant::now();
                 let mut l = Loader {
+                    dims,
                     ctx,
                     s: &dev.s,
                     st: &st,
@@ -878,20 +1054,20 @@ impl Qwen4ExpModel {
                 };
                 let mut layers = (0..depth).map(|i| l.layer(i)).collect::<Result<Vec<_>>>()?;
                 let ple = Ple {
-                    key: l.tensor(&format!("{PLE}.key_proj.weight"), &[HD, D], "F16")?,
-                    value: l.tensor(&format!("{PLE}.value_proj.weight"), &[D, D], "F16")?,
-                    nk: l.floats(&format!("{PLE}.norm_key.weight"), HD)?,
-                    nq: l.floats(&format!("{PLE}.norm_query.weight"), HD)?,
-                    nc: l.floats(&format!("{PLE}.norm_conv.weight"), HD)?,
-                    conv: l.tensor(&format!("{PLE}.conv1d.weight"), &[HD, 1, 4], "F16")?,
+                    key: l.tensor(&format!("{PLE}.key_proj.weight"), &[dims.hd, dims.d], "F16")?,
+                    value: l.tensor(&format!("{PLE}.value_proj.weight"), &[dims.d, dims.d], "F16")?,
+                    nk: l.floats(&format!("{PLE}.norm_key.weight"), dims.hd)?,
+                    nq: l.floats(&format!("{PLE}.norm_query.weight"), dims.hd)?,
+                    nc: l.floats(&format!("{PLE}.norm_conv.weight"), dims.hd)?,
+                    conv: l.tensor(&format!("{PLE}.conv1d.weight"), &[dims.hd, 1, 4], "F16")?,
                     bias: l.tensor(
                         &format!("{PLE}.{}.head_bias", ngram::TABLE),
-                        &[16, 160],
+                        &[16, dims.ngram_head_dim],
                         "F16",
                     )?,
                 };
                 let mut final_site = l.site(&format!("{PREFIX}hyper_connection_mixer"), false)?;
-                let head = l.dense("lm_head", VOCAB, D)?;
+                let head = l.dense("lm_head", VOCAB, dims.d)?;
                 let before_mtp = l.resident;
                 let mut mtp = if with_mtp { Some(mtp::MtpHead::load(&mut l)?) } else { None };
                 let mut mtp_bytes = l.resident - before_mtp;
@@ -948,8 +1124,8 @@ impl Qwen4ExpModel {
                 let (pool, pack_meta, mut scales) = open_pool_and_scales()?;
                 let t_cold_sc = Instant::now();
                 for i in 0..depth {
-                    for e in 0..512 {
-                        scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * 512 + e)?;
+                    for e in 0..dims.num_experts {
+                        scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * dims.num_experts + e)?;
                     }
                 }
                 dev.s.synchronize()?;
@@ -1009,13 +1185,16 @@ impl Qwen4ExpModel {
             };
         let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &dev.s, 6)?;
         dev.s.synchronize()?;
+        let all_fit_vram = pool.vram_slots() >= depth * dims.num_experts;
         let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram && depth == cfg.num_layers {
-            pool.prewarm_vram(&dev.s, &mut scales, true, opts.prewarm_ram)?
+            pool.prewarm_vram(&dev.s, &mut scales, true, opts.prewarm_ram && !all_fit_vram)?
         } else {
             let warm = Instant::now();
             let count = pool.prewarm_first_layer(&dev.s, &mut scales)?;
             (count, 0, if count == 0 { 0. } else { warm.elapsed().as_secs_f64() })
         };
+        pool.flush_dev_map_if_dirty(&dev.s)?;
+        dev.s.synchronize()?;
         // Final shared check after prewarming and weight-cache save across both warm and cold paths.
         verify_unchanged()?;
         Ok((Self {
@@ -1034,6 +1213,7 @@ impl Qwen4ExpModel {
             final_site,
             head,
             mtp,
+            dflash_target_layers,
             dense_bytes,
             mtp_bytes,
             prewarm_loaded,
@@ -1044,7 +1224,12 @@ impl Qwen4ExpModel {
             pack_meta,
             shards_meta_digest: st_meta_pre,
             index_digest: idx_digest,
-        }, state, vision))
+        }, state, vision, drafter))
+    }
+    pub(super) fn all_experts_vram_resident(&self) -> bool {
+        let total = self.layers.len() * self.cfg.dims.num_experts;
+        self.moe.pool.vram_slots() >= total
+            && (0..total).all(|k| self.moe.pool.vram_cache.peek(k).is_some())
     }
     #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
@@ -1075,12 +1260,13 @@ impl Qwen4ExpModel {
         if !(1..=MAX_CONTEXT).contains(&max_ctx) {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
+        let dims = d.dims;
         let mut mixers = Vec::new();
         for layer in layers {
             mixers.push(match &layer.mixer {
                 Mixer::Gdn(_) => MixerState::Gdn {
-                    conv: d.zeros(3 * HD * 2)?,
-                    recurrent: d.zeros(48 * 128 * 128 * 4)?,
+                    conv: d.zeros(3 * dims.hd * 2)?,
+                    recurrent: d.zeros(dims.gdn_v_heads * 128 * 128 * 4)?,
                 },
                 // Holds fp16 K/V (exllamav3 stores fp16). The bf16 config only sizes 2-byte rows,
                 // which is sound while no older tier is quantized; give fp16 its own config first.
@@ -1089,7 +1275,7 @@ impl Qwen4ExpModel {
         }
         Ok(Qwen4ExpState {
             mixers,
-            ple_conv: d.zeros(HD * 9 * 2)?,
+            ple_conv: d.zeros(dims.hd * 9 * 2)?,
             history: [eos; 2],
             position: 0,
             rope_delta: 0,
@@ -1129,18 +1315,19 @@ impl Device {
     fn ple_from_device(&self, x: &DeviceBuf, p: &Ple, packed: CuDevicePtr,
                        conv: CuDevicePtr, r: usize) -> Result<()> {
         let d = self;
-        let e = d.temp(r * D * 2)?;
+        let dims = d.dims;
+        let e = d.temp(r * dims.d * 2)?;
         d.op.ngram(&d.s, packed, p.bias.ptr(), e.ptr(), r * 16)?;
-        let k = d.project(&e, &p.key, D, HD, r, Projection::Ple)?;
-        let v = d.project(&e, &p.value, D, D, r, Projection::Ple)?;
+        let k = d.project(&e, &p.key, dims.d, dims.hd, r, Projection::Ple)?;
+        let v = d.project(&e, &p.value, dims.d, dims.d, r, Projection::Ple)?;
         let key = d.norm(&k, &p.nk, r)?;
         let query = d.norm(x, &p.nq, r)?;
-        let gated = d.temp(r * HD * 4)?;
-        d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), D, r * 4)?;
+        let gated = d.temp(r * dims.hd * 4)?;
+        d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v.ptr(), gated.ptr(), dims.d, r * 4)?;
         let norm = d.norm(&gated, &p.nc, r)?;
         if let Some(rc) = d.replay_capture.borrow().as_ref() {
             if rc.ple_norm != 0 {
-                d.s.dtod_async(rc.ple_norm, norm.ptr(), r * HD * 4)?;
+                d.s.dtod_async(rc.ple_norm, norm.ptr(), r * dims.hd * 4)?;
             }
         }
         d.op.ple_conv(
@@ -1150,7 +1337,7 @@ impl Device {
             norm.ptr(),
             p.conv.ptr(),
             conv,
-            HD,
+            dims.hd,
             r,
         )?;
         Ok(())
@@ -1165,9 +1352,10 @@ impl Device {
         r: usize,
         mode: Projection,
     ) -> Result<Temporary> {
+        let dims = self.dims;
         let out = self.temp(r * n * 4)?;
         // The cases where `linear` picks q4_project_rows8 / q4_project_ple_rows4 for PLE.
-        let ple_scatter = matches!(mode, Projection::Ple) && k == D && matches!(n, D | HD)
+        let ple_scatter = matches!(mode, Projection::Ple) && k == dims.d && (n == dims.d || n == dims.hd)
             && r >= 16 && r.is_multiple_of(8);
         if ple_scatter && proj_prefill() {
             self.op.ple_project_prefill(&self.s, x.ptr(), w.ptr(), out.ptr(), n, r)?;
@@ -1223,9 +1411,10 @@ impl Device {
         Ok((first, second))
     }
     fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<Temporary> {
-        let out = self.temp(r * HD * 4)?;
+        let dims = self.dims;
+        let out = self.temp(r * dims.hd * 4)?;
         self.op
-            .norm(&self.s, x.ptr(), w.ptr(), out.ptr(), D, r * 4)?;
+            .norm(&self.s, x.ptr(), w.ptr(), out.ptr(), dims.d, r * 4)?;
         Ok(out)
     }
     fn mix(&self, x: &DeviceBuf, h: &HcSite, r: usize) -> Result<(Temporary, Option<Temporary>)> {
@@ -1237,18 +1426,19 @@ impl Device {
     fn mix_after(&self, x: &DeviceBuf, h: &HcSite, r: usize, pending: Option<(CuDevicePtr, CuDevicePtr)>,
                  shared: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<(Temporary, Option<Temporary>)> {
         debug_assert!(shared.is_none() || pending.is_some());
+        let dims = self.dims;
         let inject = h.inject.as_ref().map_or(0, |w| w.ptr());
         let per_row = r == 1 || (r <= EXACT_ROWS && self.exact_rows.get());
         if let (true, HcWeights::Int8 { down, down_scales, up, up_scales }) = (per_row, &h.weights) {
             // The norm runs inside both kernels; the result matches the separate q4_norm bit for bit.
-            let partial = self.temp(r * 4 * 320 * 4)?;
+            let partial = self.temp(r * 4 * dims.hc_lowrank * 4)?;
             let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
             let isum = h.inject.as_ref().map(|_| self.temp(r * 4 * 8 * 4)).transpose()?;
             let isum = isum.as_ref().map_or(0, |sums| sums.ptr());
             let inv = self.temp(r * 4 * 4)?;
             self.op.hc8_norm_down(&self.s, x.ptr(), h.norm.ptr(), down.ptr(), down_scales.ptr(), inject,
                 partial.ptr(), isum, inv.ptr(), pending, shared, r)?;
-            let mixed = self.temp(r * D * 4)?;
+            let mixed = self.temp(r * dims.d * 4)?;
             self.op.hc8_norm_up_mix(&self.s, partial.ptr(), up.ptr(), up_scales.ptr(), x.ptr(), h.norm.ptr(),
                 inv.ptr(), mixed.ptr(), isum, post.as_ref().map_or(0, |out| out.ptr()), pending, shared, r)?;
             return Ok((mixed, post));
@@ -1258,40 +1448,40 @@ impl Device {
         let half = fuse && hc_half();
         // A carried shared residual exists only for one row, which never takes the fused path.
         if let (Some((_, sub)), Some((sh, gate))) = (pending, shared) {
-            self.q.shared_residual_add(&self.s, sub, sh, gate, r, D)?;
+            self.q.shared_residual_add(&self.s, sub, sh, gate, r, dims.d)?;
         }
         if let (false, Some((post, sub))) = (fuse, pending) {
-            self.op.apply(&self.s, x.ptr(), post, sub, D, r * HD)?;
+            self.op.apply(&self.s, x.ptr(), post, sub, dims.d, r * dims.hd)?;
         }
-        let nf = if fuse { self.temp(r * HD * if half { 2 } else { 4 })? } else { self.norm(x, &h.norm, r)? };
+        let nf = if fuse { self.temp(r * dims.hd * if half { 2 } else { 4 })? } else { self.norm(x, &h.norm, r)? };
         let (down, up) = match &h.weights {
             HcWeights::Half { down, up } => (down.ptr(), up.ptr()),
             HcWeights::Int8 { .. } => self.expand_hc(h, tc)?,
         };
-        let low = self.temp(r * 320 * 4)?;
+        let low = self.temp(r * dims.hc_lowrank * 4)?;
         let post = h.inject.as_ref().map(|_| self.temp(r * 4 * 4)).transpose()?;
         let post_ptr = post.as_ref().map_or(0, |out| out.ptr());
         if fuse {
             self.op.hc_norm_inject(&self.s, x.ptr(), pending, h.norm.ptr(), nf.ptr(), inject, post_ptr, r, half)?;
         }
         if tc {
-            let part = self.temp(Qwen4ExpOps::hc_down_tc_scratch(r))?;
+            let part = self.temp(self.op.hc_down_tc_scratch_bytes(r))?;
             self.op.hc_down_tc(&self.s, nf.ptr(), down, if fuse { 0 } else { inject }, part.ptr(), low.ptr(),
                 post_ptr, r, half)?;
         } else {
             self.op.hc_down(&self.s, nf.ptr(), down, inject, low.ptr(), post_ptr, r)?;
         }
-        let mixed = self.temp(r * D * 4)?;
+        let mixed = self.temp(r * dims.d * 4)?;
         if tc {
-            self.op.up_mix_tc(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r, half)?;
+            self.op.up_mix_tc(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), dims.d, r, half)?;
         } else if r == 1 {
-            self.op.up_mix(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D)?;
+            self.op.up_mix(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), dims.d)?;
         } else if r >= 16 && r.is_multiple_of(8) {
-            self.op.up_mix_rows(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), D, r)?;
+            self.op.up_mix_rows(&self.s, low.ptr(), up, nf.ptr(), mixed.ptr(), dims.d, r)?;
         } else {
-            let logits = self.temp(r * HD * 4)?;
-            self.op.linear(&self.s, low.ptr(), up, logits.ptr(), 320, HD, r, Projection::Plain)?;
-            self.op.mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), D, r * D)?;
+            let logits = self.temp(r * dims.hd * 4)?;
+            self.op.linear(&self.s, low.ptr(), up, logits.ptr(), dims.hc_lowrank, dims.hd, r, Projection::Plain)?;
+            self.op.mix(&self.s, nf.ptr(), logits.ptr(), mixed.ptr(), dims.d, r * dims.d)?;
         }
         Ok((mixed, post))
     }
@@ -1302,15 +1492,19 @@ impl Device {
         let HcWeights::Int8 { down, down_scales, up, up_scales } = &h.weights else {
             unreachable!("expand_hc on FP16 site")
         };
+        let dims = self.dims;
         let key = std::ptr::from_ref(h) as usize | usize::from(rows);
         let mut cache = self.hc_expanded.borrow_mut();
         if let Some((_, d, u)) = cache.iter().find(|entry| entry.0 == key) {
             return Ok((d.ptr(), u.ptr()));
         }
-        let (d, u) = (self.temp(320 * HD * 2)?, self.temp(HD * 320 * 2)?);
+        let (d, u) = (
+            self.temp(dims.hc_lowrank * dims.hd * 2)?,
+            self.temp(dims.hd * dims.hc_lowrank * 2)?,
+        );
         let layout = if rows { 0 } else { HC8_PACKED };
-        self.op.hc8_dequant(&self.s, down.ptr(), down_scales.ptr(), d.ptr(), 320, HD, layout)?;
-        self.op.hc8_dequant(&self.s, up.ptr(), up_scales.ptr(), u.ptr(), HD, 320, HC8_TILED)?;
+        self.op.hc8_dequant(&self.s, down.ptr(), down_scales.ptr(), d.ptr(), dims.hc_lowrank, dims.hd, layout)?;
+        self.op.hc8_dequant(&self.s, up.ptr(), up_scales.ptr(), u.ptr(), dims.hd, dims.hc_lowrank, HC8_TILED)?;
         let ptrs = (d.ptr(), u.ptr());
         if cache.len() == 2 {
             cache.remove(0);
@@ -1376,42 +1570,47 @@ impl Device {
         r: usize,
         pos: usize,
     ) -> Result<Temporary> {
+        let dims = self.dims;
         match (m, st) {
             (Mixer::Gdn(g), MixerState::Gdn { conv, recurrent }) => {
-                let a = self.temp(r * 48 * 4)?;
-                let b = self.temp(r * 48 * 4)?;
+                let a = self.temp(r * dims.gdn_v_heads * 4)?;
+                let b = self.temp(r * dims.gdn_v_heads * 4)?;
                 let [raw, z] = if r == 1 {
-                    let ab = SmallProjections { weights: [g.a.ptr(), g.b.ptr()], outputs: [a.ptr(), b.ptr()], channels: 48 };
+                    let ab = SmallProjections {
+                        weights: [g.a.ptr(), g.b.ptr()],
+                        outputs: [a.ptr(), b.ptr()],
+                        channels: dims.gdn_v_heads,
+                    };
                     self.exl_multi(x.ptr(), InputDType::F32, [&g.qkv, &g.z], InputDType::Bf16, Some(&ab))?
                 } else {
                     let qkv = self.exl(x.ptr(), InputDType::F32, &g.qkv, r, InputDType::Bf16)?;
                     let z = self.exl(x.ptr(), InputDType::F32, &g.z, r, InputDType::Bf16)?;
                     if r >= 64 && proj_prefill() {
                         self.op.small_projections_prefill(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
-                            [a.ptr(), b.ptr()], 48, r)?;
+                            [a.ptr(), b.ptr()], dims.gdn_v_heads, r)?;
                     } else {
                         self.op.small_projections(&self.s, x.ptr(), [g.a.ptr(), g.b.ptr()],
-                            [a.ptr(), b.ptr()], 48, r)?;
+                            [a.ptr(), b.ptr()], dims.gdn_v_heads, r)?;
                     }
                     [qkv, z]
                 };
                 if r == 1 && fused_gdn() {
-                    let o = self.temp(6144 * 4)?;
+                    let o = self.temp(dims.gdn_v_dim * 4)?;
                     self.op.gdn_conv_step(&self.s, raw.ptr(), g.conv.ptr(), conv.ptr(), a.ptr(), b.ptr(),
                         g.a_log.ptr(), g.dt.ptr(), recurrent.ptr(), o.ptr(), self.gdn_done.ptr())?;
-                    let gated = self.temp(6144 * 2)?;
-                    self.q.rmsnorm_gated_mode(&self.s, o.ptr(), z.ptr(), g.norm.ptr(), gated.ptr(), 48, 48, 6144,
-                        1e-6, true)?;
+                    let gated = self.temp(dims.gdn_v_dim * 2)?;
+                    self.q.rmsnorm_gated_mode(&self.s, o.ptr(), z.ptr(), g.norm.ptr(), gated.ptr(),
+                        dims.gdn_v_heads, dims.gdn_v_heads, dims.gdn_v_dim, 1e-6, true)?;
                     return self.exl(gated.ptr(), InputDType::Bf16, &g.out, 1, InputDType::F32);
                 }
                 if let Some(rc) = self.replay_capture.borrow_mut().as_mut() {
                     let gi = rc.gdn_cursor;
                     rc.gdn_cursor += 1;
-                    self.s.dtod_async(rc.gdn_raw[gi], raw.ptr(), r * HD * 2)?;
-                    self.s.dtod_async(rc.gdn_a[gi], a.ptr(), r * 48 * 4)?;
-                    self.s.dtod_async(rc.gdn_b[gi], b.ptr(), r * 48 * 4)?;
+                    self.s.dtod_async(rc.gdn_raw[gi], raw.ptr(), r * dims.hd * 2)?;
+                    self.s.dtod_async(rc.gdn_a[gi], a.ptr(), r * dims.gdn_v_heads * 4)?;
+                    self.s.dtod_async(rc.gdn_b[gi], b.ptr(), r * dims.gdn_v_heads * 4)?;
                 }
-                let cv = self.temp(r * HD * 2)?;
+                let cv = self.temp(r * dims.hd * 2)?;
                 self.q.conv1d_silu(
                     &self.s,
                     raw.ptr(),
@@ -1419,14 +1618,14 @@ impl Device {
                     conv.ptr(),
                     cv.ptr(),
                     r,
-                    HD,
+                    dims.hd,
                     true,
                 )?;
-                let o = self.temp(r * 6144 * 4)?;
+                let o = self.temp(r * dims.gdn_v_dim * 4)?;
                 if r > 1 && gdn_prefill() {
-                    let scratch = self.temp(r * (16 * 256 + 48 * 2) * 4)?;
+                    let scratch = self.temp(r * (16 * 256 + dims.gdn_v_heads * 2) * 4)?;
                     self.op.gdn_prefill(&self.s, cv.ptr(), a.ptr(), b.ptr(), g.a_log.ptr(), g.dt.ptr(),
-                        recurrent.ptr(), o.ptr(), scratch.ptr(), r, 16, 48)?;
+                        recurrent.ptr(), o.ptr(), scratch.ptr(), r, 16, dims.gdn_v_heads)?;
                 } else {
                     self.q.gdn_step(
                         &self.s,
@@ -1440,19 +1639,19 @@ impl Device {
                         o.ptr(),
                         r,
                         16,
-                        48,
+                        dims.gdn_v_heads,
                     )?;
                 }
-                let gated = self.temp(r * 6144 * 2)?;
+                let gated = self.temp(r * dims.gdn_v_dim * 2)?;
                 self.q.rmsnorm_gated_mode(
                     &self.s,
                     o.ptr(),
                     z.ptr(),
                     g.norm.ptr(),
                     gated.ptr(),
-                    r * 48,
-                    48,
-                    6144,
+                    r * dims.gdn_v_heads,
+                    dims.gdn_v_heads,
+                    dims.gdn_v_dim,
                     1e-6,
                     true,
                 )?;
@@ -1466,8 +1665,8 @@ impl Device {
                     let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;
                     [qg, k, v]
                 };
-                let q = self.temp(r * 6144 * 2)?;
-                let out = self.temp(r * 6144 * 2)?;
+                let q = self.temp(r * dims.q_dim * 2)?;
+                let out = self.temp(r * dims.q_dim * 2)?;
                 let mrope_ptr = self.mrope_pos.get();
                 if mrope_ptr != 0 {
                     self.q.qkv_prep_mrope_kv_strided(
@@ -1482,14 +1681,14 @@ impl Device {
                         kv.hot_k.ptr(),
                         kv.hot_v.ptr(),
                         r,
-                        24,
+                        dims.attn_heads,
                         2,
                         64,
                         pos,
                         kv.hot_cap,
                         1e7,
                         1e-6,
-                        24 * 512,
+                        dims.qg_dim,
                         2 * 256,
                         11,
                         10,
@@ -1506,14 +1705,14 @@ impl Device {
                         kv.hot_k.ptr(),
                         kv.hot_v.ptr(),
                         r,
-                        24,
+                        dims.attn_heads,
                         2,
                         64,
                         pos,
                         kv.hot_cap,
                         1e7,
                         1e-6,
-                        24 * 512,
+                        dims.qg_dim,
                         2 * 256,
                         self.decode_position,
                         self.rope_delta.get(),
@@ -1521,12 +1720,12 @@ impl Device {
                 }
                 let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
                 if r <= 8 && flash_decode() {
-                    let scratch = self.temp(Qwen35Ops::q4_flash_scratch_bytes(r))?;
+                    let scratch = self.temp(self.q.q4_flash_scratch_bytes_for(r))?;
                     self.q.q4_flash_decode(&self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(), out.ptr(),
                         selection.unwrap_or(0), scratch.ptr(), r, pos, kv.hot_cap, self.decode_position)?;
                 } else if let Some(blocks) = selection {
                     if r <= 8 {
-                        let scores = self.temp(r * 24 * 2052 * 12)?;
+                        let scores = self.temp(r * dims.attn_heads * 2052 * 12)?;
                         let values = (r == 1).then(|| self.temp(SELECTED_VALUE_BYTES)).transpose()?;
                         self.q.sparse_gqa_with_value_scratch(
                             &self.s, q.ptr(), qg.ptr(), kv.hot_k.ptr(), kv.hot_v.ptr(),
@@ -1565,7 +1764,7 @@ impl Device {
                         kv.hot_v.ptr(),
                         out.ptr(),
                         r,
-                        24,
+                        dims.attn_heads,
                         2,
                         pos,
                         kv.hot_cap,
@@ -1577,18 +1776,64 @@ impl Device {
             _ => Err("mixer state belongs to a different layer".into()),
         }
     }
+    fn maybe_capture_attn_tap(
+        &self,
+        layer_idx: usize,
+        mixed: CuDevicePtr,
+        row_offset: usize,
+        r: usize,
+    ) -> Result<()> {
+        let tc_ref = self.tap_capture.borrow();
+        let Some(tc) = tc_ref.as_ref() else {
+            return Ok(());
+        };
+        let Some(slot) = tc.attn_slots.get(layer_idx).copied().flatten() else {
+            return Ok(());
+        };
+        let d = self.dims.d;
+        let dst = tc.dst + (row_offset * tc.n_taps * d * 2) as u64;
+        self.op
+            .tap_copy_bf16(&self.s, mixed, dst, r, d, tc.n_taps, slot, 0)?;
+        Ok(())
+    }
+
     fn mlp_input(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize)
         -> Result<(Temporary, Temporary)> {
-        self.mlp_input_after(x, layer, state, pos, r, None, None)
+        self.mlp_input_after_layer(x, layer, usize::MAX, 0, state, pos, r, None, None)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mlp_input_layer(
+        &self,
+        x: &DeviceBuf,
+        layer: &Layer,
+        layer_idx: usize,
+        tap_row_offset: usize,
+        state: &mut MixerState,
+        pos: usize,
+        r: usize,
+    ) -> Result<(Temporary, Temporary)> {
+        self.mlp_input_after_layer(x, layer, layer_idx, tap_row_offset, state, pos, r, None, None)
+    }
+
     /// `pending` carries the previous layer's MLP `apply` into this layer's first HC site,
     /// and `shared` that layer's shared-expert residual add (see `mix_after`).
     /// The mixer's own `apply` always folds into the MLP site.
     #[allow(clippy::too_many_arguments)]
-    fn mlp_input_after(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize,
-                       pending: Option<(CuDevicePtr, CuDevicePtr)>, shared: Option<(CuDevicePtr, CuDevicePtr)>)
-        -> Result<(Temporary, Temporary)> {
+    fn mlp_input_after_layer(
+        &self,
+        x: &DeviceBuf,
+        layer: &Layer,
+        layer_idx: usize,
+        tap_row_offset: usize,
+        state: &mut MixerState,
+        pos: usize,
+        r: usize,
+        pending: Option<(CuDevicePtr, CuDevicePtr)>,
+        shared: Option<(CuDevicePtr, CuDevicePtr)>,
+    ) -> Result<(Temporary, Temporary)> {
         let (mixed, post) = self.mix_after(x, &layer.attn_site, r, pending, shared)?;
+        self.maybe_capture_attn_tap(layer_idx, mixed.ptr(), tap_row_offset, r)?;
         let out = self.mixer(&mixed, &layer.mixer, state, r, pos)?;
         let post = post.unwrap();
         let (mixed, next) = self.mix_after(x, &layer.mlp_site, r, Some((post.ptr(), out.ptr())), None)?;
@@ -1598,25 +1843,26 @@ impl Device {
     /// `miss` = (layer map, mask): also store which picks the map has no slot for (r == 1).
     fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize,
              miss: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
+        let dims = self.dims;
         if let (1, Some((map, missing)), true) = (r, miss, fused_route()) {
-            let logits = self.temp(512 * 4)?;
+            let logits = self.temp(dims.num_experts * 4)?;
             self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
                 weights.ptr(), map, missing, self.route_counter.ptr(), None)?;
             return Ok(());
         }
         let logits = if r >= 128 && router_tc() {
-            let out = self.temp(r * 512 * 4)?;
+            let out = self.temp(r * dims.num_experts * 4)?;
             self.op.router_tc(&self.s, x.ptr(), m.router.ptr(), out.ptr(), r)?;
             out
         } else if r > 1 && r <= EXACT_ROWS && self.exact_rows.get() && verify_router() {
             // Verify rows: one router weight read for all rows, each row as the one-row router.
-            let out = self.temp(r * 512 * 4)?;
+            let out = self.temp(r * dims.num_experts * 4)?;
             self.op.router_rows(&self.s, x.ptr(), m.router.ptr(), out.ptr(), r)?;
             out
         } else {
-            self.project(x, &m.router, D, 512, r, Projection::Plain)?
+            self.project(x, &m.router, dims.d, dims.num_experts, r, Projection::Plain)?
         };
-        self.q.softmax_topk_missing(&self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, 512, 10, miss)?;
+        self.q.softmax_topk_missing(&self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, dims.num_experts, dims.top_k, miss)?;
         Ok(())
     }
 
@@ -1624,8 +1870,9 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     fn route_publish(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, map: CuDevicePtr,
                      missing: CuDevicePtr, row: CuDevicePtr, groups: [CuDevicePtr; 4]) -> Result<()> {
+        let dims = self.dims;
         if fused_route() {
-            let logits = self.temp(512 * 4)?;
+            let logits = self.temp(dims.num_experts * 4)?;
             self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
                 weights.ptr(), map, missing, self.route_counter.ptr(), Some((row, groups)))?;
             return Ok(());
@@ -1636,10 +1883,11 @@ impl Device {
     }
 
     fn demand(&self, runtime: &mut MoeRuntime, i: usize, ids: &[i32]) -> Result<usize> {
-        let base = i * 512;
+        let e = self.dims.num_experts;
+        let base = i * e;
         // Release records the last use of each expert in row order.
         let mut seen = [false; 512];
-        let mut keys = Vec::with_capacity(ids.len().min(512));
+        let mut keys = Vec::with_capacity(ids.len().min(e));
         for &id in ids.iter().rev() {
             let expert = id as usize;
             if !std::mem::replace(&mut seen[expert], true) {
@@ -1649,38 +1897,39 @@ impl Device {
         keys.reverse();
         runtime
             .pool
-            .demand_with_scales(&self.s, base, 512, &keys, &mut runtime.scales)?;
+            .demand_with_scales(&self.s, base, e, &keys, &mut runtime.scales)?;
         runtime.pool.flush_dev_map_if_dirty(&self.s)?;
         Ok(keys.len())
     }
 
     fn routed(&self, x: &DeviceBuf, runtime: &MoeRuntime, i: usize, picks: &DeviceBuf,
               weights: &DeviceBuf, r: usize, unique: usize) -> Result<Temporary> {
-        let slots = self.temp(r * 10 * 4)?;
+        let dims = self.dims;
+        let slots = self.temp(r * dims.top_k * 4)?;
         self.remap.remap_i32(
             &self.s,
             picks.ptr(),
             slots.ptr(),
-            runtime.pool.dev_map_ptr() + (i * 512 * 4) as u64,
-            (r * 10) as i32,
-            512,
-            512,
+            runtime.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64,
+            (r * dims.top_k) as i32,
+            dims.num_experts as i32,
+            dims.num_experts as i32,
             runtime.pool.vram_slots() as i32,
         )?;
-        let routed = self.temp(r * D * 4)?;
-        let view = runtime.view(D, 640, Codebook::Mul1);
+        let routed = self.temp(r * dims.d * 4)?;
+        let view = runtime.view(dims.d, dims.moe_inter, Codebook::Mul1);
         self.experts.run_moe_ext(
             &self.s,
             &view,
             &self.es,
             x.ptr(),
-            D,
+            dims.d,
             InputDType::F32,
             slots.ptr(),
             weights.ptr(),
             routed.ptr(),
             r,
-            10,
+            dims.top_k,
             true,
             unique,
             false,
@@ -1689,10 +1938,11 @@ impl Device {
     }
 
     fn shared(&self, x: &DeviceBuf, m: &Moe, r: usize) -> Result<(Temporary, Temporary)> {
+        let dims = self.dims;
         let (gate, up) = self.exl_pair(x, &m.gate, &m.up, r, InputDType::Bf16)?;
-        let inter = self.temp(r * 640 * 2)?;
+        let inter = self.temp(r * dims.moe_inter * 2)?;
         self.linear
-            .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, 640, 0.)?;
+            .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, dims.moe_inter, 0.)?;
         let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, InputDType::F32)?;
         let sg = self.temp(r * 4)?;
         self.op.small_projections(&self.s, x.ptr(), [m.sg.ptr(), 0], [sg.ptr(), 0], 1, r)?;
@@ -1701,8 +1951,9 @@ impl Device {
 
     fn moe(&self, x: &DeviceBuf, m: &Moe, runtime: &mut MoeRuntime, i: usize, r: usize)
         -> Result<(Temporary, Vec<i32>)> {
-        let picks = self.temp(r * 10 * 4)?;
-        let weights = self.temp(r * 10 * 4)?;
+        let dims = self.dims;
+        let picks = self.temp(r * dims.top_k * 4)?;
+        let weights = self.temp(r * dims.top_k * 4)?;
         self.route(x, m, &picks, &weights, r, None)?;
         let ids = self.read::<i32>(&picks)?;
         dump_routes(0, i, &ids);
@@ -1710,7 +1961,7 @@ impl Device {
         let routed = self.routed(x, runtime, i, &picks, &weights, r, unique)?;
         runtime.pool.mark_compute_done(&self.s)?;
         let (shared, sg) = self.shared(x, m, r)?;
-        self.q.shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, D)?;
+        self.q.shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, dims.d)?;
         Ok((routed, ids))
     }
 }
@@ -1724,13 +1975,14 @@ impl Qwen4ExpModel {
         pos0: usize,
         vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
     ) -> Result<DeviceBuf> {
+        let d = self.dev.dims.d;
         if tokens.is_empty()
             || tokens.len() > self.dev.ds.max_rows
             || tokens.iter().any(|&i| !(0..VOCAB as i32).contains(&i))
         {
             return Err("invalid Qwen4 token or chunk size".into());
         }
-        let mut x = vec![0.; tokens.len() * D];
+        let mut x = vec![0.; tokens.len() * d];
         self.embed.gather_f32(tokens, &mut x);
         if !vision_spans.is_empty() {
             let end = pos0 + tokens.len();
@@ -1740,9 +1992,9 @@ impl Qwen4ExpModel {
                 let hi = end.min(sp_end);
                 if lo < hi {
                     for tok in lo..hi {
-                        let dst_off = (tok - pos0) * D;
-                        let src_off = (tok - sp.token_start) * D;
-                        for j in 0..D {
+                        let dst_off = (tok - pos0) * d;
+                        let src_off = (tok - sp.token_start) * d;
+                        for j in 0..d {
                             x[dst_off + j] = crate::vision::bf16_to_f32(sp.embeds_bf16[src_off + j]);
                         }
                     }
@@ -1753,8 +2005,9 @@ impl Qwen4ExpModel {
     }
     fn expand(&self, x: &DeviceBuf, r: usize) -> Result<DeviceBuf> {
         let d = &self.dev;
-        let out = d.ctx.alloc_device(r * HD * 4)?;
-        d.op.expand(&d.s, x.ptr(), out.ptr(), D, r * HD)?;
+        let dims = d.dims;
+        let out = d.ctx.alloc_device(r * dims.hd * 4)?;
+        d.op.expand(&d.s, x.ptr(), out.ptr(), dims.d, r * dims.hd)?;
         Ok(out)
     }
     #[cfg(test)]
@@ -1765,7 +2018,7 @@ impl Qwen4ExpModel {
     fn apply_ple_rows(&self, x: &DeviceBuf, bytes: &[u8], st: &mut Qwen4ExpState) -> Result<()> {
         let d = &self.dev;
         let p = &self.ple;
-        let r = bytes.len() / ngram::TOKEN_BYTES;
+        let r = bytes.len() / d.dims.ngram_token_bytes;
         let packed = d.upload(bytes)?;
         d.ple_from_device(x, p, packed.ptr(), st.ple_conv.ptr(), r)
     }
@@ -1778,20 +2031,21 @@ impl Qwen4ExpModel {
         r: usize,
     ) -> Result<Vec<i32>> {
         let d = &self.dev;
+        let dims = d.dims;
         let l = &self.layers[i];
-        let (y, post) = d.mlp_input(x, l, &mut st.mixers[i], pos, r)?;
+        let (y, post) = d.mlp_input_layer(x, l, i, 0, &mut st.mixers[i], pos, r)?;
         if r == 1 && pregate_dump() {
             // Study only: the next layers' routers on this layer's MoE input.
             for lead in 1..=2 {
                 if let Some(next) = self.layers.get(i + lead) {
-                    let logits = d.project(&y, &next.moe.router, D, 512, 1, Projection::Plain)?;
+                    let logits = d.project(&y, &next.moe.router, dims.d, dims.num_experts, 1, Projection::Plain)?;
                     let bits: Vec<i32> = d.read::<f32>(&logits)?.iter().map(|v| v.to_bits() as i32).collect();
                     dump_routes(10 + lead as i32, i + lead, &bits);
                 }
             }
         }
         let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
-        d.op.apply(&d.s, x.ptr(), post.ptr(), o.ptr(), D, r * HD)?;
+        d.op.apply(&d.s, x.ptr(), post.ptr(), o.ptr(), dims.d, r * dims.hd)?;
         Ok(routes)
     }
     fn forward(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
@@ -1884,15 +2138,17 @@ impl Qwen4ExpModel {
             (Some(rows), _) | (None, NgramRows::Device(rows)) if layer == 1 => Some(rows.ptr()),
             _ => None,
         };
+        let dims = self.dev.dims;
+        let tb = dims.ngram_token_bytes;
         for ((x, tile), pending) in streams.iter().zip(workspace).zip(carry.iter_mut()) {
             let rows = tile.rows;
             let pending = pending.take();
             if let Some(base) = on_device {
-                let at = base + (tile.start * ngram::TOKEN_BYTES) as CuDevicePtr;
+                let at = base + (tile.start * tb) as CuDevicePtr;
                 self.dev.ple_from_device(x, &self.ple, at, st.ple_conv.ptr(), rows)?;
             } else if let Some(packed) = &packed {
-                let start = tile.start * ngram::TOKEN_BYTES;
-                self.apply_ple_rows(x, &packed[start..start + rows * ngram::TOKEN_BYTES], st)?;
+                let start = tile.start * tb;
+                self.apply_ple_rows(x, &packed[start..start + rows * tb], st)?;
             }
             let d = &self.dev;
             let l = &self.layers[layer];
@@ -1901,14 +2157,14 @@ impl Qwen4ExpModel {
                     &d.mrope_pos,
                     d_mrope.map_or(0, |mr| mr.at(tile.start * 3 * 4)),
                 );
-                d.mlp_input_after(x, l, &mut st.mixers[layer], st.position + tile.start, rows,
+                d.mlp_input_after_layer(x, l, layer, tile.start, &mut st.mixers[layer], st.position + tile.start, rows,
                     pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None)?
             };
             drop(pending);
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
             d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows, None)?;
-            d.s.dtod_async(all_picks.at(tile.start * 10 * 4), tile.picks.ptr(), tile.picks.len())?;
+            d.s.dtod_async(all_picks.at(tile.start * dims.top_k * 4), tile.picks.ptr(), tile.picks.len())?;
         }
         let d = &self.dev;
         let pre_count = if overlap() { workspace.len().min(PRE_SHARED) } else { 0 };
@@ -1931,7 +2187,7 @@ impl Qwen4ExpModel {
         };
         dump_routes(0, layer, &ids);
         let lease_layer = self.moe.pool.can_lease_layer(layer);
-        let next = all_picks.len() >= 2048 * 10 * 4 && layer + 1 < self.layers.len();
+        let next = all_picks.len() >= 2048 * dims.top_k * 4 && layer + 1 < self.layers.len();
         let defer = defer_apply() && layer >= 1 && layer + 1 < self.layers.len();
         if lease_layer {
             d.demand(&mut self.moe, layer, &ids)?;
@@ -1950,29 +2206,29 @@ impl Qwen4ExpModel {
             // This run overwrites `compact.output`, so apply what an earlier run left behind.
             for ((x, tile), pending) in streams.iter().zip(workspace).zip(carry.iter_mut()) {
                 if let Some(p) = pending.take() {
-                    d.op.apply(&d.s, x.ptr(), tile.post.ptr(), p.sub, D, tile.rows * HD)?;
+                    d.op.apply(&d.s, x.ptr(), tile.post.ptr(), p.sub, dims.d, tile.rows * dims.hd)?;
                 }
             }
             self.compact.run(d, &self.moe, layer, &workspace[first..end],
-                &ids[begin * 10..limit * 10], all_picks.at(begin * 10 * 4))?;
+                &ids[begin * dims.top_k..limit * dims.top_k], all_picks.at(begin * dims.top_k * 4))?;
             for (index, (x, tile)) in streams[first..end].iter().zip(&workspace[first..end]).enumerate() {
-                let out = self.compact.output.at((tile.start - begin) * D * 4);
+                let out = self.compact.output.at((tile.start - begin) * dims.d * 4);
                 let (shared, sg) = match pre.get_mut(first + index).and_then(Option::take) {
                     Some(done) => done,
                     None => d.shared(&tile.mixed, &self.layers[layer].moe, tile.rows)?,
                 };
-                d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), tile.rows, D)?;
+                d.q.shared_residual_add(&d.s, out, shared.ptr(), sg.ptr(), tile.rows, dims.d)?;
                 if defer {
                     carry[first + index] = Some(Deferred { sub: out, _keep: None });
                 } else {
-                    d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, D, tile.rows * HD)?;
+                    d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out, dims.d, tile.rows * dims.hd)?;
                 }
             }
             first = end;
         }
         for (index, (x, tile)) in streams[first..].iter().zip(&workspace[first..]).enumerate() {
             let rows = tile.rows;
-            let route = &ids[tile.start * 10..(tile.start + rows) * 10];
+            let route = &ids[tile.start * dims.top_k..(tile.start + rows) * dims.top_k];
             let unique = if lease_layer {
                 let mut seen = [false; 512];
                 route.iter().filter(|&&e| !std::mem::replace(&mut seen[e as usize], true)).count()
@@ -1982,11 +2238,11 @@ impl Qwen4ExpModel {
                 Some(done) => done,
                 None => d.shared(&tile.mixed, &self.layers[layer].moe, rows)?,
             };
-            d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, D)?;
+            d.q.shared_residual_add(&d.s, out.ptr(), shared.ptr(), sg.ptr(), rows, dims.d)?;
             if defer {
                 carry[first + index] = Some(Deferred { sub: out.ptr(), _keep: Some(out) });
             } else {
-                d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), D, rows * HD)?;
+                d.op.apply(&d.s, x.ptr(), tile.post.ptr(), out.ptr(), dims.d, rows * dims.hd)?;
             }
             if !lease_layer { self.moe.pool.mark_compute_done(&d.s)?; }
         }
@@ -2050,7 +2306,7 @@ impl Qwen4ExpModel {
         }
         let mut streams = self.prefill_streams_multimodal(st, tokens, vision_spans, mrope_pos)?;
         let last = streams.pop().expect("nonempty prefill batch");
-        let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * HD * 4;
+        let tail_bytes = ((tokens.len() - 1) % CHUNK + 1) * self.dev.dims.hd * 4;
         if last.len() == tail_bytes { return Ok(last); }
         let tail = self.dev.ctx.alloc_device(tail_bytes)?;
         self.dev.s.dtod_async(tail.ptr(), last.at(last.len() - tail_bytes), tail_bytes)?;
@@ -2097,7 +2353,7 @@ impl Qwen4ExpModel {
             workspace.push(PrefillTile::new(&self.dev, start, rows)?);
             start += rows;
         }
-        let all_picks = self.dev.temp(tokens.len() * 10 * 4)?;
+        let all_picks = self.dev.temp(tokens.len() * self.dev.dims.top_k * 4)?;
         let mut carry: Vec<Option<Deferred>> = workspace.iter().map(|_| None).collect();
         let plan = if tokens.len() >= 2048 {
             self.moe.pool.start_layer_prefetch(self.layers.len())
@@ -2115,6 +2371,32 @@ impl Qwen4ExpModel {
         st.position += tokens.len();
         Ok(streams)
     }
+    fn prefill_batch_multimodal_with_taps(
+        &mut self,
+        st: &mut Qwen4ExpState,
+        tokens: &[i32],
+        vision_spans: &[crate::vision::VisionEmbedSpan<'_>],
+        mrope_pos: Option<&[i32]>,
+    ) -> Result<(DeviceBuf, DeviceBuf)> {
+        let ids = self
+            .dflash_target_layers
+            .as_ref()
+            .ok_or("prefill_batch_multimodal_with_taps called without DFlash target layers")?
+            .clone();
+        let taps = self
+            .dev
+            .ctx
+            .alloc_device(tokens.len() * ids.len() * self.dev.dims.d * 2)?;
+        *self.dev.tap_capture.borrow_mut() = Some(TapCapture::new(
+            taps.ptr(),
+            &ids,
+            self.layers.len(),
+        ));
+        let res = self.prefill_batch_multimodal(st, tokens, vision_spans, mrope_pos);
+        *self.dev.tap_capture.borrow_mut() = None;
+        Ok((res?, taps))
+    }
+
     fn last_device_logits(&self, x: &DeviceBuf, r: usize) -> Result<Temporary> {
         let (mixed, _) = self.dev.mix(x, &self.final_site, r)?;
         self.device_logits_row(&mixed, r - 1)
@@ -2135,7 +2417,7 @@ impl Qwen4ExpModel {
     fn device_logits_row(&self, mixed: &DeviceBuf, row: usize) -> Result<Temporary> {
         let d = &self.dev;
         d.exl(
-            mixed.at(row * D * 4),
+            mixed.at(row * d.dims.d * 4),
             InputDType::F32,
             &self.head,
             1,
@@ -2155,12 +2437,13 @@ struct PrefillTile {
 
 impl PrefillTile {
     fn new(d: &Device, start: usize, rows: usize) -> Result<Self> {
+        let dims = d.dims;
         Ok(Self {
             start, rows,
-            mixed: d.ctx.alloc_device(rows * D * 4)?,
+            mixed: d.ctx.alloc_device(rows * dims.d * 4)?,
             post: d.ctx.alloc_device(rows * 4 * 4)?,
-            picks: d.ctx.alloc_device(rows * 10 * 4)?,
-            weights: d.ctx.alloc_device(rows * 10 * 4)?,
+            picks: d.ctx.alloc_device(rows * dims.top_k * 4)?,
+            weights: d.ctx.alloc_device(rows * dims.top_k * 4)?,
         })
     }
 }
@@ -2181,8 +2464,12 @@ pub struct Qwen4ExpEngine {
     /// Pre-gate counters at the last log line (serve is stopped by a signal, so the
     /// graph's drop-time line never prints there).
     pregate_logged: [u64; 4],
-    /// generate_mtp's rollback snapshot, allocated once at load when the MTP head is.
+    /// generate_mtp / generate_dflash rollback snapshot, allocated once at load when a drafter is present.
     mtp_snapshot: Option<spec::Snapshot>,
+    /// Optional external DFlash / DFlash2 standalone speculative drafter.
+    drafter: Option<DFlashGenDrafter>,
+    /// Rolling host-RAM BF16 fused context log for instant DFlash2 prefix-cache restore.
+    drafter_ctx_log: Vec<u16>,
     /// Live, host-RAM, and persistent NVMe prefix cache.
     prefix_cache: prefix_cache::PrefixCache,
 }
@@ -2194,20 +2481,38 @@ impl Qwen4ExpEngine {
         opts: &LoadOptions,
     ) -> Result<Self> {
         let start = Instant::now();
-        if opts.lora_dir.is_some() || opts.drafter_dir.is_some() {
+        if opts.lora_dir.is_some() {
             return Err("Flash-Next supports the base text checkpoint only".into());
+        }
+        if !opts.disable_drafter
+            && let Some(ref d) = opts.drafter_dir
+            && !is_dflash_dir(d)
+        {
+            return Err("Flash-Next only supports DFlash / DFlash2 standalone drafters".into());
         }
         if !(1..=MAX_CONTEXT).contains(&opts.max_ctx) {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
-        let (model, state, vision) = Qwen4ExpModel::load(ctx, dir, pack, opts, 48)?;
+        let (model, state, vision, drafter) = Qwen4ExpModel::load(ctx, dir, pack, opts, None)?;
         if let Some(ref v) = vision {
             eprintln!("[vision] detected {} (0 MiB idle VRAM)", v.arch_name());
+        }
+        if let Some(ref dr) = drafter {
+            eprintln!(
+                "[dflash2] loaded {} ({:.1} MiB VRAM, block={}, layers={:?})",
+                if dr.cfg.is_dflash2 { "DFlash2" } else { "DFlash" },
+                dr.vram_bytes as f64 / (1024.0 * 1024.0),
+                dr.cfg.block_size,
+                dr.cfg.target_layer_ids,
+            );
         }
         let vision_tag = vision
             .as_ref()
             .map(crate::vision::VisionSpec::fingerprint_tag)
             .unwrap_or_default();
+        let dflash_id = drafter
+            .as_ref()
+            .map(|d| (d.cfg.config_digest, d.content_digest, d.pack_mode));
         let disk = prefix_cache::open_disk_store(
             pack,
             model.pack_meta.as_ref(),
@@ -2216,14 +2521,16 @@ impl Qwen4ExpEngine {
             opts.prefix_cache_dir.as_deref(),
             opts.prefix_cache_max_gib,
             &vision_tag,
+            dflash_id,
         );
-        Self::from_parts(model, state, opts, start, disk, dir.to_path_buf(), vision)
+        Self::from_parts(model, state, opts, start, disk, dir.to_path_buf(), vision, drafter)
     }
     #[cfg(test)]
     fn from_model(model: Qwen4ExpModel, opts: &LoadOptions, start: Instant) -> Result<Self> {
         let state = model.new_state(opts.max_ctx)?;
-        Self::from_parts(model, state, opts, start, None, PathBuf::new(), None)
+        Self::from_parts(model, state, opts, start, None, PathBuf::new(), None, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn from_parts(
         mut model: Qwen4ExpModel,
         mut state: Qwen4ExpState,
@@ -2232,13 +2539,18 @@ impl Qwen4ExpEngine {
         disk: Option<crate::prefix_disk::DiskPrefixStore>,
         ckpt_dir: PathBuf,
         vision: Option<crate::vision::VisionSpec>,
+        drafter: Option<DFlashGenDrafter>,
     ) -> Result<Self> {
         let graphs = if std::env::var_os("M3TIS_NO_GRAPH").is_some() {
             None
         } else {
             Some(DecodeGraphs::capture(&mut model, &mut state)?)
         };
-        let mtp_snapshot = if model.mtp.is_some() { Some(spec::Snapshot::new(&model.dev, &state)?) } else { None };
+        let mtp_snapshot = if model.mtp.is_some() || drafter.is_some() {
+            Some(spec::Snapshot::new(&model.dev, &state)?)
+        } else {
+            None
+        };
         let state_bytes = state.ple_conv.len()
             + state
                 .mixers
@@ -2262,7 +2574,7 @@ impl Qwen4ExpEngine {
             dense_vram_mib: model.dense_bytes as f64 / mib,
             state_vram_mib: state_bytes as f64 / mib,
             expert_vram_mib: pool.expert_vram_bytes() as f64 / mib,
-            drafter_vram_mib: model.mtp_bytes as f64 / mib,
+            drafter_vram_mib: (model.mtp_bytes + drafter.as_ref().map_or(0, |d| d.vram_bytes)) as f64 / mib,
             vram_slots: pool.vram_slots(),
             vram_hot_slots,
             vram_cold_slots,
@@ -2292,6 +2604,8 @@ impl Qwen4ExpEngine {
             vision,
             pregate_logged: [0; 4],
             mtp_snapshot,
+            drafter,
+            drafter_ctx_log: Vec::new(),
             prefix_cache: prefix_cache::PrefixCache::new(opts.prefix_cache_slots, disk),
         })
     }
@@ -2346,8 +2660,9 @@ impl Qwen4ExpEngine {
             self.model.prefill_streams(&mut self.state, prompt)?
         };
         let mut start = 0;
+        let hd = self.model.dev.dims.hd;
         for x in &tiles {
-            let rows = x.len() / (HD * 4);
+            let rows = x.len() / (hd * 4);
             let (mixed, _) = self.model.dev.mix(x, &self.model.final_site, rows)?;
             for row in 0..rows {
                 let p = start + row;
@@ -2390,12 +2705,16 @@ impl Qwen4ExpEngine {
         if let Some(ref m) = self.model.mtp {
             m.zero_shifted_prefix(&self.model.dev.s)?;
         }
+        if let Some(ref mut dr) = self.drafter {
+            dr.reset(0);
+        }
+        self.drafter_ctx_log.clear();
         Ok(())
     }
 }
 impl InferenceEngine for Qwen4ExpEngine {
     fn arch(&self) -> ModelArch {
-        ModelArch::Qwen4Exp
+        self.model.cfg.dims.arch
     }
     fn chat_template(&self) -> ChatTemplateKind {
         self.arch().default_chat_template()
@@ -2404,13 +2723,17 @@ impl InferenceEngine for Qwen4ExpEngine {
         &self.summary
     }
     fn decode_settings(&self) -> Option<String> {
-        Some(decode_settings(self.graphs.as_ref(), self.model.mtp.is_some()))
+        Some(decode_settings(
+            self.graphs.as_ref(),
+            self.model.mtp.is_some(),
+            self.drafter.as_ref().map(|d| d.cfg.block_size),
+        ))
     }
     fn max_ctx(&self) -> usize {
         self.state.max_ctx
     }
     fn has_drafter(&self) -> bool {
-        self.model.mtp.is_some()
+        self.drafter.is_some() || self.model.mtp.is_some()
     }
     fn pool_stats(&self) -> m3tis_cache::PoolStats {
         self.model.moe.pool.stats
@@ -2422,7 +2745,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         let p = &self.model.moe.pool;
         EngineHealth {
             arch: self.arch().as_str(),
-            drafter: self.model.mtp.is_some(),
+            drafter: self.has_drafter(),
             vision: self.vision.is_some(),
             max_ctx: self.max_ctx(),
             vram_slots: self.summary.vram_slots,
@@ -2483,7 +2806,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             let Some(crate::vision::VisionSpec::Qwen3Vl(ref vcfg)) = self.vision else {
                 return Err("Flash-Next checkpoint has no vision tower weights".into());
             };
-            crate::vision::validate_vision_spans(prompt.len(), D, req.vision_spans)?;
+            crate::vision::validate_vision_spans(prompt.len(), self.model.dev.dims.d, req.vision_spans)?;
             crate::vision::qwen3_vl::validate_qwen3_vision_span_grids(
                 req.vision_spans,
                 vcfg.spatial_merge_size,
@@ -2506,6 +2829,25 @@ impl InferenceEngine for Qwen4ExpEngine {
             return Ok(result);
         }
         let greedy = req.temperature <= 1e-5;
+        if req.max_drafts > 0 && self.drafter.is_some() && forced.is_empty() {
+            let res = self.generate_dflash(
+                prompt,
+                req.vision_spans,
+                mrope_all.as_ref(),
+                limit,
+                req.max_drafts,
+                req.temperature,
+                req.top_p,
+                req.seed,
+                on_token,
+                &mut result,
+            );
+            if res.is_err() {
+                self.prefix_cache.invalidate_live();
+            }
+            res?;
+            return Ok(result);
+        }
         if req.max_drafts > 0 && self.model.mtp.is_some() && forced.is_empty() {
             let res = self.generate_mtp(
                 prompt,
@@ -2534,8 +2876,13 @@ impl InferenceEngine for Qwen4ExpEngine {
         let start = Instant::now();
         let run_res: Result<()> = (|| {
             let hit = if use_cache {
-                self.prefix_cache
-                    .prepare_prefix(&mut self.model, &mut self.state, prompt, req.vision_spans, false)?
+                self.prefix_cache.prepare_prefix(
+                    &mut self.model,
+                    &mut self.state,
+                    prompt,
+                    req.vision_spans,
+                    prefix_cache::DrafterNeed::None,
+                )?
             } else {
                 prefix_cache::PrefixHit {
                     cached_len: 0,
@@ -2543,6 +2890,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                     rope_delta: 0,
                     last_logits: None,
                     last_stack: None,
+                    dflash: None,
                 }
             };
             result.prefix_cached_tokens = hit.cached_len;
@@ -2602,6 +2950,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                                 Some(host_logits.clone()),
                                 None,
                                 None,
+                                None,
                             );
                             self.prefix_cache.save_current(
                                 &self.model,
@@ -2610,6 +2959,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                                 &req_vision_keys,
                                 final_rope_delta,
                                 Some(host_logits),
+                                None,
                                 None,
                                 None,
                             )?;
@@ -2669,6 +3019,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                     &live_toks,
                     &live_vis,
                     live_rd,
+                    None,
                     None,
                     None,
                     None,

@@ -354,10 +354,13 @@ impl DFlashGenKernels {
                 &mut vbs_i as *mut _ as *mut c_void,
                 &mut ctrl_ptr as *mut _ as *mut c_void,
             ];
+            let gqa = qh / kvh;
+            assert!(kvh > 0 && qh % kvh == 0, "DFlash attn requires qh ({qh}) % kvh ({kvh}) == 0");
+            let gqa_tiles = (gqa + 3) / 4;
             let gz = ((rows + 7) / 8) as u32;
             unsafe {
                 self.attn_part
-                    .launch((kvh as u32, 16, gz), (256, 1, 1), 0, stream, &mut args)?;
+                    .launch(((kvh * gqa_tiles) as u32, 16, gz), (256, 1, 1), 0, stream, &mut args)?;
             }
         }
         {
@@ -813,5 +816,120 @@ mod tests {
         let got_f: Vec<f32> = got_bf.iter().map(|&u| bf16_to_f32(u)).collect();
         let cs = cos_sim(&got_f, &ref_f);
         assert!(cs > 0.9999, "Qwen3.8-27B DFlash2 conv D=5120 cos_sim={cs}");
+    }
+
+    #[test]
+    fn gpu_dflash2_gqa8_qh16_kvh2_causal_and_bidir_parity() {
+        // Exact Qwen4-35B-A3B-Dflash2 attention shape: qh=16, kvh=2 (gqa=8 > 4), hd=128, M=8.
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let k = DFlashGenKernels::load(&ctx).expect("load dflash_gen.cubin");
+        let mut seed = 0x435B_D4F2_1602_0008u64;
+
+        let (m, qh, kvh, hd, ring_cap, start_pos) = (8usize, 16usize, 2usize, 128usize, 64usize, 19usize);
+        let gqa = qh / kvh;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let q_bf: Vec<u16> = (0..m * qh * hd).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.4)).collect();
+        let kb_bf: Vec<u16> = (0..m * kvh * hd).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.4)).collect();
+        let vb_bf: Vec<u16> = (0..m * kvh * hd).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.4)).collect();
+        let rk_bf: Vec<u16> = (0..ring_cap * kvh * hd).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.4)).collect();
+        let rv_bf: Vec<u16> = (0..ring_cap * kvh * hd).map(|_| f32_to_bf16(lcg_f32(&mut seed) * 0.4)).collect();
+
+        let d_q = ctx.alloc_device(q_bf.len() * 2).unwrap();
+        let d_kb = ctx.alloc_device(kb_bf.len() * 2).unwrap();
+        let d_vb = ctx.alloc_device(vb_bf.len() * 2).unwrap();
+        let d_rk = ctx.alloc_device(rk_bf.len() * 2).unwrap();
+        let d_rv = ctx.alloc_device(rv_bf.len() * 2).unwrap();
+        let d_pm = ctx.alloc_device(m * qh * 16 * 4).unwrap();
+        let d_pl = ctx.alloc_device(m * qh * 16 * 4).unwrap();
+        let d_pacc = ctx.alloc_device(m * qh * 16 * hd * 4).unwrap();
+        let d_out = ctx.alloc_device(m * qh * hd * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_q.ptr(), q_bf.as_ptr() as *const u8, q_bf.len() * 2).unwrap();
+            stream.htod_async(d_kb.ptr(), kb_bf.as_ptr() as *const u8, kb_bf.len() * 2).unwrap();
+            stream.htod_async(d_vb.ptr(), vb_bf.as_ptr() as *const u8, vb_bf.len() * 2).unwrap();
+            stream.htod_async(d_rk.ptr(), rk_bf.as_ptr() as *const u8, rk_bf.len() * 2).unwrap();
+            stream.htod_async(d_rv.ptr(), rv_bf.as_ptr() as *const u8, rv_bf.len() * 2).unwrap();
+        }
+
+        for is_causal in [true, false] {
+            k.attn(
+                &stream,
+                d_q.ptr(),
+                d_kb.ptr(),
+                d_vb.ptr(),
+                d_rk.ptr(),
+                d_rv.ptr(),
+                m,
+                qh,
+                kvh,
+                ring_cap,
+                2048,
+                is_causal,
+                start_pos as i64,
+                0,
+                scale,
+                d_pm.ptr(),
+                d_pl.ptr(),
+                d_pacc.ptr(),
+                d_out.ptr(),
+            )
+            .unwrap();
+            let mut got_bf = vec![0u16; m * qh * hd];
+            unsafe {
+                stream.dtoh_async(got_bf.as_mut_ptr() as *mut u8, d_out.ptr(), got_bf.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            let mut ref_f = vec![0.0f32; m * qh * hd];
+            for j in 0..m {
+                let n_blk = if is_causal { j + 1 } else { m };
+                let t_tot = start_pos + n_blk;
+                for h in 0..qh {
+                    let kh = h / gqa;
+                    let mut scores = vec![0.0f32; t_tot];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for n in 0..t_tot {
+                        let k_row = if n < start_pos {
+                            &rk_bf[((n % ring_cap) * kvh + kh) * hd..((n % ring_cap) * kvh + kh + 1) * hd]
+                        } else {
+                            let rb = n - start_pos;
+                            &kb_bf[(rb * kvh + kh) * hd..(rb * kvh + kh + 1) * hd]
+                        };
+                        let q_row = &q_bf[(j * qh + h) * hd..(j * qh + h + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for d in 0..hd {
+                            dot += bf16_to_f32(q_row[d]) * bf16_to_f32(k_row[d]);
+                        }
+                        scores[n] = dot * scale;
+                        max_s = max_s.max(scores[n]);
+                    }
+                    let mut denom = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - max_s).exp();
+                        denom += *s;
+                    }
+                    for d in 0..hd {
+                        let mut acc = 0.0f32;
+                        for n in 0..t_tot {
+                            let v_val = if n < start_pos {
+                                bf16_to_f32(rv_bf[((n % ring_cap) * kvh + kh) * hd + d])
+                            } else {
+                                let rb = n - start_pos;
+                                bf16_to_f32(vb_bf[(rb * kvh + kh) * hd + d])
+                            };
+                            acc += scores[n] * v_val;
+                        }
+                        ref_f[(j * qh + h) * hd + d] = acc / denom;
+                    }
+                }
+            }
+            let got_f: Vec<f32> = got_bf.iter().map(|&u| bf16_to_f32(u)).collect();
+            let cs = cos_sim(&got_f, &ref_f);
+            assert!(
+                cs > 0.9999,
+                "DFlash2 GQA=8 (qh=16,kvh=2,causal={is_causal}) cosine {cs}"
+            );
+        }
     }
 }

@@ -85,10 +85,18 @@ fn short_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_SHORT_SPLIT").map_or(true, |v| v != "0"))
 }
+/// Zero-sync 100%-VRAM resident graphs (no host route polling, pre-gating, or miss branch)
+/// when every expert is resident in VRAM (`M3TIS_QWEN4_RESIDENT_GRAPH=0` keeps tiered graphs).
+pub(super) fn resident_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_RESIDENT_GRAPH").as_deref() != Ok("0"))
+}
+
 /// Where the captured graphs split hit and miss waves: below `DENSE_LIMIT` (`short`) and
 /// from it on (`long`). `pregate` is the experts staged per layer, 0 when none are.
 #[derive(Clone, Copy)]
 pub(in crate::qwen4_exp) struct SplitUse {
+    pub resident: bool,
     pub short: bool,
     pub long: bool,
     pub pregate: usize,
@@ -102,6 +110,8 @@ const GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
 const ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct CacheGraph {
+    dims: Qwen4Dims,
+    resident: bool,
     dense: CudaGraphExec,
     sparse: Option<CudaGraphExec>,
     rows: PinnedHostBuf,
@@ -174,8 +184,12 @@ impl CacheGraph {
 
     /// What the captured graphs run, as opposed to what the switches ask for.
     pub(super) fn split_use(&self) -> SplitUse {
+        if self.resident {
+            return SplitUse { resident: true, short: false, long: false, pregate: 0, miss_branch: false };
+        }
         let split = self.dense_split || self.sparse.is_some();
         SplitUse {
+            resident: false,
             short: self.dense_split,
             long: self.sparse.is_some(),
             pregate: if self.pregate && pregate_ranks() > 0 { pregate_max() } else { 0 },
@@ -184,7 +198,98 @@ impl CacheGraph {
     }
 
     pub(super) fn capture(d: &Device, layers: &[Layer], state: &mut Qwen4ExpState, moe: &MoeRuntime,
-                          ple: &Ple, b: &Buffers) -> Result<Self> {
+                          ple: &Ple, b: &Buffers, resident: bool) -> Result<Self> {
+        let dims = d.dims;
+        if resident {
+            let routed = d.ctx.stream()?;
+            let routes_ready = d.ctx.event()?;
+            let experts_done = d.ctx.event()?;
+            let mut capture_resident = |pos| record(&d.s, || {
+                let mut carry: Option<(Temporary, Option<(Temporary, Temporary)>)> = None;
+                let view = moe.view(dims.d, dims.moe_inter, Codebook::Mul1);
+                let vram_slots = moe.pool.vram_slots() as i32;
+                for (i, l) in layers.iter().enumerate() {
+                    if i == 1 {
+                        if let Some((post, _)) = carry.take() {
+                            d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
+                        }
+                        d.ple_from_device(&b.x, ple, b.packed.ptr(), state.ple_conv.ptr(), 1)?;
+                    }
+                    let pending = carry.as_ref().map(|(post, _)| (post.ptr(), b.routed.ptr()));
+                    let shared = carry.as_ref().and_then(|(_, residual)| residual.as_ref())
+                        .map(|(shared, gate)| (shared.ptr(), gate.ptr()));
+                    let (mixed, post) = d.mlp_input_after_layer(&b.x, l, i, 0, &mut state.mixers[i], pos, 1, pending, shared)?;
+                    drop(carry.take());
+                    let map = moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
+                    let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
+                    if fused_route() {
+                        let logits = d.temp(dims.num_experts * 4)?;
+                        d.q.q4_route_one(
+                            &d.s, mixed.ptr(), l.moe.router.ptr(), logits.ptr(), b.picks.ptr(),
+                            b.weights.ptr(), map, 0, d.route_counter.ptr(), Some((0, groups)),
+                        )?;
+                        routes_ready.record(&d.s)?;
+                        routed.wait(&routes_ready)?;
+                        d.experts.run_moe_ext_pregrouped_part(
+                            &routed, &view, &d.es, mixed.ptr(), dims.d, InputDType::F32,
+                            b.slots.ptr(), b.weights.ptr(), b.routed.ptr(), 1, dims.top_k,
+                            true, dims.top_k, false, MoePart::All,
+                        )?;
+                    } else {
+                        d.route(&mixed, &l.moe, &b.picks, &b.weights, 1, None)?;
+                        routes_ready.record(&d.s)?;
+                        routed.wait(&routes_ready)?;
+                        d.remap.remap_i32(
+                            &routed, b.picks.ptr(), b.slots.ptr(), map, dims.top_k as i32,
+                            dims.num_experts as i32, dims.num_experts as i32, vram_slots,
+                        )?;
+                        d.experts.run_moe_ext(
+                            &routed, &view, &d.es, mixed.ptr(), dims.d, InputDType::F32,
+                            b.slots.ptr(), b.weights.ptr(), b.routed.ptr(), 1, dims.top_k,
+                            true, dims.top_k, false,
+                        )?;
+                    }
+                    experts_done.record(&routed)?;
+                    let (shared, gate) = d.shared(&mixed, &l.moe, 1)?;
+                    d.s.wait(&experts_done)?;
+                    let residual = if fold_residual() && i != 0 && i + 1 < layers.len() {
+                        Some((shared, gate))
+                    } else {
+                        d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, dims.d)?;
+                        None
+                    };
+                    carry = Some((post, residual));
+                }
+                if let Some((post, _)) = carry {
+                    d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
+                }
+                Ok(())
+            });
+            let dense = capture_resident(0)?;
+            let sparse = if state.max_ctx > DENSE_LIMIT {
+                Some(capture_resident(state.max_ctx - 1)?)
+            } else {
+                None
+            };
+            return Ok(Self {
+                dims,
+                resident: true,
+                dense,
+                sparse,
+                rows: d.ctx.alloc_pinned(4)?,
+                hints: d.ctx.alloc_pinned(4)?,
+                _pregate: Vec::new(),
+                pregate: false,
+                adaptive: AdaptivePregate::new(false),
+                dense_split: false,
+                staged: Vec::new(),
+                stats: [0; 4],
+                _miss: d.ctx.alloc_device(4)?,
+                _miss_wave: None,
+                service: d.ctx.stream()?,
+                done: d.ctx.event()?,
+            });
+        }
         // One row per layer, then a control row whose first word is the timeout fault.
         let rows = d.ctx.alloc_pinned((layers.len() + 1) * WORDS * 4)?;
         let mapped = rows.device_ptr()?;
@@ -193,8 +298,12 @@ impl CacheGraph {
         let hints = d.ctx.alloc_pinned(layers.len() * WORDS * 4)?;
         let hinted = hints.device_ptr()?;
         // Logits, picks, weights and a miss mask the hint publish writes but nobody reads.
-        let pregate = [d.ctx.alloc_device(512 * 4)?, d.ctx.alloc_device(10 * 4)?, d.ctx.alloc_device(10 * 4)?,
-            d.ctx.alloc_device(4)?];
+        let pregate = [
+            d.ctx.alloc_device(dims.num_experts * 4)?,
+            d.ctx.alloc_device(dims.top_k * 4)?,
+            d.ctx.alloc_device(dims.top_k * 4)?,
+            d.ctx.alloc_device(4)?,
+        ];
         let gate_stream = d.ctx.stream()?;
         let gate_ready = d.ctx.event()?;
         let gate_done = d.ctx.event()?;
@@ -205,8 +314,12 @@ impl CacheGraph {
         let experts_done = d.ctx.event()?;
         // The split graphs' miss wave branch: stream, join event, scratch and slot IDs.
         let miss_wave = if miss_branch() {
-            Some((d.ctx.stream()?, d.ctx.event()?, Exl3MoeScratch::alloc(&d.ctx, 1, 10, D, 640, 16)?,
-                  d.ctx.alloc_device(10 * 4)?))
+            Some((
+                d.ctx.stream()?,
+                d.ctx.event()?,
+                Exl3MoeScratch::alloc(&d.ctx, 1, dims.top_k, dims.d, dims.moe_inter, 16)?,
+                d.ctx.alloc_device(dims.top_k * 4)?,
+            ))
         } else { None };
         let mut capture = |pos, split: bool| record(&d.s, || {
             // The MLP site's post of the previous layer. Its apply (with b.routed) folds
@@ -216,7 +329,7 @@ impl CacheGraph {
             for (i, l) in layers.iter().enumerate() {
                 if i == 1 {
                     if let Some((post, _)) = carry.take() {
-                        d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
+                        d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
                     }
                     d.ple_from_device(&b.x, ple, b.packed.ptr(), state.ple_conv.ptr(), 1)?;
                 }
@@ -225,9 +338,9 @@ impl CacheGraph {
                 let pending = carry.as_ref().map(|(post, _)| (post.ptr(), b.routed.ptr()));
                 let shared = carry.as_ref().and_then(|(_, residual)| residual.as_ref())
                     .map(|(shared, gate)| (shared.ptr(), gate.ptr()));
-                let (mixed, post) = d.mlp_input_after(&b.x, l, &mut state.mixers[i], pos, 1, pending, shared)?;
+                let (mixed, post) = d.mlp_input_after_layer(&b.x, l, i, 0, &mut state.mixers[i], pos, 1, pending, shared)?;
                 drop(carry.take());
-                let map = moe.pool.dev_map_ptr() + (i * 512 * 4) as u64;
+                let map = moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
                 // With `split`, compute resident routes while the host fetches the rest.
                 // Both waves retain the original combine order.
@@ -239,9 +352,9 @@ impl CacheGraph {
                     gate_stream.wait(&gate_ready)?;
                     let [logits, picks, weights, unread] = &pregate;
                     d.op.linear(&gate_stream, mixed.ptr(), layers[i + 1].moe.router.ptr(), logits.ptr(),
-                        D, 512, 1, Projection::Plain)?;
-                    d.q.softmax_topk(&gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, 512, 10)?;
-                    d.op.publish_routes(&gate_stream, picks.ptr(), map + (512 * 4) as u64,
+                        dims.d, dims.num_experts, 1, Projection::Plain)?;
+                    d.q.softmax_topk(&gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, dims.num_experts, dims.top_k)?;
+                    d.op.publish_routes(&gate_stream, picks.ptr(), map + (dims.num_experts * 4) as u64,
                         hinted + ((i + 1) * WORDS * 4) as u64, unread.ptr(), None)?;
                     gate_done.record(&gate_stream)?;
                 }
@@ -267,10 +380,10 @@ impl CacheGraph {
                 // The routed branch owns ES and the output slots. The shared
                 // expert uses dense scratch. Both read the same live mixed input.
                 routed.wait(&routes_ready)?;
-                let view = moe.view(D, 640, Codebook::Mul1);
+                let view = moe.view(dims.d, dims.moe_inter, Codebook::Mul1);
                 let wave = |s: &Stream, sc: &Exl3MoeScratch, mapped: CuDevicePtr, wts: CuDevicePtr, part|
-                    d.experts.run_moe_ext_pregrouped_part(s, &view, sc, mixed.ptr(), D, InputDType::F32, mapped,
-                        wts, b.routed.ptr(), 1, 10, true, 10, false, part);
+                    d.experts.run_moe_ext_pregrouped_part(s, &view, sc, mixed.ptr(), dims.d, InputDType::F32, mapped,
+                        wts, b.routed.ptr(), 1, dims.top_k, true, dims.top_k, false, part);
                 let wait = |s: &Stream, sc: &Exl3MoeScratch, mapped: CuDevicePtr| d.op.wait_routes(s, row,
                     missing.ptr(), b.picks.ptr(), map, moe.pool.vram_slots(), mapped, sc.uids.ptr(),
                     sc.ucount.ptr(), sc.members.ptr(), split, fault, GRANT_TIMEOUT_NS);
@@ -307,7 +420,7 @@ impl CacheGraph {
                 let residual = if fold_residual() && i != 0 && i + 1 < layers.len() {
                     Some((shared, gate))
                 } else {
-                    d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, D)?;
+                    d.q.shared_residual_add(&d.s, b.routed.ptr(), shared.ptr(), gate.ptr(), 1, dims.d)?;
                     None
                 };
                 if gated && i + 1 < layers.len() {
@@ -317,7 +430,7 @@ impl CacheGraph {
                 carry = Some((post, residual));
             }
             if let Some((post, _)) = carry {
-                d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), D, HD)?;
+                d.op.apply(&d.s, b.x.ptr(), post.ptr(), b.routed.ptr(), dims.d, dims.hd)?;
             }
             Ok(())
         });
@@ -325,12 +438,24 @@ impl CacheGraph {
         let dense = capture(0, dense_split)?;
         let sparse = if state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1, true)?) } else { None };
         let gated = (sparse.is_some() || dense_split) && pregate_max() > 0;
-        Ok(Self { dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated,
+        Ok(Self { dims, resident: false, dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated,
                   adaptive: AdaptivePregate::new(pregate_adaptive()), dense_split, staged: Vec::new(), stats: [0; 4],
                   _miss: missing, _miss_wave: miss_wave, service: d.ctx.stream()?, done: d.ctx.event()? })
     }
 
     pub(super) fn run(&mut self, model: &mut Qwen4ExpModel, pos: usize) -> Result<()> {
+        if self.resident {
+            debug_assert!(model.all_experts_vram_resident());
+            model.moe.pool.flush_dev_map_if_dirty(&model.dev.s)?;
+            let graph = if pos >= DENSE_LIMIT {
+                self.sparse.as_ref().unwrap_or(&self.dense)
+            } else {
+                &self.dense
+            };
+            graph.launch(&model.dev.s)?;
+            model.moe.pool.stats.vram_hits += (model.layers.len() * self.dims.top_k) as u64;
+            return Ok(());
+        }
         let d = &model.dev;
         // The host never clears a flag from an earlier launch still using the mapped allocation.
         self.done.synchronize()?;
@@ -367,14 +492,21 @@ impl CacheGraph {
                 }
                 std::hint::spin_loop();
             };
-            let mut keys = [0usize; 10];
+            let top_k = self.dims.top_k;
+            let num_experts = self.dims.num_experts;
+            let mut keys_buf = [0usize; 10];
+            let keys = &mut keys_buf[..top_k];
             for (slot, key) in keys.iter_mut().enumerate() {
                 // Only the GPU writes the IDs, before publishing this layer's ready flag.
                 let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
-                if id >= 512 { return Err("invalid Flash-Next graph expert ID".into()); }
-                *key = layer * 512 + id;
+                if id >= num_experts { return Err("invalid Flash-Next graph expert ID".into()); }
+                *key = layer * num_experts + id;
             }
-            dump_routes(1, layer, &keys.map(|k| (k - layer * 512) as i32));
+            let mut ids_i32 = [0i32; 10];
+            for (dst, &k) in ids_i32[..top_k].iter_mut().zip(keys.iter()) {
+                *dst = (k - layer * num_experts) as i32;
+            }
+            dump_routes(1, layer, &ids_i32[..top_k]);
             if gated && layer > 0 {
                 let used = self.staged.iter().filter(|k| keys.contains(k)).count();
                 self.stats[2] += used as u64;
@@ -383,7 +515,7 @@ impl CacheGraph {
                 step_miss_layers += usize::from(status == 2);
             }
             if let Err(error) = runtime.pool.demand_with_scales(
-                &self.service, layer * 512, 512, &keys, &mut runtime.scales,
+                &self.service, layer * num_experts, num_experts, keys, &mut runtime.scales,
             ) {
                 // Finish any partially submitted transfers before the guard releases
                 // the graph. The authoritative pack can supply aborted slots on reset.
@@ -436,17 +568,21 @@ impl CacheGraph {
         };
         self.staged.clear();
         if status == 2 && stage {
-            let mut keys = [0usize; 10];
+            let top_k = self.dims.top_k;
+            let num_experts = self.dims.num_experts;
+            let mut keys_buf = [0usize; 10];
+            let keys = &mut keys_buf[..top_k];
             for (slot, key) in keys.iter_mut().enumerate() {
                 let id = unsafe { grants.hints.add(layer * WORDS + slot).read_volatile() } as usize;
-                if id >= 512 { return Err("invalid Flash-Next pre-gate expert ID".into()); }
-                *key = layer * 512 + id;
+                if id >= num_experts { return Err("invalid Flash-Next pre-gate expert ID".into()); }
+                *key = layer * num_experts + id;
             }
             // The map goes out only after the staged copies on the same stream, and the GPU
             // routes this layer only after the flag. Releasing the flag before the copies land
             // is unsafe: an unsynced map upload already queued on the copy stream reads the
             // host map late and can publish a staged slot before its transfer.
-            let staged = runtime.pool.prefetch_vram(&keys[..pregate_ranks()], pregate_max(), &mut runtime.scales,
+            let ranks = pregate_ranks().min(top_k);
+            let staged = runtime.pool.prefetch_vram(&keys[..ranks], pregate_max(), &mut runtime.scales,
                 &mut self.staged)?;
             if staged > 0 {
                 runtime.pool.flush_dev_map_if_dirty(&self.service)?;
@@ -462,6 +598,9 @@ impl CacheGraph {
     /// After the replay completes, report a layer that stopped waiting for its slots and
     /// so computed with missing experts. The next `run` clears the word.
     pub(super) fn check_fault(&self) -> Result<()> {
+        if self.resident {
+            return Ok(());
+        }
         let layers = self.rows.len() / (WORDS * 4) - 1;
         // The GPU stores the word with system-scope release before the replay completes.
         let word = unsafe { AtomicU32::from_ptr(self.rows.as_ptr().cast::<u32>().add(layers * WORDS).cast_mut()) };

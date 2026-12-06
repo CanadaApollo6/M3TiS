@@ -1627,6 +1627,34 @@ impl DFlashGenDrafter {
     }
 
     /// Propose greedy (`rng_state = None`) or stochastic (`rng_state = Some(...)`) speculative draft tokens
+    /// without an extra GPU input transform hook, returning `(draft_tokens, draft_top16_dists)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_sampled<G, H>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        gather_bf16: G,
+        apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        temperature: f32,
+        top_p: f32,
+        rng_state: Option<&mut u64>,
+    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f32)>>), Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+    {
+        type NoPrep = fn(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>;
+        let n_draft = self.run_propose_gpu::<G, H, NoPrep>(
+            stream, lin, gather_bf16, None, apply_lm_head, anchor, pos, max_drafts,
+        )?;
+        Ok(self.select_draft_path(anchor, n_draft, conf_threshold, temperature, top_p, rng_state))
+    }
+
+    /// Propose greedy (`rng_state = None`) or stochastic (`rng_state = Some(...)`) speculative draft tokens
     /// with an in-graph GPU input preparation hook (`prepare_x(stream, src_y, dst_x, block, has_mask_ov)`),
     /// e.g. Inkling-2's target `embed_norm` RMSNorm. Captured CUDA graphs replay the first callback's kernels
     /// and device pointers for a given draft count, so the transform and its pointers must remain fixed.

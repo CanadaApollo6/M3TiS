@@ -47,6 +47,7 @@ fn effective_branch_max_tokens(
 /// Conservative upper bound on the ephemeral GPU bytes a `wave_b`-branch workspace allocates,
 /// including pre-allocated attention partials, index selection buffers, and output-head logits.
 fn qwen4_wave_peak_vram_bytes(
+    dims: Qwen4Dims,
     wave_b: usize,
     suffix_cap: usize,
     prefix_len: usize,
@@ -55,8 +56,8 @@ fn qwen4_wave_peak_vram_bytes(
     need_index: bool,
 ) -> usize {
     let suffix_cap = suffix_cap.max(1);
-    let gdn_per_slot = n_gdn * (3 * HD * 2 + 48 * 128 * 128 * 4);
-    let ple_per_slot = HD * 9 * 2;
+    let gdn_per_slot = n_gdn * (3 * dims.hd * 2 + dims.gdn_v_heads * 128 * 128 * 4);
+    let ple_per_slot = dims.hd * 9 * 2;
     let kv_per_slot = n_attn * 2 * suffix_cap * KV_ROW_BYTES;
     let idx_per_slot = if need_index {
         let raw_cap = 3 + suffix_cap;
@@ -65,9 +66,9 @@ fn qwen4_wave_peak_vram_bytes(
     } else {
         0
     };
-    let step_flash = Qwen35Ops::q4_flash_scratch_bytes(wave_b);
+    let step_flash = Qwen35Ops::q4_flash_scratch_bytes_for_heads(wave_b, dims.attn_heads);
     let step_logits = wave_b.saturating_mul(VOCAB * 4);
-    let step_attn_out = wave_b.saturating_mul(6144 * 2);
+    let step_attn_out = wave_b.saturating_mul(dims.q_dim * 2);
     let step_idx = if need_index {
         let max_blocks = ((prefix_len + suffix_cap) / 4).next_power_of_two().max(1);
         wave_b.saturating_mul(512 * 4).saturating_add(max_blocks * 4)
@@ -84,16 +85,16 @@ fn qwen4_wave_peak_vram_bytes(
         .saturating_add(small_temp_margin)
 }
 
-/// Cap lockstep wave width against the tiered expert pool's VRAM/RAM slot counts so `wave_b * 10`
+/// Cap lockstep wave width against the tiered expert pool's VRAM/RAM slot counts so `wave_b * top_k`
 /// distinct routed experts in one layer can never overflow either cache partition.
-fn qwen4_cache_wave_cap(pool: &TieredExpertPool) -> usize {
+fn qwen4_cache_wave_cap(pool: &TieredExpertPool, dims: Qwen4Dims) -> usize {
     let (vh, vc) = pool.vram_hot_cold_slots();
     let (rh, rc) = pool.ram_hot_cold_slots();
     let v_min = if vc > 0 { vh.min(vc) } else { vh };
     let r_min = if rc > 0 { rh.min(rc) } else { rh };
-    // Reserve headroom so one layer's union of `wave_b * 10` experts always fits cleanly.
-    let v_cap = v_min / 10;
-    let r_cap = r_min / 10;
+    // Reserve headroom so one layer's union of `wave_b * top_k` experts always fits cleanly.
+    let v_cap = v_min / dims.top_k;
+    let r_cap = r_min / dims.top_k;
     v_cap.min(r_cap).min(MAX_WAVE_B)
 }
 
@@ -207,16 +208,17 @@ impl BatchWorkspace {
             }
         }
 
+        let dims = dev.dims;
         let d_slot_map = ctx.alloc_device(wave_b * 4)?;
         let d_row_pos = ctx.alloc_device(wave_b * 4)?;
         let d_row_rope_pos = ctx.alloc_device(wave_b * 4)?;
         let d_row_suffix_idx = ctx.alloc_device(wave_b * 4)?;
         let d_row_lengths = ctx.alloc_device(wave_b * 4)?;
-        let d_emb = ctx.alloc_device(wave_b * D * 4)?;
-        let d_x = ctx.alloc_device(wave_b * HD * 4)?;
-        let d_packed = ctx.alloc_device(wave_b * ngram::TOKEN_BYTES)?;
-        let d_attn_out = ctx.alloc_device(wave_b * 6144 * 2)?;
-        let d_flash_sc = ctx.alloc_device(Qwen35Ops::q4_flash_scratch_bytes(wave_b))?;
+        let d_emb = ctx.alloc_device(wave_b * dims.d * 4)?;
+        let d_x = ctx.alloc_device(wave_b * dims.hd * 4)?;
+        let d_packed = ctx.alloc_device(wave_b * dims.ngram_token_bytes)?;
+        let d_attn_out = ctx.alloc_device(wave_b * dims.q_dim * 2)?;
+        let d_flash_sc = ctx.alloc_device(dev.q.q4_flash_scratch_bytes_for(wave_b))?;
         let d_scores = ctx.alloc_device(wave_b * VOCAB * 4)?;
         let (d_selected, d_index_scores) = if need_index {
             let max_blocks = ((prefix_len + suffix_cap) / 4).next_power_of_two().max(1);
@@ -227,8 +229,8 @@ impl BatchWorkspace {
         } else {
             (None, None)
         };
-        let host_emb = ctx.alloc_pinned(wave_b * D * 4)?;
-        let host_packed = ctx.alloc_pinned(wave_b * ngram::TOKEN_BYTES)?;
+        let host_emb = ctx.alloc_pinned(wave_b * dims.d * 4)?;
+        let host_packed = ctx.alloc_pinned(wave_b * dims.ngram_token_bytes)?;
         s.synchronize()?;
 
         Ok(Self {
@@ -330,7 +332,7 @@ impl Qwen4ExpEngine {
                 &mut self.state,
                 prompt,
                 vision_spans,
-                false,
+                prefix_cache::DrafterNeed::None,
             )?
         } else {
             prefix_cache::PrefixHit {
@@ -339,6 +341,7 @@ impl Qwen4ExpEngine {
                 rope_delta: 0,
                 last_logits: None,
                 last_stack: None,
+                dflash: None,
             }
         };
         let final_rope_delta = if hit.cached_len == prompt.len() {
@@ -388,6 +391,7 @@ impl Qwen4ExpEngine {
                         Some(host_logits.clone()),
                         None,
                         None,
+                        None,
                     );
                     self.prefix_cache.save_current(
                         &self.model,
@@ -396,6 +400,7 @@ impl Qwen4ExpEngine {
                         &req_vision_keys,
                         final_rope_delta,
                         Some(host_logits.clone()),
+                        None,
                         None,
                         None,
                     )?;
@@ -428,15 +433,17 @@ impl Qwen4ExpEngine {
     ) -> Result<StepOutputs> {
         let b = slot_map.len();
         debug_assert!((1..=ws.wave_b).contains(&b));
+        let dims = self.model.dev.dims;
         let _exact = ExactRowsGuard::enable(&self.model.dev.exact_rows);
 
         // 1. Gather embeddings + upload step metadata + expand residual streams.
         self.model
             .embed
-            .gather_f32(tokens, &mut ws.host_emb.as_f32_mut()[..b * D]);
+            .gather_f32(tokens, &mut ws.host_emb.as_f32_mut()[..b * dims.d]);
         let has_ple = self.model.layers.len() > 1;
         if has_ple {
             let dst = ws.host_packed.as_mut_slice();
+            let tb = dims.ngram_token_bytes;
             for k in 0..b {
                 let slot = slot_map[k] as usize;
                 let bytes = self
@@ -444,8 +451,8 @@ impl Qwen4ExpEngine {
                     .store
                     .start(&[tokens[k]], histories[slot])?
                     .finish(&mut histories[slot])?;
-                let off = k * ngram::TOKEN_BYTES;
-                dst[off..off + ngram::TOKEN_BYTES].copy_from_slice(&bytes);
+                let off = k * tb;
+                dst[off..off + tb].copy_from_slice(&bytes);
             }
         }
 
@@ -456,19 +463,19 @@ impl Qwen4ExpEngine {
             s.htod_async(ws.d_row_rope_pos.ptr(), row_rope_pos.as_ptr().cast(), b * 4)?;
             s.htod_async(ws.d_row_suffix_idx.ptr(), row_suffix_idx.as_ptr().cast(), b * 4)?;
             s.htod_async(ws.d_row_lengths.ptr(), row_lengths.as_ptr().cast(), b * 4)?;
-            s.htod_async(ws.d_emb.ptr(), ws.host_emb.as_ptr(), b * D * 4)?;
+            s.htod_async(ws.d_emb.ptr(), ws.host_emb.as_ptr(), b * dims.d * 4)?;
             if has_ple {
                 s.htod_async(
                     ws.d_packed.ptr(),
                     ws.host_packed.as_ptr(),
-                    b * ngram::TOKEN_BYTES,
+                    b * dims.ngram_token_bytes,
                 )?;
             }
         }
         self.model
             .dev
             .op
-            .expand(s, ws.d_emb.ptr(), ws.d_x.ptr(), D, b * HD)?;
+            .expand(s, ws.d_emb.ptr(), ws.d_x.ptr(), dims.d, b * dims.hd)?;
 
         let mut gdn_i = 0usize;
         let mut attn_i = 0usize;
@@ -476,18 +483,18 @@ impl Qwen4ExpEngine {
             if layer_idx == 1 {
                 let d = &self.model.dev;
                 let p = &self.model.ple;
-                let e = d.temp(b * D * 2)?;
+                let e = d.temp(b * dims.d * 2)?;
                 d.op.ngram(&d.s, ws.d_packed.ptr(), p.bias.ptr(), e.ptr(), b * 16)?;
-                let k_proj = d.project(&e, &p.key, D, HD, b, Projection::Ple)?;
-                let v_proj = d.project(&e, &p.value, D, D, b, Projection::Ple)?;
+                let k_proj = d.project(&e, &p.key, dims.d, dims.hd, b, Projection::Ple)?;
+                let v_proj = d.project(&e, &p.value, dims.d, dims.d, b, Projection::Ple)?;
                 let key = d.norm(&k_proj, &p.nk, b)?;
                 let query = d.norm(&ws.d_x, &p.nq, b)?;
-                let gated = d.temp(b * HD * 4)?;
-                d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v_proj.ptr(), gated.ptr(), D, b * 4)?;
+                let gated = d.temp(b * dims.hd * 4)?;
+                d.op.ple_gate(&d.s, query.ptr(), key.ptr(), v_proj.ptr(), gated.ptr(), dims.d, b * 4)?;
                 let norm = d.norm(&gated, &p.nc, b)?;
                 for k in 0..b {
                     let slot = slot_map[k] as usize;
-                    let off = (k * HD * 4) as CuDevicePtr;
+                    let off = (k * dims.hd * 4) as CuDevicePtr;
                     d.op.ple_conv(
                         &d.s,
                         ws.d_x.ptr() + off,
@@ -495,7 +502,7 @@ impl Qwen4ExpEngine {
                         norm.ptr() + off,
                         p.conv.ptr(),
                         ws.ple_conv[slot].ptr(),
-                        HD,
+                        dims.hd,
                         1,
                     )?;
                 }
@@ -509,17 +516,17 @@ impl Qwen4ExpEngine {
                 (Mixer::Gdn(g), MixerState::Gdn { .. }) => {
                     let qkv = d.exl(mixed.ptr(), InputDType::F32, &g.qkv, b, InputDType::Bf16)?;
                     let z = d.exl(mixed.ptr(), InputDType::F32, &g.z, b, InputDType::Bf16)?;
-                    let a = d.temp(b * 48 * 4)?;
-                    let b_buf = d.temp(b * 48 * 4)?;
+                    let a = d.temp(b * dims.gdn_v_heads * 4)?;
+                    let b_buf = d.temp(b * dims.gdn_v_heads * 4)?;
                     d.op.small_projections(
                         &d.s,
                         mixed.ptr(),
                         [g.a.ptr(), g.b.ptr()],
                         [a.ptr(), b_buf.ptr()],
-                        48,
+                        dims.gdn_v_heads,
                         b,
                     )?;
-                    let cv = d.temp(b * HD * 2)?;
+                    let cv = d.temp(b * dims.hd * 2)?;
                     d.q.conv1d_silu_batched(
                         &d.s,
                         qkv.ptr(),
@@ -528,10 +535,10 @@ impl Qwen4ExpEngine {
                         cv.ptr(),
                         ws.d_slot_map.ptr(),
                         b,
-                        HD,
-                        HD,
+                        dims.hd,
+                        dims.hd,
                     )?;
-                    let o = d.temp(b * 6144 * 4)?;
+                    let o = d.temp(b * dims.gdn_v_dim * 4)?;
                     d.q.gdn_step_batched(
                         &d.s,
                         cv.ptr(),
@@ -544,19 +551,19 @@ impl Qwen4ExpEngine {
                         ws.d_slot_map.ptr(),
                         b,
                         16,
-                        48,
-                        48,
+                        dims.gdn_v_heads,
+                        dims.gdn_v_heads,
                     )?;
-                    let gated = d.temp(b * 6144 * 2)?;
+                    let gated = d.temp(b * dims.gdn_v_dim * 2)?;
                     d.q.rmsnorm_gated_mode(
                         &d.s,
                         o.ptr(),
                         z.ptr(),
                         g.norm.ptr(),
                         gated.ptr(),
-                        b * 48,
-                        48,
-                        6144,
+                        b * dims.gdn_v_heads,
+                        dims.gdn_v_heads,
+                        dims.gdn_v_dim,
                         1e-6,
                         true,
                     )?;
@@ -566,7 +573,7 @@ impl Qwen4ExpEngine {
                 (Mixer::Attn(a), MixerState::Attn { kv: prefix_kv, .. }) => {
                     let qg = d.exl(mixed.ptr(), InputDType::F32, &a.q, b, InputDType::F16)?;
                     let (k_proj, v_proj) = d.exl_pair(&mixed, &a.k, &a.v, b, InputDType::F16)?;
-                    let q = d.temp(b * 6144 * 2)?;
+                    let q = d.temp(b * dims.q_dim * 2)?;
                     d.q.qkv_prep_rope_kv_batched_f16(
                         &d.s,
                         qg.ptr(),
@@ -581,13 +588,13 @@ impl Qwen4ExpEngine {
                         ws.d_row_rope_pos.ptr(),
                         ws.d_row_suffix_idx.ptr(),
                         b,
-                        24,
+                        dims.attn_heads,
                         2,
                         64,
                         ws.suffix_cap,
                         1e7,
                         1e-6,
-                        24 * 512,
+                        dims.qg_dim,
                         2 * 256,
                         ws.prefix_len,
                     )?;
@@ -681,7 +688,7 @@ impl Qwen4ExpEngine {
                 None,
             )?;
             let (moe_out, _routes) = d.moe(&y, &l.moe, &mut self.model.moe, layer_idx, b)?;
-            d.op.apply(&d.s, ws.d_x.ptr(), mlp_post.unwrap().ptr(), moe_out.ptr(), D, b * HD)?;
+            d.op.apply(&d.s, ws.d_x.ptr(), mlp_post.unwrap().ptr(), moe_out.ptr(), dims.d, b * dims.hd)?;
         }
 
         if !any_needs_logits {
@@ -741,7 +748,7 @@ impl Qwen4ExpEngine {
             let Some(crate::vision::VisionSpec::Qwen3Vl(ref vcfg)) = self.vision else {
                 return Err("Flash-Next checkpoint has no vision tower weights".into());
             };
-            crate::vision::validate_vision_spans(prefix_len, D, req.shared_vision_spans)?;
+            crate::vision::validate_vision_spans(prefix_len, self.model.dev.dims.d, req.shared_vision_spans)?;
             crate::vision::qwen3_vl::validate_qwen3_vision_span_grids(
                 req.shared_vision_spans,
                 vcfg.spatial_merge_size,
@@ -891,6 +898,7 @@ impl Qwen4ExpEngine {
             });
         }
 
+        let dims = self.model.dev.dims;
         let n_gdn = self
             .state
             .mixers
@@ -898,7 +906,7 @@ impl Qwen4ExpEngine {
             .filter(|m| matches!(m, MixerState::Gdn { .. }))
             .count();
         let n_attn = self.state.mixers.len() - n_gdn;
-        let max_cache_wave_b = qwen4_cache_wave_cap(&self.model.moe.pool);
+        let max_cache_wave_b = qwen4_cache_wave_cap(&self.model.moe.pool, dims);
 
         // Pre-check whether at least a 1-branch wave fits in VRAM before running shared prefill.
         let (free_vram_pre, _) = self.model.dev.ctx.mem_info()?;
@@ -934,7 +942,7 @@ impl Qwen4ExpEngine {
                     max_ctx,
                 );
                 let need_idx = prefix_len + need > DENSE_LIMIT;
-                qwen4_wave_peak_vram_bytes(1, need, prefix_len, n_gdn, n_attn, need_idx)
+                qwen4_wave_peak_vram_bytes(dims, 1, need, prefix_len, n_gdn, n_attn, need_idx)
                     <= hard_floor_pre
             });
         if !single_slot_fits_all {
@@ -1209,6 +1217,7 @@ impl Qwen4ExpEngine {
                 let needed = calc_wave_max(wave_b);
                 let need_idx = prefix_len + needed > DENSE_LIMIT;
                 let est = qwen4_wave_peak_vram_bytes(
+                    dims,
                     wave_b,
                     needed,
                     prefix_len,
@@ -1561,15 +1570,17 @@ mod tests {
 
     #[test]
     fn qwen4_wave_vram_estimate_scales_monotonically_with_dense_and_sparse_regimes() {
-        let dense_1 = qwen4_wave_peak_vram_bytes(1, 128, 512, 36, 12, false);
-        let dense_8 = qwen4_wave_peak_vram_bytes(8, 128, 512, 36, 12, false);
-        let sparse_8 = qwen4_wave_peak_vram_bytes(8, 128, 6144, 36, 12, true);
+        let dense_1 = qwen4_wave_peak_vram_bytes(Qwen4Dims::EXP_125B, 1, 128, 512, 36, 12, false);
+        let dense_8 = qwen4_wave_peak_vram_bytes(Qwen4Dims::EXP_125B, 8, 128, 512, 36, 12, false);
+        let sparse_8 = qwen4_wave_peak_vram_bytes(Qwen4Dims::EXP_125B, 8, 128, 6144, 36, 12, true);
         let step_reserve_8 =
             Qwen35Ops::q4_flash_scratch_bytes(8) + 8 * VOCAB * 4 + 8 * 6144 * 2;
         assert!(dense_1 > 100 * 1024 * 1024 && dense_1 < 160 * 1024 * 1024);
         assert!(dense_8 > dense_1 * 6);
         assert!(dense_8 > step_reserve_8);
         assert!(sparse_8 > dense_8);
+        let moe_8 = qwen4_wave_peak_vram_bytes(Qwen4Dims::MOE_35B, 8, 128, 512, 30, 10, false);
+        assert!(moe_8 < dense_8, "35B-A3B wave footprint must be smaller than 125B");
     }
 
     #[test]

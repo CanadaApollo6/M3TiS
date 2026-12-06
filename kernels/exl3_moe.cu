@@ -66,12 +66,11 @@ __device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
 #define M3TIS_EACH_K2(F) \
     F(2) F(3) F(4) F(5) F(6) F(7) F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15) F(16)
 
-// Widths the grouped expert kernels compile: every whole-bit width plus 2.5 bpw (k2 = 5, Qwen3.8-Flash-Next).
-// Each extra odd width costs decode registers: all of 3..15 lifts the ahead kernels from 72 to 80 registers and
-// 7 -> 6 resident blocks per SM on sm_86, which every even-width model would pay. Add a width only with a model
-// that needs it, and re-check `cuobjdump --dump-resource-usage`. Other widths trap.
+// Widths the grouped expert kernels compile: every whole-bit width plus 2.5 bpw (k2 = 5, Qwen3.8-Flash-Next)
+// and 3.5 bpw (k2 = 7, Qwen4-35B-A3B). Each extra odd width can affect decode registers; re-check
+// `cuobjdump --dump-resource-usage` whenever adding one. Other widths trap.
 #define M3TIS_EACH_GROUPED_K2(F) \
-    F(2) F(4) F(5) F(6) F(8) F(10) F(12) F(14) F(16)
+    F(2) F(4) F(5) F(6) F(7) F(8) F(10) F(12) F(14) F(16)
 
 template <int K2>
 __host__ __device__ constexpr int tile_words() {

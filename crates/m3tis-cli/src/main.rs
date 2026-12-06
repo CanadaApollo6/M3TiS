@@ -27,7 +27,7 @@ use m3tis_cuda::{CudaContext, RouterRemapKernels};
 use m3tis_format::chat::{
     format_inkling2_messages, format_inkling2_messages_segments, format_qwen35_messages,
     format_qwen35_messages_segments, format_qwen38_messages, format_qwen38_messages_segments,
-    ChatContentPart, RichChatMessage,
+    format_qwen4_messages, format_qwen4_messages_segments, ChatContentPart, RichChatMessage,
 };
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::image::{decode_image_file, DecodedImage};
@@ -1185,6 +1185,19 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 thinking,
                 None,
             ),
+            ChatTemplateKind::ChatMlQwen4 => format_qwen4_messages(
+                &[RichChatMessage {
+                    role: "user".to_string(),
+                    content: prompt_text.clone(),
+                    content_parts: vec![],
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                &[],
+                thinking,
+                None,
+            ),
             ChatTemplateKind::Inkling2 => format_inkling2_messages(
                 &[RichChatMessage {
                     role: "user".to_string(),
@@ -1230,7 +1243,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
         parts.iter().map(|s| tok.encode(s)).collect()
     };
-    let prefill_batch: usize = parse_flag(args, "--prefill-batch", if arch == ModelArch::Qwen4Exp {
+    let prefill_batch: usize = parse_flag(args, "--prefill-batch", if arch.is_qwen4() {
         m3tis_models::qwen4_exp::PREFILL_BATCH
     } else { 2048 });
     let chunk_rows: usize = parse_flag(
@@ -1240,10 +1253,14 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     );
     let save_zipf: String = parse_flag(args, "--save-zipf", String::new());
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
-    let default_ram = if arch == ModelArch::Qwen4Exp { m3tis_models::qwen4_exp::default_ram_gib() } else { 10.0 };
+    let default_ram = match arch {
+        ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
+        ModelArch::Qwen4Moe => 0.0,
+        _ => 10.0,
+    };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let tuning = parse_decode_tuning(args, "", arch == ModelArch::Qwen4Exp)?;
+    let tuning = parse_decode_tuning(args, "", arch.is_qwen4())?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let policy_str: String = parse_flag(args, "--policy", "2q".to_string());
     let ram_policy = match policy_str.as_str() {
@@ -1256,7 +1273,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         None
     } else if !drafter_str.is_empty() {
         Some(PathBuf::from(drafter_str))
-    } else if arch == ModelArch::Inkling2Loop {
+    } else if matches!(arch, ModelArch::Inkling2Loop | ModelArch::Qwen4Moe) {
         registry::lookup_catalog_by_dir(&ckpt_dir)
             .and_then(|c| c.drafter_hf_repo)
             .and_then(registry::find_local_repo_dir)
@@ -1367,8 +1384,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             0
         } else if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
             max_drafts
-        } else if engine.arch() == ModelArch::Qwen4Exp && engine.has_drafter() {
-            2
+        } else if engine.arch().is_qwen4() && engine.has_drafter() {
+            if load_opts.drafter_dir.is_some() { 7 } else { 2 }
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -1438,6 +1455,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 ChatTemplateKind::ChatMl => format_qwen35_messages_segments(&msgs, &[], thinking)?,
                 ChatTemplateKind::ChatMlQwen38 => {
                     format_qwen38_messages_segments(&msgs, &[], thinking, None)?
+                }
+                ChatTemplateKind::ChatMlQwen4 => {
+                    format_qwen4_messages_segments(&msgs, &[], thinking, None)?
                 }
                 ChatTemplateKind::Inkling2 => {
                     format_inkling2_messages_segments(&msgs, &[], thinking, None)?
@@ -2031,8 +2051,9 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ckpt_dir = resolved.ckpt_dir;
     let pack_path = resolved.pack_path;
     let cat = resolved.catalog;
-    // Only picks Flash-Next defaults; engine load reports an unreadable config after flag validation.
-    let is_qwen4_exp = detect_model_arch(&ckpt_dir).is_ok_and(|a| a == ModelArch::Qwen4Exp);
+    // Only picks Qwen4 defaults; engine load reports an unreadable config after flag validation.
+    let detected_arch = detect_model_arch(&ckpt_dir).ok();
+    let is_qwen4 = detected_arch.is_some_and(ModelArch::is_qwen4);
 
     let host: String = parse_flag(args, "--host", "127.0.0.1".to_string());
     let port: u16 = parse_flag(args, "--port", 8080);
@@ -2040,10 +2061,10 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ram_gib: f64 = parse_flag(
         args,
         "--ram-gib",
-        if is_qwen4_exp {
-            m3tis_models::qwen4_exp::default_ram_gib()
-        } else {
-            cat.map_or(18.0, |c| c.default_ram_gib)
+        match detected_arch {
+            Some(ModelArch::Qwen4Exp) => m3tis_models::qwen4_exp::default_ram_gib(),
+            Some(ModelArch::Qwen4Moe) => 0.0,
+            _ => cat.map_or(18.0, |c| c.default_ram_gib),
         },
     );
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
@@ -2055,7 +2076,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let prefill_batch: usize = parse_flag(
         args,
         "--prefill-batch",
-        if is_qwen4_exp { m3tis_models::qwen4_exp::PREFILL_BATCH }
+        if is_qwen4 { m3tis_models::qwen4_exp::PREFILL_BATCH }
         else { cat.map_or(2048, |c| c.default_prefill_batch) },
     );
     let chunk_rows: usize = parse_flag(
@@ -2074,7 +2095,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
     let default_preset = cat.map_or("", |c| c.default_preset);
-    let tuning = parse_decode_tuning(args, default_preset, is_qwen4_exp)?;
+    let tuning = parse_decode_tuning(args, default_preset, is_qwen4)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let default_thinking = if has_flag(args, "--no-thinking") {
         false
@@ -2153,9 +2174,9 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let ctx = CudaContext::new(0)?;
     let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
     let ls = engine.load_summary();
-    if engine.arch() == ModelArch::Qwen4Exp {
+    if engine.arch().is_qwen4() {
         println!(
-            "[m3tis serve] loaded {} ({}) in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | {}",
+            "[m3tis serve] loaded {} ({}) in {:.2}s (prewarm={}+{} in {:.2}s) | dense={:.1} MiB | drafter={:.1} MiB | experts={:.1} MiB ({} VRAM [{}+{}] / {} RAM [{}+{}] slots, O_DIRECT={}) | {}",
             model_name,
             engine.arch().as_str(),
             ls.load_secs,
@@ -2163,6 +2184,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             ls.prewarm_ram_loaded,
             ls.prewarm_secs,
             ls.dense_vram_mib,
+            ls.drafter_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
             ls.vram_hot_slots,
@@ -2210,8 +2232,12 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         0
     } else if has_flag(args, "--max-drafts") {
         max_drafts
-    } else if engine.arch() == ModelArch::Qwen4Exp {
-        if engine.has_drafter() { 2 } else { 0 }
+    } else if engine.arch().is_qwen4() {
+        if engine.has_drafter() {
+            if load_opts.drafter_dir.is_some() { 7 } else { 2 }
+        } else {
+            0
+        }
     } else if engine.arch() == ModelArch::Inkling2Loop || engine.arch() == ModelArch::Qwen35Dense {
         7
     } else if engine.arch() == ModelArch::Qwen35Moe {

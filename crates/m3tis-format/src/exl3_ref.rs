@@ -61,7 +61,7 @@ pub enum Exl3Codebook {
 
 /// Round f32 to IEEE-754 binary16 and convert back to f32.
 #[inline]
-fn f32_to_f16_round(x: f32) -> f32 {
+pub fn f32_to_f16_round(x: f32) -> f32 {
     if x.is_nan() {
         return x;
     }

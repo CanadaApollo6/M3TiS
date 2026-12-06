@@ -68,27 +68,28 @@ impl MtpHead {
     }
 
     pub(super) fn load(l: &mut Loader) -> Result<Self> {
-        let norm_hidden = l.floats("mtp.pre_fc_norm_hidden.weight", HD)?;
-        let embed = l.floats("mtp.pre_fc_norm_embedding.weight", D)?;
-        let norm_embed = l.ctx.alloc_device(HD * 4)?;
+        let dims = l.dims;
+        let norm_hidden = l.floats("mtp.pre_fc_norm_hidden.weight", dims.hd)?;
+        let embed = l.floats("mtp.pre_fc_norm_embedding.weight", dims.d)?;
+        let norm_embed = l.ctx.alloc_device(dims.hd * 4)?;
         for s in 0..4 {
-            l.s.dtod_async(norm_embed.at(s * D * 4), embed.ptr(), D * 4)?;
+            l.s.dtod_async(norm_embed.at(s * dims.d * 4), embed.ptr(), dims.d * 4)?;
         }
         l.s.synchronize()?;
-        let mut experts = Vec::with_capacity(512);
-        for e in 0..512 {
+        let mut experts = Vec::with_capacity(dims.num_experts);
+        for e in 0..dims.num_experts {
             let base = format!("mtp.layers.0.mlp.experts.{e}");
             experts.push([
-                l.dense(&format!("{base}.gate_proj"), 640, D)?,
-                l.dense(&format!("{base}.up_proj"), 640, D)?,
-                l.dense(&format!("{base}.down_proj"), D, 640)?,
+                l.dense(&format!("{base}.gate_proj"), dims.moe_inter, dims.d)?,
+                l.dense(&format!("{base}.up_proj"), dims.moe_inter, dims.d)?,
+                l.dense(&format!("{base}.down_proj"), dims.d, dims.moe_inter)?,
             ]);
         }
         Ok(Self {
             norm_hidden,
             norm_embed,
-            fc_hidden: l.dense("mtp.fc_hidden", D, D)?,
-            fc_embedding: l.dense("mtp.fc_embedding", D, D)?,
+            fc_hidden: l.dense("mtp.fc_hidden", dims.d, dims.d)?,
+            fc_embedding: l.dense("mtp.fc_embedding", dims.d, dims.d)?,
             layer: l.block_weights("mtp.layers.0", true)?,
             final_site: l.site("mtp.hyper_connection_mixer", false)?,
             experts,
@@ -102,16 +103,17 @@ impl MtpHead {
         })
     }
 
-    /// Pointer, width and packed scale tables for the grouped kernels (all 512 resident,
+    /// Pointer, width and packed scale tables for the grouped kernels (all experts resident,
     /// slot = expert id), and the attention state.
     pub(super) fn finish(&mut self, d: &Device, max_ctx: usize) -> Result<()> {
+        let dims = d.dims;
         for j in 0..3 {
             let ptrs: Vec<u64> = self.experts.iter().map(|e| e[j].trellis.ptr()).collect();
             self.tables.push(d.upload(&ptrs)?);
         }
         for j in 0..3 {
             let k2: Vec<i32> = self.experts.iter().map(|e| e[j].k2).collect();
-            if k2.iter().any(|&k| k % 2 == 1 && k != 5) {
+            if k2.iter().any(|&k| k % 2 == 1 && !matches!(k, 5 | 7)) {
                 return Err("MTP expert width has no grouped EXL3 kernel".into());
             }
             self.tables.push(d.upload(&k2)?);
@@ -120,7 +122,7 @@ impl MtpHead {
         for (j, suh) in [(0, true), (1, true), (0, false), (1, false), (2, true), (2, false)] {
             let len = |w: &Exl3Weight| if suh { w.suh.len() } else { w.svh.len() };
             let size = len(&self.experts[0][j]);
-            let packed = d.ctx.alloc_device(512 * size)?;
+            let packed = d.ctx.alloc_device(dims.num_experts * size)?;
             for (e, w) in self.experts.iter().enumerate() {
                 let src = if suh { &w[j].suh } else { &w[j].svh };
                 d.s.dtod_async(packed.at(e * size), src.ptr(), size)?;
@@ -130,11 +132,11 @@ impl MtpHead {
         self.state = Some(Qwen4ExpModel::attn_state(d, max_ctx)?);
         self.zero_shifted_prefix(&d.s)?;
         let max_r = MAX_VERIFY_GRAPH_ROWS;
-        self.draft_host_emb = Some(d.ctx.alloc_pinned(max_r * D * 4)?);
-        self.draft_dev_emb = Some(d.ctx.alloc_device(max_r * D * 4)?);
+        self.draft_host_emb = Some(d.ctx.alloc_pinned(max_r * dims.d * 4)?);
+        self.draft_dev_emb = Some(d.ctx.alloc_device(max_r * dims.d * 4)?);
         self.draft_x = Some([
-            d.ctx.alloc_device(max_r * HD * 4)?,
-            d.ctx.alloc_device(max_r * HD * 4)?,
+            d.ctx.alloc_device(max_r * dims.hd * 4)?,
+            d.ctx.alloc_device(max_r * dims.hd * 4)?,
         ]);
         self.draft_ping = 0;
         d.s.synchronize()?;
@@ -191,7 +193,7 @@ impl MtpHead {
         }
     }
 
-    fn view(&self) -> Exl3ExpertsView {
+    fn view(&self, dims: Qwen4Dims) -> Exl3ExpertsView {
         Exl3ExpertsView {
             gt_ptrs: self.tables[0].ptr(),
             ut_ptrs: self.tables[1].ptr(),
@@ -205,9 +207,9 @@ impl MtpHead {
             svh_u: self.scales[3].ptr(),
             suh_d: self.scales[4].ptr(),
             svh_d: self.scales[5].ptr(),
-            experts: 512,
-            dims: D,
-            inter: 640,
+            experts: dims.num_experts,
+            dims: dims.d,
+            inter: dims.moe_inter,
             swiglu_limit: 0.0,
             act_mode: 1,
             codebook: Codebook::Mul1,
@@ -248,39 +250,40 @@ impl Qwen4ExpModel {
             None => None,
         };
         let d = &self.dev;
+        let dims = d.dims;
         let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
         // M3TIS_QWEN4_MTP_POS shifts every row's cache position.
         if pos + position_shift() + r > mtp.capacity() {
             return Err("MTP rows exceed the MTP cache".into());
         }
-        let normed = d.temp(r * HD * 4)?;
-        d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), D, r * 4)?;
+        let normed = d.temp(r * dims.hd * 4)?;
+        d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), dims.d, r * 4)?;
         let h = d.exl(normed.ptr(), InputDType::F32, &mtp.fc_hidden, 4 * r, InputDType::F32)?;
-        let en = d.temp(r * D * 4)?;
-        d.op.norm(&d.s, emb.ptr(), mtp.norm_embed.ptr(), en.ptr(), D, r)?;
+        let en = d.temp(r * dims.d * 4)?;
+        d.op.norm(&d.s, emb.ptr(), mtp.norm_embed.ptr(), en.ptr(), dims.d, r)?;
         let e = d.exl(en.ptr(), InputDType::F32, &mtp.fc_embedding, r, InputDType::F32)?;
-        let x = d.ctx.alloc_device(r * HD * 4)?;
-        d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x.ptr(), D, r, mean_tap())?;
-        let view = mtp.view();
+        let x = d.ctx.alloc_device(r * dims.hd * 4)?;
+        d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x.ptr(), dims.d, r, mean_tap())?;
+        let view = mtp.view(dims);
         let state = mtp.state.as_mut().expect("MTP state");
         let (y, post) = {
             let _mr = MropeGuard::set(&d.mrope_pos, d_mrope.as_ref().map_or(0, DeviceBuf::ptr));
             d.mlp_input(&x, &mtp.layer, state, pos + position_shift(), r)?
         };
-        let picks = d.temp(r * 10 * 4)?;
-        let weights = d.temp(r * 10 * 4)?;
+        let picks = d.temp(r * dims.top_k * 4)?;
+        let weights = d.temp(r * dims.top_k * 4)?;
         d.route(&y, &mtp.layer.moe, &picks, &weights, r, None)?;
-        let routed = d.temp(r * D * 4)?;
-        d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), D, InputDType::F32, picks.ptr(),
-            weights.ptr(), routed.ptr(), r, 10, true, (10 * r).min(512), false)?;
+        let routed = d.temp(r * dims.d * 4)?;
+        d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), dims.d, InputDType::F32, picks.ptr(),
+            weights.ptr(), routed.ptr(), r, dims.top_k, true, (dims.top_k * r).min(dims.num_experts), false)?;
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
-        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, D)?;
-        d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), D, r * HD)?;
+        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
+        d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
         if !draft {
             return Ok((x, None));
         }
-        let last = d.temp(HD * 4)?;
-        d.s.dtod_async(last.ptr(), x.at((r - 1) * HD * 4), HD * 4)?;
+        let last = d.temp(dims.hd * 4)?;
+        d.s.dtod_async(last.ptr(), x.at((r - 1) * dims.hd * 4), dims.hd * 4)?;
         let (mixed, _) = d.mix(&last, &mtp.final_site, 1)?;
         let token = self.greedy_row(&mixed, 0)?;
         Ok((x, Some(token)))
@@ -301,44 +304,45 @@ impl Qwen4ExpModel {
             return Err(format!("mtp_forward_fast expects 1..={MAX_VERIFY_GRAPH_ROWS} rows, got {r}").into());
         }
         let d = &self.dev;
+        let dims = d.dims;
         let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
         if pos + position_shift() + r > mtp.capacity() {
             return Err("MTP rows exceed the MTP cache".into());
         }
         let host_emb = mtp.draft_host_emb.as_mut().expect("MTP draft staging");
         let dev_emb = mtp.draft_dev_emb.as_ref().expect("MTP draft dev emb");
-        self.embed.gather_f32(tokens, &mut host_emb.as_f32_mut()[..r * D]);
+        self.embed.gather_f32(tokens, &mut host_emb.as_f32_mut()[..r * dims.d]);
         unsafe {
-            d.s.htod_async(dev_emb.ptr(), host_emb.as_ptr(), r * D * 4)?;
+            d.s.htod_async(dev_emb.ptr(), host_emb.as_ptr(), r * dims.d * 4)?;
         }
         let ping = mtp.draft_ping & 1;
         mtp.draft_ping ^= 1;
         let x_buf = &mtp.draft_x.as_ref().expect("MTP draft ping-pong")[ping];
         let x_ptr = x_buf.ptr();
-        let normed = d.temp(r * HD * 4)?;
-        d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), D, r * 4)?;
+        let normed = d.temp(r * dims.hd * 4)?;
+        d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), dims.d, r * 4)?;
         let h = d.exl(normed.ptr(), InputDType::F32, &mtp.fc_hidden, 4 * r, InputDType::F32)?;
-        let en = d.temp(r * D * 4)?;
-        d.op.norm(&d.s, dev_emb.ptr(), mtp.norm_embed.ptr(), en.ptr(), D, r)?;
+        let en = d.temp(r * dims.d * 4)?;
+        d.op.norm(&d.s, dev_emb.ptr(), mtp.norm_embed.ptr(), en.ptr(), dims.d, r)?;
         let e = d.exl(en.ptr(), InputDType::F32, &mtp.fc_embedding, r, InputDType::F32)?;
-        d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x_ptr, D, r, mean_tap())?;
-        let view = mtp.view();
+        d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x_ptr, dims.d, r, mean_tap())?;
+        let view = mtp.view(dims);
         let state = mtp.state.as_mut().expect("MTP state");
         let (y, post) = d.mlp_input(x_buf, &mtp.layer, state, pos + position_shift(), r)?;
-        let picks = d.temp(r * 10 * 4)?;
-        let weights = d.temp(r * 10 * 4)?;
+        let picks = d.temp(r * dims.top_k * 4)?;
+        let weights = d.temp(r * dims.top_k * 4)?;
         d.route(&y, &mtp.layer.moe, &picks, &weights, r, None)?;
-        let routed = d.temp(r * D * 4)?;
-        d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), D, InputDType::F32, picks.ptr(),
-            weights.ptr(), routed.ptr(), r, 10, true, (10 * r).min(512), false)?;
+        let routed = d.temp(r * dims.d * 4)?;
+        d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), dims.d, InputDType::F32, picks.ptr(),
+            weights.ptr(), routed.ptr(), r, dims.top_k, true, (dims.top_k * r).min(dims.num_experts), false)?;
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
-        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, D)?;
-        d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), D, r * HD)?;
+        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
+        d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
         if !draft_greedy && !want_logits {
             return Ok((x_ptr, None, None));
         }
-        let last = d.temp(HD * 4)?;
-        d.s.dtod_async(last.ptr(), x_ptr + ((r - 1) * HD * 4) as CuDevicePtr, HD * 4)?;
+        let last = d.temp(dims.hd * 4)?;
+        d.s.dtod_async(last.ptr(), x_ptr + ((r - 1) * dims.hd * 4) as CuDevicePtr, dims.hd * 4)?;
         let (mixed, _) = d.mix(&last, &mtp.final_site, 1)?;
         let scores = self.device_logits_row(&mixed, 0)?;
         if want_logits {
@@ -407,12 +411,13 @@ impl Qwen4ExpEngine {
         } else {
             self.model.prefill_streams(&mut self.state, seq)?
         };
-        let stacks = self.model.dev.ctx.alloc_device(n * HD * 4)?;
+        let hd = self.model.dev.dims.hd;
+        let stacks = self.model.dev.ctx.alloc_device(n * hd * 4)?;
         let mut targets = vec![-1; n];
         let mut row0 = 0;
         for x in &tiles {
-            let rows = x.len() / (HD * 4);
-            self.model.dev.s.dtod_async(stacks.at(row0 * HD * 4), x.ptr(), x.len())?;
+            let rows = x.len() / (hd * 4);
+            self.model.dev.s.dtod_async(stacks.at(row0 * hd * 4), x.ptr(), x.len())?;
             let (mixed, _) = self.model.dev.mix(x, &self.model.final_site, rows)?;
             for row in 0..rows {
                 if row0 + row > start {
@@ -425,12 +430,12 @@ impl Qwen4ExpEngine {
         let mut p = 0;
         while p < start {
             let r = (start - p).min(CHUNK);
-            self.model.mtp_forward(stacks.at(p * HD * 4), &tokens[p + 1..p + 1 + r], p, false)?;
+            self.model.mtp_forward(stacks.at(p * hd * 4), &tokens[p + 1..p + 1 + r], p, false)?;
             p += r;
         }
         let mut out = MtpAcceptance { positions: end - start, accepted: vec![0; depth] };
         for t in start..end {
-            let (mut x, first) = self.model.mtp_forward(stacks.at(t * HD * 4), &tokens[t + 1..t + 2], t, true)?;
+            let (mut x, first) = self.model.mtp_forward(stacks.at(t * hd * 4), &tokens[t + 1..t + 2], t, true)?;
             let mut draft = first.expect("MTP draft");
             for j in 0..depth {
                 if draft != targets[t + 1 + j] {

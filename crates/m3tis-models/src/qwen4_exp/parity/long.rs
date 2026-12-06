@@ -1,5 +1,5 @@
 mod attention_control;
-use super::{Prompt, first_bit_difference, greedy, load_model, metrics, read, route_overlap};
+use super::{D, HD, Prompt, first_bit_difference, greedy, load_model, metrics, read, route_overlap};
 use crate::qwen4_exp::*;
 use std::path::PathBuf;
 

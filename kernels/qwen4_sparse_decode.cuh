@@ -1,5 +1,5 @@
-// Flash-Next sparse attention for one to eight rows. Each query sees 512 blocks
-// of four tokens and the partial final block. Round the score stride to four.
+// Qwen4 sparse attention for one to eight rows (24 Q heads for qwen4_exp, 16 Q heads for qwen4_moe).
+// Each query sees 512 blocks of four tokens and the partial final block. Round the score stride to four.
 constexpr int q4_score_stride = 2052;
 
 __device__ __forceinline__ int q4_visible_count(int length) {
@@ -13,15 +13,18 @@ __device__ __forceinline__ int q4_cache_token(const int* blocks, int index, int 
     return token < capacity ? token : token % capacity;
 }
 
-__global__ void m3tis_qwen4_sparse_dots(
+extern "C++" {
+template<int NH_Q>
+__device__ __forceinline__ void q4_sparse_dots_impl(
     const half* q, const half* k, const int* blocks, float* scores, int pos, int capacity, const int* position) {
+    constexpr int H_PER_KV = NH_Q / 2;
     if (position) pos = *position;
     const int row = blockIdx.z, head = blockIdx.y, lane = threadIdx.x;
     const int index = blockIdx.x * 8 + threadIdx.y, length = pos + row + 1;
     if (index >= q4_visible_count(length)) return;
     const int token = q4_cache_token(blocks + row * 512, index, length, capacity);
-    const uint4 query = reinterpret_cast<const uint4*>(q)[(row * 24 + head) * 32 + lane];
-    const uint4 key = reinterpret_cast<const uint4*>(k)[(token * 2 + head / 12) * 32 + lane];
+    const uint4 query = reinterpret_cast<const uint4*>(q)[(row * NH_Q + head) * 32 + lane];
+    const uint4 key = reinterpret_cast<const uint4*>(k)[(token * 2 + head / H_PER_KV) * 32 + lane];
     const half2* a = reinterpret_cast<const half2*>(&query);
     const half2* b = reinterpret_cast<const half2*>(&key);
     float dot = 0.f;
@@ -32,16 +35,18 @@ __global__ void m3tis_qwen4_sparse_dots(
         dot = fmaf(x.y * (1.f / 16), y.y, dot);
     }
     dot = m3tis_q35::warp_sum(dot);
-    if (!lane) scores[(row * 24 + head) * q4_score_stride + index] = dot;
+    if (!lane) scores[(row * NH_Q + head) * q4_score_stride + index] = dot;
 }
 
 // The online softmax maximum is a prefix maximum. Comparisons can run in
 // parallel without changing either exponential for any visible token.
-__global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* weights, int pos, const int* position) {
+template<int NH_Q>
+__device__ __forceinline__ void q4_sparse_coefficients_impl(
+    const float* scores, float2* weights, int pos, const int* position) {
     if (position) pos = *position;
     const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int count = q4_visible_count(pos + row + 1);
-    const int base = (row * 24 + head) * q4_score_stride;
+    const int base = (row * NH_Q + head) * q4_score_stride;
     constexpr int items = 9;
     float dots[items], maximum = -1e30f;
     #pragma unroll
@@ -74,13 +79,15 @@ __global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* wei
 
 // Load independent values in groups, then update the denominator and each
 // feature in the original order. A tree reduction would change the FP32 sums.
-__global__ void m3tis_qwen4_sparse_weighted(
+template<int NH_Q>
+__device__ __forceinline__ void q4_sparse_weighted_impl(
     const float2* weights, const half* v, const half* gate, half* out,
     const int* blocks, int pos, int capacity, const int* position) {
+    constexpr int H_PER_KV = NH_Q / 2;
     if (position) pos = *position;
     const int row = blockIdx.x, head = blockIdx.y, pair = threadIdx.x;
     const int length = pos + row + 1, count = q4_visible_count(length);
-    weights += (row * 24 + head) * q4_score_stride;
+    weights += (row * NH_Q + head) * q4_score_stride;
     const half2* values = reinterpret_cast<const half2*>(v);
     float x = 0.f, y = 0.f, denominator = 0.f;
     constexpr int tile = 16;
@@ -92,7 +99,7 @@ __global__ void m3tis_qwen4_sparse_weighted(
             int i = start + j;
             if (i < count) {
                 int token = q4_cache_token(blocks + row * 512, i, length, capacity);
-                value[j] = values[(token * 2 + head / 12) * 128 + pair];
+                value[j] = values[(token * 2 + head / H_PER_KV) * 128 + pair];
                 w[j] = weights[i];
             }
         }
@@ -107,15 +114,43 @@ __global__ void m3tis_qwen4_sparse_weighted(
         }
     }
     float inv = denominator > 0.f ? 1.f / denominator : 0.f;
-    half2 g = reinterpret_cast<const half2*>(gate)[(row * 24 + head) * 256 + 128 + pair];
-    reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] =
+    half2 g = reinterpret_cast<const half2*>(gate)[(row * NH_Q + head) * 256 + 128 + pair];
+    reinterpret_cast<half2*>(out)[(row * NH_Q + head) * 128 + pair] =
         gate_attention(x * inv, y * inv, g, length / 4 > 512);
+}
+}
+
+__global__ void m3tis_qwen4_sparse_dots(
+    const half* q, const half* k, const int* blocks, float* scores, int pos, int capacity, const int* position) {
+    q4_sparse_dots_impl<24>(q, k, blocks, scores, pos, capacity, position);
+}
+__global__ void m3tis_qwen4_sparse_dots_h16(
+    const half* q, const half* k, const int* blocks, float* scores, int pos, int capacity, const int* position) {
+    q4_sparse_dots_impl<16>(q, k, blocks, scores, pos, capacity, position);
+}
+
+__global__ void m3tis_qwen4_sparse_coefficients(const float* scores, float2* weights, int pos, const int* position) {
+    q4_sparse_coefficients_impl<24>(scores, weights, pos, position);
+}
+__global__ void m3tis_qwen4_sparse_coefficients_h16(const float* scores, float2* weights, int pos, const int* position) {
+    q4_sparse_coefficients_impl<16>(scores, weights, pos, position);
+}
+
+__global__ void m3tis_qwen4_sparse_weighted(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity, const int* position) {
+    q4_sparse_weighted_impl<24>(weights, v, gate, out, blocks, pos, capacity, position);
+}
+__global__ void m3tis_qwen4_sparse_weighted_h16(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity, const int* position) {
+    q4_sparse_weighted_impl<16>(weights, v, gate, out, blocks, pos, capacity, position);
 }
 
 // Eight lanes read successive tokens for the same feature pair. Shuffling their
 // values across the warp exposes independent memory reads while each accumulator
 // still visits every token in exactly the online-softmax order.
-// Twelve query heads share one KV head. Read each selected value once into a
+// Query heads share two KV heads. Read each selected value once into a
 // feature-major tile, so the weighted sum can walk consecutive selected tokens.
 __global__ void m3tis_qwen4_gather_values(const uint32_t* values, const int* blocks,
                                          uint32_t* gathered, int pos, int capacity, const int* position) {
@@ -159,10 +194,11 @@ __device__ __forceinline__ void q4_accumulate_eight(unsigned bits, float2 factor
         }
     }
 }
-template<bool Gathered>
+template<bool Gathered, int NH_Q>
 __device__ __forceinline__ void q4_weighted_one(
     const float2* weights, const half* v, const half* gate, half* out,
     const int* blocks, int pos, int capacity, const int* position) {
+    constexpr int H_PER_KV = NH_Q / 2;
     if (position) pos = *position;
     constexpr int token_lanes = 8, features = 4;
     const int lane = threadIdx.x % 32;
@@ -180,10 +216,10 @@ __device__ __forceinline__ void q4_weighted_one(
             const int i = start + j * token_lanes + lane / features;
             if (i < count) {
                 if constexpr (Gathered) {
-                    packed[j] = values[((head / 12) * 128 + pair) * 2080 + i];
+                    packed[j] = values[((head / H_PER_KV) * 128 + pair) * 2080 + i];
                 } else {
                     const int token = q4_cache_token(blocks, i, length, capacity);
-                    packed[j] = values[(token * 2 + head / 12) * 128 + pair];
+                    packed[j] = values[(token * 2 + head / H_PER_KV) * 128 + pair];
                 }
                 factors[j] = weights[i];
             } else {
@@ -213,25 +249,36 @@ __device__ __forceinline__ void q4_weighted_one(
 __global__ void m3tis_qwen4_sparse_weighted_one(
     const float2* weights, const half* v, const half* gate, half* out,
     const int* blocks, int pos, int capacity, const int* position) {
-    q4_weighted_one<false>(weights, v, gate, out, blocks, pos, capacity, position);
+    q4_weighted_one<false, 24>(weights, v, gate, out, blocks, pos, capacity, position);
+}
+__global__ void m3tis_qwen4_sparse_weighted_one_h16(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity, const int* position) {
+    q4_weighted_one<false, 16>(weights, v, gate, out, blocks, pos, capacity, position);
 }
 
 __global__ void m3tis_qwen4_sparse_weighted_gathered(
     const float2* weights, const half* v, const half* gate, half* out,
     const int* blocks, int pos, int capacity, const int* position) {
-    q4_weighted_one<true>(weights, v, gate, out, blocks, pos, capacity, position);
+    q4_weighted_one<true, 24>(weights, v, gate, out, blocks, pos, capacity, position);
+}
+__global__ void m3tis_qwen4_sparse_weighted_gathered_h16(
+    const float2* weights, const half* v, const half* gate, half* out,
+    const int* blocks, int pos, int capacity, const int* position) {
+    q4_weighted_one<true, 16>(weights, v, gate, out, blocks, pos, capacity, position);
 }
 
 // Load several selected K/V pairs before consuming them. A warp still reduces
 // scores and updates the running softmax in the original token order.
 extern "C++" {
-template<int Batch>
+template<int Batch, int NH_Q>
 __device__ __forceinline__ void q4_prefill_attention(
     const half* q, const half* gate, const half* k, const half* v, half* out,
     const int* blocks, int pos, int capacity) {
+    constexpr int H_PER_KV = NH_Q / 2;
     int row = blockIdx.x, head = blockIdx.y * 8 + threadIdx.y, lane = threadIdx.x;
     int length = pos + row + 1, count = q4_visible_count(length);
-    uint4 query = reinterpret_cast<const uint4*>(q)[(row * 24 + head) * 32 + lane];
+    uint4 query = reinterpret_cast<const uint4*>(q)[(row * NH_Q + head) * 32 + lane];
     float qr[8];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -246,7 +293,7 @@ __device__ __forceinline__ void q4_prefill_attention(
         for (int j = 0; j < Batch; ++j) {
             if (start + j >= count) break;
             int token = q4_cache_token(blocks + row * 512, start + j, length, capacity);
-            size_t offset = (token * 2 + head / 12) * 32 + lane;
+            size_t offset = (token * 2 + head / H_PER_KV) * 32 + lane;
             keys[j] = reinterpret_cast<const uint4*>(k)[offset];
             input[j] = reinterpret_cast<const uint4*>(v)[offset];
         }
@@ -274,54 +321,58 @@ __device__ __forceinline__ void q4_prefill_attention(
         }
     }
     float inv = denominator > 0 ? 1.f / denominator : 0;
-    uint4 gates = reinterpret_cast<const uint4*>(gate)[(row * 24 + head) * 64 + 32 + lane];
+    uint4 gates = reinterpret_cast<const uint4*>(gate)[(row * NH_Q + head) * 64 + 32 + lane];
     uint4 result;
     #pragma unroll
     for (int j = 0; j < 4; ++j)
         reinterpret_cast<half2*>(&result)[j] = gate_attention(values[2*j] * inv, values[2*j+1] * inv,
             reinterpret_cast<half2*>(&gates)[j], length / 4 > 512);
-    reinterpret_cast<uint4*>(out)[(row * 24 + head) * 32 + lane] = result;
+    reinterpret_cast<uint4*>(out)[(row * NH_Q + head) * 32 + lane] = result;
 }
 }
 
 __global__ void m3tis_qwen4_sparse_prefill(const half* q, const half* gate, const half* k, const half* v,
                                            half* out, const int* blocks, int rows, int pos, int cap) {
-    if (rows <= 64) q4_prefill_attention<4>(q, gate, k, v, out, blocks, pos, cap);
-    else q4_prefill_attention<2>(q, gate, k, v, out, blocks, pos, cap);
+    if (rows <= 64) q4_prefill_attention<4, 24>(q, gate, k, v, out, blocks, pos, cap);
+    else q4_prefill_attention<2, 24>(q, gate, k, v, out, blocks, pos, cap);
+}
+__global__ void m3tis_qwen4_sparse_prefill_h16(const half* q, const half* gate, const half* k, const half* v,
+                                               half* out, const int* blocks, int rows, int pos, int cap) {
+    if (rows <= 64) q4_prefill_attention<4, 16>(q, gate, k, v, out, blocks, pos, cap);
+    else q4_prefill_attention<2, 16>(q, gate, k, v, out, blocks, pos, cap);
 }
 
 // Split-position decode attention (flash decoding) for one to eight rows, dense or sparse.
-// Block (split, kv head, row) takes visible indices [32 split, 32 split + 32) for the twelve
-// query heads that share the KV head: warp h scores head h with lane j on index j, takes the
-// chunk's maximum and sum, then the block forms the chunk's unnormalized P V. The combine
-// kernel rescales the chunks by exp(m_s - M) and applies the output gate. The grid covers the
-// largest visible count (2051), so a captured graph serves every position; empty splits exit.
-// The sums run in a different order from the serial online softmax, so outputs are not
-// bitwise equal to m3tis_qwen4_dense_one or the sparse weighted path.
+// Block (split, kv head, row) takes visible indices [32 split, 32 split + 32) for the H_PER_KV
+// query heads (12 for 24Q, 8 for 16Q) that share the KV head. The grid covers the largest
+// visible count (2051), so a captured graph serves every position; empty splits exit.
 constexpr int q4_flash_chunk = 32;
 constexpr int q4_flash_splits = (2051 + q4_flash_chunk - 1) / q4_flash_chunk;  // 65
 
-__global__ void __launch_bounds__(384) m3tis_qwen4_flash_split(
+extern "C++" {
+template<int NH_Q>
+__device__ __forceinline__ void q4_flash_split_impl(
     const half* q, const half* k, const half* v, const int* blocks, float* partial, float2* stats,
     int pos, int capacity, const int* position) {
+    constexpr int H_PER_KV = NH_Q / 2;
+    constexpr int THREADS = H_PER_KV * 32;
     if (position) pos = *position;
     const int split = blockIdx.x, kv = blockIdx.y, row = blockIdx.z;
     const int length = pos + row + 1, count = q4_visible_count(length);
     const int start = split * q4_flash_chunk;
     if (start >= count) return;
     const int n = min(q4_flash_chunk, count - start);
-    __shared__ __align__(16) float qs[12][256];
+    __shared__ __align__(16) float qs[H_PER_KV][256];
     __shared__ __align__(16) half ks[q4_flash_chunk][264];
     __shared__ __align__(16) half vs[q4_flash_chunk][256];
-    __shared__ __align__(16) float ps[q4_flash_chunk][12];
+    __shared__ __align__(16) float ps[q4_flash_chunk][H_PER_KV];
     const int t = threadIdx.x, warp = t / 32, lane = t % 32;
-    // Issue every K/V load and the query load before the first shared store.
     const int* rb = blocks ? blocks + row * 512 : nullptr;
-    constexpr int per = (q4_flash_chunk * 32 + 383) / 384;
+    constexpr int per = (q4_flash_chunk * 32 + THREADS - 1) / THREADS;
     uint4 kk[per], vv[per];
     #pragma unroll
     for (int i = 0; i < per; ++i) {
-        const int e = t + i * 384, j = e / 32, c = e % 32;
+        const int e = t + i * THREADS, j = e / 32, c = e % 32;
         kk[i] = vv[i] = make_uint4(0, 0, 0, 0);
         if (e < q4_flash_chunk * 32 && j < n) {
             const int token = q4_cache_token(rb, start + j, length, capacity);
@@ -330,7 +381,7 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split(
             vv[i] = reinterpret_cast<const uint4*>(v)[offset];
         }
     }
-    const uint4 u = reinterpret_cast<const uint4*>(q)[(row * 24 + kv * 12) * 32 + t];
+    const uint4 u = reinterpret_cast<const uint4*>(q)[(row * NH_Q + kv * H_PER_KV) * 32 + t];
     {
         const half2* h2 = reinterpret_cast<const half2*>(&u);
         float* dst = &qs[0][0] + t * 8;
@@ -343,14 +394,13 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split(
     }
     #pragma unroll
     for (int i = 0; i < per; ++i) {
-        const int e = t + i * 384, j = e / 32, c = e % 32;
+        const int e = t + i * THREADS, j = e / 32, c = e % 32;
         if (e < q4_flash_chunk * 32) {
             *reinterpret_cast<uint4*>(&ks[j][c * 8]) = kk[i];
             *reinterpret_cast<uint4*>(&vs[j][c * 8]) = vv[i];
         }
     }
     __syncthreads();
-    // Scores: warp = query head, lane = chunk index; four independent partial sums.
     float part[4] = {};
     #pragma unroll 8
     for (int c = 0; c < 32; ++c) {
@@ -374,10 +424,9 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split(
     #pragma unroll
     for (int o = 16; o; o /= 2) l += __shfl_xor_sync(0xffffffffu, l, o);
     ps[lane][warp] = p;
-    const size_t head_slot = (size_t(row) * 24 + kv * 12 + warp) * q4_flash_splits + split;
+    const size_t head_slot = (size_t(row) * NH_Q + kv * H_PER_KV + warp) * q4_flash_splits + split;
     if (!lane) stats[head_slot] = make_float2(m, l);
     __syncthreads();
-    // P V: thread = (group of four heads, feature pair).
     const int group = t / 128, pair = t % 128;
     float acc[8] = {};
     for (int j = 0; j < n; ++j) {
@@ -390,18 +439,18 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split(
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const size_t slot = (size_t(row) * 24 + kv * 12 + group * 4 + i) * q4_flash_splits + split;
+        const size_t slot = (size_t(row) * NH_Q + kv * H_PER_KV + group * 4 + i) * q4_flash_splits + split;
         reinterpret_cast<float2*>(partial)[slot * 128 + pair] = make_float2(acc[2 * i], acc[2 * i + 1]);
     }
 }
 
-__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine(
+template<int NH_Q>
+__device__ __forceinline__ void q4_flash_combine_impl(
     const float* partial, const float2* stats, const half* gate, half* out, int pos, const int* position) {
     if (position) pos = *position;
     const int head = blockIdx.x, row = blockIdx.y, pair = threadIdx.x;
     const int length = pos + row + 1, splits = (q4_visible_count(length) + q4_flash_chunk - 1) / q4_flash_chunk;
-    const size_t base = (size_t(row) * 24 + head) * q4_flash_splits;
-    // Chunk weights exp(m_s - M) and the denominator, computed once in shared memory.
+    const size_t base = (size_t(row) * NH_Q + head) * q4_flash_splits;
     __shared__ float weight[q4_flash_splits + 3];
     __shared__ float total;
     const float2 ml = pair < splits ? stats[base + pair] : make_float2(-1e30f, 0.f);
@@ -439,36 +488,36 @@ __global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine(
     }
     const float inv = total > 0.f ? 1.f / total : 0.f;
     const float xs = (x[0] + x[1]) + (x[2] + x[3]), ys = (y[0] + y[1]) + (y[2] + y[3]);
-    const half2 g = reinterpret_cast<const half2*>(gate)[(row * 24 + head) * 256 + 128 + pair];
-    reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
+    const half2 g = reinterpret_cast<const half2*>(gate)[(row * NH_Q + head) * 256 + 128 + pair];
+    reinterpret_cast<half2*>(out)[(row * NH_Q + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
 }
 
-// Shared-prefix + per-branch suffix Flash-Next split-KV attention (B=1..8 lockstep branches).
-// Bitwise identical to `m3tis_qwen4_flash_split` + `m3tis_qwen4_flash_combine` in both dense
-// (length <= 2051) and sparse (length > 2051) regimes.
-__global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
+template<int NH_Q>
+__device__ __forceinline__ void q4_flash_split_shared_impl(
     const half* q, const half* prefix_k, const half* prefix_v,
     const half* branch_k, const half* branch_v,
     const int* blocks, float* partial, float2* stats,
     const int* slot_map, const int* row_lengths,
     int prefix_len, int suffix_cap, int capacity) {
+    constexpr int H_PER_KV = NH_Q / 2;
+    constexpr int THREADS = H_PER_KV * 32;
     const int split = blockIdx.x, kv = blockIdx.y, row = blockIdx.z;
     const int length = row_lengths[row], count = q4_visible_count(length);
     const int start = split * q4_flash_chunk;
     if (start >= count) return;
     const int n = min(q4_flash_chunk, count - start);
     const int b_slot = slot_map[row];
-    __shared__ __align__(16) float qs[12][256];
+    __shared__ __align__(16) float qs[H_PER_KV][256];
     __shared__ __align__(16) half ks[q4_flash_chunk][264];
     __shared__ __align__(16) half vs[q4_flash_chunk][256];
-    __shared__ __align__(16) float ps[q4_flash_chunk][12];
+    __shared__ __align__(16) float ps[q4_flash_chunk][H_PER_KV];
     const int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const int* rb = blocks ? blocks + row * 512 : nullptr;
-    constexpr int per = (q4_flash_chunk * 32 + 383) / 384;
+    constexpr int per = (q4_flash_chunk * 32 + THREADS - 1) / THREADS;
     uint4 kk[per], vv[per];
     #pragma unroll
     for (int i = 0; i < per; ++i) {
-        const int e = t + i * 384, j = e / 32, c = e % 32;
+        const int e = t + i * THREADS, j = e / 32, c = e % 32;
         kk[i] = vv[i] = make_uint4(0, 0, 0, 0);
         if (e < q4_flash_chunk * 32 && j < n) {
             const int token = q4_cache_token(rb, start + j, length, capacity);
@@ -484,7 +533,7 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
             }
         }
     }
-    const uint4 u = reinterpret_cast<const uint4*>(q)[(row * 24 + kv * 12) * 32 + t];
+    const uint4 u = reinterpret_cast<const uint4*>(q)[(row * NH_Q + kv * H_PER_KV) * 32 + t];
     {
         const half2* h2 = reinterpret_cast<const half2*>(&u);
         float* dst = &qs[0][0] + t * 8;
@@ -497,7 +546,7 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
     }
     #pragma unroll
     for (int i = 0; i < per; ++i) {
-        const int e = t + i * 384, j = e / 32, c = e % 32;
+        const int e = t + i * THREADS, j = e / 32, c = e % 32;
         if (e < q4_flash_chunk * 32) {
             *reinterpret_cast<uint4*>(&ks[j][c * 8]) = kk[i];
             *reinterpret_cast<uint4*>(&vs[j][c * 8]) = vv[i];
@@ -527,7 +576,7 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
     #pragma unroll
     for (int o = 16; o; o /= 2) l += __shfl_xor_sync(0xffffffffu, l, o);
     ps[lane][warp] = p;
-    const size_t head_slot = (size_t(row) * 24 + kv * 12 + warp) * q4_flash_splits + split;
+    const size_t head_slot = (size_t(row) * NH_Q + kv * H_PER_KV + warp) * q4_flash_splits + split;
     if (!lane) stats[head_slot] = make_float2(m, l);
     __syncthreads();
     const int group = t / 128, pair = t % 128;
@@ -542,16 +591,17 @@ __global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const size_t slot = (size_t(row) * 24 + kv * 12 + group * 4 + i) * q4_flash_splits + split;
+        const size_t slot = (size_t(row) * NH_Q + kv * H_PER_KV + group * 4 + i) * q4_flash_splits + split;
         reinterpret_cast<float2*>(partial)[slot * 128 + pair] = make_float2(acc[2 * i], acc[2 * i + 1]);
     }
 }
 
-__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_shared(
+template<int NH_Q>
+__device__ __forceinline__ void q4_flash_combine_shared_impl(
     const float* partial, const float2* stats, const half* gate, half* out, const int* row_lengths) {
     const int head = blockIdx.x, row = blockIdx.y, pair = threadIdx.x;
     const int length = row_lengths[row], splits = (q4_visible_count(length) + q4_flash_chunk - 1) / q4_flash_chunk;
-    const size_t base = (size_t(row) * 24 + head) * q4_flash_splits;
+    const size_t base = (size_t(row) * NH_Q + head) * q4_flash_splits;
     __shared__ float weight[q4_flash_splits + 3];
     __shared__ float total;
     const float2 ml = pair < splits ? stats[base + pair] : make_float2(-1e30f, 0.f);
@@ -589,6 +639,55 @@ __global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_shared(
     }
     const float inv = total > 0.f ? 1.f / total : 0.f;
     const float xs = (x[0] + x[1]) + (x[2] + x[3]), ys = (y[0] + y[1]) + (y[2] + y[3]);
-    const half2 g = reinterpret_cast<const half2*>(gate)[(row * 24 + head) * 256 + 128 + pair];
-    reinterpret_cast<half2*>(out)[(row * 24 + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
+    const half2 g = reinterpret_cast<const half2*>(gate)[(row * NH_Q + head) * 256 + 128 + pair];
+    reinterpret_cast<half2*>(out)[(row * NH_Q + head) * 128 + pair] = gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
+}
+}
+
+__global__ void __launch_bounds__(384) m3tis_qwen4_flash_split(
+    const half* q, const half* k, const half* v, const int* blocks, float* partial, float2* stats,
+    int pos, int capacity, const int* position) {
+    q4_flash_split_impl<24>(q, k, v, blocks, partial, stats, pos, capacity, position);
+}
+__global__ void __launch_bounds__(256) m3tis_qwen4_flash_split_h16(
+    const half* q, const half* k, const half* v, const int* blocks, float* partial, float2* stats,
+    int pos, int capacity, const int* position) {
+    q4_flash_split_impl<16>(q, k, v, blocks, partial, stats, pos, capacity, position);
+}
+
+__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine(
+    const float* partial, const float2* stats, const half* gate, half* out, int pos, const int* position) {
+    q4_flash_combine_impl<24>(partial, stats, gate, out, pos, position);
+}
+__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_h16(
+    const float* partial, const float2* stats, const half* gate, half* out, int pos, const int* position) {
+    q4_flash_combine_impl<16>(partial, stats, gate, out, pos, position);
+}
+
+__global__ void __launch_bounds__(384) m3tis_qwen4_flash_split_shared(
+    const half* q, const half* prefix_k, const half* prefix_v,
+    const half* branch_k, const half* branch_v,
+    const int* blocks, float* partial, float2* stats,
+    const int* slot_map, const int* row_lengths,
+    int prefix_len, int suffix_cap, int capacity) {
+    q4_flash_split_shared_impl<24>(q, prefix_k, prefix_v, branch_k, branch_v, blocks, partial, stats,
+                                   slot_map, row_lengths, prefix_len, suffix_cap, capacity);
+}
+__global__ void __launch_bounds__(256) m3tis_qwen4_flash_split_shared_h16(
+    const half* q, const half* prefix_k, const half* prefix_v,
+    const half* branch_k, const half* branch_v,
+    const int* blocks, float* partial, float2* stats,
+    const int* slot_map, const int* row_lengths,
+    int prefix_len, int suffix_cap, int capacity) {
+    q4_flash_split_shared_impl<16>(q, prefix_k, prefix_v, branch_k, branch_v, blocks, partial, stats,
+                                   slot_map, row_lengths, prefix_len, suffix_cap, capacity);
+}
+
+__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_shared(
+    const float* partial, const float2* stats, const half* gate, half* out, const int* row_lengths) {
+    q4_flash_combine_shared_impl<24>(partial, stats, gate, out, row_lengths);
+}
+__global__ void __launch_bounds__(128) m3tis_qwen4_flash_combine_shared_h16(
+    const float* partial, const float2* stats, const half* gate, half* out, const int* row_lengths) {
+    q4_flash_combine_shared_impl<16>(partial, stats, gate, out, row_lengths);
 }

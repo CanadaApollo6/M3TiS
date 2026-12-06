@@ -826,6 +826,213 @@ fn format_qwen_chatml_messages(
     s
 }
 
+fn qwen4_effort(enable_thinking: bool, reasoning_effort: Option<&str>) -> &'static str {
+    if !enable_thinking {
+        return "off";
+    }
+    match reasoning_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("xhigh") => "xhigh",
+        Some("low" | "minimal") => "low",
+        Some("off") => "off",
+        _ => "high",
+    }
+}
+
+fn push_qwen4_parts(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPart]) {
+    for part in parts {
+        match part {
+            ChatContentPart::Text(t) => push_seg_text(segs, t),
+            ChatContentPart::Image(img_idx) => {
+                push_seg_text(segs, "<|vision_start|>");
+                segs.push(PromptSegment::ImagePlaceholder { image_idx: *img_idx });
+                push_seg_text(segs, "<|vision_end|>");
+            }
+        }
+    }
+}
+
+/// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s matching
+/// `Qwen4-35B-A3B`'s native `chat_template.jinja`.
+pub fn format_qwen4_messages_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<Vec<PromptSegment>, String> {
+    let effort = qwen4_effort(enable_thinking, reasoning_effort);
+    let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
+
+    push_seg_text(&mut segs, "<|im_start|>system\nReasoning effort is set to ");
+    push_seg_text(&mut segs, effort);
+    push_seg_text(&mut segs, ".");
+    if !tools.is_empty() {
+        push_seg_text(&mut segs, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in tools {
+            if !t.defer_loading {
+                push_seg_text(&mut segs, "{\"type\": \"function\", \"function\": ");
+                push_seg_text(&mut segs, &t.function_json);
+                push_seg_text(&mut segs, "}\n");
+            }
+        }
+        push_seg_text(&mut segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    push_seg_text(&mut segs, "<|im_end|>\n");
+
+    // Sort contiguous text-only tool-result runs when every tool_call_id resolves to the
+    // preceding assistant's tool_calls (matching Qwen4 `chat_template.jinja`).
+    let mut ordered: Vec<&RichChatMessage> = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role == "tool" {
+            let start = i;
+            while i < messages.len() && messages[i].role == "tool" {
+                i += 1;
+            }
+            let run = &messages[start..i];
+            let has_media = run.iter().any(RichChatMessage::has_images);
+            let mut positions: Vec<Option<usize>> = Vec::with_capacity(run.len());
+            let mut unresolved = has_media;
+            for tm in run {
+                let pos = tm
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|cid| call_ids.iter().position(|&id| id == cid));
+                if pos.is_none() {
+                    unresolved = true;
+                }
+                positions.push(pos);
+            }
+            if !unresolved {
+                let mut pairs: Vec<(usize, &RichChatMessage)> = positions
+                    .into_iter()
+                    .zip(run.iter())
+                    .map(|(p, m)| (p.unwrap(), m))
+                    .collect();
+                pairs.sort_by_key(|(p, _)| *p);
+                for (_, m) in pairs {
+                    ordered.push(m);
+                }
+            } else {
+                ordered.extend(run.iter());
+            }
+        } else {
+            if messages[i].role == "assistant" {
+                call_ids.clear();
+                for tc in &messages[i].tool_calls {
+                    if !tc.id.is_empty() {
+                        call_ids.push(tc.id.as_str());
+                    }
+                }
+            }
+            ordered.push(&messages[i]);
+            i += 1;
+        }
+    }
+
+    for m in ordered {
+        match m.role.as_str() {
+            "system" | "developer" => {
+                if m.has_images() {
+                    return Err("system message cannot contain images".to_owned());
+                }
+                push_seg_text(&mut segs, "<|im_start|>system\n");
+                push_seg_text(&mut segs, &m.content);
+                push_seg_text(&mut segs, "<|im_end|>\n");
+            }
+            "user" => {
+                push_seg_text(&mut segs, "<|im_start|>user\n");
+                if m.has_images() {
+                    push_qwen4_parts(&mut segs, &m.content_parts);
+                } else {
+                    push_seg_text(&mut segs, &m.content);
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+            }
+            "assistant" => {
+                if m.has_images() {
+                    return Err("assistant message cannot contain images".to_owned());
+                }
+                let mut reasoning = m.reasoning_content.as_deref().unwrap_or("");
+                let mut content = m.content.trim();
+                if m.reasoning_content.is_none() {
+                    if let Some((before, after)) = content.split_once("</think>") {
+                        let r = before.rsplit_once("<think>").map_or(before, |(_, rhs)| rhs);
+                        reasoning = r.trim();
+                        content = after.trim();
+                    }
+                }
+                let reasoning = reasoning.trim();
+                push_seg_text(&mut segs, "<|im_start|>assistant\n<think>");
+                push_seg_text(&mut segs, reasoning);
+                push_seg_text(&mut segs, "</think>");
+                push_seg_text(&mut segs, content);
+                for tc in &m.tool_calls {
+                    push_seg_text(&mut segs, "<tool_call>\n<function=");
+                    push_seg_text(&mut segs, &tc.name);
+                    push_seg_text(&mut segs, ">\n");
+                    for (k, v) in &tc.args_kv {
+                        push_seg_text(&mut segs, "<parameter=");
+                        push_seg_text(&mut segs, k);
+                        push_seg_text(&mut segs, ">\n");
+                        push_seg_text(&mut segs, v);
+                        push_seg_text(&mut segs, "\n</parameter>\n");
+                    }
+                    push_seg_text(&mut segs, "</function>\n</tool_call>");
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+            }
+            "tool" => {
+                push_seg_text(&mut segs, "<|im_start|>tool\n");
+                if m.has_images() {
+                    push_qwen4_parts(&mut segs, &m.content_parts);
+                } else {
+                    push_seg_text(&mut segs, &m.content);
+                }
+                push_seg_text(&mut segs, "\n<|im_end|>\n");
+            }
+            _ => {
+                push_seg_text(&mut segs, "<|im_start|>user\n");
+                if m.has_images() {
+                    push_qwen4_parts(&mut segs, &m.content_parts);
+                } else {
+                    push_seg_text(&mut segs, &m.content);
+                }
+                push_seg_text(&mut segs, "<|im_end|>\n");
+            }
+        }
+    }
+
+    push_seg_text(&mut segs, "<|im_start|>assistant\n<think>");
+    if effort == "off" {
+        push_seg_text(&mut segs, "</think>");
+    }
+    Ok(segs)
+}
+
+/// Format OpenAI chat messages + optional tools using `Qwen4-35B-A3B`'s native `chat_template.jinja`.
+pub fn format_qwen4_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let segs = format_qwen4_messages_segments(messages, tools, enable_thinking, reasoning_effort)
+        .unwrap_or_default();
+    let mut out = String::new();
+    for seg in segs {
+        if let PromptSegment::Text(t) = seg {
+            out.push_str(&t);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
     Thinking,
@@ -2139,5 +2346,60 @@ mod tests {
         assert_eq!(hist_text, "Allowed prefix.");
         assert!(hist_urls.is_empty());
         assert!(hist_parts.is_empty());
+    }
+
+    #[test]
+    fn format_qwen4_matches_jinja_template_effort_tools_and_generation_prompt() {
+        let msgs = vec![RichChatMessage {
+            role: "user".into(),
+            content: "Hello".into(),
+            content_parts: vec![],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let on = format_qwen4_messages(&msgs, &[], true, None);
+        assert!(on.starts_with("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"));
+        assert!(on.ends_with("<|im_start|>assistant\n<think>"));
+        assert!(!on.ends_with("<think>\n"));
+
+        let off = format_qwen4_messages(&msgs, &[], false, None);
+        assert!(off.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
+        assert!(off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let with_tool = vec![
+            RichChatMessage {
+                role: "user".into(),
+                content: "Check time".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                content_parts: vec![],
+                reasoning_content: Some("Need tool.".into()),
+                tool_calls: vec![ToolCallMsg {
+                    id: "call_1".into(),
+                    name: "clock".into(),
+                    args_kv: vec![("tz".into(), "UTC".into())],
+                }],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "tool".into(),
+                content: "12:00".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("call_1".into()),
+            },
+        ];
+        let formatted_tool = format_qwen4_messages(&with_tool, &[], true, Some("low"));
+        assert!(formatted_tool.starts_with("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"));
+        assert!(formatted_tool.contains("<|im_start|>tool\n12:00\n<|im_end|>\n"));
+        assert!(formatted_tool.ends_with("<|im_start|>assistant\n<think>"));
     }
 }

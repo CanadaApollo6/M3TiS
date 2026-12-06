@@ -29,6 +29,11 @@ pub fn multi_row_radix() -> bool {
 
 pub struct Qwen4ExpOps {
     _module: CudaModule,
+    d: usize,
+    r: usize,
+    e: usize,
+    top_k: usize,
+    nh_v: usize,
     expand: CudaFunction,
     publish_routes: CudaFunction,
     wait_routes: CudaFunction,
@@ -42,8 +47,8 @@ pub struct Qwen4ExpOps {
     compact_members: CudaFunction,
     norm: CudaFunction,
     linear: CudaFunction,
-    linear_k2560: CudaFunction,
-    linear_k2560_rows: CudaFunction,
+    linear_k: CudaFunction,
+    linear_k_rows: CudaFunction,
     linear_tile2: CudaFunction,
     linear_tile8: CudaFunction,
     linear_tile8_half: CudaFunction,
@@ -97,18 +102,39 @@ pub struct Qwen4ExpOps {
     hc8_norm_up_mix_apply_sr: CudaFunction,
     /// Multi-row (grid y = rows) entry points of the six kernels above, in the order down, down apply, down apply_sr, up_mix, up_mix apply, up_mix apply_sr.
     hc8_rows: [CudaFunction; 6],
+    tap_copy_bf16: CudaFunction,
 }
 
 impl Qwen4ExpOps {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
+        Self::load_for_dim(ctx, 2560)
+    }
+
+    /// Load Qwen4 CUDA ops specialized for `dim = 2560` (`qwen4_exp` 125B) or `dim = 2048` (`qwen4_moe` 35B-A3B).
+    pub fn load_for_dim(ctx: &Arc<CudaContext>, dim: usize) -> Result<Self> {
+        let (d, r, e, top_k, nh_v, d_suf, r_suf, e_suf, k_suf, h_suf, v_suf, ng_suf, rtr_tc) = match dim {
+            2560 => (2560, 320, 512, 10, 48, "", "", "", "", "", "", "", "q4_router_tc"),
+            2048 => (2048, 256, 256, 8, 32, "_d2048", "_r256", "_e256", "_k2048", "_h16", "_v32", "_128", "q4_router_tc_k2048_n256"),
+            _ => return Err(crate::CudaError {
+                op: "Qwen4ExpOps::load_for_dim",
+                code: -1,
+                msg: format!("unsupported Qwen4 hidden dim: {dim}"),
+            }),
+        };
         let m = ctx.load_module(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/qwen4_exp_ops.cubin"
         )))?;
+        let f = |name: String| m.function(&name);
         Ok(Self {
+            d,
+            r,
+            e,
+            top_k,
+            nh_v,
             expand: m.function("q4_expand")?,
-            publish_routes: m.function("q4_publish_routes")?,
-            wait_routes: m.function("q4_wait_routes")?,
+            publish_routes: f(format!("q4_publish_routes{e_suf}"))?,
+            wait_routes: f(format!("q4_wait_routes{e_suf}"))?,
             wait_flag: m.function("q4_wait_flag")?,
             publish_rows: m.function("q4_publish_rows")?,
             wait_rows: m.function("q4_wait_rows")?,
@@ -118,33 +144,33 @@ impl Qwen4ExpOps {
             compact_members: m.function("q4_compact_members")?,
             norm: m.function("q4_norm")?,
             linear: m.function("q4_linear")?,
-            linear_k2560: m.function("q4_linear_k2560")?,
-            linear_k2560_rows: m.function("q4_linear_k2560_rows")?,
+            linear_k: f(format!("q4_linear_k{d}"))?,
+            linear_k_rows: f(format!("q4_linear_k{d}_rows"))?,
             linear_tile2: m.function("q4_linear_tile2")?,
             linear_tile8: m.function("q4_linear_tile8")?,
             linear_tile8_half: m.function("q4_linear_tile8_half")?,
-            project_rows8: m.function("q4_project_rows8")?,
-            project_ple_rows4: m.function("q4_project_ple_rows4")?,
+            project_rows8: f(format!("q4_project_rows8{k_suf}"))?,
+            project_ple_rows4: f(format!("q4_project_ple_rows4{k_suf}"))?,
             pack_hc: m.function("q4_pack_hc")?,
-            small_projection: m.function("q4_small_projections")?,
-            hc_vec: m.function("q4_hc_vec")?,
-            hc_tile: m.function("q4_hc_tile")?,
-            up_mix: m.function("q4_up_mix")?,
-            up_mix_rows: m.function("q4_hc_up_rows")?,
-            hc_down_tc: [m.function("q4_hc_down_tc")?, m.function("q4_hc_down_tc_h")?],
+            small_projection: f(format!("q4_small_projections{k_suf}"))?,
+            hc_vec: f(format!("q4_hc_vec{d_suf}"))?,
+            hc_tile: f(format!("q4_hc_tile{d_suf}"))?,
+            up_mix: f(format!("q4_up_mix{r_suf}"))?,
+            up_mix_rows: f(format!("q4_hc_up_rows{r_suf}"))?,
+            hc_down_tc: [f(format!("q4_hc_down_tc{d_suf}"))?, f(format!("q4_hc_down_tc_h{d_suf}"))?],
             hc_down_reduce: m.function("q4_hc_down_reduce")?,
-            hc_inject_rows: m.function("q4_hc_inject_rows")?,
-            hc_up_tc: [m.function("q4_hc_up_tc")?, m.function("q4_hc_up_tc_h")?],
-            sparse_prefill_tc: m.function("q4_sparse_prefill_tc")?,
+            hc_inject_rows: f(format!("q4_hc_inject_rows{d_suf}"))?,
+            hc_up_tc: [f(format!("q4_hc_up_tc{r_suf}"))?, f(format!("q4_hc_up_tc_h{r_suf}"))?],
+            sparse_prefill_tc: f(format!("q4_sparse_prefill_tc{h_suf}"))?,
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
             ple_gate: m.function("q4_ple_gate")?,
             ple_conv: m.function("q4_ple_conv")?,
-            ngram: m.function("q4_ngram")?,
+            ngram: f(format!("q4_ngram{ng_suf}"))?,
             index_stage: m.function("q4_index_stage")?,
             index_pool: m.function("q4_index_pool")?,
             index_freqs: m.function("q4_index_freqs")?,
-            gdn_conv_step: m.function("q4_gdn_conv_step")?,
+            gdn_conv_step: f(format!("q4_gdn_conv_step{v_suf}"))?,
             mtp_combine: m.function("q4_mtp_combine")?,
             index_stage_tab: m.function("q4_index_stage_tab")?,
             index_pool_tab: m.function("q4_index_pool_tab")?,
@@ -159,26 +185,27 @@ impl Qwen4ExpOps {
                             m.function("q4_index1_4096")?, m.function("q4_index1_8192")?],
             hc8_quantize: m.function("q4_hc8_quantize")?,
             hc8_dequant: m.function("q4_hc8_dequant")?,
-            hc8_norm_down: m.function("q4_hc8_norm_down")?,
-            hc8_norm_down_apply: m.function("q4_hc8_norm_down_apply")?,
-            hc8_norm_down_apply_sr: m.function("q4_hc8_norm_down_apply_sr")?,
-            hc8_norm_up_mix: m.function("q4_hc8_norm_up_mix")?,
-            hc8_norm_up_mix_apply: m.function("q4_hc8_norm_up_mix_apply")?,
+            hc8_norm_down: f(format!("q4_hc8_norm_down{d_suf}"))?,
+            hc8_norm_down_apply: f(format!("q4_hc8_norm_down_apply{d_suf}"))?,
+            hc8_norm_down_apply_sr: f(format!("q4_hc8_norm_down_apply_sr{d_suf}"))?,
+            hc8_norm_up_mix: f(format!("q4_hc8_norm_up_mix{d_suf}"))?,
+            hc8_norm_up_mix_apply: f(format!("q4_hc8_norm_up_mix_apply{d_suf}"))?,
             gdn_prep: m.function("q4_gdn_prep")?,
             gdn_prefill: m.function("q4_gdn_prefill")?,
-            project_exact_f16: m.function("q4_project_exact_f16")?,
-            project_exact_packed: m.function("q4_project_exact_packed")?,
-            hc_norm_inject: [m.function("q4_hc_norm_inject")?, m.function("q4_hc_norm_inject_h")?],
-            router_tc: m.function("q4_router_tc")?,
-            hc8_norm_up_mix_apply_sr: m.function("q4_hc8_norm_up_mix_apply_sr")?,
+            project_exact_f16: f(format!("q4_project_exact_f16{k_suf}"))?,
+            project_exact_packed: f(format!("q4_project_exact_packed{k_suf}"))?,
+            hc_norm_inject: [f(format!("q4_hc_norm_inject{d_suf}"))?, f(format!("q4_hc_norm_inject_h{d_suf}"))?],
+            router_tc: m.function(rtr_tc)?,
+            hc8_norm_up_mix_apply_sr: f(format!("q4_hc8_norm_up_mix_apply_sr{d_suf}"))?,
             hc8_rows: [
-                m.function("q4_hc8_norm_down_rows")?,
-                m.function("q4_hc8_norm_down_apply_rows")?,
-                m.function("q4_hc8_norm_down_apply_sr_rows")?,
-                m.function("q4_hc8_norm_up_mix_rows")?,
-                m.function("q4_hc8_norm_up_mix_apply_rows")?,
-                m.function("q4_hc8_norm_up_mix_apply_sr_rows")?,
+                f(format!("q4_hc8_norm_down_rows{d_suf}"))?,
+                f(format!("q4_hc8_norm_down_apply_rows{d_suf}"))?,
+                f(format!("q4_hc8_norm_down_apply_sr_rows{d_suf}"))?,
+                f(format!("q4_hc8_norm_up_mix_rows{d_suf}"))?,
+                f(format!("q4_hc8_norm_up_mix_apply_rows{d_suf}"))?,
+                f(format!("q4_hc8_norm_up_mix_apply_sr_rows{d_suf}"))?,
             ],
+            tap_copy_bf16: m.function("q4_tap_copy_bf16")?,
             _module: m,
         })
     }
@@ -194,14 +221,17 @@ impl Qwen4ExpOps {
         assert!(tile == 16 || tile == 32);
         let mut pairs = pairs as i32;
         let mut tile = tile as i32;
+        let mut num_experts = self.e as i32;
+        let mut top_k = self.top_k as i32;
         let mut histogram = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut mapped).cast(),
-            (&raw mut offsets).cast(), (&raw mut count).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast()];
+            (&raw mut offsets).cast(), (&raw mut count).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast(),
+            (&raw mut num_experts).cast()];
         let mut fill = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut offsets).cast(),
             (&raw mut uids).cast(), (&raw mut members).cast(), (&raw mut pairs).cast(), (&raw mut tile).cast(),
-            (&raw mut pos).cast()];
+            (&raw mut pos).cast(), (&raw mut top_k).cast()];
         unsafe {
             self.compact_counts.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut histogram)?;
-            self.compact_members.launch((512, 1, 1), (256, 1, 1), 0, stream, &mut fill)
+            self.compact_members.launch((self.e as u32, 1, 1), (256, 1, 1), 0, stream, &mut fill)
         }
     }
 
@@ -236,8 +266,9 @@ impl Qwen4ExpOps {
                         mut row: CuDevicePtr, mut missing: CuDevicePtr, count: usize) -> Result<()> {
         assert!(count <= 96);
         let mut count = count as i32;
+        let mut num_experts = self.e as i32;
         let mut args = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut row).cast(),
-            (&raw mut missing).cast(), (&raw mut count).cast()];
+            (&raw mut missing).cast(), (&raw mut count).cast(), (&raw mut num_experts).cast()];
         unsafe { self.publish_rows.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
@@ -259,11 +290,11 @@ impl Qwen4ExpOps {
         mut miss_flags: CuDevicePtr, vram_slots: usize, count: usize,
     ) -> Result<()> {
         assert!(count <= 96);
-        let (mut slots_i, mut count_i) = (vram_slots as i32, count as i32);
+        let (mut slots_i, mut count_i, mut num_experts) = (vram_slots as i32, count as i32, self.e as i32);
         let mut args = [
             (&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut row).cast(),
             (&raw mut missing).cast(), (&raw mut hit_slots).cast(), (&raw mut miss_flags).cast(),
-            (&raw mut slots_i).cast(), (&raw mut count_i).cast(),
+            (&raw mut slots_i).cast(), (&raw mut count_i).cast(), (&raw mut num_experts).cast(),
         ];
         unsafe { self.publish_rows_split.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
@@ -278,26 +309,26 @@ impl Qwen4ExpOps {
         mut fault: CuDevicePtr, mut timeout_ns: u64,
     ) -> Result<()> {
         assert!(count <= 96);
-        let (mut slots_i, mut count_i) = (vram_slots as i32, count as i32);
+        let (mut slots_i, mut count_i, mut num_experts) = (vram_slots as i32, count as i32, self.e as i32);
         let mut args = [
             (&raw mut grant).cast(), (&raw mut missing).cast(), (&raw mut picks).cast(),
             (&raw mut map).cast(), (&raw mut miss_flags).cast(), (&raw mut miss_slots).cast(),
-            (&raw mut slots_i).cast(), (&raw mut count_i).cast(),
+            (&raw mut slots_i).cast(), (&raw mut count_i).cast(), (&raw mut num_experts).cast(),
             (&raw mut fault).cast(), (&raw mut timeout_ns).cast(),
         ];
         unsafe { self.wait_rows_split.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
-    /// Router logits (2,560 x 512, FP16 weights) of 2 to 8 verify rows, each bit-identical to
+    /// Router logits (`d x e`, FP16 weights) of 1 to 8 verify rows, each bit-identical to
     /// the singleton router; the weights are read once for all rows.
     pub fn router_rows(&self, stream: &Stream, mut x: CuDevicePtr, mut w: CuDevicePtr, mut y: CuDevicePtr,
                        rows: usize) -> Result<()> {
         assert!((1..=8).contains(&rows));
-        let mut outputs = 512i32;
+        let mut outputs = self.e as i32;
         let mut rows = rows as i32;
         let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(),
             (&raw mut outputs).cast(), (&raw mut rows).cast()];
-        unsafe { self.linear_k2560_rows.launch((128, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+        unsafe { self.linear_k_rows.launch(((self.e / 4) as u32, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// Spin until the mapped `flag` word is nonzero, bounded by `timeout_ns` like `wait_routes`.
@@ -585,21 +616,21 @@ impl Qwen4ExpOps {
             return Ok(());
         }
         let tiled = rows.is_multiple_of(4) && outputs >= 256;
-        let scatter = inputs == 2560 && rows.is_multiple_of(8) && outputs.is_multiple_of(32);
-        let ple = matches!(mode, Projection::Ple) && matches!(outputs, 2560 | 10240);
-        let router = matches!(mode, Projection::Plain) && outputs == 512;
+        let scatter = inputs == self.d && rows.is_multiple_of(8) && outputs.is_multiple_of(32);
+        let ple = matches!(mode, Projection::Ple) && (outputs == self.d || outputs == 4 * self.d);
+        let router = matches!(mode, Projection::Plain) && outputs == self.e;
         let (kernel, columns, groups, threads) = if scatter && rows >= 128 && (ple || router) {
             (&self.project_rows8, 16, rows / 8, 128)
         } else if scatter && rows >= 16 && ple {
             (&self.project_ple_rows4, 32, rows / 4, 128)
         } else if tiled && matches!(mode, Projection::Ple) && outputs.is_multiple_of(8) {
             (&self.linear_tile8_half, 32, rows / 4, 128)
-        } else if tiled && outputs == 320 {
+        } else if tiled && outputs == self.r {
             (&self.linear_tile2, 8, rows / 4, 128)
         } else if tiled && outputs.is_multiple_of(8) {
             (&self.linear_tile8, 32, rows / 4, 128)
-        } else if rows == 1 && inputs == 2560 && router {
-            (&self.linear_k2560, 4, 1, 128)
+        } else if rows == 1 && inputs == self.d && router {
+            (&self.linear_k, 4, 1, 128)
         } else {
             (&self.linear, 8, rows, 256)
         };
@@ -647,7 +678,7 @@ impl Qwen4ExpOps {
         }
         let mut count = rows as i32;
         let mut args = [(&raw mut x).cast(), (&raw mut w).cast(), (&raw mut y).cast(), (&raw mut count).cast()];
-        unsafe { self.router_tc.launch((512 / 64, rows.div_ceil(32) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+        unsafe { self.router_tc.launch(((self.e / 64) as u32, rows.div_ceil(32) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     /// One HC site's `apply` (when `pending` = (post, sub)), `norm` (streams `x` -> `y`, D = 2560)
@@ -735,9 +766,9 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut inject).cast(),
             (&raw mut low).cast(), (&raw mut post).cast(), (&raw mut count).cast()];
         if rows <= 16 {
-            unsafe { self.hc_vec.launch((40 + side, rows as u32, 1), (256, 1, 1), 0, stream, &mut args) }
+            unsafe { self.hc_vec.launch(((self.r / 8) as u32 + side, rows as u32, 1), (256, 1, 1), 0, stream, &mut args) }
         } else {
-            unsafe { self.hc_tile.launch((20 + 8 * side, rows.div_ceil(8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
+            unsafe { self.hc_tile.launch(((self.r / 16) as u32 + 8 * side, rows.div_ceil(8) as u32, 1), (128, 1, 1), 0, stream, &mut args) }
         }
     }
 
@@ -753,14 +784,16 @@ impl Qwen4ExpOps {
     /// K slices of the tensor-core down projection; `hc_down_tc_scratch` sizes its partial sums.
     pub const HC_TC_SPLITS: usize = 8;
     pub fn hc_down_tc_scratch(rows: usize) -> usize {
-        Self::HC_TC_SPLITS * rows.next_multiple_of(128) * 320 * 4
+        Self::hc_down_tc_scratch_for(rows, 320)
+    }
+    pub fn hc_down_tc_scratch_for(rows: usize, lowrank: usize) -> usize {
+        Self::HC_TC_SPLITS * rows.next_multiple_of(128) * lowrank * 4
+    }
+    pub fn hc_down_tc_scratch_bytes(&self, rows: usize) -> usize {
+        Self::hc_down_tc_scratch_for(rows, self.r)
     }
 
-    /// Tensor-core prefill down projection with row-major FP16 `down` [320, 10,240]. FP32 inputs
-    /// split into an FP16 hi/lo pair, so `low` matches `hc_down` to rounding but not bit for bit;
-    /// `half` takes FP16 inputs (`hc_norm_inject`'s `half` output) in one MMA per step.
-    /// The optional inject side runs `hc_down`'s exact code on FP32 inputs only.
-    /// `part` holds `hc_down_tc_scratch(rows)` bytes.
+    /// Tensor-core prefill down projection with row-major FP16 `down` `[r, 4*d]`.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_down_tc(
         &self, stream: &Stream, mut inputs: CuDevicePtr, mut down: CuDevicePtr, mut inject: CuDevicePtr,
@@ -771,16 +804,17 @@ impl Qwen4ExpOps {
         let tile = if half { 128 } else { 64 };
         let padded = rows.next_multiple_of(tile);
         let splits = Self::HC_TC_SPLITS;
-        let (mut count, mut pad, mut kslice, mut nsplit) = (rows as i32, padded as i32, (10240 / splits) as i32, splits as i32);
+        let (mut count, mut pad, mut kslice, mut nsplit, mut lowrank) =
+            (rows as i32, padded as i32, (4 * self.d / splits) as i32, splits as i32, self.r as i32);
         let mut args = [(&raw mut inputs).cast(), (&raw mut down).cast(), (&raw mut part).cast(),
             (&raw mut count).cast(), (&raw mut pad).cast(), (&raw mut kslice).cast()];
         unsafe {
-            self.hc_down_tc[usize::from(half)].launch((5, (padded / tile) as u32, splits as u32),
+            self.hc_down_tc[usize::from(half)].launch(((self.r / 64) as u32, (padded / tile) as u32, splits as u32),
                                                       (if half { 256 } else { 128 }, 1, 1), 0, stream, &mut args)?;
         }
         let mut args = [(&raw mut part).cast(), (&raw mut low).cast(), (&raw mut count).cast(),
-            (&raw mut pad).cast(), (&raw mut nsplit).cast()];
-        unsafe { self.hc_down_reduce.launch(((rows * 320).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)? };
+            (&raw mut pad).cast(), (&raw mut nsplit).cast(), (&raw mut lowrank).cast()];
+        unsafe { self.hc_down_reduce.launch(((rows * self.r).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)? };
         if inject != 0 {
             let mut args = [(&raw mut inputs).cast(), (&raw mut inject).cast(), (&raw mut post).cast()];
             unsafe { self.hc_inject_rows.launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)? };
@@ -817,11 +851,11 @@ impl Qwen4ExpOps {
     }
 
     /// Quantize a row-major FP16 `[rows, k]` matrix to INT8 with one FP16 scale per 64 inputs.
-    /// `tiled` selects the singleton up-projection layout (`rows` = 10,240, `k` = 320).
+    /// `tiled` selects the singleton up-projection layout (`rows == 4 * d`, `k == r`).
     #[allow(clippy::too_many_arguments)]
     pub fn hc8_quantize(&self, stream: &Stream, mut w: CuDevicePtr, mut q: CuDevicePtr, mut scales: CuDevicePtr,
                         rows: usize, k: usize, tiled: bool) -> Result<()> {
-        assert!(k.is_multiple_of(64) && (!tiled || (rows == 10240 && k == 320)));
+        assert!(k.is_multiple_of(64) && (!tiled || (rows == 4 * self.d && k == self.r)));
         let warps = rows * k / 64;
         let (mut r, mut kk, mut t) = (rows as i32, k as i32, i32::from(tiled));
         let mut args = [(&raw mut w).cast(), (&raw mut q).cast(), (&raw mut scales).cast(),
@@ -867,7 +901,7 @@ impl Qwen4ExpOps {
             (Some(_), None) => (if rows > 1 { &self.hc8_rows[1] } else { &self.hc8_norm_down_apply }, &mut args[..10]),
             (None, _) => (if rows > 1 { &self.hc8_rows[0] } else { &self.hc8_norm_down }, &mut args[..8]),
         };
-        unsafe { f.launch((80, rows as u32, 1), (256, 1, 1), 0, stream, args) }
+        unsafe { f.launch((((self.r / 16) * 4) as u32, rows as u32, 1), (256, 1, 1), 0, stream, args) }
     }
 
     /// Singleton INT8 up projection and four-stream mix from `hc8_norm_down` partial sums;
@@ -891,7 +925,7 @@ impl Qwen4ExpOps {
             (Some(_), None) => (if rows > 1 { &self.hc8_rows[4] } else { &self.hc8_norm_up_mix_apply }, &mut args[..11]),
             (None, _) => (if rows > 1 { &self.hc8_rows[3] } else { &self.hc8_norm_up_mix }, &mut args[..9]),
         };
-        unsafe { f.launch((80, rows as u32, 1), (128, 1, 1), 0, stream, args) }
+        unsafe { f.launch(((self.d / 32) as u32, rows as u32, 1), (128, 1, 1), 0, stream, args) }
     }
 
     /// Fill the 32-entry index rotary frequency table that `index_update_ctrl` takes as `freqs`.
@@ -930,7 +964,7 @@ impl Qwen4ExpOps {
                         (&raw mut a).cast(), (&raw mut b).cast(), (&raw mut a_log).cast(),
                         (&raw mut dt_bias).cast(), (&raw mut s).cast(), (&raw mut out).cast(),
                         (&raw mut done).cast()];
-        unsafe { self.gdn_conv_step.launch((48, 4, 1), (32, 4, 1), 0, stream, &mut args) }
+        unsafe { self.gdn_conv_step.launch((self.nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut args) }
     }
 
     /// Apply the 320-wide hyper-connection up projection and mix its four streams.
@@ -1073,6 +1107,42 @@ impl Qwen4ExpOps {
             std::ptr::addr_of_mut!(emb).cast(),
         ];
         unsafe { self.ngram.launch(grid, (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Copy/reduce one DFlash2 hidden-state tap slot (`[rows, d]` BF16) into `dst[row, slot, :]`.
+    /// `mode`: 0 = direct `[rows, d]` f32, 1 = 4-stream mean, 2 = stream 0, 3 = 4-stream sum.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tap_copy_bf16(
+        &self,
+        stream: &Stream,
+        mut src: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        rows: usize,
+        d: usize,
+        n_taps: usize,
+        slot: usize,
+        mode: i32,
+    ) -> Result<()> {
+        let total = rows * d;
+        let grid = (total.div_ceil(256) as u32, 1, 1);
+        if grid.0 == 0 {
+            return Ok(());
+        }
+        let mut rows = rows as i32;
+        let mut d = d as i32;
+        let mut n_taps = n_taps as i32;
+        let mut slot = slot as i32;
+        let mut mode = mode;
+        let mut args = [
+            std::ptr::addr_of_mut!(src).cast(),
+            std::ptr::addr_of_mut!(dst).cast(),
+            std::ptr::addr_of_mut!(rows).cast(),
+            std::ptr::addr_of_mut!(d).cast(),
+            std::ptr::addr_of_mut!(n_taps).cast(),
+            std::ptr::addr_of_mut!(slot).cast(),
+            std::ptr::addr_of_mut!(mode).cast(),
+        ];
+        unsafe { self.tap_copy_bf16.launch(grid, (256, 1, 1), 0, stream, &mut args) }
     }
 }
 
