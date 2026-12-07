@@ -50,7 +50,8 @@ unsafe extern "C" {
     fn m3tis_fallocate_or_set_len(fd: c_int, len: i64) -> c_int;
     fn geteuid() -> u32;
 
-    fn m3tis_uring_init(entries: c_uint, want_sqpoll: c_int, out_errno: *mut c_int) -> *mut M3tisUring;
+    fn m3tis_uring_init_flags(entries: c_uint, want_sqpoll: c_int, single_issuer: c_int, out_errno: *mut c_int) -> *mut M3tisUring;
+    fn m3tis_uring_cancel_all(h: *mut M3tisUring, user_data: u64) -> c_int;
     fn m3tis_uring_is_sqpoll(h: *const M3tisUring) -> c_int;
     fn m3tis_uring_destroy(h: *mut M3tisUring);
     fn m3tis_uring_register_buffers(
@@ -538,6 +539,7 @@ pub struct IoRing {
     pub entries: u32,
     pub sqpoll: bool,
     pub registered_bufs: bool,
+    single_issuer: bool,
     inflight_sqes: usize,
     poisoned: bool,
     ioprio: u16,
@@ -569,8 +571,16 @@ impl IoRing {
     }
 
     pub fn new_with_priority(entries: u32, want_sqpoll: bool, priority: IoPriority) -> io::Result<Self> {
+        Self::with_flags(entries, want_sqpoll, priority, true)
+    }
+
+    pub fn new_transferable_with_priority(entries: u32, want_sqpoll: bool, priority: IoPriority) -> io::Result<Self> {
+        Self::with_flags(entries, want_sqpoll, priority, false)
+    }
+
+    fn with_flags(entries: u32, want_sqpoll: bool, priority: IoPriority, single_issuer: bool) -> io::Result<Self> {
         let mut err_no: c_int = 0;
-        let raw = unsafe { m3tis_uring_init(entries, if want_sqpoll { 1 } else { 0 }, &mut err_no) };
+        let raw = unsafe { m3tis_uring_init_flags(entries, want_sqpoll.into(), single_issuer.into(), &mut err_no) };
         if raw.is_null() {
             return Err(io::Error::from_raw_os_error(err_no));
         }
@@ -580,6 +590,7 @@ impl IoRing {
             entries,
             sqpoll,
             registered_bufs: false,
+            single_issuer,
             inflight_sqes: 0,
             poisoned: false,
             ioprio: priority.requested(),
@@ -837,9 +848,16 @@ impl IoRing {
         self.batch_sync(ops, stats, None)
     }
 
-    /// On an error with a false drain flag, keep all targets allocated and untouched.
-    /// The kernel may still write to them.
-    pub fn read_batch_sync_until(
+    /// Submit aligned reads and wait until completion, abort, or the deadline.
+    ///
+    /// # Safety
+    /// Every `ReadOp.dst` must be valid and writable for its length and exclusively owned
+    /// by the ring until `Ok(())` or `Err((_, true))`. After `Err((_, false))` the kernel
+    /// may still write unconfirmed destinations. Keep them exclusively available until the
+    /// ring has been cancelled and reaped to zero in-flight SQEs, or retire the ring and
+    /// retain those destinations indefinitely. If the abort callback panics, treat the
+    /// batch as unconfirmed.
+    pub unsafe fn read_batch_sync_until(
         &mut self,
         ops: &[ReadOp],
         stats: &mut IoStats,
@@ -1033,6 +1051,68 @@ impl IoRing {
             }
         }
     }
+
+    pub fn into_retired(self) -> RetiredIoRing {
+        assert!(!self.single_issuer, "single-issuer ring cannot change threads");
+        RetiredIoRing(self)
+    }
+
+    fn submit_remaining(&mut self) -> bool {
+        while self.sq_ready() != 0 {
+            match unsafe { m3tis_uring_submit(self.raw) } {
+                -4 | -11 | -16 | 0 => std::thread::yield_now(), // EINTR, EAGAIN, EBUSY
+                rc if rc < 0 => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn cancel_and_drain(&mut self) -> bool {
+        let mut ids = [0; MAX_BATCH_SQES];
+        let mut results = [0; MAX_BATCH_SQES];
+        while self.inflight_sqes != 0 {
+            // A failed or partial submit may have left counted SQEs in the submission queue.
+            if !self.submit_remaining() {
+                return false;
+            }
+            let rc = unsafe { m3tis_uring_cancel_all(self.raw, u64::MAX) };
+            if rc != -16 {
+                // Every SQE is single-shot. Count the cancel as well, even when a caller
+                // used the sentinel as its own request ID and either CQE can arrive first.
+                self.inflight_sqes += 1;
+                if (rc < 0 && rc != -4 && rc != -11) || !self.submit_remaining() {
+                    return false;
+                }
+                break;
+            }
+            // No room for the cancel SQE yet.
+            if self.reap(&mut ids[..1], &mut results[..1], 1, None).is_err() {
+                return false;
+            }
+        }
+        while self.inflight_sqes != 0 {
+            if self.reap(&mut ids, &mut results, 1, None).is_err() {
+                return false;
+            }
+        }
+        self.writes.clear();
+        true
+    }
+}
+
+/// Exclusive cleanup ownership of a ring created without the single-issuer flag.
+pub struct RetiredIoRing(IoRing);
+
+// SAFETY: construction checks the setup flags and consumes the only owner. Cleanup
+// only cancels and reaps requests, never dereferencing or reusing the caller's buffers.
+unsafe impl Send for RetiredIoRing {}
+
+impl RetiredIoRing {
+    /// On false, unconfirmed request buffers must stay allocated and untouched.
+    pub fn cancel_and_drain(&mut self) -> bool {
+        self.0.cancel_and_drain()
+    }
 }
 
 impl Drop for IoRing {
@@ -1053,8 +1133,17 @@ pub struct BoundedWriteRing {
 impl BoundedWriteRing {
     pub fn new(entries: u32, max_inflight: usize) -> io::Result<Self> {
         let ring = IoRing::new_with_priority(entries, false, IoPriority::BackgroundWrite)?;
+        Ok(Self::with_ring(ring, max_inflight))
+    }
+
+    pub fn new_transferable(entries: u32, max_inflight: usize) -> io::Result<Self> {
+        let ring = IoRing::new_transferable_with_priority(entries, false, IoPriority::BackgroundWrite)?;
+        Ok(Self::with_ring(ring, max_inflight))
+    }
+
+    fn with_ring(ring: IoRing, max_inflight: usize) -> Self {
         let max_inflight = max_inflight.clamp(1, MAX_WRITE_INFLIGHT.min(ring.capacity()));
-        Ok(Self { ring, max_inflight, stats: IoStats::default(), failure: None })
+        Self { ring, max_inflight, stats: IoStats::default(), failure: None }
     }
 
     pub fn stats(&self) -> IoStats {
@@ -1172,11 +1261,32 @@ impl BoundedWriteRing {
         }
         self.status()
     }
+
+    pub fn into_retired(mut self) -> RetiredWriteRing {
+        assert!(!self.ring.single_issuer, "single-issuer ring cannot change threads");
+        self.ring.poisoned = true;
+        RetiredWriteRing(self)
+    }
+}
+
+/// Exclusive cleanup ownership of a transferable bounded writer.
+pub struct RetiredWriteRing(BoundedWriteRing);
+
+// SAFETY: like RetiredIoRing, the only exposed operation cancels and reaps on one owner.
+unsafe impl Send for RetiredWriteRing {}
+
+impl RetiredWriteRing {
+    /// On false, unconfirmed write sources must stay allocated and untouched.
+    pub fn cancel_and_drain(&mut self) -> bool {
+        self.0.ring.cancel_and_drain()
+    }
 }
 
 impl Drop for BoundedWriteRing {
     fn drop(&mut self) {
-        let _ = self.flush();
+        if !self.ring.is_poisoned() {
+            let _ = self.flush();
+        }
     }
 }
 
@@ -1248,7 +1358,12 @@ impl DualRingIo {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/backing.rs"]
+mod backing_test;
+
+#[cfg(test)]
 mod tests {
+    use super::backing_test::{assert_nocow_uncompressed, compress_directory, resident_pages};
     use super::*;
     use std::io::Write;
 
@@ -1388,32 +1503,35 @@ mod tests {
     #[test]
     fn anonymous_backing_keeps_private_direct_io_on_the_resolved_device() {
         let dir = backing_dir();
+        let compressed = compress_directory(&dir.0);
         let d = File::open(&dir.0).unwrap();
         let f = DirectFile::create_unlinked_rw_at(d.as_raw_fd(), "private", 4100).unwrap();
         assert_eq!(dir.0.read_dir().unwrap().count(), 0);
         let meta = std::fs::metadata(format!("/proc/self/fd/{}", f.fd())).unwrap();
         assert!(meta.is_file());
         assert_eq!((meta.nlink(), meta.mode() & 0o7777, meta.len()), (0, 0o600, 8192));
-        let fstype =
-            std::process::Command::new("stat").args(["-f", "-c", "%T"]).arg(&dir.0).output().unwrap();
-        assert!(fstype.status.success());
-        if fstype.stdout == b"btrfs\n" {
-            assert!(try_set_nocow(f.fd()).unwrap());
+        if compressed {
+            assert_nocow_uncompressed(f.fd());
         }
         assert!(f.direct);
         let mut ring = IoRing::new(2, false).unwrap();
         let mut stats = IoStats::default();
         let src = Page([0x5a; SECTOR_BYTES]);
-        let mut dst = Page([0; SECTOR_BYTES]);
+        let mut dst = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
         unsafe { ring.write_batch_sync_checked(&[write_op(f.fd(), &src.0, 4096, 1)], &mut stats) }.unwrap();
-        ring.read_batch_sync_until(
-            &[read_op(f.fd(), &mut dst, 4096)],
-            &mut stats,
-            Instant::now() + Duration::from_secs(2),
-            || false,
-        )
-        .unwrap();
+        // SAFETY: even a panic on an unconfirmed timeout retains the destination.
+        unsafe {
+            ring.read_batch_sync_until(
+                &[read_op(f.fd(), &mut dst, 4096)],
+                &mut stats,
+                Instant::now() + Duration::from_secs(2),
+                || false,
+            )
+        }.unwrap();
+        let dst = std::mem::ManuallyDrop::into_inner(dst);
         assert_eq!(dst.0, src.0);
+        let descriptor = File::open(format!("/proc/self/fd/{}", f.fd())).unwrap();
+        assert_eq!(resident_pages(&descriptor), 0);
         let (device, scheduler) = backing_scheduler_for_path(&dir.0).expect("backing block device");
         let queue = std::fs::read_to_string(format!("/sys/class/block/{device}/queue/scheduler")).unwrap();
         assert!(queue.split_whitespace().any(|s| s == format!("[{scheduler}]")));
@@ -1424,21 +1542,22 @@ mod tests {
     fn bounded_read_reports_whether_targets_are_still_borrowed() {
         use std::cell::Cell;
         use std::sync::mpsc;
-        let mut dst = Page([0; SECTOR_BYTES]);
+        let mut dst = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
         let zero = File::open("/dev/zero").unwrap();
         let mut ring = IoRing::new(2, false).unwrap();
         let op = read_op(zero.as_raw_fd(), &mut dst, 0);
         let mut stats = IoStats::default();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (e, drained) = ring.read_batch_sync_until(&[op], &mut stats, deadline, || true).unwrap_err();
+        // SAFETY: abort is unconditional before submission.
+        let (e, drained) = unsafe { ring.read_batch_sync_until(&[op], &mut stats, deadline, || true) }.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert!(drained && !ring.is_poisoned());
         assert_eq!(ring.inflight_sqes(), 0);
 
-        let mut other = Page([0; SECTOR_BYTES]);
+        let mut other = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
         let bad = read_op(-1, &mut other, 0);
-        let (e, drained) =
-            ring.read_batch_sync_until(&[bad, op], &mut stats, deadline, || false).unwrap_err();
+        // SAFETY: both distinct pages remain live and exclusive until their CQEs arrive.
+        let (e, drained) = unsafe { ring.read_batch_sync_until(&[bad, op], &mut stats, deadline, || false) }.unwrap_err();
         assert_eq!(e.raw_os_error(), Some(9));
         assert!(drained && !ring.is_poisoned());
         assert_eq!((stats.ops, ring.inflight_sqes()), (1, 0));
@@ -1454,10 +1573,13 @@ mod tests {
             let calls = Cell::new(0);
             let start = Instant::now();
             let until = if use_deadline { start + Duration::from_millis(25) } else { deadline };
-            let result = ring.read_batch_sync_until(&[op], &mut stats, until, || {
-                calls.set(calls.get() + 1);
-                !use_deadline && calls.get() == 6
-            });
+            // SAFETY: the outstanding read is reaped below before dst is reused.
+            let result = unsafe {
+                ring.read_batch_sync_until(&[op], &mut stats, until, || {
+                    calls.set(calls.get() + 1);
+                    !use_deadline && calls.get() == 6
+                })
+            };
             let elapsed = start.elapsed();
             let outstanding = (ring.is_poisoned(), ring.inflight_sqes());
             let _ = done.send(());
@@ -1471,6 +1593,29 @@ mod tests {
             assert_eq!(outstanding, (true, 1));
             assert!(elapsed < Duration::from_secs(1), "blocked read lasted {elapsed:?}");
         }
+        drop(std::mem::ManuallyDrop::into_inner(dst));
+        drop(std::mem::ManuallyDrop::into_inner(other));
+    }
+
+    #[test]
+    fn retired_ring_reaps_the_read_and_cancel_while_pipe_stays_open() {
+        let (reader, writer) = io::pipe().unwrap();
+        let mut ring = IoRing::new_transferable_with_priority(1, false, IoPriority::Default).unwrap();
+        let mut dst = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
+        let op = ReadOp { user_data: u64::MAX, ..read_op(reader.as_raw_fd(), &mut dst, 0) };
+        ring.submit_async(&[op], &mut IoStats::default()).unwrap();
+        let mut retired = ring.into_retired();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let drained = retired.cancel_and_drain();
+            drop(retired);
+            if drained { drop(std::mem::ManuallyDrop::into_inner(dst)); }
+            done.send(drained).unwrap();
+        });
+        let cancelled = finished.recv_timeout(Duration::from_secs(2));
+        drop(writer);
+        worker.join().unwrap();
+        assert_eq!(cancelled, Ok(true));
     }
 
     #[test]

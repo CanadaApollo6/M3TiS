@@ -298,14 +298,16 @@ struct WriteStage {
 
 struct KvNvmeStore {
     // Rings release registered buffers and descriptors before the backing allocations drop.
-    read_ring: IoRing,
-    prefetch_read_ring: IoRing,
-    write_ring: BoundedWriteRing,
+    read_ring: Option<IoRing>,
+    prefetch_read_ring: Option<IoRing>,
+    write_ring: Option<BoundedWriteRing>,
     h_read: Option<PinnedHostBuf>,
     writes: Vec<WriteStage>,
     next_stage: usize,
     last_ud: u64,
-    backing: BackingFile,
+    backing: Option<Arc<BackingFile>>,
+    ctx: Arc<CudaContext>,
+    retired: bool,
     block_bytes: usize,
     cap: u64,
     pages: HashMap<KvBlockKey, u64>,
@@ -330,12 +332,12 @@ impl KvNvmeStore {
         let bytes = cfg.block_bytes;
         let backing = BackingFile::new(&cfg.offload_dir)?;
         let mut buf = ctx.alloc_pinned(read_batch * bytes)?;
-        let mut read_ring = IoRing::new_with_priority(64, false, IoPriority::CriticalRead)?;
+        let mut read_ring = IoRing::new_transferable_with_priority(64, false, IoPriority::CriticalRead)?;
         if buf.as_ptr() as usize % SECTOR_BYTES != 0 {
             return Err("unaligned KV read staging".into());
         }
         read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())])?;
-        let mut prefetch_read_ring = IoRing::new_with_priority(64, false, IoPriority::PrefetchRead)?;
+        let mut prefetch_read_ring = IoRing::new_transferable_with_priority(64, false, IoPriority::PrefetchRead)?;
         // IoRing uses ordinary reads when the second registration exceeds RLIMIT_MEMLOCK.
         let _ = prefetch_read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())]);
         let depth = if cfg.write_max_inflight == 0 {
@@ -343,7 +345,7 @@ impl KvNvmeStore {
         } else {
             cfg.write_max_inflight
         };
-        let write_ring = BoundedWriteRing::new(32, depth)?;
+        let write_ring = BoundedWriteRing::new_transferable(32, depth)?;
         let mut writes = Vec::new();
         for _ in 0..write_ring.max_inflight() {
             let buf = ctx.alloc_pinned(write_batch * bytes)?;
@@ -353,10 +355,12 @@ impl KvNvmeStore {
             writes.push(WriteStage { buf, write_ud: None });
         }
         Ok(Self {
-            backing,
-            read_ring,
-            prefetch_read_ring,
-            write_ring,
+            backing: Some(Arc::new(backing)),
+            ctx: Arc::clone(ctx),
+            retired: false,
+            read_ring: Some(read_ring),
+            prefetch_read_ring: Some(prefetch_read_ring),
+            write_ring: Some(write_ring),
             writes,
             h_read: Some(buf),
             next_stage: 0,
@@ -379,7 +383,7 @@ impl KvNvmeStore {
     fn next_write_buffer(&mut self) -> io::Result<usize> {
         let i = self.next_stage;
         if let Some(ud) = self.writes[i].write_ud {
-            self.write_ring.drain_until(ud)?;
+            self.write_ring.as_mut().unwrap().drain_until(ud)?;
         }
         self.next_stage = (i + 1) % self.writes.len();
         Ok(i)
@@ -391,7 +395,7 @@ impl KvNvmeStore {
         if self.free_pages.is_empty() && self.next_page >= self.cap / self.block_bytes as u64
             && let Some(&(_, ud)) = self.pending_free.iter().min_by_key(|(_, ud)| *ud)
         {
-            self.write_ring.drain_until(ud)?;
+            self.write_ring.as_mut().unwrap().drain_until(ud)?;
             self.reap_pending_free()?;
         }
         if let Some(&first) = self.free_pages.last() {
@@ -416,8 +420,8 @@ impl KvNvmeStore {
     fn submit(&mut self, first: u64, stage: usize, keys: &[KvBlockKey]) -> io::Result<()> {
         let n = keys.len();
         let bytes = self.block_bytes as u64;
-        self.backing
-            .grow((first + n as u64) * bytes, self.cap, self.block_bytes)?;
+        let backing = Arc::get_mut(self.backing.as_mut().unwrap()).expect("active KV backing");
+        backing.grow((first + n as u64) * bytes, self.cap, self.block_bytes)?;
         self.last_ud = self
             .last_ud
             .checked_add(1)
@@ -425,7 +429,7 @@ impl KvNvmeStore {
         let ud = self.last_ud;
         self.writes[stage].write_ud = Some(ud);
         let op = WriteOp {
-            fd: self.backing.file.fd(),
+            fd: backing.file.fd(),
             offset: first * bytes,
             src: self.writes[stage].buf.as_ptr(),
             len: n * self.block_bytes,
@@ -433,7 +437,7 @@ impl KvNvmeStore {
             fixed_buf_idx: -1,
         };
         unsafe {
-            self.write_ring.submit_or_drain(op)?;
+            self.write_ring.as_mut().unwrap().submit_or_drain(op)?;
         }
         if self.free_pages.is_empty() {
             self.next_page += n as u64;
@@ -458,6 +462,8 @@ impl KvNvmeStore {
             .h_read
             .as_mut()
             .ok_or_else(|| io::Error::other("KV read ring retired"))?;
+        let write_ring = self.write_ring.as_mut().unwrap();
+        let fd = self.backing.as_ref().unwrap().file.fd();
         let mut ops = Vec::with_capacity(keys.len());
         assert!(keys.len() <= buf.len() / self.block_bytes);
         for (i, key) in keys.iter().enumerate() {
@@ -465,15 +471,15 @@ impl KvNvmeStore {
             let page = self.backing_pages.get_mut(&index).unwrap();
             if let Some(ud) = page.write_ud {
                 if let Some(deadline) = deadline {
-                    self.write_ring.drain_until_checked(ud, deadline, should_abort)?;
+                    write_ring.drain_until_checked(ud, deadline, should_abort)?;
                 } else {
-                    self.write_ring.drain_until(ud)?;
+                    write_ring.drain_until(ud)?;
                 }
                 page.write_ud = None;
                 self.barriers += 1;
             }
             ops.push(ReadOp {
-                fd: self.backing.file.fd(),
+                fd,
                 offset: index * self.block_bytes as u64,
                 dst: unsafe { buf.as_mut_ptr().add(i * self.block_bytes) },
                 len: self.block_bytes,
@@ -491,20 +497,43 @@ impl KvNvmeStore {
         if should_abort() || Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "KV demand read aborted or timed out"));
         }
-        let result = self.read_ring.read_batch_sync_until(&ops, &mut self.reads, deadline, &should_abort);
+        // SAFETY: read_ops assigns disjoint ranges of h_read. read_result transfers that
+        // allocation and both registrations to cleanup if the kernel still owns any range.
+        let result = unsafe {
+            self.read_ring.as_mut().unwrap().read_batch_sync_until(&ops, &mut self.reads, deadline, should_abort)
+        };
         self.read_result(result, keys.len())
     }
 
     fn read_prefetch(&mut self, keys: &[KvBlockKey]) -> io::Result<&[u8]> {
         let ops = self.read_ops(keys, None, &|| false)?;
-        let result = self.prefetch_read_ring.read_batch_sync_checked(&ops, &mut self.reads);
+        let result = self.prefetch_read_ring.as_mut().unwrap().read_batch_sync_checked(&ops, &mut self.reads);
         self.read_result(result, keys.len())
     }
 
     fn read_result(&mut self, result: std::result::Result<(), (io::Error, bool)>, count: usize) -> io::Result<&[u8]> {
         if let Err((e, drained)) = result {
             if !drained {
-                std::mem::forget(self.h_read.take());
+                self.retired = true;
+                let demand = self.read_ring.take().unwrap();
+                let prefetch = self.prefetch_read_ring.take().unwrap();
+                let backing = self.backing.as_ref().unwrap();
+                let backing_dup = backing.file.try_clone().ok();
+                // Unsubmitted SQEs still name the original fd. Keep it alive on a partial
+                // submit, or if the fd limit prevented duplication.
+                let original = (demand.sq_ready() != 0 || prefetch.sq_ready() != 0 || backing_dup.is_none())
+                    .then(|| Arc::clone(backing));
+                let mut demand = demand.into_retired();
+                let mut prefetch = prefetch.into_retired();
+                let buf = self.h_read.take().unwrap();
+                let ctx = Arc::clone(&self.ctx);
+                spawn_retirement(move || {
+                    let drained = demand.cancel_and_drain() && prefetch.cancel_and_drain();
+                    drop((demand, prefetch));
+                    let _ = ctx.bind_current();
+                    if drained { drop(buf) } else { std::mem::forget(buf) }
+                    drop((backing_dup, original));
+                });
             }
             return Err(e);
         }
@@ -532,10 +561,11 @@ impl KvNvmeStore {
         if self.pending_free.is_empty() {
             return Ok(());
         }
-        self.write_ring.reap_ready()?;
+        let write_ring = self.write_ring.as_mut().unwrap();
+        write_ring.reap_ready()?;
         let before = self.free_pages.len();
         self.pending_free.retain(|&(page, ud)| {
-            if self.write_ring.is_pending(ud) {
+            if write_ring.is_pending(ud) {
                 return true;
             }
             self.free_pages.push(page);
@@ -548,11 +578,12 @@ impl KvNvmeStore {
     }
 
     fn release_session(&mut self, id: u64, drain_writes: bool) -> io::Result<()> {
+        let write_ring = self.write_ring.as_mut().unwrap();
         if drain_writes {
             for &(_, index) in self.session_pages.get(&id).into_iter().flatten() {
                 let page = &self.backing_pages[&index];
                 if page.refs == 1 && let Some(ud) = page.write_ud {
-                    self.write_ring.drain_until(ud)?;
+                    write_ring.drain_until(ud)?;
                 }
             }
         }
@@ -564,7 +595,7 @@ impl KvNvmeStore {
             page.refs -= 1;
             if page.refs == 0 {
                 let page = self.backing_pages.remove(&index).unwrap();
-                if let Some(ud) = page.write_ud && self.write_ring.is_pending(ud) {
+                if let Some(ud) = page.write_ud && write_ring.is_pending(ud) {
                     self.pending_free.push((index, ud));
                 } else {
                     self.free_pages.push(index);
@@ -578,10 +609,34 @@ impl KvNvmeStore {
     }
 }
 
+// Builder drops its closure on spawn failure. In that case keep all kernel-owned
+// memory alive and leave ring destruction off the replay thread.
+fn spawn_retirement(cleanup: impl FnOnce() + Send + 'static) {
+    let cleanup = std::mem::ManuallyDrop::new(cleanup);
+    let _ = std::thread::Builder::new().name("m3tis-kv-retire".into())
+        .spawn(move || std::mem::ManuallyDrop::into_inner(cleanup)());
+}
+
 impl Drop for KvNvmeStore {
     fn drop(&mut self) {
-        if self.write_ring.flush().is_err() && self.write_ring.inflight() > 0 {
-            std::mem::forget(std::mem::take(&mut self.writes));
+        let Some(mut ring) = self.write_ring.take() else { return };
+        if self.retired || ring.is_failed() {
+            let _ = ring.reap_ready();
+        } else {
+            let _ = ring.flush();
+        }
+        if ring.inflight() != 0 {
+            let mut ring = ring.into_retired();
+            let writes = std::mem::take(&mut self.writes);
+            let backing = self.backing.take();
+            let ctx = Arc::clone(&self.ctx);
+            spawn_retirement(move || {
+                let drained = ring.cancel_and_drain();
+                drop(ring);
+                let _ = ctx.bind_current();
+                if drained { drop(writes) } else { std::mem::forget(writes) }
+                drop(backing);
+            });
         }
     }
 }
@@ -828,7 +883,9 @@ impl GlobalSparseKvPool {
         if self.residency_failed {
             return Err("KV pool retired after a device residency error".into());
         }
-        if self.nvme.h_read.is_none() || self.nvme.write_ring.is_failed() {
+        if self.nvme.retired || self.nvme.h_read.is_none()
+            || self.nvme.write_ring.as_ref().is_none_or(BoundedWriteRing::is_failed)
+        {
             return Err("KV pool retired after a storage error".into());
         }
         Ok(())
@@ -1393,7 +1450,7 @@ impl GlobalSparseKvPool {
         let count = usize::try_from(u64::from_le_bytes(header[16..24].try_into()?))?;
         self.nvme.reap_pending_free()?;
         if count > self.table.len() / 4
-            || count as u64 > self.nvme.cap / self.cfg.block_bytes as u64 - (self.nvme.backing_pages.len() + self.nvme.pending_free.len()) as u64
+            || count as u64 > self.nvme.cap / self.cfg.block_bytes as u64 - self.nvme.backing_pages.len() as u64
         {
             return Err("KV snapshot exceeds configured capacity".into());
         }
@@ -1480,7 +1537,7 @@ impl GlobalSparseKvPool {
             }
             remaining -= n;
         }
-        self.nvme.write_ring.flush()?;
+        self.nvme.write_ring.as_mut().unwrap().flush()?;
         Ok(loaded)
     }
 }
@@ -1674,7 +1731,7 @@ mod tests {
         let k = upload(&ctx, &s, &planes[0])?;
         let v = upload(&ctx, &s, &planes[1])?;
         pool.ingest_evicted_f16_blocks(&s, id, 0, k.ptr(), v.ptr(), 13, 8, 3, false)?;
-        assert_eq!(pool.nvme.write_ring.inflight(), 1);
+        assert_eq!(pool.nvme.write_ring.as_ref().unwrap().inflight(), 1);
         pool.ensure_blocks_eager(&s, id, 0, 0, 1, 512, 20, 8, 20)?;
         let stats = pool.stats();
         assert_eq!(
@@ -1753,7 +1810,7 @@ mod tests {
         pool.invalidate_session(&stream, c)?;
         pool.invalidate_session(&stream, empty)?;
         assert!(pool.nvme.pages.is_empty() && pool.nvme.backing_pages.is_empty());
-        pool.nvme.write_ring.flush()?;
+        pool.nvme.write_ring.as_mut().unwrap().flush()?;
         pool.nvme.reap_pending_free()?;
         assert_eq!(pool.nvme.free_pages, [2, 1, 0]);
         Ok(())
@@ -2197,7 +2254,7 @@ mod tests {
             let keys: Vec<_> = (0..64).map(|i| key(id, 0, (part * 64 + i) * 37 % 128)).collect();
             pool.nvme.submit(first, stage, &keys)?;
         }
-        pool.nvme.write_ring.flush()?;
+        pool.nvme.write_ring.as_mut().unwrap().flush()?;
         pool.nvme.session_pages.get_mut(&id).unwrap().sort_unstable_by_key(|(key, _)| key.block_id);
         pool.invalidate_session(&s, id)?;
         assert_eq!(pool.nvme.extent(64)?, (0, 64));
@@ -2208,14 +2265,14 @@ mod tests {
     // DirectFile's descriptor number, replacing only the open file it refers to.
     fn redirect_backing(pool: &GlobalSparseKvPool, file: &impl AsRawFd) -> io::Result<()> {
         unsafe extern "C" { fn dup3(old: i32, new: i32, flags: i32) -> i32; }
-        if unsafe { dup3(file.as_raw_fd(), pool.nvme.backing.file.fd(), 0o2000000) } < 0 {
+        if unsafe { dup3(file.as_raw_fd(), pool.nvme.backing.as_ref().unwrap().file.fd(), 0o2000000) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
     #[test]
-    fn gpu_graph_fault_interrupts_stalled_demand_read_and_retires_staging() -> Result<()> {
+    fn gpu_graph_fault_retires_stalled_read_and_unrelated_write_without_leaking_staging() -> Result<()> {
         let dir = TestDir::new();
         let ctx = CudaContext::new(0)?;
         let s = ctx.stream()?;
@@ -2224,7 +2281,12 @@ mod tests {
         pool.activate_session_with_warmup(&s, id, &[])?;
         let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
         pool.ingest_evicted_f16_blocks(&s, id, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
-        pool.nvme.write_ring.flush()?;
+        pool.nvme.write_ring.as_mut().unwrap().flush()?;
+        let (write_reader, write_writer, _) = full_pipe()?;
+        redirect_backing(&pool, &write_writer)?;
+        let other = pool.new_session();
+        pool.ingest_evicted_f16_blocks(&s, other, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
+        assert!(pool.nvme.write_ring.as_ref().unwrap().is_pending(2));
         let (reader, writer) = io::pipe()?;
         redirect_backing(&pool, &reader)?;
         let row = pool.doorbell_layer_dev_ptr(0);
@@ -2235,8 +2297,8 @@ mod tests {
         let graph = s.end_capture_instantiate()?;
         let mut guard = pool.prepare_graph_replay_with_timeout(&s, Duration::from_secs(2))?;
         let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            drop(writer);
+            std::thread::sleep(Duration::from_millis(500));
+            drop((writer, write_reader));
         });
         let start = Instant::now();
         graph.launch(&s)?;
@@ -2244,13 +2306,24 @@ mod tests {
         drop(guard);
         let elapsed = start.elapsed();
         assert!(s.is_complete()?);
-        release.join().unwrap();
         assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
-        assert!(pool.nvme.h_read.is_none() && pool.nvme.read_ring.is_poisoned());
+        assert!(pool.nvme.h_read.is_none() && pool.nvme.read_ring.is_none() && pool.nvme.prefetch_read_ring.is_none());
         assert!(pool.check_ready().is_err());
         assert_eq!(download::<i32>(&s, pool.table.ptr(), 1)?, [-1]);
-        eprintln!("GPU fault ended blocked KV demand after {elapsed:?}");
-        assert!((Duration::from_millis(145)..Duration::from_millis(350)).contains(&elapsed));
+        let start = Instant::now();
+        drop(pool);
+        let drop_time = start.elapsed();
+        assert!(!release.is_finished(), "pool drop waited for pipe release");
+        release.join().unwrap();
+        drop((s, graph, data));
+        let limit = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&ctx) != 1 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("GPU fault {elapsed:?}, pool drop {drop_time:?}, CUDA context owners {}", Arc::strong_count(&ctx));
+        assert_eq!(Arc::strong_count(&ctx), 1);
+        assert!((Duration::from_millis(145)..Duration::from_millis(220)).contains(&elapsed), "{elapsed:?}");
+        assert!(drop_time < Duration::from_millis(50), "{drop_time:?}");
         Ok(())
     }
 
@@ -2271,7 +2344,7 @@ mod tests {
         let mut pool = GlobalSparseKvPool::new(&ctx, dir.config(1, 1))?;
         let id = pool.new_session();
         pool.activate_session_with_warmup(&s, id, &[])?;
-        pool.nvme.backing.grow(8192, 8192, 8192)?;
+        Arc::get_mut(pool.nvme.backing.as_mut().unwrap()).unwrap().grow(8192, 8192, 8192)?;
         let (reader, writer, _) = full_pipe()?;
         redirect_backing(&pool, &writer)?;
         let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
@@ -2295,7 +2368,7 @@ mod tests {
         assert!(s.is_complete()?);
         assert!(elapsed < Duration::from_millis(350), "{elapsed:?}");
         assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
-        assert!(pool.nvme.write_ring.is_pending(1));
+        assert!(pool.nvme.write_ring.as_ref().unwrap().is_pending(1));
         assert!(pool.nvme.h_read.is_some() && pool.check_ready().is_err());
         assert_eq!(pool.stats().nvme_read_ops, 0);
         release.join().unwrap();
@@ -2316,10 +2389,10 @@ mod tests {
         let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
         pool.activate_session_with_warmup(&s, b, &[])?;
         pool.ingest_evicted_f16_blocks(&s, b, 0, data.ptr(), data.ptr(), 4, 0, 1, true)?;
-        pool.nvme.write_ring.flush()?;
+        pool.nvme.write_ring.as_mut().unwrap().flush()?;
         let (mut reader, writer, capacity) = full_pipe()?;
         // Retain the backing inode for exports while a separate page write stalls.
-        let original = File::open(format!("/proc/self/fd/{}", pool.nvme.backing.file.fd()))?;
+        let original = File::open(format!("/proc/self/fd/{}", pool.nvme.backing.as_ref().unwrap().file.fd()))?;
         redirect_backing(&pool, &writer)?;
         pool.ingest_evicted_f16_blocks(&s, a, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
         redirect_backing(&pool, &original)?;
@@ -2330,7 +2403,7 @@ mod tests {
             reader.read_exact(&mut bytes)
         });
         assert_eq!(pool.export_session_blocks(empty, &mut Vec::new())?, 24);
-        assert_eq!(pool.nvme.write_ring.inflight(), 1);
+        assert_eq!(pool.nvme.write_ring.as_ref().unwrap().inflight(), 1);
         let slot = pool.lru.resident_slot(key(b, 0, 0));
         pool.invalidate_session(&s, a)?;
         assert_eq!(pool.nvme.pending_free, [(1, 2)]);
@@ -2342,18 +2415,60 @@ mod tests {
         let zero = File::open("/dev/zero")?;
         let op = ReadOp { fd: zero.as_raw_fd(), offset: 0, dst: busy.as_mut_ptr(),
             len: busy.len(), user_data: 7, fixed_buf_idx: -1 };
-        pool.nvme.read_ring.submit_async(&[op], &mut IoStats::default())?;
+        pool.nvme.read_ring.as_mut().unwrap().submit_async(&[op], &mut IoStats::default())?;
         let mut image = Vec::new();
         assert_eq!(pool.export_session_blocks(b, &mut image)?, 24 + 6 + 8192);
         assert_eq!(&image[30..32], &42u16.to_ne_bytes());
         let mut ids = [0];
-        pool.nvme.read_ring.reap_async(&mut ids, &mut [0], 1, &mut IoStats::default())?;
+        pool.nvme.read_ring.as_mut().unwrap().reap_async(&mut ids, &mut [0], 1, &mut IoStats::default())?;
         assert_eq!(ids, [7]);
-        assert_eq!(pool.nvme.write_ring.inflight(), 1);
+        assert_eq!(pool.nvme.write_ring.as_ref().unwrap().inflight(), 1);
         done.send(())?;
         unblock.join().unwrap()?;
         assert_eq!(pool.nvme.extent(1)?, (1, 1));
         assert!(pool.nvme.pending_free.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_import_reuses_the_only_page_after_invalidated_write_completes() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let mut cfg = dir.config(1, 1);
+        cfg.max_nvme_bytes = cfg.block_bytes as u64;
+        let mut pool = GlobalSparseKvPool::new(&ctx, cfg)?;
+        let a = pool.new_session();
+        let b = pool.new_session();
+        let backing = Arc::get_mut(pool.nvme.backing.as_mut().unwrap()).unwrap();
+        backing.grow(8192, 8192, 8192)?;
+        let original = backing.file.try_clone()?;
+        let (mut reader, writer, capacity) = full_pipe()?;
+        redirect_backing(&pool, &writer)?;
+        let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
+        pool.ingest_evicted_f16_blocks(&s, a, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(original.fd()) };
+        redirect_backing(&pool, &fd)?;
+        pool.invalidate_session(&s, a)?;
+        assert!(pool.nvme.backing_pages.is_empty());
+        assert_eq!(pool.nvme.pending_free, [(0, 1)]);
+
+        let mut image = MAGIC.to_vec();
+        image.extend(8192u32.to_le_bytes());
+        image.extend(4u32.to_le_bytes());
+        image.extend(1u64.to_le_bytes());
+        image.extend([0; 6]);
+        image.resize(image.len() + 8192, 0x5a);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            reader.read_exact(&mut vec![0; capacity + 8192])
+        });
+        let result = pool.import_session_blocks_with_warmup(&s, b, &mut image.as_slice(), &[(0, 0)]);
+        release.join().unwrap()?;
+        assert_eq!(result?, 1);
+        let mut exported = Vec::new();
+        pool.export_session_blocks(b, &mut exported)?;
+        assert_eq!(exported, image);
         Ok(())
     }
 
@@ -2367,7 +2482,7 @@ mod tests {
         // Inject a failed sibling CQE. Its untouched source lives through flush.
         let src = p.nvme.writes[3].buf.as_ptr();
         unsafe {
-            p.nvme.write_ring.submit_or_drain(WriteOp {
+            p.nvme.write_ring.as_mut().unwrap().submit_or_drain(WriteOp {
                 fd: -1,
                 offset: 0,
                 src,

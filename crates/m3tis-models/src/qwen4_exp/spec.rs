@@ -719,7 +719,7 @@ impl Qwen4ExpEngine {
             }
             let mut first = None;
             let mut base = hit.cached_len;
-            self.state.start_prefill_tail(&self.model.dev, n)?;
+            self.state.start_prefill_tail(&mut self.model, n)?;
             for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
                 let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let (x, taps) = self.model.prefill_batch_multimodal_with_taps(
@@ -744,7 +744,7 @@ impl Qwen4ExpEngine {
                 drop(taps);
                 base += tokens.len();
                 if self.state.position == n {
-                    self.state.finish_prefill_tail(&self.model.dev)?;
+                    self.state.finish_prefill_tail(&mut self.model)?;
                     self.state.rope_delta = final_rope_delta;
                     self.model.dev.rope_delta.set(final_rope_delta);
                     let last_rows = (tokens.len() - 1) % CHUNK + 1;
@@ -1061,6 +1061,7 @@ impl Qwen4ExpEngine {
             }
         } else {
             let shift = mtp::position_shift();
+            self.state.start_prefill_tail(&mut self.model, n)?;
             if hit.cached_len > 0 {
                 self.prefix_cache.invalidate_live();
                 self.state.rope_delta = hit.rope_delta;
@@ -1093,7 +1094,6 @@ impl Qwen4ExpEngine {
             }
             let mut first = None;
             let mut base = hit.cached_len;
-            self.state.start_prefill_tail(&self.model.dev, n)?;
             for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
                 let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let tiles = if tokens.len() <= CHUNK {
@@ -1140,7 +1140,7 @@ impl Qwen4ExpEngine {
                 }
                 base += tokens.len();
                 if self.state.position == n {
-                    self.state.finish_prefill_tail(&self.model.dev)?;
+                    self.state.finish_prefill_tail(&mut self.model)?;
                     self.state.rope_delta = final_rope_delta;
                     self.model.dev.rope_delta.set(final_rope_delta);
                     let tail = self.model.prefill_tail(tiles, tokens.len())?;

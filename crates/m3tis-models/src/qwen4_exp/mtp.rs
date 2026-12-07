@@ -156,6 +156,9 @@ impl MtpHead {
     }
 
     pub(super) fn reset_kv(&mut self, d: &Device) -> Result<()> {
+        if let Some(paging) = self.state.as_mut().and_then(MixerState::paging_mut) {
+            paging.tail_start = None;
+        }
         if let Some(MixerState::Attn { kv, .. }) = &mut self.state { kv.reset(); }
         self.zero_shifted_prefix(d)
     }

@@ -472,7 +472,7 @@ impl CacheGraph {
             graph.launch(&d.s)?;
             if let Some(mut guard) = guard {
                 for layer in 0..model.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn(_))).count() {
-                    guard.service_graph_layer(session.expect("paged KV session"), layer)?;
+                    guard.service_graph_layer(session.ok_or("no active paged KV session")?, layer)?;
                 }
                 guard.finish()?;
             }
@@ -500,7 +500,7 @@ impl CacheGraph {
             let mut attn_layer = 0;
             for (layer, weights) in model.layers.iter().enumerate() {
                 if let Some(guard) = &mut kv_guard && matches!(weights.mixer, Mixer::Attn(_)) {
-                    guard.service_graph_layer(session.expect("paged KV session"), attn_layer)?;
+                    guard.service_graph_layer(session.ok_or("no active paged KV session")?, attn_layer)?;
                     attn_layer += 1;
                 }
                 let ready = grants.word(layer, ROUTES_READY);

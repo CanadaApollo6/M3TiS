@@ -42,10 +42,15 @@ static int nocow_error(int err) {
 int m3tis_try_set_nocow(int fd) {
     unsigned long flags = 0;
     if (ioctl(fd, FS_IOC_GETFLAGS, &flags) < 0) return nocow_error(errno);
-    if (flags & FS_NOCOW_FL) return 1;
+    if ((flags & (FS_NOCOW_FL | FS_COMPR_FL)) == FS_NOCOW_FL) return 1;
     struct stat st;
     if (fstat(fd, &st) < 0) return -errno;
     if (!S_ISREG(st.st_mode) || st.st_size != 0) return 0;
+    if (flags & FS_COMPR_FL) {
+        // Btrfs rejects NOCOW while the inherited compression flag is still set.
+        flags &= ~FS_COMPR_FL;
+        if (ioctl(fd, FS_IOC_SETFLAGS, &flags) < 0) return nocow_error(errno);
+    }
     flags |= FS_NOCOW_FL;
     if (ioctl(fd, FS_IOC_SETFLAGS, &flags) < 0) return nocow_error(errno);
     if (ioctl(fd, FS_IOC_GETFLAGS, &flags) < 0) return nocow_error(errno);
@@ -103,7 +108,7 @@ typedef struct {
     int sqpoll;
 } m3tis_uring_t;
 
-m3tis_uring_t* m3tis_uring_init(unsigned entries, int want_sqpoll, int* out_errno) {
+m3tis_uring_t* m3tis_uring_init_flags(unsigned entries, int want_sqpoll, int single_issuer, int* out_errno) {
     m3tis_uring_t* h = (m3tis_uring_t*)calloc(1, sizeof(m3tis_uring_t));
     if (!h) {
         if (out_errno) *out_errno = ENOMEM;
@@ -125,9 +130,9 @@ m3tis_uring_t* m3tis_uring_init(unsigned entries, int want_sqpoll, int* out_errn
     }
 
     // Modern low-overhead single-issuer cooperative taskrun (Linux 6.0+ / 7.2)
-    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    if (single_issuer) params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
     ret = io_uring_queue_init_params(entries, &h->ring, &params);
-    if (ret != 0) {
+    if (ret != 0 && single_issuer) {
         memset(&params, 0, sizeof(params));
         ret = io_uring_queue_init_params(entries, &h->ring, &params);
     }
@@ -137,6 +142,20 @@ m3tis_uring_t* m3tis_uring_init(unsigned entries, int want_sqpoll, int* out_errn
         return NULL;
     }
     return h;
+}
+
+m3tis_uring_t* m3tis_uring_init(unsigned entries, int want_sqpoll, int* out_errno) {
+    return m3tis_uring_init_flags(entries, want_sqpoll, 1, out_errno);
+}
+
+int m3tis_uring_cancel_all(m3tis_uring_t* h, uint64_t user_data) {
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&h->ring);
+    if (!sqe) return -EBUSY;
+    io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
+    io_uring_sqe_set_data64(sqe, user_data);
+    int ret = io_uring_submit(&h->ring);
+    // Reserve EBUSY for the case where no cancel CQE is owed.
+    return ret == -EBUSY ? -EAGAIN : ret;
 }
 
 int m3tis_uring_is_sqpoll(const m3tis_uring_t* h) {
@@ -282,8 +301,7 @@ int m3tis_uring_reap_timeout(m3tis_uring_t* h, uint64_t* out_ud, int32_t* out_re
         };
         struct io_uring_cqe* first = NULL;
         int ret = io_uring_wait_cqes(&h->ring, &first, wait_nr, &ts, NULL);
-        if (ret == -ETIME || ret == -EINTR) return 0;
-        if (ret < 0) return ret;
+        if (ret < 0 && ret != -ETIME && ret != -EINTR) return ret;
         got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     }
     return consume_cqes(h, cqes, got, out_ud, out_res);

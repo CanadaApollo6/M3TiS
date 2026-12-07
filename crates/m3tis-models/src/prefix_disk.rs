@@ -1807,40 +1807,18 @@ impl DiskPrefixStore {
 }
 
 #[cfg(test)]
+#[path = "../../m3tis-io/tests/support/backing.rs"]
+mod backing_test;
+
+#[cfg(test)]
 mod tests {
+    use super::backing_test::{assert_nocow_uncompressed, compress_directory, resident_pages};
     use super::*;
     use crate::fs_private::TMP_SEQ;
     use std::ffi::CString;
     use std::fs::OpenOptions;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::Ordering;
-
-    fn resident_pages(file: &File) -> usize {
-        use std::ffi::c_void;
-        unsafe extern "C" {
-            fn mmap(
-                addr: *mut c_void,
-                len: usize,
-                prot: i32,
-                flags: i32,
-                fd: i32,
-                offset: i64,
-            ) -> *mut c_void;
-            fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
-            fn munmap(addr: *mut c_void, len: usize) -> i32;
-            fn getpagesize() -> i32;
-        }
-        let len = file.metadata().unwrap().len() as usize;
-        let mut pages = vec![0; len.div_ceil(unsafe { getpagesize() } as usize)];
-        unsafe {
-            let addr = mmap(std::ptr::null_mut(), len, 0, 2, file.as_raw_fd(), 0); // PROT_NONE, MAP_PRIVATE
-            assert_ne!(addr as isize, -1);
-            let rc = mincore(addr, len, pages.as_mut_ptr());
-            assert_eq!(munmap(addr, len), 0);
-            assert_eq!(rc, 0);
-        }
-        pages.iter().filter(|p| *p & 1 != 0).count()
-    }
 
     #[test]
     fn buffered_and_opt_in_saves_match_at_sector_and_chunk_boundaries() {
@@ -1912,6 +1890,7 @@ mod tests {
         let open_store =
             || DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, fp, size as u64).unwrap();
         let mut store = open_store();
+        let compressed = compress_directory(&dir);
         assert!(!store.direct_bounded_writeback());
         store.set_direct_bounded_writeback(true);
         assert!(store.direct_bounded_writeback());
@@ -1931,10 +1910,8 @@ mod tests {
         let path = dir.join(&store.entries[0].name);
         let published = File::open(&path).unwrap();
         assert_eq!(published.metadata().unwrap().len(), size as u64);
-        let fstype = std::process::Command::new("stat").args(["-f", "-c", "%T"]).arg(&path).output().unwrap();
-        assert!(fstype.status.success());
-        if fstype.stdout == b"btrfs\n" {
-            assert!(m3tis_io::try_set_nocow(published.as_raw_fd()).unwrap());
+        if compressed {
+            assert_nocow_uncompressed(published.as_raw_fd());
         }
         assert_eq!(resident_pages(&published), 0, "direct publication warmed the page cache");
         eprintln!(

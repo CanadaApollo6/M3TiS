@@ -598,6 +598,13 @@ pub struct Qwen4ExpState {
 }
 
 impl MixerState {
+    fn paging_mut(&mut self) -> Option<&mut PagedIndex> {
+        match self {
+            Self::Attn { index: Some(index), .. } => index.paging.as_mut(),
+            _ => None,
+        }
+    }
+
     fn commit_kv(&mut self, kernels: &TieredKvKernels, s: &Stream, pos: usize, rows: usize) -> Result<()> {
         if let Self::Attn { kv, .. } = self {
             kv.on_kv_written(kernels, s, pos, rows)?;
@@ -645,42 +652,40 @@ impl Qwen4ExpState {
         Ok(())
     }
 
-    fn start_prefill_tail(&mut self, d: &Device, prompt_len: usize) -> Result<()> {
-        if self.kv_session.is_none() || prompt_len <= DENSE_LIMIT {
+    fn start_prefill_tail(&mut self, model: &mut Qwen4ExpModel, prompt_len: usize) -> Result<()> {
+        if self.kv_session.is_none() {
             return Ok(());
         }
-        for mixer in &mut self.mixers {
-            if let MixerState::Attn { index: Some(index), .. } = mixer
-                && let Some(paging) = &mut index.paging
-            {
-                d.s.memset_d32_async(paging.tail_counts.ptr(), 0, paging.tail_counts.len() / 4)?;
-                paging.tail_start = Some(prompt_len.saturating_sub(KV_TAIL_WINDOW));
+        let trunk = self.mixers.iter_mut().map(|m| (m, prompt_len));
+        let mtp = model.mtp.as_mut().and_then(|m| m.state_mut())
+            .map(|m| (m, prompt_len.saturating_sub(1) + mtp::position_shift()));
+        for (mixer, len) in trunk.chain(mtp) {
+            if let Some(paging) = mixer.paging_mut() {
+                paging.tail_start = (len > DENSE_LIMIT).then(|| len.saturating_sub(KV_TAIL_WINDOW));
+                if paging.tail_start.is_some() {
+                    model.dev.s.memset_d32_async(paging.tail_counts.ptr(), 0, paging.tail_counts.len() / 4)?;
+                }
             }
         }
         Ok(())
     }
 
-    fn clear_prefill_tail(&mut self) {
-        for mixer in &mut self.mixers {
-            if let MixerState::Attn { index: Some(index), .. } = mixer
-                && let Some(paging) = &mut index.paging
-            {
-                paging.tail_start = None;
-            }
+    fn clear_prefill_tail(&mut self, model: &mut Qwen4ExpModel) {
+        let mtp = model.mtp.as_mut().and_then(|m| m.state_mut());
+        for paging in self.mixers.iter_mut().chain(mtp).filter_map(MixerState::paging_mut) {
+            paging.tail_start = None;
         }
     }
 
-    fn finish_prefill_tail(&mut self, d: &Device) -> Result<()> {
-        let Some(pool) = &d.kv_pool else { return Ok(()) };
+    fn finish_prefill_tail(&mut self, model: &mut Qwen4ExpModel) -> Result<()> {
+        let Some(pool) = &model.dev.kv_pool else { return Ok(()) };
         let pool = pool.borrow();
         let max_blocks = pool.config().max_blocks_per_layer;
         let mut ranked = Vec::new();
-        for mixer in &mut self.mixers {
-            if let MixerState::Attn { index: Some(index), .. } = mixer
-                && let Some(paging) = &mut index.paging
-                && paging.tail_start.take().is_some()
-            {
-                let counts = d.read::<u32>(&paging.tail_counts)?;
+        let mtp = model.mtp.as_mut().and_then(|m| m.state_mut());
+        for paging in self.mixers.iter_mut().chain(mtp).filter_map(MixerState::paging_mut) {
+            if paging.tail_start.take().is_some() {
+                let counts = model.dev.read::<u32>(&paging.tail_counts)?;
                 for (id, &hits) in counts[..max_blocks].iter().enumerate() {
                     if hits != 0 {
                         ranked.push((std::cmp::Reverse(counts[max_blocks + id]),
@@ -3210,7 +3215,7 @@ impl Qwen4ExpEngine {
 
     fn reset(&mut self) -> Result<()> {
         self.prefix_cache.invalidate_live();
-        self.state.clear_prefill_tail();
+        self.state.clear_prefill_tail(&mut self.model);
         if self.state.kv_session.is_some() {
             self.state.kv_session = self.model.dev.new_kv_session();
             self.state.last_tail_warmup.clear();
@@ -3376,7 +3381,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 &mut result,
             );
             if res.is_err() {
-                self.state.clear_prefill_tail();
+                self.state.clear_prefill_tail(&mut self.model);
                 self.prefix_cache.invalidate_live();
             }
             res?;
@@ -3396,7 +3401,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 &mut result,
             );
             if res.is_err() {
-                self.state.clear_prefill_tail();
+                self.state.clear_prefill_tail(&mut self.model);
                 self.prefix_cache.invalidate_live();
             }
             res?;
@@ -3453,7 +3458,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                     self.model.dev.rope_delta.set(hit.rope_delta);
                 }
                 let mut first = None;
-                self.state.start_prefill_tail(&self.model.dev, prompt.len())?;
+                self.state.start_prefill_tail(&mut self.model, prompt.len())?;
                 let suffix = &prompt[hit.cached_len..];
                 let mut base = hit.cached_len;
                 for tokens in suffix.chunks(self.chunk) {
@@ -3468,7 +3473,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                     )?;
                     base += tokens.len();
                     if self.state.position == prompt.len() {
-                        self.state.finish_prefill_tail(&self.model.dev)?;
+                        self.state.finish_prefill_tail(&mut self.model)?;
                         self.state.rope_delta = final_rope_delta;
                         self.model.dev.rope_delta.set(final_rope_delta);
                         let last_rows = (tokens.len() - 1) % CHUNK + 1;
@@ -3587,7 +3592,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             Ok(())
         })();
         if run_res.is_err() {
-            self.state.clear_prefill_tail();
+            self.state.clear_prefill_tail(&mut self.model);
             self.prefix_cache.invalidate_live();
         }
         run_res?;

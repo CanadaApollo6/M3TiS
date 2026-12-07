@@ -397,6 +397,14 @@ impl PrefixCache {
             .iter_mut()
             .find(|s| s.tokens == snap.tokens && s.vision_spans == snap.vision_spans)
         {
+            // A paged MTP snapshot needs its own cold pages and warm-up set.
+            if existing.mtp.is_some() && snap.mtp.is_none()
+                && (existing.kv_offload_session.is_some() || snap.kv_offload_session.is_some())
+            {
+                if existing.dflash.is_none() { existing.dflash = snap.dflash; }
+                if existing.last_logits.is_none() { existing.last_logits = snap.last_logits; }
+                return;
+            }
             if (existing.mtp.is_none() && snap.mtp.is_some())
                 || (existing.dflash.is_none() && snap.dflash.is_some())
             {
@@ -508,6 +516,7 @@ impl PrefixCache {
         vision_spans: &[VisionEmbedSpan<'_>],
         need: DrafterNeed,
     ) -> Result<PrefixHit> {
+        state.clear_prefill_tail(model);
         if !self.enabled() || prompt.is_empty() {
             return Ok(PrefixHit {
                 cached_len: 0,
@@ -743,7 +752,6 @@ impl PrefixCache {
         }
 
         if live_exact && best_cached > 0 {
-            state.clear_prefill_tail();
             model.dev.warmup_kv_session(state)?;
             state.rope_delta = self.live_rope_delta;
             model.dev.rope_delta.set(self.live_rope_delta);
@@ -979,7 +987,6 @@ fn restore_kv_session(
     snap: &Qwen4PrefixSnapshot,
     fork: bool,
 ) -> Result<()> {
-    state.clear_prefill_tail();
     if let Some(source) = &snap.kv_offload_session {
         let owner = if fork {
             fork_kv_session(dev, **source, snap.attn_kv.len() + usize::from(snap.mtp.is_some()))?
@@ -1477,7 +1484,7 @@ mod tests {
         pool.borrow_mut().activate_session_with_warmup(&dev.s, id, &[])?;
         dev.activate_kv_session(&engine.state)?;
         assert_eq!(pool.borrow().stats().warmup_blocks_loaded, 0);
-        engine.state.start_prefill_tail(dev, DENSE_LIMIT + 1)?;
+        engine.state.start_prefill_tail(&mut engine.model, DENSE_LIMIT + 1)?;
         let tail = |state: &Qwen4ExpState| state.mixers.iter().any(|m| matches!(m,
             MixerState::Attn { index: Some(index), .. } if index.paging.as_ref().unwrap().tail_start.is_some()));
         assert!(tail(&engine.state));
@@ -1493,7 +1500,7 @@ mod tests {
         assert!(err.to_string().contains("NVMe capacity exhausted"), "{err}");
         assert!(engine.state.position > prompt.len());
         assert!(!tail(&engine.state));
-        engine.state.start_prefill_tail(&engine.model.dev, longer.len())?;
+        engine.state.start_prefill_tail(&mut engine.model, longer.len())?;
         assert!(tail(&engine.state));
         let restored = engine.prefix_cache.prepare_prefix(&mut engine.model, &mut engine.state,
             &prompt, &[], DrafterNeed::None)?;
@@ -1616,6 +1623,59 @@ mod tests {
         model.dev.kv_pool.as_ref().unwrap().borrow().validate_session_blocks(
             *trunk.kv_offload_session.as_deref().unwrap(), start, &[first_end])?;
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen4 weights, GPU and M3TIS_QWEN4_MTP=1"]
+    fn paged_mtp_prefill_tail_warms_only_layers_owned_by_each_snapshot() -> Result<()> {
+        let mut engine = paged_engine("mtp-tail", true, None)?;
+        engine.prefix_cache = PrefixCache::new(1, None);
+        let prompt = vec![42; 2561];
+        generate_one(&mut engine, &prompt, 1)?;
+        let snap = &engine.prefix_cache.snapshots[0];
+        let mtp_layer = snap.attn_kv.len() as u16;
+        assert!(snap.mtp.is_some());
+        assert!(engine.state.last_tail_warmup.iter().any(|&(layer, _)| layer == mtp_layer));
+        assert_eq!(snap.kv_tail_warmup, engine.state.last_tail_warmup);
+        let mtp_owner = snap.kv_offload_session.clone();
+
+        let model = &engine.model;
+        let mut trunk = capture_snapshot(&model.dev.s, model, &engine.state, &prompt, &[], 0,
+            None, None, None, None)?;
+        let trunk_warm: Vec<_> = snap.kv_tail_warmup.iter().copied()
+            .filter(|&(layer, _)| layer < mtp_layer).collect();
+        assert!(!trunk_warm.is_empty());
+        assert_eq!(trunk.kv_tail_warmup, trunk_warm);
+        assert_ne!(trunk.kv_offload_session, mtp_owner);
+        trunk.dflash = Some(DFlashPrefixSnapshot {
+            drafter_ctx: vec![0; model.dev.dims.d], drafter_from_pos: prompt.len() - 1,
+        });
+        engine.prefix_cache.push_ram(trunk);
+        let merged = &engine.prefix_cache.snapshots[0];
+        assert!(merged.mtp.is_some() && merged.dflash.is_some());
+        assert_eq!(merged.kv_offload_session, mtp_owner);
+        assert_eq!(merged.kv_tail_warmup, engine.state.last_tail_warmup);
+        let tail_start = |model: &mut Qwen4ExpModel| {
+            model.mtp.as_mut().unwrap().state_mut().unwrap().paging_mut().unwrap().tail_start
+        };
+        assert_eq!(tail_start(&mut engine.model), None);
+        // The first hit restores the RAM owner. The second reuses its live session.
+        engine.prefix_cache.invalidate_live();
+        for from_ram in [true, false] {
+            let previous = engine.state.kv_session.clone();
+            engine.state.start_prefill_tail(&mut engine.model, prompt.len())?;
+            let expected = prompt.len() - 1 + mtp::position_shift() - super::super::KV_TAIL_WINDOW;
+            assert_eq!(tail_start(&mut engine.model), Some(expected));
+            let hit = engine.prefix_cache.prepare_prefix(&mut engine.model, &mut engine.state,
+                &prompt, &[], DrafterNeed::Mtp)?;
+            assert_eq!(hit.cached_len, prompt.len());
+            assert_eq!(engine.state.kv_session != previous, from_ram);
+            assert_eq!(tail_start(&mut engine.model), None);
+        }
+        engine.state.start_prefill_tail(&mut engine.model, prompt.len())?;
+        engine.reset()?;
+        assert_eq!(tail_start(&mut engine.model), None);
         Ok(())
     }
 

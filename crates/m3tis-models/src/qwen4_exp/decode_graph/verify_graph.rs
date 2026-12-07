@@ -636,7 +636,7 @@ impl VerifyGraph {
             graph.launch(&d.s)?;
             if let Some(mut guard) = guard {
                 for layer in 0..model.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn(_))).count() {
-                    guard.service_graph_layer(session.expect("paged KV session"), layer)?;
+                    guard.service_graph_layer(session.ok_or("no active paged KV session")?, layer)?;
                 }
                 guard.finish()?;
             }
@@ -687,7 +687,7 @@ impl VerifyGraph {
                     release.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
                 }
                 if let Some(guard) = &mut kv_guard && matches!(weights.mixer, Mixer::Attn(_)) {
-                    guard.service_graph_layer(session.expect("paged KV session"), attn_layer)?;
+                    guard.service_graph_layer(session.ok_or("no active paged KV session")?, attn_layer)?;
                     attn_layer += 1;
                 }
                 let ready = release.word(layer, STATUS);
