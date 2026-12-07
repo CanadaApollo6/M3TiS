@@ -132,8 +132,12 @@ impl Inkling2Config {
             .or_else(|| tc.get_i64("eos_token_id"))
             .unwrap_or(200006) as i32;
 
+        let model_type = tc.get_str("model_type").or_else(|| root.get_str("model_type"));
         let (core_start, core_end, num_passes, gate_rank) = match tc.get("loop_config") {
-            None | Some(JsonVal::Null) => (0, 0, 1, 0),
+            None | Some(JsonVal::Null) if matches!(model_type, Some("inkling2" | "inkling2_text")) => {
+                (0, 0, 1, 0)
+            }
+            None | Some(JsonVal::Null) => (6, 18, 3, 64),
             Some(lc) => (
                 lc.get_i64("core_start").unwrap_or(6) as usize,
                 lc.get_i64("core_end").unwrap_or(18) as usize,
@@ -1212,9 +1216,14 @@ impl Inkling2LoopEngine {
         } else {
             pack_path.to_path_buf()
         };
-        if tiered_exl3 && !pack_path.is_file() {
-            return Err(format!("missing Inkling-2 expert pack {}", pack_path.display()).into());
-        }
+        let pack = if tiered_exl3 {
+            let pack = m3tis_format::PackCatalog::open(&pack_path)
+                .map_err(|e| format!("cannot open Inkling-2 expert pack {} ({e})", pack_path.display()))?;
+            crate::inkling2_exl3::validate_pack(ckpt_dir, &idx, &pack_path, &pack, &cfg)?;
+            Some(pack)
+        } else {
+            None
+        };
         let arch_tag = if cfg.has_loop() { "inkling2_loop" } else { "inkling2" };
 
         if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
@@ -2100,8 +2109,8 @@ impl Inkling2LoopEngine {
             state_vram_mib: state_vram_bytes as f64 / (1024.0 * 1024.0),
             ..LoadSummary::default()
         };
-        let moe_backend = if let Some(scales) = exl3_scales {
-            let mut moe = Inkling2Exl3Moe::open(ctx, &stream, &pack_path, &cfg, opts, max_rows, scales)?;
+        let moe_backend = if let Some((scales, pack)) = exl3_scales.zip(pack) {
+            let mut moe = Inkling2Exl3Moe::open(ctx, &stream, &pack_path, &pack, &cfg, opts, max_rows, scales)?;
             let (prewarm_vram, prewarm_ram, prewarm_secs) = moe.prewarm(&stream, opts)?;
             let (vh, vc) = moe.pool.vram_hot_cold_slots();
             let (rh, rc) = moe.pool.ram_hot_cold_slots();
@@ -7589,6 +7598,25 @@ fn select_inkling_ram_evict_idx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_loop_config_uses_model_type_defaults() {
+        let dir = std::env::temp_dir().join(format!("m3tis-inkling-loop-defaults-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (config, has_loop) in [
+            (r#"{"model_type":"inkling2_loop","num_hidden_layers":24}"#, true),
+            (r#"{"model_type":"inkling2_loop","text_config":{"num_hidden_layers":24}}"#, true),
+            (r#"{"num_hidden_layers":24}"#, true),
+            (r#"{"model_type":"inkling2","num_hidden_layers":48}"#, false),
+            (r#"{"text_config":{"model_type":"inkling2_text","num_hidden_layers":48}}"#, false),
+        ] {
+            fs::write(dir.join("config.json"), config).unwrap();
+            let cfg = Inkling2Config::from_ckpt_dir(&dir).unwrap();
+            assert_eq!(cfg.has_loop(), has_loop, "{config}");
+            assert_eq!(cfg.visits().len(), 48, "{config}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn inkling2_ram_evict_retains_pre_final_branch_prefix_across_turn_end_with_two_slots() {

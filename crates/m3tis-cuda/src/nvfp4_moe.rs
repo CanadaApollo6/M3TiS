@@ -460,6 +460,13 @@ impl Nvfp4MoeKernels {
         top_k: usize,
         num_experts: usize,
     ) -> Result<()> {
+        if !(1..=512).contains(&num_experts) {
+            return Err(CudaError {
+                op: "group_small_batch",
+                code: 1,
+                msg: format!("expected 1..=512 experts, got {num_experts}"),
+            });
+        }
         let mut r_i = rows as i32;
         let mut tk_i = top_k as i32;
         let mut e_i = num_experts as i32;
@@ -913,6 +920,53 @@ mod tests {
     use super::*;
     use crate::linear::LinearKernels;
     use m3tis_format::exl3_ref::f32_to_bf16;
+
+    #[test]
+    fn group_small_batch_supports_384_experts() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let moe = Nvfp4MoeKernels::load(&ctx).unwrap();
+        let ids = [383i32, 0, 256, 383];
+        let weights = [0.25f32, 0.75, 0.5, 0.5];
+        let [d_ids, d_w, d_unique, d_offsets, d_count, d_tok, d_weight, d_pos] =
+            [16, 16, 384 * 4, 385 * 4, 4, 16, 16, 16]
+                .map(|bytes| ctx.alloc_device(bytes).unwrap());
+        unsafe {
+            stream.htod_async(d_ids.ptr(), ids.as_ptr().cast(), 16).unwrap();
+            stream.htod_async(d_w.ptr(), weights.as_ptr().cast(), 16).unwrap();
+        }
+        let group = |experts| {
+            moe.group_small_batch(
+                &stream, d_ids.ptr(), d_w.ptr(), d_unique.ptr(), d_offsets.ptr(), d_count.ptr(),
+                d_tok.ptr(), d_weight.ptr(), d_pos.ptr(), 2, 2, experts,
+            )
+        };
+        group(384).unwrap();
+
+        let (mut unique, mut offsets, mut count, mut tok, mut weight, mut pos) =
+            ([0i32; 3], [0i32; 4], 0i32, [0i32; 4], [0f32; 4], [0i32; 4]);
+        unsafe {
+            stream.dtoh_async(unique.as_mut_ptr().cast(), d_unique.ptr(), 12).unwrap();
+            stream.dtoh_async(offsets.as_mut_ptr().cast(), d_offsets.ptr(), 16).unwrap();
+            stream.dtoh_async((&mut count as *mut i32).cast(), d_count.ptr(), 4).unwrap();
+            stream.dtoh_async(tok.as_mut_ptr().cast(), d_tok.ptr(), 16).unwrap();
+            stream.dtoh_async(weight.as_mut_ptr().cast(), d_weight.ptr(), 16).unwrap();
+            stream.dtoh_async(pos.as_mut_ptr().cast(), d_pos.ptr(), 16).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(unique, [0, 256, 383]);
+        assert_eq!(offsets, [0, 1, 2, 4]);
+        for (i, &expert) in ids.iter().enumerate() {
+            let sorted_expert = unique.iter().position(|&e| e == expert).unwrap();
+            assert!((offsets[sorted_expert]..offsets[sorted_expert + 1]).contains(&pos[i]));
+            assert_eq!(tok[pos[i] as usize], (i / 2) as i32);
+            assert_eq!(weight[pos[i] as usize], weights[i]);
+        }
+        for experts in [0, 513] {
+            assert_eq!(group(experts).unwrap_err().op, "group_small_batch");
+        }
+    }
 
     fn bf16_to_f32(b: u16) -> f32 {
         f32::from_bits((b as u32) << 16)

@@ -716,8 +716,8 @@ __global__ void __launch_bounds__(128) m3tis_moe_group_small_batch(
     int32_t top_k,
     int32_t E
 ) {
-    __shared__ int32_t counts[256];
-    __shared__ int32_t cursor[256];
+    __shared__ int32_t counts[512];
+    __shared__ int32_t cursor[512];
     const int tid = threadIdx.x;
     const int total = rows * top_k;
 

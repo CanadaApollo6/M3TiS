@@ -3,6 +3,7 @@
 use crate::engine::LoadOptions;
 use crate::glm53::{ForwardOpts, read_mem_available_gib};
 use crate::inkling2::Inkling2Config;
+use crate::pack_identity::{INDEX, check_meta, check_sample, check_shards};
 use m3tis_cache::scales::{Exl3HostScales, Exl3ScaleBank, NUM_SCALES, PF_SCALE_SLOTS};
 use m3tis_cache::{PF_STAGE_SLOTS, PF_WAVE_SLOTS, PoolStats, TieredExpertPool};
 use m3tis_cuda::exl3::{
@@ -11,6 +12,8 @@ use m3tis_cuda::exl3::{
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::PackCatalog;
+use m3tis_format::json::{JsonVal, parse_json};
+use m3tis_format::safetensors::SafetensorsIndex;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -44,18 +47,17 @@ pub(crate) struct Inkling2Exl3Moe {
 }
 
 impl Inkling2Exl3Moe {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
         pack_path: &Path,
+        pack: &PackCatalog,
         cfg: &Inkling2Config,
         opts: &LoadOptions,
         max_rows: usize,
         host_scales: Exl3HostScales,
     ) -> Result<Self, Box<dyn Error>> {
-        let pack = PackCatalog::open(pack_path)?;
-        validate_pack(&pack, cfg)?;
-
         let exl3 = Exl3MoeKernels::load(ctx)?;
         let router_remap = RouterRemapKernels::load(ctx)?;
         let slots = cfg.top_k + 1;
@@ -76,7 +78,6 @@ impl Inkling2Exl3Moe {
             .map(|e| e.total_disk_bytes())
             .min()
             .unwrap();
-        let stage_bytes = PF_STAGE_SLOTS * pack.max_expert_bytes();
         let scale_bytes = (0..NUM_SCALES)
             .map(|s| host_scales.ram_slice(s).len())
             .sum::<usize>()
@@ -88,19 +89,13 @@ impl Inkling2Exl3Moe {
             // Bound scale mirrors and pointer tables using the smallest expert slot size.
             let trellis_share =
                 min_expert_bytes as f64 / (min_expert_bytes + scale_bytes + 24) as f64;
-            // Budgets below twice the staging size are interpreted by the pool as slab-only.
-            let total = free.max(0.0) * trellis_share;
-            if total <= 2.0 * stage_bytes as f64 {
-                (total - stage_bytes as f64).max(0.0) / GIB
-            } else {
-                total / GIB
-            }
+            free.max(0.0) * trellis_share / GIB
         });
         let ram_gib = if opts.ram_gib > 0.0 {
             opts.ram_gib
         } else {
             read_mem_available_gib().map_or(0.0, |available| {
-                (available - 16.2 - stage_bytes as f64 / GIB).max(0.0)
+                (available - 16.2).max(0.0)
             })
         };
         let pool = TieredExpertPool::open_bounded(
@@ -112,7 +107,6 @@ impl Inkling2Exl3Moe {
             opts.sqpoll,
             MAX_DEMAND_KEYS,
         )?;
-        validate_pack(&pool.catalog, cfg)?;
         let scales = host_scales.with_vram(ctx, pool.vram_slots())?;
         let (vram_ptrs, _) = pool.build_exl3_slot_tables(ctx, stream, opts.exl3_k2)?;
 
@@ -565,7 +559,13 @@ impl Inkling2Exl3Moe {
     }
 }
 
-fn validate_pack(pack: &PackCatalog, cfg: &Inkling2Config) -> Result<(), Box<dyn Error>> {
+pub(crate) fn validate_pack(
+    dir: &Path,
+    st: &SafetensorsIndex,
+    pack_path: &Path,
+    pack: &PackCatalog,
+    cfg: &Inkling2Config,
+) -> Result<(), Box<dyn Error>> {
     if cfg.hidden % 128 != 0 || cfg.inter % 128 != 0 {
         return Err("Inkling-2 EXL3 expert dimensions must be multiples of 128".into());
     }
@@ -576,15 +576,54 @@ fn validate_pack(pack: &PackCatalog, cfg: &Inkling2Config) -> Result<(), Box<dyn
         )
         .into());
     }
-    if pack.entries.iter().any(|e| {
-        e.components
-            .iter()
-            .any(|c| c.len != cfg.hidden * cfg.inter * c.k2 as usize / 16 || !matches!(c.k2, 4..=8))
-    }) {
-        return Err(
-            "Inkling-2 expert pack trellis sizes or bit widths do not match the model".into(),
-        );
+    let mut present = 0;
+    let mut first_missing = None;
+    for e in &pack.entries {
+        for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
+            let key = format!("model.llm.layers.{}.mlp.experts.{}.{projection}_proj", e.layer, e.expert);
+            let c = e.components[j];
+            if !matches!(c.k2, 2 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 14 | 16) {
+                return Err(format!("no grouped Inkling-2 EXL3 kernel for {key} with k2={}", c.k2).into());
+            }
+            let (k, n) = if j == 2 { (cfg.inter, cfg.hidden) } else { (cfg.hidden, cfg.inter) };
+            let shape = [k / 16, n / 16, c.k2 as usize * 8];
+            let marker = format!("{key}.mcg");
+            if !st.tensors.contains_key(&marker) {
+                return Err(format!("missing Inkling-2 MCG codebook marker {marker}").into());
+            }
+            let trellis = format!("{key}.trellis");
+            let trellis_ok = match st.tensors.get(&trellis) {
+                Some(t) => {
+                    present += 1;
+                    t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
+                }
+                None => {
+                    first_missing.get_or_insert(trellis);
+                    true
+                }
+            };
+            if !trellis_ok || c.len != shape.iter().product::<usize>() * 2 {
+                return Err(format!("Inkling-2 expert pack geometry disagrees with {key} (k2={})", c.k2).into());
+            }
+        }
     }
+    let Some(missing) = first_missing else { return Ok(()) };
+    if present > 0 {
+        return Err(format!(
+            "missing tensor {missing} alongside {present} other routed trellises in {}",
+            dir.display(),
+        ).into());
+    }
+
+    let path = dir.join(INDEX);
+    let raw = std::fs::read(&path)
+        .map_err(|e| format!("Inkling-2 slim bundle needs {} ({e})", path.display()))?;
+    let index = parse_json(&raw).map_err(|e| format!("cannot parse {} ({e})", path.display()))?;
+    check_shards(dir, &index, &[])?;
+    let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
+    let at = |e: String| format!("{}: {e}", path.display());
+    check_meta(meta, pack).map_err(at)?;
+    check_sample(meta, pack, pack_path).map_err(at)?;
     Ok(())
 }
 
@@ -771,6 +810,10 @@ impl PrefillWaves<'_> {
 mod tests {
     use super::*;
     use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_matvec};
+    use m3tis_format::image::Sha256;
+    use m3tis_format::safetensors::TensorLoc;
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::FileExt;
 
     struct TempDir(std::path::PathBuf);
 
@@ -778,6 +821,90 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn pack_fixture(label: &str) -> (TempDir, Inkling2Config, PackCatalog, SafetensorsIndex) {
+        let dir = TempDir(std::env::temp_dir().join(format!("m3tis-inkling-{label}-{}", std::process::id())));
+        fs::create_dir(&dir.0).unwrap();
+        fs::write(dir.0.join("config.json"), r#"{"model_type":"inkling2","num_hidden_layers":1,
+            "hidden_size":128,"n_routed_experts":1,"num_experts_per_tok":1,"intermediate_size":256}"#).unwrap();
+        let cfg = Inkling2Config::from_ckpt_dir(&dir.0).unwrap();
+        let pack_path = dir.0.join("experts.m3tis");
+        let two_bit = vec![0; 128 * 256 / 4];
+        let three_bit = vec![0; 128 * 256 * 3 / 8];
+        PackCatalog::write_v2(&pack_path, 1, 1, &[(0, [
+            (&two_bit, 2), (&three_bit, 3), (&two_bit, 2),
+        ])]).unwrap();
+        let pack = PackCatalog::open(&pack_path).unwrap();
+
+        fs::write(dir.0.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+        let mut st = SafetensorsIndex::open_dir(&dir.0).unwrap();
+        for projection in ["gate", "up", "down"] {
+            st.tensors.insert(format!("model.llm.layers.0.mlp.experts.0.{projection}_proj.mcg"), TensorLoc {
+                shard_idx: 0, dtype: "I32".into(), shape: vec![], file_offset: 0, nbytes: 4,
+            });
+        }
+        (dir, cfg, pack, st)
+    }
+
+    #[test]
+    fn full_checkpoint_requires_matching_trellis_geometry_in_every_projection() {
+        let (dir, cfg, mut pack, mut st) = pack_fixture("full-pack");
+        let path = dir.0.join("experts.m3tis");
+        for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
+            let c = pack.entries[0].components[j];
+            let (k, n) = if j == 2 { (16, 8) } else { (8, 16) };
+            st.tensors.insert(format!("model.llm.layers.0.mlp.experts.0.{projection}_proj.trellis"), TensorLoc {
+                shard_idx: 0, dtype: "I16".into(), shape: vec![k, n, c.k2 as usize * 8],
+                file_offset: 0, nbytes: c.len,
+            });
+        }
+        validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap();
+        let down = "model.llm.layers.0.mlp.experts.0.down_proj";
+        let original = pack.entries[0].components[2];
+        pack.entries[0].components[2].k2 = 6;
+        pack.entries[0].components[2].len = 128 * 256 * 3 / 8;
+        let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains(down) && err.contains("geometry"), "{err}");
+        pack.entries[0].components[2] = original;
+        st.tensors.remove(&format!("{down}.trellis")).unwrap();
+        let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains(&format!("{down}.trellis")) && err.contains("2 other routed trellises"), "{err}");
+    }
+
+    #[test]
+    fn slim_bundle_requires_matching_widths_and_sampled_pack_bytes() {
+        let (dir, cfg, pack, st) = pack_fixture("slim-pack");
+        let path = dir.0.join("experts.m3tis");
+        let index_path = dir.0.join(INDEX);
+        let mut hash = Sha256::new();
+        hash.update(&[0; 2 * 1024]);
+        let sha256: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let index = format!(r#"{{
+            "metadata":{{"m3tis_pack_bytes":{},"m3tis_pack_layers":1,"m3tis_pack_experts":1,
+                "m3tis_pack_k2":[4,6,4],"m3tis_pack_sample_stride":2,"m3tis_pack_sample_bytes":1024,
+                "m3tis_pack_sample_sha256":"{sha256}"}},
+            "weight_map":{{"model.llm.layers.0.mlp.experts.0.gate_proj.mcg":"model.safetensors"}}
+        }}"#, pack.file_bytes);
+        fs::write(&index_path, &index).unwrap();
+        fs::write(dir.0.join("mtp.safetensors"), b"").unwrap();
+        validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap();
+
+        let stray = dir.0.join("stray.safetensors");
+        fs::write(&stray, b"").unwrap();
+        let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains("stray.safetensors"), "{err}");
+        fs::remove_file(&stray).unwrap();
+
+        fs::write(&index_path, index.replace("[4,6,4]", "[4,4,4]")).unwrap();
+        let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains("projection 1") && err.contains("k2"), "{err}");
+        fs::write(&index_path, index).unwrap();
+
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[1], pack.entries[0].components[2].offset).unwrap();
+        let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains("content differs") && err.contains("sampled SHA-256"), "{err}");
     }
 
     #[test]
@@ -831,8 +958,9 @@ mod tests {
             ram_gib: 0.002,
             ..LoadOptions::default()
         };
+        let pack = PackCatalog::open(&path).unwrap();
         let mut moe =
-            Inkling2Exl3Moe::open(&ctx, &stream, &path, &cfg, &opts, ROWS, scales).unwrap();
+            Inkling2Exl3Moe::open(&ctx, &stream, &path, &pack, &cfg, &opts, ROWS, scales).unwrap();
 
         let x: Vec<_> = (0..D)
             .map(|i| f32_to_bf16(((i * 73 % 193) as f32 - 96.0) / 64.0))

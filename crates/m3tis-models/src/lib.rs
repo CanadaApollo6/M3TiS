@@ -8,6 +8,7 @@ pub mod glm53;
 pub mod inkling2;
 pub mod inkling2_dspark;
 mod inkling2_exl3;
+mod pack_identity;
 pub mod prefix_disk;
 pub mod qwen35_moe;
 pub mod qwen4_exp;

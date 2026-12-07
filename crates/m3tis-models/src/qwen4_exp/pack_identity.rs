@@ -7,20 +7,14 @@
 //! half-bit width per component, gate/up/down for each expert in pack order), and a SHA-256 of
 //! the first `m3tis_pack_sample_bytes` of every `m3tis_pack_sample_stride`-th component.
 use super::{PREFIX, Qwen4Dims, Result};
+use crate::pack_identity::{INDEX, check_meta, check_sample, check_shards};
 use m3tis_format::PackCatalog;
-use m3tis_format::image::Sha256;
 use m3tis_format::json::{JsonVal, parse_json};
 use m3tis_format::safetensors::SafetensorsIndex;
-use std::collections::HashSet;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-const INDEX: &str = "model.safetensors.index.json";
 /// Read by `NgramStore` by name; the EXL3 index does not list it.
 const NGRAM_FILE: &str = "ngram_embedding.safetensors";
-/// Skipped by `SafetensorsIndex::open_dir` when model shards are present.
-const UNLOADED_FILES: [&str; 2] = ["mtp.safetensors", "adapter_model.safetensors"];
 
 /// Check `pack` against the checkpoint in `dir`: geometry per component, and for a slim bundle
 /// the identity its index records.
@@ -54,7 +48,7 @@ pub(super) fn check_with_index_bytes(
         None => None,
     };
     if let Some(index) = &index {
-        check_shards(dir, index)?;
+        check_shards(dir, index, &[NGRAM_FILE])?;
     }
     if catalog.layers != dims.num_layers || catalog.experts_per_layer != dims.num_experts {
         return Err(format!(
@@ -125,123 +119,10 @@ pub(super) fn read_index_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// `SafetensorsIndex::open_dir` loads every shard in the directory, not just the ones the index
-/// names, so a stale full shard beside a slim index would mix its tensors into the load.
-fn check_shards(dir: &Path, index: &JsonVal) -> Result<()> {
-    let listed: HashSet<&str> = index
-        .get("weight_map")
-        .and_then(JsonVal::as_obj)
-        .ok_or_else(|| format!("{} has no weight_map", dir.join(INDEX).display()))?
-        .iter()
-        .filter_map(|(_, file)| file.as_str())
-        .collect();
-    let mut stray = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".safetensors")
-            && !listed.contains(name.as_str())
-            && name != NGRAM_FILE
-            && !UNLOADED_FILES.contains(&name.as_str())
-        {
-            stray.push(name);
-        }
-    }
-    if stray.is_empty() {
-        return Ok(());
-    }
-    stray.sort();
-    Err(format!(
-        "{} holds safetensors files its {INDEX} does not list: {}. The loader reads every shard, so \
-         move them out of the directory",
-        dir.display(),
-        stray.join(", ")
-    )
-    .into())
-}
-
-fn field<'a>(meta: &'a JsonVal, key: &str) -> std::result::Result<&'a JsonVal, String> {
-    meta.get(key)
-        .ok_or_else(|| format!("slim bundle metadata lacks {key}; rebuild it with tools/m3tis_bundle.py"))
-}
-
-fn uint(meta: &JsonVal, key: &str) -> std::result::Result<u64, String> {
-    field(meta, key)?
-        .as_f64()
-        .filter(|v| *v >= 0. && v.fract() == 0.)
-        .map(|v| v as u64)
-        .ok_or_else(|| format!("slim bundle metadata has the wrong type for {key}: expected a non-negative integer"))
-}
-
-pub(super) fn check_meta(meta: &JsonVal, catalog: &PackCatalog) -> std::result::Result<(), String> {
-    let (bytes, layers, experts) =
-        (uint(meta, "m3tis_pack_bytes")?, uint(meta, "m3tis_pack_layers")?, uint(meta, "m3tis_pack_experts")?);
-    let k2 = field(meta, "m3tis_pack_k2")?
-        .as_arr()
-        .ok_or("slim bundle metadata has the wrong type for m3tis_pack_k2: expected an array")?;
-    if (layers as usize, experts as usize) != (catalog.layers, catalog.experts_per_layer) {
-        return Err(format!(
-            "bundle expects a {layers} x {experts} pack, found {} x {}",
-            catalog.layers, catalog.experts_per_layer
-        ));
-    }
-    if bytes != catalog.file_bytes {
-        return Err(format!("bundle expects a {bytes}-byte pack, found {} bytes", catalog.file_bytes));
-    }
-    if k2.len() != catalog.entries.len() * 3 {
-        return Err(format!(
-            "m3tis_pack_k2 has {} widths for {} pack components",
-            k2.len(),
-            catalog.entries.len() * 3
-        ));
-    }
-    for (e, want) in catalog.entries.iter().zip(k2.chunks_exact(3)) {
-        for (j, (c, w)) in e.components.iter().zip(want).enumerate() {
-            if w.as_f64() != Some(c.k2 as f64) {
-                return Err(format!(
-                    "layer {} expert {} projection {j}: bundle scales are for k2={}, pack has k2={}",
-                    e.layer,
-                    e.expert,
-                    w.as_f64().map_or("?".into(), |v| v.to_string()),
-                    c.k2
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Recompute the sampled content digest; it catches a pack with the right widths but other bytes.
-pub(super) fn check_sample(meta: &JsonVal, catalog: &PackCatalog, pack: &Path) -> std::result::Result<(), String> {
-    let stride = uint(meta, "m3tis_pack_sample_stride")? as usize;
-    let bytes = uint(meta, "m3tis_pack_sample_bytes")? as usize;
-    let want = field(meta, "m3tis_pack_sample_sha256")?
-        .as_str()
-        .ok_or("slim bundle metadata has the wrong type for m3tis_pack_sample_sha256: expected a string")?;
-    if stride == 0 || bytes == 0 || bytes > 1 << 20 {
-        return Err(format!("m3tis_pack_sample_stride {stride} / m3tis_pack_sample_bytes {bytes} out of range"));
-    }
-    let f = File::open(pack).map_err(|e| format!("cannot open {}: {e}", pack.display()))?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; bytes];
-    let components = catalog.entries.iter().flat_map(|e| e.components.iter());
-    for c in components.step_by(stride) {
-        let n = c.len.min(bytes);
-        f.read_exact_at(&mut buf[..n], c.offset).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
-        h.update(&buf[..n]);
-    }
-    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if got != want {
-        return Err(format!(
-            "{} content differs from the pack this bundle was built with (sampled SHA-256 {got}, expected {want})",
-            pack.display()
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use m3tis_format::image::Sha256;
     use m3tis_format::{ComponentSpan, ExpertEntry, PackVersion};
 
     fn catalog(k2: &[u8]) -> PackCatalog {
@@ -365,9 +246,9 @@ mod tests {
         for name in ["model-00001-of-00001.safetensors", NGRAM_FILE, "mtp.safetensors"] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
-        check_shards(&dir, &index).unwrap();
+        check_shards(&dir, &index, &[NGRAM_FILE]).unwrap();
         std::fs::write(dir.join("model-00003-of-00006.safetensors"), b"").unwrap();
-        let err = check_shards(&dir, &index).unwrap_err().to_string();
+        let err = check_shards(&dir, &index, &[NGRAM_FILE]).unwrap_err().to_string();
         assert!(err.contains("model-00003-of-00006.safetensors"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -74,15 +74,21 @@ pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
     let mut seen_extra = false;
 
     for entry in CATALOG {
-        let mut ctx = opts.context_window.max(entry.default_max_ctx);
-        let mut max_t = opts.max_tokens.max(4096).min(entry.max_output_tokens);
+        let active = opts.extra_model_id.as_deref() == Some(entry.id);
+        seen_extra |= active;
+        let (mut ctx, mut max_t) = if active {
+            (opts.context_window, opts.max_tokens)
+        } else {
+            (opts.context_window.max(entry.default_max_ctx), opts.max_tokens.max(4096))
+        };
+        max_t = max_t.min(entry.max_output_tokens);
         // Pi must not plan for more context than the engine accepts; keep 3/4 of it for the prompt.
         if let Some(ceiling) = entry.max_ctx_ceiling {
             ctx = ctx.min(ceiling);
             max_t = max_t.min(ceiling / 4);
         }
-        if opts.extra_model_id.as_deref() == Some(entry.id) {
-            seen_extra = true;
+        if active {
+            max_t = max_t.min(ctx);
         }
         models.push(build_model_entry(
             entry.id,
@@ -99,7 +105,7 @@ pub fn build_m3tis_provider_json(opts: &PiSetupOpts) -> JsonVal {
                 extra_id,
                 &format!("{extra_id} (M3TiS)"),
                 opts.context_window,
-                opts.max_tokens,
+                opts.max_tokens.min(opts.context_window),
                 false,
             ));
         }
@@ -325,6 +331,26 @@ pub fn run_pi_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_model_keeps_explicit_limits_within_context() {
+        for id in ["inkling-2-small", "local-checkpoint"] {
+            for (max_tokens, expected) in [(128, 128), (4096, 512)] {
+                let opts = PiSetupOpts {
+                    models_json_path: PathBuf::from("/tmp/models.json"),
+                    base_url: DEFAULT_BASE_URL.into(),
+                    extra_model_id: Some(id.into()),
+                    context_window: 512,
+                    max_tokens,
+                };
+                let provider = build_m3tis_provider_json(&opts);
+                let model = provider.get("models").unwrap().as_arr().unwrap().iter()
+                    .find(|model| model.get_str("id") == Some(id)).unwrap();
+                assert_eq!(model.get_i64("contextWindow"), Some(512));
+                assert_eq!(model.get_i64("maxTokens"), Some(expected));
+            }
+        }
+    }
 
     #[test]
     fn merge_pi_models_json_preserves_existing_providers_and_is_idempotent() {
