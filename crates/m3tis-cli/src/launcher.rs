@@ -214,15 +214,8 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
     let max_ctx = json_field(&health, "max_ctx")
         .and_then(|v| v.as_f64())
         .map_or(65_536, |v| v as usize);
-    let cat = registry::lookup_catalog(&served);
     let base_url = format!("http://127.0.0.1:{port}/v1");
-    pi::write_pi_models_json(&pi::PiSetupOpts {
-        models_json_path: pi::default_pi_models_json_path(),
-        base_url: base_url.clone(),
-        extra_model_id: cat.is_none().then(|| served.clone()),
-        context_window: max_ctx,
-        max_tokens: cat.map_or(16_384, |_| 32_768),
-    })?;
+    pi::write_pi_models_json(&launcher_pi_setup_opts(&served, max_ctx, base_url.clone()))?;
     let ext = write_asset("metis-stats.ts", STATS_EXTENSION)?;
     let theme = write_asset("metis.json", PI_THEME)?;
 
@@ -357,6 +350,39 @@ fn write_asset(name: &str, content: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+fn launcher_pi_setup_opts(served: &str, max_ctx: usize, base_url: String) -> pi::PiSetupOpts {
+    let cat = registry::lookup_catalog(served);
+    pi::PiSetupOpts {
+        models_json_path: pi::default_pi_models_json_path(),
+        base_url,
+        extra_model_id: Some(cat.map_or_else(|| served.to_owned(), |c| c.id.to_string())),
+        context_window: max_ctx,
+        max_tokens: cat.map_or(16_384, |_| 32_768),
+    }
+}
+
 fn terminal_width() -> usize {
     picker::terminal_size().1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_pi_setup_opts_applies_served_max_ctx_to_catalog_model() {
+        let opts = launcher_pi_setup_opts("inkling-2-small", 512, "http://127.0.0.1:8080/v1".into());
+        assert_eq!(opts.extra_model_id.as_deref(), Some("inkling-2-small"));
+        let json = pi::build_m3tis_provider_json(&opts);
+        let small = json
+            .get("models")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .unwrap();
+        assert_eq!(small.get_i64("contextWindow"), Some(512));
+        assert_eq!(small.get_i64("maxTokens"), Some(512));
+    }
 }

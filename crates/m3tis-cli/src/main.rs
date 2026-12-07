@@ -2058,15 +2058,7 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-
-    let (flag_args, extra_pi_args) = match rest.iter().position(|a| a == "--") {
-        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-        None => (rest, &[][..]),
-    };
-
+fn build_pi_setup_opts(flag_args: &[String]) -> (pi::PiSetupOpts, String) {
     let base_url: String = parse_flag(flag_args, "--url", pi::DEFAULT_BASE_URL.to_string());
     let model_id: String = parse_flag(flag_args, "--model", registry::CATALOG[0].id.to_string());
     let context_window: usize = parse_flag(flag_args, "--context", 131_072);
@@ -2077,18 +2069,30 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         PathBuf::from(models_json_str)
     };
+    let active_model_id = registry::lookup_catalog(&model_id)
+        .map_or_else(|| model_id.clone(), |entry| entry.id.to_string());
 
     let opts = pi::PiSetupOpts {
         models_json_path,
-        base_url: base_url.clone(),
-        extra_model_id: if has_flag(flag_args, "--model") {
-            Some(model_id.clone())
-        } else {
-            None
-        },
+        base_url,
+        extra_model_id: Some(active_model_id),
         context_window,
         max_tokens,
     };
+    (opts, model_id)
+}
+
+fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    let (flag_args, extra_pi_args) = match rest.iter().position(|a| a == "--") {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, &[][..]),
+    };
+
+    let (opts, model_id) = build_pi_setup_opts(flag_args);
+    let base_url = opts.base_url.clone();
 
     match sub {
         "setup" => pi::run_pi_setup(&opts),
@@ -2471,5 +2475,39 @@ mod tests {
         let (dir_zero, cap_zero) = parse_weight_cache_opts(&s(&["--weight-cache-max-gib", "0"])).unwrap();
         assert!(dir_zero.is_none());
         assert_eq!(cap_zero, 0.0);
+    }
+
+    #[test]
+    fn pi_setup_opts_always_tags_active_default_or_explicit_model() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let (opts, model_id) = build_pi_setup_opts(&s(&["--context", "512", "--max-tokens", "128"]));
+        assert_eq!(model_id, registry::CATALOG[0].id);
+        assert_eq!(opts.extra_model_id.as_deref(), Some(registry::CATALOG[0].id));
+        let json = pi::build_m3tis_provider_json(&opts);
+        let def = json
+            .get("models")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|m| m.get_str("id") == Some(registry::CATALOG[0].id))
+            .unwrap();
+        assert_eq!(def.get_i64("contextWindow"), Some(512));
+        assert_eq!(def.get_i64("maxTokens"), Some(128));
+
+        let (alias_opts, _) =
+            build_pi_setup_opts(&s(&["--model", "inkling-small", "--context", "512", "--max-tokens", "128"]));
+        assert_eq!(alias_opts.extra_model_id.as_deref(), Some("inkling-2-small"));
+        let alias_json = pi::build_m3tis_provider_json(&alias_opts);
+        let small = alias_json
+            .get("models")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .unwrap();
+        assert_eq!(small.get_i64("contextWindow"), Some(512));
+        assert_eq!(small.get_i64("maxTokens"), Some(128));
     }
 }

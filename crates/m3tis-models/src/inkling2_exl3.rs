@@ -607,24 +607,58 @@ pub(crate) fn validate_pack(
             }
         }
     }
-    let Some(missing) = first_missing else { return Ok(()) };
-    if present > 0 {
-        return Err(format!(
-            "missing tensor {missing} alongside {present} other routed trellises in {}",
-            dir.display(),
-        ).into());
+    let path = dir.join(INDEX);
+    let index = match std::fs::read(&path) {
+        Ok(raw) => {
+            let parsed = parse_json(&raw)
+                .map_err(|e| format!("cannot parse {} ({e})", path.display()))?;
+            check_shards(dir, &parsed, &[])?;
+            Some(parsed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {} ({e})", path.display()).into()),
+    };
+
+    if let Some(missing) = first_missing {
+        if present > 0 {
+            return Err(format!(
+                "missing tensor {missing} alongside {present} other routed trellises in {}",
+                dir.display(),
+            )
+            .into());
+        }
+        let index = index.ok_or_else(|| {
+            format!("Inkling-2 slim bundle needs {}", path.display())
+        })?;
+        let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
+        let at = |e: String| format!("{}: {e}", path.display());
+        check_meta(meta, pack).map_err(at)?;
+        check_sample(meta, pack, pack_path).map_err(at)?;
+        return Ok(());
     }
 
-    let path = dir.join(INDEX);
-    let raw = std::fs::read(&path)
-        .map_err(|e| format!("Inkling-2 slim bundle needs {} ({e})", path.display()))?;
-    let index = parse_json(&raw).map_err(|e| format!("cannot parse {} ({e})", path.display()))?;
-    check_shards(dir, &index, &[])?;
-    let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
-    let at = |e: String| format!("{}: {e}", path.display());
-    check_meta(meta, pack).map_err(at)?;
-    check_sample(meta, pack, pack_path).map_err(at)?;
+    if let Some(index) = &index {
+        let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
+        if has_pack_identity_meta(meta) {
+            let at = |e: String| format!("{}: {e}", path.display());
+            check_meta(meta, pack).map_err(at)?;
+            check_sample(meta, pack, pack_path).map_err(at)?;
+        }
+    }
     Ok(())
+}
+
+fn has_pack_identity_meta(meta: &JsonVal) -> bool {
+    const KEYS: [&str; 7] = [
+        "m3tis_pack_bytes",
+        "m3tis_pack_layers",
+        "m3tis_pack_experts",
+        "m3tis_pack_k2",
+        "m3tis_pack_sample_sha256",
+        "m3tis_pack_sample_bytes",
+        "m3tis_pack_sample_stride",
+    ];
+    KEYS.iter().any(|k| meta.get(k).is_some())
 }
 
 fn select_strict_keys(
@@ -904,6 +938,31 @@ mod tests {
         let file = OpenOptions::new().write(true).open(&path).unwrap();
         file.write_all_at(&[1], pack.entries[0].components[2].offset).unwrap();
         let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains("content differs") && err.contains("sampled SHA-256"), "{err}");
+
+        // Adding routed trellises (unlisted or listed) must NOT bypass shard-list or digest checks.
+        let mut st_full = st;
+        for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
+            let c = pack.entries[0].components[j];
+            let (k, n) = if j == 2 { (16, 8) } else { (8, 16) };
+            st_full.tensors.insert(
+                format!("model.llm.layers.0.mlp.experts.0.{projection}_proj.trellis"),
+                TensorLoc {
+                    shard_idx: 0,
+                    dtype: "I16".into(),
+                    shape: vec![k, n, c.k2 as usize * 8],
+                    file_offset: 0,
+                    nbytes: c.len,
+                },
+            );
+        }
+        let stray = dir.0.join("unlisted-experts.safetensors");
+        fs::write(&stray, b"").unwrap();
+        let err = validate_pack(&dir.0, &st_full, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains("unlisted-experts.safetensors"), "{err}");
+        fs::remove_file(&stray).unwrap();
+
+        let err = validate_pack(&dir.0, &st_full, &path, &pack, &cfg).unwrap_err().to_string();
         assert!(err.contains("content differs") && err.contains("sampled SHA-256"), "{err}");
     }
 

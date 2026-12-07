@@ -280,12 +280,18 @@ def main():
     cfg = json.loads((ckpt / "config.json").read_text())
     text_cfg = cfg.get("text_config", cfg)
     num_layers = int(text_cfg.get("num_hidden_layers", 45))
+    hidden_size = int(text_cfg.get("hidden_size", 0))
+    inter_size = int(text_cfg.get("intermediate_size", 0))
 
     qwen_moe = cfg.get("model_type") == "qwen3_5_moe"
     qwen4 = cfg.get("model_type") in ("qwen4_exp", "qwen4_moe")
     inkling = any(c.get("model_type") in ("inkling2", "inkling2_text") for c in (cfg, text_cfg))
     if (qwen_moe or qwen4 or inkling) and out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit("Use a new or empty MoE bundle directory")
+    if inkling and (hidden_size <= 0 or inter_size <= 0 or hidden_size % 16 != 0 or inter_size % 16 != 0):
+        raise SystemExit(
+            f"Invalid Inkling-2 config dimensions: hidden_size={hidden_size}, intermediate_size={inter_size}"
+        )
     if qwen4 and not (ckpt / QWEN4_NGRAM).is_file():
         raise SystemExit(f"Missing {QWEN4_NGRAM} in {ckpt}")
 
@@ -317,8 +323,25 @@ def main():
                 skipped_bytes += nbytes
                 skipped_count += 1
                 if routed and (inkling or (qwen4 and int(routed.group(1)) < num_layers)):
-                    key = (int(routed.group(1)), int(routed.group(2)), PROJ_INDEX[routed.group(3)])
-                    dropped[key] = (info["shape"][2] // 8, nbytes, sp, data_off + b)
+                    proj_name = routed.group(3)
+                    shape = info["shape"]
+                    if inkling:
+                        k_dim, n_dim = (inter_size, hidden_size) if proj_name == "down" else (hidden_size, inter_size)
+                        if (
+                            info["dtype"] != "I16"
+                            or len(shape) != 3
+                            or shape[0] != k_dim // 16
+                            or shape[1] != n_dim // 16
+                            or shape[2] <= 0
+                            or shape[2] % 8 != 0
+                            or nbytes != shape[0] * shape[1] * shape[2] * 2
+                        ):
+                            raise SystemExit(
+                                f"Invalid Inkling-2 routed trellis {name}: dtype={info['dtype']} shape={shape} "
+                                f"nbytes={nbytes} (expected I16 [{k_dim // 16}, {n_dim // 16}, k2*8])"
+                            )
+                    key = (int(routed.group(1)), int(routed.group(2)), PROJ_INDEX[proj_name])
+                    dropped[key] = (shape[2] // 8, nbytes, sp, data_off + b)
 
     # The pack replaces the dropped trellises: check it before writing anything.
     pack_identity = check_pack(pack, dropped, args.verify_bytes) if qwen4 or inkling else {}
