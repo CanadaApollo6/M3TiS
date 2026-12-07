@@ -4,7 +4,7 @@
 //! following Pi's `models.json` schema (`openai-completions`, `thinkingFormat: "zai"`,
 //! `samplingParams: { "temperature": 0 }` for full DFlash2 speculative throughput).
 
-use crate::registry::{home_dir, CATALOG};
+use crate::registry::{home_dir, lookup_catalog, CATALOG};
 use m3tis_format::json::{parse_json, JsonVal};
 use std::env;
 use std::error::Error;
@@ -174,26 +174,29 @@ pub fn write_pi_models_json(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let updated = merge_pi_models_json(existing.as_deref(), opts)?;
+    write_models_json_atomic(&opts.models_json_path, &updated)
+}
+
+fn write_models_json_atomic(path: &Path, updated: &str) -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     let target_mode: u32 = {
         use std::os::unix::fs::PermissionsExt;
-        match fs::metadata(&opts.models_json_path) {
+        match fs::metadata(path) {
             Ok(meta) => meta.permissions().mode() & 0o600,
             Err(_) => 0o600,
         }
     };
-    let updated = merge_pi_models_json(existing.as_deref(), opts)?;
-    if let Some(parent) = opts.models_json_path.parent() {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let pid = std::process::id();
     let mut tmp = PathBuf::new();
     let mut file = None;
     for attempt in 0u32..64 {
-        let cand = opts.models_json_path.with_file_name(format!(
+        let cand = path.with_file_name(format!(
             ".{}.m3tis.{pid}.{attempt}.tmp",
-            opts.models_json_path
-                .file_name()
+            path.file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("models.json")
         ));
@@ -224,7 +227,7 @@ pub fn write_pi_models_json(opts: &PiSetupOpts) -> Result<(), Box<dyn Error>> {
             f.set_permissions(fs::Permissions::from_mode(target_mode))?;
         }
         drop(f);
-        fs::rename(&tmp, &opts.models_json_path)?;
+        fs::rename(&tmp, path)?;
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -303,14 +306,115 @@ pub fn run_pi_status(models_json_path: &Path, base_url: &str) {
     }
 }
 
-pub fn run_pi_launch(
+fn clamp_active_limits(
+    model_id: &str,
+    mut ctx: usize,
+    mut max_t: usize,
+) -> (usize, usize) {
+    if let Some(entry) = lookup_catalog(model_id) {
+        max_t = max_t.min(entry.max_output_tokens);
+        if let Some(ceiling) = entry.max_ctx_ceiling {
+            ctx = ctx.min(ceiling);
+            max_t = max_t.min(ceiling / 4);
+        }
+    }
+    max_t = max_t.min(ctx);
+    (ctx, max_t)
+}
+
+/// Ensure `models.json` has `providers.m3tis` with `model_id` and apply any explicit
+/// launch overrides (`--context`, `--max-tokens`, `--url`) into the existing entry.
+pub fn sync_pi_launch_models_json(
     opts: &PiSetupOpts,
     model_id: &str,
-    extra_pi_args: &[String],
+    explicit_ctx: Option<usize>,
+    explicit_max_tokens: Option<usize>,
+    explicit_url: bool,
 ) -> Result<(), Box<dyn Error>> {
     if !opts.models_json_path.exists() {
         run_pi_setup(opts)?;
+        return Ok(());
     }
+    let existing = fs::read_to_string(&opts.models_json_path)?;
+    let mut root = match parse_json(existing.as_bytes()) {
+        Ok(v @ JsonVal::Obj(_)) => v,
+        _ => {
+            write_pi_models_json(opts)?;
+            return Ok(());
+        }
+    };
+    let has_model = root
+        .get("providers")
+        .and_then(|p| p.get("m3tis"))
+        .and_then(|m| m.get("models"))
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| arr.iter().any(|m| m.get_str("id") == Some(model_id)));
+    if !has_model {
+        write_pi_models_json(opts)?;
+        return Ok(());
+    }
+    if explicit_ctx.is_none() && explicit_max_tokens.is_none() && !explicit_url {
+        return Ok(());
+    }
+    if let JsonVal::Obj(top) = &mut root {
+        if let Some((_, JsonVal::Obj(providers))) = top.iter_mut().find(|(k, _)| k == "providers") {
+            if let Some((_, JsonVal::Obj(m3))) = providers.iter_mut().find(|(k, _)| k == "m3tis") {
+                if explicit_url {
+                    if let Some((_, v)) = m3.iter_mut().find(|(k, _)| k == "baseUrl") {
+                        *v = JsonVal::Str(opts.base_url.clone());
+                    } else {
+                        m3.push(("baseUrl".into(), JsonVal::Str(opts.base_url.clone())));
+                    }
+                }
+                if let Some((_, JsonVal::Arr(models))) = m3.iter_mut().find(|(k, _)| k == "models") {
+                    if let Some(JsonVal::Obj(entry)) = models
+                        .iter_mut()
+                        .find(|m| m.get_str("id") == Some(model_id))
+                    {
+                        let cur_ctx = entry
+                            .iter()
+                            .find(|(k, _)| k == "contextWindow")
+                            .and_then(|(_, v)| v.as_f64())
+                            .map_or(opts.context_window, |v| v as usize);
+                        let cur_max_t = entry
+                            .iter()
+                            .find(|(k, _)| k == "maxTokens")
+                            .and_then(|(_, v)| v.as_f64())
+                            .map_or(opts.max_tokens, |v| v as usize);
+                        let (ctx, max_t) = clamp_active_limits(
+                            model_id,
+                            explicit_ctx.unwrap_or(cur_ctx),
+                            explicit_max_tokens.unwrap_or(cur_max_t),
+                        );
+                        if let Some((_, v)) = entry.iter_mut().find(|(k, _)| k == "contextWindow") {
+                            *v = JsonVal::Num(ctx as f64);
+                        } else {
+                            entry.push(("contextWindow".into(), JsonVal::Num(ctx as f64)));
+                        }
+                        if let Some((_, v)) = entry.iter_mut().find(|(k, _)| k == "maxTokens") {
+                            *v = JsonVal::Num(max_t as f64);
+                        } else {
+                            entry.push(("maxTokens".into(), JsonVal::Num(max_t as f64)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let merged = format!("{}\n", root.to_json_pretty());
+    write_models_json_atomic(&opts.models_json_path, &merged)?;
+    Ok(())
+}
+
+pub fn run_pi_launch(
+    opts: &PiSetupOpts,
+    model_id: &str,
+    explicit_ctx: Option<usize>,
+    explicit_max_tokens: Option<usize>,
+    explicit_url: bool,
+    extra_pi_args: &[String],
+) -> Result<(), Box<dyn Error>> {
+    sync_pi_launch_models_json(opts, model_id, explicit_ctx, explicit_max_tokens, explicit_url)?;
     if probe_server_health(&opts.base_url).is_none() {
         return Err(format!(
             "M3TiS server is not responding at {}.\nStart it in another terminal first: m3tis serve {model_id}",
@@ -499,5 +603,67 @@ mod tests {
         assert_eq!(max_for("qwen3.8-flash-next"), Some(8_192));
         assert_eq!(max_for("qwen3.8-27b"), Some(32_768));
         assert_eq!(max_for("glm-5.3-flash"), Some(16_384));
+    }
+
+    #[test]
+    fn sync_pi_launch_merges_explicit_overrides_into_existing_config() {
+        let dir = std::env::temp_dir().join(format!("m3tis_pi_launch_override_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models.json");
+
+        let initial = PiSetupOpts {
+            models_json_path: path.clone(),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: Some("inkling-2-small".into()),
+            context_window: 8_192,
+            max_tokens: 2_048,
+        };
+        write_pi_models_json(&initial).unwrap();
+
+        let launch_opts = PiSetupOpts {
+            models_json_path: path.clone(),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: Some("inkling-2-small".into()),
+            context_window: 512,
+            max_tokens: 128,
+        };
+        sync_pi_launch_models_json(&launch_opts, "inkling-2-small", Some(512), Some(128), false).unwrap();
+
+        let parsed = parse_json(&fs::read(&path).unwrap()).unwrap();
+        let models = parsed
+            .get("providers")
+            .unwrap()
+            .get("m3tis")
+            .unwrap()
+            .get("models")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        let small = models
+            .iter()
+            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .unwrap();
+        assert_eq!(small.get_i64("contextWindow"), Some(512));
+        assert_eq!(small.get_i64("maxTokens"), Some(128));
+
+        // Lowering context alone must also clamp existing maxTokens to the new context.
+        sync_pi_launch_models_json(&launch_opts, "inkling-2-small", Some(64), None, false).unwrap();
+        let parsed2 = parse_json(&fs::read(&path).unwrap()).unwrap();
+        let small2 = parsed2
+            .get("providers")
+            .unwrap()
+            .get("m3tis")
+            .unwrap()
+            .get("models")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .unwrap();
+        assert_eq!(small2.get_i64("contextWindow"), Some(64));
+        assert_eq!(small2.get_i64("maxTokens"), Some(64));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

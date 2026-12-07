@@ -215,7 +215,8 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
         .and_then(|v| v.as_f64())
         .map_or(65_536, |v| v as usize);
     let base_url = format!("http://127.0.0.1:{port}/v1");
-    pi::write_pi_models_json(&launcher_pi_setup_opts(&served, max_ctx, base_url.clone()))?;
+    let (pi_opts, pi_model) = launcher_pi_setup_opts(&served, max_ctx, base_url.clone());
+    pi::write_pi_models_json(&pi_opts)?;
     let ext = write_asset("metis-stats.ts", STATS_EXTENSION)?;
     let theme = write_asset("metis.json", PI_THEME)?;
 
@@ -224,7 +225,7 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
             "--provider",
             "m3tis",
             "--model",
-            &served,
+            &pi_model,
             "--use-theme",
             "metis",
             "-e",
@@ -233,7 +234,7 @@ pub fn run(flags: &[String]) -> Result<(), Box<dyn Error>> {
         .arg("--theme")
         .arg(&theme)
         .env("M3TIS_URL", format!("http://127.0.0.1:{port}"))
-        .env("M3TIS_MODEL", &served)
+        .env("M3TIS_MODEL", &pi_model)
         .status();
 
     print_summary(port, &label, running.is_some());
@@ -350,15 +351,21 @@ fn write_asset(name: &str, content: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn launcher_pi_setup_opts(served: &str, max_ctx: usize, base_url: String) -> pi::PiSetupOpts {
+fn launcher_pi_setup_opts(
+    served: &str,
+    max_ctx: usize,
+    base_url: String,
+) -> (pi::PiSetupOpts, String) {
     let cat = registry::lookup_catalog(served);
-    pi::PiSetupOpts {
+    let model_id = cat.map_or_else(|| served.to_owned(), |c| c.id.to_string());
+    let opts = pi::PiSetupOpts {
         models_json_path: pi::default_pi_models_json_path(),
         base_url,
-        extra_model_id: Some(cat.map_or_else(|| served.to_owned(), |c| c.id.to_string())),
+        extra_model_id: Some(model_id.clone()),
         context_window: max_ctx,
         max_tokens: cat.map_or(16_384, |_| 32_768),
-    }
+    };
+    (opts, model_id)
 }
 
 fn terminal_width() -> usize {
@@ -371,7 +378,9 @@ mod tests {
 
     #[test]
     fn launcher_pi_setup_opts_applies_served_max_ctx_to_catalog_model() {
-        let opts = launcher_pi_setup_opts("inkling-2-small", 512, "http://127.0.0.1:8080/v1".into());
+        let (opts, model_id) =
+            launcher_pi_setup_opts("inkling-small", 512, "http://127.0.0.1:8080/v1".into());
+        assert_eq!(model_id, "inkling-2-small");
         assert_eq!(opts.extra_model_id.as_deref(), Some("inkling-2-small"));
         let json = pi::build_m3tis_provider_json(&opts);
         let small = json
