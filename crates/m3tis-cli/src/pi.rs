@@ -322,26 +322,27 @@ fn clamp_active_limits(
     (ctx, max_t)
 }
 
-/// Ensure `models.json` has `providers.m3tis` with `model_id` and apply any explicit
+/// Ensure `models.json` has `providers.m3tis` with `model_id`, apply any explicit
 /// launch overrides (`--context`, `--max-tokens`, `--url`) into the existing entry
-/// without clobbering sibling models or custom provider fields.
+/// without clobbering sibling models or custom provider fields, and return the
+/// effective `baseUrl` configured on `providers.m3tis`.
 pub fn sync_pi_launch_models_json(
     opts: &PiSetupOpts,
     model_id: &str,
     explicit_ctx: Option<usize>,
     explicit_max_tokens: Option<usize>,
     explicit_url: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<String, Box<dyn Error>> {
     if !opts.models_json_path.exists() {
         run_pi_setup(opts)?;
-        return Ok(());
+        return Ok(opts.base_url.clone());
     }
     let existing = fs::read_to_string(&opts.models_json_path)?;
     let mut root = match parse_json(existing.as_bytes()) {
         Ok(v @ JsonVal::Obj(_)) => v,
         _ => {
             write_pi_models_json(opts)?;
-            return Ok(());
+            return Ok(opts.base_url.clone());
         }
     };
     let has_m3tis_provider = matches!(
@@ -350,8 +351,19 @@ pub fn sync_pi_launch_models_json(
     );
     if !has_m3tis_provider {
         write_pi_models_json(opts)?;
-        return Ok(());
+        return Ok(opts.base_url.clone());
     }
+    let saved_url = root
+        .get("providers")
+        .and_then(|p| p.get("m3tis"))
+        .and_then(|m| m.get_str("baseUrl"))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let effective_url = if explicit_url {
+        opts.base_url.clone()
+    } else {
+        saved_url.unwrap_or_else(|| opts.base_url.clone())
+    };
     let has_model = root
         .get("providers")
         .and_then(|p| p.get("m3tis"))
@@ -359,7 +371,7 @@ pub fn sync_pi_launch_models_json(
         .and_then(JsonVal::as_arr)
         .is_some_and(|arr| arr.iter().any(|m| m.get_str("id") == Some(model_id)));
     if has_model && explicit_ctx.is_none() && explicit_max_tokens.is_none() && !explicit_url {
-        return Ok(());
+        return Ok(effective_url);
     }
     if let JsonVal::Obj(top) = &mut root {
         if let Some((_, JsonVal::Obj(providers))) = top.iter_mut().find(|(k, _)| k == "providers") {
@@ -441,7 +453,7 @@ pub fn sync_pi_launch_models_json(
     }
     let merged = format!("{}\n", root.to_json_pretty());
     write_models_json_atomic(&opts.models_json_path, &merged)?;
-    Ok(())
+    Ok(effective_url)
 }
 
 pub fn run_pi_launch(
@@ -452,11 +464,11 @@ pub fn run_pi_launch(
     explicit_url: bool,
     extra_pi_args: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    sync_pi_launch_models_json(opts, model_id, explicit_ctx, explicit_max_tokens, explicit_url)?;
-    if probe_server_health(&opts.base_url).is_none() {
+    let effective_url =
+        sync_pi_launch_models_json(opts, model_id, explicit_ctx, explicit_max_tokens, explicit_url)?;
+    if probe_server_health(&effective_url).is_none() {
         return Err(format!(
-            "M3TiS server is not responding at {}.\nStart it in another terminal first: m3tis serve {model_id}",
-            opts.base_url
+            "M3TiS server is not responding at {effective_url}.\nStart it in another terminal first: m3tis serve {model_id}"
         )
         .into());
     }
@@ -736,8 +748,15 @@ mod tests {
             context_window: 512,
             max_tokens: 128,
         };
-        sync_pi_launch_models_json(&launch_opts, "inkling-2-small", Some(512), Some(128), false)
-            .unwrap();
+        let effective_url = sync_pi_launch_models_json(
+            &launch_opts,
+            "inkling-2-small",
+            Some(512),
+            Some(128),
+            false,
+        )
+        .unwrap();
+        assert_eq!(effective_url, "http://127.0.0.1:9191/v1");
 
         let parsed = parse_json(&fs::read(&path).unwrap()).unwrap();
         let m3 = parsed.get("providers").unwrap().get("m3tis").unwrap();
