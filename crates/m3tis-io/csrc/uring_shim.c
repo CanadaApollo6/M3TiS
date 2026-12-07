@@ -125,21 +125,31 @@ m3tis_uring_t* m3tis_uring_init_flags(unsigned entries, int want_sqpoll, int sin
         ret = io_uring_queue_init_params(entries, &h->ring, &params);
         if (ret == 0) {
             h->sqpoll = 1;
-            return h;
+        } else {
+            memset(&params, 0, sizeof(params));
         }
-        memset(&params, 0, sizeof(params));
     }
 
-    // Modern low-overhead single-issuer cooperative taskrun (Linux 6.0+ / 7.2)
-    if (single_issuer) params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
-    ret = io_uring_queue_init_params(entries, &h->ring, &params);
-    if (ret != 0 && single_issuer) {
-        memset(&params, 0, sizeof(params));
+    if (ret != 0) {
+        // Modern low-overhead single-issuer cooperative taskrun (Linux 6.0+ / 7.2)
+        if (single_issuer) params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
         ret = io_uring_queue_init_params(entries, &h->ring, &params);
+        if (ret != 0 && single_issuer) {
+            memset(&params, 0, sizeof(params));
+            ret = io_uring_queue_init_params(entries, &h->ring, &params);
+        }
     }
     if (ret != 0) {
         if (out_errno) *out_errno = -ret;
         free(h);
+        return NULL;
+    }
+    // Bounded waits rely on IORING_FEAT_EXT_ARG (Linux 5.11+, backported to 5.10 LTS)
+    // so liburing never queues internal LIBURING_UDATA_TIMEOUT SQEs into the shared ring.
+    if (!(h->ring.features & IORING_FEAT_EXT_ARG)) {
+        io_uring_queue_exit(&h->ring);
+        free(h);
+        if (out_errno) *out_errno = EOPNOTSUPP;
         return NULL;
     }
     return h;
@@ -302,6 +312,7 @@ int m3tis_uring_reap_timeout(m3tis_uring_t* h, uint64_t* out_ud, int32_t* out_re
     unsigned got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     if (got == 0 && wait_nr > 0) {
         if (timeout_ns == 0) return 0;
+        if (!(h->ring.features & IORING_FEAT_EXT_ARG)) return -EOPNOTSUPP;
         struct __kernel_timespec ts = {
             .tv_sec = timeout_ns / 1000000000ULL,
             .tv_nsec = timeout_ns % 1000000000ULL,

@@ -1147,38 +1147,40 @@ impl IoRing {
             }
         }
         if need_per_id && self.inflight_sqes != 0 {
-            // Linux 5.5..5.18 fallback: cancel each outstanding request by user_data with flags = 0.
-            let mut targets = self.inflight_ids.clone();
-            let mut active_cancels = 0usize;
-            while let Some(target_ud) = targets.pop() {
-                if self.inflight_sqes == 0 {
-                    break;
-                }
-                if !self.inflight_ids.contains(&target_ud) {
-                    continue;
-                }
+            // Linux 5.5..5.18 fallback: cancel one outstanding request at a time by user_data
+            // (flags = 0), waiting for an original completion with that ID before issuing another
+            // cancel for the same ID so duplicate user_data requests cannot cancel the same op twice.
+            while let Some(&target_ud) = self.inflight_ids.last() {
                 if !self.submit_remaining() {
                     return false;
                 }
+                let count_before = self.inflight_ids.iter().filter(|&&id| id == target_ud).count();
                 let cancel_id = self.unused_cancel_id();
                 let rc = unsafe { m3tis_uring_cancel_one(self.raw, target_ud, cancel_id) };
                 if rc == -16 {
-                    targets.push(target_ud);
                     if self.reap(&mut ids[..1], &mut results[..1], 1, None).is_err() {
                         return false;
                     }
                     continue;
                 }
                 self.inflight_sqes += 1;
-                active_cancels += 1;
                 if (rc < 0 && rc != -4 && rc != -11) || !self.submit_remaining() {
                     return false;
                 }
-                if active_cancels >= self.capacity() {
-                    if self.reap(&mut ids, &mut results, 1, None).is_err() {
+                let mut cancel_done = false;
+                while self.inflight_sqes != 0 {
+                    let Ok(n) = self.reap(&mut ids, &mut results, 1, None) else {
                         return false;
+                    };
+                    for &id in &ids[..n] {
+                        if id == cancel_id {
+                            cancel_done = true;
+                        }
                     }
-                    active_cancels = active_cancels.saturating_sub(1);
+                    let count_now = self.inflight_ids.iter().filter(|&&id| id == target_ud).count();
+                    if cancel_done && count_now < count_before {
+                        break;
+                    }
                 }
             }
             while self.inflight_sqes != 0 {
@@ -1714,32 +1716,34 @@ mod tests {
 
     #[test]
     fn retired_ring_per_id_cancel_fallback_drains_multiple_blocked_requests() {
-        let (r1, w1) = io::pipe().unwrap();
-        let (r2, w2) = io::pipe().unwrap();
-        let mut ring = IoRing::new_transferable_with_priority(2, false, IoPriority::Default).unwrap();
-        let mut d1 = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
-        let mut d2 = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
-        let ops = [
-            ReadOp { user_data: u64::MAX, ..read_op(r1.as_raw_fd(), &mut d1, 0) },
-            ReadOp { user_data: 7, ..read_op(r2.as_raw_fd(), &mut d2, 0) },
-        ];
-        ring.submit_async(&ops, &mut IoStats::default()).unwrap();
-        let mut retired = ring.into_retired();
-        let (done, finished) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let drained = retired.0.cancel_and_drain_inner(false);
-            drop(retired);
-            if drained {
-                drop(std::mem::ManuallyDrop::into_inner(d1));
-                drop(std::mem::ManuallyDrop::into_inner(d2));
-            }
-            done.send(drained).unwrap();
-        });
-        let cancelled = finished.recv_timeout(Duration::from_secs(2));
-        drop(w1);
-        drop(w2);
-        worker.join().unwrap();
-        assert_eq!(cancelled, Ok(true));
+        for ids in [[u64::MAX, 7], [u64::MAX, u64::MAX]] {
+            let (r1, w1) = io::pipe().unwrap();
+            let (r2, w2) = io::pipe().unwrap();
+            let mut ring = IoRing::new_transferable_with_priority(2, false, IoPriority::Default).unwrap();
+            let mut d1 = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
+            let mut d2 = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
+            let ops = [
+                ReadOp { user_data: ids[0], ..read_op(r1.as_raw_fd(), &mut d1, 0) },
+                ReadOp { user_data: ids[1], ..read_op(r2.as_raw_fd(), &mut d2, 0) },
+            ];
+            ring.submit_async(&ops, &mut IoStats::default()).unwrap();
+            let mut retired = ring.into_retired();
+            let (done, finished) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let drained = retired.0.cancel_and_drain_inner(false);
+                drop(retired);
+                if drained {
+                    drop(std::mem::ManuallyDrop::into_inner(d1));
+                    drop(std::mem::ManuallyDrop::into_inner(d2));
+                }
+                done.send(drained).unwrap();
+            });
+            let cancelled = finished.recv_timeout(Duration::from_secs(2));
+            drop(w1);
+            drop(w2);
+            worker.join().unwrap();
+            assert_eq!(cancelled, Ok(true));
+        }
     }
 
     #[test]
