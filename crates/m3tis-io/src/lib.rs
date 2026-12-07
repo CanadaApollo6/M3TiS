@@ -52,6 +52,7 @@ unsafe extern "C" {
 
     fn m3tis_uring_init_flags(entries: c_uint, want_sqpoll: c_int, single_issuer: c_int, out_errno: *mut c_int) -> *mut M3tisUring;
     fn m3tis_uring_cancel_all(h: *mut M3tisUring, user_data: u64) -> c_int;
+    fn m3tis_uring_cancel_one(h: *mut M3tisUring, target_ud: u64, cancel_ud: u64) -> c_int;
     fn m3tis_uring_is_sqpoll(h: *const M3tisUring) -> c_int;
     fn m3tis_uring_destroy(h: *mut M3tisUring);
     fn m3tis_uring_register_buffers(
@@ -541,6 +542,7 @@ pub struct IoRing {
     pub registered_bufs: bool,
     single_issuer: bool,
     inflight_sqes: usize,
+    inflight_ids: Vec<u64>,
     poisoned: bool,
     ioprio: u16,
     // Keep the request until its final CQE to validate length and retry EINTR.
@@ -592,6 +594,7 @@ impl IoRing {
             registered_bufs: false,
             single_issuer,
             inflight_sqes: 0,
+            inflight_ids: Vec::with_capacity(MAX_BATCH_SQES),
             poisoned: false,
             ioprio: priority.requested(),
             writes: Vec::new(),
@@ -696,12 +699,14 @@ impl IoRing {
         }
         for (i, &op) in ops.iter().enumerate() {
             let op = op.into();
-            let ret = op.queue(self, if sync { i as u64 } else { op.user_data() });
+            let ud = if sync { i as u64 } else { op.user_data() };
+            let ret = op.queue(self, ud);
             if ret < 0 {
                 self.poisoned |= i > 0;
                 return Err((io::Error::from_raw_os_error(-ret), i));
             }
             self.inflight_sqes += 1;
+            self.inflight_ids.push(ud);
         }
         let mut wait = sync && deadline.is_none();
         let mut stalls = 0;
@@ -774,8 +779,14 @@ impl IoRing {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "missing io_uring completion")
             });
         }
-        self.inflight_sqes = self.inflight_sqes.saturating_sub(got as usize);
-        Ok(got as usize)
+        let n = got as usize;
+        self.inflight_sqes = self.inflight_sqes.saturating_sub(n);
+        for &id in &ud[..n] {
+            if let Some(pos) = self.inflight_ids.iter().position(|&x| x == id) {
+                self.inflight_ids.swap_remove(pos);
+            }
+        }
+        Ok(n)
     }
 
     fn sync_chunk<T: Copy + Into<Request>>(
@@ -1057,46 +1068,127 @@ impl IoRing {
         RetiredIoRing(self)
     }
 
+    fn unused_cancel_id(&self) -> u64 {
+        let mut id = u64::MAX;
+        while self.inflight_ids.contains(&id) {
+            id = id.wrapping_sub(1);
+        }
+        id
+    }
+
     fn submit_remaining(&mut self) -> bool {
+        let mut stalls = 0;
         while self.sq_ready() != 0 {
             match unsafe { m3tis_uring_submit(self.raw) } {
-                -4 | -11 | -16 | 0 => std::thread::yield_now(), // EINTR, EAGAIN, EBUSY
+                -4 => {} // EINTR
+                -11 | -16 | 0 => {
+                    stalls += 1;
+                    if stalls >= 64 {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
                 rc if rc < 0 => return false,
-                _ => {}
+                _ => stalls = 0,
             }
         }
         true
     }
 
     fn cancel_and_drain(&mut self) -> bool {
+        self.cancel_and_drain_inner(true)
+    }
+
+    fn cancel_and_drain_inner(&mut self, try_cancel_all: bool) -> bool {
         let mut ids = [0; MAX_BATCH_SQES];
         let mut results = [0; MAX_BATCH_SQES];
-        while self.inflight_sqes != 0 {
-            // A failed or partial submit may have left counted SQEs in the submission queue.
-            if !self.submit_remaining() {
-                return false;
+        let mut need_per_id = !try_cancel_all;
+        if try_cancel_all {
+            let cancel_id = self.unused_cancel_id();
+            let mut cancel_pending = false;
+            while self.inflight_sqes != 0 {
+                // A failed or partial submit may have left counted SQEs in the submission queue.
+                if !self.submit_remaining() {
+                    return false;
+                }
+                let rc = unsafe { m3tis_uring_cancel_all(self.raw, cancel_id) };
+                if rc != -16 {
+                    // Count the single-shot cancel SQE so all completions drain cleanly.
+                    self.inflight_sqes += 1;
+                    cancel_pending = true;
+                    if (rc < 0 && rc != -4 && rc != -11) || !self.submit_remaining() {
+                        return false;
+                    }
+                    break;
+                }
+                // No room for the cancel SQE yet.
+                if self.reap(&mut ids[..1], &mut results[..1], 1, None).is_err() {
+                    return false;
+                }
             }
-            let rc = unsafe { m3tis_uring_cancel_all(self.raw, u64::MAX) };
-            if rc != -16 {
-                // Every SQE is single-shot. Count the cancel as well, even when a caller
-                // used the sentinel as its own request ID and either CQE can arrive first.
+            while self.inflight_sqes != 0 {
+                let Ok(n) = self.reap(&mut ids, &mut results, 1, None) else {
+                    return false;
+                };
+                if cancel_pending {
+                    for i in 0..n {
+                        if ids[i] == cancel_id {
+                            cancel_pending = false;
+                            if results[i] == -22 {
+                                // Linux < 5.19 rejects IORING_ASYNC_CANCEL_ALL|ANY with EINVAL.
+                                need_per_id = true;
+                            }
+                        }
+                    }
+                    if need_per_id {
+                        break;
+                    }
+                }
+            }
+        }
+        if need_per_id && self.inflight_sqes != 0 {
+            // Linux 5.5..5.18 fallback: cancel each outstanding request by user_data with flags = 0.
+            let mut targets = self.inflight_ids.clone();
+            let mut active_cancels = 0usize;
+            while let Some(target_ud) = targets.pop() {
+                if self.inflight_sqes == 0 {
+                    break;
+                }
+                if !self.inflight_ids.contains(&target_ud) {
+                    continue;
+                }
+                if !self.submit_remaining() {
+                    return false;
+                }
+                let cancel_id = self.unused_cancel_id();
+                let rc = unsafe { m3tis_uring_cancel_one(self.raw, target_ud, cancel_id) };
+                if rc == -16 {
+                    targets.push(target_ud);
+                    if self.reap(&mut ids[..1], &mut results[..1], 1, None).is_err() {
+                        return false;
+                    }
+                    continue;
+                }
                 self.inflight_sqes += 1;
+                active_cancels += 1;
                 if (rc < 0 && rc != -4 && rc != -11) || !self.submit_remaining() {
                     return false;
                 }
-                break;
+                if active_cancels >= self.capacity() {
+                    if self.reap(&mut ids, &mut results, 1, None).is_err() {
+                        return false;
+                    }
+                    active_cancels = active_cancels.saturating_sub(1);
+                }
             }
-            // No room for the cancel SQE yet.
-            if self.reap(&mut ids[..1], &mut results[..1], 1, None).is_err() {
-                return false;
-            }
-        }
-        while self.inflight_sqes != 0 {
-            if self.reap(&mut ids, &mut results, 1, None).is_err() {
-                return false;
+            while self.inflight_sqes != 0 {
+                if self.reap(&mut ids, &mut results, 1, None).is_err() {
+                    return false;
+                }
             }
         }
         self.writes.clear();
+        self.inflight_ids.clear();
         true
     }
 }
@@ -1599,21 +1691,53 @@ mod tests {
 
     #[test]
     fn retired_ring_reaps_the_read_and_cancel_while_pipe_stays_open() {
-        let (reader, writer) = io::pipe().unwrap();
-        let mut ring = IoRing::new_transferable_with_priority(1, false, IoPriority::Default).unwrap();
-        let mut dst = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
-        let op = ReadOp { user_data: u64::MAX, ..read_op(reader.as_raw_fd(), &mut dst, 0) };
-        ring.submit_async(&[op], &mut IoStats::default()).unwrap();
+        for try_cancel_all in [true, false] {
+            let (reader, writer) = io::pipe().unwrap();
+            let mut ring = IoRing::new_transferable_with_priority(1, false, IoPriority::Default).unwrap();
+            let mut dst = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
+            let op = ReadOp { user_data: u64::MAX, ..read_op(reader.as_raw_fd(), &mut dst, 0) };
+            ring.submit_async(&[op], &mut IoStats::default()).unwrap();
+            let mut retired = ring.into_retired();
+            let (done, finished) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let drained = retired.0.cancel_and_drain_inner(try_cancel_all);
+                drop(retired);
+                if drained { drop(std::mem::ManuallyDrop::into_inner(dst)); }
+                done.send(drained).unwrap();
+            });
+            let cancelled = finished.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            worker.join().unwrap();
+            assert_eq!(cancelled, Ok(true));
+        }
+    }
+
+    #[test]
+    fn retired_ring_per_id_cancel_fallback_drains_multiple_blocked_requests() {
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        let mut ring = IoRing::new_transferable_with_priority(2, false, IoPriority::Default).unwrap();
+        let mut d1 = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
+        let mut d2 = std::mem::ManuallyDrop::new(Box::new(Page([0; SECTOR_BYTES])));
+        let ops = [
+            ReadOp { user_data: u64::MAX, ..read_op(r1.as_raw_fd(), &mut d1, 0) },
+            ReadOp { user_data: 7, ..read_op(r2.as_raw_fd(), &mut d2, 0) },
+        ];
+        ring.submit_async(&ops, &mut IoStats::default()).unwrap();
         let mut retired = ring.into_retired();
         let (done, finished) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let drained = retired.cancel_and_drain();
+            let drained = retired.0.cancel_and_drain_inner(false);
             drop(retired);
-            if drained { drop(std::mem::ManuallyDrop::into_inner(dst)); }
+            if drained {
+                drop(std::mem::ManuallyDrop::into_inner(d1));
+                drop(std::mem::ManuallyDrop::into_inner(d2));
+            }
             done.send(drained).unwrap();
         });
         let cancelled = finished.recv_timeout(Duration::from_secs(2));
-        drop(writer);
+        drop(w1);
+        drop(w2);
         worker.join().unwrap();
         assert_eq!(cancelled, Ok(true));
     }

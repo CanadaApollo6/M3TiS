@@ -42,13 +42,14 @@ static int nocow_error(int err) {
 int m3tis_try_set_nocow(int fd) {
     unsigned long flags = 0;
     if (ioctl(fd, FS_IOC_GETFLAGS, &flags) < 0) return nocow_error(errno);
-    if ((flags & (FS_NOCOW_FL | FS_COMPR_FL)) == FS_NOCOW_FL) return 1;
+    const unsigned long compr_mask = FS_COMPR_FL | FS_NOCOMP_FL;
+    if ((flags & (FS_NOCOW_FL | compr_mask)) == FS_NOCOW_FL) return 1;
     struct stat st;
     if (fstat(fd, &st) < 0) return -errno;
     if (!S_ISREG(st.st_mode) || st.st_size != 0) return 0;
-    if (flags & FS_COMPR_FL) {
-        // Btrfs rejects NOCOW while the inherited compression flag is still set.
-        flags &= ~FS_COMPR_FL;
+    if (flags & compr_mask) {
+        // Btrfs rejects NOCOW while an inherited compression flag is still set.
+        flags &= ~compr_mask;
         if (ioctl(fd, FS_IOC_SETFLAGS, &flags) < 0) return nocow_error(errno);
     }
     flags |= FS_NOCOW_FL;
@@ -144,15 +145,21 @@ m3tis_uring_t* m3tis_uring_init_flags(unsigned entries, int want_sqpoll, int sin
     return h;
 }
 
-m3tis_uring_t* m3tis_uring_init(unsigned entries, int want_sqpoll, int* out_errno) {
-    return m3tis_uring_init_flags(entries, want_sqpoll, 1, out_errno);
-}
-
 int m3tis_uring_cancel_all(m3tis_uring_t* h, uint64_t user_data) {
     struct io_uring_sqe* sqe = io_uring_get_sqe(&h->ring);
     if (!sqe) return -EBUSY;
     io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
     io_uring_sqe_set_data64(sqe, user_data);
+    int ret = io_uring_submit(&h->ring);
+    // Reserve EBUSY for the case where no cancel CQE is owed.
+    return ret == -EBUSY ? -EAGAIN : ret;
+}
+
+int m3tis_uring_cancel_one(m3tis_uring_t* h, uint64_t target_ud, uint64_t cancel_ud) {
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&h->ring);
+    if (!sqe) return -EBUSY;
+    io_uring_prep_cancel64(sqe, target_ud, 0);
+    io_uring_sqe_set_data64(sqe, cancel_ud);
     int ret = io_uring_submit(&h->ring);
     // Reserve EBUSY for the case where no cancel CQE is owed.
     return ret == -EBUSY ? -EAGAIN : ret;
