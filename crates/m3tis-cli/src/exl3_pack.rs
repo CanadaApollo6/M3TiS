@@ -99,8 +99,8 @@ fn open_index(dir: &Path) -> Result<SafetensorsIndex> {
     })
 }
 
-/// Where the language model's decoder layers live: Qwen3.5-MoE, GLM-5.3, then Flash-Next.
-const EXPERT_PREFIXES: [&str; 2] = ["model.language_model.", "model."];
+/// Decoder prefixes for Qwen, GLM-5.3, and Inkling-2.
+const EXPERT_PREFIXES: [&str; 3] = [GLM_PREFIX, "model.llm.", "model."];
 
 /// A routed expert's trellis in a decoder layer, `<prefix>layers.N.mlp.experts.*.trellis`: what
 /// a pack holds. The MTP head's experts (`mtp.layers.N.mlp.experts.*`) stay in the shards.
@@ -173,27 +173,27 @@ fn check_shard(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The tensor-to-shard map of `model.safetensors.index.json`, which still names the tensors of
-/// shards not downloaded yet; empty without an index.
-fn weight_map(dir: &Path) -> Result<BTreeMap<String, String>> {
+/// Read the shard map and whether the index advertises a bundled pack.
+fn checkpoint_index(dir: &Path) -> Result<(BTreeMap<String, String>, bool)> {
     let index = dir.join(INDEX_NAME);
     if !index.is_file() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), false));
     }
     let map = read_json(&index)?;
-    Ok(map["weight_map"]
+    let weights = map["weight_map"]
         .as_object()
         .ok_or_else(|| format!("{} has no weight_map", index.display()))?
         .iter()
         .filter_map(|(t, s)| Some((t.clone(), s.as_str()?.to_owned())))
-        .collect())
+        .collect();
+    Ok((weights, map["metadata"]["m3tis_pack_file"].is_string()))
 }
 
 /// Refuse a partly downloaded checkpoint: every shard `model.safetensors.index.json` lists must
 /// be present, and every shard must be as long as its header says. Returns the index's
 /// tensor-to-shard map, which still names the tensors of missing shards.
 fn check_shards(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let listed = weight_map(dir)?;
+    let (listed, _) = checkpoint_index(dir)?;
     check_listed(dir, &listed)?;
     let mut present: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
@@ -280,7 +280,7 @@ impl Plan {
                 index
                     .tensors
                     .keys()
-                    .any(|n| n.starts_with(p) && is_routed_trellis(n))
+                    .any(|n| n.ends_with(".trellis") && expert_layer(n, p).is_some())
             })
             .ok_or_else(|| {
                 format!(
@@ -812,15 +812,24 @@ fn build_locked(
     }
 }
 
-/// True when `dir` is an EXL3 MoE checkpoint whose loader reads routed experts from a `.m3tis`
-/// pack: Flash-Next (`qwen4_exp`), Qwen3.5-MoE (Ornith-1.5) or GLM-5.3. Other checkpoints keep
-/// the loader's own pack handling.
+/// Check whether to manage routed expert packs for this model family.
 fn loads_pack(dir: &Path) -> bool {
-    dir.join("config.json").is_file()
-        && matches!(
-            detect_model_arch(dir),
-            Ok(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
-        )
+    let config = dir.join("config.json");
+    if !config.is_file() {
+        return false;
+    }
+    if matches!(
+        detect_model_arch(dir),
+        Ok(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
+    ) {
+        return true;
+    }
+    // Inkling-2 Small uses these model types. Inkling-2 Mini uses inkling2_loop.
+    read_json(&config).is_ok_and(|cfg| {
+        [&cfg, &cfg["text_config"]].iter().any(|text| {
+            matches!(text["model_type"].as_str(), Some("inkling2" | "inkling2_text"))
+        })
+    })
 }
 
 /// What the shards of a checkpoint hold, read from the shards present and from the shard index,
@@ -841,7 +850,7 @@ impl Shards {
         let index = SafetensorsIndex::open_dir(dir).ok();
         // A partial download of a full checkpoint may have no routed experts in the shards it
         // has, but its index still lists them: it is not a slim bundle.
-        let listed = weight_map(dir).unwrap_or_default();
+        let (listed, has_bundled_pack) = checkpoint_index(dir).unwrap_or_default();
         let names: Vec<&String> = index
             .iter()
             .flat_map(|i| i.tensors.keys())
@@ -850,7 +859,7 @@ impl Shards {
         Self {
             sources: index.as_ref().map(expert_shards).unwrap_or_default(),
             routed: names.iter().any(|n| is_routed_trellis(n)),
-            exl3: names.iter().any(|n| n.ends_with(".trellis")),
+            exl3: has_bundled_pack || names.iter().any(|n| n.ends_with(".trellis")),
             incomplete: check_listed(dir, &listed).err().map(|e| e.to_string()),
         }
     }
@@ -1251,6 +1260,101 @@ mod tests {
             assert_eq!(
                 u32::from_le_bytes(r[48..52].try_into().unwrap()),
                 key as u32
+            );
+        }
+    }
+
+    #[test]
+    fn inkling_model_llm_auto_pack() {
+        assert!(is_routed_trellis(
+            "model.llm.layers.0.mlp.experts.0.gate_proj.trellis"
+        ));
+        assert!(!is_routed_trellis("model.llm.layers.0.attn.wq_du.weight"));
+        assert!(!is_routed_trellis(
+            "mtp.layers.0.mlp.experts.0.gate_proj.trellis"
+        ));
+
+        for (model_type, narrow, magic) in [
+            ("inkling2", 32, b"M3TISPK2"),
+            ("inkling2_text", 40, b"M3TISPK3"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = json!({
+                "model_type": model_type,
+                "text_config": {"num_hidden_layers": 2, "n_routed_experts": 2}
+            });
+            fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+            let mut named = Vec::new();
+            for layer in 0..2 {
+                for expert in 0..2 {
+                    for proj in PROJS {
+                        let name =
+                            format!("model.llm.layers.{layer}.mlp.experts.{expert}.{proj}.trellis");
+                        let width = if layer == 1 && proj != "down_proj" {
+                            narrow
+                        } else {
+                            48
+                        };
+                        named.push((name, [8, 8, width], named.len() as u8 + 1));
+                    }
+                }
+            }
+            let tensors: Vec<_> = named
+                .iter()
+                .map(|(n, s, fill)| (n.as_str(), *s, *fill))
+                .collect();
+            let experts = dir.path().join("model-experts.safetensors");
+            shard(&experts, &tensors);
+            let dense = "model.llm.layers.0.attn.wq_du.weight";
+            shard(
+                &dir.path().join("model-dense.safetensors"),
+                &[(dense, [1, 1, 1], 31)],
+            );
+            shard(
+                &dir.path().join("mtp.safetensors"),
+                &[(
+                    "mtp.layers.0.mlp.experts.0.gate_proj.trellis",
+                    [8, 8, 48],
+                    32,
+                )],
+            );
+
+            assert_eq!(sources(dir.path()), vec![experts.clone()]);
+            let pack = ensure_pack(dir.path()).unwrap().unwrap();
+            assert_eq!(pack, dir.path().join(PACK_NAME));
+            assert_eq!(check_pack(dir.path()).unwrap(), Some(pack.clone()));
+            let catalog = PackCatalog::open(&pack).unwrap();
+            assert_eq!((catalog.layers, catalog.experts_per_layer), (2, 2));
+            let bytes = fs::read(&pack).unwrap();
+            assert_eq!(&bytes[..8], magic);
+            for (component, (_, shape, fill)) in catalog
+                .entries
+                .iter()
+                .flat_map(|entry| entry.components.iter())
+                .zip(&named)
+            {
+                assert_eq!(component.k2 as usize, shape[2] / 8);
+                assert_eq!(component.len, shape.iter().product::<usize>() * 2);
+                let start = component.offset as usize;
+                assert_eq!(
+                    &bytes[start..start + component.len],
+                    vec![*fill; component.len]
+                );
+            }
+
+            fs::remove_file(experts).unwrap();
+            let slim_index = json!({
+                "metadata": {"m3tis_pack_file": PACK_NAME},
+                "weight_map": {dense: "model-dense.safetensors"}
+            });
+            fs::write(dir.path().join(INDEX_NAME), slim_index.to_string()).unwrap();
+            assert_eq!(ensure_pack(dir.path()).unwrap(), Some(pack.clone()));
+            fs::remove_file(pack).unwrap();
+            assert!(
+                ensure_pack(dir.path())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("the pack comes with the download")
             );
         }
     }

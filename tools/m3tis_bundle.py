@@ -11,6 +11,10 @@ MTP layer with its own routed experts, the vision tower, routers, shared experts
 expert scales and `mul1` markers. Hardlink the pack and the PLE n-gram table
 (`ngram_embedding.safetensors`) into the bundle unchanged.
 
+For Inkling-2, drop only the routed trellises under `model.llm.layers.*`. Keep the
+dense and vision weights, expert scales and codebook markers, and DSpark weights
+in their standalone `mtp.safetensors` file.
+
 For GLM, strips redundant routed expert `.trellis` weights (already stored in the `.m3tis` file),
 unused MTP layer (`layers.45.*`), and vision weights (`model.visual.*`), keeping only:
   - Non-routed language model weights for layers 0..44 (`embed_tokens`, `norm`, `lm_head`,
@@ -84,6 +88,7 @@ def keep_qwen4_tensor(name: str) -> bool:
 
 # Hardlinked whole into qwen4_exp bundles; the loader reads it by this name.
 QWEN4_NGRAM = "ngram_embedding.safetensors"
+INKLING_MTP = "mtp.safetensors"
 
 
 def link_or_copy(src: Path, dst: Path, copy: bool):
@@ -102,7 +107,7 @@ def link_or_copy(src: Path, dst: Path, copy: bool):
 
 
 ROUTED_TRELLIS = re.compile(
-    r"^(?:model\.language_model\.|model\.)layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.trellis$"
+    r"model\.(?:language_model\.|llm\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.trellis"
 )
 PROJ_INDEX = {"gate": 0, "up": 1, "down": 2}
 
@@ -160,7 +165,7 @@ def pack_sample_sha256(pack: Path, entries) -> str:
 def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
     """Fail unless `pack` holds exactly the dropped routed trellises, with matching lengths and widths.
 
-    Only for qwen4_exp, whose packs are a byte-for-byte regrouping of the checkpoint trellises.
+    Flash-Next and Inkling-2 packs regroup the checkpoint trellises byte for byte.
     GLM packs requantize cold experts to other widths by design, so they cannot pass this check.
     `dropped` maps (layer, expert, projection index) to (k2, nbytes, shard path, absolute offset).
     Returns the index metadata that ties the bundle to this pack.
@@ -204,7 +209,7 @@ def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
                 sf.close()
         print("Pack check: every dropped trellis matches the pack byte for byte", flush=True)
     return {
-        # Checked by the loader in place of the dropped trellises (crates/m3tis-models/src/qwen4_exp/pack_identity.rs).
+        # The Flash-Next loader checks these fields against the bundled pack.
         "m3tis_pack_layers": n_layers,
         "m3tis_pack_experts": n_experts,
         "m3tis_pack_k2": widths,
@@ -254,12 +259,12 @@ def main():
     ap.add_argument("pack_file", type=Path, help="Packed .m3tis routed-expert container")
     ap.add_argument("output_dir", type=Path, help="Destination bundle directory")
     ap.add_argument("--max-shard-gib", type=float, default=4.5, help="Max safetensors shard size in GiB")
-    ap.add_argument("--copy-pack", action="store_true", help="Copy the .m3tis pack (and the Flash-Next n-gram table) instead of hardlinking")
+    ap.add_argument("--copy-pack", action="store_true", help="Copy the pack and standalone weights instead of hardlinking")
     ap.add_argument(
         "--no-verify-bytes",
         dest="verify_bytes",
         action="store_false",
-        help="qwen4_exp: skip comparing every dropped trellis with the pack byte for byte",
+        help="Flash-Next and Inkling-2: skip the byte-for-byte trellis comparison",
     )
     args = ap.parse_args()
 
@@ -278,8 +283,9 @@ def main():
 
     qwen_moe = cfg.get("model_type") == "qwen3_5_moe"
     qwen4 = cfg.get("model_type") in ("qwen4_exp", "qwen4_moe")
-    if (qwen_moe or qwen4) and out_dir.exists() and any(out_dir.iterdir()):
-        raise SystemExit("Use a new or empty Qwen MoE bundle directory")
+    inkling = any(c.get("model_type") in ("inkling2", "inkling2_text") for c in (cfg, text_cfg))
+    if (qwen_moe or qwen4 or inkling) and out_dir.exists() and any(out_dir.iterdir()):
+        raise SystemExit("Use a new or empty MoE bundle directory")
     if qwen4 and not (ckpt / QWEN4_NGRAM).is_file():
         raise SystemExit(f"Missing {QWEN4_NGRAM} in {ckpt}")
 
@@ -288,7 +294,7 @@ def main():
     skipped_bytes = 0
     skipped_count = 0
     for sp in sorted(ckpt.glob("*.safetensors")):
-        if qwen4 and sp.name == QWEN4_NGRAM:
+        if (qwen4 and sp.name == QWEN4_NGRAM) or (inkling and sp.name == INKLING_MTP):
             continue
         meta, data_off = read_st_header(sp)
         for name, info in meta.items():
@@ -296,8 +302,11 @@ def main():
                 continue
             b, e = info["data_offsets"]
             nbytes = e - b
+            routed = ROUTED_TRELLIS.fullmatch(name)
             if qwen4:
                 keep = keep_qwen4_tensor(name)
+            elif inkling:
+                keep = not (name.startswith("model.llm.layers.") and routed)
             elif qwen_moe:
                 keep = keep_qwen_moe_tensor(name)
             else:
@@ -307,13 +316,12 @@ def main():
             else:
                 skipped_bytes += nbytes
                 skipped_count += 1
-                m = ROUTED_TRELLIS.match(name) if qwen4 else None
-                if m and int(m.group(1)) < num_layers:
-                    key = (int(m.group(1)), int(m.group(2)), PROJ_INDEX[m.group(3)])
+                if routed and (inkling or (qwen4 and int(routed.group(1)) < num_layers)):
+                    key = (int(routed.group(1)), int(routed.group(2)), PROJ_INDEX[routed.group(3)])
                     dropped[key] = (info["shape"][2] // 8, nbytes, sp, data_off + b)
 
     # The pack replaces the dropped trellises: check it before writing anything.
-    pack_identity = check_pack(pack, dropped, args.verify_bytes) if qwen4 else {}
+    pack_identity = check_pack(pack, dropped, args.verify_bytes) if qwen4 or inkling else {}
 
     kept.sort(key=lambda x: x[0])
     total_kept_bytes = sum(x[5] for x in kept)
@@ -367,7 +375,7 @@ def main():
         json.dumps(index_obj, indent=2) + "\n"
     )
 
-    if qwen_moe or qwen4:
+    if qwen_moe or qwen4 or inkling:
         shutil.copy2(ckpt / "config.json", out_dir / "config.json")
     else:
         # Write clean config.json with updated M3TiS quantization metadata
@@ -395,20 +403,28 @@ def main():
         "generation_config.json",
         "LICENSE",
     ]
-    if qwen_moe or qwen4:
+    if qwen_moe or qwen4 or inkling:
         aux_files.append("preprocessor_config.json")
-    if qwen4:
+    if qwen4 or inkling:
         aux_files.append("video_preprocessor_config.json")
+    if inkling:
+        aux_files.append("processor_config.json")
     for fname in aux_files:
         src_f = ckpt / fname
         if src_f.exists():
             shutil.copy2(src_f, out_dir / fname)
 
     link_or_copy(pack, out_dir / pack.name, args.copy_pack)
-    extra = 0
+    extra_name = None
     if qwen4:
-        link_or_copy(ckpt / QWEN4_NGRAM, out_dir / QWEN4_NGRAM, args.copy_pack)
-        extra = (ckpt / QWEN4_NGRAM).stat().st_size
+        extra_name = QWEN4_NGRAM
+    elif inkling and (ckpt / INKLING_MTP).is_file():
+        extra_name = INKLING_MTP
+    extra = 0
+    if extra_name is not None:
+        extra_path = ckpt / extra_name
+        link_or_copy(extra_path, out_dir / extra_name, args.copy_pack)
+        extra = extra_path.stat().st_size
 
     dt = time.monotonic() - t0
     total_bundle = total_kept_bytes + pack.stat().st_size + extra
@@ -416,7 +432,7 @@ def main():
         f"DONE in {dt:.1f}s | Bundle: {out_dir} | "
         f"Safetensors: {total_kept_bytes / (1 << 30):.2f} GiB ({len(shards)} shards) + "
         f"Pack: {pack.stat().st_size / (1 << 30):.2f} GiB"
-        + (f" + n-gram table: {extra / (1 << 30):.2f} GiB" if extra else "")
+        + (f" + {extra_name}: {extra / (1 << 30):.2f} GiB" if extra_name else "")
         + f" = {total_bundle / (1 << 30):.2f} GiB total"
     )
 

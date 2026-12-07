@@ -3,9 +3,9 @@
 Pack EXL3 routed-expert trellises into a single 4K-aligned .m3tis container
 for zero-copy O_DIRECT io_uring DMA directly into CUDA pinned Host RAM.
 
-Supports GLM-5.3-Flash, Qwen3.5-MoE (Ornith-1.5 35B / 122B / 397B), and any
-EXL3 MoE checkpoint with either uniform bitwidths (M3TISPK1) or mixed per-layer /
-per-expert whole-bit widths (M3TISPK2). Half-bit checkpoints use M3TISPK3.
+Supports GLM-5.3-Flash, Qwen MoE, and Inkling-2 EXL3 checkpoints. Uniform 3-bit
+trellises use M3TISPK1, mixed whole-bit widths use M3TISPK2, and half-bit
+widths use M3TISPK3.
 """
 import json
 import os
@@ -55,6 +55,8 @@ def main():
                 continue
             if name.startswith("model.language_model.layers."):
                 detected_prefix = "model.language_model."
+            elif name.startswith("model.llm.layers."):
+                detected_prefix = "model.llm."
             elif name.startswith("model.layers."):
                 detected_prefix = "model."
             else:

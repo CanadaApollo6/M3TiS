@@ -1073,10 +1073,185 @@ pub struct PoolStats {
 }
 
 const MAX_SPEC_INFLIGHT: usize = 8; // 8 experts * 3 projs = 24 SQEs
+const PREWARM_BATCH_SLOTS: usize = 16;
 /// Double-buffered streaming prefill ring (`2 x 8 = 16` experts): zero cache eviction, full NVMe+PCIe+GPU overlap!
 pub const PF_WAVE_SLOTS: usize = 8;
 pub const PF_RING_BUFS: usize = 2;
 pub const PF_STAGE_SLOTS: usize = PF_WAVE_SLOTS * PF_RING_BUFS;
+
+fn classify_cold_experts(
+    strides: impl Iterator<Item = [usize; 3]> + Clone,
+    hot_strides: [usize; 3],
+) -> (Vec<bool>, [usize; 3]) {
+    let mut is_cold: Vec<_> = strides
+        .clone()
+        .map(|widths| (0..3).all(|p| widths[p] < hot_strides[p]))
+        .collect();
+    if !is_cold.iter().any(|&cold| cold) {
+        // Some mixed layouts share one projection width across every expert.
+        let max_sum = strides
+            .clone()
+            .map(|widths| widths.iter().sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        for (cold, widths) in is_cold.iter_mut().zip(strides.clone()) {
+            *cold = widths.iter().sum::<usize>() < max_sum;
+        }
+    }
+    let mut cold_strides = [0; 3];
+    for (cold, widths) in is_cold.iter().zip(strides) {
+        if *cold {
+            for p in 0..3 {
+                cold_strides[p] = cold_strides[p].max(widths[p]);
+            }
+        }
+    }
+    // Per-projection maxima can come from different experts and erase the savings.
+    if is_cold.iter().all(|&cold| cold)
+        || cold_strides.iter().sum::<usize>() >= hot_strides.iter().sum()
+    {
+        is_cold.fill(false);
+        cold_strides = [0; 3];
+    }
+    (is_cold, cold_strides)
+}
+
+#[derive(Clone, Copy)]
+enum SlotMode {
+    LayerWide,
+    LayerLru(usize),
+    Bounded(usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExpertSlotBudget {
+    vram: (usize, usize),
+    ram: (usize, usize),
+    pin_first: bool,
+    keep_hot_in_ram: bool,
+}
+
+fn budget_expert_slots(
+    hot_by_layer: &[usize],
+    cold_by_layer: &[usize],
+    hot_per_exp: usize,
+    cold_per_exp: usize,
+    vram_bytes: usize,
+    ram_bytes: usize,
+    mode: SlotMode,
+) -> ExpertSlotBudget {
+    let hot_keys: usize = hot_by_layer.iter().sum();
+    let cold_keys: usize = cold_by_layer.iter().sum();
+    let max_hot_layer = hot_by_layer.iter().copied().max().unwrap();
+    let max_cold_layer = cold_by_layer.iter().copied().max().unwrap();
+    let layer_lru = matches!(mode, SlotMode::LayerLru(_));
+    let pin_hot = hot_by_layer[0];
+    let pin_cold = cold_by_layer[0];
+    let pinned_hot_min = pin_hot + hot_by_layer.iter().skip(1).max().copied().unwrap_or(0);
+    let pinned_cold_min = pin_cold + cold_by_layer.iter().skip(1).max().copied().unwrap_or(0);
+    let pin_first =
+        layer_lru && vram_bytes >= pinned_hot_min * hot_per_exp + pinned_cold_min * cold_per_exp;
+    if cold_keys == 0 {
+        let min_ram = (max_hot_layer + MAX_SPEC_INFLIGHT).max(32).min(hot_keys);
+        return ExpertSlotBudget {
+            vram: (
+                (vram_bytes / hot_per_exp).clamp(16.min(hot_keys), hot_keys),
+                0,
+            ),
+            ram: ((ram_bytes / hot_per_exp).clamp(min_ram, hot_keys), 0),
+            pin_first,
+            keep_hot_in_ram: false,
+        };
+    }
+
+    let min_vc = max_cold_layer.max(16).min(cold_keys);
+    let min_rc = (max_cold_layer + MAX_SPEC_INFLIGHT).max(32).min(cold_keys);
+    let hot_all_bytes = hot_keys * hot_per_exp;
+    let cold_all_bytes = cold_keys * cold_per_exp;
+    let bounded_hot = match mode {
+        SlotMode::Bounded(width) => Some(width.max(PREWARM_BATCH_SLOTS).min(hot_keys)),
+        _ => None,
+    };
+    // A small class can take a disproportionate share of VRAM. Only reduce its
+    // residency when the caller bounds its leases and RAM can back every hot key.
+    let favor_cold = bounded_hot.is_some_and(|width| {
+        hot_keys * 20 < hot_keys + cold_keys
+            && max_hot_layer * hot_per_exp > vram_bytes * 15 / 100
+            && vram_bytes >= width * hot_per_exp + min_vc * cold_per_exp
+            && ram_bytes >= hot_all_bytes + min_rc * cold_per_exp
+    });
+    let min_vh = if favor_cold {
+        bounded_hot.unwrap()
+    } else {
+        max_hot_layer.max(16).min(hot_keys)
+    };
+    let (min_vh, min_vc) = if pin_first {
+        (pinned_hot_min.max(min_vh), pinned_cold_min.max(min_vc))
+    } else {
+        (min_vh, min_vc)
+    };
+    let hot_vram_target = if layer_lru || favor_cold {
+        let first = if pin_first {
+            pin_hot * hot_per_exp + pin_cold * cold_per_exp
+        } else {
+            0
+        };
+        let pinned = if pin_first { pin_hot * hot_per_exp } else { 0 };
+        let left = hot_all_bytes + cold_all_bytes - first;
+        pinned
+            + (vram_bytes.saturating_sub(first) as f64 * (hot_all_bytes - pinned) as f64
+                / left.max(1) as f64) as usize
+    } else if hot_all_bytes <= (vram_bytes as f64 * 0.82) as usize {
+        hot_all_bytes
+    } else {
+        (vram_bytes as f64 * 0.65) as usize
+    };
+    let max_vh = if layer_lru || favor_cold {
+        (vram_bytes.saturating_sub(min_vc * cold_per_exp) / hot_per_exp).clamp(min_vh, hot_keys)
+    } else {
+        hot_keys
+    };
+    let vh = (hot_vram_target / hot_per_exp).clamp(min_vh, max_vh);
+    let vc = (vram_bytes.saturating_sub(vh * hot_per_exp) / cold_per_exp).clamp(min_vc, cold_keys);
+
+    let min_rh = (max_hot_layer + MAX_SPEC_INFLIGHT).max(32).min(hot_keys);
+    let keep_hot_in_ram = favor_cold && vh < hot_keys;
+    let rh = if layer_lru {
+        // Fill coverage outside VRAM first, then back evictable VRAM weights.
+        let hot_left = (hot_keys - vh) * hot_per_exp;
+        let cold_left = (cold_keys - vc) * cold_per_exp;
+        let uncovered = hot_left + cold_left;
+        let hot_back = vh.saturating_sub(if pin_first { pin_hot } else { 0 }) * hot_per_exp;
+        let cold_back = vc.saturating_sub(if pin_first { pin_cold } else { 0 }) * cold_per_exp;
+        let hot_target = if ram_bytes <= uncovered {
+            ram_bytes as f64 * hot_left as f64 / uncovered.max(1) as f64
+        } else {
+            hot_left as f64
+                + (ram_bytes - uncovered) as f64 * hot_back as f64
+                    / (hot_back + cold_back).max(1) as f64
+        };
+        let useful = hot_keys
+            .saturating_sub(if pin_first { pin_hot } else { 0 })
+            .max(min_rh);
+        (hot_target as usize / hot_per_exp).clamp(min_rh, useful)
+    } else if keep_hot_in_ram {
+        hot_keys
+    } else if let Some(width) = bounded_hot.filter(|_| vh == hot_keys) {
+        // Cold-start reads land in RAM before upload. Leave slots for the active
+        // demand and outstanding speculative reads, including prewarm batches.
+        (width + MAX_SPEC_INFLIGHT).min(hot_keys)
+    } else {
+        let useful = (hot_keys - vh + max_hot_layer).clamp(min_rh, hot_keys);
+        ((ram_bytes as f64 * 0.65) as usize / hot_per_exp).clamp(min_rh, useful)
+    };
+    let rc = (ram_bytes.saturating_sub(rh * hot_per_exp) / cold_per_exp).clamp(min_rc, cold_keys);
+    ExpertSlotBudget {
+        vram: (vh, vc),
+        ram: (rh, rc),
+        pin_first,
+        keep_hot_in_ram,
+    }
+}
 
 struct InflightSpec {
     tickets: [Option<Ticket>; MAX_SPEC_INFLIGHT],
@@ -1150,6 +1325,7 @@ pub struct TieredExpertPool {
     vram_cold_slots: usize,
     ram_hot_slots: usize,
     ram_cold_slots: usize,
+    keep_hot_in_ram: bool,
     vram_slabs: [DeviceBuf; 3],
     ram_slabs: [PinnedHostBuf; 3],
     // Registered io_uring fixed-buffer chunk maps (`-1` if unregistered)
@@ -1209,7 +1385,22 @@ impl TieredExpertPool {
         policy: EvictionPolicy,
         want_sqpoll: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, None)
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerWide)
+    }
+
+    /// Use smaller hot partitions when the caller bounds each cache demand.
+    /// Wider prefill must stream through staging. The limit includes any combined
+    /// lease of GPU keys, CPU keys, and background promotion sources.
+    pub fn open_bounded(
+        ctx: &Arc<CudaContext>,
+        pack_path: &Path,
+        vram_gib: f64,
+        ram_gib: f64,
+        policy: EvictionPolicy,
+        want_sqpoll: bool,
+        max_demand_keys: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::Bounded(max_demand_keys))
     }
 
     /// Use per-layer VRAM recency for Flash-Next. Preserve the physical widths of the slabs.
@@ -1222,7 +1413,7 @@ impl TieredExpertPool {
         want_sqpoll: bool,
         decode_width: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, Some(decode_width))
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerLru(decode_width))
     }
 
     fn open_inner(
@@ -1232,51 +1423,25 @@ impl TieredExpertPool {
         ram_gib: f64,
         policy: EvictionPolicy,
         want_sqpoll: bool,
-        layer_decode_width: Option<usize>,
+        slot_mode: SlotMode,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let catalog = PackCatalog::open(pack_path)?;
         let file = DirectFile::open(pack_path)?;
         let mut io = DualRingIo::new(64, want_sqpoll)?;
+        let layer_decode_width = match slot_mode {
+            SlotMode::LayerLru(width) => Some(width),
+            _ => None,
+        };
 
         let total = catalog.total_experts();
         let hot_strides = catalog.max_strides;
         let hot_per_exp: usize = hot_strides.iter().sum();
 
-        // Detect compact cold class (e.g. 2b experts with aligned_len < 3b max_strides)
-        let mut is_cold = vec![false; total];
-        let mut cold_strides = [0usize; 3];
-        let mut n_cold_keys = 0usize;
-        for (k, e) in catalog.entries.iter().enumerate() {
-            let smaller = (0..3).all(|p| e.components[p].aligned_len < hot_strides[p]);
-            if smaller {
-                is_cold[k] = true;
-                n_cold_keys += 1;
-                for p in 0..3 {
-                    cold_strides[p] = cold_strides[p].max(e.components[p].aligned_len);
-                }
-            }
-        }
-        let n_hot_keys = total - n_cold_keys;
-        let use_split = n_cold_keys > 0 && n_hot_keys > 0 && cold_strides.iter().sum::<usize>() < hot_per_exp;
-        let cold_per_exp: usize = if use_split { cold_strides.iter().sum() } else { 0 };
-
-        // Compute per-layer max hot/cold counts so wide prefill chunks never overflow either sub-pool
-        let mut max_hot_layer = 0usize;
-        let mut max_cold_layer = 0usize;
-        if use_split {
-            let e_per = catalog.experts_per_layer;
-            for l in 0..catalog.layers {
-                let mut lh = 0usize;
-                let mut lc = 0usize;
-                for e in 0..e_per {
-                    if is_cold[l * e_per + e] { lc += 1; } else { lh += 1; }
-                }
-                max_hot_layer = max_hot_layer.max(lh);
-                max_cold_layer = max_cold_layer.max(lc);
-            }
-        } else {
-            is_cold.fill(false);
-        }
+        let (is_cold, cold_strides) = classify_cold_experts(
+            catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
+            hot_strides,
+        );
+        let cold_per_exp = cold_strides.iter().sum();
 
         let pf_stage_bytes = PF_STAGE_SLOTS * hot_per_exp;
         let raw_vram_budget = (vram_gib * (1u64 << 30) as f64) as usize;
@@ -1298,72 +1463,15 @@ impl TieredExpertPool {
         let epl = catalog.experts_per_layer;
         let cold_by_layer: Vec<_> = is_cold.chunks(epl).map(|row| row.iter().filter(|&&x| x).count()).collect();
         let hot_by_layer: Vec<_> = cold_by_layer.iter().map(|&n| epl - n).collect();
-        // Keep enough space for all of layer zero and a complete demand from any other layer.
-        let pin_hot = hot_by_layer[0];
-        let pin_cold = cold_by_layer[0];
-        let min_hot_pinned = pin_hot + hot_by_layer.iter().skip(1).max().copied().unwrap_or(0);
-        let min_cold_pinned = pin_cold + cold_by_layer.iter().skip(1).max().copied().unwrap_or(0);
-        let pin_first = layer_lru && vram_bytes_budget >= min_hot_pinned * hot_per_exp + min_cold_pinned * cold_per_exp;
-        let (vram_hot_slots, vram_cold_slots, ram_hot_slots, ram_cold_slots) = if use_split {
-            // If ALL hot 3b experts fit inside 82% of VRAM (leaving >= 18% VRAM for compact 2b cold working set,
-            // e.g. Ornith-1.5-122B), pin 100% of hot 3b experts in VRAM so hot experts never evict or cross PCIe!
-            // Otherwise (e.g. 320B/397B), keep the balanced 65% hot / 35% cold split.
-            let min_vh = max_hot_layer.max(16).min(n_hot_keys);
-            let min_vc = max_cold_layer.max(16).min(n_cold_keys);
-            let hot_all_bytes = n_hot_keys.saturating_mul(hot_per_exp);
-            let hot_vram_target = if layer_lru {
-                let first = if pin_first { pin_hot * hot_per_exp + pin_cold * cold_per_exp } else { 0 };
-                let pinned_hot = if pin_first { pin_hot * hot_per_exp } else { 0 };
-                let left = hot_all_bytes + n_cold_keys * cold_per_exp - first;
-                pinned_hot + ((vram_bytes_budget.saturating_sub(first) as f64)
-                    * (hot_all_bytes - pinned_hot) as f64 / left.max(1) as f64) as usize
-            } else if hot_all_bytes <= ((vram_bytes_budget as f64) * 0.82) as usize {
-                hot_all_bytes
-            } else {
-                (vram_bytes_budget as f64 * 0.65) as usize
-            };
-            let min_vh = if pin_first { min_hot_pinned.max(min_vh) } else { min_vh };
-            let min_vc = if pin_first { min_cold_pinned.max(min_vc) } else { min_vc };
-            let max_vh = if layer_lru {
-                (vram_bytes_budget.saturating_sub(min_vc * cold_per_exp) / hot_per_exp)
-                    .clamp(min_vh, n_hot_keys)
-            } else { n_hot_keys };
-            let vh = (hot_vram_target / hot_per_exp).clamp(min_vh, max_vh);
-            let rem_v = vram_bytes_budget.saturating_sub(vh * hot_per_exp);
-            let vc = (rem_v / cold_per_exp).clamp(min_vc, n_cold_keys);
-
-            // RAM: cap hot slots at remaining un-pinned hot experts (+ 1 layer scratch) so all spare RAM goes to cold 2b!
-            let min_rh = (max_hot_layer + MAX_SPEC_INFLIGHT).max(32).min(n_hot_keys);
-            let min_rc = (max_cold_layer + MAX_SPEC_INFLIGHT).max(32).min(n_cold_keys);
-            let rh = if layer_lru {
-                // Reserve RAM for the experts outside VRAM first. Give excess host memory
-                // to backups of evictable VRAM weights, in the actual packed-width ratio.
-                let hot_left = (n_hot_keys - vh) * hot_per_exp;
-                let cold_left = (n_cold_keys - vc) * cold_per_exp;
-                let uncovered = hot_left + cold_left;
-                let hot_back = vh.saturating_sub(if pin_first { pin_hot } else { 0 }) * hot_per_exp;
-                let cold_back = vc.saturating_sub(if pin_first { pin_cold } else { 0 }) * cold_per_exp;
-                let hot_target = if ram_bytes_budget <= uncovered {
-                    ram_bytes_budget as f64 * hot_left as f64 / uncovered.max(1) as f64
-                } else {
-                    hot_left as f64 + (ram_bytes_budget - uncovered) as f64 *
-                        hot_back as f64 / (hot_back + cold_back).max(1) as f64
-                };
-                let useful = n_hot_keys.saturating_sub(if pin_first { pin_hot } else { 0 }).max(min_rh);
-                ((hot_target as usize) / hot_per_exp).clamp(min_rh, useful)
-            } else {
-                let useful = (n_hot_keys.saturating_sub(vh) + max_hot_layer).clamp(min_rh, n_hot_keys);
-                (((ram_bytes_budget as f64 * 0.65) as usize) / hot_per_exp).clamp(min_rh, useful)
-            };
-            let rem_r = ram_bytes_budget.saturating_sub(rh * hot_per_exp);
-            let rc = (rem_r / cold_per_exp).clamp(min_rc, n_cold_keys);
-            (vh, vc, rh, rc)
-        } else {
-            let v_slots = (vram_bytes_budget / hot_per_exp).clamp(16, total);
-            let min_ram_slots = (catalog.experts_per_layer + MAX_SPEC_INFLIGHT).min(total).max(32);
-            let r_slots = (ram_bytes_budget / hot_per_exp).clamp(min_ram_slots, total);
-            (v_slots, 0, r_slots, 0)
-        };
+        let ExpertSlotBudget {
+            vram: (vram_hot_slots, vram_cold_slots),
+            ram: (ram_hot_slots, ram_cold_slots),
+            pin_first,
+            keep_hot_in_ram,
+        } = budget_expert_slots(
+            &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
+            vram_bytes_budget, ram_bytes_budget, slot_mode,
+        );
         let vram_slots = vram_hot_slots + vram_cold_slots;
 
         let mut vram_slabs_v = Vec::with_capacity(3);
@@ -1557,6 +1665,7 @@ impl TieredExpertPool {
             vram_cold_slots,
             ram_hot_slots,
             ram_cold_slots,
+            keep_hot_in_ram,
             vram_slabs,
             ram_slabs,
             ram_hot_buf_base,
@@ -3487,12 +3596,11 @@ impl TieredExpertPool {
         let total = self.catalog.total_experts();
         let mut hot_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
         let mut cold_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
-        let has_split = self.vram_cold_slots > 0;
         let epl = self.catalog.experts_per_layer.max(1);
         let pin_first = self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
         for k in 0..total {
             let e = &self.catalog.entries[k];
-            let is_c = has_split && (0..3).all(|p| e.components[p].aligned_len < self.hot_strides[p]);
+            let is_c = self.vram_cache.is_cold[k];
             // Tie-break equal zipf_rank by expert_idx-major so every layer receives an equal share of VRAM!
             let sort_key = (pin_first && k >= epl, e.zipf_rank, (k % epl) as u32, (k / epl) as u32);
             if is_c {
@@ -3519,10 +3627,10 @@ impl TieredExpertPool {
             plan.sort_unstable_by_key(|&k| self.catalog.entries[k].components[0].offset);
         }
 
-        // Step 1: Batch-load 16 experts at a time (48 SQEs/batch -> saturates NVMe 990 PRO!) into Tier-1 VRAM.
+        // Batch-load up to 16 experts at a time into Tier-1 VRAM.
         let fd = self.file.fd();
         let mut vram_loaded = 0usize;
-        for chunk in plan.chunks(16) {
+        for chunk in plan.chunks(PREWARM_BATCH_SLOTS) {
             self.ram_cache.release();
             self.vram_cache.release();
             self.ram_cache.protect(chunk)?;
@@ -3534,6 +3642,7 @@ impl TieredExpertPool {
                 if self.vram_cache.peek(key).is_some() {
                     continue;
                 }
+                batch_keys.push(key);
                 if let Some(rticket) = self.ram_cache.reserve(key, false)? {
                     let entry = &self.catalog.entries[key];
                     for p in 0..3 {
@@ -3551,7 +3660,6 @@ impl TieredExpertPool {
                         });
                     }
                     self.demand_jobs.push(rticket);
-                    batch_keys.push(key);
                 }
             }
             self.read_demand_and_publish()?;
@@ -3606,15 +3714,18 @@ impl TieredExpertPool {
         compute_stream.wait(&self.copy_done)?;
         self.copy_stream.synchronize()?;
 
-        // Step 2: Exclusive Tier-2 Pinned RAM Pre-Warming (next Zipf tier strictly disjoint from VRAM!).
-        // Clear Step-1 bounce copies out of `ram_cache` first so VRAM duplicates NEVER occupy `A_m` RAM slots,
-        // sort by pack offset for sequential ~6.7 GB/s NVMe streaming, and insert via `is_prefetch = true`
-        // so all 100% of disjoint Tier-2 RAM slots fill cleanly with ZERO self-eviction!
+        // Fill RAM from the next Zipf tier in file order. When RAM backs the
+        // whole hot class, include hot VRAM keys so their evictions stay off disk.
         let mut ram_loaded = 0usize;
         if fill_ram {
-            let rem_hot = &hot_keys[take_hot..];
+            let rem_hot = if self.keep_hot_in_ram { &hot_keys[..] } else { &hot_keys[take_hot..] };
             let rem_cold = &cold_keys[take_cold..];
-            if self.vram_cache.hot.layer_lru.is_some() {
+            if self.keep_hot_in_ram {
+                for &(_, key) in &cold_keys[..take_cold] {
+                    self.ram_cache.evict_key(key);
+                }
+                ram_loaded = hot_keys.iter().filter(|&&(_, key)| self.ram_cache.peek(key).is_some()).count();
+            } else if self.vram_cache.hot.layer_lru.is_some() {
                 // Keep existing bounce copies only in space the exclusive tier cannot use.
                 // Permanent layer-zero weights never need a second copy.
                 for (selected, spare) in [
@@ -3645,7 +3756,7 @@ impl TieredExpertPool {
                 ram_plan.push(k);
             }
             ram_plan.sort_unstable_by_key(|&k| self.catalog.entries[k].components[0].offset);
-            for chunk in ram_plan.chunks(16) {
+            for chunk in ram_plan.chunks(PREWARM_BATCH_SLOTS) {
                 self.demand_jobs.clear();
                 self.demand_ops.clear();
                 for &key in chunk {
@@ -3960,7 +4071,9 @@ impl TieredExpertPool {
         // our HtoD completes before any subsequent layer's DtoH can reuse that RAM slot!).
         self.ram_cache.release();
         for &k_in in &promoted {
-            let _ = self.ram_cache.evict_key(k_in);
+            if !self.keep_hot_in_ram || self.ram_cache.is_cold[k_in] {
+                self.ram_cache.evict_key(k_in);
+            }
         }
 
         if !promoted.is_empty() {
@@ -4052,6 +4165,144 @@ impl TieredExpertPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GIB: usize = 1 << 30;
+    const INKLING_BIT_BYTES: usize = 4608 * 2304 / 8;
+
+    #[test]
+    fn cold_class_can_share_the_down_stride() {
+        let hot = [3 * INKLING_BIT_BYTES; 3];
+        let cold = [2, 2, 3].map(|bits| bits * INKLING_BIT_BYTES);
+        let (is_cold, strides) = classify_cold_experts([hot, cold, cold].into_iter(), hot);
+        assert_eq!(is_cold, [false, true, true]);
+        assert_eq!(strides, cold);
+
+        let mut cache = SplitSlotCache::new(3, 1, 2, is_cold, EvictionPolicy::PlainClock);
+        cache.protect(&[0, 1, 2]).unwrap();
+        for key in 0..3 {
+            let ticket = cache.reserve(key, false).unwrap().unwrap();
+            assert_eq!(ticket.slot, key);
+            cache.publish(ticket).unwrap();
+        }
+
+        let (_, strides) = classify_cold_experts(
+            [[3, 3, 3], [3, 2, 2], [2, 3, 2], [2, 2, 3]].into_iter(),
+            [3, 3, 3],
+        );
+        assert_eq!(strides, [0; 3]);
+    }
+
+    fn inkling_slots(
+        widths: &[[usize; 3]; 48],
+        vram_gib: usize,
+        mode: SlotMode,
+    ) -> ExpertSlotBudget {
+        let strides = widths
+            .iter()
+            .map(|width| width.map(|bits| bits * INKLING_BIT_BYTES));
+        let max_strides = strides.clone().fold([0; 3], |max, width| {
+            std::array::from_fn(|p| max[p].max(width[p]))
+        });
+        let (is_cold, cold_strides) = classify_cold_experts(strides, max_strides);
+        let hot_by_layer: Vec<_> = is_cold
+            .iter()
+            .map(|&cold| if cold { 0 } else { 384 })
+            .collect();
+        let cold_by_layer: Vec<_> = hot_by_layer.iter().map(|&hot| 384 - hot).collect();
+        let hot_bytes = max_strides.iter().sum::<usize>();
+        budget_expert_slots(
+            &hot_by_layer,
+            &cold_by_layer,
+            hot_bytes,
+            cold_strides.iter().sum(),
+            vram_gib * GIB - PF_STAGE_SLOTS * hot_bytes,
+            44 * GIB,
+            mode,
+        )
+    }
+
+    #[test]
+    fn inkling_235_bounded_cache_backs_evictions_or_keeps_scratch() {
+        let mut widths = [[2, 2, 3]; 48];
+        widths[0] = [3, 3, 3];
+        let wide = inkling_slots(&widths, 17, SlotMode::LayerWide);
+        assert_eq!(wide.vram, (384, 1450));
+        assert_eq!(wide.ram, (384, 4591));
+        let bounded = inkling_slots(&widths, 17, SlotMode::Bounded(64));
+        assert_eq!(bounded.vram, (64, 1862));
+        assert_eq!(bounded.ram, (384, 4591));
+        assert!(bounded.keep_hot_in_ram);
+
+        let fits_vram = inkling_slots(&widths, 32, SlotMode::Bounded(64));
+        assert_eq!(fits_vram.vram, (384, 3184));
+        assert_eq!(fits_vram.ram, (64 + MAX_SPEC_INFLIGHT, 4993));
+        assert!(!fits_vram.keep_hot_in_ram);
+    }
+
+    #[test]
+    fn inkling_255_keeps_the_strict_split_and_balanced_budget() {
+        let mut widths = [[2, 2, 3]; 48];
+        for layer in [0, 30, 31, 32, 33, 34, 35, 40, 41] {
+            widths[layer] = [3, 3, 3];
+        }
+        for layer in [1, 2, 3, 5, 11, 17, 23, 29, 36, 37, 38, 39, 42] {
+            widths[layer] = [2, 2, 4];
+        }
+        let (is_cold, strides) = classify_cold_experts(widths.into_iter(), [3, 3, 4]);
+        assert_eq!(strides, [2, 2, 3]);
+        assert_eq!(is_cold.iter().filter(|&&cold| cold).count(), 26);
+        for mode in [SlotMode::LayerWide, SlotMode::Bounded(64)] {
+            let budget = inkling_slots(&widths, 17, mode);
+            assert_eq!(budget.vram, (883, 680));
+            assert_eq!(budget.ram, (2313, 1781));
+            assert!(!budget.keep_hot_in_ram);
+        }
+    }
+
+    #[test]
+    fn slot_budgets_keep_legacy_layer_wide_and_layer_lru_capacity() {
+        let mib = 1 << 20;
+        let mut glm_hot = [0; 42];
+        glm_hot[..21].fill(288);
+        let glm_cold = glm_hot.map(|hot| 288 - hot);
+        let glm = budget_expert_slots(
+            &glm_hot,
+            &glm_cold,
+            9 * mib,
+            6 * mib,
+            17 * GIB,
+            44 * GIB,
+            SlotMode::LayerWide,
+        );
+        assert_eq!((glm.vram, glm.ram), ((1257, 1015), (3254, 2628)));
+
+        let mut qwen_hot = [0; 48];
+        qwen_hot[..4].fill(512);
+        qwen_hot[44..].fill(512);
+        let qwen_cold = qwen_hot.map(|hot| 512 - hot);
+        let qwen = budget_expert_slots(
+            &qwen_hot,
+            &qwen_cold,
+            3 * 3 * 204800,
+            3 * 5 * 102400,
+            17 * GIB,
+            44 * GIB,
+            SlotMode::LayerLru(10),
+        );
+        assert_eq!((qwen.vram, qwen.ram), ((2141, 9314), (3584, 20480)));
+        assert!(qwen.pin_first);
+
+        let ornith = budget_expert_slots(
+            &[256; 48],
+            &[0; 48],
+            3_538_944,
+            0,
+            17 * GIB,
+            44 * GIB,
+            SlotMode::LayerWide,
+        );
+        assert_eq!((ornith.vram, ornith.ram), ((5157, 0), (12288, 0)));
+    }
 
     #[test]
     fn prefill_writeback_reuses_only_its_promoted_source() {
