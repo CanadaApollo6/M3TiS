@@ -323,7 +323,8 @@ fn clamp_active_limits(
 }
 
 /// Ensure `models.json` has `providers.m3tis` with `model_id` and apply any explicit
-/// launch overrides (`--context`, `--max-tokens`, `--url`) into the existing entry.
+/// launch overrides (`--context`, `--max-tokens`, `--url`) into the existing entry
+/// without clobbering sibling models or custom provider fields.
 pub fn sync_pi_launch_models_json(
     opts: &PiSetupOpts,
     model_id: &str,
@@ -343,17 +344,21 @@ pub fn sync_pi_launch_models_json(
             return Ok(());
         }
     };
+    let has_m3tis_provider = matches!(
+        root.get("providers").and_then(|p| p.get("m3tis")),
+        Some(JsonVal::Obj(_))
+    );
+    if !has_m3tis_provider {
+        write_pi_models_json(opts)?;
+        return Ok(());
+    }
     let has_model = root
         .get("providers")
         .and_then(|p| p.get("m3tis"))
         .and_then(|m| m.get("models"))
         .and_then(JsonVal::as_arr)
         .is_some_and(|arr| arr.iter().any(|m| m.get_str("id") == Some(model_id)));
-    if !has_model {
-        write_pi_models_json(opts)?;
-        return Ok(());
-    }
-    if explicit_ctx.is_none() && explicit_max_tokens.is_none() && !explicit_url {
+    if has_model && explicit_ctx.is_none() && explicit_max_tokens.is_none() && !explicit_url {
         return Ok(());
     }
     if let JsonVal::Obj(top) = &mut root {
@@ -366,37 +371,70 @@ pub fn sync_pi_launch_models_json(
                         m3.push(("baseUrl".into(), JsonVal::Str(opts.base_url.clone())));
                     }
                 }
-                if let Some((_, JsonVal::Arr(models))) = m3.iter_mut().find(|(k, _)| k == "models") {
-                    if let Some(JsonVal::Obj(entry)) = models
-                        .iter_mut()
-                        .find(|m| m.get_str("id") == Some(model_id))
-                    {
-                        let cur_ctx = entry
-                            .iter()
-                            .find(|(k, _)| k == "contextWindow")
-                            .and_then(|(_, v)| v.as_f64())
-                            .map_or(opts.context_window, |v| v as usize);
-                        let cur_max_t = entry
-                            .iter()
-                            .find(|(k, _)| k == "maxTokens")
-                            .and_then(|(_, v)| v.as_f64())
-                            .map_or(opts.max_tokens, |v| v as usize);
-                        let (ctx, max_t) = clamp_active_limits(
-                            model_id,
-                            explicit_ctx.unwrap_or(cur_ctx),
-                            explicit_max_tokens.unwrap_or(cur_max_t),
-                        );
-                        if let Some((_, v)) = entry.iter_mut().find(|(k, _)| k == "contextWindow") {
-                            *v = JsonVal::Num(ctx as f64);
-                        } else {
-                            entry.push(("contextWindow".into(), JsonVal::Num(ctx as f64)));
-                        }
-                        if let Some((_, v)) = entry.iter_mut().find(|(k, _)| k == "maxTokens") {
-                            *v = JsonVal::Num(max_t as f64);
-                        } else {
-                            entry.push(("maxTokens".into(), JsonVal::Num(max_t as f64)));
+                let models = match m3.iter_mut().find(|(k, _)| k == "models") {
+                    Some((_, JsonVal::Arr(arr))) => arr,
+                    Some((_, other)) => {
+                        *other = JsonVal::Arr(Vec::new());
+                        match other {
+                            JsonVal::Arr(arr) => arr,
+                            _ => unreachable!(),
                         }
                     }
+                    None => {
+                        m3.push(("models".into(), JsonVal::Arr(Vec::new())));
+                        match m3.last_mut() {
+                            Some((_, JsonVal::Arr(arr))) => arr,
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                if let Some(JsonVal::Obj(entry)) = models
+                    .iter_mut()
+                    .find(|m| m.get_str("id") == Some(model_id))
+                {
+                    let cur_ctx = entry
+                        .iter()
+                        .find(|(k, _)| k == "contextWindow")
+                        .and_then(|(_, v)| v.as_f64())
+                        .map_or(opts.context_window, |v| v as usize);
+                    let cur_max_t = entry
+                        .iter()
+                        .find(|(k, _)| k == "maxTokens")
+                        .and_then(|(_, v)| v.as_f64())
+                        .map_or(opts.max_tokens, |v| v as usize);
+                    let (ctx, max_t) = clamp_active_limits(
+                        model_id,
+                        explicit_ctx.unwrap_or(cur_ctx),
+                        explicit_max_tokens.unwrap_or(cur_max_t),
+                    );
+                    if let Some((_, v)) = entry.iter_mut().find(|(k, _)| k == "contextWindow") {
+                        *v = JsonVal::Num(ctx as f64);
+                    } else {
+                        entry.push(("contextWindow".into(), JsonVal::Num(ctx as f64)));
+                    }
+                    if let Some((_, v)) = entry.iter_mut().find(|(k, _)| k == "maxTokens") {
+                        *v = JsonVal::Num(max_t as f64);
+                    } else {
+                        entry.push(("maxTokens".into(), JsonVal::Num(max_t as f64)));
+                    }
+                } else {
+                    let cat = lookup_catalog(model_id);
+                    let base_ctx = explicit_ctx
+                        .unwrap_or_else(|| cat.map_or(opts.context_window, |c| c.default_max_ctx));
+                    let base_max_t = explicit_max_tokens
+                        .unwrap_or_else(|| cat.map_or(opts.max_tokens, |c| opts.max_tokens.min(c.max_output_tokens)));
+                    let (ctx, max_t) = clamp_active_limits(model_id, base_ctx, base_max_t);
+                    let display_name = cat
+                        .map(|c| c.display_name.to_owned())
+                        .unwrap_or_else(|| format!("{model_id} (M3TiS)"));
+                    let supports_vision = cat.is_some_and(|c| c.supports_vision);
+                    models.push(build_model_entry(
+                        model_id,
+                        &display_name,
+                        ctx,
+                        max_t,
+                        supports_vision,
+                    ));
                 }
             }
         }
@@ -425,6 +463,7 @@ pub fn run_pi_launch(
     let status = Command::new("pi")
         .args(["--provider", "m3tis", "--model", model_id])
         .args(extra_pi_args)
+        .env("M3TIS_MODEL", model_id)
         .status()?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
@@ -664,6 +703,57 @@ mod tests {
             .unwrap();
         assert_eq!(small2.get_i64("contextWindow"), Some(64));
         assert_eq!(small2.get_i64("maxTokens"), Some(64));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_pi_launch_appends_missing_model_without_clobbering_siblings_or_headers() {
+        let dir = std::env::temp_dir().join(format!("m3tis_pi_launch_append_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models.json");
+        fs::write(
+            &path,
+            r#"{
+  "providers": {
+    "m3tis": {
+      "name": "M3TiS Custom",
+      "baseUrl": "http://127.0.0.1:9191/v1",
+      "headers": { "X-Custom": "keep-me" },
+      "models": [
+        { "id": "lab-model", "name": "Lab", "contextWindow": 4096, "maxTokens": 1024 }
+      ]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let launch_opts = PiSetupOpts {
+            models_json_path: path.clone(),
+            base_url: DEFAULT_BASE_URL.into(),
+            extra_model_id: Some("inkling-2-small".into()),
+            context_window: 512,
+            max_tokens: 128,
+        };
+        sync_pi_launch_models_json(&launch_opts, "inkling-2-small", Some(512), Some(128), false)
+            .unwrap();
+
+        let parsed = parse_json(&fs::read(&path).unwrap()).unwrap();
+        let m3 = parsed.get("providers").unwrap().get("m3tis").unwrap();
+        assert_eq!(m3.get_str("baseUrl"), Some("http://127.0.0.1:9191/v1"));
+        assert_eq!(
+            m3.get("headers").unwrap().get_str("X-Custom"),
+            Some("keep-me")
+        );
+        let models = m3.get("models").unwrap().as_arr().unwrap();
+        assert!(models.iter().any(|m| m.get_str("id") == Some("lab-model")));
+        let small = models
+            .iter()
+            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .unwrap();
+        assert_eq!(small.get_i64("contextWindow"), Some(512));
+        assert_eq!(small.get_i64("maxTokens"), Some(128));
         let _ = fs::remove_dir_all(&dir);
     }
 }

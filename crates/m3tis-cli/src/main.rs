@@ -2060,15 +2060,24 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn build_pi_setup_opts(
     flag_args: &[String],
-) -> (pi::PiSetupOpts, String, Option<usize>, Option<usize>, bool) {
+) -> Result<(pi::PiSetupOpts, String, Option<usize>, Option<usize>, bool), Box<dyn std::error::Error>>
+{
     let explicit_url = has_flag(flag_args, "--url");
     let explicit_ctx = has_flag(flag_args, "--context");
     let explicit_max_tokens = has_flag(flag_args, "--max-tokens");
-    let base_url: String = parse_flag(flag_args, "--url", pi::DEFAULT_BASE_URL.to_string());
-    let model_id: String = parse_flag(flag_args, "--model", registry::CATALOG[0].id.to_string());
-    let context_window: usize = parse_flag(flag_args, "--context", 131_072);
-    let max_tokens: usize = parse_flag(flag_args, "--max-tokens", 16_384);
-    let models_json_str: String = parse_flag(flag_args, "--models-json", String::new());
+    let base_url: String =
+        parse_flag_checked(flag_args, "--url", pi::DEFAULT_BASE_URL.to_string())?;
+    let model_id: String =
+        parse_flag_checked(flag_args, "--model", registry::CATALOG[0].id.to_string())?;
+    let context_window: usize = parse_flag_checked(flag_args, "--context", 131_072)?;
+    let max_tokens: usize = parse_flag_checked(flag_args, "--max-tokens", 16_384)?;
+    if explicit_ctx && context_window == 0 {
+        return Err("--context must be >= 1".into());
+    }
+    if explicit_max_tokens && max_tokens == 0 {
+        return Err("--max-tokens must be >= 1".into());
+    }
+    let models_json_str: String = parse_flag_checked(flag_args, "--models-json", String::new())?;
     let models_json_path = if models_json_str.is_empty() {
         pi::default_pi_models_json_path()
     } else {
@@ -2084,13 +2093,13 @@ fn build_pi_setup_opts(
         context_window,
         max_tokens,
     };
-    (
+    Ok((
         opts,
         active_model_id,
         explicit_ctx.then_some(context_window),
         explicit_max_tokens.then_some(max_tokens),
         explicit_url,
-    )
+    ))
 }
 
 fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -2103,7 +2112,7 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (opts, model_id, explicit_ctx, explicit_max_tokens, explicit_url) =
-        build_pi_setup_opts(flag_args);
+        build_pi_setup_opts(flag_args)?;
     let base_url = opts.base_url.clone();
 
     match sub {
@@ -2500,7 +2509,7 @@ mod tests {
     fn pi_setup_opts_always_tags_active_default_or_explicit_model() {
         let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         let (opts, model_id, exp_ctx, exp_max, exp_url) =
-            build_pi_setup_opts(&s(&["--context", "512", "--max-tokens", "128"]));
+            build_pi_setup_opts(&s(&["--context", "512", "--max-tokens", "128"])).unwrap();
         assert_eq!(model_id, registry::CATALOG[0].id);
         assert_eq!(opts.extra_model_id.as_deref(), Some(registry::CATALOG[0].id));
         assert_eq!((exp_ctx, exp_max, exp_url), (Some(512), Some(128), false));
@@ -2517,7 +2526,8 @@ mod tests {
         assert_eq!(def.get_i64("maxTokens"), Some(128));
 
         let (alias_opts, alias_launch_id, _, _, _) =
-            build_pi_setup_opts(&s(&["--model", "inkling-small", "--context", "512", "--max-tokens", "128"]));
+            build_pi_setup_opts(&s(&["--model", "inkling-small", "--context", "512", "--max-tokens", "128"]))
+                .unwrap();
         assert_eq!(alias_launch_id, "inkling-2-small");
         assert_eq!(alias_opts.extra_model_id.as_deref(), Some("inkling-2-small"));
         let alias_json = pi::build_m3tis_provider_json(&alias_opts);
@@ -2531,5 +2541,10 @@ mod tests {
             .unwrap();
         assert_eq!(small.get_i64("contextWindow"), Some(512));
         assert_eq!(small.get_i64("maxTokens"), Some(128));
+
+        assert!(build_pi_setup_opts(&s(&["--context", "oops"])).is_err());
+        assert!(build_pi_setup_opts(&s(&["--context", "0"])).is_err());
+        assert!(build_pi_setup_opts(&s(&["--max-tokens", "oops"])).is_err());
+        assert!(build_pi_setup_opts(&s(&["--max-tokens", "0"])).is_err());
     }
 }
