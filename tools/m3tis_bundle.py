@@ -431,7 +431,7 @@ def main():
     if qwen4 or inkling:
         aux_files.append("video_preprocessor_config.json")
     if inkling:
-        aux_files.append("processor_config.json")
+        aux_files.extend(["processor_config.json", "special_tokens_map.json"])
     for fname in aux_files:
         src_f = ckpt / fname
         if src_f.exists():
