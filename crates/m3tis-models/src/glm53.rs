@@ -5519,6 +5519,7 @@ impl Glm53Model {
             dims: d,
             inter: self.cfg.moe_inter,
             swiglu_limit: self.cfg.swiglu_limit,
+            up_limit: 0.0,
             act_mode: 0,
             codebook: Codebook::Mcg,
         };
@@ -6200,6 +6201,7 @@ impl Glm53Model {
                                 dims: d,
                                 inter: self.cfg.moe_inter,
                                 swiglu_limit: self.cfg.swiglu_limit,
+                                up_limit: 0.0,
                                 act_mode: 0,
                                 codebook: Codebook::Mcg,
                             };
@@ -6760,6 +6762,7 @@ impl Glm53Model {
                                 dims: d,
                                 inter: self.cfg.moe_inter,
                                 swiglu_limit: self.cfg.swiglu_limit,
+                                up_limit: 0.0,
                                 act_mode: 0,
                                 codebook: Codebook::Mcg,
                             };
@@ -7563,6 +7566,7 @@ impl Glm53Model {
             dims: d,
             inter: self.cfg.moe_inter,
             swiglu_limit: self.cfg.swiglu_limit,
+            up_limit: 0.0,
             act_mode: 0,
             codebook: Codebook::Mcg,
         };
@@ -7583,6 +7587,7 @@ impl Glm53Model {
             dims: d,
             inter: self.cfg.moe_inter,
             swiglu_limit: self.cfg.swiglu_limit,
+            up_limit: 0.0,
             act_mode: 0,
             codebook: Codebook::Mcg,
         };

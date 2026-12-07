@@ -8,6 +8,7 @@ const INKLING2_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkl
 
 pub struct Inkling2OpsKernels {
     _module: CudaModule,
+    f32_to_bf16: CudaFunction,
     rmsnorm_bf16: CudaFunction,
     attn_res: CudaFunction,
     pair_rmsnorm_bf16: CudaFunction,
@@ -37,6 +38,7 @@ impl Inkling2OpsKernels {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = ctx.load_module(INKLING2_OPS_CUBIN)?;
         Ok(Self {
+            f32_to_bf16: module.function("m3tis_inkling2_f32_to_bf16")?,
             rmsnorm_bf16: module.function("m3tis_inkling2_rmsnorm_bf16")?,
             attn_res: module.function("m3tis_inkling2_attn_res")?,
             pair_rmsnorm_bf16: module.function("m3tis_inkling2_pair_rmsnorm_bf16")?,
@@ -62,6 +64,29 @@ impl Inkling2OpsKernels {
             attn_splitk_branch_suffix: module.function("m3tis_inkling2_attn_splitk_branch_suffix")?,
             _module: module,
         })
+    }
+
+    pub fn f32_to_bf16(
+        &self,
+        stream: &Stream,
+        mut src: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut n = i32::try_from(count).map_err(|_| crate::CudaError {
+            op: "m3tis_inkling2_f32_to_bf16",
+            code: 1,
+            msg: format!("element count {count} exceeds i32::MAX"),
+        })?;
+        let mut args = [
+            (&raw mut src).cast(), (&raw mut dst).cast(), (&raw mut n).cast(),
+        ];
+        unsafe {
+            self.f32_to_bf16.launch((count.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
     }
 
     pub fn rmsnorm_bf16(
@@ -113,6 +138,13 @@ impl Inkling2OpsKernels {
     ) -> Result<()> {
         if rows == 0 || num_q == 0 {
             return Ok(());
+        }
+        if d > 256 * 24 || n_stack >= 16 {
+            return Err(crate::CudaError {
+                op: "m3tis_inkling2_attn_res",
+                code: 1,
+                msg: format!("D={d}, n_stack={n_stack} (maximum D=6144, n_stack=15)"),
+            });
         }
         let mut r_i = rows as i32;
         let mut d_i = d as i32;
@@ -191,6 +223,13 @@ impl Inkling2OpsKernels {
     ) -> Result<()> {
         if rows == 0 || s == 0 {
             return Ok(());
+        }
+        if d > 256 * 24 {
+            return Err(crate::CudaError {
+                op: "m3tis_inkling2_blend_rmsnorm_bf16",
+                code: 1,
+                msg: format!("D={d} exceeds 6144"),
+            });
         }
         let mut s_i = s as i32;
         let mut r_i = rows as i32;
@@ -1296,14 +1335,11 @@ mod tests {
         dot / (na.sqrt() * nb.sqrt())
     }
 
-    #[test]
-    fn gpu_inkling2_ops_fp64_parity() {
-        let ctx = CudaContext::new(0).expect("RTX 3090");
-        let stream = ctx.stream().unwrap();
-        let ops = Inkling2OpsKernels::load(&ctx).expect("load inkling2_ops.cubin");
-
-        // 1. AttnRes with n_stack=2, addend=Some, num_q=3, norm_w=Some
-        let (rows, d, n_stack, num_q) = (4usize, 512usize, 2usize, 3usize);
+    fn check_attn_res(
+        ctx: &Arc<CudaContext>, stream: &Stream, ops: &Inkling2OpsKernels,
+        rows: usize, d: usize, n_stack: usize,
+    ) {
+        let num_q = 3;
         let stack: Vec<u16> = (0..n_stack * rows * d)
             .map(|i| f32_to_bf16((((i * 29 + 7) % 199) as f32 - 99.0) * 0.02))
             .collect();
@@ -1322,6 +1358,7 @@ mod tests {
 
         // CPU FP64 AttnRes reference
         let mut ar_ref = vec![0.0f32; num_q * rows * d];
+        let mut raw_ref = vec![0.0f64; num_q * rows * d];
         for q in 0..num_q {
             for t in 0..rows {
                 let mut srcs = vec![vec![0.0f64; d]; n_stack + 1];
@@ -1357,6 +1394,7 @@ mod tests {
                 let msq = mix.iter().map(|x| x * x).sum::<f64>() / (d as f64);
                 let orstd = 1.0 / (msq + 1e-6).sqrt();
                 for c in 0..d {
+                    raw_ref[(q * rows + t) * d + c] = mix[c];
                     ar_ref[(q * rows + t) * d + c] =
                         (mix[c] * orstd * bf16_to_f32(norm_w[q * d + c]) as f64) as f32;
                 }
@@ -1377,7 +1415,7 @@ mod tests {
             stream.htod_async(d_nw.ptr(), norm_w.as_ptr() as *const u8, norm_w.len() * 2).unwrap();
         }
         ops.attn_res(
-            &stream, d_stack.ptr(), (rows * d) as i64, d_last.ptr(), d_add.ptr(),
+            stream, d_stack.ptr(), (rows * d) as i64, d_last.ptr(), d_add.ptr(),
             d_q.ptr(), d_nw.ptr(), d_ar.ptr(), num_q, rows, d, n_stack, 1e-6, 1e-6,
         ).unwrap();
         let mut h_ar = vec![0u16; num_q * rows * d];
@@ -1389,6 +1427,25 @@ mod tests {
         let c_ar = cos_sim(&ar_gpu, &ar_ref);
         println!("[RTX 3090 Inkling2 AttnRes] cos_sim={c_ar:.8}");
         assert!(c_ar > 0.99995, "AttnRes cos too low: {c_ar}");
+        for (&actual, expected) in ar_gpu.iter().zip(ar_ref) {
+            assert!((actual - expected).abs() <= 0.004 * expected.abs() + 3e-6);
+        }
+
+        let d_raw = ctx.alloc_device(raw_ref.len() * 4).unwrap();
+        ops.attn_res(stream, d_stack.ptr(), (rows * d) as i64, d_last.ptr(), d_add.ptr(),
+            d_q.ptr(), 0, d_raw.ptr(), num_q, rows, d, n_stack, 1e-6, 1e-6).unwrap();
+        for (i, (&val, expected)) in crate::tests::read::<f32>(stream, &d_raw).iter().zip(raw_ref).enumerate() {
+            assert!((f64::from(val) - expected).abs() < 3e-6, "raw AttnRes at {i}");
+        }
+    }
+
+    #[test]
+    fn gpu_inkling2_ops_fp64_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).expect("load inkling2_ops.cubin");
+
+        check_attn_res(&ctx, &stream, &ops, 4, 512, 2);
 
         // 2. Test Static & Dynamic SConv vs CPU FP64 (prefill + incremental step equivalence!)
         let (seq, c_dim, nh_kv, hd) = (6usize, 256usize, 2usize, 128usize);
@@ -1574,6 +1631,77 @@ mod tests {
         println!("[RTX 3090 Inkling2 RelSink GQA] fused_cos={c_attn:.8} splitk_cos={c_sk:.8}");
         assert!(c_attn > 0.99995, "RelSink GQA cos too low: {c_attn}");
         assert!(c_sk > 0.99995, "RelSink SplitK cos too low: {c_sk}");
+    }
+
+    #[test]
+    fn gpu_inkling2_small_attn_res_blend_and_cast_fp64() {
+        use crate::tests::{read, upload};
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).unwrap();
+        let (rows, d) = (4, 4608);
+        check_attn_res(&ctx, &stream, &ops, rows, d, 8);
+        assert!(ops.attn_res(&stream, 0, 0, 0, 0, 0, 0, 0, 1, rows, 6145, 8, 0.0, 0.0).is_err());
+        assert!(ops.attn_res(&stream, 0, 0, 0, 0, 0, 0, 0, 1, rows, d, usize::MAX, 0.0, 0.0).is_err());
+        assert!(ops.blend_rmsnorm_bf16(&stream, 0, 0, 0, 0, 0, 1, rows, 6145, false, false, 0.0).is_err());
+
+        let n = rows * d;
+        let dest: Vec<_> = (0..n).map(|i| ((i * 11 % 89) as f32 - 44.0) / 16.0).collect();
+        let msg: Vec<_> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 32.0).collect();
+        let gf: Vec<_> = (0..2 * n).map(|i| ((i * 13 % 113) as f32 - 56.0) / 64.0).collect();
+        let nw: Vec<_> = (0..d).map(|i| f32_to_bf16(0.5 + (i % 37) as f32 / 32.0)).collect();
+        let dest_d = upload(&ctx, &stream, &dest);
+        let msg_d = upload(&ctx, &stream, &msg);
+        let gf_d = upload(&ctx, &stream, &gf);
+        let nw_d = upload(&ctx, &stream, &nw);
+        let out = ctx.alloc_device(n * 2).unwrap();
+        ops.blend_rmsnorm_bf16(
+            &stream,
+            dest_d.ptr(),
+            msg_d.ptr(),
+            gf_d.ptr(),
+            nw_d.ptr(),
+            out.ptr(),
+            1,
+            rows,
+            d,
+            false,
+            false,
+            1e-6,
+        )
+        .unwrap();
+        let actual = read::<u16>(&stream, &out);
+        for r in 0..rows {
+            let blended: Vec<_> = (0..d)
+                .map(|c| {
+                    let i = r * d + c;
+                    let g = r * 2 * d + c;
+                    (1.0 - f64::from(gf[g + d]).tanh()) * f64::from(dest[i])
+                        + f64::from(gf[g]).tanh() * f64::from(msg[i])
+                })
+                .collect();
+            let rms = (blended.iter().map(|v| v * v).sum::<f64>() / d as f64 + 1e-6).sqrt();
+            for c in 0..d {
+                let expected = blended[c] / rms * f64::from(bf16_to_f32(nw[c]));
+                let actual = f64::from(bf16_to_f32(actual[r * d + c]));
+                assert!(
+                    (actual - expected).abs() <= 0.004 * expected.abs() + 1e-5,
+                    "blend at {r},{c}: actual={actual}, expected={expected}"
+                );
+            }
+        }
+
+        // Include ties with both even and odd low BF16 mantissa bits, on both sides of zero.
+        let values: Vec<_> = (0..n)
+            .map(|i| {
+                let bits = (0x3e00_0000 + (i as u32 % 4096) * 0x10000) | (0x7fff + i as u32 % 3);
+                f32::from_bits(bits | ((i as u32 % 2) << 31))
+            })
+            .collect();
+        let src = upload(&ctx, &stream, &values);
+        ops.f32_to_bf16(&stream, src.ptr(), out.ptr(), n).unwrap();
+        let expected: Vec<_> = values.into_iter().map(f32_to_bf16).collect();
+        assert_eq!(read::<u16>(&stream, &out), expected);
     }
 
     #[test]

@@ -259,8 +259,8 @@ __global__ void __launch_bounds__(128) m3tis_sigmoid_topk_dyntopk_f32(
             row_p[k] = chosen_id[k];
             row_w[k] = chosen_prob[k];
         }
-        row_p[top_k] = shared_id;
-        row_w[top_k] = 1.0f;
+        row_p[top_k] = shared_id >= 0 ? shared_id : -1;
+        row_w[top_k] = shared_id >= 0 ? 1.0f : 0.0f;
     }
 }
 

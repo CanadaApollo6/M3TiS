@@ -946,6 +946,149 @@ impl RouterRemapKernels {
 mod tests {
     use super::*;
 
+    // These test buffers contain plain numeric elements with no padding or invalid bit patterns.
+    pub(crate) trait Scalar: Copy + Default {}
+    impl Scalar for u8 {}
+    impl Scalar for u16 {}
+    impl Scalar for u64 {}
+    impl Scalar for i32 {}
+    impl Scalar for f32 {}
+
+    pub(crate) fn upload<T: Scalar>(ctx: &Arc<CudaContext>, stream: &Stream, data: &[T]) -> DeviceBuf {
+        let buf = ctx.alloc_device(std::mem::size_of_val(data)).unwrap();
+        unsafe { stream.htod_async(buf.ptr(), data.as_ptr().cast(), buf.len()).unwrap() };
+        stream.synchronize().unwrap();
+        buf
+    }
+
+    pub(crate) fn read<T: Scalar>(stream: &Stream, buf: &DeviceBuf) -> Vec<T> {
+        assert_eq!(buf.len() % size_of::<T>(), 0);
+        let mut data = vec![T::default(); buf.len() / size_of::<T>()];
+        unsafe { stream.dtoh_async(data.as_mut_ptr().cast(), buf.ptr(), buf.len()).unwrap() };
+        stream.synchronize().unwrap();
+        data
+    }
+
+    #[test]
+    fn gpu_inkling2_small_router_no_shared_expert() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let router = RouterRemapKernels::load(&ctx).unwrap();
+        let inkling = nvfp4_moe::Nvfp4MoeKernels::load(&ctx).unwrap();
+        let (experts, top_k, scale) = (384usize, 8usize, 8.0f64);
+        let logits: Vec<_> = (0..experts).map(|e| e as f32 / 80.0 - 2.0).collect();
+        let prob: Vec<_> = logits.iter().map(|&x| 1.0 / (1.0 + (-f64::from(x)).exp())).collect();
+        let map: Vec<i32> = (0..experts).map(|e| if e % 3 == 0 { (e / 3) as i32 } else { -1 }).collect();
+        let dl = upload(&ctx, &stream, &logits);
+        let dm = upload(&ctx, &stream, &map);
+        let bias = upload(&ctx, &stream, &vec![0.0f32; experts]);
+        let buf = || ctx.alloc_device((top_k + 1) * 4).unwrap();
+        let (p, w, mp, mw) = (buf(), buf(), buf(), buf());
+
+        for (bonus, mass) in [(0.0f32, 0.0), (0.125, 0.0), (0.125, 0.5)] {
+            router
+                .sigmoid_topk_residency(
+                    &stream,
+                    dl.ptr(),
+                    0,
+                    p.ptr(),
+                    w.ptr(),
+                    1,
+                    experts as i32,
+                    top_k as i32,
+                    scale as f32,
+                    mass,
+                    2,
+                    -1,
+                    dm.ptr(),
+                    bonus,
+                    2,
+                )
+                .unwrap();
+            let mut chosen = Vec::new();
+            for rank in 0..top_k {
+                let score =
+                    |e: usize| prob[e] + if rank >= 2 && map[e] >= 0 { f64::from(bonus) } else { 0.0 };
+                let e = (0..experts)
+                    .filter(|e| !chosen.contains(e))
+                    .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+                    .unwrap();
+                chosen.push(e);
+            }
+            if mass > 0.0 {
+                chosen.sort_by(|&a, &b| prob[b].total_cmp(&prob[a]));
+                let target = f64::from(mass) * chosen.iter().map(|&e| prob[e]).sum::<f64>();
+                let mut cum = 0.0;
+                let keep = chosen
+                    .iter()
+                    .position(|&e| {
+                        cum += prob[e];
+                        cum >= target
+                    })
+                    .unwrap()
+                    + 1;
+                chosen.truncate(keep.max(2));
+            }
+            let sum = chosen.iter().map(|&e| prob[e]).sum::<f64>();
+            let resident_sum = chosen.iter().filter(|&&e| map[e] >= 0).map(|&e| prob[e]).sum::<f64>();
+            let mut ids = vec![-1; top_k + 1];
+            let mut weights = vec![0.0; top_k + 1];
+            let mut mapped = ids.clone();
+            let mut renorm = weights.clone();
+            for (rank, &e) in chosen.iter().enumerate() {
+                ids[rank] = e as i32;
+                weights[rank] = scale * prob[e] / sum;
+                mapped[rank] = map[e];
+                if map[e] >= 0 {
+                    renorm[rank] = scale * prob[e] / resident_sum;
+                }
+            }
+            let check = |p: &DeviceBuf, w: &DeviceBuf, ids: &[i32], weights: &[f64]| {
+                assert_eq!(&read::<i32>(&stream, p)[..ids.len()], ids);
+                for (actual, expected) in read::<f32>(&stream, w).into_iter().zip(weights) {
+                    if *expected == 0.0 {
+                        assert_eq!(actual, 0.0);
+                    }
+                    assert!((f64::from(actual) - expected).abs() < 1e-6);
+                }
+            };
+            check(&p, &w, &ids, &weights);
+            router
+                .remap_resident_renorm(
+                    &stream,
+                    p.ptr(),
+                    w.ptr(),
+                    mp.ptr(),
+                    mw.ptr(),
+                    dm.ptr(),
+                    1,
+                    top_k as i32,
+                    experts as i32,
+                    -1,
+                    -1,
+                    scale as f32,
+                )
+                .unwrap();
+            check(&mp, &mw, &mapped, &renorm);
+            if bonus == 0.0 {
+                inkling
+                    .moe_router(
+                        &stream,
+                        dl.ptr(),
+                        bias.ptr(),
+                        p.ptr(),
+                        w.ptr(),
+                        1,
+                        experts,
+                        top_k,
+                        scale as f32,
+                    )
+                    .unwrap();
+                check(&p, &w, &ids[..top_k], &weights[..top_k]);
+            }
+        }
+    }
+
     #[test]
     fn gpu_pinned_remap_and_fused_dyntopk_sm86() {
         let ctx = CudaContext::new(0).expect("open RTX 3090");

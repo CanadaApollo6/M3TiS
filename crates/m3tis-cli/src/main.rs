@@ -1041,6 +1041,7 @@ fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         dims,
         inter,
         swiglu_limit: 10.0,
+        up_limit: 0.0,
         act_mode: 0,
         codebook: Codebook::Mcg,
     };

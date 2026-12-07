@@ -54,7 +54,7 @@ extern "C" {
 // ============================================================================
 // 1. DFlare Mix + RMSNorm: out[r, d] = RMSNorm(sum_k alpha[k] * taps[r, k, d], norm_w)
 // ============================================================================
-// targets: [rows, n_taps, D] BF16 (contiguous; n_taps = 4)
+// targets: [rows, n_taps, D] BF16 (contiguous; up to 16 taps)
 // alpha:   [n_taps] F32 (softmax(fuse_weight[row]))
 // norm_w:  [D] BF16
 // out:     [rows, D] BF16
@@ -72,11 +72,11 @@ __global__ void __launch_bounds__(256) m3tis_dspark_mix_rmsnorm(
     const int r = blockIdx.x;
     if (r >= rows) return;
 
-    float a[8];
+    float a[16];
     for (int k = 0; k < n_taps; ++k) a[k] = alpha[k];
 
     const __nv_bfloat16* base = targets + (size_t)r * (size_t)n_taps * (size_t)D;
-    float mixed[16];
+    float mixed[24];
     int n_regs = 0;
     float sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += 256) {
@@ -523,7 +523,7 @@ __global__ void __launch_bounds__(256) m3tis_dspark_add_rmsnorm_bf16(
     __nv_bfloat16* rr = residual + (size_t)r * (size_t)D;
     __nv_bfloat16* yr = out + (size_t)r * (size_t)D;
 
-    float sum_v[16];
+    float sum_v[24];
     int n_regs = 0;
     float sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += 256) {

@@ -37,6 +37,13 @@ __device__ __forceinline__ float bf16r(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
 
+__device__ __forceinline__ float situ_act(float g, float u, float gate_limit, float up_limit) {
+    const float sig = 1.0f / (1.0f + expf(-g));
+    const float gc = gate_limit > 0.0f ? gate_limit * tanhf(g / gate_limit) : g;
+    const float uc = up_limit > 0.0f ? up_limit * tanhf(u / up_limit) : u;
+    return (gc * sig) * uc;
+}
+
 __device__ __forceinline__ float clamp_upper(float x, float lim) {
     return x > lim ? lim : x;
 }
@@ -948,7 +955,8 @@ __global__ void m3tis_exl3_gateup_epilogue(
     int32_t sk,
     int32_t experts,
     float limit,
-    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU
+    float up_limit,
+    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU, 2 = Inkling-2 SiTU
 ) {
     const int p = blockIdx.x;
     const int blk = blockIdx.y;
@@ -986,11 +994,15 @@ __global__ void m3tis_exl3_gateup_epilogue(
         } else {
             float gg = gv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_g[(size_t)e * N + col + j]);
             float uu = uv[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_u[(size_t)e * N + col + j]);
-            if (limit > 0.0f) {
-                gg = m3tis_exl3::clamp_upper(gg, limit);
-                uu = m3tis_exl3::clamp_sym(uu, limit);
+            if (act_mode == 2) {
+                act = m3tis_exl3::situ_act(gg, uu, limit, up_limit);
+            } else {
+                if (limit > 0.0f) {
+                    gg = m3tis_exl3::clamp_upper(gg, limit);
+                    uu = m3tis_exl3::clamp_sym(uu, limit);
+                }
+                act = (gg / (1.0f + expf(-gg))) * uu;
             }
-            act = (gg / (1.0f + expf(-gg))) * uu;
         }
         v[j] = act * __half2float(suh_d[(size_t)e * N + col + j]);
     }
@@ -1555,7 +1567,8 @@ __global__ void __launch_bounds__(128) m3tis_exl3_gateup_epilogue_items(
     int32_t N,
     int32_t experts,
     float limit,
-    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU
+    float up_limit,
+    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU, 2 = Inkling-2 SiTU
 ) {
     const int tile = blockIdx.x;
     const int blk = blockIdx.y;
@@ -1604,11 +1617,15 @@ __global__ void __launch_bounds__(128) m3tis_exl3_gateup_epilogue_items(
                 } else {
                     float gg = gv[j] * m3tis_exl3::HAD_SCALE * sg[j];
                     float uu = uv[j] * m3tis_exl3::HAD_SCALE * su[j];
-                    if (limit > 0.0f) {
-                        gg = m3tis_exl3::clamp_upper(gg, limit);
-                        uu = m3tis_exl3::clamp_sym(uu, limit);
+                    if (act_mode == 2) {
+                        act = m3tis_exl3::situ_act(gg, uu, limit, up_limit);
+                    } else {
+                        if (limit > 0.0f) {
+                            gg = m3tis_exl3::clamp_upper(gg, limit);
+                            uu = m3tis_exl3::clamp_sym(uu, limit);
+                        }
+                        act = (gg / (1.0f + expf(-gg))) * uu;
                     }
-                    act = (gg / (1.0f + expf(-gg))) * uu;
                 }
                 // __fmul_rn: keep nvcc from fusing this product into the first FWHT add (the
                 // per-pair epilogue compiles without FMAs; a fused one rounds differently).

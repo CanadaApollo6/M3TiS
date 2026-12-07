@@ -170,7 +170,7 @@ extern "C" {
 // ============================================================================
 // 1. Inkling-2 Sigmoid + Bias Top-K MoE Router (exact FP32, lower-id tiebreak)
 // ============================================================================
-// logits: [rows, E] F32 (E <= 256)
+// logits: [rows, E] F32 (E <= 512)
 // bias:   [E] F32
 // out_ids: [rows, top_k] I32
 // out_w:   [rows, top_k] F32  (renormalized sigmoid probs * route_scale)
@@ -190,10 +190,10 @@ __global__ void __launch_bounds__(32) m3tis_inkling2_moe_router(
     const int lane = threadIdx.x;
     const float* row = logits + (size_t)r * (size_t)E;
 
-    // Each lane holds up to 8 experts (supports E <= 256).
-    float sig[8];
-    float key[8];
-    int eid[8];
+    // Each lane holds up to 16 experts (supports E <= 512).
+    float sig[16];
+    float key[16];
+    int eid[16];
     int n_local = 0;
     for (int e = lane; e < E; e += 32) {
         const float l = row[e];
@@ -701,7 +701,7 @@ __global__ void __launch_bounds__(256) m3tis_reduce_sorted_slots_bf16(
 // ============================================================================
 // 7. Zero-Sync GPU Small-Batch Expert Grouper + Batched Fused NVFP4/MXFP8 MoE
 // ============================================================================
-// Groups `total = rows * top_k` routed assignments by expert ID on GPU (`E <= 256`) with ZERO CPU-GPU sync!
+// Groups `total = rows * top_k` routed assignments by expert ID on GPU (`E <= 512`) with ZERO CPU-GPU sync!
 // Launch: grid(1, 1, 1), block(128, 1, 1)
 __global__ void __launch_bounds__(128) m3tis_moe_group_small_batch(
     const int32_t* __restrict__ expert_ids, // [rows * top_k]

@@ -92,6 +92,13 @@ impl Inkling2DSparkKernels {
         if rows == 0 {
             return Ok(());
         }
+        if d > 256 * 24 || n_taps > 16 {
+            return Err(crate::CudaError {
+                op: "m3tis_dspark_mix_rmsnorm",
+                code: 1,
+                msg: format!("D={d}, n_taps={n_taps} (maximum D=6144, n_taps=16)"),
+            });
+        }
         let mut r_i = rows as i32;
         let mut nt_i = n_taps as i32;
         let mut d_i = d as i32;
@@ -431,6 +438,13 @@ impl Inkling2DSparkKernels {
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
+        }
+        if d > 256 * 24 {
+            return Err(crate::CudaError {
+                op: "m3tis_dspark_add_rmsnorm_bf16",
+                code: 1,
+                msg: format!("D={d} exceeds 6144"),
+            });
         }
         let mut r_i = rows as i32;
         let mut d_i = d as i32;
@@ -945,6 +959,58 @@ mod tests {
         assert_eq!(&h_step_in[..rank], &st_in[..]);
         assert_eq!(&h_step_in[rank..], &w1_u16[pick_tok as usize * rank..(pick_tok as usize + 1) * rank]);
         println!("[RTX 3090 DSpark MarkovGate + SoftcapArgmax + MappedStepIn] EXACT match (winner={got_id})");
+    }
+
+    #[test]
+    fn gpu_inkling2_small_draft_taps_and_residual_fp64() {
+        use crate::tests::{read, upload};
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let k = Inkling2DSparkKernels::load(&ctx).unwrap();
+        let (rows, n_taps, d) = (4, 8, 4608);
+        assert!(k.mix_rmsnorm(&stream, 0, 0, 0, 0, rows, n_taps, 6145, 0.0).is_err());
+        assert!(k.mix_rmsnorm(&stream, 0, 0, 0, 0, rows, 17, d, 0.0).is_err());
+        assert!(k.add_rmsnorm_bf16(&stream, 0, 0, 0, 0, rows, 6145, 0.0).is_err());
+        let alpha: Vec<_> = (1..=n_taps).map(|t| t as f32 / 36.0).collect();
+        let taps: Vec<_> =
+            (0..rows * n_taps * d).map(|i| f32_to_bf16(((i * 37 % 251) as f32 - 125.0) / 63.0)).collect();
+        let norm: Vec<_> = (0..d).map(|i| f32_to_bf16(0.5 + (i % 17) as f32 / 16.0)).collect();
+        let residual: Vec<_> =
+            (0..rows * d).map(|i| f32_to_bf16(((i * 23 % 79) as f32 - 39.0) / 42.0)).collect();
+        let a = upload(&ctx, &stream, &alpha);
+        let t = upload(&ctx, &stream, &taps);
+        let w = upload(&ctx, &stream, &norm);
+        let res = upload(&ctx, &stream, &residual);
+        let mix = ctx.alloc_device(rows * d * 2).unwrap();
+        let out = ctx.alloc_device(rows * d * 2).unwrap();
+        k.mix_rmsnorm(&stream, t.ptr(), a.ptr(), w.ptr(), mix.ptr(), rows, n_taps, d, 1e-6).unwrap();
+        k.add_rmsnorm_bf16(&stream, mix.ptr(), res.ptr(), w.ptr(), out.ptr(), rows, d, 1e-6).unwrap();
+        let mixed = read::<u16>(&stream, &mix);
+        let added = read::<u16>(&stream, &res);
+        let normalized = read::<u16>(&stream, &out);
+        for r in 0..rows {
+            let mut reference = vec![0.0; d];
+            for c in 0..d {
+                reference[c] = (0..n_taps)
+                    .map(|t| f64::from(alpha[t]) * f64::from(bf16_to_f32(taps[(r * n_taps + t) * d + c])))
+                    .sum();
+            }
+            let check_norm = |values: &[f64], actual: &[u16]| {
+                let rms = (values.iter().map(|v| v * v).sum::<f64>() / d as f64 + 1e-6).sqrt();
+                for c in 0..d {
+                    let expected = values[c] / rms * f64::from(bf16_to_f32(norm[c]));
+                    let val = f64::from(bf16_to_f32(actual[r * d + c]));
+                    assert!((val - expected).abs() <= 0.004 * expected.abs() + 1e-6, "row {r} column {c}");
+                }
+            };
+            check_norm(&reference, &mixed);
+            for c in 0..d {
+                let i = r * d + c;
+                reference[c] = f64::from(bf16_to_f32(mixed[i])) + f64::from(bf16_to_f32(residual[i]));
+                assert_eq!(added[i], f32_to_bf16(reference[c] as f32));
+            }
+            check_norm(&reference, &normalized);
+        }
     }
 
     #[test]

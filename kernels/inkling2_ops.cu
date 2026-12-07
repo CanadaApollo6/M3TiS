@@ -44,6 +44,11 @@ __device__ __forceinline__ float block_sum_256(float v) {
 
 extern "C" {
 
+__global__ void m3tis_inkling2_f32_to_bf16(const float* src, __nv_bfloat16* dst, int32_t count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
 // ============================================================================
 // 1. Standard RMSNorm (BF16 -> BF16): y = (x / sqrt(mean(x^2) + eps)) * weight
 // ============================================================================
@@ -81,7 +86,7 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_rmsnorm_bf16(
 // `queries`: [num_q, D] F32 (already pre-scaled by D^-0.5!).
 // If `norm_w != nullptr`: applies per-query RMSNorm `norm_w [num_q, D]` (BF16) and writes BF16 `out [num_q, T, D]`.
 // If `norm_w == nullptr`: writes unnormalized FP32 `out [num_q, T, D]`.
-// Supports `N_STACK <= 15` (Inkling-2-Mini has max N_STACK <= 5!).
+// Supports 16 sources. Inkling-2-Small uses at most 48 / 6 completed blocks plus the current block.
 // Launch: grid(num_q, rows, 1), block(256, 1, 1)
 __global__ void __launch_bounds__(256) m3tis_inkling2_attn_res(
     const __nv_bfloat16* __restrict__ stack,
@@ -145,8 +150,8 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_attn_res(
         eff_w[n] = probs[n] * inv_sum * inv_rms[n];
     }
 
-    // Accumulate mixed vector in registers (D <= 256 * 16 = 4096; Inkling-2-Mini D = 2304 -> 9 regs/thread!)
-    float acc[16];
+    // D <= 256 * 24 = 6144. Inkling-2-Small uses 18 elements per thread at D = 4608.
+    float acc[24];
     int n_regs = 0;
     float mix_sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += 256) {
@@ -258,7 +263,7 @@ __global__ void __launch_bounds__(256) m3tis_inkling2_blend_rmsnorm_bf16(
     const __nv_bfloat16* nw = norm_w + (size_t)ns * (size_t)D;
     __nv_bfloat16* y_ptr = out + ((size_t)s * (size_t)rows + (size_t)t) * (size_t)D;
 
-    float blended[16];
+    float blended[24];
     int n_regs = 0;
     float sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += 256) {

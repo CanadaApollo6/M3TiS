@@ -28,7 +28,7 @@ pub struct Exl3ExpertsView {
     pub gt_ptrs: CuDevicePtr,
     pub ut_ptrs: CuDevicePtr,
     pub dt_ptrs: CuDevicePtr,
-    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 5=2.5b, 6=3b, 8=4b, ...). The grouped kernels compile even widths plus 5 (`M3TIS_EACH_GROUPED_K2` in kernels/exl3_moe.cu); other widths trap.
+    /// `[experts]` i32 half-bit widths (`k2 = 2 * bits`: 4=2b, 5=2.5b, 6=3b, 8=4b, ...). The grouped kernels compile even widths plus 5 and 7 (`M3TIS_EACH_GROUPED_K2` in kernels/exl3_moe.cu); other widths trap.
     pub k2_g: CuDevicePtr,
     pub k2_u: CuDevicePtr,
     pub k2_d: CuDevicePtr,
@@ -43,9 +43,11 @@ pub struct Exl3ExpertsView {
     pub experts: usize,
     pub dims: usize,
     pub inter: usize,
-    /// GLM-5.3 SwiGLU clamp (`10.0`, or `0.0` for unclamped).
+    /// SwiGLU clamp (modes 0/1) or SiTU gate softcap (mode 2). Zero disables the limit.
     pub swiglu_limit: f32,
-    /// `0` = bf16-rounded GLM SwiGLU, `1` = fp32 SwiGLU.
+    /// SiTU up-projection softcap. Zero disables the limit.
+    pub up_limit: f32,
+    /// `0` = bf16-rounded GLM SwiGLU, `1` = fp32 SwiGLU, `2` = Inkling-2 SiTU.
     pub act_mode: i32,
     /// Procedural EXL3 codebook (`Mcg` for GLM-5.3, `Mul1` for Qwen3.5-MoE / Ornith-1.5).
     pub codebook: Codebook,
@@ -712,8 +714,9 @@ impl Exl3MoeKernels {
             let mut sk_i = sk_gu as i32;
             let mut exp_i = v.experts as i32;
             let mut lim = v.swiglu_limit;
+            let mut up_lim = v.up_limit;
             let mut am = v.act_mode;
-            let mut args: [*mut c_void; 12] = [
+            let mut args: [*mut c_void; 13] = [
                 &mut z as *mut _ as *mut c_void,
                 &mut pa as *mut _ as *mut c_void,
                 &mut svg as *mut _ as *mut c_void,
@@ -725,6 +728,7 @@ impl Exl3MoeKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut exp_i as *mut _ as *mut c_void,
                 &mut lim as *mut _ as *mut c_void,
+                &mut up_lim as *mut _ as *mut c_void,
                 &mut am as *mut _ as *mut c_void,
             ];
             unsafe {
@@ -980,8 +984,9 @@ impl Exl3MoeKernels {
             let mut sk_i = 1i32;
             let mut exp_i = v.experts as i32;
             let mut lim = v.swiglu_limit;
+            let mut up_lim = v.up_limit;
             let mut am = v.act_mode;
-            let mut args: [*mut c_void; 12] = [
+            let mut args: [*mut c_void; 13] = [
                 &mut z as *mut _ as *mut c_void,
                 &mut pa as *mut _ as *mut c_void,
                 &mut svg as *mut _ as *mut c_void,
@@ -993,6 +998,7 @@ impl Exl3MoeKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut exp_i as *mut _ as *mut c_void,
                 &mut lim as *mut _ as *mut c_void,
+                &mut up_lim as *mut _ as *mut c_void,
                 &mut am as *mut _ as *mut c_void,
             ];
             unsafe {
@@ -1239,6 +1245,7 @@ mod tests {
             dims,
             inter,
             swiglu_limit: 10.0,
+            up_limit: 0.0,
             act_mode: 0,
             codebook: Codebook::Mcg,
         };
@@ -1405,6 +1412,210 @@ mod tests {
     }
 
     #[test]
+    fn gpu_inkling2_small_mcg_situ_decode_and_prefill_fp64() {
+        use crate::tests::{read, upload};
+        use m3tis_format::exl3_ref::reference_exl3_matvec;
+
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let kernels = Exl3MoeKernels::load(&ctx).unwrap();
+        let (dims, inter) = (4608, 2304);
+        let widths = [[4, 4, 6], [6, 6, 6]]; // gate, up, down for each expert
+        let x: Vec<_> = (0..dims).map(|i| f32_to_bf16(((i * 73 % 193) as f32 - 96.0) / 64.0)).collect();
+        let xf: Vec<_> = x.iter().map(|&b| f32::from_bits(u32::from(b) << 16)).collect();
+        let dx = upload(&ctx, &stream, &x.repeat(3));
+        let input: Vec<_> = (0..dims).map(make_f16_scale).collect();
+        let gate = vec![0x3c00u16; inter]; // 1
+        let up = vec![0x4000u16; inter]; // 2
+        let down_in: Vec<_> = (0..inter).map(make_f16_scale).collect();
+        let down_out = vec![0x2000u16; dims]; // 1/128
+        let mut trellises = Vec::new();
+        let mut expected = Vec::new();
+        for (e, &[kg, ku, kd]) in widths.iter().enumerate() {
+            let seed = (e as u64 + 1) * 173;
+            let gt = gen_trellis(seed, dims / 16, inter / 16, kg);
+            let ut = gen_trellis(seed + 1, dims / 16, inter / 16, ku);
+            let dt = gen_trellis(seed + 2, inter / 16, dims / 16, kd);
+            let g = reference_exl3_matvec(&xf, &gt, kg, &input, &gate, dims, inter);
+            let u = reference_exl3_matvec(&xf, &ut, ku, &input, &up, dims, inter);
+            assert!(g.iter().any(|&v| v < -4.0) && g.iter().any(|&v| v > 4.0));
+            assert!(u.iter().any(|v| v.abs() > 25.0));
+            let act: Vec<_> = g
+                .iter()
+                .zip(u)
+                .map(|(&g, u)| {
+                    let (g, u) = (f64::from(g), f64::from(u));
+                    (4.0 * (g / 4.0).tanh() / (1.0 + (-g).exp()) * 25.0 * (u / 25.0).tanh()) as f32
+                })
+                .collect();
+            expected.push(reference_exl3_matvec(&act, &dt, kd, &down_in, &down_out, inter, dims));
+            trellises.push([
+                upload(&ctx, &stream, &gt),
+                upload(&ctx, &stream, &ut),
+                upload(&ctx, &stream, &dt),
+            ]);
+        }
+        let ptrs = [0, 1, 2].map(|p| upload(&ctx, &stream, &[trellises[0][p].ptr(), trellises[1][p].ptr()]));
+        let k2 = [0, 1, 2].map(|p| upload(&ctx, &stream, &[widths[0][p] as i32, widths[1][p] as i32]));
+        let scale = |v: &[u16]| upload(&ctx, &stream, &v.repeat(2));
+        let (di, dg, du, ddi, ddo) =
+            (scale(&input), scale(&gate), scale(&up), scale(&down_in), scale(&down_out));
+        let view = Exl3ExpertsView {
+            gt_ptrs: ptrs[0].ptr(),
+            ut_ptrs: ptrs[1].ptr(),
+            dt_ptrs: ptrs[2].ptr(),
+            k2_g: k2[0].ptr(),
+            k2_u: k2[1].ptr(),
+            k2_d: k2[2].ptr(),
+            suh_g: di.ptr(),
+            suh_u: di.ptr(),
+            svh_g: dg.ptr(),
+            svh_u: du.ptr(),
+            suh_d: ddi.ptr(),
+            svh_d: ddo.ptr(),
+            experts: 2,
+            dims,
+            inter,
+            swiglu_limit: 4.0,
+            up_limit: 25.0,
+            act_mode: 2,
+            codebook: Codebook::Mcg,
+        };
+
+        // Check each bit allocation independently, then combine the two in the third row.
+        let picks = upload(&ctx, &stream, &[0, -1, -1, 1, -1, -1, 0, 1, -1]);
+        let weights = upload(&ctx, &stream, &[1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.75, 0.25, 0.0]);
+        let combined = expected[0].iter().zip(&expected[1]).map(|(a, b)| 0.75 * a + 0.25 * b).collect();
+        expected.push(combined);
+        let sc = Exl3MoeScratch::alloc(&ctx, 1, 3, dims, inter, 4).unwrap();
+        // A disabled shared slot must contribute zero even if its scratch contains NaN.
+        stream.memset_d32_async(sc.slot_y.ptr(), f32::NAN.to_bits(), 3 * dims).unwrap();
+        let decode = ctx.alloc_device(3 * dims * 4).unwrap();
+        for r in 0..3 {
+            kernels
+                .run_moe(
+                    &stream,
+                    &view,
+                    &sc,
+                    dx.at(r * dims * 2),
+                    dims,
+                    InputDType::Bf16,
+                    picks.at(r * 3 * 4),
+                    weights.at(r * 3 * 4),
+                    decode.at(r * dims * 4),
+                    1,
+                    3,
+                    true,
+                )
+                .unwrap();
+        }
+        let prefill = ctx.alloc_device(3 * dims * 4).unwrap();
+        stream.memset_d32_async(prefill.ptr(), 0, 3 * dims).unwrap();
+        let mut pf = Exl3PrefillScratch::alloc(&ctx, 4, 2, dims, inter).unwrap();
+        kernels
+            .run_prefill_wave(
+                &stream,
+                &view,
+                &mut pf,
+                0,
+                dx.ptr(),
+                dims,
+                prefill.ptr(),
+                &[0, 2, 1, 2],
+                &[0, 0, 1, 1],
+                &[1.0, 0.75, 1.0, 0.25],
+                &[0, 1],
+                &[0, 2],
+                &[2, 2],
+            )
+            .unwrap();
+
+        for (name, result) in [("decode", decode), ("prefill", prefill)] {
+            for (r, row) in read::<f32>(&stream, &result).chunks_exact(dims).enumerate() {
+                let (mut dot, mut aa, mut bb, mut max_abs) = (0.0, 0.0, 0.0, 0.0f64);
+                for (&a, &b) in row.iter().zip(&expected[r]) {
+                    let (a, b) = (f64::from(a), f64::from(b));
+                    dot += a * b;
+                    aa += a * a;
+                    bb += b * b;
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                let cosine = dot / (aa * bb).sqrt();
+                let peak = expected[r].iter().map(|v| v.abs()).fold(0.0, f32::max);
+                println!("Inkling-2 MCG {name} row {r}: cos={cosine:.9} max_abs={max_abs:.6} peak={peak:.6}");
+                assert!(
+                    cosine > 0.99999 && max_abs < 0.015,
+                    "{name} row {r} cos={cosine}, max_abs={max_abs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_inkling2_small_situ_packed_epilogue_fp64() {
+        use crate::tests::{read, upload};
+        use m3tis_format::exl3_ref::f16_to_f32;
+
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let kernels = Exl3MoeKernels::load(&ctx).unwrap();
+        let (rows, n) = (16, 128);
+        let root_n = (n as f64).sqrt();
+        // A DC impulse gives a constant gate/up after the first FWHT. The final FWHT
+        // returns one nonzero element per row, including rows with a negative gate.
+        let mut z = vec![0.0f32; 2 * rows * n];
+        for r in 0..rows {
+            z[r * n] = ((r as f64 - 7.5) * root_n * 2.0) as f32;
+            z[(rows + r) * n] = ((r as f64 - 5.0) * root_n * 3.0) as f32;
+        }
+        let dz = upload(&ctx, &stream, &z);
+        let ids = upload(&ctx, &stream, &[0]);
+        let members = upload(&ctx, &stream, &(0..rows as i32).collect::<Vec<_>>());
+        let (sg, su, sd) = (0x3800u16, 0x4000u16, 0x3400u16); // 0.5, 2, 0.25
+        let scales = [sg, su, sd].map(|s| upload(&ctx, &stream, &vec![s; n]));
+        let output = ctx.alloc_device(rows * n * 2).unwrap();
+        for (mut limit, mut up_limit) in [(4.0f32, 25.0f32), (0.0, 25.0), (4.0, 0.0)] {
+            let (mut zp, mut uid, mut mem) = (dz.ptr(), ids.ptr(), members.ptr());
+            let [mut g, mut u, mut d] = scales.each_ref().map(|s| s.ptr());
+            let (mut out, mut nr, mut cols, mut experts, mut mode) =
+                (output.ptr(), rows as i32, n as i32, 1i32, 2i32);
+            let mut args = [
+                (&raw mut zp).cast(),
+                (&raw mut uid).cast(),
+                (&raw mut mem).cast(),
+                (&raw mut g).cast(),
+                (&raw mut u).cast(),
+                (&raw mut d).cast(),
+                (&raw mut out).cast(),
+                (&raw mut nr).cast(),
+                (&raw mut cols).cast(),
+                (&raw mut experts).cast(),
+                (&raw mut limit).cast(),
+                (&raw mut up_limit).cast(),
+                (&raw mut mode).cast(),
+            ];
+            unsafe {
+                kernels.gateup_epilogue_items.launch((1, 1, 1), (128, 1, 1), 0, &stream, &mut args).unwrap()
+            };
+            let packed = read::<u16>(&stream, &output);
+            for r in 0..rows {
+                let gg = f64::from(z[r * n]) * 0.5 / root_n;
+                let uu = f64::from(z[(rows + r) * n]) * 2.0 / root_n;
+                let cap = |v: f64, l: f32| if l > 0.0 { f64::from(l) * (v / f64::from(l)).tanh() } else { v };
+                let expected = cap(gg, limit) / (1.0 + (-gg).exp()) * cap(uu, up_limit) * 0.25 * root_n;
+                // In the first MMA fragment, column 0 of row r is in lane 4*(r%8),
+                // in the low half of its first (rows 0..7) or second (rows 8..15) register.
+                let index = 4 * (r % 8) * 8 + (r / 8) * 2;
+                let actual = f64::from(f16_to_f32(packed[index]));
+                assert!(
+                    (actual - expected).abs() < expected.abs() * 0.0005 + 1e-6,
+                    "row {r}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gpu_exl3_mul1_mixed_widths_match_cpu_reference() {
         check_mul1_mixed(2, [[4, 6, 8, 10]; 3]);
         for rows in [1, 2, 9] {
@@ -1528,6 +1739,7 @@ mod tests {
             dims,
             inter,
             swiglu_limit: 0.0,
+            up_limit: 0.0,
             act_mode: 0,
             codebook: Codebook::Mul1,
         };
@@ -1819,9 +2031,9 @@ impl Exl3MoeKernels {
 
                 let (mut svg, mut svu, mut sud) = (v.svh_g, v.svh_u, v.suh_d);
                 let mut xd = b.xd + (first * 32 * v.inter * 2) as u64;
-                let (mut lim, mut am) = (v.swiglu_limit, v.act_mode);
+                let (mut lim, mut up_lim, mut am) = (v.swiglu_limit, v.up_limit, v.act_mode);
                 self.gateup_epilogue_items.launch(((count * 2) as u32, (v.inter / 128) as u32, 1), (128, 1, 1), 0, stream,
-                    &mut args!(z, uids, mem, svg, svu, sud, xd, zrows_i, inter_i, exp_i, lim, am))?;
+                    &mut args!(z, uids, mem, svg, svu, sud, xd, zrows_i, inter_i, exp_i, lim, up_lim, am))?;
                 first += count;
             }
 

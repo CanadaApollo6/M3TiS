@@ -2603,6 +2603,7 @@ impl MoeRuntime {
             dims,
             inter,
             swiglu_limit: 0.0,
+            up_limit: 0.0,
             act_mode: 1,
             codebook,
         }
@@ -3619,6 +3620,7 @@ impl Qwen35MoeModel {
             dims: cfg.hidden_size,
             inter: cfg.moe_intermediate_size,
             swiglu_limit: 0.0,
+            up_limit: 0.0,
             act_mode: 1,
             codebook: cfg.codebook,
         }

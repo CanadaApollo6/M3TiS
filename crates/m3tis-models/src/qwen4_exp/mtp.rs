@@ -232,6 +232,7 @@ impl MtpHead {
             dims: dims.d,
             inter: dims.moe_inter,
             swiglu_limit: 0.0,
+            up_limit: 0.0,
             act_mode: 1,
             codebook: Codebook::Mul1,
         }

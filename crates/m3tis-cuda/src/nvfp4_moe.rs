@@ -88,12 +88,12 @@ impl Nvfp4MoeKernels {
         if rows == 0 {
             return Ok(());
         }
-        if num_experts == 0 || num_experts > 256 || top_k == 0 || top_k > 16 || top_k > num_experts {
+        if num_experts == 0 || num_experts > 512 || top_k == 0 || top_k > 16 || top_k > num_experts {
             return Err(crate::CudaError {
                 op: "m3tis_inkling2_moe_router",
                 code: -1,
                 msg: format!(
-                    "unsupported routing dimensions num_experts={num_experts} (max 256) top_k={top_k} (max 16)"
+                    "unsupported routing dimensions num_experts={num_experts} (max 512) top_k={top_k} (max 16)"
                 ),
             });
         }
