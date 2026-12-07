@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub mod cpu_exl3;
+pub mod kv_pool;
 mod layer_lru;
 pub mod layer_stream;
 pub mod scales;
