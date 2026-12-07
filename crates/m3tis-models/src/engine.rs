@@ -32,6 +32,7 @@ pub enum ModelArch {
     Qwen4Moe,
     MiMoV2,
     Inkling2Loop,
+    Inkling2,
 }
 
 impl ModelArch {
@@ -44,7 +45,12 @@ impl ModelArch {
             ModelArch::Qwen4Moe => "qwen4_moe",
             ModelArch::MiMoV2 => "mimo_v2",
             ModelArch::Inkling2Loop => "inkling2_loop",
+            ModelArch::Inkling2 => "inkling2",
         }
+    }
+
+    pub fn is_inkling2(self) -> bool {
+        matches!(self, Self::Inkling2Loop | Self::Inkling2)
     }
 
     pub fn is_qwen4(self) -> bool {
@@ -58,7 +64,7 @@ impl ModelArch {
             ModelArch::Qwen4Moe => ChatTemplateKind::ChatMlQwen4,
             ModelArch::Qwen35Moe
             | ModelArch::MiMoV2 => ChatTemplateKind::ChatMl,
-            ModelArch::Inkling2Loop => ChatTemplateKind::Inkling2,
+            ModelArch::Inkling2Loop | ModelArch::Inkling2 => ChatTemplateKind::Inkling2,
         }
     }
 }
@@ -476,6 +482,8 @@ pub trait InferenceEngine {
         }
     }
     fn pool_stats(&self) -> PoolStats;
+    fn reset_pool_stats(&mut self) {}
+    fn apply_forward_options(&mut self, _opts: ForwardOpts) {}
     fn expert_hits(&self) -> &[u64];
     fn health(&self) -> EngineHealth;
     /// Optional `(open_think_id, close_think_id)` special token IDs if `<think>`/`</think>` are single tokens.
@@ -736,6 +744,7 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
             "qwen4_exp" | "qwen4_exp_text" => return Ok(ModelArch::Qwen4Exp),
             "qwen4_moe" | "qwen4_moe_text" => return Ok(ModelArch::Qwen4Moe),
             "mimo_v2" => return Ok(ModelArch::MiMoV2),
+            "inkling2" | "inkling2_text" => return Ok(ModelArch::Inkling2),
             "inkling2_loop" | "inkling2_loop_text" => return Ok(ModelArch::Inkling2Loop),
             _ => {}
         }
@@ -764,7 +773,9 @@ pub fn open_engine(
         ModelArch::Qwen4Exp | ModelArch::Qwen4Moe => {
             Ok(Box::new(crate::qwen4_exp::Qwen4ExpEngine::load(ctx, ckpt_dir, pack_path, opts)?))
         }
-        ModelArch::Inkling2Loop => Ok(Box::new(Inkling2LoopEngine::load(ctx, ckpt_dir, opts)?)),
+        ModelArch::Inkling2Loop | ModelArch::Inkling2 => {
+            Ok(Box::new(Inkling2LoopEngine::load_with_pack(ctx, ckpt_dir, pack_path, opts)?))
+        }
         other => Err(format!(
             "detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",
             other.as_str()
@@ -811,6 +822,14 @@ mod tests {
         assert_eq!(
             detect_model_arch_from_json(r#"{"text_config":{"model_type":"inkling2_loop_text"}}"#).unwrap(),
             ModelArch::Inkling2Loop
+        );
+        assert_eq!(
+            detect_model_arch_from_json(r#"{"model_type":"inkling2"}"#).unwrap(),
+            ModelArch::Inkling2
+        );
+        assert_eq!(
+            detect_model_arch_from_json(r#"{"text_config":{"model_type":"inkling2_text"}}"#).unwrap(),
+            ModelArch::Inkling2
         );
         assert!(detect_model_arch_from_json(r#"{"model_type":"unknown_arch"}"#).is_err());
     }

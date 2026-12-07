@@ -14,6 +14,13 @@ pub const NUM_SCALES: usize = 6;
 /// Double-buffered streaming prefill scale ring slots (`2 x 8` experts = 576 KiB VRAM).
 pub const PF_SCALE_SLOTS: usize = 16;
 
+pub struct Exl3HostScales {
+    dims: usize,
+    inter: usize,
+    strides: [usize; NUM_SCALES],
+    ram: [PinnedHostBuf; NUM_SCALES],
+}
+
 pub struct Exl3ScaleBank {
     pub dims: usize,
     pub inter: usize,
@@ -34,6 +41,36 @@ impl Exl3ScaleBank {
         dims: usize,
         inter: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Exl3HostScales::alloc(ctx, total_experts, dims, inter)?.with_vram(ctx, vram_slots)?)
+    }
+
+    pub fn load_expert_from_safetensors(
+        &mut self,
+        st: &SafetensorsIndex,
+        prefix: &str,
+        model_layer: usize,
+        local_expert: usize,
+        global_key: usize,
+    ) -> std::io::Result<()> {
+        load_expert_scales(
+            &mut self.ram,
+            self.strides,
+            st,
+            prefix,
+            model_layer,
+            local_expert,
+            global_key,
+        )
+    }
+}
+
+impl Exl3HostScales {
+    pub fn alloc(
+        ctx: &Arc<CudaContext>,
+        total_experts: usize,
+        dims: usize,
+        inter: usize,
+    ) -> m3tis_cuda::Result<Self> {
         let strides = [
             dims * 2,  // suh_g
             dims * 2,  // suh_u
@@ -50,6 +87,25 @@ impl Exl3ScaleBank {
             ctx.alloc_pinned(total_experts * strides[4])?,
             ctx.alloc_pinned(total_experts * strides[5])?,
         ];
+        Ok(Self {
+            dims,
+            inter,
+            strides,
+            ram,
+        })
+    }
+
+    pub fn with_vram(
+        self,
+        ctx: &Arc<CudaContext>,
+        vram_slots: usize,
+    ) -> m3tis_cuda::Result<Exl3ScaleBank> {
+        let Self {
+            dims,
+            inter,
+            strides,
+            ram,
+        } = self;
         let vram = [
             ctx.alloc_device(vram_slots * strides[0])?,
             ctx.alloc_device(vram_slots * strides[1])?,
@@ -66,7 +122,7 @@ impl Exl3ScaleBank {
             ctx.alloc_device(PF_SCALE_SLOTS * strides[4])?,
             ctx.alloc_device(PF_SCALE_SLOTS * strides[5])?,
         ];
-        Ok(Self {
+        Ok(Exl3ScaleBank {
             dims,
             inter,
             vram_slots,
@@ -87,23 +143,58 @@ impl Exl3ScaleBank {
         local_expert: usize,
         global_key: usize,
     ) -> std::io::Result<()> {
-        let names = [
-            format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.suh"),
-            format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.up_proj.suh"),
-            format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.svh"),
-            format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.up_proj.svh"),
-            format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.down_proj.suh"),
-            format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.down_proj.svh"),
-        ];
-        for s in 0..NUM_SCALES {
-            let stride = self.strides[s];
-            let off = global_key * stride;
-            st.read_into(&names[s], &mut self.ram[s].as_mut_slice()[off..off + stride])?;
-        }
-        Ok(())
+        load_expert_scales(
+            &mut self.ram,
+            self.strides,
+            st,
+            prefix,
+            model_layer,
+            local_expert,
+            global_key,
+        )
     }
 
-    fn scale_copy(&self, component: usize, key: usize, slot: usize) -> (CuDevicePtr, *const u8, usize) {
+    pub fn ram_slice(&self, idx: usize) -> &[u8] {
+        self.ram[idx].as_slice()
+    }
+
+    pub fn ram_slice_mut(&mut self, idx: usize) -> &mut [u8] {
+        self.ram[idx].as_mut_slice()
+    }
+}
+
+fn load_expert_scales(
+    ram: &mut [PinnedHostBuf; NUM_SCALES],
+    strides: [usize; NUM_SCALES],
+    st: &SafetensorsIndex,
+    prefix: &str,
+    model_layer: usize,
+    local_expert: usize,
+    global_key: usize,
+) -> std::io::Result<()> {
+    let names = [
+        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.suh"),
+        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.up_proj.suh"),
+        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.svh"),
+        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.up_proj.svh"),
+        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.down_proj.suh"),
+        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.down_proj.svh"),
+    ];
+    for s in 0..NUM_SCALES {
+        let stride = strides[s];
+        let off = global_key * stride;
+        st.read_into(&names[s], &mut ram[s].as_mut_slice()[off..off + stride])?;
+    }
+    Ok(())
+}
+
+impl Exl3ScaleBank {
+    fn scale_copy(
+        &self,
+        component: usize,
+        key: usize,
+        slot: usize,
+    ) -> (CuDevicePtr, *const u8, usize) {
         let stride = self.strides[component];
         let src = unsafe { self.ram[component].as_ptr().add(key * stride) };
         (self.vram[component].at(slot * stride), src, stride)
@@ -111,19 +202,28 @@ impl Exl3ScaleBank {
 
     /// Upload all three trellises and their scales to a leased next-layer slot.
     pub(crate) fn stage_expert(
-        &mut self, stream: &Stream, key: usize, slot: usize,
+        &mut self,
+        stream: &Stream,
+        key: usize,
+        slot: usize,
         trellises: [(CuDevicePtr, *const u8, usize); 3],
     ) -> Result<(), m3tis_cuda::CudaError> {
         if self.slot_owner[slot] == key as i32 {
             return unsafe { stream.htod_batch(trellises) };
         }
         let copies: [_; 3 + NUM_SCALES] = std::array::from_fn(|i| {
-            if i < 3 { trellises[i] } else { self.scale_copy(i - 3, key, slot) }
+            if i < 3 {
+                trellises[i]
+            } else {
+                self.scale_copy(i - 3, key, slot)
+            }
         });
         // A fallback can enqueue a prefix before returning a driver error.
         // Reassign the slot only after all six scales have been submitted.
         self.slot_owner[slot] = -1;
-        unsafe { stream.htod_batch(copies)?; }
+        unsafe {
+            stream.htod_batch(copies)?;
+        }
         self.slot_owner[slot] = key as i32;
         Ok(())
     }

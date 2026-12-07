@@ -561,7 +561,7 @@ impl LayerWeights {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LoadSummary {
     pub load_secs: f64,
     pub dense_vram_mib: f64,

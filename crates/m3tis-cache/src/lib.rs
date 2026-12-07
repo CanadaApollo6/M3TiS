@@ -2766,6 +2766,21 @@ impl TieredExpertPool {
         self.demand_inner(compute_stream, layer_base, layer_experts, keys, None, &[])
     }
 
+    /// Whether a unique key set can be leased in VRAM and its misses backed in RAM.
+    pub fn can_demand(&self, keys: &[usize]) -> bool {
+        let mut vram = [0; 2];
+        let mut ram = [0; 2];
+        for &key in keys {
+            let cold = usize::from(self.vram_cache.is_cold[key]);
+            vram[cold] += 1;
+            if self.vram_cache.peek(key).is_none() {
+                ram[usize::from(self.ram_cache.is_cold[key])] += 1;
+            }
+        }
+        vram[0] <= self.vram_hot_slots && vram[1] <= self.vram_cold_slots
+            && ram[0] <= self.ram_hot_slots && ram[1] <= self.ram_cold_slots
+    }
+
     /// Same as `demand`, and also mirrors any missing `Exl3ScaleBank` (`suh`/`svh`) scales into the
     /// assigned VRAM slots on `copy_stream` before recording `copy_done` for `compute_stream`.
     pub fn demand_with_scales(

@@ -133,7 +133,7 @@ fn print_usage() {
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
-    eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
+    eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-budget 0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
     eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--force]");
 }
@@ -317,6 +317,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--no-tree",
     "--no-tree-verify",
     "--no-weight-cache",
+    "--nvme-budget",
     "--nvme-mass",
     "--nvme-prune-prob",
     "--nvme-prune-row",
@@ -570,7 +571,8 @@ fn parse_decode_tuning(
     t.fwd.dyn_topk_min_k = parse_flag(args, "--dyn-min-k", t.fwd.dyn_topk_min_k);
     t.fwd.residency_bias = parse_flag(args, "--residency-bias", t.fwd.residency_bias);
     t.fwd.residency_strict_k = parse_flag(args, "--residency-strict-k", t.fwd.residency_strict_k);
-    t.fwd.nvme_strict_k = parse_flag(args, "--nvme-strict-k", t.fwd.nvme_strict_k);
+    let nvme_budget = parse_flag_checked(args, "--nvme-budget", t.fwd.nvme_strict_k)?;
+    t.fwd.nvme_strict_k = parse_flag_checked(args, "--nvme-strict-k", nvme_budget)?;
     t.fwd.nvme_mass = parse_flag(args, "--nvme-mass", t.fwd.nvme_mass);
     t.fwd.nvme_tail_row = parse_flag(args, "--nvme-tail-row", t.fwd.nvme_tail_row);
     t.fwd.nvme_prune_row = parse_flag(args, "--nvme-prune-row", t.fwd.nvme_prune_row);
@@ -1317,12 +1319,17 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
     let default_ram = match arch {
         ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
-        ModelArch::Qwen4Moe => 0.0,
+        ModelArch::Qwen4Moe | ModelArch::Inkling2 => 0.0,
         _ => 10.0,
     };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let tuning = parse_decode_tuning(args, "", arch.is_qwen4())?;
+    let default_preset = if arch == ModelArch::Inkling2 {
+        resolved.catalog.map_or("warp", |entry| entry.default_preset)
+    } else {
+        ""
+    };
+    let tuning = parse_decode_tuning(args, default_preset, arch.is_qwen4())?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let policy_str: String = parse_flag(args, "--policy", "2q".to_string());
     let ram_policy = match policy_str.as_str() {
@@ -1332,7 +1339,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
     let no_drafter = drafter.disabled;
     let drafter_dir = drafter.dir(Some(arch), &ckpt_dir, || {
-        if arch.is_qwen4() || arch == ModelArch::Inkling2Loop {
+        if arch.is_qwen4() || arch.is_inkling2() {
             resolved.catalog
                 .and_then(|c| c.drafter_hf_repo)
                 .and_then(registry::find_local_repo_dir)
@@ -1445,6 +1452,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             max_drafts
         } else if engine.arch().is_qwen4() && engine.has_drafter() {
             if load_opts.drafter_dir.is_some() { 7 } else { 2 }
+        } else if engine.arch() == ModelArch::Inkling2 && engine.has_drafter() {
+            max_drafts
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -1454,10 +1463,10 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         };
         let eff_draft_conf = if has_flag(args, "--draft-conf")
             || fwd_opts.residency_bias > 0.0
-            || engine.arch() == ModelArch::Glm5Next
+            || matches!(engine.arch(), ModelArch::Glm5Next | ModelArch::Inkling2)
         {
             draft_conf
-        } else if engine.arch() == ModelArch::Inkling2Loop && engine.has_drafter() {
+        } else if engine.arch().is_inkling2() && engine.has_drafter() {
             0.45
         } else if ls.prewarm_ram_loaded > 0 {
             0.85
@@ -2123,7 +2132,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         "--ram-gib",
         match detected_arch {
             Some(ModelArch::Qwen4Exp) => m3tis_models::qwen4_exp::default_ram_gib(),
-            Some(ModelArch::Qwen4Moe) => 0.0,
+            Some(ModelArch::Qwen4Moe | ModelArch::Inkling2) => 0.0,
             _ => cat.map_or(18.0, |c| c.default_ram_gib),
         },
     );
@@ -2154,7 +2163,10 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         Some(registry::default_prefix_cache_dir())
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
-    let default_preset = cat.map_or("", |c| c.default_preset);
+    let default_preset = cat.map_or(
+        if detected_arch == Some(ModelArch::Inkling2) { "warp" } else { "" },
+        |c| c.default_preset,
+    );
     let tuning = parse_decode_tuning(args, default_preset, is_qwen4)?;
     let (fwd_opts, max_drafts, draft_conf) = (tuning.fwd, tuning.max_drafts, tuning.draft_conf);
     let default_thinking = if has_flag(args, "--no-thinking") {
@@ -2288,16 +2300,22 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         } else {
             0
         }
-    } else if engine.arch() == ModelArch::Inkling2Loop || engine.arch() == ModelArch::Qwen35Dense {
+    } else if engine.arch().is_inkling2() {
+        match (engine.arch(), engine.has_drafter()) {
+            (_, false) => 0,
+            (ModelArch::Inkling2, true) => max_drafts,
+            (_, true) => 7,
+        }
+    } else if engine.arch() == ModelArch::Qwen35Dense {
         7
     } else if engine.arch() == ModelArch::Qwen35Moe {
         if ls.prewarm_ram_loaded == 0 { 5 } else { 7 }
     } else {
         max_drafts
     };
-    let eff_draft_conf = if has_flag(args, "--draft-conf") {
+    let eff_draft_conf = if has_flag(args, "--draft-conf") || engine.arch() == ModelArch::Inkling2 {
         draft_conf
-    } else if engine.arch() == ModelArch::Inkling2Loop {
+    } else if engine.arch().is_inkling2() {
         0.45
     } else if engine.arch() == ModelArch::Qwen35Dense {
         0.0
@@ -2327,6 +2345,19 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling_small_drafter_defaults_to_the_checkpoint_and_honors_no_drafter() {
+        let ckpt = tempfile::tempdir().unwrap();
+        std::fs::write(ckpt.path().join("mtp.safetensors"), []).unwrap();
+        let arch = Some(ModelArch::Inkling2);
+        let auto = DrafterChoice::from_args(&[], true).unwrap();
+        assert_eq!(auto.dir(arch, ckpt.path(), || None).as_deref(), Some(ckpt.path()));
+        let disabled = DrafterChoice::from_args(&["--no-drafter".to_owned()], true).unwrap();
+        assert!(disabled.dir(arch, ckpt.path(), || None).is_none());
+        let override_args = ["--nvme-budget".to_owned(), "2".to_owned()];
+        assert_eq!(parse_decode_tuning(&override_args, "warp", false).unwrap().fwd.nvme_strict_k, 2);
+    }
 
     #[test]
     fn flash_next_drafter_precedence() {

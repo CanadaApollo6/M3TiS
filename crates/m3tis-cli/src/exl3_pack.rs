@@ -814,22 +814,14 @@ fn build_locked(
 
 /// Check whether to manage routed expert packs for this model family.
 fn loads_pack(dir: &Path) -> bool {
-    let config = dir.join("config.json");
-    if !config.is_file() {
+    // Architecture detection defaults to GLM for directories without a config.
+    if !dir.join("config.json").is_file() {
         return false;
     }
-    if matches!(
+    matches!(
         detect_model_arch(dir),
-        Ok(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe | ModelArch::Qwen35Moe | ModelArch::Glm5Next)
-    ) {
-        return true;
-    }
-    // Inkling-2 Small uses these model types. Inkling-2 Mini uses inkling2_loop.
-    read_json(&config).is_ok_and(|cfg| {
-        [&cfg, &cfg["text_config"]].iter().any(|text| {
-            matches!(text["model_type"].as_str(), Some("inkling2" | "inkling2_text"))
-        })
-    })
+        Ok(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe | ModelArch::Qwen35Moe | ModelArch::Glm5Next | ModelArch::Inkling2)
+    )
 }
 
 /// What the shards of a checkpoint hold, read from the shards present and from the shard index,
@@ -1169,6 +1161,15 @@ mod tests {
 
     fn err(r: Result<Option<PathBuf>>) -> String {
         r.expect_err("expected an error").to_string()
+    }
+
+    #[test]
+    fn only_non_looped_inkling_uses_the_exl3_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        for (arch, expected) in [("inkling2", true), ("inkling2_text", true), ("inkling2_loop", false)] {
+            fs::write(dir.path().join("config.json"), format!(r#"{{"model_type":"{arch}"}}"#)).unwrap();
+            assert_eq!(loads_pack(dir.path()), expected, "{arch}");
+        }
     }
 
     /// Only pack-loading MoE architectures with expert trellises get a pack built, and only once.

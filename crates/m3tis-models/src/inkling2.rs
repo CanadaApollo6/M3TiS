@@ -1,4 +1,4 @@
-//! Clean-room Apache-2.0 Inkling-2-Mini (`inkling2_loop`) inference engine for M3TiS.
+//! Shared Inkling-2-Mini and Inkling-2-Small inference engine.
 //!
 //! Architecture highlights (`thinkingmachines/Inkling-2-Mini`, 26.4B total / 24 physical layers):
 //! - Looped Transformer: 6 prelude layers (`0..6`), 12 core layers (`6..18`) executed 3 times with
@@ -16,13 +16,14 @@
 
 use crate::dflash_gen::{is_dflash_dir, DFlashGenDrafter};
 use crate::engine::{
-    aggregate_batch_metrics, alloc_wave_with_oom_backoff, branch_max_suffix_steps, BatchEvent,
+    aggregate_batch_metrics, alloc_wave_with_oom_backoff, branch_max_suffix_steps, pool_stats_delta, BatchEvent,
     BatchSeqResult, BatchSeqSpec, ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine,
     LoadOptions, ModelArch, SharedPrefixBatchRequest, SharedPrefixBatchResult, WaveAllocOutcome,
     MAX_SHARED_PREFIX_BATCH,
 };
-use crate::glm53::{GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
+use crate::inkling2_exl3::Inkling2Exl3Moe;
 use crate::prefix_disk::{
     fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec as read_disk_f32_vec,
     read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
@@ -30,13 +31,14 @@ use crate::prefix_disk::{
     write_u8, DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader, MAX_DISK_BLOB_BYTES,
 };
 use crate::vision::{
-    detect_vision_spec, encode_images_on_demand, validate_vision_span_keys, validate_vision_spans,
+    detect_vision_spec_from_loaded, encode_images_on_demand, validate_vision_span_keys, validate_vision_spans,
     vision_prefix_keys_compatible, EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec,
 };
 use crate::weight_cache::{
     compute_weight_fingerprint, is_cache_data_error, weight_cache_data_err, PinnedUploader,
     WeightCacheReader, WeightCacheStore, WeightCacheWriter,
 };
+use m3tis_cache::scales::{Exl3HostScales, NUM_SCALES};
 use m3tis_cache::PoolStats;
 use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
@@ -130,11 +132,24 @@ impl Inkling2Config {
             .or_else(|| tc.get_i64("eos_token_id"))
             .unwrap_or(200006) as i32;
 
-        let lc = tc.get("loop_config");
-        let core_start = lc.and_then(|v| v.get_i64("core_start")).unwrap_or(6) as usize;
-        let core_end = lc.and_then(|v| v.get_i64("core_end")).unwrap_or(18) as usize;
-        let num_passes = lc.and_then(|v| v.get_i64("num_passes")).unwrap_or(3) as usize;
-        let gate_rank = lc.and_then(|v| v.get_i64("gate_rank")).unwrap_or(64) as usize;
+        let (core_start, core_end, num_passes, gate_rank) = match tc.get("loop_config") {
+            None | Some(JsonVal::Null) => (0, 0, 1, 0),
+            Some(lc) => (
+                lc.get_i64("core_start").unwrap_or(6) as usize,
+                lc.get_i64("core_end").unwrap_or(18) as usize,
+                lc.get_i64("num_passes").unwrap_or(3) as usize,
+                lc.get_i64("gate_rank").unwrap_or(64) as usize,
+            ),
+        };
+        if core_end > num_layers || core_start > core_end {
+            return Err("inkling2 loop range is outside the physical layers".into());
+        }
+        if num_layers == 0 || n_layers_per_block == 0 || num_layers.div_ceil(n_layers_per_block) >= 16 {
+            return Err("inkling2 layer/block counts exceed AttnRes capacity".into());
+        }
+        if tc.get_i64("n_shared_experts").unwrap_or(0) != 0 {
+            return Err("inkling2 shared experts are not supported".into());
+        }
 
         let mut is_local = vec![false; num_layers];
         if let Some(arr) = tc.get("local_layer_ids").and_then(JsonVal::as_arr) {
@@ -182,9 +197,9 @@ impl Inkling2Config {
             }
         }
 
-        if num_experts == 0 || num_experts > 256 {
+        if num_experts == 0 || num_experts > 512 {
             return Err(format!(
-                "inkling2 config n_routed_experts={num_experts} out of supported range 1..=256"
+                "inkling2 config n_routed_experts={num_experts} out of supported range 1..=512"
             )
             .into());
         }
@@ -233,8 +248,19 @@ impl Inkling2Config {
         })
     }
 
+    pub fn has_loop(&self) -> bool {
+        self.num_passes > 1 && self.core_end > self.core_start
+    }
+
+    fn core_layers(&self) -> std::ops::Range<usize> {
+        if self.has_loop() { self.core_start..self.core_end } else { 0..0 }
+    }
+
     /// Ordered `(physical_layer, pass_idx)` execution schedule (`48` logical visits for Inkling-2-Mini).
     pub fn visits(&self) -> Vec<(usize, usize)> {
+        if !self.has_loop() {
+            return (0..self.num_layers).map(|l| (l, 0)).collect();
+        }
         let mut v = Vec::with_capacity(
             self.num_layers + (self.num_passes.saturating_sub(1)) * (self.core_end - self.core_start),
         );
@@ -398,33 +424,9 @@ impl ExpertWeights {
     }
 }
 
-struct Inkling2Layer {
-    is_local: bool,
-    // Norms: for local layers `[1, D]` (`attn_norm`); for full layers `[3, D]` (`[q, k, v]_input_norm`)
-    attn_norm: DeviceBuf,
-    mlp_norm: DeviceBuf,
-    // Attention projections
-    wq: DenseLinear,
-    wk: DenseLinear,
-    wv: DenseLinear,
-    wo: DenseLinear,
-    wr: DenseLinear,
-    gate_attn: DenseLinear,
-    sink_proj: DeviceBuf, // [nh_q, D] BF16 (tiny)
-    q_scale: DeviceBuf,   // [nh_q, head_dim] BF16
-    r_scale: DeviceBuf,   // [nh_q, d_rel] BF16
-    rel_proj_t: DeviceBuf, // [rel_extent, d_rel] BF16 (transposed at load time)
-    // Short convolutions
-    k_sconv: ShortConvWeight,
-    v_sconv: ShortConvWeight,
-    attn_sconv: DeviceBuf, // [D, 4] BF16
-    mlp_sconv: DeviceBuf,  // [D, 4] BF16
-    // Loop message controllers (present for layers `core_start..core_end`)
-    controllers: Option<LoopControllerWeights>,
-    // MoE router + experts
-    router_w: DeviceBuf,    // [E, D] BF16
-    router_bias: DeviceBuf, // [E] F32
-    experts: ExpertWeights,
+enum Inkling2MoeBackend {
+    ResidentNvfp4 { moe: Nvfp4MoeKernels, layers: Vec<ExpertWeights> },
+    TieredExl3(Box<Inkling2Exl3Moe>),
 }
 
 struct VisitCache {
@@ -452,7 +454,7 @@ enum LogitsMode {
 
 struct Scratch {
     max_rows: usize,
-    // AttnRes residual block stack: [5, max_rows, D] BF16
+    // AttnRes residual block stack: [completed blocks + current block, max_rows, D] BF16
     stack: DeviceBuf,
     prelude_partial: DeviceBuf, // [max_rows, D] BF16
     bank: DeviceBuf,            // [2, max_rows, D] BF16
@@ -737,7 +739,7 @@ pub struct Inkling2LoopEngine {
     stream: Stream,
     pub cfg: Inkling2Config,
     lin: LinearKernels,
-    moe: Nvfp4MoeKernels,
+    moe_backend: Inkling2MoeBackend,
     ops: Inkling2OpsKernels,
     tkv: TieredKvKernels,
     dspark_util: Option<Inkling2DSparkKernels>,
@@ -755,7 +757,7 @@ pub struct Inkling2LoopEngine {
     mlp_queries: Vec<DeviceBuf>,  // 24 entries for physical layers 0..23
     output_query: DeviceBuf,      // [1, D] F32
     message_queries: Vec<DeviceBuf>, // 12 entries [4, D] F32 for core layers 6..17
-    layers: Vec<Inkling2Layer>,
+    layers: Vec<Inkling2LayerDense>,
     caches: Vec<VisitCache>,
     sconv_hists: Vec<VisitSconvHist>,
     drafter: Option<Inkling2Drafter>,
@@ -784,7 +786,6 @@ pub struct Inkling2LoopEngine {
     prefix_disk: Option<DiskPrefixStore>,
     pub load_summary: LoadSummary,
     pub lora_applied: usize,
-    empty_hits: Vec<u64>,
 }
 
 struct Inkling2LayerDense {
@@ -1013,7 +1014,7 @@ fn try_load_inkling_dense_from_cache(
     let q_dim = cfg.nh_q * cfg.head_dim;
     let kv_dim = cfg.nh_kv * cfg.head_dim;
     let r_dim = cfg.nh_q * cfg.d_rel;
-    let n_core = cfg.core_end - cfg.core_start;
+    let n_core = cfg.core_layers().len();
 
     let embed_norm = r.read_raw_buf(ctx, stream, "embed_norm", Some(d * 2))?;
     let final_norm = r.read_raw_buf(ctx, stream, "final_norm", Some(d * 2))?;
@@ -1114,7 +1115,7 @@ fn try_load_inkling_dense_from_cache(
         };
         let attn_sconv = r.read_raw_buf(ctx, stream, &format!("{lp}.attn_sconv"), Some(d * cfg.sconv_k * 2))?;
         let mlp_sconv = r.read_raw_buf(ctx, stream, &format!("{lp}.mlp_sconv"), Some(d * cfg.sconv_k * 2))?;
-        let controllers = if l >= cfg.core_start && l < cfg.core_end {
+        let controllers = if cfg.core_layers().contains(&l) {
             let ctrl_b = cfg.gate_rank * 2 * d * 2;
             let mut down_v = Vec::with_capacity(4);
             let mut gf_v = Vec::with_capacity(4);
@@ -1183,18 +1184,39 @@ impl Inkling2LoopEngine {
         ckpt_dir: &Path,
         opts: &LoadOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::load_with_pack(ctx, ckpt_dir, Path::new(""), opts)
+    }
+
+    pub fn load_with_pack(
+        ctx: &Arc<CudaContext>,
+        ckpt_dir: &Path,
+        pack_path: &Path,
+        opts: &LoadOptions,
+    ) -> Result<Self, Box<dyn Error>> {
         let t0 = Instant::now();
         let cfg = Inkling2Config::from_ckpt_dir(ckpt_dir)?;
-        let vision_spec = detect_vision_spec(ckpt_dir)?;
         let stream = ctx.stream()?;
         let lin = LinearKernels::load(ctx)?;
-        let moe = Nvfp4MoeKernels::load(ctx)?;
         let ops = Inkling2OpsKernels::load(ctx)?;
         let tkv = TieredKvKernels::load(ctx)?;
         // Enforce `hot_window >= rel_extent (1024)` so cold/sink tokens never require RelSink bias!
         let tiered_kv = opts.tiered_kv.with_min_hot_window(cfg.rel_extent);
 
         let mut idx = SafetensorsIndex::open_dir(ckpt_dir)?;
+        let vision_spec = detect_vision_spec_from_loaded(ckpt_dir, &fs::read(ckpt_dir.join("config.json"))?, &idx)?;
+        let expert_prefix = "model.llm.layers.0.mlp.experts.0.gate_proj";
+        let tiered_exl3 = !cfg.has_loop() || idx.tensors.contains_key(&format!("{expert_prefix}.suh"))
+            || idx.tensors.contains_key(&format!("{expert_prefix}.trellis"));
+        let pack_path = if pack_path.as_os_str().is_empty() {
+            ckpt_dir.join("experts.m3tis")
+        } else {
+            pack_path.to_path_buf()
+        };
+        if tiered_exl3 && !pack_path.is_file() {
+            return Err(format!("missing Inkling-2 expert pack {}", pack_path.display()).into());
+        }
+        let arch_tag = if cfg.has_loop() { "inkling2_loop" } else { "inkling2" };
+
         if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
             idx.enable_content_digest();
         }
@@ -1211,6 +1233,7 @@ impl Inkling2LoopEngine {
         };
 
         // 1. Host-resident embeddings (`0 VRAM`, single allocation directly via O_DIRECT!)
+        // Includes all open expert shard identities, including the source of the EXL3 scale slabs.
         let st_meta_pre_embed = if opts.weight_cache_dir.is_some() {
             idx.shards_meta_digest().ok()
         } else {
@@ -1235,8 +1258,8 @@ impl Inkling2LoopEngine {
         let raw_after_embed = idx.raw_read_digest();
 
         // Optional persistent M3TISWGT v1 pre-packed NVMe dense weight cache (skips LoRA fusion + Q4 packing!)
-        let max_dense_elems = (cfg.unpadded_vocab_size * cfg.hidden).min(4096 * cfg.hidden);
-        let max_stage_bytes = max_dense_elems * 2;
+        let stage_rows = 4096.max(cfg.nh_q * cfg.head_dim);
+        let max_stage_bytes = cfg.unpadded_vocab_size.min(stage_rows) * cfg.hidden * 2;
         let mut wgt_source_meta: Option<(u64, u64)> = None;
         let wgt_store: Option<WeightCacheStore> = if let Some(ref wdir) = opts.weight_cache_dir {
             let fp_res: std::io::Result<(u64, u64, u64)> = (|| {
@@ -1250,21 +1273,27 @@ impl Inkling2LoopEngine {
                     Some(ad) => ad.meta_digest()?,
                     None => 0u64,
                 };
-                let fp = compute_weight_fingerprint(&[
-                    b"inkling2_loop",
+                let fp_fields: &[&[u8]] = &[
+                    arch_tag.as_bytes(),
                     &cfg.config_digest.to_le_bytes(),
                     &cfg.quant_config_digest.to_le_bytes(),
                     &st_meta.to_le_bytes(),
                     &raw_after_embed.to_le_bytes(),
                     &lora_meta.to_le_bytes(),
                     &[opts.pack_dense_q4 as u8, opts.pack_head_q4 as u8],
-                ]);
+                    b"exl3-scales",
+                ];
+                let fp = compute_weight_fingerprint(if tiered_exl3 {
+                    fp_fields
+                } else {
+                    &fp_fields[..fp_fields.len() - 1]
+                });
                 Ok((fp, st_meta, lora_meta))
             })();
             match fp_res {
                 Ok((fp, st_meta, lora_meta)) => {
                     wgt_source_meta = Some((st_meta, lora_meta));
-                    match WeightCacheStore::open(wdir, "inkling2_loop", fp, opts.weight_cache_max_gib) {
+                    match WeightCacheStore::open(wdir, arch_tag, fp, opts.weight_cache_max_gib) {
                         Ok(store) => store,
                         Err(e) => {
                             eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
@@ -1281,6 +1310,12 @@ impl Inkling2LoopEngine {
             None
         };
 
+        let mut exl3_scales = if tiered_exl3 {
+            Some(Exl3HostScales::alloc(ctx, cfg.num_layers * cfg.num_experts, cfg.hidden, cfg.inter)?)
+        } else {
+            None
+        };
+
         // 2. Phase A: Load ALL dense weights (top-level + 24 layers' attention/norms/sconv/controllers/routers)
         let cached_dense = if let Some(ref store) = wgt_store {
             let t_wc = Instant::now();
@@ -1290,6 +1325,11 @@ impl Inkling2LoopEngine {
                     let (rdev, rino) = reader.file_identity();
                     let load_res = try_load_inkling_dense_from_cache(ctx, &stream, &idx, &cfg, opts, max_stage_bytes, &mut reader)
                         .and_then(|res| {
+                            if let Some(scales) = &mut exl3_scales {
+                                for sc in 0..NUM_SCALES {
+                                    reader.read_host_bytes_into(&format!("scales.ram.{sc}"), scales.ram_slice_mut(sc))?;
+                                }
+                            }
                             reader.finish_verify(&stream)?;
                             Ok(res)
                         });
@@ -1386,28 +1426,29 @@ impl Inkling2LoopEngine {
             dense_vram_bytes += output_query.len();
 
             // Cross-pass message queries: assemble `[4, D]` = `(attn, k, v, mlp)` per core layer `6..18`
-            let raw_q = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_queries")?;
-            let raw_kv = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_kv_queries")?;
-            let n_core = cfg.core_end - cfg.core_start;
+            let n_core = cfg.core_layers().len();
             let mut message_queries = Vec::with_capacity(n_core);
-            for lc in 0..n_core {
-                let mut stacked = vec![0.0f32; 4 * cfg.hidden];
-                let q_off = lc * 2 * cfg.hidden;
-                for d in 0..cfg.hidden {
-                    stacked[0 * cfg.hidden + d] = raw_q[q_off + d] * q_scale_factor; // attn
-                    stacked[1 * cfg.hidden + d] = raw_kv[q_off + d] * q_scale_factor; // k
-                    stacked[2 * cfg.hidden + d] = raw_kv[q_off + cfg.hidden + d] * q_scale_factor; // v
-                    stacked[3 * cfg.hidden + d] = raw_q[q_off + cfg.hidden + d] * q_scale_factor; // mlp
+            if cfg.has_loop() {
+                let raw_q = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_queries")?;
+                let raw_kv = read_f32_vec(&idx, "model.llm.middle_cycle_cross_pass_kv_queries")?;
+                for lc in 0..n_core {
+                    let mut stacked = vec![0.0f32; 4 * cfg.hidden];
+                    let q_off = lc * 2 * cfg.hidden;
+                    for d in 0..cfg.hidden {
+                        stacked[d] = raw_q[q_off + d] * q_scale_factor; // attn
+                        stacked[cfg.hidden + d] = raw_kv[q_off + d] * q_scale_factor; // k
+                        stacked[2 * cfg.hidden + d] = raw_kv[q_off + cfg.hidden + d] * q_scale_factor; // v
+                        stacked[3 * cfg.hidden + d] = raw_q[q_off + cfg.hidden + d] * q_scale_factor; // mlp
+                    }
+                    let buf = ctx.alloc_device(stacked.len() * 4)?;
+                    unsafe {
+                        stream.htod_async(buf.ptr(), stacked.as_ptr() as *const u8, stacked.len() * 4)?;
+                    }
+                    dense_vram_bytes += buf.len();
+                    message_queries.push(buf);
                 }
-                let buf = ctx.alloc_device(stacked.len() * 4)?;
-                unsafe {
-                    stream.htod_async(buf.ptr(), stacked.as_ptr() as *const u8, stacked.len() * 4)?;
-                }
-                dense_vram_bytes += buf.len();
-                message_queries.push(buf);
             }
 
-            // LM Head (`model.llm.unembed.weight` sliced to `unpadded_vocab_size = 200058`!)
             let lm_head = load_lm_head(
                 ctx,
                 &stream,
@@ -1514,7 +1555,7 @@ impl Inkling2LoopEngine {
                 let attn_sconv = upload_raw(ctx, &stream, &idx, &format!("{pfx}.attn_sconv.weight"))?;
                 let mlp_sconv = upload_raw(ctx, &stream, &idx, &format!("{pfx}.mlp_sconv.weight"))?;
 
-                let controllers = if l >= cfg.core_start && l < cfg.core_end {
+                let controllers = if cfg.core_layers().contains(&l) {
                     let names = ["attn", "k", "v", "mlp"];
                     let mut down_v = Vec::with_capacity(4);
                     let mut gf_v = Vec::with_capacity(4);
@@ -1615,6 +1656,20 @@ impl Inkling2LoopEngine {
                 lora_applied,
             };
 
+            // Keep the checkpoint digest identical across a cache miss and hit. The expert
+            // shard identities are included separately in the weight and prefix fingerprints.
+            if let Some(scales) = &mut exl3_scales {
+                let digest = idx.raw_read_digest();
+                for layer in 0..cfg.num_layers {
+                    for expert in 0..cfg.num_experts {
+                        scales.load_expert_from_safetensors(
+                            &idx, "model.llm.", layer, expert, layer * cfg.num_experts + expert,
+                        )?;
+                    }
+                }
+                idx.set_raw_read_digest(digest);
+            }
+
             if let Some(ref store) = wgt_store {
                 let cur_st_meta = idx.shards_meta_digest().ok();
                 let cur_lora_meta = match &lora {
@@ -1634,7 +1689,14 @@ impl Inkling2LoopEngine {
                     let t_save = Instant::now();
                     match store.begin_writer(ctx).and_then(|mut w| {
                         save_inkling_dense_to_cache(&mut w, &stream, &bundle)
-                            .and_then(|()| w.finish(raw_after_top_dense, lora_cid, lora_applied as u32))
+                            .and_then(|()| {
+                                if let Some(scales) = &exl3_scales {
+                                    for sc in 0..NUM_SCALES {
+                                        w.write_host_bytes(&format!("scales.ram.{sc}"), scales.ram_slice(sc))?;
+                                    }
+                                }
+                                w.finish(raw_after_top_dense, lora_cid, lora_applied as u32)
+                            })
                             .map_err(|e| std::io::Error::other(e.to_string()))
                     }) {
                         Ok((true, bytes)) => {
@@ -1678,301 +1740,27 @@ impl Inkling2LoopEngine {
             lora_applied,
         } = bundle;
 
-        // 3. Phase B: Adaptive placement & double-buffered pinned DMA streaming for all 24 MoE expert layers!
-        // All dense weights are already resident, so `ctx.mem_info()` reflects exact remaining VRAM.
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum LayerPlace {
-            VramNative,
-            VramCompactNvfp4,
-            PinnedRam,
-        }
-        let (free_for_layers, _) = ctx.mem_info()?;
-        let has_dflash_dir = opts.drafter_dir.as_deref().is_some_and(is_dflash_dir);
-        let has_mtp_file = !has_dflash_dir
-            && opts
-                .drafter_dir
-                .as_deref()
-                .is_some_and(|d| d.join("mtp.safetensors").exists());
-        let mtp_est = if has_dflash_dir {
-            (if opts.pack_drafter_q3 {
-                260usize
-            } else if opts.pack_drafter_q4 {
-                320usize
-            } else {
-                820usize
-            }) * 1024
-                * 1024
-        } else if has_mtp_file {
-            (if opts.pack_drafter_q4 { 250usize } else { 650usize }) * 1024 * 1024
-        } else {
-            0
-        };
-        let max_ctx_est = opts.max_ctx.max(2048);
-        let max_rows_est = opts.max_chunk_rows.clamp(64, 512);
-        let kv_dim_est = cfg.nh_kv * cfg.head_dim;
-        let visit_sched = cfg.visits();
-        let n_global_v = visit_sched.iter().filter(|&&(l, _)| !cfg.is_local[l]).count();
-        let n_local_v = visit_sched.len() - n_global_v;
-        let (swa_cap_est, n_full_v_est, n_swa_v_est) =
-            inkling2_shared_kv_plan(max_rows_est, cfg.sliding_window, n_global_v, n_local_v);
-        let global_layer_bytes =
-            tiered_kv.estimate_layer_vram_bytes(max_ctx_est, cfg.nh_kv, cfg.head_dim, max_rows_est);
-        let n_global_all = n_full_v_est + usize::from(has_mtp_file);
-        let kv_and_scratch_est = n_global_all * global_layer_bytes
-            + n_swa_v_est * swa_cap_est * kv_dim_est * 4
-            + 512usize * 1024 * 1024;
-        let non_expert_reserve = mtp_est + kv_and_scratch_est;
-        let mut expert_vram_budget = free_for_layers.saturating_sub(non_expert_reserve);
-        let nvfp4_layer_bytes = cfg.num_experts
-            * (2 * cfg.inter * (cfg.hidden / 2 + cfg.hidden / 16)
-                + cfg.hidden * (cfg.inter / 2 + cfg.inter / 16));
-        let mxfp8_layer_bytes = cfg.num_experts
-            * (2 * cfg.inter * (cfg.hidden + cfg.hidden / 32)
-                + cfg.hidden * (cfg.inter + cfg.inter / 32));
-        let mut layer_place = vec![LayerPlace::PinnedRam; cfg.num_layers];
-        // First assign core layers (3x/token) and NVFP4 prelude/coda layers in VRAM
-        for l in cfg.core_start..cfg.core_end {
-            if expert_vram_budget >= nvfp4_layer_bytes {
-                layer_place[l] = LayerPlace::VramNative;
-                expert_vram_budget -= nvfp4_layer_bytes;
-            }
-        }
-        for l in 0..cfg.num_layers {
-            if (l < cfg.core_start || l >= cfg.core_end) && !cfg.is_mxfp8[l] {
-                if expert_vram_budget >= nvfp4_layer_bytes {
-                    layer_place[l] = LayerPlace::VramNative;
-                    expert_vram_budget -= nvfp4_layer_bytes;
-                }
-            }
-        }
-        // Now place MXFP8 coda layers: keep lossless MXFP8 if ALL remaining fit natively, else compact to NVFP4 to keep 24/24 in VRAM!
-        let mxfp8_layers: Vec<usize> = (0..cfg.num_layers).filter(|&l| cfg.is_mxfp8[l]).collect();
-        let all_mxfp8_native_need = mxfp8_layers.len() * mxfp8_layer_bytes;
-        if expert_vram_budget >= all_mxfp8_native_need {
-            for &l in &mxfp8_layers {
-                layer_place[l] = LayerPlace::VramNative;
-            }
-        } else {
-            for &l in &mxfp8_layers {
-                if expert_vram_budget >= nvfp4_layer_bytes {
-                    layer_place[l] = LayerPlace::VramCompactNvfp4;
-                    expert_vram_budget -= nvfp4_layer_bytes;
-                }
-            }
-        }
-        let n_vram_layers = layer_place.iter().filter(|&&p| p != LayerPlace::PinnedRam).count();
-        let n_compact_layers = layer_place.iter().filter(|&&p| p == LayerPlace::VramCompactNvfp4).count();
-        let n_ram_layers = cfg.num_layers - n_vram_layers;
-        if n_compact_layers > 0 || n_ram_layers > 0 {
-            println!(
-                "[inkling2] adaptive placement ({:.2} GiB VRAM free): {n_vram_layers}/{} expert layers in VRAM ({n_compact_layers} MXFP8->NVFP4 compacted), {n_ram_layers} in Pinned Host RAM",
-                free_for_layers as f64 / (1u64 << 30) as f64,
-                cfg.num_layers
-            );
-        }
-
-        // Tiny reusable staging buffers if any MXFP8 coda layer is compacted to NVFP4 on GPU (5.5 MiB!)
-        let d_mx_stage_w = if n_compact_layers > 0 {
-            Some(ctx.alloc_device(2 * cfg.inter * cfg.hidden)?)
-        } else {
+        let native_moe = if tiered_exl3 {
             None
-        };
-        let d_mx_stage_s = if n_compact_layers > 0 {
-            Some(ctx.alloc_device(2 * cfg.inter * (cfg.hidden / 32))?)
         } else {
-            None
+            Some(Self::load_native_experts(
+                ctx, &stream, &idx, &cfg, opts, tiered_kv, raw_after_top_dense, &layer_dense_hashes,
+            )?)
         };
 
-        let mut uploader = PinnedUploader::new(ctx)?;
-        let mut expert_vram_bytes = 0usize;
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        // Restore post-top-dense digest state and replay each layer's dense hashes right before
-        // streaming its experts so `idx.content_digest()` matches the base interleaved order bit-for-bit.
-        idx.set_raw_read_digest(raw_after_top_dense);
-
-        for (l, ld) in layer_dense.into_iter().enumerate() {
-            idx.replay_read_hashes(&layer_dense_hashes[l]);
-            let pfx = format!("model.llm.layers.{l}");
-            // Routed Experts: native NVFP4 (L0..19) or MXFP8 / compacted NVFP4 (L20..23) or Pinned RAM fallback
-            let experts = if cfg.is_mxfp8[l] {
-                match layer_place[l] {
-                    LayerPlace::VramNative => ExpertWeights::Mxfp8 {
-                        w13_fp8: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
-                        w13_scale: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
-                        w2_fp8: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
-                        w2_scale: uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
-                    },
-                    LayerPlace::VramCompactNvfp4 => {
-                        uploader.sync(&stream)?;
-                        let st_w = d_mx_stage_w.as_ref().unwrap();
-                        let st_s = d_mx_stage_s.as_ref().unwrap();
-                        let e_cnt = cfg.num_experts;
-                        let (d_h, inter_h) = (cfg.hidden, cfg.inter);
-
-                        // Compact w13 [E, 2*inter, D] MXFP8 -> NVFP4
-                        let w13_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w13_weight"))?;
-                        let s13_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w13_weight_scale"))?;
-                        let w13_u8 = ctx.alloc_device(e_cnt * 2 * inter_h * (d_h / 2))?;
-                        let w13_scale = ctx.alloc_device(e_cnt * 2 * inter_h * (d_h / 16))?;
-                        let w13_gs = ctx.alloc_device(e_cnt * 4)?;
-                        let mx_w13_stride = 2 * inter_h * d_h;
-                        let mx_s13_stride = 2 * inter_h * (d_h / 32);
-                        let nv_w13_stride = 2 * inter_h * (d_h / 2);
-                        let nv_s13_stride = 2 * inter_h * (d_h / 16);
-                        for e in 0..e_cnt {
-                            unsafe {
-                                stream.htod_async(st_w.ptr(), w13_raw[e * mx_w13_stride..].as_ptr(), mx_w13_stride)?;
-                                stream.htod_async(st_s.ptr(), s13_raw[e * mx_s13_stride..].as_ptr(), mx_s13_stride)?;
-                            }
-                            moe.requant_mxfp8_to_nvfp4_expert(
-                                &stream,
-                                st_w.ptr(),
-                                st_s.ptr(),
-                                w13_u8.at(e * nv_w13_stride),
-                                w13_scale.at(e * nv_s13_stride),
-                                w13_gs.at(e * 4),
-                                2 * inter_h,
-                                d_h,
-                            )?;
-                        }
-                        let mut w13_gs_host = vec![0.0f32; e_cnt];
-                        unsafe {
-                            stream.dtoh_async(w13_gs_host.as_mut_ptr() as *mut u8, w13_gs.ptr(), e_cnt * 4)?;
-                        }
-                        stream.synchronize()?;
-                        drop(w13_raw);
-                        drop(s13_raw);
-
-                        // Compact w2 [E, D, inter] MXFP8 -> NVFP4
-                        let w2_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w2_weight"))?;
-                        let s2_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w2_weight_scale"))?;
-                        let w2_u8 = ctx.alloc_device(e_cnt * d_h * (inter_h / 2))?;
-                        let w2_scale = ctx.alloc_device(e_cnt * d_h * (inter_h / 16))?;
-                        let w2_gs = ctx.alloc_device(e_cnt * 4)?;
-                        let mx_w2_stride = d_h * inter_h;
-                        let mx_s2_stride = d_h * (inter_h / 32);
-                        let nv_w2_stride = d_h * (inter_h / 2);
-                        let nv_s2_stride = d_h * (inter_h / 16);
-                        for e in 0..e_cnt {
-                            unsafe {
-                                stream.htod_async(st_w.ptr(), w2_raw[e * mx_w2_stride..].as_ptr(), mx_w2_stride)?;
-                                stream.htod_async(st_s.ptr(), s2_raw[e * mx_s2_stride..].as_ptr(), mx_s2_stride)?;
-                            }
-                            moe.requant_mxfp8_to_nvfp4_expert(
-                                &stream,
-                                st_w.ptr(),
-                                st_s.ptr(),
-                                w2_u8.at(e * nv_w2_stride),
-                                w2_scale.at(e * nv_s2_stride),
-                                w2_gs.at(e * 4),
-                                d_h,
-                                inter_h,
-                            )?;
-                        }
-                        let mut w2_gs_host = vec![0.0f32; e_cnt];
-                        unsafe {
-                            stream.dtoh_async(w2_gs_host.as_mut_ptr() as *mut u8, w2_gs.ptr(), e_cnt * 4)?;
-                        }
-                        stream.synchronize()?;
-                        drop(w2_raw);
-                        drop(s2_raw);
-
-                        ExpertWeights::Nvfp4 {
-                            w13_u8,
-                            w13_scale,
-                            w13_gs,
-                            w13_gs_host,
-                            w2_u8,
-                            w2_scale,
-                            w2_gs,
-                            w2_gs_host,
-                        }
-                    }
-                    LayerPlace::PinnedRam => ExpertWeights::Mxfp8Pinned {
-                        w13_fp8: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
-                        w13_scale: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
-                        w2_fp8: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
-                        w2_scale: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
-                    },
-                }
-            } else {
-                let w13_amax = read_f32_vec(&idx, &format!("{pfx}.mlp.experts.w13_weight_amax"))?;
-                let w13_den = read_f32_vec(&idx, &format!("{pfx}.mlp.experts.w13_weight_outer_scale_denominator"))?;
-                let w13_gs_host: Vec<f32> = w13_amax.iter().map(|&a| a / w13_den[0]).collect();
-                let w2_amax = read_f32_vec(&idx, &format!("{pfx}.mlp.experts.w2_weight_amax"))?;
-                let w2_den = read_f32_vec(&idx, &format!("{pfx}.mlp.experts.w2_weight_outer_scale_denominator"))?;
-                let w2_gs_host: Vec<f32> = w2_amax.iter().map(|&a| a / w2_den[0]).collect();
-                if layer_place[l] != LayerPlace::PinnedRam {
-                    let w13_u8 = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?;
-                    let w13_scale = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?;
-                    let w13_gs_bytes = unsafe {
-                        std::slice::from_raw_parts(w13_gs_host.as_ptr() as *const u8, w13_gs_host.len() * 4)
-                    };
-                    let w13_gs = uploader.upload_bytes(ctx, &stream, w13_gs_bytes)?;
-                    let w2_u8 = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?;
-                    let w2_scale = uploader.upload_tensor(ctx, &stream, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?;
-                    let w2_gs_bytes = unsafe {
-                        std::slice::from_raw_parts(w2_gs_host.as_ptr() as *const u8, w2_gs_host.len() * 4)
-                    };
-                    let w2_gs = uploader.upload_bytes(ctx, &stream, w2_gs_bytes)?;
-                    ExpertWeights::Nvfp4 {
-                        w13_u8,
-                        w13_scale,
-                        w13_gs,
-                        w13_gs_host,
-                        w2_u8,
-                        w2_scale,
-                        w2_gs,
-                        w2_gs_host,
-                    }
-                } else {
-                    ExpertWeights::Nvfp4Pinned {
-                        w13_u8: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
-                        w13_scale: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
-                        w13_gs_host,
-                        w2_u8: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
-                        w2_scale: load_pinned(ctx, &idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
-                        w2_gs_host,
-                    }
-                }
-            };
-
-            expert_vram_bytes += experts.vram_bytes();
-            layers.push(Inkling2Layer {
-                is_local: ld.is_local,
-                attn_norm: ld.attn_norm,
-                mlp_norm: ld.mlp_norm,
-                wq: ld.wq,
-                wk: ld.wk,
-                wv: ld.wv,
-                wo: ld.wo,
-                wr: ld.wr,
-                gate_attn: ld.gate_attn,
-                sink_proj: ld.sink_proj,
-                q_scale: ld.q_scale,
-                r_scale: ld.r_scale,
-                rel_proj_t: ld.rel_proj_t,
-                k_sconv: ld.k_sconv,
-                v_sconv: ld.v_sconv,
-                attn_sconv: ld.attn_sconv,
-                mlp_sconv: ld.mlp_sconv,
-                controllers: ld.controllers,
-                router_w: ld.router_w,
-                router_bias: ld.router_bias,
-                experts,
-            });
+        if tiered_exl3 {
+            idx.set_raw_read_digest(raw_after_top_dense);
+            for hashes in &layer_dense_hashes {
+                idx.replay_read_hashes(hashes);
+            }
         }
-        uploader.sync(&stream)?;
-        drop(uploader);
-        drop(d_mx_stage_w);
-        drop(d_mx_stage_s);
 
         // 5. Detect optional drafter (DFlash2 standalone OR native `mtp.safetensors` DSpark) & size KV caches!
-        let dflash_dir = opts.drafter_dir.as_deref().filter(|d| is_dflash_dir(d));
+        let drafter_dir = (!opts.disable_drafter).then_some(opts.drafter_dir.as_deref()).flatten();
+        let dflash_dir = drafter_dir.filter(|d| is_dflash_dir(d));
         let mtp_dir = if dflash_dir.is_none() {
-            opts.drafter_dir
-                .as_deref()
-                .filter(|d| d.join("mtp.safetensors").exists())
+            drafter_dir.or_else(|| (tiered_exl3 && !opts.disable_drafter).then_some(ckpt_dir))
+                .filter(|d| d.join("mtp.safetensors").is_file())
         } else {
             None
         };
@@ -1986,6 +1774,10 @@ impl Inkling2LoopEngine {
         };
         let has_dflash = dflash_dir.is_some();
         let has_mtp = mtp_cfg.is_some();
+        let draft_global_layers = mtp_cfg.as_ref().map_or(0, |cfg| {
+            cfg.is_local.iter().filter(|&&local| !local).count()
+        });
+        let pack_dspark_q4 = opts.pack_drafter_q4;
 
         let visits = cfg.visits();
         let first_global_visit = visits
@@ -2010,17 +1802,27 @@ impl Inkling2LoopEngine {
             };
             (weights_est + 50) * 1024 * 1024
         } else if has_mtp {
-            let weights_est = if opts.pack_drafter_q4 { 210usize } else { 580usize };
+            let weights_est = match (tiered_exl3, pack_dspark_q4) {
+                (true, true) => 930,
+                (true, false) => 3500,
+                (false, true) => 210,
+                (false, false) => 580,
+            };
             let head_est = if opts.pack_head_q4 { 32usize } else { 105usize };
             (weights_est + head_est + 60) * 1024 * 1024
         } else {
             0
         };
         // Reserve activation scratch + optional drafter fixed footprint + safety headroom
-        let scratch_and_headroom =
-            220usize * 1024 * 1024 + swa_bytes_total + sconv_bytes_total + drafter_fixed_reserve;
-        // Full-context visits (global visits, plus local visits when sliding_window == 0) + optional MTP draft layer
-        let n_global_all = n_full_visits + usize::from(has_mtp);
+        let expert_reserve = if tiered_exl3 {
+            let expert_gib = opts.vram_gib.filter(|gib| *gib > 0.0).unwrap_or(4.0);
+            ((expert_gib + opts.vram_headroom_gib.max(1.2)) * (1u64 << 30) as f64) as usize
+        } else {
+            0
+        };
+        let scratch_and_headroom = 220usize * 1024 * 1024
+            + swa_bytes_total + sconv_bytes_total + drafter_fixed_reserve + expert_reserve;
+        let n_global_all = n_full_visits + draft_global_layers;
         let avail_for_global = free_before_kv.saturating_sub(scratch_and_headroom);
         let max_fitting_ctx = if tiered_kv.cold_fmt != ColdKvFormat::Bf16 {
             let fixed_per_layer = tiered_kv.estimate_layer_vram_bytes(
@@ -2125,6 +1927,9 @@ impl Inkling2LoopEngine {
                 Some(util),
             )
         } else if let (Some(dir), Some(dcfg)) = (mtp_dir, mtp_cfg) {
+            if dcfg.hidden != cfg.hidden || dcfg.target_layer_ids.iter().any(|&id| id > visits.len()) {
+                return Err("Inkling-2 DSpark hidden size or target layers do not match the backbone".into());
+            }
             let dr = Inkling2DSparkDrafter::load(
                 ctx,
                 &stream,
@@ -2135,7 +1940,7 @@ impl Inkling2LoopEngine {
                 "model.llm.unembed.weight",
                 max_ctx,
                 max_rows,
-                opts.pack_drafter_q4,
+                pack_dspark_q4,
                 opts.pack_head_q4,
                 tiered_kv,
             )?;
@@ -2225,16 +2030,20 @@ impl Inkling2LoopEngine {
             (None, None, None)
         };
         let logits_rows = if drafter.is_some() { 8usize } else { 1usize };
+        let loop_alloc = |bytes| ctx.alloc_device(if cfg.has_loop() { bytes } else { 4 });
+        let native_alloc = |bytes| ctx.alloc_device(if tiered_exl3 { 4 } else { bytes });
         let scratch = Scratch {
             max_rows,
-            stack: ctx.alloc_device(5 * max_rows * d * 2)?,
-            prelude_partial: ctx.alloc_device(max_rows * d * 2)?,
-            bank: ctx.alloc_device(2 * max_rows * d * 2)?,
-            dest_f32: ctx.alloc_device(3 * max_rows * d * 4)?,
-            msg_f32: ctx.alloc_device(4 * max_rows * d * 4)?,
-            pair_bf16: ctx.alloc_device(3 * max_rows * 2 * d * 2)?,
-            ctrl_h_bf16: ctx.alloc_device(max_rows * cfg.gate_rank * 2)?,
-            ctrl_gf_f32: ctx.alloc_device(3 * max_rows * 2 * d * 4)?,
+            // Loop passes restore the prelude at each restart. The physical schedule
+            // bounds the number of simultaneously live completed blocks in both variants.
+            stack: ctx.alloc_device((1 + cfg.num_layers.div_ceil(cfg.n_layers_per_block)) * max_rows * d * 2)?,
+            prelude_partial: loop_alloc(max_rows * d * 2)?,
+            bank: loop_alloc(2 * max_rows * d * 2)?,
+            dest_f32: loop_alloc(3 * max_rows * d * 4)?,
+            msg_f32: loop_alloc(4 * max_rows * d * 4)?,
+            pair_bf16: loop_alloc(3 * max_rows * 2 * d * 2)?,
+            ctrl_h_bf16: loop_alloc(max_rows * cfg.gate_rank * 2)?,
+            ctrl_gf_f32: loop_alloc(3 * max_rows * 2 * d * 4)?,
             x_qkv: ctx.alloc_device(3 * max_rows * d * 2)?,
             q_buf: ctx.alloc_device(max_rows * q_dim * 2)?,
             r_buf: ctx.alloc_device(max_rows * r_dim * 2)?,
@@ -2252,21 +2061,21 @@ impl Inkling2LoopEngine {
             moe_out: ctx.alloc_device(max_rows * d * 2)?,
             mlp_conv: ctx.alloc_device(max_rows * d * 2)?,
             router_logits: ctx.alloc_device(max_rows * cfg.num_experts * 4)?,
-            expert_ids: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
-            route_w: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
-            moe_mid: ctx.alloc_device(max_rows * cfg.top_k * cfg.inter * 2)?,
-            moe_unique_experts: ctx.alloc_device(cfg.num_experts * 4)?,
-            moe_expert_offsets: ctx.alloc_device((cfg.num_experts + 1) * 4)?,
-            moe_num_active: ctx.alloc_device(4)?,
-            exp_w_bf16: ctx.alloc_device(2 * cfg.inter * d * 2)?,
-            stage_exp_w: ctx.alloc_device(2 * cfg.inter * d)?,
-            stage_exp_s: ctx.alloc_device(2 * cfg.inter * (d / 16))?,
-            sorted_x: ctx.alloc_device(max_rows * cfg.top_k * d * 2)?,
-            sorted_gu: ctx.alloc_device(max_rows * cfg.top_k * 2 * cfg.inter * 2)?,
-            sorted_y: ctx.alloc_device(max_rows * cfg.top_k * d * 2)?,
-            sorted_src_rows: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
-            sorted_gammas: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
-            tok_slot_pos: ctx.alloc_device(max_rows * cfg.top_k * 4)?,
+            expert_ids: native_alloc(max_rows * cfg.top_k * 4)?,
+            route_w: native_alloc(max_rows * cfg.top_k * 4)?,
+            moe_mid: native_alloc(max_rows * cfg.top_k * cfg.inter * 2)?,
+            moe_unique_experts: native_alloc(cfg.num_experts * 4)?,
+            moe_expert_offsets: native_alloc((cfg.num_experts + 1) * 4)?,
+            moe_num_active: native_alloc(4)?,
+            exp_w_bf16: native_alloc(2 * cfg.inter * d * 2)?,
+            stage_exp_w: native_alloc(2 * cfg.inter * d)?,
+            stage_exp_s: native_alloc(2 * cfg.inter * (d / 16))?,
+            sorted_x: native_alloc(max_rows * cfg.top_k * d * 2)?,
+            sorted_gu: native_alloc(max_rows * cfg.top_k * 2 * cfg.inter * 2)?,
+            sorted_y: native_alloc(max_rows * cfg.top_k * d * 2)?,
+            sorted_src_rows: native_alloc(max_rows * cfg.top_k * 4)?,
+            sorted_gammas: native_alloc(max_rows * cfg.top_k * 4)?,
+            tok_slot_pos: native_alloc(max_rows * cfg.top_k * 4)?,
             sk_slots,
             sk_m: ctx.alloc_device(sk_slots * cfg.nh_q * 4)?,
             sk_l: ctx.alloc_device(sk_slots * cfg.nh_q * 4)?,
@@ -2285,26 +2094,48 @@ impl Inkling2LoopEngine {
         let drafter_vram_mib = drafter
             .as_ref()
             .map_or(0.0, |dr| dr.vram_bytes() as f64 / (1024.0 * 1024.0));
-        let load_summary = LoadSummary {
-            load_secs: t0.elapsed().as_secs_f64(),
+        let mut load_summary = LoadSummary {
             dense_vram_mib: dense_vram_bytes as f64 / (1024.0 * 1024.0),
             drafter_vram_mib,
             state_vram_mib: state_vram_bytes as f64 / (1024.0 * 1024.0),
-            expert_vram_mib: expert_vram_bytes as f64 / (1024.0 * 1024.0),
-            vram_slots: n_vram_layers * cfg.num_experts,
-            vram_hot_slots: n_vram_layers * cfg.num_experts,
-            vram_cold_slots: 0,
-            ram_slots: n_ram_layers * cfg.num_experts,
-            ram_hot_slots: n_ram_layers * cfg.num_experts,
-            ram_cold_slots: 0,
-            direct_io: false,
-            fixed_io: false,
-            prewarm_loaded: n_vram_layers * cfg.num_experts,
-            prewarm_ram_loaded: n_ram_layers * cfg.num_experts,
-            prewarm_secs: 0.0,
+            ..LoadSummary::default()
         };
-
-        let any_pinned = layers.iter().any(|l| l.experts.is_pinned());
+        let moe_backend = if let Some(scales) = exl3_scales {
+            let mut moe = Inkling2Exl3Moe::open(ctx, &stream, &pack_path, &cfg, opts, max_rows, scales)?;
+            let (prewarm_vram, prewarm_ram, prewarm_secs) = moe.prewarm(&stream, opts)?;
+            let (vh, vc) = moe.pool.vram_hot_cold_slots();
+            let (rh, rc) = moe.pool.ram_hot_cold_slots();
+            load_summary.vram_slots = vh + vc;
+            load_summary.vram_hot_slots = vh;
+            load_summary.vram_cold_slots = vc;
+            load_summary.ram_slots = rh + rc;
+            load_summary.ram_hot_slots = rh;
+            load_summary.ram_cold_slots = rc;
+            load_summary.direct_io = moe.pool.is_direct();
+            load_summary.fixed_io = moe.pool.is_registered_bufs();
+            load_summary.expert_vram_mib = moe.expert_vram_bytes() as f64 / (1024.0 * 1024.0);
+            load_summary.prewarm_loaded = prewarm_vram;
+            load_summary.prewarm_ram_loaded = prewarm_ram;
+            load_summary.prewarm_secs = prewarm_secs;
+            moe.reset_stats();
+            Inkling2MoeBackend::TieredExl3(Box::new(moe))
+        } else {
+            let backend = native_moe.expect("native experts loaded");
+            let Inkling2MoeBackend::ResidentNvfp4 { layers, .. } = &backend else { unreachable!() };
+            let pinned = layers.iter().filter(|l| l.is_pinned()).count();
+            let expert_vram_bytes: usize = layers.iter().map(ExpertWeights::vram_bytes).sum();
+            load_summary.expert_vram_mib = expert_vram_bytes as f64 / (1024.0 * 1024.0);
+            load_summary.vram_slots = (layers.len() - pinned) * cfg.num_experts;
+            load_summary.vram_hot_slots = load_summary.vram_slots;
+            load_summary.ram_slots = pinned * cfg.num_experts;
+            load_summary.ram_hot_slots = load_summary.ram_slots;
+            load_summary.prewarm_loaded = load_summary.vram_slots;
+            load_summary.prewarm_ram_loaded = load_summary.ram_slots;
+            backend
+        };
+        load_summary.load_secs = t0.elapsed().as_secs_f64();
+        let any_pinned = matches!(&moe_backend, Inkling2MoeBackend::ResidentNvfp4 { layers, .. }
+            if layers.iter().any(ExpertWeights::is_pinned));
         let graphs_enabled = std::env::var_os("M3TIS_NO_GRAPH").is_none();
         let h_emb_stage = ctx.alloc_pinned(max_rows * d * 2)?;
         let d_step_ctrl = ctx.alloc_device(8 * 4)?;
@@ -2367,11 +2198,19 @@ impl Inkling2LoopEngine {
                 } else {
                     "0".to_owned()
                 };
-                let efmt: String = layers
-                    .iter()
-                    .map(|l| l.experts.quant_tag())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let efmt = match &moe_backend {
+                    Inkling2MoeBackend::ResidentNvfp4 { layers, .. } => layers
+                        .iter().map(ExpertWeights::quant_tag).collect::<Vec<_>>().join(","),
+                    Inkling2MoeBackend::TieredExl3(moe) => {
+                        use std::os::fd::BorrowedFd;
+                        use std::os::unix::fs::MetadataExt;
+                        // The pool owns the descriptor for the loaded pack.
+                        let fd = unsafe { BorrowedFd::borrow_raw(moe.pool.pack_fd()) };
+                        let meta = fs::File::from(fd.try_clone_to_owned()?).metadata()?;
+                        format!("exl3-mcg:{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(),
+                            meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+                    }
+                };
                 let vis_tag = vision_spec
                     .as_ref()
                     .map_or_else(|| "none".to_owned(), VisionSpec::fingerprint_tag);
@@ -2437,7 +2276,7 @@ impl Inkling2LoopEngine {
             stream,
             cfg,
             lin,
-            moe,
+            moe_backend,
             ops,
             tkv,
             dspark_util,
@@ -2453,7 +2292,7 @@ impl Inkling2LoopEngine {
             mlp_queries,
             output_query,
             message_queries,
-            layers,
+            layers: layer_dense,
             caches,
             sconv_hists,
             drafter,
@@ -2481,10 +2320,288 @@ impl Inkling2LoopEngine {
             prefix_disk,
             load_summary,
             lora_applied,
-            empty_hits: Vec::new(),
         };
         engine.reset_state()?;
         Ok(engine)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_native_experts(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        idx: &SafetensorsIndex,
+        cfg: &Inkling2Config,
+        opts: &LoadOptions,
+        tiered_kv: TieredKvConfig,
+        raw_after_top_dense: u64,
+        layer_dense_hashes: &[Vec<u64>],
+    ) -> Result<Inkling2MoeBackend, Box<dyn Error>> {
+        let moe = Nvfp4MoeKernels::load(ctx)?;
+        // 3. Phase B: Adaptive placement & double-buffered pinned DMA streaming for all 24 MoE expert layers!
+        // All dense weights are already resident, so `ctx.mem_info()` reflects exact remaining VRAM.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LayerPlace {
+            VramNative,
+            VramCompactNvfp4,
+            PinnedRam,
+        }
+        let (free_for_layers, _) = ctx.mem_info()?;
+        let has_dflash_dir = opts.drafter_dir.as_deref().is_some_and(is_dflash_dir);
+        let has_mtp_file = !has_dflash_dir
+            && opts
+                .drafter_dir
+                .as_deref()
+                .is_some_and(|d| d.join("mtp.safetensors").exists());
+        let mtp_est = if has_dflash_dir {
+            (if opts.pack_drafter_q3 {
+                260usize
+            } else if opts.pack_drafter_q4 {
+                320usize
+            } else {
+                820usize
+            }) * 1024
+                * 1024
+        } else if has_mtp_file {
+            (if opts.pack_drafter_q4 { 250usize } else { 650usize }) * 1024 * 1024
+        } else {
+            0
+        };
+        let max_ctx_est = opts.max_ctx.max(2048);
+        let max_rows_est = opts.max_chunk_rows.clamp(64, 512);
+        let kv_dim_est = cfg.nh_kv * cfg.head_dim;
+        let visit_sched = cfg.visits();
+        let n_global_v = visit_sched.iter().filter(|&&(l, _)| !cfg.is_local[l]).count();
+        let n_local_v = visit_sched.len() - n_global_v;
+        let (swa_cap_est, n_full_v_est, n_swa_v_est) =
+            inkling2_shared_kv_plan(max_rows_est, cfg.sliding_window, n_global_v, n_local_v);
+        let global_layer_bytes =
+            tiered_kv.estimate_layer_vram_bytes(max_ctx_est, cfg.nh_kv, cfg.head_dim, max_rows_est);
+        let n_global_all = n_full_v_est + usize::from(has_mtp_file);
+        let kv_and_scratch_est = n_global_all * global_layer_bytes
+            + n_swa_v_est * swa_cap_est * kv_dim_est * 4
+            + 512usize * 1024 * 1024;
+        let non_expert_reserve = mtp_est + kv_and_scratch_est;
+        let mut expert_vram_budget = free_for_layers.saturating_sub(non_expert_reserve);
+        let nvfp4_layer_bytes = cfg.num_experts
+            * (2 * cfg.inter * (cfg.hidden / 2 + cfg.hidden / 16)
+                + cfg.hidden * (cfg.inter / 2 + cfg.inter / 16));
+        let mxfp8_layer_bytes = cfg.num_experts
+            * (2 * cfg.inter * (cfg.hidden + cfg.hidden / 32)
+                + cfg.hidden * (cfg.inter + cfg.inter / 32));
+        let mut layer_place = vec![LayerPlace::PinnedRam; cfg.num_layers];
+        // First assign core layers (3x/token) and NVFP4 prelude/coda layers in VRAM
+        for l in cfg.core_layers() {
+            if expert_vram_budget >= nvfp4_layer_bytes {
+                layer_place[l] = LayerPlace::VramNative;
+                expert_vram_budget -= nvfp4_layer_bytes;
+            }
+        }
+        for l in 0..cfg.num_layers {
+            if !cfg.core_layers().contains(&l) && !cfg.is_mxfp8[l] {
+                if expert_vram_budget >= nvfp4_layer_bytes {
+                    layer_place[l] = LayerPlace::VramNative;
+                    expert_vram_budget -= nvfp4_layer_bytes;
+                }
+            }
+        }
+        // Now place MXFP8 coda layers: keep lossless MXFP8 if ALL remaining fit natively, else compact to NVFP4 to keep 24/24 in VRAM!
+        let mxfp8_layers: Vec<usize> = (0..cfg.num_layers).filter(|&l| cfg.is_mxfp8[l]).collect();
+        let all_mxfp8_native_need = mxfp8_layers.len() * mxfp8_layer_bytes;
+        if expert_vram_budget >= all_mxfp8_native_need {
+            for &l in &mxfp8_layers {
+                layer_place[l] = LayerPlace::VramNative;
+            }
+        } else {
+            for &l in &mxfp8_layers {
+                if expert_vram_budget >= nvfp4_layer_bytes {
+                    layer_place[l] = LayerPlace::VramCompactNvfp4;
+                    expert_vram_budget -= nvfp4_layer_bytes;
+                }
+            }
+        }
+        let n_vram_layers = layer_place.iter().filter(|&&p| p != LayerPlace::PinnedRam).count();
+        let n_compact_layers = layer_place.iter().filter(|&&p| p == LayerPlace::VramCompactNvfp4).count();
+        let n_ram_layers = cfg.num_layers - n_vram_layers;
+        if n_compact_layers > 0 || n_ram_layers > 0 {
+            println!(
+                "[inkling2] adaptive placement ({:.2} GiB VRAM free): {n_vram_layers}/{} expert layers in VRAM ({n_compact_layers} MXFP8->NVFP4 compacted), {n_ram_layers} in Pinned Host RAM",
+                free_for_layers as f64 / (1u64 << 30) as f64,
+                cfg.num_layers
+            );
+        }
+
+        // Tiny reusable staging buffers if any MXFP8 coda layer is compacted to NVFP4 on GPU (5.5 MiB!)
+        let d_mx_stage_w = if n_compact_layers > 0 {
+            Some(ctx.alloc_device(2 * cfg.inter * cfg.hidden)?)
+        } else {
+            None
+        };
+        let d_mx_stage_s = if n_compact_layers > 0 {
+            Some(ctx.alloc_device(2 * cfg.inter * (cfg.hidden / 32))?)
+        } else {
+            None
+        };
+
+        let mut uploader = PinnedUploader::new(ctx)?;
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        // Restore post-top-dense digest state and replay each layer's dense hashes right before
+        // streaming its experts so `idx.content_digest()` matches the base interleaved order bit-for-bit.
+        idx.set_raw_read_digest(raw_after_top_dense);
+
+        for l in 0..cfg.num_layers {
+            idx.replay_read_hashes(&layer_dense_hashes[l]);
+            let pfx = format!("model.llm.layers.{l}");
+            // Routed Experts: native NVFP4 (L0..19) or MXFP8 / compacted NVFP4 (L20..23) or Pinned RAM fallback
+            let experts = if cfg.is_mxfp8[l] {
+                match layer_place[l] {
+                    LayerPlace::VramNative => ExpertWeights::Mxfp8 {
+                        w13_fp8: uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
+                        w13_scale: uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
+                        w2_fp8: uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
+                        w2_scale: uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
+                    },
+                    LayerPlace::VramCompactNvfp4 => {
+                        uploader.sync(stream)?;
+                        let st_w = d_mx_stage_w.as_ref().unwrap();
+                        let st_s = d_mx_stage_s.as_ref().unwrap();
+                        let e_cnt = cfg.num_experts;
+                        let (d_h, inter_h) = (cfg.hidden, cfg.inter);
+
+                        // Compact w13 [E, 2*inter, D] MXFP8 -> NVFP4
+                        let w13_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w13_weight"))?;
+                        let s13_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w13_weight_scale"))?;
+                        let w13_u8 = ctx.alloc_device(e_cnt * 2 * inter_h * (d_h / 2))?;
+                        let w13_scale = ctx.alloc_device(e_cnt * 2 * inter_h * (d_h / 16))?;
+                        let w13_gs = ctx.alloc_device(e_cnt * 4)?;
+                        let mx_w13_stride = 2 * inter_h * d_h;
+                        let mx_s13_stride = 2 * inter_h * (d_h / 32);
+                        let nv_w13_stride = 2 * inter_h * (d_h / 2);
+                        let nv_s13_stride = 2 * inter_h * (d_h / 16);
+                        for e in 0..e_cnt {
+                            unsafe {
+                                stream.htod_async(st_w.ptr(), w13_raw[e * mx_w13_stride..].as_ptr(), mx_w13_stride)?;
+                                stream.htod_async(st_s.ptr(), s13_raw[e * mx_s13_stride..].as_ptr(), mx_s13_stride)?;
+                            }
+                            moe.requant_mxfp8_to_nvfp4_expert(
+                                stream,
+                                st_w.ptr(),
+                                st_s.ptr(),
+                                w13_u8.at(e * nv_w13_stride),
+                                w13_scale.at(e * nv_s13_stride),
+                                w13_gs.at(e * 4),
+                                2 * inter_h,
+                                d_h,
+                            )?;
+                        }
+                        let mut w13_gs_host = vec![0.0f32; e_cnt];
+                        unsafe {
+                            stream.dtoh_async(w13_gs_host.as_mut_ptr() as *mut u8, w13_gs.ptr(), e_cnt * 4)?;
+                        }
+                        stream.synchronize()?;
+                        drop(w13_raw);
+                        drop(s13_raw);
+
+                        // Compact w2 [E, D, inter] MXFP8 -> NVFP4
+                        let w2_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w2_weight"))?;
+                        let s2_raw = idx.read_vec(&format!("{pfx}.mlp.experts.w2_weight_scale"))?;
+                        let w2_u8 = ctx.alloc_device(e_cnt * d_h * (inter_h / 2))?;
+                        let w2_scale = ctx.alloc_device(e_cnt * d_h * (inter_h / 16))?;
+                        let w2_gs = ctx.alloc_device(e_cnt * 4)?;
+                        let mx_w2_stride = d_h * inter_h;
+                        let mx_s2_stride = d_h * (inter_h / 32);
+                        let nv_w2_stride = d_h * (inter_h / 2);
+                        let nv_s2_stride = d_h * (inter_h / 16);
+                        for e in 0..e_cnt {
+                            unsafe {
+                                stream.htod_async(st_w.ptr(), w2_raw[e * mx_w2_stride..].as_ptr(), mx_w2_stride)?;
+                                stream.htod_async(st_s.ptr(), s2_raw[e * mx_s2_stride..].as_ptr(), mx_s2_stride)?;
+                            }
+                            moe.requant_mxfp8_to_nvfp4_expert(
+                                stream,
+                                st_w.ptr(),
+                                st_s.ptr(),
+                                w2_u8.at(e * nv_w2_stride),
+                                w2_scale.at(e * nv_s2_stride),
+                                w2_gs.at(e * 4),
+                                d_h,
+                                inter_h,
+                            )?;
+                        }
+                        let mut w2_gs_host = vec![0.0f32; e_cnt];
+                        unsafe {
+                            stream.dtoh_async(w2_gs_host.as_mut_ptr() as *mut u8, w2_gs.ptr(), e_cnt * 4)?;
+                        }
+                        stream.synchronize()?;
+                        drop(w2_raw);
+                        drop(s2_raw);
+
+                        ExpertWeights::Nvfp4 {
+                            w13_u8,
+                            w13_scale,
+                            w13_gs,
+                            w13_gs_host,
+                            w2_u8,
+                            w2_scale,
+                            w2_gs,
+                            w2_gs_host,
+                        }
+                    }
+                    LayerPlace::PinnedRam => ExpertWeights::Mxfp8Pinned {
+                        w13_fp8: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
+                        w13_scale: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
+                        w2_fp8: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
+                        w2_scale: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
+                    },
+                }
+            } else {
+                let w13_amax = read_f32_vec(idx, &format!("{pfx}.mlp.experts.w13_weight_amax"))?;
+                let w13_den = read_f32_vec(idx, &format!("{pfx}.mlp.experts.w13_weight_outer_scale_denominator"))?;
+                let w13_gs_host: Vec<f32> = w13_amax.iter().map(|&a| a / w13_den[0]).collect();
+                let w2_amax = read_f32_vec(idx, &format!("{pfx}.mlp.experts.w2_weight_amax"))?;
+                let w2_den = read_f32_vec(idx, &format!("{pfx}.mlp.experts.w2_weight_outer_scale_denominator"))?;
+                let w2_gs_host: Vec<f32> = w2_amax.iter().map(|&a| a / w2_den[0]).collect();
+                if layer_place[l] != LayerPlace::PinnedRam {
+                    let w13_u8 = uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w13_weight"))?;
+                    let w13_scale = uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?;
+                    let w13_gs_bytes = unsafe {
+                        std::slice::from_raw_parts(w13_gs_host.as_ptr() as *const u8, w13_gs_host.len() * 4)
+                    };
+                    let w13_gs = uploader.upload_bytes(ctx, stream, w13_gs_bytes)?;
+                    let w2_u8 = uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w2_weight"))?;
+                    let w2_scale = uploader.upload_tensor(ctx, stream, idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?;
+                    let w2_gs_bytes = unsafe {
+                        std::slice::from_raw_parts(w2_gs_host.as_ptr() as *const u8, w2_gs_host.len() * 4)
+                    };
+                    let w2_gs = uploader.upload_bytes(ctx, stream, w2_gs_bytes)?;
+                    ExpertWeights::Nvfp4 {
+                        w13_u8,
+                        w13_scale,
+                        w13_gs,
+                        w13_gs_host,
+                        w2_u8,
+                        w2_scale,
+                        w2_gs,
+                        w2_gs_host,
+                    }
+                } else {
+                    ExpertWeights::Nvfp4Pinned {
+                        w13_u8: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w13_weight"))?,
+                        w13_scale: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w13_weight_scale"))?,
+                        w13_gs_host,
+                        w2_u8: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w2_weight"))?,
+                        w2_scale: load_pinned(ctx, idx, &format!("{pfx}.mlp.experts.w2_weight_scale"))?,
+                        w2_gs_host,
+                    }
+                }
+            };
+
+            layers.push(experts);
+        }
+        uploader.sync(stream)?;
+        drop(uploader);
+        drop(d_mx_stage_w);
+        drop(d_mx_stage_s);
+        Ok(Inkling2MoeBackend::ResidentNvfp4 { moe, layers })
     }
 
     pub fn reset_state(&mut self) -> Result<(), Box<dyn Error>> {
@@ -2965,7 +3082,7 @@ impl Inkling2LoopEngine {
         compute_logits: bool,
         vision_spans: &[VisionEmbedSpan<'_>],
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
-        self.forward_chunk_mm_with_keys(tokens, compute_logits, vision_spans, None)
+        self.forward_chunk_mm_with_keys(tokens, compute_logits, vision_spans, None, false)
     }
 
     fn forward_chunk_mm_with_keys(
@@ -2974,6 +3091,7 @@ impl Inkling2LoopEngine {
         compute_logits: bool,
         vision_spans: &[VisionEmbedSpan<'_>],
         vision_keys: Option<&[VisionSpanKey]>,
+        is_decode_step: bool,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
         let mode = if compute_logits {
             LogitsMode::LastOnly
@@ -2990,6 +3108,7 @@ impl Inkling2LoopEngine {
             mode,
             vision_spans,
             vision_keys,
+            is_decode_step,
         )?;
         let committed_pos = self.cur_pos;
         self.maybe_evict_tiered_kv(committed_pos)?;
@@ -3018,7 +3137,7 @@ impl Inkling2LoopEngine {
         if !save_sconv_hist {
             self.live_state_valid = false;
         }
-        self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, &[], None)?;
+        self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, true, &[], None)?;
         unsafe {
             self.stream.dtoh_async(
                 self.scratch.h_argmax.as_mut_ptr(),
@@ -3045,7 +3164,7 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
-        self.forward_chunk_internal_mm(tokens, capture_taps, save_sconv_hist, logits_mode, &[], None)
+        self.forward_chunk_internal_mm(tokens, capture_taps, save_sconv_hist, logits_mode, &[], None, true)
     }
 
     fn forward_chunk_internal_mm(
@@ -3056,6 +3175,7 @@ impl Inkling2LoopEngine {
         logits_mode: LogitsMode,
         vision_spans: &[VisionEmbedSpan<'_>],
         vision_keys: Option<&[VisionSpanKey]>,
+        is_decode_step: bool,
     ) -> Result<Option<Vec<f32>>, Box<dyn Error>> {
         let out_rows = match self.forward_chunk_to_logits_mm(
             tokens,
@@ -3063,6 +3183,7 @@ impl Inkling2LoopEngine {
             save_sconv_hist,
             logits_mode,
             false,
+            is_decode_step,
             vision_spans,
             vision_keys,
         )? {
@@ -3090,6 +3211,7 @@ impl Inkling2LoopEngine {
         save_sconv_hist: bool,
         logits_mode: LogitsMode,
         run_argmax: bool,
+        is_decode_step: bool,
         vision_spans: &[VisionEmbedSpan<'_>],
         vision_keys: Option<&[VisionSpanKey]>,
     ) -> Result<Option<usize>, Box<dyn Error>> {
@@ -3149,6 +3271,7 @@ impl Inkling2LoopEngine {
             0
         };
         let can_graph = self.graphs_enabled
+            && matches!(self.moe_backend, Inkling2MoeBackend::ResidentNvfp4 { .. })
             && !self.any_pinned
             && !has_vision_in_chunk
             && rows <= 8
@@ -3191,6 +3314,7 @@ impl Inkling2LoopEngine {
                     attn_regime,
                     ctrl_ptr,
                     false,
+                    is_decode_step,
                 );
                 if let Err(e) = cap_res {
                     self.stream.abort_capture();
@@ -3249,6 +3373,7 @@ impl Inkling2LoopEngine {
                 attn_regime,
                 0,
                 has_vision_in_chunk,
+                is_decode_step,
             )?;
             if has_vision_in_chunk {
                 self.stream.synchronize()?;
@@ -3291,7 +3416,7 @@ impl Inkling2LoopEngine {
 
     #[allow(clippy::too_many_arguments)]
     fn launch_forward_body(
-        &self,
+        &mut self,
         rows: usize,
         pos0: usize,
         capture_taps: bool,
@@ -3301,6 +3426,7 @@ impl Inkling2LoopEngine {
         attn_regime: u8,
         ctrl_ptr: CuDevicePtr,
         skip_embed_norm: bool,
+        is_decode_step: bool,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden;
         let q_dim = self.cfg.nh_q * self.cfg.head_dim;
@@ -3332,7 +3458,7 @@ impl Inkling2LoopEngine {
             let (layer_idx, pass_idx) = self.visits[visit_idx];
 
             // Loop pass boundary handling (`i == core_start`)
-            if layer_idx == self.cfg.core_start {
+            if self.cfg.has_loop() && layer_idx == self.cfg.core_start {
                 if pass_idx == 0 {
                     prelude_blocks = num_blocks;
                     self.stream.dtod_async(
@@ -3934,295 +4060,10 @@ impl Inkling2LoopEngine {
                 )?;
             }
 
-            // --- D. Sparse MoE MLP (Router + Native NVFP4 / MXFP8) ---
-            self.lin.linear_bf16(
-                &self.stream,
-                self.scratch.mlp_in.ptr(),
-                d,
-                layer.router_w.ptr(),
-                self.scratch.router_logits.ptr(),
-                self.cfg.num_experts,
-                rows,
-                self.cfg.num_experts,
-                d,
-                true,
+            Self::forward_moe_layer(
+                &mut self.moe_backend, &self.cfg, &self.scratch, &self.lin, &self.ops,
+                &self.stream, layer, layer_idx, rows, is_decode_step, false,
             )?;
-            self.moe.moe_router(
-                &self.stream,
-                self.scratch.router_logits.ptr(),
-                layer.router_bias.ptr(),
-                self.scratch.expert_ids.ptr(),
-                self.scratch.route_w.ptr(),
-                rows,
-                self.cfg.num_experts,
-                self.cfg.top_k,
-                self.cfg.route_scale,
-            )?;
-
-            if layer.experts.is_pinned() {
-                // Pinned-RAM overflow layer: stream active experts via PCIe DMA + Tensor Core GEMM!
-                self.run_grouped_moe_prefill(layer_idx, rows)?;
-            } else if rows == 1 {
-                match &layer.experts {
-                    ExpertWeights::Nvfp4 {
-                        w13_u8,
-                        w13_scale,
-                        w13_gs,
-                        w2_u8,
-                        w2_scale,
-                        w2_gs,
-                        ..
-                    } => {
-                        self.moe.nvfp4_gate_up_situ(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            self.scratch.route_w.ptr(),
-                            w13_u8.ptr(),
-                            w13_scale.ptr(),
-                            w13_gs.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            rows,
-                            self.cfg.top_k,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.nvfp4_down_reduce(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            w2_u8.ptr(),
-                            w2_scale.ptr(),
-                            w2_gs.ptr(),
-                            self.scratch.moe_out.ptr(),
-                            rows,
-                            self.cfg.top_k,
-                            d,
-                            self.cfg.inter,
-                        )?;
-                    }
-                    ExpertWeights::Mxfp8 {
-                        w13_fp8,
-                        w13_scale,
-                        w2_fp8,
-                        w2_scale,
-                    } => {
-                        self.moe.mxfp8_gate_up_situ(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            self.scratch.route_w.ptr(),
-                            w13_fp8.ptr(),
-                            w13_scale.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            rows,
-                            self.cfg.top_k,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.mxfp8_down_reduce(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            w2_fp8.ptr(),
-                            w2_scale.ptr(),
-                            self.scratch.moe_out.ptr(),
-                            rows,
-                            self.cfg.top_k,
-                            d,
-                            self.cfg.inter,
-                        )?;
-                    }
-                    ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
-                        unreachable!()
-                    }
-                }
-            } else if rows < 32 || (d % 64 == 0 && self.cfg.inter % 64 == 0) {
-                let use_tc_prefill = rows >= 32 && d % 64 == 0 && self.cfg.inter % 64 == 0;
-                let max_active = (rows * self.cfg.top_k).min(self.cfg.num_experts);
-                self.moe.group_small_batch(
-                    &self.stream,
-                    self.scratch.expert_ids.ptr(),
-                    self.scratch.route_w.ptr(),
-                    self.scratch.moe_unique_experts.ptr(),
-                    self.scratch.moe_expert_offsets.ptr(),
-                    self.scratch.moe_num_active.ptr(),
-                    self.scratch.sorted_src_rows.ptr(),
-                    self.scratch.sorted_gammas.ptr(),
-                    self.scratch.tok_slot_pos.ptr(),
-                    rows,
-                    self.cfg.top_k,
-                    self.cfg.num_experts,
-                )?;
-                match &layer.experts {
-                    ExpertWeights::Nvfp4 {
-                        w13_u8,
-                        w13_scale,
-                        w13_gs,
-                        w2_u8,
-                        w2_scale,
-                        w2_gs,
-                        ..
-                    } => {
-                        if use_tc_prefill {
-                            self.moe.nvfp4_pf_gate_up_situ(
-                                &self.stream,
-                                self.scratch.mlp_in.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                self.scratch.sorted_src_rows.ptr(),
-                                self.scratch.sorted_gammas.ptr(),
-                                w13_u8.ptr(),
-                                w13_scale.ptr(),
-                                w13_gs.ptr(),
-                                self.scratch.moe_mid.ptr(),
-                                max_active,
-                                self.cfg.inter,
-                                d,
-                                self.cfg.gate_softcap,
-                                self.cfg.up_softcap,
-                            )?;
-                            self.moe.nvfp4_pf_down(
-                                &self.stream,
-                                self.scratch.moe_mid.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                w2_u8.ptr(),
-                                w2_scale.ptr(),
-                                w2_gs.ptr(),
-                                self.scratch.sorted_y.ptr(),
-                                max_active,
-                                d,
-                                self.cfg.inter,
-                            )?;
-                        } else {
-                            self.moe.nvfp4_gate_up_situ_batched(
-                                &self.stream,
-                                self.scratch.mlp_in.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                self.scratch.sorted_src_rows.ptr(),
-                                self.scratch.sorted_gammas.ptr(),
-                                w13_u8.ptr(),
-                                w13_scale.ptr(),
-                                w13_gs.ptr(),
-                                self.scratch.moe_mid.ptr(),
-                                max_active,
-                                self.cfg.inter,
-                                d,
-                                self.cfg.gate_softcap,
-                                self.cfg.up_softcap,
-                            )?;
-                            self.moe.nvfp4_down_batched(
-                                &self.stream,
-                                self.scratch.moe_mid.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                w2_u8.ptr(),
-                                w2_scale.ptr(),
-                                w2_gs.ptr(),
-                                self.scratch.sorted_y.ptr(),
-                                max_active,
-                                d,
-                                self.cfg.inter,
-                            )?;
-                        }
-                    }
-                    ExpertWeights::Mxfp8 {
-                        w13_fp8,
-                        w13_scale,
-                        w2_fp8,
-                        w2_scale,
-                    } => {
-                        if use_tc_prefill {
-                            self.moe.mxfp8_pf_gate_up_situ(
-                                &self.stream,
-                                self.scratch.mlp_in.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                self.scratch.sorted_src_rows.ptr(),
-                                self.scratch.sorted_gammas.ptr(),
-                                w13_fp8.ptr(),
-                                w13_scale.ptr(),
-                                self.scratch.moe_mid.ptr(),
-                                max_active,
-                                self.cfg.inter,
-                                d,
-                                self.cfg.gate_softcap,
-                                self.cfg.up_softcap,
-                            )?;
-                            self.moe.mxfp8_pf_down(
-                                &self.stream,
-                                self.scratch.moe_mid.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                w2_fp8.ptr(),
-                                w2_scale.ptr(),
-                                self.scratch.sorted_y.ptr(),
-                                max_active,
-                                d,
-                                self.cfg.inter,
-                            )?;
-                        } else {
-                            self.moe.mxfp8_gate_up_situ_batched(
-                                &self.stream,
-                                self.scratch.mlp_in.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                self.scratch.sorted_src_rows.ptr(),
-                                self.scratch.sorted_gammas.ptr(),
-                                w13_fp8.ptr(),
-                                w13_scale.ptr(),
-                                self.scratch.moe_mid.ptr(),
-                                max_active,
-                                self.cfg.inter,
-                                d,
-                                self.cfg.gate_softcap,
-                                self.cfg.up_softcap,
-                            )?;
-                            self.moe.mxfp8_down_batched(
-                                &self.stream,
-                                self.scratch.moe_mid.ptr(),
-                                self.scratch.moe_unique_experts.ptr(),
-                                self.scratch.moe_expert_offsets.ptr(),
-                                self.scratch.moe_num_active.ptr(),
-                                w2_fp8.ptr(),
-                                w2_scale.ptr(),
-                                self.scratch.sorted_y.ptr(),
-                                max_active,
-                                d,
-                                self.cfg.inter,
-                            )?;
-                        }
-                    }
-                    ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
-                        unreachable!()
-                    }
-                }
-                self.moe.reduce_sorted_slots_bf16(
-                    &self.stream,
-                    self.scratch.sorted_y.ptr(),
-                    self.scratch.tok_slot_pos.ptr(),
-                    self.scratch.moe_out.ptr(),
-                    rows,
-                    self.cfg.top_k,
-                    d,
-                )?;
-            } else {
-                // Fallback for unaligned expert dimensions (`d % 64 != 0` or `inter % 64 != 0`).
-                self.run_grouped_moe_prefill(layer_idx, rows)?;
-            }
 
             // --- E. Post-MLP ShortConv + Residual Update ---
             if save_sconv_hist {
@@ -4345,34 +4186,358 @@ impl Inkling2LoopEngine {
         Ok(())
     }
 
-    fn run_grouped_moe_prefill(&self, layer_idx: usize, rows: usize) -> Result<(), Box<dyn Error>> {
-        let layer = &self.layers[layer_idx];
-        let e_cnt = self.cfg.num_experts;
-        let top_k = self.cfg.top_k;
+    #[allow(clippy::too_many_arguments)]
+    fn forward_moe_layer(
+        backend: &mut Inkling2MoeBackend,
+        cfg: &Inkling2Config,
+        scratch: &Scratch,
+        lin: &LinearKernels,
+        ops: &Inkling2OpsKernels,
+        stream: &Stream,
+        layer: &Inkling2LayerDense,
+        layer_idx: usize,
+        rows: usize,
+        is_decode_step: bool,
+        batched: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let d = cfg.hidden;
+        lin.linear_bf16(
+            stream,
+            scratch.mlp_in.ptr(),
+            d,
+            layer.router_w.ptr(),
+            scratch.router_logits.ptr(),
+            cfg.num_experts,
+            rows,
+            cfg.num_experts,
+            d,
+            true,
+        )?;
+        let (moe, experts) = match backend {
+            Inkling2MoeBackend::ResidentNvfp4 { moe, layers } => (moe, &layers[layer_idx]),
+            Inkling2MoeBackend::TieredExl3(moe) => {
+                return moe.forward(
+                    cfg, stream, ops, layer_idx, scratch.router_logits.ptr(), layer.router_bias.ptr(),
+                    scratch.mlp_in.ptr(), scratch.moe_out.ptr(), rows, is_decode_step,
+                );
+            }
+        };
+        moe.moe_router(
+            stream,
+            scratch.router_logits.ptr(),
+            layer.router_bias.ptr(),
+            scratch.expert_ids.ptr(),
+            scratch.route_w.ptr(),
+            rows,
+            cfg.num_experts,
+            cfg.top_k,
+            cfg.route_scale,
+        )?;
+
+        if experts.is_pinned() {
+            // Pinned-RAM overflow layer: stream active experts via PCIe DMA + Tensor Core GEMM!
+            Self::run_grouped_moe_prefill(moe, experts, cfg, scratch, stream, lin, layer_idx, rows)?;
+        } else if rows == 1 && !batched {
+            match experts {
+                ExpertWeights::Nvfp4 {
+                    w13_u8,
+                    w13_scale,
+                    w13_gs,
+                    w2_u8,
+                    w2_scale,
+                    w2_gs,
+                    ..
+                } => {
+                    moe.nvfp4_gate_up_situ(
+                        stream,
+                        scratch.mlp_in.ptr(),
+                        scratch.expert_ids.ptr(),
+                        scratch.route_w.ptr(),
+                        w13_u8.ptr(),
+                        w13_scale.ptr(),
+                        w13_gs.ptr(),
+                        scratch.moe_mid.ptr(),
+                        rows,
+                        cfg.top_k,
+                        cfg.inter,
+                        d,
+                        cfg.gate_softcap,
+                        cfg.up_softcap,
+                    )?;
+                    moe.nvfp4_down_reduce(
+                        stream,
+                        scratch.moe_mid.ptr(),
+                        scratch.expert_ids.ptr(),
+                        w2_u8.ptr(),
+                        w2_scale.ptr(),
+                        w2_gs.ptr(),
+                        scratch.moe_out.ptr(),
+                        rows,
+                        cfg.top_k,
+                        d,
+                        cfg.inter,
+                    )?;
+                }
+                ExpertWeights::Mxfp8 {
+                    w13_fp8,
+                    w13_scale,
+                    w2_fp8,
+                    w2_scale,
+                } => {
+                    moe.mxfp8_gate_up_situ(
+                        stream,
+                        scratch.mlp_in.ptr(),
+                        scratch.expert_ids.ptr(),
+                        scratch.route_w.ptr(),
+                        w13_fp8.ptr(),
+                        w13_scale.ptr(),
+                        scratch.moe_mid.ptr(),
+                        rows,
+                        cfg.top_k,
+                        cfg.inter,
+                        d,
+                        cfg.gate_softcap,
+                        cfg.up_softcap,
+                    )?;
+                    moe.mxfp8_down_reduce(
+                        stream,
+                        scratch.moe_mid.ptr(),
+                        scratch.expert_ids.ptr(),
+                        w2_fp8.ptr(),
+                        w2_scale.ptr(),
+                        scratch.moe_out.ptr(),
+                        rows,
+                        cfg.top_k,
+                        d,
+                        cfg.inter,
+                    )?;
+                }
+                ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
+                    unreachable!()
+                }
+            }
+        } else if rows < 32 || (d % 64 == 0 && cfg.inter % 64 == 0) {
+            let use_tc_prefill = rows >= 32 && d % 64 == 0 && cfg.inter % 64 == 0;
+            let max_active = (rows * cfg.top_k).min(cfg.num_experts);
+            moe.group_small_batch(
+                stream,
+                scratch.expert_ids.ptr(),
+                scratch.route_w.ptr(),
+                scratch.moe_unique_experts.ptr(),
+                scratch.moe_expert_offsets.ptr(),
+                scratch.moe_num_active.ptr(),
+                scratch.sorted_src_rows.ptr(),
+                scratch.sorted_gammas.ptr(),
+                scratch.tok_slot_pos.ptr(),
+                rows,
+                cfg.top_k,
+                cfg.num_experts,
+            )?;
+            match experts {
+                ExpertWeights::Nvfp4 {
+                    w13_u8,
+                    w13_scale,
+                    w13_gs,
+                    w2_u8,
+                    w2_scale,
+                    w2_gs,
+                    ..
+                } => {
+                    if use_tc_prefill {
+                        moe.nvfp4_pf_gate_up_situ(
+                            stream,
+                            scratch.mlp_in.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            scratch.sorted_src_rows.ptr(),
+                            scratch.sorted_gammas.ptr(),
+                            w13_u8.ptr(),
+                            w13_scale.ptr(),
+                            w13_gs.ptr(),
+                            scratch.moe_mid.ptr(),
+                            max_active,
+                            cfg.inter,
+                            d,
+                            cfg.gate_softcap,
+                            cfg.up_softcap,
+                        )?;
+                        moe.nvfp4_pf_down(
+                            stream,
+                            scratch.moe_mid.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            w2_u8.ptr(),
+                            w2_scale.ptr(),
+                            w2_gs.ptr(),
+                            scratch.sorted_y.ptr(),
+                            max_active,
+                            d,
+                            cfg.inter,
+                        )?;
+                    } else {
+                        moe.nvfp4_gate_up_situ_batched(
+                            stream,
+                            scratch.mlp_in.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            scratch.sorted_src_rows.ptr(),
+                            scratch.sorted_gammas.ptr(),
+                            w13_u8.ptr(),
+                            w13_scale.ptr(),
+                            w13_gs.ptr(),
+                            scratch.moe_mid.ptr(),
+                            max_active,
+                            cfg.inter,
+                            d,
+                            cfg.gate_softcap,
+                            cfg.up_softcap,
+                        )?;
+                        moe.nvfp4_down_batched(
+                            stream,
+                            scratch.moe_mid.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            w2_u8.ptr(),
+                            w2_scale.ptr(),
+                            w2_gs.ptr(),
+                            scratch.sorted_y.ptr(),
+                            max_active,
+                            d,
+                            cfg.inter,
+                        )?;
+                    }
+                }
+                ExpertWeights::Mxfp8 {
+                    w13_fp8,
+                    w13_scale,
+                    w2_fp8,
+                    w2_scale,
+                } => {
+                    if use_tc_prefill {
+                        moe.mxfp8_pf_gate_up_situ(
+                            stream,
+                            scratch.mlp_in.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            scratch.sorted_src_rows.ptr(),
+                            scratch.sorted_gammas.ptr(),
+                            w13_fp8.ptr(),
+                            w13_scale.ptr(),
+                            scratch.moe_mid.ptr(),
+                            max_active,
+                            cfg.inter,
+                            d,
+                            cfg.gate_softcap,
+                            cfg.up_softcap,
+                        )?;
+                        moe.mxfp8_pf_down(
+                            stream,
+                            scratch.moe_mid.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            w2_fp8.ptr(),
+                            w2_scale.ptr(),
+                            scratch.sorted_y.ptr(),
+                            max_active,
+                            d,
+                            cfg.inter,
+                        )?;
+                    } else {
+                        moe.mxfp8_gate_up_situ_batched(
+                            stream,
+                            scratch.mlp_in.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            scratch.sorted_src_rows.ptr(),
+                            scratch.sorted_gammas.ptr(),
+                            w13_fp8.ptr(),
+                            w13_scale.ptr(),
+                            scratch.moe_mid.ptr(),
+                            max_active,
+                            cfg.inter,
+                            d,
+                            cfg.gate_softcap,
+                            cfg.up_softcap,
+                        )?;
+                        moe.mxfp8_down_batched(
+                            stream,
+                            scratch.moe_mid.ptr(),
+                            scratch.moe_unique_experts.ptr(),
+                            scratch.moe_expert_offsets.ptr(),
+                            scratch.moe_num_active.ptr(),
+                            w2_fp8.ptr(),
+                            w2_scale.ptr(),
+                            scratch.sorted_y.ptr(),
+                            max_active,
+                            d,
+                            cfg.inter,
+                        )?;
+                    }
+                }
+                ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
+                    unreachable!()
+                }
+            }
+            moe.reduce_sorted_slots_bf16(
+                stream,
+                scratch.sorted_y.ptr(),
+                scratch.tok_slot_pos.ptr(),
+                scratch.moe_out.ptr(),
+                rows,
+                cfg.top_k,
+                d,
+            )?;
+        } else {
+            // Fallback for unaligned expert dimensions (`d % 64 != 0` or `inter % 64 != 0`).
+            Self::run_grouped_moe_prefill(moe, experts, cfg, scratch, stream, lin, layer_idx, rows)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_grouped_moe_prefill(
+        moe: &Nvfp4MoeKernels,
+        experts: &ExpertWeights,
+        cfg: &Inkling2Config,
+        scratch: &Scratch,
+        stream: &Stream,
+        lin: &LinearKernels,
+        layer_idx: usize,
+        rows: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let e_cnt = cfg.num_experts;
+        let top_k = cfg.top_k;
         let total = rows * top_k;
-        let d = self.cfg.hidden;
-        let inter = self.cfg.inter;
+        let d = cfg.hidden;
+        let inter = cfg.inter;
 
         let mut h_ids = vec![0i32; total];
         let mut h_rw = vec![0.0f32; total];
         unsafe {
-            self.stream.dtoh_async(h_ids.as_mut_ptr() as *mut u8, self.scratch.expert_ids.ptr(), total * 4)?;
-            self.stream.dtoh_async(h_rw.as_mut_ptr() as *mut u8, self.scratch.route_w.ptr(), total * 4)?;
+            stream.dtoh_async(h_ids.as_mut_ptr() as *mut u8, scratch.expert_ids.ptr(), total * 4)?;
+            stream.dtoh_async(h_rw.as_mut_ptr() as *mut u8, scratch.route_w.ptr(), total * 4)?;
         }
-        self.stream.synchronize()?;
+        stream.synchronize()?;
 
         let mut counts = vec![0usize; e_cnt];
         for (i, &eid) in h_ids.iter().enumerate() {
             if eid < 0 || (eid as usize) >= e_cnt {
                 let mut h_rl = vec![0.0f32; rows * e_cnt];
                 unsafe {
-                    self.stream.dtoh_async(
+                    stream.dtoh_async(
                         h_rl.as_mut_ptr() as *mut u8,
-                        self.scratch.router_logits.ptr(),
+                        scratch.router_logits.ptr(),
                         h_rl.len() * 4,
                     )?;
                 }
-                self.stream.synchronize()?;
+                stream.synchronize()?;
                 let r = i / top_k;
                 let sample = &h_rl[r * e_cnt..(r * e_cnt + 8).min(h_rl.len())];
                 return Err(format!(
@@ -4403,15 +4568,15 @@ impl Inkling2LoopEngine {
         }
 
         unsafe {
-            self.stream.htod_async(self.scratch.sorted_src_rows.ptr(), src_rows.as_ptr() as *const u8, total * 4)?;
-            self.stream.htod_async(self.scratch.sorted_gammas.ptr(), sorted_gammas.as_ptr() as *const u8, total * 4)?;
-            self.stream.htod_async(self.scratch.tok_slot_pos.ptr(), tok_slot_pos.as_ptr() as *const u8, total * 4)?;
+            stream.htod_async(scratch.sorted_src_rows.ptr(), src_rows.as_ptr() as *const u8, total * 4)?;
+            stream.htod_async(scratch.sorted_gammas.ptr(), sorted_gammas.as_ptr() as *const u8, total * 4)?;
+            stream.htod_async(scratch.tok_slot_pos.ptr(), tok_slot_pos.as_ptr() as *const u8, total * 4)?;
         }
-        self.moe.gather_rows_bf16(
-            &self.stream,
-            self.scratch.mlp_in.ptr(),
-            self.scratch.sorted_src_rows.ptr(),
-            self.scratch.sorted_x.ptr(),
+        moe.gather_rows_bf16(
+            stream,
+            scratch.mlp_in.ptr(),
+            scratch.sorted_src_rows.ptr(),
+            scratch.sorted_x.ptr(),
             total,
             d,
         )?;
@@ -4423,16 +4588,16 @@ impl Inkling2LoopEngine {
                 continue;
             }
             // Dequantize expert `e` w13 -> `exp_w_bf16 [2*inter, d]`
-            match &layer.experts {
+            match experts {
                 ExpertWeights::Nvfp4 { w13_u8, w13_scale, w13_gs_host, .. } => {
                     let w_stride = 2 * inter * (d / 2);
                     let s_stride = 2 * inter * (d / 16);
-                    self.moe.dequant_nvfp4_to_bf16(
-                        &self.stream,
+                    moe.dequant_nvfp4_to_bf16(
+                        stream,
                         w13_u8.at(e * w_stride),
                         w13_scale.at(e * s_stride),
                         w13_gs_host[e],
-                        self.scratch.exp_w_bf16.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         2 * inter,
                         d,
                     )?;
@@ -4440,11 +4605,11 @@ impl Inkling2LoopEngine {
                 ExpertWeights::Mxfp8 { w13_fp8, w13_scale, .. } => {
                     let w_stride = 2 * inter * d;
                     let s_stride = 2 * inter * (d / 32);
-                    self.moe.dequant_mxfp8_to_bf16(
-                        &self.stream,
+                    moe.dequant_mxfp8_to_bf16(
+                        stream,
                         w13_fp8.at(e * w_stride),
                         w13_scale.at(e * s_stride),
-                        self.scratch.exp_w_bf16.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         2 * inter,
                         d,
                     )?;
@@ -4453,15 +4618,15 @@ impl Inkling2LoopEngine {
                     let w_stride = 2 * inter * (d / 2);
                     let s_stride = 2 * inter * (d / 16);
                     unsafe {
-                        self.stream.htod_async(self.scratch.stage_exp_w.ptr(), w13_u8.as_ptr().add(e * w_stride), w_stride)?;
-                        self.stream.htod_async(self.scratch.stage_exp_s.ptr(), w13_scale.as_ptr().add(e * s_stride), s_stride)?;
+                        stream.htod_async(scratch.stage_exp_w.ptr(), w13_u8.as_ptr().add(e * w_stride), w_stride)?;
+                        stream.htod_async(scratch.stage_exp_s.ptr(), w13_scale.as_ptr().add(e * s_stride), s_stride)?;
                     }
-                    self.moe.dequant_nvfp4_to_bf16(
-                        &self.stream,
-                        self.scratch.stage_exp_w.ptr(),
-                        self.scratch.stage_exp_s.ptr(),
+                    moe.dequant_nvfp4_to_bf16(
+                        stream,
+                        scratch.stage_exp_w.ptr(),
+                        scratch.stage_exp_s.ptr(),
                         w13_gs_host[e],
-                        self.scratch.exp_w_bf16.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         2 * inter,
                         d,
                     )?;
@@ -4470,53 +4635,53 @@ impl Inkling2LoopEngine {
                     let w_stride = 2 * inter * d;
                     let s_stride = 2 * inter * (d / 32);
                     unsafe {
-                        self.stream.htod_async(self.scratch.stage_exp_w.ptr(), w13_fp8.as_ptr().add(e * w_stride), w_stride)?;
-                        self.stream.htod_async(self.scratch.stage_exp_s.ptr(), w13_scale.as_ptr().add(e * s_stride), s_stride)?;
+                        stream.htod_async(scratch.stage_exp_w.ptr(), w13_fp8.as_ptr().add(e * w_stride), w_stride)?;
+                        stream.htod_async(scratch.stage_exp_s.ptr(), w13_scale.as_ptr().add(e * s_stride), s_stride)?;
                     }
-                    self.moe.dequant_mxfp8_to_bf16(
-                        &self.stream,
-                        self.scratch.stage_exp_w.ptr(),
-                        self.scratch.stage_exp_s.ptr(),
-                        self.scratch.exp_w_bf16.ptr(),
+                    moe.dequant_mxfp8_to_bf16(
+                        stream,
+                        scratch.stage_exp_w.ptr(),
+                        scratch.stage_exp_s.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         2 * inter,
                         d,
                     )?;
                 }
             }
-            self.lin.linear_bf16(
-                &self.stream,
-                self.scratch.sorted_x.at(off * d * 2),
+            lin.linear_bf16(
+                stream,
+                scratch.sorted_x.at(off * d * 2),
                 d,
-                self.scratch.exp_w_bf16.ptr(),
-                self.scratch.sorted_gu.at(off * 2 * inter * 2),
+                scratch.exp_w_bf16.ptr(),
+                scratch.sorted_gu.at(off * 2 * inter * 2),
                 2 * inter,
                 cnt,
                 2 * inter,
                 d,
                 false,
             )?;
-            self.moe.situ_interleaved_bf16(
-                &self.stream,
-                self.scratch.sorted_gu.at(off * 2 * inter * 2),
-                self.scratch.sorted_gammas.at(off * 4),
-                self.scratch.moe_mid.at(off * inter * 2),
+            moe.situ_interleaved_bf16(
+                stream,
+                scratch.sorted_gu.at(off * 2 * inter * 2),
+                scratch.sorted_gammas.at(off * 4),
+                scratch.moe_mid.at(off * inter * 2),
                 cnt,
                 inter,
-                self.cfg.gate_softcap,
-                self.cfg.up_softcap,
+                cfg.gate_softcap,
+                cfg.up_softcap,
             )?;
 
             // Dequantize expert `e` w2 -> `exp_w_bf16 [d, inter]`
-            match &layer.experts {
+            match experts {
                 ExpertWeights::Nvfp4 { w2_u8, w2_scale, w2_gs_host, .. } => {
                     let w_stride = d * (inter / 2);
                     let s_stride = d * (inter / 16);
-                    self.moe.dequant_nvfp4_to_bf16(
-                        &self.stream,
+                    moe.dequant_nvfp4_to_bf16(
+                        stream,
                         w2_u8.at(e * w_stride),
                         w2_scale.at(e * s_stride),
                         w2_gs_host[e],
-                        self.scratch.exp_w_bf16.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         d,
                         inter,
                     )?;
@@ -4524,11 +4689,11 @@ impl Inkling2LoopEngine {
                 ExpertWeights::Mxfp8 { w2_fp8, w2_scale, .. } => {
                     let w_stride = d * inter;
                     let s_stride = d * (inter / 32);
-                    self.moe.dequant_mxfp8_to_bf16(
-                        &self.stream,
+                    moe.dequant_mxfp8_to_bf16(
+                        stream,
                         w2_fp8.at(e * w_stride),
                         w2_scale.at(e * s_stride),
-                        self.scratch.exp_w_bf16.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         d,
                         inter,
                     )?;
@@ -4537,15 +4702,15 @@ impl Inkling2LoopEngine {
                     let w_stride = d * (inter / 2);
                     let s_stride = d * (inter / 16);
                     unsafe {
-                        self.stream.htod_async(self.scratch.stage_exp_w.ptr(), w2_u8.as_ptr().add(e * w_stride), w_stride)?;
-                        self.stream.htod_async(self.scratch.stage_exp_s.ptr(), w2_scale.as_ptr().add(e * s_stride), s_stride)?;
+                        stream.htod_async(scratch.stage_exp_w.ptr(), w2_u8.as_ptr().add(e * w_stride), w_stride)?;
+                        stream.htod_async(scratch.stage_exp_s.ptr(), w2_scale.as_ptr().add(e * s_stride), s_stride)?;
                     }
-                    self.moe.dequant_nvfp4_to_bf16(
-                        &self.stream,
-                        self.scratch.stage_exp_w.ptr(),
-                        self.scratch.stage_exp_s.ptr(),
+                    moe.dequant_nvfp4_to_bf16(
+                        stream,
+                        scratch.stage_exp_w.ptr(),
+                        scratch.stage_exp_s.ptr(),
                         w2_gs_host[e],
-                        self.scratch.exp_w_bf16.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         d,
                         inter,
                     )?;
@@ -4554,25 +4719,25 @@ impl Inkling2LoopEngine {
                     let w_stride = d * inter;
                     let s_stride = d * (inter / 32);
                     unsafe {
-                        self.stream.htod_async(self.scratch.stage_exp_w.ptr(), w2_fp8.as_ptr().add(e * w_stride), w_stride)?;
-                        self.stream.htod_async(self.scratch.stage_exp_s.ptr(), w2_scale.as_ptr().add(e * s_stride), s_stride)?;
+                        stream.htod_async(scratch.stage_exp_w.ptr(), w2_fp8.as_ptr().add(e * w_stride), w_stride)?;
+                        stream.htod_async(scratch.stage_exp_s.ptr(), w2_scale.as_ptr().add(e * s_stride), s_stride)?;
                     }
-                    self.moe.dequant_mxfp8_to_bf16(
-                        &self.stream,
-                        self.scratch.stage_exp_w.ptr(),
-                        self.scratch.stage_exp_s.ptr(),
-                        self.scratch.exp_w_bf16.ptr(),
+                    moe.dequant_mxfp8_to_bf16(
+                        stream,
+                        scratch.stage_exp_w.ptr(),
+                        scratch.stage_exp_s.ptr(),
+                        scratch.exp_w_bf16.ptr(),
                         d,
                         inter,
                     )?;
                 }
             }
-            self.lin.linear_bf16(
-                &self.stream,
-                self.scratch.moe_mid.at(off * inter * 2),
+            lin.linear_bf16(
+                stream,
+                scratch.moe_mid.at(off * inter * 2),
                 inter,
-                self.scratch.exp_w_bf16.ptr(),
-                self.scratch.sorted_y.at(off * d * 2),
+                scratch.exp_w_bf16.ptr(),
+                scratch.sorted_y.at(off * d * 2),
                 d,
                 cnt,
                 d,
@@ -4581,11 +4746,11 @@ impl Inkling2LoopEngine {
             )?;
         }
 
-        self.moe.reduce_sorted_slots_bf16(
-            &self.stream,
-            self.scratch.sorted_y.ptr(),
-            self.scratch.tok_slot_pos.ptr(),
-            self.scratch.moe_out.ptr(),
+        moe.reduce_sorted_slots_bf16(
+            stream,
+            scratch.sorted_y.ptr(),
+            scratch.tok_slot_pos.ptr(),
+            scratch.moe_out.ptr(),
             rows,
             top_k,
             d,
@@ -4776,6 +4941,7 @@ impl Inkling2LoopEngine {
                 is_last,
                 vision_spans,
                 Some(&req_vision_keys),
+                false,
             )?;
             off += chunk_len;
         }
@@ -4788,6 +4954,7 @@ impl Inkling2LoopEngine {
                 true,
                 vision_spans,
                 Some(&req_vision_keys),
+                false,
             )?;
         }
         let logits = last_logits.ok_or("prefill produced no logits")?;
@@ -4818,6 +4985,7 @@ impl Inkling2LoopEngine {
         min_pos: usize,
         compute_logits: bool,
         all_greedy: bool,
+        is_decode_step: bool,
     ) -> Result<(), Box<dyn Error>> {
         let b = tokens.len();
         assert!(b > 0 && b <= ws.wave_b && b <= self.scratch.max_rows);
@@ -4894,7 +5062,7 @@ impl Inkling2LoopEngine {
         for visit_idx in 0..self.visits.len() {
             let (layer_idx, pass_idx) = self.visits[visit_idx];
 
-            if layer_idx == self.cfg.core_start {
+            if self.cfg.has_loop() && layer_idx == self.cfg.core_start {
                 if pass_idx == 0 {
                     prelude_blocks = num_blocks;
                     self.stream.dtod_async(
@@ -5503,222 +5671,10 @@ impl Inkling2LoopEngine {
                 )?;
             }
 
-            // --- D. Sparse MoE MLP (reusing existing NVFP4 / MXFP8 single or batched paths) ---
-            self.lin.linear_bf16(
-                &self.stream,
-                self.scratch.mlp_in.ptr(),
-                d,
-                layer.router_w.ptr(),
-                self.scratch.router_logits.ptr(),
-                self.cfg.num_experts,
-                b,
-                self.cfg.num_experts,
-                d,
-                true,
+            Self::forward_moe_layer(
+                &mut self.moe_backend, &self.cfg, &self.scratch, &self.lin, &self.ops,
+                &self.stream, layer, layer_idx, b, is_decode_step, true,
             )?;
-            self.moe.moe_router(
-                &self.stream,
-                self.scratch.router_logits.ptr(),
-                layer.router_bias.ptr(),
-                self.scratch.expert_ids.ptr(),
-                self.scratch.route_w.ptr(),
-                b,
-                self.cfg.num_experts,
-                self.cfg.top_k,
-                self.cfg.route_scale,
-            )?;
-
-            if layer.experts.is_pinned() {
-                self.run_grouped_moe_prefill(layer_idx, b)?;
-            } else if b == 1 {
-                match &layer.experts {
-                    ExpertWeights::Nvfp4 {
-                        w13_u8,
-                        w13_scale,
-                        w13_gs,
-                        w2_u8,
-                        w2_scale,
-                        w2_gs,
-                        ..
-                    } => {
-                        self.moe.nvfp4_gate_up_situ(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            self.scratch.route_w.ptr(),
-                            w13_u8.ptr(),
-                            w13_scale.ptr(),
-                            w13_gs.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            b,
-                            self.cfg.top_k,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.nvfp4_down_reduce(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            w2_u8.ptr(),
-                            w2_scale.ptr(),
-                            w2_gs.ptr(),
-                            self.scratch.moe_out.ptr(),
-                            b,
-                            self.cfg.top_k,
-                            d,
-                            self.cfg.inter,
-                        )?;
-                    }
-                    ExpertWeights::Mxfp8 {
-                        w13_fp8,
-                        w13_scale,
-                        w2_fp8,
-                        w2_scale,
-                    } => {
-                        self.moe.mxfp8_gate_up_situ(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            self.scratch.route_w.ptr(),
-                            w13_fp8.ptr(),
-                            w13_scale.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            b,
-                            self.cfg.top_k,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.mxfp8_down_reduce(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.expert_ids.ptr(),
-                            w2_fp8.ptr(),
-                            w2_scale.ptr(),
-                            self.scratch.moe_out.ptr(),
-                            b,
-                            self.cfg.top_k,
-                            d,
-                            self.cfg.inter,
-                        )?;
-                    }
-                    ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
-                        unreachable!()
-                    }
-                }
-            } else {
-                let max_active = (b * self.cfg.top_k).min(self.cfg.num_experts);
-                self.moe.group_small_batch(
-                    &self.stream,
-                    self.scratch.expert_ids.ptr(),
-                    self.scratch.route_w.ptr(),
-                    self.scratch.moe_unique_experts.ptr(),
-                    self.scratch.moe_expert_offsets.ptr(),
-                    self.scratch.moe_num_active.ptr(),
-                    self.scratch.sorted_src_rows.ptr(),
-                    self.scratch.sorted_gammas.ptr(),
-                    self.scratch.tok_slot_pos.ptr(),
-                    b,
-                    self.cfg.top_k,
-                    self.cfg.num_experts,
-                )?;
-                match &layer.experts {
-                    ExpertWeights::Nvfp4 {
-                        w13_u8,
-                        w13_scale,
-                        w13_gs,
-                        w2_u8,
-                        w2_scale,
-                        w2_gs,
-                        ..
-                    } => {
-                        self.moe.nvfp4_gate_up_situ_batched(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            self.scratch.sorted_src_rows.ptr(),
-                            self.scratch.sorted_gammas.ptr(),
-                            w13_u8.ptr(),
-                            w13_scale.ptr(),
-                            w13_gs.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            max_active,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.nvfp4_down_batched(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            w2_u8.ptr(),
-                            w2_scale.ptr(),
-                            w2_gs.ptr(),
-                            self.scratch.sorted_y.ptr(),
-                            max_active,
-                            d,
-                            self.cfg.inter,
-                        )?;
-                    }
-                    ExpertWeights::Mxfp8 {
-                        w13_fp8,
-                        w13_scale,
-                        w2_fp8,
-                        w2_scale,
-                    } => {
-                        self.moe.mxfp8_gate_up_situ_batched(
-                            &self.stream,
-                            self.scratch.mlp_in.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            self.scratch.sorted_src_rows.ptr(),
-                            self.scratch.sorted_gammas.ptr(),
-                            w13_fp8.ptr(),
-                            w13_scale.ptr(),
-                            self.scratch.moe_mid.ptr(),
-                            max_active,
-                            self.cfg.inter,
-                            d,
-                            self.cfg.gate_softcap,
-                            self.cfg.up_softcap,
-                        )?;
-                        self.moe.mxfp8_down_batched(
-                            &self.stream,
-                            self.scratch.moe_mid.ptr(),
-                            self.scratch.moe_unique_experts.ptr(),
-                            self.scratch.moe_expert_offsets.ptr(),
-                            self.scratch.moe_num_active.ptr(),
-                            w2_fp8.ptr(),
-                            w2_scale.ptr(),
-                            self.scratch.sorted_y.ptr(),
-                            max_active,
-                            d,
-                            self.cfg.inter,
-                        )?;
-                    }
-                    ExpertWeights::Nvfp4Pinned { .. } | ExpertWeights::Mxfp8Pinned { .. } => {
-                        unreachable!()
-                    }
-                }
-                self.moe.reduce_sorted_slots_bf16(
-                    &self.stream,
-                    self.scratch.sorted_y.ptr(),
-                    self.scratch.tok_slot_pos.ptr(),
-                    self.scratch.moe_out.ptr(),
-                    b,
-                    self.cfg.top_k,
-                    d,
-                )?;
-            }
 
             // --- E. Batched Post-MLP ShortConv + Residual Update ---
             self.ops.sconv_static_batched(
@@ -5930,7 +5886,7 @@ impl Inkling2BatchWorkspace {
 
 impl InferenceEngine for Inkling2LoopEngine {
     fn arch(&self) -> ModelArch {
-        ModelArch::Inkling2Loop
+        if self.cfg.has_loop() { ModelArch::Inkling2Loop } else { ModelArch::Inkling2 }
     }
 
     fn chat_template(&self) -> ChatTemplateKind {
@@ -5972,24 +5928,48 @@ impl InferenceEngine for Inkling2LoopEngine {
     }
 
     fn pool_stats(&self) -> PoolStats {
-        PoolStats::default()
+        match &self.moe_backend {
+            Inkling2MoeBackend::ResidentNvfp4 { .. } => PoolStats::default(),
+            Inkling2MoeBackend::TieredExl3(moe) => moe.stats(),
+        }
+    }
+
+    fn reset_pool_stats(&mut self) {
+        if let Inkling2MoeBackend::TieredExl3(moe) = &mut self.moe_backend {
+            moe.reset_stats();
+        }
+    }
+
+    fn apply_forward_options(&mut self, opts: ForwardOpts) {
+        if let Inkling2MoeBackend::TieredExl3(moe) = &mut self.moe_backend {
+            moe.apply_forward_options(opts);
+        }
     }
 
     fn expert_hits(&self) -> &[u64] {
-        &self.empty_hits
+        match &self.moe_backend {
+            Inkling2MoeBackend::ResidentNvfp4 { .. } => &[],
+            Inkling2MoeBackend::TieredExl3(moe) => &moe.pool.expert_hits,
+        }
     }
 
     fn health(&self) -> EngineHealth {
         let ls = &self.load_summary;
+        let (ram_slots, vram_am_pinned, ram_am_pinned) = match &self.moe_backend {
+            Inkling2MoeBackend::ResidentNvfp4 { .. } => (0, ls.vram_slots, 0),
+            Inkling2MoeBackend::TieredExl3(moe) => (
+                ls.ram_slots, moe.pool.vram_cache.protected_count(), moe.pool.ram_cache.protected_count(),
+            ),
+        };
         EngineHealth {
             arch: self.arch().as_str(),
             drafter: self.has_drafter(),
             vision: self.vision_spec.is_some(),
             max_ctx: self.max_ctx,
             vram_slots: ls.vram_slots,
-            ram_slots: 0,
-            vram_am_pinned: ls.vram_slots,
-            ram_am_pinned: 0,
+            ram_slots,
+            vram_am_pinned,
+            ram_am_pinned,
         }
     }
 
@@ -6028,6 +6008,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 spec_stats: SpecDecodeStats::default(),
             });
         }
+        self.apply_forward_options(req.fwd_opts);
         let t_pf = Instant::now();
         let (logits, restored, prefix_from_disk) =
             self.prefill_prompt_cached(prompt, req.vision_spans)?;
@@ -6072,7 +6053,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                 self.forward_chunk_argmax(&[anchor_tok], false, false)?[0]
                             } else {
                                 let logits = self
-                                    .forward_chunk(&[anchor_tok], true)?
+                                    .forward_chunk_mm_with_keys(&[anchor_tok], true, &[], None, true)?
                                     .ok_or("decode produced no logits")?;
                                 sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
                             };
@@ -6351,7 +6332,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                     self.forward_chunk_argmax(&[next_tok], false, false)?[0]
                 } else {
                     let logits = self
-                        .forward_chunk(&[next_tok], true)?
+                        .forward_chunk_mm_with_keys(&[next_tok], true, &[], None, true)?
                         .ok_or("decode produced no logits")?;
                     sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
                 };
@@ -6365,8 +6346,13 @@ impl InferenceEngine for Inkling2LoopEngine {
             self.live_state_valid = true;
         }
         let decode_secs = t_dec.elapsed().as_secs_f64();
-        if self.cur_pos > prompt.len() && self.save_turn_end_snapshot().is_err() {
-            self.live_state_valid = false;
+        if self.cur_pos > prompt.len() {
+            // Later prompt prefill must start from an exact-routing prefix.
+            let approximate = matches!(self.moe_backend, Inkling2MoeBackend::TieredExl3(_))
+                && !req.fwd_opts.is_exact_routing(self.cfg.top_k);
+            if approximate || self.save_turn_end_snapshot().is_err() {
+                self.live_state_valid = false;
+            }
         }
 
         Ok(GenerateResult {
@@ -6390,6 +6376,7 @@ impl InferenceEngine for Inkling2LoopEngine {
         if req.seqs.is_empty() {
             return Err("empty shared-prefix batch request".into());
         }
+        self.apply_forward_options(req.fwd_opts);
         if req.shared_prefix_tokens.is_empty() {
             return Err("empty shared_prefix_tokens".into());
         }
@@ -6418,6 +6405,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 seed: spec.seed,
                 fwd_opts: req.fwd_opts,
             };
+            let pool_stats_start = self.pool_stats();
             let res = self.generate_stream(&gen_req, &mut |tok| {
                 on_event(BatchEvent::Token {
                     seq_idx: 0,
@@ -6450,8 +6438,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                 decode_secs: res.decode_secs,
                 spec_stats: res.spec_stats,
                 wave_id: 1,
-                pool_stats_start: PoolStats::default(),
-                pool_stats: PoolStats::default(),
+                pool_stats_start,
+                pool_stats: self.pool_stats(),
                 native_batched: false,
             };
             let _ = on_event(BatchEvent::BranchDone {
@@ -6598,6 +6586,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                     seed: spec.seed,
                     fwd_opts: req.fwd_opts,
                 };
+                let pool_stats_start = self.pool_stats();
                 let res = match self.generate_stream(&gen_req, &mut |tok| {
                     on_event(BatchEvent::Token {
                         seq_idx: idx,
@@ -6635,8 +6624,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                     decode_secs: res.decode_secs,
                     spec_stats: res.spec_stats,
                     wave_id: idx + 1,
-                    pool_stats_start: PoolStats::default(),
-                    pool_stats: PoolStats::default(),
+                    pool_stats_start,
+                    pool_stats: self.pool_stats(),
                     native_batched: false,
                 };
                 let _ = on_event(BatchEvent::BranchDone {
@@ -6660,9 +6649,11 @@ impl InferenceEngine for Inkling2LoopEngine {
         }
 
         let t_pf = Instant::now();
+        let prefill_pool_start = self.pool_stats();
         let (first_logits, prefix_cached_tokens, prefix_from_disk) =
             self.prefill_prompt_cached(req.shared_prefix_tokens, req.shared_vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
+        let shared_prefill_pool_delta = pool_stats_delta(self.pool_stats(), prefill_pool_start);
 
         let eos_id = self.cfg.eos_token_id;
         let is_stop = |tok: i32| tok == eos_id || tok == 199999;
@@ -6709,6 +6700,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                branch_decode_secs: f64,
                                wave_id: usize,
                                native_batched: bool,
+                               pool_range: (PoolStats, PoolStats),
                                finalized: &mut [Option<BatchSeqResult>],
                                on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool| {
             let res = BatchSeqResult {
@@ -6721,7 +6713,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 shared_prefill_tokens: prefix_len,
                 shared_prefill_secs: prefill_secs,
                 shared_prefill_cached_tokens: Some(prefix_cached_tokens),
-                shared_prefill_pool_delta: PoolStats::default(),
+                shared_prefill_pool_delta,
                 wave_prefill_tokens,
                 wave_prefill_secs,
                 scalar_prefill_tokens: 0,
@@ -6729,8 +6721,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                 decode_secs: branch_decode_secs,
                 spec_stats: SpecDecodeStats::default(),
                 wave_id,
-                pool_stats_start: PoolStats::default(),
-                pool_stats: PoolStats::default(),
+                pool_stats_start: pool_range.0,
+                pool_stats: pool_range.1,
                 native_batched,
             };
             let idx = br.orig_idx;
@@ -6748,7 +6740,7 @@ impl InferenceEngine for Inkling2LoopEngine {
         for br in &mut branches {
             if br.spec.max_tokens == 0 {
                 br.finish_reason = "length";
-                finalize_branch(br, 0, 0.0, 0.0, 0, false, &mut finalized, on_event);
+                finalize_branch(br, 0, 0.0, 0.0, 0, false, (PoolStats::default(), PoolStats::default()), &mut finalized, on_event);
                 continue;
             }
             if br.spec.suffix_tokens.is_empty() {
@@ -6760,7 +6752,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 );
                 if is_stop(tok) {
                     br.finish_reason = "stop";
-                    finalize_branch(br, 0, 0.0, 0.0, 0, false, &mut finalized, on_event);
+                    finalize_branch(br, 0, 0.0, 0.0, 0, false, (PoolStats::default(), PoolStats::default()), &mut finalized, on_event);
                 } else if br.spec.max_tokens <= 1 || br.pos >= self.max_ctx {
                     br.generated.push(tok);
                     let keep = on_event(BatchEvent::Token {
@@ -6768,7 +6760,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                         token: tok,
                     });
                     br.finish_reason = if keep { "length" } else { "stop" };
-                    finalize_branch(br, 0, 0.0, 0.0, 0, false, &mut finalized, on_event);
+                    finalize_branch(br, 0, 0.0, 0.0, 0, false, (PoolStats::default(), PoolStats::default()), &mut finalized, on_event);
                 } else {
                     br.pending_first_tok = Some(tok);
                 }
@@ -6838,6 +6830,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 // loop (halving `wave_b` down to 1, then falling back to zero-extra-VRAM scalar
                 // generation) BEFORE any first token of this wave is emitted -> zero mid-stream
                 // reallocation/growth OOM is possible once a wave starts streaming!
+                let wave_pool_start = self.pool_stats();
                 let mut wave_restore_tokens = 0usize;
                 let mut wave_restore_secs = 0.0f64;
                 let alloc_outcome = if wave_b == 1 && peak_est > hard_floor {
@@ -6936,7 +6929,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                             shared_prefill_tokens: prefix_len,
                             shared_prefill_secs: prefill_secs,
                             shared_prefill_cached_tokens: Some(prefix_cached_tokens),
-                            shared_prefill_pool_delta: PoolStats::default(),
+                            shared_prefill_pool_delta,
                             wave_prefill_tokens: wave_restore_tokens,
                             wave_prefill_secs: wave_restore_secs,
                             scalar_prefill_tokens: if spec.max_tokens == 0 {
@@ -6948,8 +6941,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                             decode_secs: res.decode_secs,
                             spec_stats: res.spec_stats,
                             wave_id: this_wave_id,
-                            pool_stats_start: PoolStats::default(),
-                            pool_stats: PoolStats::default(),
+                            pool_stats_start: wave_pool_start,
+                            pool_stats: self.pool_stats(),
                             native_batched: false,
                         };
                         finalized[orig_idx] = Some(seq_res);
@@ -6984,6 +6977,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                 0.0,
                                 this_wave_id,
                                 false,
+                                (wave_pool_start, self.pool_stats()),
                                 &mut finalized,
                                 on_event,
                             );
@@ -7053,6 +7047,10 @@ impl InferenceEngine for Inkling2LoopEngine {
                             needs_logits_mask.push(needs_l);
                         }
 
+                        let is_decode_step = active.iter().all(|&(_, bi)| {
+                            let br = &branches[bi];
+                            br.suffix_consumed == br.spec.suffix_tokens.len()
+                        });
                         self.forward_batch_step(
                             &mut ws,
                             &step_toks,
@@ -7065,6 +7063,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                             min_pos,
                             any_needs_logits,
                             all_greedy,
+                            is_decode_step,
                         )?;
 
                         let mut next_active = Vec::with_capacity(active.len());
@@ -7104,6 +7103,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                     t_wave.elapsed().as_secs_f64(),
                                     this_wave_id,
                                     true,
+                                    (wave_pool_start, self.pool_stats()),
                                     &mut finalized,
                                     on_event,
                                 );
@@ -7122,6 +7122,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                         t_wave.elapsed().as_secs_f64(),
                                         this_wave_id,
                                         true,
+                                        (wave_pool_start, self.pool_stats()),
                                         &mut finalized,
                                         on_event,
                                     );
@@ -7136,6 +7137,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                         t_wave.elapsed().as_secs_f64(),
                                         this_wave_id,
                                         true,
+                                        (wave_pool_start, self.pool_stats()),
                                         &mut finalized,
                                         on_event,
                                     );

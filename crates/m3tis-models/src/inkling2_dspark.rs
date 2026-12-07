@@ -331,11 +331,13 @@ impl Inkling2DSparkDrafter {
         let rank = cfg.markov_rank;
         let vocab = cfg.unpadded_vocab_size;
 
-        // 1. `fuse_weight [4, 4]` BF16 -> row-wise FP32 softmax `fuse_alpha [4, 4]`
+        // One normalized tap mixture per draft layer, plus one for the Markov head.
         let fw_u16 = read_bf16_vec(&idx, "fuse_weight")?;
         let n_rows_fw = cfg.num_layers + 1;
         let n_taps = cfg.target_layer_ids.len();
-        assert_eq!(fw_u16.len(), n_rows_fw * n_taps);
+        if fw_u16.len() != n_rows_fw * n_taps {
+            return Err(format!("DSpark fuse_weight must have shape [{n_rows_fw}, {n_taps}]").into());
+        }
         let mut alpha_host = vec![0.0f32; n_rows_fw * n_taps];
         for r in 0..n_rows_fw {
             let row = &fw_u16[r * n_taps..(r + 1) * n_taps];
@@ -358,8 +360,9 @@ impl Inkling2DSparkDrafter {
         let mask_embed = upload_raw(ctx, stream, &idx, "mask_embed")?;
         let norm_w = upload_raw(ctx, stream, &idx, "norm.weight")?;
 
-        // Reusable staging buffer for layer weight upload + Q4 pack (`max = 2 * 9216 * 2304 * 2 = 85 MiB`)
-        let max_layer_bytes = (2 * cfg.inter * d * 2).max(4096 * d * 2);
+        // Reuse staging for stacked QKV, stacked gate/up, and unembed chunks.
+        let max_layer_rows = (q_dim + 2 * kv_dim).max(2 * cfg.inter).max(4096);
+        let max_layer_bytes = max_layer_rows * d * 2;
         let d_stage = ctx.alloc_device(max_layer_bytes)?;
 
         let load_stacked_linear = |names: &[String], out_rows: usize, in_cols: usize| -> Result<DraftLinear, Box<dyn Error>> {
@@ -368,14 +371,16 @@ impl Inkling2DSparkDrafter {
                 let raw = idx.read_vec(nm)?;
                 cat.extend_from_slice(&raw);
             }
-            assert_eq!(cat.len(), out_rows * in_cols * 2);
+            if cat.len() != out_rows * in_cols * 2 || cat.len() > d_stage.len() {
+                return Err(format!("DSpark weights {names:?} do not fit [{out_rows}, {in_cols}]").into());
+            }
             unsafe {
                 stream.htod_async(d_stage.ptr(), cat.as_ptr(), cat.len())?;
             }
             DraftLinear::from_bf16_gpu(ctx, stream, lin, d_stage.ptr(), out_rows, in_cols, pack_drafter_q4)
         };
 
-        // 2. Load 3 draft layers + allocate draft KV caches
+        // 2. Load the draft layers and allocate their KV caches
         let swa_kv_cap = (cfg.sliding_window + cfg.block_size).next_power_of_two().max(2048);
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {

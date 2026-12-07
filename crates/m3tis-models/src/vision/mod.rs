@@ -375,7 +375,9 @@ fn detect_vision_spec_from_parsed(
     let vtype = vc.get_str("model_type").unwrap_or("");
     let root_type = root.get_str("model_type").unwrap_or("");
 
-    if vtype == "inkling2_vision" || root_type == "inkling2_loop" || root_type == "inkling2" {
+    let text_type = root.get("text_config").and_then(|tc| tc.get_str("model_type"));
+    let inkling_type = |ty| matches!(ty, "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text");
+    if vtype == "inkling2_vision" || inkling_type(root_type) || text_type.is_some_and(inkling_type) {
         if !st
             .tensors
             .contains_key("model.visual.backbone.embeddings.patch_embedding.weight")
@@ -1021,5 +1023,16 @@ mod tests {
             other => panic!("expected VisionSpec::Inkling2, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&inkling);
+
+        let small = write_ckpt(
+            "inkling2_small",
+            br#"{"text_config":{"model_type":"inkling2_text","hidden_size":4608},"vision_config":{"num_hidden_layers":23,"hidden_size":1024}}"#,
+            "model.visual.backbone.embeddings.patch_embedding.weight",
+        );
+        let Some(VisionSpec::Inkling2(cfg)) = detect_vision_spec(&small).unwrap() else {
+            panic!("Inkling-2-Small vision config was not detected");
+        };
+        assert_eq!(cfg.text_hidden_size, 4608);
+        let _ = fs::remove_dir_all(&small);
     }
 }

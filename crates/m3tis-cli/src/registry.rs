@@ -180,6 +180,27 @@ pub const CATALOG: &[CatalogEntry] = &[
         pack_build_bytes: 0,
     },
     CatalogEntry {
+        id: "inkling-2-small",
+        aliases: &["inkling-2-small", "inkling2-small", "inkling-small"],
+        directory_aliases: &[],
+        adopted_dirs: &[],
+        display_name: "Inkling-2-Small (594B EXL3 2.35 bpw + DSpark)",
+        hf_repo: "Mia-AiLab/Inkling-2-Small-EXL3-2.35bpw",
+        hf_revision: None,
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "warp",
+        default_max_ctx: 32_768,
+        default_prefill_batch: 4096,
+        default_kv_int8: false,
+        default_ram_gib: 0.0,
+        default_thinking: true,
+        supports_vision: true,
+        max_output_tokens: 16_384,
+        max_ctx_ceiling: None,
+        pack_build_bytes: 172_248_666_112,
+    },
+    CatalogEntry {
         id: "qwen3.8-flash-next",
         aliases: &["qwen3.8-flash-next", "flash-next"],
         directory_aliases: &[
@@ -1147,6 +1168,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inkling_small_catalog_resolves_aliases_and_builtin_drafter() {
+        for alias in ["inkling-2-small", "inkling2-small", "inkling-small"] {
+            let entry = lookup_catalog(alias).unwrap();
+            assert_eq!(entry.id, "inkling-2-small");
+            assert_eq!(entry.hf_repo, "Mia-AiLab/Inkling-2-Small-EXL3-2.35bpw");
+            assert_eq!(entry.default_preset, "warp");
+            assert!(entry.supports_vision);
+            assert!(entry.drafter_hf_repo.is_none());
+            assert!(entry.default_lora_hf_repo.is_none());
+        }
+    }
+
+    #[test]
     fn adopted_dirs_belong_only_to_their_own_catalog_repo() {
         let flash = lookup_catalog("flash-next").unwrap();
         let names = |repo: &str| -> Vec<String> {
@@ -1208,7 +1242,9 @@ mod tests {
             .into_iter()
             .flatten()
             {
-                assert!(repo.starts_with("CanadaApollo6/"), "{repo}");
+                if entry.id != "inkling-2-small" {
+                    assert!(repo.starts_with("CanadaApollo6/"), "{repo}");
+                }
             }
         }
         assert!(lookup_catalog_exact(flash.hf_repo, Some("4.00bpw")).is_none());
