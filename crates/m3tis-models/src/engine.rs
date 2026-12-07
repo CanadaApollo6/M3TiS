@@ -482,6 +482,9 @@ pub trait InferenceEngine {
         }
     }
     fn pool_stats(&self) -> PoolStats;
+    fn kv_pool_stats(&self) -> Option<m3tis_cache::kv_pool::SparseKvPoolStats> {
+        None
+    }
     fn reset_pool_stats(&mut self) {}
     fn apply_forward_options(&mut self, _opts: ForwardOpts) {}
     fn expert_hits(&self) -> &[u64];

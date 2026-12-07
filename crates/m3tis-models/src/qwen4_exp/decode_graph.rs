@@ -143,7 +143,7 @@ impl DecodeGraphs {
                 model.layers.len(),
             ));
         }
-        let result = if std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
+        let result = if d.kv_pool.is_none() && std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
             LayerGraphs::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Layers)
         } else {
             CacheGraph::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers, resident).map(Schedule::Whole)
@@ -158,7 +158,7 @@ impl DecodeGraphs {
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
         let pos = state.position;
         self.advance(model, state, token)?;
-        state.commit_kv(&model.dev.tkv, &model.dev.s, pos, 1)?;
+        state.commit_kv(&model.dev, pos, 1)?;
         model.last_device_logits(&self.buffers.x, 1)
     }
 
@@ -234,7 +234,7 @@ impl DecodeGraphs {
     ) -> Result<(Temporary, CuDevicePtr)> {
         let pos = state.position;
         self.advance(model, state, token)?;
-        state.commit_kv(&model.dev.tkv, &model.dev.s, pos, 1)?;
+        state.commit_kv(&model.dev, pos, 1)?;
         let stack = self.buffers.x.ptr();
         let logits = model.last_device_logits(&self.buffers.x, 1)?;
         Ok((logits, stack))
@@ -267,7 +267,7 @@ impl DecodeGraphs {
                 unsafe { d.s.htod_async(b.packed.ptr(), self.host_packed.as_ptr(), b.packed.len())?; }
                 self.input_done.record(&d.s)?;
             }
-            graph.run(model, state.position)?;
+            graph.run(model, state)?;
             state.position += 1;
             return Ok(());
         }
@@ -341,12 +341,12 @@ impl DecodeGraphs {
 
     /// Call after the step's logits have been read. Fails a step whose graph stopped
     /// waiting for the host to load its experts.
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self, d: &Device) -> Result<()> {
         if self.last > 1 {
-            return self.verify[self.last - 2].as_ref().map_or(Ok(()), |graph| graph.check());
+            return self.verify[self.last - 2].as_ref().map_or(Ok(()), |graph| graph.check(d));
         }
         match &self.schedule {
-            Schedule::Whole(graph) => graph.check_fault(),
+            Schedule::Whole(graph) => graph.check_fault(d),
             Schedule::Layers(_) => Ok(()),
         }
     }

@@ -192,6 +192,24 @@ impl GlobalExactLru {
         Ok((slot, evicted))
     }
 
+    fn rekey_slots(&mut self, mut replacement: impl FnMut(KvBlockKey) -> Option<KvBlockKey>) {
+        for (slot, meta) in self.slots.iter_mut().enumerate() {
+            let Some(old) = meta.key else { continue };
+            if self.session_gen.get(&old.session_id) != Some(&meta.generation) {
+                continue;
+            }
+            let Some(new) = replacement(old) else { continue };
+            let Some(&generation) = self.session_gen.get(&new.session_id) else { continue };
+            if self.map.contains_key(&new) {
+                continue;
+            }
+            self.map.remove(&old);
+            self.map.insert(new, slot as u32);
+            meta.key = Some(new);
+            meta.generation = generation;
+        }
+    }
+
     fn live_slots_for_session(&self, id: u64) -> Vec<(u16, u32, u32)> {
         self.map
             .iter()
@@ -281,8 +299,8 @@ impl Drop for BackingFile {
 }
 
 #[derive(Clone, Copy)]
-struct DiskSlot {
-    page_idx: u64,
+struct DiskPage {
+    refs: usize,
     write_ud: Option<u64>,
 }
 
@@ -302,7 +320,8 @@ struct KvNvmeStore {
     backing: BackingFile,
     block_bytes: usize,
     cap: u64,
-    pages: HashMap<KvBlockKey, DiskSlot>,
+    pages: HashMap<KvBlockKey, u64>,
+    backing_pages: HashMap<u64, DiskPage>,
     free_pages: Vec<u64>,
     next_page: u64,
     reads: IoStats,
@@ -351,6 +370,7 @@ impl KvNvmeStore {
             block_bytes: bytes,
             cap: cfg.max_nvme_bytes.next_multiple_of(bytes as u64),
             pages: HashMap::new(),
+            backing_pages: HashMap::new(),
             free_pages: Vec::new(),
             next_page: 0,
             reads: IoStats::default(),
@@ -419,13 +439,9 @@ impl KvNvmeStore {
             self.free_pages.truncate(self.free_pages.len() - n);
         }
         for (i, &key) in keys.iter().enumerate() {
-            self.pages.insert(
-                key,
-                DiskSlot {
-                    page_idx: first + i as u64,
-                    write_ud: Some(ud),
-                },
-            );
+            let page = first + i as u64;
+            self.pages.insert(key, page);
+            self.backing_pages.insert(page, DiskPage { refs: 1, write_ud: Some(ud) });
         }
         self.writes_submitted += 1;
         self.bytes_submitted += n as u64 * bytes;
@@ -440,10 +456,8 @@ impl KvNvmeStore {
         let mut ops = Vec::with_capacity(keys.len());
         assert!(keys.len() <= buf.len() / self.block_bytes);
         for (i, key) in keys.iter().enumerate() {
-            let page = self
-                .pages
-                .get_mut(key)
-                .ok_or_else(|| invalid("missing NVMe KV block"))?;
+            let &index = self.pages.get(key).ok_or_else(|| invalid("missing NVMe KV block"))?;
+            let page = self.backing_pages.get_mut(&index).unwrap();
             if let Some(ud) = page.write_ud {
                 self.write_ring.drain_until(ud)?;
                 page.write_ud = None;
@@ -451,7 +465,7 @@ impl KvNvmeStore {
             }
             ops.push(ReadOp {
                 fd: self.backing.file.fd(),
-                offset: page.page_idx * self.block_bytes as u64,
+                offset: index * self.block_bytes as u64,
                 dst: unsafe { buf.as_mut_ptr().add(i * self.block_bytes) },
                 len: self.block_bytes,
                 user_data: i as u64,
@@ -467,17 +481,35 @@ impl KvNvmeStore {
         Ok(&self.h_read.as_ref().unwrap().as_slice()[..keys.len() * self.block_bytes])
     }
 
+    fn fork_session(&mut self, src: u64, dst: u64) {
+        let shared: Vec<_> = self.pages.iter()
+            .filter(|(key, _)| key.session_id == src)
+            .map(|(key, &page)| (KvBlockKey { session_id: dst, ..*key }, page))
+            .collect();
+        for (key, page) in shared {
+            self.backing_pages.get_mut(&page).unwrap().refs += 1;
+            self.pages.insert(key, page);
+        }
+    }
+
     fn release_session(&mut self, id: u64) -> io::Result<()> {
-        for (_, slot) in self.pages.iter().filter(|(key, _)| key.session_id == id) {
-            if let Some(ud) = slot.write_ud {
+        // A page can enter the free list only after its last reference and pending write.
+        for (_, &index) in self.pages.iter().filter(|(key, _)| key.session_id == id) {
+            let page = &self.backing_pages[&index];
+            if page.refs == 1 && let Some(ud) = page.write_ud {
                 self.write_ring.drain_until(ud)?;
             }
         }
-        self.pages.retain(|key, slot| {
+        self.pages.retain(|key, index| {
             if key.session_id != id {
                 return true;
             }
-            self.free_pages.push(slot.page_idx);
+            let page = self.backing_pages.get_mut(index).unwrap();
+            page.refs -= 1;
+            if page.refs == 0 {
+                self.backing_pages.remove(index);
+                self.free_pages.push(*index);
+            }
             false
         });
         Ok(())
@@ -603,6 +635,11 @@ impl GlobalSparseKvPool {
     pub fn config(&self) -> &SparseKvPoolConfig {
         &self.cfg
     }
+    pub fn vram_bytes(&self) -> usize {
+        self.slab.len() + self.table.len() + self.staging.len() + self.pack.len()
+            + self.dst_slots.len() + self.patches.len()
+    }
+
     pub fn stats(&self) -> SparseKvPoolStats {
         SparseKvPoolStats {
             nvme_read_ops: self.nvme.reads.ops,
@@ -661,6 +698,43 @@ impl GlobalSparseKvPool {
 
     pub fn new_session(&mut self) -> u64 {
         self.lru.new_session()
+    }
+
+    /// Fork the immutable blocks present at this boundary. Future writes are
+    /// scoped to the new session and never modify the shared backing pages.
+    pub fn fork_session(&mut self, session_id: u64) -> Result<u64> {
+        self.ready()?;
+        self.require_session(session_id)?;
+        let fork = self.new_session();
+        self.nvme.fork_session(session_id, fork);
+        Ok(fork)
+    }
+
+    pub fn active_session(&self) -> u64 {
+        self.active_session
+    }
+
+    /// Verify that an imported archive contains exactly the cold range for each layer.
+    pub fn validate_session_blocks(
+        &self,
+        session_id: u64,
+        start_block: usize,
+        end_blocks: &[usize],
+    ) -> Result<()> {
+        self.require_session(session_id)?;
+        let mut counts = vec![0; end_blocks.len()];
+        for key in self.nvme.pages.keys().filter(|key| key.session_id == session_id) {
+            let layer = key.layer_id as usize;
+            let block = key.block_id as usize;
+            if layer >= end_blocks.len() || block < start_block || block >= end_blocks[layer] {
+                return Err("paged prefix contains a block outside its cold range".into());
+            }
+            counts[layer] += 1;
+        }
+        if counts.iter().zip(end_blocks).any(|(&count, &end)| count != end.saturating_sub(start_block)) {
+            return Err("paged prefix is missing cold blocks".into());
+        }
+        Ok(())
     }
 
     fn require_session(&self, id: u64) -> Result<()> {
@@ -776,6 +850,12 @@ impl GlobalSparseKvPool {
             let slots = if id == 0 {
                 Vec::new()
             } else {
+                // Keep VRAM residency when the incoming session shares this backing page.
+                let pages = &self.nvme.pages;
+                self.lru.rekey_slots(|old| {
+                    let new = KvBlockKey { session_id: id, ..old };
+                    (pages.get(&old).is_some_and(|page| pages.get(&new) == Some(page))).then_some(new)
+                });
                 self.lru.live_slots_for_session(id)
             };
             for chunk in slots.chunks(self.read_batch) {
@@ -791,6 +871,7 @@ impl GlobalSparseKvPool {
             }
             self.service.synchronize()?;
             self.active_session = id;
+            self.word(self.cfg.n_layers, 0).store(0, Ordering::Release);
             self.residency_failed = false;
         }
         Ok(())
@@ -800,6 +881,21 @@ impl GlobalSparseKvPool {
         self.require_session(session_id)?;
         if self.active_session == session_id {
             self.switch_session(compute_stream, 0)?;
+        }
+        // Preserve resident shared pages under a surviving prefix owner. Active
+        // table entries are immutable until the next switch or normal install.
+        if self.lru.map.keys().any(|key| key.session_id == session_id) {
+            let mut owners = HashMap::new();
+            for (&key, page) in &self.nvme.pages {
+                if key.session_id == session_id || key.session_id == self.active_session {
+                    continue;
+                }
+                let old = KvBlockKey { session_id, ..key };
+                if self.lru.map.contains_key(&old) && self.nvme.pages.get(&old) == Some(page) {
+                    owners.entry(old).or_insert(key);
+                }
+            }
+            self.lru.rekey_slots(|old| owners.get(&old).copied());
         }
         self.nvme.release_session(session_id)?;
         self.lru.invalidate_session(session_id);
@@ -1141,7 +1237,7 @@ impl GlobalSparseKvPool {
     /// M3TISKV1, little-endian block_bytes:u32, block_tokens:u32 and record count:u64.
     /// Each record is layer:u16, block:u32 and exactly block_bytes of packed KV.
     /// Returns bytes written. Order is stable across exports and runtime session IDs.
-    pub fn export_session_blocks<W: Write>(&mut self, session_id: u64, w: &mut W) -> io::Result<u64> {
+    pub fn export_session_blocks<W: Write + ?Sized>(&mut self, session_id: u64, w: &mut W) -> io::Result<u64> {
         self.require_session(session_id)
             .map_err(|_| invalid("unknown KV export session"))?;
         if self.residency_failed {
@@ -1195,7 +1291,7 @@ impl GlobalSparseKvPool {
         }
         let count = usize::try_from(u64::from_le_bytes(header[16..24].try_into()?))?;
         if count > self.table.len() / 4
-            || count as u64 > self.nvme.cap / self.cfg.block_bytes as u64 - self.nvme.pages.len() as u64
+            || count as u64 > self.nvme.cap / self.cfg.block_bytes as u64 - self.nvme.backing_pages.len() as u64
         {
             return Err("KV snapshot exceeds configured capacity".into());
         }
@@ -1307,7 +1403,7 @@ impl KvDoorbellGuard<'_> {
     pub fn service_graph_layer(&mut self, session_id: u64, layer_id: usize) -> Result<()> {
         let result = self.pool.service_layer(session_id, layer_id, self.compute);
         if result.is_err() {
-            self.abort();
+            self.signal_abort();
         }
         result
     }
@@ -1319,23 +1415,23 @@ impl KvDoorbellGuard<'_> {
         Ok(())
     }
 
-    fn abort(&mut self) {
+    /// Wake the device before draining a replay with another host-serviced dependency.
+    pub fn signal_abort(&self) {
         self.pool
             .word(self.pool.cfg.n_layers, 0)
             .store(1, Ordering::Release);
         for layer in 0..self.pool.cfg.n_layers {
             self.pool.word(layer, KV_WORD_GRANT).store(2, Ordering::Release);
         }
-        let _ = self.pool.service.synchronize();
-        let _ = self.compute.synchronize();
-        self.armed = false;
     }
 }
 
 impl Drop for KvDoorbellGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.abort();
+            self.signal_abort();
+            let _ = self.pool.service.synchronize();
+            let _ = self.compute.synchronize();
         }
     }
 }
@@ -1514,6 +1610,49 @@ mod tests {
         assert_eq!(snapshot[30..30 + 4096], expected);
         drop(pool);
         assert_eq!(std::fs::read_dir(&dir.0)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_session_forks_share_prefix_and_reclaim_pages_after_divergence() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.stream()?;
+        let mut pool = GlobalSparseKvPool::new(&ctx, dir.config(4, 8))?;
+        let parent = pool.new_session();
+        pool.activate_session_with_warmup(&stream, parent, &[])?;
+        let prefix = upload(&ctx, &stream, &[0x1111u16; 8 * 512])?;
+        let divergent_b = upload(&ctx, &stream, &[0x2222u16; 8 * 512])?;
+        let divergent_c = upload(&ctx, &stream, &[0x3333u16; 8 * 512])?;
+        pool.ingest_evicted_f16_blocks(&stream, parent, 0, prefix.ptr(), prefix.ptr(), 8, 0, 1, true)?;
+        let b = pool.fork_session(parent)?;
+        let c = pool.fork_session(parent)?;
+        assert_eq!(pool.nvme.next_page, 1);
+        assert_eq!(pool.nvme.backing_pages[&0].refs, 3);
+
+        let empty = pool.new_session();
+        pool.activate_session_with_warmup(&stream, empty, &[])?;
+        pool.invalidate_session(&stream, parent)?;
+        let shared = [(0, 0)];
+        assert_eq!(pool.activate_session_with_warmup(&stream, b, &shared)?, 0);
+        pool.ingest_evicted_f16_blocks(&stream, b, 0, divergent_b.ptr(), divergent_b.ptr(), 8, 4, 1, true)?;
+        assert_eq!(pool.activate_session_with_warmup(&stream, c, &shared)?, 0);
+        pool.ingest_evicted_f16_blocks(&stream, c, 0, divergent_c.ptr(), divergent_c.ptr(), 8, 4, 1, true)?;
+        assert_eq!(pool.stats().nvme_read_ops, 0);
+        assert_eq!(pool.nvme.next_page, 3);
+        assert_eq!(pool.nvme.backing_pages.len(), 3);
+
+        pool.invalidate_session(&stream, b)?;
+        assert_eq!(pool.nvme.free_pages.len(), 1);
+        let keys = [key(c, 0, 0), key(c, 0, 1)];
+        let cold = pool.nvme.read(&keys)?;
+        assert!(cold[..8192].iter().all(|&byte| byte == 0x11));
+        assert!(cold[8192..].iter().all(|&byte| byte == 0x33));
+        pool.invalidate_session(&stream, c)?;
+        pool.invalidate_session(&stream, empty)?;
+        assert!(pool.nvme.pages.is_empty() && pool.nvme.backing_pages.is_empty());
+        pool.nvme.free_pages.sort_unstable();
+        assert_eq!(pool.nvme.free_pages, [0, 1, 2]);
         Ok(())
     }
 

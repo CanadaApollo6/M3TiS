@@ -113,10 +113,11 @@ fn print_usage() {
     eprintln!(
         "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
     );
-    eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [...]");
+    eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
     eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
+    eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
@@ -130,6 +131,7 @@ fn print_usage() {
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
+    eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
@@ -248,6 +250,15 @@ fn parse_tiered_kv(args: &[String]) -> Result<TieredKvConfig, Box<dyn std::error
     Ok(TieredKvConfig::tiered(cold_fmt, n_sink, hot_window))
 }
 
+fn parse_kv_offload(args: &[String]) -> Result<(usize, Option<PathBuf>), Box<dyn std::error::Error>> {
+    let mib = parse_flag_checked(args, "--kv-offload-mib", 0usize)?;
+    if mib != 0 && !(32..=(i32::MAX as usize / 128)).contains(&mib) {
+        return Err("--kv-offload-mib must be 0 (off) or at least 32 MiB and fit the KV block table".into());
+    }
+    let dir = parse_flag_checked(args, "--kv-offload-dir", String::new())?;
+    Ok((mib, (!dir.is_empty()).then(|| PathBuf::from(dir))))
+}
+
 fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     for i in 0..args.len().saturating_sub(1) {
         if args[i] == name {
@@ -292,6 +303,8 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--image",
     "--iters",
     "--kv-int8",
+    "--kv-offload-dir",
+    "--kv-offload-mib",
     "--kv-sink",
     "--kv-tier",
     "--kv-window",
@@ -1163,6 +1176,7 @@ fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Milestone 3A/3B end-to-end GLM-5.3-Flash 320B-A18B forward & decode verification on RTX 3090.
 fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
     let resolved = registry::resolve_model_target_no_build(args)?;
     let (ckpt_dir, pack_path) = (resolved.ckpt_dir, resolved.pack_path);
     let tokens_csv: String = parse_flag(args, "--tokens", String::new());
@@ -1193,6 +1207,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         None
     };
     let arch = detect_model_arch(&ckpt_dir)?;
+    if kv_offload_mib > 0 && !arch.is_qwen4() {
+        return Err("--kv-offload-mib is supported by Qwen4 models".into());
+    }
     if !decoded_images.is_empty() && !tokens_csv.is_empty() {
         return Err("--image cannot be combined with raw --tokens; pass --prompt <text>".into());
     }
@@ -1392,6 +1409,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         max_ctx,
         kv_int8,
         tiered_kv,
+        kv_offload_mib,
+        kv_offload_dir,
         max_chunk_rows: chunk_rows,
         prefill_batch,
         ram_policy,
@@ -1579,6 +1598,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         for run_idx in 0..warm_runs {
             let tag = if run_idx == 0 { "cold" } else { "warm" };
             let pre_stats = engine.pool_stats();
+            let pre_kv = engine.kv_pool_stats();
             let top_p = if temperature > 1e-5 { 0.95 } else { 1.0 };
             if batch_size > 1 || !suffixes_raw.is_empty() {
                 let (free_pre_b, _) = ctx.mem_info()?;
@@ -1709,6 +1729,16 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 if let Some(tok) = &tokenizer {
                     println!("[text #{run_idx}] {}", tok.decode(&res.generated_tokens, false));
                 }
+            }
+            if let (Some(before), Some(after)) = (pre_kv, engine.kv_pool_stats()) {
+                println!(
+                    "kv_pool hits={} misses={} nvme_rd={} B ({} ops) warmup={}",
+                    after.vram_hits - before.vram_hits,
+                    after.vram_misses - before.vram_misses,
+                    after.nvme_read_bytes - before.nvme_read_bytes,
+                    after.nvme_read_ops - before.nvme_read_ops,
+                    after.warmup_blocks_loaded - before.warmup_blocks_loaded,
+                );
             }
         }
         if !save_zipf.is_empty() {
@@ -2138,6 +2168,7 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
     let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
     let no_drafter = drafter.disabled;
@@ -2155,6 +2186,9 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     // Pick architecture-specific defaults here and let engine load report unreadable configs.
     let detected_arch = detect_model_arch(&ckpt_dir).ok();
     let is_qwen4 = detected_arch.is_some_and(ModelArch::is_qwen4);
+    if kv_offload_mib > 0 && detected_arch.is_some() && !is_qwen4 {
+        return Err("--kv-offload-mib is supported by Qwen4 models".into());
+    }
 
     let host: String = parse_flag(args, "--host", "127.0.0.1".to_string());
     let port: u16 = parse_flag(args, "--port", 8080);
@@ -2251,6 +2285,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         max_ctx,
         kv_int8,
         tiered_kv,
+        kv_offload_mib,
+        kv_offload_dir,
         max_chunk_rows: chunk_rows,
         prefill_batch,
         prefix_cache_slots,
@@ -2377,6 +2413,25 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_qwen4_kv_offload_flags() {
+        let parse = |args: &[&str]| parse_kv_offload(
+            &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+        );
+        assert!(is_known_cli_flag("--kv-offload-mib"));
+        assert!(is_known_cli_flag("--kv-offload-dir"));
+        assert_eq!(parse(&[]).unwrap(), (0, None));
+        assert_eq!(parse(&["--kv-offload-mib", "32", "--kv-offload-dir", "/tmp/kv"]).unwrap(),
+            (32, Some(PathBuf::from("/tmp/kv"))));
+        assert_eq!(parse(&["--kv-offload-mib", "256", "--kv-offload-dir", ""]).unwrap(),
+            (256, None));
+        for value in ["-1", "31", "2.5", "abc", "16777216", "--kv-offload-dir"] {
+            assert!(parse(&["--kv-offload-mib", value]).is_err());
+        }
+        assert!(parse(&["--kv-offload-mib"]).is_err());
+        assert!(parse(&["--kv-offload-dir", "--warm-runs"]).is_err());
+    }
 
     #[test]
     fn inkling_small_drafter_defaults_to_the_checkpoint_and_honors_no_drafter() {

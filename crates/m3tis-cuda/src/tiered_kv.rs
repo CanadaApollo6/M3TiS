@@ -588,8 +588,6 @@ pub struct TieredKvSnapshot {
 }
 
 struct ColdStorage {
-    sink_k: DeviceBuf,
-    sink_v: DeviceBuf,
     cold_k_q: DeviceBuf,
     cold_k_s: DeviceBuf,
     cold_v_q: DeviceBuf,
@@ -597,7 +595,7 @@ struct ColdStorage {
     cold_cap: usize,
 }
 
-/// Single-owner KV state for one global-attention layer (either uniform BF16 or tiered Sinks+Cold+Hot).
+/// KV state for one attention layer. Stores a uniform cache or a hot ring and sinks with a cold tier.
 pub struct TieredKvLayer {
     pub max_ctx: usize,
     pub cfg: TieredKvConfig,
@@ -606,7 +604,9 @@ pub struct TieredKvLayer {
     pub hot_cap: usize,
     pub hot_k: DeviceBuf,
     pub hot_v: DeviceBuf,
+    sinks: Option<(DeviceBuf, DeviceBuf)>,
     cold: Option<ColdStorage>,
+    paged: bool,
     /// `0` while no tokens have been evicted yet; otherwise `n_sink + cold_len`.
     cold_end: usize,
     vram_bytes: usize,
@@ -621,8 +621,42 @@ impl TieredKvLayer {
         head_dim: usize,
         max_chunk_rows: usize,
     ) -> Result<Self> {
+        Self::alloc_inner(ctx, cfg, max_ctx, nh_kv, head_dim, max_chunk_rows, false)
+    }
+
+    pub fn alloc_paged(
+        ctx: &Arc<CudaContext>,
+        cfg: TieredKvConfig,
+        max_ctx: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        max_chunk_rows: usize,
+    ) -> Result<Self> {
+        if cfg.hot_dtype != KvHotDtype::Fp16
+            || cfg.n_sink % 4 != 0
+            || cfg.flush_block == 0
+            || cfg.flush_block % 4 != 0
+        {
+            return Err(CudaError {
+                op: "TieredKvLayer::alloc_paged",
+                code: 1,
+                msg: "paged KV requires FP16 and four-token-aligned sink and flush sizes".into(),
+            });
+        }
+        Self::alloc_inner(ctx, cfg, max_ctx, nh_kv, head_dim, max_chunk_rows, true)
+    }
+
+    fn alloc_inner(
+        ctx: &Arc<CudaContext>,
+        cfg: TieredKvConfig,
+        max_ctx: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        max_chunk_rows: usize,
+        paged: bool,
+    ) -> Result<Self> {
         let kv_dim = nh_kv * head_dim;
-        if !cfg.is_active_for(max_ctx) {
+        if !paged && !cfg.is_active_for(max_ctx) {
             let hot_k = ctx.alloc_device(max_ctx * kv_dim * 2)?;
             let hot_v = ctx.alloc_device(max_ctx * kv_dim * 2)?;
             let vram_bytes = hot_k.len() + hot_v.len();
@@ -634,7 +668,9 @@ impl TieredKvLayer {
                 hot_cap: max_ctx,
                 hot_k,
                 hot_v,
+                sinks: None,
                 cold: None,
+                paged: false,
                 cold_end: 0,
                 vram_bytes,
             });
@@ -647,27 +683,29 @@ impl TieredKvLayer {
         let cold_cap = max_ctx.saturating_sub(cfg.n_sink).max(1);
         let hot_k = ctx.alloc_device(hot_cap * kv_dim * 2)?;
         let hot_v = ctx.alloc_device(hot_cap * kv_dim * 2)?;
-        let sink_k = ctx.alloc_device(cfg.n_sink.max(1) * kv_dim * 2)?;
-        let sink_v = ctx.alloc_device(cfg.n_sink.max(1) * kv_dim * 2)?;
-
-        let (q_bytes_per_head, s_bytes_per_head) = match cfg.cold_fmt {
-            ColdKvFormat::WhtQ4 => (head_dim / 2, (head_dim / 32) * 4),
-            ColdKvFormat::Int8 => (head_dim, 4),
-            ColdKvFormat::Bf16 => unreachable!(),
+        let sinks = if paged && cfg.n_sink == 0 {
+            None
+        } else {
+            let bytes = cfg.n_sink.max(1) * kv_dim * 2;
+            Some((ctx.alloc_device(bytes)?, ctx.alloc_device(bytes)?))
         };
-        let cold_k_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
-        let cold_k_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
-        let cold_v_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
-        let cold_v_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
-
-        let vram_bytes = hot_k.len()
-            + hot_v.len()
-            + sink_k.len()
-            + sink_v.len()
-            + cold_k_q.len()
-            + cold_k_s.len()
-            + cold_v_q.len()
-            + cold_v_s.len();
+        let mut vram_bytes = hot_k.len() + hot_v.len()
+            + sinks.as_ref().map_or(0, |(k, v)| k.len() + v.len());
+        let cold = if paged {
+            None
+        } else {
+            let (q_bytes_per_head, s_bytes_per_head) = match cfg.cold_fmt {
+                ColdKvFormat::WhtQ4 => (head_dim / 2, (head_dim / 32) * 4),
+                ColdKvFormat::Int8 => (head_dim, 4),
+                ColdKvFormat::Bf16 => unreachable!(),
+            };
+            let cold_k_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
+            let cold_k_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
+            let cold_v_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
+            let cold_v_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
+            vram_bytes += cold_k_q.len() + cold_k_s.len() + cold_v_q.len() + cold_v_s.len();
+            Some(ColdStorage { cold_k_q, cold_k_s, cold_v_q, cold_v_s, cold_cap })
+        };
 
         Ok(Self {
             max_ctx,
@@ -677,15 +715,9 @@ impl TieredKvLayer {
             hot_cap,
             hot_k,
             hot_v,
-            cold: Some(ColdStorage {
-                sink_k,
-                sink_v,
-                cold_k_q,
-                cold_k_s,
-                cold_v_q,
-                cold_v_s,
-                cold_cap,
-            }),
+            sinks,
+            cold,
+            paged,
             cold_end: 0,
             vram_bytes,
         })
@@ -701,11 +733,24 @@ impl TieredKvLayer {
         self.cold.is_some()
     }
 
+    pub fn is_paged(&self) -> bool {
+        self.paged
+    }
+
+    pub fn has_eviction(&self) -> bool {
+        self.is_tiered() || self.is_paged()
+    }
+
+    pub fn sink_ptrs(&self) -> (CuDevicePtr, CuDevicePtr) {
+        self.sinks.as_ref().map_or((0, 0), |(k, v)| (k.ptr(), v.ptr()))
+    }
+
     pub fn f16_view(&self) -> Option<TieredKvF16View> {
         let cold = self.cold.as_ref()?;
+        let (sink_k, sink_v) = self.sink_ptrs();
         (self.cfg.hot_dtype == KvHotDtype::Fp16).then(|| TieredKvF16View {
             hot_k: self.hot_k.ptr(), hot_v: self.hot_v.ptr(),
-            sink_k: cold.sink_k.ptr(), sink_v: cold.sink_v.ptr(),
+            sink_k, sink_v,
             cold_k_q: cold.cold_k_q.ptr(), cold_k_s: cold.cold_k_s.ptr(),
             cold_v_q: cold.cold_v_q.ptr(), cold_v_s: cold.cold_v_s.ptr(),
             hot_cap: self.hot_cap as i32, n_sink: self.cfg.n_sink as i32,
@@ -723,7 +768,7 @@ impl TieredKvLayer {
         self.cold_end
     }
 
-    /// Number of compressed cold tokens (`0` while sequence fits in hot BF16 window).
+    /// Number of archived cold tokens.
     #[inline]
     pub fn cold_len(&self) -> usize {
         self.cold_end.saturating_sub(self.cfg.n_sink)
@@ -754,7 +799,7 @@ impl TieredKvLayer {
         pos0: usize,
         rows: usize,
     ) -> Result<()> {
-        let Some(ref cold) = self.cold else {
+        let Some((sink_k, sink_v)) = &self.sinks else {
             return Ok(());
         };
         if pos0 < self.cfg.n_sink && rows > 0 {
@@ -763,8 +808,8 @@ impl TieredKvLayer {
                 stream,
                 self.hot_k.ptr(),
                 self.hot_v.ptr(),
-                cold.sink_k.ptr(),
-                cold.sink_v.ptr(),
+                sink_k.ptr(),
+                sink_v.ptr(),
                 pos0,
                 count,
                 self.nh_kv,
@@ -786,22 +831,9 @@ impl TieredKvLayer {
         let Some(ref cold) = self.cold else {
             return Ok(0);
         };
-        let threshold = self.cfg.n_sink + self.cfg.hot_window + self.cfg.flush_block;
-        if committed_pos < threshold {
+        let Some((evict_pos0, n_evict, new_cold_end)) = self.pending_evict_range(committed_pos) else {
             return Ok(0);
-        }
-        let target_raw = committed_pos.saturating_sub(self.cfg.hot_window);
-        let cold_blocks = target_raw.saturating_sub(self.cfg.n_sink) / self.cfg.flush_block;
-        let new_cold_end = self.cfg.n_sink + cold_blocks * self.cfg.flush_block;
-        let evict_pos0 = if self.cold_end == 0 {
-            self.cfg.n_sink
-        } else {
-            self.cold_end
         };
-        if new_cold_end <= evict_pos0 {
-            return Ok(0);
-        }
-        let n_evict = new_cold_end - evict_pos0;
         debug_assert!(new_cold_end - self.cfg.n_sink <= cold.cold_cap);
         kernels.evict_typed(
             self.cfg.hot_dtype,
@@ -822,6 +854,29 @@ impl TieredKvLayer {
         )?;
         self.cold_end = new_cold_end;
         Ok(n_evict)
+    }
+
+    fn committed_cold_end(&self, committed_pos: usize) -> usize {
+        let threshold = self.cfg.n_sink + self.cfg.hot_window + self.cfg.flush_block;
+        if committed_pos < threshold {
+            return 0;
+        }
+        let blocks = (committed_pos - self.cfg.hot_window - self.cfg.n_sink) / self.cfg.flush_block;
+        self.cfg.n_sink + blocks * self.cfg.flush_block
+    }
+
+    pub fn pending_evict_range(&self, committed_pos: usize) -> Option<(usize, usize, usize)> {
+        if !self.has_eviction() {
+            return None;
+        }
+        let start = self.cold_end.max(self.cfg.n_sink);
+        let end = self.committed_cold_end(committed_pos);
+        (end > start).then(|| (start, end - start, end))
+    }
+
+    pub fn advance_cold_end(&mut self, new_cold_end: usize) {
+        debug_assert!(self.is_paged() && new_cold_end >= self.cold_end);
+        self.cold_end = new_cold_end;
     }
 
     /// Run split-K online softmax over BF16 sinks (`0..n_sink`) + cold archive (`n_sink..cold_end`),
@@ -874,8 +929,8 @@ impl TieredKvLayer {
             self.head_dim,
             q,
             q_row_stride,
-            cold.sink_k.ptr(),
-            cold.sink_v.ptr(),
+            self.sink_ptrs().0,
+            self.sink_ptrs().1,
             cold.cold_k_q.ptr(),
             cold.cold_k_s.ptr(),
             cold.cold_v_q.ptr(),
@@ -896,11 +951,11 @@ impl TieredKvLayer {
     }
 
     /// Next absolute token position strictly greater than `pos` where `maybe_evict` will advance
-    /// `cold_end` (`None` for non-tiered BF16 layers). Clamping prefill chunks at these boundaries
+    /// `cold_end` (`None` for uniform KV). Clamping prefill chunks at these boundaries
     /// guarantees identical KV precision for every token whether prefilled cold or resumed from a snapshot.
     #[inline]
     pub fn next_eviction_boundary(&self, pos: usize) -> Option<usize> {
-        let _ = self.cold.as_ref()?;
+        if !self.has_eviction() { return None; }
         let threshold = self.cfg.n_sink + self.cfg.hot_window + self.cfg.flush_block;
         if pos < threshold {
             Some(threshold)
@@ -968,17 +1023,19 @@ impl TieredKvLayer {
                 }
             }
 
-            if let Some(ref cold) = self.cold {
+            if let Some((k, v)) = &self.sinks {
                 let ns = cur_pos.min(self.cfg.n_sink);
                 if ns > 0 {
                     let sb = ns * row_bytes;
                     sink_k.resize(sb, 0);
                     sink_v.resize(sb, 0);
                     unsafe {
-                        stream.dtoh_async(sink_k.as_mut_ptr(), cold.sink_k.ptr(), sb)?;
-                        stream.dtoh_async(sink_v.as_mut_ptr(), cold.sink_v.ptr(), sb)?;
+                        stream.dtoh_async(sink_k.as_mut_ptr(), k.ptr(), sb)?;
+                        stream.dtoh_async(sink_v.as_mut_ptr(), v.ptr(), sb)?;
                     }
                 }
+            }
+            if let Some(ref cold) = self.cold {
                 let cl = self.cold_len();
                 if cl > 0 {
                     let (qb_h, sb_h) = match self.cfg.cold_fmt {
@@ -1018,6 +1075,22 @@ impl TieredKvLayer {
             cold_v_q,
             cold_v_s,
         })
+    }
+
+    /// Snapshot the resident portion of paged KV. The pool owns the cold archive.
+    pub fn snapshot_hot_sink(&self, stream: &Stream, cur_pos: usize) -> Result<TieredKvSnapshot> {
+        debug_assert!(self.is_paged());
+        self.snapshot(stream, cur_pos)
+    }
+
+    pub fn restore_hot_sink(
+        &mut self,
+        stream: &Stream,
+        snap: &TieredKvSnapshot,
+        cur_pos: usize,
+    ) -> Result<()> {
+        debug_assert!(self.is_paged());
+        self.restore(stream, snap, cur_pos)
     }
 
     /// Validate every buffer length, position coverage invariant, and metadata bound of `snap`
@@ -1064,6 +1137,20 @@ impl TieredKvLayer {
         if snap.cold_k_q.len() != snap.cold_v_q.len() || snap.cold_k_s.len() != snap.cold_v_s.len() {
             return err("cold K/V quantized or scale byte length mismatch".to_owned());
         }
+        if self.is_paged() {
+            let hot_rows = if snap.cold_end == 0 { expected_pos } else { self.hot_cap };
+            if expected_pos > self.max_ctx
+                || snap.cold_end != self.committed_cold_end(expected_pos)
+                || expected_pos.saturating_sub(snap.cold_end) > self.hot_cap
+                || snap.hot_k.len() / kv_row_bytes != hot_rows
+                || snap.sink_k.len() / kv_row_bytes != expected_pos.min(self.cfg.n_sink)
+                || !snap.cold_k_q.is_empty()
+                || !snap.cold_k_s.is_empty()
+            {
+                return err("invalid paged KV snapshot coverage or buffer lengths".to_owned());
+            }
+            return Ok(());
+        }
         if let Some(ref cold) = self.cold {
             if snap.cold_end > expected_pos {
                 return err(format!(
@@ -1078,14 +1165,14 @@ impl TieredKvLayer {
                     snap.cold_end, self.hot_cap
                 ));
             }
-            if snap.sink_k.len() > cold.sink_k.len()
+            if snap.sink_k.len() > self.cfg.n_sink.max(1) * kv_row_bytes
                 || snap.cold_k_q.len() > cold.cold_k_q.len()
                 || snap.cold_k_s.len() > cold.cold_k_s.len()
             {
                 return err(format!(
                     "tiered snapshot exceeds GPU capacity (sink {}/{}, cold_q {}/{}, cold_s {}/{})",
                     snap.sink_k.len(),
-                    cold.sink_k.len(),
+                    self.cfg.n_sink.max(1) * kv_row_bytes,
                     snap.cold_k_q.len(),
                     cold.cold_k_q.len(),
                     snap.cold_k_s.len(),
@@ -1229,13 +1316,15 @@ impl TieredKvLayer {
                 stream.htod_async(self.hot_v.ptr(), snap.hot_v.as_ptr(), snap.hot_v.len())?;
             }
         }
-        if let Some(ref cold) = self.cold {
+        if let Some((k, v)) = &self.sinks {
             if !snap.sink_k.is_empty() {
                 unsafe {
-                    stream.htod_async(cold.sink_k.ptr(), snap.sink_k.as_ptr(), snap.sink_k.len())?;
-                    stream.htod_async(cold.sink_v.ptr(), snap.sink_v.as_ptr(), snap.sink_v.len())?;
+                    stream.htod_async(k.ptr(), snap.sink_k.as_ptr(), snap.sink_k.len())?;
+                    stream.htod_async(v.ptr(), snap.sink_v.as_ptr(), snap.sink_v.len())?;
                 }
             }
+        }
+        if let Some(ref cold) = self.cold {
             if !snap.cold_k_q.is_empty() {
                 unsafe {
                     stream.htod_async(cold.cold_k_q.ptr(), snap.cold_k_q.as_ptr(), snap.cold_k_q.len())?;
@@ -1274,6 +1363,67 @@ mod tests {
             nb += (y as f64) * (y as f64);
         }
         dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    }
+
+    #[test]
+    fn gpu_paged_alloc_evict_and_restore_wrapped_hot_ring() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.stream()?;
+        let kernels = TieredKvKernels::load(&ctx)?;
+        let cfg = TieredKvConfig { n_sink: 4, hot_window: 256, ..TieredKvConfig::fp16() };
+        let mut layer = TieredKvLayer::alloc_paged(&ctx, cfg, 2048, 2, 256, 32)?;
+        let row_bytes = 1024;
+        assert!(layer.is_paged() && layer.has_eviction() && !layer.is_tiered());
+        assert!(layer.f16_view().is_none());
+        assert_eq!(layer.hot_cap, 420);
+        assert_eq!(layer.vram_bytes(), 2 * (420 + 4) * row_bytes);
+        assert_eq!(layer.next_eviction_boundary(0), Some(388));
+        assert_eq!(layer.pending_evict_range(387), None);
+        assert_eq!(layer.pending_evict_range(388), Some((4, 128, 132)));
+
+        let pos = 640;
+        for at in 0..pos {
+            let offset = at % layer.hot_cap * row_bytes;
+            let k = vec![(at % 251) as u8; row_bytes];
+            let v = vec![(!at % 251) as u8; row_bytes];
+            unsafe {
+                stream.htod_async(layer.hot_k.at(offset), k.as_ptr(), row_bytes)?;
+                stream.htod_async(layer.hot_v.at(offset), v.as_ptr(), row_bytes)?;
+            }
+            layer.on_kv_written(&kernels, &stream, at, 1)?;
+            stream.synchronize()?;
+            if let Some((_, count, end)) = layer.pending_evict_range(at + 1) {
+                assert_eq!(count, 128);
+                layer.advance_cold_end(end);
+                assert_eq!(layer.pending_evict_range(at + 1), None);
+            }
+        }
+        assert_eq!(layer.cold_end(), 260);
+        let snapshot = layer.snapshot_hot_sink(&stream, pos)?;
+        stream.synchronize()?;
+        assert!(snapshot.cold_k_q.is_empty() && snapshot.cold_k_s.is_empty());
+        assert!(snapshot.cold_v_q.is_empty() && snapshot.cold_v_s.is_empty());
+        for at in layer.cold_end()..pos {
+            let off = at % layer.hot_cap * row_bytes;
+            assert!(snapshot.hot_k[off..off + row_bytes].iter().all(|&x| x == (at % 251) as u8));
+            assert!(snapshot.hot_v[off..off + row_bytes].iter().all(|&x| x == (!at % 251) as u8));
+        }
+        for at in 0..cfg.n_sink {
+            assert_eq!(snapshot.sink_k[at * row_bytes], (at % 251) as u8);
+            assert_eq!(snapshot.sink_v[at * row_bytes], (!at % 251) as u8);
+        }
+
+        let mut restored = TieredKvLayer::alloc_paged(&ctx, cfg, 2048, 2, 256, 32)?;
+        restored.restore_hot_sink(&stream, &snapshot, pos)?;
+        let after = restored.snapshot_hot_sink(&stream, pos)?;
+        stream.synchronize()?;
+        assert_eq!(after.cold_end, snapshot.cold_end);
+        assert_eq!(after.hot_k, snapshot.hot_k);
+        assert_eq!(after.hot_v, snapshot.hot_v);
+        assert_eq!(after.sink_k, snapshot.sink_k);
+        assert_eq!(after.sink_v, snapshot.sink_v);
+        assert!(restored.restore_hot_sink(&stream, &snapshot, pos + cfg.flush_block).is_err());
+        Ok(())
     }
 
     /// Verify WhtQ4 and Int8 tiered eviction, split-K sink+cold+hot attention, outlier stress,

@@ -5,12 +5,14 @@ use crate::engine::{
 use crate::glm53::{GenerateResult, LoadSummary};
 use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, upload_f32_tensor};
 use crate::weight_cache::PinnedUploader;
+use m3tis_cache::kv_pool::{GlobalSparseKvPool, SparseKvPoolConfig, SparseKvPoolStats};
 use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType, MoePart};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
+use m3tis_cuda::sparse_kv_pool::{KV_DOORBELL_MAX_MISSES, PagedKvF16View};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::{
@@ -18,7 +20,7 @@ use m3tis_format::{
     safetensors::SafetensorsIndex,
 };
 use std::time::Instant;
-use std::{cell::RefCell, error::Error, path::{Path, PathBuf}, sync::Arc};
+use std::{cell::RefCell, error::Error, path::{Path, PathBuf}, sync::{Arc, Weak}};
 
 mod batch;
 mod compact_moe;
@@ -117,6 +119,51 @@ const CHUNK: usize = 64;
 const MIXER_ROWS: usize = 256;
 pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
+const KV_BLOCK_TOKENS: usize = 4;
+const KV_BLOCK_BYTES: usize = 8192;
+const KV_TOP_K: usize = 512;
+const KV_TAIL_WINDOW: usize = 512;
+const KV_GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
+
+fn default_kv_offload_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|p| !p.is_empty())
+        .ok_or("HOME is unset; specify --kv-offload-dir")?;
+    Ok(PathBuf::from(home).join(".cache/m3tis/kv-offload"))
+}
+
+fn open_kv_pool(
+    ctx: &Arc<CudaContext>,
+    opts: &LoadOptions,
+    n_layers: usize,
+) -> Result<Option<RefCell<GlobalSparseKvPool>>> {
+    if opts.kv_offload_mib == 0 || opts.max_ctx <= DENSE_LIMIT || n_layers == 0 {
+        return Ok(None);
+    }
+    let pool_slots = opts.kv_offload_mib.checked_mul((1 << 20) / KV_BLOCK_BYTES)
+        .filter(|&slots| (KV_DOORBELL_MAX_MISSES..=i32::MAX as usize).contains(&slots))
+        .ok_or("--kv-offload-mib must provide at least 32 MiB (4096 slots) and fit the KV block table")?;
+    let max_blocks_per_layer = opts.max_ctx.div_ceil(KV_BLOCK_TOKENS);
+    // At most one live state and one incoming disk import besides the retained prefixes.
+    let max_nvme_bytes = opts.prefix_cache_slots.checked_add(2)
+        .and_then(|n| n.checked_mul(n_layers * max_blocks_per_layer * KV_BLOCK_BYTES))
+        .ok_or("KV offload backing capacity overflow")? as u64;
+    let offload_dir = match opts.kv_offload_dir.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+        Some(path) => path.clone(),
+        None => default_kv_offload_dir()?,
+    };
+    let pool = GlobalSparseKvPool::new(ctx, SparseKvPoolConfig {
+        n_layers,
+        max_blocks_per_layer,
+        block_tokens: KV_BLOCK_TOKENS,
+        block_bytes: KV_BLOCK_BYTES,
+        pool_slots,
+        offload_dir,
+        max_nvme_bytes,
+        write_max_inflight: 0,
+    })?;
+    Ok(Some(RefCell::new(pool)))
+}
+
 
 /// The one-row router as a single fused launch (`M3TIS_QWEN4_FUSED_ROUTE=0`: two launches).
 fn fused_route() -> bool {
@@ -292,7 +339,12 @@ enum NgramRows {
 /// The decode settings in effect, for the serve startup log. Split, pre-gate and the miss
 /// branch count only where a captured graph runs them: not with `M3TIS_NO_GRAPH`, with
 /// `M3TIS_QWEN4_LAYER_GRAPHS`, or with nothing to stage (`M3TIS_QWEN4_PREGATE_RANKS=0`).
-fn decode_settings(graphs: Option<&DecodeGraphs>, has_mtp: bool, dflash_block: Option<usize>) -> String {
+fn decode_settings(
+    graphs: Option<&DecodeGraphs>,
+    has_mtp: bool,
+    dflash_block: Option<usize>,
+    paged_kv: bool,
+) -> String {
     use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
     let on = |b: bool| if b { "on" } else { "off" };
     let draft_desc = if let Some(block) = dflash_block {
@@ -304,8 +356,9 @@ fn decode_settings(graphs: Option<&DecodeGraphs>, has_mtp: bool, dflash_block: O
     };
     let split = graphs.and_then(DecodeGraphs::split_use);
     if split.is_some_and(|s| s.resident) {
+        let graph = if paged_kv { "paged KV" } else { "zero-sync graph" };
         return format!(
-            "resident=on (zero-sync graph) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}",
+            "resident=on ({graph}) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}",
             on(one_row_radix()),
             on(multi_row_radix()),
             if hc_int8() { "int8" } else { "fp16" },
@@ -525,9 +578,17 @@ struct IndexPlanes {
     raw: DeviceBuf,
     pooled: DeviceBuf,
     selected: DeviceBuf,
+    paging: Option<PagedIndex>,
+}
+
+struct PagedIndex {
+    layer: u16,
+    tail_counts: DeviceBuf,
+    tail_start: Option<usize>,
 }
 pub struct Qwen4ExpState {
-    tiered_kv: TieredKvConfig,
+    kv_session: Option<Arc<u64>>,
+    last_tail_warmup: Vec<(u16, u32)>,
     mixers: Vec<MixerState>,
     ple_conv: DeviceBuf,
     history: [i32; 2],
@@ -544,6 +605,21 @@ impl MixerState {
         }
         Ok(())
     }
+
+    fn commit_trunk_kv(&mut self, d: &Device, session: Option<u64>, pos: usize, rows: usize) -> Result<()> {
+        if let Self::Attn { kv, index: Some(index) } = self && let Some(paging) = &index.paging {
+            kv.on_kv_written(&d.tkv, &d.s, pos, rows)?;
+            if let Some((start, count, end)) = kv.pending_evict_range(pos + rows) {
+                d.kv_pool.as_ref().expect("paged KV pool").borrow_mut().ingest_evicted_f16_blocks(
+                    &d.s, session.expect("paged KV session"), paging.layer, kv.hot_k_ptr(), kv.hot_v_ptr(),
+                    kv.hot_cap, start, count / KV_BLOCK_TOKENS, true,
+                )?;
+                kv.advance_cold_end(end);
+            }
+            return Ok(());
+        }
+        self.commit_kv(&d.tkv, &d.s, pos, rows)
+    }
 }
 
 impl Qwen4ExpState {
@@ -555,21 +631,64 @@ impl Qwen4ExpState {
     }
 
     fn tile_rows(&self, pos: usize, rows: usize) -> usize {
-        if !self.tiered_kv.is_active_for(self.max_ctx) { return rows; }
         self.first_kv().and_then(|kv| kv.next_eviction_boundary(pos))
             .map_or(rows, |end| rows.min(end - pos))
     }
 
-    fn commit_kv(&mut self, kernels: &TieredKvKernels, s: &Stream, pos: usize, rows: usize) -> Result<()> {
-        if self.tiered_kv.is_active_for(self.max_ctx) {
-            for mixer in &mut self.mixers { mixer.commit_kv(kernels, s, pos, rows)?; }
+    fn commit_kv(&mut self, d: &Device, pos: usize, rows: usize) -> Result<()> {
+        if self.first_kv().is_some_and(TieredKvLayer::has_eviction) {
+            let session = self.kv_session.as_deref().copied();
+            for mixer in &mut self.mixers {
+                mixer.commit_trunk_kv(d, session, pos, rows)?;
+            }
         }
+        Ok(())
+    }
+
+    fn start_prefill_tail(&mut self, d: &Device, prompt_len: usize) -> Result<()> {
+        if self.kv_session.is_none() || prompt_len <= DENSE_LIMIT {
+            return Ok(());
+        }
+        for mixer in &mut self.mixers {
+            if let MixerState::Attn { index: Some(index), .. } = mixer
+                && let Some(paging) = &mut index.paging
+            {
+                d.s.memset_d32_async(paging.tail_counts.ptr(), 0, paging.tail_counts.len() / 4)?;
+                paging.tail_start = Some(prompt_len.saturating_sub(KV_TAIL_WINDOW));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_prefill_tail(&mut self, d: &Device) -> Result<()> {
+        let Some(pool) = &d.kv_pool else { return Ok(()) };
+        let pool = pool.borrow();
+        let max_blocks = pool.config().max_blocks_per_layer;
+        let mut ranked = Vec::new();
+        for mixer in &mut self.mixers {
+            if let MixerState::Attn { index: Some(index), .. } = mixer
+                && let Some(paging) = &mut index.paging
+                && paging.tail_start.take().is_some()
+            {
+                let counts = d.read::<u32>(&paging.tail_counts)?;
+                for (id, &hits) in counts[..max_blocks].iter().enumerate() {
+                    if hits != 0 {
+                        ranked.push((std::cmp::Reverse(counts[max_blocks + id]),
+                            std::cmp::Reverse(hits), paging.layer, id as u32));
+                    }
+                }
+            }
+        }
+        ranked.sort_unstable();
+        let limit = (pool.config().pool_slots * 3 / 4).min(pool.config().n_layers * KV_TOP_K);
+        self.last_tail_warmup = ranked.into_iter().take(limit)
+            .map(|(_, _, layer, block)| (layer, block)).collect();
         Ok(())
     }
 
     fn write_graph_position(&self, s: &Stream, control: &DeviceBuf) -> Result<()> {
         s.memset_d32_async(control.ptr(), self.position as u32, 1)?;
-        if self.tiered_kv.is_active_for(self.max_ctx) && let Some(kv) = self.first_kv() {
+        if let Some(kv) = self.first_kv().filter(|kv| kv.has_eviction()) {
             s.memset_d32_async(control.at(4), kv.cold_len() as u32, 1)?;
             s.memset_d32_async(control.at(8), kv.cold_end() as u32, 1)?;
             s.memset_d32_async(control.at(12), kv.cfg.n_sink as u32, 1)?;
@@ -689,6 +808,7 @@ impl Loader<'_> {
 trait DeviceScalar: Copy + Default {}
 impl DeviceScalar for f32 {}
 impl DeviceScalar for i32 {}
+impl DeviceScalar for u32 {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TapSource {
@@ -843,6 +963,9 @@ impl Drop for MropeGuard<'_> {
 }
 
 struct Device {
+    kv_pool: Option<RefCell<GlobalSparseKvPool>>,
+    // Weak owners let snapshots retire on eviction without doing I/O in Drop.
+    kv_sessions: RefCell<Vec<(u64, Weak<u64>)>>,
     tkv: TieredKvKernels,
     dims: Qwen4Dims,
     // Nonzero only while recording graph kernels that read the current decode position.
@@ -998,11 +1121,19 @@ impl Qwen4ExpModel {
         let gdn_done = ctx.alloc_device(16 * 4)?;
         s.memset_d32_async(gdn_done.ptr(), 0, 16)?;
         let tiered_kv = opts.tiered_kv.with_fp16().with_min_hot_window(2048);
-        if tiered_kv.is_active_for(opts.max_ctx) {
+        // The checkpoint already validated the GDN/GDN/GDN/QSA layer layout.
+        // Allocate the pool before either expert-budget path reads free VRAM.
+        let kv_pool = open_kv_pool(ctx, opts, depth / 4)?;
+        if let Some(pool) = &kv_pool {
+            eprintln!("[load {}] kv_offload={} MiB ({} slots)", dims.arch.as_str(),
+                opts.kv_offload_mib, pool.borrow().config().pool_slots);
+        } else if tiered_kv.is_active_for(opts.max_ctx) {
             eprintln!("[tiered-kv] {} FP16 sinks={} hot_window={} flush_block={}",
                 tiered_kv.cold_fmt.as_str(), tiered_kv.n_sink, tiered_kv.hot_window, tiered_kv.flush_block);
         }
         let dev = Device {
+            kv_pool,
+            kv_sessions: RefCell::new(Vec::new()),
             tkv: TieredKvKernels::load(ctx)?,
             dims,
             decode_position: 0,
@@ -1074,8 +1205,8 @@ impl Qwen4ExpModel {
         let open_pool_and_scales = || -> Result<(TieredExpertPool, Option<std::fs::Metadata>, Exl3ScaleBank)> {
             let t_pool = Instant::now();
             let vram_gib = match opts.vram_gib {
-                Some(explicit) => explicit,
-                None => {
+                Some(explicit) if dev.kv_pool.is_none() => explicit,
+                requested => {
                     let (free, _) = ctx.mem_info()?;
                     // Dense weights, CUDA modules, operator scratch and KV already exist. Leave
                     // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
@@ -1087,7 +1218,7 @@ impl Qwen4ExpModel {
                     if gib < 2.0 {
                         return Err("insufficient free VRAM for Qwen4 expert slabs and desktop headroom".into());
                     }
-                    gib
+                    requested.map_or(gib, |limit| limit.min(gib))
                 }
             };
             let pool = TieredExpertPool::open_layer_lru(
@@ -1380,20 +1511,37 @@ impl Qwen4ExpModel {
         Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx, self.tiered_kv)
     }
     fn attn_state(d: &Device, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<MixerState> {
+        Self::attn_state_with_paging(d, max_ctx, tiered_kv, None)
+    }
+
+    fn attn_state_with_paging(
+        d: &Device,
+        max_ctx: usize,
+        mut cfg: TieredKvConfig,
+        paged_layer: Option<u16>,
+    ) -> Result<MixerState> {
+        let chunk = d.ds.max_rows.max(decode_graph::MAX_VERIFY_GRAPH_ROWS);
+        let (kv, paging) = if let Some(layer) = paged_layer {
+            cfg.hot_window = cfg.hot_window.max(2048);
+            let kv = TieredKvLayer::alloc_paged(&d.ctx, cfg, max_ctx, 2, 256, chunk)?;
+            let max_blocks = d.kv_pool.as_ref().unwrap().borrow().config().max_blocks_per_layer;
+            let paging = PagedIndex {
+                layer,
+                tail_counts: d.ctx.alloc_device(max_blocks * 8)?,
+                tail_start: None,
+            };
+            (kv, Some(paging))
+        } else {
+            (TieredKvLayer::alloc(&d.ctx, cfg, max_ctx, 2, 256, chunk)?, None)
+        };
         Ok(MixerState::Attn {
-            kv: TieredKvLayer::alloc(
-                &d.ctx,
-                tiered_kv,
-                max_ctx,
-                2,
-                256,
-                d.ds.max_rows.max(decode_graph::MAX_VERIFY_GRAPH_ROWS),
-            )?,
+            kv,
             index: if max_ctx > DENSE_LIMIT {
                 Some(IndexPlanes {
                     raw: d.ctx.alloc_device(max_ctx * 128 * 2)?,
                     pooled: d.ctx.alloc_device(max_ctx / 4 * 128 * 2)?,
-                    selected: d.ctx.alloc_device(d.ds.max_rows * 512 * 4)?,
+                    selected: d.ctx.alloc_device(d.ds.max_rows * KV_TOP_K * 4)?,
+                    paging,
                 })
             } else {
                 None
@@ -1406,17 +1554,23 @@ impl Qwen4ExpModel {
         }
         let dims = d.dims;
         let mut mixers = Vec::new();
+        let mut attn = 0u16;
         for layer in layers {
             mixers.push(match &layer.mixer {
                 Mixer::Gdn(_) => MixerState::Gdn {
                     conv: d.zeros(3 * dims.hd * 2)?,
                     recurrent: d.zeros(dims.gdn_v_heads * 128 * 128 * 4)?,
                 },
-                Mixer::Attn(_) => Self::attn_state(d, max_ctx, tiered_kv)?,
+                Mixer::Attn(_) => {
+                    let paged_layer = d.kv_pool.as_ref().map(|_| attn);
+                    attn += 1;
+                    Self::attn_state_with_paging(d, max_ctx, tiered_kv, paged_layer)?
+                }
             });
         }
         Ok(Qwen4ExpState {
-            tiered_kv,
+            kv_session: d.new_kv_session(),
+            last_tail_warmup: Vec::new(),
             mixers,
             ple_conv: d.zeros(dims.hd * 9 * 2)?,
             history: [eos; 2],
@@ -1428,6 +1582,46 @@ impl Qwen4ExpModel {
 }
 
 impl Device {
+    fn own_kv_session(&self, id: u64) -> Arc<u64> {
+        let owner = Arc::new(id);
+        self.kv_sessions.borrow_mut().push((id, Arc::downgrade(&owner)));
+        owner
+    }
+
+    fn new_kv_session(&self) -> Option<Arc<u64>> {
+        self.kv_pool.as_ref().map(|pool| self.own_kv_session(pool.borrow_mut().new_session()))
+    }
+
+    fn reap_kv_sessions(&self) -> Result<()> {
+        let Some(pool) = &self.kv_pool else { return Ok(()) };
+        let mut pool = pool.borrow_mut();
+        let mut sessions = self.kv_sessions.borrow_mut();
+        let mut i = 0;
+        while i < sessions.len() {
+            if sessions[i].1.strong_count() == 0 {
+                pool.invalidate_session(&self.s, sessions[i].0)?;
+                sessions.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn activate_kv_session(&self, state: &Qwen4ExpState) -> Result<()> {
+        if let Some(id) = &state.kv_session {
+            let mut pool = self.kv_pool.as_ref().expect("paged KV pool").borrow_mut();
+            if pool.active_session() != **id {
+                pool.activate_session_with_warmup(&self.s, **id, &state.last_tail_warmup)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_kv_fault(&self) -> Result<()> {
+        self.kv_pool.as_ref().map_or(Ok(()), |pool| pool.borrow().check_fault())
+    }
+
     fn zeros(&self, bytes: usize) -> Result<DeviceBuf> {
         let b = self.ctx.alloc_device(bytes)?;
         self.s.memset_d32_async(b.ptr(), 0, bytes / 4)?;
@@ -1801,6 +1995,24 @@ impl Device {
                 self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, InputDType::F32)
             }
             (Mixer::Attn(a), MixerState::Attn { kv, index }) => {
+                let paging = index.as_ref().and_then(|p| p.paging.as_ref());
+                let paged_sparse = paging.is_some() && pos + r > DENSE_LIMIT;
+                let mut selection = None;
+                if paged_sparse {
+                    selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
+                    if self.decode_position != 0 {
+                        let pool = self.kv_pool.as_ref().expect("paged KV pool").borrow();
+                        let layer = paging.unwrap().layer as usize;
+                        pool.kernels().issue_misses(
+                            &self.s, selection.expect("sparse graph selection"),
+                            pool.block_table_layer_ptr(layer), pool.doorbell_layer_dev_ptr(layer),
+                            pool.fault_dev_ptr(), r as i32, KV_TOP_K as i32, KV_BLOCK_TOKENS as i32,
+                            pool.config().max_blocks_per_layer as i32, pos as i32,
+                            kv.cfg.n_sink as i32, kv.cold_end() as i32, self.decode_position,
+                            KV_DOORBELL_MAX_MISSES as i32,
+                        )?;
+                    }
+                }
                 let [qg, k, v] = if r == 1 {
                     self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F16, None)?
                 } else {
@@ -1861,7 +2073,15 @@ impl Device {
                         self.rope_delta.get(),
                     )?;
                 }
-                let selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
+                if !paged_sparse {
+                    selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
+                }
+                if let (Some(paging), Some(blocks)) = (paging, selection)
+                    && (kv.cold_len() != 0 || self.decode_position != 0)
+                {
+                    self.attend_paged(kv, paging, q.ptr(), qg.ptr(), out.ptr(), blocks, r, pos)?;
+                    return self.exl(out.ptr(), InputDType::F16, &a.out, r, InputDType::F32);
+                }
                 let tiered = kv.f16_view().filter(|v| v.cold_end > 0 || self.decode_position != 0);
                 if let (Some(view), Some(blocks)) = (tiered, selection) {
                     if r <= 8 && flash_decode() {
@@ -1932,6 +2152,60 @@ impl Device {
             _ => Err("mixer state belongs to a different layer".into()),
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn attend_paged(
+        &self,
+        kv: &TieredKvLayer,
+        paging: &PagedIndex,
+        q: CuDevicePtr,
+        gate: CuDevicePtr,
+        out: CuDevicePtr,
+        blocks: CuDevicePtr,
+        rows: usize,
+        pos: usize,
+    ) -> Result<()> {
+        let mut pool = self.kv_pool.as_ref().expect("paged KV pool").borrow_mut();
+        let layer = paging.layer as usize;
+        let (sink_k, sink_v) = kv.sink_ptrs();
+        let view: PagedKvF16View = pool.paged_f16_view(layer, kv.hot_k_ptr(), kv.hot_v_ptr(),
+            sink_k, sink_v, kv.hot_cap, kv.cfg.n_sink, kv.cold_end());
+        if self.decode_position != 0 {
+            pool.kernels().finish_wait(&self.s, pool.doorbell_layer_dev_ptr(layer),
+                pool.fault_dev_ptr(), KV_GRANT_TIMEOUT_NS)?;
+        } else if let Some(tail_start) = paging.tail_start.filter(|&start| pos + rows > start) {
+            let max_blocks = pool.config().max_blocks_per_layer;
+            pool.kernels().collect_tail_union(
+                &self.s, blocks, rows as i32, tail_start.saturating_sub(pos) as i32, KV_TOP_K as i32,
+                KV_BLOCK_TOKENS as i32, pos as i32, kv.cfg.n_sink as i32, kv.cold_end() as i32,
+                max_blocks as i32, paging.tail_counts.ptr(), paging.tail_counts.at(max_blocks * 4),
+            )?;
+        }
+        let flash = rows <= MAX_VERIFY_GRAPH_ROWS && flash_decode();
+        let session = pool.active_session();
+        // The doorbell holds the union of up to eight rows. Keep the original
+        // QKV/Top-K tile and page independent attention row groups in sequence.
+        for start in (0..rows).step_by(MAX_VERIFY_GRAPH_ROWS) {
+            let count = (rows - start).min(MAX_VERIFY_GRAPH_ROWS);
+            let at = pos + start;
+            let selected = blocks + (start * KV_TOP_K * 4) as u64;
+            if self.decode_position == 0 {
+                pool.ensure_blocks_eager(&self.s, session, layer, selected, count, KV_TOP_K,
+                    at, kv.cfg.n_sink, kv.cold_end())?;
+            }
+            let q_row = (start * self.dims.q_dim * 2) as u64;
+            let gate = gate + (start * self.dims.qg_dim * 2) as u64;
+            if flash {
+                let scratch = self.temp(self.q.q4_flash_scratch_bytes_for(count))?;
+                self.q.q4_flash_decode_paged(&self.s, q + q_row, gate, view, out + q_row,
+                    selected, scratch.ptr(), count, at, self.decode_position)?;
+            } else {
+                self.q.sparse_gqa_paged(&self.s, q + q_row, gate, view, out + q_row,
+                    selected, count, at, self.decode_position)?;
+            }
+        }
+        Ok(())
+    }
+
     fn maybe_capture_attn_tap(
         &self,
         layer_idx: usize,
@@ -2266,6 +2540,7 @@ impl Qwen4ExpModel {
         if st.position + r > st.max_ctx {
             return Err("Qwen4 context exceeded".into());
         }
+        self.dev.activate_kv_session(st)?;
         let d_mrope = mrope_pos.map(|mp| self.dev.upload(mp)).transpose()?;
         let width = |st: &Qwen4ExpState, remaining| {
             if commit_kv { st.tile_rows(st.position, remaining) } else { remaining }
@@ -2290,7 +2565,7 @@ impl Qwen4ExpModel {
                 self.dev.mrope_pos.set(0);
                 if split { routes_by_layer[i].extend(routes?); } else { observe(i, &routes?); }
             }
-            if commit_kv { st.commit_kv(&self.dev.tkv, &self.dev.s, pos, n)?; }
+            if commit_kv { st.commit_kv(&self.dev, pos, n)?; }
             st.position += n;
             let Some(dest) = &output else { return Ok(x) };
             self.dev.s.dtod_async(dest.at(offset * self.dev.dims.hd * 4), x.ptr(), x.len())?;
@@ -2349,7 +2624,7 @@ impl Qwen4ExpModel {
                 d.mlp_input_after_layer(x, l, layer, tile.start, &mut st.mixers[layer], st.position + tile.start, rows,
                     pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None)?
             };
-            st.mixers[layer].commit_kv(&d.tkv, &d.s, st.position + tile.start, rows)?;
+            st.mixers[layer].commit_trunk_kv(d, st.kv_session.as_deref().copied(), st.position + tile.start, rows)?;
             drop(pending);
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
@@ -2529,6 +2804,7 @@ impl Qwen4ExpModel {
         if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
+        self.dev.activate_kv_session(st)?;
         let d_mrope = match mrope_pos {
             Some(mp) => Some(self.dev.upload(mp)?),
             None => None,
@@ -2752,7 +3028,8 @@ impl Qwen4ExpEngine {
         } else {
             None
         };
-        let state_bytes = state.ple_conv.len()
+        let pager_bytes = model.dev.kv_pool.as_ref().map_or(0, |pool| pool.borrow().vram_bytes());
+        let state_bytes = state.ple_conv.len() + pager_bytes
             + state
                 .mixers
                 .iter()
@@ -2762,7 +3039,8 @@ impl Qwen4ExpEngine {
                         kv.vram_bytes()
                             + index
                                 .as_ref()
-                                .map_or(0, |p| p.raw.len() + p.pooled.len() + p.selected.len())
+                                .map_or(0, |p| p.raw.len() + p.pooled.len() + p.selected.len()
+                                    + p.paging.as_ref().map_or(0, |paging| paging.tail_counts.len()))
                     }
                 })
                 .sum::<usize>();
@@ -2827,7 +3105,8 @@ impl Qwen4ExpEngine {
     }
     /// Valid once the last decode step's output has been read back.
     fn check_decode(&self) -> Result<()> {
-        self.graphs.as_ref().map_or(Ok(()), |graphs| graphs.check())
+        self.graphs.as_ref().map_or_else(|| self.model.dev.check_kv_fault(),
+            |graphs| graphs.check(&self.model.dev))
     }
 
     fn sampler_input(&self, logits: &DeviceBuf, greedy: bool) -> Result<SamplerInput> {
@@ -2901,13 +3180,24 @@ impl Qwen4ExpEngine {
 
     fn reset(&mut self) -> Result<()> {
         self.prefix_cache.invalidate_live();
+        if self.state.kv_session.is_some() {
+            self.state.kv_session = self.model.dev.new_kv_session();
+            self.state.last_tail_warmup.clear();
+            self.model.dev.activate_kv_session(&self.state)?;
+            self.model.dev.reap_kv_sessions()?;
+        }
         let s = &self.model.dev.s;
         let clear = |b: &DeviceBuf| s.memset_d32_async(b.ptr(), 0, b.len() / 4);
         clear(&self.state.ple_conv)?;
         for mixer in &mut self.state.mixers {
             match mixer {
                 MixerState::Gdn { conv, recurrent } => { clear(conv)?; clear(recurrent)?; }
-                MixerState::Attn { kv, .. } => kv.reset(),
+                MixerState::Attn { kv, index } => {
+                    kv.reset();
+                    if let Some(paging) = index.as_mut().and_then(|p| p.paging.as_mut()) {
+                        paging.tail_start = None;
+                    }
+                }
             }
         }
         self.state.position = 0;
@@ -2939,6 +3229,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             self.graphs.as_ref(),
             self.model.mtp.is_some(),
             self.drafter.as_ref().map(|d| d.cfg.block_size),
+            self.model.dev.kv_pool.is_some(),
         ))
     }
     fn max_ctx(&self) -> usize {
@@ -2949,6 +3240,9 @@ impl InferenceEngine for Qwen4ExpEngine {
     }
     fn pool_stats(&self) -> m3tis_cache::PoolStats {
         self.model.moe.pool.stats
+    }
+    fn kv_pool_stats(&self) -> Option<SparseKvPoolStats> {
+        self.model.dev.kv_pool.as_ref().map(|pool| pool.borrow().stats())
     }
     fn expert_hits(&self) -> &[u64] {
         &self.model.moe.pool.zipf_hits
@@ -3131,6 +3425,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                     self.model.dev.rope_delta.set(hit.rope_delta);
                 }
                 let mut first = None;
+                self.state.start_prefill_tail(&self.model.dev, prompt.len())?;
                 let suffix = &prompt[hit.cached_len..];
                 let mut base = hit.cached_len;
                 for tokens in suffix.chunks(self.chunk) {
@@ -3145,6 +3440,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                     )?;
                     base += tokens.len();
                     if self.state.position == prompt.len() {
+                        self.state.finish_prefill_tail(&self.model.dev)?;
                         self.state.rope_delta = final_rope_delta;
                         self.model.dev.rope_delta.set(final_rope_delta);
                         let last_rows = (tokens.len() - 1) % CHUNK + 1;

@@ -929,7 +929,7 @@ impl Qwen4ExpEngine {
             eff_max > 0 && !(spec.suffix_tokens.is_empty() && eff_max <= 1)
         };
         let any_needs_wave = req.seqs.iter().any(branch_needs_wave);
-        let single_slot_fits_all = flash_decode()
+        let single_slot_fits_all = self.model.dev.kv_pool.is_none() && flash_decode()
             && (!any_needs_wave || max_cache_wave_b >= 2)
             && req.seqs.iter().all(|spec| {
                 if !branch_needs_wave(spec) {
@@ -954,6 +954,32 @@ impl Qwen4ExpEngine {
                     <= hard_floor_pre
             });
         if !single_slot_fits_all {
+            let mut warm_shared_prefix = None;
+            if self.model.dev.kv_pool.is_some() && self.prefix_cache.enabled() {
+                let mut active = req.seqs.iter().filter(|spec| {
+                    effective_branch_max_tokens(prefix_len, spec.suffix_tokens.len(), spec.max_tokens, max_ctx) > 0
+                });
+                if let Some(first) = active.next().filter(|spec| !spec.suffix_tokens.is_empty())
+                    && active.next().is_some()
+                {
+                    // Use the same drafter mode as the branches so their prefix
+                    // lookups can restore both the trunk and the drafter.
+                    let prefill = GenerateRequest {
+                        prompt_tokens: prefix,
+                        vision_spans: req.shared_vision_spans,
+                        max_tokens: 1,
+                        max_drafts: req.max_drafts,
+                        conf_threshold: req.conf_threshold,
+                        temperature: first.temperature,
+                        top_p: first.top_p,
+                        seed: first.seed,
+                        fwd_opts: req.fwd_opts,
+                    };
+                    let start = self.pool_stats();
+                    let result = self.generate_stream(&prefill, &mut |_| false)?;
+                    warm_shared_prefix = Some((result, pool_stats_delta(self.pool_stats(), start)));
+                }
+            }
             let mut results = Vec::with_capacity(req.seqs.len());
             let mut executed_waves = 0usize;
             for (idx, spec) in req.seqs.iter().enumerate() {
@@ -991,23 +1017,31 @@ impl Qwen4ExpEngine {
                 if eff_max > 0 {
                     executed_waves += 1;
                 }
+                let shared = warm_shared_prefix.as_ref().map(|(r, _)| r);
+                let shared_tokens = if shared.is_some() && res.prefix_cached_tokens >= prefix_len {
+                    prefix_len
+                } else {
+                    0
+                };
                 let seq_res = BatchSeqResult {
                     executed_steps: res.decode_steps,
                     generated_tokens: res.generated_tokens,
                     finish_reason: res.finish_reason,
                     prompt_tokens: res.prompt_tokens,
                     prefix_cached_tokens: res.prefix_cached_tokens,
-                    prefix_from_disk: res.prefix_from_disk,
-                    shared_prefill_tokens: 0,
-                    shared_prefill_secs: 0.0,
-                    shared_prefill_cached_tokens: None,
-                    shared_prefill_pool_delta: PoolStats::default(),
+                    prefix_from_disk: res.prefix_from_disk || shared.is_some_and(|r| r.prefix_from_disk),
+                    shared_prefill_tokens: shared.map_or(0, |_| prefix_len),
+                    shared_prefill_secs: shared.map_or(0.0, |r| r.prefill_secs),
+                    shared_prefill_cached_tokens: shared.map(|r| r.prefix_cached_tokens),
+                    shared_prefill_pool_delta: warm_shared_prefix.as_ref().map_or(
+                        PoolStats::default(), |(_, delta)| *delta,
+                    ),
                     wave_prefill_tokens: 0,
                     wave_prefill_secs: 0.0,
                     scalar_prefill_tokens: if eff_max == 0 {
                         0
                     } else {
-                        res.prompt_tokens
+                        res.prompt_tokens - shared_tokens
                     },
                     scalar_prefill_secs: res.prefill_secs,
                     decode_secs: res.decode_secs,

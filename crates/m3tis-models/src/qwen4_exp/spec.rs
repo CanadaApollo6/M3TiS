@@ -576,7 +576,7 @@ impl Qwen4ExpEngine {
             if !replayed { self.verify_rows(accepted)?; }
             self.check_decode()?;
         }
-        self.state.commit_kv(&self.model.dev.tkv, &self.model.dev.s, pos, keep)
+        self.state.commit_kv(&self.model.dev, pos, keep)
     }
 
     /// Capture the verify graphs up to `widest` rows before a timed section.
@@ -719,6 +719,7 @@ impl Qwen4ExpEngine {
             }
             let mut first = None;
             let mut base = hit.cached_len;
+            self.state.start_prefill_tail(&self.model.dev, n)?;
             for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
                 let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let (x, taps) = self.model.prefill_batch_multimodal_with_taps(
@@ -743,6 +744,7 @@ impl Qwen4ExpEngine {
                 drop(taps);
                 base += tokens.len();
                 if self.state.position == n {
+                    self.state.finish_prefill_tail(&self.model.dev)?;
                     self.state.rope_delta = final_rope_delta;
                     self.model.dev.rope_delta.set(final_rope_delta);
                     let last_rows = (tokens.len() - 1) % CHUNK + 1;
@@ -1090,6 +1092,7 @@ impl Qwen4ExpEngine {
             }
             let mut first = None;
             let mut base = hit.cached_len;
+            self.state.start_prefill_tail(&self.model.dev, n)?;
             for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
                 let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let tiles = if tokens.len() <= CHUNK {
@@ -1136,6 +1139,7 @@ impl Qwen4ExpEngine {
                 }
                 base += tokens.len();
                 if self.state.position == n {
+                    self.state.finish_prefill_tail(&self.model.dev)?;
                     self.state.rope_delta = final_rope_delta;
                     self.model.dev.rope_delta.set(final_rope_delta);
                     let tail = self.model.prefill_tail(tiles, tokens.len())?;
@@ -1429,6 +1433,7 @@ impl Qwen4ExpModel {
     /// With `reference` (one one-row trace per row), every traced buffer is overwritten with
     /// the reference rows after it is read, so each point measures only its own stage.
     fn forward_trace(&mut self, st: &mut Qwen4ExpState, tokens: &[i32], reference: Option<&[Trace]>) -> Result<Trace> {
+        self.dev.activate_kv_session(st)?;
         let r = tokens.len();
         let mut pending = Some(self.store.start(tokens, st.history)?);
         let x = self.expand(&self.embedding(tokens)?, r)?;
@@ -1514,7 +1519,7 @@ impl Qwen4ExpEngine {
                     self.model.forward(&mut self.state, &[token])?;
                 }
             } else {
-                self.state.commit_kv(&self.model.dev.tkv, &self.model.dev.s, pos, n)?;
+                self.state.commit_kv(&self.model.dev, pos, n)?;
             }
             start += n;
         }

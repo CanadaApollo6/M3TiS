@@ -454,7 +454,12 @@ impl CacheGraph {
                   _miss: missing, _miss_wave: miss_wave, service: d.ctx.stream()?, done: d.ctx.event()? })
     }
 
-    pub(super) fn run(&mut self, model: &mut Qwen4ExpModel, pos: usize) -> Result<()> {
+    pub(super) fn run(&mut self, model: &mut Qwen4ExpModel, state: &Qwen4ExpState) -> Result<()> {
+        let d = &model.dev;
+        d.activate_kv_session(state)?;
+        let pos = state.position;
+        let session = state.kv_session.as_deref().copied();
+        let mut pool = d.kv_pool.as_ref().filter(|_| pos >= DENSE_LIMIT).map(RefCell::borrow_mut);
         if self.resident {
             debug_assert!(model.all_experts_vram_resident());
             model.moe.pool.flush_dev_map_if_dirty(&model.dev.s)?;
@@ -463,11 +468,17 @@ impl CacheGraph {
             } else {
                 &self.dense
             };
-            graph.launch(&model.dev.s)?;
+            let guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
+            graph.launch(&d.s)?;
+            if let Some(mut guard) = guard {
+                for layer in 0..model.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn(_))).count() {
+                    guard.service_graph_layer(session.expect("paged KV session"), layer)?;
+                }
+                guard.finish()?;
+            }
             model.moe.pool.stats.vram_hits += (model.layers.len() * self.dims.top_k) as u64;
             return Ok(());
         }
-        let d = &model.dev;
         // The host never clears a flag from an earlier launch still using the mapped allocation.
         self.done.synchronize()?;
         self.rows.as_mut_slice().fill(0);
@@ -478,82 +489,99 @@ impl CacheGraph {
         let stage_this_step = gated && self.adaptive.should_stage();
         let mut step_miss_layers = 0usize;
         let mut step_staged_used = 0usize;
+        let mut kv_guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
         let mut grants = Grants { words, hints, layers: model.layers.len(), stream: &d.s, armed: true };
         let runtime = &mut model.moe;
         runtime.pool.flush_dev_map_if_dirty(&d.s)?;
-        let graph = if pos >= DENSE_LIMIT { self.sparse.as_ref().unwrap_or(&self.dense) } else { &self.dense };
-        graph.launch(&d.s)?;
-        self.done.record(&d.s)?;
-        for layer in 0..model.layers.len() {
-            let ready = grants.word(layer, ROUTES_READY);
-            let started = std::time::Instant::now();
-            let mut spins = 0u32;
-            let status = loop {
-                let status = ready.load(Ordering::Acquire);
-                if status != 0 { break status; }
-                spins += 1;
-                if spins == 2048 {
-                    if d.s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
-                        return Err("Flash-Next graph completed before publishing a layer's routes".into());
-                    }
-                    if started.elapsed() > ROUTE_TIMEOUT {
-                        return Err(format!("Flash-Next graph did not publish layer {layer} routes within {ROUTE_TIMEOUT:?}").into());
-                    }
-                    spins = 0;
+        let result = (|| -> Result<()> {
+            let graph = if pos >= DENSE_LIMIT { self.sparse.as_ref().unwrap_or(&self.dense) } else { &self.dense };
+            graph.launch(&d.s)?;
+            self.done.record(&d.s)?;
+            let mut attn_layer = 0;
+            for (layer, weights) in model.layers.iter().enumerate() {
+                if let Some(guard) = &mut kv_guard && matches!(weights.mixer, Mixer::Attn(_)) {
+                    guard.service_graph_layer(session.expect("paged KV session"), attn_layer)?;
+                    attn_layer += 1;
                 }
-                std::hint::spin_loop();
-            };
-            let top_k = self.dims.top_k;
-            let num_experts = self.dims.num_experts;
-            let mut keys_buf = [0usize; 10];
-            let keys = &mut keys_buf[..top_k];
-            for (slot, key) in keys.iter_mut().enumerate() {
-                // Only the GPU writes the IDs, before publishing this layer's ready flag.
-                let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
-                if id >= num_experts { return Err("invalid Flash-Next graph expert ID".into()); }
-                *key = layer * num_experts + id;
-            }
-            let mut ids_i32 = [0i32; 10];
-            for (dst, &k) in ids_i32[..top_k].iter_mut().zip(keys.iter()) {
-                *dst = (k - layer * num_experts) as i32;
-            }
-            dump_routes(1, layer, &ids_i32[..top_k]);
-            if gated && layer > 0 {
-                let used = self.staged.iter().filter(|k| keys.contains(k)).count();
-                self.stats[2] += used as u64;
-                self.stats[3] += u64::from(status == 2);
-                step_staged_used += used;
-                step_miss_layers += usize::from(status == 2);
-            }
-            if let Err(error) = runtime.pool.demand_with_scales(
-                &self.service, layer * num_experts, num_experts, keys, &mut runtime.scales,
-            ) {
-                // Finish any partially submitted transfers before the guard releases
-                // the graph. The authoritative pack can supply aborted slots on reset.
-                let _ = runtime.pool.copy_stream.synchronize();
-                let _ = self.service.synchronize();
-                return Err(error);
-            }
-            if status == 2 {
-                runtime.pool.flush_dev_map_if_dirty(&self.service)?;
-                self.service.synchronize()?;
-                grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
-            }
-            if gated && layer + 1 < model.layers.len() {
-                if let Err(error) = self.prefetch(&grants, runtime, &d.s, layer + 1, stage_this_step) {
-                    // As for a failed demand: finish partially submitted transfers before the
-                    // guard releases the graph.
+                let ready = grants.word(layer, ROUTES_READY);
+                let started = std::time::Instant::now();
+                let mut spins = 0u32;
+                let status = loop {
+                    let status = ready.load(Ordering::Acquire);
+                    if status != 0 { break status; }
+                    spins += 1;
+                    if spins == 2048 {
+                        if d.s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
+                            return Err("Flash-Next graph completed before publishing a layer's routes".into());
+                        }
+                        if started.elapsed() > ROUTE_TIMEOUT {
+                            return Err(format!("Flash-Next graph did not publish layer {layer} routes within {ROUTE_TIMEOUT:?}").into());
+                        }
+                        spins = 0;
+                    }
+                    std::hint::spin_loop();
+                };
+                let top_k = self.dims.top_k;
+                let num_experts = self.dims.num_experts;
+                let mut keys_buf = [0usize; 10];
+                let keys = &mut keys_buf[..top_k];
+                for (slot, key) in keys.iter_mut().enumerate() {
+                    // Only the GPU writes the IDs, before publishing this layer's ready flag.
+                    let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
+                    if id >= num_experts { return Err("invalid Flash-Next graph expert ID".into()); }
+                    *key = layer * num_experts + id;
+                }
+                let mut ids_i32 = [0i32; 10];
+                for (dst, &k) in ids_i32[..top_k].iter_mut().zip(keys.iter()) {
+                    *dst = (k - layer * num_experts) as i32;
+                }
+                dump_routes(1, layer, &ids_i32[..top_k]);
+                if gated && layer > 0 {
+                    let used = self.staged.iter().filter(|k| keys.contains(k)).count();
+                    self.stats[2] += used as u64;
+                    self.stats[3] += u64::from(status == 2);
+                    step_staged_used += used;
+                    step_miss_layers += usize::from(status == 2);
+                }
+                if let Err(error) = runtime.pool.demand_with_scales(
+                    &self.service, layer * num_experts, num_experts, keys, &mut runtime.scales,
+                ) {
+                    // Finish any partially submitted transfers before the guard releases
+                    // the graph. The authoritative pack can supply aborted slots on reset.
                     let _ = runtime.pool.copy_stream.synchronize();
                     let _ = self.service.synchronize();
                     return Err(error);
                 }
+                if status == 2 {
+                    runtime.pool.flush_dev_map_if_dirty(&self.service)?;
+                    self.service.synchronize()?;
+                    grants.word(layer, SLOTS_READY).store(1, Ordering::Release);
+                }
+                if gated && layer + 1 < model.layers.len() {
+                    if let Err(error) = self.prefetch(&grants, runtime, &d.s, layer + 1, stage_this_step) {
+                        // As for a failed demand: finish partially submitted transfers before the
+                        // guard releases the graph.
+                        let _ = runtime.pool.copy_stream.synchronize();
+                        let _ = self.service.synchronize();
+                        return Err(error);
+                    }
+                }
             }
+            if gated {
+                self.adaptive.observe_step(step_miss_layers, step_staged_used);
+            }
+            runtime.pool.mark_compute_done(&d.s)?;
+            Ok(())
+        })();
+        if result.is_err() && let Some(guard) = &kv_guard {
+            // Release paging waits before the expert grant guard drains the graph.
+            guard.signal_abort();
         }
-        if gated {
-            self.adaptive.observe_step(step_miss_layers, step_staged_used);
-        }
-        runtime.pool.mark_compute_done(&d.s)?;
+        result?;
         grants.armed = false;
+        if let Some(guard) = kv_guard {
+            guard.finish()?;
+        }
         Ok(())
     }
 
@@ -608,7 +636,8 @@ impl CacheGraph {
 
     /// After the replay completes, report a layer that stopped waiting for its slots and
     /// so computed with missing experts. The next `run` clears the word.
-    pub(super) fn check_fault(&self) -> Result<()> {
+    pub(super) fn check_fault(&self, d: &Device) -> Result<()> {
+        d.check_kv_fault()?;
         if self.resident {
             return Ok(());
         }

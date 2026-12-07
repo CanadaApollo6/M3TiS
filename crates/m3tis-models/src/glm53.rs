@@ -207,6 +207,10 @@ pub struct Glm53LoadOptions {
     /// Shared Tiered KV Cache config (BF16 sinks + compressed cold archive + BF16 hot sliding window)
     /// for global-attention layers across Inkling-2-Mini, Qwen3.5-MoE, Qwen3.8, and LFM2.5.
     pub tiered_kv: m3tis_cuda::tiered_kv::TieredKvConfig,
+    /// Qwen4 shared VRAM budget for NVMe-backed FP16 KV (MiB). Zero disables paging.
+    pub kv_offload_mib: usize,
+    /// Owner-only backing directory for paged KV.
+    pub kv_offload_dir: Option<PathBuf>,
     /// Max rows per forward chunk (prefill chunks automatically split to this size).
     pub max_chunk_rows: usize,
     /// Milestone 5B Expert-Major Streaming Prefill super-batch size (`0` = legacy chunk-16 prefill;
@@ -256,6 +260,8 @@ impl Default for Glm53LoadOptions {
             max_ctx: 2048,
             kv_int8: false,
             tiered_kv: m3tis_cuda::tiered_kv::TieredKvConfig::default(),
+            kv_offload_mib: 0,
+            kv_offload_dir: None,
             max_chunk_rows: 64,
             prefill_batch: 2048,
             drafter_dir: None,

@@ -607,7 +607,11 @@ impl VerifyGraph {
         } else {
             None
         };
-        state.write_graph_position(&model.dev.s, &self.position)?;
+        let d = &model.dev;
+        d.activate_kv_session(state)?;
+        state.write_graph_position(&d.s, &self.position)?;
+        let session = state.kv_session.as_deref().copied();
+        let mut pool = d.kv_pool.as_ref().filter(|_| sparse).map(RefCell::borrow_mut);
         if self.resident {
             debug_assert!(model.all_experts_vram_resident());
             self.input_done.synchronize()?;
@@ -628,7 +632,14 @@ impl VerifyGraph {
             d.op.expand(&d.s, self.embedding.ptr(), self.x.ptr(), dims.d, rows * dims.hd)?;
             model.moe.pool.flush_dev_map_if_dirty(&d.s)?;
             let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };
+            let guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
             graph.launch(&d.s)?;
+            if let Some(mut guard) = guard {
+                for layer in 0..model.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn(_))).count() {
+                    guard.service_graph_layer(session.expect("paged KV session"), layer)?;
+                }
+                guard.finish()?;
+            }
             model.moe.pool.stats.vram_hits += (model.layers.len() * rows * dims.top_k) as u64;
             state.position += rows;
             return Ok(());
@@ -651,84 +662,101 @@ impl VerifyGraph {
             let _ = d.s.synchronize();
             return Err(error.into());
         }
+        let mut kv_guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
         let mut release = Release { words, layers, stream: &d.s, service: &self.service, armed: true };
         let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };
-        graph.launch(&d.s)?;
-        self.done.record(&d.s)?;
-        for layer in 0..layers {
-            if layer == 1 {
-                // Finish layer-1 n-gram gather (overlapped with layer 0) and release PLE flag.
-                if let Some(p) = pending.take() {
-                    let packed = p.finish(&mut state.history)?;
-                    self.host_packed.as_mut_slice().copy_from_slice(&packed);
-                    unsafe {
-                        self.service.htod_async(
-                            self.packed.ptr(),
-                            self.host_packed.as_ptr(),
-                            self.packed.len(),
-                        )?;
-                    }
-                    self.service.synchronize()?;
+        let result = (|| -> Result<()> {
+            graph.launch(&d.s)?;
+            self.done.record(&d.s)?;
+            let mut attn_layer = 0;
+            for (layer, weights) in model.layers.iter().enumerate() {
+                if let Some(guard) = &mut kv_guard && matches!(weights.mixer, Mixer::Attn(_)) {
+                    guard.service_graph_layer(session.expect("paged KV session"), attn_layer)?;
+                    attn_layer += 1;
                 }
-                release.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
-            }
-            let ready = release.word(layer, STATUS);
-            let started = std::time::Instant::now();
-            let mut spins = 0u32;
-            let status = loop {
-                let status = ready.load(Ordering::Acquire);
-                if status != 0 { break status; }
-                spins += 1;
-                if spins == 2048 {
-                    if d.s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
-                        return Err("Flash-Next verify graph completed before publishing a layer's routes".into());
+                if layer == 1 {
+                    // Finish layer-1 n-gram gather (overlapped with layer 0) and release PLE flag.
+                    if let Some(p) = pending.take() {
+                        let packed = p.finish(&mut state.history)?;
+                        self.host_packed.as_mut_slice().copy_from_slice(&packed);
+                        unsafe {
+                            self.service.htod_async(
+                                self.packed.ptr(),
+                                self.host_packed.as_ptr(),
+                                self.packed.len(),
+                            )?;
+                        }
+                        self.service.synchronize()?;
                     }
-                    if started.elapsed() > ROUTE_TIMEOUT {
-                        return Err(format!("Flash-Next verify graph did not publish layer {layer} routes within {ROUTE_TIMEOUT:?}").into());
+                    release.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
+                }
+                let ready = release.word(layer, STATUS);
+                let started = std::time::Instant::now();
+                let mut spins = 0u32;
+                let status = loop {
+                    let status = ready.load(Ordering::Acquire);
+                    if status != 0 { break status; }
+                    spins += 1;
+                    if spins == 2048 {
+                        if d.s.is_complete()? && ready.load(Ordering::Acquire) == 0 {
+                            return Err("Flash-Next verify graph completed before publishing a layer's routes".into());
+                        }
+                        if started.elapsed() > ROUTE_TIMEOUT {
+                            return Err(format!("Flash-Next verify graph did not publish layer {layer} routes within {ROUTE_TIMEOUT:?}").into());
+                        }
+                        spins = 0;
                     }
-                    spins = 0;
+                    std::hint::spin_loop();
+                };
+                // As `Device::demand`: distinct experts, ordered by their last use in row order.
+                let num_experts = dims.num_experts;
+                let top_k = dims.top_k;
+                let mut seen = [false; 512];
+                let mut keys = Vec::with_capacity(rows * top_k);
+                for slot in (0..rows * top_k).rev() {
+                    // Only the GPU writes the IDs, before releasing this layer's status word.
+                    let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
+                    if id >= num_experts { return Err("invalid Flash-Next verify expert ID".into()); }
+                    if !std::mem::replace(&mut seen[id], true) {
+                        keys.push(layer * num_experts + id);
+                    }
                 }
-                std::hint::spin_loop();
-            };
-            // As `Device::demand`: distinct experts, ordered by their last use in row order.
-            let num_experts = dims.num_experts;
-            let top_k = dims.top_k;
-            let mut seen = [false; 512];
-            let mut keys = Vec::with_capacity(rows * top_k);
-            for slot in (0..rows * top_k).rev() {
-                // Only the GPU writes the IDs, before releasing this layer's status word.
-                let id = unsafe { words.add(layer * WORDS + slot).read_volatile() } as usize;
-                if id >= num_experts { return Err("invalid Flash-Next verify expert ID".into()); }
-                if !std::mem::replace(&mut seen[id], true) {
-                    keys.push(layer * num_experts + id);
-                }
-            }
-            keys.reverse();
-            if let Err(error) = runtime.pool.demand_with_scales(&self.service, layer * num_experts, num_experts, &keys, &mut runtime.scales) {
-                // Finish partially submitted transfers before the guard releases the graph.
-                let _ = runtime.pool.copy_stream.synchronize();
-                let _ = self.service.synchronize();
-                return Err(error);
-            }
-            if status == 2 {
-                if let Err(error) = runtime.pool.flush_dev_map_if_dirty(&self.service)
-                    .and_then(|_| self.service.synchronize())
-                {
+                keys.reverse();
+                if let Err(error) = runtime.pool.demand_with_scales(&self.service, layer * num_experts, num_experts, &keys, &mut runtime.scales) {
+                    // Finish partially submitted transfers before the guard releases the graph.
                     let _ = runtime.pool.copy_stream.synchronize();
                     let _ = self.service.synchronize();
-                    return Err(error.into());
+                    return Err(error);
                 }
-                release.word(layer, GRANT).store(1, Ordering::Release);
+                if status == 2 {
+                    if let Err(error) = runtime.pool.flush_dev_map_if_dirty(&self.service)
+                        .and_then(|_| self.service.synchronize())
+                    {
+                        let _ = runtime.pool.copy_stream.synchronize();
+                        let _ = self.service.synchronize();
+                        return Err(error.into());
+                    }
+                    release.word(layer, GRANT).store(1, Ordering::Release);
+                }
             }
+            runtime.pool.mark_compute_done(&d.s)?;
+            Ok(())
+        })();
+        if result.is_err() && let Some(guard) = &kv_guard {
+            guard.signal_abort();
         }
-        runtime.pool.mark_compute_done(&d.s)?;
+        result?;
         release.armed = false;
+        if let Some(guard) = kv_guard {
+            guard.finish()?;
+        }
         state.position += rows;
         Ok(())
     }
 
     /// After the replay completes: fail a run whose graph stopped waiting for expert slots.
-    pub(super) fn check(&self) -> Result<()> {
+    pub(super) fn check(&self, d: &Device) -> Result<()> {
+        d.check_kv_fault()?;
         if self.resident {
             return Ok(());
         }
