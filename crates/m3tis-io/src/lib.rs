@@ -1077,6 +1077,11 @@ impl BoundedWriteRing {
         }
     }
 
+    /// A write or barrier failed. Later completions cannot clear that failure.
+    pub fn is_failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
     fn status(&self) -> io::Result<()> {
         self.failure.as_ref().map_or(Ok(()), |e| Err(Self::copy_error(e)))
     }

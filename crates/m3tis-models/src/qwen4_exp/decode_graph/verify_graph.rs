@@ -670,10 +670,6 @@ impl VerifyGraph {
             self.done.record(&d.s)?;
             let mut attn_layer = 0;
             for (layer, weights) in model.layers.iter().enumerate() {
-                if let Some(guard) = &mut kv_guard && matches!(weights.mixer, Mixer::Attn(_)) {
-                    guard.service_graph_layer(session.expect("paged KV session"), attn_layer)?;
-                    attn_layer += 1;
-                }
                 if layer == 1 {
                     // Finish layer-1 n-gram gather (overlapped with layer 0) and release PLE flag.
                     if let Some(p) = pending.take() {
@@ -689,6 +685,10 @@ impl VerifyGraph {
                         self.service.synchronize()?;
                     }
                     release.ctrl(CTRL_PLE_READY).store(1, Ordering::Release);
+                }
+                if let Some(guard) = &mut kv_guard && matches!(weights.mixer, Mixer::Attn(_)) {
+                    guard.service_graph_layer(session.expect("paged KV session"), attn_layer)?;
+                    attn_layer += 1;
                 }
                 let ready = release.word(layer, STATUS);
                 let started = std::time::Instant::now();

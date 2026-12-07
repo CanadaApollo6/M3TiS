@@ -1031,6 +1031,7 @@ impl Qwen4ExpEngine {
         if hit.cached_len == 0 {
             self.reset()?;
         }
+        self.model.dev.activate_kv_session(&self.state)?;
         let n = prompt.len();
         let final_rope_delta = if hit.cached_len == n {
             hit.rope_delta

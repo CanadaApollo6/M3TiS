@@ -230,7 +230,7 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
     };
     let kv_tail_warmup = if flags & FLAG_KV_OFFLOAD != 0 {
         let count = read_u32_le(r)? as usize;
-        if count > n_attn * KV_TOP_K {
+        if count > (n_attn + usize::from(has_mtp)) * KV_TOP_K {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid KV tail warm-up count"));
         }
         let mut warmup = Vec::with_capacity(count);
@@ -618,9 +618,13 @@ impl PrefixCache {
                     let id = *owner;
                     // Keep ownership outside the reader until after its checksum passes.
                     imported = Some(owner);
-                    let cold_end_blocks: Vec<_> = body.attn_kv.iter()
+                    let cold_end_blocks: Vec<_> = body.attn_kv.iter().chain(body.mtp.iter().map(|m| &m.kv))
                         .map(|kv| kv.cold_end / KV_BLOCK_TOKENS).collect();
-                    let start = state.first_kv().expect("paged attention").cfg.n_sink / KV_BLOCK_TOKENS;
+                    let first_kv = state.first_kv().or_else(|| match model.mtp.as_ref()?.state_ref()? {
+                        MixerState::Attn { kv, .. } => Some(kv),
+                        _ => None,
+                    }).ok_or_else(|| io::Error::other("paged prefix has no attention layer"))?;
+                    let start = first_kv.cfg.n_sink / KV_BLOCK_TOKENS;
                     if warmup.iter().any(|&(l, b)| (b as usize) < start
                         || cold_end_blocks.get(l as usize).is_none_or(|&end| b as usize >= end))
                     {
@@ -739,7 +743,8 @@ impl PrefixCache {
         }
 
         if live_exact && best_cached > 0 {
-            model.dev.activate_kv_session(state)?;
+            state.clear_prefill_tail();
+            model.dev.warmup_kv_session(state)?;
             state.rope_delta = self.live_rope_delta;
             model.dev.rope_delta.set(self.live_rope_delta);
             return Ok(PrefixHit {
@@ -894,7 +899,11 @@ fn capture_snapshot(
         }
         if let (Some(m), Some(m_pos), Some(stack)) = (&model.mtp, mtp_pos, last_stack) {
             if let Some(MixerState::Attn { kv, index }) = m.state_ref() {
-                let kv_snap = kv.snapshot(stream, m_pos)?;
+                let kv_snap = if kv.is_paged() {
+                    kv.snapshot_hot_sink(stream, m_pos)?
+                } else {
+                    kv.snapshot(stream, m_pos)?
+                };
                 let (index_raw, index_pooled) = if let Some(planes) = index {
                     let raw_bytes = m_pos * INDEX_ROW_BYTES;
                     let pooled_bytes = (m_pos / 4) * INDEX_ROW_BYTES;
@@ -933,7 +942,8 @@ fn capture_snapshot(
     copy_res?;
     sync_res?;
 
-    let kv_offload_session = state.kv_session.as_ref().map(|owner| fork_kv_session(&model.dev, **owner))
+    let layers = attn_kv.len() + usize::from(mtp_snap.is_some());
+    let kv_offload_session = state.kv_session.as_ref().map(|owner| fork_kv_session(&model.dev, **owner, layers))
         .transpose()?;
     Ok(Qwen4PrefixSnapshot {
         tokens: tokens.to_vec(),
@@ -950,13 +960,16 @@ fn capture_snapshot(
         dflash,
         last_logits,
         kv_offload_session,
-        kv_tail_warmup: state.last_tail_warmup.clone(),
+        kv_tail_warmup: state.last_tail_warmup.iter().copied()
+            .filter(|&(layer, _)| (layer as usize) < layers)
+            .take(layers * KV_TOP_K)
+            .collect(),
     })
 }
 
-fn fork_kv_session(dev: &Device, source: u64) -> Result<Arc<u64>> {
+fn fork_kv_session(dev: &Device, source: u64, layers: usize) -> Result<Arc<u64>> {
     let id = dev.kv_pool.as_ref().ok_or("paged prefix has no KV pool")?
-        .borrow_mut().fork_session(source)?;
+        .borrow_mut().fork_session_layers(source, layers)?;
     Ok(dev.own_kv_session(id))
 }
 
@@ -966,8 +979,13 @@ fn restore_kv_session(
     snap: &Qwen4PrefixSnapshot,
     fork: bool,
 ) -> Result<()> {
+    state.clear_prefill_tail();
     if let Some(source) = &snap.kv_offload_session {
-        let owner = if fork { fork_kv_session(dev, **source)? } else { Arc::clone(source) };
+        let owner = if fork {
+            fork_kv_session(dev, **source, snap.attn_kv.len() + usize::from(snap.mtp.is_some()))?
+        } else {
+            Arc::clone(source)
+        };
         dev.kv_pool.as_ref().unwrap().borrow_mut()
             .activate_session_with_warmup(&dev.s, *owner, &snap.kv_tail_warmup)?;
         state.kv_session = Some(owner);
@@ -1190,7 +1208,11 @@ fn copy_snapshot_to_device(
         if need_mtp {
             if let (Some(ms), Some(m)) = (&snap.mtp, &mut model.mtp) {
                 if let Some(MixerState::Attn { kv, index }) = m.state_mut() {
-                    kv.restore(stream, &ms.kv, ms.mtp_pos)?;
+                    if kv.is_paged() {
+                        kv.restore_hot_sink(stream, &ms.kv, ms.mtp_pos)?;
+                    } else {
+                        kv.restore(stream, &ms.kv, ms.mtp_pos)?;
+                    }
                     if let Some(planes) = index {
                         if !ms.index_raw.is_empty() {
                             unsafe {
@@ -1259,7 +1281,8 @@ pub(super) fn open_disk_store(
         fp,
         max_bytes,
     ) {
-        Ok(store) => {
+        Ok(mut store) => {
+            store.set_direct_bounded_writeback(model.dev.kv_pool.is_some());
             if !store.is_empty() {
                 eprintln!(
                     "[prefix-disk] {arch} loaded {} cached entries ({:.1} MiB / {:.1} GiB cap) from {}",
@@ -1399,6 +1422,202 @@ fn fingerprint_with_kv_offload(base: u64, chunk: usize, kv_offload_active: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paged_engine(name: &str, mtp: bool, capacity: Option<(usize, usize)>) -> Result<super::super::Qwen4ExpEngine> {
+        use super::super::{LoadOptions, Qwen4ExpEngine, parity};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            .join(format!("qwen4-paging-{name}-{}", std::process::id()));
+        let opts = LoadOptions {
+            max_ctx: 3072, prefill_batch: 256, vram_gib: Some(2.0), ram_gib: 1.0,
+            kv_offload_mib: 32, kv_offload_dir: Some(dir.clone()), disable_drafter: !mtp,
+            ..Default::default()
+        };
+        let (mut model, opts) = parity::load_model_with(4, opts)?;
+        if let Some((slots, pages)) = capacity {
+            let mut cfg = model.dev.kv_pool.take().unwrap().into_inner().config().clone();
+            cfg.max_nvme_bytes = (pages * cfg.block_bytes) as u64;
+            cfg.pool_slots = slots;
+            model.dev.kv_pool.replace(std::cell::RefCell::new(m3tis_cache::kv_pool::GlobalSparseKvPool::new(&model.dev.ctx, cfg)?));
+            model.dev.kv_sessions.borrow_mut().clear();
+        }
+        let engine = Qwen4ExpEngine::from_model(model, &opts, std::time::Instant::now())?;
+        std::fs::remove_dir(dir)?;
+        Ok(engine)
+    }
+
+    fn generate_one(engine: &mut super::super::Qwen4ExpEngine, prompt: &[i32], max_drafts: usize) -> Result<()> {
+        use crate::engine::{GenerateRequest, InferenceEngine};
+        engine.generate_stream(&GenerateRequest {
+            prompt_tokens: prompt, vision_spans: &[], max_tokens: 1, max_drafts,
+            conf_threshold: 0.0, temperature: 0.0, top_p: 1.0, seed: 1, fwd_opts: Default::default(),
+        }, &mut |_| true)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen4 weights and GPU"]
+    fn paged_live_resume_warms_active_session_and_prefill_failure_clears_tail() -> Result<()> {
+        let mut engine = paged_engine("resume", false, Some((32, 64)))?;
+        let kv = engine.state.first_kv().unwrap();
+        let boundary = kv.cfg.n_sink + kv.cfg.hot_window + kv.cfg.flush_block;
+        let prompt = vec![42; boundary + 16];
+        generate_one(&mut engine, &prompt, 0)?;
+        let dev = &engine.model.dev;
+        let id = *engine.state.kv_session.as_deref().unwrap();
+        let pool = dev.kv_pool.as_ref().unwrap();
+        let warm = engine.state.last_tail_warmup.len() as u64;
+        assert!(warm > 0);
+
+        // Evict the prompt's cold pages, then return to its session without warming it.
+        let other = dev.new_kv_session().unwrap();
+        let data = dev.zeros(128 * 1024)?;
+        pool.borrow_mut().activate_session_with_warmup(&dev.s, *other, &[])?;
+        pool.borrow_mut().ingest_evicted_f16_blocks(&dev.s, *other, 0, data.ptr(), data.ptr(),
+            128, 0, 32, true)?;
+        pool.borrow_mut().activate_session_with_warmup(&dev.s, id, &[])?;
+        dev.activate_kv_session(&engine.state)?;
+        assert_eq!(pool.borrow().stats().warmup_blocks_loaded, 0);
+        engine.state.start_prefill_tail(dev, DENSE_LIMIT + 1)?;
+        let tail = |state: &Qwen4ExpState| state.mixers.iter().any(|m| matches!(m,
+            MixerState::Attn { index: Some(index), .. } if index.paging.as_ref().unwrap().tail_start.is_some()));
+        assert!(tail(&engine.state));
+        let longer = vec![42; prompt.len() + 256];
+        let hit = engine.prefix_cache.prepare_prefix(&mut engine.model, &mut engine.state,
+            &longer, &[], DrafterNeed::None)?;
+        assert_eq!(hit.cached_len, prompt.len());
+        assert_eq!(engine.model.dev.kv_pool.as_ref().unwrap().borrow().stats().warmup_blocks_loaded, warm);
+        assert!(!tail(&engine.state));
+
+        engine.chunk = super::super::CHUNK;
+        let err = generate_one(&mut engine, &longer, 0).unwrap_err();
+        assert!(err.to_string().contains("NVMe capacity exhausted"), "{err}");
+        assert!(engine.state.position > prompt.len());
+        assert!(!tail(&engine.state));
+        engine.state.start_prefill_tail(&engine.model.dev, longer.len())?;
+        assert!(tail(&engine.state));
+        let restored = engine.prefix_cache.prepare_prefix(&mut engine.model, &mut engine.state,
+            &prompt, &[], DrafterNeed::None)?;
+        assert_eq!(restored.cached_len, prompt.len());
+        assert!(!tail(&engine.state));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen4 weights and GPU"]
+    fn paged_reaper_preserves_retirement_error_and_removes_dead_owners() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let engine = paged_engine("retirement", false, None)?;
+        let dev = &engine.model.dev;
+        let live = engine.state.kv_session.as_deref().copied().unwrap();
+        let doomed = dev.new_kv_session().unwrap();
+        let mut pool = dev.kv_pool.as_ref().unwrap().borrow_mut();
+        let data = dev.zeros(4096)?;
+        pool.ingest_evicted_f16_blocks(&dev.s, live, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
+        let mut image = Vec::new();
+        pool.export_session_blocks(live, &mut image)?;
+        // Fail the import write after offset reservation by replacing this
+        // pool's private descriptor with a read-only reference to the same inode.
+        let dir = pool.config().offload_dir.file_name().unwrap();
+        let mut matches = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/fd")? {
+            let entry = entry?;
+            if let Ok(path) = std::fs::read_link(entry.path())
+                && path.parent().and_then(Path::file_name) == Some(dir)
+            {
+                matches.push(entry);
+            }
+        }
+        assert_eq!(matches.len(), 1);
+        let fd = matches[0].file_name().to_str().unwrap().parse::<i32>()?;
+        let read_only = std::fs::File::open(matches[0].path())?;
+        unsafe extern "C" { fn dup3(old: i32, new: i32, flags: i32) -> i32; }
+        assert_eq!(unsafe { dup3(read_only.as_raw_fd(), fd, 0o2000000) }, fd);
+        let err = pool.import_session_blocks_with_warmup(&dev.s, *doomed, &mut image.as_slice(), &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("writes could not be drained"), "{err}");
+        assert!(!pool.has_session(*doomed));
+        drop(pool);
+        drop(doomed);
+        let err = dev.reap_kv_sessions().unwrap_err();
+        assert!(err.to_string().contains("pool retired"), "{err}");
+        assert!(dev.kv_sessions.borrow().iter().all(|(id, w)| *id == live && w.strong_count() != 0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen4 weights, GPU and M3TIS_QWEN4_MTP=1"]
+    fn paged_mtp_archives_only_commits_and_restores_its_own_frontier() -> Result<()> {
+        let mut engine = paged_engine("mtp", true, None)?;
+        engine.reset()?;
+        let layer = engine.model.layers.len() / 4;
+        let model = &mut engine.model;
+        let dev = &model.dev;
+        let pool = dev.kv_pool.as_ref().unwrap();
+        assert_eq!(pool.borrow().config().n_layers, layer + 1);
+        let mtp = model.mtp.as_ref().expect("enable M3TIS_QWEN4_MTP");
+        let Some(MixerState::Attn { kv, index }) = mtp.state_ref() else { panic!("MTP attention") };
+        assert!(kv.is_paged());
+        assert_eq!(index.as_ref().unwrap().paging.as_ref().unwrap().layer as usize, layer);
+        // A zeroed prefix can be established without running thousands of identical draft rows.
+        for buf in [&kv.hot_k, &kv.hot_v, &index.as_ref().unwrap().raw, &index.as_ref().unwrap().pooled] {
+            dev.s.memset_d32_async(buf.ptr(), 0, buf.len() / 4)?;
+        }
+        let boundary = kv.cfg.n_sink + kv.cfg.hot_window + kv.cfg.flush_block;
+        let start = kv.cfg.n_sink / KV_BLOCK_TOKENS;
+        let first_end = (kv.cfg.n_sink + kv.cfg.flush_block) / KV_BLOCK_TOKENS;
+        let pos = boundary - 1 - super::mtp::position_shift();
+        let stack = dev.zeros(dev.dims.hd * 4)?;
+        let session = dev.active_kv_session().unwrap();
+        let writes = pool.borrow().stats().nvme_write_ops;
+        model.mtp_forward_fast(stack.ptr(), &[42], pos, false, false, false)?;
+        let pool = model.dev.kv_pool.as_ref().unwrap();
+        assert_eq!(pool.borrow().stats().nvme_write_ops, writes);
+        pool.borrow().validate_session_blocks(session, start, &[0, 0])?;
+        model.mtp_forward_fast(stack.ptr(), &[42], pos, false, false, true)?;
+        let pool = model.dev.kv_pool.as_ref().unwrap();
+        assert!(pool.borrow().stats().nvme_write_ops > writes);
+        pool.borrow().validate_session_blocks(session, start, &[0, first_end])?;
+        let Some(MixerState::Attn { kv, .. }) = model.mtp.as_ref().unwrap().state_ref() else { unreachable!() };
+        assert_eq!(kv.cold_end(), first_end * KV_BLOCK_TOKENS);
+        let mut image = Vec::new();
+        pool.borrow_mut().export_session_blocks(session, &mut image)?;
+        assert_eq!(u16::from_le_bytes(image[24..26].try_into()?) as usize, layer);
+
+        // The real prefill must also survive closing and reopening the disk store.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            .join(format!("qwen4-mtp-prefix-{}", std::process::id()));
+        let open = || -> io::Result<DiskPrefixStore> {
+            let mut disk = DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, 42, 128 << 20)?;
+            disk.set_direct_bounded_writeback(true);
+            Ok(disk)
+        };
+        engine.prefix_cache = PrefixCache::new(1, Some(open()?));
+        let prompt = vec![42; boundary + 1 - super::mtp::position_shift()];
+        generate_one(&mut engine, &prompt, 1)?;
+        let expected = engine.prefix_cache.snapshots[0].mtp.clone().unwrap();
+        assert_eq!(expected.kv.cold_end, boundary - 2048);
+        engine.reset()?;
+        engine.prefix_cache = PrefixCache::new(0, Some(open()?));
+        let hit = engine.prefix_cache.prepare_prefix(&mut engine.model, &mut engine.state,
+            &prompt, &[], DrafterNeed::Mtp)?;
+        assert!(hit.from_disk && hit.cached_len == prompt.len());
+        let model = &engine.model;
+        let Some(MixerState::Attn { kv, .. }) = model.mtp.as_ref().unwrap().state_ref() else { unreachable!() };
+        let after = kv.snapshot_hot_sink(&model.dev.s, expected.mtp_pos)?;
+        assert_eq!(after.hot_k, expected.kv.hot_k);
+        assert_eq!(after.sink_v, expected.kv.sink_v);
+        model.dev.kv_pool.as_ref().unwrap().borrow().validate_session_blocks(
+            model.dev.active_kv_session().unwrap(), start, &[first_end, first_end])?;
+        // A later trunk-only snapshot must omit the unaccompanied MTP pages.
+        engine.state.last_tail_warmup = vec![(layer as u16, start as u32), (0, start as u32)];
+        let trunk = capture_snapshot(&model.dev.s, model, &engine.state, &prompt, &[], 0,
+            None, None, None, None)?;
+        assert_eq!(trunk.kv_tail_warmup, [(0, start as u32)]);
+        model.dev.kv_pool.as_ref().unwrap().borrow().validate_session_blocks(
+            *trunk.kv_offload_session.as_deref().unwrap(), start, &[first_end])?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     fn sample_kv(pos: usize) -> TieredKvSnapshot {
         let row_bytes = 2 * 256 * 2;

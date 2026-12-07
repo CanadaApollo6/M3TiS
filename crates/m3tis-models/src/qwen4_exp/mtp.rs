@@ -109,7 +109,7 @@ impl MtpHead {
 
     /// Pointer, width and packed scale tables for the grouped kernels (all experts resident,
     /// slot = expert id), and the attention state.
-    pub(super) fn finish(&mut self, d: &Device, max_ctx: usize, cfg: TieredKvConfig) -> Result<()> {
+    pub(super) fn finish(&mut self, d: &Device, max_ctx: usize, cfg: TieredKvConfig, paged_layer: Option<u16>) -> Result<()> {
         let dims = d.dims;
         for j in 0..3 {
             let ptrs: Vec<u64> = self.experts.iter().map(|e| e[j].trellis.ptr()).collect();
@@ -133,8 +133,7 @@ impl MtpHead {
             }
             self.scales.push(packed);
         }
-        self.state = Some(Qwen4ExpModel::attn_state(d, max_ctx, cfg)?);
-        self.reset_kv(d)?;
+        self.state = Some(Qwen4ExpModel::attn_state_with_paging(d, max_ctx, cfg, paged_layer)?);
         let max_r = MAX_VERIFY_GRAPH_ROWS;
         self.draft_upload_done = Some(d.ctx.event()?);
         self.draft_host_emb = Some(d.ctx.alloc_pinned(max_r * dims.d * 4)?);
@@ -169,25 +168,23 @@ impl MtpHead {
         if shift == 0 {
             return Ok(());
         }
-        if let Some(MixerState::Attn { kv, index }) = &mut self.state {
-            let rows = shift.min(kv.hot_cap);
-            let kv_words = (rows * 2 * 256 * 2) / 4;
-            if kv_words > 0 {
-                stream.memset_d32_async(kv.hot_k.ptr(), 0, kv_words)?;
-                stream.memset_d32_async(kv.hot_v.ptr(), 0, kv_words)?;
+        let Some(state) = &mut self.state else { return Ok(()) };
+        let MixerState::Attn { kv, index } = state else { return Ok(()) };
+        let kv_words = shift.min(kv.hot_cap) * 2 * 256 * 2 / 4;
+        stream.memset_d32_async(kv.hot_k.ptr(), 0, kv_words)?;
+        stream.memset_d32_async(kv.hot_v.ptr(), 0, kv_words)?;
+        if let Some(planes) = index {
+            stream.memset_d32_async(planes.raw.ptr(), 0, shift * 128 * 2 / 4)?;
+            if shift >= 4 {
+                stream.memset_d32_async(planes.pooled.ptr(), 0, (shift / 4) * 128 * 2 / 4)?;
             }
-            kv.on_kv_written(&d.tkv, stream, 0, shift)?;
-            kv.maybe_evict(&d.tkv, stream, shift)?;
-            if let Some(planes) = index {
-                let raw_words = (shift * 128 * 2) / 4;
-                if raw_words > 0 {
-                    stream.memset_d32_async(planes.raw.ptr(), 0, raw_words)?;
-                }
-                let pooled_words = ((shift / 4) * 128 * 2) / 4;
-                if pooled_words > 0 {
-                    stream.memset_d32_async(planes.pooled.ptr(), 0, pooled_words)?;
-                }
-            }
+        }
+        let session = d.active_kv_session();
+        // The entire ring contains zeroes, even when the shift wraps it.
+        // Bound each archived range to the number of rows in the ring.
+        let chunk = if kv.is_paged() { kv.cfg.flush_block } else { shift };
+        for pos in (0..shift).step_by(chunk) {
+            state.commit_trunk_kv(d, session, pos, chunk.min(shift - pos))?;
         }
         Ok(())
     }
@@ -314,7 +311,7 @@ impl Qwen4ExpModel {
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
         d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
-        if commit_kv { state.commit_kv(&d.tkv, &d.s, at, r)?; }
+        if commit_kv { state.commit_trunk_kv(d, d.active_kv_session(), at, r)?; }
         if !draft {
             return Ok((x, None));
         }
@@ -390,7 +387,7 @@ impl Qwen4ExpModel {
         let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
         d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
-        if commit_kv { state.commit_kv(&d.tkv, &d.s, at, r)?; }
+        if commit_kv { state.commit_trunk_kv(d, d.active_kv_session(), at, r)?; }
         if !draft_greedy && !want_logits {
             return Ok((x_ptr, None, None));
         }
@@ -458,6 +455,7 @@ impl Qwen4ExpEngine {
             return Err("invalid MTP acceptance range".into());
         }
         self.reset()?;
+        self.model.dev.activate_kv_session(&self.state)?;
         let row_bytes = self.model.dev.dims.hd * 4;
         let stacks = self.model.dev.ctx.alloc_device((end - start) * row_bytes)?;
         let mut targets = vec![-1; n];

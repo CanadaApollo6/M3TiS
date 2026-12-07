@@ -5,7 +5,7 @@ use m3tis_io::{BoundedWriteRing, DirectFile, IoPriority, IoRing, IoStats, ReadOp
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -192,32 +192,28 @@ impl GlobalExactLru {
         Ok((slot, evicted))
     }
 
-    fn rekey_slots(&mut self, mut replacement: impl FnMut(KvBlockKey) -> Option<KvBlockKey>) {
-        for (slot, meta) in self.slots.iter_mut().enumerate() {
-            let Some(old) = meta.key else { continue };
-            if self.session_gen.get(&old.session_id) != Some(&meta.generation) {
-                continue;
-            }
-            let Some(new) = replacement(old) else { continue };
-            let Some(&generation) = self.session_gen.get(&new.session_id) else { continue };
-            if self.map.contains_key(&new) {
-                continue;
-            }
-            self.map.remove(&old);
-            self.map.insert(new, slot as u32);
-            meta.key = Some(new);
-            meta.generation = generation;
-        }
+    fn has_session(&self, id: u64) -> bool {
+        self.session_gen.contains_key(&id)
     }
 
-    fn live_slots_for_session(&self, id: u64) -> Vec<(u16, u32, u32)> {
-        self.map
-            .iter()
-            .filter_map(|(k, &s)| {
-                (k.session_id == id && self.session_gen.get(&id) == Some(&self.slots[s as usize].generation))
-                    .then_some((k.layer_id, k.block_id, s))
-            })
-            .collect()
+    fn resident_slot(&self, key: KvBlockKey) -> Option<u32> {
+        let &slot = self.map.get(&key)?;
+        (self.session_gen.get(&key.session_id) == Some(&self.slots[slot as usize].generation))
+            .then_some(slot)
+    }
+
+    fn rekey_one_slot(&mut self, old: KvBlockKey, new: KvBlockKey) -> bool {
+        let Some(slot) = self.resident_slot(old) else { return false };
+        let Some(&generation) = self.session_gen.get(&new.session_id) else { return false };
+        if self.resident_slot(new).is_some() {
+            return false;
+        }
+        self.map.remove(&old);
+        self.map.insert(new, slot);
+        let meta = &mut self.slots[slot as usize];
+        meta.key = Some(new);
+        meta.generation = generation;
+        true
     }
 }
 
@@ -249,8 +245,6 @@ fn private_dir(path: &Path) -> io::Result<File> {
 
 struct BackingFile {
     file: DirectFile,
-    dir: File,
-    name: String,
 }
 
 impl BackingFile {
@@ -263,9 +257,9 @@ impl BackingFile {
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             );
-            match DirectFile::open_rw_at(dir.as_raw_fd(), &name, true, 0) {
+            match DirectFile::create_unlinked_rw_at(dir.as_raw_fd(), &name, 0) {
                 Ok(file) => {
-                    let backing = Self { file, dir, name };
+                    let backing = Self { file };
                     if !backing.file.direct {
                         return Err(io::Error::other("KV offload requires O_DIRECT"));
                     }
@@ -284,22 +278,15 @@ impl BackingFile {
         if end > self.file.len {
             let chunk = (64u64 << 20).next_multiple_of(bytes as u64);
             let len = end.next_multiple_of(chunk).min(cap);
-            let fd = unsafe { BorrowedFd::borrow_raw(self.file.fd()) };
-            File::from(fd.try_clone_to_owned()?).set_len(len)?;
+            m3tis_io::fallocate_or_set_len(self.file.fd(), len)?;
             self.file.len = len;
         }
         Ok(())
     }
 }
 
-impl Drop for BackingFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), self.name));
-    }
-}
-
-#[derive(Clone, Copy)]
 struct DiskPage {
+    owners: Vec<KvBlockKey>,
     refs: usize,
     write_ud: Option<u64>,
 }
@@ -312,6 +299,7 @@ struct WriteStage {
 struct KvNvmeStore {
     // Rings release registered buffers and descriptors before the backing allocations drop.
     read_ring: IoRing,
+    prefetch_read_ring: IoRing,
     write_ring: BoundedWriteRing,
     h_read: Option<PinnedHostBuf>,
     writes: Vec<WriteStage>,
@@ -322,6 +310,8 @@ struct KvNvmeStore {
     cap: u64,
     pages: HashMap<KvBlockKey, u64>,
     backing_pages: HashMap<u64, DiskPage>,
+    session_pages: HashMap<u64, Vec<(KvBlockKey, u64)>>,
+    pending_free: Vec<(u64, u64)>,
     free_pages: Vec<u64>,
     next_page: u64,
     reads: IoStats,
@@ -345,6 +335,9 @@ impl KvNvmeStore {
             return Err("unaligned KV read staging".into());
         }
         read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())])?;
+        let mut prefetch_read_ring = IoRing::new_with_priority(64, false, IoPriority::PrefetchRead)?;
+        // IoRing uses ordinary reads when the second registration exceeds RLIMIT_MEMLOCK.
+        let _ = prefetch_read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())]);
         let depth = if cfg.write_max_inflight == 0 {
             4
         } else {
@@ -362,6 +355,7 @@ impl KvNvmeStore {
         Ok(Self {
             backing,
             read_ring,
+            prefetch_read_ring,
             write_ring,
             writes,
             h_read: Some(buf),
@@ -371,6 +365,8 @@ impl KvNvmeStore {
             cap: cfg.max_nvme_bytes.next_multiple_of(bytes as u64),
             pages: HashMap::new(),
             backing_pages: HashMap::new(),
+            session_pages: HashMap::new(),
+            pending_free: Vec::new(),
             free_pages: Vec::new(),
             next_page: 0,
             reads: IoStats::default(),
@@ -390,7 +386,14 @@ impl KvNvmeStore {
     }
 
     // One physical extent per SQE lets one completion protect every byte in a staging buffer.
-    fn extent(&self, limit: usize) -> io::Result<(u64, usize)> {
+    fn extent(&mut self, limit: usize) -> io::Result<(u64, usize)> {
+        self.reap_pending_free()?;
+        if self.free_pages.is_empty() && self.next_page >= self.cap / self.block_bytes as u64
+            && let Some(&(_, ud)) = self.pending_free.iter().min_by_key(|(_, ud)| *ud)
+        {
+            self.write_ring.drain_until(ud)?;
+            self.reap_pending_free()?;
+        }
         if let Some(&first) = self.free_pages.last() {
             let n = self
                 .free_pages
@@ -410,9 +413,8 @@ impl KvNvmeStore {
         }
     }
 
-    fn submit(&mut self, stage: usize, keys: &[KvBlockKey]) -> io::Result<()> {
-        let (first, n) = self.extent(keys.len())?;
-        assert_eq!(n, keys.len());
+    fn submit(&mut self, first: u64, stage: usize, keys: &[KvBlockKey]) -> io::Result<()> {
+        let n = keys.len();
         let bytes = self.block_bytes as u64;
         self.backing
             .grow((first + n as u64) * bytes, self.cap, self.block_bytes)?;
@@ -441,14 +443,17 @@ impl KvNvmeStore {
         for (i, &key) in keys.iter().enumerate() {
             let page = first + i as u64;
             self.pages.insert(key, page);
-            self.backing_pages.insert(page, DiskPage { refs: 1, write_ud: Some(ud) });
+            self.session_pages.entry(key.session_id).or_default().push((key, page));
+            self.backing_pages.insert(page, DiskPage { refs: 1, write_ud: Some(ud), owners: vec![key] });
         }
         self.writes_submitted += 1;
         self.bytes_submitted += n as u64 * bytes;
         Ok(())
     }
 
-    fn read(&mut self, keys: &[KvBlockKey]) -> io::Result<&[u8]> {
+    fn read_ops(
+        &mut self, keys: &[KvBlockKey], deadline: Option<Instant>, should_abort: &impl Fn() -> bool,
+    ) -> io::Result<Vec<ReadOp>> {
         let buf = self
             .h_read
             .as_mut()
@@ -459,7 +464,11 @@ impl KvNvmeStore {
             let &index = self.pages.get(key).ok_or_else(|| invalid("missing NVMe KV block"))?;
             let page = self.backing_pages.get_mut(&index).unwrap();
             if let Some(ud) = page.write_ud {
-                self.write_ring.drain_until(ud)?;
+                if let Some(deadline) = deadline {
+                    self.write_ring.drain_until_checked(ud, deadline, should_abort)?;
+                } else {
+                    self.write_ring.drain_until(ud)?;
+                }
                 page.write_ud = None;
                 self.barriers += 1;
             }
@@ -472,47 +481,100 @@ impl KvNvmeStore {
                 fixed_buf_idx: 0,
             });
         }
-        if let Err((e, drained)) = self.read_ring.read_batch_sync_checked(&ops, &mut self.reads) {
+        Ok(ops)
+    }
+
+    fn read_critical_until(
+        &mut self, keys: &[KvBlockKey], deadline: Instant, should_abort: impl Fn() -> bool,
+    ) -> io::Result<&[u8]> {
+        let ops = self.read_ops(keys, Some(deadline), &should_abort)?;
+        if should_abort() || Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "KV demand read aborted or timed out"));
+        }
+        let result = self.read_ring.read_batch_sync_until(&ops, &mut self.reads, deadline, &should_abort);
+        self.read_result(result, keys.len())
+    }
+
+    fn read_prefetch(&mut self, keys: &[KvBlockKey]) -> io::Result<&[u8]> {
+        let ops = self.read_ops(keys, None, &|| false)?;
+        let result = self.prefetch_read_ring.read_batch_sync_checked(&ops, &mut self.reads);
+        self.read_result(result, keys.len())
+    }
+
+    fn read_result(&mut self, result: std::result::Result<(), (io::Error, bool)>, count: usize) -> io::Result<&[u8]> {
+        if let Err((e, drained)) = result {
             if !drained {
                 std::mem::forget(self.h_read.take());
             }
             return Err(e);
         }
-        Ok(&self.h_read.as_ref().unwrap().as_slice()[..keys.len() * self.block_bytes])
+        Ok(&self.h_read.as_ref().unwrap().as_slice()[..count * self.block_bytes])
     }
 
-    fn fork_session(&mut self, src: u64, dst: u64) {
-        let shared: Vec<_> = self.pages.iter()
-            .filter(|(key, _)| key.session_id == src)
-            .map(|(key, &page)| (KvBlockKey { session_id: dst, ..*key }, page))
-            .collect();
-        for (key, page) in shared {
-            self.backing_pages.get_mut(&page).unwrap().refs += 1;
+    fn fork_session(&mut self, src: u64, dst: u64, layers: usize) {
+        let Some(entries) = self.session_pages.get(&src) else { return };
+        let mut shared = Vec::with_capacity(entries.len());
+        for &(parent, page) in entries {
+            if parent.layer_id as usize >= layers { continue; }
+            let key = KvBlockKey { session_id: dst, ..parent };
+            let backing = self.backing_pages.get_mut(&page).unwrap();
+            backing.refs += 1;
+            backing.owners.push(key);
             self.pages.insert(key, page);
+            shared.push((key, page));
+        }
+        if !shared.is_empty() {
+            self.session_pages.insert(dst, shared);
         }
     }
 
-    fn release_session(&mut self, id: u64) -> io::Result<()> {
-        // A page can enter the free list only after its last reference and pending write.
-        for (_, &index) in self.pages.iter().filter(|(key, _)| key.session_id == id) {
-            let page = &self.backing_pages[&index];
-            if page.refs == 1 && let Some(ud) = page.write_ud {
-                self.write_ring.drain_until(ud)?;
-            }
+    fn reap_pending_free(&mut self) -> io::Result<()> {
+        if self.pending_free.is_empty() {
+            return Ok(());
         }
-        self.pages.retain(|key, index| {
-            if key.session_id != id {
+        self.write_ring.reap_ready()?;
+        let before = self.free_pages.len();
+        self.pending_free.retain(|&(page, ud)| {
+            if self.write_ring.is_pending(ud) {
                 return true;
             }
-            let page = self.backing_pages.get_mut(index).unwrap();
-            page.refs -= 1;
-            if page.refs == 0 {
-                self.backing_pages.remove(index);
-                self.free_pages.push(*index);
-            }
+            self.free_pages.push(page);
             false
         });
+        if self.free_pages.len() != before {
+            self.free_pages.sort_unstable_by(|a, b| b.cmp(a));
+        }
         Ok(())
+    }
+
+    fn release_session(&mut self, id: u64, drain_writes: bool) -> io::Result<()> {
+        if drain_writes {
+            for &(_, index) in self.session_pages.get(&id).into_iter().flatten() {
+                let page = &self.backing_pages[&index];
+                if page.refs == 1 && let Some(ud) = page.write_ud {
+                    self.write_ring.drain_until(ud)?;
+                }
+            }
+        }
+        let before = self.free_pages.len();
+        for (key, index) in self.session_pages.remove(&id).unwrap_or_default() {
+            self.pages.remove(&key);
+            let page = self.backing_pages.get_mut(&index).unwrap();
+            page.owners.swap_remove(page.owners.iter().position(|&owner| owner == key).unwrap());
+            page.refs -= 1;
+            if page.refs == 0 {
+                let page = self.backing_pages.remove(&index).unwrap();
+                if let Some(ud) = page.write_ud && self.write_ring.is_pending(ud) {
+                    self.pending_free.push((index, ud));
+                } else {
+                    self.free_pages.push(index);
+                }
+            }
+        }
+        if self.free_pages.len() != before {
+            self.free_pages.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        self.reap_pending_free()
     }
 }
 
@@ -579,7 +641,7 @@ impl GlobalSparseKvPool {
                 .max_nvme_bytes
                 .checked_next_multiple_of(b as u64)
                 .is_none_or(|cap| cap > i64::MAX as u64)
-            || cfg.write_max_inflight > 32
+            || cfg.write_max_inflight > m3tis_io::MAX_WRITE_INFLIGHT
         {
             return Err("invalid sparse KV dimensions, backing capacity, or write queue depth".into());
         }
@@ -606,6 +668,15 @@ impl GlobalSparseKvPool {
         let mut doorbell = ctx.alloc_pinned((cfg.n_layers + 1) * KV_DOORBELL_ROW_WORDS * 4)?;
         doorbell.as_mut_slice().fill(0);
         let doorbell_ptr = doorbell.device_ptr()?;
+        let nvme = KvNvmeStore::new(ctx, &cfg, read_batch, write_batch)?;
+        static SCHEDULER_NOTE: std::sync::Once = std::sync::Once::new();
+        SCHEDULER_NOTE.call_once(|| {
+            if let Some((dev, scheduler)) = m3tis_io::backing_scheduler_for_path(&cfg.offload_dir)
+                && scheduler != "mq-deadline" && scheduler != "bfq"
+            {
+                eprintln!("[kv-offload] {dev} uses {scheduler}. kyber/none ignore io_uring ioprio. O_DIRECT and at most four in-flight writes still isolate writeback.");
+            }
+        });
         Ok(Self {
             ctx: Arc::clone(ctx),
             kernels: SparseKvPoolKernels::load(ctx)?,
@@ -621,7 +692,7 @@ impl GlobalSparseKvPool {
             service,
             service_done: ctx.event()?,
             lru: GlobalExactLru::new(cfg.pool_slots),
-            nvme: KvNvmeStore::new(ctx, &cfg, read_batch, write_batch)?,
+            nvme,
             cfg,
             read_batch,
             write_batch,
@@ -703,10 +774,15 @@ impl GlobalSparseKvPool {
     /// Fork the immutable blocks present at this boundary. Future writes are
     /// scoped to the new session and never modify the shared backing pages.
     pub fn fork_session(&mut self, session_id: u64) -> Result<u64> {
-        self.ready()?;
+        self.fork_session_layers(session_id, self.cfg.n_layers)
+    }
+
+    /// A trunk-only prefix has no MTP snapshot to own or restore the drafter's pages.
+    pub fn fork_session_layers(&mut self, session_id: u64, layers: usize) -> Result<u64> {
+        self.check_ready()?;
         self.require_session(session_id)?;
         let fork = self.new_session();
-        self.nvme.fork_session(session_id, fork);
+        self.nvme.fork_session(session_id, fork, layers);
         Ok(fork)
     }
 
@@ -723,7 +799,7 @@ impl GlobalSparseKvPool {
     ) -> Result<()> {
         self.require_session(session_id)?;
         let mut counts = vec![0; end_blocks.len()];
-        for key in self.nvme.pages.keys().filter(|key| key.session_id == session_id) {
+        for (key, _) in self.nvme.session_pages.get(&session_id).into_iter().flatten() {
             let layer = key.layer_id as usize;
             let block = key.block_id as usize;
             if layer >= end_blocks.len() || block < start_block || block >= end_blocks[layer] {
@@ -738,15 +814,22 @@ impl GlobalSparseKvPool {
     }
 
     fn require_session(&self, id: u64) -> Result<()> {
-        if !self.lru.session_gen.contains_key(&id) {
+        if !self.has_session(id) {
             return Err("unknown sparse KV session".into());
         }
         Ok(())
     }
 
-    fn ready(&self) -> Result<()> {
+    pub fn has_session(&self, id: u64) -> bool {
+        self.lru.has_session(id)
+    }
+
+    pub fn check_ready(&self) -> Result<()> {
         if self.residency_failed {
             return Err("KV pool retired after a device residency error".into());
+        }
+        if self.nvme.h_read.is_none() || self.nvme.write_ring.is_failed() {
+            return Err("KV pool retired after a storage error".into());
         }
         Ok(())
     }
@@ -828,12 +911,32 @@ impl GlobalSparseKvPool {
         Ok(())
     }
 
-    fn load_missing(&mut self, keys: &[KvBlockKey]) -> Result<()> {
+    fn check_demand(&self, deadline: Instant) -> Result<()> {
+        self.check_fault()?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "KV demand deadline expired").into());
+        }
+        Ok(())
+    }
+
+    fn load_missing_checked(&mut self, keys: &[KvBlockKey], deadline: Option<Instant>) -> Result<()> {
         for chunk in keys.chunks(self.read_batch) {
-            let data = self.nvme.read(chunk)?;
+            let src = if let Some(deadline) = deadline {
+                self.check_demand(deadline)?;
+                // The mapped fault word is stable throughout this exclusive replay.
+                let fault = unsafe { &*self.doorbell.as_ptr().cast::<AtomicU32>()
+                    .add(self.cfg.n_layers * KV_DOORBELL_ROW_WORDS) };
+                let src = self.nvme.read_critical_until(chunk, deadline, || fault.load(Ordering::Acquire) != 0)?.as_ptr();
+                self.check_demand(deadline)?;
+                src
+            } else {
+                self.nvme.read_prefetch(chunk)?.as_ptr()
+            };
             unsafe {
-                self.service
-                    .htod_async(self.staging.ptr(), data.as_ptr(), data.len())?;
+                self.service.htod_async(self.staging.ptr(), src, chunk.len() * self.cfg.block_bytes)?;
+            }
+            if let Some(deadline) = deadline {
+                self.check_demand(deadline)?;
             }
             self.install(chunk, self.staging.ptr())?;
         }
@@ -841,33 +944,25 @@ impl GlobalSparseKvPool {
     }
 
     fn switch_session(&mut self, compute: &Stream, id: u64) -> Result<()> {
-        self.ready()?;
+        self.check_ready()?;
         compute.synchronize()?;
         if self.active_session != id {
             self.residency_failed = true;
             self.service
                 .memset_d32_async(self.table.ptr(), u32::MAX, self.table.len() / 4)?;
-            let slots = if id == 0 {
-                Vec::new()
-            } else {
-                // Keep VRAM residency when the incoming session shares this backing page.
-                let pages = &self.nvme.pages;
-                self.lru.rekey_slots(|old| {
-                    let new = KvBlockKey { session_id: id, ..old };
-                    (pages.get(&old).is_some_and(|page| pages.get(&new) == Some(page))).then_some(new)
-                });
-                self.lru.live_slots_for_session(id)
-            };
-            for chunk in slots.chunks(self.read_batch) {
-                let patches: Vec<_> = chunk
-                    .iter()
-                    .map(|&(layer, block_id, slot)| KvTablePatch {
-                        layer: layer.into(),
-                        block_id,
-                        slot: slot as i32,
-                    })
-                    .collect();
-                self.patch(&patches)?;
+            let mut patches = Vec::new();
+            for &(key, page) in self.nvme.session_pages.get(&id).into_iter().flatten() {
+                if self.lru.resident_slot(key).is_none() {
+                    for &owner in &self.nvme.backing_pages[&page].owners {
+                        if self.lru.rekey_one_slot(owner, key) { break; }
+                    }
+                }
+                if let Some(slot) = self.lru.resident_slot(key) {
+                    patches.push(key.patch(slot as i32));
+                }
+            }
+            for chunk in patches.chunks(self.read_batch) {
+                self.patch(chunk)?;
             }
             self.service.synchronize()?;
             self.active_session = id;
@@ -878,27 +973,20 @@ impl GlobalSparseKvPool {
     }
 
     pub fn invalidate_session(&mut self, compute_stream: &Stream, session_id: u64) -> Result<()> {
+        self.check_ready()?;
         self.require_session(session_id)?;
         if self.active_session == session_id {
             self.switch_session(compute_stream, 0)?;
         }
-        // Preserve resident shared pages under a surviving prefix owner. Active
-        // table entries are immutable until the next switch or normal install.
-        if self.lru.map.keys().any(|key| key.session_id == session_id) {
-            let mut owners = HashMap::new();
-            for (&key, page) in &self.nvme.pages {
-                if key.session_id == session_id || key.session_id == self.active_session {
-                    continue;
-                }
-                let old = KvBlockKey { session_id, ..key };
-                if self.lru.map.contains_key(&old) && self.nvme.pages.get(&old) == Some(page) {
-                    owners.entry(old).or_insert(key);
-                }
+        for &(key, page) in self.nvme.session_pages.get(&session_id).into_iter().flatten() {
+            if self.lru.resident_slot(key).is_none() { continue; }
+            for &owner in &self.nvme.backing_pages[&page].owners {
+                if owner != key && owner.session_id != self.active_session
+                    && self.lru.rekey_one_slot(key, owner) { break; }
             }
-            self.lru.rekey_slots(|old| owners.get(&old).copied());
         }
-        self.nvme.release_session(session_id)?;
         self.lru.invalidate_session(session_id);
+        self.nvme.release_session(session_id, false)?;
         self.stats.sessions_invalidated += 1;
         Ok(())
     }
@@ -934,7 +1022,7 @@ impl GlobalSparseKvPool {
                 self.lru.lookup_and_touch(*k, self.epoch).is_none() && self.nvme.pages.contains_key(k)
             })
             .collect();
-        self.load_missing(&missing)?;
+        self.load_missing_checked(&missing, None)?;
         self.stats.warmup_blocks_loaded += missing.len() as u64;
         Ok(missing.len())
     }
@@ -953,7 +1041,7 @@ impl GlobalSparseKvPool {
         n_blocks: usize,
         keep_in_vram: bool,
     ) -> Result<()> {
-        self.ready()?;
+        self.check_ready()?;
         self.require_session(session_id)?;
         let end = pos0
             .checked_add(n_blocks.checked_mul(4).ok_or("KV token count overflow")?)
@@ -983,7 +1071,7 @@ impl GlobalSparseKvPool {
                     self.next_epoch()?;
                     if self.lru.lookup_and_touch(key(first), self.epoch).is_none() {
                         compute_stream.synchronize()?;
-                        self.load_missing(&[key(first)])?;
+                        self.load_missing_checked(&[key(first)], None)?;
                     }
                 }
                 first += 1;
@@ -996,7 +1084,7 @@ impl GlobalSparseKvPool {
             let limit = (1..limit)
                 .find(|i| self.nvme.pages.contains_key(&key(first + i)))
                 .unwrap_or(limit);
-            let (_, count) = self.nvme.extent(limit)?;
+            let (page, count) = self.nvme.extent(limit)?;
             let keys: Vec<_> = (first..first + count).map(key).collect();
             let stage = self.nvme.next_write_buffer()?;
             self.kernels.pack_f16_blocks(
@@ -1025,7 +1113,7 @@ impl GlobalSparseKvPool {
                 compute_stream.synchronize()?;
                 return Err(e.into());
             }
-            self.nvme.submit(stage, &keys)?;
+            self.nvme.submit(page, stage, &keys)?;
             if keep {
                 self.next_epoch()?;
                 self.install(&keys, self.pack.ptr())?;
@@ -1047,13 +1135,21 @@ impl GlobalSparseKvPool {
     }
 
     pub fn prepare_graph_replay<'a>(&'a mut self, compute_stream: &'a Stream) -> Result<KvDoorbellGuard<'a>> {
-        self.ready()?;
+        self.prepare_graph_replay_with_timeout(compute_stream, TIMEOUT)
+    }
+
+    pub fn prepare_graph_replay_with_timeout<'a>(
+        &'a mut self, compute_stream: &'a Stream, timeout: Duration,
+    ) -> Result<KvDoorbellGuard<'a>> {
+        let deadline = Instant::now().checked_add(timeout).ok_or("KV replay deadline overflow")?;
+        self.check_ready()?;
         self.require_session(self.active_session)?;
         self.service_done.synchronize()?;
         self.doorbell.as_mut_slice().fill(0);
         Ok(KvDoorbellGuard {
             pool: self,
             compute: compute_stream,
+            deadline,
             armed: true,
         })
     }
@@ -1065,14 +1161,14 @@ impl GlobalSparseKvPool {
         Ok(())
     }
 
-    fn service_layer(&mut self, id: u64, layer: usize, compute: &Stream) -> Result<()> {
+    fn service_layer(&mut self, id: u64, layer: usize, compute: &Stream, deadline: Instant) -> Result<()> {
         if id != self.active_session || layer >= self.cfg.n_layers {
             return Err("wrong KV session or layer".into());
         }
-        let start = Instant::now();
         let ready = self.word(layer, KV_WORD_STATUS);
         let mut spins = 0;
         let status = loop {
+            self.check_demand(deadline)?;
             let status = ready.load(Ordering::Acquire);
             if status != 0 {
                 break status;
@@ -1080,9 +1176,6 @@ impl GlobalSparseKvPool {
             if spins == 2048 {
                 if compute.is_complete()? && ready.load(Ordering::Acquire) == 0 {
                     return Err("compute completed before publishing the KV layer".into());
-                }
-                if start.elapsed() > TIMEOUT {
-                    return Err("timed out waiting for KV layer".into());
                 }
                 spins = 0;
             }
@@ -1106,6 +1199,9 @@ impl GlobalSparseKvPool {
         let keys: Vec<_> = (0..count)
             .map(|i| self.key(id, layer as u16, field(KV_WORD_MISSES_BASE + i) as u32))
             .collect::<Result<_>>()?;
+        let last_rows: Vec<_> = (0..count).map(|i| {
+            ((field(KV_WORD_LAST_ROWS_BASE + i / 8) >> ((i & 7) * 4)) & 0xf) as u8
+        }).collect();
         self.next_epoch()?;
         for &k in &keys[misses..] {
             self.lru
@@ -1114,8 +1210,18 @@ impl GlobalSparseKvPool {
         }
         self.stats.vram_hits += (count - misses) as u64;
         if misses != 0 {
-            self.load_missing(&keys[..misses])?;
-            self.check_fault()?;
+            self.load_missing_checked(&keys[..misses], Some(deadline))?;
+        }
+        self.check_demand(deadline)?;
+        for row in 0..8u8 {
+            for (&key, &last) in keys.iter().zip(&last_rows) {
+                if last == row {
+                    self.lru.lookup_and_touch(key, self.epoch);
+                }
+            }
+        }
+        if misses != 0 {
+            self.check_demand(deadline)?;
             self.word(layer, KV_WORD_GRANT).store(1, Ordering::Release);
             self.stats.vram_misses += misses as u64;
         }
@@ -1244,21 +1350,15 @@ impl GlobalSparseKvPool {
             // A failed launch can leave a read staging H2D pending.
             self.service.synchronize().map_err(io::Error::other)?;
         }
-        self.nvme.write_ring.flush()?;
-        let mut keys: Vec<_> = self
-            .nvme
-            .pages
-            .keys()
-            .filter(|k| k.session_id == session_id)
-            .copied()
-            .collect();
+        let mut keys: Vec<_> = self.nvme.session_pages.get(&session_id)
+            .into_iter().flatten().map(|&(key, _)| key).collect();
         keys.sort_unstable_by_key(|k| (k.layer_id, k.block_id));
         w.write_all(MAGIC)?;
         w.write_all(&(self.cfg.block_bytes as u32).to_le_bytes())?;
         w.write_all(&(self.cfg.block_tokens as u32).to_le_bytes())?;
         w.write_all(&(keys.len() as u64).to_le_bytes())?;
         for chunk in keys.chunks(self.read_batch) {
-            let data = self.nvme.read(chunk)?;
+            let data = self.nvme.read_prefetch(chunk)?;
             for (key, block) in chunk.iter().zip(data.chunks_exact(self.cfg.block_bytes)) {
                 w.write_all(&key.layer_id.to_le_bytes())?;
                 w.write_all(&key.block_id.to_le_bytes())?;
@@ -1277,8 +1377,9 @@ impl GlobalSparseKvPool {
         r: &mut R,
         warmup_blocks: &[(u16, u32)],
     ) -> Result<usize> {
+        self.check_ready()?;
         self.require_session(session_id)?;
-        if self.nvme.pages.keys().any(|k| k.session_id == session_id) {
+        if self.nvme.session_pages.contains_key(&session_id) {
             return Err("KV import requires an empty session".into());
         }
         let mut header = [0; 24];
@@ -1290,8 +1391,9 @@ impl GlobalSparseKvPool {
             return Err("incompatible KV snapshot header".into());
         }
         let count = usize::try_from(u64::from_le_bytes(header[16..24].try_into()?))?;
+        self.nvme.reap_pending_free()?;
         if count > self.table.len() / 4
-            || count as u64 > self.nvme.cap / self.cfg.block_bytes as u64 - self.nvme.backing_pages.len() as u64
+            || count as u64 > self.nvme.cap / self.cfg.block_bytes as u64 - (self.nvme.backing_pages.len() + self.nvme.pending_free.len()) as u64
         {
             return Err("KV snapshot exceeds configured capacity".into());
         }
@@ -1306,7 +1408,7 @@ impl GlobalSparseKvPool {
                 Ok(n)
             }
             Err(e) => {
-                if let Err(cleanup) = self.nvme.release_session(session_id) {
+                if let Err(cleanup) = self.nvme.release_session(session_id, true) {
                     // Unconfirmed pages stay reserved until the ring is destroyed.
                     self.lru.invalidate_session(session_id);
                     self.residency_failed = true;
@@ -1338,7 +1440,7 @@ impl GlobalSparseKvPool {
         let mut loaded = 0;
         let bytes = self.cfg.block_bytes;
         while remaining != 0 {
-            let (_, n) = self.nvme.extent(remaining.min(self.write_batch))?;
+            let (page, n) = self.nvme.extent(remaining.min(self.write_batch))?;
             let stage = self.nvme.next_write_buffer()?;
             let mut keys = Vec::with_capacity(n);
             let mut seen = HashSet::with_capacity(n);
@@ -1356,7 +1458,7 @@ impl GlobalSparseKvPool {
                 r.read_exact(&mut self.nvme.writes[stage].buf.as_mut_slice()[i * bytes..(i + 1) * bytes])?;
                 keys.push(key);
             }
-            self.nvme.submit(stage, &keys)?;
+            self.nvme.submit(page, stage, &keys)?;
             // Copy selected runs directly from the write buffer while the kernel reads it.
             let mut i = 0;
             while i < n {
@@ -1396,12 +1498,13 @@ impl Drop for GlobalSparseKvPool {
 pub struct KvDoorbellGuard<'a> {
     pool: &'a mut GlobalSparseKvPool,
     compute: &'a Stream,
+    deadline: Instant,
     armed: bool,
 }
 
 impl KvDoorbellGuard<'_> {
     pub fn service_graph_layer(&mut self, session_id: u64, layer_id: usize) -> Result<()> {
-        let result = self.pool.service_layer(session_id, layer_id, self.compute);
+        let result = self.pool.service_layer(session_id, layer_id, self.compute, self.deadline);
         if result.is_err() {
             self.signal_abort();
         }
@@ -1487,11 +1590,10 @@ mod tests {
         assert_eq!(links, (lru.prev.clone(), lru.next.clone(), lru.head, lru.tail));
         assert_eq!(lru.map.len(), 3);
         assert_eq!(lru.lookup_and_touch(key(b, 1, 1), 1), None);
-        assert!(lru.live_slots_for_session(b).is_empty());
+        assert!(!lru.has_session(b));
         assert_eq!(lru.allocate_slot(key(c, 1, 1), 1)?, (1, None));
-        let mut survivors = lru.live_slots_for_session(a);
-        survivors.sort();
-        assert_eq!(survivors, [(0, 1, 0), (1, 2, 2)]);
+        assert_eq!(lru.resident_slot(key(a, 0, 1)), Some(0));
+        assert_eq!(lru.resident_slot(key(a, 1, 2)), Some(2));
         assert!(lru.allocate_slot(key(b, 0, 1), 2).is_err());
         Ok(())
     }
@@ -1643,16 +1745,17 @@ mod tests {
         assert_eq!(pool.nvme.backing_pages.len(), 3);
 
         pool.invalidate_session(&stream, b)?;
-        assert_eq!(pool.nvme.free_pages.len(), 1);
+        assert_eq!(pool.nvme.free_pages.len() + pool.nvme.pending_free.len(), 1);
         let keys = [key(c, 0, 0), key(c, 0, 1)];
-        let cold = pool.nvme.read(&keys)?;
+        let cold = pool.nvme.read_prefetch(&keys)?;
         assert!(cold[..8192].iter().all(|&byte| byte == 0x11));
         assert!(cold[8192..].iter().all(|&byte| byte == 0x33));
         pool.invalidate_session(&stream, c)?;
         pool.invalidate_session(&stream, empty)?;
         assert!(pool.nvme.pages.is_empty() && pool.nvme.backing_pages.is_empty());
-        pool.nvme.free_pages.sort_unstable();
-        assert_eq!(pool.nvme.free_pages, [0, 1, 2]);
+        pool.nvme.write_ring.flush()?;
+        pool.nvme.reap_pending_free()?;
+        assert_eq!(pool.nvme.free_pages, [2, 1, 0]);
         Ok(())
     }
 
@@ -2025,9 +2128,13 @@ mod tests {
         let private = dir.0.join("private");
         let a = BackingFile::new(&private)?;
         let b = BackingFile::new(&private)?;
-        assert_ne!(a.name, b.name);
-        assert!(a.file.direct);
-        assert_eq!(std::fs::metadata(private.join(&a.name))?.mode() & 0o777, 0o600);
+        let descriptor = |file: &BackingFile| std::fs::metadata(format!("/proc/self/fd/{}", file.file.fd()));
+        assert_ne!(descriptor(&a)?.ino(), descriptor(&b)?.ino());
+        assert!(a.file.direct && b.file.direct);
+        assert_eq!(std::fs::read_dir(&private)?.count(), 0);
+        for backing in [&a, &b] {
+            assert_eq!(descriptor(backing)?.mode() & 0o7777, 0o600);
+        }
         assert_eq!(std::fs::metadata(&private)?.mode() & 0o777, 0o700);
         let moved = dir.0.join("renamed");
         std::fs::rename(&private, &moved)?;
@@ -2040,6 +2147,216 @@ mod tests {
         assert!(BackingFile::new(&moved).is_err());
         Ok(())
     }
+    #[test]
+    fn gpu_rejects_excess_write_depth_and_uses_anonymous_backing() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let mut cfg = dir.config(1, 1);
+        cfg.write_max_inflight = 5;
+        assert!(GlobalSparseKvPool::new(&ctx, cfg).err().unwrap().to_string().contains("write queue depth"));
+        let pool = GlobalSparseKvPool::new(&ctx, dir.config(1, 1))?;
+        assert_eq!(std::fs::read_dir(&dir.0)?.count(), 0);
+        std::mem::forget(pool);
+        assert_eq!(std::fs::read_dir(&dir.0)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_last_use_row_protects_later_hit_over_earlier_miss() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let mut pool = GlobalSparseKvPool::new(&ctx, dir.config(2, 3))?;
+        let id = pool.new_session();
+        let data = upload(&ctx, &s, &[42u16; 12 * 512])?;
+        pool.ingest_evicted_f16_blocks(&s, id, 0, data.ptr(), data.ptr(), 12, 0, 3, false)?;
+        pool.activate_session_with_warmup(&s, id, &[(0, 1)])?;
+        let picks = upload(&ctx, &s, &[0i32, 1, 2])?;
+        pool.ensure_blocks_eager(&s, id, 0, picks.ptr(), 2, 1, 16, 0, 12)?;
+        pool.ensure_blocks_eager(&s, id, 0, picks.at(8), 1, 1, 18, 0, 12)?;
+        let table = download::<i32>(&s, pool.table.ptr(), 3)?;
+        assert!(table[0] == -1 && table[1] >= 0 && table[2] >= 0, "{table:?}");
+        let hits = pool.stats().vram_hits;
+        pool.ensure_blocks_eager(&s, id, 0, picks.at(4), 1, 1, 19, 0, 12)?;
+        assert_eq!(pool.stats().vram_hits, hits + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_reclaims_unsorted_session_as_contiguous_extents() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let mut pool = GlobalSparseKvPool::new(&ctx, dir.config(2, 128))?;
+        let id = pool.new_session();
+        for part in 0..2 {
+            let (first, n) = pool.nvme.extent(64)?;
+            assert_eq!(n, 64);
+            let stage = pool.nvme.next_write_buffer()?;
+            pool.nvme.writes[stage].buf.as_mut_slice().fill(42);
+            let keys: Vec<_> = (0..64).map(|i| key(id, 0, (part * 64 + i) * 37 % 128)).collect();
+            pool.nvme.submit(first, stage, &keys)?;
+        }
+        pool.nvme.write_ring.flush()?;
+        pool.nvme.session_pages.get_mut(&id).unwrap().sort_unstable_by_key(|(key, _)| key.block_id);
+        pool.invalidate_session(&s, id)?;
+        assert_eq!(pool.nvme.extent(64)?, (0, 64));
+        Ok(())
+    }
+
+    // Test I/O goes through the real submission and completion paths. Keep the
+    // DirectFile's descriptor number, replacing only the open file it refers to.
+    fn redirect_backing(pool: &GlobalSparseKvPool, file: &impl AsRawFd) -> io::Result<()> {
+        unsafe extern "C" { fn dup3(old: i32, new: i32, flags: i32) -> i32; }
+        if unsafe { dup3(file.as_raw_fd(), pool.nvme.backing.file.fd(), 0o2000000) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_graph_fault_interrupts_stalled_demand_read_and_retires_staging() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let mut pool = GlobalSparseKvPool::new(&ctx, dir.config(1, 1))?;
+        let id = pool.new_session();
+        pool.activate_session_with_warmup(&s, id, &[])?;
+        let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
+        pool.ingest_evicted_f16_blocks(&s, id, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
+        pool.nvme.write_ring.flush()?;
+        let (reader, writer) = io::pipe()?;
+        redirect_backing(&pool, &reader)?;
+        let row = pool.doorbell_layer_dev_ptr(0);
+        let fault = pool.fault_dev_ptr();
+        s.begin_capture()?;
+        pool.kernels.issue_misses(&s, 0, pool.table.ptr(), row, fault, 1, 1, 4, 1, 4, 0, 4, 0, 1)?;
+        pool.kernels.finish_wait(&s, row, fault, 150_000_000)?;
+        let graph = s.end_capture_instantiate()?;
+        let mut guard = pool.prepare_graph_replay_with_timeout(&s, Duration::from_secs(2))?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(writer);
+        });
+        let start = Instant::now();
+        graph.launch(&s)?;
+        let err = guard.service_graph_layer(id, 0).unwrap_err();
+        drop(guard);
+        let elapsed = start.elapsed();
+        assert!(s.is_complete()?);
+        release.join().unwrap();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(pool.nvme.h_read.is_none() && pool.nvme.read_ring.is_poisoned());
+        assert!(pool.check_ready().is_err());
+        assert_eq!(download::<i32>(&s, pool.table.ptr(), 1)?, [-1]);
+        eprintln!("GPU fault ended blocked KV demand after {elapsed:?}");
+        assert!((Duration::from_millis(145)..Duration::from_millis(350)).contains(&elapsed));
+        Ok(())
+    }
+
+    fn full_pipe() -> io::Result<(io::PipeReader, io::PipeWriter, usize)> {
+        let (reader, mut writer) = io::pipe()?;
+        unsafe extern "C" { fn fcntl(fd: i32, cmd: i32) -> i32; }
+        let capacity = unsafe { fcntl(writer.as_raw_fd(), 1032) }; // F_GETPIPE_SZ
+        if capacity < 0 { return Err(io::Error::last_os_error()); }
+        writer.write_all(&vec![0; capacity as usize])?;
+        Ok((reader, writer, capacity as usize))
+    }
+
+    #[test]
+    fn gpu_host_deadline_interrupts_pending_page_write_before_read() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let mut pool = GlobalSparseKvPool::new(&ctx, dir.config(1, 1))?;
+        let id = pool.new_session();
+        pool.activate_session_with_warmup(&s, id, &[])?;
+        pool.nvme.backing.grow(8192, 8192, 8192)?;
+        let (reader, writer, _) = full_pipe()?;
+        redirect_backing(&pool, &writer)?;
+        let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
+        pool.ingest_evicted_f16_blocks(&s, id, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
+        let row = pool.doorbell_layer_dev_ptr(0);
+        let fault = pool.fault_dev_ptr();
+        s.begin_capture()?;
+        pool.kernels.issue_misses(&s, 0, pool.table.ptr(), row, fault, 1, 1, 4, 1, 4, 0, 4, 0, 1)?;
+        pool.kernels.finish_wait(&s, row, fault, TIMEOUT.as_nanos() as u64)?;
+        let graph = s.end_capture_instantiate()?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(reader);
+        });
+        let start = Instant::now();
+        let mut guard = pool.prepare_graph_replay_with_timeout(&s, Duration::from_millis(100))?;
+        graph.launch(&s)?;
+        let err = guard.service_graph_layer(id, 0).unwrap_err();
+        drop(guard);
+        let elapsed = start.elapsed();
+        assert!(s.is_complete()?);
+        assert!(elapsed < Duration::from_millis(350), "{elapsed:?}");
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(pool.nvme.write_ring.is_pending(1));
+        assert!(pool.nvme.h_read.is_some() && pool.check_ready().is_err());
+        assert_eq!(pool.stats().nvme_read_ops, 0);
+        release.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_invalidation_defers_blocked_write_and_export_uses_prefetch() -> Result<()> {
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let mut cfg = dir.config(1, 3);
+        cfg.max_nvme_bytes = 2 * 8192;
+        let mut pool = GlobalSparseKvPool::new(&ctx, cfg)?;
+        let a = pool.new_session();
+        let b = pool.new_session();
+        let empty = pool.new_session();
+        let data = upload(&ctx, &s, &[42u16; 4 * 512])?;
+        pool.activate_session_with_warmup(&s, b, &[])?;
+        pool.ingest_evicted_f16_blocks(&s, b, 0, data.ptr(), data.ptr(), 4, 0, 1, true)?;
+        pool.nvme.write_ring.flush()?;
+        let (mut reader, writer, capacity) = full_pipe()?;
+        // Retain the backing inode for exports while a separate page write stalls.
+        let original = File::open(format!("/proc/self/fd/{}", pool.nvme.backing.file.fd()))?;
+        redirect_backing(&pool, &writer)?;
+        pool.ingest_evicted_f16_blocks(&s, a, 0, data.ptr(), data.ptr(), 4, 0, 1, false)?;
+        redirect_backing(&pool, &original)?;
+        let (done, resume) = std::sync::mpsc::channel();
+        let unblock = std::thread::spawn(move || {
+            let _ = resume.recv_timeout(Duration::from_secs(2));
+            let mut bytes = vec![0; capacity + 8192];
+            reader.read_exact(&mut bytes)
+        });
+        assert_eq!(pool.export_session_blocks(empty, &mut Vec::new())?, 24);
+        assert_eq!(pool.nvme.write_ring.inflight(), 1);
+        let slot = pool.lru.resident_slot(key(b, 0, 0));
+        pool.invalidate_session(&s, a)?;
+        assert_eq!(pool.nvme.pending_free, [(1, 2)]);
+        assert!(pool.nvme.free_pages.is_empty());
+        assert_eq!(pool.active_session(), b);
+        assert_eq!(pool.lru.resident_slot(key(b, 0, 0)), slot);
+        // Export does not depend on an operational critical read ring.
+        let mut busy = ctx.alloc_pinned(SECTOR_BYTES)?;
+        let zero = File::open("/dev/zero")?;
+        let op = ReadOp { fd: zero.as_raw_fd(), offset: 0, dst: busy.as_mut_ptr(),
+            len: busy.len(), user_data: 7, fixed_buf_idx: -1 };
+        pool.nvme.read_ring.submit_async(&[op], &mut IoStats::default())?;
+        let mut image = Vec::new();
+        assert_eq!(pool.export_session_blocks(b, &mut image)?, 24 + 6 + 8192);
+        assert_eq!(&image[30..32], &42u16.to_ne_bytes());
+        let mut ids = [0];
+        pool.nvme.read_ring.reap_async(&mut ids, &mut [0], 1, &mut IoStats::default())?;
+        assert_eq!(ids, [7]);
+        assert_eq!(pool.nvme.write_ring.inflight(), 1);
+        done.send(())?;
+        unblock.join().unwrap()?;
+        assert_eq!(pool.nvme.extent(1)?, (1, 1));
+        assert!(pool.nvme.pending_free.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn gpu_write_failure_rejects_partial_import_and_keeps_offsets_reserved() -> Result<()> {
         let dir = TestDir::new();

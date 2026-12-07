@@ -123,7 +123,7 @@ const KV_BLOCK_TOKENS: usize = 4;
 const KV_BLOCK_BYTES: usize = 8192;
 const KV_TOP_K: usize = 512;
 const KV_TAIL_WINDOW: usize = 512;
-const KV_GRANT_TIMEOUT_NS: u64 = 2_000_000_000;
+const KV_GRANT_TIMEOUT_NS: u64 = 30_000_000_000;
 
 fn default_kv_offload_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").filter(|p| !p.is_empty())
@@ -145,7 +145,7 @@ fn open_kv_pool(
     let max_blocks_per_layer = opts.max_ctx.div_ceil(KV_BLOCK_TOKENS);
     // At most one live state and one incoming disk import besides the retained prefixes.
     let max_nvme_bytes = opts.prefix_cache_slots.checked_add(2)
-        .and_then(|n| n.checked_mul(n_layers * max_blocks_per_layer * KV_BLOCK_BYTES))
+        .and_then(|n| n.checked_mul(n_layers)?.checked_mul(max_blocks_per_layer)?.checked_mul(KV_BLOCK_BYTES))
         .ok_or("KV offload backing capacity overflow")? as u64;
     let offload_dir = match opts.kv_offload_dir.as_ref().filter(|p| !p.as_os_str().is_empty()) {
         Some(path) => path.clone(),
@@ -611,7 +611,7 @@ impl MixerState {
             kv.on_kv_written(&d.tkv, &d.s, pos, rows)?;
             if let Some((start, count, end)) = kv.pending_evict_range(pos + rows) {
                 d.kv_pool.as_ref().expect("paged KV pool").borrow_mut().ingest_evicted_f16_blocks(
-                    &d.s, session.expect("paged KV session"), paging.layer, kv.hot_k_ptr(), kv.hot_v_ptr(),
+                    &d.s, session.ok_or("no active paged KV session")?, paging.layer, kv.hot_k_ptr(), kv.hot_v_ptr(),
                     kv.hot_cap, start, count / KV_BLOCK_TOKENS, true,
                 )?;
                 kv.advance_cold_end(end);
@@ -658,6 +658,16 @@ impl Qwen4ExpState {
             }
         }
         Ok(())
+    }
+
+    fn clear_prefill_tail(&mut self) {
+        for mixer in &mut self.mixers {
+            if let MixerState::Attn { index: Some(index), .. } = mixer
+                && let Some(paging) = &mut index.paging
+            {
+                paging.tail_start = None;
+            }
+        }
     }
 
     fn finish_prefill_tail(&mut self, d: &Device) -> Result<()> {
@@ -1123,7 +1133,8 @@ impl Qwen4ExpModel {
         let tiered_kv = opts.tiered_kv.with_fp16().with_min_hot_window(2048);
         // The checkpoint already validated the GDN/GDN/GDN/QSA layer layout.
         // Allocate the pool before either expert-budget path reads free VRAM.
-        let kv_pool = open_kv_pool(ctx, opts, depth / 4)?;
+        let kv_pool = open_kv_pool(ctx, opts, depth / 4 + usize::from(with_mtp))?;
+        let mtp_layer = kv_pool.as_ref().map(|_| (depth / 4) as u16);
         if let Some(pool) = &kv_pool {
             eprintln!("[load {}] kv_offload={} MiB ({} slots)", dims.arch.as_str(),
                 opts.kv_offload_mib, pool.borrow().config().pool_slots);
@@ -1221,7 +1232,7 @@ impl Qwen4ExpModel {
                     requested.map_or(gib, |limit| limit.min(gib))
                 }
             };
-            let pool = TieredExpertPool::open_layer_lru(
+            let pool = TieredExpertPool::open_layer_lru_with_io_priority(
                 ctx,
                 pack,
                 vram_gib,
@@ -1229,6 +1240,7 @@ impl Qwen4ExpModel {
                 opts.ram_policy,
                 opts.sqpoll,
                 dims.top_k,
+                dev.kv_pool.is_some(),
             )?;
             let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
             if pool.catalog.file_bytes != catalog_bytes {
@@ -1251,7 +1263,7 @@ impl Qwen4ExpModel {
                         let mut dense = weight_cache::read_dense(&mut reader, &dev, depth, int8, with_mtp)?;
                         let dense_secs = t_d.elapsed().as_secs_f64();
                         if let Some(m) = &mut dense.mtp {
-                            m.finish(&dev, opts.max_ctx, tiered_kv)?;
+                            m.finish(&dev, opts.max_ctx, tiered_kv, mtp_layer)?;
                             dense.mtp_bytes += m.extra_weight_bytes();
                         }
                         let state = Self::allocate_state(&dev, &dense.layers, cfg.eos, opts.max_ctx, tiered_kv)?;
@@ -1301,7 +1313,7 @@ impl Qwen4ExpModel {
             None
         };
 
-        let (layers, ple, final_site, head, mtp, dense_bytes, mtp_bytes, state, mut pool, pack_meta, mut scales) =
+        let (layers, ple, final_site, head, mut mtp, dense_bytes, mtp_bytes, state, mut pool, pack_meta, mut scales) =
             if let Some((dense, state, pool, pack_meta, scales)) = warm_loaded {
                 (
                     dense.layers,
@@ -1388,7 +1400,7 @@ impl Qwen4ExpModel {
                 }
                 if let Some(m) = &mut mtp {
                     dev.op.pack_projection(&dev.s, &m.layer.moe.sg)?;
-                    m.finish(&dev, opts.max_ctx, tiered_kv)?;
+                    m.finish(&dev, opts.max_ctx, tiered_kv, mtp_layer)?;
                     mtp_bytes += m.extra_weight_bytes();
                 }
                 let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx, tiered_kv)?;
@@ -1457,6 +1469,10 @@ impl Qwen4ExpModel {
                     scales,
                 )
             };
+        if let Some(head) = &mut mtp && mtp::position_shift() > 0 {
+            dev.activate_kv_session(&state)?;
+            head.zero_shifted_prefix(&dev)?;
+        }
         let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &dev.s, 6)?;
         dev.s.synchronize()?;
         let all_fit_vram = pool.vram_slots() >= depth * dims.num_experts;
@@ -1510,10 +1526,6 @@ impl Qwen4ExpModel {
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
         Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx, self.tiered_kv)
     }
-    fn attn_state(d: &Device, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<MixerState> {
-        Self::attn_state_with_paging(d, max_ctx, tiered_kv, None)
-    }
-
     fn attn_state_with_paging(
         d: &Device,
         max_ctx: usize,
@@ -1596,10 +1608,16 @@ impl Device {
         let Some(pool) = &self.kv_pool else { return Ok(()) };
         let mut pool = pool.borrow_mut();
         let mut sessions = self.kv_sessions.borrow_mut();
+        if let Err(e) = pool.check_ready() {
+            sessions.retain(|(_, owner)| owner.strong_count() != 0);
+            return Err(e);
+        }
         let mut i = 0;
         while i < sessions.len() {
             if sessions[i].1.strong_count() == 0 {
-                pool.invalidate_session(&self.s, sessions[i].0)?;
+                if pool.has_session(sessions[i].0) {
+                    pool.invalidate_session(&self.s, sessions[i].0)?;
+                }
                 sessions.swap_remove(i);
             } else {
                 i += 1;
@@ -1614,6 +1632,18 @@ impl Device {
             if pool.active_session() != **id {
                 pool.activate_session_with_warmup(&self.s, **id, &state.last_tail_warmup)?;
             }
+        }
+        Ok(())
+    }
+
+    fn active_kv_session(&self) -> Option<u64> {
+        self.kv_pool.as_ref().map(|p| p.borrow().active_session()).filter(|&id| id != 0)
+    }
+
+    fn warmup_kv_session(&self, state: &Qwen4ExpState) -> Result<()> {
+        if let Some(id) = &state.kv_session {
+            self.kv_pool.as_ref().unwrap().borrow_mut()
+                .activate_session_with_warmup(&self.s, **id, &state.last_tail_warmup)?;
         }
         Ok(())
     }
@@ -3180,6 +3210,7 @@ impl Qwen4ExpEngine {
 
     fn reset(&mut self) -> Result<()> {
         self.prefix_cache.invalidate_live();
+        self.state.clear_prefill_tail();
         if self.state.kv_session.is_some() {
             self.state.kv_session = self.model.dev.new_kv_session();
             self.state.last_tail_warmup.clear();
@@ -3192,12 +3223,7 @@ impl Qwen4ExpEngine {
         for mixer in &mut self.state.mixers {
             match mixer {
                 MixerState::Gdn { conv, recurrent } => { clear(conv)?; clear(recurrent)?; }
-                MixerState::Attn { kv, index } => {
-                    kv.reset();
-                    if let Some(paging) = index.as_mut().and_then(|p| p.paging.as_mut()) {
-                        paging.tail_start = None;
-                    }
-                }
+                MixerState::Attn { kv, .. } => kv.reset(),
             }
         }
         self.state.position = 0;
@@ -3350,6 +3376,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 &mut result,
             );
             if res.is_err() {
+                self.state.clear_prefill_tail();
                 self.prefix_cache.invalidate_live();
             }
             res?;
@@ -3369,6 +3396,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 &mut result,
             );
             if res.is_err() {
+                self.state.clear_prefill_tail();
                 self.prefix_cache.invalidate_live();
             }
             res?;
@@ -3559,6 +3587,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             Ok(())
         })();
         if run_res.is_err() {
+            self.state.clear_prefill_tail();
             self.prefix_cache.invalidate_live();
         }
         run_res?;

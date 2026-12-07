@@ -1433,7 +1433,7 @@ impl TieredExpertPool {
         policy: EvictionPolicy,
         want_sqpoll: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerWide)
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerWide, false)
     }
 
     /// Use smaller hot partitions when the caller bounds each cache demand.
@@ -1448,7 +1448,7 @@ impl TieredExpertPool {
         want_sqpoll: bool,
         max_demand_keys: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::Bounded(max_demand_keys))
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::Bounded(max_demand_keys), false)
     }
 
     /// Use per-layer VRAM recency for Flash-Next. Preserve the physical widths of the slabs.
@@ -1461,7 +1461,21 @@ impl TieredExpertPool {
         want_sqpoll: bool,
         decode_width: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerLru(decode_width))
+        Self::open_layer_lru_with_io_priority(ctx, pack_path, vram_gib, ram_gib, policy,
+            want_sqpoll, decode_width, false)
+    }
+
+    pub fn open_layer_lru_with_io_priority(
+        ctx: &Arc<CudaContext>,
+        pack_path: &Path,
+        vram_gib: f64,
+        ram_gib: f64,
+        policy: EvictionPolicy,
+        want_sqpoll: bool,
+        decode_width: usize,
+        prioritized_io: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerLru(decode_width), prioritized_io)
     }
 
     fn open_inner(
@@ -1472,6 +1486,7 @@ impl TieredExpertPool {
         policy: EvictionPolicy,
         want_sqpoll: bool,
         slot_mode: SlotMode,
+        prioritized_io: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let catalog = PackCatalog::open(pack_path)?;
         let layer_decode_width = match slot_mode {
@@ -1529,7 +1544,11 @@ impl TieredExpertPool {
         let vram_slots = vram_hot_slots + vram_cold_slots;
 
         let file = DirectFile::open(pack_path)?;
-        let mut io = DualRingIo::new(64, want_sqpoll)?;
+        let mut io = if prioritized_io {
+            DualRingIo::new_prioritized(64, want_sqpoll)?
+        } else {
+            DualRingIo::new(64, want_sqpoll)?
+        };
         let mut vram_slabs_v = Vec::with_capacity(3);
         let mut ram_slabs_v = Vec::with_capacity(3);
         for p in 0..3 {
