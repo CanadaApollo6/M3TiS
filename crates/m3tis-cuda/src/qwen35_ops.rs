@@ -1,5 +1,6 @@
 //! Clean-room Rust host wrappers and GPU unit tests for Qwen3.5-MoE CUDA kernels (`qwen35_ops.cu`).
 
+use crate::sparse_kv_pool::PagedKvF16View;
 use crate::tiered_kv::TieredKvF16View;
 use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, Result, Stream};
 use std::ffi::c_void;
@@ -20,6 +21,7 @@ pub struct Qwen35Ops {
     gqa_attend_gated: CudaFunction,
     sparse_gqa: CudaFunction,
     sparse_prefill: CudaFunction,
+    sparse_prefill_paged: CudaFunction,
     sparse_prefill_tiered: [CudaFunction; 2],
     q4_dense_one: CudaFunction,
     sparse_dots: CudaFunction,
@@ -29,6 +31,7 @@ pub struct Qwen35Ops {
     sparse_gather_values: CudaFunction,
     sparse_weighted_gathered: CudaFunction,
     q4_flash_split: CudaFunction,
+    q4_flash_split_paged: CudaFunction,
     q4_flash_split_tiered: [CudaFunction; 2],
     q4_flash_combine: CudaFunction,
     q4_flash_split_shared: CudaFunction,
@@ -97,6 +100,7 @@ impl Qwen35Ops {
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: q4f(format!("m3tis_qwen4_sparse_gqa{h_suf}"))?,
             sparse_prefill: q4f(format!("m3tis_qwen4_sparse_prefill{h_suf}"))?,
+            sparse_prefill_paged: q4f(format!("m3tis_qwen4_sparse_prefill_paged{h_suf}"))?,
             sparse_prefill_tiered: [
                 q4f(format!("m3tis_qwen4_sparse_prefill_tiered_q4{h_suf}"))?,
                 q4f(format!("m3tis_qwen4_sparse_prefill_tiered_int8{h_suf}"))?,
@@ -109,6 +113,7 @@ impl Qwen35Ops {
             sparse_gather_values: module.function("m3tis_qwen4_gather_values")?,
             sparse_weighted_gathered: q4f(format!("m3tis_qwen4_sparse_weighted_gathered{h_suf}"))?,
             q4_flash_split: q4f(format!("m3tis_qwen4_flash_split{h_suf}"))?,
+            q4_flash_split_paged: q4f(format!("m3tis_qwen4_flash_split_paged{h_suf}"))?,
             q4_flash_split_tiered: [
                 q4f(format!("m3tis_qwen4_flash_split_tiered_q4{h_suf}"))?,
                 q4f(format!("m3tis_qwen4_flash_split_tiered_int8{h_suf}"))?,
@@ -766,18 +771,40 @@ impl Qwen35Ops {
 
     #[allow(clippy::too_many_arguments)]
     pub fn sparse_gqa_tiered(
-        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
-        mut view: TieredKvF16View, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
-        rows: usize, pos: usize, mut control: CuDevicePtr,
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr,
+        view: TieredKvF16View, out: CuDevicePtr, blocks: CuDevicePtr,
+        rows: usize, pos: usize, control: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 { return Ok(()); }
+        self.sparse_gqa_view(stream, q, gate, view, out, blocks, rows, pos, control,
+            view.kernel(&self.sparse_prefill_tiered))
+    }
+
+    /// Serial online-softmax attention over a paged FP16 cache. Control words are read on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_gqa_paged(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr,
+        view: PagedKvF16View, out: CuDevicePtr, blocks: CuDevicePtr,
+        rows: usize, pos: usize, control: CuDevicePtr,
+    ) -> Result<()> {
+        if rows == 0 { return Ok(()); }
+        view.validate();
+        self.sparse_gqa_view(stream, q, gate, view, out, blocks, rows, pos, control, &self.sparse_prefill_paged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_gqa_view<V>(
+        &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr,
+        mut view: V, mut out: CuDevicePtr, mut blocks: CuDevicePtr,
+        rows: usize, pos: usize, mut control: CuDevicePtr, kernel: &CudaFunction,
+    ) -> Result<()> {
         let mut pos = pos as i32;
         let mut args = [
             (&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut out).cast(),
             (&raw mut blocks).cast(), (&raw mut pos).cast(), (&raw mut view).cast(),
             (&raw mut control).cast(),
         ];
-        unsafe { view.kernel(&self.sparse_prefill_tiered).launch(
+        unsafe { kernel.launch(
             (rows as u32, (self.q4_nh_q / 8) as u32, 1), (32, 8, 1), 0, stream, &mut args) }
     }
 
@@ -865,7 +892,7 @@ impl Qwen35Ops {
         v: CuDevicePtr, out: CuDevicePtr, blocks: CuDevicePtr, scratch: CuDevicePtr,
         rows: usize, pos: usize, cap: usize, control: CuDevicePtr,
     ) -> Result<()> {
-        self.q4_flash_decode_impl(stream, q, gate, k, v, out, blocks, scratch, rows, pos, cap, control, None)
+        self.q4_flash_decode_impl::<()>(stream, q, gate, k, v, out, blocks, scratch, rows, pos, cap, control, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -873,15 +900,28 @@ impl Qwen35Ops {
         &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr, view: TieredKvF16View, out: CuDevicePtr, blocks: CuDevicePtr, scratch: CuDevicePtr,
         rows: usize, pos: usize, control: CuDevicePtr,
     ) -> Result<()> {
-        self.q4_flash_decode_impl(stream, q, gate, view.hot_k, view.hot_v, out, blocks, scratch, rows, pos, view.hot_cap as usize, control, Some(view))
+        self.q4_flash_decode_impl(stream, q, gate, view.hot_k, view.hot_v, out, blocks, scratch,
+            rows, pos, view.hot_cap as usize, control, Some((view.kernel(&self.q4_flash_split_tiered), view)))
+    }
+
+    /// Flash decode over four-token FP16 pool slots. The scratch layout matches full-VRAM decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode_paged(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr, view: PagedKvF16View,
+        out: CuDevicePtr, blocks: CuDevicePtr, scratch: CuDevicePtr, rows: usize,
+        pos: usize, control: CuDevicePtr,
+    ) -> Result<()> {
+        view.validate();
+        self.q4_flash_decode_impl(stream, q, gate, view.hot_k, view.hot_v, out, blocks, scratch,
+            rows, pos, view.hot_cap as usize, control, Some((&self.q4_flash_split_paged, view)))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn q4_flash_decode_impl(
+    fn q4_flash_decode_impl<V>(
         &self, stream: &Stream, mut q: CuDevicePtr, mut gate: CuDevicePtr, mut k: CuDevicePtr,
         mut v: CuDevicePtr, mut out: CuDevicePtr, mut blocks: CuDevicePtr, scratch: CuDevicePtr,
         rows: usize, pos: usize, cap: usize, mut control: CuDevicePtr,
-        view: Option<TieredKvF16View>,
+        view: Option<(&CudaFunction, V)>,
     ) -> Result<()> {
         assert!((1..=8).contains(&rows));
         let nh = self.q4_nh_q;
@@ -894,13 +934,13 @@ impl Qwen35Ops {
             (&raw mut p).cast(), (&raw mut control).cast(),
         ];
         unsafe {
-            if let Some(mut view) = view {
+            if let Some((kernel, mut view)) = view {
                 let mut split = [
                     (&raw mut q).cast(), (&raw mut blocks).cast(), (&raw mut partial).cast(),
                     (&raw mut stats).cast(), (&raw mut p).cast(), (&raw mut view).cast(),
                     (&raw mut control).cast(),
                 ];
-                view.kernel(&self.q4_flash_split_tiered).launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (split_threads, 1, 1), 0, stream, &mut split)?;
+                kernel.launch((Self::Q4_FLASH_SPLITS as u32, 2, rows as u32), (split_threads, 1, 1), 0, stream, &mut split)?;
             } else {
                 let mut split = [
                     (&raw mut q).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut blocks).cast(),

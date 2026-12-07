@@ -275,13 +275,16 @@ __global__ void m3tis_qwen4_sparse_weighted_gathered_h16(
 // Load several selected K/V pairs before consuming them. A warp still reduces
 // scores and updates the running softmax in the original token order.
 extern "C++" {
-template<int Batch, int NH_Q>
+template<int Batch, int NH_Q, bool Paged = false>
 __device__ __forceinline__ void q4_prefill_attention(
     const half* q, const half* gate, const half* k, const half* v, half* out,
-    const int* blocks, int pos, int capacity) {
+    const int* blocks, int pos, int capacity, m3tis_tkv::PagedF16View view = {}) {
     constexpr int H_PER_KV = NH_Q / 2;
     int row = blockIdx.x, head = blockIdx.y * 8 + threadIdx.y, lane = threadIdx.x;
-    int length = pos + row + 1, count = q4_visible_count(length);
+    const int length = pos + row + 1;
+    const bool sparse = length / 4 > 512 && (!Paged || blocks);
+    const int count = sparse ? q4_visible_count(length) : length;
+    const int* selected = sparse ? blocks + size_t(row) * 512 : nullptr;
     uint4 query = reinterpret_cast<const uint4*>(q)[(row * NH_Q + head) * 32 + lane];
     float qr[8];
     #pragma unroll
@@ -296,10 +299,16 @@ __device__ __forceinline__ void q4_prefill_attention(
         #pragma unroll
         for (int j = 0; j < Batch; ++j) {
             if (start + j >= count) break;
-            int token = q4_cache_token(blocks + row * 512, start + j, length, capacity);
-            size_t offset = (token * 2 + head / H_PER_KV) * 32 + lane;
-            keys[j] = reinterpret_cast<const uint4*>(k)[offset];
-            input[j] = reinterpret_cast<const uint4*>(v)[offset];
+            if constexpr (Paged) {
+                const int token = sparse ? m3tis_tkv::q4_cache_token_abs(selected, start + j, length) : start + j;
+                keys[j] = m3tis_tkv::load_paged_kv_token_f16<false>(view, token, head / H_PER_KV, lane);
+                input[j] = m3tis_tkv::load_paged_kv_token_f16<true>(view, token, head / H_PER_KV, lane);
+            } else {
+                const int token = q4_cache_token(selected, start + j, length, capacity);
+                size_t offset = (token * 2 + head / H_PER_KV) * 32 + lane;
+                keys[j] = reinterpret_cast<const uint4*>(k)[offset];
+                input[j] = reinterpret_cast<const uint4*>(v)[offset];
+            }
         }
         #pragma unroll
         for (int j = 0; j < Batch; ++j) {
@@ -330,7 +339,7 @@ __device__ __forceinline__ void q4_prefill_attention(
     #pragma unroll
     for (int j = 0; j < 4; ++j)
         reinterpret_cast<half2*>(&result)[j] = gate_attention(values[2*j] * inv, values[2*j+1] * inv,
-            reinterpret_cast<half2*>(&gates)[j], length / 4 > 512);
+            reinterpret_cast<half2*>(&gates)[j], sparse);
     reinterpret_cast<uint4*>(out)[(row * NH_Q + head) * 32 + lane] = result;
 }
 }
@@ -354,10 +363,10 @@ constexpr int q4_flash_chunk = 32;
 constexpr int q4_flash_splits = (2051 + q4_flash_chunk - 1) / q4_flash_chunk;  // 65
 
 extern "C++" {
-template<int NH_Q, int MODE = 0>
+template<int NH_Q, int MODE = 0, typename View = m3tis_tkv::F16View>
 __device__ __forceinline__ void q4_flash_split_impl(
     const half* q, const half* k, const half* v, const int* blocks, float* partial, float2* stats,
-    int pos, int capacity, const int* position, m3tis_tkv::F16View view = {}) {
+    int pos, int capacity, const int* position, View view = {}) {
     if constexpr (MODE) view.control(position);
     constexpr int H_PER_KV = NH_Q / 2;
     constexpr int THREADS = H_PER_KV * 32;
@@ -382,7 +391,10 @@ __device__ __forceinline__ void q4_flash_split_impl(
         if (e < q4_flash_chunk * 32 && j < n) {
             const int token = MODE ? m3tis_tkv::q4_cache_token_abs(rb, start + j, length)
                                    : q4_cache_token(rb, start + j, length, capacity);
-            if constexpr (MODE) {
+            if constexpr (std::is_same_v<View, m3tis_tkv::PagedF16View>) {
+                kk[i] = m3tis_tkv::load_paged_kv_token_f16<false>(view, token, kv, lane);
+                vv[i] = m3tis_tkv::load_paged_kv_token_f16<true>(view, token, kv, lane);
+            } else if constexpr (MODE) {
                 kk[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, false>(view, token, kv, lane);
                 vv[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, true>(view, token, kv, lane);
             } else {
@@ -768,3 +780,20 @@ Q4_TIERED_KERNELS(q4, 1, _h16, 16)
 Q4_TIERED_KERNELS(int8, 2, , 24)
 Q4_TIERED_KERNELS(int8, 2, _h16, 16)
 #undef Q4_TIERED_KERNELS
+
+#define Q4_PAGED_KERNELS(SUFFIX, NH) \
+__global__ __launch_bounds__(NH / 2 * 32) void m3tis_qwen4_flash_split_paged##SUFFIX( \
+        const half* q, const int* blocks, float* partial, float2* stats, int pos, \
+        m3tis_tkv::PagedF16View view, const int* position) { \
+    q4_flash_split_impl<NH, 3>(q, nullptr, nullptr, blocks, partial, stats, pos, view.hot_cap, position, view); \
+} \
+__global__ void m3tis_qwen4_sparse_prefill_paged##SUFFIX( \
+        const half* q, const half* gate, half* out, const int* blocks, int pos, \
+        m3tis_tkv::PagedF16View view, const int* position) { \
+    view.control(position); \
+    q4_prefill_attention<2, NH, true>(q, gate, nullptr, nullptr, out, blocks, \
+        position ? position[0] : pos, view.hot_cap, view); \
+}
+Q4_PAGED_KERNELS(, 24)
+Q4_PAGED_KERNELS(_h16, 16)
+#undef Q4_PAGED_KERNELS

@@ -21,6 +21,7 @@ pub mod linear;
 pub mod nvfp4_moe;
 pub mod qwen35_ops;
 pub mod qwen4_exp_ops;
+pub mod sparse_kv_pool;
 pub mod tiered_kv;
 pub mod vision;
 

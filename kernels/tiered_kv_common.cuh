@@ -315,6 +315,44 @@ struct F16View {
     }
 };
 
+// By-value Qwen4 argument. Each global slot is four tokens of K followed by four of V.
+struct PagedF16View {
+    const half *hot_k, *hot_v, *sink_k, *sink_v, *pool_slab;
+    const int* block_table;
+    int hot_cap, n_sink, cold_end, block_tokens, pool_slots, max_blocks;
+
+    __device__ void control(const int* position) {
+        if (position) {
+            cold_end = position[2];
+            n_sink = position[3];
+        }
+    }
+};
+static_assert(sizeof(PagedF16View) == 72);
+
+template<bool V>
+__device__ __forceinline__ uint4 load_paged_kv_token_f16(
+        const PagedF16View& view, int token, int head, int lane) {
+    if (token < 0) return make_uint4(0, 0, 0, 0);
+    const half* base;
+    int offset;
+    if (token >= view.cold_end) {
+        base = V ? view.hot_v : view.hot_k;
+        offset = token % view.hot_cap;
+    } else if (token < view.n_sink) {
+        base = V ? view.sink_v : view.sink_k;
+        offset = token;
+    } else {
+        const int blk = token / view.block_tokens;
+        if (unsigned(blk) >= unsigned(view.max_blocks)) return make_uint4(0, 0, 0, 0);
+        const int slot = __ldg(view.block_table + blk);
+        if (unsigned(slot) >= unsigned(view.pool_slots)) return make_uint4(0, 0, 0, 0);
+        base = view.pool_slab + size_t(slot) * 4096 + (V ? 2048 : 0);
+        offset = token % view.block_tokens;
+    }
+    return reinterpret_cast<const uint4*>(base)[(size_t(offset) * 2 + head) * 32 + lane];
+}
+
 __device__ __forceinline__ int q4_cache_token_abs(const int* blocks, int index, int length) {
     if (length / 4 <= 512) return index;
     return index < 2048 ? blocks[index / 4] * 4 + index % 4 : length / 4 * 4 + index - 2048;
