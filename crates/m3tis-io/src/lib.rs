@@ -15,11 +15,13 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::time::Instant;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const SECTOR_BYTES: usize = 4096;
 pub const MAX_BATCH_SQES: usize = 64;
+pub const MAX_WRITE_INFLIGHT: usize = 4;
 
 const AT_FDCWD: RawFd = -100;
 const O_RDONLY: c_int = 0;
@@ -39,8 +41,13 @@ unsafe extern "C" {
     fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
 
     fn m3tis_open_rw_at(dir_fd: c_int, path: *const std::ffi::c_char, create: c_int) -> c_int;
+    fn m3tis_open_tmp_rw_at(dir_fd: c_int) -> c_int;
+    fn m3tis_unlink_at(dir_fd: c_int, name: *const std::ffi::c_char) -> c_int;
+    fn m3tis_try_set_nocow(fd: c_int) -> c_int;
     fn m3tis_probe_direct(fd: c_int) -> c_int;
-    fn posix_fallocate(fd: c_int, offset: i64, len: i64) -> c_int;
+    fn m3tis_disable_direct(fd: c_int) -> c_int;
+    fn m3tis_is_tmpfs(fd: c_int) -> c_int;
+    fn m3tis_fallocate_or_set_len(fd: c_int, len: i64) -> c_int;
     fn geteuid() -> u32;
 
     fn m3tis_uring_init(entries: c_uint, want_sqpoll: c_int, out_errno: *mut c_int) -> *mut M3tisUring;
@@ -83,6 +90,116 @@ unsafe extern "C" {
         max_cqes: c_uint,
         wait_nr: c_uint,
     ) -> c_int;
+    fn m3tis_uring_reap_timeout(
+        h: *mut M3tisUring,
+        out_ud: *mut u64,
+        out_res: *mut i32,
+        max_cqes: c_uint,
+        wait_nr: c_uint,
+        timeout_ns: u64,
+    ) -> c_int;
+}
+
+fn checked_rc(rc: c_int) -> io::Result<c_int> {
+    if rc < 0 { Err(io::Error::from_raw_os_error(-rc)) } else { Ok(rc) }
+}
+
+/// Set NOCOW while the file is empty. Unsupported filesystems return false.
+pub fn try_set_nocow(fd: RawFd) -> io::Result<bool> {
+    checked_rc(unsafe { m3tis_try_set_nocow(fd) }).map(|rc| rc != 0)
+}
+
+/// Enable O_DIRECT and check it with an aligned read on this descriptor.
+pub fn probe_direct(fd: RawFd) -> io::Result<bool> {
+    checked_rc(unsafe { m3tis_probe_direct(fd) }).map(|rc| rc != 0)
+}
+
+/// Linux tmpfs may accept O_DIRECT even though it keeps the file in memory.
+pub fn is_tmpfs(fd: RawFd) -> io::Result<bool> {
+    checked_rc(unsafe { m3tis_is_tmpfs(fd) }).map(|rc| rc != 0)
+}
+
+/// Restore buffered writes on an open descriptor after probing direct I/O.
+pub fn disable_direct(fd: RawFd) -> io::Result<()> {
+    checked_rc(unsafe { m3tis_disable_direct(fd) }).map(|_| ())
+}
+
+/// Reserve at least `len` bytes, extending the file if allocation is unsupported.
+pub fn fallocate_or_set_len(fd: RawFd, len: u64) -> io::Result<()> {
+    let len =
+        i64::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file too large"))?;
+    checked_rc(unsafe { m3tis_fallocate_or_set_len(fd, len) }).map(|_| ())
+}
+
+// mountinfo octal-escapes whitespace and backslashes, including in non-UTF-8 paths.
+fn mount_path(field: &[u8]) -> PathBuf {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\'
+            && let Some(digits) = field.get(i + 1..i + 4)
+            && digits[0] <= b'3'
+            && digits.iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            bytes.push((digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0'));
+            i += 4;
+        } else {
+            bytes.push(field[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+}
+
+fn mounted_device(path: &Path) -> Option<u64> {
+    let path = path.canonicalize().ok()?;
+    let mounts = std::fs::read("/proc/self/mountinfo").ok()?;
+    let (_, source) = mounts
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            let mount = mount_path(fields.nth(4)?);
+            if !path.starts_with(&mount) {
+                return None;
+            }
+            fields.find(|&f| f == b"-")?;
+            Some((mount, mount_path(fields.nth(1)?)))
+        })
+        .max_by_key(|(mount, _)| mount.as_os_str().len())?;
+    if !source.starts_with("/dev") {
+        return None;
+    }
+    let meta = source.metadata().ok()?;
+    meta.file_type().is_block_device().then(|| meta.rdev())
+}
+
+/// Physical block device and its active Linux queue scheduler.
+pub fn backing_scheduler_for_path(path: &Path) -> Option<(String, String)> {
+    // Linux dev_t splits each number into low and high bits (sys/sysmacros.h).
+    let major = |dev: u64| ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000);
+    let mut dev = path.metadata().ok()?.dev();
+    if major(dev) == 0 {
+        dev = mounted_device(path)?;
+    }
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffffff00);
+    let mut device = PathBuf::from(format!("/sys/dev/block/{}:{minor}", major(dev))).canonicalize().ok()?;
+    loop {
+        if device.join("partition").exists() {
+            device.pop();
+            continue;
+        }
+        // Follow the physical queue behind a device-mapper volume.
+        if let Some(slave) = std::fs::read_dir(device.join("slaves"))
+            .ok()
+            .and_then(|entries| entries.filter_map(Result::ok).map(|e| e.path()).min())
+        {
+            device = slave.canonicalize().ok()?;
+            continue;
+        }
+        let queue = std::fs::read_to_string(device.join("queue/scheduler")).ok()?;
+        let active = queue.split_whitespace().find_map(|s| s.strip_prefix('[')?.strip_suffix(']'))?;
+        return Some((device.file_name()?.to_str()?.to_owned(), active.to_owned()));
+    }
 }
 
 /// Owned file descriptor with aligned direct I/O when supported by the filesystem.
@@ -148,24 +265,61 @@ impl DirectFile {
     /// Open one private regular file beneath a caller-validated directory descriptor.
     /// Creation is exclusive. Serialize resizing of existing files under the directory lock.
     pub fn open_rw_at(dir_fd: RawFd, name: &str, create: bool, prealloc_len: u64) -> io::Result<Self> {
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') || dir_fd < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected directory fd and basename"));
-        }
+        Self::validate_name(dir_fd, name)?;
         Self::rw_at(dir_fd, Path::new(name), create, prealloc_len, true)
     }
 
-    fn rw_at(dir_fd: RawFd, path: &Path, create: bool, prealloc_len: u64, private: bool) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let len = prealloc_len
+    fn validate_name(dir_fd: RawFd, name: &str) -> io::Result<()> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) || dir_fd < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected directory fd and basename"));
+        }
+        Ok(())
+    }
+
+    fn rounded_len(prealloc_len: u64) -> io::Result<u64> {
+        prealloc_len
             .checked_next_multiple_of(SECTOR_BYTES as u64)
-            .and_then(|n| i64::try_from(n).ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "backing file too large"))?;
+            .filter(|&n| n <= i64::MAX as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "backing file too large"))
+    }
+
+    /// Create anonymous backing storage in a caller-owned private directory.
+    pub fn create_unlinked_rw_at(dir_fd: RawFd, fallback_name: &str, prealloc_len: u64) -> io::Result<Self> {
+        Self::validate_name(dir_fd, fallback_name)?;
+        let len = Self::rounded_len(prealloc_len)?;
+        let file = match checked_rc(unsafe { m3tis_open_tmp_rw_at(dir_fd) }) {
+            Ok(fd) => unsafe { File::from_raw_fd(fd) },
+            Err(e) if matches!(e.raw_os_error(), Some(95 | 21 | 22 | 2)) => {
+                let name = CString::new(fallback_name)?;
+                let fd = unsafe { m3tis_open_rw_at(dir_fd, name.as_ptr(), 1) };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let file = unsafe { File::from_raw_fd(fd) };
+                checked_rc(unsafe { m3tis_unlink_at(dir_fd, name.as_ptr()) })?;
+                file
+            }
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if meta.nlink() != 0 || meta.mode() & 0o7777 != 0o600 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "expected unlinked mode 0600 file"));
+        }
+        Self::prepare_rw(file, true, len, true)
+    }
+
+    fn rw_at(dir_fd: RawFd, path: &Path, create: bool, prealloc_len: u64, private: bool) -> io::Result<Self> {
+        let len = Self::rounded_len(prealloc_len)?;
         let path = CString::new(path.as_os_str().as_bytes())?;
         let fd = unsafe { m3tis_open_rw_at(dir_fd, path.as_ptr(), create.into()) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let file = unsafe { File::from_raw_fd(fd) };
+        Self::prepare_rw(unsafe { File::from_raw_fd(fd) }, create, len, private)
+    }
+
+    fn prepare_rw(file: File, create: bool, len: u64, private: bool) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
         let meta = file.metadata()?;
         if !meta.is_file() || (private && (meta.mode() & 0o077 != 0 || meta.uid() != unsafe { geteuid() })) {
             return Err(io::Error::new(
@@ -173,28 +327,13 @@ impl DirectFile {
                 "invalid backing file type or permissions",
             ));
         }
-        if len > 0 {
-            loop {
-                match unsafe { posix_fallocate(fd, 0, len) } {
-                    0 => break,
-                    4 => continue, // EINTR
-                    22 | 38 | 95 => {
-                        // Valid range on a filesystem without allocation support.
-                        if meta.len() < len as u64 {
-                            file.set_len(len as u64)?;
-                        }
-                        break;
-                    }
-                    errno => return Err(io::Error::from_raw_os_error(errno)),
-                }
-            }
+        if create {
+            try_set_nocow(fd)?;
         }
-        let direct = unsafe { m3tis_probe_direct(fd) };
-        if direct < 0 {
-            return Err(io::Error::from_raw_os_error(-direct));
-        }
+        fallocate_or_set_len(fd, len)?;
+        let direct = probe_direct(fd)?;
         let len = file.metadata()?.len();
-        Ok(Self { fd: file.into_raw_fd(), len, direct: direct != 0 })
+        Ok(Self { fd: file.into_raw_fd(), len, direct })
     }
 
     /// Open an independent `O_DIRECT` (with buffered fallback) descriptor referring to the exact
@@ -406,6 +545,24 @@ pub struct IoRing {
     writes: Vec<WriteOp>,
 }
 
+#[derive(Clone, Copy)]
+struct Deadline<'a> {
+    at: Instant,
+    should_abort: &'a dyn Fn() -> bool,
+    message: &'static str,
+}
+
+impl Deadline<'_> {
+    fn slice(self) -> io::Result<Duration> {
+        let aborted = (self.should_abort)();
+        let remaining = self.at.saturating_duration_since(Instant::now());
+        if aborted || remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, self.message));
+        }
+        Ok(remaining.min(Duration::from_millis(5)))
+    }
+}
+
 impl IoRing {
     pub fn new(entries: u32, want_sqpoll: bool) -> io::Result<Self> {
         Self::new_with_priority(entries, want_sqpoll, IoPriority::Default)
@@ -458,9 +615,9 @@ impl IoRing {
                 fixed_buf_idx: -1,
             })
         };
-        if let Err((err, drained)) = self.batch_sync(&[request], &mut IoStats::default()) {
+        if let Err((err, drained)) = self.batch_sync(&[request], &mut IoStats::default(), None) {
             self.ioprio = priority.fallback(&err).filter(|_| drained).ok_or(err)?;
-            self.batch_sync(&[request], &mut IoStats::default()).map_err(|(e, _)| e)?;
+            self.batch_sync(&[request], &mut IoStats::default(), None).map_err(|(e, _)| e)?;
         }
         Ok(())
     }
@@ -520,6 +677,7 @@ impl IoRing {
         &mut self,
         ops: &[T],
         sync: bool,
+        deadline: Option<Deadline<'_>>,
         stats: &mut IoStats,
     ) -> Result<usize, (io::Error, usize)> {
         if ops.iter().any(|&op| op.into().len() > i32::MAX as usize) {
@@ -534,12 +692,23 @@ impl IoRing {
             }
             self.inflight_sqes += 1;
         }
-        let mut wait = sync;
+        let mut wait = sync && deadline.is_none();
         let mut stalls = 0;
+        let mut retry_submit = false;
         while self.sq_ready() > 0 {
             // Waiting for one allows a partial submit to return before its suffix is submitted.
-            let ret = unsafe {
-                if wait { m3tis_uring_submit_and_wait(self.raw, 1) } else { m3tis_uring_submit(self.raw) }
+            let ret = loop {
+                if retry_submit && let Some(limit) = deadline && let Err(e) = limit.slice() {
+                    self.poisoned = true;
+                    return Err((e, ops.len()));
+                }
+                retry_submit = true;
+                let rc = unsafe {
+                    if wait { m3tis_uring_submit_and_wait(self.raw, 1) } else { m3tis_uring_submit(self.raw) }
+                };
+                if rc != -4 { // EINTR
+                    break rc;
+                }
             };
             wait = false;
             if ret < 0 {
@@ -563,11 +732,30 @@ impl IoRing {
         Ok(ops.len())
     }
 
-    fn reap(&mut self, ud: &mut [u64], res: &mut [i32], wait_nr: u32) -> io::Result<usize> {
+    fn reap(
+        &mut self,
+        ud: &mut [u64],
+        res: &mut [i32],
+        wait_nr: u32,
+        deadline: Option<Deadline<'_>>,
+    ) -> io::Result<usize> {
         let cap = ud.len().min(res.len()).min(MAX_BATCH_SQES);
-        let got =
-            unsafe { m3tis_uring_reap(self.raw, ud.as_mut_ptr(), res.as_mut_ptr(), cap as u32, wait_nr) };
-        if got < 0 || (got == 0 && wait_nr > 0 && cap > 0) {
+        let got = if let Some(limit) = deadline {
+            let slice = limit.slice().inspect_err(|_| self.poisoned = true)?;
+            unsafe {
+                m3tis_uring_reap_timeout(
+                    self.raw,
+                    ud.as_mut_ptr(),
+                    res.as_mut_ptr(),
+                    cap as u32,
+                    1,
+                    slice.as_nanos() as u64,
+                )
+            }
+        } else {
+            unsafe { m3tis_uring_reap(self.raw, ud.as_mut_ptr(), res.as_mut_ptr(), cap as u32, wait_nr) }
+        };
+        if got < 0 || (deadline.is_none() && got == 0 && wait_nr > 0 && cap > 0) {
             self.poisoned = true;
             return Err(if got < 0 {
                 io::Error::from_raw_os_error(-got)
@@ -584,13 +772,17 @@ impl IoRing {
         ops: &[T],
         stats: &mut IoStats,
         interrupted: &mut Vec<Request>,
+        deadline: Option<Deadline<'_>>,
     ) -> Result<(), (io::Error, bool)> {
-        self.submit_requests(ops, true, stats).map_err(|(e, n)| (e, n == 0))?;
+        if let Some(limit) = deadline {
+            limit.slice().map_err(|e| (e, true))?;
+        }
+        self.submit_requests(ops, true, deadline, stats).map_err(|(e, n)| (e, n == 0))?;
         let mut ud = [0; MAX_BATCH_SQES];
         let mut res = [0; MAX_BATCH_SQES];
         let mut first_err = None;
         while self.inflight_sqes > 0 {
-            let n = self.reap(&mut ud, &mut res, self.inflight_sqes as u32).map_err(|e| (e, false))?;
+            let n = self.reap(&mut ud, &mut res, self.inflight_sqes as u32, deadline).map_err(|e| (e, false))?;
             for i in 0..n {
                 let Some(&op) = ops.get(ud[i] as usize) else {
                     self.poisoned = true;
@@ -619,6 +811,7 @@ impl IoRing {
         &mut self,
         ops: &[T],
         stats: &mut IoStats,
+        deadline: Option<Deadline<'_>>,
     ) -> Result<(), (io::Error, bool)> {
         if ops.is_empty() {
             return Ok(());
@@ -626,9 +819,9 @@ impl IoRing {
         self.require_idle().map_err(|e| (e, true))?;
         let mut interrupted = Vec::new();
         for chunk in ops.chunks(self.capacity()) {
-            self.sync_chunk(chunk, stats, &mut interrupted)?;
+            self.sync_chunk(chunk, stats, &mut interrupted, deadline)?;
             while let Some(retry) = interrupted.pop() {
-                self.sync_chunk(&[retry], stats, &mut interrupted)?;
+                self.sync_chunk(&[retry], stats, &mut interrupted, deadline)?;
             }
         }
         Ok(())
@@ -641,7 +834,27 @@ impl IoRing {
         ops: &[ReadOp],
         stats: &mut IoStats,
     ) -> Result<(), (io::Error, bool)> {
-        self.batch_sync(ops, stats)
+        self.batch_sync(ops, stats, None)
+    }
+
+    /// On an error with a false drain flag, keep all targets allocated and untouched.
+    /// The kernel may still write to them.
+    pub fn read_batch_sync_until(
+        &mut self,
+        ops: &[ReadOp],
+        stats: &mut IoStats,
+        deadline: Instant,
+        should_abort: impl Fn() -> bool,
+    ) -> Result<(), (io::Error, bool)> {
+        self.batch_sync(
+            ops,
+            stats,
+            Some(Deadline {
+                at: deadline,
+                should_abort: &should_abort,
+                message: "io_uring read aborted or timed out",
+            }),
+        )
     }
 
     /// Submit positional writes and verify every byte count before returning.
@@ -654,11 +867,11 @@ impl IoRing {
         ops: &[WriteOp],
         stats: &mut IoStats,
     ) -> Result<(), (io::Error, bool)> {
-        self.batch_sync(ops, stats)
+        self.batch_sync(ops, stats, None)
     }
 
     pub fn fsync_sync(&mut self, fd: RawFd, datasync: bool) -> io::Result<()> {
-        self.batch_sync(&[Request::Fsync(fd, datasync)], &mut IoStats::default()).map_err(|(e, _)| e)
+        self.batch_sync(&[Request::Fsync(fd, datasync)], &mut IoStats::default(), None).map_err(|(e, _)| e)
     }
 
     /// Submit a batch of 4K-aligned reads and block until every SQE completes (demand path).
@@ -686,7 +899,7 @@ impl IoRing {
         }
         assert!(ops.len() <= self.capacity());
         self.require_idle().map_err(|e| (e, 0))?;
-        self.submit_requests(ops, false, stats)
+        self.submit_requests(ops, false, None, stats)
     }
 
     /// Append async writes with distinct in-flight IDs. `reap_async` checks their CQE lengths.
@@ -699,6 +912,15 @@ impl IoRing {
         &mut self,
         ops: &[WriteOp],
         stats: &mut IoStats,
+    ) -> Result<usize, (io::Error, usize)> {
+        unsafe { self.submit_writes(ops, stats, None) }
+    }
+
+    unsafe fn submit_writes(
+        &mut self,
+        ops: &[WriteOp],
+        stats: &mut IoStats,
+        deadline: Option<Deadline<'_>>,
     ) -> Result<usize, (io::Error, usize)> {
         if ops.is_empty() {
             return Ok(0);
@@ -715,7 +937,7 @@ impl IoRing {
                 return Err((io::Error::new(io::ErrorKind::InvalidInput, "duplicate in-flight write ID"), 0));
             }
         }
-        let result = self.submit_requests(ops, false, stats);
+        let result = self.submit_requests(ops, false, deadline, stats);
         let queued = match &result {
             Ok(n) | Err((_, n)) => *n,
         };
@@ -740,9 +962,20 @@ impl IoRing {
         wait_nr: u32,
         stats: &mut IoStats,
     ) -> io::Result<usize> {
+        self.reap_async_until(out_ud, out_res, wait_nr, stats, None)
+    }
+
+    fn reap_async_until(
+        &mut self,
+        out_ud: &mut [u64],
+        out_res: &mut [i32],
+        wait_nr: u32,
+        stats: &mut IoStats,
+        deadline: Option<Deadline<'_>>,
+    ) -> io::Result<usize> {
         loop {
             let wait = wait_nr.min(self.inflight_sqes as u32);
-            let n = self.reap(out_ud, out_res, wait)?;
+            let n = self.reap(out_ud, out_res, wait, deadline)?;
             if self.writes.is_empty() {
                 if self.inflight_sqes == 0 && self.sq_ready() == 0 {
                     self.poisoned = false;
@@ -790,7 +1023,10 @@ impl IoRing {
             }
             if !interrupted.is_empty() {
                 // These sources remain borrowed until a final CQE is returned.
-                unsafe { self.submit_write_async_checked(&interrupted, stats) }.map_err(|(e, _)| e)?;
+                if let Some(limit) = deadline {
+                    limit.slice().inspect_err(|_| self.poisoned = true)?;
+                }
+                unsafe { self.submit_writes(&interrupted, stats, deadline) }.map_err(|(e, _)| e)?;
             }
             if completed != 0 || wait_nr == 0 || n == 0 {
                 return Ok(completed);
@@ -817,7 +1053,7 @@ pub struct BoundedWriteRing {
 impl BoundedWriteRing {
     pub fn new(entries: u32, max_inflight: usize) -> io::Result<Self> {
         let ring = IoRing::new_with_priority(entries, false, IoPriority::BackgroundWrite)?;
-        let max_inflight = max_inflight.clamp(1, ring.capacity());
+        let max_inflight = max_inflight.clamp(1, MAX_WRITE_INFLIGHT.min(ring.capacity()));
         Ok(Self { ring, max_inflight, stats: IoStats::default(), failure: None })
     }
 
@@ -850,15 +1086,16 @@ impl BoundedWriteRing {
         e
     }
 
-    fn pending(&self, id: u64) -> bool {
+    /// True while this write is unconfirmed. Use a barrier to check its result.
+    pub fn is_pending(&self, id: u64) -> bool {
         self.ring.writes.iter().any(|op| op.user_data == id)
     }
 
-    fn reap(&mut self, wait_nr: u32) -> io::Result<usize> {
+    fn reap(&mut self, wait_nr: u32, deadline: Option<Deadline<'_>>) -> io::Result<usize> {
         let mut ids = [0; MAX_BATCH_SQES];
         let mut results = [0; MAX_BATCH_SQES];
         self.ring
-            .reap_async(&mut ids, &mut results, wait_nr, &mut self.stats)
+            .reap_async_until(&mut ids, &mut results, wait_nr, &mut self.stats, deadline)
             .map_err(|e| self.record_error(e))
     }
 
@@ -870,11 +1107,11 @@ impl BoundedWriteRing {
     /// remains nonzero after flush fails, the kernel may still reference those sources.
     pub unsafe fn submit_or_drain(&mut self, op: WriteOp) -> io::Result<()> {
         self.status()?;
-        if self.pending(op.user_data) {
+        if self.is_pending(op.user_data) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "duplicate in-flight write ID"));
         }
         if self.inflight() >= self.max_inflight {
-            self.reap(1)?;
+            self.reap(1, None)?;
         }
         match unsafe { self.ring.submit_write_async_checked(&[op], &mut self.stats) } {
             Ok(_) => Ok(()),
@@ -885,14 +1122,33 @@ impl BoundedWriteRing {
 
     pub fn reap_ready(&mut self) -> io::Result<usize> {
         self.status()?;
-        self.reap(0)
+        self.reap(0, None)
     }
 
     /// Wait for a previously submitted ID. An already reaped successful write returns immediately.
     pub fn drain_until(&mut self, user_data: u64) -> io::Result<()> {
         self.status()?;
-        while self.pending(user_data) {
-            self.reap(1)?;
+        while self.is_pending(user_data) {
+            self.reap(1, None)?;
+        }
+        Ok(())
+    }
+
+    /// Retire the ring on timeout. Keep the sources of unconfirmed writes alive.
+    pub fn drain_until_checked(
+        &mut self,
+        user_data: u64,
+        deadline: Instant,
+        should_abort: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.status()?;
+        let limit = Deadline {
+            at: deadline,
+            should_abort: &should_abort,
+            message: "io_uring write aborted or timed out",
+        };
+        while self.is_pending(user_data) {
+            self.reap(1, Some(limit))?;
         }
         Ok(())
     }
@@ -904,7 +1160,7 @@ impl BoundedWriteRing {
             let pending = self.inflight();
             // A failed submit can leave SQEs without a future CQE. Only peek on a retired ring.
             let wait = u32::from(!self.ring.is_poisoned());
-            let _ = self.reap(wait);
+            let _ = self.reap(wait, None);
             if self.ring.is_poisoned() && self.inflight() == pending {
                 break;
             }
@@ -932,8 +1188,21 @@ pub struct DualRingIo {
 
 impl DualRingIo {
     pub fn new(entries: u32, want_sqpoll: bool) -> io::Result<Self> {
-        let demand = IoRing::new_with_priority(entries, want_sqpoll, IoPriority::CriticalRead)?;
-        let prefetch = IoRing::new_with_priority(entries, want_sqpoll, IoPriority::PrefetchRead)?;
+        Self::with_priorities(entries, want_sqpoll, IoPriority::Default, IoPriority::Default)
+    }
+
+    pub fn new_prioritized(entries: u32, want_sqpoll: bool) -> io::Result<Self> {
+        Self::with_priorities(entries, want_sqpoll, IoPriority::CriticalRead, IoPriority::PrefetchRead)
+    }
+
+    fn with_priorities(
+        entries: u32,
+        want_sqpoll: bool,
+        demand: IoPriority,
+        prefetch: IoPriority,
+    ) -> io::Result<Self> {
+        let demand = IoRing::new_with_priority(entries, want_sqpoll, demand)?;
+        let prefetch = IoRing::new_with_priority(entries, want_sqpoll, prefetch)?;
         Ok(Self {
             demand,
             prefetch,
@@ -1025,7 +1294,9 @@ mod tests {
     fn priority_probe_matches_real_read_and_write_permissions() {
         let mut raw = IoRing::new(4, false).unwrap();
         assert_eq!(raw.effective_priority(), 0);
-        let rings = DualRingIo::new(4, false).unwrap();
+        let default = DualRingIo::new(4, false).unwrap();
+        assert_eq!((default.demand.effective_priority(), default.prefetch.effective_priority()), (0, 0));
+        let rings = DualRingIo::new_prioritized(4, false).unwrap();
         assert_eq!(rings.prefetch.effective_priority(), 0x4004);
         let zero = File::open("/dev/zero").unwrap();
         let null = File::options().write(true).open("/dev/null").unwrap();
@@ -1110,6 +1381,128 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_backing_keeps_private_direct_io_on_the_resolved_device() {
+        let dir = backing_dir();
+        let d = File::open(&dir.0).unwrap();
+        let f = DirectFile::create_unlinked_rw_at(d.as_raw_fd(), "private", 4100).unwrap();
+        assert_eq!(dir.0.read_dir().unwrap().count(), 0);
+        let meta = std::fs::metadata(format!("/proc/self/fd/{}", f.fd())).unwrap();
+        assert!(meta.is_file());
+        assert_eq!((meta.nlink(), meta.mode() & 0o7777, meta.len()), (0, 0o600, 8192));
+        let fstype =
+            std::process::Command::new("stat").args(["-f", "-c", "%T"]).arg(&dir.0).output().unwrap();
+        assert!(fstype.status.success());
+        if fstype.stdout == b"btrfs\n" {
+            assert!(try_set_nocow(f.fd()).unwrap());
+        }
+        assert!(f.direct);
+        let mut ring = IoRing::new(2, false).unwrap();
+        let mut stats = IoStats::default();
+        let src = Page([0x5a; SECTOR_BYTES]);
+        let mut dst = Page([0; SECTOR_BYTES]);
+        unsafe { ring.write_batch_sync_checked(&[write_op(f.fd(), &src.0, 4096, 1)], &mut stats) }.unwrap();
+        ring.read_batch_sync_until(
+            &[read_op(f.fd(), &mut dst, 4096)],
+            &mut stats,
+            Instant::now() + Duration::from_secs(2),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(dst.0, src.0);
+        let (device, scheduler) = backing_scheduler_for_path(&dir.0).expect("backing block device");
+        let queue = std::fs::read_to_string(format!("/sys/class/block/{device}/queue/scheduler")).unwrap();
+        assert!(queue.split_whitespace().any(|s| s == format!("[{scheduler}]")));
+        eprintln!("private backing device={device} scheduler={scheduler} direct={}", f.direct);
+    }
+
+    #[test]
+    fn bounded_read_reports_whether_targets_are_still_borrowed() {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        let mut dst = Page([0; SECTOR_BYTES]);
+        let zero = File::open("/dev/zero").unwrap();
+        let mut ring = IoRing::new(2, false).unwrap();
+        let op = read_op(zero.as_raw_fd(), &mut dst, 0);
+        let mut stats = IoStats::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (e, drained) = ring.read_batch_sync_until(&[op], &mut stats, deadline, || true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(drained && !ring.is_poisoned());
+        assert_eq!(ring.inflight_sqes(), 0);
+
+        let mut other = Page([0; SECTOR_BYTES]);
+        let bad = read_op(-1, &mut other, 0);
+        let (e, drained) =
+            ring.read_batch_sync_until(&[bad, op], &mut stats, deadline, || false).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(9));
+        assert!(drained && !ring.is_poisoned());
+        assert_eq!((stats.ops, ring.inflight_sqes()), (1, 0));
+
+        for use_deadline in [true, false] {
+            let (reader, writer) = io::pipe().unwrap();
+            let op = read_op(reader.as_raw_fd(), &mut dst, 0);
+            let (done, release) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = release.recv_timeout(Duration::from_secs(2));
+                drop(writer);
+            });
+            let calls = Cell::new(0);
+            let start = Instant::now();
+            let until = if use_deadline { start + Duration::from_millis(25) } else { deadline };
+            let result = ring.read_batch_sync_until(&[op], &mut stats, until, || {
+                calls.set(calls.get() + 1);
+                !use_deadline && calls.get() == 6
+            });
+            let elapsed = start.elapsed();
+            let outstanding = (ring.is_poisoned(), ring.inflight_sqes());
+            let _ = done.send(());
+            worker.join().unwrap();
+            if ring.inflight_sqes() != 0 {
+                ring.reap_async(&mut [0], &mut [0], 1, &mut stats).unwrap();
+            }
+            let (e, drained) = result.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+            assert!(!drained);
+            assert_eq!(outstanding, (true, 1));
+            assert!(elapsed < Duration::from_secs(1), "blocked read lasted {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_write_timeout_retains_pending_source_and_fails_later_barriers() {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        for expired in [true, false] {
+            let (reader, mut writer) = io::pipe().unwrap();
+            let cap = unsafe { fcntl(writer.as_raw_fd(), 1032) }; // F_GETPIPE_SZ
+            assert!(cap > 0);
+            writer.write_all(&vec![0; cap as usize]).unwrap();
+            let mut ring = BoundedWriteRing::new(2, 2).unwrap();
+            unsafe { ring.submit_or_drain(write_op(writer.as_raw_fd(), b"x", u64::MAX, 3)) }.unwrap();
+            let (done, release) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = release.recv_timeout(Duration::from_secs(2));
+                drop(reader);
+            });
+            let start = Instant::now();
+            let deadline = if expired { start } else { start + Duration::from_secs(10) };
+            let calls = Cell::new(0);
+            let result = ring.drain_until_checked(3, deadline, || {
+                calls.set(calls.get() + 1);
+                !expired && calls.get() == 4
+            });
+            let elapsed = start.elapsed();
+            let _ = done.send(());
+            worker.join().unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(elapsed < Duration::from_secs(1), "blocked write lasted {elapsed:?}");
+            assert!(ring.is_pending(3) && ring.ring.is_poisoned());
+            assert_eq!(ring.inflight(), 1);
+            assert_eq!(ring.drain_until(100).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    #[test]
     fn sync_and_async_write_batches_preserve_offsets_counts_and_ids() {
         let dir = TestDir::new(&std::env::temp_dir());
         let path = dir.0.join("batch");
@@ -1152,7 +1545,7 @@ mod tests {
         let src = [42, 13, 99];
         let mut ring = BoundedWriteRing::new(8, 2).unwrap();
         assert_eq!(BoundedWriteRing::new(1, 0).unwrap().max_inflight(), 1);
-        assert_eq!(BoundedWriteRing::new(128, 129).unwrap().max_inflight(), MAX_BATCH_SQES);
+        assert_eq!(BoundedWriteRing::new(32, 8).unwrap().max_inflight(), 4);
         assert_eq!(ring.priority(), IoPriority::BackgroundWrite);
         assert_eq!(ring.reap_ready().unwrap(), 0);
         for i in 0..25 {
@@ -1169,7 +1562,9 @@ mod tests {
                 assert_eq!(ring.inflight(), 2);
             }
         }
-        ring.drain_until(24).unwrap();
+        ring.drain_until_checked(24, Instant::now() + Duration::from_secs(2), || false).unwrap();
+        assert!(!ring.is_pending(24));
+        ring.drain_until_checked(24, Instant::now(), || true).unwrap();
         let mut data = [0; 3];
         f.read_exact_at(&mut data, 72).unwrap();
         assert_eq!(data, src);

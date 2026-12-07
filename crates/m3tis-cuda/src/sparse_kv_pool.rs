@@ -25,6 +25,8 @@ pub const KV_WORD_GRANT: usize = 1;
 pub const KV_WORD_MISS_COUNT: usize = 2;
 pub const KV_WORD_COLD_TOUCHED: usize = 3;
 pub const KV_WORD_OVERFLOW: usize = 4;
+/// Eight 4-bit last-use row indices per word, in payload order.
+pub const KV_WORD_LAST_ROWS_BASE: usize = 4112;
 pub const KV_WORD_MISSES_BASE: usize = KV_DOORBELL_HEADER_WORDS;
 
 #[repr(C)]
@@ -415,7 +417,7 @@ mod tests {
         let ids: Vec<i32> = (0..4096).map(|i| i / 2 + i % 2 * 8192).collect();
         let blocks = upload(&ctx, &s, &ids)?;
         let table = upload(&ctx, &s, &vec![-1i32; max_blocks as usize])?;
-        let guard = KV_WORD_MISSES_BASE + 4096;
+        let guard = KV_WORD_LAST_ROWS_BASE + 4096 / 8;
         bell.word(guard).store(0xcafe, Ordering::Release);
         for (ptr, limit, end, touched, misses, overflow) in [
             (blocks.ptr(), 4096, 40960, 4096, 4096, 0),
@@ -458,6 +460,33 @@ mod tests {
             [(KV_WORD_STATUS, 1), (KV_WORD_MISS_COUNT, 0), (KV_WORD_COLD_TOUCHED, 0), (KV_WORD_OVERFLOW, 0)]
         {
             assert_eq!(bell.get(word), val);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_last_use_rows_follow_each_hit_and_miss() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let ops = SparseKvPoolKernels::load(&ctx)?;
+        let bell = Doorbell::new(&ctx)?;
+        let picks =
+            [[0, 1, 2], [3, 4, 0], [5, 1, 5], [6, 7, 3], [8, 8, 2], [9, 1, 4], [10, 8, 2], [11, 7, 0]];
+        let blocks = upload(&ctx, &s, &picks)?;
+        let table = upload(&ctx, &s, &[0, -1, 1, -1, 2, -1, 3, -1, 4, -1, 5, -1])?;
+        for (ptr, expected) in [(blocks.ptr(), [7, 5, 6, 3, 5, 2, 3, 7, 6, 5, 6, 7]), (0, [7; 12])] {
+            ops.issue_misses(&s, ptr, table.ptr(), bell.row, bell.fault, 8, 3, 4, 12, 64, 0, 48, 0, 12)?;
+            s.synchronize()?;
+            assert_eq!(bell.get(KV_WORD_COLD_TOUCHED), 12);
+            assert_eq!(bell.get(KV_WORD_MISS_COUNT), 6);
+            let ids = bell.ids(0, 12);
+            assert_eq!(ids.iter().copied().collect::<BTreeSet<_>>(), (0..12).collect());
+            for (i, id) in ids.into_iter().enumerate() {
+                assert_eq!(id % 2 == 1, i < 6);
+                let packed = bell.get(KV_WORD_LAST_ROWS_BASE + i / 8);
+                assert_eq!(packed >> (4 * (i % 8)) & 15, expected[id as usize]);
+            }
+            assert_eq!(bell.get(KV_WORD_LAST_ROWS_BASE + 1) >> 16, 0);
         }
         Ok(())
     }

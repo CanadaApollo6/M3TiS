@@ -1,12 +1,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <linux/ioprio.h>
+#include <linux/magic.h>
 #include <liburing.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 _Static_assert(IOPRIO_CLASS_SHIFT == 13 && IOPRIO_CLASS_RT == 1 &&
@@ -20,11 +25,66 @@ int m3tis_open_rw_at(int dir_fd, const char* path, int create) {
     return openat(dir_fd, path, flags | (create ? O_CREAT | O_EXCL : 0), 0600);
 }
 
+int m3tis_open_tmp_rw_at(int dir_fd) {
+    int fd = openat(dir_fd, ".", O_RDWR | O_TMPFILE | O_EXCL | O_CLOEXEC, 0600);
+    return fd < 0 ? -errno : fd;
+}
+
+int m3tis_unlink_at(int dir_fd, const char* name) {
+    return unlinkat(dir_fd, name, 0) < 0 ? -errno : 0;
+}
+
+static int nocow_error(int err) {
+    return err == ENOTTY || err == EOPNOTSUPP || err == EINVAL || err == EPERM || err == EACCES
+        ? 0 : -err;
+}
+
+int m3tis_try_set_nocow(int fd) {
+    unsigned long flags = 0;
+    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) < 0) return nocow_error(errno);
+    if (flags & FS_NOCOW_FL) return 1;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size != 0) return 0;
+    flags |= FS_NOCOW_FL;
+    if (ioctl(fd, FS_IOC_SETFLAGS, &flags) < 0) return nocow_error(errno);
+    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) < 0) return nocow_error(errno);
+    return !!(flags & FS_NOCOW_FL);
+}
+
+int m3tis_fallocate_or_set_len(int fd, int64_t len) {
+    if (len == 0) return 0;
+    int rc;
+    do {
+        rc = posix_fallocate(fd, 0, len);
+    } while (rc == EINTR);
+    if (rc != EINVAL && rc != ENOSYS && rc != EOPNOTSUPP) return -rc;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -errno;
+    if (st.st_size >= len) return 0;
+    do {
+        rc = ftruncate(fd, len);
+    } while (rc < 0 && errno == EINTR);
+    return rc < 0 ? -errno : 0;
+}
+
+int m3tis_disable_direct(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -errno;
+    if ((flags & O_DIRECT) && fcntl(fd, F_SETFL, flags & ~O_DIRECT) < 0) return -errno;
+    return 0;
+}
+
+int m3tis_is_tmpfs(int fd) {
+    struct statfs fs;
+    return fstatfs(fd, &fs) < 0 ? -errno : fs.f_type == TMPFS_MAGIC;
+}
+
 int m3tis_probe_direct(int fd) {
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0) return -errno;
     if (fcntl(fd, F_SETFL, flags | O_DIRECT) < 0)
-        return errno == EINVAL ? 0 : -errno;
+        return errno == EINVAL || errno == EOPNOTSUPP ? 0 : -errno;
 
     _Alignas(4096) char page[4096];
     ssize_t n;
@@ -32,8 +92,9 @@ int m3tis_probe_direct(int fd) {
         n = pread(fd, page, sizeof(page), 0);
     } while (n < 0 && errno == EINTR);
     if (n >= 0) return 1;
-    if (errno != EINVAL) return -errno;
-    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -errno;
+    int err = errno;
+    if (fcntl(fd, F_SETFL, flags) < 0) return -errno;
+    return err == EINVAL || err == EOPNOTSUPP ? 0 : -err;
 }
 
 typedef struct {
@@ -160,11 +221,7 @@ unsigned m3tis_uring_sq_ready(const m3tis_uring_t* h) {
 }
 
 int m3tis_uring_submit(m3tis_uring_t* h) {
-    int ret;
-    do {
-        ret = io_uring_submit(&h->ring);
-    } while (ret == -EINTR);
-    return ret;
+    return io_uring_submit(&h->ring);
 }
 
 int m3tis_uring_submit_and_wait(m3tis_uring_t* h, unsigned wait_nr) {
@@ -173,6 +230,18 @@ int m3tis_uring_submit_and_wait(m3tis_uring_t* h, unsigned wait_nr) {
         ret = io_uring_submit_and_wait(&h->ring, wait_nr);
     } while (ret == -EINTR);
     return ret;
+}
+
+static int consume_cqes(m3tis_uring_t* h, struct io_uring_cqe** cqes, unsigned got,
+                        uint64_t* out_ud, int32_t* out_res) {
+    for (unsigned i = 0; i < got; ++i) {
+        out_ud[i] = io_uring_cqe_get_data64(cqes[i]);
+        out_res[i] = cqes[i]->res;
+    }
+    if (got > 0) {
+        io_uring_cq_advance(&h->ring, got);
+    }
+    return (int)got;
 }
 
 // Reap up to `max_cqes` completions. If `wait_nr == 0`, strictly non-blocking user-space peek!
@@ -196,12 +265,26 @@ int m3tis_uring_reap(
         if (ret < 0) return ret;
         got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     }
-    for (unsigned i = 0; i < got; ++i) {
-        out_ud[i] = io_uring_cqe_get_data64(cqes[i]);
-        out_res[i] = cqes[i]->res;
+    return consume_cqes(h, cqes, got, out_ud, out_res);
+}
+
+int m3tis_uring_reap_timeout(m3tis_uring_t* h, uint64_t* out_ud, int32_t* out_res,
+                             unsigned max_cqes, unsigned wait_nr, uint64_t timeout_ns) {
+    if (max_cqes == 0) return 0;
+    struct io_uring_cqe* cqes[64];
+    unsigned cap = max_cqes > 64 ? 64 : max_cqes;
+    unsigned got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
+    if (got == 0 && wait_nr > 0) {
+        if (timeout_ns == 0) return 0;
+        struct __kernel_timespec ts = {
+            .tv_sec = timeout_ns / 1000000000ULL,
+            .tv_nsec = timeout_ns % 1000000000ULL,
+        };
+        struct io_uring_cqe* first = NULL;
+        int ret = io_uring_wait_cqes(&h->ring, &first, wait_nr, &ts, NULL);
+        if (ret == -ETIME || ret == -EINTR) return 0;
+        if (ret < 0) return ret;
+        got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     }
-    if (got > 0) {
-        io_uring_cq_advance(&h->ring, got);
-    }
-    return (int)got;
+    return consume_cqes(h, cqes, got, out_ud, out_res);
 }

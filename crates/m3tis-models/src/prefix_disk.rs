@@ -24,7 +24,7 @@ use crate::vision::{
 use m3tis_cuda::tiered_kv::TieredKvSnapshot;
 use m3tis_format::safetensors::fast_digest_bytes;
 use m3tis_format::PackCatalog;
-use m3tis_io::{BoundedWriteRing, WriteOp};
+use m3tis_io::{BoundedWriteRing, MAX_WRITE_INFLIGHT, SECTOR_BYTES, WriteOp};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -232,16 +232,20 @@ impl StreamingHasher {
     }
 }
 
-const WRITE_SLOTS: usize = 4;
+const WRITE_SLOTS: usize = MAX_WRITE_INFLIGHT;
 const CHUNK_BYTES: usize = 256 * 1024;
 
 #[repr(align(4096))]
 struct StagingChunk([u8; CHUNK_BYTES]);
 
+#[repr(align(4096))]
+struct FirstSector([u8; SECTOR_BYTES]);
+
 struct IoUringBoundedWriter<'a> {
     ring: BoundedWriteRing,
     file: BorrowedFd<'a>,
     chunks: Vec<Box<StagingChunk>>,
+    first_sector: Option<Box<FirstSector>>,
     slot: usize,
     filled: usize,
     offset: u64,
@@ -252,29 +256,86 @@ impl<'a> IoUringBoundedWriter<'a> {
         // Allocate directly on the heap. Every bit pattern is valid for this byte array.
         let chunks =
             (0..WRITE_SLOTS).map(|_| unsafe { Box::<StagingChunk>::new_zeroed().assume_init() }).collect();
-        Self { ring, file, chunks, slot: 0, filled: 0, offset: 0 }
+        Self { ring, file, chunks, first_sector: None, slot: 0, filled: 0, offset: 0 }
     }
 
-    fn submit_chunk(&mut self) -> io::Result<()> {
-        if self.filled == 0 {
-            return Ok(());
-        }
+    fn submit_slot(&mut self, len: usize) -> io::Result<()> {
+        debug_assert!(len > 0 && len.is_multiple_of(SECTOR_BYTES));
+        debug_assert!(self.offset.is_multiple_of(SECTOR_BYTES as u64));
         let op = WriteOp {
             fd: self.file.as_raw_fd(),
             offset: self.offset,
             src: self.chunks[self.slot].0.as_ptr(),
-            len: self.filled,
+            len,
             user_data: self.slot as u64,
             fixed_buf_idx: -1,
         };
-        // write() checks the barrier before mutating this allocation again.
-        unsafe {
-            self.ring.submit_or_drain(op)?;
+        unsafe { self.ring.submit_or_drain(op) }
+    }
+
+    fn submit_full_sectors(&mut self) -> io::Result<()> {
+        let len = self.filled & !(SECTOR_BYTES - 1);
+        if len == 0 {
+            return Ok(());
         }
-        self.offset += self.filled as u64;
-        self.filled = 0;
-        self.slot = (self.slot + 1) % WRITE_SLOTS;
+        if self.offset == 0 {
+            let mut sector = Box::new(FirstSector([0; SECTOR_BYTES]));
+            sector.0.copy_from_slice(&self.chunks[self.slot].0[..SECTOR_BYTES]);
+            self.first_sector = Some(sector);
+        }
+        let next = (self.slot + 1) % WRITE_SLOTS;
+        let tail = self.filled - len;
+        if tail > 0 {
+            self.ring.drain_until(next as u64)?;
+            let [current, dest] = self.chunks.get_disjoint_mut([self.slot, next]).unwrap();
+            dest.0[..tail].copy_from_slice(&current.0[len..self.filled]);
+        }
+        self.submit_slot(len)?;
+        self.offset += len as u64;
+        self.filled = tail;
+        self.slot = next;
         Ok(())
+    }
+
+    fn finish_and_patch_header(
+        &mut self,
+        file: &File,
+        payload_bytes: u64,
+        content_digest: u64,
+    ) -> io::Result<u64> {
+        let total_len = self.offset + self.filled as u64;
+        let patch = |bytes: &mut [u8]| {
+            bytes[48..56].copy_from_slice(&payload_bytes.to_le_bytes());
+            bytes[56..64].copy_from_slice(&content_digest.to_le_bytes());
+        };
+        if self.filled != 0 {
+            self.ring.drain_until(self.slot as u64)?;
+            let bytes = &mut self.chunks[self.slot].0;
+            if self.offset == 0 {
+                patch(bytes);
+            }
+            let padded = self.filled.next_multiple_of(SECTOR_BYTES);
+            bytes[self.filled..padded].fill(0);
+            self.submit_slot(padded)?;
+        }
+        self.ring.flush()?;
+        if let Some(sector) = &mut self.first_sector {
+            patch(&mut sector.0);
+            let op = WriteOp {
+                fd: self.file.as_raw_fd(),
+                offset: 0,
+                src: sector.0.as_ptr(),
+                len: SECTOR_BYTES,
+                user_data: WRITE_SLOTS as u64,
+                fixed_buf_idx: -1,
+            };
+            unsafe {
+                self.ring.submit_or_drain(op)?;
+            }
+            self.ring.flush()?;
+        }
+        file.set_len(total_len)?;
+        Ok(total_len)
     }
 }
 
@@ -290,13 +351,13 @@ impl Write for IoUringBoundedWriter<'_> {
         self.chunks[self.slot].0[self.filled..self.filled + n].copy_from_slice(&buf[..n]);
         self.filled += n;
         if self.filled == CHUNK_BYTES {
-            self.submit_chunk()?;
+            self.submit_full_sectors()?;
         }
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.submit_chunk()?;
+        self.submit_full_sectors()?;
         self.ring.flush()
     }
 }
@@ -308,6 +369,7 @@ impl Drop for IoUringBoundedWriter<'_> {
             // A transport failure prevented CQE confirmation. Retain the allocations
             // the kernel might still read, even after the ring fd is closed.
             std::mem::forget(std::mem::take(&mut self.chunks));
+            std::mem::forget(self.first_sector.take());
         }
     }
 }
@@ -896,6 +958,7 @@ pub struct DiskPrefixStore {
     pub disk_saves: u64,
     /// Fully completed background SQEs from successful staging streams.
     pub writeback_ops: u64,
+    direct_bounded_writeback: bool,
 }
 
 /// Returns `true` when an existing verified on-disk record `(disk_l, disk_d)` should be kept
@@ -1003,12 +1066,21 @@ impl DiskPrefixStore {
             disk_hits: 0,
             disk_saves: 0,
             writeback_ops: 0,
+            direct_bounded_writeback: false,
         };
         store.cleanup_abandoned_tmp_files_locked();
         if store.max_bytes > 0 && store.total_bytes > store.max_bytes {
             store.enforce_quota_locked(None);
         }
         Ok(store)
+    }
+
+    pub fn set_direct_bounded_writeback(&mut self, enabled: bool) {
+        self.direct_bounded_writeback = enabled;
+    }
+
+    pub fn direct_bounded_writeback(&self) -> bool {
+        self.direct_bounded_writeback
     }
 
     pub fn dir(&self) -> &Path {
@@ -1275,12 +1347,15 @@ impl DiskPrefixStore {
             if !meta.is_file() {
                 continue;
             }
-            let mut r = BufReader::new(f);
-            let Ok(hdr) = read_envelope(&mut r) else {
-                continue;
-            };
-            if hdr.engine_kind != self.engine_kind || hdr.fingerprint != self.fingerprint {
-                continue;
+            // The protected record was published or verified under this same directory lock.
+            // Reading its header again would fault direct-written data into the page cache.
+            if !self.direct_bounded_writeback || protect_name != Some(name.as_str()) {
+                let Ok(hdr) = read_envelope(&mut BufReader::new(f)) else {
+                    continue;
+                };
+                if hdr.engine_kind != self.engine_kind || hdr.fingerprint != self.fingerprint {
+                    continue;
+                }
             }
             let mtime = meta
                 .modified()
@@ -1596,6 +1671,11 @@ impl DiskPrefixStore {
             create_locked_tmp_file_under_dir_lock(dir_fd, &fname)?
         };
 
+        let is_direct = self.direct_bounded_writeback && {
+            let _ = m3tis_io::try_set_nocow(tmp_file.as_raw_fd());
+            m3tis_io::probe_direct(tmp_file.as_raw_fd()).unwrap_or(false)
+        };
+
         let write_record = |w: &mut dyn Write| -> io::Result<(u64, u64)> {
             let mut hasher = StreamingHasher::new();
             hasher.update(&hdr_prefix);
@@ -1619,22 +1699,28 @@ impl DiskPrefixStore {
 
             let mut hcw = HashingCountingWriter::with_hasher(w, hasher);
             write_payload(&mut hcw)?;
-            hcw.flush()?;
             hcw.hasher.update(&hcw.bytes.to_le_bytes());
             Ok((hcw.bytes, hcw.hasher.finish()))
         };
 
         let write_res = (|| -> io::Result<(File, u64)> {
-            let (payload_bytes, content_digest) = match BoundedWriteRing::new(WRITE_SLOTS as u32, WRITE_SLOTS)
+            if is_direct && !m3tis_io::is_tmpfs(tmp_file.as_raw_fd()).unwrap_or(true)
+                && let Ok(ring) = BoundedWriteRing::new(WRITE_SLOTS as u32, WRITE_SLOTS)
             {
-                Ok(ring) => {
-                    let mut w = IoUringBoundedWriter::new(tmp_file.as_fd(), ring);
-                    let result = write_record(&mut w)?;
-                    self.writeback_ops += w.ring.stats().ops;
-                    result
-                }
-                Err(_) => write_record(&mut BufWriter::with_capacity(1 << 20, &mut tmp_file))?,
-            };
+                let mut w = IoUringBoundedWriter::new(tmp_file.as_fd(), ring);
+                let (bytes, digest) = write_record(&mut w)?;
+                let size = w.finish_and_patch_header(&tmp_file, bytes, digest)?;
+                self.writeback_ops += w.ring.stats().ops;
+                drop(w);
+                return Ok((tmp_file, size));
+            }
+            if self.direct_bounded_writeback {
+                m3tis_io::disable_direct(tmp_file.as_raw_fd())?;
+            }
+            let mut writer = BufWriter::with_capacity(1 << 20, &mut tmp_file);
+            let (payload_bytes, content_digest) = write_record(&mut writer)?;
+            writer.flush()?;
+            drop(writer);
             let mut f = tmp_file;
             f.seek(SeekFrom::Start(48))?;
             write_u64_le(&mut f, payload_bytes)?;
@@ -1729,16 +1815,91 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::Ordering;
 
+    fn resident_pages(file: &File) -> usize {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+            fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+            fn getpagesize() -> i32;
+        }
+        let len = file.metadata().unwrap().len() as usize;
+        let mut pages = vec![0; len.div_ceil(unsafe { getpagesize() } as usize)];
+        unsafe {
+            let addr = mmap(std::ptr::null_mut(), len, 0, 2, file.as_raw_fd(), 0); // PROT_NONE, MAP_PRIVATE
+            assert_ne!(addr as isize, -1);
+            let rc = mincore(addr, len, pages.as_mut_ptr());
+            assert_eq!(munmap(addr, len), 0);
+            assert_eq!(rc, 0);
+        }
+        pages.iter().filter(|p| *p & 1 != 0).count()
+    }
+
+    #[test]
+    fn buffered_and_opt_in_saves_match_at_sector_and_chunk_boundaries() {
+        let real = std::env::current_exe().unwrap().parent().unwrap().to_owned();
+        for parent in [real, std::env::temp_dir()] {
+            let dir = parent.join(format!(
+                "m3tis-writeback-{}-{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut store = DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, 17, 1 << 20).unwrap();
+            let fstype =
+                std::process::Command::new("stat").args(["-f", "-c", "%T"]).arg(&dir).output().unwrap();
+            assert!(fstype.status.success());
+            let expect_direct = fstype.stdout != b"tmpfs\n" && BoundedWriteRing::new(4, 4).is_ok();
+            let meta = DiskPrefixMeta {
+                tokens: &[1],
+                vision_spans: &[],
+                pos: 1,
+                has_logits: false,
+                has_drafter: false,
+                has_tiered_kv: false,
+            };
+            for (size, direct_ops) in [(127, 1), (SECTOR_BYTES, 1), (CHUNK_BYTES, 2)] {
+                let payload = vec![0x7c; size - 68];
+                let serialize = |w: &mut dyn Write| {
+                    w.write_all(&payload[..13])?;
+                    w.flush()?; // The header and these bytes occupy less than a sector.
+                    w.write_all(&payload[13..])
+                };
+                store.set_direct_bounded_writeback(false);
+                let before = store.writeback_ops;
+                store.save_stream(&meta, serialize).unwrap();
+                assert_eq!(store.writeback_ops, before);
+                let path = dir.join(&store.entries[0].name);
+                let expected = fs::read(&path).unwrap();
+                assert_eq!(expected.len(), size);
+                fs::remove_file(&path).unwrap();
+
+                store.set_direct_bounded_writeback(true);
+                store.save_stream(&meta, serialize).unwrap();
+                assert_eq!(store.writeback_ops - before, if expect_direct { direct_ops } else { 0 });
+                assert_eq!(fs::read(&path).unwrap(), expected);
+                fs::remove_file(path).unwrap();
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn bounded_writeback_publishes_exact_v2_record_with_unaligned_tail() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!(
             "m3tis-writeback-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let fp = 0x1020_3040_5060_7080;
         let payload: Vec<u8> =
-            (0..2 * 1024 * 1024 + 131).map(|i| (i ^ (i >> 11) ^ (i >> 18)) as u8).collect();
+            (0..8 * 1024 * 1024 + 131).map(|i| (i ^ (i >> 11) ^ (i >> 18)) as u8).collect();
         let meta = DiskPrefixMeta {
             tokens: &[-7, 42],
             vision_spans: &[VisionSpanKey { token_start: 0, token_len: 1, content_sha256: [0x72; 32] }],
@@ -1751,6 +1912,9 @@ mod tests {
         let open_store =
             || DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, fp, size as u64).unwrap();
         let mut store = open_store();
+        assert!(!store.direct_bounded_writeback());
+        store.set_direct_bounded_writeback(true);
+        assert!(store.direct_bounded_writeback());
         let early_flush = 12345;
         store
             .save_stream(&meta, |w| {
@@ -1762,15 +1926,21 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let expected_ops = match m3tis_io::IoRing::new(4, false) {
-            Ok(_) => 1 + (payload.len() - early_flush).div_ceil(CHUNK_BYTES) as u64,
-            Err(e) if matches!(e.raw_os_error(), Some(1 | 13 | 38)) => 0,
-            Err(e) => panic!("unexpected ring setup failure: {e}"),
-        };
-        assert_eq!(store.writeback_ops, expected_ops);
-        eprintln!("verified {size}-byte v2 record with {} writeback CQEs", store.writeback_ops);
+        assert!(store.writeback_ops > 0);
         assert_eq!((store.len(), store.total_bytes()), (1, size as u64));
         let path = dir.join(&store.entries[0].name);
+        let published = File::open(&path).unwrap();
+        assert_eq!(published.metadata().unwrap().len(), size as u64);
+        let fstype = std::process::Command::new("stat").args(["-f", "-c", "%T"]).arg(&path).output().unwrap();
+        assert!(fstype.status.success());
+        if fstype.stdout == b"btrfs\n" {
+            assert!(m3tis_io::try_set_nocow(published.as_raw_fd()).unwrap());
+        }
+        assert_eq!(resident_pages(&published), 0, "direct publication warmed the page cache");
+        eprintln!(
+            "verified {size}-byte v2 record with {} writeback CQEs and zero resident pages",
+            store.writeback_ops
+        );
         let record = fs::read(&path).unwrap();
         let mut header = b"M3TISPFX".to_vec();
         for value in [2u32, 2, 15, 1] {
@@ -1817,6 +1987,7 @@ mod tests {
         assert_eq!((reopened.len(), reopened.total_bytes()), (1, size as u64));
         assert_eq!(fs::read(&path).unwrap(), record);
 
+        assert_eq!(reopened.writeback_ops, 0);
         let err = reopened
             .save_stream(&other, |w| {
                 w.write_all(&payload)?;

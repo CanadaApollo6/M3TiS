@@ -44,12 +44,14 @@ struct Selection {
 };
 
 // Both callers bound the number of candidates to at most half the hash capacity.
+struct HashEntry { unsigned slot; bool inserted; };
+
 template<int N>
-__device__ bool insert(unsigned (&keys)[N], unsigned blk) {
+__device__ HashEntry insert(unsigned (&keys)[N], unsigned blk) {
     unsigned slot = (blk * 2654435761u) & (N - 1);
     while (true) {
         const unsigned old = atomicCAS(&keys[slot], empty, blk);
-        if (old == empty || old == blk) return old == empty;
+        if (old == empty || old == blk) return {slot, old == empty};
         slot = (slot + 1) & (N - 1);
     }
 }
@@ -82,17 +84,23 @@ extern "C" __global__ void m3tis_kv_issue_misses(
     }
 
     __shared__ unsigned keys[hash_size];
+    __shared__ unsigned row_mask[hash_size / 4];
+    __shared__ uint8_t out_rows[payload_capacity];
     // With no Top-K input the dense ranges are nested, including when their union
     // exceeds 4096 IDs. Visit the final range directly and report overflow exactly.
     const Selection dense(nullptr, rows - 1, top_k, tokens, pos, sink, cold_end, max_blocks);
     if (blocks) {
         for (int i = tid; i < hash_size; i += blockDim.x) keys[i] = empty;
+        for (int i = tid; i < hash_size / 4; i += blockDim.x) row_mask[i] = 0;
         __syncthreads();
         for (int r = 0; r < rows; ++r) {
             const Selection selected(blocks, r, top_k, tokens, pos, sink, cold_end, max_blocks);
             for (int i = tid; i < selected.count; i += blockDim.x) {
                 const int blk = selected.block(i);
-                if (blk >= 0) insert(keys, blk);
+                if (blk >= 0) {
+                    const unsigned slot = insert(keys, blk).slot;
+                    atomicOr(&row_mask[slot >> 2], 1u << ((slot & 3) * 8 + r));
+                }
             }
         }
         __syncthreads();
@@ -117,13 +125,21 @@ extern "C" __global__ void m3tis_kv_issue_misses(
     for (size_t i = tid; i < count; i += blockDim.x) {
         const unsigned blk = blocks ? keys[i] : dense.first + i;
         if (blk == empty) continue;
-        if (block_table[blk] < 0) {
-            if (mi < listed_misses) row[payload + mi] = blk;
-            ++mi;
-        } else {
-            if (hi < payload_capacity) row[payload + hi] = blk;
-            ++hi;
-        }
+        const bool miss = block_table[blk] < 0;
+        const unsigned idx = miss ? mi++ : hi++;
+        if (idx >= payload_capacity || (miss && idx >= listed_misses)) continue;
+        row[payload + idx] = blk;
+        out_rows[idx] = blocks ? 31u - __clz((row_mask[i >> 2] >> ((i & 3) * 8)) & 0xffu)
+                               : uint8_t(rows - 1);
+    }
+    __syncthreads();
+    const unsigned listed_total = min(touched, unsigned(payload_capacity));
+    const unsigned emitted = listed_misses + (touched - misses);
+    for (unsigned w = tid; w < (listed_total + 7) / 8; w += blockDim.x) {
+        unsigned packed = 0;
+        for (unsigned k = 0; k < 8 && 8 * w + k < min(emitted, listed_total); ++k)
+            packed |= unsigned(out_rows[8 * w + k]) << (4 * k);
+        row[payload + payload_capacity + w] = packed;
     }
     __threadfence_system();
     __syncthreads();
@@ -191,7 +207,7 @@ extern "C" __global__ void m3tis_kv_collect_tail_union(
     }
     for (size_t i = threadIdx.x; i < selected.count; i += blockDim.x) {
         const int blk = selected.block(i);
-        if (blk >= 0 && (!selected.picks || insert(seen, blk))) {
+        if (blk >= 0 && (!selected.picks || insert(seen, blk).inserted)) {
             atomicAdd(&hits[blk], 1u);
             atomicMax(&last_row[blk], unsigned(pos) + r + 1);
         }
