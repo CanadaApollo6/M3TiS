@@ -1,10 +1,40 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/ioprio.h>
 #include <liburing.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
+#include <unistd.h>
+
+_Static_assert(IOPRIO_CLASS_SHIFT == 13 && IOPRIO_CLASS_RT == 1 &&
+               IOPRIO_CLASS_BE == 2 && IOPRIO_CLASS_IDLE == 3,
+               "unexpected Linux I/O priority encoding");
+
+// Set O_DIRECT on the opened inode. Retrying openat after O_CREAT | O_EXCL
+// could select a different file or encounter the file we just created.
+int m3tis_open_rw_at(int dir_fd, const char* path, int create) {
+    int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    return openat(dir_fd, path, flags | (create ? O_CREAT | O_EXCL : 0), 0600);
+}
+
+int m3tis_probe_direct(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -errno;
+    if (fcntl(fd, F_SETFL, flags | O_DIRECT) < 0)
+        return errno == EINVAL ? 0 : -errno;
+
+    _Alignas(4096) char page[4096];
+    ssize_t n;
+    do {
+        n = pread(fd, page, sizeof(page), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n >= 0) return 1;
+    if (errno != EINVAL) return -errno;
+    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -errno;
+}
 
 typedef struct {
     struct io_uring ring;
@@ -75,14 +105,15 @@ int m3tis_uring_register_buffers(m3tis_uring_t* h, void* const* ptrs, const size
     return ret;
 }
 
-int m3tis_uring_queue_read(
+int m3tis_uring_queue_read_prio(
     m3tis_uring_t* h,
     int fd,
     void* buf,
     unsigned len,
     uint64_t offset,
     uint64_t user_data,
-    int fixed_buf_idx
+    int fixed_buf_idx,
+    uint16_t ioprio
 ) {
     struct io_uring_sqe* sqe = io_uring_get_sqe(&h->ring);
     if (!sqe) return -EBUSY;
@@ -91,6 +122,35 @@ int m3tis_uring_queue_read(
     } else {
         io_uring_prep_read(sqe, fd, buf, len, offset);
     }
+    sqe->ioprio = ioprio;
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+int m3tis_uring_queue_read(m3tis_uring_t* h, int fd, void* buf, unsigned len,
+                           uint64_t offset, uint64_t user_data, int fixed_buf_idx) {
+    return m3tis_uring_queue_read_prio(h, fd, buf, len, offset, user_data, fixed_buf_idx, 0);
+}
+
+int m3tis_uring_queue_write_prio(m3tis_uring_t* h, int fd, const void* buf, unsigned len,
+                                 uint64_t offset, uint64_t user_data, int fixed_buf_idx,
+                                 uint16_t ioprio) {
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&h->ring);
+    if (!sqe) return -EBUSY;
+    if (fixed_buf_idx >= 0 && h->registered_bufs) {
+        io_uring_prep_write_fixed(sqe, fd, buf, len, offset, fixed_buf_idx);
+    } else {
+        io_uring_prep_write(sqe, fd, buf, len, offset);
+    }
+    sqe->ioprio = ioprio;
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+int m3tis_uring_queue_fsync(m3tis_uring_t* h, int fd, uint64_t user_data, int datasync) {
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&h->ring);
+    if (!sqe) return -EBUSY;
+    io_uring_prep_fsync(sqe, fd, datasync ? IORING_FSYNC_DATASYNC : 0);
     io_uring_sqe_set_data64(sqe, user_data);
     return 0;
 }

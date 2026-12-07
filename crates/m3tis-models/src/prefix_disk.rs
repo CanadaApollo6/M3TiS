@@ -9,7 +9,7 @@
 //! - 64-bit model/pack/quant/LoRA/drafter/KV-layout/vision compatibility fingerprint checked on open & load.
 //! - Header-only startup scan (reads `64 + 4*num_tokens + 48*num_vision_spans` bytes/file -> 0 RAM on cold payloads).
 //! - Chunk-invariant 64-bit payload integrity digest + exact byte-length check on every reload.
-//! - Zero-clone streaming serialization/deserialization directly to/from `BufWriter`/`BufReader`.
+//! - Zero-clone streaming serialization/deserialization through bounded staging buffers and a buffered reader.
 //! - Bounded per-fingerprint disk quota with LRU eviction by last-used timestamp.
 
 use crate::fs_private::{
@@ -24,11 +24,12 @@ use crate::vision::{
 use m3tis_cuda::tiered_kv::TieredKvSnapshot;
 use m3tis_format::safetensors::fast_digest_bytes;
 use m3tis_format::PackCatalog;
+use m3tis_io::{BoundedWriteRing, WriteOp};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,14 +232,94 @@ impl StreamingHasher {
     }
 }
 
-struct HashingCountingWriter<'a, W: Write> {
-    inner: &'a mut W,
+const WRITE_SLOTS: usize = 4;
+const CHUNK_BYTES: usize = 256 * 1024;
+
+#[repr(align(4096))]
+struct StagingChunk([u8; CHUNK_BYTES]);
+
+struct IoUringBoundedWriter<'a> {
+    ring: BoundedWriteRing,
+    file: BorrowedFd<'a>,
+    chunks: Vec<Box<StagingChunk>>,
+    slot: usize,
+    filled: usize,
+    offset: u64,
+}
+
+impl<'a> IoUringBoundedWriter<'a> {
+    fn new(file: BorrowedFd<'a>, ring: BoundedWriteRing) -> Self {
+        // Allocate directly on the heap. Every bit pattern is valid for this byte array.
+        let chunks =
+            (0..WRITE_SLOTS).map(|_| unsafe { Box::<StagingChunk>::new_zeroed().assume_init() }).collect();
+        Self { ring, file, chunks, slot: 0, filled: 0, offset: 0 }
+    }
+
+    fn submit_chunk(&mut self) -> io::Result<()> {
+        if self.filled == 0 {
+            return Ok(());
+        }
+        let op = WriteOp {
+            fd: self.file.as_raw_fd(),
+            offset: self.offset,
+            src: self.chunks[self.slot].0.as_ptr(),
+            len: self.filled,
+            user_data: self.slot as u64,
+            fixed_buf_idx: -1,
+        };
+        // write() checks the barrier before mutating this allocation again.
+        unsafe {
+            self.ring.submit_or_drain(op)?;
+        }
+        self.offset += self.filled as u64;
+        self.filled = 0;
+        self.slot = (self.slot + 1) % WRITE_SLOTS;
+        Ok(())
+    }
+}
+
+impl Write for IoUringBoundedWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.filled == 0 {
+            self.ring.drain_until(self.slot as u64)?;
+        }
+        let n = (CHUNK_BYTES - self.filled).min(buf.len());
+        self.chunks[self.slot].0[self.filled..self.filled + n].copy_from_slice(&buf[..n]);
+        self.filled += n;
+        if self.filled == CHUNK_BYTES {
+            self.submit_chunk()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.submit_chunk()?;
+        self.ring.flush()
+    }
+}
+
+impl Drop for IoUringBoundedWriter<'_> {
+    fn drop(&mut self) {
+        // Serialization can fail or unwind with writes still running.
+        if self.ring.flush().is_err() && self.ring.inflight() != 0 {
+            // A transport failure prevented CQE confirmation. Retain the allocations
+            // the kernel might still read, even after the ring fd is closed.
+            std::mem::forget(std::mem::take(&mut self.chunks));
+        }
+    }
+}
+
+struct HashingCountingWriter<'a> {
+    inner: &'a mut dyn Write,
     hasher: StreamingHasher,
     bytes: u64,
 }
 
-impl<'a, W: Write> HashingCountingWriter<'a, W> {
-    fn with_hasher(inner: &'a mut W, hasher: StreamingHasher) -> Self {
+impl<'a> HashingCountingWriter<'a> {
+    fn with_hasher(inner: &'a mut dyn Write, hasher: StreamingHasher) -> Self {
         Self {
             inner,
             hasher,
@@ -247,7 +328,7 @@ impl<'a, W: Write> HashingCountingWriter<'a, W> {
     }
 }
 
-impl<W: Write> Write for HashingCountingWriter<'_, W> {
+impl Write for HashingCountingWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
@@ -813,6 +894,8 @@ pub struct DiskPrefixStore {
     entries: Vec<DiskEntry>,
     pub disk_hits: u64,
     pub disk_saves: u64,
+    /// Fully completed background SQEs from successful staging streams.
+    pub writeback_ops: u64,
 }
 
 /// Returns `true` when an existing verified on-disk record `(disk_l, disk_d)` should be kept
@@ -919,6 +1002,7 @@ impl DiskPrefixStore {
             entries,
             disk_hits: 0,
             disk_saves: 0,
+            writeback_ops: 0,
         };
         store.cleanup_abandoned_tmp_files_locked();
         if store.max_bytes > 0 && store.total_bytes > store.max_bytes {
@@ -1507,13 +1591,12 @@ impl DiskPrefixStore {
 
         // Create and exclusively lock our own unique staging file under `DirLock` (microseconds),
         // then release `DirLock` while streaming the payload so concurrent readers/writers never stall.
-        let (tmp_name, tmp_file) = {
+        let (tmp_name, mut tmp_file) = {
             let _lock = DirLock::acquire_at(dir_fd)?;
             create_locked_tmp_file_under_dir_lock(dir_fd, &fname)?
         };
 
-        let write_res = (|| -> io::Result<(File, u64)> {
-            let mut w = BufWriter::with_capacity(1 << 20, tmp_file);
+        let write_record = |w: &mut dyn Write| -> io::Result<(u64, u64)> {
             let mut hasher = StreamingHasher::new();
             hasher.update(&hdr_prefix);
             w.write_all(&hdr_prefix)?;
@@ -1534,15 +1617,25 @@ impl DiskPrefixStore {
                 w.write_all(&sb)?;
             }
 
-            let (payload_bytes, content_digest) = {
-                let mut hcw = HashingCountingWriter::with_hasher(&mut w, hasher);
-                write_payload(&mut hcw)?;
-                hcw.flush()?;
-                hcw.hasher.update(&hcw.bytes.to_le_bytes());
-                (hcw.bytes, hcw.hasher.finish())
+            let mut hcw = HashingCountingWriter::with_hasher(w, hasher);
+            write_payload(&mut hcw)?;
+            hcw.flush()?;
+            hcw.hasher.update(&hcw.bytes.to_le_bytes());
+            Ok((hcw.bytes, hcw.hasher.finish()))
+        };
+
+        let write_res = (|| -> io::Result<(File, u64)> {
+            let (payload_bytes, content_digest) = match BoundedWriteRing::new(WRITE_SLOTS as u32, WRITE_SLOTS)
+            {
+                Ok(ring) => {
+                    let mut w = IoUringBoundedWriter::new(tmp_file.as_fd(), ring);
+                    let result = write_record(&mut w)?;
+                    self.writeback_ops += w.ring.stats().ops;
+                    result
+                }
+                Err(_) => write_record(&mut BufWriter::with_capacity(1 << 20, &mut tmp_file))?,
             };
-            w.flush()?;
-            let mut f = w.into_inner().map_err(|e| e.into_error())?;
+            let mut f = tmp_file;
             f.seek(SeekFrom::Start(48))?;
             write_u64_le(&mut f, payload_bytes)?;
             write_u64_le(&mut f, content_digest)?;
@@ -1635,6 +1728,107 @@ mod tests {
     use std::fs::OpenOptions;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn bounded_writeback_publishes_exact_v2_record_with_unaligned_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis-writeback-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fp = 0x1020_3040_5060_7080;
+        let payload: Vec<u8> =
+            (0..2 * 1024 * 1024 + 131).map(|i| (i ^ (i >> 11) ^ (i >> 18)) as u8).collect();
+        let meta = DiskPrefixMeta {
+            tokens: &[-7, 42],
+            vision_spans: &[VisionSpanKey { token_start: 0, token_len: 1, content_sha256: [0x72; 32] }],
+            pos: 2,
+            has_logits: true,
+            has_drafter: true,
+            has_tiered_kv: true,
+        };
+        let size = 64 + 8 + 48 + payload.len();
+        let open_store =
+            || DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, fp, size as u64).unwrap();
+        let mut store = open_store();
+        let early_flush = 12345;
+        store
+            .save_stream(&meta, |w| {
+                w.write_all(&payload[..early_flush])?;
+                w.flush()?;
+                for part in payload[early_flush..].chunks(13799) {
+                    w.write_all(part)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let expected_ops = match m3tis_io::IoRing::new(4, false) {
+            Ok(_) => 1 + (payload.len() - early_flush).div_ceil(CHUNK_BYTES) as u64,
+            Err(e) if matches!(e.raw_os_error(), Some(1 | 13 | 38)) => 0,
+            Err(e) => panic!("unexpected ring setup failure: {e}"),
+        };
+        assert_eq!(store.writeback_ops, expected_ops);
+        eprintln!("verified {size}-byte v2 record with {} writeback CQEs", store.writeback_ops);
+        assert_eq!((store.len(), store.total_bytes()), (1, size as u64));
+        let path = dir.join(&store.entries[0].name);
+        let record = fs::read(&path).unwrap();
+        let mut header = b"M3TISPFX".to_vec();
+        for value in [2u32, 2, 15, 1] {
+            header.extend(value.to_le_bytes());
+        }
+        for value in [fp, 2, 2] {
+            header.extend(value.to_le_bytes());
+        }
+        let mut index = (-7i32).to_le_bytes().to_vec();
+        index.extend(42i32.to_le_bytes());
+        index.extend(0u64.to_le_bytes());
+        index.extend(1u64.to_le_bytes());
+        index.extend([0x72; 32]);
+        let payload_len = (payload.len() as u64).to_le_bytes();
+        let mut digest = StreamingHasher::new();
+        for part in [&header[..], &index, &payload, &payload_len] {
+            digest.update(part);
+        }
+        header.extend(payload_len);
+        header.extend(digest.finish().to_le_bytes());
+        assert_eq!(&record[..64], &header);
+        assert_eq!(&record[64..120], &index);
+        assert_eq!(&record[120..], &payload);
+
+        let mut reopened = open_store();
+        let (loaded, contents) = reopened
+            .load_stream(0, |r| {
+                let mut contents = Vec::new();
+                r.read_to_end(&mut contents)?;
+                Ok(contents)
+            })
+            .unwrap();
+        assert!(loaded.has_logits && loaded.has_drafter && loaded.has_tiered_kv);
+        assert_eq!(contents, payload);
+        let downgrade = DiskPrefixMeta { has_logits: false, has_drafter: false, ..meta };
+        reopened.save_stream(&downgrade, |_| panic!("would downgrade verified record")).unwrap();
+        let other = DiskPrefixMeta { tokens: &[9, 42], ..meta };
+        reopened
+            .save_stream(&other, |w| {
+                w.write_all(&payload)?;
+                w.write_all(&[1])
+            })
+            .unwrap();
+        assert_eq!((reopened.len(), reopened.total_bytes()), (1, size as u64));
+        assert_eq!(fs::read(&path).unwrap(), record);
+
+        let err = reopened
+            .save_stream(&other, |w| {
+                w.write_all(&payload)?;
+                Err(io::Error::other("serialization failed"))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            !list_dir_names(reopened.dir_fd.as_raw_fd()).unwrap().iter().any(|n| is_staging_tmp_filename(n))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn streaming_hasher_is_chunk_boundary_invariant() {
