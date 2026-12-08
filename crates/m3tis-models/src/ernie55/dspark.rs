@@ -136,20 +136,15 @@ impl Ernie55Engine {
                 offset: 0,
             };
             let s = &self.scratch;
-            self.linear.linear_q4(
-                &self.stream,
-                draft.taps.at(first * DRAFT_LAYERS * D * 2),
-                DRAFT_LAYERS * D,
+            block.dense_at(
+                (&draft.taps, first * DRAFT_LAYERS * D, DRAFT_LAYERS * D),
                 &w.feature,
-                s.x.ptr(),
-                D,
-                n,
-                false,
+                (&s.x, 0, D),
             )?;
             block.norm(&s.x, D, &w.feature_norm, &s.x, D)?;
             for (layer, ring) in w.layers.iter().zip(&draft.rings) {
                 let a = &layer.attn.common;
-                block.q4(&s.x, &a.kva, &s.kv)?;
+                block.dense(&s.x, &a.kva, &s.kv)?;
                 block.norm(&s.kv, KV_RANK, &a.kvan, &s.kv_norm, KV_RANK)?;
                 self.ops.hca_qnorm_rope_kv_insert(
                     &self.stream,

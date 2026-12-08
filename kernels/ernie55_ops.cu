@@ -47,21 +47,131 @@ KERNEL m3tis_ernie55_sigmoid_mul_bf16(const bf *x, const bf *gate, bf *out, int 
         out[i] = float(x[i]) * float(bf(sigmoid(gate[i])));
 }
 
+// Exact E4M3. The two NaN encodings become zero.
+static __device__ float fp8_e4m3_to_float(unsigned b) {
+    unsigned mag = b & 127;
+    if (mag == 127)
+        return 0.f;
+    float x = mag < 8 ? mag / 512.f : __uint_as_float((mag << 20) + (120u << 23));
+    return b & 128 ? -x : x;
+}
+
+// Each thread converts 16 consecutive weights.
 KERNEL m3tis_dequant_fp8_block128_to_bf16(const byte *w, const float *scale, bf *out, int rows,
                                           int cols, int block_n, int block_k) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned row = blockIdx.y + gridDim.y * blockIdx.z;
-    if (col >= cols || row >= unsigned(rows))
+    size_t total = size_t(rows) * cols, i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 16;
+    if (i >= total)
         return;
-    size_t i = size_t(row) * cols + col;
-    unsigned b = w[i], mag = b & 127, exp = mag >> 3, mant = mag & 7;
-    if (mag == 127) {
-        out[i] = 0.f;
+    int blocks = 1 + (cols - 1) / block_k;
+    if (((size_t(w) | size_t(out) | cols | block_k) & 15) == 0) {
+        int row = i / cols, col = i % cols;
+        float inv = scale[size_t(row / block_n) * blocks + col / block_k];
+        uint4 v = *reinterpret_cast<const uint4 *>(w + i);
+        unsigned packed[4] = {v.x, v.y, v.z, v.w}, y[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned pair = packed[j / 2] >> (j % 2 * 16);
+            y[j] = __bfloat16_as_ushort(bf(fp8_e4m3_to_float(pair & 255) * inv)) |
+                   unsigned(__bfloat16_as_ushort(bf(fp8_e4m3_to_float((pair >> 8) & 255) * inv)))
+                       << 16;
+        }
+        uint4 *dst = reinterpret_cast<uint4 *>(out + i);
+        dst[0] = make_uint4(y[0], y[1], y[2], y[3]);
+        dst[1] = make_uint4(y[4], y[5], y[6], y[7]);
         return;
     }
-    float x = exp == 0 ? mant / 512.f : __uint_as_float(((exp + 120) << 23) | (mant << 20));
-    int blocks = 1 + (cols - 1) / block_k;
-    out[i] = (b & 128 ? -x : x) * scale[size_t(row / block_n) * blocks + col / block_k];
+    for (size_t end = min(i + 16, total); i < end; ++i) {
+        int row = i / cols, col = i % cols;
+        out[i] = fp8_e4m3_to_float(w[i]) * scale[size_t(row / block_n) * blocks + col / block_k];
+    }
+}
+
+// Decode projection on native FP8 weights: out[rows, n] = x[rows, k] * (w * scale)[n, k]^T for up
+// to eight rows. E4M3 is exact in BF16, so each tensor-core MMA multiplies 16 weight rows by eight
+// input rows, and every 128-column sum is scaled once in FP32. Warps split k. A lane's 16 adjacent
+// columns need not match the MMA column order because weights and inputs share the permutation.
+// Results for one input row do not depend on the other rows or on their count.
+KERNEL __launch_bounds__(256)
+m3tis_linear_fp8_block128(const bf *x, const byte *w, const float *scale, bf *out, int rows, int n,
+                          int k, int x_stride, int out_stride, int block_n, int block_k) {
+    __shared__ unsigned lut[256];
+    __shared__ float partial[8][16][8];
+    int tid = threadIdx.x, warp = tid / 32, g = tid % 32 / 4, t = tid % 4, n0 = blockIdx.x * 16;
+    lut[tid] = __float_as_uint(fp8_e4m3_to_float(tid)) >> 16;
+    __syncthreads();
+    scale += size_t(n0 / block_n) * (k / block_k);
+    bool live[2] = {n0 + g < n, n0 + g + 8 < n};
+    float sum[4] = {};
+    for (int block = warp; block < k / 128; block += 8) {
+        float acc[4] = {};
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int col = block * 128 + half * 64 + t * 16;
+            uint4 v[2] = {}, in[2] = {};
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+                if (live[i])
+                    v[i] = *reinterpret_cast<const uint4 *>(w + size_t(n0 + g + i * 8) * k + col);
+            if (g < rows) {
+                const uint4 *src = reinterpret_cast<const uint4 *>(x + size_t(g) * x_stride + col);
+                in[0] = src[0];
+                in[1] = src[1];
+            }
+            unsigned packed[2][4] = {{v[0].x, v[0].y, v[0].z, v[0].w},
+                                     {v[1].x, v[1].y, v[1].z, v[1].w}};
+            unsigned pairs[8] = {in[0].x, in[0].y, in[0].z, in[0].w,
+                                 in[1].x, in[1].y, in[1].z, in[1].w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                unsigned a[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    unsigned bytes = packed[j % 2][i] >> (j / 2 * 16);
+                    a[j] = lut[bytes & 255] | lut[(bytes >> 8) & 255] << 16;
+                }
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(pairs[2 * i]),
+                               "r"(pairs[2 * i + 1]));
+            }
+        }
+        float inv = scale[block];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            sum[i] = fmaf(acc[i], inv, sum[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        partial[warp][g + i / 2 * 8][2 * t + i % 2] = sum[i];
+    __syncthreads();
+    int row = tid / 16, col = tid % 16;
+    if (row < rows && n0 + col < n) {
+        float y = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            y += partial[i][col][row];
+        out[size_t(row) * out_stride + n0 + col] = y;
+    }
+}
+
+// Any alignment, width and scale block.
+KERNEL m3tis_linear_fp8_scalar(const bf *x, const byte *w, const float *scale, bf *out, int rows,
+                               int n, int k, int x_stride, int out_stride, int block_n, int block_k) {
+    int lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= n)
+        return;
+    w += size_t(row) * k;
+    scale += size_t(row / block_n) * (1 + (k - 1) / block_k);
+    for (int r = 0; r < rows; ++r) {
+        const bf *in = x + size_t(r) * x_stride;
+        float sum = 0;
+        for (int col = lane; col < k; col += 32)
+            sum = fmaf(float(in[col]) * fp8_e4m3_to_float(w[col]), scale[col / block_k], sum);
+        sum = warp_sum(sum);
+        if (lane == 0)
+            out[size_t(r) * out_stride + row] = sum;
+    }
 }
 
 static __device__ __constant__ float e2m1[16] = {0,    .5,  1,  1.5,  2,  3,  4,  6,

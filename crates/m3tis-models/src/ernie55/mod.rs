@@ -15,7 +15,7 @@ use self::dspark::{Dspark, verify_sample};
 use self::layers::{RouteIo, Scratch};
 use self::prefix_cache::{PrefixCache, PrefixHit};
 use self::state::Ernie55State;
-use self::weights::{Ernie55Weights, WeightLoader};
+use self::weights::{DenseMode, Ernie55Weights, WeightLoader};
 use crate::engine::{
     BatchEvent, ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions,
     ModelArch, SharedPrefixBatchRequest, SharedPrefixBatchResult,
@@ -35,6 +35,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use config::PREFILL_BATCH;
+
+/// Name of the dense projection format that `opts` and the environment select.
+pub fn dense_format(opts: &LoadOptions) -> &'static str {
+    match DenseMode::select(opts) {
+        DenseMode::Q4 => "q4",
+        DenseMode::Bf16 => "bf16",
+        DenseMode::Fp8 => "fp8",
+    }
+}
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const EOS: [i32; 2] = [2, 8];
@@ -123,7 +132,13 @@ impl Ernie55Engine {
         let mut prefill_batch = opts.prefill_batch.max(chunk_rows).min(opts.max_ctx);
         let requested = prefill_batch;
         let scratch = loop {
-            let attempt = Scratch::new(ctx, opts.max_ctx, micro, prefill_batch.max(micro));
+            let attempt = Scratch::new(
+                ctx,
+                opts.max_ctx,
+                micro,
+                prefill_batch.max(micro),
+                weights.dense_mode,
+            );
             match attempt {
                 Ok(scratch) => {
                     // Leave staging slabs and allocator headroom even with an explicit expert budget.
@@ -690,6 +705,146 @@ mod tests {
                 .unwrap();
             assert_eq!(scalar.generated_tokens, batch.seqs[idx].generated_tokens);
             assert_eq!(scalar.prefix_cached_tokens, prefix.len());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the full ERNIE-5.5 checkpoint, expert pack, and an RTX 3090"]
+    fn ernie55_checkpoint_q4_vs_bf16_dense_kl() {
+        let dir = std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
+                    .join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
+            });
+        let tok = m3tis_format::tokenizer::BpeTokenizer::from_path(&dir).unwrap();
+        let prompts = [
+            (
+                "paris",
+                "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nWhat is the capital of France? Reply in one word.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+            ),
+            (
+                "count",
+                "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nCount from 1 to 10 separated by commas, nothing else.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+            ),
+            (
+                "rust_fib",
+                "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nWrite a short Rust function `fn fib(n: u64) -> u64` iteratively.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+            ),
+            (
+                "math_mul",
+                "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nWhat is 17 * 23? Reply with just the number.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+            ),
+            (
+                "prose",
+                "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nExplain in one sentence why the sky appears blue.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+            ),
+        ];
+        let encoded: Vec<(&str, Vec<i32>)> = prompts
+            .iter()
+            .map(|(name, text)| (*name, tok.encode(text)))
+            .collect();
+
+        // Two passes per prompt. The first only prefills, which dequantizes FP8 to BF16. The second
+        // runs the last 17 tokens as 1, 8 and 8 decode rows on the native FP8 kernel.
+        const DECODED: usize = 1 + 2 * DECODE_ROWS;
+        let eval = |pack_dense_q4: bool, pack_head_q4: bool| -> [Vec<Vec<f32>>; 2] {
+            let ctx = CudaContext::new(0).unwrap();
+            let opts = LoadOptions {
+                max_ctx: 256,
+                max_chunk_rows: 64,
+                prefill_batch: 64,
+                pack_dense_q4,
+                pack_head_q4,
+                disable_drafter: true,
+                vram_gib: None,
+                vram_headroom_gib: 0.35,
+                ram_gib: 8.0,
+                prefix_cache_slots: 0,
+                ..LoadOptions::default()
+            };
+            let mut engine =
+                Ernie55Engine::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts).unwrap();
+            let ls = engine.load_summary();
+            eprintln!(
+                "[kl-eval] dense={} head_q4={pack_head_q4} dense={:.1} MiB vram_slots={} load={:.2}s",
+                dense_format(&opts),
+                ls.dense_vram_mib,
+                ls.vram_slots,
+                ls.load_secs
+            );
+            [0, DECODED].map(|decoded| {
+                let mut logits = Vec::with_capacity(encoded.len());
+                for (_, ids) in &encoded {
+                    let (prefill, decode) = ids.split_at(ids.len() - decoded);
+                    assert!(prefill.len() > DECODE_ROWS && prefill.len() <= 64);
+                    engine.state.reset();
+                    engine.forward_prefill(prefill).unwrap();
+                    if let Some((anchor, verify)) = decode.split_first() {
+                        engine.forward_decode_rows(&[*anchor], None).unwrap();
+                        for rows in verify.chunks(DECODE_ROWS) {
+                            engine.forward_decode_rows(rows, None).unwrap();
+                        }
+                    }
+                    logits.push(
+                        download::<f32>(&engine.stream, &engine.state.last_logits, VOCAB).unwrap(),
+                    );
+                }
+                logits
+            })
+        };
+
+        let reference = eval(false, false);
+        let native = eval(true, true);
+
+        let log_softmax = |v: &[f32]| -> Vec<f64> {
+            let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let sum: f64 = v.iter().map(|&x| ((x as f64) - m).exp()).sum();
+            let lse = m + sum.ln();
+            v.iter().map(|&x| (x as f64) - lse).collect()
+        };
+        let top1 = |v: &[f32]| {
+            let (id, &value) = v
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            (id, value)
+        };
+        for ((path, reference), native) in ["prefill", "decode"].iter().zip(&reference).zip(&native)
+        {
+            let mut top1_matches = 0usize;
+            let mut max_kl = 0.0f64;
+            for (((name, _), want), got) in encoded.iter().zip(reference).zip(native) {
+                let kl: f64 = log_softmax(want)
+                    .iter()
+                    .zip(log_softmax(got))
+                    .map(|(&p, q)| {
+                        if p.exp() > 0.0 {
+                            p.exp() * (p - q)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum();
+                let (want, got) = (top1(want), top1(got));
+                top1_matches += usize::from(want.0 == got.0);
+                max_kl = max_kl.max(kl);
+                eprintln!(
+                    "[kl-eval] {path:7} {name:10} bf16_top1={} ({:.4}) | fp8_top1={} ({:.4}) | KL(bf16||fp8+q4head)={kl:.6}",
+                    want.0, want.1, got.0, got.1
+                );
+            }
+            eprintln!(
+                "[kl-eval] {path} SUMMARY: top1={top1_matches}/{} max_KL={max_kl:.6}",
+                encoded.len()
+            );
+            assert_eq!(
+                top1_matches,
+                encoded.len(),
+                "{path} top-1 diverged from BF16"
+            );
+            assert!(max_kl <= 0.001, "{path} KL {max_kl} against BF16");
         }
     }
 }

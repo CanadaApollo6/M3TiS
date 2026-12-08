@@ -50,6 +50,7 @@ impl PrefixCache {
                 h.update(&weights.source_content_digest.to_le_bytes());
                 h.update(&pack_id.to_le_bytes());
                 h.update(&[
+                    weights.dense_mode as u8,
                     u8::from(matches!(weights.dense.head, Head::Bf16(_))),
                     u8::from(weights.dspark.is_some()),
                     u8::from(weights.has_flashindexer),

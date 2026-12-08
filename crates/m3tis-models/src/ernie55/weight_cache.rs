@@ -1,4 +1,4 @@
-use super::Result;
+use super::{Result, weights::DenseMode};
 use crate::weight_cache::{
     WeightCacheReader, WeightCacheStore, WeightCacheWriter, compute_weight_fingerprint,
 };
@@ -14,6 +14,7 @@ pub(super) fn open(
     config: &[u8],
     checkpoint: &SafetensorsIndex,
     flash: Option<&SafetensorsIndex>,
+    dense_mode: DenseMode,
     bf16_head: bool,
     dspark: bool,
 ) -> Result<Option<WeightCacheStore>> {
@@ -23,7 +24,7 @@ pub(super) fn open(
         return Ok(None);
     };
     let fingerprint = compute_weight_fingerprint(&[
-        b"ernie55_dense_v3",
+        b"ernie55_dense_v5",
         config,
         &checkpoint.shards_meta_digest()?.to_le_bytes(),
         &flash
@@ -32,6 +33,7 @@ pub(super) fn open(
             .unwrap_or(0)
             .to_le_bytes(),
         &[
+            dense_mode as u8,
             u8::from(bf16_head),
             u8::from(flash.is_some()),
             u8::from(dspark),

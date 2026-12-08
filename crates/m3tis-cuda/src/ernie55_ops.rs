@@ -350,6 +350,8 @@ kernels! {
     mxfp4_moe_pf_gate_up_situ => "mxfp4_moe_pf_gate_up_situ",
     mxfp4_moe_pf_down => "mxfp4_moe_pf_down",
     dequant_fp8_block128_to_bf16 => "dequant_fp8_block128_to_bf16",
+    linear_fp8_block128 => "linear_fp8_block128",
+    linear_fp8_scalar => "linear_fp8_scalar",
     situ_mul_bf16 => "ernie55_situ_mul_bf16",
     sigmoid_mul_bf16 => "ernie55_sigmoid_mul_bf16",
     mhc_pre => "ernie55_mhc_pre",
@@ -612,13 +614,65 @@ impl Ernie55Ops {
         call!(
             self.dequant_fp8_block128_to_bf16,
             s,
-            (cols.div_ceil(256), rows.min(65535), rows.div_ceil(65535)),
+            (dim(elements(&[rows, cols])?.div_ceil(16 * 256))?, 1, 1),
             256,
             w.read([rows, cols])?,
             scale.read([rows.div_ceil(block_n), cols.div_ceil(block_k)])?,
             out.write([rows, cols])?,
             rows,
             cols,
+            block_n,
+            block_k
+        )
+    }
+
+    /// Project one to eight rows with FP8 weights, without dequantizing them to memory.
+    /// Aligned 128-column scale blocks use tensor cores. Other layouts take a slow scalar path.
+    pub fn linear_fp8_block128(
+        &self,
+        s: &Stream,
+        x: Bf16,
+        w: Bytes,
+        scale: F32,
+        out: Bf16,
+        rows: u32,
+        n: u32,
+        k: u32,
+        x_stride: u32,
+        out_stride: u32,
+        block_n: u32,
+        block_k: u32,
+    ) -> Result<()> {
+        ensure(
+            (1..=8).contains(&rows) && x_stride >= k && out_stride >= n,
+            "FP8 decode needs 1 to 8 non-overlapping rows",
+        )?;
+        ensure(block_n > 0 && block_k > 0, "empty scale block")?;
+        let strided = |stride, width| Ok(elements(&[rows, stride])? - (stride - width) as usize);
+        let tensor_cores = block_k == 128
+            && k % 128 == 0
+            && block_n % 16 == 0
+            && x_stride % 8 == 0
+            && (x.ptr | w.ptr) % 16 == 0;
+        let (func, outputs, threads) = if tensor_cores {
+            (&self.linear_fp8_block128, 16, 256)
+        } else {
+            (&self.linear_fp8_scalar, 4, 128)
+        };
+        call!(
+            *func,
+            s,
+            (n.div_ceil(outputs), 1, 1),
+            threads,
+            x.span(strided(x_stride, k)?, false)?,
+            w.read([n, k])?,
+            scale.read([n.div_ceil(block_n), k.div_ceil(block_k)])?,
+            out.span(strided(out_stride, n)?, true)?,
+            rows,
+            n,
+            k,
+            x_stride,
+            out_stride,
             block_n,
             block_k
         )
@@ -1532,41 +1586,31 @@ mod tests {
             1e-36,
             0.,
         );
-        let (rows, cols) = (129usize, 259usize);
-        let w: Vec<u8> = (0..rows * cols).map(|i| i as u8).collect();
-        let scales = vec![0.25, 0.5, 1., 2., 3., 4.];
-        let fp8 = gpu.put(&w);
-        let inv = gpu.f(&scales);
-        let dst = gpu.zeros(w.len());
-        op.dequant_fp8_block128_to_bf16(
-            s,
-            fp8.v(),
-            inv.v(),
-            dst.v(),
-            rows as u32,
-            cols as u32,
-            128,
-            128,
-        )
-        .unwrap();
-        let vals = w
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let exp = i32::from((v >> 3) & 15);
-                let mant = f64::from(v & 7);
-                let a = if v & 127 == 127 {
-                    0.
-                } else if exp == 0 {
-                    mant / 512.
-                } else {
-                    (1. + mant / 8.) * 2f64.powi(exp - 7)
-                };
-                bf(a * if v >= 128 { -1. } else { 1. }
-                    * scales[(i / cols / 128) * 3 + (i % cols / 128)])
-            })
-            .collect::<Vec<_>>();
-        gpu.check_b("fp8", &dst, &vals, 0., 0.);
+        // The second shape is vectorized.
+        for (rows, cols) in [(129usize, 259usize), (130, 272)] {
+            let w: Vec<u8> = (0..rows * cols).map(|i| i as u8).collect();
+            let scales = vec![0.25, 0.5, 1., 2., 3., 4.];
+            let fp8 = gpu.put(&w);
+            let inv = gpu.f(&scales);
+            let dst = gpu.zeros(w.len());
+            op.dequant_fp8_block128_to_bf16(
+                s,
+                fp8.v(),
+                inv.v(),
+                dst.v(),
+                rows as u32,
+                cols as u32,
+                128,
+                128,
+            )
+            .unwrap();
+            let vals = w
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| bf(fp8_value(v) * scales[(i / cols / 128) * 3 + (i % cols / 128)]))
+                .collect::<Vec<_>>();
+            gpu.check_b("fp8", &dst, &vals, 0., 0.);
+        }
         let mut z = fixture(48, 17, 12.);
         z[4] = f64::NEG_INFINITY;
         z[39] = f64::NEG_INFINITY;
@@ -2857,6 +2901,191 @@ mod tests {
                 0.,
                 0.004,
             );
+        }
+    }
+
+    fn fp8_value(v: u8) -> f64 {
+        let exp = i32::from((v >> 3) & 15);
+        let mant = f64::from(v & 7);
+        let a = if v & 127 == 127 {
+            0.
+        } else if exp == 0 {
+            mant / 512.
+        } else {
+            (1. + mant / 8.) * 2f64.powi(exp - 7)
+        };
+        if v >= 128 { -a } else { a }
+    }
+
+    #[test]
+    fn ernie55_linear_fp8_block128_decode_and_strided() {
+        let gpu = Gpu::new();
+        let (s, op) = (&gpu.s, &gpu.op);
+        const UNTOUCHED: u16 = 0x7fc1;
+        // (label, n, k, x offset, x stride, out offset, out stride)
+        let cases = [
+            (
+                "fp8_kv_a", 576usize, 4096usize, 0usize, 4096usize, 0usize, 576usize,
+            ),
+            (
+                "fp8_grouped",
+                1024,
+                4096,
+                7 * 4096,
+                8 * 4096,
+                7 * 1024,
+                8 * 1024,
+            ),
+            ("fp8_feature", 260, 3 * 4096, 0, 3 * 4096, 0, 4096),
+            ("fp8_q_up", 2048, 1024, 0, 1024, 0, 2048),
+            ("fp8_k_tail", 133, 1000, 0, 1003, 0, 140),
+            ("fp8_unaligned_x", 133, 1024, 1, 1024, 3, 140),
+        ];
+        for (seed, (label, n, k, x0, xs, y0, ys)) in cases.into_iter().enumerate() {
+            let blocks = k.div_ceil(128);
+            // Every byte encoding appears, including both NaNs.
+            let w: Vec<u8> = (0..n * k).map(|i| (i * 167 + i / k * 31) as u8).collect();
+            let scales: Vec<f32> = (0..n.div_ceil(128) * blocks)
+                .map(|i| 0.001 + 0.0007 * (i as f32 * 1.37).sin())
+                .collect();
+            let x = fixture(x0 + 8 * xs, 211 + seed, 1.);
+            let want: Vec<Vec<f64>> = (0..8)
+                .map(|r| {
+                    let row = &x[x0 + r * xs..][..k];
+                    (0..n)
+                        .map(|i| {
+                            row.iter()
+                                .zip(&w[i * k..][..k])
+                                .enumerate()
+                                .map(|(j, (x, &w))| {
+                                    x * fp8_value(w) * f64::from(scales[i / 128 * blocks + j / 128])
+                                })
+                                .sum()
+                        })
+                        .collect()
+                })
+                .collect();
+            let (dx, dw, dscale) = (gpu.bf(&x), gpu.put(&w), gpu.put(&scales));
+            let launch = |rows: usize, out: &Device<u16>| {
+                op.linear_fp8_block128(
+                    s,
+                    dx.v().slice(x0, x.len() - x0).unwrap(),
+                    dw.v(),
+                    dscale.v(),
+                    out.v().slice(y0, rows * ys - (ys - n)).unwrap(),
+                    rows as _,
+                    n as _,
+                    k as _,
+                    xs as _,
+                    ys as _,
+                    128,
+                    128,
+                )
+            };
+            let mut full = Vec::new();
+            for rows in [8, 4, 1] {
+                let out = gpu.put(&vec![UNTOUCHED; y0 + 8 * ys]);
+                s.begin_capture().unwrap();
+                launch(rows, &out).unwrap();
+                s.end_capture_instantiate().unwrap().launch(s).unwrap();
+                let got = gpu.get(&out);
+                let mut gaps = got.clone();
+                for (r, want) in want[..rows].iter().enumerate() {
+                    let start = y0 + r * ys;
+                    let row: Vec<_> = got[start..][..n].iter().map(|&v| decode(v)).collect();
+                    compare(&format!("{label}_{rows}x{r}"), &row, want, 1e-5, 0.004);
+                    gaps[start..][..n].fill(UNTOUCHED);
+                    if rows < 8 {
+                        assert_eq!(got[start..][..n], full[start..][..n], "{label} rows={rows}");
+                    }
+                }
+                assert!(gaps.iter().all(|&v| v == UNTOUCHED), "{label} rows={rows}");
+                if rows == 8 {
+                    full = got;
+                }
+            }
+            assert!(launch(9, &gpu.zeros(y0 + 9 * ys)).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "prints FP8, BF16 and Q4 decode projection timings"]
+    fn ernie55_linear_fp8_block128_timing() {
+        let gpu = Gpu::new();
+        let linear = crate::linear::LinearKernels::load(&gpu.ctx).unwrap();
+        let s = &gpu.s;
+        for (n, k) in [
+            (32768usize, 1024usize),
+            (8192, 1024),
+            (4096, 16384),
+            (4096, 8192),
+            (4096, 2048),
+            (2048, 4096),
+            (1024, 4096),
+            (512, 4096),
+        ] {
+            let w = gpu.put(&vec![0x35u8; n * k]);
+            let scale = gpu.put(&vec![0.001f32; n.div_ceil(128) * k.div_ceil(128)]);
+            let bf = gpu.zeros::<u16>(n * k);
+            let x = gpu.put(&vec![0x3c00u16; 64 * k]);
+            let y = gpu.zeros::<u16>(64 * n);
+            let time = |run: &dyn Fn()| {
+                const REPS: u32 = 200;
+                run();
+                s.synchronize().unwrap();
+                let t = std::time::Instant::now();
+                (0..REPS).for_each(|_| run());
+                s.synchronize().unwrap();
+                t.elapsed().as_secs_f64() * 1e6 / f64::from(REPS)
+            };
+            let (ni, ki) = (n as u32, k as u32);
+            let dequant = time(&|| {
+                gpu.op
+                    .dequant_fp8_block128_to_bf16(s, w.v(), scale.v(), bf.v(), ni, ki, 128, 128)
+                    .unwrap()
+            });
+            let q4 = linear
+                .pack_bf16_to_q4(&gpu.ctx, s, bf.0.ptr(), n, k)
+                .unwrap();
+            let gemm = |rows| {
+                time(&|| {
+                    linear
+                        .linear_bf16(s, x.0.ptr(), k, bf.0.ptr(), y.0.ptr(), n, rows, n, k, false)
+                        .unwrap()
+                })
+            };
+            let mut line = format!("[{n:5},{k:5}] dequant {dequant:6.1} us |");
+            for rows in [1, 2, 4, 8] {
+                let us = time(&|| {
+                    gpu.op
+                        .linear_fp8_block128(
+                            s,
+                            x.v(),
+                            w.v(),
+                            scale.v(),
+                            y.v(),
+                            rows,
+                            ni,
+                            ki,
+                            ki,
+                            ni,
+                            128,
+                            128,
+                        )
+                        .unwrap()
+                });
+                let q4 = time(&|| {
+                    linear
+                        .linear_q4(s, x.0.ptr(), k, &q4, y.0.ptr(), n, rows as usize, false)
+                        .unwrap()
+                });
+                line += &format!(
+                    " r{rows}: fp8 {us:6.1} ({:4.0} GB/s) bf16 {:6.1} q4 {q4:6.1} |",
+                    (n * k) as f64 / us / 1e3,
+                    gemm(rows as usize),
+                );
+            }
+            eprintln!("{line} r64: bf16 {:6.1}", gemm(64));
         }
     }
 

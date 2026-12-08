@@ -17,6 +17,61 @@ pub(crate) struct Ernie55Weights {
     pub(super) dspark: Option<DsparkWeights>,
     pub(super) source_content_digest: u64,
     pub(super) has_flashindexer: bool,
+    pub(super) dense_mode: DenseMode,
+}
+
+/// Format of the checkpoint's FP8 projections in VRAM. Cache fingerprints store these values.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum DenseMode {
+    Q4 = 0,
+    Bf16 = 1,
+    /// The checkpoint's own E4M3 bytes and scales.
+    Fp8 = 2,
+}
+
+impl DenseMode {
+    pub(super) fn select(opts: &LoadOptions) -> Self {
+        let on = |name| std::env::var(name).as_deref() == Ok("1");
+        if !opts.pack_dense_q4 || on("M3TIS_ERNIE55_BF16_DENSE") {
+            Self::Bf16
+        } else if on("M3TIS_ERNIE55_Q4_DENSE") {
+            Self::Q4
+        } else {
+            Self::Fp8
+        }
+    }
+}
+
+pub(crate) enum DenseWeight {
+    Q4(Q4Weight),
+    Bf16 {
+        buf: DeviceBuf,
+        n: usize,
+        k: usize,
+    },
+    Fp8 {
+        w: DeviceBuf,
+        scale: DeviceBuf,
+        n: usize,
+        k: usize,
+    },
+}
+
+impl DenseWeight {
+    pub(crate) fn n(&self) -> usize {
+        match self {
+            Self::Q4(w) => w.n,
+            Self::Bf16 { n, .. } | Self::Fp8 { n, .. } => *n,
+        }
+    }
+
+    pub(crate) fn k(&self) -> usize {
+        match self {
+            Self::Q4(w) => w.k,
+            Self::Bf16 { k, .. } | Self::Fp8 { k, .. } => *k,
+        }
+    }
 }
 
 pub(crate) struct DenseWeights {
@@ -67,14 +122,14 @@ pub(crate) struct Layer {
 }
 
 pub(crate) struct AttnCommon {
-    pub(crate) qa: Q4Weight,
+    pub(crate) qa: DenseWeight,
     pub(crate) qan: DeviceBuf,
-    pub(crate) kva: Q4Weight,
+    pub(crate) kva: DenseWeight,
     pub(crate) kvan: DeviceBuf,
-    pub(crate) qb: Q4Weight,
+    pub(crate) qb: DenseWeight,
     pub(crate) vha: DeviceBuf,
-    pub(crate) gate: Q4Weight,
-    pub(crate) out: Q4Weight,
+    pub(crate) gate: DenseWeight,
+    pub(crate) out: DenseWeight,
     pub(crate) sink: DeviceBuf,
 }
 
@@ -85,7 +140,7 @@ pub(crate) enum Attention {
 
 pub(super) struct GroupedAttention {
     pub(super) common: AttnCommon,
-    pub(super) grouped: Vec<Q4Weight>,
+    pub(super) grouped: Vec<DenseWeight>,
 }
 
 pub(super) struct DsparkLayer {
@@ -97,7 +152,7 @@ pub(super) struct DsparkLayer {
 
 pub(super) struct DsparkWeights {
     pub(super) cfg: DsparkConfig,
-    pub(super) feature: Q4Weight,
+    pub(super) feature: DenseWeight,
     pub(super) feature_norm: DeviceBuf,
     pub(super) layers: Vec<DsparkLayer>,
     pub(super) head_mix: Mix,
@@ -119,7 +174,7 @@ pub(crate) struct Mla {
     pub(crate) common: AttnCommon,
     pub(crate) uk: DeviceBuf,
     pub(crate) uv: DeviceBuf,
-    pub(crate) idx_q: Q4Weight,
+    pub(crate) idx_q: DenseWeight,
     pub(crate) idx_k: DeviceBuf,
     pub(crate) idx_w: DeviceBuf,
     pub(crate) idx_kn: DeviceBuf,
@@ -133,17 +188,17 @@ pub(crate) struct FlashIndexer {
 }
 
 pub(crate) struct Mlp {
-    pub(crate) gate: Q4Weight,
-    pub(crate) up: Q4Weight,
-    pub(crate) down: Q4Weight,
+    pub(crate) gate: DenseWeight,
+    pub(crate) up: DenseWeight,
+    pub(crate) down: DenseWeight,
 }
 
 pub(crate) struct Moe {
     pub(crate) router: DeviceBuf,
     pub(crate) bias: DeviceBuf,
     pub(crate) scale: DeviceBuf,
-    pub(crate) fc1: Q4Weight,
-    pub(crate) fc2: Q4Weight,
+    pub(crate) fc1: DenseWeight,
+    pub(crate) fc2: DenseWeight,
     pub(crate) norm: DeviceBuf,
     pub(crate) shared: Mlp,
 }
@@ -182,7 +237,9 @@ impl WeightLoader<'_> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                 Err(err) => return Err(err.into()),
             };
-        let bf16_head = std::env::var("M3TIS_ERNIE55_BF16_HEAD").as_deref() == Ok("1");
+        let dense_mode = DenseMode::select(opts);
+        let bf16_head =
+            !opts.pack_head_q4 || std::env::var("M3TIS_ERNIE55_BF16_HEAD").as_deref() == Ok("1");
         let track_content = opts.weight_cache_dir.is_some()
             || (opts.prefix_cache_slots != 0 && opts.prefix_cache_dir.is_some());
         if track_content {
@@ -198,6 +255,7 @@ impl WeightLoader<'_> {
             raw_config,
             &checkpoint,
             flash.as_ref(),
+            dense_mode,
             bf16_head,
             dspark,
         ) {
@@ -227,6 +285,7 @@ impl WeightLoader<'_> {
                 checkpoint: &checkpoint,
                 flash: flash.as_ref(),
                 source: weight_cache::Source::Cache(reader),
+                dense_mode,
                 resident_bytes: 0,
             };
             match schema
@@ -269,6 +328,7 @@ impl WeightLoader<'_> {
                     checkpoint: &checkpoint,
                     flash: flash.as_ref(),
                     source: weight_cache::Source::Checkpoint(writer),
+                    dense_mode,
                     resident_bytes: 0,
                 };
                 let weights = schema.load(cfg, raw_config, bf16_head, dspark)?;
@@ -279,7 +339,8 @@ impl WeightLoader<'_> {
                 }
                 let digest = source.finish();
                 if let weight_cache::Source::Checkpoint(Some(writer)) = schema.source {
-                    match writer.finish(digest, 0, u32::from(bf16_head)) {
+                    let flags = u32::from(bf16_head) | ((dense_mode as u32) << 1);
+                    match writer.finish(digest, 0, flags) {
                         Ok((true, n)) => eprintln!(
                             "[weight-cache] ERNIE-5.5 wrote {n} bytes in {:.2}s",
                             t0.elapsed().as_secs_f64()
@@ -297,6 +358,7 @@ impl WeightLoader<'_> {
             dspark,
             source_content_digest,
             has_flashindexer: flash.is_some(),
+            dense_mode,
         })
     }
 
@@ -394,6 +456,7 @@ struct Schema<'a, 'source, 'store> {
     checkpoint: &'a SafetensorsIndex,
     flash: Option<&'a SafetensorsIndex>,
     source: weight_cache::Source<'source, 'store>,
+    dense_mode: DenseMode,
     resident_bytes: usize,
 }
 
@@ -439,16 +502,46 @@ impl Schema<'_, '_, '_> {
         Ok(weight)
     }
 
-    fn linear(&mut self, name: &str, n: usize, k: usize) -> Result<Q4Weight> {
+    fn fp8(
+        &mut self,
+        key: &str,
+        (n, k): (usize, usize),
+        load_w: impl FnOnce() -> Result<DeviceBuf>,
+        load_scale: impl FnOnce() -> Result<DeviceBuf>,
+    ) -> Result<DenseWeight> {
+        let scales = n.div_ceil(128) * k.div_ceil(128);
+        Ok(DenseWeight::Fp8 {
+            w: self.raw(&format!("{key}.fp8"), n * k, load_w)?,
+            scale: self.raw(&format!("{key}.scale"), scales * 4, load_scale)?,
+            n,
+            k,
+        })
+    }
+
+    fn linear(&mut self, name: &str, n: usize, k: usize) -> Result<DenseWeight> {
         let (gpu, st) = (self.gpu, self.checkpoint);
-        self.q4(name, n, k, || {
-            let bf = gpu.fp8(
-                st,
-                &format!("{name}.weight"),
-                &format!("{name}.weight_scale_inv"),
+        let weight = format!("{name}.weight");
+        let scale = format!("{name}.weight_scale_inv");
+        let bf16 = || gpu.fp8(st, &weight, &scale, (n, k));
+        Ok(match self.dense_mode {
+            DenseMode::Fp8 => self.fp8(
+                name,
                 (n, k),
-            )?;
-            gpu.pack(&bf, 0, n, k)
+                || gpu.put(&read(st, &weight, &[n, k], "F8_E4M3", 1)?),
+                || {
+                    gpu.put(&f32_values(
+                        st,
+                        &scale,
+                        &[n.div_ceil(128), k.div_ceil(128)],
+                    )?)
+                },
+            )?,
+            DenseMode::Bf16 => DenseWeight::Bf16 {
+                buf: self.raw(name, n * k * 2, bf16)?,
+                n,
+                k,
+            },
+            DenseMode::Q4 => DenseWeight::Q4(self.q4(name, n, k, || gpu.pack(&bf16()?, 0, n, k))?),
         })
     }
 
@@ -531,21 +624,58 @@ impl Schema<'_, '_, '_> {
     fn grouped_attention(&mut self, name: &str) -> Result<GroupedAttention> {
         let (gpu, st) = (self.gpu, self.checkpoint);
         let common = self.attention_common(name, true)?;
-        let group_name = format!("{name}.linear_o_group_proj");
+        let weight = format!("{name}.linear_o_group_proj");
+        let scale = format!("{weight}_scale_inv");
+        let shape = [O_GROUPS * O_RANK, D];
+        // A warm cache load never opens the source matrix.
+        let cold = matches!(self.source, weight_cache::Source::Checkpoint(_));
         let mut grouped = Vec::with_capacity(O_GROUPS);
-        let mut bf = None;
+        if let DenseMode::Fp8 = self.dense_mode {
+            // Each group covers whole 128-row scale blocks.
+            const SCALES: usize = O_RANK / 128 * (D / 128);
+            let (w, scales) = if cold {
+                (
+                    read(st, &weight, &shape, "F8_E4M3", 1)?,
+                    f32_values(st, &scale, &shape.map(|n| n / 128))?,
+                )
+            } else {
+                Default::default()
+            };
+            for g in 0..O_GROUPS {
+                grouped.push(self.fp8(
+                    &format!("{weight}.{g}"),
+                    (O_RANK, D),
+                    || gpu.put(&w[g * O_RANK * D..][..O_RANK * D]),
+                    || gpu.put(&scales[g * SCALES..][..SCALES]),
+                )?);
+            }
+            return Ok(GroupedAttention { common, grouped });
+        }
+        let bf16 = cold
+            .then(|| gpu.fp8(st, &weight, &scale, shape.into()))
+            .transpose()?;
+        let bf16 = || bf16.as_ref().ok_or("missing grouped ERNIE-5.5 weights");
         for g in 0..O_GROUPS {
-            grouped.push(self.q4(&format!("{group_name}.{g}"), O_RANK, D, || {
-                if bf.is_none() {
-                    bf = Some(gpu.fp8(
-                        st,
-                        &group_name,
-                        &format!("{group_name}_scale_inv"),
-                        (O_GROUPS * O_RANK, D),
-                    )?);
+            let key = format!("{weight}.{g}");
+            grouped.push(if let DenseMode::Bf16 = self.dense_mode {
+                let bytes = O_RANK * D * 2;
+                let buf = self.raw(&key, bytes, || {
+                    let slice = gpu.ctx.alloc_device(bytes)?;
+                    gpu.stream
+                        .dtod_async(slice.ptr(), bf16()?.at(g * bytes), bytes)?;
+                    gpu.stream.synchronize()?;
+                    Ok(slice)
+                })?;
+                DenseWeight::Bf16 {
+                    buf,
+                    n: O_RANK,
+                    k: D,
                 }
-                gpu.pack(bf.as_ref().unwrap(), g * O_RANK, O_RANK, D)
-            })?);
+            } else {
+                DenseWeight::Q4(
+                    self.q4(&key, O_RANK, D, || gpu.pack(bf16()?, g * O_RANK, O_RANK, D))?,
+                )
+            });
         }
         Ok(GroupedAttention { common, grouped })
     }

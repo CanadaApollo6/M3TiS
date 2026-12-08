@@ -5,12 +5,14 @@ use super::{
     decode_graph::{self, LayerGraphs},
     state::{Ernie55State, HcaState, LayerState, MlaState, PARTIAL_BANKS},
     upload,
-    weights::{Attention, FeedForward, GroupedAttention, Hca, Layer, Mix, Mla, Mlp, Moe},
+    weights::{
+        Attention, DenseMode, DenseWeight, FeedForward, GroupedAttention, Hca, Layer, Mix, Mla,
+        Mlp, Moe,
+    },
 };
 use crate::glm53::ForwardOpts;
 use m3tis_cache::{PF_RING_BUFS, PF_WAVE_SLOTS, TieredExpertPool};
 use m3tis_cuda::ernie55_ops::{Bf16, Bytes, ExpertGroups, ExpertMatrix, F32, I32, KvCache, Tensor};
-use m3tis_cuda::linear::Q4Weight;
 use m3tis_cuda::{CudaContext, DeviceBuf, Event, PinnedHostBuf, Stream};
 use std::ops::Range;
 use std::sync::Arc;
@@ -25,6 +27,11 @@ fn slice_rows<'a, T: Copy>(
     tensor.slice(rows.start * width, rows.len() * width)
 }
 const INDEX_SCRATCH_BYTES: usize = 16 << 20;
+/// BF16 tile for FP8 prefill projections, at least 1,024 weight rows of the widest matrix.
+const FP8_DEQUANT_BYTES: usize = 32 << 20;
+
+/// A BF16 buffer, its first element and its row stride.
+type Rows<'a> = (&'a DeviceBuf, usize, usize);
 
 pub(super) struct Scratch {
     embed: DeviceBuf,
@@ -74,6 +81,7 @@ pub(super) struct Scratch {
     expert_inverse: DeviceBuf,
     expert_mid: DeviceBuf,
     expert_out: DeviceBuf,
+    fp8_dequant: Option<DeviceBuf>,
     pub(super) logits: DeviceBuf,
     pub(super) greedy_id: DeviceBuf,
     pub(super) greedy_value: DeviceBuf,
@@ -85,6 +93,7 @@ impl Scratch {
         max_ctx: usize,
         rows: usize,
         batch: usize,
+        dense_mode: DenseMode,
     ) -> Result<Self> {
         let a = |n| ctx.alloc_device(n);
         let bf = |n| a(rows * n * 2);
@@ -142,6 +151,9 @@ impl Scratch {
             expert_inverse: a(batch * TOP_K * 4)?,
             expert_mid: wide(TOP_K * LATENT)?,
             expert_out: wide(TOP_K * LATENT)?,
+            fp8_dequant: (matches!(dense_mode, DenseMode::Fp8) && batch > DECODE_ROWS)
+                .then(|| a(FP8_DEQUANT_BYTES))
+                .transpose()?,
             logits: a(DECODE_ROWS * VOCAB * 4)?,
             greedy_id: a(DECODE_ROWS * 4)?,
             greedy_value: a(DECODE_ROWS * 4)?,
@@ -732,17 +744,84 @@ impl Block<'_> {
         Ok(I32::new(&self.s.pos)?.slice(self.offset, self.rows)?)
     }
 
-    pub(super) fn q4(&self, x: &DeviceBuf, w: &Q4Weight, out: &DeviceBuf) -> Result<()> {
-        self.linear.linear_q4(
-            self.stream,
-            x.ptr(),
-            w.k,
-            w,
-            out.ptr(),
-            w.n,
-            self.rows,
-            false,
-        )?;
+    pub(super) fn dense(&self, x: &DeviceBuf, w: &DenseWeight, out: &DeviceBuf) -> Result<()> {
+        self.dense_at((x, 0, w.k()), w, (out, 0, w.n()))
+    }
+
+    pub(super) fn dense_at(
+        &self,
+        (x, x0, x_stride): Rows,
+        w: &DenseWeight,
+        (out, y0, y_stride): Rows,
+    ) -> Result<()> {
+        let (stream, rows) = (self.stream, self.rows);
+        let bf16 = |weights: &DeviceBuf, first: usize, n: usize, k: usize| {
+            self.linear.linear_bf16(
+                stream,
+                x.at(x0 * 2),
+                x_stride,
+                weights.ptr(),
+                out.at((y0 + first) * 2),
+                y_stride,
+                rows,
+                n,
+                k,
+                false,
+            )
+        };
+        match w {
+            DenseWeight::Q4(w) => self.linear.linear_q4(
+                stream,
+                x.at(x0 * 2),
+                x_stride,
+                w,
+                out.at(y0 * 2),
+                y_stride,
+                rows,
+                false,
+            )?,
+            DenseWeight::Bf16 { buf, n, k } => bf16(buf, 0, *n, *k)?,
+            DenseWeight::Fp8 { w, scale, n, k } if rows <= DECODE_ROWS => {
+                self.ops.linear_fp8_block128(
+                    stream,
+                    Bf16::new(x)?.slice(x0, (rows - 1) * x_stride + k)?,
+                    Bytes::new(w)?,
+                    F32::new(scale)?,
+                    Bf16::new(out)?.slice(y0, (rows - 1) * y_stride + n)?,
+                    rows as u32,
+                    *n as u32,
+                    *k as u32,
+                    x_stride as u32,
+                    y_stride as u32,
+                    128,
+                    128,
+                )?
+            }
+            DenseWeight::Fp8 { w, scale, n, k } => {
+                let temp = self
+                    .s
+                    .fp8_dequant
+                    .as_ref()
+                    .ok_or("missing ERNIE-5.5 FP8 prefill scratch")?;
+                let (w, scale, scales) = (Bytes::new(w)?, F32::new(scale)?, k.div_ceil(128));
+                // Tiles start on a scale block.
+                let tile = temp.len() / 2 / k / 128 * 128;
+                for first in (0..*n).step_by(tile) {
+                    let n = tile.min(n - first);
+                    self.ops.dequant_fp8_block128_to_bf16(
+                        stream,
+                        w.slice(first * k, n * k)?,
+                        scale.slice(first / 128 * scales, n.div_ceil(128) * scales)?,
+                        Bf16::new(temp)?,
+                        n as u32,
+                        *k as u32,
+                        128,
+                        128,
+                    )?;
+                    bf16(temp, first, n, *k)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -794,26 +873,26 @@ impl Block<'_> {
 
     fn query(&self, w: &super::weights::AttnCommon) -> Result<()> {
         let s = self.s;
-        self.q4(&s.x, &w.qa, &s.q_low)?;
+        self.dense(&s.x, &w.qa, &s.q_low)?;
         self.norm(&s.q_low, Q_RANK, &w.qan, &s.q_low, Q_RANK)?;
-        self.q4(&s.q_low, &w.qb, &s.q)?;
-        self.q4(&s.x, &w.kva, &s.kv)?;
-        self.norm(&s.kv, w.kva.n, &w.kvan, &s.kv_norm, KV_RANK)?;
+        self.dense(&s.q_low, &w.qb, &s.q)?;
+        self.dense(&s.x, &w.kva, &s.kv)?;
+        self.norm(&s.kv, w.kva.n(), &w.kvan, &s.kv_norm, KV_RANK)?;
         Ok(())
     }
 
     fn attention_out(&self, w: &super::weights::AttnCommon, features: &DeviceBuf) -> Result<()> {
         let s = self.s;
-        self.q4(&s.q_low, &w.gate, &s.gate)?;
+        self.dense(&s.q_low, &w.gate, &s.gate)?;
         // Separate output keeps the checked kernel's read/write spans disjoint.
         self.ops.sigmoid_mul_bf16(
             self.stream,
             Bf16::new(features)?,
             Bf16::new(&s.gate)?,
             Bf16::new(&s.q)?,
-            (self.rows * w.gate.n) as u32,
+            (self.rows * w.gate.n()) as u32,
         )?;
-        self.q4(&s.q, &w.out, &s.y)
+        self.dense(&s.q, &w.out, &s.y)
     }
 
     fn layer_attention(
@@ -996,15 +1075,10 @@ impl Block<'_> {
             KV_RANK as u32,
         )?;
         for (g, proj) in w.grouped.iter().enumerate() {
-            self.linear.linear_q4(
-                stream,
-                s.mixed.at(g * D * 2),
-                O_GROUPS * D,
+            self.dense_at(
+                (&s.mixed, g * D, O_GROUPS * D),
                 proj,
-                s.grouped.at(g * O_RANK * 2),
-                O_GROUPS * O_RANK,
-                self.rows,
-                false,
+                (&s.grouped, g * O_RANK, O_GROUPS * O_RANK),
             )?;
         }
         self.attention_out(&w.common, &s.grouped)
@@ -1071,7 +1145,7 @@ impl Block<'_> {
             MLA_NOPE,
             KV_RANK,
         )?;
-        self.q4(&s.q_low, &w.idx_q, &s.idx_q)?;
+        self.dense(&s.q_low, &w.idx_q, &s.idx_q)?;
         self.bf16(&s.x, &w.idx_k, &s.idx_k, IDX_DIM, D, false)?;
         if sparse {
             self.bf16(&s.x, &w.idx_w, &s.idx_weights, HEADS, D, true)?;
@@ -1213,18 +1287,18 @@ impl Block<'_> {
 
     fn mlp(&self, w: &Mlp, out: &DeviceBuf) -> Result<()> {
         let s = self.s;
-        self.q4(&s.x, &w.gate, &s.mlp_gate)?;
-        self.q4(&s.x, &w.up, &s.mlp_up)?;
+        self.dense(&s.x, &w.gate, &s.mlp_gate)?;
+        self.dense(&s.x, &w.up, &s.mlp_up)?;
         self.ops.situ_mul_bf16(
             self.stream,
             Bf16::new(&s.mlp_gate)?,
             Bf16::new(&s.mlp_up)?,
             Bf16::new(&s.mlp_hidden)?,
-            (self.rows * w.gate.n) as u32,
+            (self.rows * w.gate.n()) as u32,
             self.cfg.situ_beta,
             self.cfg.situ_linear_beta,
         )?;
-        self.q4(&s.mlp_hidden, &w.down, out)
+        self.dense(&s.mlp_hidden, &w.down, out)
     }
 
     pub(super) fn moe(
@@ -1368,14 +1442,14 @@ impl Block<'_> {
 
     fn moe_shared(&self, w: &Moe) -> Result<()> {
         let s = self.s;
-        self.q4(&s.x, &w.fc1, &s.latent_in)?;
+        self.dense(&s.x, &w.fc1, &s.latent_in)?;
         self.mlp(&w.shared, &s.shared)
     }
 
     fn moe_finish(&self, w: &Moe) -> Result<()> {
         let (s, stream) = (self.s, self.stream);
         self.norm(&s.latent_out, LATENT, &w.norm, &s.latent_out, LATENT)?;
-        self.q4(&s.latent_out, &w.fc2, &s.y)?;
+        self.dense(&s.latent_out, &w.fc2, &s.y)?;
         self.add
             .add_bf16(stream, s.y.ptr(), s.shared.ptr(), self.rows * D)?;
         self.post(1)
