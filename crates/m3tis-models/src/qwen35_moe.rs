@@ -8478,7 +8478,10 @@ pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rn
         }
         return best_i as i32;
     }
+    sample_top_p(logits, temperature, top_p, rng)
+}
 
+pub(crate) fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
     let (cands, cum) = top_p_candidates(logits, temperature, top_p);
     if cands.is_empty() || cum <= 0.0 {
         return 0;

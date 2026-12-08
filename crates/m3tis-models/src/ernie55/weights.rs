@@ -1,0 +1,644 @@
+use super::{Result, config::*, upload, weight_cache};
+use crate::engine::LoadOptions;
+use crate::qwen35_moe::EmbedTable;
+use crate::weight_cache::is_cache_data_error;
+use m3tis_cuda::ernie55_ops::{Bf16, Bytes, Ernie55Ops, F32};
+use m3tis_cuda::linear::{LinearKernels, Q4Weight};
+use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
+use m3tis_format::safetensors::SafetensorsIndex;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(crate) struct Ernie55Weights {
+    pub(crate) embed: EmbedTable,
+    pub(crate) dense: DenseWeights,
+}
+
+pub(crate) struct DenseWeights {
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) head_mix: Mix,
+    pub(crate) head: Head,
+    pub(crate) ranges: DeviceBuf,
+    pub(crate) ts: DeviceBuf,
+}
+
+pub(crate) enum Head {
+    Bf16(DeviceBuf),
+    Q4(Q4Weight),
+}
+
+pub(crate) struct Mix {
+    pub(crate) projection: DeviceBuf,
+    pub(crate) scale: DeviceBuf,
+    pub(crate) bias: DeviceBuf,
+    pub(crate) norm: DeviceBuf,
+}
+
+pub(crate) struct Layer {
+    pub(crate) attn_mix: Mix,
+    pub(crate) ffn_mix: Mix,
+    pub(crate) attn: Attention,
+    pub(crate) ffn: FeedForward,
+}
+
+pub(crate) struct AttnCommon {
+    pub(crate) qa: Q4Weight,
+    pub(crate) qan: DeviceBuf,
+    pub(crate) kva: Q4Weight,
+    pub(crate) kvan: DeviceBuf,
+    pub(crate) qb: Q4Weight,
+    pub(crate) vha: DeviceBuf,
+    pub(crate) gate: Q4Weight,
+    pub(crate) out: Q4Weight,
+    pub(crate) sink: DeviceBuf,
+}
+
+pub(crate) enum Attention {
+    Hca(Box<Hca>),
+    Mla(Box<Mla>),
+}
+
+pub(crate) struct Hca {
+    pub(crate) common: AttnCommon,
+    pub(crate) grouped: Vec<Q4Weight>,
+    pub(crate) comp_kv: DeviceBuf,
+    pub(crate) comp_gate: DeviceBuf,
+    pub(crate) comp_ape: DeviceBuf,
+    pub(crate) comp_norm: DeviceBuf,
+}
+
+pub(crate) struct Mla {
+    pub(crate) common: AttnCommon,
+    pub(crate) uk: DeviceBuf,
+    pub(crate) uv: DeviceBuf,
+    pub(crate) idx_q: Q4Weight,
+    pub(crate) idx_k: DeviceBuf,
+    pub(crate) idx_w: DeviceBuf,
+    pub(crate) idx_kn: DeviceBuf,
+    pub(crate) idx_kb: DeviceBuf,
+    pub(crate) flash: Option<FlashIndexer>,
+}
+
+pub(crate) struct FlashIndexer {
+    pub(crate) gate: DeviceBuf,
+    pub(crate) bias: DeviceBuf,
+}
+
+pub(crate) struct Mlp {
+    pub(crate) gate: Q4Weight,
+    pub(crate) up: Q4Weight,
+    pub(crate) down: Q4Weight,
+}
+
+pub(crate) struct Moe {
+    pub(crate) router: DeviceBuf,
+    pub(crate) bias: DeviceBuf,
+    pub(crate) scale: DeviceBuf,
+    pub(crate) fc1: Q4Weight,
+    pub(crate) fc2: Q4Weight,
+    pub(crate) norm: DeviceBuf,
+    pub(crate) shared: Mlp,
+}
+
+pub(crate) enum FeedForward {
+    Dense(Mlp),
+    Moe(Box<Moe>),
+}
+
+pub(super) struct WeightLoader<'a> {
+    pub(super) ctx: &'a Arc<CudaContext>,
+    pub(super) stream: &'a Stream,
+    pub(super) ops: &'a Ernie55Ops,
+    pub(super) linear: &'a LinearKernels,
+}
+
+impl WeightLoader<'_> {
+    pub(super) fn load(
+        &self,
+        dir: &Path,
+        raw_config: &[u8],
+        cfg: &Ernie55Config,
+        opts: &LoadOptions,
+    ) -> Result<Ernie55Weights> {
+        let checkpoint = SafetensorsIndex::open_dir(dir)?;
+        let flash =
+            match SafetensorsIndex::open_file(&dir.join("flashindexer/flashindexer.safetensors")) {
+                Ok(st) => Some(st),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+        let bf16_head = std::env::var("M3TIS_ERNIE55_BF16_HEAD").as_deref() == Ok("1");
+        let store = match weight_cache::open(
+            opts.weight_cache_dir.as_deref(),
+            opts.weight_cache_max_gib,
+            raw_config,
+            &checkpoint,
+            flash.as_ref(),
+            bf16_head,
+        ) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("[weight-cache] ERNIE-5.5 cache unavailable: {err}");
+                None
+            }
+        };
+        let mut reader = match store
+            .as_ref()
+            .map(|store| store.open_reader(self.ctx))
+            .transpose()
+        {
+            Ok(reader) => reader.flatten(),
+            Err(err) => {
+                eprintln!("[weight-cache] {err}");
+                None
+            }
+        };
+        let t0 = Instant::now();
+        let mut cached = None;
+        if let Some(reader) = &mut reader {
+            let identity = reader.file_identity();
+            let mut schema = Schema {
+                gpu: self,
+                checkpoint: &checkpoint,
+                flash: flash.as_ref(),
+                source: weight_cache::Source::Cache(reader),
+            };
+            match schema.dense(cfg, bf16_head).and_then(|dense| {
+                reader.finish_verify(self.stream)?;
+                Ok(dense)
+            }) {
+                Ok(dense) => {
+                    eprintln!(
+                        "[weight-cache] ERNIE-5.5 hit in {:.2}s",
+                        t0.elapsed().as_secs_f64()
+                    );
+                    cached = Some(dense);
+                }
+                Err(err) if is_cache_data_error(err.as_ref()) => {
+                    if let Some(store) = &store {
+                        store.invalidate_if_same(identity.0, identity.1);
+                    }
+                    eprintln!("[weight-cache] ERNIE-5.5 rebuilding: {err}");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        drop(reader);
+        let dense = match cached {
+            Some(dense) => dense,
+            None => {
+                let writer = store
+                    .as_ref()
+                    .and_then(|store| match store.begin_writer(self.ctx) {
+                        Ok(writer) => Some(writer),
+                        Err(err) => {
+                            eprintln!("[weight-cache] ERNIE-5.5 could not open writer: {err}");
+                            None
+                        }
+                    });
+                let mut schema = Schema {
+                    gpu: self,
+                    checkpoint: &checkpoint,
+                    flash: flash.as_ref(),
+                    source: weight_cache::Source::Checkpoint(writer),
+                };
+                let dense = schema.dense(cfg, bf16_head)?;
+                if let weight_cache::Source::Checkpoint(Some(writer)) = schema.source {
+                    match writer.finish(checkpoint.shards_meta_digest()?, 0, u32::from(bf16_head)) {
+                        Ok((true, n)) => eprintln!(
+                            "[weight-cache] ERNIE-5.5 wrote {n} bytes in {:.2}s",
+                            t0.elapsed().as_secs_f64()
+                        ),
+                        Ok((false, _)) => {}
+                        Err(err) => eprintln!("[weight-cache] ERNIE-5.5 could not publish: {err}"),
+                    }
+                }
+                dense
+            }
+        };
+        let embed = EmbedTable::load(&checkpoint, "model.", VOCAB, D)?;
+        Ok(Ernie55Weights { embed, dense })
+    }
+
+    fn put<T>(&self, values: &[T]) -> Result<DeviceBuf> {
+        let buf = self.ctx.alloc_device(std::mem::size_of_val(values))?;
+        upload(self.stream, &buf, values)?;
+        Ok(buf)
+    }
+
+    fn bf16(&self, st: &SafetensorsIndex, name: &str, dims: &[usize]) -> Result<DeviceBuf> {
+        Ok(self.put(&read(st, name, dims, "BF16", 2)?)?)
+    }
+
+    fn fp8(
+        &self,
+        st: &SafetensorsIndex,
+        name: &str,
+        scale_name: &str,
+        (rows, cols): (usize, usize),
+    ) -> Result<DeviceBuf> {
+        let bf = self.ctx.alloc_device(rows * cols * 2)?;
+        let raw = self.put(&read(st, name, &[rows, cols], "F8_E4M3", 1)?)?;
+        let scales = self.put(&f32_values(
+            st,
+            scale_name,
+            &[rows.div_ceil(128), cols.div_ceil(128)],
+        )?)?;
+        self.ops.dequant_fp8_block128_to_bf16(
+            self.stream,
+            Bytes::new(&raw)?,
+            F32::new(&scales)?,
+            Bf16::new(&bf)?,
+            rows as u32,
+            cols as u32,
+            128,
+            128,
+        )?;
+        self.stream.synchronize()?;
+        Ok(bf)
+    }
+
+    fn pack(&self, w: &DeviceBuf, start: usize, n: usize, k: usize) -> Result<Q4Weight> {
+        let packed =
+            self.linear
+                .pack_bf16_to_q4(self.ctx, self.stream, w.at(start * k * 2), n, k)?;
+        self.stream.synchronize()?;
+        Ok(packed)
+    }
+}
+
+fn read(
+    st: &SafetensorsIndex,
+    name: &str,
+    shape: &[usize],
+    dtype: &str,
+    size: usize,
+) -> Result<Vec<u8>> {
+    let loc = st.get(name)?;
+    if loc.shape != shape
+        || loc.dtype != dtype
+        || loc.nbytes != shape.iter().product::<usize>() * size
+    {
+        return Err(format!(
+            "invalid ERNIE-5.5 tensor {name}: expected {dtype} {shape:?}, found {} {:?}",
+            loc.dtype, loc.shape
+        )
+        .into());
+    }
+    Ok(st.read_vec(name)?)
+}
+
+fn f32_values(st: &SafetensorsIndex, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let loc = st.get(name)?;
+    if loc.dtype == "BF16" {
+        Ok(read(st, name, shape, "BF16", 2)?
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+            .collect())
+    } else {
+        Ok(read(st, name, shape, "F32", 4)?
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect())
+    }
+}
+
+fn transpose<T: Copy>(v: &[T], rows: usize, cols: usize) -> Vec<T> {
+    (0..cols)
+        .flat_map(|c| (0..rows).map(move |r| v[r * cols + c]))
+        .collect()
+}
+
+struct Schema<'a, 'source, 'store> {
+    gpu: &'a WeightLoader<'a>,
+    checkpoint: &'a SafetensorsIndex,
+    flash: Option<&'a SafetensorsIndex>,
+    source: weight_cache::Source<'source, 'store>,
+}
+
+impl Schema<'_, '_, '_> {
+    fn raw(
+        &mut self,
+        key: &str,
+        bytes: usize,
+        load: impl FnOnce() -> Result<DeviceBuf>,
+    ) -> Result<DeviceBuf> {
+        self.source
+            .raw(self.gpu.ctx, self.gpu.stream, key, bytes, load)
+    }
+
+    fn bf16(&mut self, name: &str, shape: &[usize]) -> Result<DeviceBuf> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        self.raw(name, shape.iter().product::<usize>() * 2, || {
+            gpu.bf16(st, name, shape)
+        })
+    }
+
+    fn fp32(&mut self, name: &str, shape: &[usize]) -> Result<DeviceBuf> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        self.raw(name, shape.iter().product::<usize>() * 4, || {
+            gpu.put(&f32_values(st, name, shape)?)
+        })
+    }
+
+    fn q4(
+        &mut self,
+        key: &str,
+        n: usize,
+        k: usize,
+        load: impl FnOnce() -> Result<Q4Weight>,
+    ) -> Result<Q4Weight> {
+        self.source
+            .q4(self.gpu.ctx, self.gpu.stream, key, (n, k), load)
+    }
+
+    fn linear(&mut self, name: &str, n: usize, k: usize) -> Result<Q4Weight> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        self.q4(name, n, k, || {
+            let bf = gpu.fp8(
+                st,
+                &format!("{name}.weight"),
+                &format!("{name}.weight_scale_inv"),
+                (n, k),
+            )?;
+            gpu.pack(&bf, 0, n, k)
+        })
+    }
+
+    fn mix(&mut self, name: &str, norm: &str) -> Result<Mix> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let projection = format!("{name}.mapping_proj.weight");
+        Ok(Mix {
+            projection: self.raw(&projection, HC_STREAMS * D * HC_MIXES * 4, || {
+                gpu.put(&transpose(
+                    &f32_values(st, &projection, &[HC_STREAMS * D, HC_MIXES])?,
+                    HC_STREAMS * D,
+                    HC_MIXES,
+                ))
+            })?,
+            scale: self.raw(&format!("{name}.alphas"), 3 * 4, || {
+                let values = ["alpha_pre", "alpha_post", "alpha_res"]
+                    .map(|suffix| f32_values(st, &format!("{name}.{suffix}"), &[1]).map(|v| v[0]));
+                let [pre, post, res] = values;
+                gpu.put(&[pre?, post?, res?])
+            })?,
+            bias: self.fp32(&format!("{name}.bias"), &[HC_MIXES])?,
+            norm: self.bf16(norm, &[D])?,
+        })
+    }
+
+    fn attention(&mut self, name: &str, is_hca: bool) -> Result<Attention> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let (qa, qan, kva, kvan, qb, kv_dim, q_dim, out_dim, sink) = if is_hca {
+            (
+                "linear_q_down_proj",
+                "q_layernorm",
+                "linear_kv_proj",
+                "kv_layernorm",
+                "linear_q_up_proj",
+                KV_RANK,
+                HEADS * KV_RANK,
+                O_GROUPS * O_RANK,
+                "attn_sink",
+            )
+        } else {
+            (
+                "q_a_proj",
+                "q_a_layernorm",
+                "kv_a_proj_with_mqa",
+                "kv_a_layernorm",
+                "q_b_proj",
+                MLA_STRIDE,
+                HEADS * (MLA_NOPE + ROPE),
+                HEADS * MLA_V,
+                "softmax_offset",
+            )
+        };
+        let core = format!("{name}.core_attention");
+        let common = AttnCommon {
+            qa: self.linear(&format!("{name}.{qa}"), Q_RANK, D)?,
+            qan: self.bf16(&format!("{name}.{qan}.weight"), &[Q_RANK])?,
+            kva: self.linear(&format!("{name}.{kva}"), kv_dim, D)?,
+            kvan: self.bf16(&format!("{name}.{kvan}.weight"), &[KV_RANK])?,
+            qb: self.linear(&format!("{name}.{qb}"), q_dim, Q_RANK)?,
+            vha: self.raw(&format!("{name}.vha"), HEADS * HEADS * 4, || {
+                const RANK: usize = 16;
+                let u = f32_values(st, &format!("{name}.vha_postmix_U"), &[HEADS, RANK])?;
+                let v = f32_values(st, &format!("{name}.vha_postmix_V"), &[HEADS, RANK])?;
+                let mut m = Vec::with_capacity(HEADS * HEADS);
+                for (i, v) in v.chunks_exact(RANK).enumerate() {
+                    for (j, u) in u.chunks_exact(RANK).enumerate() {
+                        m.push(
+                            v.iter().zip(u).map(|(v, u)| v * u).sum::<f32>() + f32::from(i == j),
+                        );
+                    }
+                }
+                gpu.put(&m)
+            })?,
+            gate: self.linear(&format!("{name}.gate_proj"), out_dim, Q_RANK)?,
+            out: self.linear(&format!("{name}.o_proj"), D, out_dim)?,
+            sink: self.fp32(&format!("{core}.{sink}"), &[HEADS])?,
+        };
+        if is_hca {
+            let group_name = format!("{name}.linear_o_group_proj");
+            let mut grouped = Vec::with_capacity(O_GROUPS);
+            let mut bf = None;
+            for g in 0..O_GROUPS {
+                grouped.push(self.q4(&format!("{group_name}.{g}"), O_RANK, D, || {
+                    if bf.is_none() {
+                        bf = Some(gpu.fp8(
+                            st,
+                            &group_name,
+                            &format!("{group_name}_scale_inv"),
+                            (O_GROUPS * O_RANK, D),
+                        )?);
+                    }
+                    gpu.pack(bf.as_ref().unwrap(), g * O_RANK, O_RANK, D)
+                })?);
+            }
+            let comp = format!("{core}.compressor");
+            return Ok(Attention::Hca(Box::new(Hca {
+                common,
+                grouped,
+                comp_kv: self.bf16(&format!("{comp}.linear_wkv.weight"), &[KV_RANK, D])?,
+                comp_gate: self.bf16(&format!("{comp}.linear_wgate.weight"), &[KV_RANK, D])?,
+                comp_ape: self.fp32(&format!("{comp}.ape"), &[C128, KV_RANK])?,
+                comp_norm: self.bf16(&format!("{comp}.norm.weight"), &[KV_RANK])?,
+            })));
+        }
+        let mut split = None;
+        let split_weights = || -> Result<_> {
+            let bf = gpu.fp8(
+                st,
+                &format!("{name}.kv_b_proj.weight"),
+                &format!("{name}.kv_b_proj.weight_scale_inv"),
+                (HEADS * (MLA_NOPE + MLA_V), KV_RANK),
+            )?;
+            let data: Vec<u16> =
+                super::download(gpu.stream, &bf, HEADS * (MLA_NOPE + MLA_V) * KV_RANK)?;
+            let mut uk = Vec::with_capacity(HEADS * KV_RANK * MLA_NOPE);
+            let mut uv = Vec::with_capacity(HEADS * MLA_V * KV_RANK);
+            for head in data.chunks_exact((MLA_NOPE + MLA_V) * KV_RANK) {
+                let (k, v) = head.split_at(MLA_NOPE * KV_RANK);
+                uk.extend(transpose(k, MLA_NOPE, KV_RANK));
+                uv.extend_from_slice(v);
+            }
+            Ok((uk, uv))
+        };
+        let uk = self.raw(
+            &format!("{name}.uk"),
+            HEADS * KV_RANK * MLA_NOPE * 2,
+            || {
+                let (uk, uv) = split_weights()?;
+                split = Some(uv);
+                gpu.put(&uk)
+            },
+        )?;
+        let uv = self.raw(&format!("{name}.uv"), HEADS * MLA_V * KV_RANK * 2, || {
+            gpu.put(&split.take().ok_or("missing MLA value weights")?)
+        })?;
+        let idx = format!("{core}.indexer");
+        let flash = if let Some(st) = self.flash {
+            let gate = format!("{idx}.linear_gate.weight");
+            let bias = format!("{idx}.flashindexer_bias");
+            Some(FlashIndexer {
+                gate: self.raw(&gate, HEADS * D * 2, || gpu.bf16(st, &gate, &[HEADS, D]))?,
+                bias: self.raw(&bias, HEADS * 4, || {
+                    gpu.put(&f32_values(st, &bias, &[HEADS])?)
+                })?,
+            })
+        } else {
+            None
+        };
+        Ok(Attention::Mla(Box::new(Mla {
+            common,
+            uk,
+            uv,
+            flash,
+            idx_q: self.linear(&format!("{idx}.wq_b"), HEADS * IDX_DIM, Q_RANK)?,
+            idx_k: self.bf16(&format!("{idx}.wk.weight"), &[IDX_DIM, D])?,
+            idx_w: self.bf16(&format!("{idx}.weights_proj.weight"), &[HEADS, D])?,
+            idx_kn: self.bf16(&format!("{idx}.k_norm.weight"), &[IDX_DIM])?,
+            idx_kb: self.bf16(&format!("{idx}.k_norm.bias"), &[IDX_DIM])?,
+        })))
+    }
+
+    fn mlp(&mut self, p: &str, width: usize, [gate, up, down]: [&str; 3]) -> Result<Mlp> {
+        Ok(Mlp {
+            gate: self.linear(&format!("{p}.{gate}"), width, D)?,
+            up: self.linear(&format!("{p}.{up}"), width, D)?,
+            down: self.linear(&format!("{p}.{down}"), D, width)?,
+        })
+    }
+
+    fn dense(&mut self, cfg: &Ernie55Config, bf16_head: bool) -> Result<DenseWeights> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let mut layers = Vec::with_capacity(LAYERS);
+        for (i, ratio) in cfg.compress_ratios.iter().enumerate() {
+            let p = format!("model.layers.{i}");
+            let attn_mix = self.mix(
+                &format!("{p}.self_attention_hyper_connection"),
+                &format!("{p}.input_layernorm.weight"),
+            )?;
+            let ffn_mix = self.mix(
+                &format!("{p}.mlp_hyper_connection"),
+                &format!("{p}.post_attention_layernorm.weight"),
+            )?;
+            let attn = self.attention(&format!("{p}.self_attn"), *ratio > 0)?;
+            let ffn = if i == 0 {
+                FeedForward::Dense(self.mlp(
+                    &format!("{p}.mlp"),
+                    DENSE_FFN,
+                    ["gate_proj", "up_proj", "down_proj"],
+                )?)
+            } else {
+                let m = format!("{p}.block_sparse_moe");
+                FeedForward::Moe(Box::new(Moe {
+                    router: self.raw(&format!("{m}.routers"), 2 * EXPERTS * D * 2, || {
+                        let mut pair =
+                            read(st, &format!("{m}.gate.weight"), &[EXPERTS, D], "BF16", 2)?;
+                        pair.extend(read(
+                            st,
+                            &format!("{m}.gate.weight_1"),
+                            &[EXPERTS, D],
+                            "BF16",
+                            2,
+                        )?);
+                        gpu.put(&pair)
+                    })?,
+                    bias: self.fp32(&format!("{m}.e_score_correction_bias"), &[EXPERTS])?,
+                    scale: self
+                        .fp32(&format!("{m}.gate.routed_scaling_factor_param"), &[EXPERTS])?,
+                    fc1: self.linear(&format!("{m}.fc1_latent_proj"), LATENT, D)?,
+                    fc2: self.linear(&format!("{m}.fc2_latent_proj"), D, LATENT)?,
+                    norm: self.bf16(&format!("{m}.latent_norm.weight"), &[LATENT])?,
+                    shared: self.mlp(&format!("{m}.shared_experts"), LATENT, ["w1", "w3", "w2"])?,
+                }))
+            };
+            layers.push(Layer {
+                attn_mix,
+                ffn_mix,
+                attn,
+                ffn,
+            });
+        }
+        let head = if bf16_head {
+            Head::Bf16(self.bf16("lm_head.weight", &[VOCAB, D])?)
+        } else {
+            Head::Q4(self.q4("lm_head.weight", VOCAB, D, || {
+                // Bound cold packing workspace and transfers for the 1.53 GiB head.
+                let loc = st.get("lm_head.weight")?;
+                if loc.dtype != "BF16" || loc.shape != [VOCAB, D] || loc.nbytes != VOCAB * D * 2 {
+                    return Err("invalid ERNIE-5.5 head tensor".into());
+                }
+                let qdata = gpu.ctx.alloc_device(VOCAB * D / 2)?;
+                let scales = gpu.ctx.alloc_device(VOCAB * D / 16)?;
+                const CHUNK: usize = 4096;
+                let mut raw = vec![0u8; CHUNK * D * 2];
+                let temp = gpu.ctx.alloc_device(raw.len())?;
+                for start in (0..VOCAB).step_by(CHUNK) {
+                    let n = CHUNK.min(VOCAB - start);
+                    let chunk = &mut raw[..n * D * 2];
+                    st.read_range("lm_head.weight", start * D * 2, chunk)?;
+                    upload(gpu.stream, &temp, chunk)?;
+                    gpu.linear.pack_bf16_to_q4_into(
+                        gpu.stream,
+                        temp.ptr(),
+                        qdata.at(start * D / 2),
+                        scales.at(start * D / 16),
+                        n,
+                        D,
+                    )?;
+                }
+                gpu.stream.synchronize()?;
+                Ok(Q4Weight {
+                    qdata,
+                    scales,
+                    n: VOCAB,
+                    k: D,
+                })
+            })?)
+        };
+        let name = "model.mhc_contract.hc_head_fn";
+        let head_mix = Mix {
+            projection: self.raw(name, HC_STREAMS * D * HC_STREAMS * 4, || {
+                gpu.put(&transpose(
+                    &f32_values(st, name, &[HC_STREAMS * D, HC_STREAMS])?,
+                    HC_STREAMS * D,
+                    HC_STREAMS,
+                ))
+            })?,
+            scale: self.fp32("model.mhc_contract.hc_head_scale", &[1])?,
+            bias: self.fp32("model.mhc_contract.hc_head_base", &[HC_STREAMS])?,
+            norm: self.bf16("model.norm.weight", &[D])?,
+        };
+        Ok(DenseWeights {
+            layers,
+            head_mix,
+            head,
+            ranges: self.fp32("model.lm_head.multimax_ranges", &[4])?,
+            ts: self.fp32("model.lm_head.multimax_ts", &[4])?,
+        })
+    }
+}

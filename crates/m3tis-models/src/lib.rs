@@ -3,6 +3,7 @@
 pub mod dflash2;
 pub mod dflash_gen;
 pub mod engine;
+pub mod ernie55;
 pub(crate) mod fs_private;
 pub mod glm53;
 pub mod inkling2;
