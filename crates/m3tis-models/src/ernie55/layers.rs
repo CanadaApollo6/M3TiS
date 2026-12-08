@@ -1,15 +1,15 @@
 use super::{
     Ernie55Engine, Result,
     config::*,
-    download,
     state::{Ernie55State, HcaState, LayerState, MlaState, PARTIAL_BANKS},
     upload,
-    weights::{Attention, FeedForward, Hca, Head, Mix, Mla, Mlp, Moe},
+    weights::{Attention, FeedForward, GroupedAttention, Hca, Mix, Mla, Mlp, Moe},
 };
+use crate::glm53::ForwardOpts;
 use m3tis_cache::{PF_RING_BUFS, PF_WAVE_SLOTS, TieredExpertPool};
 use m3tis_cuda::ernie55_ops::{Bf16, Bytes, ExpertGroups, ExpertMatrix, F32, I32};
 use m3tis_cuda::linear::Q4Weight;
-use m3tis_cuda::{CudaContext, DeviceBuf};
+use m3tis_cuda::{CudaContext, DeviceBuf, Event, PinnedHostBuf, Stream};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -18,16 +18,16 @@ const INDEX_SCRATCH_BYTES: usize = 16 << 20;
 
 pub(super) struct Scratch {
     embed: DeviceBuf,
-    pos: DeviceBuf,
+    pub(super) pos: DeviceBuf,
     residual: [DeviceBuf; 2],
     post: DeviceBuf,
     comb: DeviceBuf,
-    x: DeviceBuf,
-    y: DeviceBuf,
+    pub(super) x: DeviceBuf,
+    pub(super) y: DeviceBuf,
     shared: DeviceBuf,
     q_low: DeviceBuf,
-    kv: DeviceBuf,
-    kv_norm: DeviceBuf,
+    pub(super) kv: DeviceBuf,
+    pub(super) kv_norm: DeviceBuf,
     q: DeviceBuf,
     q_nope: DeviceBuf,
     q_pe: DeviceBuf,
@@ -55,6 +55,7 @@ pub(super) struct Scratch {
     router: DeviceBuf,
     router_ids: DeviceBuf,
     router_weights: DeviceBuf,
+    router_ranks: DeviceBuf,
     expert_slots: DeviceBuf,
     expert_offsets: DeviceBuf,
     expert_group_counts: DeviceBuf,
@@ -69,20 +70,27 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub(super) fn new(ctx: &Arc<CudaContext>, max_ctx: usize, rows: usize) -> Result<Self> {
+    pub(super) fn new(
+        ctx: &Arc<CudaContext>,
+        max_ctx: usize,
+        rows: usize,
+        batch: usize,
+    ) -> Result<Self> {
         let a = |n| ctx.alloc_device(n);
         let bf = |n| a(rows * n * 2);
         let f32 = |n| a(rows * n * 4);
+        let wide = |n| a(batch * n * 2);
+        let mlp = || a((rows * DENSE_FFN).max(batch * LATENT) * 2);
         let idx_score_elements = (INDEX_SCRATCH_BYTES / 4).min(rows * max_ctx);
         Ok(Self {
             embed: bf(D)?,
-            pos: f32(1)?,
-            residual: [bf(HC_STREAMS * D)?, bf(HC_STREAMS * D)?],
-            post: f32(HC_STREAMS)?,
-            comb: f32(HC_STREAMS * HC_STREAMS)?,
-            x: bf(D)?,
-            y: bf(D)?,
-            shared: bf(D)?,
+            pos: a(batch * 4)?,
+            residual: [wide(HC_STREAMS * D)?, wide(HC_STREAMS * D)?],
+            post: a(batch * HC_STREAMS * 4)?,
+            comb: a(batch * HC_STREAMS * HC_STREAMS * 4)?,
+            x: wide(D)?,
+            y: wide(D)?,
+            shared: wide(D)?,
             q_low: bf(Q_RANK)?,
             kv: bf(MLA_STRIDE)?,
             kv_norm: bf(KV_RANK)?,
@@ -107,115 +115,148 @@ impl Scratch {
             idx_score_elements,
             idx_indices: f32(SELECTION)?,
             idx_lens: f32(1)?,
-            mlp_gate: bf(DENSE_FFN)?,
-            mlp_up: bf(DENSE_FFN)?,
-            mlp_hidden: bf(DENSE_FFN)?,
-            latent_in: bf(LATENT)?,
-            latent_out: bf(LATENT)?,
-            router: f32(2 * EXPERTS)?,
-            router_ids: f32(TOP_K)?,
-            router_weights: f32(TOP_K)?,
+            mlp_gate: mlp()?,
+            mlp_up: mlp()?,
+            mlp_hidden: mlp()?,
+            latent_in: wide(LATENT)?,
+            latent_out: wide(LATENT)?,
+            router: a(batch * 2 * EXPERTS * 4)?,
+            router_ids: a(batch * TOP_K * 4)?,
+            router_weights: a(batch * TOP_K * 4)?,
+            router_ranks: a(DECODE_ROWS * TOP_K * 4)?,
             expert_slots: a(EXPERTS * 4)?,
             expert_offsets: a(2 * EXPERTS * 4)?,
             expert_group_counts: a(EXPERTS * 4)?,
-            expert_tokens: f32(TOP_K)?,
-            expert_weights: f32(TOP_K)?,
-            expert_inverse: f32(TOP_K)?,
-            expert_mid: bf(TOP_K * LATENT)?,
-            expert_out: bf(TOP_K * LATENT)?,
+            expert_tokens: a(batch * TOP_K * 4)?,
+            expert_weights: a(batch * TOP_K * 4)?,
+            expert_inverse: a(batch * TOP_K * 4)?,
+            expert_mid: wide(TOP_K * LATENT)?,
+            expert_out: wide(TOP_K * LATENT)?,
             logits: a(DECODE_ROWS.min(max_ctx) * VOCAB * 4)?,
-            greedy_id: a(4)?,
-            greedy_value: a(4)?,
+            greedy_id: a(DECODE_ROWS * 4)?,
+            greedy_value: a(DECODE_ROWS * 4)?,
         })
     }
 }
 
-struct Forward<'a> {
-    engine: &'a mut Ernie55Engine,
-    rows: usize,
-    end: usize,
+pub(super) struct RouteIo {
+    ids: PinnedHostBuf,
+    weights: PinnedHostBuf,
+    ranks: PinnedHostBuf,
+    slots: PinnedHostBuf,
+    ready: Event,
+    // Route predictions from the most recent visit, ordered by router rank.
+    recent: Vec<Vec<usize>>,
+}
+
+impl RouteIo {
+    pub(super) fn new(ctx: &Arc<CudaContext>, batch: usize, layers: usize) -> Result<Self> {
+        Ok(Self {
+            ids: ctx.alloc_pinned(batch * TOP_K * 4)?,
+            weights: ctx.alloc_pinned(batch * TOP_K * 4)?,
+            ranks: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
+            slots: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
+            ready: ctx.event()?,
+            recent: vec![Vec::new(); layers],
+        })
+    }
 }
 
 impl Ernie55Engine {
     pub(crate) fn forward_prefill(&mut self, tokens: &[i32]) -> Result<()> {
-        for chunk in tokens.chunks(self.chunk_rows) {
-            self.forward_rows(chunk, false, None)?;
+        let tap_start = (self.state.pos + tokens.len()).saturating_sub(SWA);
+        for batch in tokens.chunks(self.prefill_batch) {
+            let start = self.state.pos;
+            let rows = self.forward_rows(batch, false, None, tap_start)?;
+            let end = start + rows;
+            if end > tap_start && self.dspark.is_some() {
+                self.ingest_draft(start.max(tap_start), rows.min(end - tap_start))?;
+            }
         }
         Ok(())
     }
 
-    /// Append up to eight rows and retain each row's logits in order for verification.
-    /// Optional DSpark taps receive the four-stream mean after layers 40, 41 and 42.
+    /// Append up to eight verify rows and keep logits and DSpark taps for the surviving prefix.
     pub(crate) fn forward_decode_rows(
         &mut self,
         tokens: &[i32],
-        aux_states: Option<&[DeviceBuf; 3]>,
-    ) -> Result<&DeviceBuf> {
+        cumulative_confidence: Option<&[f32]>,
+    ) -> Result<usize> {
         if !(1..=DECODE_ROWS).contains(&tokens.len()) {
             return Err("ERNIE-5.5 decode requires 1 to 8 rows".into());
         }
-        self.forward_rows(tokens, true, aux_states)?;
-        Ok(&self.scratch.logits)
+        self.forward_rows(tokens, true, cumulative_confidence, self.state.pos)
     }
 
     fn forward_rows(
         &mut self,
         tokens: &[i32],
-        all_logits: bool,
-        aux: Option<&[DeviceBuf; 3]>,
-    ) -> Result<()> {
-        let end = self
-            .state
-            .pos
-            .checked_add(tokens.len())
-            .ok_or("ERNIE-5.5 context overflow")?;
-        if end > self.state.max_ctx || tokens.iter().any(|&id| id < 0 || id as usize >= VOCAB) {
+        decode: bool,
+        cumulative_confidence: Option<&[f32]>,
+        tap_start: usize,
+    ) -> Result<usize> {
+        let end = self.state.pos + tokens.len();
+        if end > self.state.max_ctx || tokens.iter().any(|&id| !(0..VOCAB as i32).contains(&id)) {
             return Err("ERNIE-5.5 context or token ID out of range".into());
         }
-        let mut f = Forward {
-            engine: self,
-            rows: tokens.len(),
-            end,
+        let ahead = if !decode {
+            self.pool.pf_begin(&self.stream)?;
+            (tokens.len() > self.chunk_rows)
+                .then(|| AheadPlan::start(&mut self.pool))
+                .flatten()
+        } else {
+            None
         };
-        match f.run(tokens, all_logits, aux) {
-            Ok(()) => {
-                self.state.commit(tokens);
-                Ok(())
+        let run = self.run_target(
+            tokens,
+            decode,
+            cumulative_confidence,
+            tap_start,
+            ahead.as_ref(),
+        );
+        if run.is_err() {
+            let _ = self.pool.pf_reap_nvme_wave();
+        }
+        let drained = if decode { Ok(()) } else { self.pool.pf_end() };
+        match run.and_then(|rows| {
+            drained?;
+            Ok(rows)
+        }) {
+            Ok(rows) => {
+                self.state.commit(&tokens[..rows]);
+                self.state.record_partial_forward(end);
+                Ok(rows)
             }
             Err(err) => {
                 let _ = self.stream.synchronize();
                 self.state.reset();
+                if let Some(draft) = &mut self.dspark {
+                    draft.reset();
+                }
                 Err(err)
             }
         }
     }
-}
 
-impl Forward<'_> {
-    fn run(
+    fn run_target(
         &mut self,
         tokens: &[i32],
-        all_logits: bool,
-        aux: Option<&[DeviceBuf; 3]>,
-    ) -> Result<()> {
-        // The layer traversal borrows immutable parameters independently from the mutable expert pool.
-        let e = &mut *self.engine;
+        decode: bool,
+        cumulative_confidence: Option<&[f32]>,
+        tap_start: usize,
+        ahead: Option<&AheadPlan>,
+    ) -> Result<usize> {
+        let e = self;
         let s = &e.scratch;
-        let mut embed = vec![0u16; self.rows * D];
-        e.weights.embed.gather_bf16(tokens, -1, None, &mut embed);
-        upload(&e.stream, &s.embed, &embed)?;
-        let positions: Vec<i32> = (e.state.pos as i32..self.end as i32).collect();
+        let pos = e.state.pos;
+        let mut rows = tokens.len();
+        let tile = if decode { rows } else { e.chunk_rows };
+        let positions: Vec<i32> = (pos as i32..(pos + rows) as i32).collect();
         upload(&e.stream, &s.pos, &positions)?;
-        e.glm.embed_broadcast_bf16(
-            &e.stream,
-            s.embed.ptr(),
-            s.residual[0].ptr(),
-            self.rows,
-            D,
-            HC_STREAMS,
-        )?;
-
-        let block = Block {
+        for (i, tokens) in tokens.chunks(tile).enumerate() {
+            s.embed(&e.stream, &e.glm, &e.weights.embed, tokens, i * tile)?;
+        }
+        let mut block = Block {
             stream: &e.stream,
             ops: &e.ops,
             glm: &e.glm,
@@ -225,8 +266,9 @@ impl Forward<'_> {
             cfg: &e.cfg,
             state: &e.state,
             s,
-            rows: self.rows,
-            end: self.end,
+            rows,
+            end: pos + rows,
+            offset: 0,
         };
         for (l, (w, st)) in e
             .weights
@@ -236,73 +278,93 @@ impl Forward<'_> {
             .zip(&e.state.layers)
             .enumerate()
         {
-            block.pre(&w.attn_mix, 0)?;
-            match (&w.attn, st) {
-                (Attention::Hca(w), LayerState::Hca(st)) => block.hca(w, st)?,
-                (Attention::Mla(w), LayerState::Mla(st)) => block.mla(w, st)?,
-                _ => return Err("ERNIE-5.5 layer weights and state disagree".into()),
+            for start in (0..rows).step_by(tile) {
+                block.rows = tile.min(rows - start);
+                block.offset = start;
+                block.end = pos + start + block.rows;
+                block.pre(&w.attn_mix, 0)?;
+                match (&w.attn, st) {
+                    (Attention::Hca(w), LayerState::Hca(st)) => block.hca(w, st)?,
+                    (Attention::Mla(w), LayerState::Mla(st)) => block.mla(w, st)?,
+                    _ => return Err("ERNIE-5.5 layer weights and state disagree".into()),
+                }
+                block.post(0)?;
+                if let FeedForward::Dense(w) = &w.ffn {
+                    block.pre(&e.weights.dense.layers[l].ffn_mix, 1)?;
+                    block.mlp(w, &s.y)?;
+                    block.post(1)?;
+                }
             }
-            block.post(0)?;
-            block.pre(&w.ffn_mix, 1)?;
-            match &w.ffn {
-                FeedForward::Dense(w) => block.mlp(w, &s.y)?,
-                FeedForward::Moe(w) => block.moe(w, (l - 1) * EXPERTS, &mut e.pool)?,
+            if let FeedForward::Moe(moe) = &w.ffn {
+                block.rows = rows;
+                block.offset = 0;
+                block.end = pos + rows;
+                block.pre(&w.ffn_mix, 1)?;
+                let layer = l - 1;
+                rows = block.moe(
+                    moe,
+                    layer,
+                    &mut e.pool,
+                    &mut e.route_io,
+                    if decode {
+                        Some(DecodeRouting {
+                            opts: e.fwd_opts,
+                            cumulative_confidence,
+                            next_layer: (l + 1 < LAYERS).then_some(layer + 1),
+                        })
+                    } else if rows <= DECODE_ROWS {
+                        Some(DecodeRouting {
+                            opts: ForwardOpts {
+                                spec_prefetch_p: 0,
+                                ..ForwardOpts::default()
+                            },
+                            cumulative_confidence: None,
+                            next_layer: None,
+                        })
+                    } else {
+                        None
+                    },
+                    ahead,
+                )?;
+                block.rows = rows;
+                block.post(1)?;
             }
-            block.post(1)?;
-            if let Some(aux) = aux.filter(|_| l >= LAYERS - 3) {
-                e.ops.stream_mean_bf16(
+            if let Some(draft) = &e.dspark
+                && let Ok(slot) = e
+                    .weights
+                    .dspark
+                    .as_ref()
+                    .unwrap()
+                    .cfg
+                    .target_layers
+                    .binary_search(&l)
+                && pos + rows > tap_start
+            {
+                let first = tap_start.saturating_sub(pos);
+                draft.capture(
                     &e.stream,
-                    Bf16::new(&s.residual[0])?,
-                    Bf16::new(&aux[l - (LAYERS - 3)])?,
-                    self.rows as u32,
-                    D as u32,
+                    &e.ops,
+                    &e.glm,
+                    &s.residual[0],
+                    first,
+                    rows - first,
+                    slot,
                 )?;
             }
         }
         let w = &e.weights.dense;
-        let (start, n) = if all_logits {
-            (0, self.rows)
-        } else {
-            (self.rows - 1, 1)
-        };
-        e.ops.hc_head(
+        let (first, n) = if decode { (0, rows) } else { (rows - 1, 1) };
+        s.contract(
             &e.stream,
-            Bf16::new(&s.residual[0])?.slice(start * HC_STREAMS * D, n * HC_STREAMS * D)?,
-            F32::new(&w.head_mix.projection)?,
-            F32::new(&w.head_mix.scale)?,
-            F32::new(&w.head_mix.bias)?,
-            Some(Bf16::new(&w.head_mix.norm)?),
-            Bf16::new(&s.x)?,
-            n as u32,
-            D as u32,
-            e.cfg.eps,
-            e.cfg.hc_eps,
-            e.cfg.eps,
+            &e.ops,
+            &e.cfg,
+            &w.head_mix,
+            first,
+            n,
+            Some(&w.head_mix.norm),
         )?;
-        match &w.head {
-            Head::Bf16(head) => e.linear.linear_bf16(
-                &e.stream,
-                s.x.ptr(),
-                D,
-                head.ptr(),
-                s.logits.ptr(),
-                VOCAB,
-                n,
-                VOCAB,
-                D,
-                true,
-            )?,
-            Head::Q4(head) => e.linear.linear_q4(
-                &e.stream,
-                s.x.ptr(),
-                D,
-                head,
-                s.logits.ptr(),
-                VOCAB,
-                n,
-                true,
-            )?,
-        }
+        w.head
+            .project(&e.stream, &e.linear, s.x.ptr(), s.logits.ptr(), n, D)?;
         e.ops.multimax_f32(
             &e.stream,
             F32::new(&s.logits)?,
@@ -311,36 +373,93 @@ impl Forward<'_> {
             n as u32,
             VOCAB as u32,
         )?;
-        e.stream.dtod_async(
-            e.state.last_logits.ptr(),
-            s.logits.at((n - 1) * VOCAB * 4),
+        e.keep_logits(n - 1)?;
+        e.stream.synchronize()?;
+        Ok(rows)
+    }
+
+    pub(super) fn keep_logits(&self, row: usize) -> Result<()> {
+        self.stream.dtod_async(
+            self.state.last_logits.ptr(),
+            self.scratch.logits.at(row * VOCAB * 4),
             VOCAB * 4,
         )?;
-        e.stream.synchronize()?;
         Ok(())
     }
 }
 
-struct Block<'a> {
-    stream: &'a m3tis_cuda::Stream,
-    ops: &'a m3tis_cuda::ernie55_ops::Ernie55Ops,
-    glm: &'a m3tis_cuda::glm_ops::GlmOpsKernels,
-    linear: &'a m3tis_cuda::linear::LinearKernels,
-    add: &'a m3tis_cuda::dflash_gen::DFlashGenKernels,
-    nv: &'a m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels,
-    cfg: &'a Ernie55Config,
-    state: &'a Ernie55State,
-    s: &'a Scratch,
-    rows: usize,
-    end: usize,
+impl Scratch {
+    pub(super) fn embed(
+        &self,
+        stream: &Stream,
+        glm: &m3tis_cuda::glm_ops::GlmOpsKernels,
+        table: &crate::qwen35_moe::EmbedTable,
+        tokens: &[i32],
+        first: usize,
+    ) -> Result<()> {
+        let mut embed = vec![0u16; tokens.len() * D];
+        table.gather_bf16(tokens, -1, None, &mut embed);
+        upload(stream, &self.embed, &embed)?;
+        glm.embed_broadcast_bf16(
+            stream,
+            self.embed.ptr(),
+            self.residual[0].at(first * HC_STREAMS * D * 2),
+            tokens.len(),
+            D,
+            HC_STREAMS,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn contract(
+        &self,
+        stream: &Stream,
+        ops: &m3tis_cuda::ernie55_ops::Ernie55Ops,
+        cfg: &Ernie55Config,
+        mix: &Mix,
+        first: usize,
+        rows: usize,
+        norm: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        ops.hc_head(
+            stream,
+            Bf16::new(&self.residual[0])?.slice(first * HC_STREAMS * D, rows * HC_STREAMS * D)?,
+            F32::new(&mix.projection)?,
+            F32::new(&mix.scale)?,
+            F32::new(&mix.bias)?,
+            norm.map(Bf16::new).transpose()?,
+            Bf16::new(&self.x)?,
+            rows as u32,
+            D as u32,
+            cfg.eps,
+            cfg.hc_eps,
+            cfg.eps,
+        )?;
+        Ok(())
+    }
+}
+
+pub(super) struct Block<'a> {
+    pub(super) stream: &'a m3tis_cuda::Stream,
+    pub(super) ops: &'a m3tis_cuda::ernie55_ops::Ernie55Ops,
+    pub(super) glm: &'a m3tis_cuda::glm_ops::GlmOpsKernels,
+    pub(super) linear: &'a m3tis_cuda::linear::LinearKernels,
+    pub(super) add: &'a m3tis_cuda::dflash_gen::DFlashGenKernels,
+    pub(super) nv: &'a m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels,
+    pub(super) cfg: &'a Ernie55Config,
+    pub(super) state: &'a Ernie55State,
+    pub(super) s: &'a Scratch,
+    pub(super) rows: usize,
+    pub(super) end: usize,
+    pub(super) offset: usize,
 }
 
 impl Block<'_> {
-    fn pre(&self, w: &Mix, src: usize) -> Result<()> {
+    pub(super) fn pre(&self, w: &Mix, src: usize) -> Result<()> {
         let s = self.s;
         self.ops.mhc_pre(
             self.stream,
-            Bf16::new(&s.residual[src])?,
+            self.residual(src)?,
             F32::new(&w.projection)?,
             F32::new(&w.scale)?,
             F32::new(&w.bias)?,
@@ -358,22 +477,31 @@ impl Block<'_> {
         Ok(())
     }
 
-    fn post(&self, src: usize) -> Result<()> {
+    pub(super) fn post(&self, src: usize) -> Result<()> {
         let s = self.s;
         self.ops.mhc_post(
             self.stream,
-            Bf16::new(&s.residual[src])?,
+            self.residual(src)?,
             Bf16::new(&s.y)?,
             F32::new(&s.post)?,
             F32::new(&s.comb)?,
-            Bf16::new(&s.residual[1 - src])?,
+            self.residual(1 - src)?,
             self.rows as u32,
             D as u32,
         )?;
         Ok(())
     }
 
-    fn q4(&self, x: &DeviceBuf, w: &Q4Weight, out: &DeviceBuf) -> Result<()> {
+    fn residual(&self, index: usize) -> Result<Bf16<'_>> {
+        Ok(Bf16::new(&self.s.residual[index])?
+            .slice(self.offset * HC_STREAMS * D, self.rows * HC_STREAMS * D)?)
+    }
+
+    fn positions(&self) -> Result<I32<'_>> {
+        Ok(I32::new(&self.s.pos)?.slice(self.offset, self.rows)?)
+    }
+
+    pub(super) fn q4(&self, x: &DeviceBuf, w: &Q4Weight, out: &DeviceBuf) -> Result<()> {
         self.linear.linear_q4(
             self.stream,
             x.ptr(),
@@ -411,7 +539,7 @@ impl Block<'_> {
         Ok(())
     }
 
-    fn norm(
+    pub(super) fn norm(
         &self,
         x: &DeviceBuf,
         stride: usize,
@@ -459,9 +587,9 @@ impl Block<'_> {
 
     fn hca(&self, w: &Hca, st: &HcaState) -> Result<()> {
         let (s, t, stream) = (self.s, self.rows as u32, self.stream);
-        let pos = I32::new(&s.pos)?;
+        let pos = self.positions()?;
         let rope = F32::new(&self.state.hca_rope)?;
-        self.query(&w.common)?;
+        self.query(&w.attn.common)?;
         self.ops.hca_qnorm_rope_kv_insert(
             stream,
             Some(Bf16::new(&s.q)?),
@@ -481,12 +609,13 @@ impl Block<'_> {
             let score = F32::new(&s.comp_score)?;
             let ape = F32::new(&w.comp_ape)?;
             let norm = Bf16::new(&w.comp_norm)?;
-            let mut start = self.state.pos;
+            let tile_start = self.end - self.rows;
+            let mut start = tile_start;
             while start < self.end {
                 let block = start / C128;
                 let bank = block % PARTIAL_BANKS;
                 let n = ((block + 1) * C128).min(self.end) - start;
-                let row = start - self.state.pos;
+                let row = start - tile_start;
                 self.ops.hca_compress_save_and_flush(
                     stream,
                     kv.slice(row * KV_RANK, n * KV_RANK)?,
@@ -504,14 +633,49 @@ impl Block<'_> {
                 start += n;
             }
         }
+        self.grouped_attend(&w.attn, &st.swa_kv_cache, comp, rope, None)
+    }
+
+    pub(super) fn dspark_attention(
+        &self,
+        w: &GroupedAttention,
+        ring: &DeviceBuf,
+        prefix: &DeviceBuf,
+    ) -> Result<()> {
+        self.query(&w.common)?;
+        let rope = F32::new(&self.state.mla_rope)?;
+        self.ops.hca_qnorm_rope_kv_insert(
+            self.stream,
+            Some(Bf16::new(&self.s.q)?),
+            Bf16::new(&self.s.kv_norm)?,
+            self.positions()?,
+            rope,
+            Bf16::new(ring)?,
+            self.rows as u32,
+            SWA_RING as u32,
+            self.cfg.eps,
+        )?;
+        self.grouped_attend(w, ring, None, rope, Some(I32::new(prefix)?))
+    }
+
+    fn grouped_attend(
+        &self,
+        w: &GroupedAttention,
+        ring: &DeviceBuf,
+        comp: Option<Bf16>,
+        rope: F32,
+        prefix: Option<I32>,
+    ) -> Result<()> {
+        let (s, t, stream) = (self.s, self.rows as u32, self.stream);
+        let pos = self.positions()?;
         self.ops.hca_attend(
             stream,
             Bf16::new(&s.q)?,
-            Bf16::new(&st.swa_kv_cache)?,
+            Bf16::new(ring)?,
             comp,
             F32::new(&w.common.sink)?,
             pos,
-            None,
+            prefix,
             Bf16::new(&s.attn)?,
             t,
             SWA_RING as u32,
@@ -544,7 +708,7 @@ impl Block<'_> {
 
     fn mla(&self, w: &Mla, st: &MlaState) -> Result<()> {
         let (s, t, stream) = (self.s, self.rows as u32, self.stream);
-        let pos = I32::new(&s.pos)?;
+        let pos = self.positions()?;
         let rope = F32::new(&self.state.mla_rope)?;
         self.query(&w.common)?;
         let head_width = MLA_NOPE + ROPE;
@@ -715,42 +879,117 @@ impl Block<'_> {
         self.q4(&s.mlp_hidden, &w.down, out)
     }
 
-    fn moe(&self, w: &Moe, base: usize, pool: &mut TieredExpertPool) -> Result<()> {
+    pub(super) fn moe(
+        &mut self,
+        w: &Moe,
+        layer: usize,
+        pool: &mut TieredExpertPool,
+        io: &mut RouteIo,
+        decode: Option<DecodeRouting<'_>>,
+        ahead: Option<&AheadPlan>,
+    ) -> Result<usize> {
         let (s, stream) = (self.s, self.stream);
+        let base = layer * EXPERTS;
+        let needs_rank = decode.is_some();
         self.bf16(&s.x, &w.router, &s.router, 2 * EXPERTS, D, true)?;
-        self.ops.split_router(
+        self.ops.split_router_with_ranks(
             stream,
             F32::new(&s.router)?,
             F32::new(&w.bias)?,
             F32::new(&w.scale)?,
             I32::new(&s.router_ids)?,
             F32::new(&s.router_weights)?,
+            needs_rank.then(|| I32::new(&s.router_ranks)).transpose()?,
             self.rows as u32,
             EXPERTS as u32,
             TOP_K as u32,
         )?;
+        let routes = self.rows * TOP_K;
+        unsafe {
+            stream.dtoh_async(io.ids.as_mut_ptr(), s.router_ids.ptr(), routes * 4)?;
+            stream.dtoh_async(io.weights.as_mut_ptr(), s.router_weights.ptr(), routes * 4)?;
+            if needs_rank {
+                stream.dtoh_async(io.ranks.as_mut_ptr(), s.router_ranks.ptr(), routes * 4)?;
+            }
+        }
+        io.ready.record(stream)?;
         self.q4(&s.x, &w.fc1, &s.latent_in)?;
         self.mlp(&w.shared, &s.shared)?;
-        let tags: Vec<i32> = download(stream, &s.router_ids, self.rows * TOP_K)?;
+        io.ready.synchronize()?;
+
+        let tags = &mut io.ids.as_i32_mut()[..routes];
+        let weights = &mut io.weights.as_f32_mut()[..routes];
         if tags.iter().any(|&id| !(0..EXPERTS as i32).contains(&id)) {
             return Err("ERNIE-5.5 router returned an invalid expert".into());
         }
-        let mut keys = tags
+        if let Some(decode) = decode {
+            // Observe ready prefetches before deciding which routed experts would need disk.
+            pool.poll_spec_only()?;
+            let ranks = &io.ranks.as_i32_mut()[..routes];
+            self.rows = gate_routes(pool, base, tags, weights, ranks, decode);
+            if decode.opts.spec_prefetch_p > 0 {
+                let mut seen = [false; EXPERTS];
+                let recent = &mut io.recent[layer];
+                recent.clear();
+                for rank in 0..TOP_K as i32 {
+                    for i in 0..self.rows * TOP_K {
+                        if ranks[i] == rank && tags[i] >= 0 {
+                            let id = tags[i] as usize;
+                            if !std::mem::replace(&mut seen[id], true) {
+                                recent.push(base + id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let routes = self.rows * TOP_K;
+        let tags = &tags[..routes];
+        let weights = &mut weights[..routes];
+        let mut selected = [false; EXPERTS];
+        for &tag in tags.iter().filter(|&&tag| tag >= 0) {
+            selected[tag as usize] = true;
+        }
+        let keys: Vec<_> = selected
             .iter()
-            .map(|&id| base + id as usize)
-            .collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys.dedup();
-        if self.rows <= DECODE_ROWS && pool.can_demand(&keys) {
-            self.moe_decode(base, pool, &tags, &keys)?;
+            .enumerate()
+            .filter_map(|(id, &use_it)| use_it.then_some(base + id))
+            .collect();
+        if let Some(decode) = decode {
+            if pool.can_demand(&keys) {
+                self.moe_decode(base, pool, tags, weights, &keys, &mut io.slots)?;
+                let launch = (|| -> Result<()> {
+                    if let Some(next) = decode
+                        .next_layer
+                        .filter(|_| decode.opts.spec_prefetch_p > 0)
+                    {
+                        let next_keys = &io.recent[next];
+                        pool.promote_next_layer_ram_async_raw(next_keys, 1)?;
+                        pool.start_spec_prefetch(next_keys, decode.opts.spec_prefetch_p)?;
+                    }
+                    Ok(())
+                })();
+                let release = pool.mark_compute_done(stream);
+                launch?;
+                release?;
+            } else {
+                pool.pf_begin(stream)?;
+                let run = self.moe_prefill(base, pool, tags, weights, &keys, None);
+                if run.is_err() {
+                    let _ = pool.pf_reap_nvme_wave();
+                }
+                let drained = pool.pf_end();
+                run?;
+                drained?;
+            }
         } else {
-            self.moe_prefill(base, pool, &tags, &keys)?;
+            self.moe_prefill(base, pool, tags, weights, &keys, ahead)?;
         }
         self.norm(&s.latent_out, LATENT, &w.norm, &s.latent_out, LATENT)?;
         self.q4(&s.latent_out, &w.fc2, &s.y)?;
         self.add
             .add_bf16(stream, s.y.ptr(), s.shared.ptr(), self.rows * D)?;
-        Ok(())
+        Ok(self.rows)
     }
 
     fn moe_decode(
@@ -758,66 +997,67 @@ impl Block<'_> {
         base: usize,
         pool: &mut TieredExpertPool,
         tags: &[i32],
+        weights: &mut [f32],
         keys: &[usize],
+        staging: &mut PinnedHostBuf,
     ) -> Result<()> {
         let (s, stream, t) = (self.s, self.stream, self.rows as u32);
         pool.demand(stream, base, EXPERTS, keys)?;
-        let compute = (|| -> Result<()> {
-            let slots = tags
-                .iter()
-                .map(|&id| {
-                    pool.vram_cache
-                        .peek(base + id as usize)
-                        .map(|slot| slot as i32)
-                        .ok_or("missing demanded expert slot")
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            upload(stream, &s.expert_slots, &slots)?;
-            let [gate, up, down] = expert_matrices(pool, false)?;
-            let slots = I32::new(&s.expert_slots)?;
-            let x = Bf16::new(&s.latent_in)?;
-            let mid = Bf16::new(&s.expert_mid)?;
-            let weights = F32::new(&s.router_weights)?;
-            let out = Bf16::new(&s.latent_out)?;
-            if self.rows == 1 {
-                self.ops
-                    .mxfp4_moe_gate_up_situ(stream, x, gate, up, slots, mid, TOP_K as u32)?;
-                self.ops.mxfp4_moe_down_reduce(
-                    stream,
-                    mid,
-                    down,
-                    slots,
-                    weights,
-                    out,
-                    TOP_K as u32,
-                )?;
+        let slots = staging.as_i32_mut();
+        for (slot, &tag) in slots.iter_mut().zip(tags) {
+            *slot = if tag < 0 {
+                -1
             } else {
-                self.ops.mxfp4_moe_gate_up_situ_batched(
-                    stream,
-                    x,
-                    gate,
-                    up,
-                    slots,
-                    mid,
-                    t,
-                    TOP_K as u32,
-                )?;
-                self.ops.mxfp4_moe_down_reduce_batched(
-                    stream,
-                    mid,
-                    down,
-                    slots,
-                    weights,
-                    out,
-                    t,
-                    TOP_K as u32,
+                pool.vram_cache
+                    .peek(base + tag as usize)
+                    .ok_or("missing demanded expert slot")? as i32
+            };
+        }
+        // The next layer waits for its router-read event before reusing these host buffers.
+        unsafe {
+            stream.htod_async(s.expert_slots.ptr(), staging.as_ptr(), tags.len() * 4)?;
+            if tags.contains(&-1) {
+                stream.htod_async(
+                    s.router_weights.ptr(),
+                    weights.as_ptr().cast(),
+                    tags.len() * 4,
                 )?;
             }
-            Ok(())
-        })();
-        let release = pool.mark_compute_done(stream);
-        compute?;
-        Ok(release?)
+        }
+        let [gate, up, down] = expert_matrices(pool, false)?;
+        let slots = I32::new(&s.expert_slots)?;
+        let x = Bf16::new(&s.latent_in)?;
+        let mid = Bf16::new(&s.expert_mid)?;
+        let weights = F32::new(&s.router_weights)?;
+        let out = Bf16::new(&s.latent_out)?;
+        if self.rows == 1 {
+            self.ops
+                .mxfp4_moe_gate_up_situ(stream, x, gate, up, slots, mid, TOP_K as u32)?;
+            self.ops
+                .mxfp4_moe_down_reduce(stream, mid, down, slots, weights, out, TOP_K as u32)?;
+        } else {
+            self.ops.mxfp4_moe_gate_up_situ_batched(
+                stream,
+                x,
+                gate,
+                up,
+                slots,
+                mid,
+                t,
+                TOP_K as u32,
+            )?;
+            self.ops.mxfp4_moe_down_reduce_batched(
+                stream,
+                mid,
+                down,
+                slots,
+                weights,
+                out,
+                t,
+                TOP_K as u32,
+            )?;
+        }
+        Ok(())
     }
 
     fn moe_prefill(
@@ -825,12 +1065,12 @@ impl Block<'_> {
         base: usize,
         pool: &mut TieredExpertPool,
         tags: &[i32],
+        weights: &[f32],
         keys: &[usize],
+        ahead: Option<&AheadPlan>,
     ) -> Result<()> {
         let s = self.s;
-        let weights = download::<f32>(self.stream, &s.router_weights, tags.len())?;
-        pool.pf_begin(self.stream)?;
-        let plan = PrefillPlan::new(pool, base, tags, &weights, keys);
+        let plan = PrefillPlan::new(pool, base, tags, weights, keys, ahead);
         upload(self.stream, &s.expert_slots, &plan.slots)?;
         upload(self.stream, &s.expert_offsets, &plan.offsets)?;
         upload(self.stream, &s.expert_group_counts, &plan.counts)?;
@@ -838,11 +1078,19 @@ impl Block<'_> {
         upload(self.stream, &s.expert_weights, &plan.weights)?;
         upload(self.stream, &s.expert_inverse, &plan.inverse)?;
 
-        if let Some(wave) = plan.waves.first() {
-            if let Tier::Nvme(buf) = wave.tier {
-                pool.pf_submit_nvme_wave(buf, &wave.keys)?;
-            }
+        // Submit the first disk wave before launching the resident waves.
+        let mut nvme_waves = plan.waves.iter().filter_map(|wave| match wave.tier {
+            Tier::Nvme(buf) => Some((buf, &wave.keys)),
+            _ => None,
+        });
+        if ahead.is_none()
+            && let Some((buf, keys)) = nvme_waves.next()
+        {
+            pool.pf_submit_nvme_wave(buf, keys)?;
         }
+        let layer = base / EXPERTS;
+        let mut released = ahead.map_or(0, |plan| plan.layer_end[layer]);
+        let mut release_on_copy = [None; PF_RING_BUFS];
         for (i, wave) in plan.waves.iter().enumerate() {
             match wave.tier {
                 Tier::Vram => {}
@@ -850,14 +1098,32 @@ impl Block<'_> {
                     pool.pf_stage_htod_wave_raw(self.stream, buf, &wave.keys, true)?
                 }
                 Tier::Nvme(buf) => {
-                    pool.pf_reap_nvme_wave()?;
-                    pool.pf_stage_htod_wave_raw(self.stream, buf, &wave.keys, false)?;
-                }
-            }
-            // Keep one NVMe wave in flight while the current wave's kernels run.
-            if let Some(next) = plan.waves.get(i + 1) {
-                if let Tier::Nvme(buf) = next.tier {
-                    pool.pf_submit_nvme_wave(buf, &next.keys)?;
+                    if let Some(ahead) = ahead {
+                        let entries: Vec<_> = wave
+                            .keys
+                            .iter()
+                            .map(|&key| (key, ahead.index[key]))
+                            .collect();
+                        let first = entries[0].1;
+                        let last = entries.last().unwrap().1;
+                        let ring = ahead.ring_slots;
+                        // Sparse routing may skip more experts than fit in the producer ring.
+                        if last >= released + ring {
+                            pool.pf_sync_copies_and_release_ahead(first)?;
+                            release_on_copy.fill(None);
+                            released = first;
+                        }
+                        pool.ahead.as_ref().unwrap().wait_ready(last)?;
+                        let release = release_on_copy[buf].replace(last + 1);
+                        pool.pf_stage_htod_from_ahead_raw(self.stream, buf, &entries, release)?;
+                        released = released.max(release.unwrap_or(0));
+                    } else {
+                        pool.pf_reap_nvme_wave()?;
+                        pool.pf_stage_htod_wave_raw(self.stream, buf, &wave.keys, false)?;
+                        if let Some((buf, keys)) = nvme_waves.next() {
+                            pool.pf_submit_nvme_wave(buf, keys)?;
+                        }
+                    }
                 }
             }
             self.run_wave(pool, wave, i)?;
@@ -865,7 +1131,9 @@ impl Block<'_> {
                 pool.pf_mark_wave_compute_done(self.stream, buf)?;
             }
         }
-        pool.pf_end()?;
+        if let Some(ahead) = ahead {
+            pool.pf_sync_copies_and_release_ahead(ahead.layer_end[layer + 1])?;
+        }
         self.nv.reduce_sorted_slots_bf16(
             self.stream,
             s.expert_out.ptr(),
@@ -910,6 +1178,120 @@ impl Block<'_> {
             Bf16::new(&s.expert_out)?.slice(start * LATENT, n * LATENT)?,
         )?;
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DecodeRouting<'a> {
+    pub(super) opts: ForwardOpts,
+    pub(super) cumulative_confidence: Option<&'a [f32]>,
+    pub(super) next_layer: Option<usize>,
+}
+
+fn gate_routes(
+    pool: &mut TieredExpertPool,
+    base: usize,
+    tags: &mut [i32],
+    weights: &mut [f32],
+    ranks: &[i32],
+    decode: DecodeRouting<'_>,
+) -> usize {
+    let opts = decode.opts;
+    let budgeted = opts.nvme_mass > 0.0 || (1..TOP_K).contains(&opts.nvme_strict_k);
+    let pruning = opts.nvme_prune_row > 0 || opts.nvme_prune_prob > 0.0;
+    if !budgeted && !pruning {
+        return tags.len() / TOP_K;
+    }
+    for (row, (tags, weights)) in tags
+        .chunks_exact_mut(TOP_K)
+        .zip(weights.chunks_exact_mut(TOP_K))
+        .enumerate()
+    {
+        let ranks = &ranks[row * TOP_K..][..TOP_K];
+        let strict_k =
+            if opts.nvme_mass > 0.0 && opts.nvme_tail_row > 0 && row >= opts.nvme_tail_row {
+                0
+            } else {
+                opts.nvme_strict_k
+            };
+        let total: f32 = weights.iter().sum();
+        let mut cold = [false; TOP_K];
+        let mut keep = [true; TOP_K];
+        let mut kept = 0.0;
+        for i in 0..TOP_K {
+            let key = base + tags[i] as usize;
+            cold[i] = pool.vram_cache.peek(key).is_none() && pool.ram_cache.peek(key).is_none();
+            keep[i] = !budgeted || !cold[i] || ranks[i] < strict_k as i32;
+            if keep[i] {
+                kept += weights[i];
+            }
+        }
+        for rank in 0..TOP_K as i32 {
+            if kept > 0.0 && kept >= opts.nvme_mass * total {
+                break;
+            }
+            if let Some(i) = ranks.iter().position(|&r| r == rank)
+                && !keep[i]
+            {
+                keep[i] = true;
+                kept += weights[i];
+            }
+        }
+        let would_stall = (0..TOP_K).any(|i| keep[i] && cold[i]);
+        let low_confidence = decode
+            .cumulative_confidence
+            .and_then(|probs| probs.get(row))
+            .is_some_and(|&p| p < opts.nvme_prune_prob);
+        if would_stall
+            && row > 0
+            && ((opts.nvme_prune_row > 0 && row >= opts.nvme_prune_row) || low_confidence)
+        {
+            return row;
+        }
+        let skipped = keep.contains(&false);
+        for i in 0..TOP_K {
+            if !keep[i] {
+                tags[i] = -1;
+                weights[i] = 0.0;
+                pool.stats.nvme_tail_skipped += 1;
+            } else if kept > 0.0 && skipped {
+                weights[i] *= total / kept;
+            }
+        }
+    }
+    tags.len() / TOP_K
+}
+
+pub(super) struct AheadPlan {
+    index: Vec<usize>,
+    layer_end: Vec<usize>,
+    ring_slots: usize,
+}
+
+impl AheadPlan {
+    fn start(pool: &mut TieredExpertPool) -> Option<Self> {
+        let ahead = pool.ahead.as_mut()?;
+        let mut keys = Vec::new();
+        let mut index = vec![usize::MAX; (LAYERS - 1) * EXPERTS];
+        let mut layer_end = vec![0];
+        for layer in 0..LAYERS - 1 {
+            let start = keys.len();
+            keys.extend((layer * EXPERTS..(layer + 1) * EXPERTS).filter(|&key| {
+                pool.vram_cache.peek(key).is_none() && pool.ram_cache.peek(key).is_none()
+            }));
+            keys[start..]
+                .sort_unstable_by_key(|&key| pool.catalog.entries[key].components[0].offset);
+            for (i, &key) in keys.iter().enumerate().skip(start) {
+                index[key] = i;
+            }
+            layer_end.push(keys.len());
+        }
+        ahead.start_plan(&pool.catalog, &keys);
+        Some(Self {
+            index,
+            layer_end,
+            ring_slots: ahead.ring_slots(),
+        })
     }
 }
 
@@ -961,6 +1343,7 @@ impl PrefillPlan {
         tags: &[i32],
         weights: &[f32],
         keys: &[usize],
+        ahead: Option<&AheadPlan>,
     ) -> Self {
         let mut residents = Vec::new();
         let mut ram = Vec::new();
@@ -981,7 +1364,7 @@ impl PrefillPlan {
         // Keep disk requests ordered by physical file offset.
         nvme.sort_unstable_by_key(|&key| pool.catalog.entries[key].components[0].offset);
         let mut sorted = vec![Vec::new(); EXPERTS];
-        for (route, &expert) in tags.iter().enumerate() {
+        for (route, &expert) in tags.iter().enumerate().filter(|&(_, &expert)| expert >= 0) {
             sorted[expert as usize].push(route);
         }
         let mut plan = Self {
@@ -991,14 +1374,23 @@ impl PrefillPlan {
             counts: Vec::new(),
             tokens: Vec::with_capacity(tags.len()),
             weights: Vec::with_capacity(tags.len()),
-            inverse: vec![0; tags.len()],
+            inverse: vec![-1; tags.len()],
         };
         if !residents.is_empty() {
             plan.wave(Tier::Vram, &residents, base, &sorted, weights);
         }
         let mut wave_index = 0;
-        for (is_ram, keys) in [(true, ram), (false, nvme)] {
-            for wave in keys.chunks(PF_WAVE_SLOTS) {
+        for (is_ram, mut keys) in [(true, ram.as_slice()), (false, nvme.as_slice())] {
+            while !keys.is_empty() {
+                let mut n = keys.len().min(PF_WAVE_SLOTS);
+                if !is_ram && let Some(ahead) = ahead {
+                    // The producer cannot reach the end of a wave that spans more
+                    // slots than the ring. Sparse routes may have large index gaps.
+                    let limit = ahead.index[keys[0]] + ahead.ring_slots;
+                    n = keys[..n].partition_point(|&key| ahead.index[key] < limit);
+                }
+                let (wave, rest) = keys.split_at(n);
+                keys = rest;
                 let buf = wave_index % PF_RING_BUFS;
                 wave_index += 1;
                 let tier = if is_ram {

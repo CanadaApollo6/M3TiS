@@ -1358,6 +1358,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     };
     let prefill_batch: usize = parse_flag(args, "--prefill-batch", if arch.is_qwen4() {
         m3tis_models::qwen4_exp::PREFILL_BATCH
+    } else if arch == ModelArch::Ernie55 {
+        m3tis_models::ernie55::PREFILL_BATCH
     } else { 2048 });
     let chunk_rows: usize = parse_flag(
         args,
@@ -1469,7 +1471,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         tot0 as f64 / (1u64 << 30) as f64,
         if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
-        if builtin_mtp { "MTP" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
+        if builtin_mtp { "MTP" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
         load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
@@ -1720,7 +1722,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     let tok_rd = (res.spec_stats.rounds + res.spec_stats.total_accepted) as f64
                         / res.spec_stats.rounds as f64;
                     let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
-                    let spec_name = if builtin_mtp { "MTP" } else { "DFlash" };
+                    let spec_name = if arch == ModelArch::Ernie55 { "DSpark" } else if builtin_mtp { "MTP" } else { "DFlash" };
                     format!(
                         " | {spec_name}={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
                         res.spec_stats.rounds,
@@ -1737,18 +1739,25 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 } else {
                     0.0
                 };
+                let generated = res.generated_tokens.len();
+                let (decode_count, decode_note) = if arch == ModelArch::Ernie55 {
+                    let skipped = post_stats.nvme_tail_skipped - pre_stats.nvme_tail_skipped;
+                    (generated, format!(" ({dec_steps} steps, {skipped} NVMe routes skipped)"))
+                } else {
+                    (dec_steps, String::new())
+                };
                 let dec_tps = if res.decode_secs > 0.0 {
-                    dec_steps as f64 / res.decode_secs
+                    decode_count as f64 / res.decode_secs
                 } else {
                     0.0
                 };
                 let disk_note = if res.prefix_from_disk { " disk=true" } else { "" };
                 println!(
-                    "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}{disk_note}) | decode={} tok in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
+                    "[run #{run_idx} {tag}] prefill={} tok ({:.2} tok/s, cached={}{disk_note}) | decode={} tok{decode_note} in {:.2}s ({:.2} tok/s){spec_note} | finish={} | VRAM={}/{} RAM={} NVMe={}",
                     pf_toks,
                     pf_tps,
                     res.prefix_cached_tokens,
-                    dec_steps,
+                    decode_count,
                     res.decode_secs,
                     dec_tps,
                     res.finish_reason,
@@ -2244,6 +2253,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         args,
         "--prefill-batch",
         if is_qwen4 { m3tis_models::qwen4_exp::PREFILL_BATCH }
+        else if detected_arch == Some(ModelArch::Ernie55) { m3tis_models::ernie55::PREFILL_BATCH }
         else { cat.map_or(2048, |c| c.default_prefill_batch) },
     );
     let chunk_rows: usize = parse_flag(

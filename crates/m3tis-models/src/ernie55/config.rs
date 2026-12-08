@@ -26,6 +26,52 @@ pub(crate) const HC_STREAMS: usize = 4;
 pub(crate) const HC_MIXES: usize = 24;
 pub(crate) const PREFILL_ROWS: usize = 256;
 pub(crate) const DECODE_ROWS: usize = 8;
+pub const PREFILL_BATCH: usize = 4096;
+pub(super) const DRAFT_LAYERS: usize = 3;
+pub(super) const MARKOV_RANK: usize = 256;
+pub(super) const FIRST_DRAFT_PACK_LAYER: usize = LAYERS - 1;
+
+pub(super) struct DsparkConfig {
+    pub(super) block_size: usize,
+    pub(super) noise_id: i32,
+    pub(super) target_layers: [usize; DRAFT_LAYERS],
+}
+
+impl DsparkConfig {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+        let obj = parse_json(bytes)?;
+        let block_size = obj
+            .get_i64("dspark_block_size")
+            .filter(|n| (1..DECODE_ROWS as i64).contains(n))
+            .ok_or("invalid ERNIE-5.5 DSpark block size")? as usize;
+        let noise_id = obj
+            .get_i64("dspark_noise_token_id")
+            .filter(|n| (0..VOCAB as i64).contains(n))
+            .ok_or("invalid ERNIE-5.5 DSpark noise token")? as i32;
+        let ids = obj
+            .get("dspark_target_layer_ids")
+            .and_then(JsonVal::as_arr)
+            .filter(|ids| ids.len() == DRAFT_LAYERS)
+            .ok_or("expected three ERNIE-5.5 DSpark target layers")?;
+        let mut target_layers = [0; DRAFT_LAYERS];
+        for (slot, id) in ids.iter().enumerate() {
+            target_layers[slot] =
+                id.as_i64()
+                    .filter(|id| (0..LAYERS as i64).contains(id))
+                    .ok_or("invalid ERNIE-5.5 DSpark target layer")? as usize;
+        }
+        if target_layers.windows(2).any(|ids| ids[0] >= ids[1])
+            || obj.get_i64("dspark_markov_rank") != Some(MARKOV_RANK as i64)
+        {
+            return Err("unsupported ERNIE-5.5 DSpark target layers or Markov rank".into());
+        }
+        Ok(Self {
+            block_size,
+            noise_id,
+            target_layers,
+        })
+    }
+}
 
 pub(crate) struct Ernie55Config {
     pub(crate) compress_ratios: [i64; LAYERS],

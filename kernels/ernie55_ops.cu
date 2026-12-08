@@ -719,10 +719,11 @@ KERNEL m3tis_ernie55_indexer_score_topk(const float *scores, const int *pos, int
 }
 
 KERNEL m3tis_ernie55_split_router(const float *logits, const float *bias, const float *scale,
-                                  int *ids, float *weights, int experts, int topk) {
+                                  int *ids, float *weights, int *ranks, int experts, int topk) {
     int t = blockIdx.x;
     __shared__ float scores[512], keys[512];
     __shared__ bool selected[512];
+    __shared__ int order[512];
     for (int e = threadIdx.x; e < experts; e += blockDim.x) {
         const float *row = logits + size_t(t) * 2 * experts;
         scores[e] = sigmoid(row[e]) + sigmoid(row[experts + e]);
@@ -742,12 +743,14 @@ KERNEL m3tis_ernie55_split_router(const float *logits, const float *bias, const 
                     best = e;
             cutoff = keys[best];
             selected[best] = true;
+            if (ranks) order[best] = j;
             total += scores[best];
         }
         int j = 0;
         for (int group = 0; group < 2; ++group)
             for (int e = 0; e < experts; ++e) {
                 if (selected[e] && ((keys[e] == cutoff) == bool(group))) {
+                    if (ranks) ranks[size_t(t) * topk + j] = order[e];
                     ids[j] = e;
                     weights[j++] = scores[e] / fmaxf(total, 1e-20f) * scale[e];
                 }

@@ -13,6 +13,7 @@ use std::time::Instant;
 pub(crate) struct Ernie55Weights {
     pub(crate) embed: EmbedTable,
     pub(crate) dense: DenseWeights,
+    pub(super) dspark: Option<DsparkWeights>,
 }
 
 pub(crate) struct DenseWeights {
@@ -26,6 +27,26 @@ pub(crate) struct DenseWeights {
 pub(crate) enum Head {
     Bf16(DeviceBuf),
     Q4(Q4Weight),
+}
+
+impl Head {
+    pub(super) fn project(
+        &self,
+        stream: &Stream,
+        linear: &LinearKernels,
+        x: m3tis_cuda::CuDevicePtr,
+        out: m3tis_cuda::CuDevicePtr,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16(w) => {
+                linear.linear_bf16(stream, x, k, w.ptr(), out, VOCAB, rows, VOCAB, k, true)?
+            }
+            Self::Q4(w) => linear.linear_q4(stream, x, k, w, out, VOCAB, rows, true)?,
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Mix {
@@ -59,9 +80,32 @@ pub(crate) enum Attention {
     Mla(Box<Mla>),
 }
 
+pub(super) struct GroupedAttention {
+    pub(super) common: AttnCommon,
+    pub(super) grouped: Vec<Q4Weight>,
+}
+
+pub(super) struct DsparkLayer {
+    pub(super) attn_mix: Mix,
+    pub(super) ffn_mix: Mix,
+    pub(super) attn: GroupedAttention,
+    pub(super) moe: Moe,
+}
+
+pub(super) struct DsparkWeights {
+    pub(super) cfg: DsparkConfig,
+    pub(super) feature: Q4Weight,
+    pub(super) feature_norm: DeviceBuf,
+    pub(super) layers: Vec<DsparkLayer>,
+    pub(super) head_mix: Mix,
+    pub(super) markov_w1: Vec<u16>,
+    pub(super) markov_w2: Head,
+    pub(super) confidence: Vec<f32>,
+    pub(super) vram_bytes: usize,
+}
+
 pub(crate) struct Hca {
-    pub(crate) common: AttnCommon,
-    pub(crate) grouped: Vec<Q4Weight>,
+    pub(super) attn: GroupedAttention,
     pub(crate) comp_kv: DeviceBuf,
     pub(crate) comp_gate: DeviceBuf,
     pub(crate) comp_ape: DeviceBuf,
@@ -120,8 +164,15 @@ impl WeightLoader<'_> {
         raw_config: &[u8],
         cfg: &Ernie55Config,
         opts: &LoadOptions,
+        draft_pack: bool,
     ) -> Result<Ernie55Weights> {
         let checkpoint = SafetensorsIndex::open_dir(dir)?;
+        let dspark = draft_pack
+            && !opts.disable_drafter
+            && std::env::var("M3TIS_ERNIE55_NO_DSPARK").as_deref() != Ok("1")
+            && checkpoint
+                .get("model.mtp.feature_projection.weight")
+                .is_ok();
         let flash =
             match SafetensorsIndex::open_file(&dir.join("flashindexer/flashindexer.safetensors")) {
                 Ok(st) => Some(st),
@@ -136,6 +187,7 @@ impl WeightLoader<'_> {
             &checkpoint,
             flash.as_ref(),
             bf16_head,
+            dspark,
         ) {
             Ok(store) => store,
             Err(err) => {
@@ -163,11 +215,14 @@ impl WeightLoader<'_> {
                 checkpoint: &checkpoint,
                 flash: flash.as_ref(),
                 source: weight_cache::Source::Cache(reader),
+                resident_bytes: 0,
             };
-            match schema.dense(cfg, bf16_head).and_then(|dense| {
-                reader.finish_verify(self.stream)?;
-                Ok(dense)
-            }) {
+            match schema
+                .load(cfg, raw_config, bf16_head, dspark)
+                .and_then(|weights| {
+                    reader.finish_verify(self.stream)?;
+                    Ok(weights)
+                }) {
                 Ok(dense) => {
                     eprintln!(
                         "[weight-cache] ERNIE-5.5 hit in {:.2}s",
@@ -185,7 +240,7 @@ impl WeightLoader<'_> {
             }
         }
         drop(reader);
-        let dense = match cached {
+        let (dense, dspark) = match cached {
             Some(dense) => dense,
             None => {
                 let writer = store
@@ -202,8 +257,9 @@ impl WeightLoader<'_> {
                     checkpoint: &checkpoint,
                     flash: flash.as_ref(),
                     source: weight_cache::Source::Checkpoint(writer),
+                    resident_bytes: 0,
                 };
-                let dense = schema.dense(cfg, bf16_head)?;
+                let weights = schema.load(cfg, raw_config, bf16_head, dspark)?;
                 if let weight_cache::Source::Checkpoint(Some(writer)) = schema.source {
                     match writer.finish(checkpoint.shards_meta_digest()?, 0, u32::from(bf16_head)) {
                         Ok((true, n)) => eprintln!(
@@ -214,11 +270,15 @@ impl WeightLoader<'_> {
                         Err(err) => eprintln!("[weight-cache] ERNIE-5.5 could not publish: {err}"),
                     }
                 }
-                dense
+                weights
             }
         };
         let embed = EmbedTable::load(&checkpoint, "model.", VOCAB, D)?;
-        Ok(Ernie55Weights { embed, dense })
+        Ok(Ernie55Weights {
+            embed,
+            dense,
+            dspark,
+        })
     }
 
     fn put<T>(&self, values: &[T]) -> Result<DeviceBuf> {
@@ -315,6 +375,7 @@ struct Schema<'a, 'source, 'store> {
     checkpoint: &'a SafetensorsIndex,
     flash: Option<&'a SafetensorsIndex>,
     source: weight_cache::Source<'source, 'store>,
+    resident_bytes: usize,
 }
 
 impl Schema<'_, '_, '_> {
@@ -324,8 +385,11 @@ impl Schema<'_, '_, '_> {
         bytes: usize,
         load: impl FnOnce() -> Result<DeviceBuf>,
     ) -> Result<DeviceBuf> {
-        self.source
-            .raw(self.gpu.ctx, self.gpu.stream, key, bytes, load)
+        let buf = self
+            .source
+            .raw(self.gpu.ctx, self.gpu.stream, key, bytes, load)?;
+        self.resident_bytes += buf.len();
+        Ok(buf)
     }
 
     fn bf16(&mut self, name: &str, shape: &[usize]) -> Result<DeviceBuf> {
@@ -349,8 +413,11 @@ impl Schema<'_, '_, '_> {
         k: usize,
         load: impl FnOnce() -> Result<Q4Weight>,
     ) -> Result<Q4Weight> {
-        self.source
-            .q4(self.gpu.ctx, self.gpu.stream, key, (n, k), load)
+        let weight = self
+            .source
+            .q4(self.gpu.ctx, self.gpu.stream, key, (n, k), load)?;
+        self.resident_bytes += weight.vram_bytes();
+        Ok(weight)
     }
 
     fn linear(&mut self, name: &str, n: usize, k: usize) -> Result<Q4Weight> {
@@ -388,7 +455,7 @@ impl Schema<'_, '_, '_> {
         })
     }
 
-    fn attention(&mut self, name: &str, is_hca: bool) -> Result<Attention> {
+    fn attention_common(&mut self, name: &str, is_hca: bool) -> Result<AttnCommon> {
         let (gpu, st) = (self.gpu, self.checkpoint);
         let (qa, qan, kva, kvan, qb, kv_dim, q_dim, out_dim, sink) = if is_hca {
             (
@@ -416,7 +483,7 @@ impl Schema<'_, '_, '_> {
             )
         };
         let core = format!("{name}.core_attention");
-        let common = AttnCommon {
+        Ok(AttnCommon {
             qa: self.linear(&format!("{name}.{qa}"), Q_RANK, D)?,
             qan: self.bf16(&format!("{name}.{qan}.weight"), &[Q_RANK])?,
             kva: self.linear(&format!("{name}.{kva}"), kv_dim, D)?,
@@ -439,34 +506,46 @@ impl Schema<'_, '_, '_> {
             gate: self.linear(&format!("{name}.gate_proj"), out_dim, Q_RANK)?,
             out: self.linear(&format!("{name}.o_proj"), D, out_dim)?,
             sink: self.fp32(&format!("{core}.{sink}"), &[HEADS])?,
-        };
+        })
+    }
+
+    fn grouped_attention(&mut self, name: &str) -> Result<GroupedAttention> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let common = self.attention_common(name, true)?;
+        let group_name = format!("{name}.linear_o_group_proj");
+        let mut grouped = Vec::with_capacity(O_GROUPS);
+        let mut bf = None;
+        for g in 0..O_GROUPS {
+            grouped.push(self.q4(&format!("{group_name}.{g}"), O_RANK, D, || {
+                if bf.is_none() {
+                    bf = Some(gpu.fp8(
+                        st,
+                        &group_name,
+                        &format!("{group_name}_scale_inv"),
+                        (O_GROUPS * O_RANK, D),
+                    )?);
+                }
+                gpu.pack(bf.as_ref().unwrap(), g * O_RANK, O_RANK, D)
+            })?);
+        }
+        Ok(GroupedAttention { common, grouped })
+    }
+
+    fn attention(&mut self, name: &str, is_hca: bool) -> Result<Attention> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let core = format!("{name}.core_attention");
         if is_hca {
-            let group_name = format!("{name}.linear_o_group_proj");
-            let mut grouped = Vec::with_capacity(O_GROUPS);
-            let mut bf = None;
-            for g in 0..O_GROUPS {
-                grouped.push(self.q4(&format!("{group_name}.{g}"), O_RANK, D, || {
-                    if bf.is_none() {
-                        bf = Some(gpu.fp8(
-                            st,
-                            &group_name,
-                            &format!("{group_name}_scale_inv"),
-                            (O_GROUPS * O_RANK, D),
-                        )?);
-                    }
-                    gpu.pack(bf.as_ref().unwrap(), g * O_RANK, O_RANK, D)
-                })?);
-            }
+            let attn = self.grouped_attention(name)?;
             let comp = format!("{core}.compressor");
             return Ok(Attention::Hca(Box::new(Hca {
-                common,
-                grouped,
+                attn,
                 comp_kv: self.bf16(&format!("{comp}.linear_wkv.weight"), &[KV_RANK, D])?,
                 comp_gate: self.bf16(&format!("{comp}.linear_wgate.weight"), &[KV_RANK, D])?,
                 comp_ape: self.fp32(&format!("{comp}.ape"), &[C128, KV_RANK])?,
                 comp_norm: self.bf16(&format!("{comp}.norm.weight"), &[KV_RANK])?,
             })));
         }
+        let common = self.attention_common(name, false)?;
         let mut split = None;
         let split_weights = || -> Result<_> {
             let bf = gpu.fp8(
@@ -532,6 +611,126 @@ impl Schema<'_, '_, '_> {
         })
     }
 
+    fn moe(&mut self, m: &str) -> Result<Moe> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        Ok(Moe {
+            router: self.raw(&format!("{m}.routers"), 2 * EXPERTS * D * 2, || {
+                let mut pair = read(st, &format!("{m}.gate.weight"), &[EXPERTS, D], "BF16", 2)?;
+                pair.extend(read(
+                    st,
+                    &format!("{m}.gate.weight_1"),
+                    &[EXPERTS, D],
+                    "BF16",
+                    2,
+                )?);
+                gpu.put(&pair)
+            })?,
+            bias: self.fp32(&format!("{m}.e_score_correction_bias"), &[EXPERTS])?,
+            scale: self.fp32(&format!("{m}.gate.routed_scaling_factor_param"), &[EXPERTS])?,
+            fc1: self.linear(&format!("{m}.fc1_latent_proj"), LATENT, D)?,
+            fc2: self.linear(&format!("{m}.fc2_latent_proj"), D, LATENT)?,
+            norm: self.bf16(&format!("{m}.latent_norm.weight"), &[LATENT])?,
+            shared: self.mlp(&format!("{m}.shared_experts"), LATENT, ["w1", "w3", "w2"])?,
+        })
+    }
+
+    fn contract(&mut self, prefix: &str) -> Result<Mix> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let name = format!("{prefix}.mhc_contract.hc_head_fn");
+        Ok(Mix {
+            projection: self.raw(&name, HC_STREAMS * D * HC_STREAMS * 4, || {
+                gpu.put(&transpose(
+                    &f32_values(st, &name, &[HC_STREAMS * D, HC_STREAMS])?,
+                    HC_STREAMS * D,
+                    HC_STREAMS,
+                ))
+            })?,
+            scale: self.fp32(&format!("{prefix}.mhc_contract.hc_head_scale"), &[1])?,
+            bias: self.fp32(
+                &format!("{prefix}.mhc_contract.hc_head_base"),
+                &[HC_STREAMS],
+            )?,
+            norm: self.bf16(&format!("{prefix}.norm.weight"), &[D])?,
+        })
+    }
+
+    fn load(
+        &mut self,
+        cfg: &Ernie55Config,
+        raw_config: &[u8],
+        bf16_head: bool,
+        dspark: bool,
+    ) -> Result<(DenseWeights, Option<DsparkWeights>)> {
+        let dense = self.dense(cfg, bf16_head)?;
+        let draft = dspark
+            .then(|| self.dspark(DsparkConfig::parse(raw_config)?, bf16_head))
+            .transpose()?;
+        Ok((dense, draft))
+    }
+
+    fn dspark(&mut self, cfg: DsparkConfig, bf16_head: bool) -> Result<DsparkWeights> {
+        let (gpu, st) = (self.gpu, self.checkpoint);
+        let before = self.resident_bytes;
+        let feature = self.linear("model.mtp.feature_projection", D, DRAFT_LAYERS * D)?;
+        let feature_norm = self.bf16("model.mtp.feature_norm.weight", &[D])?;
+        let mut layers = Vec::with_capacity(DRAFT_LAYERS);
+        for i in 0..DRAFT_LAYERS {
+            let p = format!("model.mtp.{i}");
+            layers.push(DsparkLayer {
+                attn_mix: self.mix(
+                    &format!("{p}.self_attention_hyper_connection"),
+                    &format!("{p}.input_layernorm.weight"),
+                )?,
+                ffn_mix: self.mix(
+                    &format!("{p}.mlp_hyper_connection"),
+                    &format!("{p}.post_attention_layernorm.weight"),
+                )?,
+                attn: self.grouped_attention(&format!("{p}.self_attn"))?,
+                moe: self.moe(&format!("{p}.block_sparse_moe"))?,
+            });
+        }
+        let head_mix = self.contract("model.mtp")?;
+        let markov_name = "model.mtp.markov_head.markov_w2.weight";
+        let markov_w2 = if bf16_head {
+            Head::Bf16(self.bf16(markov_name, &[VOCAB, MARKOV_RANK])?)
+        } else {
+            Head::Q4(self.q4(markov_name, VOCAB, MARKOV_RANK, || {
+                let raw = gpu.bf16(st, markov_name, &[VOCAB, MARKOV_RANK])?;
+                gpu.pack(&raw, 0, VOCAB, MARKOV_RANK)
+            })?)
+        };
+        let raw = read(
+            st,
+            "model.mtp.markov_head.markov_w1.weight",
+            &[MARKOV_RANK, VOCAB],
+            "BF16",
+            2,
+        )?;
+        let mut markov_w1 = vec![0u16; VOCAB * MARKOV_RANK];
+        for (k, row) in raw.chunks_exact(VOCAB * 2).enumerate() {
+            for (v, bits) in row.chunks_exact(2).enumerate() {
+                markov_w1[v * MARKOV_RANK + k] = u16::from_le_bytes([bits[0], bits[1]]);
+            }
+        }
+        let confidence = f32_values(
+            st,
+            "model.mtp.confidence_head.projection.weight",
+            &[1, D + MARKOV_RANK],
+        )?;
+
+        Ok(DsparkWeights {
+            cfg,
+            feature,
+            feature_norm,
+            layers,
+            head_mix,
+            markov_w1,
+            markov_w2,
+            confidence,
+            vram_bytes: self.resident_bytes - before,
+        })
+    }
+
     fn dense(&mut self, cfg: &Ernie55Config, bf16_head: bool) -> Result<DenseWeights> {
         let (gpu, st) = (self.gpu, self.checkpoint);
         let mut layers = Vec::with_capacity(LAYERS);
@@ -553,28 +752,7 @@ impl Schema<'_, '_, '_> {
                     ["gate_proj", "up_proj", "down_proj"],
                 )?)
             } else {
-                let m = format!("{p}.block_sparse_moe");
-                FeedForward::Moe(Box::new(Moe {
-                    router: self.raw(&format!("{m}.routers"), 2 * EXPERTS * D * 2, || {
-                        let mut pair =
-                            read(st, &format!("{m}.gate.weight"), &[EXPERTS, D], "BF16", 2)?;
-                        pair.extend(read(
-                            st,
-                            &format!("{m}.gate.weight_1"),
-                            &[EXPERTS, D],
-                            "BF16",
-                            2,
-                        )?);
-                        gpu.put(&pair)
-                    })?,
-                    bias: self.fp32(&format!("{m}.e_score_correction_bias"), &[EXPERTS])?,
-                    scale: self
-                        .fp32(&format!("{m}.gate.routed_scaling_factor_param"), &[EXPERTS])?,
-                    fc1: self.linear(&format!("{m}.fc1_latent_proj"), LATENT, D)?,
-                    fc2: self.linear(&format!("{m}.fc2_latent_proj"), D, LATENT)?,
-                    norm: self.bf16(&format!("{m}.latent_norm.weight"), &[LATENT])?,
-                    shared: self.mlp(&format!("{m}.shared_experts"), LATENT, ["w1", "w3", "w2"])?,
-                }))
+                FeedForward::Moe(Box::new(self.moe(&format!("{p}.block_sparse_moe"))?))
             };
             layers.push(Layer {
                 attn_mix,
@@ -620,19 +798,7 @@ impl Schema<'_, '_, '_> {
                 })
             })?)
         };
-        let name = "model.mhc_contract.hc_head_fn";
-        let head_mix = Mix {
-            projection: self.raw(name, HC_STREAMS * D * HC_STREAMS * 4, || {
-                gpu.put(&transpose(
-                    &f32_values(st, name, &[HC_STREAMS * D, HC_STREAMS])?,
-                    HC_STREAMS * D,
-                    HC_STREAMS,
-                ))
-            })?,
-            scale: self.fp32("model.mhc_contract.hc_head_scale", &[1])?,
-            bias: self.fp32("model.mhc_contract.hc_head_base", &[HC_STREAMS])?,
-            norm: self.bf16("model.norm.weight", &[D])?,
-        };
+        let head_mix = self.contract("model")?;
         Ok(DenseWeights {
             layers,
             head_mix,

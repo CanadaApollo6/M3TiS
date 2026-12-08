@@ -103,6 +103,16 @@ impl Ernie55State {
         self.ring_floor = self.ring_floor.max(self.pos.saturating_sub(SWA_RING));
     }
 
+    /// Earlier layers may write further than the retained verify rows before pruning.
+    pub(super) fn record_partial_forward(&mut self, physical_end: usize) {
+        self.ring_floor = self.ring_floor.max(physical_end.saturating_sub(SWA_RING));
+        if physical_end > self.pos {
+            for block in self.pos.div_ceil(C128)..=(physical_end - 1) / C128 {
+                self.partial_blocks[block % PARTIAL_BANKS] = None;
+            }
+        }
+    }
+
     pub(crate) fn reuse_prefix(&mut self, prompt: &[i32]) -> usize {
         let shared = self
             .prefix_tokens

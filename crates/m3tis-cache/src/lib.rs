@@ -1520,15 +1520,25 @@ impl TieredExpertPool {
         } else {
             raw_ram_budget
         };
-        // One whole layer fits in the read-ahead ring, even if it has no resident experts.
-        // Charge the pinned staging space to the requested host budget.
-        let prefetch_slots = if layer_decode_width.is_some() && ram_bytes_budget >= (4usize << 30) {
-            catalog.experts_per_layer
-        } else { 0 };
-        let ram_bytes_budget = ram_bytes_budget.saturating_sub(prefetch_slots * hot_per_exp);
-
-
         let layer_lru = layer_decode_width.is_some();
+        let ahead_slots = if bounded || ram_bytes_budget < (4usize << 30) {
+            0
+        } else if layer_lru {
+            catalog.experts_per_layer
+        } else {
+            layer_stream::AHEAD_RING_SLOTS
+        };
+        // Layer LRU reserves one whole layer. Native MXFP4 also keeps its
+        // streaming buffers within the requested pinned host budget.
+        let staging_bytes = if catalog.version == m3tis_format::PackVersion::V4Mxfp4 {
+            ahead_slots * hot_per_exp + pf_stage_bytes
+        } else if layer_lru {
+            ahead_slots * hot_per_exp
+        } else {
+            0
+        };
+        let ram_bytes_budget = ram_bytes_budget.saturating_sub(staging_bytes);
+
         let epl = catalog.experts_per_layer;
         let cold_by_layer: Vec<_> = is_cold.chunks(epl).map(|row| row.iter().filter(|&&x| x).count()).collect();
         let hot_by_layer: Vec<_> = cold_by_layer.iter().map(|&n| epl - n).collect();
@@ -1704,9 +1714,6 @@ impl TieredExpertPool {
         ];
         let pf_copy_done = [ctx.event()?, ctx.event()?];
         let pf_compute_done = [ctx.event()?, ctx.event()?];
-        let ahead_slots = if layer_lru { prefetch_slots }
-            else if !bounded && ram_bytes_budget >= (4usize << 30) { layer_stream::AHEAD_RING_SLOTS }
-            else { 0 };
         let ahead = if ahead_slots > 0 {
             Some(layer_stream::LayerAheadStreamer::open_with_file(ctx, file.try_clone()?, hot_strides, ahead_slots)?)
         } else {

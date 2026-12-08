@@ -1102,6 +1102,23 @@ impl Ernie55Ops {
         e: u32,
         topk: u32,
     ) -> Result<()> {
+        self.split_router_with_ranks(s, logits, bias, scale, ids, weights, None, t, e, topk)
+    }
+
+    /// Optionally returns each selected route's score rank while preserving the slot order.
+    pub fn split_router_with_ranks(
+        &self,
+        s: &Stream,
+        logits: F32,
+        bias: F32,
+        scale: F32,
+        ids: I32,
+        weights: F32,
+        ranks: Option<I32>,
+        t: u32,
+        e: u32,
+        topk: u32,
+    ) -> Result<()> {
         ensure(
             e <= 512 && topk > 0 && topk <= e,
             "invalid router expert count or top-k",
@@ -1116,6 +1133,10 @@ impl Ernie55Ops {
             scale.read([e])?,
             ids.write([t, topk])?,
             weights.write([t, topk])?,
+            ranks
+                .map(|r| r.write([t, topk]))
+                .transpose()?
+                .unwrap_or(Arg::Null),
             e,
             topk
         )
@@ -2421,13 +2442,15 @@ mod tests {
             gpu.zeros(t * k),
             gpu.zeros(t * k),
         );
-        op.split_router(
+        let ranks = gpu.zeros(t * k);
+        op.split_router_with_ranks(
             s,
             l.v(),
             b.v(),
             sc.v(),
             ids.v(),
             weights.v(),
+            Some(ranks.v()),
             t as _,
             e as _,
             k as _,
@@ -2435,6 +2458,7 @@ mod tests {
         .unwrap();
         let mut want = vec![];
         let mut probs = vec![];
+        let mut want_ranks = vec![];
         for row in logits.chunks_exact(2 * e) {
             let scores = (0..e)
                 .map(|j| sigmoid(row[j]) + sigmoid(row[j + e]))
@@ -2443,15 +2467,18 @@ mod tests {
             let key = |i: usize| scores[i] + bias[i];
             order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
             order.truncate(k);
+            let ranked = order.clone();
             let cutoff = key(order[k - 1]);
             order.sort_by_key(|&i| (key(i) == cutoff, i));
             let sum = order.iter().map(|&i| scores[i]).sum::<f64>();
             for i in order {
                 want.push(i as i32);
+                want_ranks.push(ranked.iter().position(|&id| id == i).unwrap() as i32);
                 probs.push(scores[i] / sum * scale[i]);
             }
         }
         assert_eq!(gpu.get(&ids), want);
+        assert_eq!(gpu.get(&ranks), want_ranks);
         gpu.check_f("router_weights", &weights, &probs, 1e-7, 1e-7);
     }
 

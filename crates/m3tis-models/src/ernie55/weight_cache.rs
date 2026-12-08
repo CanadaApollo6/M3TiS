@@ -15,6 +15,7 @@ pub(super) fn open(
     checkpoint: &SafetensorsIndex,
     flash: Option<&SafetensorsIndex>,
     bf16_head: bool,
+    dspark: bool,
 ) -> Result<Option<WeightCacheStore>> {
     let Some(dir) =
         dir.filter(|_| std::env::var("M3TIS_ERNIE55_WEIGHT_CACHE").as_deref() != Ok("0"))
@@ -22,7 +23,7 @@ pub(super) fn open(
         return Ok(None);
     };
     let fingerprint = compute_weight_fingerprint(&[
-        b"ernie55_dense_v1",
+        b"ernie55_dense_v2",
         config,
         &checkpoint.shards_meta_digest()?.to_le_bytes(),
         &flash
@@ -30,7 +31,11 @@ pub(super) fn open(
             .transpose()?
             .unwrap_or(0)
             .to_le_bytes(),
-        &[u8::from(bf16_head), u8::from(flash.is_some())],
+        &[
+            u8::from(bf16_head),
+            u8::from(flash.is_some()),
+            u8::from(dspark),
+        ],
     ]);
     Ok(WeightCacheStore::open(
         dir,

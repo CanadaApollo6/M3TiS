@@ -8412,7 +8412,7 @@ impl Qwen35BatchWorkspace {
     }
 }
 
-fn xorshift64(state: &mut u64) -> u64 {
+pub(crate) fn xorshift64(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x << 13;
     x ^= x >> 7;
