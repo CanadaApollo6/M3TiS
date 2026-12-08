@@ -2073,6 +2073,21 @@ impl TieredExpertPool {
     }
 
     #[inline]
+    pub fn vram_slab(&self, comp: usize) -> &DeviceBuf {
+        &self.vram_slabs[comp]
+    }
+
+    #[inline]
+    pub fn pf_stage_vram(&self, comp: usize) -> &DeviceBuf {
+        &self.pf_stage_vram[comp]
+    }
+
+    #[inline]
+    pub fn hot_stride(&self, comp: usize) -> usize {
+        self.hot_strides[comp]
+    }
+
+    #[inline]
     pub fn dev_map_ptr(&self) -> CuDevicePtr {
         self.dev_map.ptr()
     }
@@ -3141,6 +3156,25 @@ impl TieredExpertPool {
         max_promote: usize,
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.promote_next_layer_ram_async_inner(ranked_keys, max_promote, Some(scales))
+    }
+
+    /// Format-agnostic variant of [`Self::promote_next_layer_ram_async`] for self-contained expert
+    /// slabs (such as native MXFP4 `M3TISPK4` packs that carry inline E8M0 scales).
+    pub fn promote_next_layer_ram_async_raw(
+        &mut self,
+        ranked_keys: &[usize],
+        max_promote: usize,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.promote_next_layer_ram_async_inner(ranked_keys, max_promote, None)
+    }
+
+    fn promote_next_layer_ram_async_inner(
+        &mut self,
+        ranked_keys: &[usize],
+        max_promote: usize,
+        mut scales: Option<&mut scales::Exl3ScaleBank>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         if ranked_keys.is_empty() || max_promote == 0 {
             return Ok(0);
         }
@@ -3179,7 +3213,9 @@ impl TieredExpertPool {
             if let Some(rslot) = self.ram_cache.peek(key) {
                 if let Some(vticket) = self.vram_cache.reserve(key, true)? {
                     self.enqueue_htod(key, rslot, vticket.slot)?;
-                    scales.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
+                    if let Some(sb) = scales.as_deref_mut() {
+                        sb.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
+                    }
                     self.vram_cache.publish(vticket)?;
                     promoted += 1;
                 }
@@ -3511,6 +3547,29 @@ impl TieredExpertPool {
         from_tier2_ram: bool,
         scales: &scales::Exl3ScaleBank,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.pf_stage_htod_wave_inner(compute_stream, buf, keys, from_tier2_ram, Some(scales))
+    }
+
+    /// Format-agnostic variant of [`Self::pf_stage_htod_wave`] for self-contained expert slabs
+    /// (such as native MXFP4 `M3TISPK4`).
+    pub fn pf_stage_htod_wave_raw(
+        &mut self,
+        compute_stream: &Stream,
+        buf: usize,
+        keys: &[usize],
+        from_tier2_ram: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.pf_stage_htod_wave_inner(compute_stream, buf, keys, from_tier2_ram, None)
+    }
+
+    fn pf_stage_htod_wave_inner(
+        &mut self,
+        compute_stream: &Stream,
+        buf: usize,
+        keys: &[usize],
+        from_tier2_ram: bool,
+        scales: Option<&scales::Exl3ScaleBank>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         debug_assert!(buf < PF_RING_BUFS);
         debug_assert!(keys.len() <= PF_WAVE_SLOTS);
         if keys.is_empty() {
@@ -3552,7 +3611,9 @@ impl TieredExpertPool {
                     self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
                 }
             }
-            scales.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
+            if let Some(sb) = scales {
+                sb.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
+            }
         }
         if need_k2_upload {
             for p in 0..3 {
@@ -3634,6 +3695,41 @@ impl TieredExpertPool {
         scales: &scales::Exl3ScaleBank,
         release_tail_on_sync: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.pf_stage_htod_from_ahead_inner(
+            compute_stream,
+            buf,
+            items,
+            Some(scales),
+            release_tail_on_sync,
+        )
+    }
+
+    /// Format-agnostic variant of [`Self::pf_stage_htod_from_ahead`] for self-contained expert
+    /// slabs (such as native MXFP4 `M3TISPK4`).
+    pub fn pf_stage_htod_from_ahead_raw(
+        &mut self,
+        compute_stream: &Stream,
+        buf: usize,
+        items: &[(usize, usize)],
+        release_tail_on_sync: Option<usize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.pf_stage_htod_from_ahead_inner(
+            compute_stream,
+            buf,
+            items,
+            None,
+            release_tail_on_sync,
+        )
+    }
+
+    fn pf_stage_htod_from_ahead_inner(
+        &mut self,
+        compute_stream: &Stream,
+        buf: usize,
+        items: &[(usize, usize)],
+        scales: Option<&scales::Exl3ScaleBank>,
+        release_tail_on_sync: Option<usize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         debug_assert!(buf < PF_RING_BUFS);
         debug_assert!(items.len() <= PF_WAVE_SLOTS);
         if items.is_empty() {
@@ -3664,7 +3760,9 @@ impl TieredExpertPool {
                 self.stats.htod_bytes += len as u64;
                 self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
             }
-            scales.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
+            if let Some(sb) = scales {
+                sb.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
+            }
         }
         for p in 0..3 {
             let dst = self.pf_d_k2[p].at(slot_base * 4);
@@ -3688,6 +3786,27 @@ impl TieredExpertPool {
         &mut self,
         compute_stream: &Stream,
         scales: &mut scales::Exl3ScaleBank,
+        fill_cold: bool,
+        fill_ram: bool,
+    ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
+        self.prewarm_vram_inner(compute_stream, Some(scales), fill_cold, fill_ram)
+    }
+
+    /// Format-agnostic variant of [`Self::prewarm_vram`] for self-contained expert slabs
+    /// (such as native MXFP4 `M3TISPK4`).
+    pub fn prewarm_vram_raw(
+        &mut self,
+        compute_stream: &Stream,
+        fill_cold: bool,
+        fill_ram: bool,
+    ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
+        self.prewarm_vram_inner(compute_stream, None, fill_cold, fill_ram)
+    }
+
+    fn prewarm_vram_inner(
+        &mut self,
+        compute_stream: &Stream,
+        mut scales: Option<&mut scales::Exl3ScaleBank>,
         fill_cold: bool,
         fill_ram: bool,
     ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
@@ -3776,7 +3895,9 @@ impl TieredExpertPool {
                 if let Some(rslot) = self.ram_cache.peek(key) {
                     if let Some(vticket) = self.vram_cache.reserve(key, false)? {
                         self.enqueue_htod(key, rslot, vticket.slot)?;
-                        scales.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
+                        if let Some(sb) = scales.as_deref_mut() {
+                            sb.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
+                        }
                         self.vram_cache.publish(vticket)?;
                         vram_loaded += 1;
                     }
