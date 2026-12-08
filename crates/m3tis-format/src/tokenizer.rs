@@ -557,9 +557,18 @@ impl BpeTokenizer {
                     let sub = &sub_tail[..sub_end];
                     let mut rp = 0usize;
                     while rp < sub.len() {
-                        let rnext = next_ernie55_regex_piece(sub, rp);
-                        self.encode_piece(&sub[rp..rnext], out);
-                        rp = rnext;
+                        if let Some(rnext) = match_ernie55_regex_piece(sub, rp) {
+                            self.encode_piece(&sub[rp..rnext], out);
+                            rp = rnext;
+                        } else {
+                            // HF Split(..., behavior="Isolated") merges consecutive unmatched chars.
+                            let gap_start = rp;
+                            rp += sub[rp..].chars().next().unwrap().len_utf8();
+                            while rp < sub.len() && match_ernie55_regex_piece(sub, rp).is_none() {
+                                rp += sub[rp..].chars().next().unwrap().len_utf8();
+                            }
+                            self.encode_piece(&sub[gap_start..rp], out);
+                        }
                     }
                     sp += sub_end;
                 }
@@ -867,16 +876,20 @@ fn is_ernie55_letter(c: char) -> bool {
 
 #[inline]
 fn is_ernie55_punct_or_symbol(c: char) -> bool {
-    !c.is_whitespace() && !is_ernie55_letter(c) && !is_unicode_mark(c) && !c.is_numeric()
+    !c.is_control()
+        && !c.is_whitespace()
+        && !is_ernie55_letter(c)
+        && !is_unicode_mark(c)
+        && !c.is_numeric()
 }
 
 /// Stage 6 ERNIE-5.5 regex:
 /// `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
+fn match_ernie55_regex_piece(s: &str, start: usize) -> Option<usize> {
     let tail = &s[start..];
     let bytes = tail.as_bytes();
     if bytes.is_empty() {
-        return start;
+        return None;
     }
 
     // 1. ASCII punct/symbol followed by 1+ ASCII letters [A-Za-z]+
@@ -886,7 +899,7 @@ fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
         while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
             end += 1;
         }
-        return start + end;
+        return Some(start + end);
     }
 
     let c0 = tail.chars().next().unwrap();
@@ -902,7 +915,7 @@ fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
                 break;
             }
         }
-        return start + end;
+        return Some(start + end);
     }
     if c0 != '\r' && c0 != '\n' && !is_ernie55_letter(c0) && !is_ernie55_punct_or_symbol(c0) {
         let after0 = c0.len_utf8();
@@ -916,7 +929,7 @@ fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
                         break;
                     }
                 }
-                return start + end;
+                return Some(start + end);
             }
         }
     }
@@ -951,7 +964,7 @@ fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
                 break;
             }
         }
-        return start + end;
+        return Some(start + end);
     }
 
     // 4. \s*[\r\n]+ | 5. \s+(?!\S) | 6. \s+
@@ -971,18 +984,18 @@ fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
             }
         }
         if last_nl_end > 0 {
-            return start + last_nl_end;
+            return Some(start + last_nl_end);
         }
         if ws_end == tail.len() {
-            return start + ws_end;
+            return Some(start + ws_end);
         }
         if prev_ws_end > 0 {
-            return start + prev_ws_end;
+            return Some(start + prev_ws_end);
         }
-        return start + ws_end;
+        return Some(start + ws_end);
     }
 
-    start + c0.len_utf8()
+    None
 }
 
 fn match_o200k_contraction(s: &str) -> usize {
@@ -1559,6 +1572,11 @@ mod tests {
                 "a  b   \n\n  c\r\nd...  ...foo _bar \"hello\" (test) [0]",
                 &[1280, 1423, 1494, 92676, 1423, 1473, 1756, 1283, 3395, 1423, 6912, 19245, 2459, 4286, 1571, 33156, 1217, 1536, 5030, 1224, 1921, 1231, 1276],
                 &[1280, 1423, 1494, 92676, 1423, 1473, 1756, 1283, 3395, 1423, 6912, 19245, 2459, 4286, 1571, 33156, 1217, 1536, 5030, 1224, 1921, 1231, 1276],
+            ),
+            (
+                "\x01\x01 \x7f\\u0001",
+                &[173072, 1423, 1424, 6378, 1231, 4647],
+                &[173072, 1423, 1424, 6378, 1231, 4647],
             ),
         ];
         for (text, want_plain, want_full) in cases {

@@ -3906,6 +3906,11 @@ mod tests {
     fn ernie55_matches_reference_cases() {
         let path = std::env::var("M3TIS_ERNIE55_CASES").unwrap();
         let cases = parse_json(&std::fs::read(path).unwrap()).unwrap();
+        let ernie_tok = std::env::var("M3TIS_ERNIE55_TOKENIZER")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+            .map(|p| BpeTokenizer::from_path(&p).unwrap());
         let list = |v: &JsonVal, key: &str| v.get(key).and_then(JsonVal::as_arr).unwrap().to_vec();
         let pair = |v: &JsonVal| {
             let a = v.as_arr().unwrap();
@@ -3926,7 +3931,17 @@ mod tests {
                     (_, t) => PromptSegment::LiteralText(t),
                 })
                 .collect();
-            assert_eq!(got.unwrap(), want, "render case {n}: {body}");
+            assert_eq!(got.as_ref().unwrap(), &want, "render case {n}: {body}");
+            if let Some(want_ids) = case.get("ids").and_then(JsonVal::as_arr) {
+                if let Some(tok) = ernie_tok.as_ref() {
+                    let want_ids: Vec<i32> = want_ids
+                        .iter()
+                        .map(|v| v.as_i64().unwrap() as i32)
+                        .collect();
+                    let (got_ids, _) = tokenize_prompt_segments(tok, got.as_ref().unwrap(), &[], 0);
+                    assert_eq!(got_ids, want_ids, "token IDs case {n}: {body}");
+                }
+            }
         }
         let tools = parse_openai_tools(cases.get("parse_tools"));
         let tags = [ControlTag::ThinkClose, ControlTag::ToolCallOpen, ControlTag::ToolCallClose];
