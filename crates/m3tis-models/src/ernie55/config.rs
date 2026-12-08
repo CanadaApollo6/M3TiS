@@ -205,8 +205,13 @@ mod tests {
         let path = std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
-                    .join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                let slim = home.join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview-M3TiS-v2");
+                if slim.is_dir() {
+                    slim
+                } else {
+                    home.join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
+                }
             })
             .join("config.json");
         let bytes = match std::fs::read(&path) {

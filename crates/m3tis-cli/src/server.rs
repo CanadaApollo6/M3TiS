@@ -13,7 +13,8 @@ use m3tis_format::chat::{
     ernie55, format_ernie55_messages_segments, format_glm53_messages,
     format_inkling2_messages_segments, format_qwen35_messages_segments,
     format_qwen38_messages_segments, format_qwen4_messages_segments, parse_ernie55_tools,
-    parse_openai_message_content, parse_openai_tools, parse_tool_call_args_kv, ControlTag,
+    parse_openai_message_content, parse_openai_tools, parse_openai_tools_ernie55,
+    parse_tool_call_args_kv, ControlTag,
     Ernie55StreamParser, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall, PromptSegment,
     RichChatMessage, StreamDelta, ToolCallMsg, ToolSpec,
 };
@@ -1895,10 +1896,11 @@ fn handle_chat_completions(
     };
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
-    let tools = (meta.chat_template == ChatTemplateKind::Ernie55)
-        .then(|| parse_ernie55_tools(body))
-        .flatten()
-        .unwrap_or_else(|| parse_openai_tools(req.get("tools")));
+    let tools = if meta.chat_template == ChatTemplateKind::Ernie55 {
+        parse_ernie55_tools(body).unwrap_or_else(|| parse_openai_tools_ernie55(req.get("tools")))
+    } else {
+        parse_openai_tools(req.get("tools"))
+    };
 
     let (messages, image_urls) = match parse_chat_messages(&req) {
         Ok(m) => m,

@@ -201,6 +201,16 @@ pub enum StreamDelta {
 
 /// Extract OpenAI `tools` array into [`ToolSpec`] entries for prompt formatting & typed argument parsing.
 pub fn parse_openai_tools(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
+    parse_openai_tools_impl(tools_val, false)
+}
+
+/// Fallback ERNIE-5.5 OpenAI `tools` parser that preserves the wrapped sorted-key tool object
+/// when [`parse_ernie55_tools`] cannot parse the raw request body directly.
+pub fn parse_openai_tools_ernie55(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
+    parse_openai_tools_impl(tools_val, true)
+}
+
+fn parse_openai_tools_impl(tools_val: Option<&JsonVal>, ernie55: bool) -> Vec<ToolSpec> {
     let Some(arr) = tools_val.and_then(JsonVal::as_arr) else {
         return Vec::new();
     };
@@ -257,11 +267,17 @@ pub fn parse_openai_tools(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
             }
         }
 
+        let ernie55_json = if ernie55 {
+            sort_json_keys(item.clone()).to_json_spaced()
+        } else {
+            String::new()
+        };
+
         out.push(ToolSpec {
             name: name.to_owned(),
             function_json,
             inkling2_json,
-            ernie55_json: String::new(),
+            ernie55_json,
             defer_loading,
             param_types,
             param_type_sets,
@@ -2731,8 +2747,6 @@ pub fn format_ernie55_messages_segments(
             }
             if !t.ernie55_json.is_empty() {
                 push_ernie55_plain(&mut segs, &t.ernie55_json);
-            } else if let Ok(v) = parse_json(t.inkling2_json.as_bytes()) {
-                push_ernie55_plain(&mut segs, &sort_json_keys(v).to_json_spaced());
             } else {
                 push_ernie55_plain(&mut segs, &t.function_json);
             }
@@ -3718,6 +3732,25 @@ mod tests {
         assert_eq!(render(&msgs, true, true), expected(high, parallel, "Need tools.", ""));
         assert_eq!(render(&msgs, true, false), expected(high, "", "Need tools.", ""));
         assert_eq!(render(&msgs, false, true), expected("", parallel, "", "</ernie:think>"));
+
+        // Fallback parser preserves the full wrapped tool object (including `strict`) while the
+        // non-ERNIE parser skips allocating `ernie55_json`.
+        let wrapped = br#"{"tools": [{"type": "function", "function": {"name": "f", "description": "d", "strict": true, "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}]}"#;
+        let strict_tools = parse_ernie55_tools(wrapped).unwrap();
+        let req = parse_json(wrapped).unwrap();
+        let non_ernie_tools = parse_openai_tools(req.get("tools"));
+        assert!(non_ernie_tools[0].ernie55_json.is_empty());
+        let fallback_tools = parse_openai_tools_ernie55(req.get("tools"));
+        let hi = [ernie55_msg("user", "Hi")];
+        let strict_text = ernie55_text(
+            &format_ernie55_messages_segments(&hi, &strict_tools, true, None, false).unwrap(),
+        );
+        let fallback_text = ernie55_text(
+            &format_ernie55_messages_segments(&hi, &fallback_tools, true, None, false).unwrap(),
+        );
+        assert_eq!(fallback_text, strict_text);
+        assert!(fallback_text.contains(r#""strict": true"#));
+        assert!(fallback_text.contains(r#""function": {"#));
 
         // Inline reasoning is extracted only when `reasoning_content` is absent.
         msgs[2].reasoning_content = None;

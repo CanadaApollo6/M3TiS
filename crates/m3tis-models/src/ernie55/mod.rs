@@ -536,13 +536,22 @@ fn download_at<T: Copy + Default>(
 mod tests {
     use super::*;
 
-    fn checkpoint_engine(max_ctx: usize) -> Ernie55Engine {
-        let dir = std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
+    fn default_test_checkpoint_dir() -> std::path::PathBuf {
+        std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
-                    .join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
-            });
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                let slim = home.join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview-M3TiS-v2");
+                if slim.is_dir() {
+                    slim
+                } else {
+                    home.join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
+                }
+            })
+    }
+
+    fn checkpoint_engine(max_ctx: usize) -> Ernie55Engine {
+        let dir = default_test_checkpoint_dir();
         let opts = LoadOptions {
             max_ctx,
             vram_gib: Some(8.0),
@@ -710,13 +719,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires the full ERNIE-5.5 checkpoint, expert pack, and an RTX 3090"]
-    fn ernie55_checkpoint_q4_vs_bf16_dense_kl() {
-        let dir = std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
-                    .join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
-            });
+    fn ernie55_checkpoint_fp8_vs_bf16_dense_kl() {
+        let dir = default_test_checkpoint_dir();
         let tok = m3tis_format::tokenizer::BpeTokenizer::from_path(&dir).unwrap();
         let prompts = [
             (
@@ -763,6 +767,12 @@ mod tests {
                 prefix_cache_slots: 0,
                 ..LoadOptions::default()
             };
+            let want_fmt = if pack_dense_q4 { "fp8" } else { "bf16" };
+            assert_eq!(
+                dense_format(&opts),
+                want_fmt,
+                "unset M3TIS_ERNIE55_BF16_DENSE / M3TIS_ERNIE55_Q4_DENSE before running the FP8 KL gate"
+            );
             let mut engine =
                 Ernie55Engine::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts).unwrap();
             let ls = engine.load_summary();
