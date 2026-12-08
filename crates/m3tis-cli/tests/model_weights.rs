@@ -432,10 +432,11 @@ fn rm_companions_handles_shared_flash_next_drafter_lifecycle() {
     // Base installed alone: --companions removes both base and shared drafter.
     let base_dir = test.stage(base, 4);
     let drafter_dir = test.stage(drafter, 4);
-    assert!(test
-        .run(&["rm", "qwen3.8-flash-next", "--companions", "--yes"])
-        .status
-        .success());
+    assert!(
+        test.run(&["rm", "qwen3.8-flash-next", "--companions", "--yes"])
+            .status
+            .success()
+    );
     assert!(!base_dir.exists() && !drafter_dir.exists());
 
     // Both installed: --companions refuses to remove the shared drafter and preserves all three.
@@ -445,24 +446,43 @@ fn rm_companions_handles_shared_flash_next_drafter_lifecycle() {
     let blocked = test.run(&["rm", "qwen3.8-flash-next", "--companions", "--yes"]);
     assert!(!blocked.status.success());
     let err = String::from_utf8_lossy(&blocked.stderr);
-    assert!(err.contains("used by qwen3.8-flash-next-uncensored"), "{err}");
+    assert!(
+        err.contains("used by qwen3.8-flash-next-uncensored"),
+        "{err}"
+    );
     assert!(base_dir.exists() && unc_dir.exists() && drafter_dir.exists());
 
     // Removing base alone leaves uncensored + drafter; removing uncensored --companions removes both.
-    assert!(test.run(&["rm", "qwen3.8-flash-next", "--yes"]).status.success());
+    assert!(
+        test.run(&["rm", "qwen3.8-flash-next", "--yes"])
+            .status
+            .success()
+    );
     assert!(!base_dir.exists() && unc_dir.exists() && drafter_dir.exists());
-    assert!(test
-        .run(&["rm", "qwen3.8-flash-next-uncensored", "--companions", "--yes"])
+    assert!(
+        test.run(&[
+            "rm",
+            "qwen3.8-flash-next-uncensored",
+            "--companions",
+            "--yes"
+        ])
         .status
-        .success());
+        .success()
+    );
     assert!(!unc_dir.exists() && !drafter_dir.exists());
 
     // Leftover drafter alone (neither sibling checkpoint installed) is still removable.
     let drafter_dir = test.stage(drafter, 4);
-    assert!(test
-        .run(&["rm", "qwen3.8-flash-next-uncensored", "--companions", "--yes"])
+    assert!(
+        test.run(&[
+            "rm",
+            "qwen3.8-flash-next-uncensored",
+            "--companions",
+            "--yes"
+        ])
         .status
-        .success());
+        .success()
+    );
     assert!(!drafter_dir.exists());
 }
 

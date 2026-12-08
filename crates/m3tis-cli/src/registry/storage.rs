@@ -771,7 +771,10 @@ fn same_repo(a: Repo<'_>, b: Repo<'_>) -> bool {
 }
 
 fn checkpoint_present(entry: &super::CatalogEntry) -> bool {
-    !matches!(locate(entry.repos(false, false)[0]).status, Status::Remote(_))
+    !matches!(
+        locate(entry.repos(false, false)[0]).status,
+        Status::Remote(_)
+    )
 }
 
 fn shared_with<'a>(
