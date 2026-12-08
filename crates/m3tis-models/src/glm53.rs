@@ -3041,6 +3041,7 @@ impl Glm53Model {
         opts: &Glm53LoadOptions,
     ) -> Result<(Self, Glm53State), Box<dyn Error>> {
         let t0 = Instant::now();
+        m3tis_format::PackCatalog::open_exl3(pack_path)?;
         let cfg = Glm53Config::default();
         let compute_stream = ctx.stream()?;
         let picks_ready = ctx.event()?;
@@ -3723,6 +3724,7 @@ impl Glm53Model {
             opts.ram_policy,
             opts.sqpoll,
         )?;
+        pool.catalog.require_exl3()?;
         let initial_pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd()));
         let (exl3_ptr_tables, _unused_k2) =
             pool.build_exl3_slot_tables(ctx, &compute_stream, opts.exl3_k2)?;

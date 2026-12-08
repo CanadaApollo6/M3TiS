@@ -1,4 +1,4 @@
-//! `.m3tis` 4K-aligned contiguous expert container format (v1 through v3).
+//! `.m3tis` 4K-aligned contiguous expert container format (v1 through v4).
 //!
 //! Design invariants:
 //! - Every component offset and aligned stride is a multiple of `SECTOR_BYTES` (4096) so Linux
@@ -7,6 +7,8 @@
 //! - v2 (`M3TISPK2`) adds per-expert mixed bitwidth (e.g. 4b/3b hot super-experts + 2b cold NVMe tail),
 //!   an optional Zipf frequency rank table for hot-set seeding, and resident scale table offsets.
 //! - v3 (`M3TISPK3`) uses the v2 layout and stores half-bit widths in the three TOC width bytes.
+//! - v4 (`M3TISPK4`) uses the v3 layout for native MXFP4. Each projection contains packed weights
+//!   followed immediately by E8M0 scales, with padding after the scales.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -22,8 +24,9 @@ pub mod tokenizer;
 
 pub const SECTOR_BYTES: usize = 4096;
 pub const MAGIC_V1: &[u8; 8] = b"M3TISPK1";
-pub const MAGIC_V3: &[u8; 8] = b"M3TISPK3";
 pub const MAGIC_V2: &[u8; 8] = b"M3TISPK2";
+pub const MAGIC_V3: &[u8; 8] = b"M3TISPK3";
+pub const MAGIC_V4: &[u8; 8] = b"M3TISPK4";
 
 #[inline]
 pub const fn align_4k(n: usize) -> usize {
@@ -40,9 +43,10 @@ pub enum PackVersion {
     V1Uniform,
     V2MixedZipf,
     V3HalfBit,
+    V4Mxfp4,
 }
 
-/// Physical location of one 4K-aligned component (e.g. gate, up, or down trellis) in a `.m3tis` file.
+/// Physical location of one 4K-aligned projection in a `.m3tis` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentSpan {
     /// 4K-aligned byte offset from start of `.m3tis` file.
@@ -51,11 +55,11 @@ pub struct ComponentSpan {
     pub len: usize,
     /// 4K-aligned read length in bytes (always multiple of 4096).
     pub aligned_len: usize,
-    /// EXL3 half-bit width (5 = 2.5 bpw, 6 = 3 bpw).
+    /// Nominal width in half bits (8 for MXFP4). The pack version determines the encoding.
     pub k2: u8,
 }
 
-/// Complete disk layout for one routed expert (`[gate, up, down]` trellises).
+/// Complete disk layout for one routed expert (`[gate, up, down]` projections).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertEntry {
     pub key: usize,
@@ -106,7 +110,7 @@ impl PackCatalog {
         self.max_strides[0] + self.max_strides[1] + self.max_strides[2]
     }
 
-    /// Parse header and table of contents of a `.m3tis` v1 or v2 file and validate 4K alignment & bounds.
+    /// Parse a `.m3tis` header and validate the alignment and bounds of its expert components.
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut f = File::open(path)?;
         let file_bytes = f.metadata()?.len();
@@ -124,12 +128,32 @@ impl PackCatalog {
             Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V2MixedZipf)
         } else if &hdr[0..8] == MAGIC_V3 {
             Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V3HalfBit)
+        } else if &hdr[0..8] == MAGIC_V4 {
+            Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V4Mxfp4)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unrecognized .m3tis magic (expected M3TISPK1, M3TISPK2 or M3TISPK3)",
+                "unrecognized .m3tis magic (expected M3TISPK1, M3TISPK2, M3TISPK3 or M3TISPK4)",
             ))
         }
+    }
+
+    /// Open a pack for a reader that decodes EXL3 trellises.
+    pub fn open_exl3(path: &Path) -> io::Result<Self> {
+        let catalog = Self::open(path)?;
+        catalog.require_exl3()?;
+        Ok(catalog)
+    }
+
+    /// Check the encoding of a catalog already opened by a format-agnostic reader.
+    pub fn require_exl3(&self) -> io::Result<()> {
+        if self.version == PackVersion::V4Mxfp4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "M3TISPK4 contains native MXFP4 experts. This loader requires an EXL3 pack.",
+            ));
+        }
+        Ok(())
     }
 
     fn parse_v1(hdr: &[u8; SECTOR_BYTES], file_bytes: u64) -> io::Result<Self> {
@@ -210,14 +234,15 @@ impl PackCatalog {
         })
     }
 
-    /// V2 binary layout (`M3TISPK2`):
+    /// Indexed layout shared by v2, v3, and v4:
     /// - Bytes 0..4096: Header
-    ///   - `[0..8]` magic `"M3TISPK2"`
+    ///   - `[0..8]` version magic
     ///   - `[8..12]` layers (u32), `[12..16]` experts_per_layer (u32)
     ///   - `[16..24]` toc_offset (u64, 4K-aligned), `[24..32]` toc_bytes (u64)
     ///   - `[32..56]` max_strides `[u64; 3]` (each 4K-aligned)
     /// - TOC: `total` fixed 64-byte records (`offset[3]: u64`, `len[3]: u32`, `aligned[3]: u32`,
-    ///   `zipf_rank: u32`, `bits: [u8; 3]`, `pad: [u8; 9]`).
+    ///   `zipf_rank: u32`, `widths: [u8; 3]`, `pad: [u8; 9]`). The layer and expert are implicit
+    ///   in the layer-major record order. Widths use whole bits for v2 and half bits for v3 and v4.
     fn parse_indexed(f: &mut File, hdr: &[u8; SECTOR_BYTES], file_bytes: u64, version: PackVersion) -> io::Result<Self> {
         let layers = read_u32_le(hdr, 8) as usize;
         let experts_per_layer = read_u32_le(hdr, 12) as usize;
@@ -232,8 +257,28 @@ impl PackCatalog {
             .checked_mul(experts_per_layer)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expert count overflow"))?;
         const REC_BYTES: usize = 64;
-        if total == 0 || toc_bytes != (total * REC_BYTES) as u64 || toc_offset + toc_bytes > file_bytes {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid v2 TOC bounds"));
+        let invalid_toc =
+            || io::Error::new(io::ErrorKind::InvalidData, "invalid indexed TOC bounds");
+        let toc_end = toc_offset.checked_add(toc_bytes).ok_or_else(invalid_toc)?;
+        let mxfp4 = version == PackVersion::V4Mxfp4;
+        if total == 0
+            || total.checked_mul(REC_BYTES).map(|n| n as u64) != Some(toc_bytes)
+            || toc_end > file_bytes
+            || (mxfp4 && (toc_offset < SECTOR_BYTES as u64 || !is_4k_aligned(toc_offset)))
+        {
+            return Err(invalid_toc());
+        }
+        if mxfp4
+            && (layers > u16::MAX as usize + 1
+                || experts_per_layer > u16::MAX as usize + 1
+                || max_strides
+                    .iter()
+                    .any(|&s| s > u32::MAX as usize || !is_4k_aligned(s as u64)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid MXFP4 geometry or strides",
+            ));
         }
         f.seek(SeekFrom::Start(toc_offset))?;
         let mut toc = vec![0u8; toc_bytes as usize];
@@ -252,17 +297,28 @@ impl PackCatalog {
                 let len = read_u32_le(rec, 24 + p * 4) as usize;
                 let aligned_len = read_u32_le(rec, 36 + p * 4) as usize;
                 let width = rec[52 + p];
-                let k2 = if version == PackVersion::V3HalfBit { width } else { width.saturating_mul(2) };
+                let k2 = if version == PackVersion::V2MixedZipf {
+                    width.saturating_mul(2)
+                } else {
+                    width
+                };
+                let end = offset.saturating_add(aligned_len as u64);
                 if !(2..=16).contains(&k2) || !is_4k_aligned(offset)
                     || !is_4k_aligned(aligned_len as u64)
                     || len == 0
                     || len > aligned_len
                     || aligned_len > max_strides[p]
-                    || offset + aligned_len as u64 > file_bytes
+                    || end > file_bytes
+                    || (mxfp4
+                        && (k2 != 8
+                            || offset < SECTOR_BYTES as u64
+                            || (offset < toc_end && end > toc_offset)))
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("invalid v2 component alignment/bounds for expert {key} proj {p}"),
+                        format!(
+                            "invalid indexed component width, alignment, or bounds for expert {key} projection {p}"
+                        ),
                     ));
                 }
                 comps[p] = ComponentSpan {
@@ -402,5 +458,102 @@ mod tests {
         assert_eq!(half.entries[1].components.map(|c| c.k2), [5; 3]);
         assert_eq!(half.entries[1].total_disk_bytes(), 12288);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn v4_fixture() -> Vec<u8> {
+        let total = 4;
+        let toc_offset = (1 + total * 3) * SECTOR_BYTES;
+        let mut bytes = vec![0; toc_offset + total * 64];
+        bytes[..8].copy_from_slice(b"M3TISPK4");
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&(toc_offset as u64).to_le_bytes());
+        bytes[24..32].copy_from_slice(&((total * 64) as u64).to_le_bytes());
+        for p in 0..3 {
+            bytes[32 + p * 8..40 + p * 8].copy_from_slice(&4096u64.to_le_bytes());
+        }
+        for key in 0..total {
+            let rec = toc_offset + key * 64;
+            bytes[rec + 48..rec + 52].copy_from_slice(&((total - key - 1) as u32).to_le_bytes());
+            for p in 0..3 {
+                let offset = (1 + key * 3 + p) * SECTOR_BYTES;
+                bytes[offset..offset + 3].copy_from_slice(&[key as u8, p as u8, 0x7f]);
+                bytes[rec + p * 8..rec + (p + 1) * 8]
+                    .copy_from_slice(&(offset as u64).to_le_bytes());
+                bytes[rec + 24 + p * 4..rec + 28 + p * 4].copy_from_slice(&3u32.to_le_bytes());
+                bytes[rec + 36 + p * 4..rec + 40 + p * 4].copy_from_slice(&4096u32.to_le_bytes());
+                bytes[rec + 52 + p] = 8;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn roundtrip_v4_mxfp4_4k_aligned() {
+        let path =
+            std::env::temp_dir().join(format!("m3tis_v4_roundtrip_{}.m3tis", std::process::id()));
+        std::fs::write(&path, v4_fixture()).unwrap();
+        let catalog = PackCatalog::open(&path).unwrap();
+        assert_eq!(catalog.version, PackVersion::V4Mxfp4);
+        assert_eq!((catalog.layers, catalog.experts_per_layer), (2, 2));
+        assert_eq!(catalog.max_strides, [SECTOR_BYTES; 3]);
+        assert_eq!(catalog.total_experts(), 4);
+        let mut f = File::open(&path).unwrap();
+        for (key, entry) in catalog.entries.iter().enumerate() {
+            assert_eq!(
+                (entry.key, entry.layer, entry.expert),
+                (key, (key / 2) as u16, (key % 2) as u16)
+            );
+            assert_eq!(entry.zipf_rank, 3 - key as u32);
+            assert!(entry.is_contiguous());
+            for (p, span) in entry.components.iter().enumerate() {
+                assert_eq!(
+                    span.offset,
+                    (1 + key as u64 * 3 + p as u64) * SECTOR_BYTES as u64
+                );
+                assert_eq!((span.len, span.aligned_len, span.k2), (3, SECTOR_BYTES, 8));
+                let mut data = [0; 3];
+                f.seek(SeekFrom::Start(span.offset)).unwrap();
+                f.read_exact(&mut data).unwrap();
+                assert_eq!(data, [key as u8, p as u8, 0x7f]);
+            }
+        }
+        let err = PackCatalog::open_exl3(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("native MXFP4"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_v4() {
+        let path =
+            std::env::temp_dir().join(format!("m3tis_v4_malformed_{}.m3tis", std::process::id()));
+        let toc = 13 * SECTOR_BYTES;
+        for (offset, value) in [
+            (16, (toc as u64 + 1).to_le_bytes().to_vec()), // unaligned TOC
+            (16, u64::MAX.to_le_bytes().to_vec()),         // overflow in TOC end
+            (32, 4095u64.to_le_bytes().to_vec()),          // unaligned max stride
+            (toc, 0u64.to_le_bytes().to_vec()),            // overlaps header
+            (toc, 4097u64.to_le_bytes().to_vec()),         // unaligned component
+            (toc, (toc as u64).to_le_bytes().to_vec()),    // overlaps TOC
+            (toc, (u64::MAX - 4095).to_le_bytes().to_vec()), // overflow in component end
+            (toc + 24, 4097u32.to_le_bytes().to_vec()),    // payload exceeds stride
+            (toc + 52, vec![6]),                           // width must be eight half bits
+        ] {
+            let mut bytes = v4_fixture();
+            bytes[offset..offset + value.len()].copy_from_slice(&value);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                PackCatalog::open(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "mutated byte {offset}"
+            );
+        }
+        std::fs::write(&path, &v4_fixture()[..toc + 63]).unwrap();
+        assert_eq!(
+            PackCatalog::open(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }

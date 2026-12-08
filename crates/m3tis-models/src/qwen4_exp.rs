@@ -1093,7 +1093,7 @@ impl Qwen4ExpModel {
             Ok(())
         };
         // Tie the pack to the checkpoint's expert scales using the exact same index buffer.
-        let catalog = m3tis_format::PackCatalog::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
+        let catalog = m3tis_format::PackCatalog::open_exl3(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
         pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref(), dims)?;
         let catalog_bytes = catalog.file_bytes;
         drop(catalog);
@@ -1247,6 +1247,7 @@ impl Qwen4ExpModel {
                 dims.top_k,
                 dev.kv_pool.is_some(),
             )?;
+            pool.catalog.require_exl3()?;
             let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
             if pool.catalog.file_bytes != catalog_bytes {
                 return Err(format!("{} changed while loading", pack.display()).into());

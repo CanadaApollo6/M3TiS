@@ -107,6 +107,7 @@ impl Inkling2Exl3Moe {
             opts.sqpoll,
             MAX_DEMAND_KEYS,
         )?;
+        pool.catalog.require_exl3()?;
         let scales = host_scales.with_vram(ctx, pool.vram_slots())?;
         let (vram_ptrs, _) = pool.build_exl3_slot_tables(ctx, stream, opts.exl3_k2)?;
 
@@ -566,6 +567,7 @@ pub(crate) fn validate_pack(
     pack: &PackCatalog,
     cfg: &Inkling2Config,
 ) -> Result<(), Box<dyn Error>> {
+    pack.require_exl3()?;
     if cfg.hidden % 128 != 0 || cfg.inter % 128 != 0 {
         return Err("Inkling-2 EXL3 expert dimensions must be multiples of 128".into());
     }

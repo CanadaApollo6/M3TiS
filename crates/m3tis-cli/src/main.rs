@@ -123,7 +123,7 @@ fn print_usage() {
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force]");
-    eprintln!("      (build the EXL3 expert pack; pull, serve and run do it for Flash-Next, Qwen3.5-MoE and GLM-5.3 checkpoints without one)");
+    eprintln!("      (build an expert pack for a supported EXL3 checkpoint or ERNIE-5.5 MXFP4)");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
@@ -946,6 +946,7 @@ fn cmd_bench_pool(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (ckpt_dir, pack_path) = resolve_ckpt_and_pack(args)?;
     let iters: usize = parse_flag(args, "--iters", 40);
+    PackCatalog::open_exl3(&pack_path)?;
 
     let ctx = CudaContext::new(0)?;
     let stream = ctx.stream()?;
@@ -963,6 +964,7 @@ fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     // Small 1 GiB VRAM / 2 GiB RAM pool for fast kernel gate
     let mut pool = TieredExpertPool::open(&ctx, &pack_path, 1.0, 2.0, EvictionPolicy::TwoQLfu, false)?;
+    pool.catalog.require_exl3()?;
     let dims = 4096usize;
     let inter = 2048usize;
     let e_per = pool.catalog.experts_per_layer; // 288

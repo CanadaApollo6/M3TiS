@@ -79,7 +79,7 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
             return Err(format!("{} already exists. Pass --force to replace it, or delete it first.", opts.out_path.display()).into());
         }
     }
-    let hot_cat = PackCatalog::open(&opts.hot_pack)?;
+    let hot_cat = PackCatalog::open_exl3(&opts.hot_pack)?;
     let total = hot_cat.total_experts();
     let layers = hot_cat.layers;
     let e_per = hot_cat.experts_per_layer;
@@ -90,7 +90,7 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
 
     let cold_cat = match &opts.cold_pack {
         Some(p) => {
-            let c = PackCatalog::open(p)?;
+            let c = PackCatalog::open_exl3(p)?;
             if c.total_experts() != total {
                 return Err(format!("cold pack expert count {} != hot {}", c.total_experts(), total).into());
             }

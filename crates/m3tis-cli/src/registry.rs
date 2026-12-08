@@ -934,19 +934,26 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
         )
         .into()),
         _ => {
-            // If exactly one M3TISPK2 mixed-bitwidth v2 pack exists alongside v1 pack(s), prefer it automatically!
-            let v2_packs: Vec<PathBuf> = packs
+            use m3tis_format::PackVersion;
+            use m3tis_models::engine::{ModelArch, detect_model_arch};
+
+            // Prefer the native format for ERNIE or an indexed EXL3 pack over a uniform one.
+            let mxfp4 = matches!(detect_model_arch(ckpt_dir), Ok(ModelArch::Ernie55));
+            let preferred: Vec<PathBuf> = packs
                 .iter()
                 .filter(|p| {
                     m3tis_format::PackCatalog::open(p)
                         .ok()
-                        .map(|c| c.version != m3tis_format::PackVersion::V1Uniform)
-                        .unwrap_or(false)
+                        .is_some_and(|c| if mxfp4 {
+                            c.version == PackVersion::V4Mxfp4
+                        } else {
+                            matches!(c.version, PackVersion::V2MixedZipf | PackVersion::V3HalfBit)
+                        })
                 })
                 .cloned()
                 .collect();
-            if v2_packs.len() == 1 {
-                Ok(v2_packs.into_iter().next().unwrap())
+            if preferred.len() == 1 {
+                Ok(preferred.into_iter().next().unwrap())
             } else {
                 Err(format!(
                     "multiple *.m3tis files in {}; pass <pack.m3tis> explicitly",

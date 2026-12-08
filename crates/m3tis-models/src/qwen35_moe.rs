@@ -3203,7 +3203,7 @@ impl Qwen35MoeModel {
                 .max(VERIFY_MAX_ROWS);
             (None, 0usize, cr, 0usize)
         } else {
-            let catalog = PackCatalog::open(pack_path)?;
+            let catalog = PackCatalog::open_exl3(pack_path)?;
             let total_experts = catalog.total_experts();
             if catalog.layers != cfg.num_hidden_layers || catalog.experts_per_layer != cfg.num_experts {
                 return Err(format!(
@@ -3330,6 +3330,7 @@ impl Qwen35MoeModel {
                 let ram_gib = if fits_all_vram { opts.ram_gib.min(0.6) } else { opts.ram_gib };
 
                 let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
+                pool.catalog.require_exl3()?;
                 initial_pack_meta = Some(fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())));
                 let vram_slots = pool.vram_slots();
                 let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, cfg.moe_intermediate_size)?;

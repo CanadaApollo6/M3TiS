@@ -1,9 +1,9 @@
-//! Builds an EXL3 checkpoint's routed-expert pack (`experts.m3tis`) from its safetensors shards
-//! (`m3tis pack`, and automatically for EXL3 MoE checkpoints that ship without one, such as
-//! Flash-Next and the Ornith-1.5-397B mirror).
+//! Builds routed-expert packs (`experts.m3tis`) from safetensors shards with `m3tis pack` and
+//! automatically for supported checkpoints that ship without one.
 //!
-//! The output matches `tools/m3tis_pack.py` byte for byte: `M3TISPK1` for uniform 3-bit experts,
-//! `M3TISPK2` for mixed whole-bit widths and `M3TISPK3` for half-bit widths. The pack is written
+//! EXL3 output matches `tools/m3tis_pack.py` byte for byte: `M3TISPK1` for uniform 3-bit experts,
+//! `M3TISPK2` for mixed whole-bit widths and `M3TISPK3` for half-bit widths. ERNIE-5.5 uses
+//! `M3TISPK4` for native MXFP4 weights and scales, including its bundled DSpark experts. Packs are written
 //! to `<pack>.partial` and renamed into place only once it is complete and synced. The loader
 //! accepts only `*.m3tis` files, so an interrupted build never leaves a pack it would read.
 //!
@@ -13,10 +13,10 @@
 //! exists. It never deletes, truncates or replaces a `*.m3tis` file: a pack that m3tis built
 //! from shards that changed since, or one that does not open, is refused with the `m3tis pack
 //! --force` command that rebuilds it. A bundle whose shards hold no routed experts (the slim
-//! Flash-Next bundle ships them only in its pack) uses any pack that opens.
+//! Flash-Next bundle ships them only in its pack) uses any compatible pack that opens.
 
-use m3tis_format::safetensors::SafetensorsIndex;
-use m3tis_format::{PackCatalog, PackVersion};
+use m3tis_format::safetensors::{SafetensorsIndex, TensorLoc};
+use m3tis_format::{MAGIC_V1, MAGIC_V2, MAGIC_V3, MAGIC_V4, PackCatalog, PackVersion};
 use m3tis_models::engine::{ModelArch, detect_model_arch};
 use m3tis_models::glm53::Glm53Config;
 use rustix::fs::statvfs;
@@ -34,6 +34,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const PACK_NAME: &str = "experts.m3tis";
 const INDEX_NAME: &str = "model.safetensors.index.json";
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+const ERNIE_PROJS: [&str; 3] = ["w1", "w3", "w2"];
 /// Free space a build keeps beyond the pack itself. Download fit checks count it too.
 pub const DISK_MARGIN: u64 = 1 << 30;
 const TOC_RECORD: usize = 64;
@@ -60,27 +61,47 @@ fn sources_path(pack: &Path) -> PathBuf {
     with_suffix(pack, ".src")
 }
 
-/// One expert projection's trellis inside a shard.
-struct Trellis {
+/// One tensor's byte range inside its safetensors shard.
+struct ShardSpan {
     name: String,
     shard: usize,
     offset: u64,
     bytes: u64,
-    k2: u32,
 }
 
-/// Where every routed expert's trellises are, and the pack layout they get.
+impl ShardSpan {
+    fn new(name: String, loc: &TensorLoc) -> Self {
+        Self {
+            name,
+            shard: loc.shard_idx,
+            offset: loc.file_offset,
+            bytes: loc.nbytes as u64,
+        }
+    }
+}
+
+struct Projection {
+    data: ShardSpan,
+    scales: Option<ShardSpan>,
+    k2: u8,
+}
+
+impl Projection {
+    fn len(&self) -> u64 {
+        self.data.bytes + self.scales.as_ref().map_or(0, |s| s.bytes)
+    }
+}
+
+/// Where every routed expert's projections are, and the pack layout they get.
 struct Plan {
-    shards: Vec<PathBuf>,
-    /// The shards that hold routed-expert trellises: the pack's sources.
+    index: SafetensorsIndex,
     sources: Vec<PathBuf>,
     layers: usize,
     experts: usize,
     /// One entry per expert, layer-major: gate, up and down.
-    tensors: Vec<[Trellis; 3]>,
+    tensors: Vec<[Projection; 3]>,
     max_lens: [u64; 3],
-    uniform: bool,
-    half_bit: bool,
+    version: PackVersion,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -119,15 +140,36 @@ fn expert_layer(name: &str, prefix: &str) -> Option<usize> {
         .then(|| layer.parse().ok())?
 }
 
-/// The shards holding routed-expert trellises, in index order.
-fn expert_shards(index: &SafetensorsIndex) -> Vec<PathBuf> {
+/// The shards holding routed expert tensors, in index order.
+fn expert_shards(index: &SafetensorsIndex, routed: fn(&str) -> bool) -> Vec<PathBuf> {
     let used: BTreeSet<usize> = index
         .tensors
         .iter()
-        .filter(|(name, _)| is_routed_trellis(name))
+        .filter(|(name, _)| routed(name))
         .map(|(_, loc)| loc.shard_idx)
         .collect();
     used.into_iter().map(|i| index.shards[i].clone()).collect()
+}
+
+/// The named layer of an ERNIE routed expert weight or scale tensor.
+fn ernie_expert_layer(name: &str) -> Option<(&str, usize)> {
+    let (stack, rest) = name.strip_prefix("model.")?.split_once('.')?;
+    let (layer, rest) = rest.split_once(".block_sparse_moe.experts.")?;
+    let (expert, rest) = rest.split_once('.')?;
+    let (proj, field) = rest.split_once('.')?;
+    if matches!(stack, "layers" | "mtp")
+        && expert.parse::<usize>().is_ok()
+        && ERNIE_PROJS.contains(&proj)
+        && matches!(field, "weight" | "weight_scale_inv")
+    {
+        Some((stack, layer.parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn is_ernie_expert(name: &str) -> bool {
+    ernie_expert_layer(name).is_some()
 }
 
 /// Check that a shard is as long as its header says. A download cut short keeps its header but
@@ -164,7 +206,9 @@ fn check_shard(path: &Path) -> Result<()> {
         .filter_map(|(_, t)| t["data_offsets"][1].as_u64())
         .max()
         .unwrap_or(0);
-    let need = 8 + header_len + end;
+    let need = (8 + header_len)
+        .checked_add(end)
+        .ok_or_else(|| damaged("its tensor offsets overflow".to_owned()))?;
     if len < need {
         return Err(damaged(format!(
             "it has {len} bytes, but its header needs {need}"
@@ -251,8 +295,8 @@ impl Plan {
         // The GLM-5.3 loader has its geometry and tensor prefix built in (`Glm53Config`), and
         // `detect_model_arch` maps GLM-4.x (`glm4_moe`) to it too: refuse anything else before
         // writing tens of GB the loader cannot use.
-        let glm =
-            matches!(detect_model_arch(dir), Ok(ModelArch::Glm5Next)).then(Glm53Config::default);
+        let arch = detect_model_arch(dir).ok();
+        let glm = matches!(arch, Some(ModelArch::Glm5Next)).then(Glm53Config::default);
         if let Some(g) = &glm {
             let model_type = text["model_type"]
                 .as_str()
@@ -274,6 +318,9 @@ impl Plan {
         }
         let listed = check_shards(dir)?;
         let index = open_index(dir)?;
+        if matches!(arch, Some(ModelArch::Ernie55)) {
+            return Self::open_ernie(index, &listed, text, n_layers, experts);
+        }
         let prefix = EXPERT_PREFIXES
             .into_iter()
             .find(|p| {
@@ -352,57 +399,128 @@ impl Plan {
         let mut widths = BTreeSet::new();
         for &layer in &moe {
             for expert in 0..experts {
-                let mut trellis = |p: usize| -> Result<Trellis> {
+                let mut trellis = |p: usize| -> Result<Projection> {
                     let n = name(layer, expert, PROJS[p]);
                     let loc = &index.tensors[&n];
                     let s = &loc.shape;
                     if s.len() != 3 || s[2] % 8 != 0 || !(16..=128).contains(&s[2]) {
                         return Err(format!("invalid EXL3 trellis shape for {n}: {s:?}").into());
                     }
-                    let (bytes, k2) = (loc.nbytes as u64, (s[2] / 8) as u32);
+                    let (bytes, k2) = (loc.nbytes as u64, (s[2] / 8) as u8);
                     max_lens[p] = max_lens[p].max(bytes);
                     min_lens[p] = min_lens[p].min(bytes);
                     widths.insert(k2);
-                    Ok(Trellis {
-                        name: n,
-                        shard: loc.shard_idx,
-                        offset: loc.file_offset,
-                        bytes,
+                    Ok(Projection {
+                        data: ShardSpan::new(n, loc),
+                        scales: None,
                         k2,
                     })
                 };
                 tensors.push([trellis(0)?, trellis(1)?, trellis(2)?]);
             }
         }
+        let version = if max_lens == min_lens && widths == BTreeSet::from([6]) && !force_indexed {
+            PackVersion::V1Uniform
+        } else if widths.iter().any(|k2| k2 % 2 == 1) {
+            PackVersion::V3HalfBit
+        } else {
+            PackVersion::V2MixedZipf
+        };
         Ok(Self {
-            shards: index.shards.clone(),
-            sources: expert_shards(&index),
+            sources: expert_shards(&index, is_routed_trellis),
+            index,
             layers: moe.len(),
             experts,
             tensors,
             max_lens,
-            uniform: max_lens == min_lens && widths == BTreeSet::from([6]) && !force_indexed,
-            half_bit: widths.iter().any(|k2| k2 % 2 == 1),
+            version,
         })
     }
 
-    fn format(&self) -> &'static str {
-        match (self.uniform, self.half_bit) {
-            (true, _) => "M3TISPK1",
-            (false, true) => "M3TISPK3",
-            (false, false) => "M3TISPK2",
+    fn open_ernie(
+        index: SafetensorsIndex,
+        listed: &BTreeMap<String, String>,
+        config: &Value,
+        n_layers: usize,
+        experts: usize,
+    ) -> Result<Self> {
+        let first = config["first_k_dense_replace"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= n_layers)
+            .ok_or("invalid first_k_dense_replace for ERNIE-5.5")?;
+        let mtp: BTreeSet<usize> = listed
+            .keys()
+            .chain(index.tensors.keys())
+            .filter_map(|name| match ernie_expert_layer(name) {
+                Some(("mtp", l)) => Some(l),
+                _ => None,
+            })
+            .collect();
+        if mtp.iter().copied().ne(0..mtp.len()) {
+            return Err(
+                "ERNIE-5.5 DSpark routed expert layers must be contiguous from model.mtp.0".into(),
+            );
+        }
+        let max_dimension = u16::MAX as usize + 1;
+        let layers = (n_layers - first)
+            .checked_add(mtp.len())
+            .filter(|n| (1..=max_dimension).contains(n))
+            .ok_or("invalid routed layer count for ERNIE-5.5")?;
+        if !(1..=max_dimension).contains(&experts)
+            || (layers as u64) * (experts as u64) > u32::MAX as u64
+        {
+            return Err("invalid routed expert count for ERNIE-5.5".into());
+        }
+
+        let mut tensors = Vec::new();
+        let mut max_lens = [0; 3];
+        let layer_names = (first..n_layers)
+            .map(|l| format!("model.layers.{l}"))
+            .chain(mtp.into_iter().map(|l| format!("model.mtp.{l}")));
+        for layer in layer_names {
+            for expert in 0..experts {
+                let mut projection = |p: usize| -> Result<Projection> {
+                    let name = format!(
+                        "{layer}.block_sparse_moe.experts.{expert}.{}",
+                        ERNIE_PROJS[p]
+                    );
+                    let parsed = ernie_projection(&index, &name)?;
+                    max_lens[p] = max_lens[p].max(parsed.len());
+                    Ok(parsed)
+                };
+                tensors.push([projection(0)?, projection(1)?, projection(2)?]);
+            }
+        }
+        Ok(Self {
+            sources: expert_shards(&index, is_ernie_expert),
+            index,
+            layers,
+            experts,
+            tensors,
+            max_lens,
+            version: PackVersion::V4Mxfp4,
+        })
+    }
+
+    fn magic(&self) -> &'static [u8; 8] {
+        match self.version {
+            PackVersion::V1Uniform => MAGIC_V1,
+            PackVersion::V2MixedZipf => MAGIC_V2,
+            PackVersion::V3HalfBit => MAGIC_V3,
+            PackVersion::V4Mxfp4 => MAGIC_V4,
         }
     }
 
     fn total_bytes(&self) -> u64 {
-        if self.uniform {
+        if self.version == PackVersion::V1Uniform {
             4096 + self.tensors.len() as u64 * self.max_lens.map(align4k).iter().sum::<u64>()
         } else {
             let slabs: u64 = self
                 .tensors
                 .iter()
                 .flatten()
-                .map(|t| align4k(t.bytes))
+                .map(|p| align4k(p.len()))
                 .sum();
             4096 + slabs + (self.tensors.len() * TOC_RECORD) as u64
         }
@@ -410,19 +528,15 @@ impl Plan {
 
     /// Write the pack to `out` from offset 0 and return its length.
     fn write(&self, out: &File, started: Instant) -> Result<u64> {
-        let shards = self
-            .shards
-            .iter()
-            .map(|s| File::open(s).map_err(|e| format!("cannot open {}: {e}", s.display())))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let uniform = self.version == PackVersion::V1Uniform;
         let mut w = BufWriter::with_capacity(16 << 20, out);
         let strides = self.max_lens.map(align4k);
         let zeros = [0u8; 4096];
         let mut header = [0u8; 4096];
-        header[..8].copy_from_slice(self.format().as_bytes());
+        header[..8].copy_from_slice(self.magic());
         header[8..12].copy_from_slice(&(self.layers as u32).to_le_bytes());
         header[12..16].copy_from_slice(&(self.experts as u32).to_le_bytes());
-        if self.uniform {
+        if uniform {
             for (i, v) in strides.iter().chain(&self.max_lens).enumerate() {
                 header[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
             }
@@ -432,7 +546,7 @@ impl Plan {
             w.write_all(&zeros)?;
         }
         let mut written = 4096u64;
-        let mut toc = Vec::with_capacity(if self.uniform {
+        let mut toc = Vec::with_capacity(if uniform {
             0
         } else {
             self.tensors.len() * TOC_RECORD
@@ -440,35 +554,39 @@ impl Plan {
         let mut buf = Vec::new();
         for (key, expert) in self.tensors.iter().enumerate() {
             let mut record = [0u8; TOC_RECORD];
-            for (p, t) in expert.iter().enumerate() {
-                buf.resize(t.bytes as usize, 0);
-                shards[t.shard]
-                    .read_exact_at(&mut buf, t.offset)
-                    .map_err(|e| {
-                        format!(
-                            "cannot read {} ({} bytes at offset {}) from {}: {e}",
-                            t.name,
-                            t.bytes,
-                            t.offset,
-                            self.shards[t.shard].display()
-                        )
-                    })?;
-                w.write_all(&buf)?;
-                let stride = if self.uniform {
-                    strides[p]
-                } else {
-                    align4k(t.bytes)
-                };
-                w.write_all(&zeros[..(stride - t.bytes) as usize])?;
+            for (p, proj) in expert.iter().enumerate() {
+                for t in std::iter::once(&proj.data).chain(proj.scales.iter()) {
+                    buf.resize(t.bytes as usize, 0);
+                    self.index
+                        .shard_file(t.shard)?
+                        .read_exact_at(&mut buf, t.offset)
+                        .map_err(|e| {
+                            format!(
+                                "cannot read {} ({} bytes at offset {}) from {}: {e}",
+                                t.name,
+                                t.bytes,
+                                t.offset,
+                                self.index.shards[t.shard].display()
+                            )
+                        })?;
+                    w.write_all(&buf)?;
+                }
+                let len = proj.len();
+                let stride = if uniform { strides[p] } else { align4k(len) };
+                w.write_all(&zeros[..(stride - len) as usize])?;
                 // "<QQQIIIIIIIBBB9x": offsets, lengths, aligned lengths, Zipf rank (the key), widths.
                 record[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
-                record[24 + 4 * p..28 + 4 * p].copy_from_slice(&(t.bytes as u32).to_le_bytes());
+                record[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
                 record[36 + 4 * p..40 + 4 * p].copy_from_slice(&(stride as u32).to_le_bytes());
-                record[52 + p] = if self.half_bit { t.k2 } else { t.k2 / 2 } as u8;
+                record[52 + p] = if self.version == PackVersion::V2MixedZipf {
+                    proj.k2 / 2
+                } else {
+                    proj.k2
+                };
                 written += stride;
             }
             record[48..52].copy_from_slice(&(key as u32).to_le_bytes());
-            if !self.uniform {
+            if !uniform {
                 toc.extend_from_slice(&record);
             }
             let layer = (key + 1) / self.experts;
@@ -482,7 +600,7 @@ impl Plan {
                 );
             }
         }
-        if !self.uniform {
+        if !uniform {
             let toc_offset = written;
             w.write_all(&toc)?;
             written += toc.len() as u64;
@@ -499,6 +617,54 @@ impl Plan {
         w.flush()?;
         Ok(written)
     }
+}
+
+fn ernie_projection(index: &SafetensorsIndex, prefix: &str) -> Result<Projection> {
+    let weight_name = format!("{prefix}.weight");
+    let scale_name = format!("{prefix}.weight_scale_inv");
+    let weight = index.get(&weight_name)?;
+    let [rows, cols] = weight.shape.as_slice() else {
+        return Err(format!(
+            "{weight_name} must have two dimensions, got {:?}",
+            weight.shape
+        )
+        .into());
+    };
+    // Each weight byte holds two FP4 values. One E8M0 scale covers 32 values.
+    if !matches!(weight.dtype.as_str(), "I8" | "U8")
+        || *rows == 0
+        || *cols == 0
+        || cols % 16 != 0
+        || rows.checked_mul(*cols) != Some(weight.nbytes)
+    {
+        return Err(format!(
+            "{weight_name} must have I8 or U8 dtype and a nonempty shape with columns divisible by 16, matching its byte count. Got {} {:?} ({} bytes)",
+            weight.dtype, weight.shape, weight.nbytes
+        ).into());
+    }
+    let scales = index.get(&scale_name)?;
+    let expected = [*rows, cols / 16];
+    if !matches!(scales.dtype.as_str(), "F8_E8M0" | "U8")
+        || scales.shape != expected
+        || rows.checked_mul(expected[1]) != Some(scales.nbytes)
+    {
+        return Err(format!(
+            "{scale_name} must have F8_E8M0 or U8 dtype and shape {expected:?}, matching its byte count. Got {} {:?} ({} bytes)",
+            scales.dtype, scales.shape, scales.nbytes
+        ).into());
+    }
+    if weight
+        .nbytes
+        .checked_add(scales.nbytes)
+        .is_none_or(|len| len > u32::MAX as usize - 4095)
+    {
+        return Err(format!("{prefix} is too large for an indexed pack projection").into());
+    }
+    Ok(Projection {
+        data: ShardSpan::new(weight_name, weight),
+        scales: Some(ShardSpan::new(scale_name, scales)),
+        k2: 8,
+    })
 }
 
 /// A shard changed between the stamps taken before a build read it and those taken after.
@@ -654,7 +820,7 @@ pub fn pack_path(dir: &Path, out: Option<&str>) -> PathBuf {
 
 /// Build the routed-expert pack of the EXL3 checkpoint in `dir` at `pack` (`m3tis pack`). A
 /// file already at `pack` is replaced only with `force`, and only once the new pack is complete.
-/// `force_indexed` writes `M3TISPK2` even for uniform 3-bit experts (`m3tis_pack.py --v2`).
+/// For EXL3, `force_indexed` writes `M3TISPK2` even for uniform 3-bit experts.
 pub fn build(dir: &Path, pack: &Path, force_indexed: bool, force: bool) -> Result<PathBuf> {
     let _lock = lock_dir(dir)?;
     if !force && fs::symlink_metadata(pack).is_ok() {
@@ -745,11 +911,11 @@ fn build_locked(
         .stderr(std::process::Stdio::null())
         .status();
     println!(
-        "[m3tis pack] building {} from the EXL3 shards: {} MoE layers x {} experts, {}, {:.1} GB",
+        "[m3tis pack] building {} from safetensors shards: {} MoE layers x {} experts, {}, {:.1} GB",
         pack.display(),
         plan.layers,
         plan.experts,
-        plan.format(),
+        std::str::from_utf8(plan.magic()).unwrap(),
         need as f64 / 1e9
     );
     let result = plan.write(&file, started).and_then(|written| {
@@ -783,7 +949,7 @@ fn build_locked(
             "m3tis_pack_sources": SOURCES_VERSION,
             "pack": identity,
             "source_dir": canonical_dir(dir),
-            "force_indexed": force_indexed,
+            "force_indexed": force_indexed && plan.version != PackVersion::V4Mxfp4,
             "shards": stamps,
         });
         if let Err(e) = write_sources(pack, &record) {
@@ -820,46 +986,85 @@ fn loads_pack(dir: &Path) -> bool {
     }
     matches!(
         detect_model_arch(dir),
-        Ok(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe | ModelArch::Qwen35Moe | ModelArch::Glm5Next | ModelArch::Inkling2)
+        Ok(ModelArch::Qwen4Exp
+            | ModelArch::Qwen4Moe
+            | ModelArch::Qwen35Moe
+            | ModelArch::Glm5Next
+            | ModelArch::Inkling2
+            | ModelArch::Ernie55)
     )
 }
 
 /// What the shards of a checkpoint hold, read from the shards present and from the shard index,
 /// which also names the tensors of shards not downloaded yet.
 struct Shards {
-    /// The shards holding routed-expert trellises: what a pack is built from.
+    /// The shards holding routed expert tensors: what a pack is built from.
     sources: Vec<PathBuf>,
-    /// Some tensor is a routed expert's trellis.
+    /// Some tensor belongs in a routed expert pack.
     routed: bool,
     /// Some tensor is an EXL3 trellis.
     exl3: bool,
+    /// ERNIE-5.5 uses native MXFP4 packs.
+    mxfp4: bool,
     /// Why the checkpoint is incomplete, when shards its index lists are missing.
     incomplete: Option<String>,
 }
 
 impl Shards {
     fn scan(dir: &Path) -> Self {
-        let index = SafetensorsIndex::open_dir(dir).ok();
+        let mxfp4 = matches!(detect_model_arch(dir), Ok(ModelArch::Ernie55));
+        let routed: fn(&str) -> bool = if mxfp4 {
+            is_ernie_expert
+        } else {
+            is_routed_trellis
+        };
+        let index = SafetensorsIndex::open_dir(dir);
         // A partial download of a full checkpoint may have no routed experts in the shards it
         // has, but its index still lists them: it is not a slim bundle.
-        let (listed, has_bundled_pack) = checkpoint_index(dir).unwrap_or_default();
+        let checkpoint = checkpoint_index(dir);
+        let mut incomplete = if mxfp4 {
+            checkpoint
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| {
+                    index
+                        .as_ref()
+                        .err()
+                        .filter(|e| e.kind() != io::ErrorKind::NotFound)
+                        .map(|e| {
+                            format!(
+                                "cannot read the safetensors shards in {}: {e}",
+                                dir.display()
+                            )
+                        })
+                })
+        } else {
+            None
+        };
+        let (listed, has_bundled_pack) = checkpoint.unwrap_or_default();
+        incomplete = incomplete.or_else(|| check_listed(dir, &listed).err().map(|e| e.to_string()));
         let names: Vec<&String> = index
             .iter()
             .flat_map(|i| i.tensors.keys())
             .chain(listed.keys())
             .collect();
         Self {
-            sources: index.as_ref().map(expert_shards).unwrap_or_default(),
-            routed: names.iter().any(|n| is_routed_trellis(n)),
+            sources: index
+                .as_ref()
+                .map(|i| expert_shards(i, routed))
+                .unwrap_or_default(),
+            routed: names.iter().any(|n| routed(n)),
             exl3: has_bundled_pack || names.iter().any(|n| n.ends_with(".trellis")),
-            incomplete: check_listed(dir, &listed).err().map(|e| e.to_string()),
+            mxfp4,
+            incomplete,
         }
     }
 
-    /// An EXL3 bundle whose routed experts ship only in its pack (the slim Flash-Next bundle):
+    /// A bundle whose routed experts ship only in its pack, such as slim Flash-Next:
     /// there is nothing to build a pack from, or to check one against.
     fn slim(&self) -> bool {
-        self.exl3 && !self.routed
+        (self.exl3 || self.mxfp4) && !self.routed
     }
 }
 
@@ -898,10 +1103,26 @@ enum PackState {
 }
 
 /// The state of `pack` against `sources`, the shards it would be built from; with no shards to
-/// check against (`None`), any pack that opens.
-fn pack_state(dir: &Path, pack: &Path, sources: Option<&[PathBuf]>) -> Result<PackState> {
-    if let Err(e) = PackCatalog::open(pack) {
-        return Ok(PackState::Broken(e.to_string()));
+/// check against (`None`), any compatible pack that opens.
+fn pack_state(
+    dir: &Path,
+    pack: &Path,
+    sources: Option<&[PathBuf]>,
+    mxfp4: bool,
+) -> Result<PackState> {
+    let catalog = if mxfp4 {
+        PackCatalog::open(pack)
+    } else {
+        PackCatalog::open_exl3(pack)
+    };
+    match catalog {
+        Ok(catalog) if mxfp4 && catalog.version != PackVersion::V4Mxfp4 => {
+            return Ok(PackState::Broken(
+                "ERNIE-5.5 requires a native MXFP4 (M3TISPK4) pack".into(),
+            ));
+        }
+        Err(e) => return Ok(PackState::Broken(e.to_string())),
+        Ok(_) => {}
     }
     let Some(sources) = sources else {
         return Ok(PackState::Verified);
@@ -947,7 +1168,7 @@ fn newer_shards(pack: &Path, sources: &[PathBuf]) -> Result<usize> {
 /// format: `--v2` keeps an indexed pack indexed even when the experts are uniform.
 fn rebuild_command(dir: &Path, pack: &Path) -> String {
     let indexed = match PackCatalog::open(pack) {
-        Ok(c) => !matches!(c.version, PackVersion::V1Uniform),
+        Ok(c) => matches!(c.version, PackVersion::V2MixedZipf | PackVersion::V3HalfBit),
         Err(_) => read_sources(pack).is_some_and(|r| r["force_indexed"] == true),
     };
     let v2 = if indexed { " --v2" } else { "" };
@@ -962,7 +1183,7 @@ fn rebuild_command(dir: &Path, pack: &Path) -> String {
     }
 }
 
-/// Make sure an EXL3 MoE checkpoint has an expert pack the loader can use:
+/// Make sure a supported MoE checkpoint has an expert pack the loader can use:
 /// - no `*.m3tis` file: build `experts.m3tis` next to the shards, under the model-directory
 ///   lock;
 /// - a pack m3tis built here from shards that changed since: refuse;
@@ -971,7 +1192,7 @@ fn rebuild_command(dir: &Path, pack: &Path) -> String {
 ///
 /// It never deletes, truncates or replaces a pack: a refusal names the `m3tis pack --force`
 /// command. Returns the pack to load when exactly one is usable, and `None` for checkpoints
-/// without a pack loader or expert trellises, or when several packs leave the choice to the
+/// without a pack loader or routed experts, or when several packs leave the choice to the
 /// loader.
 pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
     check_or_build(dir, true)
@@ -988,7 +1209,7 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let shards = Shards::scan(dir);
-    if shards.exl3
+    if (shards.exl3 || shards.mxfp4)
         && let Some(e) = &shards.incomplete
     {
         return Err(e.clone().into());
@@ -1005,7 +1226,7 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
             .into());
         }
         if !shards.routed {
-            // Not an EXL3 expert checkpoint: the loader reports what it needs.
+            // The loader reports which tensors it needs.
             return Ok(None);
         }
         if !build {
@@ -1019,7 +1240,7 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
         // Another build may have finished while this one waited for the lock.
         if packs_in(dir)?.is_empty() {
             let why = format!(
-                "{} has no expert pack; building {PACK_NAME} once from its EXL3 shards",
+                "{} has no expert pack; building {PACK_NAME} once from its safetensors shards",
                 dir.display()
             );
             return build_locked(
@@ -1037,7 +1258,7 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
 }
 
 /// Pick the pack to load among the `*.m3tis` files in `dir`. Without routed experts in the
-/// shards (a slim bundle), any pack that opens is used: there is nothing to check it against,
+/// shards (a slim bundle), any compatible pack that opens is used. There is nothing to check it against,
 /// and a source record left from when the shards held them does not count.
 fn choose_pack(dir: &Path, shards: &Shards) -> Result<Option<PathBuf>> {
     let sources = shards.routed.then_some(shards.sources.as_slice());
@@ -1053,7 +1274,7 @@ fn choose_pack(dir: &Path, shards: &Shards) -> Result<Option<PathBuf>> {
     };
     let (mut usable, mut unverified, mut broken) = (Vec::new(), Vec::new(), Vec::new());
     for pack in packs_in(dir)? {
-        match pack_state(dir, &pack, sources)? {
+        match pack_state(dir, &pack, sources, shards.mxfp4)? {
             PackState::Verified => usable.push(pack),
             PackState::Unverified => {
                 unverified.push(pack.clone());
@@ -1161,6 +1382,224 @@ mod tests {
 
     fn err(r: Result<Option<PathBuf>>) -> String {
         r.expect_err("expected an error").to_string()
+    }
+
+    fn ernie_checkpoint(dir: &Path, draft: bool, change_tensor: impl Fn(&str, &mut Value)) {
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"ernie5_5_moe","num_hidden_layers":3,"first_k_dense_replace":1,"n_routed_experts":4}"#,
+        ).unwrap();
+        let mut weight_map = serde_json::Map::new();
+        for (file, suffix, dtype, shape, len, base) in [
+            ("weights.safetensors", "weight", "I8", [2, 32], 64, 0),
+            (
+                "scales.safetensors",
+                "weight_scale_inv",
+                "F8_E8M0",
+                [2, 2],
+                4,
+                128,
+            ),
+        ] {
+            let mut header = serde_json::Map::new();
+            let mut data = Vec::new();
+            let layers = if draft { 4 } else { 2 };
+            for (logical, layer) in ["layers.1", "layers.2", "mtp.0", "mtp.1"][..layers]
+                .iter()
+                .enumerate()
+            {
+                for expert in 0..4 {
+                    for (p, proj) in ["w1", "w3", "w2"].iter().enumerate() {
+                        let name = format!(
+                            "model.{layer}.block_sparse_moe.experts.{expert}.{proj}.{suffix}"
+                        );
+                        let mut tensor = json!({
+                            "dtype": dtype, "shape": shape,
+                            "data_offsets": [data.len(), data.len() + len],
+                        });
+                        change_tensor(&name, &mut tensor);
+                        weight_map.insert(name.clone(), json!(file));
+                        header.insert(name, tensor);
+                        let fill = base + ((logical * 4 + expert) * 3 + p) as u8;
+                        data.extend(std::iter::repeat_n(fill, len));
+                    }
+                }
+            }
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut shard = File::create(dir.join(file)).unwrap();
+            shard
+                .write_all(&(header.len() as u64).to_le_bytes())
+                .unwrap();
+            shard.write_all(&header).unwrap();
+            shard.write_all(&data).unwrap();
+        }
+        shard(
+            &dir.join("dense.safetensors"),
+            &[("model.layers.0.mlp.w1.weight", [1, 2, 3], 15)],
+        );
+        weight_map.insert(
+            "model.layers.0.mlp.w1.weight".into(),
+            json!("dense.safetensors"),
+        );
+        fs::write(
+            dir.join(INDEX_NAME),
+            json!({"weight_map": weight_map}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ernie_autopack_streams_weights_and_scales_in_target_then_dspark_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        ernie_checkpoint(dir, true, |_, _| {});
+        assert!(err(check_pack(dir)).contains("m3tis pack"));
+        assert!(!dir.join(PACK_NAME).exists());
+        let pack = ensure_pack(dir).unwrap().unwrap();
+        assert_eq!(pack, dir.join(PACK_NAME));
+        let cat = PackCatalog::open(&pack).unwrap();
+        assert_eq!(cat.version, PackVersion::V4Mxfp4);
+        assert_eq!((cat.layers, cat.experts_per_layer), (4, 4));
+        assert_eq!(cat.max_strides, [4096; 3]);
+        assert_eq!(cat.total_experts(), 16);
+        let bytes = fs::read(&pack).unwrap();
+        let mut offset = 4096;
+        for (key, entry) in cat.entries.iter().enumerate() {
+            assert_eq!(
+                (entry.layer, entry.expert),
+                ((key / 4) as u16, (key % 4) as u16)
+            );
+            assert_eq!(entry.zipf_rank, key as u32);
+            for (p, projection) in entry.components.iter().enumerate() {
+                assert_eq!(projection.offset, offset as u64);
+                assert_eq!(
+                    (projection.len, projection.aligned_len, projection.k2),
+                    (68, 4096, 8)
+                );
+                let fill = (key * 3 + p) as u8;
+                assert_eq!(bytes[offset..offset + 64], [fill; 64]);
+                assert_eq!(bytes[offset + 64..offset + 68], [128 + fill; 4]);
+                assert_eq!(bytes[offset + 68..offset + 4096], [0; 4096 - 68]);
+                offset += 4096;
+            }
+        }
+        assert_eq!(bytes.len(), offset + 16 * TOC_RECORD);
+        assert!(!partial_path(&pack).exists());
+
+        let record = read_sources(&pack).unwrap();
+        assert_eq!(
+            record["shards"],
+            shard_stamps(&[
+                dir.join("scales.safetensors"),
+                dir.join("weights.safetensors"),
+            ])
+            .unwrap()
+        );
+        assert_eq!(ensure_pack(dir).unwrap(), Some(pack.clone()));
+        assert!(
+            build(dir, &pack, false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(dir.join("scales.safetensors"))
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
+        assert!(err(ensure_pack(dir)).contains("they have changed since"));
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+        assert_eq!(build(dir, &pack, true, true).unwrap(), pack);
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+
+        // The index still names the routed tensors when a full download is missing its shards.
+        fs::remove_file(dir.join("scales.safetensors")).unwrap();
+        fs::remove_file(dir.join("weights.safetensors")).unwrap();
+        assert!(
+            err(ensure_pack(dir))
+                .contains("shards that model.safetensors.index.json lists are missing")
+        );
+        fs::write(
+            dir.join(INDEX_NAME),
+            json!({
+                "weight_map": {"model.layers.0.mlp.w1.weight": "dense.safetensors"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(ensure_pack(dir).unwrap(), Some(pack.clone()));
+
+        let legacy = dir.join("legacy.m3tis");
+        PackCatalog::write_v2(&legacy, 1, 1, &[(0, [(&[0x33], 4); 3])]).unwrap();
+        assert_eq!(ensure_pack(dir).unwrap(), Some(pack.clone()));
+        fs::remove_file(pack).unwrap();
+        assert!(err(ensure_pack(dir)).contains("requires a native MXFP4"));
+    }
+
+    #[test]
+    fn ernie_pack_validates_tensor_metadata_before_writing() {
+        let prefix = "model.layers.1.block_sparse_moe.experts.0.w1";
+        for (suffix, field, bad, expected) in [
+            ("weight", "dtype", json!("F16"), "I8 or U8"),
+            ("weight", "shape", json!([2, 30]), "columns divisible by 16"),
+            ("weight", "shape", json!([1, 32]), "matching its byte count"),
+            ("weight_scale_inv", "dtype", json!("I8"), "F8_E8M0 or U8"),
+            ("weight_scale_inv", "shape", json!([1, 4]), "shape [2, 2]"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let target = format!("{prefix}.{suffix}");
+            ernie_checkpoint(path, true, |name, tensor| {
+                if name == target {
+                    tensor[field] = bad.clone();
+                }
+            });
+            let pack = path.join(PACK_NAME);
+            let err = build(path, &pack, false, false).unwrap_err().to_string();
+            assert!(err.contains(&target) && err.contains(expected), "{err}");
+            assert!(!pack.exists());
+            assert!(!partial_path(&pack).exists());
+        }
+    }
+
+    #[test]
+    fn ernie_rejects_a_gap_in_indexed_dspark_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        ernie_checkpoint(dir, true, |_, _| {});
+        let index_path = dir.join(INDEX_NAME);
+        let index = fs::read_to_string(&index_path).unwrap();
+        fs::write(index_path, index.replace("model.mtp.1.", "model.mtp.3.")).unwrap();
+        assert!(err(ensure_pack(dir)).contains("must be contiguous from model.mtp.0"));
+        assert!(!dir.join(PACK_NAME).exists());
+    }
+
+    #[test]
+    fn ernie_packs_u8_without_dspark_and_refuses_to_publish_after_a_shard_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        ernie_checkpoint(dir, false, |_, tensor| tensor["dtype"] = json!("U8"));
+        let pack = dir.join(PACK_NAME);
+        build(dir, &pack, false, false).unwrap();
+        let cat = PackCatalog::open(&pack).unwrap();
+        assert_eq!((cat.layers, cat.experts_per_layer), (2, 4));
+        let inode = fs::metadata(&pack).unwrap().ino();
+        let sources = fs::read(sources_path(&pack)).unwrap();
+        let _lock = lock_dir(dir).unwrap();
+        let err = build_locked(dir, &pack, false, true, None, &mut || {
+            OpenOptions::new()
+                .append(true)
+                .open(dir.join("scales.safetensors"))
+                .unwrap()
+                .write_all(&[0])
+                .unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while the pack was read"));
+        assert_eq!(fs::metadata(&pack).unwrap().ino(), inode);
+        assert_eq!(fs::read(sources_path(&pack)).unwrap(), sources);
+        assert!(!partial_path(&pack).exists());
     }
 
     #[test]
@@ -1510,7 +1949,7 @@ mod tests {
         assert_eq!((fs::read(&pack).unwrap(), inode(&pack)), (bytes, ino));
         // It still checks against A, where it was built from.
         assert!(matches!(
-            pack_state(a.path(), &pack, Some(&sources(a.path()))).unwrap(),
+            pack_state(a.path(), &pack, Some(&sources(a.path())), false).unwrap(),
             PackState::Verified
         ));
     }
@@ -1616,7 +2055,7 @@ mod tests {
         fs::rename(&old, &new).unwrap();
         let pack = new.join(PACK_NAME);
         assert!(matches!(
-            pack_state(&new, &pack, Some(&sources(&new))).unwrap(),
+            pack_state(&new, &pack, Some(&sources(&new)), false).unwrap(),
             PackState::Verified
         ));
         assert_eq!(ensure_pack(&new).unwrap(), Some(pack.clone()));
@@ -1636,7 +2075,7 @@ mod tests {
         // While the folder it was built in still exists, the record does not speak for this one.
         fs::create_dir(&old).unwrap();
         assert!(matches!(
-            pack_state(&new, &pack, Some(&sources(&new))).unwrap(),
+            pack_state(&new, &pack, Some(&sources(&new)), false).unwrap(),
             PackState::Unverified
         ));
     }
@@ -1731,7 +2170,7 @@ mod tests {
         }
         assert_eq!(sources(dir.path()).len(), 2);
         assert!(matches!(
-            pack_state(dir.path(), &pack, Some(&sources(dir.path()))).unwrap(),
+            pack_state(dir.path(), &pack, Some(&sources(dir.path())), false).unwrap(),
             PackState::Verified
         ));
         // The same pack, built elsewhere: no shard it was built from is newer.
