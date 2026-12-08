@@ -1371,11 +1371,12 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let default_ram = match arch {
         ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
         ModelArch::Qwen4Moe | ModelArch::Inkling2 => 0.0,
+        ModelArch::Ernie55 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         _ => 10.0,
     };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let default_preset = if arch == ModelArch::Inkling2 {
+    let default_preset = if matches!(arch, ModelArch::Inkling2 | ModelArch::Ernie55) {
         resolved.catalog.map_or("warp", |entry| entry.default_preset)
     } else {
         ""
@@ -1505,7 +1506,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             max_drafts
         } else if engine.arch().is_qwen4() && engine.has_drafter() {
             if load_opts.drafter_dir.is_some() { 7 } else { 2 }
-        } else if engine.arch() == ModelArch::Inkling2 && engine.has_drafter() {
+        } else if matches!(engine.arch(), ModelArch::Inkling2 | ModelArch::Ernie55) && engine.has_drafter() {
             max_drafts
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
@@ -1516,7 +1517,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         };
         let eff_draft_conf = if has_flag(args, "--draft-conf")
             || fwd_opts.residency_bias > 0.0
-            || matches!(engine.arch(), ModelArch::Glm5Next | ModelArch::Inkling2)
+            || matches!(engine.arch(), ModelArch::Glm5Next | ModelArch::Inkling2 | ModelArch::Ernie55)
         {
             draft_conf
         } else if engine.arch().is_inkling2() && engine.has_drafter() {
@@ -2272,7 +2273,11 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
     let default_preset = cat.map_or(
-        if detected_arch == Some(ModelArch::Inkling2) { "warp" } else { "" },
+        if matches!(detected_arch, Some(ModelArch::Inkling2 | ModelArch::Ernie55)) {
+            "warp"
+        } else {
+            ""
+        },
         |c| c.default_preset,
     );
     let tuning = parse_decode_tuning(args, default_preset, is_qwen4)?;
@@ -2420,10 +2425,14 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         7
     } else if engine.arch() == ModelArch::Qwen35Moe {
         if ls.prewarm_ram_loaded == 0 { 5 } else { 7 }
+    } else if engine.arch() == ModelArch::Ernie55 {
+        if engine.has_drafter() { max_drafts } else { 0 }
     } else {
         max_drafts
     };
-    let eff_draft_conf = if has_flag(args, "--draft-conf") || engine.arch() == ModelArch::Inkling2 {
+    let eff_draft_conf = if has_flag(args, "--draft-conf")
+        || matches!(engine.arch(), ModelArch::Inkling2 | ModelArch::Ernie55)
+    {
         draft_conf
     } else if engine.arch().is_inkling2() {
         0.45

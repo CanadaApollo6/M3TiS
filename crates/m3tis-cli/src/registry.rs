@@ -271,6 +271,27 @@ pub const CATALOG: &[CatalogEntry] = &[
         max_ctx_ceiling: None,
         pack_build_bytes: 0,
     },
+    CatalogEntry {
+        id: "ernie-5.5-flash",
+        aliases: &["ernie-5.5-flash", "ernie-5.5", "ernie55", "ernie"],
+        directory_aliases: &["ERNIE-5.5-Flash-Preview"],
+        adopted_dirs: &[],
+        display_name: "ERNIE-5.5-Flash-Preview (280B-A14B Native MXFP4 + DSpark)",
+        hf_repo: "baidu/ERNIE-5.5-Flash-Preview",
+        hf_revision: None,
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "warp",
+        default_max_ctx: 65_536,
+        default_prefill_batch: m3tis_models::ernie55::PREFILL_BATCH,
+        default_kv_int8: false,
+        default_ram_gib: 32.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 16_384,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 154_016_321_536,
+    },
 ];
 
 /// Split `hf:owner/repo@rev` or `owner/repo@rev` into `(repo, Option<revision>)`.
@@ -1196,6 +1217,28 @@ mod tests {
     }
 
     #[test]
+    fn ernie55_catalog_resolves_aliases_defaults_and_pack_size() {
+        for alias in ["ernie-5.5-flash", "ernie-5.5", "ernie55", "ernie", "baidu/ERNIE-5.5-Flash-Preview"] {
+            let entry = lookup_catalog(alias).unwrap();
+            assert_eq!(entry.id, "ernie-5.5-flash");
+            assert_eq!(entry.hf_repo, "baidu/ERNIE-5.5-Flash-Preview");
+            assert_eq!(entry.default_preset, "warp");
+            assert_eq!(entry.default_max_ctx, 65_536);
+            assert_eq!(entry.max_ctx_ceiling, Some(1_048_576));
+            assert_eq!(entry.default_ram_gib, 32.0);
+            assert!(!entry.supports_vision);
+            assert!(entry.drafter_hf_repo.is_none());
+            assert_eq!(entry.pack_build_bytes, 154_016_321_536);
+        }
+        assert_eq!(
+            lookup_catalog_by_dir(Path::new("/models/ERNIE-5.5-Flash-Preview"))
+                .unwrap()
+                .id,
+            "ernie-5.5-flash"
+        );
+    }
+
+    #[test]
     fn adopted_dirs_belong_only_to_their_own_catalog_repo() {
         let flash = lookup_catalog("flash-next").unwrap();
         let names = |repo: &str| -> Vec<String> {
@@ -1257,7 +1300,12 @@ mod tests {
             .into_iter()
             .flatten()
             {
-                assert!(repo.starts_with("CanadaApollo6/"), "{repo}");
+                // Mirrored EXL3 bundles live under CanadaApollo6/; ERNIE-5.5 runs directly off
+                // Baidu's official ungated Apache-2.0 native MXFP4 checkpoint.
+                assert!(
+                    repo.starts_with("CanadaApollo6/") || repo == "baidu/ERNIE-5.5-Flash-Preview",
+                    "{repo}"
+                );
             }
         }
         assert!(lookup_catalog_exact(flash.hf_repo, Some("4.00bpw")).is_none());
