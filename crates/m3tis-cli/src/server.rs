@@ -1937,6 +1937,7 @@ fn handle_chat_completions(
             enable_thinking,
             reasoning_effort.as_deref(),
         ),
+        ChatTemplateKind::Ernie55 => Err("ERNIE-5.5 chat formatting is not yet wired".to_owned()),
     };
     let segments = match segments_res {
         Ok(s) => s,

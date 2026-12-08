@@ -1291,6 +1291,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     None,
                 ),
                 ChatTemplateKind::ChatMlQwen4 => unreachable!(),
+                ChatTemplateKind::Ernie55 => {
+                    return Err("ERNIE-5.5 chat formatting is not yet wired".into());
+                }
             };
             tok.encode(&formatted)
         }
@@ -1549,8 +1552,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 ChatTemplateKind::Inkling2 => {
                     format_inkling2_messages_segments(&msgs, &[], thinking, None)?
                 }
-                ChatTemplateKind::Glm5 => {
-                    return Err("GLM-5.3 checkpoint does not support image inputs".into());
+                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 => {
+                    return Err("this model does not support image inputs".into());
                 }
             };
             let tok = tokenizer.as_ref().unwrap();

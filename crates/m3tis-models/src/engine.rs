@@ -33,6 +33,7 @@ pub enum ModelArch {
     MiMoV2,
     Inkling2Loop,
     Inkling2,
+    Ernie55,
 }
 
 impl ModelArch {
@@ -46,6 +47,7 @@ impl ModelArch {
             ModelArch::MiMoV2 => "mimo_v2",
             ModelArch::Inkling2Loop => "inkling2_loop",
             ModelArch::Inkling2 => "inkling2",
+            ModelArch::Ernie55 => "ernie5_5_moe",
         }
     }
 
@@ -65,6 +67,7 @@ impl ModelArch {
             ModelArch::Qwen35Moe
             | ModelArch::MiMoV2 => ChatTemplateKind::ChatMl,
             ModelArch::Inkling2Loop | ModelArch::Inkling2 => ChatTemplateKind::Inkling2,
+            ModelArch::Ernie55 => ChatTemplateKind::Ernie55,
         }
     }
 }
@@ -82,6 +85,8 @@ pub enum ChatTemplateKind {
     ChatMlQwen4,
     /// Inkling-2 `<|message_system|>/<|message_user|>/<|message_model|>/<|content_thinking|>/<|content_invoke_tool_json|>`.
     Inkling2,
+    /// ERNIE-5.5 `<|ERNIE_MASK|><|ernie:im_start|>/<|ernie:im_end|>` with `<ernie:think>` and `<ernie:tool_call>`.
+    Ernie55,
 }
 
 /// Live server health snapshot returned by `GET /health`.
@@ -749,6 +754,7 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
             "mimo_v2" => return Ok(ModelArch::MiMoV2),
             "inkling2" | "inkling2_text" => return Ok(ModelArch::Inkling2),
             "inkling2_loop" | "inkling2_loop_text" => return Ok(ModelArch::Inkling2Loop),
+            "ernie5_5_moe" => return Ok(ModelArch::Ernie55),
             _ => {}
         }
     }
@@ -833,6 +839,10 @@ mod tests {
         assert_eq!(
             detect_model_arch_from_json(r#"{"text_config":{"model_type":"inkling2_text"}}"#).unwrap(),
             ModelArch::Inkling2
+        );
+        assert_eq!(
+            detect_model_arch_from_json(r#"{"model_type":"ernie5_5_moe"}"#).unwrap(),
+            ModelArch::Ernie55
         );
         assert!(detect_model_arch_from_json(r#"{"model_type":"unknown_arch"}"#).is_err());
     }
