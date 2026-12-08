@@ -21,16 +21,18 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_rotary.cuh").display());
     println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_routes.cuh").display());
 
-    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops"] {
+    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops"] {
         let src = root.join(format!("kernels/{name}.cu"));
         let cubin = out_dir.join(format!("{name}.cubin"));
         println!("cargo:rerun-if-changed={}", src.display());
 
+        // ERNIE preserves FP32 subnormals and the eager multimax rounding contract.
+        let math_mode = if name == "ernie55_ops" { "--ftz=false" } else { "--use_fast_math" };
         let status = Command::new(&nvcc)
             .args([
                 &format!("-arch={arch}"),
                 "-O3",
-                "--use_fast_math",
+                math_mode,
                 "-cubin",
                 src.to_str().unwrap(),
                 "-o",
