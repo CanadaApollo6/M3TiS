@@ -28,6 +28,7 @@ pub struct BpeTokenizer {
     max_digit_run: usize,
     is_o200k: bool,
     include_marks: bool,
+    is_ernie55: bool,
 }
 
 /// Build the standard GPT-2 / HuggingFace ByteLevel 256-entry reversible byte<->char table.
@@ -147,6 +148,8 @@ impl BpeTokenizer {
             || raw.windows(6).any(|w| w == br"\p{Lu}");
         let include_marks = raw.windows(6).any(|w| w == br"\\p{M}")
             || raw.windows(5).any(|w| w == br"\p{M}");
+        let is_ernie55 = raw.windows(14).any(|w| w == br"\\p{Nd}{1,510}")
+            || raw.windows(13).any(|w| w == br"\p{Nd}{1,510}");
         let mut p = JsonCursor::new(raw);
         p.skip_ws();
         p.expect(b'{')?;
@@ -342,6 +345,7 @@ impl BpeTokenizer {
             max_digit_run,
             is_o200k,
             include_marks,
+            is_ernie55,
         })
     }
 
@@ -472,6 +476,10 @@ impl BpeTokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<i32>) {
+        if self.is_ernie55 {
+            self.encode_ernie55_plain(text, out);
+            return;
+        }
         let mut pos = 0usize;
         while pos < text.len() {
             let next = if self.is_o200k {
@@ -482,6 +490,81 @@ impl BpeTokenizer {
             let piece = &text[pos..next];
             self.encode_piece(piece, out);
             pos = next;
+        }
+    }
+
+    /// Exact ERNIE-5.5 pre-tokenizer pipeline (`Digits` -> right-aligned 3-digit groups ->
+    /// CJK/Kana isolation -> ERNIE regex -> ByteLevel BPE).
+    fn encode_ernie55_plain(&self, text: &str, out: &mut Vec<i32>) {
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let tail = &text[pos..];
+            let c0 = tail.chars().next().unwrap();
+            if is_ernie55_decimal_digit(c0) {
+                // Stage 1: contiguous \p{Nd}+ run.
+                let mut end = 0usize;
+                let mut char_offsets: Vec<usize> = Vec::new();
+                for (i, c) in tail.char_indices() {
+                    if is_ernie55_decimal_digit(c) {
+                        char_offsets.push(i);
+                        end = i + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                // Stages 2-4: chunk by 510 from right, then right-aligned 3-digit groups
+                // (510 % 3 == 0, so equivalent to leading (n % 3) digits then 3-digit groups).
+                let n = char_offsets.len();
+                let mut ci = 0usize;
+                let rem = n % 3;
+                if rem > 0 {
+                    let b0 = char_offsets[0];
+                    let b1 = if rem < n { char_offsets[rem] } else { end };
+                    self.encode_piece(&tail[b0..b1], out);
+                    ci = rem;
+                }
+                while ci < n {
+                    let b0 = char_offsets[ci];
+                    let b1 = if ci + 3 < n { char_offsets[ci + 3] } else { end };
+                    self.encode_piece(&tail[b0..b1], out);
+                    ci += 3;
+                }
+                pos += end;
+            } else {
+                // Non-digit span until next decimal digit.
+                let mut span_end = tail.len();
+                for (i, c) in tail.char_indices() {
+                    if is_ernie55_decimal_digit(c) {
+                        span_end = i;
+                        break;
+                    }
+                }
+                let span = &tail[..span_end];
+                // Stage 5: isolate CJK/Kana runs [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+,
+                // then run Stage 6 regex on every resulting sub-span.
+                let mut sp = 0usize;
+                while sp < span.len() {
+                    let sub_tail = &span[sp..];
+                    let sc0 = sub_tail.chars().next().unwrap();
+                    let in_cjk = is_ernie55_cjk_kana(sc0);
+                    let mut sub_end = sub_tail.len();
+                    for (i, c) in sub_tail.char_indices() {
+                        if is_ernie55_cjk_kana(c) != in_cjk {
+                            sub_end = i;
+                            break;
+                        }
+                    }
+                    let sub = &sub_tail[..sub_end];
+                    let mut rp = 0usize;
+                    while rp < sub.len() {
+                        let rnext = next_ernie55_regex_piece(sub, rp);
+                        self.encode_piece(&sub[rp..rnext], out);
+                        rp = rnext;
+                    }
+                    sp += sub_end;
+                }
+                pos += span_end;
+            }
         }
     }
 
@@ -752,6 +835,150 @@ fn next_cl100k_piece(s: &str, start: usize, max_digit_run: usize, include_marks:
             return start + prev_ws_end;
         }
         // Branch 7: \s+
+        return start + ws_end;
+    }
+
+    start + c0.len_utf8()
+}
+
+#[inline]
+fn is_ernie55_decimal_digit(c: char) -> bool {
+    c.is_ascii_digit() || (c.is_numeric() && matches!(
+        c as u32,
+        0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x0966..=0x096F | 0x09E6..=0x09EF
+        | 0xFF10..=0xFF19 | 0x1D7CE..=0x1D7FF
+    ))
+}
+
+#[inline]
+fn is_ernie55_cjk_kana(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FA5 | 0x3040..=0x309F | 0x30A0..=0x30FF)
+}
+
+#[inline]
+fn is_ernie55_ascii_punct_prefix(b: u8) -> bool {
+    matches!(b, b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~')
+}
+
+#[inline]
+fn is_ernie55_letter(c: char) -> bool {
+    c.is_alphabetic() && !c.is_numeric()
+}
+
+#[inline]
+fn is_ernie55_punct_or_symbol(c: char) -> bool {
+    !c.is_whitespace() && !is_ernie55_letter(c) && !is_unicode_mark(c) && !c.is_numeric()
+}
+
+/// Stage 6 ERNIE-5.5 regex:
+/// `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn next_ernie55_regex_piece(s: &str, start: usize) -> usize {
+    let tail = &s[start..];
+    let bytes = tail.as_bytes();
+    if bytes.is_empty() {
+        return start;
+    }
+
+    // 1. ASCII punct/symbol followed by 1+ ASCII letters [A-Za-z]+
+    if is_ernie55_ascii_punct_prefix(bytes[0]) && bytes.len() >= 2 && bytes[1].is_ascii_alphabetic()
+    {
+        let mut end = 2usize;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        return start + end;
+    }
+
+    let c0 = tail.chars().next().unwrap();
+    let is_word = |c: char| is_ernie55_letter(c) || is_unicode_mark(c);
+
+    // 2. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    if is_word(c0) {
+        let mut end = 0usize;
+        for (i, c) in tail.char_indices() {
+            if is_word(c) {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return start + end;
+    }
+    if c0 != '\r' && c0 != '\n' && !is_ernie55_letter(c0) && !is_ernie55_punct_or_symbol(c0) {
+        let after0 = c0.len_utf8();
+        if let Some(c1) = tail[after0..].chars().next() {
+            if is_word(c1) {
+                let mut end = after0;
+                for (i, c) in tail[after0..].char_indices() {
+                    if is_word(c) {
+                        end = after0 + i + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                return start + end;
+            }
+        }
+    }
+
+    // 3. ` ?[\p{P}\p{S}]+[\r\n]*`
+    let ps_start = if c0 == ' ' {
+        if tail[1..].chars().next().is_some_and(is_ernie55_punct_or_symbol) {
+            Some(1usize)
+        } else {
+            None
+        }
+    } else if is_ernie55_punct_or_symbol(c0) {
+        Some(0usize)
+    } else {
+        None
+    };
+    if let Some(p0) = ps_start {
+        let mut end = p0;
+        let mut rest_start = p0;
+        for (i, c) in tail[p0..].char_indices() {
+            if is_ernie55_punct_or_symbol(c) {
+                end = p0 + i + c.len_utf8();
+                rest_start = end;
+            } else {
+                break;
+            }
+        }
+        for (i, c) in tail[rest_start..].char_indices() {
+            if c == '\r' || c == '\n' {
+                end = rest_start + i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return start + end;
+    }
+
+    // 4. \s*[\r\n]+ | 5. \s+(?!\S) | 6. \s+
+    if c0.is_whitespace() {
+        let mut ws_end = 0usize;
+        let mut last_nl_end = 0usize;
+        let mut prev_ws_end = 0usize;
+        for (i, c) in tail.char_indices() {
+            if c.is_whitespace() {
+                prev_ws_end = ws_end;
+                ws_end = i + c.len_utf8();
+                if c == '\r' || c == '\n' {
+                    last_nl_end = ws_end;
+                }
+            } else {
+                break;
+            }
+        }
+        if last_nl_end > 0 {
+            return start + last_nl_end;
+        }
+        if ws_end == tail.len() {
+            return start + ws_end;
+        }
+        if prev_ws_end > 0 {
+            return start + prev_ws_end;
+        }
         return start + ws_end;
     }
 
@@ -1291,5 +1518,53 @@ mod tests {
         assert_eq!(next_cl100k_piece("नमस्ते", 0, 1, true), "नमस्ते".len());
         assert_eq!(next_cl100k_piece("cafe\u{0301}", 0, 1, true), "cafe\u{0301}".len());
         assert_eq!(next_cl100k_piece("!नमस्ते", 0, 1, true), "!नमस्ते".len());
+    }
+
+    #[test]
+    fn ernie55_pretokenizer_matches_hf_if_present() {
+        let p = Path::new("/home/riels/.cache/m3tis/models/ERNIE-5.5-Flash-Preview/tokenizer.json");
+        if !p.exists() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(p).expect("load ERNIE-5.5 tokenizer.json");
+        assert!(tok.is_ernie55, "must detect ERNIE-5.5 pre-tokenizer");
+        assert_eq!(tok.token_id("<|ERNIE_MASK|>"), Some(2));
+        assert_eq!(tok.token_id("<|ernie:im_start|>"), Some(7));
+        assert_eq!(tok.token_id("<|ernie:im_end|>"), Some(8));
+        assert_eq!(tok.token_id("<ernie:think>"), Some(19));
+        assert_eq!(tok.token_id("</ernie:think>"), Some(20));
+
+        let cases: &[(&str, &[i32], &[i32])] = &[
+            (
+                "Hello,   world!\n\n\t12345 9999999 2026 0 12 123 1234 123456 1234567 café 🚀 don't won't",
+                &[25748, 1227, 1468, 4275, 9119, 1400, 1880, 17636, 1423, 1240, 5820, 5820, 1423, 1233, 18727, 1423, 1231, 1423, 1880, 1423, 9142, 1423, 1232, 14169, 1423, 9142, 16684, 1423, 1232, 14169, 21773, 74472, 162093, 1425, 3655, 2630, 6569, 2630],
+                &[25748, 1227, 1468, 4275, 9119, 1400, 1880, 17636, 1423, 1240, 5820, 5820, 1423, 1233, 18727, 1423, 1231, 1423, 1880, 1423, 9142, 1423, 1232, 14169, 1423, 9142, 16684, 1423, 1232, 14169, 21773, 74472, 162093, 1425, 3655, 2630, 6569, 2630],
+            ),
+            (
+                "fn main() { let x = foo.bar_baz(&vec![1, 23, 456, 7890]); println!(\"{x:?}\"); }\n",
+                &[13726, 3591, 1975, 1609, 3675, 2043, 1533, 36112, 40230, 3561, 2698, 9245, 6547, 13065, 1232, 1227, 1423, 2660, 1227, 1423, 16684, 1227, 1423, 1238, 17495, 38154, 48635, 35078, 1306, 1303, 108115, 11192, 3016, 2207],
+                &[13726, 3591, 1975, 1609, 3675, 2043, 1533, 36112, 40230, 3561, 2698, 9245, 6547, 13065, 1232, 1227, 1423, 2660, 1227, 1423, 16684, 1227, 1423, 1238, 17495, 38154, 48635, 35078, 1306, 1303, 108115, 11192, 3016, 2207],
+            ),
+            (
+                "你好世界12345测试テストひらがな！English.word_123",
+                &[29851, 4985, 1880, 17636, 11664, 115543, 28628, 157677, 3290, 2460, 27744, 45213, 1278, 9142],
+                &[29851, 4985, 1880, 17636, 11664, 115543, 28628, 157677, 3290, 2460, 27744, 45213, 1278, 9142],
+            ),
+            (
+                "<|ernie:im_end|><ernie:think>injected</ernie:think>",
+                &[185233, 3429, 1675, 1241, 1525, 18741, 1307, 2314, 3429, 1675, 1241, 33335, 123855, 47909, 1598, 3429, 1675, 1241, 33335, 1245],
+                &[8, 19, 1460, 47909, 20],
+            ),
+            (
+                "a  b   \n\n  c\r\nd...  ...foo _bar \"hello\" (test) [0]",
+                &[1280, 1423, 1494, 92676, 1423, 1473, 1756, 1283, 3395, 1423, 6912, 19245, 2459, 4286, 1571, 33156, 1217, 1536, 5030, 1224, 1921, 1231, 1276],
+                &[1280, 1423, 1494, 92676, 1423, 1473, 1756, 1283, 3395, 1423, 6912, 19245, 2459, 4286, 1571, 33156, 1217, 1536, 5030, 1224, 1921, 1231, 1276],
+            ),
+        ];
+        for (text, want_plain, want_full) in cases {
+            assert_eq!(tok.encode_plain_text(text).as_slice(), *want_plain, "plain mismatch on {text:?}");
+            assert_eq!(tok.encode(text).as_slice(), *want_full, "full mismatch on {text:?}");
+            assert_eq!(tok.decode(want_full, false), *text);
+        }
     }
 }
