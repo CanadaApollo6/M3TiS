@@ -261,7 +261,7 @@ pub fn parse_openai_tools(tools_val: Option<&JsonVal>) -> Vec<ToolSpec> {
             name: name.to_owned(),
             function_json,
             inkling2_json,
-            ernie55_json: sort_json_keys(item.clone()).to_json_spaced(),
+            ernie55_json: String::new(),
             defer_loading,
             param_types,
             param_type_sets,
@@ -2729,7 +2729,13 @@ pub fn format_ernie55_messages_segments(
             if i > 0 {
                 push_ernie55_plain(&mut segs, ", ");
             }
-            push_ernie55_plain(&mut segs, &t.ernie55_json);
+            if !t.ernie55_json.is_empty() {
+                push_ernie55_plain(&mut segs, &t.ernie55_json);
+            } else if let Ok(v) = parse_json(t.inkling2_json.as_bytes()) {
+                push_ernie55_plain(&mut segs, &sort_json_keys(v).to_json_spaced());
+            } else {
+                push_ernie55_plain(&mut segs, &t.function_json);
+            }
         }
         push_ernie55_plain(&mut segs, "]\n");
         push_seg_text(&mut segs, TOOL_LIST_END);

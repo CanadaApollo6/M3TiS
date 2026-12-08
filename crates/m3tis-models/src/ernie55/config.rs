@@ -164,6 +164,14 @@ impl Ernie55Config {
         {
             return Err("unsupported ERNIE-5.5 RoPE configuration".into());
         }
+        let situ_beta = positive(&obj, "activation_situ_beta")?;
+        let situ_linear_beta = positive(&obj, "activation_situ_linear_beta")?;
+        if situ_beta != 4.0 || situ_linear_beta != 25.0 {
+            return Err(format!(
+                "unsupported ERNIE-5.5 SiTU parameters ({situ_beta}, {situ_linear_beta}); routed MXFP4 kernels require (4, 25)"
+            )
+            .into());
+        }
         Ok(Self {
             compress_ratios,
             max_positions: obj
@@ -176,8 +184,8 @@ impl Ernie55Config {
                 .get_i64("hc_sinkhorn_iters")
                 .filter(|n| (1..=100).contains(n))
                 .ok_or("invalid hc_sinkhorn_iters")? as u32,
-            situ_beta: positive(&obj, "activation_situ_beta")?,
-            situ_linear_beta: positive(&obj, "activation_situ_linear_beta")?,
+            situ_beta,
+            situ_linear_beta,
             rope_theta: positive(&obj, "rope_theta")?,
             compress_rope_theta: positive(&obj, "compress_rope_theta")?,
             yarn_orig_positions: positive(yarn, "original_max_position_embeddings")?,
@@ -215,5 +223,9 @@ mod tests {
         assert_eq!(cfg.yarn_factor, 16.0);
         assert_eq!(cfg.compress_rope_theta, 160_000.0);
         assert_eq!(cfg.rope_theta, 8_000_000.0);
+        let bad = String::from_utf8(bytes)
+            .unwrap()
+            .replace("\"activation_situ_beta\": 4.0", "\"activation_situ_beta\": 3.0");
+        assert!(Ernie55Config::parse(bad.as_bytes()).is_err());
     }
 }

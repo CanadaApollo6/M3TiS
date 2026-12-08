@@ -305,9 +305,28 @@ impl Ernie55Engine {
     fn prefill_batch_prefix(&mut self, prefix: &[i32]) -> Result<SharedPrefill> {
         let pool_start = self.pool.stats;
         let start = Instant::now();
-        let hit = self.prepare_prefix(prefix)?;
-        self.forward_prefill(&prefix[hit.tokens..])?;
-        self.stream.synchronize()?;
+        let hit = match self.prepare_prefix(prefix) {
+            Ok(hit) => hit,
+            Err(err) => {
+                let _ = self.stream.synchronize();
+                self.state.reset();
+                if let Some(draft) = &mut self.dspark {
+                    draft.reset();
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = self
+            .forward_prefill(&prefix[hit.tokens..])
+            .and_then(|()| Ok(self.stream.synchronize()?))
+        {
+            let _ = self.stream.synchronize();
+            self.state.reset();
+            if let Some(draft) = &mut self.dspark {
+                draft.reset();
+            }
+            return Err(err);
+        }
         let prefill = SharedPrefill {
             hit,
             tokens: prefix.len(),

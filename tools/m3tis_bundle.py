@@ -15,6 +15,11 @@ For Inkling-2, drop only the routed trellises under `model.llm.layers.*`. Keep t
 dense and vision weights, expert scales and codebook markers, and DSpark weights
 in their standalone `mtp.safetensors` file.
 
+For ERNIE-5.5 (`ernie5_5_moe`), drop only the native MXFP4 routed expert weights and
+scales under `model.layers.*` and `model.mtp.*` (stored in the `M3TISPK4` pack). Keep
+all dense FP8/BF16 weights, DSpark dense weights, tokenizer scripts, and
+`flashindexer/flashindexer.safetensors`.
+
 For GLM, strips redundant routed expert `.trellis` weights (already stored in the `.m3tis` file),
 unused MTP layer (`layers.45.*`), and vision weights (`model.visual.*`), keeping only:
   - Non-routed language model weights for layers 0..44 (`embed_tokens`, `norm`, `lm_head`,
@@ -89,6 +94,7 @@ def keep_qwen4_tensor(name: str) -> bool:
 # Hardlinked whole into qwen4_exp bundles; the loader reads it by this name.
 QWEN4_NGRAM = "ngram_embedding.safetensors"
 INKLING_MTP = "mtp.safetensors"
+ERNIE_FLASHINDEXER = "flashindexer/flashindexer.safetensors"
 
 
 def link_or_copy(src: Path, dst: Path, copy: bool):
@@ -110,10 +116,14 @@ ROUTED_TRELLIS = re.compile(
     r"model\.(?:language_model\.|llm\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.trellis"
 )
 PROJ_INDEX = {"gate": 0, "up": 1, "down": 2}
+ERNIE_ROUTED = re.compile(
+    r"model\.(layers|mtp)\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.(w1|w3|w2)\.(weight|weight_scale_inv)"
+)
+ERNIE_PROJ_INDEX = {"w1": 0, "w3": 1, "w2": 2}
 
 
 def read_pack(path: Path):
-    """Return (layers, experts, [(offset, len, k2) x 3 per expert in pack order]) for M3TISPK1/2/3."""
+    """Return (magic, layers, experts, [(offset, len, k2) x 3 per expert in pack order]) for M3TISPK1/2/3/4."""
     with open(path, "rb") as f:
         hdr = f.read(4096)
         magic = hdr[:8]
@@ -129,8 +139,8 @@ def read_pack(path: Path):
                     comps.append((off, lens[j], 6))
                     off += strides[j]
                 entries.append(comps)
-            return n_layers, n_experts, entries
-        if magic not in (b"M3TISPK2", b"M3TISPK3"):
+            return magic, n_layers, n_experts, entries
+        if magic not in (b"M3TISPK2", b"M3TISPK3", b"M3TISPK4"):
             raise SystemExit(f"{path} is not an M3TiS expert pack (magic {magic!r})")
         _, n_layers, n_experts, toc_off, toc_bytes = struct.unpack_from("<8sIIQQ", hdr, 0)
         if toc_bytes != n_layers * n_experts * 64:
@@ -141,9 +151,9 @@ def read_pack(path: Path):
     for i in range(n_layers * n_experts):
         r = struct.unpack_from("<QQQIIIIIIIBBB", toc, i * 64)
         widths = r[10:13]
-        k2 = widths if magic == b"M3TISPK3" else tuple(w * 2 for w in widths)
+        k2 = widths if magic in (b"M3TISPK3", b"M3TISPK4") else tuple(w * 2 for w in widths)
         entries.append([(r[j], r[3 + j], k2[j]) for j in range(3)])
-    return n_layers, n_experts, entries
+    return magic, n_layers, n_experts, entries
 
 
 # Sampled pack content digest for qwen4_exp bundles: SHA-256 over the first SAMPLE_BYTES of every
@@ -162,20 +172,24 @@ def pack_sample_sha256(pack: Path, entries) -> str:
     return h.hexdigest()
 
 
-def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
-    """Fail unless `pack` holds exactly the dropped routed trellises, with matching lengths and widths.
+def check_pack(pack: Path, dropped: dict, verify_bytes: bool, expect_mxfp4: bool = False):
+    """Fail unless `pack` holds exactly the dropped routed projections, with matching lengths and widths.
 
-    Flash-Next and Inkling-2 packs regroup the checkpoint trellises byte for byte.
+    Flash-Next, Inkling-2, and ERNIE-5.5 packs regroup the checkpoint routed projections byte for byte.
     GLM packs requantize cold experts to other widths by design, so they cannot pass this check.
-    `dropped` maps (layer, expert, projection index) to (k2, nbytes, shard path, absolute offset).
+    `dropped` maps (layer_key, expert, projection index) to (k2, nbytes, [(shard path, absolute offset, span len), ...]).
     Returns the index metadata that ties the bundle to this pack.
     """
-    n_layers, n_experts, entries = read_pack(pack)
+    magic, n_layers, n_experts, entries = read_pack(pack)
+    if expect_mxfp4 and magic != b"M3TISPK4":
+        raise SystemExit(f"{pack} has magic {magic!r}; ERNIE-5.5 requires M3TISPK4")
+    if not expect_mxfp4 and magic == b"M3TISPK4":
+        raise SystemExit(f"{pack} is a native MXFP4 (M3TISPK4) pack; expected an EXL3 pack")
     moe_layers = sorted({k[0] for k in dropped})
     if len(moe_layers) != n_layers or len(dropped) != n_layers * n_experts * 3:
         raise SystemExit(
             f"{pack} holds {n_layers} x {n_experts} experts, but the bundle drops "
-            f"{len(dropped)} routed trellises in {len(moe_layers)} layers"
+            f"{len(dropped)} routed projections in {len(moe_layers)} layers"
         )
     widths = []
     for key, comps in enumerate(entries):
@@ -183,14 +197,14 @@ def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
         for j, (off, nbytes, k2) in enumerate(comps):
             want = dropped.get((layer, expert, j))
             if want is None:
-                raise SystemExit(f"{pack}: no dropped trellis for layer {layer} expert {expert} projection {j}")
+                raise SystemExit(f"{pack}: no dropped projection for layer {layer} expert {expert} projection {j}")
             if (want[0], want[1]) != (k2, nbytes):
                 raise SystemExit(
                     f"{pack}: layer {layer} expert {expert} projection {j} has k2={k2}, {nbytes} bytes; "
-                    f"the checkpoint trellis has k2={want[0]}, {want[1]} bytes"
+                    f"the checkpoint projection has k2={want[0]}, {want[1]} bytes"
                 )
             widths.append(k2)
-    print(f"Pack check: {pack.name} holds all {len(dropped)} dropped trellises (lengths and k2 match)", flush=True)
+    print(f"Pack check: {pack.name} holds all {len(dropped)} dropped projections (lengths and k2 match)", flush=True)
     if verify_bytes:
         fds = {}
         try:
@@ -198,18 +212,22 @@ def check_pack(pack: Path, dropped: dict, verify_bytes: bool):
                 for key, comps in enumerate(entries):
                     layer, expert = moe_layers[key // n_experts], key % n_experts
                     for j, (off, nbytes, _) in enumerate(comps):
-                        _, _, sp, src_off = dropped[(layer, expert, j)]
-                        sf = fds.get(sp) or fds.setdefault(sp, open(sp, "rb"))
-                        sf.seek(src_off)
+                        _, _, spans = dropped[(layer, expert, j)]
                         pf.seek(off)
-                        if sf.read(nbytes) != pf.read(nbytes):
+                        actual = pf.read(nbytes)
+                        expected = bytearray()
+                        for sp, src_off, span_len in spans:
+                            sf = fds.get(sp) or fds.setdefault(sp, open(sp, "rb"))
+                            sf.seek(src_off)
+                            expected += sf.read(span_len)
+                        if actual != expected:
                             raise SystemExit(f"{pack}: layer {layer} expert {expert} projection {j} bytes differ")
         finally:
             for sf in fds.values():
                 sf.close()
-        print("Pack check: every dropped trellis matches the pack byte for byte", flush=True)
+        print("Pack check: every dropped projection matches the pack byte for byte", flush=True)
     return {
-        # The Flash-Next loader checks these fields against the bundled pack.
+        # The loader checks these fields against the bundled pack.
         "m3tis_pack_layers": n_layers,
         "m3tis_pack_experts": n_experts,
         "m3tis_pack_k2": widths,
@@ -264,7 +282,7 @@ def main():
         "--no-verify-bytes",
         dest="verify_bytes",
         action="store_false",
-        help="Flash-Next and Inkling-2: skip the byte-for-byte trellis comparison",
+        help="Flash-Next, Inkling-2, and ERNIE-5.5: skip the byte-for-byte pack comparison",
     )
     args = ap.parse_args()
 
@@ -286,7 +304,8 @@ def main():
     qwen_moe = cfg.get("model_type") == "qwen3_5_moe"
     qwen4 = cfg.get("model_type") in ("qwen4_exp", "qwen4_moe")
     inkling = any(c.get("model_type") in ("inkling2", "inkling2_text") for c in (cfg, text_cfg))
-    if (qwen_moe or qwen4 or inkling) and out_dir.exists() and any(out_dir.iterdir()):
+    ernie55 = cfg.get("model_type") == "ernie5_5_moe"
+    if (qwen_moe or qwen4 or inkling or ernie55) and out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit("Use a new or empty MoE bundle directory")
     if inkling and (hidden_size <= 0 or inter_size <= 0 or hidden_size % 16 != 0 or inter_size % 16 != 0):
         raise SystemExit(
@@ -297,6 +316,7 @@ def main():
 
     kept = []
     dropped = {}
+    ernie_parts = {}
     skipped_bytes = 0
     skipped_count = 0
     for sp in sorted(ckpt.glob("*.safetensors")):
@@ -309,10 +329,13 @@ def main():
             b, e = info["data_offsets"]
             nbytes = e - b
             routed = ROUTED_TRELLIS.fullmatch(name)
+            ernie_routed = ERNIE_ROUTED.fullmatch(name) if ernie55 else None
             if qwen4:
                 keep = keep_qwen4_tensor(name)
             elif inkling:
                 keep = not (name.startswith("model.llm.layers.") and routed)
+            elif ernie55:
+                keep = ernie_routed is None
             elif qwen_moe:
                 keep = keep_qwen_moe_tensor(name)
             else:
@@ -322,7 +345,15 @@ def main():
             else:
                 skipped_bytes += nbytes
                 skipped_count += 1
-                if routed and (inkling or (qwen4 and int(routed.group(1)) < num_layers)):
+                if ernie55 and ernie_routed:
+                    kind, l_str, e_str, proj_name, suffix = ernie_routed.groups()
+                    layer_key = (0 if kind == "layers" else 1, int(l_str))
+                    key = (layer_key, int(e_str), ERNIE_PROJ_INDEX[proj_name])
+                    slot = ernie_parts.setdefault(key, {})
+                    if suffix in slot:
+                        raise SystemExit(f"Duplicate ERNIE-5.5 routed tensor: {name}")
+                    slot[suffix] = (info["dtype"], info["shape"], nbytes, sp, data_off + b)
+                elif routed and (inkling or (qwen4 and int(routed.group(1)) < num_layers)):
                     proj_name = routed.group(3)
                     shape = info["shape"]
                     if inkling:
@@ -341,10 +372,41 @@ def main():
                                 f"nbytes={nbytes} (expected I16 [{k_dim // 16}, {n_dim // 16}, k2*8])"
                             )
                     key = (int(routed.group(1)), int(routed.group(2)), PROJ_INDEX[proj_name])
-                    dropped[key] = (shape[2] // 8, nbytes, sp, data_off + b)
+                    dropped[key] = (shape[2] // 8, nbytes, [(sp, data_off + b, nbytes)])
 
-    # The pack replaces the dropped trellises: check it before writing anything.
-    pack_identity = check_pack(pack, dropped, args.verify_bytes) if qwen4 or inkling else {}
+    if ernie55:
+        first_dense = int(cfg.get("first_k_dense_replace", 1))
+        main_layers = sorted({k[0][1] for k in ernie_parts if k[0][0] == 0})
+        mtp_layers = sorted({k[0][1] for k in ernie_parts if k[0][0] == 1})
+        if main_layers != list(range(first_dense, num_layers)):
+            raise SystemExit(
+                f"ERNIE-5.5 routed main layers {main_layers} do not match {first_dense}..{num_layers - 1}"
+            )
+        if mtp_layers != list(range(len(mtp_layers))):
+            raise SystemExit(f"ERNIE-5.5 routed MTP layers {mtp_layers} must be contiguous from 0")
+        for key, parts in ernie_parts.items():
+            if "weight" not in parts or "weight_scale_inv" not in parts:
+                raise SystemExit(f"ERNIE-5.5 routed projection {key} is missing weight or weight_scale_inv")
+            w_dtype, w_shape, w_nbytes, w_sp, w_off = parts["weight"]
+            s_dtype, s_shape, s_nbytes, s_sp, s_off = parts["weight_scale_inv"]
+            if (
+                w_dtype not in ("I8", "U8")
+                or len(w_shape) != 2
+                or w_shape[0] <= 0
+                or w_shape[1] <= 0
+                or w_shape[1] % 16 != 0
+                or w_nbytes != w_shape[0] * w_shape[1]
+            ):
+                raise SystemExit(f"Invalid ERNIE-5.5 MXFP4 weight for {key}: {w_dtype} {w_shape} ({w_nbytes} bytes)")
+            exp_scale = [w_shape[0], w_shape[1] // 16]
+            if s_dtype not in ("F8_E8M0", "U8") or s_shape != exp_scale or s_nbytes != exp_scale[0] * exp_scale[1]:
+                raise SystemExit(
+                    f"Invalid ERNIE-5.5 MXFP4 scale for {key}: {s_dtype} {s_shape} (expected {exp_scale})"
+                )
+            dropped[key] = (8, w_nbytes + s_nbytes, [(w_sp, w_off, w_nbytes), (s_sp, s_off, s_nbytes)])
+
+    # The pack replaces the dropped routed weights: check it before writing anything.
+    pack_identity = check_pack(pack, dropped, args.verify_bytes, expect_mxfp4=ernie55) if (qwen4 or inkling or ernie55) else {}
 
     kept.sort(key=lambda x: x[0])
     total_kept_bytes = sum(x[5] for x in kept)
@@ -398,7 +460,7 @@ def main():
         json.dumps(index_obj, indent=2) + "\n"
     )
 
-    if qwen_moe or qwen4 or inkling:
+    if qwen_moe or qwen4 or inkling or ernie55:
         shutil.copy2(ckpt / "config.json", out_dir / "config.json")
     else:
         # Write clean config.json with updated M3TiS quantization metadata
@@ -432,6 +494,8 @@ def main():
         aux_files.append("video_preprocessor_config.json")
     if inkling:
         aux_files.extend(["processor_config.json", "special_tokens_map.json"])
+    if ernie55:
+        aux_files.extend(["encoding_ernie.py", "decoding_ernie.py", "tokenization_ernie.py"])
     for fname in aux_files:
         src_f = ckpt / fname
         if src_f.exists():
@@ -443,10 +507,14 @@ def main():
         extra_name = QWEN4_NGRAM
     elif inkling and (ckpt / INKLING_MTP).is_file():
         extra_name = INKLING_MTP
+    elif ernie55 and (ckpt / ERNIE_FLASHINDEXER).is_file():
+        extra_name = ERNIE_FLASHINDEXER
     extra = 0
     if extra_name is not None:
         extra_path = ckpt / extra_name
-        link_or_copy(extra_path, out_dir / extra_name, args.copy_pack)
+        dst_extra = out_dir / extra_name
+        dst_extra.parent.mkdir(parents=True, exist_ok=True)
+        link_or_copy(extra_path, dst_extra, args.copy_pack)
         extra = extra_path.stat().st_size
 
     dt = time.monotonic() - t0

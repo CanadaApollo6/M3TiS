@@ -20,7 +20,7 @@ def write_safetensors(path: Path, tensors: dict):
     path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"".join(blobs))
 
 
-def write_pack_v3(path: Path, layers: int, experts: int, comps: list):
+def write_pack_v3(path: Path, layers: int, experts: int, comps: list, magic: bytes = b"M3TISPK3"):
     """comps: per expert in key order, three (bytes, k2) pairs."""
     toc_off, toc_bytes = 4096, layers * experts * 64
     cursor = (toc_off + toc_bytes + 4095) // 4096 * 4096
@@ -36,7 +36,7 @@ def write_pack_v3(path: Path, layers: int, experts: int, comps: list):
             data += blob + bytes(aligned - len(blob))
         toc[key * 64 : (key + 1) * 64] = rec
     hdr = bytearray(4096)
-    struct.pack_into("<8sIIQQ", hdr, 0, b"M3TISPK3", layers, experts, toc_off, toc_bytes)
+    struct.pack_into("<8sIIQQ", hdr, 0, magic, layers, experts, toc_off, toc_bytes)
     pad = cursor - toc_off - toc_bytes
     path.write_bytes(bytes(hdr) + bytes(toc) + bytes(pad) + bytes(data))
 
@@ -106,6 +106,84 @@ class Bundle(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertFalse((root / "out").exists())
+
+    def ernie55_checkpoint(self, root: Path):
+        ckpt = root / "ernie_ckpt"
+        ckpt.mkdir()
+        cfg = {
+            "model_type": "ernie5_5_moe",
+            "num_hidden_layers": 2,
+            "first_k_dense_replace": 1,
+        }
+        (ckpt / "config.json").write_text(json.dumps(cfg))
+        (ckpt / "encoding_ernie.py").write_text("# encoding\n")
+        (ckpt / "flashindexer").mkdir()
+        write_safetensors(ckpt / "flashindexer" / "flashindexer.safetensors", {"idx.gate": ("BF16", [2], b"\x01" * 4)})
+        tensors = {
+            "model.embed_tokens.weight": ("BF16", [2, 2], b"\0" * 8),
+            "model.layers.0.mlp.gate_proj.weight": ("F8_E4M3", [2, 2], b"\0" * 4),
+            "model.mtp.feature_projection.weight": ("F8_E4M3", [2, 2], b"\0" * 4),
+        }
+        pack_experts = []
+        for layer_prefix, base in (("model.layers.1", 10), ("model.mtp.0", 20)):
+            parts = []
+            for p_idx, proj in enumerate(("w1", "w3", "w2")):
+                w = bytes([base + p_idx]) * 32  # [2, 16] I8
+                s = bytes([127 + p_idx]) * 2    # [2, 1] F8_E8M0
+                p = f"{layer_prefix}.block_sparse_moe.experts.0.{proj}"
+                tensors[f"{p}.weight"] = ("I8", [2, 16], w)
+                tensors[f"{p}.weight_scale_inv"] = ("F8_E8M0", [2, 1], s)
+                parts.append((w + s, 8))
+            pack_experts.append(parts)
+        write_safetensors(ckpt / "model-00001-of-00001.safetensors", tensors)
+        return ckpt, pack_experts
+
+    def test_ernie55_bundles_mxfp4_and_preserves_dense_and_flashindexer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, pack_experts = self.ernie55_checkpoint(root)
+            pack = root / "experts.m3tis"
+            write_pack_v3(pack, 2, 1, pack_experts, magic=b"M3TISPK4")
+            result = run(ckpt, pack, root / "out")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("byte for byte", result.stdout)
+            out = root / "out"
+            idx = json.loads((out / "model.safetensors.index.json").read_text())
+            self.assertEqual(
+                set(idx["weight_map"]),
+                {
+                    "model.embed_tokens.weight",
+                    "model.layers.0.mlp.gate_proj.weight",
+                    "model.mtp.feature_projection.weight",
+                },
+            )
+            self.assertEqual(idx["metadata"]["m3tis_pack_layers"], 2)
+            self.assertEqual(idx["metadata"]["m3tis_pack_experts"], 1)
+            self.assertEqual(idx["metadata"]["m3tis_pack_k2"], [8] * 6)
+            self.assertTrue((out / "flashindexer" / "flashindexer.safetensors").is_file())
+            self.assertTrue((out / "encoding_ernie.py").is_file())
+            self.assertTrue((out / "experts.m3tis").is_file())
+
+    def test_ernie55_rejects_wrong_magic_or_corrupted_scale_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, pack_experts = self.ernie55_checkpoint(root)
+            bad_magic = root / "wrong_magic.m3tis"
+            write_pack_v3(bad_magic, 2, 1, pack_experts, magic=b"M3TISPK3")
+            res = run(ckpt, bad_magic, root / "out1")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("requires M3TISPK4", res.stderr)
+            self.assertFalse((root / "out1").exists())
+
+            bad_bytes = [list(pack_experts[0]), list(pack_experts[1])]
+            blob, k2 = bad_bytes[1][2]
+            bad_bytes[1][2] = (blob[:-1] + bytes([blob[-1] ^ 1]), k2)
+            bad_pack = root / "bad_bytes.m3tis"
+            write_pack_v3(bad_pack, 2, 1, bad_bytes, magic=b"M3TISPK4")
+            res = run(ckpt, bad_pack, root / "out2")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("bytes differ", res.stderr)
+            self.assertFalse((root / "out2").exists())
 
 
 if __name__ == "__main__":

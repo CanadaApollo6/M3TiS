@@ -500,41 +500,69 @@ impl BpeTokenizer {
         while pos < text.len() {
             let tail = &text[pos..];
             let c0 = tail.chars().next().unwrap();
-            if is_ernie55_decimal_digit(c0) {
-                // Stage 1: contiguous \p{Nd}+ run.
-                let mut end = 0usize;
-                let mut char_offsets: Vec<usize> = Vec::new();
+            if c0.is_numeric() {
+                // Stage 1: HF Digits(individual_digits=false) isolates contiguous char::is_numeric() runs.
+                let mut num_end = 0usize;
                 for (i, c) in tail.char_indices() {
-                    if is_ernie55_decimal_digit(c) {
-                        char_offsets.push(i);
-                        end = i + c.len_utf8();
+                    if c.is_numeric() {
+                        num_end = i + c.len_utf8();
                     } else {
                         break;
                     }
                 }
-                // Stages 2-4: chunk by 510 from right, then right-aligned 3-digit groups
-                // (510 % 3 == 0, so equivalent to leading (n % 3) digits then 3-digit groups).
-                let n = char_offsets.len();
-                let mut ci = 0usize;
-                let rem = n % 3;
-                if rem > 0 {
-                    let b0 = char_offsets[0];
-                    let b1 = if rem < n { char_offsets[rem] } else { end };
-                    self.encode_piece(&tail[b0..b1], out);
-                    ci = rem;
+                let num_span = &tail[..num_end];
+                // Stages 2-4: within a numeric span, apply right-aligned 3-digit grouping to \p{Nd}+
+                // runs (510 % 3 == 0), and leave non-\p{Nd} numerics (e.g. ², ³, ½) intact.
+                let mut np = 0usize;
+                while np < num_span.len() {
+                    let ntail = &num_span[np..];
+                    let nc0 = ntail.chars().next().unwrap();
+                    if is_ernie55_decimal_digit(nc0) {
+                        let mut end = 0usize;
+                        let mut char_offsets: Vec<usize> = Vec::new();
+                        for (i, c) in ntail.char_indices() {
+                            if is_ernie55_decimal_digit(c) {
+                                char_offsets.push(i);
+                                end = i + c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        let n = char_offsets.len();
+                        let mut ci = 0usize;
+                        let rem = n % 3;
+                        if rem > 0 {
+                            let b0 = char_offsets[0];
+                            let b1 = if rem < n { char_offsets[rem] } else { end };
+                            self.encode_piece(&ntail[b0..b1], out);
+                            ci = rem;
+                        }
+                        while ci < n {
+                            let b0 = char_offsets[ci];
+                            let b1 = if ci + 3 < n { char_offsets[ci + 3] } else { end };
+                            self.encode_piece(&ntail[b0..b1], out);
+                            ci += 3;
+                        }
+                        np += end;
+                    } else {
+                        let mut end = 0usize;
+                        for (i, c) in ntail.char_indices() {
+                            if !is_ernie55_decimal_digit(c) {
+                                end = i + c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.encode_piece(&ntail[..end], out);
+                        np += end;
+                    }
                 }
-                while ci < n {
-                    let b0 = char_offsets[ci];
-                    let b1 = if ci + 3 < n { char_offsets[ci + 3] } else { end };
-                    self.encode_piece(&tail[b0..b1], out);
-                    ci += 3;
-                }
-                pos += end;
+                pos += num_end;
             } else {
-                // Non-digit span until next decimal digit.
+                // Non-numeric span until next numeric char.
                 let mut span_end = tail.len();
                 for (i, c) in tail.char_indices() {
-                    if is_ernie55_decimal_digit(c) {
+                    if c.is_numeric() {
                         span_end = i;
                         break;
                     }
@@ -852,11 +880,27 @@ fn next_cl100k_piece(s: &str, start: usize, max_digit_run: usize, include_marks:
 
 #[inline]
 fn is_ernie55_decimal_digit(c: char) -> bool {
-    c.is_ascii_digit() || (c.is_numeric() && matches!(
-        c as u32,
-        0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x0966..=0x096F | 0x09E6..=0x09EF
-        | 0xFF10..=0xFF19 | 0x1D7CE..=0x1D7FF
-    ))
+    c.is_ascii_digit()
+        || (c.is_numeric()
+            && matches!(
+                c as u32,
+                0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x07C0..=0x07C9 | 0x0966..=0x096F
+                | 0x09E6..=0x09EF | 0x0A66..=0x0A6F | 0x0AE6..=0x0AEF | 0x0B66..=0x0B6F
+                | 0x0BE6..=0x0BEF | 0x0C66..=0x0C6F | 0x0CE6..=0x0CEF | 0x0D66..=0x0D6F
+                | 0x0DE6..=0x0DEF | 0x0E50..=0x0E59 | 0x0ED0..=0x0ED9 | 0x0F20..=0x0F29
+                | 0x1040..=0x1049 | 0x1090..=0x1099 | 0x17E0..=0x17E9 | 0x1810..=0x1819
+                | 0x1946..=0x194F | 0x19D0..=0x19D9 | 0x1A80..=0x1A89 | 0x1A90..=0x1A99
+                | 0x1B50..=0x1B59 | 0x1BB0..=0x1BB9 | 0x1C40..=0x1C49 | 0x1C50..=0x1C59
+                | 0xA620..=0xA629 | 0xA8D0..=0xA8D9 | 0xA900..=0xA909 | 0xA9D0..=0xA9D9
+                | 0xA9F0..=0xA9F9 | 0xAA50..=0xAA59 | 0xABF0..=0xABF9 | 0xFF10..=0xFF19
+                | 0x104A0..=0x104A9 | 0x10D30..=0x10D39 | 0x11066..=0x1106F | 0x110F0..=0x110F9
+                | 0x11136..=0x1113F | 0x111D0..=0x111D9 | 0x112F0..=0x112F9 | 0x11450..=0x11459
+                | 0x114D0..=0x114D9 | 0x11650..=0x11659 | 0x116C0..=0x116C9 | 0x11730..=0x11739
+                | 0x118E0..=0x118E9 | 0x11950..=0x11959 | 0x11C50..=0x11C59 | 0x11D50..=0x11D59
+                | 0x11DA0..=0x11DA9 | 0x11F50..=0x11F59 | 0x16A60..=0x16A69 | 0x16AC0..=0x16AC9
+                | 0x16B50..=0x16B59 | 0x1D7CE..=0x1D7FF | 0x1E140..=0x1E149 | 0x1E2F0..=0x1E2F9
+                | 0x1E4F0..=0x1E4F9 | 0x1E950..=0x1E959 | 0x1FBF0..=0x1FBF9
+            ))
 }
 
 #[inline]
@@ -1577,6 +1621,26 @@ mod tests {
                 "\x01\x01 \x7f\\u0001",
                 &[173072, 1423, 1424, 6378, 1231, 4647],
                 &[173072, 1423, 1424, 6378, 1231, 4647],
+            ),
+            (
+                "x²y³ 12345",
+                &[1303, 3579, 1304, 4575, 1423, 1880, 17636],
+                &[1303, 3579, 1304, 4575, 1423, 1880, 17636],
+            ),
+            (
+                "๐๑๒๓๔๕๖",
+                &[2875, 1441, 184660, 2875, 1443, 2875, 1444, 2875, 1445, 2875, 1446, 2875, 1447],
+                &[2875, 1441, 184660, 2875, 1443, 2875, 1444, 2875, 1445, 2875, 1446, 2875, 1447],
+            ),
+            (
+                "௦௧௨௩௪",
+                &[5872, 1315, 5872, 1316, 5872, 1317, 5872, 1318, 5872, 1319],
+                &[5872, 1315, 5872, 1316, 5872, 1317, 5872, 1318, 5872, 1319],
+            ),
+            (
+                "០១២៣៤៥",
+                &[17860, 1457, 17860, 1310, 17860, 1311, 17860, 1312, 17860, 1313, 17860, 1314],
+                &[17860, 1457, 17860, 1310, 17860, 1311, 17860, 1312, 17860, 1313, 17860, 1314],
             ),
         ];
         for (text, want_plain, want_full) in cases {
