@@ -10,11 +10,12 @@
 
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
-    format_glm53_messages, format_inkling2_messages_segments, format_qwen35_messages_segments,
-    format_qwen38_messages_segments, format_qwen4_messages_segments, parse_openai_message_content,
-    parse_openai_tools, parse_tool_call_args_kv, ControlTag, Glm53StreamParser,
-    Inkling2StreamParser, ParsedToolCall, PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg,
-    ToolSpec,
+    ernie55, format_ernie55_messages_segments, format_glm53_messages,
+    format_inkling2_messages_segments, format_qwen35_messages_segments,
+    format_qwen38_messages_segments, format_qwen4_messages_segments, parse_ernie55_tools,
+    parse_openai_message_content, parse_openai_tools, parse_tool_call_args_kv, ControlTag,
+    Ernie55StreamParser, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall, PromptSegment,
+    RichChatMessage, StreamDelta, ToolCallMsg, ToolSpec,
 };
 use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
@@ -286,7 +287,8 @@ fn parse_n_param(req: &JsonVal) -> Result<usize, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StopItem {
     Literal(String),
-    Control(ControlTag),
+    /// A control token and the marker it spells in the active protocol.
+    Control(ControlTag, &'static str),
     /// Unmatched prefix of a control token cut off by a stop match starting inside it.
     ControlPrefix(ControlTag, String),
 }
@@ -295,7 +297,7 @@ impl StopItem {
     fn as_str(&self) -> &str {
         match self {
             StopItem::Literal(s) => s.as_str(),
-            StopItem::Control(tag) => tag.as_str(),
+            StopItem::Control(_, marker) => marker,
             StopItem::ControlPrefix(_, s) => s.as_str(),
         }
     }
@@ -412,9 +414,9 @@ impl StopMatcher {
                         byte_budget = 0;
                     }
                 }
-                StopItem::Control(tag) => {
+                StopItem::Control(tag, marker) => {
                     let tag = *tag;
-                    let tstr = tag.as_str();
+                    let tstr = *marker;
                     if tstr.len() <= byte_budget {
                         byte_budget -= tstr.len();
                         drained += tstr.len();
@@ -1430,10 +1432,16 @@ fn parse_chat_messages(req: &JsonVal) -> Result<(Vec<RichChatMessage>, Vec<Strin
                     continue;
                 };
                 let args_kv = parse_tool_call_args_kv(fn_obj.get("arguments"));
+                let arguments_json = match fn_obj.get("arguments") {
+                    None | Some(JsonVal::Null) => String::new(),
+                    Some(JsonVal::Str(s)) => s.clone(),
+                    Some(other) => other.to_json_compact(),
+                };
                 tool_calls.push(ToolCallMsg {
                     id,
                     name: name.to_owned(),
                     args_kv,
+                    arguments_json,
                 });
             }
         }
@@ -1590,38 +1598,40 @@ fn cancel_all(flags: &[Arc<AtomicBool>]) {
     }
 }
 
-/// Dedicated control token IDs driving Qwen4's reasoning/tool-call parser transitions.
+/// Dedicated control token IDs driving the Qwen4 and ERNIE-5.5 reasoning/tool-call parsers.
 /// Ordinary BPE tokens spelling `<think>`/`<tool_call>` stay literal data.
-#[derive(Debug, Clone, Copy, Default)]
-struct Qwen4ControlIds {
-    think_open: Option<i32>,
-    think_close: Option<i32>,
-    tool_open: Option<i32>,
-    tool_close: Option<i32>,
+#[derive(Debug, Clone, Copy)]
+struct ControlIds {
+    tags: [(Option<i32>, ControlTag, &'static str); 4],
+    /// Tokens that end the assistant turn even if the engine streams them.
+    turn_ends: [Option<i32>; 3],
 }
 
-impl Qwen4ControlIds {
-    fn from_tokenizer(tokenizer: &BpeTokenizer) -> Self {
-        Self {
-            think_open: tokenizer.token_id("<think>"),
-            think_close: tokenizer.token_id("</think>"),
-            tool_open: tokenizer.token_id("<tool_call>"),
-            tool_close: tokenizer.token_id("</tool_call>"),
-        }
+impl ControlIds {
+    fn for_template(template: ChatTemplateKind, tokenizer: &BpeTokenizer) -> Option<Self> {
+        let (marker, turn_ends): (fn(ControlTag) -> &'static str, _) = match template {
+            ChatTemplateKind::ChatMlQwen4 => (ControlTag::as_str, [None; 3]),
+            ChatTemplateKind::Ernie55 => (
+                Ernie55StreamParser::marker,
+                [ernie55::END, ernie55::MASK, ernie55::START].map(|m| tokenizer.token_id(m)),
+            ),
+            _ => return None,
+        };
+        let tags = [
+            ControlTag::ThinkOpen,
+            ControlTag::ThinkClose,
+            ControlTag::ToolCallOpen,
+            ControlTag::ToolCallClose,
+        ]
+        .map(|tag| (tokenizer.token_id(marker(tag)), tag, marker(tag)));
+        Some(Self { tags, turn_ends })
     }
 
-    fn classify(&self, tid: i32) -> Option<ControlTag> {
-        if self.think_open == Some(tid) {
-            Some(ControlTag::ThinkOpen)
-        } else if self.think_close == Some(tid) {
-            Some(ControlTag::ThinkClose)
-        } else if self.tool_open == Some(tid) {
-            Some(ControlTag::ToolCallOpen)
-        } else if self.tool_close == Some(tid) {
-            Some(ControlTag::ToolCallClose)
-        } else {
-            None
-        }
+    fn classify(&self, tid: i32) -> Option<(ControlTag, &'static str)> {
+        self.tags
+            .iter()
+            .find(|(id, _, _)| *id == Some(tid))
+            .map(|&(_, tag, marker)| (tag, marker))
     }
 }
 
@@ -1631,10 +1641,12 @@ struct ChoiceDecoder {
     matcher: StopMatcher,
     glm_parser: Option<Glm53StreamParser>,
     ink_parser: Option<Inkling2StreamParser>,
-    qwen4_controls: Option<Qwen4ControlIds>,
+    ernie_parser: Option<Ernie55StreamParser>,
+    controls: Option<ControlIds>,
     skip_special_decode: bool,
     consumed_toks: usize,
     stopped: bool,
+    turn_ended: bool,
 }
 
 impl ChoiceDecoder {
@@ -1647,18 +1659,20 @@ impl ChoiceDecoder {
         call_prefix: &str,
     ) -> Self {
         let is_inkling2 = chat_template == ChatTemplateKind::Inkling2;
-        let qwen4_controls = (chat_template == ChatTemplateKind::ChatMlQwen4)
-            .then(|| Qwen4ControlIds::from_tokenizer(tokenizer));
+        let is_ernie55 = chat_template == ChatTemplateKind::Ernie55;
         Self {
             dec: StreamDecoder::new(),
             matcher: StopMatcher::new(stop_seqs),
-            glm_parser: (!is_inkling2)
+            glm_parser: (!is_inkling2 && !is_ernie55)
                 .then(|| Glm53StreamParser::new(enable_thinking, tools, call_prefix)),
             ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(call_prefix)),
-            qwen4_controls,
+            ernie_parser: is_ernie55
+                .then(|| Ernie55StreamParser::new(enable_thinking, tools, call_prefix)),
+            controls: ControlIds::for_template(chat_template, tokenizer),
             skip_special_decode: !is_inkling2,
             consumed_toks: 0,
             stopped: false,
+            turn_ended: false,
         }
     }
 
@@ -1674,11 +1688,21 @@ impl ChoiceDecoder {
     }
 
     fn feed_stop_items(&mut self, items: Vec<StopItem>, out: &mut Vec<StreamDelta>) {
+        if let Some(ref mut parser) = self.ernie_parser {
+            for item in items {
+                match item {
+                    StopItem::Literal(s) => out.extend(parser.push_literal(&s)),
+                    StopItem::Control(tag, _) => out.extend(parser.push_control_tag(tag)),
+                    StopItem::ControlPrefix(..) => {}
+                }
+            }
+            return;
+        }
         let parser = self.glm_parser.as_mut().unwrap();
         for item in items {
             match item {
                 StopItem::Literal(s) => out.extend(parser.push_literal(&s)),
-                StopItem::Control(tag) => out.extend(parser.push_control_tag(tag)),
+                StopItem::Control(tag, _) => out.extend(parser.push_control_tag(tag)),
                 StopItem::ControlPrefix(tag, prefix) => {
                     if parser.renders_control_as_data(tag) {
                         out.extend(parser.push_literal(&prefix));
@@ -1689,10 +1713,15 @@ impl ChoiceDecoder {
     }
 
     fn push_token(&mut self, tokenizer: &BpeTokenizer, tok_id: i32) -> (Vec<StreamDelta>, bool) {
+        if self.controls.is_some_and(|c| c.turn_ends.contains(&Some(tok_id))) {
+            self.turn_ended = true;
+            self.stopped = true;
+            return (Vec::new(), true);
+        }
         self.consumed_toks += 1;
         let mut deltas = Vec::new();
-        if let Some(ctrl) = self.qwen4_controls {
-            if let Some(tag) = ctrl.classify(tok_id) {
+        if let Some(ctrl) = self.controls {
+            if let Some((tag, marker)) = ctrl.classify(tok_id) {
                 let tail = self.dec.flush();
                 if !tail.is_empty() && !self.matcher.matched() {
                     let (items, hit_stop) = self.matcher.push_item(StopItem::Literal(tail));
@@ -1702,7 +1731,7 @@ impl ChoiceDecoder {
                         return (deltas, true);
                     }
                 }
-                let (items, hit_stop) = self.matcher.push_item(StopItem::Control(tag));
+                let (items, hit_stop) = self.matcher.push_item(StopItem::Control(tag, marker));
                 self.feed_stop_items(items, &mut deltas);
                 if hit_stop {
                     self.stopped = true;
@@ -1735,7 +1764,7 @@ impl ChoiceDecoder {
 
     fn finish(&mut self) -> Vec<StreamDelta> {
         let mut deltas = Vec::new();
-        if self.qwen4_controls.is_some() {
+        if self.controls.is_some() {
             let tail_piece = self.dec.flush();
             if !tail_piece.is_empty() && !self.matcher.matched() {
                 let (items, _) = self.matcher.push_item(StopItem::Literal(tail_piece));
@@ -1743,7 +1772,11 @@ impl ChoiceDecoder {
             }
             let tail_items = self.matcher.finish_items();
             self.feed_stop_items(tail_items, &mut deltas);
-            deltas.extend(self.glm_parser.as_mut().unwrap().finish_literal());
+            if let Some(ref mut p) = self.ernie_parser {
+                p.finish();
+            } else {
+                deltas.extend(self.glm_parser.as_mut().unwrap().finish_literal());
+            }
             return deltas;
         }
         let tail_piece = self.dec.flush();
@@ -1764,27 +1797,33 @@ impl ChoiceDecoder {
     fn tool_call_count(&self) -> usize {
         if let Some(ref p) = self.ink_parser {
             p.tool_call_count()
+        } else if let Some(ref p) = self.ernie_parser {
+            p.tool_call_count()
         } else {
             self.glm_parser.as_ref().unwrap().tool_call_count()
         }
     }
 
     fn has_truncated_tool_call(&self) -> bool {
+        if let Some(ref p) = self.ernie_parser {
+            return p.has_truncated_tool_call();
+        }
         self.glm_parser
             .as_ref()
             .is_some_and(Glm53StreamParser::has_truncated_tool_call)
     }
 
     fn finish_reason<'a>(&self, eng_fr: &'a str) -> &'a str {
+        let stopped = self.matcher.matched() || self.turn_ended;
         if self.has_truncated_tool_call() {
-            if self.matcher.matched() {
+            if stopped {
                 "stop"
             } else {
                 eng_fr
             }
         } else if self.tool_call_count() > 0 {
             "tool_calls"
-        } else if self.matcher.matched() {
+        } else if stopped {
             "stop"
         } else {
             eng_fr
@@ -1856,7 +1895,10 @@ fn handle_chat_completions(
     };
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
-    let tools = parse_openai_tools(req.get("tools"));
+    let tools = (meta.chat_template == ChatTemplateKind::Ernie55)
+        .then(|| parse_ernie55_tools(body))
+        .flatten()
+        .unwrap_or_else(|| parse_openai_tools(req.get("tools")));
 
     let (messages, image_urls) = match parse_chat_messages(&req) {
         Ok(m) => m,
@@ -1937,7 +1979,13 @@ fn handle_chat_completions(
             enable_thinking,
             reasoning_effort.as_deref(),
         ),
-        ChatTemplateKind::Ernie55 => Err("ERNIE-5.5 chat formatting is not yet wired".to_owned()),
+        ChatTemplateKind::Ernie55 => format_ernie55_messages_segments(
+            &messages,
+            &tools,
+            enable_thinking,
+            reasoning_effort.as_deref(),
+            req.get_bool("parallel_tool_calls").unwrap_or(true),
+        ),
     };
     let segments = match segments_res {
         Ok(s) => s,
@@ -3752,6 +3800,161 @@ mod tests {
                 "expected separate part IDs [47473, 379], got {mp_ids:?}"
             );
             assert!(!mp_ids.contains(&14_556));
+        }
+    }
+
+    fn collect_choice(dec: &mut ChoiceDecoder, tok: &BpeTokenizer, ids: &[i32]) -> (String, String, Vec<ParsedToolCall>) {
+        let mut deltas = Vec::new();
+        for &id in ids {
+            let (d, hit_stop) = dec.push_token(tok, id);
+            deltas.extend(d);
+            if hit_stop {
+                break;
+            }
+        }
+        deltas.extend(dec.finish());
+        let mut out = (String::new(), String::new(), Vec::new());
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(s) => out.0.push_str(&s),
+                StreamDelta::Content(s) => out.1.push_str(&s),
+                StreamDelta::ToolCall(tc) => out.2.push(tc),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ernie55_server_decodes_by_token_id_and_stops_on_turn_end() {
+        let tok = BpeTokenizer::from_json_bytes(
+            r#"{
+            "model": {
+                "vocab": {
+                    "plan": 100, "Hi": 101, "</": 102, "ernie:think>": 103, "<": 104, "ernie:tool_call>": 105,
+                    "<invokeĠname=\"f\"><parameterĠname=\"n\">": 106, "4": 107, "</parameter></invoke>Ċ": 108,
+                    "Ċ": 109, "Ã": 110, "©": 111
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 2, "content": "<|ERNIE_MASK|>", "special": true},
+                {"id": 7, "content": "<|ernie:im_start|>", "special": true},
+                {"id": 8, "content": "<|ernie:im_end|>", "special": true},
+                {"id": 17, "content": "<ernie:tool_call>", "special": false},
+                {"id": 18, "content": "</ernie:tool_call>", "special": false},
+                {"id": 19, "content": "<ernie:think>", "special": false},
+                {"id": 20, "content": "</ernie:think>", "special": false}
+            ]
+        }"#
+            .as_bytes(),
+        )
+        .unwrap();
+        let tools = parse_ernie55_tools(
+            br#"{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#,
+        )
+        .unwrap();
+        let decoder = |thinking, stops: &[&str]| {
+            let stops = stops.iter().map(|s| s.to_string()).collect();
+            ChoiceDecoder::new(ChatTemplateKind::Ernie55, &tok, thinking, &tools, stops, "call")
+        };
+
+        // Spelled markers stay text. Real IDs end reasoning and frame two parallel calls.
+        let mut dec = decoder(true, &[]);
+        let ids = [100, 102, 103, 104, 105, 20, 101, 102, 103, 17, 109, 106, 107, 108, 106, 107, 108, 18, 8, 101];
+        let (reasoning, content, calls) = collect_choice(&mut dec, &tok, &ids);
+        assert_eq!(reasoning, "plan</ernie:think><ernie:tool_call>");
+        assert_eq!(content, "Hi</ernie:think>");
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.name == "f" && c.arguments_json == r#"{"n": 4}"#));
+        assert_eq!((calls[0].id.as_str(), calls[1].id.as_str()), ("call_1", "call_2"));
+        assert_eq!(dec.finish_reason("length"), "tool_calls");
+        let sse = format_sse_delta("id", 0, "m", 0, &StreamDelta::ToolCall(calls[1].clone()));
+        assert!(sse.contains(r#""tool_calls":[{"index":1,"id":"call_2""#), "{sse}");
+        assert!(sse.contains(r#""arguments":"{\"n\": 4}""#), "{sse}");
+
+        // Each turn-end ID stops the choice, is not counted, and does not swallow held-back text.
+        for end in [8, 2, 7] {
+            let mut dec = decoder(false, &["Hi there"]);
+            let (reasoning, content, _) = collect_choice(&mut dec, &tok, &[110, 111, 101, end, 100]);
+            assert_eq!((reasoning.as_str(), content.as_str()), ("", "éHi"));
+            assert_eq!(dec.consumed_toks, 3);
+            assert!(dec.stopped);
+            assert_eq!(dec.finish_reason("length"), "stop");
+        }
+
+        // Stop strings match the ERNIE spelling of a control token.
+        let mut dec = decoder(true, &["</ernie:think>"]);
+        let (reasoning, content, _) = collect_choice(&mut dec, &tok, &[100, 20, 101]);
+        assert_eq!((reasoning.as_str(), content.as_str()), ("plan", ""));
+        assert_eq!(dec.finish_reason("length"), "stop");
+
+        // A block cut off by max_tokens never runs and keeps the engine's finish reason.
+        let mut dec = decoder(false, &[]);
+        let (_, content, calls) = collect_choice(&mut dec, &tok, &[17, 106, 107, 108]);
+        assert!(content.is_empty() && calls.is_empty());
+        assert_eq!(dec.finish_reason("length"), "length");
+    }
+
+    /// Compare against cases written from Baidu's `encoding_ernie.py` and `decoding_ernie.py`.
+    ///
+    /// `M3TIS_ERNIE55_CASES` names a JSON file holding:
+    /// - `render`: `{body, segments}`, where `segments` lists `["c", markers]` and `["p", text]` runs.
+    /// - `parse_tools` and `parse`: `{think, items, reasoning, content, calls}`, with `items` in the
+    ///   same run format and `calls` as `[name, arguments]` pairs.
+    #[test]
+    #[ignore = "requires M3TIS_ERNIE55_CASES"]
+    fn ernie55_matches_reference_cases() {
+        let path = std::env::var("M3TIS_ERNIE55_CASES").unwrap();
+        let cases = parse_json(&std::fs::read(path).unwrap()).unwrap();
+        let list = |v: &JsonVal, key: &str| v.get(key).and_then(JsonVal::as_arr).unwrap().to_vec();
+        let pair = |v: &JsonVal| {
+            let a = v.as_arr().unwrap();
+            (a[0].as_str().unwrap().to_owned(), a[1].as_str().unwrap().to_owned())
+        };
+        for (n, case) in list(&cases, "render").iter().enumerate() {
+            let body = case.get_str("body").unwrap();
+            let req = parse_json(body.as_bytes()).unwrap();
+            let (thinking, effort) = resolve_thinking_mode(&req, true).unwrap();
+            let (messages, _) = parse_chat_messages(&req).unwrap();
+            let tools = parse_ernie55_tools(body.as_bytes()).unwrap();
+            let parallel = req.get_bool("parallel_tool_calls").unwrap_or(true);
+            let got = format_ernie55_messages_segments(&messages, &tools, thinking, effort.as_deref(), parallel);
+            let want: Vec<PromptSegment> = list(case, "segments")
+                .iter()
+                .map(|s| match pair(s) {
+                    (kind, t) if kind == "c" => PromptSegment::Text(t),
+                    (_, t) => PromptSegment::LiteralText(t),
+                })
+                .collect();
+            assert_eq!(got.unwrap(), want, "render case {n}: {body}");
+        }
+        let tools = parse_openai_tools(cases.get("parse_tools"));
+        let tags = [ControlTag::ThinkClose, ControlTag::ToolCallOpen, ControlTag::ToolCallClose];
+        for (n, case) in list(&cases, "parse").iter().enumerate() {
+            let mut p = Ernie55StreamParser::new(case.get_bool("think").unwrap(), &tools, "call");
+            let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+            let mut take = |deltas: Vec<StreamDelta>| {
+                for d in deltas {
+                    match d {
+                        StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                        StreamDelta::Content(s) => content.push_str(&s),
+                        StreamDelta::ToolCall(tc) => calls.push((tc.name, tc.arguments_json)),
+                    }
+                }
+            };
+            for item in list(case, "items") {
+                let (kind, text) = pair(&item);
+                if kind == "p" {
+                    // One character at a time is the finest split a stream can produce.
+                    text.chars().for_each(|c| take(p.push_literal(&c.to_string())));
+                } else if let Some(&tag) = tags.iter().find(|&&t| Ernie55StreamParser::marker(t) == text) {
+                    take(p.push_control_tag(tag));
+                }
+            }
+            assert_eq!(reasoning, case.get_str("reasoning").unwrap(), "parse case {n}");
+            assert_eq!(content, case.get_str("content").unwrap(), "parse case {n}");
+            let want: Vec<_> = list(case, "calls").iter().map(pair).collect();
+            assert_eq!(calls, want, "parse case {n}");
         }
     }
 }

@@ -1294,7 +1294,34 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 ),
                 ChatTemplateKind::ChatMlQwen4 => unreachable!(),
                 ChatTemplateKind::Ernie55 => {
-                    return Err("ERNIE-5.5 chat formatting is not yet wired".into());
+                    use m3tis_format::chat::{format_ernie55_messages_segments, PromptSegment};
+                    let segs = format_ernie55_messages_segments(
+                        &[RichChatMessage {
+                            role: "user".to_string(),
+                            content: prompt_text.clone(),
+                            content_parts: vec![],
+                            reasoning_content: None,
+                            tool_calls: vec![],
+                            tool_call_id: None,
+                        }],
+                        &[],
+                        thinking,
+                        None,
+                        true,
+                    )?;
+                    let text: String = segs
+                        .iter()
+                        .map(|seg| match seg {
+                            PromptSegment::Text(t) | PromptSegment::LiteralText(t) => t.as_str(),
+                            PromptSegment::ImagePlaceholder { .. } => "",
+                        })
+                        .collect();
+                    // The shared `tok.encode` below would turn markers typed in the prompt into
+                    // control tokens, so refuse those prompts.
+                    if tok.encode(&text) != server::tokenize_prompt_segments(tok, &segs, &[], 0).0 {
+                        return Err("--prompt contains ERNIE-5.5 control markers; pass --tokens instead".into());
+                    }
+                    text
                 }
             };
             tok.encode(&formatted)
