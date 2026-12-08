@@ -208,7 +208,7 @@ M3TiS uses zero third-party Rust crates. The workspace contains six crates and t
 
 ## Build and test
 
-Build the release binary and run the 357-test default workspace suite (98 GPU kernel tests in `m3tis-cuda`, 73 unit and 31 integration tests in `m3tis-cli`, 68 unit and 2 integration tests in `m3tis-models`, 37 in `m3tis-format`, 33 in `m3tis-cache`, and 15 in `m3tis-io`, plus 41 `#[ignore]` live-checkpoint and microbenchmark tests; verified with zero compiler warnings, zero `compute-sanitizer --tool memcheck` errors, and zero `compute-sanitizer --tool racecheck` hazards). Set `M3TIS_CUDA_ARCH` to target a different SM architecture than `sm_86`.
+Build the release binary and run the 358-test default workspace suite (98 GPU kernel tests in `m3tis-cuda`, 73 unit and 32 integration tests in `m3tis-cli`, 68 unit and 2 integration tests in `m3tis-models`, 37 in `m3tis-format`, 33 in `m3tis-cache`, and 15 in `m3tis-io`, plus 41 `#[ignore]` live-checkpoint and microbenchmark tests; verified with zero compiler warnings, zero `compute-sanitizer --tool memcheck` errors, and zero `compute-sanitizer --tool racecheck` hazards). Set `M3TIS_CUDA_ARCH` to target a different SM architecture than `sm_86`.
 
 ```bash
 cargo build --release
@@ -298,7 +298,7 @@ ln -sf "$PWD/target/release/m3tis" ~/.local/bin/metis
 
 Run `metis` (or bare `m3tis`) in a terminal. The picker shows each catalog model’s size, download status, and available space. Select a row to see its checkpoint, drafter, and LoRA adapter. The checkpoint must fit. You can skip a missing drafter or LoRA and launch the checkpoint. After Ctrl-C, rerun the pull. Completed files are reused and interrupted files restart from the beginning. Status checks file sizes and timestamps. If a runtime file changes, `metis pull <repo> --force --no-drafter --no-lora` checks its Hub digest and downloads a replacement if needed. An unchanged file with new metadata gets fresh local stamps. When a new revision drops files, the pull removes the ones it downloaded before and that are unchanged since, printing one line per file. Files it did not download, such as your own files or a pack built locally, stay. Force applies only to the named repository.
 
-Use `metis ls` to list models and total disk usage. Use `metis rm <model>` to see how much space you can free and confirm removal. Add `--companions` to include the drafter and LoRA adapter. Metis refuses to remove companions shared with another catalog entry. To remove legacy weights, pass the directory path printed by `metis ls`. Scripts must pass `--yes` to confirm removal. A download can follow a model symlink within its models root. Removal refuses model symlinks and prints their targets. Run `metis pull <model>` to download them again. Add `--plain` for line-by-line progress.
+Use `metis ls` to list models and total disk usage. Use `metis rm <model>` to see how much space you can free and confirm removal. Add `--companions` to include the drafter and LoRA adapter. Metis refuses to remove companions shared with another installed catalog entry. To remove legacy weights, pass the directory path printed by `metis ls`. Scripts must pass `--yes` to confirm removal. A download can follow a model symlink within its models root. Removal refuses model symlinks and prints their targets. Run `metis pull <model>` to download them again. Add `--plain` for line-by-line progress.
 
 After the weights are ready, `metis` starts your session.
 

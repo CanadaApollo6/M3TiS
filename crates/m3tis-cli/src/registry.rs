@@ -227,12 +227,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "qwen3.8-flash-next-uncensored",
-        aliases: &[
-            "qwen3.8-flash-next-uncensored",
-            "flash-next-uncensored",
-            "qwen3.8-flash-uncensored",
-            "flash-uncensored",
-        ],
+        aliases: &["qwen3.8-flash-next-uncensored", "flash-next-uncensored"],
         directory_aliases: &[],
         adopted_dirs: &[],
         display_name: "Qwen3.8-Flash-Next Uncensored (125B-A6B EXL3)",
@@ -1280,8 +1275,6 @@ mod tests {
         for alias in [
             "qwen3.8-flash-next-uncensored",
             "flash-next-uncensored",
-            "qwen3.8-flash-uncensored",
-            "flash-uncensored",
             "CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2",
         ] {
             let entry = lookup_catalog(alias).unwrap();

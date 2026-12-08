@@ -422,6 +422,50 @@ fn rm_companions_preserves_every_directory_when_another_model_uses_the_drafter()
     assert!(dirs.iter().all(|d| d.exists()));
 }
 
+#[test]
+fn rm_companions_handles_shared_flash_next_drafter_lifecycle() {
+    let base = "CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2";
+    let uncensored = "CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2";
+    let drafter = "CanadaApollo6/Qwen3.8-Flash-Next-DFlash2";
+    let test = Sandbox::new();
+
+    // Base installed alone: --companions removes both base and shared drafter.
+    let base_dir = test.stage(base, 4);
+    let drafter_dir = test.stage(drafter, 4);
+    assert!(test
+        .run(&["rm", "qwen3.8-flash-next", "--companions", "--yes"])
+        .status
+        .success());
+    assert!(!base_dir.exists() && !drafter_dir.exists());
+
+    // Both installed: --companions refuses to remove the shared drafter and preserves all three.
+    let base_dir = test.stage(base, 4);
+    let unc_dir = test.stage(uncensored, 4);
+    let drafter_dir = test.stage(drafter, 4);
+    let blocked = test.run(&["rm", "qwen3.8-flash-next", "--companions", "--yes"]);
+    assert!(!blocked.status.success());
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("used by qwen3.8-flash-next-uncensored"), "{err}");
+    assert!(base_dir.exists() && unc_dir.exists() && drafter_dir.exists());
+
+    // Removing base alone leaves uncensored + drafter; removing uncensored --companions removes both.
+    assert!(test.run(&["rm", "qwen3.8-flash-next", "--yes"]).status.success());
+    assert!(!base_dir.exists() && unc_dir.exists() && drafter_dir.exists());
+    assert!(test
+        .run(&["rm", "qwen3.8-flash-next-uncensored", "--companions", "--yes"])
+        .status
+        .success());
+    assert!(!unc_dir.exists() && !drafter_dir.exists());
+
+    // Leftover drafter alone (neither sibling checkpoint installed) is still removable.
+    let drafter_dir = test.stage(drafter, 4);
+    assert!(test
+        .run(&["rm", "qwen3.8-flash-next-uncensored", "--companions", "--yes"])
+        .status
+        .success());
+    assert!(!drafter_dir.exists());
+}
+
 // Serve only these responses to one CLI invocation. No real token or model root is used.
 fn with_hub(mut cmd: Command, responses: &[serde_json::Value], token: &str) -> Output {
     use std::io::{BufRead, BufReader, Write};

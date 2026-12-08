@@ -766,21 +766,34 @@ fn is_legacy(path: &Path) -> bool {
         || fs::symlink_metadata(path.join(PENDING)).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
+fn same_repo(a: Repo<'_>, b: Repo<'_>) -> bool {
+    a.name.eq_ignore_ascii_case(b.name) && a.rev() == b.rev()
+}
+
+fn checkpoint_present(entry: &super::CatalogEntry) -> bool {
+    !matches!(locate(entry.repos(false, false)[0]).status, Status::Remote(_))
+}
+
 fn shared_with<'a>(
     dir: &Path,
     repo: Repo<'_>,
     entry: &super::CatalogEntry,
     catalog: &'a [super::CatalogEntry],
+    installed: impl Fn(&super::CatalogEntry) -> bool,
 ) -> Option<&'a str> {
     catalog
         .iter()
         .filter(|e| e.id != entry.id)
         .find(|other| {
-            other
-                .repos(true, true)
-                .iter()
-                .any(|r| r.name.eq_ignore_ascii_case(repo.name) && r.rev() == repo.rev())
-                || catalog_paths(other).any(|p| p.canonicalize().is_ok_and(|p| p == dir))
+            let shares_repo = other.repos(true, true).iter().any(|&r| same_repo(r, repo));
+            (shares_repo && installed(other))
+                || other.repos(true, true).into_iter().any(|r| {
+                    !same_repo(r, repo)
+                        && local_repo_candidates_rev(r.name, r.revision)
+                            .into_iter()
+                            .filter(|p| check_owner(p, r).is_ok())
+                            .any(|p| p.canonicalize().is_ok_and(|p| p == dir))
+                })
         })
         .map(|e| e.id)
 }
@@ -844,7 +857,13 @@ pub(crate) fn remove_model(
         let canonical = dir.canonicalize();
         if companion
             && let (Some(repo), Ok(path)) = (repo, &canonical)
-            && let Some(other) = shared_with(path, repo, catalog.unwrap(), super::CATALOG)
+            && let Some(other) = shared_with(
+                path,
+                repo,
+                catalog.unwrap(),
+                super::CATALOG,
+                checkpoint_present,
+            )
         {
             return Err(format!(
                 "{} is also used by {other}; keeping shared companion",
@@ -1167,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_repo_reference_protects_an_uninstalled_catalog_entry() {
+    fn shared_repo_reference_protects_only_installed_catalog_entries() {
         let entry = super::super::CATALOG[0];
         let other = super::super::CatalogEntry {
             id: "also-uses-drafter",
@@ -1179,7 +1198,11 @@ mod tests {
             revision: None,
         };
         assert_eq!(
-            shared_with(Path::new("/unused"), repo, &entry, &catalog),
+            shared_with(Path::new("/unused"), repo, &entry, &catalog, |_| false),
+            None
+        );
+        assert_eq!(
+            shared_with(Path::new("/unused"), repo, &entry, &catalog, |_| true),
             Some(other.id)
         );
     }
