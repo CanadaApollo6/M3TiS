@@ -226,6 +226,32 @@ pub const CATALOG: &[CatalogEntry] = &[
         pack_build_bytes: 39_008_604_160,
     },
     CatalogEntry {
+        id: "qwen3.8-flash-next-uncensored",
+        aliases: &[
+            "qwen3.8-flash-next-uncensored",
+            "flash-next-uncensored",
+            "qwen3.8-flash-uncensored",
+            "flash-uncensored",
+        ],
+        directory_aliases: &[],
+        adopted_dirs: &[],
+        display_name: "Qwen3.8-Flash-Next Uncensored (125B-A6B EXL3)",
+        hf_repo: "CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2",
+        hf_revision: None,
+        drafter_hf_repo: Some("CanadaApollo6/Qwen3.8-Flash-Next-DFlash2"),
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: 32_768,
+        default_prefill_batch: m3tis_models::qwen4_exp::PREFILL_BATCH,
+        default_kv_int8: false,
+        default_ram_gib: m3tis_models::qwen4_exp::MAX_AUTO_RAM_GIB,
+        default_thinking: true,
+        supports_vision: true,
+        max_output_tokens: 8_192,
+        max_ctx_ceiling: Some(m3tis_models::qwen4_exp::MAX_CONTEXT),
+        pack_build_bytes: 0,
+    },
+    CatalogEntry {
         id: "qwen4-35b-a3b",
         aliases: &["qwen4-35b-a3b", "qwen4-35b", "qwen4", "35b-a3b"],
         directory_aliases: &[
@@ -1247,6 +1273,43 @@ mod tests {
                 "dir alias {dir}"
             );
         }
+    }
+
+    #[test]
+    fn qwen38_flash_next_uncensored_catalog_resolves_aliases_and_shares_drafter() {
+        for alias in [
+            "qwen3.8-flash-next-uncensored",
+            "flash-next-uncensored",
+            "qwen3.8-flash-uncensored",
+            "flash-uncensored",
+            "CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2",
+        ] {
+            let entry = lookup_catalog(alias).unwrap();
+            assert_eq!(entry.id, "qwen3.8-flash-next-uncensored");
+            assert_eq!(
+                entry.hf_repo,
+                "CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2"
+            );
+            assert_eq!(
+                entry.drafter_hf_repo,
+                Some("CanadaApollo6/Qwen3.8-Flash-Next-DFlash2")
+            );
+            assert_eq!(entry.default_preset, "exact");
+            assert_eq!(entry.default_max_ctx, 32_768);
+            assert_eq!(
+                entry.max_ctx_ceiling,
+                Some(m3tis_models::qwen4_exp::MAX_CONTEXT)
+            );
+            assert!(entry.supports_vision);
+            assert_eq!(entry.pack_build_bytes, 0);
+        }
+        assert!(lookup_catalog("orcarouter/Qwen3.8-Flash-Next-Uncensored").is_none());
+        assert_eq!(
+            lookup_catalog_by_dir(Path::new("/models/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2"))
+                .unwrap()
+                .id,
+            "qwen3.8-flash-next-uncensored"
+        );
     }
 
     #[test]

@@ -181,7 +181,10 @@ impl DrafterChoice {
     pub(crate) fn allow_catalog(&self, entry: &registry::CatalogEntry) -> bool {
         !self.disabled
             && self.explicit.is_none()
-            && !self.prefers_mtp(entry.id == "qwen3.8-flash-next")
+            && !self.prefers_mtp(matches!(
+                entry.id,
+                "qwen3.8-flash-next" | "qwen3.8-flash-next-uncensored"
+            ))
     }
 
     fn dir(
@@ -2553,8 +2556,14 @@ mod tests {
         assert!(!no_dr_trailing.allow_catalog(entry));
 
         let models = registry::catalog_models(|e| mtp.allow_catalog(e), false);
-        let flash_model = models.iter().find(|m| m.entry.id == "qwen3.8-flash-next").unwrap();
-        assert_eq!(flash_model.parts.len(), 1, "MTP mode must omit Flash-Next's DFlash2 companion");
+        for id in ["qwen3.8-flash-next", "qwen3.8-flash-next-uncensored"] {
+            let flash_model = models.iter().find(|m| m.entry.id == id).unwrap();
+            assert_eq!(
+                flash_model.parts.len(),
+                1,
+                "MTP mode must omit {id}'s DFlash2 companion"
+            );
+        }
         let moe_model = models.iter().find(|m| m.entry.id == "qwen4-35b-a3b").unwrap();
         assert_eq!(moe_model.parts.len(), 2, "MTP mode must still include Qwen4-35B's DFlash2 companion");
     }

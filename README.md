@@ -113,6 +113,8 @@ Measured on a quiet RTX 3090 with `Mia-AiLab/Inkling-2-Small-EXL3-2.35bpw` (48 p
 
 ### Qwen3.8-Flash-Next (`qwen4_exp`)
 
+`metis pull qwen3.8-flash-next` installs `CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2`, and `metis pull qwen3.8-flash-next-uncensored` installs `CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2` (built from `orcarouter/Qwen3.8-Flash-Next-Uncensored` with the same EXL3 `2.68bpw_h6_ng8` recipe, exact `39,008,604,160`-byte `M3TISPK3` `experts.m3tis`, and bit-identical `48.28 GiB` `ng8` `ngram_embedding.safetensors`; verified `128/128` bit-exact with `CanadaApollo6/Qwen3.8-Flash-Next-DFlash2`, `64/64` with built-in `M3TIS_QWEN4_MTP=1`, and native Qwen3-VL vision). Both entries share `CanadaApollo6/Qwen3.8-Flash-Next-DFlash2`.
+
 Measured with `CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2` (turboderp EXL3 2.68 bpw: 36.3 GiB `experts.m3tis` pack, 48.3 GiB n-gram table) and default companion drafter `CanadaApollo6/Qwen3.8-Flash-Next-DFlash2` (`incoai/Qwen3.8-Flash-Next-DFlash2`, `306.8 MiB` Q4 VRAM, `block=8`, `GQA=4`, completed-layer 4-stream HC mean taps `[5, 15, 25, 35, 45]`) on a quiet RTX 3090 under the catalog defaults (32K context, 10,187 expert slots in VRAM with DFlash2 or 10,671 serial and 24,064 in pinned RAM, short-context hit/miss split, and adaptive pre-gating on; 4K context rows note `--max-ctx 4096`).
 
 | Workload | Configuration | Throughput | Verification |
@@ -206,7 +208,7 @@ M3TiS uses zero third-party Rust crates. The workspace contains six crates and t
 
 ## Build and test
 
-Build the release binary and run the 356-test default workspace suite (98 GPU kernel tests in `m3tis-cuda`, 72 unit and 31 integration tests in `m3tis-cli`, 68 unit and 2 integration tests in `m3tis-models`, 37 in `m3tis-format`, 33 in `m3tis-cache`, and 15 in `m3tis-io`, plus 41 `#[ignore]` live-checkpoint and microbenchmark tests; verified with zero compiler warnings, zero `compute-sanitizer --tool memcheck` errors, and zero `compute-sanitizer --tool racecheck` hazards). Set `M3TIS_CUDA_ARCH` to target a different SM architecture than `sm_86`.
+Build the release binary and run the 357-test default workspace suite (98 GPU kernel tests in `m3tis-cuda`, 73 unit and 31 integration tests in `m3tis-cli`, 68 unit and 2 integration tests in `m3tis-models`, 37 in `m3tis-format`, 33 in `m3tis-cache`, and 15 in `m3tis-io`, plus 41 `#[ignore]` live-checkpoint and microbenchmark tests; verified with zero compiler warnings, zero `compute-sanitizer --tool memcheck` errors, and zero `compute-sanitizer --tool racecheck` hazards). Set `M3TIS_CUDA_ARCH` to target a different SM architecture than `sm_86`.
 
 ```bash
 cargo build --release

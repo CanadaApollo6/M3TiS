@@ -652,6 +652,7 @@ mod tests {
                 .map(|v| v as usize)
         };
         assert_eq!(max_for("qwen3.8-flash-next"), Some(8_192));
+        assert_eq!(max_for("qwen3.8-flash-next-uncensored"), Some(8_192));
         assert_eq!(max_for("qwen3.8-27b"), Some(32_768));
         assert_eq!(max_for("glm-5.3-flash"), Some(16_384));
     }
