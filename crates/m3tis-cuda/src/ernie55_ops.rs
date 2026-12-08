@@ -41,6 +41,45 @@ pub type F32<'a> = Tensor<'a, f32>;
 pub type I32<'a> = Tensor<'a, i32>;
 pub type Bytes<'a> = Tensor<'a, u8>;
 
+/// A logical cache whose first rows may be held in shared read-only storage.
+#[derive(Clone, Copy)]
+pub struct KvCache<'a> {
+    prefix: Option<Bf16<'a>>,
+    suffix: Bf16<'a>,
+}
+
+impl<'a> From<Bf16<'a>> for KvCache<'a> {
+    fn from(suffix: Bf16<'a>) -> Self {
+        Self {
+            prefix: None,
+            suffix,
+        }
+    }
+}
+
+impl<'a> KvCache<'a> {
+    pub fn split(prefix: Bf16<'a>, suffix: Bf16<'a>) -> Self {
+        Self {
+            prefix: Some(prefix),
+            suffix,
+        }
+    }
+
+    fn shape(self, width: usize) -> Result<(u32, u32, u32)> {
+        let prefix = self.prefix.map(|v| v.rows(width)).transpose()?.unwrap_or(0);
+        let suffix = self.suffix.rows(width)?;
+        Ok((prefix, suffix, dim(prefix as usize + suffix as usize)?))
+    }
+
+    fn read_prefix(self, prefix: u32, width: u32) -> Result<Arg<'a>> {
+        Ok(self
+            .prefix
+            .map(|v| v.read([prefix, width]))
+            .transpose()?
+            .unwrap_or(Arg::Null))
+    }
+}
+
 impl<'a, T: Copy> Tensor<'a, T> {
     pub fn new(buf: &'a DeviceBuf) -> Result<Self> {
         ensure(
@@ -105,6 +144,16 @@ impl<'a, T: Copy> Tensor<'a, T> {
         self.span(elements(&shape)?, true)
     }
 }
+fn partial_args<'a>(
+    buffers: Option<(F32<'a>, F32<'a>)>,
+    write: bool,
+) -> Result<(Arg<'a>, Arg<'a>)> {
+    match buffers {
+        Some((kv, score)) => Ok((kv.span(128 * 512, write)?, score.span(128 * 512, write)?)),
+        None => Ok((Arg::Null, Arg::Null)),
+    }
+}
+
 fn dim(n: usize) -> Result<u32> {
     ensure(n > 0 && n <= i32::MAX as usize, "invalid dimension")?;
     Ok(n as u32)
@@ -319,12 +368,35 @@ kernels! {
     indexer_score_topk => "ernie55_indexer_score_topk",
     mla_attend_sink => "ernie55_mla_attend_sink",
     split_router => "ernie55_split_router",
+    map_expert_slots => "ernie55_map_expert_slots",
     multimax_f32 => "ernie55_multimax_f32",
     grouped_o_proj => "ernie55_grouped_o_proj",
 }
 
 #[allow(clippy::too_many_arguments)]
 impl Ernie55Ops {
+    pub fn map_expert_slots(
+        &self,
+        s: &Stream,
+        ids: I32,
+        map: I32,
+        slots: I32,
+        routes: u32,
+        experts: u32,
+    ) -> Result<()> {
+        call!(
+            self.map_expert_slots,
+            s,
+            (routes.div_ceil(128), 1, 1),
+            128,
+            ids.read([routes])?,
+            map.read([experts])?,
+            slots.write([routes])?,
+            routes,
+            experts
+        )
+    }
+
     pub fn mxfp4_moe_gate_up_situ(
         &self,
         s: &Stream,
@@ -764,6 +836,75 @@ impl Ernie55Ops {
         t: u32,
         eps: f32,
     ) -> Result<()> {
+        self.hca_compress(
+            s,
+            kv,
+            score,
+            ape,
+            pos,
+            partial_kv,
+            partial_score,
+            None,
+            norm,
+            cs,
+            cache,
+            t,
+            eps,
+        )
+    }
+
+    /// Append a contiguous decode tile against position-selected banks at fixed addresses.
+    pub fn hca_compress_two_banks(
+        &self,
+        s: &Stream,
+        kv: F32,
+        score: F32,
+        ape: F32,
+        pos: I32,
+        partial: [(F32, F32); 2],
+        norm: Bf16,
+        cs: F32,
+        cache: Bf16,
+        t: u32,
+        eps: f32,
+    ) -> Result<()> {
+        ensure(t <= 128, "two-bank HCA append exceeds one block")?;
+        let [(even_kv, even_score), odd] = partial;
+        self.hca_compress(
+            s,
+            kv,
+            score,
+            ape,
+            pos,
+            even_kv,
+            even_score,
+            Some(odd),
+            norm,
+            cs,
+            cache,
+            t,
+            eps,
+        )
+    }
+
+    fn hca_compress(
+        &self,
+        s: &Stream,
+        kv: F32,
+        score: F32,
+        ape: F32,
+        pos: I32,
+        partial_kv: F32,
+        partial_score: F32,
+        odd: Option<(F32, F32)>,
+        norm: Bf16,
+        cs: F32,
+        cache: Bf16,
+        t: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let (odd_kv, odd_score) = partial_args(odd, false)?;
+        let (odd_kv_write, odd_score_write) = partial_args(odd, true)?;
         let blocks = cache.rows(512)?;
         let max_pos = cs.rows(64)?;
         call!(
@@ -782,9 +923,22 @@ impl Ernie55Ops {
             cache.write([blocks, 512])?,
             blocks,
             max_pos,
-            eps
+            eps,
+            odd_kv,
+            odd_score
         )?;
-        self.hca_save_partial(s, kv, score, ape, pos, partial_kv, partial_score, t)
+        self.hca_save_partial_impl(
+            s,
+            kv,
+            score,
+            ape,
+            pos,
+            partial_kv,
+            partial_score,
+            t,
+            odd_kv_write,
+            odd_score_write,
+        )
     }
     pub fn hca_save_partial(
         &self,
@@ -797,6 +951,33 @@ impl Ernie55Ops {
         partial_score: F32,
         t: u32,
     ) -> Result<()> {
+        self.hca_save_partial_impl(
+            s,
+            kv,
+            score,
+            ape,
+            pos,
+            partial_kv,
+            partial_score,
+            t,
+            Arg::Null,
+            Arg::Null,
+        )
+    }
+
+    fn hca_save_partial_impl(
+        &self,
+        s: &Stream,
+        kv: F32,
+        score: F32,
+        ape: F32,
+        pos: I32,
+        partial_kv: F32,
+        partial_score: F32,
+        t: u32,
+        odd_kv: Arg<'_>,
+        odd_score: Arg<'_>,
+    ) -> Result<()> {
         call!(
             self.hca_save_partial,
             s,
@@ -808,7 +989,9 @@ impl Ernie55Ops {
             pos.read([t])?,
             partial_kv.write([128, 512])?,
             partial_score.write([128, 512])?,
-            t
+            t,
+            odd_kv,
+            odd_score
         )
     }
 
@@ -891,7 +1074,7 @@ impl Ernie55Ops {
     }
 
     /// qpe starts at the first rotary element. Use stride 256 for a view at offset 192.
-    pub fn dsa_rope_store(
+    pub fn dsa_rope_store<'a>(
         &self,
         s: &Stream,
         qpe: Bf16,
@@ -899,11 +1082,12 @@ impl Ernie55Ops {
         kv: Bf16,
         pos: I32,
         cs: F32,
-        cache: Bf16,
+        cache: impl Into<KvCache<'a>>,
         t: u32,
         stride: u32,
     ) -> Result<()> {
-        let cap = cache.rows(576)?;
+        let cache = cache.into();
+        let (prefix_rows, suffix_rows, cap) = cache.shape(576)?;
         let max_pos = cs.rows(64)?;
         call!(
             self.dsa_rope_store,
@@ -915,14 +1099,15 @@ impl Ernie55Ops {
             kv.read([t, 512])?,
             pos.read([t])?,
             cs.read([max_pos, 64])?,
-            cache.write([cap, 576])?,
+            cache.suffix.write([suffix_rows, 576])?,
             cap,
             max_pos,
-            stride
+            stride,
+            prefix_rows
         )
     }
 
-    pub fn indexer_prep(
+    pub fn indexer_prep<'a>(
         &self,
         s: &Stream,
         q: Bf16,
@@ -931,10 +1116,11 @@ impl Ernie55Ops {
         b: Bf16,
         pos: I32,
         cs: F32,
-        cache: Bf16,
+        cache: impl Into<KvCache<'a>>,
         t: u32,
     ) -> Result<()> {
-        let cap = cache.rows(128)?;
+        let cache = cache.into();
+        let (prefix_rows, suffix_rows, cap) = cache.shape(128)?;
         let max_pos = cs.rows(64)?;
         call!(
             self.indexer_prep,
@@ -947,9 +1133,10 @@ impl Ernie55Ops {
             b.read([128])?,
             pos.read([t])?,
             cs.read([max_pos, 64])?,
-            cache.write([cap, 128])?,
+            cache.suffix.write([suffix_rows, 128])?,
             cap,
-            max_pos
+            max_pos,
+            prefix_rows
         )
     }
 
@@ -980,11 +1167,11 @@ impl Ernie55Ops {
         )
     }
 
-    pub fn indexer_score(
+    pub fn indexer_score<'a>(
         &self,
         s: &Stream,
         q: Bf16,
-        cache: Bf16,
+        cache: impl Into<KvCache<'a>>,
         weights: F32,
         heads: Option<I32>,
         pos: I32,
@@ -993,7 +1180,8 @@ impl Ernie55Ops {
         topk: u32,
         window: u32,
     ) -> Result<()> {
-        let cap = cache.rows(128)?;
+        let cache = cache.into();
+        let (prefix_rows, suffix_rows, cap) = cache.shape(128)?;
         let h = if heads.is_some() { 8 } else { 64 };
         call!(
             self.indexer_score,
@@ -1001,7 +1189,7 @@ impl Ernie55Ops {
             (t, cap.div_ceil(8).min(65535), cap.div_ceil(8 * 65535)),
             256,
             q.read([t, 64, 128])?,
-            cache.read([cap, 128])?,
+            cache.suffix.read([suffix_rows, 128])?,
             weights.read([t, h])?,
             heads
                 .map(|v| v.read([t, 8]))
@@ -1011,16 +1199,18 @@ impl Ernie55Ops {
             scores.write([t, cap])?,
             cap,
             topk,
-            window
+            window,
+            cache.read_prefix(prefix_rows, 128)?,
+            prefix_rows
         )
     }
 
     /// Score history, select up to 2048 positions, then append SWA. Scratch is [t, cache rows].
-    pub fn indexer_score_topk(
+    pub fn indexer_score_topk<'a>(
         &self,
         s: &Stream,
         q: Bf16,
-        cache: Bf16,
+        cache: impl Into<KvCache<'a>>,
         weights: F32,
         heads: Option<I32>,
         pos: I32,
@@ -1035,7 +1225,8 @@ impl Ernie55Ops {
             (1..=2048).contains(&topk) && window > 0 && window <= i32::MAX as u32 - topk,
             "invalid indexer selection width",
         )?;
-        let cap = cache.rows(128)?;
+        let cache = cache.into();
+        let (_, _, cap) = cache.shape(128)?;
         let select = prepare!(
             self.indexer_score_topk,
             s,
@@ -1052,12 +1243,12 @@ impl Ernie55Ops {
         self.indexer_score(s, q, cache, weights, heads, pos, scratch, t, topk, window)?;
         select.enqueue()
     }
-    pub fn mla_attend_sink(
+    pub fn mla_attend_sink<'a>(
         &self,
         s: &Stream,
         q: Bf16,
         qpe: Bf16,
-        cache: Bf16,
+        cache: impl Into<KvCache<'a>>,
         sink: F32,
         pos: I32,
         selection: Option<(I32, I32, u32)>,
@@ -1065,7 +1256,8 @@ impl Ernie55Ops {
         t: u32,
         pe_stride: u32,
     ) -> Result<()> {
-        let cap = cache.rows(576)?;
+        let cache = cache.into();
+        let (prefix_rows, suffix_rows, cap) = cache.shape(576)?;
         let (indices, lens, width) = match selection {
             Some((idx, len, width)) => (idx.read([t, width])?, len.read([t])?, width),
             None => (Arg::Null, Arg::Null, 0),
@@ -1077,7 +1269,7 @@ impl Ernie55Ops {
             256,
             q.read([t, 64, 512])?,
             qpe.span(rope_span(t, pe_stride)?, false)?,
-            cache.read([cap, 576])?,
+            cache.suffix.read([suffix_rows, 576])?,
             sink.read([64])?,
             pos.read([t])?,
             indices,
@@ -1086,7 +1278,9 @@ impl Ernie55Ops {
             t,
             width,
             cap,
-            pe_stride
+            pe_stride,
+            cache.read_prefix(prefix_rows, 576)?,
+            prefix_rows
         )
     }
 
@@ -2423,6 +2617,155 @@ mod tests {
             assert_eq!(gpu.get(&len), lengths);
             assert_eq!(gpu.get(&idx), want);
         }
+    }
+
+    #[test]
+    fn ernie55_split_prefix_cache_matches_contiguous() {
+        let gpu = Gpu::new();
+        let (op, s) = (&gpu.op, &gpu.s);
+        let (rows, prefix, capacity) = (3, 23, 42);
+        let positions = gpu.put(&[31, 35, 40]);
+        let rope = gpu.f(&table(capacity));
+        let q = gpu.bf(&fixture(rows * 64 * 512, 19, 0.3));
+        let q_pe = fixture(rows * 64 * 64, 27, 0.4);
+        let q_pe_linear = gpu.bf(&q_pe);
+        let q_pe_split = gpu.bf(&q_pe);
+        let k_pe = gpu.bf(&fixture(rows * 64, 29, 0.5));
+        let kv = gpu.bf(&fixture(rows * 512, 37, 0.7));
+        let k = gpu.bf(&fixture(rows * 128, 43, 0.5));
+        let q_index = fixture(rows * 64 * 128, 53, 0.6);
+        let q_index_linear = gpu.bf(&q_index);
+        let q_index_split = gpu.bf(&q_index);
+        let index_norm = gpu.bf(&fixture(128, 57, 0.2));
+        let index_bias = gpu.bf(&fixture(128, 61, 0.2));
+        let index_weights = gpu.f(&fixture(rows * 64, 67, 0.3));
+        let sink = gpu.f(&fixture(64, 71, 0.3));
+
+        let mla = fixture(capacity * 576, 73, 0.65);
+        let mla_linear = gpu.bf(&mla);
+        let mla_prefix = gpu.bf(&mla[..prefix * 576]);
+        let mla_suffix = gpu.bf(&mla[prefix * 576..]);
+        let index = fixture(capacity * 128, 79, 0.45);
+        let index_linear = gpu.bf(&index);
+        let index_prefix = gpu.bf(&index[..prefix * 128]);
+        let index_suffix = gpu.bf(&index[prefix * 128..]);
+        let (topk, window) = (16, 7);
+        let width = topk + window;
+
+        let run = |mla: KvCache, index: KvCache, q_pe: Bf16, q_index: Bf16| {
+            op.dsa_rope_store(
+                s,
+                q_pe,
+                k_pe.v(),
+                kv.v(),
+                positions.v(),
+                rope.v(),
+                mla,
+                rows as u32,
+                64,
+            )
+            .unwrap();
+            op.indexer_prep(
+                s,
+                q_index,
+                k.v(),
+                index_norm.v(),
+                index_bias.v(),
+                positions.v(),
+                rope.v(),
+                index,
+                rows as u32,
+            )
+            .unwrap();
+            let scores = gpu.zeros(rows * capacity);
+            let ids = gpu.zeros(rows * width);
+            let lens = gpu.zeros(rows);
+            op.indexer_score_topk(
+                s,
+                q_index,
+                index,
+                index_weights.v(),
+                None,
+                positions.v(),
+                scores.v(),
+                ids.v(),
+                lens.v(),
+                rows as u32,
+                topk as u32,
+                window as u32,
+            )
+            .unwrap();
+            let selected = gpu.zeros(rows * 64 * 512);
+            let dense = gpu.zeros(rows * 64 * 512);
+            for (out, selection) in [
+                (&selected, Some((ids.v(), lens.v(), width as u32))),
+                (&dense, None),
+            ] {
+                op.mla_attend_sink(
+                    s,
+                    q.v(),
+                    q_pe,
+                    mla,
+                    sink.v(),
+                    positions.v(),
+                    selection,
+                    out.v(),
+                    rows as u32,
+                    64,
+                )
+                .unwrap();
+            }
+            (
+                gpu.get(&scores)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                gpu.get(&ids),
+                gpu.get(&lens),
+                gpu.get(&selected),
+                gpu.get(&dense),
+            )
+        };
+
+        let reference = run(
+            mla_linear.v().into(),
+            index_linear.v().into(),
+            q_pe_linear.v(),
+            q_index_linear.v(),
+        );
+        assert!(reference.1.iter().any(|&id| id < prefix as i32));
+        assert!(reference.1.iter().any(|&id| id >= prefix as i32));
+        let split = run(
+            KvCache::split(mla_prefix.v(), mla_suffix.v()),
+            KvCache::split(index_prefix.v(), index_suffix.v()),
+            q_pe_split.v(),
+            q_index_split.v(),
+        );
+        assert_eq!(split, reference);
+        assert_eq!(
+            gpu.get(&mla_linear),
+            [gpu.get(&mla_prefix), gpu.get(&mla_suffix)].concat()
+        );
+        assert_eq!(
+            gpu.get(&index_linear),
+            [gpu.get(&index_prefix), gpu.get(&index_suffix)].concat()
+        );
+        assert_eq!(
+            gpu.get(&mla_prefix),
+            mla[..prefix * 576]
+                .iter()
+                .copied()
+                .map(bits)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            gpu.get(&index_prefix),
+            index[..prefix * 128]
+                .iter()
+                .copied()
+                .map(bits)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

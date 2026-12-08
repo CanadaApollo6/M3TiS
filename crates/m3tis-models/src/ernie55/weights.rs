@@ -1,5 +1,6 @@
 use super::{Result, config::*, upload, weight_cache};
 use crate::engine::LoadOptions;
+use crate::prefix_disk::StreamingHasher;
 use crate::qwen35_moe::EmbedTable;
 use crate::weight_cache::is_cache_data_error;
 use m3tis_cuda::ernie55_ops::{Bf16, Bytes, Ernie55Ops, F32};
@@ -14,6 +15,8 @@ pub(crate) struct Ernie55Weights {
     pub(crate) embed: EmbedTable,
     pub(crate) dense: DenseWeights,
     pub(super) dspark: Option<DsparkWeights>,
+    pub(super) source_content_digest: u64,
+    pub(super) has_flashindexer: bool,
 }
 
 pub(crate) struct DenseWeights {
@@ -166,20 +169,29 @@ impl WeightLoader<'_> {
         opts: &LoadOptions,
         draft_pack: bool,
     ) -> Result<Ernie55Weights> {
-        let checkpoint = SafetensorsIndex::open_dir(dir)?;
+        let mut checkpoint = SafetensorsIndex::open_dir(dir)?;
         let dspark = draft_pack
             && !opts.disable_drafter
             && std::env::var("M3TIS_ERNIE55_NO_DSPARK").as_deref() != Ok("1")
             && checkpoint
                 .get("model.mtp.feature_projection.weight")
                 .is_ok();
-        let flash =
+        let mut flash =
             match SafetensorsIndex::open_file(&dir.join("flashindexer/flashindexer.safetensors")) {
                 Ok(st) => Some(st),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                 Err(err) => return Err(err.into()),
             };
         let bf16_head = std::env::var("M3TIS_ERNIE55_BF16_HEAD").as_deref() == Ok("1");
+        let track_content = opts.weight_cache_dir.is_some()
+            || (opts.prefix_cache_slots != 0 && opts.prefix_cache_dir.is_some());
+        if track_content {
+            checkpoint.enable_content_digest();
+            if let Some(flash) = &mut flash {
+                flash.enable_content_digest();
+            }
+        }
+        let embed = EmbedTable::load(&checkpoint, "model.", VOCAB, D)?;
         let store = match weight_cache::open(
             opts.weight_cache_dir.as_deref(),
             opts.weight_cache_max_gib,
@@ -228,7 +240,7 @@ impl WeightLoader<'_> {
                         "[weight-cache] ERNIE-5.5 hit in {:.2}s",
                         t0.elapsed().as_secs_f64()
                     );
-                    cached = Some(dense);
+                    cached = Some((dense, reader.header().source_content_digest));
                 }
                 Err(err) if is_cache_data_error(err.as_ref()) => {
                     if let Some(store) = &store {
@@ -240,7 +252,7 @@ impl WeightLoader<'_> {
             }
         }
         drop(reader);
-        let (dense, dspark) = match cached {
+        let ((dense, dspark), source_content_digest) = match cached {
             Some(dense) => dense,
             None => {
                 let writer = store
@@ -260,8 +272,14 @@ impl WeightLoader<'_> {
                     resident_bytes: 0,
                 };
                 let weights = schema.load(cfg, raw_config, bf16_head, dspark)?;
+                let mut source = StreamingHasher::new();
+                source.update(&checkpoint.content_digest().to_le_bytes());
+                if let Some(flash) = &flash {
+                    source.update(&flash.content_digest().to_le_bytes());
+                }
+                let digest = source.finish();
                 if let weight_cache::Source::Checkpoint(Some(writer)) = schema.source {
-                    match writer.finish(checkpoint.shards_meta_digest()?, 0, u32::from(bf16_head)) {
+                    match writer.finish(digest, 0, u32::from(bf16_head)) {
                         Ok((true, n)) => eprintln!(
                             "[weight-cache] ERNIE-5.5 wrote {n} bytes in {:.2}s",
                             t0.elapsed().as_secs_f64()
@@ -270,14 +288,15 @@ impl WeightLoader<'_> {
                         Err(err) => eprintln!("[weight-cache] ERNIE-5.5 could not publish: {err}"),
                     }
                 }
-                weights
+                (weights, digest)
             }
         };
-        let embed = EmbedTable::load(&checkpoint, "model.", VOCAB, D)?;
         Ok(Ernie55Weights {
             embed,
             dense,
             dspark,
+            source_content_digest,
+            has_flashindexer: flash.is_some(),
         })
     }
 

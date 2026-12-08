@@ -23,7 +23,7 @@ pub(super) fn open(
         return Ok(None);
     };
     let fingerprint = compute_weight_fingerprint(&[
-        b"ernie55_dense_v2",
+        b"ernie55_dense_v3",
         config,
         &checkpoint.shards_meta_digest()?.to_le_bytes(),
         &flash

@@ -149,6 +149,15 @@ GATE_KERNEL(m3tis_mxfp4_moe_gate_up_situ_batched)
 DOWN_KERNEL(m3tis_mxfp4_moe_down_reduce)
 DOWN_KERNEL(m3tis_mxfp4_moe_down_reduce_batched)
 
+KERNEL m3tis_ernie55_map_expert_slots(const int *ids, const int *map, int *slots,
+                                     int routes, int experts) {
+    int route = blockIdx.x * blockDim.x + threadIdx.x;
+    if (route < routes) {
+        int id = ids[route];
+        slots[route] = unsigned(id) < unsigned(experts) ? map[id] : -1;
+    }
+}
+
 // Warp-level BF16 tensor core GEMM. Weights are [N,K], i.e. column-major for B.
 // Route weights multiply the down projection before the engine's sorted-slot reduction.
 template <bool Gate>
@@ -373,10 +382,15 @@ KERNEL m3tis_ernie55_hca_compress_save_and_flush(const float *kv, const float *s
                                                  const float *ape, const int *positions,
                                                  const float *partial_kv, const float *partial_score,
                                                  const bf *norm, const float *cs, bf *cache,
-                                                 int blocks, int max_pos, float eps) {
+                                                 int blocks, int max_pos, float eps,
+                                                 const float *odd_kv, const float *odd_score) {
     int t = blockIdx.x, pos = positions[t], d = threadIdx.x;
     if (unsigned(pos) >= unsigned(max_pos) || pos % 128 != 127 || pos / 128 >= blocks)
         return;
+    if (odd_kv && ((pos / 128) & 1)) {
+        partial_kv = odd_kv;
+        partial_score = odd_score;
+    }
     int first = t - 127;
     float mx = -CUDART_INF_F, denom = 0, sum = 0;
     for (int j = 0; j < 128; ++j) {
@@ -406,10 +420,14 @@ KERNEL m3tis_ernie55_hca_compress_save_and_flush(const float *kv, const float *s
 }
 KERNEL m3tis_ernie55_hca_save_partial(const float *kv, const float *score, const float *ape,
                                       const int *positions, float *partial_kv, float *partial_score,
-                                      int t_count) {
+                                      int t_count, float *odd_kv, float *odd_score) {
     int t = t_count - 1 - blockIdx.x, d = threadIdx.x, pos = positions[t];
     if (pos < 0)
         return;
+    if (odd_kv && ((pos / 128) & 1)) {
+        partial_kv = odd_kv;
+        partial_score = odd_score;
+    }
     int dst = (pos % 128) * 512 + d;
     partial_kv[dst] = kv[size_t(t) * 512 + d];
     partial_score[dst] = score[size_t(t) * 512 + d] + ape[dst];
@@ -417,11 +435,17 @@ KERNEL m3tis_ernie55_hca_save_partial(const float *kv, const float *score, const
 
 // Eight warps scan disjoint keys, maintaining independent online softmax states.
 // Merge their numerators and denominators in FP32, adding the sink exactly once.
+template <int WIDTH>
+static __device__ const bf *cache_row(const bf *prefix, const bf *suffix, int prefix_rows, int p) {
+    return p < prefix_rows ? prefix + size_t(p) * WIDTH : suffix + size_t(p - prefix_rows) * WIDTH;
+}
+
 template <bool MLA>
 static __device__ void attend(const bf *q, const bf *qpe, const bf *cache, const bf *comp,
                               const float *sink, const int *positions, const int *indices,
                               const int *lens, const int *prefix, bf *out, int rows, int width,
-                              int ring, int window, int capacity, int comp_capacity, int pe_stride) {
+                              int ring, int window, int capacity, int comp_capacity, int pe_stride,
+                              const bf *mla_prefix, int prefix_rows) {
     int t = blockIdx.x, h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int pos = positions[t];
     if (pos < 0 || pos >= INT_MAX - rows)
@@ -458,7 +482,7 @@ static __device__ void attend(const bf *q, const bf *qpe, const bf *cache, const
             int p = indices ? indices[size_t(t) * width + j] : j;
             if (unsigned(p) >= unsigned(capacity) || p > pos)
                 continue;
-            v = cache + size_t(p) * 576;
+            v = cache_row<576>(mla_prefix, cache, prefix_rows, p);
         } else if (j < compressed)
             v = comp + size_t(j) * 512;
         else {
@@ -505,13 +529,14 @@ KERNEL m3tis_ernie55_hca_attend(const bf *q, const bf *swa, const bf *comp, cons
                                 const int *pos, const int *prefix, bf *out, int t, int ring,
                                 int window, int capacity, int comp_capacity) {
     attend<false>(q, nullptr, swa, comp, sink, pos, nullptr, nullptr, prefix, out, t, 0, ring, window,
-                  capacity, comp_capacity, 0);
+                  capacity, comp_capacity, 0, nullptr, 0);
 }
 KERNEL m3tis_ernie55_mla_attend_sink(const bf *q, const bf *qpe, const bf *cache, const float *sink,
                                      const int *pos, const int *indices, const int *lens, bf *out,
-                                     int t, int width, int capacity, int pe_stride) {
+                                     int t, int width, int capacity, int pe_stride,
+                                     const bf *prefix, int prefix_rows) {
     attend<true>(q, qpe, cache, nullptr, sink, pos, indices, lens, nullptr, out, t, width, 0, 0,
-                 capacity, 0, pe_stride);
+                 capacity, 0, pe_stride, prefix, prefix_rows);
 }
 
 KERNEL m3tis_ernie55_vha_postmix_inv_rope(const bf *o, const float *m, const int *pos,
@@ -537,12 +562,12 @@ KERNEL m3tis_ernie55_vha_postmix_inv_rope(const bf *o, const float *m, const int
 
 KERNEL m3tis_ernie55_dsa_rope_store(bf *qpe, const bf *kpe, const bf *kv, const int *pos,
                                     const float *cs, bf *cache, int capacity, int max_pos,
-                                    int stride) {
+                                    int stride, int prefix_rows) {
     int t = blockIdx.x, h = blockIdx.y, p = pos[t], lane = threadIdx.x;
-    if (unsigned(p) >= unsigned(min(capacity, max_pos)))
+    if (p < prefix_rows || p >= min(capacity, max_pos))
         return;
     if (h == 64) {
-        bf *dst = cache + size_t(p) * 576;
+        bf *dst = cache + size_t(p - prefix_rows) * 576;
         for (int i = lane; i < 512; i += 32)
             dst[i] = kv[size_t(t) * 512 + i];
         float2 r = rotate(kpe[size_t(t) * 64 + 2 * lane], kpe[size_t(t) * 64 + 2 * lane + 1],
@@ -558,9 +583,9 @@ KERNEL m3tis_ernie55_dsa_rope_store(bf *qpe, const bf *kpe, const bf *kv, const 
 }
 
 KERNEL m3tis_ernie55_indexer_prep(bf *q, const bf *k, const bf *w, const bf *b, const int *pos,
-                                  const float *cs, bf *cache, int capacity, int max_pos) {
+                                  const float *cs, bf *cache, int capacity, int max_pos, int prefix_rows) {
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = pos[t];
-    if (unsigned(p) >= unsigned(min(capacity, max_pos)))
+    if (p < prefix_rows || p >= min(capacity, max_pos))
         return;
     float v = h == 64 ? float(k[size_t(t) * 128 + d]) : float(q[(size_t(t) * 64 + h) * 128 + d]);
     if (h == 64) {
@@ -589,7 +614,7 @@ KERNEL m3tis_ernie55_indexer_prep(bf *q, const bf *k, const bf *w, const bf *b, 
         }
         v = other + ((d & bit) ? -v : v);
     }
-    bf *dst = h == 64 ? cache + size_t(p) * 128 : q + (size_t(t) * 64 + h) * 128;
+    bf *dst = h == 64 ? cache + size_t(p - prefix_rows) * 128 : q + (size_t(t) * 64 + h) * 128;
     dst[d] = v * 0.08838834764831844f;
 }
 
@@ -624,7 +649,7 @@ KERNEL m3tis_ernie55_flashindexer_select(const bf *hidden, const bf *gate, const
 
 KERNEL m3tis_ernie55_indexer_score(const bf *q, const bf *cache, const float *weights,
                                    const int *head_ids, const int *pos, float *scores, int capacity,
-                                   int topk, int window) {
+                                   int topk, int window, const bf *prefix, int prefix_rows) {
     int t = blockIdx.x, lane = threadIdx.x % 32;
     size_t j = (size_t(blockIdx.z) * gridDim.y + blockIdx.y) * 8 + threadIdx.x / 32;
     int history = min(max(pos[t], -1), capacity - 1) + 1 - window;
@@ -632,7 +657,7 @@ KERNEL m3tis_ernie55_indexer_score(const bf *q, const bf *cache, const float *we
         return;
     float key[4];
     for (int i = 0; i < 4; ++i)
-        key[i] = cache[size_t(j) * 128 + 32 * i + lane];
+        key[i] = cache_row<128>(prefix, cache, prefix_rows, int(j))[32 * i + lane];
     int heads = head_ids ? 8 : 64;
     float score = 0;
     for (int i = 0; i < heads; ++i) {

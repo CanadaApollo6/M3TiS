@@ -51,9 +51,7 @@ impl Ernie55State {
         for &ratio in &cfg.compress_ratios {
             layers.push(if ratio > 0 {
                 LayerState::Hca(HcaState {
-                    comp_kv_cache: (max_ctx >= C128)
-                        .then(|| ctx.alloc_device(max_ctx / C128 * KV_RANK * 2))
-                        .transpose()?,
+                    comp_kv_cache: Some(ctx.alloc_device((max_ctx / C128).max(1) * KV_RANK * 2)?),
                     swa_kv_cache: ctx.alloc_device(SWA_RING * KV_RANK * 2)?,
                     partial_kv: [partial()?, partial()?],
                     partial_score: [partial()?, partial()?],
@@ -91,6 +89,17 @@ impl Ernie55State {
         self.ring_floor = 0;
         self.partial_blocks = [None; PARTIAL_BANKS];
         self.prefix_tokens.clear();
+    }
+
+    pub(super) fn restore_prefix(&mut self, tokens: &[i32]) {
+        self.reset();
+        self.pos = tokens.len();
+        self.prefix_tokens.extend_from_slice(tokens);
+        self.ring_floor = self.pos.saturating_sub(SWA);
+        if self.pos % C128 != 0 {
+            let block = self.pos / C128;
+            self.partial_blocks[block % PARTIAL_BANKS] = Some(block);
+        }
     }
 
     pub(super) fn commit(&mut self, tokens: &[i32]) {

@@ -71,7 +71,7 @@ fn is_staging_tmp_filename(name: &str) -> bool {
     else {
         return false;
     };
-    if !matches!(tag, "glm53" | "qwen35" | "inkling2" | "qwen4exp")
+    if !matches!(tag, "glm53" | "qwen35" | "inkling2" | "qwen4exp" | "ernie55")
         || !is_lower_hex(fp_hex, 16)
         || !is_lower_hex(kh_hex, 16)
         || !is_ascii_digits(len_dec)
@@ -106,6 +106,7 @@ pub enum DiskEngineKind {
     Qwen35 = 2,
     Inkling2 = 3,
     Qwen4Exp = 4,
+    Ernie55 = 5,
 }
 
 impl DiskEngineKind {
@@ -119,6 +120,7 @@ impl DiskEngineKind {
             2 => Some(Self::Qwen35),
             3 => Some(Self::Inkling2),
             4 => Some(Self::Qwen4Exp),
+            5 => Some(Self::Ernie55),
             _ => None,
         }
     }
@@ -129,6 +131,7 @@ impl DiskEngineKind {
             Self::Qwen35 => "qwen35",
             Self::Inkling2 => "inkling2",
             Self::Qwen4Exp => "qwen4exp",
+            Self::Ernie55 => "ernie55",
         }
     }
 }
@@ -1976,6 +1979,17 @@ mod tests {
             !list_dir_names(reopened.dir_fd.as_raw_fd()).unwrap().iter().any(|n| is_staging_tmp_filename(n))
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ernie55_disk_kind_and_staging_filename() {
+        let kind = DiskEngineKind::Ernie55;
+        assert_eq!(kind.as_u32(), 5);
+        assert_eq!(DiskEngineKind::from_u32(5), Some(kind));
+        assert_eq!(kind.tag(), "ernie55");
+        let staging = "pfx_v2_ernie55_0000000000000001_0000000000000002_16.m3tispfx.tmp.1.2.00000000000000000000000000000003";
+        assert!(is_staging_tmp_filename(staging));
+        assert!(!is_staging_tmp_filename(&staging.replace("ernie55", "ernie54")));
     }
 
     #[test]

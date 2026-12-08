@@ -1,19 +1,29 @@
 use super::{
     Ernie55Engine, Result,
+    batch::BranchCache,
     config::*,
+    decode_graph::{self, LayerGraphs},
     state::{Ernie55State, HcaState, LayerState, MlaState, PARTIAL_BANKS},
     upload,
-    weights::{Attention, FeedForward, GroupedAttention, Hca, Mix, Mla, Mlp, Moe},
+    weights::{Attention, FeedForward, GroupedAttention, Hca, Layer, Mix, Mla, Mlp, Moe},
 };
 use crate::glm53::ForwardOpts;
 use m3tis_cache::{PF_RING_BUFS, PF_WAVE_SLOTS, TieredExpertPool};
-use m3tis_cuda::ernie55_ops::{Bf16, Bytes, ExpertGroups, ExpertMatrix, F32, I32};
+use m3tis_cuda::ernie55_ops::{Bf16, Bytes, ExpertGroups, ExpertMatrix, F32, I32, KvCache, Tensor};
 use m3tis_cuda::linear::Q4Weight;
 use m3tis_cuda::{CudaContext, DeviceBuf, Event, PinnedHostBuf, Stream};
 use std::ops::Range;
 use std::sync::Arc;
 
 const SELECTION: usize = IDX_TOPK + SWA;
+
+fn slice_rows<'a, T: Copy>(
+    tensor: Tensor<'a, T>,
+    rows: &Range<usize>,
+    width: usize,
+) -> m3tis_cuda::Result<Tensor<'a, T>> {
+    tensor.slice(rows.start * width, rows.len() * width)
+}
 const INDEX_SCRATCH_BYTES: usize = 16 << 20;
 
 pub(super) struct Scratch {
@@ -132,7 +142,7 @@ impl Scratch {
             expert_inverse: a(batch * TOP_K * 4)?,
             expert_mid: wide(TOP_K * LATENT)?,
             expert_out: wide(TOP_K * LATENT)?,
-            logits: a(DECODE_ROWS.min(max_ctx) * VOCAB * 4)?,
+            logits: a(DECODE_ROWS * VOCAB * 4)?,
             greedy_id: a(DECODE_ROWS * 4)?,
             greedy_value: a(DECODE_ROWS * 4)?,
         })
@@ -145,6 +155,8 @@ pub(super) struct RouteIo {
     ranks: PinnedHostBuf,
     slots: PinnedHostBuf,
     ready: Event,
+    resident_ids: PinnedHostBuf,
+    resident_rows: [usize; LAYERS - 1],
     // Route predictions from the most recent visit, ordered by router rank.
     recent: Vec<Vec<usize>>,
 }
@@ -157,8 +169,53 @@ impl RouteIo {
             ranks: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
             slots: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
             ready: ctx.event()?,
+            resident_ids: ctx.alloc_pinned((LAYERS - 1) * DECODE_ROWS * TOP_K * 4)?,
+            resident_rows: [0; LAYERS - 1],
             recent: vec![Vec::new(); layers],
         })
+    }
+
+    fn record_resident(
+        &mut self,
+        stream: &Stream,
+        ids: &DeviceBuf,
+        layer: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let offset = layer * DECODE_ROWS * TOP_K * 4;
+        // Each layer has its own pinned range, read after the final stream drain.
+        unsafe {
+            stream.dtoh_async(
+                self.resident_ids.as_mut_ptr().add(offset),
+                ids.ptr(),
+                rows * TOP_K * 4,
+            )?;
+        }
+        self.resident_rows[layer] = rows;
+        Ok(())
+    }
+
+    fn account_resident(&mut self, pool: &mut TieredExpertPool) -> Result<()> {
+        for (layer, rows) in self.resident_rows.iter_mut().enumerate() {
+            let start = layer * DECODE_ROWS * TOP_K;
+            let ids = &self.resident_ids.as_i32_mut()[start..start + *rows * TOP_K];
+            let mut selected = [false; EXPERTS];
+            for &id in ids {
+                let entry = selected
+                    .get_mut(id as usize)
+                    .ok_or("invalid ERNIE-5.5 resident expert ID")?;
+                *entry = true;
+            }
+            for (id, &used) in selected.iter().enumerate() {
+                if used {
+                    let key = layer * EXPERTS + id;
+                    pool.stats.vram_hits += 1;
+                    pool.vram_cache.touch_hit(key);
+                }
+            }
+            *rows = 0;
+        }
+        Ok(())
     }
 }
 
@@ -247,6 +304,7 @@ impl Ernie55Engine {
         ahead: Option<&AheadPlan>,
     ) -> Result<usize> {
         let e = self;
+        e.route_io.resident_rows.fill(0);
         let s = &e.scratch;
         let pos = e.state.pos;
         let mut rows = tokens.len();
@@ -278,56 +336,106 @@ impl Ernie55Engine {
             .zip(&e.state.layers)
             .enumerate()
         {
-            for start in (0..rows).step_by(tile) {
-                block.rows = tile.min(rows - start);
-                block.offset = start;
-                block.end = pos + start + block.rows;
-                block.pre(&w.attn_mix, 0)?;
-                match (&w.attn, st) {
-                    (Attention::Hca(w), LayerState::Hca(st)) => block.hca(w, st)?,
-                    (Attention::Mla(w), LayerState::Mla(st)) => block.mla(w, st)?,
-                    _ => return Err("ERNIE-5.5 layer weights and state disagree".into()),
-                }
-                block.post(0)?;
-                if let FeedForward::Dense(w) = &w.ffn {
-                    block.pre(&e.weights.dense.layers[l].ffn_mix, 1)?;
-                    block.mlp(w, &s.y)?;
-                    block.post(1)?;
-                }
-            }
-            if let FeedForward::Moe(moe) = &w.ffn {
+            let mut graphs = if decode {
+                e.decode_graphs.layer(rows, l)
+            } else {
+                None
+            };
+            let index_capacity = if matches!(st, LayerState::Mla(_))
+                && let Some(g) = &mut graphs
+            {
+                g.selection_capacity(pos + rows, e.state.max_ctx)
+            } else {
+                pos + rows
+            };
+            if let (FeedForward::Moe(moe), Some(g)) = (&w.ffn, &mut graphs)
+                && resident_layer(&e.pool, l - 1, e.fwd_opts)
+            {
                 block.rows = rows;
                 block.offset = 0;
                 block.end = pos + rows;
-                block.pre(&w.ffn_mix, 1)?;
-                let layer = l - 1;
-                rows = block.moe(
-                    moe,
-                    layer,
-                    &mut e.pool,
-                    &mut e.route_io,
-                    if decode {
-                        Some(DecodeRouting {
-                            opts: e.fwd_opts,
-                            cumulative_confidence,
-                            next_layer: (l + 1 < LAYERS).then_some(layer + 1),
-                        })
-                    } else if rows <= DECODE_ROWS {
-                        Some(DecodeRouting {
-                            opts: ForwardOpts {
-                                spec_prefetch_p: 0,
-                                ..ForwardOpts::default()
-                            },
-                            cumulative_confidence: None,
-                            next_layer: None,
-                        })
-                    } else {
-                        None
-                    },
-                    ahead,
-                )?;
-                block.rows = rows;
-                block.post(1)?;
+                e.pool.flush_dev_map_if_dirty(&e.stream)?;
+                let map = e.pool.dev_map_ptr() + ((l - 1) * EXPERTS * 4) as u64;
+                // The pool owns this fixed table and orders updates on the copy stream.
+                let map = unsafe { I32::from_raw(&e.ctx, map, EXPERTS)? };
+                decode_graph::launch(Some(&mut g.resident), &e.stream, || {
+                    block.layer_attention(w, st, true, index_capacity)?;
+                    block.pre(&w.ffn_mix, 1)?;
+                    block.route(moe, false)?;
+                    e.ops.map_expert_slots(
+                        &e.stream,
+                        I32::new(&s.router_ids)?,
+                        map,
+                        I32::new(&s.expert_slots)?,
+                        (rows * TOP_K) as u32,
+                        EXPERTS as u32,
+                    )?;
+                    block.moe_shared(moe)?;
+                    block.run_decode_experts(&e.pool)?;
+                    block.moe_finish(moe)
+                })?;
+                e.route_io
+                    .record_resident(&e.stream, &s.router_ids, l - 1, rows)?;
+                e.pool.mark_compute_done(&e.stream)?;
+            } else {
+                for start in (0..rows).step_by(tile) {
+                    block.rows = tile.min(rows - start);
+                    block.offset = start;
+                    block.end = pos + start + block.rows;
+                    decode_graph::launch(
+                        graphs.as_mut().map(|g| &mut g.attention),
+                        &e.stream,
+                        || {
+                            block.layer_attention(
+                                w,
+                                st,
+                                decode,
+                                if decode { index_capacity } else { block.end },
+                            )?;
+                            if decode && let FeedForward::Moe(moe) = &w.ffn {
+                                block.pre(&w.ffn_mix, 1)?;
+                                block.route(moe, true)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+                if let FeedForward::Moe(moe) = &w.ffn {
+                    block.rows = rows;
+                    block.offset = 0;
+                    block.end = pos + rows;
+                    if !decode {
+                        block.pre(&w.ffn_mix, 1)?;
+                    }
+                    let layer = l - 1;
+                    rows = block.moe(
+                        moe,
+                        layer,
+                        &mut e.pool,
+                        &mut e.route_io,
+                        if decode {
+                            Some(DecodeRouting {
+                                opts: e.fwd_opts,
+                                cumulative_confidence,
+                                next_layer: (l + 1 < LAYERS).then_some(layer + 1),
+                            })
+                        } else if rows <= DECODE_ROWS {
+                            Some(DecodeRouting {
+                                opts: ForwardOpts {
+                                    spec_prefetch_p: 0,
+                                    ..ForwardOpts::default()
+                                },
+                                cumulative_confidence: None,
+                                next_layer: None,
+                            })
+                        } else {
+                            None
+                        },
+                        ahead,
+                        decode,
+                        graphs,
+                    )?;
+                }
             }
             if let Some(draft) = &e.dspark
                 && let Ok(slot) = e
@@ -352,29 +460,11 @@ impl Ernie55Engine {
                 )?;
             }
         }
-        let w = &e.weights.dense;
         let (first, n) = if decode { (0, rows) } else { (rows - 1, 1) };
-        s.contract(
-            &e.stream,
-            &e.ops,
-            &e.cfg,
-            &w.head_mix,
-            first,
-            n,
-            Some(&w.head_mix.norm),
-        )?;
-        w.head
-            .project(&e.stream, &e.linear, s.x.ptr(), s.logits.ptr(), n, D)?;
-        e.ops.multimax_f32(
-            &e.stream,
-            F32::new(&s.logits)?,
-            F32::new(&w.ranges)?,
-            F32::new(&w.ts)?,
-            n as u32,
-            VOCAB as u32,
-        )?;
+        e.project_logits(first, n)?;
         e.keep_logits(n - 1)?;
         e.stream.synchronize()?;
+        e.route_io.account_resident(&mut e.pool)?;
         Ok(rows)
     }
 
@@ -383,6 +473,147 @@ impl Ernie55Engine {
             self.state.last_logits.ptr(),
             self.scratch.logits.at(row * VOCAB * 4),
             VOCAB * 4,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn forward_batch_rows(
+        &mut self,
+        branches: &mut [&mut BranchCache],
+        tokens: &[i32],
+    ) -> Result<()> {
+        let e = self;
+        let s = &e.scratch;
+        let rows = branches.len();
+        let positions: Vec<_> = branches.iter().map(|branch| branch.pos as i32).collect();
+        upload(&e.stream, &s.pos, &positions)?;
+        s.embed(&e.stream, &e.glm, &e.weights.embed, tokens, 0)?;
+        let prefix = e.state.pos;
+        let mut block = Block {
+            stream: &e.stream,
+            ops: &e.ops,
+            glm: &e.glm,
+            linear: &e.linear,
+            add: &e.add,
+            nv: &e.nv,
+            cfg: &e.cfg,
+            state: &e.state,
+            s,
+            rows,
+            end: 0,
+            offset: 0,
+        };
+        let max_end = branches.iter().map(|branch| branch.pos + 1).max().unwrap();
+        for (l, (w, shared)) in e
+            .weights
+            .dense
+            .layers
+            .iter()
+            .zip(&e.state.layers)
+            .enumerate()
+        {
+            block.pre(&w.attn_mix, 0)?;
+            match (&w.attn, shared) {
+                (Attention::Hca(w), LayerState::Hca(_)) => {
+                    block.hca_project(w, e.state.max_ctx >= C128)?;
+                    for (row, branch) in branches.iter().enumerate() {
+                        let LayerState::Hca(cache) = &branch.layers[l] else {
+                            return Err("ERNIE-5.5 batch layer weights and state disagree".into());
+                        };
+                        block.hca_cache(w, cache, row..row + 1, branch.pos + 1, false)?;
+                    }
+                    block.grouped_output(&w.attn, F32::new(&e.state.hca_rope)?)?;
+                }
+                (Attention::Mla(w), LayerState::Mla(shared)) => {
+                    block.mla_project(w, max_end > SELECTION)?;
+                    let prefix_mla = Bf16::new(&shared.mla_cache)?.slice(0, prefix * MLA_STRIDE)?;
+                    let prefix_index =
+                        Bf16::new(&shared.idx_k_cache)?.slice(0, prefix * IDX_DIM)?;
+                    for (row, branch) in branches.iter().enumerate() {
+                        let LayerState::Mla(cache) = &branch.layers[l] else {
+                            return Err("ERNIE-5.5 batch layer weights and state disagree".into());
+                        };
+                        let index = Bf16::new(&cache.idx_k_cache)?;
+                        let end = branch.pos + 1;
+                        block.mla_cache(
+                            w,
+                            KvCache::split(prefix_mla, Bf16::new(&cache.mla_cache)?),
+                            KvCache::split(prefix_index, index),
+                            KvCache::split(prefix_index, index.slice(0, (end - prefix) * IDX_DIM)?),
+                            row..row + 1,
+                            end,
+                            end > SELECTION,
+                        )?;
+                    }
+                    block.mla_output(w)?;
+                }
+                _ => return Err("ERNIE-5.5 batch layer weights and state disagree".into()),
+            }
+            block.post(0)?;
+            block.pre(&w.ffn_mix, 1)?;
+            match &w.ffn {
+                FeedForward::Dense(w) => {
+                    block.mlp(w, &s.y)?;
+                    block.post(1)?;
+                }
+                FeedForward::Moe(w) => {
+                    block.moe(
+                        w,
+                        l - 1,
+                        &mut e.pool,
+                        &mut e.route_io,
+                        Some(DecodeRouting {
+                            // Each row is an independent decode anchor.
+                            opts: ForwardOpts {
+                                nvme_tail_row: 0,
+                                nvme_prune_row: 0,
+                                nvme_prune_prob: 0.0,
+                                ..e.fwd_opts
+                            },
+                            cumulative_confidence: None,
+                            next_layer: (l + 1 < LAYERS).then_some(l),
+                        }),
+                        None,
+                        false,
+                        e.decode_graphs.layer(rows, l),
+                    )?;
+                }
+            }
+        }
+        e.project_logits(0, rows)?;
+        for branch in branches {
+            branch.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn project_logits(&self, first: usize, rows: usize) -> Result<()> {
+        let s = &self.scratch;
+        let w = &self.weights.dense;
+        s.contract(
+            &self.stream,
+            &self.ops,
+            &self.cfg,
+            &w.head_mix,
+            first,
+            rows,
+            Some(&w.head_mix.norm),
+        )?;
+        w.head.project(
+            &self.stream,
+            &self.linear,
+            s.x.ptr(),
+            s.logits.ptr(),
+            rows,
+            D,
+        )?;
+        self.ops.multimax_f32(
+            &self.stream,
+            F32::new(&s.logits)?,
+            F32::new(&w.ranges)?,
+            F32::new(&w.ts)?,
+            rows as u32,
+            VOCAB as u32,
         )?;
         Ok(())
     }
@@ -585,55 +816,135 @@ impl Block<'_> {
         self.q4(&s.q, &w.out, &s.y)
     }
 
-    fn hca(&self, w: &Hca, st: &HcaState) -> Result<()> {
-        let (s, t, stream) = (self.s, self.rows as u32, self.stream);
-        let pos = self.positions()?;
-        let rope = F32::new(&self.state.hca_rope)?;
+    fn layer_attention(
+        &self,
+        w: &Layer,
+        st: &LayerState,
+        decode: bool,
+        index_capacity: usize,
+    ) -> Result<()> {
+        self.pre(&w.attn_mix, 0)?;
+        match (&w.attn, st) {
+            (Attention::Hca(w), LayerState::Hca(st)) => {
+                self.hca_project(w, st.comp_kv_cache.is_some())?;
+                self.hca_cache(w, st, 0..self.rows, self.end, decode)?;
+                self.grouped_output(&w.attn, F32::new(&self.state.hca_rope)?)?;
+            }
+            (Attention::Mla(w), LayerState::Mla(st)) => self.mla(w, st, index_capacity)?,
+            _ => return Err("ERNIE-5.5 layer weights and state disagree".into()),
+        }
+        self.post(0)?;
+        if let FeedForward::Dense(dense) = &w.ffn {
+            self.pre(&w.ffn_mix, 1)?;
+            self.mlp(dense, &self.s.y)?;
+            self.post(1)?;
+        }
+        Ok(())
+    }
+
+    fn hca_project(&self, w: &Hca, compressed: bool) -> Result<()> {
+        let s = self.s;
         self.query(&w.attn.common)?;
+        if compressed {
+            self.bf16(&s.x, &w.comp_kv, &s.comp_kv, KV_RANK, D, true)?;
+            self.bf16(&s.x, &w.comp_gate, &s.comp_score, KV_RANK, D, true)?;
+        }
+        Ok(())
+    }
+
+    fn hca_cache(
+        &self,
+        w: &Hca,
+        st: &HcaState,
+        rows: Range<usize>,
+        end: usize,
+        decode: bool,
+    ) -> Result<()> {
+        let (s, stream) = (self.s, self.stream);
+        let t = rows.len() as u32;
+        let pos = slice_rows(self.positions()?, &rows, 1)?;
+        let rope = F32::new(&self.state.hca_rope)?;
+        let q = slice_rows(Bf16::new(&s.q)?, &rows, HEADS * KV_RANK)?;
+        let ring = Bf16::new(&st.swa_kv_cache)?;
         self.ops.hca_qnorm_rope_kv_insert(
             stream,
-            Some(Bf16::new(&s.q)?),
-            Bf16::new(&s.kv_norm)?,
+            Some(q),
+            slice_rows(Bf16::new(&s.kv_norm)?, &rows, KV_RANK)?,
             pos,
             rope,
-            Bf16::new(&st.swa_kv_cache)?,
+            ring,
             t,
             SWA_RING as u32,
             self.cfg.eps,
         )?;
         let comp = st.comp_kv_cache.as_ref().map(Bf16::new).transpose()?;
         if let Some(comp) = comp {
-            self.bf16(&s.x, &w.comp_kv, &s.comp_kv, KV_RANK, D, true)?;
-            self.bf16(&s.x, &w.comp_gate, &s.comp_score, KV_RANK, D, true)?;
-            let kv = F32::new(&s.comp_kv)?;
-            let score = F32::new(&s.comp_score)?;
             let ape = F32::new(&w.comp_ape)?;
             let norm = Bf16::new(&w.comp_norm)?;
-            let tile_start = self.end - self.rows;
-            let mut start = tile_start;
-            while start < self.end {
-                let block = start / C128;
-                let bank = block % PARTIAL_BANKS;
-                let n = ((block + 1) * C128).min(self.end) - start;
-                let row = start - tile_start;
-                self.ops.hca_compress_save_and_flush(
+            if decode {
+                self.ops.hca_compress_two_banks(
                     stream,
-                    kv.slice(row * KV_RANK, n * KV_RANK)?,
-                    score.slice(row * KV_RANK, n * KV_RANK)?,
+                    slice_rows(F32::new(&s.comp_kv)?, &rows, KV_RANK)?,
+                    slice_rows(F32::new(&s.comp_score)?, &rows, KV_RANK)?,
                     ape,
-                    pos.slice(row, n)?,
-                    F32::new(&st.partial_kv[bank])?,
-                    F32::new(&st.partial_score[bank])?,
+                    pos,
+                    [
+                        (
+                            F32::new(&st.partial_kv[0])?,
+                            F32::new(&st.partial_score[0])?,
+                        ),
+                        (
+                            F32::new(&st.partial_kv[1])?,
+                            F32::new(&st.partial_score[1])?,
+                        ),
+                    ],
                     norm,
                     rope,
                     comp,
-                    n as u32,
+                    t,
                     self.cfg.eps,
                 )?;
-                start += n;
+            } else {
+                let first = end - rows.len();
+                let mut start = first;
+                while start < end {
+                    let block = start / C128;
+                    let bank = block % PARTIAL_BANKS;
+                    let n = ((block + 1) * C128).min(end) - start;
+                    let row = start - first;
+                    let tile = rows.start + row..rows.start + row + n;
+                    self.ops.hca_compress_save_and_flush(
+                        stream,
+                        slice_rows(F32::new(&s.comp_kv)?, &tile, KV_RANK)?,
+                        slice_rows(F32::new(&s.comp_score)?, &tile, KV_RANK)?,
+                        ape,
+                        pos.slice(row, n)?,
+                        F32::new(&st.partial_kv[bank])?,
+                        F32::new(&st.partial_score[bank])?,
+                        norm,
+                        rope,
+                        comp,
+                        n as u32,
+                        self.cfg.eps,
+                    )?;
+                    start += n;
+                }
             }
         }
-        self.grouped_attend(&w.attn, &st.swa_kv_cache, comp, rope, None)
+        self.ops.hca_attend(
+            stream,
+            q,
+            ring,
+            comp,
+            F32::new(&w.attn.common.sink)?,
+            pos,
+            None,
+            slice_rows(Bf16::new(&s.attn)?, &rows, HEADS * KV_RANK)?,
+            t,
+            SWA_RING as u32,
+            SWA as u32,
+        )?;
+        Ok(())
     }
 
     pub(super) fn dspark_attention(
@@ -655,32 +966,25 @@ impl Block<'_> {
             SWA_RING as u32,
             self.cfg.eps,
         )?;
-        self.grouped_attend(w, ring, None, rope, Some(I32::new(prefix)?))
-    }
-
-    fn grouped_attend(
-        &self,
-        w: &GroupedAttention,
-        ring: &DeviceBuf,
-        comp: Option<Bf16>,
-        rope: F32,
-        prefix: Option<I32>,
-    ) -> Result<()> {
-        let (s, t, stream) = (self.s, self.rows as u32, self.stream);
-        let pos = self.positions()?;
         self.ops.hca_attend(
-            stream,
-            Bf16::new(&s.q)?,
+            self.stream,
+            Bf16::new(&self.s.q)?,
             Bf16::new(ring)?,
-            comp,
+            None,
             F32::new(&w.common.sink)?,
-            pos,
-            prefix,
-            Bf16::new(&s.attn)?,
-            t,
+            self.positions()?,
+            Some(I32::new(prefix)?),
+            Bf16::new(&self.s.attn)?,
+            self.rows as u32,
             SWA_RING as u32,
             SWA as u32,
         )?;
+        self.grouped_output(w, rope)
+    }
+
+    fn grouped_output(&self, w: &GroupedAttention, rope: F32) -> Result<()> {
+        let (s, t, stream) = (self.s, self.rows as u32, self.stream);
+        let pos = self.positions()?;
         self.ops.vha_postmix_inv_rope(
             stream,
             Bf16::new(&s.attn)?,
@@ -706,10 +1010,28 @@ impl Block<'_> {
         self.attention_out(&w.common, &s.grouped)
     }
 
-    fn mla(&self, w: &Mla, st: &MlaState) -> Result<()> {
-        let (s, t, stream) = (self.s, self.rows as u32, self.stream);
-        let pos = self.positions()?;
-        let rope = F32::new(&self.state.mla_rope)?;
+    fn mla(&self, w: &Mla, st: &MlaState, index_capacity: usize) -> Result<()> {
+        let sparse = index_capacity > SELECTION;
+        let index = Bf16::new(&st.idx_k_cache)?;
+        self.mla_project(w, sparse)?;
+        self.mla_cache(
+            w,
+            Bf16::new(&st.mla_cache)?.into(),
+            index.into(),
+            if sparse {
+                index.slice(0, index_capacity * IDX_DIM)?.into()
+            } else {
+                index.into()
+            },
+            0..self.rows,
+            index_capacity,
+            sparse,
+        )?;
+        self.mla_output(w)
+    }
+
+    fn mla_project(&self, w: &Mla, sparse: bool) -> Result<()> {
+        let (s, stream) = (self.s, self.stream);
         self.query(&w.common)?;
         let head_width = MLA_NOPE + ROPE;
         self.glm.copy_bf16_strided(
@@ -749,68 +1071,88 @@ impl Block<'_> {
             MLA_NOPE,
             KV_RANK,
         )?;
-        let mla_cache = Bf16::new(&st.mla_cache)?;
+        self.q4(&s.q_low, &w.idx_q, &s.idx_q)?;
+        self.bf16(&s.x, &w.idx_k, &s.idx_k, IDX_DIM, D, false)?;
+        if sparse {
+            self.bf16(&s.x, &w.idx_w, &s.idx_weights, HEADS, D, true)?;
+            if let Some(flash) = w.flash.as_ref().filter(|_| self.rows > DECODE_ROWS) {
+                self.ops.flashindexer_select(
+                    stream,
+                    Bf16::new(&s.x)?,
+                    Bf16::new(&flash.gate)?,
+                    F32::new(&flash.bias)?,
+                    F32::new(&s.idx_weights)?,
+                    I32::new(&s.idx_heads)?,
+                    F32::new(&s.idx_selected)?,
+                    self.rows as u32,
+                    D as u32,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mla_cache(
+        &self,
+        w: &Mla,
+        mla: KvCache<'_>,
+        index: KvCache<'_>,
+        index_scored: KvCache<'_>,
+        rows: Range<usize>,
+        index_capacity: usize,
+        sparse: bool,
+    ) -> Result<()> {
+        let (s, stream) = (self.s, self.stream);
+        let t = rows.len() as u32;
+        let pos = slice_rows(self.positions()?, &rows, 1)?;
+        let rope = F32::new(&self.state.mla_rope)?;
+        let q_pe = slice_rows(Bf16::new(&s.q_pe)?, &rows, HEADS * ROPE)?;
         self.ops.dsa_rope_store(
             stream,
-            Bf16::new(&s.q_pe)?,
-            Bf16::new(&s.k_pe)?,
-            Bf16::new(&s.kv_norm)?,
+            q_pe,
+            slice_rows(Bf16::new(&s.k_pe)?, &rows, ROPE)?,
+            slice_rows(Bf16::new(&s.kv_norm)?, &rows, KV_RANK)?,
             pos,
             rope,
-            mla_cache,
+            mla,
             t,
             ROPE as u32,
         )?;
-
-        self.q4(&s.q_low, &w.idx_q, &s.idx_q)?;
-        self.bf16(&s.x, &w.idx_k, &s.idx_k, IDX_DIM, D, false)?;
-        let idx_cache = Bf16::new(&st.idx_k_cache)?.slice(0, self.end * IDX_DIM)?;
+        let q = slice_rows(Bf16::new(&s.idx_q)?, &rows, HEADS * IDX_DIM)?;
         self.ops.indexer_prep(
             stream,
-            Bf16::new(&s.idx_q)?,
-            Bf16::new(&s.idx_k)?,
+            q,
+            slice_rows(Bf16::new(&s.idx_k)?, &rows, IDX_DIM)?,
             Bf16::new(&w.idx_kn)?,
             Bf16::new(&w.idx_kb)?,
             pos,
             rope,
-            idx_cache,
+            index,
             t,
         )?;
-        let selection = if self.end > SELECTION {
-            self.bf16(&s.x, &w.idx_w, &s.idx_weights, HEADS, D, true)?;
-            let (weights, heads, stride) =
-                if let Some(flash) = w.flash.as_ref().filter(|_| self.rows > DECODE_ROWS) {
-                    self.ops.flashindexer_select(
-                        stream,
-                        Bf16::new(&s.x)?,
-                        Bf16::new(&flash.gate)?,
-                        F32::new(&flash.bias)?,
-                        F32::new(&s.idx_weights)?,
-                        I32::new(&s.idx_heads)?,
-                        F32::new(&s.idx_selected)?,
-                        t,
-                        D as u32,
-                    )?;
-                    (F32::new(&s.idx_selected)?, Some(I32::new(&s.idx_heads)?), 8)
-                } else {
-                    (F32::new(&s.idx_weights)?, None, HEADS)
-                };
-            let indices = I32::new(&s.idx_indices)?;
-            let lens = I32::new(&s.idx_lens)?;
+        let selection = if sparse {
+            let (weights, heads, stride) = if w.flash.is_some() && self.rows > DECODE_ROWS {
+                (F32::new(&s.idx_selected)?, Some(I32::new(&s.idx_heads)?), 8)
+            } else {
+                (F32::new(&s.idx_weights)?, None, HEADS)
+            };
+            let weights = slice_rows(weights, &rows, stride)?;
+            let heads = heads.map(|h| slice_rows(h, &rows, stride)).transpose()?;
+            let indices = slice_rows(I32::new(&s.idx_indices)?, &rows, SELECTION)?;
+            let lens = slice_rows(I32::new(&s.idx_lens)?, &rows, 1)?;
             let scores = F32::new(
                 s.idx_scores
                     .as_ref()
                     .ok_or("missing ERNIE-5.5 indexer scratch")?,
             )?;
-            let tile = s.idx_score_elements / self.end;
-            let q = Bf16::new(&s.idx_q)?;
-            for start in (0..self.rows).step_by(tile) {
-                let n = tile.min(self.rows - start);
+            let tile = (s.idx_score_elements / index_capacity).max(1);
+            for start in (0..rows.len()).step_by(tile) {
+                let n = tile.min(rows.len() - start);
                 let q_stride = HEADS * IDX_DIM;
                 self.ops.indexer_score_topk(
                     stream,
                     q.slice(start * q_stride, n * q_stride)?,
-                    idx_cache,
+                    index_scored,
                     weights.slice(start * stride, n * stride)?,
                     heads
                         .map(|h| h.slice(start * stride, n * stride))
@@ -830,16 +1172,22 @@ impl Block<'_> {
         };
         self.ops.mla_attend_sink(
             stream,
-            Bf16::new(&s.q)?,
-            Bf16::new(&s.q_pe)?,
-            mla_cache,
+            slice_rows(Bf16::new(&s.q)?, &rows, HEADS * KV_RANK)?,
+            q_pe,
+            mla,
             F32::new(&w.common.sink)?,
             pos,
             selection,
-            Bf16::new(&s.attn)?,
+            slice_rows(Bf16::new(&s.attn)?, &rows, HEADS * KV_RANK)?,
             t,
             ROPE as u32,
         )?;
+        Ok(())
+    }
+
+    fn mla_output(&self, w: &Mla) -> Result<()> {
+        let (s, t, stream) = (self.s, self.rows as u32, self.stream);
+        let pos = self.positions()?;
         self.glm.mla_expand_v(
             stream,
             s.attn.ptr(),
@@ -887,23 +1235,16 @@ impl Block<'_> {
         io: &mut RouteIo,
         decode: Option<DecodeRouting<'_>>,
         ahead: Option<&AheadPlan>,
+        route_prepared: bool,
+        mut graphs: Option<&mut LayerGraphs>,
     ) -> Result<usize> {
         let (s, stream) = (self.s, self.stream);
         let base = layer * EXPERTS;
         let needs_rank = decode.is_some();
-        self.bf16(&s.x, &w.router, &s.router, 2 * EXPERTS, D, true)?;
-        self.ops.split_router_with_ranks(
-            stream,
-            F32::new(&s.router)?,
-            F32::new(&w.bias)?,
-            F32::new(&w.scale)?,
-            I32::new(&s.router_ids)?,
-            F32::new(&s.router_weights)?,
-            needs_rank.then(|| I32::new(&s.router_ranks)).transpose()?,
-            self.rows as u32,
-            EXPERTS as u32,
-            TOP_K as u32,
-        )?;
+        let original_rows = self.rows;
+        if !route_prepared {
+            self.route(w, needs_rank)?;
+        }
         let routes = self.rows * TOP_K;
         unsafe {
             stream.dtoh_async(io.ids.as_mut_ptr(), s.router_ids.ptr(), routes * 4)?;
@@ -913,8 +1254,9 @@ impl Block<'_> {
             }
         }
         io.ready.record(stream)?;
-        self.q4(&s.x, &w.fc1, &s.latent_in)?;
-        self.mlp(&w.shared, &s.shared)?;
+        decode_graph::launch(graphs.as_mut().map(|g| &mut g.shared), stream, || {
+            self.moe_shared(w)
+        })?;
         io.ready.synchronize()?;
 
         let tags = &mut io.ids.as_i32_mut()[..routes];
@@ -957,7 +1299,18 @@ impl Block<'_> {
             .collect();
         if let Some(decode) = decode {
             if pool.can_demand(&keys) {
-                self.moe_decode(base, pool, tags, weights, &keys, &mut io.slots)?;
+                self.stage_decode_experts(base, pool, tags, weights, &keys, &mut io.slots)?;
+                decode_graph::launch(
+                    graphs
+                        .as_mut()
+                        .filter(|_| self.rows == original_rows)
+                        .map(|g| &mut g.experts),
+                    stream,
+                    || {
+                        self.run_decode_experts(pool)?;
+                        self.moe_finish(w)
+                    },
+                )?;
                 let launch = (|| -> Result<()> {
                     if let Some(next) = decode
                         .next_layer
@@ -972,6 +1325,7 @@ impl Block<'_> {
                 let release = pool.mark_compute_done(stream);
                 launch?;
                 release?;
+                return Ok(self.rows);
             } else {
                 pool.pf_begin(stream)?;
                 let run = self.moe_prefill(base, pool, tags, weights, &keys, None);
@@ -985,14 +1339,49 @@ impl Block<'_> {
         } else {
             self.moe_prefill(base, pool, tags, weights, &keys, ahead)?;
         }
+        let graphs = if self.rows == original_rows {
+            graphs
+        } else {
+            None
+        };
+        decode_graph::launch(graphs.map(|g| &mut g.finish), stream, || self.moe_finish(w))?;
+        Ok(self.rows)
+    }
+
+    fn route(&self, w: &Moe, needs_rank: bool) -> Result<()> {
+        let (s, stream) = (self.s, self.stream);
+        self.bf16(&s.x, &w.router, &s.router, 2 * EXPERTS, D, true)?;
+        self.ops.split_router_with_ranks(
+            stream,
+            F32::new(&s.router)?,
+            F32::new(&w.bias)?,
+            F32::new(&w.scale)?,
+            I32::new(&s.router_ids)?,
+            F32::new(&s.router_weights)?,
+            needs_rank.then(|| I32::new(&s.router_ranks)).transpose()?,
+            self.rows as u32,
+            EXPERTS as u32,
+            TOP_K as u32,
+        )?;
+        Ok(())
+    }
+
+    fn moe_shared(&self, w: &Moe) -> Result<()> {
+        let s = self.s;
+        self.q4(&s.x, &w.fc1, &s.latent_in)?;
+        self.mlp(&w.shared, &s.shared)
+    }
+
+    fn moe_finish(&self, w: &Moe) -> Result<()> {
+        let (s, stream) = (self.s, self.stream);
         self.norm(&s.latent_out, LATENT, &w.norm, &s.latent_out, LATENT)?;
         self.q4(&s.latent_out, &w.fc2, &s.y)?;
         self.add
             .add_bf16(stream, s.y.ptr(), s.shared.ptr(), self.rows * D)?;
-        Ok(self.rows)
+        self.post(1)
     }
 
-    fn moe_decode(
+    fn stage_decode_experts(
         &self,
         base: usize,
         pool: &mut TieredExpertPool,
@@ -1001,7 +1390,7 @@ impl Block<'_> {
         keys: &[usize],
         staging: &mut PinnedHostBuf,
     ) -> Result<()> {
-        let (s, stream, t) = (self.s, self.stream, self.rows as u32);
+        let (s, stream) = (self.s, self.stream);
         pool.demand(stream, base, EXPERTS, keys)?;
         let slots = staging.as_i32_mut();
         for (slot, &tag) in slots.iter_mut().zip(tags) {
@@ -1024,6 +1413,11 @@ impl Block<'_> {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    fn run_decode_experts(&self, pool: &TieredExpertPool) -> Result<()> {
+        let (s, stream, t) = (self.s, self.stream, self.rows as u32);
         let [gate, up, down] = expert_matrices(pool, false)?;
         let slots = I32::new(&s.expert_slots)?;
         let x = Bf16::new(&s.latent_in)?;
@@ -1186,6 +1580,17 @@ pub(super) struct DecodeRouting<'a> {
     pub(super) opts: ForwardOpts,
     pub(super) cumulative_confidence: Option<&'a [f32]>,
     pub(super) next_layer: Option<usize>,
+}
+
+fn resident_layer(pool: &TieredExpertPool, layer: usize, opts: ForwardOpts) -> bool {
+    // Avoid changing the live residency decisions of approximate routing or
+    // lossless pruning when later layers may have misses.
+    opts.nvme_mass == 0.0
+        && opts.nvme_strict_k == 0
+        && opts.nvme_prune_row == 0
+        && opts.nvme_prune_prob == 0.0
+        && pool.vram_slots() >= EXPERTS
+        && (layer * EXPERTS..(layer + 1) * EXPERTS).all(|key| pool.vram_cache.peek(key).is_some())
 }
 
 fn gate_routes(

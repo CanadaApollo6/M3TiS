@@ -1,8 +1,11 @@
 //! ERNIE-5.5 Flash Preview inference with C128, MLA-DSA and native MXFP4 experts.
 
+mod batch;
 mod config;
+mod decode_graph;
 mod dspark;
 mod layers;
+mod prefix_cache;
 mod state;
 mod weight_cache;
 mod weights;
@@ -10,10 +13,12 @@ mod weights;
 use self::config::*;
 use self::dspark::{Dspark, verify_sample};
 use self::layers::{RouteIo, Scratch};
+use self::prefix_cache::{PrefixCache, PrefixHit};
 use self::state::Ernie55State;
 use self::weights::{Ernie55Weights, WeightLoader};
 use crate::engine::{
-    ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
+    BatchEvent, ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions,
+    ModelArch, SharedPrefixBatchRequest, SharedPrefixBatchResult,
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary};
 use m3tis_cache::{PoolStats, TieredExpertPool};
@@ -38,6 +43,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 const MIB: f64 = (1u64 << 20) as f64;
 
 pub struct Ernie55Engine {
+    decode_graphs: decode_graph::DecodeGraphs,
+    ctx: Arc<CudaContext>,
     pub(crate) cfg: Ernie55Config,
     pub(crate) stream: Stream,
     pub(crate) ops: Ernie55Ops,
@@ -54,7 +61,7 @@ pub struct Ernie55Engine {
     fwd_opts: ForwardOpts,
     prefill_batch: usize,
     chunk_rows: usize,
-    prefix_cache: bool,
+    prefix_cache: PrefixCache,
     summary: LoadSummary,
 }
 
@@ -68,6 +75,9 @@ impl Ernie55Engine {
         let start = Instant::now();
         let raw_config = std::fs::read(dir.join("config.json"))?;
         let cfg = Ernie55Config::parse(&raw_config)?;
+        let pack_meta = (opts.prefix_cache_slots != 0 && opts.prefix_cache_dir.is_some())
+            .then(|| std::fs::metadata(pack))
+            .transpose()?;
         let catalog = PackCatalog::open(pack)?;
         if catalog.version != PackVersion::V4Mxfp4
             || catalog.layers < LAYERS - 1
@@ -109,7 +119,7 @@ impl Ernie55Engine {
             .as_ref()
             .map(|_| Dspark::new(ctx))
             .transpose()?;
-        let micro = chunk_rows.max(DECODE_ROWS.min(opts.max_ctx));
+        let micro = chunk_rows.max(DECODE_ROWS);
         let mut prefill_batch = opts.prefill_batch.max(chunk_rows).min(opts.max_ctx);
         let requested = prefill_batch;
         let scratch = loop {
@@ -151,6 +161,8 @@ impl Ernie55Engine {
         };
         let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
         let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let prefix_cache =
+            PrefixCache::new(opts, &raw_config, &weights, pack, pack_meta.as_ref(), &pool);
         let summary = LoadSummary {
             load_secs: start.elapsed().as_secs_f64(),
             dense_vram_mib: before_dense
@@ -176,6 +188,8 @@ impl Ernie55Engine {
             prewarm_secs,
         };
         Ok(Self {
+            decode_graphs: decode_graph::DecodeGraphs::new(),
+            ctx: Arc::clone(ctx),
             cfg,
             stream,
             ops,
@@ -192,7 +206,7 @@ impl Ernie55Engine {
             fwd_opts: ForwardOpts::default(),
             prefill_batch,
             chunk_rows,
-            prefix_cache: opts.prefix_cache_slots != 0,
+            prefix_cache,
             summary,
         })
     }
@@ -275,6 +289,14 @@ impl InferenceEngine for Ernie55Engine {
         Some((19, 20))
     }
 
+    fn generate_batch_shared_prefix(
+        &mut self,
+        req: &SharedPrefixBatchRequest<'_>,
+        on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool,
+    ) -> Result<SharedPrefixBatchResult> {
+        self.generate_shared_batch(req, on_event)
+    }
+
     fn generate_stream(
         &mut self,
         req: &GenerateRequest<'_>,
@@ -301,21 +323,9 @@ impl InferenceEngine for Ernie55Engine {
         }
         self.apply_forward_options(req.fwd_opts);
         let start = Instant::now();
-        let mut cached = if self.prefix_cache {
-            self.state.reuse_prefix(prompt)
-        } else {
-            self.state.reset();
-            0
-        };
-        if let Some(draft) = &mut self.dspark
-            && !draft.rewind(cached, prompt.len())
-        {
-            self.state.reset();
-            draft.reset();
-            cached = 0;
-        }
-        let generation =
-            self.generate_from_prefix(prompt, cached, req, limit, start, on_token, &mut result);
+        let generation = self.prepare_prefix(prompt).and_then(|hit| {
+            self.generate_from_prefix(prompt, hit, req, limit, start, on_token, &mut result)
+        });
         if generation.is_err() {
             let _ = self.stream.synchronize();
             self.state.reset();
@@ -332,17 +342,19 @@ impl Ernie55Engine {
     fn generate_from_prefix(
         &mut self,
         prompt: &[i32],
-        cached: usize,
+        hit: PrefixHit,
         req: &GenerateRequest<'_>,
         limit: usize,
         start: Instant,
         on_token: &mut dyn FnMut(i32) -> bool,
         result: &mut GenerateResult,
     ) -> Result<()> {
-        self.forward_prefill(&prompt[cached..])?;
+        self.forward_prefill(&prompt[hit.tokens..])?;
         self.stream.synchronize()?;
-        result.prefix_cached_tokens = cached;
+        result.prefix_cached_tokens = hit.tokens;
+        result.prefix_from_disk = hit.disk;
         result.prefill_secs = start.elapsed().as_secs_f64();
+        self.save_prefix(hit)?;
         if std::env::var_os("M3TIS_ERNIE55_TRACE_LOGITS").is_some() {
             let scores = download::<f32>(&self.stream, &self.state.last_logits, VOCAB)?;
             let mut top: Vec<_> = scores.into_iter().enumerate().collect();
@@ -350,11 +362,7 @@ impl Ernie55Engine {
             top[..5].sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
             eprintln!("[ernie55] first top5: {:?}", &top[..5]);
         }
-        let mut rng = if req.seed == 0 {
-            0x9e37_79b9_7f4a_7c15
-        } else {
-            req.seed
-        };
+        let mut rng = seed_or_default(req.seed);
         let start = Instant::now();
         let mut anchor = self.sample(req.temperature, req.top_p, &mut rng)?;
         while emit(anchor, result, on_token) && result.generated_tokens.len() < limit {
@@ -457,6 +465,14 @@ impl Ernie55Engine {
     }
 }
 
+fn seed_or_default(seed: u64) -> u64 {
+    if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    }
+}
+
 fn emit(token: i32, result: &mut GenerateResult, on_token: &mut dyn FnMut(i32) -> bool) -> bool {
     if !EOS.contains(&token) {
         result.generated_tokens.push(token);
@@ -505,9 +521,7 @@ fn download_at<T: Copy + Default>(
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires the full ERNIE-5.5 checkpoint, expert pack, and an RTX 3090"]
-    fn ernie55_checkpoint_decode_rewind_is_lossless() {
+    fn checkpoint_engine(max_ctx: usize) -> Ernie55Engine {
         let dir = std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
@@ -515,21 +529,28 @@ mod tests {
                     .join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
             });
         let opts = LoadOptions {
-            max_ctx: 512,
+            max_ctx,
             vram_gib: Some(8.0),
-            ram_gib: 4.0,
+            ram_gib: 8.0,
             weight_cache_dir: std::env::var_os("M3TIS_ERNIE55_TEST_WEIGHT_CACHE").map(Into::into),
             ..LoadOptions::default()
         };
         let ctx = CudaContext::new(0).unwrap();
-        let mut engine =
-            Ernie55Engine::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts).unwrap();
+        Ernie55Engine::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the full ERNIE-5.5 checkpoint, expert pack, and an RTX 3090"]
+    fn ernie55_checkpoint_decode_rewind_is_lossless() {
+        let mut engine = checkpoint_engine(512);
+        engine.decode_graphs = decode_graph::DecodeGraphs::with_enabled(false);
         engine.forward_prefill(&[83093; C128 - 4]).unwrap();
         let rows = [7, 19, 20, 83093, 7, 83093, 19, 20];
         engine.forward_decode_rows(&rows, None).unwrap();
         let first =
             download::<u32>(&engine.stream, &engine.scratch.logits, rows.len() * VOCAB).unwrap();
         assert!(engine.state.try_rewind(C128 - 4));
+        engine.decode_graphs = decode_graph::DecodeGraphs::with_enabled(true);
         engine.forward_decode_rows(&rows, None).unwrap();
         let replay =
             download::<u32>(&engine.stream, &engine.scratch.logits, rows.len() * VOCAB).unwrap();
@@ -538,5 +559,137 @@ mod tests {
             "decode logits changed after crossing and rewinding a C128 block"
         );
         assert_eq!(engine.state.pos, C128 + 4);
+    }
+
+    #[test]
+    #[ignore = "requires the full ERNIE-5.5 checkpoint, expert pack, and an RTX 3090"]
+    fn ernie55_checkpoint_graph_dense_sparse_and_resident_logit_parity() {
+        use self::prefix_cache::Snapshot;
+
+        let mut engine = checkpoint_engine(2304);
+        engine.fwd_opts.spec_prefetch_p = 0;
+        let boundary = IDX_TOPK + SWA;
+        engine.forward_prefill(&vec![83093; boundary - 4]).unwrap();
+        let snapshot =
+            Snapshot::capture(&engine.stream, &engine.state, engine.dspark.as_ref()).unwrap();
+        let rows = [7, 19, 20, 83093];
+        let pass = |engine: &mut Ernie55Engine, tokens| {
+            engine.forward_decode_rows(tokens, None).unwrap();
+            download::<u32>(&engine.stream, &engine.scratch.logits, tokens.len() * VOCAB).unwrap()
+        };
+
+        engine.decode_graphs = decode_graph::DecodeGraphs::with_enabled(false);
+        let dense = pass(&mut engine, &rows);
+        let sparse = pass(&mut engine, &rows);
+
+        snapshot
+            .restore(&engine.stream, &mut engine.state, engine.dspark.as_mut())
+            .unwrap();
+        engine.decode_graphs = decode_graph::DecodeGraphs::with_enabled(true);
+        let experts: Vec<_> = (0..EXPERTS).collect();
+        engine
+            .pool
+            .demand(&engine.stream, 0, EXPERTS, &experts)
+            .unwrap();
+        engine.stream.synchronize().unwrap();
+        assert!(engine.pool.vram_cache.peek(EXPERTS - 1).is_some());
+        assert_eq!(dense, pass(&mut engine, &rows));
+        assert!(
+            engine
+                .decode_graphs
+                .layer(rows.len(), 1)
+                .unwrap()
+                .resident
+                .is_some()
+        );
+        assert_eq!(sparse, pass(&mut engine, &rows));
+        assert_eq!(engine.state.pos, boundary + 4);
+    }
+
+    #[test]
+    #[ignore = "requires the full ERNIE-5.5 checkpoint, expert pack, and an RTX 3090"]
+    fn ernie55_checkpoint_batch_preserves_prefix_and_cancels_one_branch() {
+        use crate::engine::BatchSeqSpec;
+
+        let mut engine = checkpoint_engine(512);
+        let prefix = [83093; C128 - 2];
+        let spec = BatchSeqSpec {
+            suffix_tokens: &[],
+            max_tokens: 3,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 42,
+        };
+        let seqs = [
+            BatchSeqSpec {
+                max_tokens: 0,
+                ..spec
+            },
+            BatchSeqSpec {
+                suffix_tokens: &[7],
+                ..spec
+            },
+            BatchSeqSpec {
+                suffix_tokens: &[19, 20, 83093],
+                ..spec
+            },
+            spec,
+        ];
+        let fwd_opts = ForwardOpts {
+            spec_prefetch_p: 0,
+            ..Default::default()
+        };
+        let request = SharedPrefixBatchRequest {
+            shared_prefix_tokens: &prefix,
+            shared_vision_spans: &[],
+            seqs: &seqs,
+            max_drafts: 0,
+            conf_threshold: 0.0,
+            fwd_opts,
+        };
+        let mut done = Vec::new();
+        let batch = engine
+            .generate_batch_shared_prefix(&request, &mut |event| match event {
+                BatchEvent::Token { seq_idx, .. } => seq_idx != 1,
+                BatchEvent::BranchDone { seq_idx, result } => {
+                    if seq_idx == 1 {
+                        assert_eq!(result.wave_prefill_tokens, 2);
+                    }
+                    done.push(seq_idx);
+                    true
+                }
+            })
+            .unwrap();
+        assert_eq!(done.len(), seqs.len());
+        assert_eq!(&done[..2], &[0, 1]);
+        assert_eq!(batch.seqs[1].finish_reason, "stop");
+        assert!(batch.seqs[1].generated_tokens.len() <= 1);
+        assert!(batch.native_batched);
+        assert_eq!(batch.wave_count, 1);
+        assert_eq!(batch.prefill_tokens, prefix.len() + 4);
+        assert_eq!(engine.state.prefix_tokens, prefix);
+        assert_eq!(engine.dspark.as_ref().unwrap().pos, prefix.len());
+
+        for idx in [2, 3] {
+            let prompt = [prefix.as_slice(), seqs[idx].suffix_tokens].concat();
+            let scalar = engine
+                .generate_stream(
+                    &GenerateRequest {
+                        prompt_tokens: &prompt,
+                        vision_spans: &[],
+                        max_tokens: 3,
+                        max_drafts: 0,
+                        conf_threshold: 0.0,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: 42,
+                        fwd_opts,
+                    },
+                    &mut |_| true,
+                )
+                .unwrap();
+            assert_eq!(scalar.generated_tokens, batch.seqs[idx].generated_tokens);
+            assert_eq!(scalar.prefix_cached_tokens, prefix.len());
+        }
     }
 }

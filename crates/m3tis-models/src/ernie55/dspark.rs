@@ -17,12 +17,12 @@ use std::sync::Arc;
 pub(super) struct Dspark {
     taps: DeviceBuf,
     tap_column: DeviceBuf,
-    rings: [DeviceBuf; DRAFT_LAYERS],
+    pub(super) rings: [DeviceBuf; DRAFT_LAYERS],
     prefix: DeviceBuf,
     markov: DeviceBuf,
     logits: DeviceBuf,
-    valid_from: usize,
-    pos: usize,
+    pub(super) valid_from: usize,
+    pub(super) pos: usize,
 }
 
 impl Dspark {
@@ -233,8 +233,9 @@ impl Ernie55Engine {
                     next_layer: (i + 1 < DRAFT_LAYERS).then_some(FIRST_DRAFT_PACK_LAYER + i + 1),
                 }),
                 None,
+                false,
+                None,
             )?;
-            block.post(1)?;
         }
         s.contract(
             &self.stream,
