@@ -128,6 +128,8 @@ Measured with `CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2` (turboderp EXL3 2.68 b
 
 ### Qwen4-35B-A3B (`qwen4_moe`)
 
+`metis pull qwen4-35b-a3b` installs `CanadaApollo6/Qwen4-35B-A3B-Abliterated-M3TiS-v2` (built from `orcarouter/Qwen4-35B-A3B-abliterated` with the same EXL3 3.65 bpw recipe, `13.13 GiB` `M3TISPK3` `experts.m3tis`, and bit-identical `19.37 GiB` `ng8` `ngram_embedding.safetensors`; verified 128/128 bit-exact with `CanadaApollo6/Qwen4-35B-A3B-Dflash2`, MFlashKV reload, and native vision). Existing local `Qwen4-35B-A3B-M3TiS-v2` and `Qwen4-35B-A3B-exl3-3.65bpw` directories keep the catalog defaults when served by path.
+
 Measured on a quiet RTX 3090 with `CanadaApollo6/Qwen4-35B-A3B-M3TiS-v2` (`turboderp/Qwen4-35B-A3B-exl3@3.65bpw_h5_ng8`, `13.13 GiB` `M3TISPK3` `experts.m3tis`, all 10,240 experts resident in VRAM at `13,461.0 MiB`, `1,920.8 MiB` dense, `163.5 MiB` Q4 DFlash2, `159.0 MiB` state+kv at 4K ctx, `6.22 GiB` VRAM spare, `0.0 GiB` default RAM expert cache, and the 20.8 GB PLE n-gram table read from NVMe via `O_DIRECT` and `io_uring`) paired with `CanadaApollo6/Qwen4-35B-A3B-Dflash2` (`RadixArk/Qwen4-35B-A3B-Dflash2`, `block=8`, `GQA=8`). All decode runs have zero RAM and zero NVMe expert misses.
 
 | Workload | Configuration | Throughput | Verification |
