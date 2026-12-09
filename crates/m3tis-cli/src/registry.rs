@@ -927,11 +927,12 @@ fn resolve_target(
             match chosen.map_or_else(|| discover_pack_in_dir(&ckpt_dir), Ok) {
                 Ok(p) => p,
                 Err(e) => {
-                    // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3.8-27B EXL3) do not require a `.m3tis` pack.
+                    // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3 / Qwen3.8) do not require a `.m3tis` pack.
                     if matches!(
                         m3tis_models::engine::detect_model_arch(&ckpt_dir),
                         Ok(m3tis_models::engine::ModelArch::Inkling2Loop
-                            | m3tis_models::engine::ModelArch::Qwen35Dense)
+                            | m3tis_models::engine::ModelArch::Qwen35Dense
+                            | m3tis_models::engine::ModelArch::Qwen3)
                     ) {
                         PathBuf::new()
                     } else {

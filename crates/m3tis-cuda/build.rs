@@ -16,18 +16,23 @@ fn main() {
     });
     let arch = env::var("M3TIS_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
-    println!("cargo:rerun-if-changed={}", root.join("kernels/tiered_kv_common.cuh").display());
-    println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_sparse_decode.cuh").display());
-    println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_rotary.cuh").display());
-    println!("cargo:rerun-if-changed={}", root.join("kernels/qwen4_routes.cuh").display());
+    let headers = [
+        root.join("kernels/tiered_kv_common.cuh"),
+        root.join("kernels/qwen4_sparse_decode.cuh"),
+        root.join("kernels/qwen4_rotary.cuh"),
+        root.join("kernels/qwen4_routes.cuh"),
+    ];
+    for h in &headers {
+        println!("cargo:rerun-if-changed={}", h.display());
+    }
 
-    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops"] {
+    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops", "ark_gdn_ops"] {
         let src = root.join(format!("kernels/{name}.cu"));
         let cubin = out_dir.join(format!("{name}.cubin"));
         println!("cargo:rerun-if-changed={}", src.display());
 
-        // ERNIE preserves FP32 subnormals and the eager multimax rounding contract.
-        let math_mode = if name == "ernie55_ops" { "--ftz=false" } else { "--use_fast_math" };
+        // ERNIE and Ark-GDN preserve FP32 subnormals / exact threshold & LSE math.
+        let math_mode = if name == "ernie55_ops" || name == "ark_gdn_ops" { "--ftz=false" } else { "--use_fast_math" };
         let status = Command::new(&nvcc)
             .args([
                 &format!("-arch={arch}"),

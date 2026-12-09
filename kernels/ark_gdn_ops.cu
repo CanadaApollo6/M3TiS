@@ -1,0 +1,2156 @@
+// Clean-room M3TiS sm_86 CUDA kernels for Dense RoPE Transformers (Qwen3) and
+// Block-Routed Window-Exit Ark-GDN (v2) frozen-backbone side-adapters.
+//
+// Compiled with --ftz=false (no --use_fast_math) to preserve exact FP32 L2-norm
+// epsilons (1e-12 / 1e-6), causal running z-score thresholds, and log-sum-exp parity
+// with ark_gdn/block_exit.py across prefill and autoregressive decode.
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+namespace m3tis_ark {
+
+constexpr float INV_SQRT_128 = 0.08838834764831845f;
+constexpr float NEG_INF = -1e38f;
+constexpr float VALID_LSE = -1e30f;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float softplus_f32(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+__device__ __forceinline__ float block_sum_128(float v, float* smem4) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float s = warp_sum(v);
+    if (lane == 0) smem4[warp] = s;
+    __syncthreads();
+    const float res = smem4[0] + smem4[1] + smem4[2] + smem4[3];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ void load_bf16x4(const __nv_bfloat16* ptr, float& f0, float& f1, float& f2, float& f3) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+    const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+    const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+    const float2 a = __bfloat1622float2(lo);
+    const float2 b = __bfloat1622float2(hi);
+    f0 = a.x;
+    f1 = a.y;
+    f2 = b.x;
+    f3 = b.y;
+}
+
+// Compute sin/cos for half-split RoPE at position `pos`, pair index `pair_i` in [0, D/2).
+__device__ __forceinline__ void rope_sincos_d128(
+    int32_t pos,
+    int32_t pair_i,
+    float rope_theta,
+    float linear_factor,
+    float* s_out,
+    float* c_out
+) {
+    const double inv_freq = 1.0 / pow((double)rope_theta, (double)(2 * pair_i) / 128.0);
+    double ang = ((double)pos / (double)linear_factor) * inv_freq;
+    ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
+    sincosf((float)ang, s_out, c_out);
+}
+
+// Exact online-softmax merge of 4 warps' partial (m, l, acc[4]) over D=128 (4 dims/lane).
+// Writes normalized output o_out[0..127] and scalar lse (or NEG_INF if empty).
+__device__ __forceinline__ void reduce_4warp_attn_d128(
+    float m_w,
+    float l_w,
+    float a0,
+    float a1,
+    float a2,
+    float a3,
+    float* sh_m,         // [4]
+    float* sh_l,         // [4]
+    float* sh_acc,       // [4][128]
+    float* out_f32_128,  // [128] (or nullptr if caller consumes sh_acc/regs)
+    float* out_lse
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) {
+        sh_m[warp] = m_w;
+        sh_l[warp] = l_w;
+    }
+    sh_acc[warp * 128 + lane * 4 + 0] = a0;
+    sh_acc[warp * 128 + lane * 4 + 1] = a1;
+    sh_acc[warp * 128 + lane * 4 + 2] = a2;
+    sh_acc[warp * 128 + lane * 4 + 3] = a3;
+    __syncthreads();
+
+    float m_all = fmaxf(fmaxf(sh_m[0], sh_m[1]), fmaxf(sh_m[2], sh_m[3]));
+    if (m_all <= VALID_LSE) {
+        if (out_f32_128 != nullptr) out_f32_128[tid] = 0.0f;
+        if (tid == 0 && out_lse != nullptr) *out_lse = NEG_INF;
+        return;
+    }
+    float w0 = (sh_m[0] > VALID_LSE && sh_l[0] > 0.0f) ? expf(sh_m[0] - m_all) : 0.0f;
+    float w1 = (sh_m[1] > VALID_LSE && sh_l[1] > 0.0f) ? expf(sh_m[1] - m_all) : 0.0f;
+    float w2 = (sh_m[2] > VALID_LSE && sh_l[2] > 0.0f) ? expf(sh_m[2] - m_all) : 0.0f;
+    float w3 = (sh_m[3] > VALID_LSE && sh_l[3] > 0.0f) ? expf(sh_m[3] - m_all) : 0.0f;
+    float l_all = w0 * sh_l[0] + w1 * sh_l[1] + w2 * sh_l[2] + w3 * sh_l[3];
+    float inv_l = (l_all > 1e-30f) ? (1.0f / l_all) : 0.0f;
+    float val = (w0 * sh_acc[0 * 128 + tid] + w1 * sh_acc[1 * 128 + tid] +
+                 w2 * sh_acc[2 * 128 + tid] + w3 * sh_acc[3 * 128 + tid]) * inv_l;
+    if (out_f32_128 != nullptr) out_f32_128[tid] = val;
+    if (tid == 0 && out_lse != nullptr) {
+        *out_lse = (l_all > 0.0f) ? (m_all + logf(fmaxf(l_all, 1e-30f))) : NEG_INF;
+    }
+}
+
+} // namespace m3tis_ark
+
+extern "C" {
+
+// ============================================================================
+// 1. Standard RMSNorm (BF16 -> BF16), arbitrary hidden_size H.
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_rmsnorm_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out,
+    int32_t rows,
+    int32_t H,
+    float eps,
+    int32_t add_one
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[8];
+
+    const __nv_bfloat16* xr = x + (size_t)r * H;
+    __nv_bfloat16* yr = out + (size_t)r * H;
+
+    float sq = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        float v = __bfloat162float(xr[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = m3tis_ark::warp_sum(sq);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_ark::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot / (float)H + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+
+    for (int i = tid; i < H; i += 256) {
+        float v = __bfloat162float(xr[i]) * inv;
+        float wv = __bfloat162float(w[i]);
+        if (add_one) wv += 1.0f;
+        yr[i] = __float2bfloat16_rn(v * wv);
+    }
+}
+
+// ============================================================================
+// 2. In-place BF16 residual add: x[i] = bf16(f32(x[i]) + f32(delta[i])).
+// Launch: grid((count + 255) / 256, 1, 1), block(256, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_residual_add_bf16(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ delta,
+    int32_t count
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= count) return;
+    x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(delta[i]));
+}
+
+// ============================================================================
+// 3. Fused QK-Norm + Half-Split RoPE (D=128) + optional V copy / dense KV write.
+// Launch: grid(rows, nh_q + nh_kv, 1), block(128, 1, 1)
+// If dense_max_seq > 0: k_exp and v_out are indexed by `((pos0 + r) % dense_max_seq) * nh_kv * 128`.
+// Otherwise: k_exp and v_out are indexed by `r * nh_kv * 128`.
+// ============================================================================
+__global__ void m3tis_ark_qknorm_rope_d128(
+    const __nv_bfloat16* __restrict__ q_raw,      // [rows, q_stride]
+    const __nv_bfloat16* __restrict__ k_raw,      // [rows, kv_stride]
+    const __nv_bfloat16* __restrict__ v_raw,      // nullable [rows, kv_stride]
+    const __nv_bfloat16* __restrict__ q_norm_w,   // nullable [128]
+    const __nv_bfloat16* __restrict__ k_norm_w,   // nullable [128]
+    __nv_bfloat16* __restrict__ q_exp_out,        // [rows, nh_q, 128]
+    __nv_bfloat16* __restrict__ k_norope_out,     // nullable [rows, nh_kv, 128]
+    __nv_bfloat16* __restrict__ k_exp_out,        // [rows or dense_max_seq, nh_kv, 128]
+    __nv_bfloat16* __restrict__ v_out,            // nullable [rows or dense_max_seq, nh_kv, 128]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t q_stride,
+    int32_t kv_stride,
+    int32_t pos0,
+    int32_t dense_max_seq,
+    float rope_theta,
+    float rope_linear_factor,
+    float eps,
+    int32_t add_one_norm,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int r = blockIdx.x;
+    const int head_blk = blockIdx.y;
+    const int d = threadIdx.x; // 0..127
+    if (r >= rows) return;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
+
+    __shared__ float smem[4];
+    __shared__ float x_sh[128];
+
+    const bool is_q = head_blk < nh_q;
+    const __nv_bfloat16* norm_w;
+    float xv;
+    if (is_q) {
+        xv = __bfloat162float(q_raw[(size_t)r * q_stride + (size_t)head_blk * 128 + d]);
+        norm_w = q_norm_w;
+    } else {
+        const int kh = head_blk - nh_q;
+        xv = __bfloat162float(k_raw[(size_t)r * kv_stride + (size_t)kh * 128 + d]);
+        norm_w = k_norm_w;
+    }
+
+    float normed = xv;
+    if (norm_w != nullptr) {
+        float tot = m3tis_ark::block_sum_128(xv * xv, smem);
+        float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+        float wv = __bfloat162float(norm_w[d]);
+        if (add_one_norm) wv += 1.0f;
+        normed = __bfloat162float(__float2bfloat16_rn(xv * inv * wv));
+    }
+    x_sh[d] = normed;
+    __syncthreads();
+
+    if (!is_q && k_norope_out != nullptr) {
+        const int kh = head_blk - nh_q;
+        k_norope_out[((size_t)r * nh_kv + kh) * 128 + d] = __float2bfloat16_rn(normed);
+    }
+
+    const int pair_i = (d < 64) ? d : (d - 64);
+    float s, c;
+    m3tis_ark::rope_sincos_d128(pos0 + r, pair_i, rope_theta, rope_linear_factor, &s, &c);
+    float rot_v = (d < 64) ? (x_sh[d] * c - x_sh[d + 64] * s) : (x_sh[d] * c + x_sh[d - 64] * s);
+
+    if (is_q) {
+        q_exp_out[((size_t)r * nh_q + head_blk) * 128 + d] = __float2bfloat16_rn(rot_v);
+    } else {
+        const int kh = head_blk - nh_q;
+        const size_t dst_row = (dense_max_seq > 0) ? (size_t)((pos0 + r) % dense_max_seq) : (size_t)r;
+        const size_t dst_off = (dst_row * nh_kv + kh) * 128 + d;
+        k_exp_out[dst_off] = __float2bfloat16_rn(rot_v);
+        if (v_out != nullptr && v_raw != nullptr) {
+            v_out[dst_off] = v_raw[(size_t)r * kv_stride + (size_t)kh * 128 + d];
+        }
+    }
+}
+
+// ============================================================================
+// 4. Q-Tiled Dense Causal GQA Prefill Attention (D=128, 32 queries/CTA, KV_TILE=16).
+// 8 warps x 4 queries/warp share 16-token BF16 K/V tiles in 8 KiB smem -> 32x fewer KV HBM reads!
+// Launch: grid((rows + 31) / 32, nh_q, 1), block(256, 1, 1)
+// ============================================================================
+__global__ void __launch_bounds__(256) m3tis_ark_dense_gqa_prefill_d128(
+    const __nv_bfloat16* __restrict__ q_exp,   // [rows, nh_q, 128]
+    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 128]
+    __nv_bfloat16* __restrict__ out_bf16,      // [rows, nh_q, 128]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t pos0,
+    float attn_scale
+) {
+    const int r_base = blockIdx.x * 32;
+    const int hq = blockIdx.y;
+    if (r_base >= rows || hq >= nh_q) return;
+
+    const int tid = threadIdx.x; // 0..255
+    const int lane = tid & 31;   // 0..31 -> 4 dims/lane
+    const int warp = tid >> 5;   // 0..7  -> 4 queries/warp
+    const int hkv = hq / (nh_q / nh_kv);
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m_w[4] = {m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF};
+    float l_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int r_q[4];
+    int lim_q[4];
+
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        const int r = r_base + warp * 4 + qi;
+        r_q[qi] = r;
+        if (r < rows) {
+            lim_q[qi] = pos0 + r + 1;
+            m3tis_ark::load_bf16x4(
+                q_exp + ((size_t)r * nh_q + hq) * 128 + lane * 4,
+                q0[qi], q1[qi], q2[qi], q3[qi]
+            );
+        } else {
+            lim_q[qi] = 0;
+            q0[qi] = q1[qi] = q2[qi] = q3[qi] = 0.0f;
+        }
+    }
+
+    const int last_r = min(r_base + 31, rows - 1);
+    const int t_max = pos0 + last_r + 1;
+
+    __shared__ __align__(16) __nv_bfloat16 k_sh[16][128];
+    __shared__ __align__(16) __nv_bfloat16 v_sh[16][128];
+
+    const int k_row = tid >> 4;        // 0..15
+    const int k_col8 = (tid & 15) * 8; // 0, 8, ..., 120
+
+    for (int t0 = 0; t0 < t_max; t0 += 16) {
+        const int t_load = t0 + k_row;
+        if (t_load < t_max) {
+            const size_t kv_off = ((size_t)t_load * nh_kv + hkv) * 128 + k_col8;
+            *reinterpret_cast<uint4*>(&k_sh[k_row][k_col8]) =
+                *reinterpret_cast<const uint4*>(k_cache + kv_off);
+            *reinterpret_cast<uint4*>(&v_sh[k_row][k_col8]) =
+                *reinterpret_cast<const uint4*>(v_cache + kv_off);
+        }
+        __syncthreads();
+
+        const int tile_len = min(16, t_max - t0);
+        for (int tk = 0; tk < tile_len; ++tk) {
+            const int t = t0 + tk;
+            float k0, k1, k2, k3;
+            float v0, v1, v2, v3;
+            m3tis_ark::load_bf16x4(&k_sh[tk][lane * 4], k0, k1, k2, k3);
+            m3tis_ark::load_bf16x4(&v_sh[tk][lane * 4], v0, v1, v2, v3);
+#pragma unroll
+            for (int qi = 0; qi < 4; ++qi) {
+                if (t < lim_q[qi]) {
+                    float dot = m3tis_ark::warp_sum(
+                        fmaf(q0[qi], k0, fmaf(q1[qi], k1, fmaf(q2[qi], k2, q3[qi] * k3)))
+                    ) * attn_scale;
+                    float m_new = fmaxf(m_w[qi], dot);
+                    float alpha = (m_w[qi] > m3tis_ark::VALID_LSE) ? expf(m_w[qi] - m_new) : 0.0f;
+                    float p = expf(dot - m_new);
+                    l_w[qi] = l_w[qi] * alpha + p;
+                    m_w[qi] = m_new;
+                    a0[qi] = fmaf(p, v0, a0[qi] * alpha);
+                    a1[qi] = fmaf(p, v1, a1[qi] * alpha);
+                    a2[qi] = fmaf(p, v2, a2[qi] * alpha);
+                    a3[qi] = fmaf(p, v3, a3[qi] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        const int r = r_q[qi];
+        if (r < rows) {
+            const float inv_l = (l_w[qi] > 1e-30f) ? (1.0f / l_w[qi]) : 0.0f;
+            __nv_bfloat16* dst = out_bf16 + ((size_t)r * nh_q + hq) * 128 + lane * 4;
+            dst[0] = __float2bfloat16_rn(a0[qi] * inv_l);
+            dst[1] = __float2bfloat16_rn(a1[qi] * inv_l);
+            dst[2] = __float2bfloat16_rn(a2[qi] * inv_l);
+            dst[3] = __float2bfloat16_rn(a3[qi] * inv_l);
+        }
+    }
+}
+
+// ============================================================================
+// 5a. GQA-Grouped Dense Split-KV Decode (D=128, CUDA-graph-ready via ctrl_ptr).
+// Loads each KV token ONCE from HBM across up to 4 query heads sharing `hkv`!
+// Launch: grid(nh_kv, num_splits, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void __launch_bounds__(128) m3tis_ark_dense_gqa_decode_split_d128(
+    const __nv_bfloat16* __restrict__ q_exp,   // [nh_q, 128]
+    const __nv_bfloat16* __restrict__ k_cache, // [max_seq, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_cache, // [max_seq, nh_kv, 128]
+    float* __restrict__ o_part,                // [nh_q, num_splits, 128]
+    float* __restrict__ lse_part,              // [nh_q, num_splits]
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t num_splits,
+    int32_t pos0,
+    float attn_scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int hkv = blockIdx.x;
+    const int sp = blockIdx.y;
+    if (hkv >= nh_kv || sp >= num_splits) return;
+    if (ctrl_ptr != nullptr) pos0 = ctrl_ptr[0];
+    const int G = nh_q / nh_kv;
+    const int kv_len = pos0 + 1;
+    const int chunk = (kv_len + num_splits - 1) / num_splits;
+    const int t_lo = sp * chunk;
+    const int t_hi = min(t_lo + chunk, kv_len);
+
+    const int tid = threadIdx.x;
+    if (t_lo >= t_hi) {
+        for (int g = 0; g < G; ++g) {
+            const int out_idx = (hkv * G + g) * num_splits + sp;
+            if (tid == 0) lse_part[out_idx] = m3tis_ark::NEG_INF;
+            o_part[(size_t)out_idx * 128 + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float sh_m[4];
+    __shared__ float sh_l[4];
+    __shared__ float sh_acc[4 * 128];
+
+    for (int g_base = 0; g_base < G; g_base += 4) {
+        const int g_cnt = min(4, G - g_base);
+        float q0[4], q1[4], q2[4], q3[4];
+        float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float m_w[4] = {m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF};
+        float l_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+        for (int gi = 0; gi < 4; ++gi) {
+            if (gi < g_cnt) {
+                const int hq = hkv * G + g_base + gi;
+                m3tis_ark::load_bf16x4(q_exp + (size_t)hq * 128 + lane * 4, q0[gi], q1[gi], q2[gi], q3[gi]);
+            } else {
+                q0[gi] = q1[gi] = q2[gi] = q3[gi] = 0.0f;
+            }
+        }
+
+        for (int t = t_lo + warp; t < t_hi; t += 4) {
+            const size_t kv_off = ((size_t)t * nh_kv + hkv) * 128 + lane * 4;
+            float k0, k1, k2, k3;
+            float v0, v1, v2, v3;
+            m3tis_ark::load_bf16x4(k_cache + kv_off, k0, k1, k2, k3);
+            m3tis_ark::load_bf16x4(v_cache + kv_off, v0, v1, v2, v3);
+#pragma unroll
+            for (int gi = 0; gi < 4; ++gi) {
+                if (gi < g_cnt) {
+                    float dot = m3tis_ark::warp_sum(
+                        fmaf(q0[gi], k0, fmaf(q1[gi], k1, fmaf(q2[gi], k2, q3[gi] * k3)))
+                    ) * attn_scale;
+                    float m_new = fmaxf(m_w[gi], dot);
+                    float alpha = (m_w[gi] > m3tis_ark::VALID_LSE) ? expf(m_w[gi] - m_new) : 0.0f;
+                    float p = expf(dot - m_new);
+                    l_w[gi] = l_w[gi] * alpha + p;
+                    m_w[gi] = m_new;
+                    a0[gi] = fmaf(p, v0, a0[gi] * alpha);
+                    a1[gi] = fmaf(p, v1, a1[gi] * alpha);
+                    a2[gi] = fmaf(p, v2, a2[gi] * alpha);
+                    a3[gi] = fmaf(p, v3, a3[gi] * alpha);
+                }
+            }
+        }
+
+        for (int gi = 0; gi < g_cnt; ++gi) {
+            const int out_idx = (hkv * G + g_base + gi) * num_splits + sp;
+            m3tis_ark::reduce_4warp_attn_d128(
+                m_w[gi], l_w[gi], a0[gi], a1[gi], a2[gi], a3[gi], sh_m, sh_l, sh_acc,
+                o_part + (size_t)out_idx * 128,
+                lse_part + out_idx
+            );
+            __syncthreads();
+        }
+    }
+}
+
+// ============================================================================
+// 5b. Dense GQA Split-KV Reduce (D=128).
+// Launch: grid(nh_q, 1, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_dense_gqa_decode_reduce_d128(
+    const float* __restrict__ o_part,   // [nh_q, num_splits, 128]
+    const float* __restrict__ lse_part, // [nh_q, num_splits]
+    __nv_bfloat16* __restrict__ out_bf16,
+    int32_t nh_q,
+    int32_t num_splits
+) {
+    const int hq = blockIdx.x;
+    const int d = threadIdx.x;
+    if (hq >= nh_q) return;
+
+    float m_all = m3tis_ark::NEG_INF;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        m_all = fmaxf(m_all, lse_part[hq * num_splits + sp]);
+    }
+    if (m_all <= m3tis_ark::VALID_LSE) {
+        out_bf16[(size_t)hq * 128 + d] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+    float z = 0.0f;
+    float acc = 0.0f;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        float lse = lse_part[hq * num_splits + sp];
+        if (lse > m3tis_ark::VALID_LSE) {
+            float w = expf(lse - m_all);
+            z += w;
+            acc = fmaf(w, o_part[((size_t)hq * num_splits + sp) * 128 + d], acc);
+        }
+    }
+    out_bf16[(size_t)hq * 128 + d] = __float2bfloat16_rn(acc / fmaxf(z, 1e-30f));
+}
+
+// ============================================================================
+// 6. Fast GPU Argmax over FP32 logits (2-stage reduction).
+// ============================================================================
+__global__ void m3tis_ark_argmax_part_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_vals,
+    int32_t* __restrict__ part_idxs,
+    int32_t n
+) {
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * 256;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = blockIdx.x * 256 + tid; i < n; i += stride) {
+        float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    __shared__ float sh_v[256];
+    __shared__ int32_t sh_i[256];
+    sh_v[tid] = best_v;
+    sh_i[tid] = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (sh_v[tid + s] > sh_v[tid] || (sh_v[tid + s] == sh_v[tid] && sh_i[tid + s] < sh_i[tid])) {
+                sh_v[tid] = sh_v[tid + s];
+                sh_i[tid] = sh_i[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        part_vals[blockIdx.x] = sh_v[0];
+        part_idxs[blockIdx.x] = sh_i[0];
+    }
+}
+
+__global__ void m3tis_ark_argmax_reduce_f32(
+    const float* __restrict__ part_vals,
+    const int32_t* __restrict__ part_idxs,
+    int32_t* __restrict__ out_idx,
+    int32_t num_parts
+) {
+    const int tid = threadIdx.x;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < num_parts; i += 256) {
+        float v = part_vals[i];
+        int32_t idx = part_idxs[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    __shared__ float sh_v[256];
+    __shared__ int32_t sh_i[256];
+    sh_v[tid] = best_v;
+    sh_i[tid] = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (sh_v[tid + s] > sh_v[tid] || (sh_v[tid + s] == sh_v[tid] && sh_i[tid + s] < sh_i[tid])) {
+                sh_v[tid] = sh_v[tid + s];
+                sh_i[tid] = sh_i[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_idx[0] = sh_i[0];
+}
+
+// ============================================================================
+// 7. Fused Ark-GDN LoRA-B + Residual Add + Optional QK-Norm Rec (D=128).
+// Computes q_r = q_norm_rec(q_raw + lora_mid_q @ B_q_t), k_r, v_r in ONE launch!
+// Launch: grid(rows, nh_q + 2 * nh_kv, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_lora_b_add_norm_d128(
+    const __nv_bfloat16* __restrict__ q_raw,       // [rows, q_stride]
+    const __nv_bfloat16* __restrict__ k_raw,       // [rows, kv_stride]
+    const __nv_bfloat16* __restrict__ v_raw,       // [rows, kv_stride]
+    const __nv_bfloat16* __restrict__ lora_mid,    // [rows, r_q + r_k + r_v]
+    const __nv_bfloat16* __restrict__ q_b_t,       // [r_q, nh_q * 128]
+    const __nv_bfloat16* __restrict__ k_b_t,       // [r_k, nh_kv * 128]
+    const __nv_bfloat16* __restrict__ v_b_t,       // [r_v, nh_kv * 128]
+    const __nv_bfloat16* __restrict__ q_norm_rec,  // nullable [128]
+    const __nv_bfloat16* __restrict__ k_norm_rec,  // nullable [128]
+    __nv_bfloat16* __restrict__ q_r_out,           // [rows, nh_q, 128]
+    __nv_bfloat16* __restrict__ k_r_out,           // [rows, nh_kv, 128]
+    __nv_bfloat16* __restrict__ v_r_out,           // [rows, nh_kv, 128]
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t q_stride,
+    int32_t kv_stride,
+    int32_t r_q,
+    int32_t r_k,
+    int32_t r_v,
+    float eps,
+    int32_t add_one_norm
+) {
+    const int r = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int d = threadIdx.x; // 0..127
+    if (r >= rows) return;
+
+    __shared__ float mid_sh[256];
+    __shared__ float smem[4];
+
+    const int mid_stride = r_q + r_k + r_v;
+    const __nv_bfloat16* mid_row = lora_mid + (size_t)r * mid_stride;
+
+    int rank, out_dim, col;
+    const __nv_bfloat16* b_t;
+    const __nv_bfloat16* norm_w = nullptr;
+    __nv_bfloat16* dst;
+    float base_v;
+
+    if (blk < nh_q) {
+        rank = r_q;
+        out_dim = nh_q * 128;
+        col = blk * 128 + d;
+        b_t = q_b_t;
+        norm_w = q_norm_rec;
+        dst = q_r_out + ((size_t)r * nh_q + blk) * 128;
+        base_v = __bfloat162float(q_raw[(size_t)r * q_stride + col]);
+        for (int i = d; i < rank; i += 128) mid_sh[i] = __bfloat162float(mid_row[i]);
+    } else if (blk < nh_q + nh_kv) {
+        const int hkv = blk - nh_q;
+        rank = r_k;
+        out_dim = nh_kv * 128;
+        col = hkv * 128 + d;
+        b_t = k_b_t;
+        norm_w = k_norm_rec;
+        dst = k_r_out + ((size_t)r * nh_kv + hkv) * 128;
+        base_v = __bfloat162float(k_raw[(size_t)r * kv_stride + col]);
+        for (int i = d; i < rank; i += 128) mid_sh[i] = __bfloat162float(mid_row[r_q + i]);
+    } else {
+        const int hkv = blk - nh_q - nh_kv;
+        rank = r_v;
+        out_dim = nh_kv * 128;
+        col = hkv * 128 + d;
+        b_t = v_b_t;
+        dst = v_r_out + ((size_t)r * nh_kv + hkv) * 128;
+        base_v = __bfloat162float(v_raw[(size_t)r * kv_stride + col]);
+        for (int i = d; i < rank; i += 128) mid_sh[i] = __bfloat162float(mid_row[r_q + r_k + i]);
+    }
+    __syncthreads();
+
+    float delta = 0.0f;
+    for (int i = 0; i < rank; ++i) {
+        delta = fmaf(mid_sh[i], __bfloat162float(b_t[(size_t)i * out_dim + col]), delta);
+    }
+    // Match PyTorch BF16 linear + residual add rounding: (raw + dq_bf16)
+    float sum_v = __bfloat162float(__float2bfloat16_rn(base_v + __bfloat162float(__float2bfloat16_rn(delta))));
+
+    if (norm_w != nullptr) {
+        float tot = m3tis_ark::block_sum_128(sum_v * sum_v, smem);
+        float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+        float wv = __bfloat162float(norm_w[d]);
+        if (add_one_norm) wv += 1.0f;
+        sum_v = sum_v * inv * wv;
+    }
+    dst[d] = __float2bfloat16_rn(sum_v);
+}
+
+// ============================================================================
+// 8. Block-Exit Ark-GDN Single-Token Decode: Route + Block Evict + Ring Write (D=128).
+// Zero host-GPU syncs, CUDA-graph-ready via ctrl_ptr[0] = offset.
+// Launch: grid(nh_kv, 1, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_decode_route_ring_d128(
+    const __nv_bfloat16* __restrict__ k_norope,     // [nh_kv, 128]
+    const __nv_bfloat16* __restrict__ k_exp,        // [nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_cur,        // [nh_kv, 128]
+    const __nv_bfloat16* __restrict__ k_r_cur,      // [nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_r_cur,      // [nh_kv, 128]
+    const float* __restrict__ gates_raw,            // [3*nh_kv + nh_q]: [a, b, router, mass]
+    const float* __restrict__ a_log,                // [nh_kv]
+    const float* __restrict__ dt_bias,              // [nh_kv]
+    const float* __restrict__ b_proj_bias,          // [nh_kv]
+    const float* __restrict__ router_proj_bias,     // [nh_kv]
+    const float* __restrict__ router_stat_weights,  // [nh_kv, 3]
+    const float* __restrict__ router_threshold,     // [nh_kv]
+    // Mutable layer state:
+    __nv_bfloat16* __restrict__ sink_k,             // [nh_kv, S, 128]
+    __nv_bfloat16* __restrict__ sink_v,             // [nh_kv, S, 128]
+    __nv_bfloat16* __restrict__ ring_k_exp,         // [nh_kv, W, 128]
+    __nv_bfloat16* __restrict__ ring_v,             // [nh_kv, W, 128]
+    __nv_bfloat16* __restrict__ ring_k_r,           // [nh_kv, W, 128]
+    __nv_bfloat16* __restrict__ ring_v_r,           // [nh_kv, W, 128]
+    float* __restrict__ ring_g,                     // [nh_kv, W]
+    __nv_bfloat16* __restrict__ ring_beta,          // [nh_kv, W]
+    int32_t* __restrict__ ring_pos,                 // [W]
+    float* __restrict__ ring_win_mid,               // [nh_kv, W]
+    float* __restrict__ ring_partial_score,         // [nh_kv, W]
+    // Running router moments & decayed evicted count:
+    float* __restrict__ k_sum,                      // [nh_kv, 128]
+    float* __restrict__ knov_sum,                   // [nh_kv]
+    float* __restrict__ knov_sq,                    // [nh_kv]
+    float* __restrict__ vnorm_sum,                  // [nh_kv]
+    float* __restrict__ vnorm_sq,                   // [nh_kv]
+    float* __restrict__ wmid_sum,                   // [nh_kv]
+    float* __restrict__ wmid_sq,                    // [nh_kv]
+    float* __restrict__ blk_sum,                    // [nh_kv]
+    float* __restrict__ blk_sq,                     // [nh_kv]
+    uint8_t* __restrict__ pending_keep_block,       // [nh_kv]
+    float* __restrict__ d_eff,                      // [nh_kv]
+    // Paged global KV pool:
+    __nv_bfloat16* __restrict__ global_k_pool,      // [cap_blocks, kv_block_size, 128]
+    __nv_bfloat16* __restrict__ global_v_pool,      // [cap_blocks, kv_block_size, 128]
+    int32_t* __restrict__ block_table,              // [nh_kv, max_blocks_per_head]
+    int32_t* __restrict__ kv_lens,                  // [nh_kv]
+    int32_t* __restrict__ next_free_block,          // [1]
+    // Scratch outputs for GDN eviction kernel:
+    __nv_bfloat16* __restrict__ ev_k_r,             // [nh_kv, 128]
+    __nv_bfloat16* __restrict__ ev_v_r,             // [nh_kv, 128]
+    float* __restrict__ ev_g,                       // [nh_kv]
+    __nv_bfloat16* __restrict__ ev_beta,            // [nh_kv]
+    uint8_t* __restrict__ ev_keep,                  // [nh_kv]
+    // Scalars:
+    int32_t nh_kv,
+    int32_t S,
+    int32_t W,
+    int32_t B_span,
+    int32_t kv_block_size,
+    int32_t max_blocks_per_head,
+    int32_t cap_blocks,
+    int32_t pos0,
+    int32_t force_mode, // 0=learned, 1=window_only, 2=no_gdn
+    float threshold_scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int hkv = blockIdx.x;
+    const int d = threadIdx.x; // 0..127
+    if (hkv >= nh_kv) return;
+    const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+
+    // 1. Sink prefix: offset < S
+    if (offset < S) {
+        const size_t dst = ((size_t)hkv * S + offset) * 128 + d;
+        sink_k[dst] = k_exp[(size_t)hkv * 128 + d];
+        sink_v[dst] = v_cur[(size_t)hkv * 128 + d];
+        return;
+    }
+
+    __shared__ float smem[4];
+    __shared__ int32_t sh_phys;
+    __shared__ int32_t sh_off;
+    __shared__ uint8_t sh_keep;
+
+    // 2. Ring eviction: offset >= S + W
+    if (offset >= S + W) {
+        const int32_t j_evict = offset - W;
+        const int32_t ev_slot = (j_evict - S) % W;
+
+        if (d == 0) {
+            if ((j_evict - S) % B_span == 0) {
+                const int32_t b_idx = (j_evict - S) / B_span;
+                int32_t w_cnt = b_idx * B_span;
+                float ws = wmid_sum[hkv];
+                float wq = wmid_sq[hkv];
+                const float w1 = router_stat_weights[hkv * 3 + 1];
+                float top1 = m3tis_ark::NEG_INF;
+                float top2 = m3tis_ark::NEG_INF;
+                for (int bi = 0; bi < B_span; ++bi) {
+                    const int slot_bi = (j_evict + bi - S) % W;
+                    const float wm_log = logf(ring_win_mid[(size_t)hkv * W + slot_bi] + 1e-4f);
+                    w_cnt += 1;
+                    ws += wm_log;
+                    wq += wm_log * wm_log;
+                    const float mean = ws / (float)w_cnt;
+                    const float std = sqrtf(fmaxf(wq / (float)w_cnt - mean * mean, 1e-4f));
+                    const float z_wm = fminf(fmaxf((wm_log - mean) / std, -4.0f), 4.0f);
+                    const float sc = ring_partial_score[(size_t)hkv * W + slot_bi] + w1 * z_wm;
+                    if (sc >= top1) {
+                        top2 = top1;
+                        top1 = sc;
+                    } else if (sc > top2) {
+                        top2 = sc;
+                    }
+                }
+                wmid_sum[hkv] = ws;
+                wmid_sq[hkv] = wq;
+                const float blk_score = (B_span >= 2) ? (0.5f * (top1 + top2)) : top1;
+                const int32_t b_cnt = b_idx + 1;
+                const float bs = blk_sum[hkv] + blk_score;
+                const float bq = blk_sq[hkv] + blk_score * blk_score;
+                blk_sum[hkv] = bs;
+                blk_sq[hkv] = bq;
+                const float b_mean = bs / (float)b_cnt;
+                const float b_std = sqrtf(fmaxf(bq / (float)b_cnt - b_mean * b_mean, 1e-4f));
+                const float z_blk = fminf(fmaxf((blk_score - b_mean) / b_std, -4.0f), 4.0f);
+                pending_keep_block[hkv] =
+                    (force_mode == 1) ? 0u : ((z_blk >= router_threshold[hkv] * threshold_scale) ? 1u : 0u);
+            }
+            sh_keep = pending_keep_block[hkv];
+        }
+        __syncthreads();
+
+        const uint8_t keep_j = sh_keep;
+        const size_t ev_vec_off = ((size_t)hkv * W + ev_slot) * 128 + d;
+        ev_k_r[(size_t)hkv * 128 + d] = ring_k_r[ev_vec_off];
+        ev_v_r[(size_t)hkv * 128 + d] = ring_v_r[ev_vec_off];
+        if (d == 0) {
+            const float g_ev = ring_g[(size_t)hkv * W + ev_slot];
+            ev_g[hkv] = g_ev;
+            ev_beta[hkv] = ring_beta[(size_t)hkv * W + ev_slot];
+            ev_keep[hkv] = keep_j;
+            d_eff[hkv] = d_eff[hkv] * expf(fmaxf(g_ev, -80.0f)) + ((keep_j != 0) ? 0.0f : 1.0f);
+        }
+
+        if (keep_j != 0) {
+            if (d == 0) {
+                const int32_t pos_g = kv_lens[hkv];
+                const int32_t l_blk = pos_g / kv_block_size;
+                const int32_t off_in_blk = pos_g % kv_block_size;
+                int32_t phys = -1;
+                if (l_blk < max_blocks_per_head) {
+                    if (off_in_blk == 0) {
+                        phys = atomicAdd(next_free_block, 1);
+                        if (phys < cap_blocks) {
+                            block_table[(size_t)hkv * max_blocks_per_head + l_blk] = phys;
+                        }
+                    } else {
+                        phys = block_table[(size_t)hkv * max_blocks_per_head + l_blk];
+                    }
+                    if (phys >= 0 && phys < cap_blocks) {
+                        kv_lens[hkv] = pos_g + 1;
+                    } else {
+                        phys = -1;
+                    }
+                }
+                sh_phys = phys;
+                sh_off = off_in_blk;
+            }
+            __syncthreads();
+            if (sh_phys >= 0) {
+                const size_t dst = ((size_t)sh_phys * kv_block_size + sh_off) * 128 + d;
+                global_k_pool[dst] = ring_k_exp[ev_vec_off];
+                global_v_pool[dst] = ring_v[ev_vec_off];
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Current token write-time router features (k_nov, v_norm, router_proj) + ring write
+    const float kn_v = __bfloat162float(k_norope[(size_t)hkv * 128 + d]);
+    const float v_v = __bfloat162float(v_cur[(size_t)hkv * 128 + d]);
+
+    const float kn_sq = m3tis_ark::block_sum_128(kn_v * kn_v, smem);
+    const float k_hat = kn_v / fmaxf(sqrtf(kn_sq), 1e-12f);
+
+    const float ks_old = k_sum[(size_t)hkv * 128 + d];
+    const float ks_sq = m3tis_ark::block_sum_128(ks_old * ks_old, smem);
+    const float dot_ks = m3tis_ark::block_sum_128(k_hat * ks_old, smem);
+    const float v_sq = m3tis_ark::block_sum_128(v_v * v_v, smem);
+
+    k_sum[(size_t)hkv * 128 + d] = ks_old + k_hat;
+
+    const int32_t cur_slot = (offset - S) % W;
+    if (d == 0) {
+        const int32_t prev_cnt = offset - S;
+        const int32_t new_cnt = prev_cnt + 1;
+        const float knov_cur =
+            (prev_cnt > 0) ? fmaxf(1.0f - dot_ks / fmaxf(sqrtf(ks_sq), 1e-12f), 1e-4f) : 1e-4f;
+        const float kns = knov_sum[hkv] + knov_cur;
+        const float knq = knov_sq[hkv] + knov_cur * knov_cur;
+        knov_sum[hkv] = kns;
+        knov_sq[hkv] = knq;
+        const float kn_m = kns / (float)new_cnt;
+        const float kn_sd = sqrtf(fmaxf(knq / (float)new_cnt - kn_m * kn_m, 1e-4f));
+        const float z_knov = fminf(fmaxf((knov_cur - kn_m) / kn_sd, -4.0f), 4.0f);
+
+        const float vnorm_log = logf(sqrtf(v_sq) + 1e-4f);
+        const float vns = vnorm_sum[hkv] + vnorm_log;
+        const float vnq = vnorm_sq[hkv] + vnorm_log * vnorm_log;
+        vnorm_sum[hkv] = vns;
+        vnorm_sq[hkv] = vnq;
+        const float vn_m = vns / (float)new_cnt;
+        const float vn_sd = sqrtf(fmaxf(vnq / (float)new_cnt - vn_m * vn_m, 1e-4f));
+        const float z_vnorm = fminf(fmaxf((vnorm_log - vn_m) / vn_sd, -4.0f), 4.0f);
+
+        const float r_raw = __bfloat162float(__float2bfloat16_rn(gates_raw[2 * nh_kv + hkv] + router_proj_bias[hkv]));
+        const float r_sem = 0.4f * tanhf(r_raw);
+        const float w0 = router_stat_weights[hkv * 3 + 0];
+        const float w2 = router_stat_weights[hkv * 3 + 2];
+        const float partial_cur = r_sem + w0 * z_knov + w2 * z_vnorm;
+
+        const float a_val = __bfloat162float(__float2bfloat16_rn(gates_raw[hkv]));
+        const float g_cur = -expf(a_log[hkv]) * m3tis_ark::softplus_f32(a_val + dt_bias[hkv]);
+        const float b_val = __bfloat162float(__float2bfloat16_rn(gates_raw[nh_kv + hkv] + b_proj_bias[hkv]));
+        const __nv_bfloat16 beta_cur = __float2bfloat16_rn(m3tis_ark::sigmoid_f32(b_val));
+
+        ring_g[(size_t)hkv * W + cur_slot] = g_cur;
+        ring_beta[(size_t)hkv * W + cur_slot] = beta_cur;
+        ring_win_mid[(size_t)hkv * W + cur_slot] = 0.0f;
+        ring_partial_score[(size_t)hkv * W + cur_slot] = partial_cur;
+        if (hkv == 0) ring_pos[cur_slot] = offset;
+    }
+
+    const size_t cur_vec_off = ((size_t)hkv * W + cur_slot) * 128 + d;
+    ring_k_exp[cur_vec_off] = k_exp[(size_t)hkv * 128 + d];
+    ring_v[cur_vec_off] = v_cur[(size_t)hkv * 128 + d];
+    ring_k_r[cur_vec_off] = k_r_cur[(size_t)hkv * 128 + d];
+    ring_v_r[cur_vec_off] = v_r_cur[(size_t)hkv * 128 + d];
+}
+
+// ============================================================================
+// 9. Fused Register-Resident GDN Eviction Update + All-G Query Readout (D=128).
+// Reads gdn_state[hkv, 128, 128] ONCE into registers, updates on exiting token,
+// updates d_eff[hkv], reads out all G query heads from registers, writes state ONCE!
+// Launch: grid(nh_kv, 4, 1), block(32, 4, 1)
+// ============================================================================
+__global__ void __launch_bounds__(128) m3tis_ark_gdn_decode_evict_and_readout_d128(
+    const __nv_bfloat16* __restrict__ q_r,        // [nh_q, 128]
+    const __nv_bfloat16* __restrict__ ev_k_r,     // [nh_kv, 128]
+    const __nv_bfloat16* __restrict__ ev_v_r,     // [nh_kv, 128]
+    const float* __restrict__ ev_g,               // [nh_kv]
+    const __nv_bfloat16* __restrict__ ev_beta,    // [nh_kv]
+    const uint8_t* __restrict__ ev_keep,          // [nh_kv]
+    const float* __restrict__ gdn_scale,          // [nh_q, 128]
+    float* __restrict__ gdn_state,                // [nh_kv, 128, 128]
+    const float* __restrict__ d_eff,              // [nh_kv] (already updated by decode_route_ring)
+    float* __restrict__ o_gdn_out,                // [nh_q, 128]
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t S,
+    int32_t W,
+    int32_t pos0,
+    int32_t force_mode,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+    if (offset < S + W) return;
+
+    const int hkv = blockIdx.x;
+    const int v_blk = blockIdx.y; // 0..3
+    const int tx = threadIdx.x;   // 0..31 -> V col offset
+    const int ty = threadIdx.y;   // 0..3  -> 32 rows of K
+    const int tid = ty * 32 + tx; // 0..127
+    const int v_col = v_blk * 32 + tx;
+    const int G = nh_q / nh_kv;
+
+    const size_t s_base = (size_t)hkv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        s_reg[j] = gdn_state[s_base + (size_t)(ty * 32 + j) * 128 + v_col];
+    }
+
+    __shared__ float k_sh[128];
+    __shared__ float q_sh[128];
+    __shared__ float red[4][32];
+
+    const float kv = __bfloat162float(ev_k_r[(size_t)hkv * 128 + tid]);
+    const float k2 = m3tis_ark::warp_sum(kv * kv);
+    if (tx == 0) red[ty][0] = k2;
+    __syncthreads();
+    const float k_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f);
+    k_sh[tid] = kv * k_norm;
+    __syncthreads();
+
+    const float g_ev = ev_g[hkv];
+    const uint8_t keep_j = ev_keep[hkv];
+    const float decay = expf(g_ev);
+    const float beta_eff = (keep_j != 0) ? 0.0f : __bfloat162float(ev_beta[hkv]);
+
+    float kv_part = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        s_reg[j] *= decay;
+        kv_part = fmaf(s_reg[j], k_sh[ty * 32 + j], kv_part);
+    }
+    red[ty][tx] = kv_part;
+    __syncthreads();
+
+    const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+    const float v_val = __bfloat162float(ev_v_r[(size_t)hkv * 128 + v_col]);
+    const float delta = (v_val - kv_mem) * beta_eff;
+
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = fmaf(k_sh[k_idx], delta, s_reg[j]);
+        gdn_state[s_base + (size_t)k_idx * 128 + v_col] = s_reg[j];
+    }
+
+    const float d_new = d_eff[hkv];
+    if (force_mode != 0 || d_new <= 1e-6f) return;
+
+    // Read out all G query heads directly from registers!
+    for (int g = 0; g < G; ++g) {
+        const int hq = hkv * G + g;
+        const float qv = __bfloat162float(q_r[(size_t)hq * 128 + tid]);
+        const float q2 = m3tis_ark::warp_sum(qv * qv);
+        __syncthreads();
+        if (tx == 0) red[ty][0] = q2;
+        __syncthreads();
+        const float q_sum = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+        const float q_inv = (1.0f / fmaxf(sqrtf(q_sum), 1e-12f)) * m3tis_ark::INV_SQRT_128;
+        q_sh[tid] = qv * q_inv;
+        __syncthreads();
+
+        float o_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            o_part = fmaf(s_reg[j], q_sh[ty * 32 + j], o_part);
+        }
+        red[ty][tx] = o_part;
+        __syncthreads();
+
+        if (ty == 0) {
+            const float o_val = (red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx]) *
+                                gdn_scale[(size_t)hq * 128 + v_col];
+            o_gdn_out[(size_t)hq * 128 + v_col] = o_val;
+        }
+    }
+}
+
+// ============================================================================
+// 10. Decode Base Softmax Attention (Sinks U Active Ring) + win_mid Accumulation (D=128).
+// One CTA per KV head (handles all G query heads -> zero atomics for win_mid!).
+// Supports up to S + W <= 256.
+// Launch: grid(nh_kv, 1, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_decode_base_attn_winmid_d128(
+    const __nv_bfloat16* __restrict__ q_exp,      // [nh_q, 128]
+    const __nv_bfloat16* __restrict__ sink_k,     // [nh_kv, S, 128]
+    const __nv_bfloat16* __restrict__ sink_v,     // [nh_kv, S, 128]
+    const __nv_bfloat16* __restrict__ ring_k_exp, // [nh_kv, W, 128]
+    const __nv_bfloat16* __restrict__ ring_v,     // [nh_kv, W, 128]
+    const int32_t* __restrict__ ring_pos,         // [W]
+    float* __restrict__ ring_win_mid,             // [nh_kv, W]
+    float* __restrict__ o_base_out,               // [nh_q, 128]
+    float* __restrict__ lse_base_out,             // [nh_q]
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t S,
+    int32_t W,
+    int32_t win_min_d,
+    int32_t win_obs_w,
+    int32_t pos0,
+    float attn_scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int hkv = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    if (hkv >= nh_kv) return;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int G = nh_q / nh_kv;
+    const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+
+    const int sink_len = min(offset + 1, S);
+    const int n_ring = (offset < S) ? 0 : min(offset - S + 1, W);
+    const int total_k = sink_len + n_ring;
+
+    __shared__ float sc_sh[256];
+    __shared__ float p_ring_sum[256];
+    __shared__ float smem[4];
+
+    for (int i = tid; i < n_ring; i += 128) p_ring_sum[i] = 0.0f;
+    __syncthreads();
+
+    const __nv_bfloat16* sk_base = sink_k + (size_t)hkv * S * 128;
+    const __nv_bfloat16* sv_base = sink_v + (size_t)hkv * S * 128;
+    const __nv_bfloat16* rk_base = ring_k_exp + (size_t)hkv * W * 128;
+    const __nv_bfloat16* rv_base = ring_v + (size_t)hkv * W * 128;
+
+    for (int g = 0; g < G; ++g) {
+        const int hq = hkv * G + g;
+        float q0, q1, q2, q3;
+        m3tis_ark::load_bf16x4(q_exp + (size_t)hq * 128 + lane * 4, q0, q1, q2, q3);
+
+        for (int idx = warp; idx < total_k; idx += 4) {
+            const __nv_bfloat16* k_ptr = (idx < sink_len)
+                ? (sk_base + (size_t)idx * 128 + lane * 4)
+                : (rk_base + (size_t)(idx - sink_len) * 128 + lane * 4);
+            float k0, k1, k2, k3;
+            m3tis_ark::load_bf16x4(k_ptr, k0, k1, k2, k3);
+            float dot = m3tis_ark::warp_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)))) * attn_scale;
+            if (lane == 0) sc_sh[idx] = dot;
+        }
+        __syncthreads();
+
+        // Max across total_k
+        float local_m = m3tis_ark::NEG_INF;
+        for (int idx = tid; idx < total_k; idx += 128) {
+            local_m = fmaxf(local_m, sc_sh[idx]);
+        }
+        local_m = m3tis_ark::warp_max(local_m);
+        if (lane == 0) smem[warp] = local_m;
+        __syncthreads();
+        const float max_sc = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+        __syncthreads();
+
+        // Exp & sum
+        float local_s = 0.0f;
+        for (int idx = tid; idx < total_k; idx += 128) {
+            float e = expf(sc_sh[idx] - max_sc);
+            sc_sh[idx] = e;
+            local_s += e;
+        }
+        const float sum_e = m3tis_ark::block_sum_128(local_s, smem);
+        const float inv_s = 1.0f / fmaxf(sum_e, 1e-30f);
+        if (tid == 0) {
+            lse_base_out[hq] = max_sc + logf(fmaxf(sum_e, 1e-30f));
+        }
+
+        for (int idx = tid; idx < total_k; idx += 128) {
+            float p = sc_sh[idx] * inv_s;
+            sc_sh[idx] = p;
+            if (idx >= sink_len) {
+                p_ring_sum[idx - sink_len] += p;
+            }
+        }
+        __syncthreads();
+
+        // Accumulate V (thread tid owns dimension d = tid)
+        float acc = 0.0f;
+        for (int idx = 0; idx < sink_len; ++idx) {
+            acc = fmaf(sc_sh[idx], __bfloat162float(sv_base[(size_t)idx * 128 + tid]), acc);
+        }
+        for (int idx = 0; idx < n_ring; ++idx) {
+            acc = fmaf(sc_sh[sink_len + idx], __bfloat162float(rv_base[(size_t)idx * 128 + tid]), acc);
+        }
+        o_base_out[(size_t)hq * 128 + tid] = acc;
+        __syncthreads();
+    }
+
+    // Update ring_win_mid for slots inside [win_min_d, win_obs_w)
+    if (n_ring > 0) {
+        const float inv_g = 1.0f / (float)G;
+        for (int slot = tid; slot < n_ring; slot += 128) {
+            const int32_t dist = offset - ring_pos[slot];
+            if (dist >= win_min_d && dist < win_obs_w) {
+                ring_win_mid[(size_t)hkv * W + slot] += p_ring_sum[slot] * inv_g;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 11. GQA-Grouped Decode Paged Global Split-KV FlashDecoding (D=128).
+// Loads each paged KV token ONCE from HBM across up to 4 query heads sharing `hkv`!
+// Launch: grid(nh_kv, num_splits, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void __launch_bounds__(128) m3tis_ark_gdn_decode_global_split_d128(
+    const __nv_bfloat16* __restrict__ q_exp,         // [nh_q, 128]
+    const __nv_bfloat16* __restrict__ global_k_pool, // [cap_blocks, kv_block_size, 128]
+    const __nv_bfloat16* __restrict__ global_v_pool, // [cap_blocks, kv_block_size, 128]
+    const int32_t* __restrict__ block_table,         // [nh_kv, max_blocks_per_head]
+    const int32_t* __restrict__ kv_lens,             // [nh_kv]
+    float* __restrict__ o_part,                      // [nh_q, num_splits, 128]
+    float* __restrict__ lse_part,                    // [nh_q, num_splits]
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t num_splits,
+    int32_t kv_block_size,
+    int32_t max_blocks_per_head,
+    int32_t S,
+    int32_t W,
+    int32_t pos0,
+    int32_t force_mode,
+    float attn_scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int hkv = blockIdx.x;
+    const int sp = blockIdx.y;
+    if (hkv >= nh_kv || sp >= num_splits) return;
+    const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+    const int G = nh_q / nh_kv;
+    const int kv_len = (force_mode == 1 || offset < S + W) ? 0 : kv_lens[hkv];
+
+    const int tid = threadIdx.x;
+    const int chunk = (kv_len > 0) ? ((kv_len + num_splits - 1) / num_splits) : 0;
+    const int t_lo = sp * chunk;
+    const int t_hi = min(t_lo + chunk, kv_len);
+    if (kv_len <= 0 || t_lo >= t_hi) {
+        for (int g = 0; g < G; ++g) {
+            const int out_idx = (hkv * G + g) * num_splits + sp;
+            if (tid == 0) lse_part[out_idx] = m3tis_ark::NEG_INF;
+            o_part[(size_t)out_idx * 128 + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int32_t* bt = block_table + (size_t)hkv * max_blocks_per_head;
+    __shared__ float sh_m[4];
+    __shared__ float sh_l[4];
+    __shared__ float sh_acc[4 * 128];
+
+    for (int g_base = 0; g_base < G; g_base += 4) {
+        const int g_cnt = min(4, G - g_base);
+        float q0[4], q1[4], q2[4], q3[4];
+        float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float m_w[4] = {m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF};
+        float l_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+        for (int gi = 0; gi < 4; ++gi) {
+            if (gi < g_cnt) {
+                const int hq = hkv * G + g_base + gi;
+                m3tis_ark::load_bf16x4(q_exp + (size_t)hq * 128 + lane * 4, q0[gi], q1[gi], q2[gi], q3[gi]);
+            } else {
+                q0[gi] = q1[gi] = q2[gi] = q3[gi] = 0.0f;
+            }
+        }
+
+        for (int t = t_lo + warp; t < t_hi; t += 4) {
+            const int l_blk = t / kv_block_size;
+            const int off = t - l_blk * kv_block_size;
+            const int phys = bt[l_blk];
+            const size_t kv_off = ((size_t)phys * kv_block_size + off) * 128 + lane * 4;
+
+            float k0, k1, k2, k3;
+            float v0, v1, v2, v3;
+            m3tis_ark::load_bf16x4(global_k_pool + kv_off, k0, k1, k2, k3);
+            m3tis_ark::load_bf16x4(global_v_pool + kv_off, v0, v1, v2, v3);
+#pragma unroll
+            for (int gi = 0; gi < 4; ++gi) {
+                if (gi < g_cnt) {
+                    float dot = m3tis_ark::warp_sum(
+                        fmaf(q0[gi], k0, fmaf(q1[gi], k1, fmaf(q2[gi], k2, q3[gi] * k3)))
+                    ) * attn_scale;
+                    float m_new = fmaxf(m_w[gi], dot);
+                    float alpha = (m_w[gi] > m3tis_ark::VALID_LSE) ? expf(m_w[gi] - m_new) : 0.0f;
+                    float p = expf(dot - m_new);
+                    l_w[gi] = l_w[gi] * alpha + p;
+                    m_w[gi] = m_new;
+                    a0[gi] = fmaf(p, v0, a0[gi] * alpha);
+                    a1[gi] = fmaf(p, v1, a1[gi] * alpha);
+                    a2[gi] = fmaf(p, v2, a2[gi] * alpha);
+                    a3[gi] = fmaf(p, v3, a3[gi] * alpha);
+                }
+            }
+        }
+
+        for (int gi = 0; gi < g_cnt; ++gi) {
+            const int out_idx = (hkv * G + g_base + gi) * num_splits + sp;
+            m3tis_ark::reduce_4warp_attn_d128(
+                m_w[gi], l_w[gi], a0[gi], a1[gi], a2[gi], a3[gi], sh_m, sh_l, sh_acc,
+                o_part + (size_t)out_idx * 128,
+                lse_part + out_idx
+            );
+            __syncthreads();
+        }
+    }
+}
+
+// ============================================================================
+// 12. Decode Final Merge: Base + Paged Global Splits -> (o_E, lse_E) + Partition-Ratio GDN Merge!
+// Launch: grid(nh_q, 1, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_decode_final_merge_d128(
+    const float* __restrict__ o_base,         // [nh_q, 128]
+    const float* __restrict__ lse_base,       // [nh_q]
+    const float* __restrict__ o_part,         // [nh_q, num_splits, 128]
+    const float* __restrict__ lse_part,       // [nh_q, num_splits]
+    const float* __restrict__ o_gdn,          // [nh_q, 128]
+    const float* __restrict__ d_eff,          // [nh_kv]
+    const float* __restrict__ gates_raw,      // [3*nh_kv + nh_q]
+    const float* __restrict__ mass_proj_bias, // [nh_q]
+    const float* __restrict__ raw_mass_scale, // [nh_q]
+    __nv_bfloat16* __restrict__ out_bf16,     // [nh_q, 128]
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t num_splits,
+    int32_t S,
+    int32_t W,
+    int32_t pos0,
+    int32_t force_mode,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int hq = blockIdx.x;
+    const int d = threadIdx.x;
+    if (hq >= nh_q) return;
+    const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+    const int hkv = hq / (nh_q / nh_kv);
+
+    float m_all = lse_base[hq];
+    for (int sp = 0; sp < num_splits; ++sp) {
+        m_all = fmaxf(m_all, lse_part[hq * num_splits + sp]);
+    }
+    float o_E = 0.0f;
+    float lse_E = m3tis_ark::NEG_INF;
+    if (m_all > m3tis_ark::VALID_LSE) {
+        float wb = (lse_base[hq] > m3tis_ark::VALID_LSE) ? expf(lse_base[hq] - m_all) : 0.0f;
+        float z = wb;
+        float acc = wb * o_base[(size_t)hq * 128 + d];
+        for (int sp = 0; sp < num_splits; ++sp) {
+            float lse = lse_part[hq * num_splits + sp];
+            if (lse > m3tis_ark::VALID_LSE) {
+                float w = expf(lse - m_all);
+                z += w;
+                acc = fmaf(w, o_part[((size_t)hq * num_splits + sp) * 128 + d], acc);
+            }
+        }
+        float z_safe = fmaxf(z, 1e-30f);
+        o_E = acc / z_safe;
+        lse_E = m_all + logf(z_safe);
+    }
+
+    float o_merged = o_E;
+    const float d_val = (offset < S + W) ? 0.0f : d_eff[hkv];
+    if (force_mode == 0 && d_val > 1e-6f && lse_E > m3tis_ark::VALID_LSE) {
+        const float s_gdn = __bfloat162float(__float2bfloat16_rn(gates_raw[3 * nh_kv + hq] + mass_proj_bias[hq]));
+        const float ms = m3tis_ark::softplus_f32(raw_mass_scale[hq]);
+        const float log_d = log1pf(fmaxf(d_val, 0.0f));
+        const float w_E = m3tis_ark::sigmoid_f32(ms * (lse_E - log_d - s_gdn));
+        o_merged = w_E * o_E + (1.0f - w_E) * o_gdn[(size_t)hq * 128 + d];
+    }
+    out_bf16[(size_t)hq * 128 + d] = __float2bfloat16_rn(o_merged);
+}
+
+// ============================================================================
+// 13. Chunked Prefill Step 1: Parallel Base Attention (Sinks U Local W) + p_loc_kv (D=128).
+// Reads pre-chunk sink/ring without mutating them; zero atomics!
+// Launch: grid(C, nh_kv, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_prefill_base_attn_d128(
+    const __nv_bfloat16* __restrict__ q_exp,      // [C, nh_q, 128]
+    const __nv_bfloat16* __restrict__ k_exp,      // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_cur,      // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ sink_k,     // [nh_kv, S, 128]
+    const __nv_bfloat16* __restrict__ sink_v,     // [nh_kv, S, 128]
+    const __nv_bfloat16* __restrict__ ring_k_exp, // [nh_kv, W, 128]
+    const __nv_bfloat16* __restrict__ ring_v,     // [nh_kv, W, 128]
+    float* __restrict__ o_base_out,               // [C, nh_q, 128]
+    float* __restrict__ lse_base_out,             // [C, nh_q]
+    float* __restrict__ p_loc_kv_out,             // [C, nh_kv, W]
+    int32_t C,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t S,
+    int32_t W,
+    int32_t pos0,
+    float attn_scale
+) {
+    const int r = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int tid = threadIdx.x; // 0..127
+    if (r >= C || hkv >= nh_kv) return;
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int G = nh_q / nh_kv;
+    const int32_t t = pos0 + r;
+
+    const int n_sink = min(t + 1, S);
+    const int j_lo = max(S, t - W + 1);
+    const int n_loc = (t >= S) ? (t - j_lo + 1) : 0;
+    const int total_k = n_sink + n_loc;
+
+    __shared__ float sc_sh[256];
+    __shared__ float p_loc_sum[256];
+    __shared__ float smem[4];
+
+    for (int i = tid; i < W; i += 128) p_loc_sum[i] = 0.0f;
+    __syncthreads();
+
+    const __nv_bfloat16* sk_base = sink_k + (size_t)hkv * S * 128;
+    const __nv_bfloat16* sv_base = sink_v + (size_t)hkv * S * 128;
+    const __nv_bfloat16* rk_base = ring_k_exp + (size_t)hkv * W * 128;
+    const __nv_bfloat16* rv_base = ring_v + (size_t)hkv * W * 128;
+
+    auto key_ptr = [&](int idx, int col_off) -> const __nv_bfloat16* {
+        const int j = (idx < n_sink) ? idx : (j_lo + (idx - n_sink));
+        if (j < pos0) {
+            if (j < S) return sk_base + (size_t)j * 128 + col_off;
+            return rk_base + (size_t)((j - S) % W) * 128 + col_off;
+        }
+        return k_exp + ((size_t)(j - pos0) * nh_kv + hkv) * 128 + col_off;
+    };
+    auto val_ptr = [&](int idx, int col_off) -> const __nv_bfloat16* {
+        const int j = (idx < n_sink) ? idx : (j_lo + (idx - n_sink));
+        if (j < pos0) {
+            if (j < S) return sv_base + (size_t)j * 128 + col_off;
+            return rv_base + (size_t)((j - S) % W) * 128 + col_off;
+        }
+        return v_cur + ((size_t)(j - pos0) * nh_kv + hkv) * 128 + col_off;
+    };
+
+    for (int g = 0; g < G; ++g) {
+        const int hq = hkv * G + g;
+        float q0, q1, q2, q3;
+        m3tis_ark::load_bf16x4(q_exp + ((size_t)r * nh_q + hq) * 128 + lane * 4, q0, q1, q2, q3);
+
+        for (int idx = warp; idx < total_k; idx += 4) {
+            float k0, k1, k2, k3;
+            m3tis_ark::load_bf16x4(key_ptr(idx, lane * 4), k0, k1, k2, k3);
+            float dot = m3tis_ark::warp_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)))) * attn_scale;
+            if (lane == 0) sc_sh[idx] = dot;
+        }
+        __syncthreads();
+
+        float local_m = m3tis_ark::NEG_INF;
+        for (int idx = tid; idx < total_k; idx += 128) local_m = fmaxf(local_m, sc_sh[idx]);
+        local_m = m3tis_ark::warp_max(local_m);
+        if (lane == 0) smem[warp] = local_m;
+        __syncthreads();
+        const float max_sc = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+        __syncthreads();
+
+        float local_s = 0.0f;
+        for (int idx = tid; idx < total_k; idx += 128) {
+            float e = expf(sc_sh[idx] - max_sc);
+            sc_sh[idx] = e;
+            local_s += e;
+        }
+        const float sum_e = m3tis_ark::block_sum_128(local_s, smem);
+        const float inv_s = 1.0f / fmaxf(sum_e, 1e-30f);
+        if (tid == 0) lse_base_out[(size_t)r * nh_q + hq] = max_sc + logf(fmaxf(sum_e, 1e-30f));
+
+        for (int idx = tid; idx < total_k; idx += 128) {
+            float p = sc_sh[idx] * inv_s;
+            sc_sh[idx] = p;
+            if (idx >= n_sink) {
+                p_loc_sum[idx - n_sink] += p;
+            }
+        }
+        __syncthreads();
+
+        float acc = 0.0f;
+        for (int idx = 0; idx < total_k; ++idx) {
+            acc = fmaf(sc_sh[idx], __bfloat162float(*val_ptr(idx, tid)), acc);
+        }
+        o_base_out[((size_t)r * nh_q + hq) * 128 + tid] = acc;
+        __syncthreads();
+    }
+
+    const float inv_g = 1.0f / (float)G;
+    float* p_dst = p_loc_kv_out + ((size_t)r * nh_kv + hkv) * W;
+    for (int u = tid; u < W; u += 128) {
+        p_dst[u] = (u < n_loc) ? (p_loc_sum[u] * inv_g) : 0.0f;
+    }
+}
+
+// ============================================================================
+// 14. Chunked Prefill Step 2: Deterministic win_mid + Routing + Block Eviction to Paged KV.
+// Does NOT overwrite ring_* yet (prefill_gdn_chunk reads pre-chunk ring_* next!).
+// Launch: grid(nh_kv, 1, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_prefill_route_evict_d128(
+    const __nv_bfloat16* __restrict__ k_norope,     // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ k_exp,        // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_cur,        // [C, nh_kv, 128]
+    const float* __restrict__ gates_raw,            // [C, gates_stride]
+    const float* __restrict__ p_loc_kv,             // [C, nh_kv, W]
+    const float* __restrict__ a_log,                // [nh_kv]
+    const float* __restrict__ dt_bias,              // [nh_kv]
+    const float* __restrict__ b_proj_bias,          // [nh_kv]
+    const float* __restrict__ router_proj_bias,     // [nh_kv]
+    const float* __restrict__ router_stat_weights,  // [nh_kv, 3]
+    const float* __restrict__ router_threshold,     // [nh_kv]
+    // Read-only pre-chunk ring state:
+    const __nv_bfloat16* __restrict__ ring_k_exp,   // [nh_kv, W, 128]
+    const __nv_bfloat16* __restrict__ ring_v,       // [nh_kv, W, 128]
+    const float* __restrict__ ring_g,               // [nh_kv, W]
+    const float* __restrict__ ring_win_mid,         // [nh_kv, W]
+    const float* __restrict__ ring_partial_score,   // [nh_kv, W]
+    // Mutable running moments, d_eff & paged KV pool:
+    float* __restrict__ k_sum,                      // [nh_kv, 128]
+    float* __restrict__ knov_sum,                   // [nh_kv]
+    float* __restrict__ knov_sq,                    // [nh_kv]
+    float* __restrict__ vnorm_sum,                  // [nh_kv]
+    float* __restrict__ vnorm_sq,                   // [nh_kv]
+    float* __restrict__ wmid_sum,                   // [nh_kv]
+    float* __restrict__ wmid_sq,                    // [nh_kv]
+    float* __restrict__ blk_sum,                    // [nh_kv]
+    float* __restrict__ blk_sq,                     // [nh_kv]
+    uint8_t* __restrict__ pending_keep_block,       // [nh_kv]
+    float* __restrict__ d_eff,                      // [nh_kv]
+    __nv_bfloat16* __restrict__ global_k_pool,      // [cap_blocks, kv_block_size, 128]
+    __nv_bfloat16* __restrict__ global_v_pool,      // [cap_blocks, kv_block_size, 128]
+    int32_t* __restrict__ block_table,              // [nh_kv, max_blocks_per_head]
+    int32_t* __restrict__ kv_lens,                  // [nh_kv]
+    int32_t* __restrict__ next_free_block,          // [1]
+    // Chunk scratch outputs:
+    float* __restrict__ chunk_win_mid,              // [nh_kv, W + C]
+    float* __restrict__ chunk_partial,              // [nh_kv, W + C]
+    float* __restrict__ chunk_g,                    // [C, nh_kv]
+    __nv_bfloat16* __restrict__ chunk_beta,         // [C, nh_kv]
+    uint8_t* __restrict__ ev_keep_chunk,            // [C, nh_kv]
+    float* __restrict__ d_eff_chunk,                // [C, nh_kv]
+    int32_t* __restrict__ global_frontier,          // [C, nh_kv]
+    // Scalars:
+    int32_t C,
+    int32_t nh_kv,
+    int32_t gates_stride,
+    int32_t S,
+    int32_t W,
+    int32_t B_span,
+    int32_t win_min_d,
+    int32_t win_obs_w,
+    int32_t kv_block_size,
+    int32_t max_blocks_per_head,
+    int32_t cap_blocks,
+    int32_t pos0,
+    int32_t force_mode,
+    float threshold_scale
+) {
+    const int hkv = blockIdx.x;
+    const int d = threadIdx.x; // 0..127
+    if (hkv >= nh_kv) return;
+
+    const int span_len = W + C;
+    float* c_wmid = chunk_win_mid + (size_t)hkv * span_len;
+    float* c_part = chunk_partial + (size_t)hkv * span_len;
+
+    // 1. Initialize flat chunk_win_mid & chunk_partial for [pos0 - W .. pos0 + C)
+    //    and accumulate p_loc_kv deterministically in ascending query order!
+    const int prev_ring_lo = (pos0 > S) ? max(S, pos0 - W) : pos0;
+    for (int u = d; u < span_len; u += 128) {
+        const int32_t j = pos0 - W + u;
+        float wm = 0.0f;
+        float ps = 0.0f;
+        if (j < pos0 && j >= prev_ring_lo) {
+            const int slot = (j - S) % W;
+            wm = ring_win_mid[(size_t)hkv * W + slot];
+            ps = ring_partial_score[(size_t)hkv * W + slot];
+        }
+        if (j >= S) {
+            const int t_lo = max(pos0, j + win_min_d);
+            const int t_hi = min(pos0 + C, j + win_obs_w);
+            for (int t = t_lo; t < t_hi; ++t) {
+                const int r = t - pos0;
+                const int j_lo = max(S, t - W + 1);
+                const int loc_idx = j - j_lo;
+                if (loc_idx >= 0 && loc_idx < W) {
+                    wm += p_loc_kv[((size_t)r * nh_kv + hkv) * W + loc_idx];
+                }
+            }
+        }
+        c_wmid[u] = wm;
+        c_part[u] = ps;
+    }
+    __syncthreads();
+
+    __shared__ float smem[4];
+    __shared__ int32_t sh_phys;
+    __shared__ int32_t sh_off;
+    __shared__ uint8_t sh_keep;
+
+    // Keep k_sum[hkv, d] hot in a register across the entire chunk!
+    float ks_reg = k_sum[(size_t)hkv * 128 + d];
+    float kns_reg = (d == 0) ? knov_sum[hkv] : 0.0f;
+    float knq_reg = (d == 0) ? knov_sq[hkv] : 0.0f;
+    float vns_reg = (d == 0) ? vnorm_sum[hkv] : 0.0f;
+    float vnq_reg = (d == 0) ? vnorm_sq[hkv] : 0.0f;
+    float wms_reg = (d == 0) ? wmid_sum[hkv] : 0.0f;
+    float wmq_reg = (d == 0) ? wmid_sq[hkv] : 0.0f;
+    float blks_reg = (d == 0) ? blk_sum[hkv] : 0.0f;
+    float blkq_reg = (d == 0) ? blk_sq[hkv] : 0.0f;
+    float deff_reg = (d == 0) ? d_eff[hkv] : 0.0f;
+    uint8_t pend_reg = pending_keep_block[hkv];
+
+    const float w0 = router_stat_weights[hkv * 3 + 0];
+    const float w1 = router_stat_weights[hkv * 3 + 1];
+    const float w2 = router_stat_weights[hkv * 3 + 2];
+    const float thr_eff = router_threshold[hkv] * threshold_scale;
+    const float neg_exp_a = -expf(a_log[hkv]);
+    const float dt_b = dt_bias[hkv];
+    const float b_b = b_proj_bias[hkv];
+    const float r_b = router_proj_bias[hkv];
+
+    for (int r = 0; r < C; ++r) {
+        const int32_t t = pos0 + r;
+        if (t < S) {
+            if (d == 0) {
+                ev_keep_chunk[(size_t)r * nh_kv + hkv] = 0u;
+                d_eff_chunk[(size_t)r * nh_kv + hkv] = 0.0f;
+                global_frontier[(size_t)r * nh_kv + hkv] = 0;
+            }
+            continue;
+        }
+
+        // A. Ring eviction at t >= S + W
+        if (t >= S + W) {
+            const int32_t j_evict = t - W;
+            if (d == 0) {
+                if ((j_evict - S) % B_span == 0) {
+                    const int32_t b_idx = (j_evict - S) / B_span;
+                    int32_t w_cnt = b_idx * B_span;
+                    float top1 = m3tis_ark::NEG_INF;
+                    float top2 = m3tis_ark::NEG_INF;
+                    for (int bi = 0; bi < B_span; ++bi) {
+                        const int u_bi = (j_evict + bi) - pos0 + W;
+                        const float wm_log = logf(c_wmid[u_bi] + 1e-4f);
+                        w_cnt += 1;
+                        wms_reg += wm_log;
+                        wmq_reg += wm_log * wm_log;
+                        const float mean = wms_reg / (float)w_cnt;
+                        const float std = sqrtf(fmaxf(wmq_reg / (float)w_cnt - mean * mean, 1e-4f));
+                        const float z_wm = fminf(fmaxf((wm_log - mean) / std, -4.0f), 4.0f);
+                        const float sc = c_part[u_bi] + w1 * z_wm;
+                        if (sc >= top1) {
+                            top2 = top1;
+                            top1 = sc;
+                        } else if (sc > top2) {
+                            top2 = sc;
+                        }
+                    }
+                    const float blk_score = (B_span >= 2) ? (0.5f * (top1 + top2)) : top1;
+                    const int32_t b_cnt = b_idx + 1;
+                    blks_reg += blk_score;
+                    blkq_reg += blk_score * blk_score;
+                    const float b_mean = blks_reg / (float)b_cnt;
+                    const float b_std = sqrtf(fmaxf(blkq_reg / (float)b_cnt - b_mean * b_mean, 1e-4f));
+                    const float z_blk = fminf(fmaxf((blk_score - b_mean) / b_std, -4.0f), 4.0f);
+                    pend_reg = (force_mode == 1) ? 0u : ((z_blk >= thr_eff) ? 1u : 0u);
+                    pending_keep_block[hkv] = pend_reg;
+                }
+                sh_keep = pend_reg;
+            }
+            __syncthreads();
+            const uint8_t keep_j = sh_keep;
+            if (d == 0) {
+                ev_keep_chunk[(size_t)r * nh_kv + hkv] = keep_j;
+                const float g_ev = (j_evict < pos0)
+                    ? ring_g[(size_t)hkv * W + ((j_evict - S) % W)]
+                    : chunk_g[(size_t)(j_evict - pos0) * nh_kv + hkv];
+                deff_reg = deff_reg * expf(fmaxf(g_ev, -80.0f)) + ((keep_j != 0) ? 0.0f : 1.0f);
+                d_eff_chunk[(size_t)r * nh_kv + hkv] = deff_reg;
+            }
+
+            if (keep_j != 0) {
+                if (d == 0) {
+                    const int32_t pos_g = kv_lens[hkv];
+                    const int32_t l_blk = pos_g / kv_block_size;
+                    const int32_t off_in_blk = pos_g % kv_block_size;
+                    int32_t phys = -1;
+                    if (l_blk < max_blocks_per_head) {
+                        if (off_in_blk == 0) {
+                            phys = atomicAdd(next_free_block, 1);
+                            if (phys < cap_blocks) {
+                                block_table[(size_t)hkv * max_blocks_per_head + l_blk] = phys;
+                            }
+                        } else {
+                            phys = block_table[(size_t)hkv * max_blocks_per_head + l_blk];
+                        }
+                        if (phys >= 0 && phys < cap_blocks) {
+                            kv_lens[hkv] = pos_g + 1;
+                        } else {
+                            phys = -1;
+                        }
+                    }
+                    sh_phys = phys;
+                    sh_off = off_in_blk;
+                }
+                __syncthreads();
+                if (sh_phys >= 0) {
+                    const size_t dst = ((size_t)sh_phys * kv_block_size + sh_off) * 128 + d;
+                    if (j_evict < pos0) {
+                        const int ev_slot = (j_evict - S) % W;
+                        const size_t src = ((size_t)hkv * W + ev_slot) * 128 + d;
+                        global_k_pool[dst] = ring_k_exp[src];
+                        global_v_pool[dst] = ring_v[src];
+                    } else {
+                        const size_t src = ((size_t)(j_evict - pos0) * nh_kv + hkv) * 128 + d;
+                        global_k_pool[dst] = k_exp[src];
+                        global_v_pool[dst] = v_cur[src];
+                    }
+                }
+            }
+        } else {
+            if (d == 0) {
+                ev_keep_chunk[(size_t)r * nh_kv + hkv] = 0u;
+                d_eff_chunk[(size_t)r * nh_kv + hkv] = 0.0f;
+            }
+        }
+        if (d == 0) global_frontier[(size_t)r * nh_kv + hkv] = kv_lens[hkv];
+
+        // B. Current token write-time router features + g/beta
+        const size_t cur_off = ((size_t)r * nh_kv + hkv) * 128 + d;
+        const float kn_v = __bfloat162float(k_norope[cur_off]);
+        const float v_v = __bfloat162float(v_cur[cur_off]);
+
+        const float kn_sq = m3tis_ark::block_sum_128(kn_v * kn_v, smem);
+        const float k_hat = kn_v / fmaxf(sqrtf(kn_sq), 1e-12f);
+        const float ks_sq = m3tis_ark::block_sum_128(ks_reg * ks_reg, smem);
+        const float dot_ks = m3tis_ark::block_sum_128(k_hat * ks_reg, smem);
+        const float v_sq = m3tis_ark::block_sum_128(v_v * v_v, smem);
+        ks_reg += k_hat;
+
+        if (d == 0) {
+            const int32_t prev_cnt = t - S;
+            const int32_t new_cnt = prev_cnt + 1;
+            const float knov_cur =
+                (prev_cnt > 0) ? fmaxf(1.0f - dot_ks / fmaxf(sqrtf(ks_sq), 1e-12f), 1e-4f) : 1e-4f;
+            kns_reg += knov_cur;
+            knq_reg += knov_cur * knov_cur;
+            const float kn_m = kns_reg / (float)new_cnt;
+            const float kn_sd = sqrtf(fmaxf(knq_reg / (float)new_cnt - kn_m * kn_m, 1e-4f));
+            const float z_knov = fminf(fmaxf((knov_cur - kn_m) / kn_sd, -4.0f), 4.0f);
+
+            const float vnorm_log = logf(sqrtf(v_sq) + 1e-4f);
+            vns_reg += vnorm_log;
+            vnq_reg += vnorm_log * vnorm_log;
+            const float vn_m = vns_reg / (float)new_cnt;
+            const float vn_sd = sqrtf(fmaxf(vnq_reg / (float)new_cnt - vn_m * vn_m, 1e-4f));
+            const float z_vnorm = fminf(fmaxf((vnorm_log - vn_m) / vn_sd, -4.0f), 4.0f);
+
+            const float* gr = gates_raw + (size_t)r * gates_stride;
+            const float r_raw = __bfloat162float(__float2bfloat16_rn(gr[2 * nh_kv + hkv] + r_b));
+            const float r_sem = 0.4f * tanhf(r_raw);
+            c_part[W + r] = r_sem + w0 * z_knov + w2 * z_vnorm;
+
+            const float a_val = __bfloat162float(__float2bfloat16_rn(gr[hkv]));
+            chunk_g[(size_t)r * nh_kv + hkv] = neg_exp_a * m3tis_ark::softplus_f32(a_val + dt_b);
+            const float b_val = __bfloat162float(__float2bfloat16_rn(gr[nh_kv + hkv] + b_b));
+            chunk_beta[(size_t)r * nh_kv + hkv] =
+                __float2bfloat16_rn(m3tis_ark::sigmoid_f32(b_val));
+        }
+        __syncthreads();
+    }
+
+    // Write back updated running moments
+    k_sum[(size_t)hkv * 128 + d] = ks_reg;
+    if (d == 0) {
+        knov_sum[hkv] = kns_reg;
+        knov_sq[hkv] = knq_reg;
+        vnorm_sum[hkv] = vns_reg;
+        vnorm_sq[hkv] = vnq_reg;
+        wmid_sum[hkv] = wms_reg;
+        wmid_sq[hkv] = wmq_reg;
+        blk_sum[hkv] = blks_reg;
+        blk_sq[hkv] = blkq_reg;
+        d_eff[hkv] = deff_reg;
+    }
+}
+
+// ============================================================================
+// 15. Chunked Prefill Step 3: Register-Resident GDN Chunk (D=128).
+// Loads gdn_state[hkv] ONCE into registers, steps all C tokens purely in registers,
+// reads out all G query heads per token, writes gdn_state ONCE!
+// Launch: grid(nh_kv, 4, 1), block(32, 4, 1)
+// ============================================================================
+__global__ void __launch_bounds__(128) m3tis_ark_gdn_prefill_gdn_chunk_d128(
+    const __nv_bfloat16* __restrict__ q_r,        // [C, nh_q, 128]
+    const __nv_bfloat16* __restrict__ k_r,        // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_r,        // [C, nh_kv, 128]
+    const float* __restrict__ chunk_g,            // [C, nh_kv]
+    const __nv_bfloat16* __restrict__ chunk_beta, // [C, nh_kv]
+    const uint8_t* __restrict__ ev_keep_chunk,    // [C, nh_kv]
+    // Read-only pre-chunk ring:
+    const __nv_bfloat16* __restrict__ ring_k_r,   // [nh_kv, W, 128]
+    const __nv_bfloat16* __restrict__ ring_v_r,   // [nh_kv, W, 128]
+    const float* __restrict__ ring_g,             // [nh_kv, W]
+    const __nv_bfloat16* __restrict__ ring_beta,  // [nh_kv, W]
+    const float* __restrict__ gdn_scale,          // [nh_q, 128]
+    // Mutable state:
+    float* __restrict__ gdn_state,                // [nh_kv, 128, 128]
+    // Read-only per-token d_eff (computed by prefill_route_evict):
+    const float* __restrict__ d_eff_chunk,        // [C, nh_kv]
+    // Output:
+    float* __restrict__ o_gdn_out,                // [C, nh_q, 128]
+    int32_t C,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t S,
+    int32_t W,
+    int32_t pos0,
+    int32_t force_mode
+) {
+    // Fast path: no token in this chunk ever reaches S + W
+    if (pos0 + C - 1 < S + W) return;
+
+    const int hkv = blockIdx.x;
+    const int v_blk = blockIdx.y;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int v_col = v_blk * 32 + tx;
+    const int G = nh_q / nh_kv;
+
+    const size_t s_base = (size_t)hkv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        s_reg[j] = gdn_state[s_base + (size_t)(ty * 32 + j) * 128 + v_col];
+    }
+
+    __shared__ float k_sh[128];
+    __shared__ float q_sh[128];
+    __shared__ float red[4][32];
+
+    for (int r = 0; r < C; ++r) {
+        const int32_t t = pos0 + r;
+        if (t < S + W) continue;
+        const int32_t j_evict = t - W;
+        float kv, v_val, g_ev, beta_raw;
+        if (j_evict < pos0) {
+            const int ev_slot = (j_evict - S) % W;
+            kv = __bfloat162float(ring_k_r[((size_t)hkv * W + ev_slot) * 128 + tid]);
+            v_val = __bfloat162float(ring_v_r[((size_t)hkv * W + ev_slot) * 128 + v_col]);
+            g_ev = ring_g[(size_t)hkv * W + ev_slot];
+            beta_raw = __bfloat162float(ring_beta[(size_t)hkv * W + ev_slot]);
+        } else {
+            const int rr = j_evict - pos0;
+            kv = __bfloat162float(k_r[((size_t)rr * nh_kv + hkv) * 128 + tid]);
+            v_val = __bfloat162float(v_r[((size_t)rr * nh_kv + hkv) * 128 + v_col]);
+            g_ev = chunk_g[(size_t)rr * nh_kv + hkv];
+            beta_raw = __bfloat162float(chunk_beta[(size_t)rr * nh_kv + hkv]);
+        }
+
+        const float k2 = m3tis_ark::warp_sum(kv * kv);
+        if (tx == 0) red[ty][0] = k2;
+        __syncthreads();
+        const float k_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f);
+        k_sh[tid] = kv * k_norm;
+        __syncthreads();
+
+        const uint8_t keep_j = ev_keep_chunk[(size_t)r * nh_kv + hkv];
+        const float decay = expf(g_ev);
+        const float beta_eff = (keep_j != 0) ? 0.0f : beta_raw;
+
+        float kv_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            s_reg[j] *= decay;
+            kv_part = fmaf(s_reg[j], k_sh[ty * 32 + j], kv_part);
+        }
+        red[ty][tx] = kv_part;
+        __syncthreads();
+
+        const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+        const float delta = (v_val - kv_mem) * beta_eff;
+
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            s_reg[j] = fmaf(k_sh[ty * 32 + j], delta, s_reg[j]);
+        }
+
+        const float d_cur = d_eff_chunk[(size_t)r * nh_kv + hkv];
+        if (force_mode == 0 && d_cur > 1e-6f) {
+            for (int g = 0; g < G; ++g) {
+                const int hq = hkv * G + g;
+                const float qv = __bfloat162float(q_r[((size_t)r * nh_q + hq) * 128 + tid]);
+                const float q2 = m3tis_ark::warp_sum(qv * qv);
+                __syncthreads();
+                if (tx == 0) red[ty][0] = q2;
+                __syncthreads();
+                const float q_sum = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+                const float q_inv = (1.0f / fmaxf(sqrtf(q_sum), 1e-12f)) * m3tis_ark::INV_SQRT_128;
+                q_sh[tid] = qv * q_inv;
+                __syncthreads();
+
+                float o_part = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    o_part = fmaf(s_reg[j], q_sh[ty * 32 + j], o_part);
+                }
+                red[ty][tx] = o_part;
+                __syncthreads();
+
+                if (ty == 0) {
+                    const float o_val = (red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx]) *
+                                        gdn_scale[(size_t)hq * 128 + v_col];
+                    o_gdn_out[((size_t)r * nh_q + hq) * 128 + v_col] = o_val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        gdn_state[s_base + (size_t)(ty * 32 + j) * 128 + v_col] = s_reg[j];
+    }
+}
+
+// ============================================================================
+// 16. Chunked Prefill Step 4: Commit Final Sink & Local Ring Buffer State (D=128).
+// Launch: grid(nh_kv, 1, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_prefill_commit_ring_d128(
+    const __nv_bfloat16* __restrict__ k_exp,        // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_cur,        // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ k_r,          // [C, nh_kv, 128]
+    const __nv_bfloat16* __restrict__ v_r,          // [C, nh_kv, 128]
+    const float* __restrict__ chunk_g,              // [C, nh_kv]
+    const __nv_bfloat16* __restrict__ chunk_beta,   // [C, nh_kv]
+    const float* __restrict__ chunk_win_mid,        // [nh_kv, W + C]
+    const float* __restrict__ chunk_partial,        // [nh_kv, W + C]
+    // Mutable sink & ring state:
+    __nv_bfloat16* __restrict__ sink_k,             // [nh_kv, S, 128]
+    __nv_bfloat16* __restrict__ sink_v,             // [nh_kv, S, 128]
+    __nv_bfloat16* __restrict__ ring_k_exp,         // [nh_kv, W, 128]
+    __nv_bfloat16* __restrict__ ring_v,             // [nh_kv, W, 128]
+    __nv_bfloat16* __restrict__ ring_k_r,           // [nh_kv, W, 128]
+    __nv_bfloat16* __restrict__ ring_v_r,           // [nh_kv, W, 128]
+    float* __restrict__ ring_g,                     // [nh_kv, W]
+    __nv_bfloat16* __restrict__ ring_beta,          // [nh_kv, W]
+    int32_t* __restrict__ ring_pos,                 // [W]
+    float* __restrict__ ring_win_mid,               // [nh_kv, W]
+    float* __restrict__ ring_partial_score,         // [nh_kv, W]
+    int32_t C,
+    int32_t nh_kv,
+    int32_t S,
+    int32_t W,
+    int32_t pos0
+) {
+    const int hkv = blockIdx.x;
+    const int d = threadIdx.x; // 0..127
+    if (hkv >= nh_kv) return;
+
+    const int32_t t_end = pos0 + C;
+
+    // 1. Commit any new sink slots in [pos0 .. min(t_end, S))
+    const int32_t sink_hi = min(t_end, S);
+    for (int32_t j = pos0; j < sink_hi; ++j) {
+        const size_t src = ((size_t)(j - pos0) * nh_kv + hkv) * 128 + d;
+        const size_t dst = ((size_t)hkv * S + j) * 128 + d;
+        sink_k[dst] = k_exp[src];
+        sink_v[dst] = v_cur[src];
+    }
+
+    // 2. Commit final active non-sink ring tokens [max(S, t_end - W) .. t_end)
+    if (t_end <= S) return;
+    const int32_t ring_start = max(S, t_end - W);
+    const int span_len = W + C;
+    const float* c_wmid = chunk_win_mid + (size_t)hkv * span_len;
+    const float* c_part = chunk_partial + (size_t)hkv * span_len;
+
+    for (int32_t j = ring_start; j < t_end; ++j) {
+        const int slot = (j - S) % W;
+        const int u = j - pos0 + W;
+        if (d == 0) {
+            ring_win_mid[(size_t)hkv * W + slot] = c_wmid[u];
+        }
+        if (j >= pos0) {
+            const int r = j - pos0;
+            const size_t src = ((size_t)r * nh_kv + hkv) * 128 + d;
+            const size_t dst = ((size_t)hkv * W + slot) * 128 + d;
+            ring_k_exp[dst] = k_exp[src];
+            ring_v[dst] = v_cur[src];
+            ring_k_r[dst] = k_r[src];
+            ring_v_r[dst] = v_r[src];
+            if (d == 0) {
+                ring_g[(size_t)hkv * W + slot] = chunk_g[(size_t)r * nh_kv + hkv];
+                ring_beta[(size_t)hkv * W + slot] = chunk_beta[(size_t)r * nh_kv + hkv];
+                ring_partial_score[(size_t)hkv * W + slot] = c_part[u];
+                if (hkv == 0) ring_pos[slot] = j;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 17. Chunked Prefill Step 5: Q-Tiled Paged Global Attention + LSE & Partition-Ratio Merge (D=128).
+// 8 warps x 4 queries/warp share 16-token paged BF16 K/V tiles in 8 KiB smem -> 32x fewer KV HBM reads!
+// Launch: grid((C + 31) / 32, nh_q, 1), block(256, 1, 1)
+// ============================================================================
+__global__ void __launch_bounds__(256) m3tis_ark_gdn_prefill_global_merge_d128(
+    const __nv_bfloat16* __restrict__ q_exp,         // [C, nh_q, 128]
+    const __nv_bfloat16* __restrict__ global_k_pool, // [cap_blocks, kv_block_size, 128]
+    const __nv_bfloat16* __restrict__ global_v_pool, // [cap_blocks, kv_block_size, 128]
+    const int32_t* __restrict__ block_table,         // [nh_kv, max_blocks_per_head]
+    const int32_t* __restrict__ global_frontier,     // [C, nh_kv]
+    const float* __restrict__ o_base,                // [C, nh_q, 128]
+    const float* __restrict__ lse_base,              // [C, nh_q]
+    const float* __restrict__ o_gdn,                 // [C, nh_q, 128]
+    const float* __restrict__ d_eff_chunk,           // [C, nh_kv]
+    const float* __restrict__ gates_raw,             // [C, gates_stride]
+    const float* __restrict__ mass_proj_bias,        // [nh_q]
+    const float* __restrict__ raw_mass_scale,        // [nh_q]
+    __nv_bfloat16* __restrict__ out_bf16,            // [C, nh_q, 128]
+    int32_t C,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t gates_stride,
+    int32_t kv_block_size,
+    int32_t max_blocks_per_head,
+    int32_t force_mode,
+    float attn_scale
+) {
+    const int r_base = blockIdx.x * 32;
+    const int hq = blockIdx.y;
+    if (r_base >= C || hq >= nh_q) return;
+
+    const int tid = threadIdx.x; // 0..255
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int hkv = hq / (nh_q / nh_kv);
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m_w[4] = {m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF, m3tis_ark::NEG_INF};
+    float l_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int r_q[4];
+    int front_q[4];
+
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        const int r = r_base + warp * 4 + qi;
+        r_q[qi] = r;
+        if (r < C) {
+            front_q[qi] = (force_mode == 1) ? 0 : global_frontier[(size_t)r * nh_kv + hkv];
+            m3tis_ark::load_bf16x4(
+                q_exp + ((size_t)r * nh_q + hq) * 128 + lane * 4,
+                q0[qi], q1[qi], q2[qi], q3[qi]
+            );
+        } else {
+            front_q[qi] = 0;
+            q0[qi] = q1[qi] = q2[qi] = q3[qi] = 0.0f;
+        }
+    }
+
+    const int last_r = min(r_base + 31, C - 1);
+    const int max_front = (force_mode == 1) ? 0 : global_frontier[(size_t)last_r * nh_kv + hkv];
+
+    if (max_front > 0) {
+        const int32_t* bt = block_table + (size_t)hkv * max_blocks_per_head;
+        __shared__ __align__(16) __nv_bfloat16 k_sh[16][128];
+        __shared__ __align__(16) __nv_bfloat16 v_sh[16][128];
+
+        const int k_row = tid >> 4;
+        const int k_col8 = (tid & 15) * 8;
+
+        for (int t0 = 0; t0 < max_front; t0 += 16) {
+            const int t_load = t0 + k_row;
+            if (t_load < max_front) {
+                const int l_blk = t_load / kv_block_size;
+                const int off = t_load - l_blk * kv_block_size;
+                const int phys = bt[l_blk];
+                const size_t kv_off = ((size_t)phys * kv_block_size + off) * 128 + k_col8;
+                *reinterpret_cast<uint4*>(&k_sh[k_row][k_col8]) =
+                    *reinterpret_cast<const uint4*>(global_k_pool + kv_off);
+                *reinterpret_cast<uint4*>(&v_sh[k_row][k_col8]) =
+                    *reinterpret_cast<const uint4*>(global_v_pool + kv_off);
+            }
+            __syncthreads();
+
+            const int tile_len = min(16, max_front - t0);
+            for (int tk = 0; tk < tile_len; ++tk) {
+                const int t = t0 + tk;
+                float k0, k1, k2, k3;
+                float v0, v1, v2, v3;
+                m3tis_ark::load_bf16x4(&k_sh[tk][lane * 4], k0, k1, k2, k3);
+                m3tis_ark::load_bf16x4(&v_sh[tk][lane * 4], v0, v1, v2, v3);
+#pragma unroll
+                for (int qi = 0; qi < 4; ++qi) {
+                    if (t < front_q[qi]) {
+                        float dot = m3tis_ark::warp_sum(
+                            fmaf(q0[qi], k0, fmaf(q1[qi], k1, fmaf(q2[qi], k2, q3[qi] * k3)))
+                        ) * attn_scale;
+                        float m_new = fmaxf(m_w[qi], dot);
+                        float alpha = (m_w[qi] > m3tis_ark::VALID_LSE) ? expf(m_w[qi] - m_new) : 0.0f;
+                        float p = expf(dot - m_new);
+                        l_w[qi] = l_w[qi] * alpha + p;
+                        m_w[qi] = m_new;
+                        a0[qi] = fmaf(p, v0, a0[qi] * alpha);
+                        a1[qi] = fmaf(p, v1, a1[qi] * alpha);
+                        a2[qi] = fmaf(p, v2, a2[qi] * alpha);
+                        a3[qi] = fmaf(p, v3, a3[qi] * alpha);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const float ms = m3tis_ark::softplus_f32(raw_mass_scale[hq]);
+    const float m_bias = mass_proj_bias[hq];
+
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        const int r = r_q[qi];
+        if (r >= C) continue;
+        const size_t base_off = ((size_t)r * nh_q + hq) * 128 + lane * 4;
+        const float lse_b = lse_base[(size_t)r * nh_q + hq];
+        float oE[4] = {
+            o_base[base_off + 0],
+            o_base[base_off + 1],
+            o_base[base_off + 2],
+            o_base[base_off + 3],
+        };
+        float lse_E = lse_b;
+
+        if (m_w[qi] > m3tis_ark::VALID_LSE && l_w[qi] > 0.0f) {
+            const float inv_l = 1.0f / fmaxf(l_w[qi], 1e-30f);
+            const float lse_g = m_w[qi] + logf(fmaxf(l_w[qi], 1e-30f));
+            const float m = fmaxf(lse_b, lse_g);
+            const float wb = (lse_b > m3tis_ark::VALID_LSE) ? expf(lse_b - m) : 0.0f;
+            const float wg = expf(lse_g - m);
+            const float inv_z = 1.0f / fmaxf(wb + wg, 1e-30f);
+            oE[0] = (wb * oE[0] + wg * (a0[qi] * inv_l)) * inv_z;
+            oE[1] = (wb * oE[1] + wg * (a1[qi] * inv_l)) * inv_z;
+            oE[2] = (wb * oE[2] + wg * (a2[qi] * inv_l)) * inv_z;
+            oE[3] = (wb * oE[3] + wg * (a3[qi] * inv_l)) * inv_z;
+            lse_E = m + logf(fmaxf(wb + wg, 1e-30f));
+        }
+
+        const float d_val = d_eff_chunk[(size_t)r * nh_kv + hkv];
+        if (force_mode == 0 && d_val > 1e-6f && lse_E > m3tis_ark::VALID_LSE) {
+            const float s_gdn = __bfloat162float(__float2bfloat16_rn(
+                gates_raw[(size_t)r * gates_stride + 3 * nh_kv + hq] + m_bias
+            ));
+            const float log_d = log1pf(fmaxf(d_val, 0.0f));
+            const float w_E = m3tis_ark::sigmoid_f32(ms * (lse_E - log_d - s_gdn));
+            const float w_g = 1.0f - w_E;
+            oE[0] = w_E * oE[0] + w_g * o_gdn[base_off + 0];
+            oE[1] = w_E * oE[1] + w_g * o_gdn[base_off + 1];
+            oE[2] = w_E * oE[2] + w_g * o_gdn[base_off + 2];
+            oE[3] = w_E * oE[3] + w_g * o_gdn[base_off + 3];
+        }
+
+        __nv_bfloat16* dst = out_bf16 + base_off;
+        dst[0] = __float2bfloat16_rn(oE[0]);
+        dst[1] = __float2bfloat16_rn(oE[1]);
+        dst[2] = __float2bfloat16_rn(oE[2]);
+        dst[3] = __float2bfloat16_rn(oE[3]);
+    }
+}
+
+} // extern "C"

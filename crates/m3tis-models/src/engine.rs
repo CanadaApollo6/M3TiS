@@ -26,6 +26,7 @@ pub type LoadOptions = Glm53LoadOptions;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelArch {
     Glm5Next,
+    Qwen3,
     Qwen35Dense,
     Qwen35Moe,
     Qwen4Exp,
@@ -40,6 +41,7 @@ impl ModelArch {
     pub fn as_str(self) -> &'static str {
         match self {
             ModelArch::Glm5Next => "glm5_next",
+            ModelArch::Qwen3 => "qwen3",
             ModelArch::Qwen35Dense => "qwen3_5",
             ModelArch::Qwen35Moe => "qwen3_5_moe",
             ModelArch::Qwen4Exp => "qwen4_exp",
@@ -64,7 +66,8 @@ impl ModelArch {
             ModelArch::Glm5Next => ChatTemplateKind::Glm5,
             ModelArch::Qwen35Dense | ModelArch::Qwen4Exp => ChatTemplateKind::ChatMlQwen38,
             ModelArch::Qwen4Moe => ChatTemplateKind::ChatMlQwen4,
-            ModelArch::Qwen35Moe
+            ModelArch::Qwen3
+            | ModelArch::Qwen35Moe
             | ModelArch::MiMoV2 => ChatTemplateKind::ChatMl,
             ModelArch::Inkling2Loop | ModelArch::Inkling2 => ChatTemplateKind::Inkling2,
             ModelArch::Ernie55 => ChatTemplateKind::Ernie55,
@@ -747,6 +750,7 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
     for mt in &found_types {
         match mt.as_str() {
             "glm5_next" | "glm5_next_text" | "glm4_moe" => return Ok(ModelArch::Glm5Next),
+            "qwen3" => return Ok(ModelArch::Qwen3),
             "qwen3_5_moe" | "qwen3_5_moe_text" => return Ok(ModelArch::Qwen35Moe),
             "qwen3_5" | "qwen3_5_text" => return Ok(ModelArch::Qwen35Dense),
             "qwen4_exp" | "qwen4_exp_text" => return Ok(ModelArch::Qwen4Exp),
@@ -774,8 +778,16 @@ pub fn open_engine(
     opts: &LoadOptions,
 ) -> Result<Box<dyn InferenceEngine>, Box<dyn Error>> {
     let arch = detect_model_arch(ckpt_dir)?;
+    if opts.ark_gdn_dir.is_some() && arch != ModelArch::Qwen3 {
+        return Err(format!(
+            "--ark-gdn is currently only supported for 'qwen3' checkpoints (detected '{}')",
+            arch.as_str()
+        )
+        .into());
+    }
     match arch {
         ModelArch::Glm5Next => Ok(Box::new(Glm53Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
+        ModelArch::Qwen3 => Ok(Box::new(crate::dense_rope::DenseRopeEngine::load(ctx, ckpt_dir, opts)?)),
         ModelArch::Ernie55 => Ok(Box::new(crate::ernie55::Ernie55Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?))

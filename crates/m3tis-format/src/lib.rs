@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+pub mod ark_gdn;
 pub mod chat;
 pub mod exl3_ref;
 pub mod image;

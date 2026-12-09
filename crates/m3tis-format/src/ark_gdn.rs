@@ -1,0 +1,621 @@
+//! Zero-dependency Block-Exit Ark-GDN side-adapter reader (`adapter_config.json` +
+//! `ark_gdn_adapter.safetensors`).
+//!
+//! Validates `m3tis_adapter_version == 1` and `adapter_type == "block_exit_ark_gdn"`, parses
+//! architectural geometry and block-exit routing parameters, and reads per-layer adapter tensors
+//! into contiguous BF16 / F32 host buffers ready for GPU upload.
+
+use crate::exl3_ref::f32_to_bf16;
+use crate::json::{parse_json, JsonVal};
+use crate::safetensors::SafetensorsIndex;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const ARK_GDN_ADAPTER_TYPE: &str = "block_exit_ark_gdn";
+pub const ARK_GDN_ADAPTER_VERSION: i64 = 1;
+
+#[derive(Debug, Clone)]
+pub struct ArkGdnAdapterConfig {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub max_position_embeddings: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub tie_word_embeddings: bool,
+    pub qkv_bias: bool,
+    pub qk_norm: bool,
+    pub embed_scale: f32,
+    pub attn_scale: Option<f32>,
+    pub mlp_activation: String,
+    pub use_post_norms: bool,
+    pub rope_linear_factor: f32,
+    pub rope_local_theta: Option<f32>,
+    pub layer_sliding_windows: Option<Vec<Option<usize>>>,
+    pub sink_tokens: usize,
+    pub local_window: usize,
+    pub block_span: usize,
+    pub target_global_kv_budget: f32,
+    pub default_router_threshold: f32,
+    pub gdn_q_lora_rank: usize,
+    pub gdn_k_lora_rank: usize,
+    pub gdn_v_lora_rank: usize,
+    pub kv_block_size: usize,
+    pub base_model_id: Option<String>,
+}
+
+impl ArkGdnAdapterConfig {
+    #[inline]
+    pub fn num_kv_groups(&self) -> usize {
+        self.num_heads / self.num_kv_heads
+    }
+
+    #[inline]
+    pub fn q_dim(&self) -> usize {
+        self.num_heads * self.head_dim
+    }
+
+    #[inline]
+    pub fn kv_dim(&self) -> usize {
+        self.num_kv_heads * self.head_dim
+    }
+
+    #[inline]
+    pub fn win_obs_window(&self) -> usize {
+        self.local_window - self.block_span
+    }
+
+    #[inline]
+    pub fn win_min_d(&self) -> usize {
+        4usize.min(self.win_obs_window().saturating_sub(1).max(1))
+    }
+
+    #[inline]
+    pub fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
+        self.layer_sliding_windows
+            .as_ref()
+            .and_then(|v| v.get(layer_idx).copied().flatten())
+    }
+
+    #[inline]
+    pub fn is_layer_adapted(&self, layer_idx: usize) -> bool {
+        layer_idx < self.num_hidden_layers && self.layer_sliding_window(layer_idx).is_none()
+    }
+
+    pub fn adapted_layer_count(&self) -> usize {
+        (0..self.num_hidden_layers)
+            .filter(|&l| self.is_layer_adapted(l))
+            .count()
+    }
+
+    pub fn parse_json_str(text: &str) -> io::Result<Self> {
+        let cfg = parse_json(text.as_bytes()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid adapter_config.json: {e}"),
+            )
+        })?;
+
+        let adapter_type = cfg.get_str("adapter_type").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "adapter_config.json missing string field `adapter_type`",
+            )
+        })?;
+        if adapter_type != ARK_GDN_ADAPTER_TYPE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported adapter_type '{adapter_type}' (expected '{ARK_GDN_ADAPTER_TYPE}')"
+                ),
+            ));
+        }
+
+        let version = cfg.get_i64("m3tis_adapter_version").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "adapter_config.json missing integer field `m3tis_adapter_version`",
+            )
+        })?;
+        if version != ARK_GDN_ADAPTER_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported m3tis_adapter_version {version} (expected {ARK_GDN_ADAPTER_VERSION})"
+                ),
+            ));
+        }
+
+        let req_usize = |key: &str| -> io::Result<usize> {
+            let v = cfg.get_i64(key).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("adapter_config.json missing integer field `{key}`"),
+                )
+            })?;
+            if v <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("adapter_config.json field `{key}` must be > 0, got {v}"),
+                ));
+            }
+            Ok(v as usize)
+        };
+
+        let vocab_size = req_usize("vocab_size")?;
+        let hidden_size = req_usize("hidden_size")?;
+        let intermediate_size = req_usize("intermediate_size")?;
+        let num_hidden_layers = req_usize("num_hidden_layers")?;
+        let num_heads = req_usize("num_heads")?;
+        let num_kv_heads = req_usize("num_kv_heads")?;
+        let head_dim = req_usize("head_dim")?;
+        if num_heads % num_kv_heads != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("num_heads ({num_heads}) not divisible by num_kv_heads ({num_kv_heads})"),
+            ));
+        }
+
+        let sink_tokens = cfg.get_i64("sink_tokens").unwrap_or(4);
+        if sink_tokens < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sink_tokens must be >= 0, got {sink_tokens}"),
+            ));
+        }
+        let sink_tokens = sink_tokens as usize;
+        let local_window = req_usize("local_window")?;
+        let block_span = req_usize("block_span")?;
+        if local_window <= block_span {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "local_window ({local_window}) must exceed block_span ({block_span})"
+                ),
+            ));
+        }
+
+        let layer_sliding_windows = match cfg.get("layer_sliding_windows") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Arr(arr)) => {
+                if arr.len() != num_hidden_layers {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer_sliding_windows length ({}) != num_hidden_layers ({num_hidden_layers})",
+                            arr.len()
+                        ),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        JsonVal::Null => out.push(None),
+                        JsonVal::Num(n) if *n > 0.0 => out.push(Some(*n as usize)),
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid entry in layer_sliding_windows",
+                            ));
+                        }
+                    }
+                }
+                Some(out)
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "layer_sliding_windows must be null or array",
+                ));
+            }
+        };
+
+        let attn_scale = match cfg.get("attn_scale") {
+            None | Some(JsonVal::Null) => None,
+            Some(v) => Some(v.as_f64().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid attn_scale")
+            })? as f32),
+        };
+        let rope_local_theta = match cfg.get("rope_local_theta") {
+            None | Some(JsonVal::Null) => None,
+            Some(v) => Some(v.as_f64().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid rope_local_theta")
+            })? as f32),
+        };
+
+        Ok(Self {
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            max_position_embeddings: cfg
+                .get_i64("max_position_embeddings")
+                .unwrap_or(32_768)
+                .max(1) as usize,
+            rope_theta: cfg.get_f64("rope_theta").unwrap_or(1_000_000.0) as f32,
+            rms_norm_eps: cfg.get_f64("rms_norm_eps").unwrap_or(1e-6) as f32,
+            tie_word_embeddings: cfg.get_bool("tie_word_embeddings").unwrap_or(true),
+            qkv_bias: cfg.get_bool("qkv_bias").unwrap_or(false),
+            qk_norm: cfg.get_bool("qk_norm").unwrap_or(true),
+            embed_scale: cfg.get_f64("embed_scale").unwrap_or(1.0) as f32,
+            attn_scale,
+            mlp_activation: cfg
+                .get_str("mlp_activation")
+                .unwrap_or("silu")
+                .to_string(),
+            use_post_norms: cfg.get_bool("use_post_norms").unwrap_or(false),
+            rope_linear_factor: cfg.get_f64("rope_linear_factor").unwrap_or(1.0) as f32,
+            rope_local_theta,
+            layer_sliding_windows,
+            sink_tokens,
+            local_window,
+            block_span,
+            target_global_kv_budget: cfg
+                .get_f64("target_global_kv_budget")
+                .unwrap_or(0.10) as f32,
+            default_router_threshold: cfg
+                .get_f64("default_router_threshold")
+                .unwrap_or(1.25) as f32,
+            gdn_q_lora_rank: req_usize("gdn_q_lora_rank")?,
+            gdn_k_lora_rank: req_usize("gdn_k_lora_rank")?,
+            gdn_v_lora_rank: req_usize("gdn_v_lora_rank")?,
+            kv_block_size: cfg.get_i64("kv_block_size").unwrap_or(32).max(1) as usize,
+            base_model_id: cfg.get_str("base_model_id").map(ToString::to_string),
+        })
+    }
+}
+
+/// Host-staged tensors for one adapted Block-Exit Ark-GDN layer, ready for GPU upload.
+#[derive(Debug, Clone)]
+pub struct ArkGdnLayerTensors {
+    pub q_rec_lora_a_bf16: Vec<u16>,      // [r_q, H]
+    pub q_rec_lora_b_t_bf16: Vec<u16>,    // [r_q, H_q * D] transposed for coalesced CUDA reads
+    pub k_rec_lora_a_bf16: Vec<u16>,      // [r_k, H]
+    pub k_rec_lora_b_t_bf16: Vec<u16>,    // [r_k, H_kv * D] transposed
+    pub v_rec_lora_a_bf16: Vec<u16>,      // [r_v, H]
+    pub v_rec_lora_b_t_bf16: Vec<u16>,    // [r_v, H_kv * D] transposed
+    pub q_norm_rec_bf16: Option<Vec<u16>>, // [D]
+    pub k_norm_rec_bf16: Option<Vec<u16>>, // [D]
+    pub a_proj_bf16: Vec<u16>,            // [H_kv, H]
+    pub a_log_f32: Vec<f32>,              // [H_kv]
+    pub dt_bias_f32: Vec<f32>,            // [H_kv]
+    pub b_proj_bf16: Vec<u16>,            // [H_kv, H]
+    pub b_proj_bias_f32: Vec<f32>,        // [H_kv]
+    pub gdn_scale_f32: Vec<f32>,          // [H_q * D]
+    pub router_proj_bf16: Vec<u16>,       // [H_kv, H]
+    pub router_proj_bias_f32: Vec<f32>,   // [H_kv]
+    pub router_stat_weights_f32: Vec<f32>, // [H_kv * 3]
+    pub router_threshold_f32: Vec<f32>,   // [H_kv]
+    pub mass_proj_bf16: Vec<u16>,         // [H_q, H]
+    pub mass_proj_bias_f32: Vec<f32>,     // [H_q]
+    pub raw_mass_scale_f32: Vec<f32>,     // [H_q]
+}
+
+pub struct ArkGdnAdapter {
+    pub dir: PathBuf,
+    pub config: ArkGdnAdapterConfig,
+    index: SafetensorsIndex,
+}
+
+impl ArkGdnAdapter {
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let cfg_path = dir.join("adapter_config.json");
+        let weights_path = dir.join("ark_gdn_adapter.safetensors");
+        if !cfg_path.is_file() || !weights_path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Block-Exit Ark-GDN files (adapter_config.json + ark_gdn_adapter.safetensors) not found in {}",
+                    dir.display()
+                ),
+            ));
+        }
+        let cfg_text = fs::read_to_string(&cfg_path)?;
+        let config = ArkGdnAdapterConfig::parse_json_str(&cfg_text)?;
+        let index = SafetensorsIndex::open_file(&weights_path)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            config,
+            index,
+        })
+    }
+
+    pub fn validate_against_model(
+        &self,
+        num_layers: usize,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        qk_norm: bool,
+    ) -> io::Result<()> {
+        let c = &self.config;
+        let check = |name: &str, got: usize, want: usize| -> io::Result<()> {
+            if got != want {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Ark-GDN adapter {name} mismatch: adapter={got}, base model={want}"),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check("num_hidden_layers", c.num_hidden_layers, num_layers)?;
+        check("hidden_size", c.hidden_size, hidden_size)?;
+        check("num_heads", c.num_heads, num_heads)?;
+        check("num_kv_heads", c.num_kv_heads, num_kv_heads)?;
+        check("head_dim", c.head_dim, head_dim)?;
+        if c.qk_norm != qk_norm {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Ark-GDN adapter qk_norm mismatch: adapter={}, base model={qk_norm}",
+                    c.qk_norm
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn read_layer(&self, layer_idx: usize) -> io::Result<ArkGdnLayerTensors> {
+        let c = &self.config;
+        let p = format!("layers.{layer_idx}.mixer");
+        let h = c.hidden_size;
+        let hq = c.num_heads;
+        let hkv = c.num_kv_heads;
+        let d = c.head_dim;
+        let q_dim = c.q_dim();
+        let kv_dim = c.kv_dim();
+
+        let q_rec_lora_a_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.q_rec_lora_a.weight"), &[c.gdn_q_lora_rank, h])?;
+        let q_b_raw =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.q_rec_lora_b.weight"), &[q_dim, c.gdn_q_lora_rank])?;
+        let q_rec_lora_b_t_bf16 = transpose_2d_u16(&q_b_raw, q_dim, c.gdn_q_lora_rank);
+
+        let k_rec_lora_a_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.k_rec_lora_a.weight"), &[c.gdn_k_lora_rank, h])?;
+        let k_b_raw =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.k_rec_lora_b.weight"), &[kv_dim, c.gdn_k_lora_rank])?;
+        let k_rec_lora_b_t_bf16 = transpose_2d_u16(&k_b_raw, kv_dim, c.gdn_k_lora_rank);
+
+        let v_rec_lora_a_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.v_rec_lora_a.weight"), &[c.gdn_v_lora_rank, h])?;
+        let v_b_raw =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.v_rec_lora_b.weight"), &[kv_dim, c.gdn_v_lora_rank])?;
+        let v_rec_lora_b_t_bf16 = transpose_2d_u16(&v_b_raw, kv_dim, c.gdn_v_lora_rank);
+
+        let (q_norm_rec_bf16, k_norm_rec_bf16) = if c.qk_norm {
+            (
+                Some(read_tensor_bf16_checked(&self.index, &format!("{p}.q_norm_rec.weight"), &[d])?),
+                Some(read_tensor_bf16_checked(&self.index, &format!("{p}.k_norm_rec.weight"), &[d])?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let a_proj_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.a_proj.weight"), &[hkv, h])?;
+        let a_log_f32 = read_tensor_f32_checked(&self.index, &format!("{p}.A_log"), &[hkv])?;
+        let dt_bias_f32 = read_tensor_f32_checked(&self.index, &format!("{p}.dt_bias"), &[hkv])?;
+        let b_proj_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.b_proj.weight"), &[hkv, h])?;
+        let b_proj_bias_f32 =
+            read_tensor_f32_checked(&self.index, &format!("{p}.b_proj.bias"), &[hkv])?;
+
+        // gdn_scale is saved as [1, H_q, 1, D] (or [H_q, D])
+        let gdn_scale_name = format!("{p}.gdn_scale");
+        let gdn_scale_loc = self.index.get(&gdn_scale_name)?;
+        let gdn_scale_elems: usize = gdn_scale_loc.shape.iter().product();
+        if gdn_scale_elems != q_dim {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tensor {gdn_scale_name} has shape {:?} ({gdn_scale_elems} elems), expected {q_dim}",
+                    gdn_scale_loc.shape
+                ),
+            ));
+        }
+        let gdn_scale_f32 = read_tensor_f32(&self.index, &gdn_scale_name)?;
+
+        let router_proj_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.router_proj.weight"), &[hkv, h])?;
+        let router_proj_bias_f32 =
+            read_tensor_f32_checked(&self.index, &format!("{p}.router_proj.bias"), &[hkv])?;
+        let router_stat_weights_f32 =
+            read_tensor_f32_checked(&self.index, &format!("{p}.router_stat_weights"), &[hkv, 3])?;
+        let router_threshold_f32 =
+            read_tensor_f32_checked(&self.index, &format!("{p}.router_threshold"), &[hkv])?;
+
+        let mass_proj_bf16 =
+            read_tensor_bf16_checked(&self.index, &format!("{p}.mass_proj.weight"), &[hq, h])?;
+        let mass_proj_bias_f32 =
+            read_tensor_f32_checked(&self.index, &format!("{p}.mass_proj.bias"), &[hq])?;
+        let raw_mass_scale_f32 =
+            read_tensor_f32_checked(&self.index, &format!("{p}.raw_mass_scale"), &[hq])?;
+
+        Ok(ArkGdnLayerTensors {
+            q_rec_lora_a_bf16,
+            q_rec_lora_b_t_bf16,
+            k_rec_lora_a_bf16,
+            k_rec_lora_b_t_bf16,
+            v_rec_lora_a_bf16,
+            v_rec_lora_b_t_bf16,
+            q_norm_rec_bf16,
+            k_norm_rec_bf16,
+            a_proj_bf16,
+            a_log_f32,
+            dt_bias_f32,
+            b_proj_bf16,
+            b_proj_bias_f32,
+            gdn_scale_f32,
+            router_proj_bf16,
+            router_proj_bias_f32,
+            router_stat_weights_f32,
+            router_threshold_f32,
+            mass_proj_bf16,
+            mass_proj_bias_f32,
+            raw_mass_scale_f32,
+        })
+    }
+}
+
+fn transpose_2d_u16(src: &[u16], rows: usize, cols: usize) -> Vec<u16> {
+    let mut dst = vec![0u16; rows * cols];
+    for r in 0..rows {
+        let row = &src[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            dst[c * rows + r] = row[c];
+        }
+    }
+    dst
+}
+
+fn check_shape(index: &SafetensorsIndex, name: &str, expected: &[usize]) -> io::Result<()> {
+    let loc = index.get(name)?;
+    if loc.shape != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Ark-GDN tensor {name} shape mismatch: got {:?}, expected {:?}",
+                loc.shape, expected
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_tensor_bf16_checked(
+    index: &SafetensorsIndex,
+    name: &str,
+    expected: &[usize],
+) -> io::Result<Vec<u16>> {
+    check_shape(index, name, expected)?;
+    let loc = index.get(name)?;
+    let raw = index.read_vec(name)?;
+    match loc.dtype.as_str() {
+        "BF16" => {
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for c in raw.chunks_exact(2) {
+                out.push(u16::from_le_bytes([c[0], c[1]]));
+            }
+            Ok(out)
+        }
+        "F32" => {
+            let mut out = Vec::with_capacity(raw.len() / 4);
+            for c in raw.chunks_exact(4) {
+                out.push(f32_to_bf16(f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            }
+            Ok(out)
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported Ark-GDN tensor dtype '{other}' for {name}"),
+        )),
+    }
+}
+
+fn read_tensor_f32_checked(
+    index: &SafetensorsIndex,
+    name: &str,
+    expected: &[usize],
+) -> io::Result<Vec<f32>> {
+    check_shape(index, name, expected)?;
+    read_tensor_f32(index, name)
+}
+
+fn read_tensor_f32(index: &SafetensorsIndex, name: &str) -> io::Result<Vec<f32>> {
+    let loc = index.get(name)?;
+    let raw = index.read_vec(name)?;
+    match loc.dtype.as_str() {
+        "F32" => {
+            let mut out = Vec::with_capacity(raw.len() / 4);
+            for c in raw.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(out)
+        }
+        "BF16" => {
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for c in raw.chunks_exact(2) {
+                let u16v = u16::from_le_bytes([c[0], c[1]]);
+                out.push(f32::from_bits((u16v as u32) << 16));
+            }
+            Ok(out)
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported Ark-GDN tensor dtype '{other}' for {name}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "set M3TIS_ARK_GDN_ADAPTER to a real Block-Exit Ark-GDN Qwen3-1.7B adapter dir"]
+    fn open_real_qwen3_1_7b_ark_gdn_adapter() {
+        let dir_str = std::env::var("M3TIS_ARK_GDN_ADAPTER")
+            .expect("M3TIS_ARK_GDN_ADAPTER env var must point to adapter dir");
+        let dir = Path::new(&dir_str);
+        let adapter = ArkGdnAdapter::open(dir).expect("open real Qwen3-1.7B Ark-GDN adapter");
+        assert_eq!(adapter.config.num_hidden_layers, 28);
+        assert_eq!(adapter.config.hidden_size, 2048);
+        assert_eq!(adapter.config.num_heads, 16);
+        assert_eq!(adapter.config.num_kv_heads, 8);
+        assert_eq!(adapter.config.head_dim, 128);
+        assert_eq!(adapter.config.sink_tokens, 4);
+        assert_eq!(adapter.config.local_window, 64);
+        assert_eq!(adapter.config.block_span, 16);
+        assert_eq!(adapter.config.win_obs_window(), 48);
+        assert_eq!(adapter.config.win_min_d(), 4);
+        assert_eq!(adapter.config.adapted_layer_count(), 28);
+
+        adapter
+            .validate_against_model(28, 2048, 16, 8, 128, true)
+            .expect("geometry validation");
+
+        let l0 = adapter.read_layer(0).expect("read layer 0");
+        assert_eq!(l0.q_rec_lora_a_bf16.len(), 64 * 2048);
+        assert_eq!(l0.q_rec_lora_b_t_bf16.len(), 64 * 2048);
+        assert_eq!(l0.k_rec_lora_a_bf16.len(), 64 * 2048);
+        assert_eq!(l0.k_rec_lora_b_t_bf16.len(), 64 * 1024);
+        assert_eq!(l0.v_rec_lora_a_bf16.len(), 32 * 2048);
+        assert_eq!(l0.v_rec_lora_b_t_bf16.len(), 32 * 1024);
+        assert_eq!(l0.gdn_scale_f32.len(), 16 * 128);
+        assert_eq!(l0.router_stat_weights_f32.len(), 8 * 3);
+        assert_eq!(l0.router_threshold_f32.len(), 8);
+        assert_eq!(l0.raw_mass_scale_f32.len(), 16);
+        assert!(l0.a_log_f32.iter().all(|v| v.is_finite()));
+        assert!(l0.gdn_scale_f32.iter().all(|v| v.is_finite()));
+
+        // Verify all 28 layers load cleanly
+        for l in 1..28 {
+            let _ = adapter.read_layer(l).expect("read layer");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_adapter_version_and_type() {
+        let bad_ver = r#"{"adapter_type":"block_exit_ark_gdn","m3tis_adapter_version":2}"#;
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(bad_ver).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let bad_type = r#"{"adapter_type":"other","m3tis_adapter_version":1}"#;
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(bad_type).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

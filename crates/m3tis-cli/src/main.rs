@@ -114,7 +114,7 @@ fn print_usage() {
         "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
     );
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
-    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
@@ -129,7 +129,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
-    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
+    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -275,6 +275,8 @@ fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> 
 
 const KNOWN_CLI_FLAGS: &[&str] = &[
     "--adaptive-draft",
+    "--ark-gdn",
+    "--ark-gdn-threshold-scale",
     "--auto-pull",
     "--batch",
     "--bf16-dense",
@@ -1412,6 +1414,12 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             .and_then(|c| c.default_lora_hf_repo)
             .and_then(registry::find_local_repo_dir)
     };
+    let ark_gdn_str: String = parse_flag_checked(args, "--ark-gdn", String::new())?;
+    let ark_gdn_dir = (!ark_gdn_str.trim().is_empty()).then(|| PathBuf::from(ark_gdn_str));
+    let ark_gdn_threshold_scale: f32 = parse_flag_checked(args, "--ark-gdn-threshold-scale", 1.0f32)?;
+    if !ark_gdn_threshold_scale.is_finite() || ark_gdn_threshold_scale <= 0.0 {
+        return Err(format!("invalid --ark-gdn-threshold-scale '{ark_gdn_threshold_scale}'").into());
+    }
     let pfx_dir_str: String = parse_flag(args, "--prefix-cache-dir", String::new());
     let prefix_cache_dir = if pfx_dir_str.is_empty() {
         None
@@ -1456,6 +1464,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         drafter_dir,
         disable_drafter: no_drafter,
         lora_dir,
+        ark_gdn_dir,
+        ark_gdn_threshold_scale,
         prefix_cache_slots,
         prefix_cache_dir: prefix_cache_dir.clone(),
         prefix_cache_max_gib,
@@ -2301,6 +2311,13 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         resolved.auto_lora
     };
 
+    let ark_gdn_str: String = parse_flag_checked(args, "--ark-gdn", String::new())?;
+    let ark_gdn_dir = (!ark_gdn_str.trim().is_empty()).then(|| PathBuf::from(ark_gdn_str));
+    let ark_gdn_threshold_scale: f32 = parse_flag_checked(args, "--ark-gdn-threshold-scale", 1.0f32)?;
+    if !ark_gdn_threshold_scale.is_finite() || ark_gdn_threshold_scale <= 0.0 {
+        return Err(format!("invalid --ark-gdn-threshold-scale '{ark_gdn_threshold_scale}'").into());
+    }
+
     let t_tok = Instant::now();
     let tokenizer = BpeTokenizer::from_path(&ckpt_dir)?;
     println!(
@@ -2347,6 +2364,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         drafter_dir,
         disable_drafter: no_drafter,
         lora_dir,
+        ark_gdn_dir,
+        ark_gdn_threshold_scale,
         prewarm_vram: tuning.prewarm_vram,
         prewarm_ram: tuning.prewarm_ram,
         ..LoadOptions::default()

@@ -9,6 +9,7 @@ use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 
+pub mod ark_gdn;
 pub mod dflash2;
 pub mod dflash_gen;
 pub mod ernie55_ops;

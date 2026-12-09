@@ -1,5 +1,6 @@
 //! Clean-room model implementations for M3TiS (`sm_86` CUDA + 3-tier MoE streaming).
 
+pub mod dense_rope;
 pub mod dflash2;
 pub mod dflash_gen;
 pub mod engine;
