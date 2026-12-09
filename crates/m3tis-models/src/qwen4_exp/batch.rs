@@ -573,6 +573,7 @@ impl Qwen4ExpEngine {
                 (Mixer::Attn(a), MixerState::Attn { kv: prefix_kv, .. }) => {
                     let qg = d.exl(mixed.ptr(), InputDType::F32, &a.q, b, InputDType::F16)?;
                     let (k_proj, v_proj) = d.exl_pair(&mixed, &a.k, &a.v, b, InputDType::F16)?;
+                    d.apply_attn_qkv_lora(mixed.ptr(), a, qg.ptr(), k_proj.ptr(), v_proj.ptr(), b)?;
                     let q = d.temp(b * dims.q_dim * 2)?;
                     d.q.qkv_prep_rope_kv_batched_f16(
                         &d.s,
@@ -683,7 +684,7 @@ impl Qwen4ExpEngine {
                         )?;
                     }
                     attn_i += 1;
-                    d.exl(ws.d_attn_out.ptr(), InputDType::F16, &a.out, b, InputDType::F32)?
+                    d.project_attn_out(ws.d_attn_out.ptr(), a, b)?
                 }
                 _ => return Err("mixer state mismatch in shared-prefix batch".into()),
             };

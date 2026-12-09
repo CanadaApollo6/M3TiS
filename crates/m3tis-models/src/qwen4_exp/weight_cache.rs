@@ -380,6 +380,7 @@ fn read_layer(
             qn: read_buf(r, ctx, s, &format!("{pfx}.a.qn"), 256 * 2, bytes)?,
             kn: read_buf(r, ctx, s, &format!("{pfx}.a.kn"), 256 * 2, bytes)?,
             out: read_exl3(r, ctx, s, &format!("{pfx}.a.out"), dims.d, dims.q_dim, k2c, bytes)?,
+            lora: None,
         })
     } else {
         Mixer::Gdn(Gdn {

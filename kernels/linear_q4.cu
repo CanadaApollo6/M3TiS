@@ -2185,4 +2185,137 @@ __global__ void __launch_bounds__(256) m3tis_lora_merge_bf16(
     }
 }
 
+// Runtime LoRA low-rank projection step 1:
+//   mid[row, r] = sum_{k=0..K-1} f32(x[row, k]) * A[r, k]
+// x:   [rows, K] row-major F32 (`x_is_f16 == 0`) or F16 (`x_is_f16 != 0`)
+// A:   [rank, K] row-major F32
+// mid: [rows, rank] row-major F32
+// Launch: grid(rank, (rows + 3) / 4, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_lora_project_a(
+    const void* __restrict__ x,
+    const float* __restrict__ A,
+    float* __restrict__ mid,
+    int32_t rows,
+    int32_t K,
+    int32_t rank,
+    int32_t x_is_f16
+) {
+    const int r = blockIdx.x;
+    const int row0 = blockIdx.y * 4;
+    if (r >= rank || row0 >= rows) return;
+    const int n_rows = min(4, rows - row0);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float* a_row = A + (size_t)r * (size_t)K;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (x_is_f16) {
+        const __half* xh = reinterpret_cast<const __half*>(x);
+        for (int k = tid; k < K; k += 128) {
+            const float av = a_row[k];
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                if (ri < n_rows) {
+                    acc[ri] = fmaf(__half2float(xh[(size_t)(row0 + ri) * (size_t)K + (size_t)k]), av, acc[ri]);
+                }
+            }
+        }
+    } else {
+        const float* xf = reinterpret_cast<const float*>(x);
+        for (int k = tid; k < K; k += 128) {
+            const float av = a_row[k];
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                if (ri < n_rows) {
+                    acc[ri] = fmaf(xf[(size_t)(row0 + ri) * (size_t)K + (size_t)k], av, acc[ri]);
+                }
+            }
+        }
+    }
+
+    __shared__ float sh[4][4];
+#pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+        const float ws = m3tis_lin::warp_sum(acc[ri]);
+        if (lane == 0) sh[ri][warp] = ws;
+    }
+    __syncthreads();
+
+    if (tid < n_rows) {
+        const float total = sh[tid][0] + sh[tid][1] + sh[tid][2] + sh[tid][3];
+        mid[(size_t)(row0 + tid) * (size_t)rank + (size_t)r] = total;
+    }
+}
+
+// Runtime LoRA low-rank residual add step 2:
+//   y[row, n] = cast(f32(y[row, n]) + sum_{r=0..rank-1} mid[row, r] * B_t[r, n])
+// mid: [rows, rank] row-major F32
+// B_t: [rank, N] row-major F32 (pre-scaled by alpha / rank and transposed for coalesced reads)
+// y:   [rows, N] row-major F32 (`y_is_f16 == 0`) or F16 (`y_is_f16 != 0`), updated in place
+// Launch: grid((N + 127) / 128, (rows + 3) / 4, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_lora_add_b(
+    const float* __restrict__ mid,
+    const float* __restrict__ B_t,
+    void* __restrict__ y,
+    int32_t rows,
+    int32_t N,
+    int32_t rank,
+    int32_t y_is_f16
+) {
+    const int n = blockIdx.x * 128 + threadIdx.x;
+    const int row0 = blockIdx.y * 4;
+    if (row0 >= rows) return;
+    const int n_rows = min(4, rows - row0);
+    const int tid = threadIdx.x;
+
+    __shared__ float sh_mid[4][128];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int r0 = 0; r0 < rank; r0 += 128) {
+        const int r_lim = min(128, rank - r0);
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            sh_mid[ri][tid] = (ri < n_rows && tid < r_lim)
+                ? mid[(size_t)(row0 + ri) * (size_t)rank + (size_t)(r0 + tid)]
+                : 0.0f;
+        }
+        __syncthreads();
+
+        if (n < N) {
+            for (int dr = 0; dr < r_lim; ++dr) {
+                const float bv = B_t[(size_t)(r0 + dr) * (size_t)N + (size_t)n];
+#pragma unroll
+                for (int ri = 0; ri < 4; ++ri) {
+                    acc[ri] = fmaf(sh_mid[ri][dr], bv, acc[ri]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n < N) {
+        if (y_is_f16) {
+            __half* yh = reinterpret_cast<__half*>(y);
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                if (ri < n_rows) {
+                    const size_t idx = (size_t)(row0 + ri) * (size_t)N + (size_t)n;
+                    yh[idx] = __float2half_rn(__half2float(yh[idx]) + acc[ri]);
+                }
+            }
+        } else {
+            float* yf = reinterpret_cast<float*>(y);
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                if (ri < n_rows) {
+                    const size_t idx = (size_t)(row0 + ri) * (size_t)N + (size_t)n;
+                    yf[idx] += acc[ri];
+                }
+            }
+        }
+    }
+}
+
 } // extern "C"

@@ -255,11 +255,11 @@ pub const CATALOG: &[CatalogEntry] = &[
             "Qwen4-35B-A3B-exl3@3.65bpw_h5_ng8",
         ],
         adopted_dirs: &[],
-        display_name: "Qwen4-35B-A3B Abliterated (EXL3 3.65bpw + DFlash2)",
+        display_name: "Qwen4-35B-A3B Abliterated (Pi-Adapted EXL3 3.65bpw + DFlash2)",
         hf_repo: "CanadaApollo6/Qwen4-35B-A3B-Abliterated-M3TiS-v2",
         hf_revision: None,
         drafter_hf_repo: Some("CanadaApollo6/Qwen4-35B-A3B-Dflash2"),
-        default_lora_hf_repo: None,
+        default_lora_hf_repo: Some("CanadaApollo6/Qwen4-35B-A3B-pi-adapted"),
         default_preset: "exact",
         default_max_ctx: 65_536,
         default_prefill_batch: m3tis_models::qwen4_exp::PREFILL_BATCH,
@@ -1383,6 +1383,11 @@ mod tests {
         assert_eq!(
             q38.default_lora_hf_repo,
             Some("CanadaApollo6/Qwen3.8-27B-pi-adapted")
+        );
+        let q4_35b = lookup_catalog("qwen4-35b-a3b").unwrap();
+        assert_eq!(
+            q4_35b.default_lora_hf_repo,
+            Some("CanadaApollo6/Qwen4-35B-A3B-pi-adapted")
         );
         assert_eq!(lookup_catalog("27b").unwrap().id, q38.id);
         for (alias, tail) in [

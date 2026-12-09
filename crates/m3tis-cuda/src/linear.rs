@@ -56,6 +56,8 @@ pub struct LinearKernels {
     put_shared_slot_f32: CudaFunction,
     add_f32_inplace: CudaFunction,
     lora_merge_bf16: CudaFunction,
+    lora_project_a: CudaFunction,
+    lora_add_b: CudaFunction,
 }
 
 impl LinearKernels {
@@ -80,6 +82,8 @@ impl LinearKernels {
             put_shared_slot_f32: module.function("m3tis_put_shared_slot_f32")?,
             add_f32_inplace: module.function("m3tis_add_f32_inplace")?,
             lora_merge_bf16: module.function("m3tis_lora_merge_bf16")?,
+            lora_project_a: module.function("m3tis_lora_project_a")?,
+            lora_add_b: module.function("m3tis_lora_add_b")?,
             _module: module,
         })
     }
@@ -615,6 +619,66 @@ impl LinearKernels {
         unsafe {
             self.lora_merge_bf16
                 .launch((gx, gy, 1), (32, 8, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Runtime LoRA low-rank residual add in-place on `d_y` (CUDA-graph-safe):
+    /// `y[row, n] += sum_{r=0..rank-1} (sum_{k=0..K-1} x[row, k] * A[r, k]) * B_t[r, n]`.
+    /// `d_a` is `[rank, K]` F32, `d_b_t` is pre-scaled `[rank, N]` F32, and `d_mid` is `[rows, rank]` F32 scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_add_inplace(
+        &self,
+        stream: &Stream,
+        mut d_x: CuDevicePtr,
+        x_is_f16: bool,
+        mut d_a: CuDevicePtr,
+        mut d_b_t: CuDevicePtr,
+        mut d_mid: CuDevicePtr,
+        mut d_y: CuDevicePtr,
+        y_is_f16: bool,
+        rows: usize,
+        k: usize,
+        n: usize,
+        rank: usize,
+    ) -> Result<()> {
+        if rows == 0 || k == 0 || n == 0 || rank == 0 {
+            return Ok(());
+        }
+        let mut rows_i = rows as i32;
+        let mut k_i = k as i32;
+        let mut n_i = n as i32;
+        let mut r_i = rank as i32;
+        let mut xf_i = i32::from(x_is_f16);
+        let mut yf_i = i32::from(y_is_f16);
+
+        let mut args_a: [*mut c_void; 7] = [
+            &mut d_x as *mut _ as *mut c_void,
+            &mut d_a as *mut _ as *mut c_void,
+            &mut d_mid as *mut _ as *mut c_void,
+            &mut rows_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut xf_i as *mut _ as *mut c_void,
+        ];
+        let row_tiles = ((rows + 3) / 4) as u32;
+        unsafe {
+            self.lora_project_a
+                .launch((rank as u32, row_tiles, 1), (128, 1, 1), 0, stream, &mut args_a)?;
+        }
+
+        let mut args_b: [*mut c_void; 7] = [
+            &mut d_mid as *mut _ as *mut c_void,
+            &mut d_b_t as *mut _ as *mut c_void,
+            &mut d_y as *mut _ as *mut c_void,
+            &mut rows_i as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut yf_i as *mut _ as *mut c_void,
+        ];
+        let gx_b = ((n + 127) / 128) as u32;
+        unsafe {
+            self.lora_add_b
+                .launch((gx_b, row_tiles, 1), (128, 1, 1), 0, stream, &mut args_b)
         }
     }
 }
@@ -1306,6 +1370,174 @@ mod tests {
             let cos = dot / (na.sqrt() * nb.sqrt());
             println!("[RTX 3090 Q4 tc_m8 K={k} rows={rows} N={n}] max_err_vs_tc16={max_err:.2e} cos_vs_bf16={cos:.6}");
             assert!(cos > 0.98, "K={k} Q4 m8 vs BF16 cosine too low: {cos}");
+        }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        let mant = bits & 0x007f_ffff;
+        if exp > 15 {
+            return sign | 0x7c00;
+        }
+        if exp < -14 {
+            return sign;
+        }
+        let h_exp = ((exp + 15) as u16) << 10;
+        let round = (mant + 0x0000_1000) >> 13;
+        sign | (h_exp + (round as u16))
+    }
+
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        let sign = ((h as u32) & 0x8000) << 16;
+        let exp = ((h >> 10) & 0x1f) as u32;
+        let mant = (h & 0x03ff) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let val = (mant as f32) * 2.0f32.powi(-24);
+                if sign != 0 { -val } else { val }
+            }
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+        } else {
+            f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+        }
+    }
+
+    #[test]
+    fn gpu_lora_add_inplace_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).expect("load linear_q4.cubin");
+
+        let cases = [
+            // (rows, k, n, rank, x_is_f16, y_is_f16)
+            (1usize, 256usize, 512usize, 32usize, false, true),
+            (4, 256, 512, 32, false, true),
+            (17, 256, 515, 32, false, true),
+            (1, 384, 256, 32, true, false),
+            (13, 384, 259, 160, true, false), // rank > 128 multi-tile + unaligned N
+            (5, 192, 200, 160, false, false),
+        ];
+
+        for &(rows, k, n, rank, x_is_f16, y_is_f16) in &cases {
+            let x_f32: Vec<f32> = (0..rows * k)
+                .map(|i| (((i * 19 + 7) % 199) as f32 - 99.0) * 0.015)
+                .collect();
+            let x_f16: Vec<u16> = x_f32.iter().map(|&v| f32_to_f16_bits(v)).collect();
+            let x_eff: Vec<f32> = if x_is_f16 {
+                x_f16.iter().map(|&h| f16_bits_to_f32(h)).collect()
+            } else {
+                x_f32.clone()
+            };
+
+            let a_f32: Vec<f32> = (0..rank * k)
+                .map(|i| (((i * 23 + 3) % 131) as f32 - 65.0) * 0.008)
+                .collect();
+            let b_t_f32: Vec<f32> = (0..rank * n)
+                .map(|i| (((i * 31 + 11) % 137) as f32 - 68.0) * 0.009)
+                .collect();
+
+            let y0_f32: Vec<f32> = (0..rows * n)
+                .map(|i| (((i * 17 + 5) % 211) as f32 - 105.0) * 0.02)
+                .collect();
+            let y0_f16: Vec<u16> = y0_f32.iter().map(|&v| f32_to_f16_bits(v)).collect();
+            let y0_eff: Vec<f32> = if y_is_f16 {
+                y0_f16.iter().map(|&h| f16_bits_to_f32(h)).collect()
+            } else {
+                y0_f32.clone()
+            };
+
+            // CPU reference
+            let mut ref_mid = vec![0.0f32; rows * rank];
+            for row in 0..rows {
+                for r in 0..rank {
+                    let mut s = 0.0f64;
+                    for j in 0..k {
+                        s += (x_eff[row * k + j] as f64) * (a_f32[r * k + j] as f64);
+                    }
+                    ref_mid[row * rank + r] = s as f32;
+                }
+            }
+            let mut ref_y = vec![0.0f32; rows * n];
+            for row in 0..rows {
+                for col in 0..n {
+                    let mut s = y0_eff[row * n + col] as f64;
+                    for r in 0..rank {
+                        s += (ref_mid[row * rank + r] as f64) * (b_t_f32[r * n + col] as f64);
+                    }
+                    ref_y[row * n + col] = s as f32;
+                }
+            }
+
+            let d_x = if x_is_f16 {
+                let b = ctx.alloc_device(x_f16.len() * 2).unwrap();
+                unsafe { stream.htod_async(b.ptr(), x_f16.as_ptr() as *const u8, x_f16.len() * 2).unwrap() };
+                b
+            } else {
+                let b = ctx.alloc_device(x_f32.len() * 4).unwrap();
+                unsafe { stream.htod_async(b.ptr(), x_f32.as_ptr() as *const u8, x_f32.len() * 4).unwrap() };
+                b
+            };
+            let d_a = ctx.alloc_device(a_f32.len() * 4).unwrap();
+            let d_b_t = ctx.alloc_device(b_t_f32.len() * 4).unwrap();
+            let d_mid = ctx.alloc_device(rows * rank * 4).unwrap();
+            let d_y = if y_is_f16 {
+                let b = ctx.alloc_device(y0_f16.len() * 2).unwrap();
+                unsafe { stream.htod_async(b.ptr(), y0_f16.as_ptr() as *const u8, y0_f16.len() * 2).unwrap() };
+                b
+            } else {
+                let b = ctx.alloc_device(y0_f32.len() * 4).unwrap();
+                unsafe { stream.htod_async(b.ptr(), y0_f32.as_ptr() as *const u8, y0_f32.len() * 4).unwrap() };
+                b
+            };
+            unsafe {
+                stream.htod_async(d_a.ptr(), a_f32.as_ptr() as *const u8, a_f32.len() * 4).unwrap();
+                stream.htod_async(d_b_t.ptr(), b_t_f32.as_ptr() as *const u8, b_t_f32.len() * 4).unwrap();
+            }
+
+            // Capture and replay in CUDA Graph for rows == 1 to verify graph safety!
+            if rows == 1 {
+                stream.synchronize().unwrap();
+                stream.begin_capture().unwrap();
+                lin.lora_add_inplace(
+                    &stream, d_x.ptr(), x_is_f16, d_a.ptr(), d_b_t.ptr(), d_mid.ptr(),
+                    d_y.ptr(), y_is_f16, rows, k, n, rank,
+                ).unwrap();
+                let exec = stream.end_capture_instantiate().unwrap();
+                exec.launch(&stream).unwrap();
+            } else {
+                lin.lora_add_inplace(
+                    &stream, d_x.ptr(), x_is_f16, d_a.ptr(), d_b_t.ptr(), d_mid.ptr(),
+                    d_y.ptr(), y_is_f16, rows, k, n, rank,
+                ).unwrap();
+            }
+
+            let gpu_y: Vec<f32> = if y_is_f16 {
+                let mut h = vec![0u16; rows * n];
+                unsafe { stream.dtoh_async(h.as_mut_ptr() as *mut u8, d_y.ptr(), h.len() * 2).unwrap() };
+                stream.synchronize().unwrap();
+                h.iter().map(|&v| f16_bits_to_f32(v)).collect()
+            } else {
+                let mut h = vec![0.0f32; rows * n];
+                unsafe { stream.dtoh_async(h.as_mut_ptr() as *mut u8, d_y.ptr(), h.len() * 4).unwrap() };
+                stream.synchronize().unwrap();
+                h
+            };
+
+            let max_err = gpu_y
+                .iter()
+                .zip(ref_y.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tol = if y_is_f16 { 5e-3 } else { 1e-4 };
+            assert!(
+                max_err < tol,
+                "lora_add_inplace failed rows={rows} k={k} n={n} rank={rank} xf16={x_is_f16} yf16={y_is_f16}: max_err={max_err}"
+            );
         }
     }
 }

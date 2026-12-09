@@ -17,8 +17,10 @@ use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::{
     json::{JsonVal, parse_json},
+    lora::PeftLoraAdapter,
     safetensors::SafetensorsIndex,
 };
+use std::collections::HashSet;
 use std::time::Instant;
 use std::{cell::RefCell, error::Error, path::{Path, PathBuf}, sync::{Arc, Weak}};
 
@@ -344,6 +346,7 @@ fn decode_settings(
     has_mtp: bool,
     dflash_block: Option<usize>,
     paged_kv: bool,
+    lora_label: Option<&str>,
 ) -> String {
     use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
     let on = |b: bool| if b { "on" } else { "off" };
@@ -354,11 +357,14 @@ fn decode_settings(
     } else {
         "mtp=off".to_owned()
     };
+    let lora_desc = lora_label
+        .map(|l| format!(" lora={l}"))
+        .unwrap_or_default();
     let split = graphs.and_then(DecodeGraphs::split_use);
     if split.is_some_and(|s| s.resident) {
         let graph = if paged_kv { "paged KV" } else { "zero-sync graph" };
         return format!(
-            "resident=on ({graph}) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}",
+            "resident=on ({graph}) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}",
             on(one_row_radix()),
             on(multi_row_radix()),
             if hc_int8() { "int8" } else { "fp16" },
@@ -371,7 +377,7 @@ fn decode_settings(
     };
     let pregate = split.map_or(0, |s| s.pregate);
     format!(
-        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}",
+        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}",
         if pregate == 0 { "off".to_owned() } else { pregate.to_string() },
         on(split.is_some_and(|s| s.miss_branch)),
         on(one_row_radix()),
@@ -529,6 +535,136 @@ struct Indexer {
     query_norm: DeviceBuf,
     key_norm: DeviceBuf,
 }
+struct LoraBranch {
+    a: DeviceBuf,   // [rank, K] row-major F32
+    b_t: DeviceBuf, // [rank, N] row-major F32 (pre-scaled by alpha / rank and transposed)
+    rank: usize,
+    k: usize,
+    n: usize,
+}
+struct AttnLora {
+    q: Option<LoraBranch>,
+    k: Option<LoraBranch>,
+    v: Option<LoraBranch>,
+    out: Option<LoraBranch>,
+}
+struct LoadedQwen4Lora {
+    per_layer: Vec<Option<Box<AttnLora>>>,
+    digest: u64,
+    vram_bytes: usize,
+    pair_count: usize,
+    max_rank: usize,
+    label: String,
+}
+fn load_qwen4_attn_loras(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    dir: &Path,
+    depth: usize,
+    dims: Qwen4Dims,
+) -> Result<LoadedQwen4Lora> {
+    let mut adapter = PeftLoraAdapter::open(dir)?;
+    if adapter.fan_in_fan_out {
+        return Err("PEFT LoRA with fan_in_fan_out=true is not supported on Qwen4".into());
+    }
+    adapter.enable_content_digest();
+
+    let mut matched = HashSet::new();
+    let mut per_layer = Vec::with_capacity(depth);
+    let mut vram_bytes = 0usize;
+    let mut pair_count = 0usize;
+    let mut max_rank = 0usize;
+
+    let mut upload_branch = |base_name: &str, expect_n: usize, expect_k: usize| -> Result<Option<LoraBranch>> {
+        let Some(pair) = adapter.find_for_weight(base_name) else {
+            return Ok(None);
+        };
+        if pair.out_features != expect_n || pair.in_features != expect_k {
+            return Err(format!(
+                "LoRA shape mismatch for {base_name}: adapter=({}, {}), base=({expect_n}, {expect_k})",
+                pair.out_features, pair.in_features
+            )
+            .into());
+        }
+        let (a_f32, b_f32) = adapter.read_ab_f32(pair)?;
+        let rank = pair.rank;
+        let scale = pair.scale;
+        let mut b_t_f32 = vec![0.0f32; rank * expect_n];
+        for row in 0..expect_n {
+            for r in 0..rank {
+                b_t_f32[r * expect_n + row] = b_f32[row * rank + r] * scale;
+            }
+        }
+        let d_a = ctx.alloc_device(a_f32.len() * 4)?;
+        let d_b_t = ctx.alloc_device(b_t_f32.len() * 4)?;
+        unsafe {
+            stream.htod_async(d_a.ptr(), a_f32.as_ptr() as *const u8, a_f32.len() * 4)?;
+            stream.htod_async(d_b_t.ptr(), b_t_f32.as_ptr() as *const u8, b_t_f32.len() * 4)?;
+        }
+        // Synchronize before dropping host staging vectors `a_f32` / `b_t_f32`.
+        stream.synchronize()?;
+        vram_bytes += d_a.len() + d_b_t.len();
+        pair_count += 1;
+        max_rank = max_rank.max(rank);
+        matched.insert(pair.module_key.clone());
+        Ok(Some(LoraBranch {
+            a: d_a,
+            b_t: d_b_t,
+            rank,
+            k: expect_k,
+            n: expect_n,
+        }))
+    };
+
+    for i in 0..depth {
+        if i % 4 != 3 {
+            per_layer.push(None);
+            continue;
+        }
+        let att = format!("{PREFIX}layers.{i}.self_attn");
+        let q = upload_branch(&format!("{att}.q_proj"), dims.qg_dim, dims.d)?;
+        let k = upload_branch(&format!("{att}.k_proj"), 512, dims.d)?;
+        let v = upload_branch(&format!("{att}.v_proj"), 512, dims.d)?;
+        let out = upload_branch(&format!("{att}.o_proj"), dims.d, dims.q_dim)?;
+        if q.is_some() || k.is_some() || v.is_some() || out.is_some() {
+            per_layer.push(Some(Box::new(AttnLora { q, k, v, out })));
+        } else {
+            per_layer.push(None);
+        }
+    }
+
+    let unmatched = adapter.unmatched_keys(&matched);
+    if !unmatched.is_empty() {
+        let sample: Vec<&str> = unmatched.iter().take(4).map(String::as_str).collect();
+        return Err(format!(
+            "LoRA adapter {} has {} unmatched module(s) for Qwen4 attention (e.g. {:?})",
+            dir.display(),
+            unmatched.len(),
+            sample
+        )
+        .into());
+    }
+    if pair_count == 0 {
+        return Err(format!(
+            "LoRA adapter {} matched 0 Qwen4 attention projections",
+            dir.display()
+        )
+        .into());
+    }
+    let label = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lora")
+        .to_owned();
+    Ok(LoadedQwen4Lora {
+        per_layer,
+        digest: adapter.content_digest(),
+        vram_bytes,
+        pair_count,
+        max_rank,
+        label,
+    })
+}
 struct Attn {
     indexer: Indexer,
     q: Exl3Weight,
@@ -537,6 +673,7 @@ struct Attn {
     qn: DeviceBuf,
     kn: DeviceBuf,
     out: Exl3Weight,
+    lora: Option<Box<AttnLora>>,
 }
 enum Mixer {
     Gdn(Gdn),
@@ -790,6 +927,7 @@ impl Loader<'_> {
                 qn: self.tensor(&format!("{att}.q_norm.weight"), &[256], "BF16")?,
                 kn: self.tensor(&format!("{att}.k_norm.weight"), &[256], "BF16")?,
                 out: self.dense(&format!("{att}.o_proj"), dims.d, dims.q_dim)?,
+                lora: None,
             })
         } else {
             Mixer::Gdn(Gdn {
@@ -1016,6 +1154,9 @@ struct Device {
     replay_capture: RefCell<Option<ReplayCapture>>,
     /// Active during DFlash2 prefill, eager verify, and graph capture to tee target layer taps.
     tap_capture: RefCell<Option<TapCapture>>,
+    /// Dedicated fixed-address scratch for runtime PEFT LoRA intermediate `[rows, max_rank]` F32
+    /// so CUDA graphs never depend on `Scratch::for_graph` having a rank-specific byte size.
+    lora_mid: Option<DeviceBuf>,
 }
 
 /// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
@@ -1049,6 +1190,13 @@ pub struct Qwen4ExpModel {
     shards_meta_digest: u64,
     /// Pre-load `model.safetensors.index.json` digest captured before loading dense weights.
     index_digest: Option<u64>,
+    /// Content digest of the loaded PEFT LoRA adapter (included in disk prefix-cache fingerprints).
+    lora_digest: Option<u64>,
+    /// Short label for the active PEFT LoRA adapter (for startup logs and `decode_settings`).
+    lora_label: Option<String>,
+    /// Number of loaded LoRA `(A, B)` pairs and their total GPU VRAM footprint.
+    lora_pairs: usize,
+    lora_bytes: usize,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -1102,6 +1250,12 @@ impl Qwen4ExpModel {
         let t_load0 = Instant::now();
         let timing = std::env::var_os("M3TIS_QWEN4_LOAD_TIMING").is_some();
         let s = ctx.stream()?;
+        // Load & validate any PEFT LoRA early (before kv_pool / expert-budget sizing) so
+        // bad adapters fail immediately and VRAM budgeting accounts for the LoRA buffers.
+        let loaded_lora = match opts.lora_dir.as_deref() {
+            Some(lora_dir) => Some(load_qwen4_attn_loras(ctx, &s, lora_dir, depth, dims)?),
+            None => None,
+        };
         let embed = EmbedTable::load(&st, PREFIX, VOCAB, dims.d)?;
         let store = NgramStore::open(&st, dir, cfg.eos, dims)?;
         if timing {
@@ -1147,6 +1301,13 @@ impl Qwen4ExpModel {
             eprintln!("[tiered-kv] {} FP16 sinks={} hot_window={} flush_block={}",
                 tiered_kv.cold_fmt.as_str(), tiered_kv.n_sink, tiered_kv.hot_window, tiered_kv.flush_block);
         }
+        let lora_mid = match loaded_lora.as_ref() {
+            Some(ll) => {
+                let max_r = expert_rows.min(MIXER_ROWS).max(MAX_VERIFY_GRAPH_ROWS);
+                Some(ctx.alloc_device(max_r * ll.max_rank * 4)?)
+            }
+            None => None,
+        };
         let dev = Device {
             kv_pool,
             kv_sessions: RefCell::new(Vec::new()),
@@ -1172,6 +1333,7 @@ impl Qwen4ExpModel {
             exact_rows: std::cell::Cell::new(false),
             replay_capture: RefCell::new(None),
             tap_capture: RefCell::new(None),
+            lora_mid,
             ctx: ctx.clone(),
             s,
         };
@@ -1319,7 +1481,7 @@ impl Qwen4ExpModel {
             None
         };
 
-        let (layers, ple, final_site, head, mut mtp, dense_bytes, mtp_bytes, state, mut pool, pack_meta, mut scales) =
+        let (mut layers, ple, final_site, head, mut mtp, mut dense_bytes, mtp_bytes, state, mut pool, pack_meta, mut scales) =
             if let Some((dense, state, pool, pack_meta, scales)) = warm_loaded {
                 (
                     dense.layers,
@@ -1475,6 +1637,22 @@ impl Qwen4ExpModel {
                     scales,
                 )
             };
+        let (lora_digest, lora_label, lora_pairs, lora_bytes) = if let Some(loaded) = loaded_lora {
+            for (layer, al) in layers.iter_mut().zip(loaded.per_layer) {
+                if let (Mixer::Attn(a), Some(al)) = (&mut layer.mixer, al) {
+                    a.lora = Some(al);
+                }
+            }
+            dense_bytes += loaded.vram_bytes;
+            (
+                Some(loaded.digest),
+                Some(loaded.label),
+                loaded.pair_count,
+                loaded.vram_bytes,
+            )
+        } else {
+            (None, None, 0, 0)
+        };
         if let Some(head) = &mut mtp && mtp::position_shift() > 0 {
             dev.activate_kv_session(&state)?;
             head.zero_shifted_prefix(&dev)?;
@@ -1521,6 +1699,10 @@ impl Qwen4ExpModel {
             pack_meta,
             shards_meta_digest: st_meta_pre,
             index_digest: idx_digest,
+            lora_digest,
+            lora_label,
+            lora_pairs,
+            lora_bytes,
         }, state, vision, drafter))
     }
     pub(super) fn all_experts_vram_resident(&self) -> bool {
@@ -1782,6 +1964,81 @@ impl Device {
         let second = self.temp(rows * b.n * bytes)?;
         self.dense.linear_pair(&self.s, &self.ds, x.ptr(), [a, b], [first.ptr(), second.ptr()], rows, output)?;
         Ok((first, second))
+    }
+    fn apply_lora_branch(
+        &self,
+        x: CuDevicePtr,
+        x_is_f16: bool,
+        lora: Option<&LoraBranch>,
+        y: CuDevicePtr,
+        y_is_f16: bool,
+        r: usize,
+    ) -> Result<()> {
+        let Some(lb) = lora else {
+            return Ok(());
+        };
+        let need_bytes = r * lb.rank * 4;
+        let mid_buf = self
+            .lora_mid
+            .as_ref()
+            .ok_or("missing preallocated lora_mid scratch buffer")?;
+        if mid_buf.len() < need_bytes {
+            return Err(format!(
+                "lora_mid scratch too small: need {need_bytes} bytes for rows={r}, rank={}, have {}",
+                lb.rank,
+                mid_buf.len()
+            )
+            .into());
+        }
+        self.linear.lora_add_inplace(
+            &self.s,
+            x,
+            x_is_f16,
+            lb.a.ptr(),
+            lb.b_t.ptr(),
+            mid_buf.ptr(),
+            y,
+            y_is_f16,
+            r,
+            lb.k,
+            lb.n,
+            lb.rank,
+        )?;
+        Ok(())
+    }
+    fn apply_attn_qkv_lora(
+        &self,
+        x: CuDevicePtr,
+        a: &Attn,
+        qg: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        r: usize,
+    ) -> Result<()> {
+        if let Some(lora) = a.lora.as_deref() {
+            self.apply_lora_branch(x, false, lora.q.as_ref(), qg, true, r)?;
+            self.apply_lora_branch(x, false, lora.k.as_ref(), k, true, r)?;
+            self.apply_lora_branch(x, false, lora.v.as_ref(), v, true, r)?;
+        }
+        Ok(())
+    }
+    fn project_attn_qkv(&self, x: &DeviceBuf, a: &Attn, r: usize) -> Result<[Temporary; 3]> {
+        let [qg, k, v] = if r == 1 {
+            self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F16, None)?
+        } else {
+            let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
+            let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;
+            [qg, k, v]
+        };
+        self.apply_attn_qkv_lora(x.ptr(), a, qg.ptr(), k.ptr(), v.ptr(), r)?;
+        Ok([qg, k, v])
+    }
+    fn project_attn_out(&self, out: CuDevicePtr, a: &Attn, r: usize) -> Result<Temporary> {
+        let res = self.exl(out, InputDType::F16, &a.out, r, InputDType::F32)?;
+        if let Some(lora) = a.lora.as_deref() {
+            self.apply_lora_branch(out, true, lora.out.as_ref(), res.ptr(), false, r)?;
+        }
+        Ok(res)
     }
     fn norm(&self, x: &DeviceBuf, w: &DeviceBuf, r: usize) -> Result<Temporary> {
         let dims = self.dims;
@@ -2049,13 +2306,7 @@ impl Device {
                         )?;
                     }
                 }
-                let [qg, k, v] = if r == 1 {
-                    self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F16, None)?
-                } else {
-                    let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F16)?;
-                    let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F16)?;
-                    [qg, k, v]
-                };
+                let [qg, k, v] = self.project_attn_qkv(x, a, r)?;
                 let q = self.temp(r * dims.q_dim * 2)?;
                 let out = self.temp(r * dims.q_dim * 2)?;
                 let mrope_ptr = self.mrope_pos.get();
@@ -2116,7 +2367,7 @@ impl Device {
                     && (kv.cold_len() != 0 || self.decode_position != 0)
                 {
                     self.attend_paged(kv, paging, q.ptr(), qg.ptr(), out.ptr(), blocks, r, pos)?;
-                    return self.exl(out.ptr(), InputDType::F16, &a.out, r, InputDType::F32);
+                    return self.project_attn_out(out.ptr(), a, r);
                 }
                 let tiered = kv.f16_view().filter(|v| v.cold_end > 0 || self.decode_position != 0);
                 if let (Some(view), Some(blocks)) = (tiered, selection) {
@@ -2183,7 +2434,7 @@ impl Device {
                         1. / 16.,
                     )?;
                 }
-                self.exl(out.ptr(), InputDType::F16, &a.out, r, InputDType::F32)
+                self.project_attn_out(out.ptr(), a, r)
             }
             _ => Err("mixer state belongs to a different layer".into()),
         }
@@ -2994,9 +3245,6 @@ impl Qwen4ExpEngine {
         opts: &LoadOptions,
     ) -> Result<Self> {
         let start = Instant::now();
-        if opts.lora_dir.is_some() {
-            return Err("Flash-Next supports the base text checkpoint only".into());
-        }
         if !opts.disable_drafter
             && let Some(ref d) = opts.drafter_dir
             && !is_dflash_dir(d)
@@ -3007,6 +3255,14 @@ impl Qwen4ExpEngine {
             return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
         }
         let (model, state, vision, drafter) = Qwen4ExpModel::load(ctx, dir, pack, opts, None)?;
+        if let Some(ref label) = model.lora_label {
+            eprintln!(
+                "[lora] loaded {} ({} attention pairs, {:.1} MiB F32 runtime side-branch)",
+                label,
+                model.lora_pairs,
+                model.lora_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
         if let Some(ref v) = vision {
             eprintln!("[vision] detected {} (0 MiB idle VRAM)", v.arch_name());
         }
@@ -3262,6 +3518,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             self.model.mtp.is_some(),
             self.drafter.as_ref().map(|d| d.cfg.block_size),
             self.model.dev.kv_pool.is_some(),
+            self.model.lora_label.as_deref(),
         ))
     }
     fn max_ctx(&self) -> usize {
@@ -3618,4 +3875,176 @@ pub(self) fn argmax_host(logits: &[f32]) -> i32 {
         }
     }
     best_idx as i32
+}
+
+#[cfg(test)]
+mod lora_tests {
+    use super::*;
+
+    fn write_f32_safetensors(path: &Path, tensors: &[(&str, &[usize], &[f32])]) {
+        let mut header_entries = Vec::with_capacity(tensors.len());
+        let mut offset = 0usize;
+        let mut data = Vec::new();
+        for &(name, shape, vals) in tensors {
+            let nbytes = vals.len() * 4;
+            let shape_str = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            header_entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{shape_str}],\"data_offsets\":[{},{}]}}",
+                offset,
+                offset + nbytes
+            ));
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            offset += nbytes;
+        }
+        let header = format!("{{{}}}", header_entries.join(","));
+        let mut raw = Vec::with_capacity(8 + header.len() + data.len());
+        raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(&data);
+        std::fs::write(path, raw).unwrap();
+    }
+
+    #[test]
+    fn qwen4_lora_loader_validates_shapes_keys_and_gpu_output() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let dims = Qwen4Dims::MOE_35B; // Qwen4-35B-A3B: d=2048, q_dim=4096, qg_dim=8192
+        let base_dir = std::env::temp_dir().join(format!("m3tis_qwen4_lora_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let rank = 16usize;
+        let alpha = 32.0f32;
+        let cfg = format!(
+            "{{\"peft_type\":\"LORA\",\"r\":{rank},\"lora_alpha\":{alpha},\"fan_in_fan_out\":false,\"target_modules\":[\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\"]}}"
+        );
+        std::fs::write(base_dir.join("adapter_config.json"), &cfg).unwrap();
+
+        let k_a: Vec<f32> = (0..rank * dims.d)
+            .map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let k_b: Vec<f32> = (0..512 * rank)
+            .map(|i| (((i * 17 + 3) % 89) as f32 - 44.0) * 0.01)
+            .collect();
+        let o_a: Vec<f32> = (0..rank * dims.q_dim)
+            .map(|i| (((i * 11 + 7) % 83) as f32 - 41.0) * 0.01)
+            .collect();
+        let o_b: Vec<f32> = (0..dims.d * rank)
+            .map(|i| (((i * 19 + 1) % 79) as f32 - 39.0) * 0.01)
+            .collect();
+
+        write_f32_safetensors(
+            &base_dir.join("adapter_model.safetensors"),
+            &[
+                ("base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_A.weight", &[rank, dims.d], &k_a),
+                ("base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_B.weight", &[512, rank], &k_b),
+                ("base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_A.weight", &[rank, dims.q_dim], &o_a),
+                ("base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_B.weight", &[dims.d, rank], &o_b),
+            ],
+        );
+
+        let loaded = load_qwen4_attn_loras(&ctx, &stream, &base_dir, 40, dims).unwrap();
+        assert_eq!(loaded.pair_count, 2);
+        assert_eq!(loaded.max_rank, rank);
+        let l3 = loaded.per_layer[3].as_ref().expect("layer 3 LoRA");
+        assert!(l3.q.is_none() && l3.v.is_none());
+        let lb_o = l3.out.as_ref().expect("o_proj LoRA");
+
+        // Verify GPU lora_add_inplace matches host `y + (alpha/r) * (x @ A^T) @ B^T`
+        let x: Vec<f32> = (0..dims.q_dim).map(|i| ((i % 41) as f32 - 20.0) * 0.02).collect();
+        let y0: Vec<f32> = (0..dims.d).map(|i| ((i % 37) as f32 - 18.0) * 0.03).collect();
+        let scale = alpha / rank as f32;
+        let mut mid_ref = vec![0.0f64; rank];
+        for r in 0..rank {
+            for j in 0..dims.q_dim {
+                mid_ref[r] += (x[j] as f64) * (o_a[r * dims.q_dim + j] as f64);
+            }
+        }
+        let mut y_ref = vec![0.0f32; dims.d];
+        for n in 0..dims.d {
+            let mut s = y0[n] as f64;
+            for r in 0..rank {
+                s += mid_ref[r] * (o_b[n * rank + r] as f64) * (scale as f64);
+            }
+            y_ref[n] = s as f32;
+        }
+        let d_x = ctx.alloc_device(x.len() * 4).unwrap();
+        let d_y = ctx.alloc_device(y0.len() * 4).unwrap();
+        let d_mid = ctx.alloc_device(rank * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_x.ptr(), x.as_ptr() as *const u8, x.len() * 4).unwrap();
+            stream.htod_async(d_y.ptr(), y0.as_ptr() as *const u8, y0.len() * 4).unwrap();
+        }
+        linear
+            .lora_add_inplace(
+                &stream, d_x.ptr(), false, lb_o.a.ptr(), lb_o.b_t.ptr(), d_mid.ptr(),
+                d_y.ptr(), false, 1, lb_o.k, lb_o.n, lb_o.rank,
+            )
+            .unwrap();
+        let mut y_gpu = vec![0.0f32; dims.d];
+        unsafe {
+            stream.dtoh_async(y_gpu.as_mut_ptr() as *mut u8, d_y.ptr(), y_gpu.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let max_err = y_gpu.iter().zip(y_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "qwen4 LoRA o_proj drift: {max_err}");
+
+        // Reject unmatched extra tensor (e.g. a non-attention module)
+        write_f32_safetensors(
+            &base_dir.join("adapter_model.safetensors"),
+            &[
+                ("base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_A.weight", &[rank, dims.d], &k_a),
+                ("base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_B.weight", &[512, rank], &k_b),
+                ("base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A.weight", &[rank, dims.d], &k_a),
+                ("base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv.lora_B.weight", &[512, rank], &k_b),
+            ],
+        );
+        let err = load_qwen4_attn_loras(&ctx, &stream, &base_dir, 40, dims)
+            .err()
+            .expect("must reject unmatched non-attention LoRA module");
+        assert!(err.to_string().contains("unmatched"), "unexpected error: {err}");
+
+        // Reject shape mismatch
+        write_f32_safetensors(
+            &base_dir.join("adapter_model.safetensors"),
+            &[
+                ("base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_A.weight", &[rank, dims.d], &k_a),
+                ("base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_B.weight", &[256, rank], &k_b[..256 * rank]),
+            ],
+        );
+        let err = load_qwen4_attn_loras(&ctx, &stream, &base_dir, 40, dims)
+            .err()
+            .expect("must reject shape mismatch");
+        assert!(err.to_string().contains("shape mismatch"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    #[ignore = "set M3TIS_QWEN4_LORA_DIR to harness-hub/Qwen4-35B-A3B-pi-adapted"]
+    fn load_real_qwen4_35b_pi_adapted_lora() {
+        let dir = std::env::var("M3TIS_QWEN4_LORA_DIR")
+            .expect("M3TIS_QWEN4_LORA_DIR must point to Qwen4-35B-A3B-pi-adapted");
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let loaded = load_qwen4_attn_loras(&ctx, &stream, Path::new(&dir), 40, Qwen4Dims::MOE_35B)
+            .expect("load real Qwen4-35B-A3B-pi-adapted LoRA");
+        assert_eq!(loaded.pair_count, 40, "expected 10 attention layers x 4 projections");
+        assert_eq!(loaded.max_rank, 32);
+        for i in 0..40 {
+            if i % 4 == 3 {
+                let al = loaded.per_layer[i].as_ref().expect("attn layer must have LoRA");
+                assert!(al.q.is_some() && al.k.is_some() && al.v.is_some() && al.out.is_some());
+            } else {
+                assert!(loaded.per_layer[i].is_none());
+            }
+        }
+    }
 }

@@ -1412,7 +1412,19 @@ fn compute_fingerprint(
         vision_tag,
         dflash_id,
     );
-    Ok(fingerprint_with_kv_offload(base, chunk, model.dev.kv_pool.is_some()))
+    let fp = fingerprint_with_kv_offload(base, chunk, model.dev.kv_pool.is_some());
+    Ok(fingerprint_with_lora(fp, model.lora_digest))
+}
+
+fn fingerprint_with_lora(base: u64, lora_digest: Option<u64>) -> u64 {
+    let Some(digest) = lora_digest else {
+        return base;
+    };
+    let mut h = StreamingHasher::new();
+    h.update(b"QWEN4_LORA_V1");
+    h.update(&base.to_le_bytes());
+    h.update(&digest.to_le_bytes());
+    h.finish()
 }
 
 fn fingerprint_with_kv_offload(base: u64, chunk: usize, kv_offload_active: bool) -> u64 {
@@ -2035,5 +2047,15 @@ mod tests {
             fingerprint(Some(TapSource::NextAttnMix)),
             fingerprint(Some(TapSource::CompletedHcMean))
         );
+    }
+
+    #[test]
+    fn fingerprint_isolates_lora_adapter_digest() {
+        let base = 0x1234_5678_9abc_def0u64;
+        assert_eq!(fingerprint_with_lora(base, None), base);
+        let a = fingerprint_with_lora(base, Some(0xdead_beef));
+        let b = fingerprint_with_lora(base, Some(0xcafe_babe));
+        assert_ne!(a, base);
+        assert_ne!(a, b);
     }
 }
