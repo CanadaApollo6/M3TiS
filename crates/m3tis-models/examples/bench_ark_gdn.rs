@@ -281,11 +281,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         let (free_after_dense, _) = ctx.mem_info()?;
-        let min_ark_headroom_bytes: usize = if bf16 {
-            10usize << 30
-        } else {
-            4usize << 30
-        };
+        let min_ark_headroom_bytes: usize = dense_engine_opt
+            .as_ref()
+            .and_then(|e| e.runtime_stats().ok())
+            .map(|st| ((st.weights_mib + 2560.0) * 1024.0 * 1024.0) as usize)
+            .unwrap_or(if bf16 { 10usize << 30 } else { 4usize << 30 });
         let both_fit = dense_engine_opt.is_some() && free_after_dense >= min_ark_headroom_bytes;
 
         if both_fit {
