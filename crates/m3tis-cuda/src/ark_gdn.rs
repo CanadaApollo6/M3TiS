@@ -447,6 +447,7 @@ impl ArkGdnLayerState {
 /// Shared per-model scratch buffers for Block-Exit Ark-GDN prefill (`<= max_chunk`) and decode.
 pub struct ArkGdnScratch {
     pub max_chunk: usize,
+    pub part_rows: usize,
     pub q_exp: DeviceBuf,           // [C, nh_q, D] BF16
     pub k_norope: DeviceBuf,        // [C, nh_kv, D] BF16
     pub k_exp: DeviceBuf,           // [C, nh_kv, D] BF16
@@ -487,8 +488,10 @@ impl ArkGdnScratch {
         let hkv = params.nh_kv;
         let d = params.head_dim;
         let w = params.local_window;
+        let part_rows = if d == 256 { c.min(16) } else { 1 };
         Ok(Self {
             max_chunk: c,
+            part_rows,
             q_exp: ctx.alloc_device(c * hq * d * 2)?,
             k_norope: ctx.alloc_device(c * hkv * d * 2)?,
             k_exp: ctx.alloc_device(c * hkv * d * 2)?,
@@ -507,8 +510,8 @@ impl ArkGdnScratch {
             o_base: ctx.alloc_device(c * hq * d * 4)?,
             lse_base: ctx.alloc_device(c * hq * 4)?,
             o_gdn: ctx.alloc_device(c * hq * d * 4)?,
-            o_part: ctx.alloc_device(hq * ARK_GDN_DECODE_SPLITS * d * 4)?,
-            lse_part: ctx.alloc_device(hq * ARK_GDN_DECODE_SPLITS * 4)?,
+            o_part: ctx.alloc_device(part_rows * hq * ARK_GDN_DECODE_SPLITS * d * 4)?,
+            lse_part: ctx.alloc_device(part_rows * hq * ARK_GDN_DECODE_SPLITS * 4)?,
             p_loc_kv: ctx.alloc_device(c * hkv * w * 4)?,
             chunk_win_mid: ctx.alloc_device(hkv * (w + c) * 4)?,
             chunk_partial: ctx.alloc_device(hkv * (w + c) * 4)?,
@@ -634,6 +637,7 @@ pub struct ArkGdnOps {
     prefill_gdn_chunk_d256: CudaFunction,
     prefill_commit_ring_d256: CudaFunction,
     prefill_global_merge_d256: CudaFunction,
+    verify_final_merge_d256: CudaFunction,
 }
 
 impl ArkGdnOps {
@@ -672,6 +676,7 @@ impl ArkGdnOps {
             prefill_gdn_chunk_d256: module.function("m3tis_ark_gdn_prefill_gdn_chunk_d256")?,
             prefill_commit_ring_d256: module.function("m3tis_ark_gdn_prefill_commit_ring_d256")?,
             prefill_global_merge_d256: module.function("m3tis_ark_gdn_prefill_global_merge_d256")?,
+            verify_final_merge_d256: module.function("m3tis_ark_gdn_verify_final_merge_d256")?,
             _module: module,
         })
     }
@@ -2299,7 +2304,7 @@ impl ArkGdnOps {
         ];
         unsafe {
             self.decode_global_split_d256.launch(
-                (params.nh_kv as u32, ARK_GDN_DECODE_SPLITS as u32, 1),
+                (1, params.nh_kv as u32, ARK_GDN_DECODE_SPLITS as u32),
                 (128, 1, 1),
                 0,
                 stream,
@@ -3082,49 +3087,125 @@ impl ArkGdnOps {
         let mut p_rms = weights.raw_mass_scale.ptr();
         let mut p_qg: CuDevicePtr = if params.attn_output_gate { q_raw } else { 0 };
         let mut p_out = out_bf16;
-        let mut merge_args: [*mut c_void; 33] = [
-            &mut p_qe as *mut _ as *mut c_void,
-            &mut p_gkp as *mut _ as *mut c_void,
-            &mut p_gvp as *mut _ as *mut c_void,
-            &mut p_bt as *mut _ as *mut c_void,
-            &mut p_gf as *mut _ as *mut c_void,
-            &mut p_ob as *mut _ as *mut c_void,
-            &mut p_lb as *mut _ as *mut c_void,
-            &mut p_ogdn as *mut _ as *mut c_void,
-            &mut p_dec as *mut _ as *mut c_void,
-            &mut p_gr as *mut _ as *mut c_void,
-            &mut p_mb as *mut _ as *mut c_void,
-            &mut p_rms as *mut _ as *mut c_void,
-            &mut p_qg as *mut _ as *mut c_void,
-            &mut p_rke as *mut _ as *mut c_void,
-            &mut p_rv as *mut _ as *mut c_void,
-            &mut p_ke as *mut _ as *mut c_void,
-            &mut p_vc as *mut _ as *mut c_void,
-            &mut p_evk as *mut _ as *mut c_void,
-            &mut p_out as *mut _ as *mut c_void,
-            &mut c_i as *mut _ as *mut c_void,
-            &mut hq_i as *mut _ as *mut c_void,
-            &mut hkv_i as *mut _ as *mut c_void,
-            &mut gstr_i as *mut _ as *mut c_void,
-            &mut qgs_i as *mut _ as *mut c_void,
-            &mut kvbs_i as *mut _ as *mut c_void,
-            &mut mbph_i as *mut _ as *mut c_void,
-            &mut s_i as *mut _ as *mut c_void,
-            &mut w_i as *mut _ as *mut c_void,
-            &mut pos_i as *mut _ as *mut c_void,
-            &mut fmode_i as *mut _ as *mut c_void,
-            &mut ro_i as *mut _ as *mut c_void,
-            &mut asc as *mut _ as *mut c_void,
-            &mut ctrl as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            self.prefill_global_merge_d256.launch(
-                (((rows + 15) / 16) as u32, params.nh_q as u32, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut merge_args,
-            )
+        if rows <= scratch.part_rows {
+            // Split-K FlashDecoding across all verify rows co-scheduled on the same (hkv, split) for L2 reuse.
+            let mut p_op = scratch.o_part.ptr();
+            let mut p_lp = scratch.lse_part.ptr();
+            let mut nsp_i = ARK_GDN_DECODE_SPLITS as i32;
+            let mut glob_args: [*mut c_void; 18] = [
+                &mut p_qe as *mut _ as *mut c_void,
+                &mut p_gkp as *mut _ as *mut c_void,
+                &mut p_gvp as *mut _ as *mut c_void,
+                &mut p_bt as *mut _ as *mut c_void,
+                &mut p_kl as *mut _ as *mut c_void,
+                &mut p_op as *mut _ as *mut c_void,
+                &mut p_lp as *mut _ as *mut c_void,
+                &mut hq_i as *mut _ as *mut c_void,
+                &mut hkv_i as *mut _ as *mut c_void,
+                &mut nsp_i as *mut _ as *mut c_void,
+                &mut kvbs_i as *mut _ as *mut c_void,
+                &mut mbph_i as *mut _ as *mut c_void,
+                &mut s_i as *mut _ as *mut c_void,
+                &mut w_i as *mut _ as *mut c_void,
+                &mut pos_i as *mut _ as *mut c_void,
+                &mut fmode_i as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut ctrl as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.decode_global_split_d256.launch(
+                    (rows as u32, params.nh_kv as u32, ARK_GDN_DECODE_SPLITS as u32),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut glob_args,
+                )?;
+            }
+            let mut vmerge_args: [*mut c_void; 29] = [
+                &mut p_qe as *mut _ as *mut c_void,
+                &mut p_ob as *mut _ as *mut c_void,
+                &mut p_lb as *mut _ as *mut c_void,
+                &mut p_op as *mut _ as *mut c_void,
+                &mut p_lp as *mut _ as *mut c_void,
+                &mut p_ogdn as *mut _ as *mut c_void,
+                &mut p_dec as *mut _ as *mut c_void,
+                &mut p_gr as *mut _ as *mut c_void,
+                &mut p_mb as *mut _ as *mut c_void,
+                &mut p_rms as *mut _ as *mut c_void,
+                &mut p_qg as *mut _ as *mut c_void,
+                &mut p_rke as *mut _ as *mut c_void,
+                &mut p_rv as *mut _ as *mut c_void,
+                &mut p_ke as *mut _ as *mut c_void,
+                &mut p_vc as *mut _ as *mut c_void,
+                &mut p_evk as *mut _ as *mut c_void,
+                &mut p_out as *mut _ as *mut c_void,
+                &mut c_i as *mut _ as *mut c_void,
+                &mut hq_i as *mut _ as *mut c_void,
+                &mut hkv_i as *mut _ as *mut c_void,
+                &mut nsp_i as *mut _ as *mut c_void,
+                &mut gstr_i as *mut _ as *mut c_void,
+                &mut qgs_i as *mut _ as *mut c_void,
+                &mut s_i as *mut _ as *mut c_void,
+                &mut w_i as *mut _ as *mut c_void,
+                &mut pos_i as *mut _ as *mut c_void,
+                &mut fmode_i as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut ctrl as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.verify_final_merge_d256.launch(
+                    (params.nh_q as u32, rows as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut vmerge_args,
+                )
+            }
+        } else {
+            let mut merge_args: [*mut c_void; 33] = [
+                &mut p_qe as *mut _ as *mut c_void,
+                &mut p_gkp as *mut _ as *mut c_void,
+                &mut p_gvp as *mut _ as *mut c_void,
+                &mut p_bt as *mut _ as *mut c_void,
+                &mut p_gf as *mut _ as *mut c_void,
+                &mut p_ob as *mut _ as *mut c_void,
+                &mut p_lb as *mut _ as *mut c_void,
+                &mut p_ogdn as *mut _ as *mut c_void,
+                &mut p_dec as *mut _ as *mut c_void,
+                &mut p_gr as *mut _ as *mut c_void,
+                &mut p_mb as *mut _ as *mut c_void,
+                &mut p_rms as *mut _ as *mut c_void,
+                &mut p_qg as *mut _ as *mut c_void,
+                &mut p_rke as *mut _ as *mut c_void,
+                &mut p_rv as *mut _ as *mut c_void,
+                &mut p_ke as *mut _ as *mut c_void,
+                &mut p_vc as *mut _ as *mut c_void,
+                &mut p_evk as *mut _ as *mut c_void,
+                &mut p_out as *mut _ as *mut c_void,
+                &mut c_i as *mut _ as *mut c_void,
+                &mut hq_i as *mut _ as *mut c_void,
+                &mut hkv_i as *mut _ as *mut c_void,
+                &mut gstr_i as *mut _ as *mut c_void,
+                &mut qgs_i as *mut _ as *mut c_void,
+                &mut kvbs_i as *mut _ as *mut c_void,
+                &mut mbph_i as *mut _ as *mut c_void,
+                &mut s_i as *mut _ as *mut c_void,
+                &mut w_i as *mut _ as *mut c_void,
+                &mut pos_i as *mut _ as *mut c_void,
+                &mut fmode_i as *mut _ as *mut c_void,
+                &mut ro_i as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut ctrl as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.prefill_global_merge_d256.launch(
+                    (((rows + 15) / 16) as u32, params.nh_q as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut merge_args,
+                )
+            }
         }
     }
 

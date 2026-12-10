@@ -3072,18 +3072,19 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d256(
 }
 
 // ============================================================================
-// 23. GQA-Grouped Decode Paged Global Split-KV FlashDecoding (D=256).
+// 23. GQA-Grouped Decode / Verify Paged Global Split-KV FlashDecoding (D=256).
 // 4 warps, 8 dims/lane (lane*4 and 128+lane*4), loads KV ONCE per 4 query heads!
-// Launch: grid(nh_kv, num_splits, 1), block(128, 1, 1)
+// Launch: grid(rows, nh_kv, num_splits), block(128, 1, 1)
+// (rows in blockIdx.x co-schedules verify queries on the same (hkv, split) for L2 cache reuse)
 // ============================================================================
 __global__ void __launch_bounds__(128) m3tis_ark_gdn_decode_global_split_d256(
-    const __nv_bfloat16* __restrict__ q_exp,         // [nh_q, 256]
+    const __nv_bfloat16* __restrict__ q_exp,         // [rows, nh_q, 256]
     const __nv_bfloat16* __restrict__ global_k_pool, // [cap_blocks, kv_block_size, 256]
     const __nv_bfloat16* __restrict__ global_v_pool, // [cap_blocks, kv_block_size, 256]
     const int32_t* __restrict__ block_table,         // [nh_kv, max_blocks_per_head]
     const int32_t* __restrict__ kv_lens,             // [nh_kv]
-    float* __restrict__ o_part,                      // [nh_q, num_splits, 256]
-    float* __restrict__ lse_part,                    // [nh_q, num_splits]
+    float* __restrict__ o_part,                      // [rows, nh_q, num_splits, 256]
+    float* __restrict__ lse_part,                    // [rows, nh_q, num_splits]
     int32_t nh_q,
     int32_t nh_kv,
     int32_t num_splits,
@@ -3096,12 +3097,16 @@ __global__ void __launch_bounds__(128) m3tis_ark_gdn_decode_global_split_d256(
     float attn_scale,
     const int32_t* __restrict__ ctrl_ptr
 ) {
-    const int hkv = blockIdx.x;
-    const int sp = blockIdx.y;
+    const int r = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int sp = blockIdx.z;
     if (hkv >= nh_kv || sp >= num_splits) return;
     const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
     const int G = nh_q / nh_kv;
-    const int kv_len = (force_mode == 1 || offset < S + W) ? 0 : kv_lens[hkv];
+    const int kv_len = (force_mode == 1 || (offset + r) < S + W) ? 0 : kv_lens[hkv];
+    q_exp += (size_t)r * nh_q * 256;
+    o_part += (size_t)r * nh_q * num_splits * 256;
+    lse_part += (size_t)r * nh_q * num_splits;
 
     const int tid = threadIdx.x; // 0..127
     const int chunk = (kv_len > 0) ? ((kv_len + num_splits - 1) / num_splits) : 0;
@@ -4198,6 +4203,157 @@ __global__ void __launch_bounds__(256) m3tis_ark_gdn_prefill_global_merge_d256(
         dst_hi[2] = __float2bfloat16_rn(oE[6]);
         dst_hi[3] = __float2bfloat16_rn(oE[7]);
     }
+}
+
+// ============================================================================
+// 30. Split-K DFlash Read-Only Verify Final Merge (D=256).
+// Combines Base + Split-K Global Partials + <=r Newly-Promoted Verify Keys + Partition-Ratio GDN + Sigmoid Gate.
+// Launch: grid(nh_q, C, 1), block(256, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_verify_final_merge_d256(
+    const __nv_bfloat16* __restrict__ q_exp,         // [C, nh_q, 256]
+    const float* __restrict__ o_base,                // [C, nh_q, 256]
+    const float* __restrict__ lse_base,              // [C, nh_q]
+    const float* __restrict__ o_part,                // [C, nh_q, num_splits, 256]
+    const float* __restrict__ lse_part,              // [C, nh_q, num_splits]
+    const float* __restrict__ o_gdn,                 // [C, nh_q, 256]
+    const float* __restrict__ d_eff_chunk,           // [C, nh_kv]
+    const float* __restrict__ gates_raw,             // [C, gates_stride]
+    const float* __restrict__ mass_proj_bias,        // [nh_q]
+    const float* __restrict__ raw_mass_scale,        // [nh_q]
+    const __nv_bfloat16* __restrict__ qg_raw,        // nullable [C, qg_stride]
+    const __nv_bfloat16* __restrict__ ring_k_exp,    // [nh_kv, W, 256]
+    const __nv_bfloat16* __restrict__ ring_v,        // [nh_kv, W, 256]
+    const __nv_bfloat16* __restrict__ k_exp_cur,     // [C, nh_kv, 256]
+    const __nv_bfloat16* __restrict__ v_cur,         // [C, nh_kv, 256]
+    const uint8_t* __restrict__ ev_keep_chunk,       // [C, nh_kv]
+    __nv_bfloat16* __restrict__ out_bf16,            // [C, nh_q, 256]
+    int32_t C,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t num_splits,
+    int32_t gates_stride,
+    int32_t qg_stride,
+    int32_t S,
+    int32_t W,
+    int32_t pos0,
+    int32_t force_mode,
+    float attn_scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int hq = blockIdx.x;
+    const int r = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    if (hq >= nh_q || r >= C) return;
+    const int32_t base_pos = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+    const int hkv = hq / (nh_q / nh_kv);
+    const int lane = d & 31;
+    const int warp = d >> 5;
+
+    __shared__ float sh_warp[8];
+    __shared__ float sh_dot;
+
+    // 1. Online softmax over any newly-promoted verify keys exiting during rows 0..r
+    float m_ext = m3tis_ark::NEG_INF;
+    float l_ext = 0.0f;
+    float a_ext = 0.0f;
+    if (force_mode != 1 && ev_keep_chunk != nullptr) {
+        const float q_val = __bfloat162float(q_exp[((size_t)r * nh_q + hq) * 256 + d]);
+        const __nv_bfloat16* rk_base = ring_k_exp + (size_t)hkv * W * 256;
+        const __nv_bfloat16* rv_base = ring_v + (size_t)hkv * W * 256;
+        for (int u = 0; u <= r; ++u) {
+            const int32_t tu = base_pos + u;
+            if (tu < S + W) continue;
+            if (ev_keep_chunk[(size_t)u * nh_kv + hkv] == 0u) continue;
+            const int32_t j = tu - W;
+            float k_val, v_val;
+            if (j < base_pos) {
+                const int slot = (j - S) % W;
+                k_val = __bfloat162float(rk_base[(size_t)slot * 256 + d]);
+                v_val = __bfloat162float(rv_base[(size_t)slot * 256 + d]);
+            } else {
+                const size_t off_c = ((size_t)(j - base_pos) * nh_kv + hkv) * 256 + d;
+                k_val = __bfloat162float(k_exp_cur[off_c]);
+                v_val = __bfloat162float(v_cur[off_c]);
+            }
+            const float w_part = m3tis_ark::warp_sum(q_val * k_val);
+            if (lane == 0) sh_warp[warp] = w_part;
+            __syncthreads();
+            if (warp == 0) {
+                float s = (lane < 8) ? sh_warp[lane] : 0.0f;
+                s = m3tis_ark::warp_sum(s);
+                if (lane == 0) sh_dot = s * attn_scale;
+            }
+            __syncthreads();
+            const float dot = sh_dot;
+            __syncthreads();
+            const float m_new = fmaxf(m_ext, dot);
+            const float alpha = (m_ext > m3tis_ark::VALID_LSE) ? expf(m_ext - m_new) : 0.0f;
+            const float p = expf(dot - m_new);
+            l_ext = l_ext * alpha + p;
+            a_ext = fmaf(p, v_val, a_ext * alpha);
+            m_ext = m_new;
+        }
+    }
+    const float lse_ext = (m_ext > m3tis_ark::VALID_LSE && l_ext > 0.0f)
+                              ? (m_ext + logf(fmaxf(l_ext, 1e-30f)))
+                              : m3tis_ark::NEG_INF;
+    const float o_ext = (l_ext > 0.0f) ? (a_ext / fmaxf(l_ext, 1e-30f)) : 0.0f;
+
+    // 2. Exact LSE merge of Base + Split-K Global Partials + Newly-Promoted Extra
+    const size_t rh_idx = (size_t)r * nh_q + hq;
+    const float lse_b = lse_base[rh_idx];
+    const float* lse_p_row = lse_part + rh_idx * num_splits;
+    const float* o_p_row = o_part + rh_idx * num_splits * 256;
+
+    float m_all = fmaxf(lse_b, lse_ext);
+    for (int sp = 0; sp < num_splits; ++sp) {
+        m_all = fmaxf(m_all, lse_p_row[sp]);
+    }
+
+    float o_E = 0.0f;
+    float lse_E = m3tis_ark::NEG_INF;
+    if (m_all > m3tis_ark::VALID_LSE) {
+        float wb = (lse_b > m3tis_ark::VALID_LSE) ? expf(lse_b - m_all) : 0.0f;
+        float z = wb;
+        float acc = wb * o_base[rh_idx * 256 + d];
+        if (lse_ext > m3tis_ark::VALID_LSE) {
+            const float we = expf(lse_ext - m_all);
+            z += we;
+            acc = fmaf(we, o_ext, acc);
+        }
+        for (int sp = 0; sp < num_splits; ++sp) {
+            const float lse = lse_p_row[sp];
+            if (lse > m3tis_ark::VALID_LSE) {
+                const float w = expf(lse - m_all);
+                z += w;
+                acc = fmaf(w, o_p_row[(size_t)sp * 256 + d], acc);
+            }
+        }
+        const float z_safe = fmaxf(z, 1e-30f);
+        o_E = acc / z_safe;
+        lse_E = m_all + logf(z_safe);
+    }
+
+    // 3. Partition-ratio GDN merge + optional BF16 sigmoid output gate
+    float o_merged = o_E;
+    const float d_val = d_eff_chunk[(size_t)r * nh_kv + hkv];
+    if (force_mode == 0 && d_val > 1e-6f && lse_E > m3tis_ark::VALID_LSE) {
+        const float s_gdn = __bfloat162float(__float2bfloat16_rn(
+            gates_raw[(size_t)r * gates_stride + 3 * nh_kv + hq] + mass_proj_bias[hq]
+        ));
+        const float ms = m3tis_ark::softplus_f32(raw_mass_scale[hq]);
+        const float log_d = log1pf(fmaxf(d_val, 0.0f));
+        const float w_E = m3tis_ark::sigmoid_f32(ms * (lse_E - log_d - s_gdn));
+        o_merged = w_E * o_E + (1.0f - w_E) * o_gdn[rh_idx * 256 + d];
+    }
+    if (qg_raw != nullptr) {
+        const float o_bf = __bfloat162float(__float2bfloat16_rn(o_merged));
+        const float g_val = __bfloat162float(qg_raw[(size_t)r * qg_stride + (size_t)hq * 512 + 256 + d]);
+        const float sig_bf = __bfloat162float(__float2bfloat16_rn(m3tis_ark::sigmoid_f32(g_val)));
+        o_merged = o_bf * sig_bf;
+    }
+    out_bf16[rh_idx * 256 + d] = __float2bfloat16_rn(o_merged);
 }
 
 } // extern "C"
