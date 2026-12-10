@@ -42,6 +42,10 @@ pub struct ArkGdnParams {
     pub router_sem_zscore: bool,
     pub router_sem_scale: f32,
     pub router_hnov_scale: f32,
+    pub rotary_dim: usize,
+    pub attn_output_gate: bool,
+    pub mrope_h: usize,
+    pub mrope_w: usize,
 }
 
 impl ArkGdnParams {
@@ -515,6 +519,83 @@ impl ArkGdnScratch {
             global_frontier: ctx.alloc_device(c * hkv * 4)?,
         })
     }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.q_exp.len()
+            + self.k_norope.len()
+            + self.k_exp.len()
+            + self.v_cur.len()
+            + self.q_r.len()
+            + self.k_r.len()
+            + self.v_r.len()
+            + self.lora_mid.len()
+            + self.gates_raw.len()
+            + self.hnov_r_out.len()
+            + self.ev_k_r.len()
+            + self.ev_v_r.len()
+            + self.ev_g.len()
+            + self.ev_beta.len()
+            + self.ev_keep.len()
+            + self.o_base.len()
+            + self.lse_base.len()
+            + self.o_gdn.len()
+            + self.o_part.len()
+            + self.lse_part.len()
+            + self.p_loc_kv.len()
+            + self.chunk_win_mid.len()
+            + self.chunk_partial.len()
+            + self.chunk_g.len()
+            + self.chunk_beta.len()
+            + self.ev_keep_chunk.len()
+            + self.d_eff_chunk.len()
+            + self.global_frontier.len()
+    }
+}
+
+/// Per-layer read-only speculative verify staging buffers (`max_verify <= 16` tokens, ~150 KiB/layer).
+/// Written during `forward_ark_gdn_verify_d256` and consumed by `commit_ark_gdn_verify_d256` inside
+/// CUDA-graph `commit_verify` with zero redundant QKV/LoRA/base-attention recomputation.
+pub struct ArkGdnVerifyBufs {
+    pub max_verify: usize,
+    pub x_norm: DeviceBuf,    // [V, H] BF16
+    pub k_norope: DeviceBuf,  // [V, nh_kv, D] BF16
+    pub k_exp: DeviceBuf,     // [V, nh_kv, D] BF16
+    pub v_cur: DeviceBuf,     // [V, nh_kv, D] BF16
+    pub k_r: DeviceBuf,       // [V, nh_kv, D] BF16
+    pub v_r: DeviceBuf,       // [V, nh_kv, D] BF16
+    pub gates_raw: DeviceBuf, // [V, gates_stride] F32
+    pub p_loc_kv: DeviceBuf,  // [V, nh_kv, W] F32
+}
+
+impl ArkGdnVerifyBufs {
+    pub fn new(ctx: &Arc<CudaContext>, params: &ArkGdnParams, max_verify: usize) -> Result<Self> {
+        let v = max_verify.max(1);
+        let hkv = params.nh_kv;
+        let d = params.head_dim;
+        let w = params.local_window;
+        Ok(Self {
+            max_verify: v,
+            x_norm: ctx.alloc_device(v * params.hidden_size * 2)?,
+            k_norope: ctx.alloc_device(v * hkv * d * 2)?,
+            k_exp: ctx.alloc_device(v * hkv * d * 2)?,
+            v_cur: ctx.alloc_device(v * hkv * d * 2)?,
+            k_r: ctx.alloc_device(v * hkv * d * 2)?,
+            v_r: ctx.alloc_device(v * hkv * d * 2)?,
+            gates_raw: ctx.alloc_device(v * params.gates_stride() * 4)?,
+            p_loc_kv: ctx.alloc_device(v * hkv * w * 4)?,
+        })
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.x_norm.len()
+            + self.k_norope.len()
+            + self.k_exp.len()
+            + self.v_cur.len()
+            + self.k_r.len()
+            + self.v_r.len()
+            + self.gates_raw.len()
+            + self.p_loc_kv.len()
+    }
 }
 
 /// Loaded `ark_gdn_ops.cubin` functions for Dense RoPE and Block-Exit Ark-GDN.
@@ -540,6 +621,19 @@ pub struct ArkGdnOps {
     prefill_gdn_chunk_d128: CudaFunction,
     prefill_commit_ring_d128: CudaFunction,
     prefill_global_merge_d128: CudaFunction,
+    // D=256 Block-Exit Ark-GDN kernels (Ornith / Qwen3.5 / Gemma 3)
+    qknorm_rope_d256: CudaFunction,
+    lora_b_add_norm_d256: CudaFunction,
+    decode_route_ring_d256: CudaFunction,
+    decode_evict_and_readout_d256: CudaFunction,
+    decode_base_attn_winmid_d256: CudaFunction,
+    decode_global_split_d256: CudaFunction,
+    decode_final_merge_d256: CudaFunction,
+    prefill_base_attn_d256: CudaFunction,
+    prefill_route_evict_d256: CudaFunction,
+    prefill_gdn_chunk_d256: CudaFunction,
+    prefill_commit_ring_d256: CudaFunction,
+    prefill_global_merge_d256: CudaFunction,
 }
 
 impl ArkGdnOps {
@@ -566,6 +660,18 @@ impl ArkGdnOps {
             prefill_gdn_chunk_d128: module.function("m3tis_ark_gdn_prefill_gdn_chunk_d128")?,
             prefill_commit_ring_d128: module.function("m3tis_ark_gdn_prefill_commit_ring_d128")?,
             prefill_global_merge_d128: module.function("m3tis_ark_gdn_prefill_global_merge_d128")?,
+            qknorm_rope_d256: module.function("m3tis_ark_qknorm_rope_d256")?,
+            lora_b_add_norm_d256: module.function("m3tis_ark_gdn_lora_b_add_norm_d256")?,
+            decode_route_ring_d256: module.function("m3tis_ark_gdn_decode_route_ring_d256")?,
+            decode_evict_and_readout_d256: module.function("m3tis_ark_gdn_decode_evict_and_readout_d256")?,
+            decode_base_attn_winmid_d256: module.function("m3tis_ark_gdn_decode_base_attn_winmid_d256")?,
+            decode_global_split_d256: module.function("m3tis_ark_gdn_decode_global_split_d256")?,
+            decode_final_merge_d256: module.function("m3tis_ark_gdn_decode_final_merge_d256")?,
+            prefill_base_attn_d256: module.function("m3tis_ark_gdn_prefill_base_attn_d256")?,
+            prefill_route_evict_d256: module.function("m3tis_ark_gdn_prefill_route_evict_d256")?,
+            prefill_gdn_chunk_d256: module.function("m3tis_ark_gdn_prefill_gdn_chunk_d256")?,
+            prefill_commit_ring_d256: module.function("m3tis_ark_gdn_prefill_commit_ring_d256")?,
+            prefill_global_merge_d256: module.function("m3tis_ark_gdn_prefill_global_merge_d256")?,
             _module: module,
         })
     }
@@ -1667,14 +1773,14 @@ impl ArkGdnOps {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_hnov_zscore_bf16(
+    fn launch_hnov_zscore_bf16_i32(
         &self,
         stream: &Stream,
         params: &ArkGdnParams,
         state: &ArkGdnLayerState,
         scratch: &ArkGdnScratch,
         mut x_norm: CuDevicePtr,
-        rows: usize,
+        mut rows_i32: i32,
         pos0: usize,
         mut ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
@@ -1682,7 +1788,6 @@ impl ArkGdnOps {
         let mut p_hns = state.hnov_sum.ptr();
         let mut p_hnq = state.hnov_sq.ptr();
         let mut p_out = scratch.hnov_r_out.ptr();
-        let mut r_i = rows as i32;
         let mut h_i = params.hidden_size as i32;
         let mut s_i = params.sink_tokens as i32;
         let mut pos_i = pos0 as i32;
@@ -1693,7 +1798,7 @@ impl ArkGdnOps {
             &mut p_hns as *mut _ as *mut c_void,
             &mut p_hnq as *mut _ as *mut c_void,
             &mut p_out as *mut _ as *mut c_void,
-            &mut r_i as *mut _ as *mut c_void,
+            &mut rows_i32 as *mut _ as *mut c_void,
             &mut h_i as *mut _ as *mut c_void,
             &mut s_i as *mut _ as *mut c_void,
             &mut pos_i as *mut _ as *mut c_void,
@@ -1703,6 +1808,1588 @@ impl ArkGdnOps {
         unsafe {
             self.hnov_zscore_bf16
                 .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hnov_zscore_bf16(
+        &self,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        x_norm: CuDevicePtr,
+        rows: usize,
+        pos0: usize,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.launch_hnov_zscore_bf16_i32(stream, params, state, scratch, x_norm, rows as i32, pos0, ctrl_ptr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_qknorm_rope_d256(
+        &self,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        mut q_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_norm_w: CuDevicePtr,
+        mut k_norm_w: CuDevicePtr,
+        mut mrope_pos: CuDevicePtr,
+        mut q_exp_out: CuDevicePtr,
+        mut k_norope_out: CuDevicePtr,
+        mut k_exp_out: CuDevicePtr,
+        mut v_out: CuDevicePtr,
+        rows: usize,
+        q_stride: usize,
+        kv_stride: usize,
+        pos0: usize,
+        rope_delta: i32,
+        mut ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        let mut r_i = rows as i32;
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut qs_i = q_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut qhs_i: i32 = if params.attn_output_gate { 512 } else { 256 };
+        let mut rdim_i = params.rotary_dim as i32;
+        let mut pos_i = pos0 as i32;
+        let mut rdelta_i = rope_delta;
+        let mut mh_i = params.mrope_h as i32;
+        let mut mw_i = params.mrope_w as i32;
+        let mut theta = params.rope_theta;
+        let mut lfac = params.rope_linear_factor;
+        let mut eps = params.rms_norm_eps;
+        let mut add1_i: i32 = if params.add_one_norm { 1 } else { 0 };
+        let mut args: [*mut c_void; 26] = [
+            &mut q_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut q_norm_w as *mut _ as *mut c_void,
+            &mut k_norm_w as *mut _ as *mut c_void,
+            &mut mrope_pos as *mut _ as *mut c_void,
+            &mut q_exp_out as *mut _ as *mut c_void,
+            &mut k_norope_out as *mut _ as *mut c_void,
+            &mut k_exp_out as *mut _ as *mut c_void,
+            &mut v_out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut qs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut qhs_i as *mut _ as *mut c_void,
+            &mut rdim_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut rdelta_i as *mut _ as *mut c_void,
+            &mut mh_i as *mut _ as *mut c_void,
+            &mut mw_i as *mut _ as *mut c_void,
+            &mut theta as *mut _ as *mut c_void,
+            &mut lfac as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut add1_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qknorm_rope_d256.launch(
+                (rows as u32, (params.nh_q + params.nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_lora_b_add_norm_d256(
+        &self,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        scratch: &ArkGdnScratch,
+        mut q_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_r_out: CuDevicePtr,
+        mut k_r_out: CuDevicePtr,
+        mut v_r_out: CuDevicePtr,
+        q_stride: usize,
+        kv_stride: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut p_mid = scratch.lora_mid.ptr();
+        let mut p_qb = weights.q_lora_b_t.ptr();
+        let mut p_kb = weights.k_lora_b_t.ptr();
+        let mut p_vb = weights.v_lora_b_t.ptr();
+        let mut p_qnr = weights.q_norm_rec.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_knr = weights.k_norm_rec.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut r_i = rows as i32;
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut qs_i = q_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut qhs_i: i32 = if params.attn_output_gate { 512 } else { 256 };
+        let mut rq_i = params.r_q as i32;
+        let mut rk_i = params.r_k as i32;
+        let mut rv_i = params.r_v as i32;
+        let mut eps = params.rms_norm_eps;
+        // Exported q_norm_rec/k_norm_rec from ark-gdn already have (1 + w) folded in!
+        let mut add1_i: i32 = 0;
+        let mut args: [*mut c_void; 23] = [
+            &mut q_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut p_mid as *mut _ as *mut c_void,
+            &mut p_qb as *mut _ as *mut c_void,
+            &mut p_kb as *mut _ as *mut c_void,
+            &mut p_vb as *mut _ as *mut c_void,
+            &mut p_qnr as *mut _ as *mut c_void,
+            &mut p_knr as *mut _ as *mut c_void,
+            &mut q_r_out as *mut _ as *mut c_void,
+            &mut k_r_out as *mut _ as *mut c_void,
+            &mut v_r_out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut qs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut qhs_i as *mut _ as *mut c_void,
+            &mut rq_i as *mut _ as *mut c_void,
+            &mut rk_i as *mut _ as *mut c_void,
+            &mut rv_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut add1_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.lora_b_add_norm_d256.launch(
+                (rows as u32, (params.nh_q + 2 * params.nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Execute one complete Block-Exit Ark-GDN single-token decode step for `head_dim == 256`
+    /// (Ornith / Qwen3.5 / Gemma 3). Zero host-GPU syncs; CUDA-graph-ready via `ctrl_ptr` (`ctrl[0]=pos0`, `ctrl[5]=rope_delta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ark_gdn_decode_d256(
+        &self,
+        linear: &LinearKernels,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        x_norm: CuDevicePtr,    // [1, H] BF16
+        q_raw: CuDevicePtr,     // [1, q_stride] BF16 (qg_raw when attn_output_gate=true)
+        k_raw: CuDevicePtr,     // [1, kv_stride] BF16
+        v_raw: CuDevicePtr,     // [1, kv_stride] BF16
+        q_stride: usize,
+        kv_stride: usize,
+        q_norm_w: CuDevicePtr,  // [256] BF16 (or 0)
+        k_norm_w: CuDevicePtr,  // [256] BF16 (or 0)
+        out_bf16: CuDevicePtr,  // [1, nh_q * 256] BF16
+        pos0: usize,
+        rope_delta: i32,
+        force_mode: ArkGdnForceMode,
+        threshold_scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        debug_assert_eq!(params.head_dim, 256);
+        linear.linear_bf16(
+            stream,
+            x_norm,
+            params.hidden_size,
+            weights.lora_a_fused.ptr(),
+            scratch.lora_mid.ptr(),
+            params.lora_mid_stride(),
+            1,
+            params.lora_mid_stride(),
+            params.hidden_size,
+            false,
+        )?;
+        linear.linear_bf16(
+            stream,
+            x_norm,
+            params.hidden_size,
+            weights.gates_fused.ptr(),
+            scratch.gates_raw.ptr(),
+            params.gates_stride(),
+            1,
+            params.gates_stride(),
+            params.hidden_size,
+            true,
+        )?;
+        self.launch_lora_b_add_norm_d256(
+            stream,
+            params,
+            weights,
+            scratch,
+            q_raw,
+            k_raw,
+            v_raw,
+            scratch.q_r.ptr(),
+            scratch.k_r.ptr(),
+            scratch.v_r.ptr(),
+            q_stride,
+            kv_stride,
+            1,
+        )?;
+        self.launch_qknorm_rope_d256(
+            stream,
+            params,
+            q_raw,
+            k_raw,
+            v_raw,
+            q_norm_w,
+            k_norm_w,
+            0,
+            scratch.q_exp.ptr(),
+            scratch.k_norope.ptr(),
+            scratch.k_exp.ptr(),
+            scratch.v_cur.ptr(),
+            1,
+            q_stride,
+            kv_stride,
+            pos0,
+            rope_delta,
+            ctrl_ptr,
+        )?;
+
+        let mut p_hnov_out: CuDevicePtr = if params.router_hnov_scale > 0.0 {
+            self.launch_hnov_zscore_bf16(stream, params, state, scratch, x_norm, 1, pos0, ctrl_ptr)?;
+            scratch.hnov_r_out.ptr()
+        } else {
+            0
+        };
+
+        let mut p_kn = scratch.k_norope.ptr();
+        let mut p_ke = scratch.k_exp.ptr();
+        let mut p_vc = scratch.v_cur.ptr();
+        let mut p_kr = scratch.k_r.ptr();
+        let mut p_vr = scratch.v_r.ptr();
+        let mut p_gr = scratch.gates_raw.ptr();
+        let mut p_al = weights.a_log.ptr();
+        let mut p_dt = weights.dt_bias.ptr();
+        let mut p_bb = weights.b_proj_bias.ptr();
+        let mut p_rb = weights.router_proj_bias.ptr();
+        let mut p_rw = weights.router_stat_weights.ptr();
+        let mut p_rt = weights.router_threshold.ptr();
+
+        let mut p_sk = state.sink_k.ptr();
+        let mut p_sv = state.sink_v.ptr();
+        let mut p_rke = state.ring_k_exp.ptr();
+        let mut p_rv = state.ring_v.ptr();
+        let mut p_rkr = state.ring_k_r.ptr();
+        let mut p_rvr = state.ring_v_r.ptr();
+        let mut p_rg = state.ring_g.ptr();
+        let mut p_rbe = state.ring_beta.ptr();
+        let mut p_rp = state.ring_pos.ptr();
+        let mut p_rwm = state.ring_win_mid.ptr();
+        let mut p_rps = state.ring_partial_score.ptr();
+
+        let mut p_ks = state.k_sum.ptr();
+        let mut p_kns = state.knov_sum.ptr();
+        let mut p_knq = state.knov_sq.ptr();
+        let mut p_vns = state.vnorm_sum.ptr();
+        let mut p_vnq = state.vnorm_sq.ptr();
+        let mut p_rps_sum = state.rp_sum.ptr();
+        let mut p_rps_sq = state.rp_sq.ptr();
+        let mut p_wms = state.wmid_sum.ptr();
+        let mut p_wmq = state.wmid_sq.ptr();
+        let mut p_bls = state.blk_sum.ptr();
+        let mut p_blq = state.blk_sq.ptr();
+        let mut p_pkb = state.pending_keep_block.ptr();
+        let mut p_de = state.d_eff.ptr();
+
+        let mut p_gkp = state.global_k_pool.ptr();
+        let mut p_gvp = state.global_v_pool.ptr();
+        let mut p_bt = state.block_table.ptr();
+        let mut p_kl = state.kv_lens.ptr();
+        let mut p_nfb = state.next_free_block.ptr();
+
+        let mut p_ekr = scratch.ev_k_r.ptr();
+        let mut p_evr = scratch.ev_v_r.ptr();
+        let mut p_eg = scratch.ev_g.ptr();
+        let mut p_eb = scratch.ev_beta.ptr();
+        let mut p_ek = scratch.ev_keep.ptr();
+
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut s_i = params.sink_tokens as i32;
+        let mut w_i = params.local_window as i32;
+        let mut bspan_i = params.block_span as i32;
+        let mut kvbs_i = state.kv_block_size as i32;
+        let mut mbph_i = state.max_blocks_per_head as i32;
+        let mut cap_i = state.cap_blocks as i32;
+        let mut pos_i = pos0 as i32;
+        let mut fmode_i = force_mode as i32;
+        let mut thr_s = threshold_scale;
+        let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
+        let mut rsem_s = params.router_sem_scale;
+        let mut ctrl = ctrl_ptr;
+
+        let mut route_args: [*mut c_void; 60] = [
+            &mut p_kn as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_al as *mut _ as *mut c_void,
+            &mut p_dt as *mut _ as *mut c_void,
+            &mut p_bb as *mut _ as *mut c_void,
+            &mut p_rb as *mut _ as *mut c_void,
+            &mut p_rw as *mut _ as *mut c_void,
+            &mut p_rt as *mut _ as *mut c_void,
+            &mut p_sk as *mut _ as *mut c_void,
+            &mut p_sv as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_rp as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_rps as *mut _ as *mut c_void,
+            &mut p_ks as *mut _ as *mut c_void,
+            &mut p_kns as *mut _ as *mut c_void,
+            &mut p_knq as *mut _ as *mut c_void,
+            &mut p_vns as *mut _ as *mut c_void,
+            &mut p_vnq as *mut _ as *mut c_void,
+            &mut p_rps_sum as *mut _ as *mut c_void,
+            &mut p_rps_sq as *mut _ as *mut c_void,
+            &mut p_hnov_out as *mut _ as *mut c_void,
+            &mut p_wms as *mut _ as *mut c_void,
+            &mut p_wmq as *mut _ as *mut c_void,
+            &mut p_bls as *mut _ as *mut c_void,
+            &mut p_blq as *mut _ as *mut c_void,
+            &mut p_pkb as *mut _ as *mut c_void,
+            &mut p_de as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_kl as *mut _ as *mut c_void,
+            &mut p_nfb as *mut _ as *mut c_void,
+            &mut p_ekr as *mut _ as *mut c_void,
+            &mut p_evr as *mut _ as *mut c_void,
+            &mut p_eg as *mut _ as *mut c_void,
+            &mut p_eb as *mut _ as *mut c_void,
+            &mut p_ek as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut bspan_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut thr_s as *mut _ as *mut c_void,
+            &mut rsem_z_i as *mut _ as *mut c_void,
+            &mut rsem_s as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.decode_route_ring_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut route_args,
+            )?;
+        }
+
+        let mut p_qr = scratch.q_r.ptr();
+        let mut p_gs = weights.gdn_scale.ptr();
+        let mut p_gst = state.gdn_state.ptr();
+        let mut p_ogdn = scratch.o_gdn.ptr();
+        let mut gdn_args: [*mut c_void; 17] = [
+            &mut p_qr as *mut _ as *mut c_void,
+            &mut p_ekr as *mut _ as *mut c_void,
+            &mut p_evr as *mut _ as *mut c_void,
+            &mut p_eg as *mut _ as *mut c_void,
+            &mut p_eb as *mut _ as *mut c_void,
+            &mut p_ek as *mut _ as *mut c_void,
+            &mut p_gs as *mut _ as *mut c_void,
+            &mut p_gst as *mut _ as *mut c_void,
+            &mut p_de as *mut _ as *mut c_void,
+            &mut p_ogdn as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.decode_evict_and_readout_d256.launch(
+                (params.nh_kv as u32, 8, 1),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut gdn_args,
+            )?;
+        }
+
+        let mut p_qe = scratch.q_exp.ptr();
+        let mut p_ob = scratch.o_base.ptr();
+        let mut p_lb = scratch.lse_base.ptr();
+        let mut wmin_i = params.win_min_d() as i32;
+        let mut wobs_i = params.win_obs_window() as i32;
+        let mut asc = params.attn_scale;
+        let mut base_args: [*mut c_void; 18] = [
+            &mut p_qe as *mut _ as *mut c_void,
+            &mut p_sk as *mut _ as *mut c_void,
+            &mut p_sv as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rp as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_ob as *mut _ as *mut c_void,
+            &mut p_lb as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut wmin_i as *mut _ as *mut c_void,
+            &mut wobs_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut asc as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.decode_base_attn_winmid_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut base_args,
+            )?;
+        }
+
+        let mut p_op = scratch.o_part.ptr();
+        let mut p_lp = scratch.lse_part.ptr();
+        let mut nsp_i = ARK_GDN_DECODE_SPLITS as i32;
+        let mut glob_args: [*mut c_void; 18] = [
+            &mut p_qe as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_kl as *mut _ as *mut c_void,
+            &mut p_op as *mut _ as *mut c_void,
+            &mut p_lp as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut nsp_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut asc as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.decode_global_split_d256.launch(
+                (params.nh_kv as u32, ARK_GDN_DECODE_SPLITS as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut glob_args,
+            )?;
+        }
+
+        let mut p_mb = weights.mass_proj_bias.ptr();
+        let mut p_rms = weights.raw_mass_scale.ptr();
+        let mut p_qg: CuDevicePtr = if params.attn_output_gate { q_raw } else { 0 };
+        let mut p_out = out_bf16;
+        let mut merge_args: [*mut c_void; 19] = [
+            &mut p_ob as *mut _ as *mut c_void,
+            &mut p_lb as *mut _ as *mut c_void,
+            &mut p_op as *mut _ as *mut c_void,
+            &mut p_lp as *mut _ as *mut c_void,
+            &mut p_ogdn as *mut _ as *mut c_void,
+            &mut p_de as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_mb as *mut _ as *mut c_void,
+            &mut p_rms as *mut _ as *mut c_void,
+            &mut p_qg as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut nsp_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.decode_final_merge_d256.launch(
+                (params.nh_q as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut merge_args,
+            )
+        }
+    }
+
+    /// Execute one Block-Exit Ark-GDN chunked prefill step for `head_dim == 256` (`rows <= scratch.max_chunk`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ark_gdn_prefill_chunk_d256(
+        &self,
+        linear: &LinearKernels,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        x_norm: CuDevicePtr,
+        q_raw: CuDevicePtr,
+        k_raw: CuDevicePtr,
+        v_raw: CuDevicePtr,
+        q_stride: usize,
+        kv_stride: usize,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        mrope_pos: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        pos0: usize,
+        rope_delta: i32,
+        force_mode: ArkGdnForceMode,
+        threshold_scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(rows <= scratch.max_chunk);
+        debug_assert_eq!(params.head_dim, 256);
+
+        linear.linear_bf16(
+            stream,
+            x_norm,
+            params.hidden_size,
+            weights.lora_a_fused.ptr(),
+            scratch.lora_mid.ptr(),
+            params.lora_mid_stride(),
+            rows,
+            params.lora_mid_stride(),
+            params.hidden_size,
+            false,
+        )?;
+        linear.linear_bf16(
+            stream,
+            x_norm,
+            params.hidden_size,
+            weights.gates_fused.ptr(),
+            scratch.gates_raw.ptr(),
+            params.gates_stride(),
+            rows,
+            params.gates_stride(),
+            params.hidden_size,
+            true,
+        )?;
+        self.launch_lora_b_add_norm_d256(
+            stream,
+            params,
+            weights,
+            scratch,
+            q_raw,
+            k_raw,
+            v_raw,
+            scratch.q_r.ptr(),
+            scratch.k_r.ptr(),
+            scratch.v_r.ptr(),
+            q_stride,
+            kv_stride,
+            rows,
+        )?;
+        self.launch_qknorm_rope_d256(
+            stream,
+            params,
+            q_raw,
+            k_raw,
+            v_raw,
+            q_norm_w,
+            k_norm_w,
+            mrope_pos,
+            scratch.q_exp.ptr(),
+            scratch.k_norope.ptr(),
+            scratch.k_exp.ptr(),
+            scratch.v_cur.ptr(),
+            rows,
+            q_stride,
+            kv_stride,
+            pos0,
+            rope_delta,
+            0,
+        )?;
+
+        let mut c_i = rows as i32;
+        let mut span_stride_i = (params.local_window + scratch.max_chunk) as i32;
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut gstr_i = params.gates_stride() as i32;
+        let mut qgs_i = q_stride as i32;
+        let mut s_i = params.sink_tokens as i32;
+        let mut w_i = params.local_window as i32;
+        let mut bspan_i = params.block_span as i32;
+        let mut wmin_i = params.win_min_d() as i32;
+        let mut wobs_i = params.win_obs_window() as i32;
+        let mut kvbs_i = state.kv_block_size as i32;
+        let mut mbph_i = state.max_blocks_per_head as i32;
+        let mut cap_i = state.cap_blocks as i32;
+        let mut pos_i = pos0 as i32;
+        let mut fmode_i = force_mode as i32;
+        let mut thr_s = threshold_scale;
+        let mut asc = params.attn_scale;
+        let mut ro_i: i32 = 0;
+        let mut ctrl: CuDevicePtr = 0;
+
+        let mut p_qe = scratch.q_exp.ptr();
+        let mut p_kn = scratch.k_norope.ptr();
+        let mut p_ke = scratch.k_exp.ptr();
+        let mut p_vc = scratch.v_cur.ptr();
+        let mut p_qr = scratch.q_r.ptr();
+        let mut p_kr = scratch.k_r.ptr();
+        let mut p_vr = scratch.v_r.ptr();
+        let mut p_gr = scratch.gates_raw.ptr();
+
+        let mut p_sk = state.sink_k.ptr();
+        let mut p_sv = state.sink_v.ptr();
+        let mut p_rke = state.ring_k_exp.ptr();
+        let mut p_rv = state.ring_v.ptr();
+        let mut p_rkr = state.ring_k_r.ptr();
+        let mut p_rvr = state.ring_v_r.ptr();
+        let mut p_rg = state.ring_g.ptr();
+        let mut p_rbe = state.ring_beta.ptr();
+        let mut p_rp = state.ring_pos.ptr();
+        let mut p_rwm = state.ring_win_mid.ptr();
+        let mut p_rps = state.ring_partial_score.ptr();
+
+        let mut p_ob = scratch.o_base.ptr();
+        let mut p_lb = scratch.lse_base.ptr();
+        let mut p_ploc = scratch.p_loc_kv.ptr();
+
+        let mut base_args: [*mut c_void; 18] = [
+            &mut p_qe as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_sk as *mut _ as *mut c_void,
+            &mut p_sv as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_ob as *mut _ as *mut c_void,
+            &mut p_lb as *mut _ as *mut c_void,
+            &mut p_ploc as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut asc as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_base_attn_d256.launch(
+                (rows as u32, params.nh_kv as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut base_args,
+            )?;
+        }
+
+        let mut p_hnov_out: CuDevicePtr = if params.router_hnov_scale > 0.0 {
+            self.launch_hnov_zscore_bf16(stream, params, state, scratch, x_norm, rows, pos0, 0)?;
+            scratch.hnov_r_out.ptr()
+        } else {
+            0
+        };
+
+        let mut p_al = weights.a_log.ptr();
+        let mut p_dt = weights.dt_bias.ptr();
+        let mut p_bb = weights.b_proj_bias.ptr();
+        let mut p_rb = weights.router_proj_bias.ptr();
+        let mut p_rw = weights.router_stat_weights.ptr();
+        let mut p_rt = weights.router_threshold.ptr();
+        let mut p_ks = state.k_sum.ptr();
+        let mut p_kns = state.knov_sum.ptr();
+        let mut p_knq = state.knov_sq.ptr();
+        let mut p_vns = state.vnorm_sum.ptr();
+        let mut p_vnq = state.vnorm_sq.ptr();
+        let mut p_rps_sum = state.rp_sum.ptr();
+        let mut p_rps_sq = state.rp_sq.ptr();
+        let mut p_wms = state.wmid_sum.ptr();
+        let mut p_wmq = state.wmid_sq.ptr();
+        let mut p_bls = state.blk_sum.ptr();
+        let mut p_blq = state.blk_sq.ptr();
+        let mut p_pkb = state.pending_keep_block.ptr();
+        let mut p_de = state.d_eff.ptr();
+        let mut p_gkp = state.global_k_pool.ptr();
+        let mut p_gvp = state.global_v_pool.ptr();
+        let mut p_bt = state.block_table.ptr();
+        let mut p_kl = state.kv_lens.ptr();
+        let mut p_nfb = state.next_free_block.ptr();
+        let mut p_cwm = scratch.chunk_win_mid.ptr();
+        let mut p_cp = scratch.chunk_partial.ptr();
+        let mut p_cg = scratch.chunk_g.ptr();
+        let mut p_cb = scratch.chunk_beta.ptr();
+        let mut p_evk = scratch.ev_keep_chunk.ptr();
+        let mut p_dec = scratch.d_eff_chunk.ptr();
+        let mut p_gf = scratch.global_frontier.ptr();
+        let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
+        let mut rsem_s = params.router_sem_scale;
+
+        let mut route_args: [*mut c_void; 61] = [
+            &mut p_kn as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_ploc as *mut _ as *mut c_void,
+            &mut p_al as *mut _ as *mut c_void,
+            &mut p_dt as *mut _ as *mut c_void,
+            &mut p_bb as *mut _ as *mut c_void,
+            &mut p_rb as *mut _ as *mut c_void,
+            &mut p_rw as *mut _ as *mut c_void,
+            &mut p_rt as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_rps as *mut _ as *mut c_void,
+            &mut p_ks as *mut _ as *mut c_void,
+            &mut p_kns as *mut _ as *mut c_void,
+            &mut p_knq as *mut _ as *mut c_void,
+            &mut p_vns as *mut _ as *mut c_void,
+            &mut p_vnq as *mut _ as *mut c_void,
+            &mut p_rps_sum as *mut _ as *mut c_void,
+            &mut p_rps_sq as *mut _ as *mut c_void,
+            &mut p_hnov_out as *mut _ as *mut c_void,
+            &mut p_wms as *mut _ as *mut c_void,
+            &mut p_wmq as *mut _ as *mut c_void,
+            &mut p_bls as *mut _ as *mut c_void,
+            &mut p_blq as *mut _ as *mut c_void,
+            &mut p_pkb as *mut _ as *mut c_void,
+            &mut p_de as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_kl as *mut _ as *mut c_void,
+            &mut p_nfb as *mut _ as *mut c_void,
+            &mut p_cwm as *mut _ as *mut c_void,
+            &mut p_cp as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_gf as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut span_stride_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut gstr_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut bspan_i as *mut _ as *mut c_void,
+            &mut wmin_i as *mut _ as *mut c_void,
+            &mut wobs_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut thr_s as *mut _ as *mut c_void,
+            &mut rsem_z_i as *mut _ as *mut c_void,
+            &mut rsem_s as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_route_evict_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut route_args,
+            )?;
+        }
+
+        let mut p_gs = weights.gdn_scale.ptr();
+        let mut p_gst_in = state.gdn_state.ptr();
+        let mut p_gst_out = state.gdn_state.ptr();
+        let mut p_ogdn = scratch.o_gdn.ptr();
+        let mut gdn_args: [*mut c_void; 23] = [
+            &mut p_qr as *mut _ as *mut c_void,
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_gs as *mut _ as *mut c_void,
+            &mut p_gst_in as *mut _ as *mut c_void,
+            &mut p_gst_out as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_ogdn as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_gdn_chunk_d256.launch(
+                (params.nh_kv as u32, 8, 1),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut gdn_args,
+            )?;
+        }
+
+        let mut commit_args: [*mut c_void; 26] = [
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_cwm as *mut _ as *mut c_void,
+            &mut p_cp as *mut _ as *mut c_void,
+            &mut p_sk as *mut _ as *mut c_void,
+            &mut p_sv as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_rp as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_rps as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut span_stride_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_commit_ring_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut commit_args,
+            )?;
+        }
+
+        let mut p_mb = weights.mass_proj_bias.ptr();
+        let mut p_rms = weights.raw_mass_scale.ptr();
+        let mut p_qg: CuDevicePtr = if params.attn_output_gate { q_raw } else { 0 };
+        let mut p_null: CuDevicePtr = 0;
+        let mut p_out = out_bf16;
+        let mut merge_args: [*mut c_void; 33] = [
+            &mut p_qe as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_gf as *mut _ as *mut c_void,
+            &mut p_ob as *mut _ as *mut c_void,
+            &mut p_lb as *mut _ as *mut c_void,
+            &mut p_ogdn as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_mb as *mut _ as *mut c_void,
+            &mut p_rms as *mut _ as *mut c_void,
+            &mut p_qg as *mut _ as *mut c_void,
+            &mut p_null as *mut _ as *mut c_void,
+            &mut p_null as *mut _ as *mut c_void,
+            &mut p_null as *mut _ as *mut c_void,
+            &mut p_null as *mut _ as *mut c_void,
+            &mut p_null as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut gstr_i as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut asc as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_global_merge_d256.launch(
+                (((rows + 15) / 16) as u32, params.nh_q as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut merge_args,
+            )
+        }
+    }
+
+    /// Read-only speculative verify (`1 <= rows <= vbufs.max_verify`) for DFlash / DFlash2 on `D=256`.
+    /// Produces exact causal outputs without mutating ANY persistent `ArkGdnLayerState`, while staging
+    /// `vbufs` so `commit_ark_gdn_verify_d256` can advance `accept_len` tokens in 4 lightweight kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ark_gdn_verify_d256(
+        &self,
+        linear: &LinearKernels,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        vbufs: &ArkGdnVerifyBufs,
+        x_norm: CuDevicePtr,
+        q_raw: CuDevicePtr,
+        k_raw: CuDevicePtr,
+        v_raw: CuDevicePtr,
+        q_stride: usize,
+        kv_stride: usize,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        pos0: usize,
+        rope_delta: i32,
+        force_mode: ArkGdnForceMode,
+        threshold_scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(rows <= vbufs.max_verify && rows <= scratch.max_chunk);
+        debug_assert_eq!(params.head_dim, 256);
+
+        // Save x_norm for commit_verify h_nov (async D2D, ~64 KiB -> <0.5 us)
+        if params.router_hnov_scale > 0.0 {
+            stream.dtod_async(vbufs.x_norm.ptr(), x_norm, rows * params.hidden_size * 2)?;
+        }
+
+        linear.linear_bf16(
+            stream,
+            x_norm,
+            params.hidden_size,
+            weights.lora_a_fused.ptr(),
+            scratch.lora_mid.ptr(),
+            params.lora_mid_stride(),
+            rows,
+            params.lora_mid_stride(),
+            params.hidden_size,
+            false,
+        )?;
+        linear.linear_bf16(
+            stream,
+            x_norm,
+            params.hidden_size,
+            weights.gates_fused.ptr(),
+            vbufs.gates_raw.ptr(),
+            params.gates_stride(),
+            rows,
+            params.gates_stride(),
+            params.hidden_size,
+            true,
+        )?;
+        self.launch_lora_b_add_norm_d256(
+            stream,
+            params,
+            weights,
+            scratch,
+            q_raw,
+            k_raw,
+            v_raw,
+            scratch.q_r.ptr(),
+            vbufs.k_r.ptr(),
+            vbufs.v_r.ptr(),
+            q_stride,
+            kv_stride,
+            rows,
+        )?;
+        self.launch_qknorm_rope_d256(
+            stream,
+            params,
+            q_raw,
+            k_raw,
+            v_raw,
+            q_norm_w,
+            k_norm_w,
+            0,
+            scratch.q_exp.ptr(),
+            vbufs.k_norope.ptr(),
+            vbufs.k_exp.ptr(),
+            vbufs.v_cur.ptr(),
+            rows,
+            q_stride,
+            kv_stride,
+            pos0,
+            rope_delta,
+            ctrl_ptr,
+        )?;
+
+        let mut c_i = rows as i32;
+        let mut span_stride_i = (params.local_window + scratch.max_chunk) as i32;
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut gstr_i = params.gates_stride() as i32;
+        let mut qgs_i = q_stride as i32;
+        let mut s_i = params.sink_tokens as i32;
+        let mut w_i = params.local_window as i32;
+        let mut bspan_i = params.block_span as i32;
+        let mut wmin_i = params.win_min_d() as i32;
+        let mut wobs_i = params.win_obs_window() as i32;
+        let mut kvbs_i = state.kv_block_size as i32;
+        let mut mbph_i = state.max_blocks_per_head as i32;
+        let mut cap_i = state.cap_blocks as i32;
+        let mut pos_i = pos0 as i32;
+        let mut fmode_i = force_mode as i32;
+        let mut thr_s = threshold_scale;
+        let mut asc = params.attn_scale;
+        let mut ro_i: i32 = 1;
+        let mut ctrl = ctrl_ptr;
+
+        let mut p_qe = scratch.q_exp.ptr();
+        let mut p_kn = vbufs.k_norope.ptr();
+        let mut p_ke = vbufs.k_exp.ptr();
+        let mut p_vc = vbufs.v_cur.ptr();
+        let mut p_qr = scratch.q_r.ptr();
+        let mut p_kr = vbufs.k_r.ptr();
+        let mut p_vr = vbufs.v_r.ptr();
+        let mut p_gr = vbufs.gates_raw.ptr();
+
+        let mut p_sk = state.sink_k.ptr();
+        let mut p_sv = state.sink_v.ptr();
+        let mut p_rke = state.ring_k_exp.ptr();
+        let mut p_rv = state.ring_v.ptr();
+        let mut p_rkr = state.ring_k_r.ptr();
+        let mut p_rvr = state.ring_v_r.ptr();
+        let mut p_rg = state.ring_g.ptr();
+        let mut p_rbe = state.ring_beta.ptr();
+        let mut p_rwm = state.ring_win_mid.ptr();
+        let mut p_rps = state.ring_partial_score.ptr();
+
+        let mut p_ob = scratch.o_base.ptr();
+        let mut p_lb = scratch.lse_base.ptr();
+        let mut p_ploc = vbufs.p_loc_kv.ptr();
+
+        let mut base_args: [*mut c_void; 18] = [
+            &mut p_qe as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_sk as *mut _ as *mut c_void,
+            &mut p_sv as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_ob as *mut _ as *mut c_void,
+            &mut p_lb as *mut _ as *mut c_void,
+            &mut p_ploc as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut asc as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_base_attn_d256.launch(
+                (rows as u32, params.nh_kv as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut base_args,
+            )?;
+        }
+
+        // Read-only route & eviction decisions (does not mutate persistent moments, ring, or global KV)
+        let mut p_hnov_null: CuDevicePtr = 0;
+        let mut p_al = weights.a_log.ptr();
+        let mut p_dt = weights.dt_bias.ptr();
+        let mut p_bb = weights.b_proj_bias.ptr();
+        let mut p_rb = weights.router_proj_bias.ptr();
+        let mut p_rw = weights.router_stat_weights.ptr();
+        let mut p_rt = weights.router_threshold.ptr();
+        let mut p_ks = state.k_sum.ptr();
+        let mut p_kns = state.knov_sum.ptr();
+        let mut p_knq = state.knov_sq.ptr();
+        let mut p_vns = state.vnorm_sum.ptr();
+        let mut p_vnq = state.vnorm_sq.ptr();
+        let mut p_rps_sum = state.rp_sum.ptr();
+        let mut p_rps_sq = state.rp_sq.ptr();
+        let mut p_wms = state.wmid_sum.ptr();
+        let mut p_wmq = state.wmid_sq.ptr();
+        let mut p_bls = state.blk_sum.ptr();
+        let mut p_blq = state.blk_sq.ptr();
+        let mut p_pkb = state.pending_keep_block.ptr();
+        let mut p_de = state.d_eff.ptr();
+        let mut p_gkp = state.global_k_pool.ptr();
+        let mut p_gvp = state.global_v_pool.ptr();
+        let mut p_bt = state.block_table.ptr();
+        let mut p_kl = state.kv_lens.ptr();
+        let mut p_nfb = state.next_free_block.ptr();
+        let mut p_cwm = scratch.chunk_win_mid.ptr();
+        let mut p_cp = scratch.chunk_partial.ptr();
+        let mut p_cg = scratch.chunk_g.ptr();
+        let mut p_cb = scratch.chunk_beta.ptr();
+        let mut p_evk = scratch.ev_keep_chunk.ptr();
+        let mut p_dec = scratch.d_eff_chunk.ptr();
+        let mut p_gf = scratch.global_frontier.ptr();
+        let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
+        let mut rsem_s = params.router_sem_scale;
+
+        let mut route_args: [*mut c_void; 61] = [
+            &mut p_kn as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_ploc as *mut _ as *mut c_void,
+            &mut p_al as *mut _ as *mut c_void,
+            &mut p_dt as *mut _ as *mut c_void,
+            &mut p_bb as *mut _ as *mut c_void,
+            &mut p_rb as *mut _ as *mut c_void,
+            &mut p_rw as *mut _ as *mut c_void,
+            &mut p_rt as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_rps as *mut _ as *mut c_void,
+            &mut p_ks as *mut _ as *mut c_void,
+            &mut p_kns as *mut _ as *mut c_void,
+            &mut p_knq as *mut _ as *mut c_void,
+            &mut p_vns as *mut _ as *mut c_void,
+            &mut p_vnq as *mut _ as *mut c_void,
+            &mut p_rps_sum as *mut _ as *mut c_void,
+            &mut p_rps_sq as *mut _ as *mut c_void,
+            &mut p_hnov_null as *mut _ as *mut c_void,
+            &mut p_wms as *mut _ as *mut c_void,
+            &mut p_wmq as *mut _ as *mut c_void,
+            &mut p_bls as *mut _ as *mut c_void,
+            &mut p_blq as *mut _ as *mut c_void,
+            &mut p_pkb as *mut _ as *mut c_void,
+            &mut p_de as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_kl as *mut _ as *mut c_void,
+            &mut p_nfb as *mut _ as *mut c_void,
+            &mut p_cwm as *mut _ as *mut c_void,
+            &mut p_cp as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_gf as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut span_stride_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut gstr_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut bspan_i as *mut _ as *mut c_void,
+            &mut wmin_i as *mut _ as *mut c_void,
+            &mut wobs_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut thr_s as *mut _ as *mut c_void,
+            &mut rsem_z_i as *mut _ as *mut c_void,
+            &mut rsem_s as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_route_evict_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut route_args,
+            )?;
+        }
+
+        // Read-only register-resident GDN verify (`gdn_state_out = 0` leaves committed state untouched!)
+        let mut p_gs = weights.gdn_scale.ptr();
+        let mut p_gst_in = state.gdn_state.ptr();
+        let mut p_gst_out: CuDevicePtr = 0;
+        let mut p_ogdn = scratch.o_gdn.ptr();
+        let mut gdn_args: [*mut c_void; 23] = [
+            &mut p_qr as *mut _ as *mut c_void,
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_gs as *mut _ as *mut c_void,
+            &mut p_gst_in as *mut _ as *mut c_void,
+            &mut p_gst_out as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_ogdn as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_gdn_chunk_d256.launch(
+                (params.nh_kv as u32, 8, 1),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut gdn_args,
+            )?;
+        }
+
+        // Global merge (attending to committed global_kv + any newly-promoted verify keys in ring!)
+        let mut p_mb = weights.mass_proj_bias.ptr();
+        let mut p_rms = weights.raw_mass_scale.ptr();
+        let mut p_qg: CuDevicePtr = if params.attn_output_gate { q_raw } else { 0 };
+        let mut p_out = out_bf16;
+        let mut merge_args: [*mut c_void; 33] = [
+            &mut p_qe as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_gf as *mut _ as *mut c_void,
+            &mut p_ob as *mut _ as *mut c_void,
+            &mut p_lb as *mut _ as *mut c_void,
+            &mut p_ogdn as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_mb as *mut _ as *mut c_void,
+            &mut p_rms as *mut _ as *mut c_void,
+            &mut p_qg as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut gstr_i as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut asc as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_global_merge_d256.launch(
+                (((rows + 15) / 16) as u32, params.nh_q as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut merge_args,
+            )
+        }
+    }
+
+    /// Commit `accept_len` accepted draft tokens from `vbufs` into persistent `ArkGdnLayerState`.
+    /// When `ctrl_ptr != 0`, reads `pos0 = ctrl[0]` and `accept_len = ctrl[4]` dynamically (CUDA-graph-ready!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ark_gdn_verify_d256(
+        &self,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        vbufs: &ArkGdnVerifyBufs,
+        accept_len: usize,
+        pos0: usize,
+        force_mode: ArkGdnForceMode,
+        threshold_scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        if ctrl_ptr == 0 && accept_len == 0 {
+            return Ok(());
+        }
+        debug_assert_eq!(params.head_dim, 256);
+
+        let mut c_i: i32 = if ctrl_ptr != 0 { -1 } else { accept_len as i32 };
+        let mut span_stride_i = (params.local_window + scratch.max_chunk) as i32;
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut gstr_i = params.gates_stride() as i32;
+        let mut s_i = params.sink_tokens as i32;
+        let mut w_i = params.local_window as i32;
+        let mut bspan_i = params.block_span as i32;
+        let mut wmin_i = params.win_min_d() as i32;
+        let mut wobs_i = params.win_obs_window() as i32;
+        let mut kvbs_i = state.kv_block_size as i32;
+        let mut mbph_i = state.max_blocks_per_head as i32;
+        let mut cap_i = state.cap_blocks as i32;
+        let mut pos_i = pos0 as i32;
+        let mut fmode_i = force_mode as i32;
+        let mut thr_s = threshold_scale;
+        let mut ro_i: i32 = 0;
+        let mut ctrl = ctrl_ptr;
+
+        // 1. Optional V3 h_nov commit on accepted tokens
+        let mut p_hnov_out: CuDevicePtr = if params.router_hnov_scale > 0.0 {
+            self.launch_hnov_zscore_bf16_i32(
+                stream,
+                params,
+                state,
+                scratch,
+                vbufs.x_norm.ptr(),
+                c_i,
+                pos0,
+                ctrl_ptr,
+            )?;
+            scratch.hnov_r_out.ptr()
+        } else {
+            0
+        };
+
+        // 2. Commit routing moments, block evictions, paged KV appends, and d_eff
+        let mut p_kn = vbufs.k_norope.ptr();
+        let mut p_ke = vbufs.k_exp.ptr();
+        let mut p_vc = vbufs.v_cur.ptr();
+        let mut p_kr = vbufs.k_r.ptr();
+        let mut p_vr = vbufs.v_r.ptr();
+        let mut p_gr = vbufs.gates_raw.ptr();
+        let mut p_ploc = vbufs.p_loc_kv.ptr();
+
+        let mut p_al = weights.a_log.ptr();
+        let mut p_dt = weights.dt_bias.ptr();
+        let mut p_bb = weights.b_proj_bias.ptr();
+        let mut p_rb = weights.router_proj_bias.ptr();
+        let mut p_rw = weights.router_stat_weights.ptr();
+        let mut p_rt = weights.router_threshold.ptr();
+        let mut p_sk = state.sink_k.ptr();
+        let mut p_sv = state.sink_v.ptr();
+        let mut p_rke = state.ring_k_exp.ptr();
+        let mut p_rv = state.ring_v.ptr();
+        let mut p_rkr = state.ring_k_r.ptr();
+        let mut p_rvr = state.ring_v_r.ptr();
+        let mut p_rg = state.ring_g.ptr();
+        let mut p_rbe = state.ring_beta.ptr();
+        let mut p_rp = state.ring_pos.ptr();
+        let mut p_rwm = state.ring_win_mid.ptr();
+        let mut p_rps = state.ring_partial_score.ptr();
+        let mut p_ks = state.k_sum.ptr();
+        let mut p_kns = state.knov_sum.ptr();
+        let mut p_knq = state.knov_sq.ptr();
+        let mut p_vns = state.vnorm_sum.ptr();
+        let mut p_vnq = state.vnorm_sq.ptr();
+        let mut p_rps_sum = state.rp_sum.ptr();
+        let mut p_rps_sq = state.rp_sq.ptr();
+        let mut p_wms = state.wmid_sum.ptr();
+        let mut p_wmq = state.wmid_sq.ptr();
+        let mut p_bls = state.blk_sum.ptr();
+        let mut p_blq = state.blk_sq.ptr();
+        let mut p_pkb = state.pending_keep_block.ptr();
+        let mut p_de = state.d_eff.ptr();
+        let mut p_gkp = state.global_k_pool.ptr();
+        let mut p_gvp = state.global_v_pool.ptr();
+        let mut p_bt = state.block_table.ptr();
+        let mut p_kl = state.kv_lens.ptr();
+        let mut p_nfb = state.next_free_block.ptr();
+        let mut p_cwm = scratch.chunk_win_mid.ptr();
+        let mut p_cp = scratch.chunk_partial.ptr();
+        let mut p_cg = scratch.chunk_g.ptr();
+        let mut p_cb = scratch.chunk_beta.ptr();
+        let mut p_evk = scratch.ev_keep_chunk.ptr();
+        let mut p_dec = scratch.d_eff_chunk.ptr();
+        let mut p_gf = scratch.global_frontier.ptr();
+        let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
+        let mut rsem_s = params.router_sem_scale;
+
+        let mut route_args: [*mut c_void; 61] = [
+            &mut p_kn as *mut _ as *mut c_void,
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_gr as *mut _ as *mut c_void,
+            &mut p_ploc as *mut _ as *mut c_void,
+            &mut p_al as *mut _ as *mut c_void,
+            &mut p_dt as *mut _ as *mut c_void,
+            &mut p_bb as *mut _ as *mut c_void,
+            &mut p_rb as *mut _ as *mut c_void,
+            &mut p_rw as *mut _ as *mut c_void,
+            &mut p_rt as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_rps as *mut _ as *mut c_void,
+            &mut p_ks as *mut _ as *mut c_void,
+            &mut p_kns as *mut _ as *mut c_void,
+            &mut p_knq as *mut _ as *mut c_void,
+            &mut p_vns as *mut _ as *mut c_void,
+            &mut p_vnq as *mut _ as *mut c_void,
+            &mut p_rps_sum as *mut _ as *mut c_void,
+            &mut p_rps_sq as *mut _ as *mut c_void,
+            &mut p_hnov_out as *mut _ as *mut c_void,
+            &mut p_wms as *mut _ as *mut c_void,
+            &mut p_wmq as *mut _ as *mut c_void,
+            &mut p_bls as *mut _ as *mut c_void,
+            &mut p_blq as *mut _ as *mut c_void,
+            &mut p_pkb as *mut _ as *mut c_void,
+            &mut p_de as *mut _ as *mut c_void,
+            &mut p_gkp as *mut _ as *mut c_void,
+            &mut p_gvp as *mut _ as *mut c_void,
+            &mut p_bt as *mut _ as *mut c_void,
+            &mut p_kl as *mut _ as *mut c_void,
+            &mut p_nfb as *mut _ as *mut c_void,
+            &mut p_cwm as *mut _ as *mut c_void,
+            &mut p_cp as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_gf as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut span_stride_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut gstr_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut bspan_i as *mut _ as *mut c_void,
+            &mut wmin_i as *mut _ as *mut c_void,
+            &mut wobs_i as *mut _ as *mut c_void,
+            &mut kvbs_i as *mut _ as *mut c_void,
+            &mut mbph_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut thr_s as *mut _ as *mut c_void,
+            &mut rsem_z_i as *mut _ as *mut c_void,
+            &mut rsem_s as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_route_evict_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut route_args,
+            )?;
+        }
+
+        // 3. Advance GDN state only (`o_gdn_out = 0` skips all query readouts)
+        let mut p_null: CuDevicePtr = 0;
+        let mut p_gs = weights.gdn_scale.ptr();
+        let mut p_gst_in = state.gdn_state.ptr();
+        let mut p_gst_out = state.gdn_state.ptr();
+        let mut gdn_args: [*mut c_void; 23] = [
+            &mut p_null as *mut _ as *mut c_void,
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_gs as *mut _ as *mut c_void,
+            &mut p_gst_in as *mut _ as *mut c_void,
+            &mut p_gst_out as *mut _ as *mut c_void,
+            &mut p_dec as *mut _ as *mut c_void,
+            &mut p_null as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hq_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut fmode_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_gdn_chunk_d256.launch(
+                (params.nh_kv as u32, 8, 1),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut gdn_args,
+            )?;
+        }
+
+        // 4. Commit sink & local ring
+        let mut commit_args: [*mut c_void; 26] = [
+            &mut p_ke as *mut _ as *mut c_void,
+            &mut p_vc as *mut _ as *mut c_void,
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_cwm as *mut _ as *mut c_void,
+            &mut p_cp as *mut _ as *mut c_void,
+            &mut p_sk as *mut _ as *mut c_void,
+            &mut p_sv as *mut _ as *mut c_void,
+            &mut p_rke as *mut _ as *mut c_void,
+            &mut p_rv as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_rp as *mut _ as *mut c_void,
+            &mut p_rwm as *mut _ as *mut c_void,
+            &mut p_rps as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut span_stride_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut ctrl as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.prefill_commit_ring_d256.launch(
+                (params.nh_kv as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut commit_args,
+            )
         }
     }
 }
@@ -1813,6 +3500,10 @@ mod tests {
             router_sem_zscore,
             router_sem_scale,
             router_hnov_scale,
+            rotary_dim: 128,
+            attn_output_gate: false,
+            mrope_h: 0,
+            mrope_w: 0,
         };
         let t_total = 112usize;
         let h = params.hidden_size;
@@ -2039,6 +3730,10 @@ mod tests {
             router_sem_zscore: c.router_sem_zscore,
             router_sem_scale: c.router_sem_scale,
             router_hnov_scale: c.router_hnov_scale,
+            rotary_dim: c.effective_rotary_dim(),
+            attn_output_gate: c.attn_output_gate,
+            mrope_h: 0,
+            mrope_w: 0,
         };
 
         let weights = ArkGdnLayerWeights::upload(
@@ -2298,6 +3993,578 @@ mod tests {
         let dec_last = read_dev_u16(&stream, &d_out_dec, nh_q * d);
         let (max_d, mean_d) = diff_bf16_slices(&pf_all[last * nh_q * d..], &dec_last);
         assert!(max_d <= 1e-2 && mean_d < 1e-3, "dense GQA parity: max={max_d} mean={mean_d}");
+    }
+
+    #[test]
+    fn ark_gdn_d256_synthetic_prefill_decode_graph_and_dflash_verify_parity() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        let params = ArkGdnParams {
+            hidden_size: 256,
+            nh_q: 8,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 32,
+            block_span: 8,
+            kv_block_size: 16,
+            r_q: 32,
+            r_k: 32,
+            r_v: 16,
+            rope_theta: 10_000_000.0,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 256.0f32.powf(-0.5),
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+        };
+        let t_total = 112usize;
+        let h = params.hidden_size;
+        let q_dim = params.nh_q * 256;
+        let qg_dim = params.nh_q * 512;
+        let kv_dim = params.nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+        let rope_delta: i32 = 7;
+
+        let mut seed = 0x2026_035b_015a_3b01u64;
+        let mut rand_f32 = |scale: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            u * 2.0 * scale
+        };
+        let mut mk_bf16 = |n: usize, scale: f32| -> Vec<u16> {
+            (0..n).map(|_| f32_to_bf16(rand_f32(scale))).collect()
+        };
+
+        let qn_zero_centered = mk_bf16(256, 0.15);
+        let kn_zero_centered = mk_bf16(256, 0.15);
+        let qn_folded: Vec<u16> = qn_zero_centered.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let kn_folded: Vec<u16> = kn_zero_centered.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+
+        let weights = ArkGdnLayerWeights::upload(
+            &ctx,
+            &stream,
+            &mk_bf16(params.r_q * h, 0.04),
+            &mk_bf16(params.r_q * q_dim, 0.04),
+            &mk_bf16(params.r_k * h, 0.04),
+            &mk_bf16(params.r_k * kv_dim, 0.04),
+            &mk_bf16(params.r_v * h, 0.04),
+            &mk_bf16(params.r_v * kv_dim, 0.04),
+            Some(&qn_folded),
+            Some(&kn_folded),
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &vec![0.4f32; params.nh_kv],
+            &vec![-2.0f32; params.nh_kv],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &vec![0.0f32; params.nh_kv],
+            &vec![256.0f32.sqrt(); q_dim],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &vec![0.0f32; params.nh_kv],
+            &vec![1.2, 0.5, 0.3, 1.2, 0.5, 0.3],
+            &vec![0.15f32; params.nh_kv],
+            &mk_bf16(params.nh_q * h, 0.04),
+            &vec![-1.0f32; params.nh_q],
+            &vec![0.54132485f32; params.nh_q],
+        )
+        .unwrap();
+
+        let mut x_host = mk_bf16(t_total * h, 0.5);
+        for t in (18..22).chain(54..58) {
+            for c in 0..h {
+                x_host[t * h + c] = f32_to_bf16(bf16_to_f32(x_host[t * h + c]) * 4.0);
+            }
+        }
+        // Packed Qwen3.5 qkv_full_raw: [t_total, qg_dim + 2*kv_dim]
+        let mut qkv_host = mk_bf16(t_total * qkv_stride, 0.5);
+        for t in (18..22).chain(54..58) {
+            for c in qg_dim..qkv_stride {
+                qkv_host[t * qkv_stride + c] = f32_to_bf16(bf16_to_f32(qkv_host[t * qkv_stride + c]) * 4.0);
+            }
+        }
+        let d_x = upload_u16(&ctx, &stream, &x_host);
+        let d_qkv = upload_u16(&ctx, &stream, &qkv_host);
+        let d_qn = upload_u16(&ctx, &stream, &qn_zero_centered);
+        let d_kn = upload_u16(&ctx, &stream, &kn_zero_centered);
+
+        let scratch = ArkGdnScratch::new(&ctx, &params, t_total).unwrap();
+        let vbufs = ArkGdnVerifyBufs::new(&ctx, &params, 16).unwrap();
+
+        // A. Pure serial decode (with dynamic pool growth from 2 blocks)
+        let mut st_dec = ArkGdnLayerState::new(&ctx, &stream, &params, 512, 2).unwrap();
+        let d_out_dec = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        for t in 0..t_total {
+            st_dec.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            let row_off = t * qkv_stride * 2;
+            ops.forward_ark_gdn_decode_d256(
+                &linear,
+                &stream,
+                &params,
+                &weights,
+                &st_dec,
+                &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(row_off),
+                d_qkv.at(row_off + qg_dim * 2),
+                d_qkv.at(row_off + (qg_dim + kv_dim) * 2),
+                qkv_stride,
+                qkv_stride,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                d_out_dec.at(t * q_dim * 2),
+                t,
+                rope_delta,
+                ArkGdnForceMode::Learned,
+                1.0,
+                0,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let out_dec = read_dev_u16(&stream, &d_out_dec, t_total * q_dim);
+        let kvl_dec = st_dec.read_kv_lens(&stream).unwrap();
+        let deff_dec = read_dev_f32(&stream, &st_dec.d_eff, params.nh_kv);
+        let gst_dec = read_dev_f32(&stream, &st_dec.gdn_state, params.nh_kv * 256 * 256);
+        assert!(kvl_dec.iter().sum::<i32>() > 0, "expected D=256 promotions: {kvl_dec:?}");
+
+        // B. Multi-chunk prefill (50 + 37) + CUDA-graph decode (25 steps with ctrl[5]=rope_delta)
+        let st_mix = ArkGdnLayerState::new(&ctx, &stream, &params, 512, 32).unwrap();
+        let d_out_mix = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        for (pos0, rows) in [(0usize, 50usize), (50usize, 37usize)] {
+            let row_off = pos0 * qkv_stride * 2;
+            ops.forward_ark_gdn_prefill_chunk_d256(
+                &linear,
+                &stream,
+                &params,
+                &weights,
+                &st_mix,
+                &scratch,
+                d_x.at(pos0 * h * 2),
+                d_qkv.at(row_off),
+                d_qkv.at(row_off + qg_dim * 2),
+                d_qkv.at(row_off + (qg_dim + kv_dim) * 2),
+                qkv_stride,
+                qkv_stride,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                0,
+                d_out_mix.at(pos0 * q_dim * 2),
+                rows,
+                pos0,
+                rope_delta,
+                ArkGdnForceMode::Learned,
+                1.0,
+            )
+            .unwrap();
+        }
+        let d_ctrl = ctx.alloc_device(32).unwrap();
+        let d_x1 = ctx.alloc_device(h * 2).unwrap();
+        let d_qkv1 = ctx.alloc_device(qkv_stride * 2).unwrap();
+        let d_o1 = ctx.alloc_device(q_dim * 2).unwrap();
+        stream.begin_capture().unwrap();
+        ops.forward_ark_gdn_decode_d256(
+            &linear,
+            &stream,
+            &params,
+            &weights,
+            &st_mix,
+            &scratch,
+            d_x1.ptr(),
+            d_qkv1.ptr(),
+            d_qkv1.at(qg_dim * 2),
+            d_qkv1.at((qg_dim + kv_dim) * 2),
+            qkv_stride,
+            qkv_stride,
+            d_qn.ptr(),
+            d_kn.ptr(),
+            d_o1.ptr(),
+            0,
+            0,
+            ArkGdnForceMode::Learned,
+            1.0,
+            d_ctrl.ptr(),
+        )
+        .unwrap();
+        let dec_graph = stream.end_capture_instantiate().unwrap();
+        for t in 87..t_total {
+            let ctrl_host: [i32; 8] = [t as i32, 0, 0, 0, 1, rope_delta, 0, 0];
+            unsafe {
+                stream
+                    .htod_async(d_ctrl.ptr(), ctrl_host.as_ptr() as *const u8, 32)
+                    .unwrap();
+            }
+            stream.dtod_async(d_x1.ptr(), d_x.at(t * h * 2), h * 2).unwrap();
+            stream
+                .dtod_async(d_qkv1.ptr(), d_qkv.at(t * qkv_stride * 2), qkv_stride * 2)
+                .unwrap();
+            dec_graph.launch(&stream).unwrap();
+            stream
+                .dtod_async(d_out_mix.at(t * q_dim * 2), d_o1.ptr(), q_dim * 2)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let out_mix = read_dev_u16(&stream, &d_out_mix, t_total * q_dim);
+        let kvl_mix = st_mix.read_kv_lens(&stream).unwrap();
+        let deff_mix = read_dev_f32(&stream, &st_mix.d_eff, params.nh_kv);
+        let gst_mix = read_dev_f32(&stream, &st_mix.gdn_state, params.nh_kv * 256 * 256);
+
+        assert_eq!(kvl_dec, kvl_mix, "D=256 prefill+graph decode kv_lens mismatch");
+        let (de_max, _) = diff_f32_slices(&deff_dec, &deff_mix);
+        let (gs_max, gs_mean) = diff_f32_slices(&gst_dec, &gst_mix);
+        let (o_max, o_mean) = diff_bf16_slices(&out_dec, &out_mix);
+        eprintln!(
+            "D=256 prefill+graph vs decode: kv_lens={kvl_dec:?} d_eff_max={de_max:.2e} gdn_max={gs_max:.2e} gdn_mean={gs_mean:.2e} out_max={o_max:.2e} out_mean={o_mean:.2e}"
+        );
+        assert!(de_max < 1e-5, "D=256 d_eff drift: {de_max}");
+        assert!(gs_max < 1e-4, "D=256 gdn_state drift: {gs_max}");
+        assert!(o_max < 2e-2 && o_mean < 1e-3, "D=256 out drift: max={o_max} mean={o_mean}");
+
+        // C. Prefill(50) + repeated DFlash speculative verify (m=10) + CUDA-graph commit_verify (partial accepts!)
+        let st_ver = ArkGdnLayerState::new(&ctx, &stream, &params, 512, 32).unwrap();
+        let d_out_ver = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        ops.forward_ark_gdn_prefill_chunk_d256(
+            &linear,
+            &stream,
+            &params,
+            &weights,
+            &st_ver,
+            &scratch,
+            d_x.ptr(),
+            d_qkv.ptr(),
+            d_qkv.at(qg_dim * 2),
+            d_qkv.at((qg_dim + kv_dim) * 2),
+            qkv_stride,
+            qkv_stride,
+            d_qn.ptr(),
+            d_kn.ptr(),
+            0,
+            d_out_ver.ptr(),
+            50,
+            0,
+            rope_delta,
+            ArkGdnForceMode::Learned,
+            1.0,
+        )
+        .unwrap();
+
+        // Capture CUDA-graph commit_verify!
+        let d_cctrl = ctx.alloc_device(32).unwrap();
+        stream.begin_capture().unwrap();
+        ops.commit_ark_gdn_verify_d256(
+            &stream,
+            &params,
+            &weights,
+            &st_ver,
+            &scratch,
+            &vbufs,
+            0,
+            0,
+            ArkGdnForceMode::Learned,
+            1.0,
+            d_cctrl.ptr(),
+        )
+        .unwrap();
+        let commit_graph = stream.end_capture_instantiate().unwrap();
+
+        let d_ver_tmp = ctx.alloc_device(16 * q_dim * 2).unwrap();
+        let mut cur = 50usize;
+        let accept_plan = [6usize, 9, 5, 11, 7, 10, 8, 6];
+        for &acc_want in &accept_plan {
+            if cur >= t_total {
+                break;
+            }
+            let acc = acc_want.min(t_total - cur);
+            let m = (t_total - cur).min(12).max(acc);
+            let ctrl_v: [i32; 8] = [cur as i32, 0, 0, 0, m as i32, rope_delta, 0, 0];
+            unsafe {
+                stream
+                    .htod_async(d_ctrl.ptr(), ctrl_v.as_ptr() as *const u8, 32)
+                    .unwrap();
+            }
+            let row_off = cur * qkv_stride * 2;
+            ops.forward_ark_gdn_verify_d256(
+                &linear,
+                &stream,
+                &params,
+                &weights,
+                &st_ver,
+                &scratch,
+                &vbufs,
+                d_x.at(cur * h * 2),
+                d_qkv.at(row_off),
+                d_qkv.at(row_off + qg_dim * 2),
+                d_qkv.at(row_off + (qg_dim + kv_dim) * 2),
+                qkv_stride,
+                qkv_stride,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                d_ver_tmp.ptr(),
+                m,
+                0,
+                0,
+                ArkGdnForceMode::Learned,
+                1.0,
+                d_ctrl.ptr(),
+            )
+            .unwrap();
+            stream
+                .dtod_async(d_out_ver.at(cur * q_dim * 2), d_ver_tmp.ptr(), acc * q_dim * 2)
+                .unwrap();
+            let ctrl_c: [i32; 8] = [cur as i32, 0, 0, 0, acc as i32, rope_delta, 0, 0];
+            unsafe {
+                stream
+                    .htod_async(d_cctrl.ptr(), ctrl_c.as_ptr() as *const u8, 32)
+                    .unwrap();
+            }
+            commit_graph.launch(&stream).unwrap();
+            cur += acc;
+        }
+        assert_eq!(cur, t_total);
+        stream.synchronize().unwrap();
+        let out_ver = read_dev_u16(&stream, &d_out_ver, t_total * q_dim);
+        let kvl_ver = st_ver.read_kv_lens(&stream).unwrap();
+        let deff_ver = read_dev_f32(&stream, &st_ver.d_eff, params.nh_kv);
+        let gst_ver = read_dev_f32(&stream, &st_ver.gdn_state, params.nh_kv * 256 * 256);
+
+        assert_eq!(kvl_dec, kvl_ver, "D=256 DFlash verify+commit kv_lens mismatch");
+        let (vde_max, _) = diff_f32_slices(&deff_dec, &deff_ver);
+        let (vgs_max, vgs_mean) = diff_f32_slices(&gst_dec, &gst_ver);
+        let (vo_max, vo_mean) = diff_bf16_slices(&out_dec, &out_ver);
+        eprintln!(
+            "D=256 DFlash verify+commit vs decode: kv_lens={kvl_ver:?} d_eff_max={vde_max:.2e} gdn_max={vgs_max:.2e} gdn_mean={vgs_mean:.2e} out_max={vo_max:.2e} out_mean={vo_mean:.2e}"
+        );
+        assert!(vde_max < 1e-5, "D=256 verify d_eff drift: {vde_max}");
+        assert!(vgs_max < 1e-4, "D=256 verify gdn_state drift: {vgs_max}");
+        assert!(vo_max < 2e-2 && vo_mean < 1e-3, "D=256 verify out drift: max={vo_max} mean={vo_mean}");
+    }
+
+    #[test]
+    #[ignore = "set M3TIS_ARK_GDN_D256_FIXTURE and M3TIS_ARK_GDN_D256_ADAPTER to verify real Qwen3.5 Layer 3 PyTorch parity"]
+    fn ark_gdn_d256_qwen35_layer3_pytorch_parity() {
+        use m3tis_format::ark_gdn::ArkGdnAdapter;
+        use m3tis_format::safetensors::SafetensorsIndex;
+        use std::path::Path;
+
+        let fix_str = std::env::var("M3TIS_ARK_GDN_D256_FIXTURE")
+            .expect("M3TIS_ARK_GDN_D256_FIXTURE must point to safetensors fixture");
+        let ad_str = std::env::var("M3TIS_ARK_GDN_D256_ADAPTER")
+            .expect("M3TIS_ARK_GDN_D256_ADAPTER must point to exported v2 adapter dir");
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        let adapter = ArkGdnAdapter::open(Path::new(&ad_str)).unwrap();
+        let c = &adapter.config;
+        let full_mask = vec![false, false, false, true];
+        adapter
+            .validate_against_qwen35_model(
+                c.num_hidden_layers,
+                c.hidden_size,
+                c.num_heads,
+                c.num_kv_heads,
+                c.head_dim,
+                c.effective_rotary_dim(),
+                &full_mask,
+            )
+            .unwrap();
+        let l3 = adapter.read_layer(3).unwrap();
+        let params = ArkGdnParams {
+            hidden_size: c.hidden_size,
+            nh_q: c.num_heads,
+            nh_kv: c.num_kv_heads,
+            head_dim: c.head_dim,
+            sink_tokens: c.sink_tokens,
+            local_window: c.local_window,
+            block_span: c.block_span,
+            kv_block_size: c.kv_block_size,
+            r_q: c.gdn_q_lora_rank,
+            r_k: c.gdn_k_lora_rank,
+            r_v: c.gdn_v_lora_rank,
+            rope_theta: c.rope_theta,
+            rope_linear_factor: c.rope_linear_factor,
+            rms_norm_eps: c.rms_norm_eps,
+            attn_scale: c.attn_scale.unwrap_or((c.head_dim as f32).powf(-0.5)),
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: c.router_sem_zscore,
+            router_sem_scale: c.router_sem_scale,
+            router_hnov_scale: c.router_hnov_scale,
+            rotary_dim: c.effective_rotary_dim(),
+            attn_output_gate: c.attn_output_gate,
+            mrope_h: 11,
+            mrope_w: 10,
+        };
+        let weights = ArkGdnLayerWeights::upload(
+            &ctx,
+            &stream,
+            &l3.q_rec_lora_a_bf16,
+            &l3.q_rec_lora_b_t_bf16,
+            &l3.k_rec_lora_a_bf16,
+            &l3.k_rec_lora_b_t_bf16,
+            &l3.v_rec_lora_a_bf16,
+            &l3.v_rec_lora_b_t_bf16,
+            l3.q_norm_rec_bf16.as_deref(),
+            l3.k_norm_rec_bf16.as_deref(),
+            &l3.a_proj_bf16,
+            &l3.a_log_f32,
+            &l3.dt_bias_f32,
+            &l3.b_proj_bf16,
+            &l3.b_proj_bias_f32,
+            &l3.gdn_scale_f32,
+            &l3.router_proj_bf16,
+            &l3.router_proj_bias_f32,
+            &l3.router_stat_weights_f32,
+            &l3.router_threshold_f32,
+            &l3.mass_proj_bf16,
+            &l3.mass_proj_bias_f32,
+            &l3.raw_mass_scale_f32,
+        )
+        .unwrap();
+
+        let st_idx = SafetensorsIndex::open_file(Path::new(&fix_str)).unwrap();
+        let read_u16 = |name: &str| -> Vec<u16> {
+            let raw = st_idx.read_vec(name).unwrap();
+            raw.chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        };
+        let read_i32 = |name: &str| -> Vec<i32> {
+            let raw = st_idx.read_vec(name).unwrap();
+            raw.chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+        let read_f32 = |name: &str| -> Vec<f32> {
+            let raw = st_idx.read_vec(name).unwrap();
+            raw.chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+
+        let x_h = read_u16("x_norm");
+        let qkv_h = read_u16("qkv_raw");
+        let qn_h = read_u16("q_norm_w");
+        let kn_h = read_u16("k_norm_w");
+        let ref_o_pre = read_u16("ref_o_pre");
+        let ref_kv_lens = read_i32("ref_kv_lens");
+        let ref_d_eff = read_f32("ref_d_eff");
+        let ref_gdn = read_f32("ref_gdn_state");
+
+        let h = params.hidden_size;
+        let t_len = x_h.len() / h;
+        let q_dim = params.nh_q * 256;
+        let qg_dim = params.nh_q * 512;
+        let kv_dim = params.nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+        assert_eq!(qkv_h.len(), t_len * qkv_stride);
+
+        let d_x = upload_u16(&ctx, &stream, &x_h);
+        let d_qkv = upload_u16(&ctx, &stream, &qkv_h);
+        let d_qn = upload_u16(&ctx, &stream, &qn_h);
+        let d_kn = upload_u16(&ctx, &stream, &kn_h);
+        let scratch = ArkGdnScratch::new(&ctx, &params, t_len).unwrap();
+
+        // 1. Token-by-token streaming decode parity vs PyTorch BlockExitArkGDNLayer
+        let st_dec = ArkGdnLayerState::new(&ctx, &stream, &params, t_len + 16, 32).unwrap();
+        let d_out_dec = ctx.alloc_device(t_len * q_dim * 2).unwrap();
+        for t in 0..t_len {
+            let row_off = t * qkv_stride * 2;
+            ops.forward_ark_gdn_decode_d256(
+                &linear,
+                &stream,
+                &params,
+                &weights,
+                &st_dec,
+                &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(row_off),
+                d_qkv.at(row_off + qg_dim * 2),
+                d_qkv.at(row_off + (qg_dim + kv_dim) * 2),
+                qkv_stride,
+                qkv_stride,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                d_out_dec.at(t * q_dim * 2),
+                t,
+                0,
+                ArkGdnForceMode::Learned,
+                1.0,
+                0,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let out_dec = read_dev_u16(&stream, &d_out_dec, t_len * q_dim);
+        let kvl_dec = st_dec.read_kv_lens(&stream).unwrap();
+        let deff_dec = read_dev_f32(&stream, &st_dec.d_eff, params.nh_kv);
+        let gst_dec = read_dev_f32(&stream, &st_dec.gdn_state, params.nh_kv * 256 * 256);
+
+        let (de_max, _) = diff_f32_slices(&deff_dec, &ref_d_eff);
+        let (gs_max, gs_mean) = diff_f32_slices(&gst_dec, &ref_gdn);
+        let (o_max, o_mean) = diff_bf16_slices(&out_dec, &ref_o_pre);
+        eprintln!(
+            "PyTorch Qwen3.5 L3 D=256 vs M3TiS Decode: ref_kv={ref_kv_lens:?} got_kv={kvl_dec:?} d_eff_max={de_max:.2e} gdn_max={gs_max:.2e} gdn_mean={gs_mean:.2e} out_max={o_max:.2e} out_mean={o_mean:.2e}"
+        );
+        assert_eq!(kvl_dec, ref_kv_lens, "D=256 PyTorch vs M3TiS kv_lens mismatch");
+        assert!(de_max < 1e-4, "D=256 PyTorch vs M3TiS d_eff drift: {de_max}");
+        assert!(gs_max < 5e-3 && gs_mean < 1e-4, "D=256 PyTorch vs M3TiS gdn_state drift: max={gs_max} mean={gs_mean}");
+        assert!(o_mean < 2e-3, "D=256 PyTorch vs M3TiS o_pre drift: max={o_max} mean={o_mean}");
+
+        // 2. Full chunked prefill parity vs PyTorch reference
+        let st_pf = ArkGdnLayerState::new(&ctx, &stream, &params, t_len + 16, 32).unwrap();
+        let d_out_pf = ctx.alloc_device(t_len * q_dim * 2).unwrap();
+        ops.forward_ark_gdn_prefill_chunk_d256(
+            &linear,
+            &stream,
+            &params,
+            &weights,
+            &st_pf,
+            &scratch,
+            d_x.ptr(),
+            d_qkv.ptr(),
+            d_qkv.at(qg_dim * 2),
+            d_qkv.at((qg_dim + kv_dim) * 2),
+            qkv_stride,
+            qkv_stride,
+            d_qn.ptr(),
+            d_kn.ptr(),
+            0,
+            d_out_pf.ptr(),
+            t_len,
+            0,
+            0,
+            ArkGdnForceMode::Learned,
+            1.0,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let out_pf = read_dev_u16(&stream, &d_out_pf, t_len * q_dim);
+        let kvl_pf = st_pf.read_kv_lens(&stream).unwrap();
+        let deff_pf = read_dev_f32(&stream, &st_pf.d_eff, params.nh_kv);
+        let gst_pf = read_dev_f32(&stream, &st_pf.gdn_state, params.nh_kv * 256 * 256);
+        let (pde_max, _) = diff_f32_slices(&deff_pf, &ref_d_eff);
+        let (pgs_max, _) = diff_f32_slices(&gst_pf, &ref_gdn);
+        let (po_max, po_mean) = diff_bf16_slices(&out_pf, &ref_o_pre);
+        eprintln!(
+            "PyTorch Qwen3.5 L3 D=256 vs M3TiS Prefill: got_kv={kvl_pf:?} d_eff_max={pde_max:.2e} gdn_max={pgs_max:.2e} out_max={po_max:.2e} out_mean={po_mean:.2e}"
+        );
+        assert_eq!(kvl_pf, ref_kv_lens, "D=256 PyTorch vs M3TiS prefill kv_lens mismatch");
+        assert!(pde_max < 1e-4, "D=256 PyTorch vs M3TiS prefill d_eff drift: {pde_max}");
+        assert!(pgs_max < 5e-3, "D=256 PyTorch vs M3TiS prefill gdn_state drift: {pgs_max}");
+        assert!(po_mean < 2e-3, "D=256 PyTorch vs M3TiS prefill o_pre drift: max={po_max} mean={po_mean}");
     }
 }
 

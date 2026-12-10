@@ -428,6 +428,10 @@ impl DenseRopeEngine {
                 router_sem_zscore: ac.router_sem_zscore,
                 router_sem_scale: ac.router_sem_scale,
                 router_hnov_scale: ac.router_hnov_scale,
+                rotary_dim: ac.effective_rotary_dim(),
+                attn_output_gate: ac.attn_output_gate,
+                mrope_h: 0,
+                mrope_w: 0,
             }
         });
 

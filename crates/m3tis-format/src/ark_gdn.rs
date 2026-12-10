@@ -37,6 +37,9 @@ pub struct ArkGdnAdapterConfig {
     pub use_post_norms: bool,
     pub rope_linear_factor: f32,
     pub rope_local_theta: Option<f32>,
+    pub rotary_dim: Option<usize>,
+    pub attn_output_gate: bool,
+    pub layer_types: Option<Vec<String>>,
     pub layer_sliding_windows: Option<Vec<Option<usize>>>,
     pub sink_tokens: usize,
     pub local_window: usize,
@@ -87,8 +90,24 @@ impl ArkGdnAdapterConfig {
     }
 
     #[inline]
+    pub fn effective_rotary_dim(&self) -> usize {
+        self.rotary_dim.unwrap_or(self.head_dim)
+    }
+
+    #[inline]
+    pub fn is_layer_native_recurrent(&self, layer_idx: usize) -> bool {
+        self.layer_types
+            .as_ref()
+            .and_then(|v| v.get(layer_idx))
+            .map(|s| s == "linear_attention")
+            .unwrap_or(false)
+    }
+
+    #[inline]
     pub fn is_layer_adapted(&self, layer_idx: usize) -> bool {
-        layer_idx < self.num_hidden_layers && self.layer_sliding_window(layer_idx).is_none()
+        layer_idx < self.num_hidden_layers
+            && self.layer_sliding_window(layer_idx).is_none()
+            && !self.is_layer_native_recurrent(layer_idx)
     }
 
     pub fn adapted_layer_count(&self) -> usize {
@@ -183,6 +202,73 @@ impl ArkGdnAdapterConfig {
                 ),
             ));
         }
+
+        let rotary_dim = match cfg.get("rotary_dim") {
+            None | Some(JsonVal::Null) => None,
+            Some(v) => {
+                let r = v.as_i64().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid rotary_dim")
+                })?;
+                if r <= 0 || (r as usize) > head_dim || (r % 2 != 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("rotary_dim ({r}) must be an even integer in (0, head_dim={head_dim}]"),
+                    ));
+                }
+                Some(r as usize)
+            }
+        };
+        let attn_output_gate = cfg.get_bool("attn_output_gate").unwrap_or(false);
+        let layer_types = match cfg.get("layer_types") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Arr(arr)) => {
+                if arr.len() != num_hidden_layers {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer_types length ({}) != num_hidden_layers ({num_hidden_layers})",
+                            arr.len()
+                        ),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                let mut has_full = false;
+                for item in arr {
+                    match item {
+                        JsonVal::Str(s)
+                            if matches!(
+                                s.as_str(),
+                                "full_attention" | "sliding_attention" | "linear_attention"
+                            ) =>
+                        {
+                            if s == "full_attention" {
+                                has_full = true;
+                            }
+                            out.push(s.clone());
+                        }
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid entry in layer_types",
+                            ));
+                        }
+                    }
+                }
+                if !has_full {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "layer_types must include at least one 'full_attention' layer",
+                    ));
+                }
+                Some(out)
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "layer_types must be null or array",
+                ));
+            }
+        };
 
         let layer_sliding_windows = match cfg.get("layer_sliding_windows") {
             None | Some(JsonVal::Null) => None,
@@ -291,6 +377,9 @@ impl ArkGdnAdapterConfig {
             use_post_norms: cfg.get_bool("use_post_norms").unwrap_or(false),
             rope_linear_factor: cfg.get_f64("rope_linear_factor").unwrap_or(1.0) as f32,
             rope_local_theta,
+            rotary_dim,
+            attn_output_gate,
+            layer_types,
             layer_sliding_windows,
             sink_tokens,
             local_window,
@@ -310,6 +399,90 @@ impl ArkGdnAdapterConfig {
             kv_block_size: cfg.get_i64("kv_block_size").unwrap_or(32).max(1) as usize,
             base_model_id: cfg.get_str("base_model_id").map(ToString::to_string),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_against_qwen35_model(
+        &self,
+        num_layers: usize,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        full_attn_mask: &[bool],
+    ) -> io::Result<()> {
+        let check = |name: &str, got: usize, want: usize| -> io::Result<()> {
+            if got != want {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Ark-GDN adapter {name} mismatch: adapter={got}, base model={want}"),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check("num_hidden_layers", self.num_hidden_layers, num_layers)?;
+        check("hidden_size", self.hidden_size, hidden_size)?;
+        check("num_heads", self.num_heads, num_heads)?;
+        check("num_kv_heads", self.num_kv_heads, num_kv_heads)?;
+        check("head_dim", self.head_dim, head_dim)?;
+        check("rotary_dim", self.effective_rotary_dim(), rotary_dim)?;
+        if !self.qk_norm {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Qwen3.5 Ark-GDN adapter must have qk_norm=true",
+            ));
+        }
+        if !self.attn_output_gate {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Qwen3.5 Ark-GDN adapter must have attn_output_gate=true",
+            ));
+        }
+        if self.layer_sliding_windows.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Qwen3.5 Ark-GDN adapter must not specify layer_sliding_windows",
+            ));
+        }
+        if full_attn_mask.len() != num_layers {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "full_attn_mask length mismatch",
+            ));
+        }
+        for (l, &want_full) in full_attn_mask.iter().enumerate() {
+            let want_kind = if want_full {
+                "full_attention"
+            } else {
+                "linear_attention"
+            };
+            let declared_kind = self
+                .layer_types
+                .as_deref()
+                .and_then(|v| v.get(l))
+                .map(String::as_str)
+                .unwrap_or("full_attention");
+            if declared_kind != want_kind {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Ark-GDN adapter layer {l} type '{declared_kind}' does not match Qwen3.5 expected '{want_kind}'"
+                    ),
+                ));
+            }
+            if self.is_layer_adapted(l) != want_full {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Ark-GDN adapter layer {l} adapted={} does not match Qwen3.5 full_attention={want_full}",
+                        self.is_layer_adapted(l)
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -402,7 +575,35 @@ impl ArkGdnAdapter {
                 ),
             ));
         }
+        if c.attn_output_gate || c.rotary_dim.is_some() || c.layer_types.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Ark-GDN adapter requires Qwen3.5/Ornith hybrid gated partial-RoPE engine",
+            ));
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_against_qwen35_model(
+        &self,
+        num_layers: usize,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        full_attn_mask: &[bool],
+    ) -> io::Result<()> {
+        self.config.validate_against_qwen35_model(
+            num_layers,
+            hidden_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            full_attn_mask,
+        )
     }
 
     pub fn read_layer(&self, layer_idx: usize) -> io::Result<ArkGdnLayerTensors> {
@@ -702,5 +903,59 @@ mod tests {
             ArkGdnAdapterConfig::parse_json_str(&bad_mode).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+
+        let q35_json = r#"{
+            "adapter_type": "block_exit_ark_gdn",
+            "m3tis_adapter_version": 2,
+            "vocab_size": 248320,
+            "hidden_size": 2048,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_heads": 16,
+            "num_kv_heads": 2,
+            "head_dim": 256,
+            "rotary_dim": 64,
+            "attn_output_gate": true,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "sink_tokens": 4,
+            "local_window": 64,
+            "block_span": 16,
+            "router_sem_mode": "zscore",
+            "router_sem_scale": 0.6,
+            "router_hnov_scale": 0.5,
+            "gdn_q_lora_rank": 64,
+            "gdn_k_lora_rank": 64,
+            "gdn_v_lora_rank": 32
+        }"#;
+        let q35 = ArkGdnAdapterConfig::parse_json_str(q35_json).expect("parse Qwen3.5 hybrid");
+        assert_eq!(q35.effective_rotary_dim(), 64);
+        assert!(q35.attn_output_gate);
+        assert_eq!(q35.adapted_layer_count(), 1);
+        assert!(q35.is_layer_native_recurrent(0));
+        assert!(!q35.is_layer_adapted(0));
+        assert!(q35.is_layer_adapted(3));
+        q35.validate_against_qwen35_model(4, 2048, 16, 2, 256, 64, &[false, false, false, true])
+            .expect("valid Qwen3.5 hybrid adapter");
+
+        let sliding_json = q35_json.replace("\"linear_attention\"", "\"sliding_attention\"");
+        let sliding = ArkGdnAdapterConfig::parse_json_str(&sliding_json)
+            .expect("parse sliding_attention config");
+        let err = sliding
+            .validate_against_qwen35_model(4, 2048, 16, 2, 256, 64, &[false, false, false, true])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("sliding_attention"));
+
+        let win_json = q35_json.replace(
+            "\"gdn_v_lora_rank\": 32",
+            "\"gdn_v_lora_rank\": 32, \"layer_sliding_windows\": [512, 512, 512, null]",
+        );
+        let with_win =
+            ArkGdnAdapterConfig::parse_json_str(&win_json).expect("parse sliding windows config");
+        let err = with_win
+            .validate_against_qwen35_model(4, 2048, 16, 2, 256, 64, &[false, false, false, true])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("layer_sliding_windows"));
     }
 }

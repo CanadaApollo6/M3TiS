@@ -778,9 +778,14 @@ pub fn open_engine(
     opts: &LoadOptions,
 ) -> Result<Box<dyn InferenceEngine>, Box<dyn Error>> {
     let arch = detect_model_arch(ckpt_dir)?;
-    if opts.ark_gdn_dir.is_some() && arch != ModelArch::Qwen3 {
+    if opts.ark_gdn_dir.is_some()
+        && !matches!(
+            arch,
+            ModelArch::Qwen3 | ModelArch::Qwen35Moe | ModelArch::Qwen35Dense
+        )
+    {
         return Err(format!(
-            "--ark-gdn is currently only supported for 'qwen3' checkpoints (detected '{}')",
+            "--ark-gdn is currently only supported for 'qwen3', 'qwen3_5_moe', and 'qwen3_5' checkpoints (detected '{}')",
             arch.as_str()
         )
         .into());

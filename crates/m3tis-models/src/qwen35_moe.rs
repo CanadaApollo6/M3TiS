@@ -38,12 +38,17 @@ use crate::weight_cache::{
 };
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{PoolStats, TieredExpertPool};
+use m3tis_cuda::ark_gdn::{
+    ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnParams, ArkGdnScratch,
+    ArkGdnVerifyBufs,
+};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::Qwen35Ops;
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
+use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
@@ -1924,6 +1929,11 @@ pub struct Qwen35MoeState {
     gdn_states: Vec<DeviceBuf>,  // [nh_v, 128, 128] FP32
     // Full-attention KV cache (per full layer: uniform BF16 or tiered Sinks+Cold+Hot)
     kv_caches: Vec<TieredKvLayer>,
+    // Optional Block-Exit Ark-GDN state (replaces `kv_caches` on every `full_attention` layer)
+    ark_states: Vec<ArkGdnLayerState>,
+    ark_verify_bufs: Vec<ArkGdnVerifyBufs>,
+    ark_scratch: Option<ArkGdnScratch>,
+    ark_pool_safe_steps: usize,
     // Speculative verify replay buffers (per linear layer, up to VERIFY_MAX = 16 tokens)
     verify_qkvz: Vec<DeviceBuf>,     // [16, C + val_dim] BF16
     verify_qkv_conv: Vec<DeviceBuf>, // [16, C] BF16
@@ -2000,6 +2010,8 @@ impl Qwen35MoeState {
         drafter_taps: usize,
         tiered_kv: TieredKvConfig,
         prefix_cache_slots: usize,
+        ark_params: Option<&ArkGdnParams>,
+        ark_initial_blocks: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let d = cfg.hidden_size;
         let c_dim = cfg.linear_qkv_dim();
@@ -2037,21 +2049,41 @@ impl Qwen35MoeState {
             verify_ab.push(alloc_d(VERIFY_MAX_ROWS * 2 * nh_v * 4)?);
         }
 
-        let mut kv_caches = Vec::with_capacity(n_full);
+        let mut kv_caches = Vec::new();
+        let mut ark_states = Vec::new();
+        let mut ark_verify_bufs = Vec::new();
+        let mut ark_scratch = None;
         let mut kv_vram = 0usize;
-        for _ in 0..n_full {
-            let kv = TieredKvLayer::alloc(ctx, tiered_kv, max_ctx, nh_kv, 256, mc)?;
-            kv_vram += kv.vram_bytes();
-            kv_caches.push(kv);
-        }
-        if tiered_kv.is_active_for(max_ctx) {
-            println!(
-                "[{}] tiered KV enabled on {n_full} full-attn layers: sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={max_ctx})",
-                cfg.arch().as_str(),
-                tiered_kv.n_sink,
-                tiered_kv.hot_window,
-                tiered_kv.cold_fmt.as_str(),
-            );
+        if let Some(ap) = ark_params {
+            ark_states.reserve(n_full);
+            ark_verify_bufs.reserve(n_full);
+            for _ in 0..n_full {
+                let ark_st = ArkGdnLayerState::new(ctx, stream, ap, max_ctx, ark_initial_blocks)?;
+                kv_vram += ark_st.vram_bytes();
+                ark_states.push(ark_st);
+                let vb = ArkGdnVerifyBufs::new(ctx, ap, VERIFY_MAX_ROWS)?;
+                kv_vram += vb.vram_bytes();
+                ark_verify_bufs.push(vb);
+            }
+            let sc = ArkGdnScratch::new(ctx, ap, mc)?;
+            kv_vram += sc.vram_bytes();
+            ark_scratch = Some(sc);
+        } else {
+            kv_caches.reserve(n_full);
+            for _ in 0..n_full {
+                let kv = TieredKvLayer::alloc(ctx, tiered_kv, max_ctx, nh_kv, 256, mc)?;
+                kv_vram += kv.vram_bytes();
+                kv_caches.push(kv);
+            }
+            if tiered_kv.is_active_for(max_ctx) {
+                println!(
+                    "[{}] tiered KV enabled on {n_full} full-attn layers: sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={max_ctx})",
+                    cfg.arch().as_str(),
+                    tiered_kv.n_sink,
+                    tiered_kv.hot_window,
+                    tiered_kv.cold_fmt.as_str(),
+                );
+            }
         }
 
         let h_embed = ctx.alloc_pinned(mc * d * 4)?;
@@ -2066,23 +2098,47 @@ impl Qwen35MoeState {
         let attn_out_bf16 = alloc_d(mc * val_dim.max(nh_q * 256) * 2)?;
 
         let qkv_full_raw = alloc_d(mc * (nh_q * 512 + 2 * nh_kv * 256) * 2)?;
-        let q_rot = alloc_d(mc * nh_q * 256 * 2)?;
-        let split_rows = VERIFY_MAX_ROWS.min(mc);
-        let max_splits = 32usize;
-        let tiered_active = tiered_kv.is_active_for(max_ctx);
-        let part_slots = (split_rows * max_splits).max(if tiered_active { 32 * 8 } else { 0 });
-        let part_m = alloc_d(part_slots * nh_q * 4)?;
-        let part_l = alloc_d(part_slots * nh_q * 4)?;
-        let part_o = alloc_d(part_slots * nh_q * 256 * 4)?;
-        let (cold_init_m, cold_init_l, cold_init_o) = if tiered_active {
-            (
-                Some(alloc_d(mc * nh_q * 4)?),
-                Some(alloc_d(mc * nh_q * 4)?),
-                Some(alloc_d(mc * nh_q * 256 * 4)?),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (q_rot, part_slots, part_m, part_l, part_o, cold_init_m, cold_init_l, cold_init_o) =
+            if ark_params.is_some() {
+                (
+                    alloc_d(4)?,
+                    0usize,
+                    alloc_d(4)?,
+                    alloc_d(4)?,
+                    alloc_d(4)?,
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                let q_rot = alloc_d(mc * nh_q * 256 * 2)?;
+                let split_rows = VERIFY_MAX_ROWS.min(mc);
+                let max_splits = 32usize;
+                let tiered_active = tiered_kv.is_active_for(max_ctx);
+                let part_slots = (split_rows * max_splits).max(if tiered_active { 32 * 8 } else { 0 });
+                let part_m = alloc_d(part_slots * nh_q * 4)?;
+                let part_l = alloc_d(part_slots * nh_q * 4)?;
+                let part_o = alloc_d(part_slots * nh_q * 256 * 4)?;
+                let (cold_init_m, cold_init_l, cold_init_o) = if tiered_active {
+                    (
+                        Some(alloc_d(mc * nh_q * 4)?),
+                        Some(alloc_d(mc * nh_q * 4)?),
+                        Some(alloc_d(mc * nh_q * 256 * 4)?),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                (
+                    q_rot,
+                    part_slots,
+                    part_m,
+                    part_l,
+                    part_o,
+                    cold_init_m,
+                    cold_init_l,
+                    cold_init_o,
+                )
+            };
 
         let sh_gu = alloc_d(mc * 2 * ffn_i * 2)?;
         let sh_act = alloc_d(mc * ffn_i * 2)?;
@@ -2201,6 +2257,10 @@ impl Qwen35MoeState {
             conv_states,
             gdn_states,
             kv_caches,
+            ark_states,
+            ark_verify_bufs,
+            ark_scratch,
+            ark_pool_safe_steps: 0,
             verify_qkvz,
             verify_qkv_conv,
             verify_ab,
@@ -2264,6 +2324,7 @@ impl Qwen35MoeState {
         self.live_logits = None;
         self.drafter_ctx_log.clear();
         self.live_is_exact = true;
+        self.ark_pool_safe_steps = 0;
     }
 
     pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
@@ -2276,6 +2337,9 @@ impl Qwen35MoeState {
         }
         for kv in &mut self.kv_caches {
             kv.reset();
+        }
+        for ark in &self.ark_states {
+            ark.reset(stream)?;
         }
         Ok(())
     }
@@ -2299,7 +2363,7 @@ impl Qwen35MoeState {
     }
 
     fn push_ram_snapshot(&mut self, snap: PrefixSnapshot) {
-        if self.prefix_cache_slots == 0 {
+        if self.prefix_cache_slots == 0 || !self.ark_states.is_empty() {
             return;
         }
         if let Some(existing) = self
@@ -2333,6 +2397,7 @@ impl Qwen35MoeState {
         last_logits: Option<Vec<f32>>,
     ) -> Result<(), Box<dyn Error>> {
         if !self.live_is_exact
+            || !self.ark_states.is_empty()
             || (self.prefix_cache_slots == 0 && self.prefix_disk.is_none())
             || self.pos == 0
             || self.live_tokens.len() != self.pos
@@ -2630,6 +2695,10 @@ pub struct Qwen35MoeModel {
     ops: Qwen35Ops,
     tkv: TieredKvKernels,
     remap: RouterRemapKernels,
+    ark_ops: Option<ArkGdnOps>,
+    ark_params: Option<ArkGdnParams>,
+    ark_weights: Vec<ArkGdnLayerWeights>,
+    ark_threshold_scale: f32,
     compute_stream: Stream,
     graphs_enabled: bool,
     use_ngram_copy: bool,
@@ -2850,7 +2919,7 @@ impl Qwen35MoeModel {
             wgt_store = None;
         }
 
-        let (layers, final_norm, lm_head, dense_vram_bytes, lora_cid, lora_applied) =
+        let (layers, final_norm, lm_head, mut dense_vram_bytes, lora_cid, lora_applied) =
             if let Some(hit) = cached_load {
                 hit
             } else {
@@ -3297,6 +3366,166 @@ impl Qwen35MoeModel {
             .map(|d| d.cfg.target_layer_ids.len())
             .unwrap_or(0);
 
+        // Optional Block-Exit Ark-GDN side-adapter (replaces full-attention KV caches on all `full_attention` layers)
+        let ark_adapter = match opts.ark_gdn_dir.as_deref() {
+            Some(dir) => {
+                let ad = ArkGdnAdapter::open(dir)?;
+                let full_attn_mask: Vec<bool> = cfg
+                    .layer_types
+                    .iter()
+                    .map(|&t| t == LayerKind::FullAttention)
+                    .collect();
+                ad.validate_against_qwen35_model(
+                    cfg.num_hidden_layers,
+                    cfg.hidden_size,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rotary_dim,
+                    &full_attn_mask,
+                )?;
+                if ad.config.sink_tokens + ad.config.local_window > 256 {
+                    return Err(format!(
+                        "ark_gdn sink_tokens ({}) + local_window ({}) exceeds kernel shared-memory limit of 256",
+                        ad.config.sink_tokens, ad.config.local_window
+                    )
+                    .into());
+                }
+                if ad.config.local_window <= ad.config.block_span {
+                    return Err(format!(
+                        "ark_gdn local_window ({}) must be > block_span ({})",
+                        ad.config.local_window, ad.config.block_span
+                    )
+                    .into());
+                }
+                if drafter.is_some()
+                    && ad.config.local_window.saturating_sub(ad.config.block_span) < VERIFY_MAX_ROWS
+                {
+                    return Err(format!(
+                        "ark_gdn local_window ({}) - block_span ({}) must be >= {} for DFlash speculative verify",
+                        ad.config.local_window, ad.config.block_span, VERIFY_MAX_ROWS
+                    )
+                    .into());
+                }
+                if ad.config.gdn_q_lora_rank > 256
+                    || ad.config.gdn_k_lora_rank > 256
+                    || ad.config.gdn_v_lora_rank > 256
+                {
+                    return Err(format!(
+                        "ark_gdn LoRA ranks ({}/{}/{}) exceed kernel shared-memory limit of 256",
+                        ad.config.gdn_q_lora_rank,
+                        ad.config.gdn_k_lora_rank,
+                        ad.config.gdn_v_lora_rank
+                    )
+                    .into());
+                }
+                Some(ad)
+            }
+            None => None,
+        };
+        let ark_ops = if ark_adapter.is_some() {
+            Some(ArkGdnOps::load(ctx)?)
+        } else {
+            None
+        };
+        let ark_params = ark_adapter.as_ref().map(|ad| {
+            let ac = &ad.config;
+            ArkGdnParams {
+                hidden_size: cfg.hidden_size,
+                nh_q: cfg.num_attention_heads,
+                nh_kv: cfg.num_key_value_heads,
+                head_dim: cfg.head_dim,
+                sink_tokens: ac.sink_tokens,
+                local_window: ac.local_window,
+                block_span: ac.block_span,
+                kv_block_size: ac.kv_block_size,
+                r_q: ac.gdn_q_lora_rank,
+                r_k: ac.gdn_k_lora_rank,
+                r_v: ac.gdn_v_lora_rank,
+                rope_theta: cfg.rope_theta,
+                rope_linear_factor: ac.rope_linear_factor,
+                rms_norm_eps: cfg.rms_norm_eps,
+                attn_scale: ac
+                    .attn_scale
+                    .unwrap_or_else(|| 1.0f32 / (cfg.head_dim as f32).sqrt()),
+                qk_norm: true,
+                add_one_norm: true,
+                router_sem_zscore: ac.router_sem_zscore,
+                router_sem_scale: ac.router_sem_scale,
+                router_hnov_scale: ac.router_hnov_scale,
+                rotary_dim: ac.effective_rotary_dim(),
+                attn_output_gate: ac.attn_output_gate,
+                mrope_h: cfg.mrope_section[1].max(0) as usize,
+                mrope_w: cfg.mrope_section[2].max(0) as usize,
+            }
+        });
+        let mut ark_weights = Vec::new();
+        if let Some(ad) = ark_adapter.as_ref() {
+            for (l, kind) in cfg.layer_types.iter().enumerate() {
+                if *kind == LayerKind::FullAttention {
+                    let lt = ad.read_layer(l)?;
+                    let w = ArkGdnLayerWeights::upload(
+                        ctx,
+                        &compute_stream,
+                        &lt.q_rec_lora_a_bf16,
+                        &lt.q_rec_lora_b_t_bf16,
+                        &lt.k_rec_lora_a_bf16,
+                        &lt.k_rec_lora_b_t_bf16,
+                        &lt.v_rec_lora_a_bf16,
+                        &lt.v_rec_lora_b_t_bf16,
+                        lt.q_norm_rec_bf16.as_deref(),
+                        lt.k_norm_rec_bf16.as_deref(),
+                        &lt.a_proj_bf16,
+                        &lt.a_log_f32,
+                        &lt.dt_bias_f32,
+                        &lt.b_proj_bf16,
+                        &lt.b_proj_bias_f32,
+                        &lt.gdn_scale_f32,
+                        &lt.router_proj_bf16,
+                        &lt.router_proj_bias_f32,
+                        &lt.router_stat_weights_f32,
+                        &lt.router_threshold_f32,
+                        &lt.mass_proj_bf16,
+                        &lt.mass_proj_bias_f32,
+                        &lt.raw_mass_scale_f32,
+                    )?;
+                    dense_vram_bytes += w.vram_bytes();
+                    ark_weights.push(w);
+                }
+            }
+        }
+        let ark_initial_blocks =
+            if let (Some(ad), Some(ap)) = (ark_adapter.as_ref(), ark_params.as_ref()) {
+                let scale = opts.ark_gdn_threshold_scale.clamp(0.5, 2.0);
+                let est_frac = ((ad.config.target_global_kv_budget / scale) * 1.5).clamp(0.20, 0.40);
+                let est_toks = ((opts.max_ctx as f32) * est_frac).ceil() as usize;
+                let blocks_per_head = (est_toks + ap.kv_block_size - 1) / ap.kv_block_size;
+                (blocks_per_head * ap.nh_kv).max(ap.nh_kv * 4)
+            } else {
+                0
+            };
+        if let Some(ap) = ark_params.as_ref() {
+            let ark_w_mib: f64 = ark_weights
+                .iter()
+                .map(|w| w.vram_bytes() as f64)
+                .sum::<f64>()
+                / (1024.0 * 1024.0);
+            println!(
+                "[{}] Block-Exit Ark-GDN active on {} full-attn layers (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
+                cfg.arch().as_str(),
+                ark_weights.len(),
+                ark_w_mib,
+                ap.sink_tokens,
+                ap.local_window,
+                ap.block_span,
+                ap.kv_block_size,
+                opts.ark_gdn_threshold_scale,
+                if ap.router_sem_zscore { "zscore" } else { "tanh" },
+                ap.router_hnov_scale,
+                ark_initial_blocks,
+            );
+        }
+
         // Allocate sequence state & scratch BEFORE measuring remaining free VRAM for TieredExpertPool
         let mut state = Qwen35MoeState::alloc(
             ctx,
@@ -3309,6 +3538,8 @@ impl Qwen35MoeModel {
             drafter_taps,
             opts.tiered_kv,
             opts.prefix_cache_slots,
+            ark_params.as_ref(),
+            ark_initial_blocks,
         )?;
 
         let mut initial_pack_meta: Option<std::io::Result<std::fs::Metadata>> = None;
@@ -3319,7 +3550,17 @@ impl Qwen35MoeModel {
                 let (free_vram, _tot_vram) = ctx.mem_info()?;
                 let scale_bytes_per_exp = (3 * d + 3 * cfg.moe_intermediate_size) * 2;
                 let max_scale_vram = total_experts * scale_bytes_per_exp;
-                let headroom = (0.35 * (1u64 << 30) as f64) as usize + max_scale_vram.min(256 << 20);
+                let base_headroom = (0.35 * (1u64 << 30) as f64) as usize + max_scale_vram.min(256 << 20);
+                let fits_all_vram_base =
+                    free_vram.saturating_sub(base_headroom) as f64 / (1u64 << 30) as f64 >= pack_gib + 0.12
+                        && opts.vram_gib.is_none();
+                // Reserve a small dynamic growth margin for Ark-GDN paged pools when experts saturate VRAM.
+                let ark_growth_headroom = if ark_params.is_some() && !fits_all_vram_base {
+                    256usize << 20
+                } else {
+                    0
+                };
+                let headroom = base_headroom + ark_growth_headroom;
                 let avail_vram_gib = free_vram.saturating_sub(headroom) as f64 / (1u64 << 30) as f64;
                 let vram_gib = match opts.vram_gib {
                     Some(v) => v.min(avail_vram_gib.max(0.5)),
@@ -3417,12 +3658,17 @@ impl Qwen35MoeModel {
                 (None, true, false, summary)
             };
 
-        state.drafter_ctx_cap = drafter.as_ref().map_or(0, DFlashGenDrafter::max_ring_cap);
+        state.drafter_ctx_cap = if ark_params.is_some() {
+            0
+        } else {
+            drafter.as_ref().map_or(0, DFlashGenDrafter::max_ring_cap)
+        };
 
-        if let (Some(pdir), Some(max_bytes)) = (
-            opts.prefix_cache_dir.as_ref(),
-            max_bytes_from_gib(opts.prefix_cache_max_gib),
-        ) {
+        if ark_params.is_none() {
+            if let (Some(pdir), Some(max_bytes)) = (
+                opts.prefix_cache_dir.as_ref(),
+                max_bytes_from_gib(opts.prefix_cache_max_gib),
+            ) {
             let fp_res: std::io::Result<u64> = (|| {
                 let smeta_cid = shards_meta_cid?;
                 let (pack_bytes, pack_exps, pack_cid) = if let Some(ref m) = moe {
@@ -3550,6 +3796,9 @@ impl Qwen35MoeModel {
                     );
                 }
             }
+            }
+        } else if opts.prefix_cache_dir.is_some() {
+            eprintln!("[prefix-disk] disabled while Block-Exit Ark-GDN side-adapter is active");
         }
 
         let prof_enabled = std::env::var_os("M3TIS_PROF").is_some();
@@ -3582,6 +3831,10 @@ impl Qwen35MoeModel {
                 ops,
                 tkv,
                 remap,
+                ark_ops,
+                ark_params,
+                ark_weights,
+                ark_threshold_scale: opts.ark_gdn_threshold_scale,
                 compute_stream,
                 graphs_enabled,
                 use_ngram_copy,
@@ -3592,6 +3845,54 @@ impl Qwen35MoeModel {
             },
             state,
         ))
+    }
+
+    #[inline]
+    pub fn is_ark_gdn(&self) -> bool {
+        self.ark_params.is_some()
+    }
+
+    fn ensure_ark_pool_headroom(
+        &self,
+        st: &mut Qwen35MoeState,
+        extra_tokens_worst_case: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(ap) = self.ark_params else {
+            return Ok(());
+        };
+        let bs = ap.kv_block_size;
+        let extra_blocks = ((extra_tokens_worst_case + bs - 1) / bs + 1) * ap.nh_kv;
+        for ark in &mut st.ark_states {
+            if ark.ensure_pool_blocks(&self.ctx, &self.compute_stream, extra_blocks)? {
+                // Invalidate graphs immediately on every pool reallocation so a later layer OOM
+                // can never leave cached CUDA graphs referencing a freed pool buffer.
+                st.decode_graphs.clear();
+                st.commit_graph = None;
+            }
+        }
+        st.ark_pool_safe_steps = extra_tokens_worst_case;
+        Ok(())
+    }
+
+    /// Return `(per_layer_mean_kv_len, total_pool_bytes, total_gdn_bytes)` when Ark-GDN is active.
+    pub fn ark_kv_stats(
+        &self,
+        st: &Qwen35MoeState,
+    ) -> Result<Option<(Vec<f32>, usize, usize)>, Box<dyn Error>> {
+        if !self.is_ark_gdn() {
+            return Ok(None);
+        }
+        let mut means = Vec::with_capacity(st.ark_states.len());
+        let mut pool_bytes = 0usize;
+        let mut gdn_bytes = 0usize;
+        for ark in &st.ark_states {
+            let lens = ark.read_kv_lens(&self.compute_stream)?;
+            let avg = lens.iter().map(|&v| v as f32).sum::<f32>() / lens.len().max(1) as f32;
+            means.push(avg);
+            pool_bytes += ark.global_kv_pool_bytes();
+            gdn_bytes += ark.gdn_state_bytes();
+        }
+        Ok(Some((means, pool_bytes, gdn_bytes)))
     }
 
     #[inline]
@@ -4973,6 +5274,10 @@ impl Qwen35MoeModel {
                 .htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), m * d * 4)?;
         }
 
+        if self.is_ark_gdn() && commit_state && st.ark_pool_safe_steps < m {
+            self.ensure_ark_pool_headroom(st, m.max(64))?;
+        }
+
         // 2. Capture/replay CUDA Graph when 100% VRAM-resident small batch (collapses ~700 launches -> 1!)
         let tiered_active = st.kv_caches.first().map(|kv| kv.is_tiered()).unwrap_or(false);
         let n_sink = st.kv_caches.first().map(|kv| kv.cfg.n_sink).unwrap_or(0);
@@ -4982,7 +5287,9 @@ impl Qwen35MoeModel {
             .map(|kv| (kv.cold_len(), kv.hot_start()))
             .unwrap_or((0, 0));
         let has_cold = cold_len > 0;
+        let ark_graph_ok = !self.is_ark_gdn() || !commit_state || m == 1;
         let can_graph = self.graphs_enabled
+            && ark_graph_ok
             && mrope_ptr == 0
             && m <= VERIFY_MAX_ROWS
             && (self.cfg.is_dense
@@ -5045,6 +5352,9 @@ impl Qwen35MoeModel {
                 0,
                 mrope_ptr,
             )?;
+        }
+        if self.is_ark_gdn() && commit_state {
+            st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(m);
         }
 
         // 3. Async DtoH for logits or 32-byte greedy argmax token IDs
@@ -5209,57 +5519,140 @@ impl Qwen35MoeModel {
                     fa.qkv_proj.forward(
                         &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                     )?;
-                    if mrope_ptr != 0 {
-                        self.ops.qkv_prep_mrope_kv_strided(
-                            &self.compute_stream,
-                            st.qkv_full_raw.ptr(),
-                            st.qkv_full_raw.at(qg_dim * 2),
-                            st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
-                            fa.q_norm_w.ptr(),
-                            fa.k_norm_w.ptr(),
-                            mrope_ptr,
-                            st.q_rot.ptr(),
-                            st.kv_caches[fi].hot_k_ptr(),
-                            st.kv_caches[fi].hot_v_ptr(),
-                            m,
-                            nh_q,
-                            nh_kv,
-                            self.cfg.rotary_dim,
-                            pos0,
-                            st.kv_caches[fi].hot_cap,
-                            self.cfg.rope_theta,
-                            eps,
-                            qkv_stride,
-                            qkv_stride,
-                            self.cfg.mrope_section[1],
-                            self.cfg.mrope_section[2],
-                        )?;
+                    if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
+                        (&self.ark_ops, &self.ark_params, &st.ark_scratch)
+                    {
+                        let q_raw = st.qkv_full_raw.ptr();
+                        let k_raw = st.qkv_full_raw.at(qg_dim * 2);
+                        let v_raw = st.qkv_full_raw.at((qg_dim + kv_dim) * 2);
+                        let aw = &self.ark_weights[fi];
+                        let ark_st = &st.ark_states[fi];
+                        if m == 1 && commit_state && mrope_ptr == 0 {
+                            ark_ops.forward_ark_gdn_decode_d256(
+                                &self.linear,
+                                &self.compute_stream,
+                                ap,
+                                aw,
+                                ark_st,
+                                ark_sc,
+                                st.normed.ptr(),
+                                q_raw,
+                                k_raw,
+                                v_raw,
+                                qkv_stride,
+                                qkv_stride,
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                st.attn_out_bf16.ptr(),
+                                pos0,
+                                st.rope_delta,
+                                ArkGdnForceMode::Learned,
+                                self.ark_threshold_scale,
+                                ctrl_ptr,
+                            )?;
+                        } else if !commit_state {
+                            ark_ops.forward_ark_gdn_verify_d256(
+                                &self.linear,
+                                &self.compute_stream,
+                                ap,
+                                aw,
+                                ark_st,
+                                ark_sc,
+                                &st.ark_verify_bufs[fi],
+                                st.normed.ptr(),
+                                q_raw,
+                                k_raw,
+                                v_raw,
+                                qkv_stride,
+                                qkv_stride,
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                st.attn_out_bf16.ptr(),
+                                m,
+                                pos0,
+                                st.rope_delta,
+                                ArkGdnForceMode::Learned,
+                                self.ark_threshold_scale,
+                                ctrl_ptr,
+                            )?;
+                        } else {
+                            ark_ops.forward_ark_gdn_prefill_chunk_d256(
+                                &self.linear,
+                                &self.compute_stream,
+                                ap,
+                                aw,
+                                ark_st,
+                                ark_sc,
+                                st.normed.ptr(),
+                                q_raw,
+                                k_raw,
+                                v_raw,
+                                qkv_stride,
+                                qkv_stride,
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                mrope_ptr,
+                                st.attn_out_bf16.ptr(),
+                                m,
+                                pos0,
+                                st.rope_delta,
+                                ArkGdnForceMode::Learned,
+                                self.ark_threshold_scale,
+                            )?;
+                        }
                     } else {
-                        self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
-                            &self.compute_stream,
-                            st.qkv_full_raw.ptr(),
-                            st.qkv_full_raw.at(qg_dim * 2),
-                            st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
-                            fa.q_norm_w.ptr(),
-                            fa.k_norm_w.ptr(),
-                            st.q_rot.ptr(),
-                            st.kv_caches[fi].hot_k_ptr(),
-                            st.kv_caches[fi].hot_v_ptr(),
-                            m,
-                            nh_q,
-                            nh_kv,
-                            self.cfg.rotary_dim,
-                            pos0,
-                            st.kv_caches[fi].hot_cap,
-                            self.cfg.rope_theta,
-                            eps,
-                            qkv_stride,
-                            qkv_stride,
-                            ctrl_ptr,
-                            st.rope_delta,
-                        )?;
+                        if mrope_ptr != 0 {
+                            self.ops.qkv_prep_mrope_kv_strided(
+                                &self.compute_stream,
+                                st.qkv_full_raw.ptr(),
+                                st.qkv_full_raw.at(qg_dim * 2),
+                                st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                mrope_ptr,
+                                st.q_rot.ptr(),
+                                st.kv_caches[fi].hot_k_ptr(),
+                                st.kv_caches[fi].hot_v_ptr(),
+                                m,
+                                nh_q,
+                                nh_kv,
+                                self.cfg.rotary_dim,
+                                pos0,
+                                st.kv_caches[fi].hot_cap,
+                                self.cfg.rope_theta,
+                                eps,
+                                qkv_stride,
+                                qkv_stride,
+                                self.cfg.mrope_section[1],
+                                self.cfg.mrope_section[2],
+                            )?;
+                        } else {
+                            self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                                &self.compute_stream,
+                                st.qkv_full_raw.ptr(),
+                                st.qkv_full_raw.at(qg_dim * 2),
+                                st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                fa.q_norm_w.ptr(),
+                                fa.k_norm_w.ptr(),
+                                st.q_rot.ptr(),
+                                st.kv_caches[fi].hot_k_ptr(),
+                                st.kv_caches[fi].hot_v_ptr(),
+                                m,
+                                nh_q,
+                                nh_kv,
+                                self.cfg.rotary_dim,
+                                pos0,
+                                st.kv_caches[fi].hot_cap,
+                                self.cfg.rope_theta,
+                                eps,
+                                qkv_stride,
+                                qkv_stride,
+                                ctrl_ptr,
+                                st.rope_delta,
+                            )?;
+                        }
+                        self.run_full_attn_kv(st, fi, m, pos0, scale, commit_state, false, ctrl_ptr)?;
                     }
-                    self.run_full_attn_kv(st, fi, m, pos0, scale, commit_state, false, ctrl_ptr)?;
                     fa.o_proj.forward(
                         &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                     )?;
@@ -5513,6 +5906,10 @@ impl Qwen35MoeModel {
         let mut prof_phase_b_ram = 0.0f64;
         let mut prof_taps = 0.0f64;
 
+        if self.is_ark_gdn() && st.ark_pool_safe_steps < n {
+            self.ensure_ark_pool_headroom(st, n)?;
+        }
+
         // 2. Layer-by-layer sweep over all `N` tokens
         for l in 0..self.layers.len() {
             let layer_base = l * e_cnt;
@@ -5523,9 +5920,11 @@ impl Qwen35MoeModel {
             let mut s = 0usize;
             while s < n {
                 let mut m = (n - s).min(sub_chunk);
-                if let LayerAttn::Full(fa) = &self.layers[l].attn {
-                    if let Some(ev_pos) = st.kv_caches[fa.full_idx].next_eviction_boundary(pos0 + s) {
-                        m = m.min(ev_pos - (pos0 + s));
+                if !st.kv_caches.is_empty() {
+                    if let LayerAttn::Full(fa) = &self.layers[l].attn {
+                        if let Some(ev_pos) = st.kv_caches[fa.full_idx].next_eviction_boundary(pos0 + s) {
+                            m = m.min(ev_pos - (pos0 + s));
+                        }
                     }
                 }
                 let x_slice = pf_x_ptr + (s * d * 4) as u64;
@@ -5614,57 +6013,93 @@ impl Qwen35MoeModel {
                         fa.qkv_proj.forward(
                             &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                         )?;
-                        if mrope_base_ptr != 0 {
-                            self.ops.qkv_prep_mrope_kv_strided(
+                        if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
+                            (&self.ark_ops, &self.ark_params, &st.ark_scratch)
+                        {
+                            let q_raw = st.qkv_full_raw.ptr();
+                            let k_raw = st.qkv_full_raw.at(qg_dim * 2);
+                            let v_raw = st.qkv_full_raw.at((qg_dim + kv_dim) * 2);
+                            let mrope_slice = if mrope_base_ptr != 0 {
+                                mrope_base_ptr + (s * 3 * 4) as u64
+                            } else {
+                                0
+                            };
+                            ark_ops.forward_ark_gdn_prefill_chunk_d256(
+                                &self.linear,
                                 &self.compute_stream,
-                                st.qkv_full_raw.ptr(),
-                                st.qkv_full_raw.at(qg_dim * 2),
-                                st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                ap,
+                                &self.ark_weights[fi],
+                                &st.ark_states[fi],
+                                ark_sc,
+                                st.normed.ptr(),
+                                q_raw,
+                                k_raw,
+                                v_raw,
+                                qkv_stride,
+                                qkv_stride,
                                 fa.q_norm_w.ptr(),
                                 fa.k_norm_w.ptr(),
-                                mrope_base_ptr + (s * 3 * 4) as u64,
-                                st.q_rot.ptr(),
-                                st.kv_caches[fi].hot_k_ptr(),
-                                st.kv_caches[fi].hot_v_ptr(),
+                                mrope_slice,
+                                st.attn_out_bf16.ptr(),
                                 m,
-                                nh_q,
-                                nh_kv,
-                                self.cfg.rotary_dim,
                                 pos0 + s,
-                                st.kv_caches[fi].hot_cap,
-                                self.cfg.rope_theta,
-                                eps,
-                                qkv_stride,
-                                qkv_stride,
-                                self.cfg.mrope_section[1],
-                                self.cfg.mrope_section[2],
+                                st.rope_delta,
+                                ArkGdnForceMode::Learned,
+                                self.ark_threshold_scale,
                             )?;
                         } else {
-                            self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
-                                &self.compute_stream,
-                                st.qkv_full_raw.ptr(),
-                                st.qkv_full_raw.at(qg_dim * 2),
-                                st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
-                                fa.q_norm_w.ptr(),
-                                fa.k_norm_w.ptr(),
-                                st.q_rot.ptr(),
-                                st.kv_caches[fi].hot_k_ptr(),
-                                st.kv_caches[fi].hot_v_ptr(),
-                                m,
-                                nh_q,
-                                nh_kv,
-                                self.cfg.rotary_dim,
-                                pos0 + s,
-                                st.kv_caches[fi].hot_cap,
-                                self.cfg.rope_theta,
-                                eps,
-                                qkv_stride,
-                                qkv_stride,
-                                0,
-                                st.rope_delta,
-                            )?;
+                            if mrope_base_ptr != 0 {
+                                self.ops.qkv_prep_mrope_kv_strided(
+                                    &self.compute_stream,
+                                    st.qkv_full_raw.ptr(),
+                                    st.qkv_full_raw.at(qg_dim * 2),
+                                    st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                    fa.q_norm_w.ptr(),
+                                    fa.k_norm_w.ptr(),
+                                    mrope_base_ptr + (s * 3 * 4) as u64,
+                                    st.q_rot.ptr(),
+                                    st.kv_caches[fi].hot_k_ptr(),
+                                    st.kv_caches[fi].hot_v_ptr(),
+                                    m,
+                                    nh_q,
+                                    nh_kv,
+                                    self.cfg.rotary_dim,
+                                    pos0 + s,
+                                    st.kv_caches[fi].hot_cap,
+                                    self.cfg.rope_theta,
+                                    eps,
+                                    qkv_stride,
+                                    qkv_stride,
+                                    self.cfg.mrope_section[1],
+                                    self.cfg.mrope_section[2],
+                                )?;
+                            } else {
+                                self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
+                                    &self.compute_stream,
+                                    st.qkv_full_raw.ptr(),
+                                    st.qkv_full_raw.at(qg_dim * 2),
+                                    st.qkv_full_raw.at((qg_dim + kv_dim) * 2),
+                                    fa.q_norm_w.ptr(),
+                                    fa.k_norm_w.ptr(),
+                                    st.q_rot.ptr(),
+                                    st.kv_caches[fi].hot_k_ptr(),
+                                    st.kv_caches[fi].hot_v_ptr(),
+                                    m,
+                                    nh_q,
+                                    nh_kv,
+                                    self.cfg.rotary_dim,
+                                    pos0 + s,
+                                    st.kv_caches[fi].hot_cap,
+                                    self.cfg.rope_theta,
+                                    eps,
+                                    qkv_stride,
+                                    qkv_stride,
+                                    0,
+                                    st.rope_delta,
+                                )?;
+                            }
+                            self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0)?;
                         }
-                        self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0)?;
                         fa.o_proj.forward(
                             &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                         )?;
@@ -6014,7 +6449,7 @@ impl Qwen35MoeModel {
                         taps_ptr,
                         cur,
                         pos0 + off,
-                        Some(&mut st.drafter_ctx_log),
+                        self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                     )?;
                     self.compute_stream.synchronize()?;
                     off += cur;
@@ -6028,10 +6463,14 @@ impl Qwen35MoeModel {
             );
         }
 
+        if self.is_ark_gdn() {
+            st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(n);
+        }
+
         Ok(())
     }
 
-    /// Commit `accept_len` (`1..=B`) accepted speculative draft tokens into live `conv_state` & `gdn_state`.
+    /// Commit `accept_len` (`1..=B`) accepted speculative draft tokens into live `conv_state` & `gdn_state` (and Ark-GDN state when active).
     pub fn commit_verify(
         &mut self,
         st: &mut Qwen35MoeState,
@@ -6041,13 +6480,18 @@ impl Qwen35MoeModel {
         if accept_len == 0 {
             return Ok(());
         }
+        if self.is_ark_gdn() && st.ark_pool_safe_steps < accept_len {
+            self.ensure_ark_pool_headroom(st, accept_len.max(64))?;
+        }
         let c_dim = self.cfg.linear_qkv_dim();
         let val_dim = self.cfg.linear_val_dim();
         let qkvz_stride = c_dim + val_dim;
         let nh_k = self.cfg.linear_num_key_heads;
         let nh_v = self.cfg.linear_num_value_heads;
         if self.graphs_enabled {
-            st.h_commit_ctrl.as_i32_mut()[4] = accept_len as i32;
+            let cctrl = st.h_commit_ctrl.as_i32_mut();
+            cctrl[0] = st.pos as i32;
+            cctrl[4] = accept_len as i32;
             unsafe {
                 self.compute_stream
                     .htod_async(st.d_commit_ctrl.ptr(), st.h_commit_ctrl.as_ptr(), 32)?;
@@ -6057,33 +6501,55 @@ impl Qwen35MoeModel {
                 self.compute_stream.begin_capture()?;
                 let cap_res: Result<(), Box<dyn Error>> = (|| {
                     for layer in &self.layers {
-                        if let LayerAttn::Linear(la) = &layer.attn {
-                            let li = la.lin_idx;
-                            self.ops.conv1d_commit_strided_ctrl(
-                                &self.compute_stream,
-                                st.verify_qkvz[li].ptr(),
-                                st.conv_states[li].ptr(),
-                                accept_len,
-                                c_dim,
-                                qkvz_stride,
-                                ctrl_ptr,
-                            )?;
-                            self.ops.gdn_step_strided_ctrl(
-                                &self.compute_stream,
-                                st.verify_qkv_conv[li].ptr(),
-                                st.verify_ab[li].ptr(),
-                                st.verify_ab[li].at(nh_v * 4),
-                                la.a_log.ptr(),
-                                la.dt_bias.ptr(),
-                                st.gdn_states[li].ptr(),
-                                st.gdn_states[li].ptr(),
-                                0,
-                                accept_len,
-                                nh_k,
-                                nh_v,
-                                2 * nh_v,
-                                ctrl_ptr,
-                            )?;
+                        match &layer.attn {
+                            LayerAttn::Linear(la) => {
+                                let li = la.lin_idx;
+                                self.ops.conv1d_commit_strided_ctrl(
+                                    &self.compute_stream,
+                                    st.verify_qkvz[li].ptr(),
+                                    st.conv_states[li].ptr(),
+                                    accept_len,
+                                    c_dim,
+                                    qkvz_stride,
+                                    ctrl_ptr,
+                                )?;
+                                self.ops.gdn_step_strided_ctrl(
+                                    &self.compute_stream,
+                                    st.verify_qkv_conv[li].ptr(),
+                                    st.verify_ab[li].ptr(),
+                                    st.verify_ab[li].at(nh_v * 4),
+                                    la.a_log.ptr(),
+                                    la.dt_bias.ptr(),
+                                    st.gdn_states[li].ptr(),
+                                    st.gdn_states[li].ptr(),
+                                    0,
+                                    accept_len,
+                                    nh_k,
+                                    nh_v,
+                                    2 * nh_v,
+                                    ctrl_ptr,
+                                )?;
+                            }
+                            LayerAttn::Full(fa) => {
+                                if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
+                                    (&self.ark_ops, &self.ark_params, &st.ark_scratch)
+                                {
+                                    let fi = fa.full_idx;
+                                    ark_ops.commit_ark_gdn_verify_d256(
+                                        &self.compute_stream,
+                                        ap,
+                                        &self.ark_weights[fi],
+                                        &st.ark_states[fi],
+                                        ark_sc,
+                                        &st.ark_verify_bufs[fi],
+                                        accept_len,
+                                        st.pos,
+                                        ArkGdnForceMode::Learned,
+                                        self.ark_threshold_scale,
+                                        ctrl_ptr,
+                                    )?;
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -6097,35 +6563,60 @@ impl Qwen35MoeModel {
             st.commit_graph.as_ref().unwrap().launch(&self.compute_stream)?;
         } else {
             for layer in &self.layers {
-                if let LayerAttn::Linear(la) = &layer.attn {
-                    let li = la.lin_idx;
-                    self.ops.conv1d_commit_strided(
-                        &self.compute_stream,
-                        st.verify_qkvz[li].ptr(),
-                        st.conv_states[li].ptr(),
-                        accept_len,
-                        c_dim,
-                        qkvz_stride,
-                    )?;
-                    self.ops.gdn_step_strided(
-                        &self.compute_stream,
-                        st.verify_qkv_conv[li].ptr(),
-                        st.verify_ab[li].ptr(),
-                        st.verify_ab[li].at(nh_v * 4),
-                        la.a_log.ptr(),
-                        la.dt_bias.ptr(),
-                        st.gdn_states[li].ptr(),
-                        st.gdn_states[li].ptr(),
-                        0,
-                        accept_len,
-                        nh_k,
-                        nh_v,
-                        2 * nh_v,
-                    )?;
+                match &layer.attn {
+                    LayerAttn::Linear(la) => {
+                        let li = la.lin_idx;
+                        self.ops.conv1d_commit_strided(
+                            &self.compute_stream,
+                            st.verify_qkvz[li].ptr(),
+                            st.conv_states[li].ptr(),
+                            accept_len,
+                            c_dim,
+                            qkvz_stride,
+                        )?;
+                        self.ops.gdn_step_strided(
+                            &self.compute_stream,
+                            st.verify_qkv_conv[li].ptr(),
+                            st.verify_ab[li].ptr(),
+                            st.verify_ab[li].at(nh_v * 4),
+                            la.a_log.ptr(),
+                            la.dt_bias.ptr(),
+                            st.gdn_states[li].ptr(),
+                            st.gdn_states[li].ptr(),
+                            0,
+                            accept_len,
+                            nh_k,
+                            nh_v,
+                            2 * nh_v,
+                        )?;
+                    }
+                    LayerAttn::Full(fa) => {
+                        if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
+                            (&self.ark_ops, &self.ark_params, &st.ark_scratch)
+                        {
+                            let fi = fa.full_idx;
+                            ark_ops.commit_ark_gdn_verify_d256(
+                                &self.compute_stream,
+                                ap,
+                                &self.ark_weights[fi],
+                                &st.ark_states[fi],
+                                ark_sc,
+                                &st.ark_verify_bufs[fi],
+                                accept_len,
+                                st.pos,
+                                ArkGdnForceMode::Learned,
+                                self.ark_threshold_scale,
+                                0,
+                            )?;
+                        }
+                    }
                 }
             }
         }
         st.pos += accept_len;
+        if self.is_ark_gdn() {
+            st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(accept_len);
+        }
         for kv in &mut st.kv_caches {
             kv.maybe_evict(&self.tkv, &self.compute_stream, st.pos)?;
         }
@@ -6369,7 +6860,7 @@ impl Qwen35MoeModel {
             // Detect first `<|im_end|>\n` system-prompt boundary inside `prompt_tokens` so we can snapshot it
             // once and reuse it on EVERY future conversation with the same system prompt + tools!
             let mut sys_boundary: Option<usize> = None;
-            if best_cached == 0 {
+            if best_cached == 0 && !self.is_ark_gdn() {
                 if let Some(im_end_idx) = prompt_tokens.iter().position(|&t| t == 248_046) {
                     let end = (im_end_idx + 1).min(prompt_tokens.len());
                     let splits_vision = vision_spans
@@ -6469,7 +6960,7 @@ impl Qwen35MoeModel {
                                 taps.ptr(),
                                 chunk_len,
                                 off,
-                                Some(&mut st.drafter_ctx_log),
+                                self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                             )?;
                         } else if !is_last {
                             // Ensure `st.h_embed` / `st.h_step_ctrl` HtoD completes before next chunk overwrites them.
@@ -6661,7 +7152,7 @@ impl Qwen35MoeModel {
                                 taps.ptr(),
                                 1,
                                 pos0,
-                                Some(&mut st.drafter_ctx_log),
+                                self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                             )?;
                         }
                         self.compute_stream.synchronize()?;
@@ -6689,7 +7180,7 @@ impl Qwen35MoeModel {
                                             taps.ptr(),
                                             1,
                                             p_eos,
-                                            Some(&mut st.drafter_ctx_log),
+                                            self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                                         )?;
                                     }
                                     self.compute_stream.synchronize()?;
@@ -6792,7 +7283,7 @@ impl Qwen35MoeModel {
                             taps.ptr(),
                             accept_len,
                             pos0,
-                            Some(&mut st.drafter_ctx_log),
+                            self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                         )?;
                     }
                     spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
@@ -6840,7 +7331,7 @@ impl Qwen35MoeModel {
                                         taps.ptr(),
                                         1,
                                         p_eos,
-                                        Some(&mut st.drafter_ctx_log),
+                                        self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                                     )?;
                                 }
                                 self.compute_stream.synchronize()?;
@@ -6879,7 +7370,7 @@ impl Qwen35MoeModel {
                             taps.ptr(),
                             1,
                             pos0,
-                            Some(&mut st.drafter_ctx_log),
+                            self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                         )?;
                     }
                     self.compute_stream.synchronize()?;
@@ -6913,7 +7404,7 @@ impl Qwen35MoeModel {
                                         taps.ptr(),
                                         1,
                                         p_eos,
-                                        Some(&mut st.drafter_ctx_log),
+                                        self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                                     )?;
                                 }
                                 self.compute_stream.synchronize()?;
@@ -7656,7 +8147,8 @@ impl Qwen35MoeModel {
                     && (spec.max_tokens <= 1 || prefix_len + 1 >= st.max_ctx))
         };
         let any_needs_wave = req.seqs.iter().any(branch_needs_wave);
-        let single_slot_fits_all = (!any_needs_wave || max_cache_wave_b >= 2)
+        let single_slot_fits_all = !self.is_ark_gdn()
+            && (!any_needs_wave || max_cache_wave_b >= 2)
             && req.seqs.iter().all(|spec| {
                 if !branch_needs_wave(spec) {
                     return true;
@@ -8716,6 +9208,8 @@ mod tests {
             0,
             TieredKvConfig::bf16(),
             2,
+            None,
+            0,
         )
         .expect("alloc tiny state");
         stream.synchronize().expect("sync alloc");
