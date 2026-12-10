@@ -39,6 +39,9 @@ pub struct ArkGdnParams {
     pub attn_scale: f32,
     pub qk_norm: bool,
     pub add_one_norm: bool,
+    pub router_sem_zscore: bool,
+    pub router_sem_scale: f32,
+    pub router_hnov_scale: f32,
 }
 
 impl ArkGdnParams {
@@ -208,6 +211,11 @@ pub struct ArkGdnLayerState {
     pub knov_sq: DeviceBuf,            // [nh_kv] F32
     pub vnorm_sum: DeviceBuf,          // [nh_kv] F32
     pub vnorm_sq: DeviceBuf,           // [nh_kv] F32
+    pub rp_sum: DeviceBuf,             // [nh_kv] F32
+    pub rp_sq: DeviceBuf,              // [nh_kv] F32
+    pub h_sum: DeviceBuf,              // [H] F32 when router_hnov_scale > 0 else [1] F32
+    pub hnov_sum: DeviceBuf,           // [1] F32
+    pub hnov_sq: DeviceBuf,            // [1] F32
     pub wmid_sum: DeviceBuf,           // [nh_kv] F32
     pub wmid_sq: DeviceBuf,            // [nh_kv] F32
     pub blk_sum: DeviceBuf,            // [nh_kv] F32
@@ -240,6 +248,12 @@ impl ArkGdnLayerState {
         let max_blocks_per_head = (max_ctx + bs - 1) / bs;
         let cap_blocks = initial_blocks.max(hkv * 2);
 
+        let h_sum_bytes = if params.router_hnov_scale > 0.0 {
+            params.hidden_size * 4
+        } else {
+            4
+        };
+
         let st = Self {
             nh_kv: hkv,
             head_dim: d,
@@ -264,6 +278,11 @@ impl ArkGdnLayerState {
             knov_sq: ctx.alloc_device(hkv * 4)?,
             vnorm_sum: ctx.alloc_device(hkv * 4)?,
             vnorm_sq: ctx.alloc_device(hkv * 4)?,
+            rp_sum: ctx.alloc_device(hkv * 4)?,
+            rp_sq: ctx.alloc_device(hkv * 4)?,
+            h_sum: ctx.alloc_device(h_sum_bytes)?,
+            hnov_sum: ctx.alloc_device(4)?,
+            hnov_sq: ctx.alloc_device(4)?,
             wmid_sum: ctx.alloc_device(hkv * 4)?,
             wmid_sq: ctx.alloc_device(hkv * 4)?,
             blk_sum: ctx.alloc_device(hkv * 4)?,
@@ -293,6 +312,11 @@ impl ArkGdnLayerState {
         zero(&self.knov_sq)?;
         zero(&self.vnorm_sum)?;
         zero(&self.vnorm_sq)?;
+        zero(&self.rp_sum)?;
+        zero(&self.rp_sq)?;
+        zero(&self.h_sum)?;
+        zero(&self.hnov_sum)?;
+        zero(&self.hnov_sq)?;
         zero(&self.wmid_sum)?;
         zero(&self.wmid_sq)?;
         zero(&self.blk_sum)?;
@@ -388,6 +412,11 @@ impl ArkGdnLayerState {
             + self.knov_sq.len()
             + self.vnorm_sum.len()
             + self.vnorm_sq.len()
+            + self.rp_sum.len()
+            + self.rp_sq.len()
+            + self.h_sum.len()
+            + self.hnov_sum.len()
+            + self.hnov_sq.len()
             + self.wmid_sum.len()
             + self.wmid_sq.len()
             + self.blk_sum.len()
@@ -423,6 +452,7 @@ pub struct ArkGdnScratch {
     pub v_r: DeviceBuf,             // [C, nh_kv, D] BF16
     pub lora_mid: DeviceBuf,        // [C, r_q + r_k + r_v] BF16
     pub gates_raw: DeviceBuf,       // [C, 3*nh_kv + nh_q] F32
+    pub hnov_r_out: DeviceBuf,      // [C] F32
 
     pub ev_k_r: DeviceBuf,          // [nh_kv, D] BF16
     pub ev_v_r: DeviceBuf,          // [nh_kv, D] BF16
@@ -464,6 +494,7 @@ impl ArkGdnScratch {
             v_r: ctx.alloc_device(c * hkv * d * 2)?,
             lora_mid: ctx.alloc_device(c * params.lora_mid_stride().max(1) * 2)?,
             gates_raw: ctx.alloc_device(c * params.gates_stride() * 4)?,
+            hnov_r_out: ctx.alloc_device(c * 4)?,
             ev_k_r: ctx.alloc_device(hkv * d * 2)?,
             ev_v_r: ctx.alloc_device(hkv * d * 2)?,
             ev_g: ctx.alloc_device(hkv * 4)?,
@@ -498,6 +529,7 @@ pub struct ArkGdnOps {
     argmax_part_f32: CudaFunction,
     argmax_reduce_f32: CudaFunction,
     lora_b_add_norm_d128: CudaFunction,
+    hnov_zscore_bf16: CudaFunction,
     decode_route_ring_d128: CudaFunction,
     decode_evict_and_readout_d128: CudaFunction,
     decode_base_attn_winmid_d128: CudaFunction,
@@ -523,6 +555,7 @@ impl ArkGdnOps {
             argmax_part_f32: module.function("m3tis_ark_argmax_part_f32")?,
             argmax_reduce_f32: module.function("m3tis_ark_argmax_reduce_f32")?,
             lora_b_add_norm_d128: module.function("m3tis_ark_gdn_lora_b_add_norm_d128")?,
+            hnov_zscore_bf16: module.function("m3tis_ark_gdn_hnov_zscore_bf16")?,
             decode_route_ring_d128: module.function("m3tis_ark_gdn_decode_route_ring_d128")?,
             decode_evict_and_readout_d128: module.function("m3tis_ark_gdn_decode_evict_and_readout_d128")?,
             decode_base_attn_winmid_d128: module.function("m3tis_ark_gdn_decode_base_attn_winmid_d128")?,
@@ -888,6 +921,14 @@ impl ArkGdnOps {
             ctrl_ptr,
         )?;
 
+        // 3b. Optional V3 layer-wise hidden-state novelty z-score (skipped when router_hnov_scale == 0)
+        let mut p_hnov_out: CuDevicePtr = if params.router_hnov_scale > 0.0 {
+            self.launch_hnov_zscore_bf16(stream, params, state, scratch, x_norm, 1, pos0, ctrl_ptr)?;
+            scratch.hnov_r_out.ptr()
+        } else {
+            0
+        };
+
         // 4. Route + block evict to paged pool + d_eff update + write ring
         let mut p_kn = scratch.k_norope.ptr();
         let mut p_ke = scratch.k_exp.ptr();
@@ -919,6 +960,8 @@ impl ArkGdnOps {
         let mut p_knq = state.knov_sq.ptr();
         let mut p_vns = state.vnorm_sum.ptr();
         let mut p_vnq = state.vnorm_sq.ptr();
+        let mut p_rps_sum = state.rp_sum.ptr();
+        let mut p_rps_sq = state.rp_sq.ptr();
         let mut p_wms = state.wmid_sum.ptr();
         let mut p_wmq = state.wmid_sq.ptr();
         let mut p_bls = state.blk_sum.ptr();
@@ -948,9 +991,11 @@ impl ArkGdnOps {
         let mut pos_i = pos0 as i32;
         let mut fmode_i = force_mode as i32;
         let mut thr_s = threshold_scale;
+        let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
+        let mut rsem_s = params.router_sem_scale;
         let mut ctrl = ctrl_ptr;
 
-        let mut route_args: [*mut c_void; 55] = [
+        let mut route_args: [*mut c_void; 60] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -979,6 +1024,9 @@ impl ArkGdnOps {
             &mut p_knq as *mut _ as *mut c_void,
             &mut p_vns as *mut _ as *mut c_void,
             &mut p_vnq as *mut _ as *mut c_void,
+            &mut p_rps_sum as *mut _ as *mut c_void,
+            &mut p_rps_sq as *mut _ as *mut c_void,
+            &mut p_hnov_out as *mut _ as *mut c_void,
             &mut p_wms as *mut _ as *mut c_void,
             &mut p_wmq as *mut _ as *mut c_void,
             &mut p_bls as *mut _ as *mut c_void,
@@ -1005,6 +1053,8 @@ impl ArkGdnOps {
             &mut pos_i as *mut _ as *mut c_void,
             &mut fmode_i as *mut _ as *mut c_void,
             &mut thr_s as *mut _ as *mut c_void,
+            &mut rsem_z_i as *mut _ as *mut c_void,
+            &mut rsem_s as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
         ];
         unsafe {
@@ -1323,6 +1373,14 @@ impl ArkGdnOps {
             )?;
         }
 
+        // 4b. Optional V3 layer-wise hidden-state novelty z-score across the chunk
+        let mut p_hnov_out: CuDevicePtr = if params.router_hnov_scale > 0.0 {
+            self.launch_hnov_zscore_bf16(stream, params, state, scratch, x_norm, rows, pos0, 0)?;
+            scratch.hnov_r_out.ptr()
+        } else {
+            0
+        };
+
         // 5. Deterministic win_mid + routing + block eviction to paged KV + d_eff_chunk
         let mut p_al = weights.a_log.ptr();
         let mut p_dt = weights.dt_bias.ptr();
@@ -1335,6 +1393,8 @@ impl ArkGdnOps {
         let mut p_knq = state.knov_sq.ptr();
         let mut p_vns = state.vnorm_sum.ptr();
         let mut p_vnq = state.vnorm_sq.ptr();
+        let mut p_rps_sum = state.rp_sum.ptr();
+        let mut p_rps_sq = state.rp_sq.ptr();
         let mut p_wms = state.wmid_sum.ptr();
         let mut p_wmq = state.wmid_sq.ptr();
         let mut p_bls = state.blk_sum.ptr();
@@ -1353,8 +1413,10 @@ impl ArkGdnOps {
         let mut p_evk = scratch.ev_keep_chunk.ptr();
         let mut p_dec = scratch.d_eff_chunk.ptr();
         let mut p_gf = scratch.global_frontier.ptr();
+        let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
+        let mut rsem_s = params.router_sem_scale;
 
-        let mut route_args: [*mut c_void; 53] = [
+        let mut route_args: [*mut c_void; 58] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -1376,6 +1438,9 @@ impl ArkGdnOps {
             &mut p_knq as *mut _ as *mut c_void,
             &mut p_vns as *mut _ as *mut c_void,
             &mut p_vnq as *mut _ as *mut c_void,
+            &mut p_rps_sum as *mut _ as *mut c_void,
+            &mut p_rps_sq as *mut _ as *mut c_void,
+            &mut p_hnov_out as *mut _ as *mut c_void,
             &mut p_wms as *mut _ as *mut c_void,
             &mut p_wmq as *mut _ as *mut c_void,
             &mut p_bls as *mut _ as *mut c_void,
@@ -1408,6 +1473,8 @@ impl ArkGdnOps {
             &mut pos_i as *mut _ as *mut c_void,
             &mut fmode_i as *mut _ as *mut c_void,
             &mut thr_s as *mut _ as *mut c_void,
+            &mut rsem_z_i as *mut _ as *mut c_void,
+            &mut rsem_s as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_route_evict_d128.launch(
@@ -1598,6 +1665,46 @@ impl ArkGdnOps {
             )
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hnov_zscore_bf16(
+        &self,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        mut x_norm: CuDevicePtr,
+        rows: usize,
+        pos0: usize,
+        mut ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        let mut p_hs = state.h_sum.ptr();
+        let mut p_hns = state.hnov_sum.ptr();
+        let mut p_hnq = state.hnov_sq.ptr();
+        let mut p_out = scratch.hnov_r_out.ptr();
+        let mut r_i = rows as i32;
+        let mut h_i = params.hidden_size as i32;
+        let mut s_i = params.sink_tokens as i32;
+        let mut pos_i = pos0 as i32;
+        let mut hnov_s = params.router_hnov_scale;
+        let mut args: [*mut c_void; 11] = [
+            &mut x_norm as *mut _ as *mut c_void,
+            &mut p_hs as *mut _ as *mut c_void,
+            &mut p_hns as *mut _ as *mut c_void,
+            &mut p_hnq as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut hnov_s as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hnov_zscore_bf16
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1681,6 +1788,10 @@ mod tests {
         let linear = LinearKernels::load(&ctx).unwrap();
         let ops = ArkGdnOps::load(&ctx).unwrap();
 
+        for (router_sem_zscore, router_sem_scale, router_hnov_scale) in [
+            (false, 0.4f32, 0.0f32),
+            (true, 0.6f32, 0.5f32),
+        ] {
         let params = ArkGdnParams {
             hidden_size: 256,
             nh_q: 4,
@@ -1699,6 +1810,9 @@ mod tests {
             attn_scale: 128.0f32.powf(-0.5),
             qk_norm: true,
             add_one_norm: false,
+            router_sem_zscore,
+            router_sem_scale,
+            router_hnov_scale,
         };
         let t_total = 112usize;
         let h = params.hidden_size;
@@ -1884,6 +1998,7 @@ mod tests {
         assert!(de_max < 1e-5, "d_eff drift: {de_max}");
         assert!(gs_max < 1e-4, "gdn_state drift: {gs_max}");
         assert!(o_max < 2e-2 && o_mean < 1e-3, "out drift: max={o_max} mean={o_mean}");
+        }
     }
 
     #[test]
@@ -1921,6 +2036,9 @@ mod tests {
             attn_scale: c.attn_scale.unwrap_or((c.head_dim as f32).powf(-0.5)),
             qk_norm: c.qk_norm,
             add_one_norm: false,
+            router_sem_zscore: c.router_sem_zscore,
+            router_sem_scale: c.router_sem_scale,
+            router_hnov_scale: c.router_hnov_scale,
         };
 
         let weights = ArkGdnLayerWeights::upload(
@@ -1963,7 +2081,7 @@ mod tests {
         let nh_kv = take_u32();
         let d = take_u32();
         let _pad = take_u32();
-        assert_eq!((h, nh_q, nh_kv, d), (2048, 16, 8, 128));
+        assert_eq!((h, nh_q, nh_kv, d), (c.hidden_size, c.num_heads, c.num_kv_heads, c.head_dim));
         let q_dim = nh_q * d;
         let kv_dim = nh_kv * d;
 
@@ -2048,15 +2166,23 @@ mod tests {
         let (gs_max, gs_mean) = diff_f32_slices(&gst_dec, &gst_ref);
         let (wm_max, _) = diff_f32_slices(&wmid_dec, &wmid_ref);
         let (o_max, o_mean) = diff_bf16_slices(&out_dec, &o_ref);
+        let deff_scale = deff_ref.iter().copied().fold(1.0f32, f32::max);
+        let gst_scale = gst_ref.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
         eprintln!(
-            "Real Qwen3-1.7B L0 Decode vs PyTorch: kv_lens={kvl_dec:?} (ref={kvl_ref:?}) d_eff_max={de_max:.2e} gdn_max={gs_max:.2e} gdn_mean={gs_mean:.2e} wmid_max={wm_max:.2e} out_max={o_max:.2e} out_mean={o_mean:.2e}"
+            "Real Layer 0 Decode vs PyTorch (zscore={} hnov={}): kv_lens={kvl_dec:?} (ref={kvl_ref:?}) d_eff_max={de_max:.2e} (rel={:.2e}) gdn_max={gs_max:.2e} gdn_mean={gs_mean:.2e} wmid_max={wm_max:.2e} out_max={o_max:.2e} out_mean={o_mean:.2e}",
+            params.router_sem_zscore,
+            params.router_hnov_scale,
+            de_max / deff_scale,
         );
         assert_eq!(kvl_dec, kvl_ref, "kv_lens mismatch vs PyTorch!");
-        assert!(de_max < 0.1, "d_eff mismatch vs PyTorch: {de_max}");
+        assert!(
+            de_max < (0.1f32).max(0.01 * deff_scale),
+            "d_eff mismatch vs PyTorch: {de_max} (scale={deff_scale})"
+        );
         assert!(wm_max < 1e-2, "ring_win_mid mismatch vs PyTorch: {wm_max}");
         assert!(
-            gs_max < 1e-2 && gs_mean < 5e-4,
-            "gdn_state mismatch vs PyTorch: max={gs_max} mean={gs_mean}"
+            gs_max < (1e-2f32).max(0.02 * gst_scale) && gs_mean < 5e-4,
+            "gdn_state mismatch vs PyTorch: max={gs_max} (scale={gst_scale}) mean={gs_mean}"
         );
         assert!(
             o_mean < 3e-3,

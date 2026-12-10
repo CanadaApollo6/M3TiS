@@ -1,9 +1,9 @@
 //! Zero-dependency Block-Exit Ark-GDN side-adapter reader (`adapter_config.json` +
 //! `ark_gdn_adapter.safetensors`).
 //!
-//! Validates `m3tis_adapter_version == 1` and `adapter_type == "block_exit_ark_gdn"`, parses
-//! architectural geometry and block-exit routing parameters, and reads per-layer adapter tensors
-//! into contiguous BF16 / F32 host buffers ready for GPU upload.
+//! Validates `m3tis_adapter_version` (`1` legacy tanh or `2` V3 z-score/h_nov router) and
+//! `adapter_type == "block_exit_ark_gdn"`, parses architectural geometry and block-exit routing
+//! parameters, and reads per-layer adapter tensors into contiguous BF16 / F32 host buffers.
 
 use crate::exl3_ref::f32_to_bf16;
 use crate::json::{parse_json, JsonVal};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub const ARK_GDN_ADAPTER_TYPE: &str = "block_exit_ark_gdn";
 pub const ARK_GDN_ADAPTER_VERSION: i64 = 1;
+pub const ARK_GDN_ADAPTER_MAX_VERSION: i64 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ArkGdnAdapterConfig {
@@ -42,6 +43,9 @@ pub struct ArkGdnAdapterConfig {
     pub block_span: usize,
     pub target_global_kv_budget: f32,
     pub default_router_threshold: f32,
+    pub router_sem_zscore: bool,
+    pub router_sem_scale: f32,
+    pub router_hnov_scale: f32,
     pub gdn_q_lora_rank: usize,
     pub gdn_k_lora_rank: usize,
     pub gdn_v_lora_rank: usize,
@@ -122,11 +126,11 @@ impl ArkGdnAdapterConfig {
                 "adapter_config.json missing integer field `m3tis_adapter_version`",
             )
         })?;
-        if version != ARK_GDN_ADAPTER_VERSION {
+        if !(ARK_GDN_ADAPTER_VERSION..=ARK_GDN_ADAPTER_MAX_VERSION).contains(&version) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "unsupported m3tis_adapter_version {version} (expected {ARK_GDN_ADAPTER_VERSION})"
+                    "unsupported m3tis_adapter_version {version} (expected {ARK_GDN_ADAPTER_VERSION}..={ARK_GDN_ADAPTER_MAX_VERSION})"
                 ),
             ));
         }
@@ -228,6 +232,39 @@ impl ArkGdnAdapterConfig {
             })? as f32),
         };
 
+        let (router_sem_zscore, default_sem_scale) = match cfg.get("router_sem_mode") {
+            None | Some(JsonVal::Null) => (false, 0.4),
+            Some(JsonVal::Str(s)) if s == "zscore" => (true, 0.6),
+            Some(JsonVal::Str(s)) if s == "tanh" => (false, 0.6),
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported router_sem_mode {other:?} (expected 'zscore' or 'tanh')"
+                    ),
+                ));
+            }
+        };
+        let router_sem_scale = cfg
+            .get_f64("router_sem_scale")
+            .unwrap_or(default_sem_scale) as f32;
+        if !router_sem_scale.is_finite() || router_sem_scale < 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("router_sem_scale must be finite and >= 0, got {router_sem_scale}"),
+            ));
+        }
+        let router_hnov_scale = match cfg.get("router_sem_mode") {
+            None | Some(JsonVal::Null) => 0.0f32,
+            _ => cfg.get_f64("router_hnov_scale").unwrap_or(0.0) as f32,
+        };
+        if !router_hnov_scale.is_finite() || router_hnov_scale < 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("router_hnov_scale must be finite and >= 0, got {router_hnov_scale}"),
+            ));
+        }
+
         Ok(Self {
             vocab_size,
             hidden_size,
@@ -264,6 +301,9 @@ impl ArkGdnAdapterConfig {
             default_router_threshold: cfg
                 .get_f64("default_router_threshold")
                 .unwrap_or(1.25) as f32,
+            router_sem_zscore,
+            router_sem_scale,
+            router_hnov_scale,
             gdn_q_lora_rank: req_usize("gdn_q_lora_rank")?,
             gdn_k_lora_rank: req_usize("gdn_k_lora_rank")?,
             gdn_v_lora_rank: req_usize("gdn_v_lora_rank")?,
@@ -607,7 +647,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_adapter_version_and_type() {
-        let bad_ver = r#"{"adapter_type":"block_exit_ark_gdn","m3tis_adapter_version":2}"#;
+        let bad_ver = r#"{"adapter_type":"block_exit_ark_gdn","m3tis_adapter_version":3}"#;
         assert_eq!(
             ArkGdnAdapterConfig::parse_json_str(bad_ver).unwrap_err().kind(),
             io::ErrorKind::Unsupported
@@ -615,6 +655,51 @@ mod tests {
         let bad_type = r#"{"adapter_type":"other","m3tis_adapter_version":1}"#;
         assert_eq!(
             ArkGdnAdapterConfig::parse_json_str(bad_type).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn parses_legacy_v1_and_v3_router_config() {
+        let base = r#"{
+            "adapter_type": "block_exit_ark_gdn",
+            "m3tis_adapter_version": 1,
+            "vocab_size": 1000,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_heads": 4,
+            "num_kv_heads": 2,
+            "head_dim": 128,
+            "sink_tokens": 4,
+            "local_window": 64,
+            "block_span": 16,
+            "gdn_q_lora_rank": 16,
+            "gdn_k_lora_rank": 16,
+            "gdn_v_lora_rank": 8
+        }"#;
+        let legacy = ArkGdnAdapterConfig::parse_json_str(base).expect("parse legacy v1");
+        assert!(!legacy.router_sem_zscore);
+        assert!((legacy.router_sem_scale - 0.4).abs() < 1e-6);
+        assert_eq!(legacy.router_hnov_scale, 0.0);
+
+        let v3_json = base
+            .replace("\"m3tis_adapter_version\": 1", "\"m3tis_adapter_version\": 2")
+            .replace(
+                "\"gdn_v_lora_rank\": 8",
+                "\"gdn_v_lora_rank\": 8, \"router_sem_mode\": \"zscore\", \"router_sem_scale\": 0.6, \"router_hnov_scale\": 0.5",
+            );
+        let v3 = ArkGdnAdapterConfig::parse_json_str(&v3_json).expect("parse v3");
+        assert!(v3.router_sem_zscore);
+        assert!((v3.router_sem_scale - 0.6).abs() < 1e-6);
+        assert!((v3.router_hnov_scale - 0.5).abs() < 1e-6);
+
+        let bad_mode = base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"router_sem_mode\": \"bogus\"",
+        );
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&bad_mode).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

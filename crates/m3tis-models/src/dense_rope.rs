@@ -425,6 +425,9 @@ impl DenseRopeEngine {
                 attn_scale: ac.attn_scale.unwrap_or_else(|| cfg.attn_scale()),
                 qk_norm: cfg.qk_norm,
                 add_one_norm: false,
+                router_sem_zscore: ac.router_sem_zscore,
+                router_sem_scale: ac.router_sem_scale,
+                router_hnov_scale: ac.router_hnov_scale,
             }
         });
 

@@ -695,6 +695,107 @@ __global__ void m3tis_ark_gdn_lora_b_add_norm_d128(
 }
 
 // ============================================================================
+// 7b. Layer-wise Causal Hidden-State Novelty Z-Score (V3 Router h_nov).
+// Computes h_hat = x / max(||x||, 1e-12), hnov = max(1 - dot(h_hat, norm(h_sum)), 1e-4),
+// updates h_sum/hnov_sum/hnov_sq, and writes hnov_r_out[r] = hnov_scale * z_hnov.
+// Skips sink tokens (t < S). CUDA-graph-ready via ctrl_ptr[0] = offset.
+// Launch: grid(1, 1, 1), block(256, 1, 1)
+// ============================================================================
+__global__ void m3tis_ark_gdn_hnov_zscore_bf16(
+    const __nv_bfloat16* __restrict__ x_norm, // [rows, H]
+    float* __restrict__ h_sum,                // [H]
+    float* __restrict__ hnov_sum,             // [1]
+    float* __restrict__ hnov_sq,              // [1]
+    float* __restrict__ hnov_r_out,           // [rows]
+    int32_t rows,
+    int32_t H,
+    int32_t S,
+    int32_t pos0,
+    float hnov_scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
+
+    __shared__ float smem_a[8];
+    __shared__ float smem_b[8];
+    __shared__ float sh_inv_h;
+
+    float hns_reg = (tid == 0) ? hnov_sum[0] : 0.0f;
+    float hnq_reg = (tid == 0) ? hnov_sq[0] : 0.0f;
+
+    for (int r = 0; r < rows; ++r) {
+        const int32_t t = offset + r;
+        if (t < S) {
+            if (tid == 0) hnov_r_out[r] = 0.0f;
+            continue;
+        }
+        const __nv_bfloat16* xr = x_norm + (size_t)r * H;
+
+        // Pass 1: ||x||_2
+        float x_sq = 0.0f;
+        for (int i = tid; i < H; i += 256) {
+            const float xv = __bfloat162float(xr[i]);
+            x_sq = fmaf(xv, xv, x_sq);
+        }
+        x_sq = m3tis_ark::warp_sum(x_sq);
+        if (lane == 0) smem_a[warp] = x_sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? smem_a[lane] : 0.0f;
+            tot = m3tis_ark::warp_sum(tot);
+            if (lane == 0) sh_inv_h = 1.0f / fmaxf(sqrtf(tot), 1e-12f);
+        }
+        __syncthreads();
+        const float inv_h = sh_inv_h;
+
+        // Pass 2: dot(h_hat, h_sum), ||h_sum||^2, and h_sum += h_hat
+        float hs_sq = 0.0f;
+        float dot_hs = 0.0f;
+        for (int i = tid; i < H; i += 256) {
+            const float h_hat = __bfloat162float(xr[i]) * inv_h;
+            const float hs_old = h_sum[i];
+            hs_sq = fmaf(hs_old, hs_old, hs_sq);
+            dot_hs = fmaf(h_hat, hs_old, dot_hs);
+            h_sum[i] = hs_old + h_hat;
+        }
+        hs_sq = m3tis_ark::warp_sum(hs_sq);
+        dot_hs = m3tis_ark::warp_sum(dot_hs);
+        if (lane == 0) {
+            smem_a[warp] = hs_sq;
+            smem_b[warp] = dot_hs;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float tot_hs = (lane < 8) ? smem_a[lane] : 0.0f;
+            float tot_dot = (lane < 8) ? smem_b[lane] : 0.0f;
+            tot_hs = m3tis_ark::warp_sum(tot_hs);
+            tot_dot = m3tis_ark::warp_sum(tot_dot);
+            if (lane == 0) {
+                const int32_t prev_cnt = t - S;
+                const int32_t new_cnt = prev_cnt + 1;
+                const float hnov_cur =
+                    (prev_cnt > 0) ? fmaxf(1.0f - tot_dot / fmaxf(sqrtf(tot_hs), 1e-12f), 1e-4f) : 1e-4f;
+                hns_reg += hnov_cur;
+                hnq_reg += hnov_cur * hnov_cur;
+                const float hn_m = hns_reg / (float)new_cnt;
+                const float hn_sd = sqrtf(fmaxf(hnq_reg / (float)new_cnt - hn_m * hn_m, 1e-4f));
+                const float z_hnov = fminf(fmaxf((hnov_cur - hn_m) / hn_sd, -4.0f), 4.0f);
+                hnov_r_out[r] = hnov_scale * z_hnov;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        hnov_sum[0] = hns_reg;
+        hnov_sq[0] = hnq_reg;
+    }
+}
+
+// ============================================================================
 // 8. Block-Exit Ark-GDN Single-Token Decode: Route + Block Evict + Ring Write (D=128).
 // Zero host-GPU syncs, CUDA-graph-ready via ctrl_ptr[0] = offset.
 // Launch: grid(nh_kv, 1, 1), block(128, 1, 1)
@@ -730,6 +831,9 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d128(
     float* __restrict__ knov_sq,                    // [nh_kv]
     float* __restrict__ vnorm_sum,                  // [nh_kv]
     float* __restrict__ vnorm_sq,                   // [nh_kv]
+    float* __restrict__ rp_sum,                     // [nh_kv]
+    float* __restrict__ rp_sq,                      // [nh_kv]
+    const float* __restrict__ hnov_r_out,           // nullable [1]
     float* __restrict__ wmid_sum,                   // [nh_kv]
     float* __restrict__ wmid_sq,                    // [nh_kv]
     float* __restrict__ blk_sum,                    // [nh_kv]
@@ -759,6 +863,8 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d128(
     int32_t pos0,
     int32_t force_mode, // 0=learned, 1=window_only, 2=no_gdn
     float threshold_scale,
+    int32_t router_sem_zscore,
+    float router_sem_scale,
     const int32_t* __restrict__ ctrl_ptr
 ) {
     const int hkv = blockIdx.x;
@@ -912,10 +1018,23 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d128(
         const float z_vnorm = fminf(fmaxf((vnorm_log - vn_m) / vn_sd, -4.0f), 4.0f);
 
         const float r_raw = __bfloat162float(__float2bfloat16_rn(gates_raw[2 * nh_kv + hkv] + router_proj_bias[hkv]));
-        const float r_sem = 0.4f * tanhf(r_raw);
+        float r_sem;
+        if (router_sem_zscore != 0) {
+            const float rps = rp_sum[hkv] + r_raw;
+            const float rpq = rp_sq[hkv] + r_raw * r_raw;
+            rp_sum[hkv] = rps;
+            rp_sq[hkv] = rpq;
+            const float rp_m = rps / (float)new_cnt;
+            const float rp_sd = sqrtf(fmaxf(rpq / (float)new_cnt - rp_m * rp_m, 1e-4f));
+            const float z_rp = fminf(fmaxf((r_raw - rp_m) / rp_sd, -4.0f), 4.0f);
+            r_sem = router_sem_scale * z_rp;
+        } else {
+            r_sem = router_sem_scale * tanhf(r_raw);
+        }
+        const float r_hnov = (hnov_r_out != nullptr) ? hnov_r_out[0] : 0.0f;
         const float w0 = router_stat_weights[hkv * 3 + 0];
         const float w2 = router_stat_weights[hkv * 3 + 2];
-        const float partial_cur = r_sem + w0 * z_knov + w2 * z_vnorm;
+        const float partial_cur = r_sem + w0 * z_knov + w2 * z_vnorm + r_hnov;
 
         const float a_val = __bfloat162float(__float2bfloat16_rn(gates_raw[hkv]));
         const float g_cur = -expf(a_log[hkv]) * m3tis_ark::softplus_f32(a_val + dt_bias[hkv]);
@@ -1501,6 +1620,9 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
     float* __restrict__ knov_sq,                    // [nh_kv]
     float* __restrict__ vnorm_sum,                  // [nh_kv]
     float* __restrict__ vnorm_sq,                   // [nh_kv]
+    float* __restrict__ rp_sum,                     // [nh_kv]
+    float* __restrict__ rp_sq,                      // [nh_kv]
+    const float* __restrict__ hnov_r_out,           // nullable [C]
     float* __restrict__ wmid_sum,                   // [nh_kv]
     float* __restrict__ wmid_sq,                    // [nh_kv]
     float* __restrict__ blk_sum,                    // [nh_kv]
@@ -1534,7 +1656,9 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
     int32_t cap_blocks,
     int32_t pos0,
     int32_t force_mode,
-    float threshold_scale
+    float threshold_scale,
+    int32_t router_sem_zscore,
+    float router_sem_scale
 ) {
     const int hkv = blockIdx.x;
     const int d = threadIdx.x; // 0..127
@@ -1584,6 +1708,8 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
     float knq_reg = (d == 0) ? knov_sq[hkv] : 0.0f;
     float vns_reg = (d == 0) ? vnorm_sum[hkv] : 0.0f;
     float vnq_reg = (d == 0) ? vnorm_sq[hkv] : 0.0f;
+    float rps_reg = (d == 0) ? rp_sum[hkv] : 0.0f;
+    float rpq_reg = (d == 0) ? rp_sq[hkv] : 0.0f;
     float wms_reg = (d == 0) ? wmid_sum[hkv] : 0.0f;
     float wmq_reg = (d == 0) ? wmid_sq[hkv] : 0.0f;
     float blks_reg = (d == 0) ? blk_sum[hkv] : 0.0f;
@@ -1739,8 +1865,19 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
 
             const float* gr = gates_raw + (size_t)r * gates_stride;
             const float r_raw = __bfloat162float(__float2bfloat16_rn(gr[2 * nh_kv + hkv] + r_b));
-            const float r_sem = 0.4f * tanhf(r_raw);
-            c_part[W + r] = r_sem + w0 * z_knov + w2 * z_vnorm;
+            float r_sem;
+            if (router_sem_zscore != 0) {
+                rps_reg += r_raw;
+                rpq_reg += r_raw * r_raw;
+                const float rp_m = rps_reg / (float)new_cnt;
+                const float rp_sd = sqrtf(fmaxf(rpq_reg / (float)new_cnt - rp_m * rp_m, 1e-4f));
+                const float z_rp = fminf(fmaxf((r_raw - rp_m) / rp_sd, -4.0f), 4.0f);
+                r_sem = router_sem_scale * z_rp;
+            } else {
+                r_sem = router_sem_scale * tanhf(r_raw);
+            }
+            const float r_hnov = (hnov_r_out != nullptr) ? hnov_r_out[r] : 0.0f;
+            c_part[W + r] = r_sem + w0 * z_knov + w2 * z_vnorm + r_hnov;
 
             const float a_val = __bfloat162float(__float2bfloat16_rn(gr[hkv]));
             chunk_g[(size_t)r * nh_kv + hkv] = neg_exp_a * m3tis_ark::softplus_f32(a_val + dt_b);
@@ -1758,6 +1895,10 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
         knov_sq[hkv] = knq_reg;
         vnorm_sum[hkv] = vns_reg;
         vnorm_sq[hkv] = vnq_reg;
+        if (router_sem_zscore != 0) {
+            rp_sum[hkv] = rps_reg;
+            rp_sq[hkv] = rpq_reg;
+        }
         wmid_sum[hkv] = wms_reg;
         wmid_sq[hkv] = wmq_reg;
         blk_sum[hkv] = blks_reg;
