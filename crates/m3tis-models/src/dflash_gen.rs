@@ -1692,6 +1692,11 @@ impl DFlashGenDrafter {
         Ok((drafts, dists_f32))
     }
 
+    /// Drop cached CUDA tap-ingest graphs (e.g. when the target engine retires its tap buffers).
+    pub fn clear_ingest_graphs(&mut self) {
+        self.ingest_graphs.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn ingest_graph_count(&self) -> usize {
         self.ingest_graphs.len()

@@ -54,7 +54,13 @@ pub(super) struct Temporary {
 impl Scratch {
     /// Captured pointers must remain live for every replay, including intervening prefill.
     /// Each size is an output or intermediate of a single-row GDN, router or MoE launch.
-    pub fn for_graph(ctx: &Arc<CudaContext>, dims: super::Qwen4Dims, max_ctx: usize) -> Result<Self> {
+    pub fn for_graph(
+        ctx: &Arc<CudaContext>,
+        dims: super::Qwen4Dims,
+        max_ctx: usize,
+        is_ark_gdn: bool,
+        has_lora: bool,
+    ) -> Result<Self> {
         let mut idle = Idle { fixed: true, ..Idle::default() };
         let mut sizes = vec![
             4,
@@ -77,6 +83,9 @@ impl Scratch {
             dims.gdn_v_dim * 4,
             dims.hd * 4,
         ];
+        if is_ark_gdn && has_lora {
+            sizes.extend_from_slice(&[2048, dims.q_dim * 4, dims.qg_dim * 4]);
+        }
         sizes.sort_unstable();
         sizes.dedup();
         for bytes in sizes {
@@ -88,18 +97,20 @@ impl Scratch {
                 idle.bytes += bytes;
             }
         }
-        // Single-row flash attention partials, dense and sparse regimes alike.
-        let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes_for_heads(1, dims.attn_heads);
-        idle.buffers.push_back(ctx.alloc_device(flash)?);
-        idle.bytes += flash;
-        if max_ctx > super::DENSE_LIMIT {
-            for bytes in [
-                super::SELECTED_VALUE_BYTES,
-                dims.attn_heads * 2052 * 12,
-                (max_ctx / 4).next_power_of_two() * 4,
-            ] {
-                idle.buffers.push_back(ctx.alloc_device(bytes)?);
-                idle.bytes += bytes;
+        if !is_ark_gdn {
+            // Single-row flash attention partials, dense and sparse regimes alike.
+            let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes_for_heads(1, dims.attn_heads);
+            idle.buffers.push_back(ctx.alloc_device(flash)?);
+            idle.bytes += flash;
+            if max_ctx > super::DENSE_LIMIT {
+                for bytes in [
+                    super::SELECTED_VALUE_BYTES,
+                    dims.attn_heads * 2052 * 12,
+                    (max_ctx / 4).next_power_of_two() * 4,
+                ] {
+                    idle.buffers.push_back(ctx.alloc_device(bytes)?);
+                    idle.bytes += bytes;
+                }
             }
         }
         Ok(Self(Rc::new(RefCell::new(idle))))

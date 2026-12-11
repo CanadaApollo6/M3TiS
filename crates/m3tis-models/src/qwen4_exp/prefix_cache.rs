@@ -903,6 +903,9 @@ fn capture_snapshot(
                         attn_index_pooled.push(Vec::new());
                     }
                 }
+                MixerState::ArkGdn { .. } => {
+                    return Err("prefix cache snapshots are not supported when --ark-gdn is active".into());
+                }
             }
         }
         if let (Some(m), Some(m_pos), Some(stack)) = (&model.mtp, mtp_pos, last_stack) {
@@ -1065,6 +1068,9 @@ fn validate_snapshot(
                 }
                 attn_i += 1;
             }
+            MixerState::ArkGdn { .. } => {
+                return Err("prefix cache snapshots are not supported when --ark-gdn is active".to_owned());
+            }
         }
     }
     if gdn_i != snap.gdn_conv.len()
@@ -1209,6 +1215,9 @@ fn copy_snapshot_to_device(
                         }
                     }
                     attn_i += 1;
+                }
+                MixerState::ArkGdn { .. } => {
+                    return Err("prefix cache snapshots are not supported when --ark-gdn is active".into());
                 }
             }
         }

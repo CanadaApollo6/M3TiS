@@ -75,6 +75,8 @@ pub(super) struct DecodeGraphs {
     verify: Vec<Option<VerifyGraph>>,
     /// Width of the last `rows` call, so `check` reads that graph's fault word.
     last: usize,
+    /// `Qwen4ExpState::ark_pool_gen` at capture time so any global KV pool reallocation forces recapture.
+    pub(super) ark_pool_gen: u64,
 }
 
 enum Schedule {
@@ -134,7 +136,14 @@ impl DecodeGraphs {
             Some(capture) => Some(d.ctx.alloc_device(capture.layers.len() * dims.d * 2)?),
             None => None,
         };
-        let old = std::mem::replace(&mut d.scratch, Scratch::for_graph(&d.ctx, dims, state.max_ctx)?);
+        let graph_scratch = Scratch::for_graph(
+            &d.ctx,
+            dims,
+            state.max_ctx,
+            d.is_ark_gdn(),
+            model.lora_label.is_some(),
+        )?;
+        let old = std::mem::replace(&mut d.scratch, graph_scratch);
         d.decode_position = position.ptr();
         if let (Some(t), Some(capture)) = (&taps, &model.dflash_taps) {
             *d.tap_capture.borrow_mut() = Some(TapCapture::new(
@@ -152,7 +161,7 @@ impl DecodeGraphs {
         d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
         Ok(Self { schedule: result?, position, buffers, taps, host_embedding, host_packed, input_done, _scratch: scratch,
-                  verify: Vec::new(), last: 1 })
+                  verify: Vec::new(), last: 1, ark_pool_gen: state.ark_pool_gen })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {
@@ -285,7 +294,7 @@ impl DecodeGraphs {
                 layers.ple.launch(&d.s)?;
             }
             let d = &model.dev;
-            let prefix = if state.position >= DENSE_LIMIT {
+            let prefix = if !d.is_ark_gdn() && state.position >= DENSE_LIMIT {
                 layers.sparse_prefix[i].as_ref().unwrap_or(&layers.prefix[i])
             } else {
                 &layers.prefix[i]
@@ -380,7 +389,7 @@ impl LayerGraphs {
         let mut tail = Vec::with_capacity(layers.len());
             for (i, l) in layers.iter().enumerate() {
                 prefix.push(record(&d.s, || buffers.prefix(d, l, i, &mut state.mixers[i], 0))?);
-                sparse_prefix.push(if matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
+                sparse_prefix.push(if !d.is_ark_gdn() && matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
                     // The score grid covers the allocation. Its kernels bound reads by the
                     // position supplied at replay, including incomplete four-token blocks.
                     Some(record(&d.s, || buffers.prefix(d, l, i, &mut state.mixers[i], state.max_ctx - 1))?)

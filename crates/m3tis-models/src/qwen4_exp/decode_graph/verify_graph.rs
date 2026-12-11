@@ -220,6 +220,7 @@ impl VerifyGraph {
         let old = std::mem::replace(&mut d.scratch, Scratch::growing());
         d.decode_position = position.ptr();
         d.exact_rows.set(true);
+        d.ark_verify_mode.set(true);
         if let (Some(t), Some(capture)) = (&taps, &model.dflash_taps) {
             *d.tap_capture.borrow_mut() = Some(TapCapture::new(
                 t.ptr(),
@@ -406,7 +407,7 @@ impl VerifyGraph {
                 })
             };
             let dense = capture(0)?;
-            let sparse = if state.max_ctx > DENSE_LIMIT {
+            let sparse = if !d.is_ark_gdn() && state.max_ctx > DENSE_LIMIT {
                 Some(capture(state.max_ctx - rows)?)
             } else {
                 None
@@ -417,6 +418,7 @@ impl VerifyGraph {
         let d = &mut model.dev;
         *d.tap_capture.borrow_mut() = None;
         *d.replay_capture.borrow_mut() = None;
+        d.ark_verify_mode.set(false);
         d.exact_rows.set(false);
         d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
@@ -598,7 +600,7 @@ impl VerifyGraph {
         if tokens.iter().any(|&t| !(0..VOCAB as i32).contains(&t)) {
             return Err("invalid Flash-Next verify token".into());
         }
-        let sparse = state.position + rows > DENSE_LIMIT;
+        let sparse = !model.dev.is_ark_gdn() && state.position + rows > DENSE_LIMIT;
         if sparse && self.sparse.is_none() {
             return Err("Flash-Next verify graph has no sparse regime".into());
         }

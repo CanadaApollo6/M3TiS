@@ -205,6 +205,9 @@ impl BatchWorkspace {
                         idx_pooled.push(bpool);
                     }
                 }
+                MixerState::ArkGdn { .. } => {
+                    return Err("shared-prefix batched workspace is not supported with --ark-gdn".into());
+                }
             }
         }
 
@@ -930,7 +933,9 @@ impl Qwen4ExpEngine {
             eff_max > 0 && !(spec.suffix_tokens.is_empty() && eff_max <= 1)
         };
         let any_needs_wave = req.seqs.iter().any(branch_needs_wave);
-        let single_slot_fits_all = self.model.dev.kv_pool.is_none() && flash_decode()
+        let single_slot_fits_all = !self.is_ark_gdn()
+            && self.model.dev.kv_pool.is_none()
+            && flash_decode()
             && (!any_needs_wave || max_cache_wave_b >= 2)
             && req.seqs.iter().all(|spec| {
                 if !branch_needs_wave(spec) {

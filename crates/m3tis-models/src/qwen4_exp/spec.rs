@@ -293,7 +293,7 @@ impl Snapshot {
         let gdn = st.mixers.iter().map(|m| match m {
             MixerState::Gdn { conv, recurrent } =>
                 Ok(Some((d.ctx.alloc_device(conv.len())?, d.ctx.alloc_device(recurrent.len())?))),
-            MixerState::Attn { .. } => Ok(None),
+            MixerState::Attn { .. } | MixerState::ArkGdn { .. } => Ok(None),
         }).collect::<Result<Vec<_>>>()?;
         Ok(Self { gdn, ple: d.ctx.alloc_device(st.ple_conv.len())?, history: st.history, position: st.position })
     }
@@ -379,7 +379,9 @@ impl Qwen4ExpModel {
     /// (see `Device::exact_rows`), so every row matches a one-row decode forward bit for bit.
     pub(super) fn verify(&mut self, st: &mut Qwen4ExpState, tokens: &[i32]) -> Result<DeviceBuf> {
         self.dev.exact_rows.set(exact_verify());
+        self.dev.ark_verify_mode.set(tokens.len() >= 2);
         let x = self.forward_inner(st, tokens, &[], None, false, |_, _| {});
+        self.dev.ark_verify_mode.set(false);
         self.dev.exact_rows.set(false);
         x
     }
@@ -556,16 +558,78 @@ impl Qwen4ExpEngine {
     /// Advance the state by verify rows (see `verify_graph`). Call `check_decode` after
     /// reading anything computed from the stacks.
     pub(super) fn verify_rows(&mut self, tokens: &[i32]) -> Result<Stacks> {
+        if self.is_ark_gdn() {
+            let max_v = self.model.dev.max_verify_rows();
+            if tokens.len() > max_v {
+                return Err(format!(
+                    "Ark-GDN verify width {} exceeds adapter limit {max_v}",
+                    tokens.len()
+                )
+                .into());
+            }
+            // Reserve headroom for the full verify width BEFORE obtaining the graph output stack so
+            // `commit_verified` never grows a pool and drops `VerifyGraph::x` while callers still hold `x.ptr()`.
+            self.ensure_ark_pool_headroom(tokens.len())?;
+        }
+        self.ensure_graphs_fresh()?;
         match &mut self.graphs {
-            Some(graphs) if verify_graph() && tokens.len() <= MAX_VERIFY_GRAPH_ROWS =>
-                Ok(Stacks::Graph(graphs.rows(&mut self.model, &mut self.state, tokens)?)),
-            _ => Ok(Stacks::Eager(self.model.verify(&mut self.state, tokens)?)),
+            Some(graphs) if verify_graph() && tokens.len() <= MAX_VERIFY_GRAPH_ROWS => {
+                let ptr = graphs.rows(&mut self.model, &mut self.state, tokens)?;
+                if self.model.dev.is_ark_gdn() && tokens.len() == 1 {
+                    self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(1);
+                }
+                Ok(Stacks::Graph(ptr))
+            }
+            _ => {
+                let x = self.model.verify(&mut self.state, tokens);
+                self.drop_stale_graphs();
+                Ok(Stacks::Eager(x?))
+            }
         }
     }
 
     /// Restore recurrent state for a partial acceptance, then archive only the consumed KV rows.
     fn commit_verified(&mut self, pos: usize, rows: &[i32], keep: usize, graph: bool) -> Result<()> {
         let accepted = &rows[..keep];
+        if self.is_ark_gdn() {
+            if rows.len() <= 1 {
+                // Single-row verify ran the decode path, which already committed Ark-GDN, GDN, and PLE.
+                return Ok(());
+            }
+            if keep < rows.len() {
+                self.mtp_snapshot
+                    .as_ref()
+                    .expect("speculative snapshot")
+                    .restore(&self.model.dev, &mut self.state)?;
+                // Replay GDN + PLE BEFORE any Ark-GDN pool growth so `VerifyGraph::replay` stays live.
+                let replayed = if graph {
+                    match self
+                        .graphs
+                        .as_ref()
+                        .filter(|g| g.ark_pool_gen == self.state.ark_pool_gen)
+                    {
+                        Some(g) => g.replay_commit(&self.model, &mut self.state, rows.len(), accepted)?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if replayed {
+                    self.commit_ark_gdn_verify(pos, keep)?;
+                } else {
+                    // Replay accepted tokens serially so each row uses exact 1-row INT8 HC + Ark-GDN decode arithmetic.
+                    for &tok in accepted {
+                        let res = self.model.forward(&mut self.state, &[tok]);
+                        self.drop_stale_graphs();
+                        res?;
+                    }
+                }
+                self.check_decode()?;
+            } else {
+                self.commit_ark_gdn_verify(pos, keep)?;
+            }
+            return Ok(());
+        }
         if keep < rows.len() {
             self.mtp_snapshot.as_ref().expect("speculative snapshot")
                 .restore(&self.model.dev, &mut self.state)?;
@@ -581,6 +645,7 @@ impl Qwen4ExpEngine {
 
     /// Capture the verify graphs up to `widest` rows before a timed section.
     fn prepare_verify(&mut self, widest: usize) -> Result<()> {
+        self.ensure_graphs_fresh()?;
         if let (Some(graphs), true) = (&mut self.graphs, verify_graph()) {
             graphs.prepare_verify(&mut self.model, &mut self.state, 2..=widest.min(MAX_VERIFY_GRAPH_ROWS))?;
         }
@@ -589,14 +654,31 @@ impl Qwen4ExpEngine {
 
     /// Advance the state by verify rows (see `verify_graph`), also returning DFlash2 target taps.
     fn verify_rows_with_taps(&mut self, tokens: &[i32]) -> Result<(Stacks, Taps)> {
+        if self.is_ark_gdn() {
+            let max_v = self.model.dev.max_verify_rows();
+            if tokens.len() > max_v {
+                return Err(format!(
+                    "Ark-GDN verify width {} exceeds adapter limit {max_v}",
+                    tokens.len()
+                )
+                .into());
+            }
+            self.ensure_ark_pool_headroom(tokens.len())?;
+        }
+        self.ensure_graphs_fresh()?;
         match &mut self.graphs {
             Some(graphs) if verify_graph() && tokens.len() <= MAX_VERIFY_GRAPH_ROWS => {
                 let (stacks, taps) = graphs.rows_with_taps(&mut self.model, &mut self.state, tokens)?;
                 let taps_ptr = taps.ok_or("DFlash2 graph missing tap buffer")?;
+                if self.model.dev.is_ark_gdn() && tokens.len() == 1 {
+                    self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(1);
+                }
                 Ok((Stacks::Graph(stacks), Taps::Graph(taps_ptr)))
             }
             _ => {
-                let (x, taps) = self.model.verify_with_taps(&mut self.state, tokens)?;
+                let res = self.model.verify_with_taps(&mut self.state, tokens);
+                self.drop_stale_graphs();
+                let (x, taps) = res?;
                 Ok((Stacks::Eager(x), Taps::Eager(taps)))
             }
         }
@@ -604,6 +686,7 @@ impl Qwen4ExpEngine {
 
     /// Capture only the verify graph of exact width `width` before a timed section.
     fn prepare_verify_width(&mut self, width: usize) -> Result<()> {
+        self.ensure_graphs_fresh()?;
         if let (Some(graphs), true) = (&mut self.graphs, verify_graph()) {
             if (2..=MAX_VERIFY_GRAPH_ROWS).contains(&width) {
                 graphs.prepare_verify(&mut self.model, &mut self.state, std::iter::once(width))?;
@@ -641,7 +724,9 @@ impl Qwen4ExpEngine {
             let dr = self.drafter.as_ref().expect("generate_dflash requires drafter");
             (dr.cfg.block_size, dr.max_ring_cap())
         };
-        let max_k = block_size.saturating_sub(1).clamp(1, MAX_VERIFY_GRAPH_ROWS - 1);
+        let max_k = block_size
+            .saturating_sub(1)
+            .clamp(1, self.model.dev.max_verify_rows().saturating_sub(1).max(1));
         let k = env_dflash_k().unwrap_or(max_drafts).clamp(1, max_k);
         let conf_threshold = env_dflash_conf().unwrap_or(conf_threshold).max(0.0);
         let max_room = limit
@@ -803,6 +888,18 @@ impl Qwen4ExpEngine {
         };
         result.prefill_secs = start.elapsed().as_secs_f64();
         self.prefix_cache.invalidate_live();
+        if self.is_ark_gdn()
+            && self
+                .graphs
+                .as_ref()
+                .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
+        {
+            if prep_k > 0 {
+                self.prepare_verify_width(prep_k + 1)?;
+            } else {
+                self.ensure_graphs_fresh()?;
+            }
+        }
         let start = Instant::now();
         let stats = &mut result.spec_stats;
         if prep_k > 0 && self.mtp_snapshot.is_none() {
@@ -994,7 +1091,8 @@ impl Qwen4ExpEngine {
         } else {
             seed
         };
-        let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, MAX_K);
+        let max_k = MAX_K.min(self.model.dev.max_verify_rows().saturating_sub(1).max(1));
+        let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, max_k);
         let max_room = limit
             .saturating_sub(1)
             .min(self.max_ctx().saturating_sub(prompt.len()).saturating_sub(1));
@@ -1190,6 +1288,18 @@ impl Qwen4ExpEngine {
         // Once speculative drafts advance the MTP KV past the prompt boundary, invalidate live
         // state (the clean post-prefill snapshot remains cached in RAM and on NVMe disk).
         self.prefix_cache.invalidate_live();
+        if self.is_ark_gdn()
+            && self
+                .graphs
+                .as_ref()
+                .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
+        {
+            if prep_k > 0 {
+                self.prepare_verify(prep_k + 1)?;
+            } else {
+                self.ensure_graphs_fresh()?;
+            }
+        }
         let start = Instant::now();
         let stats = &mut result.spec_stats;
         if prep_k > 0 && self.mtp_snapshot.is_none() {
@@ -1246,9 +1356,16 @@ impl Qwen4ExpEngine {
                         );
                     }
                 }
+                if self.is_ark_gdn() {
+                    self.ensure_ark_pool_headroom(1)?;
+                }
+                self.ensure_graphs_fresh()?;
                 let graphs = self.graphs.as_mut().expect("adaptive pause requires decode graphs");
                 let (scores, stack_ptr) =
                     graphs.step_with_stack(&mut self.model, &mut self.state, token)?;
+                if self.model.dev.is_ark_gdn() {
+                    self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(1);
+                }
                 let next_tok = if greedy {
                     self.model.greedy(&scores)?
                 } else {
@@ -1500,10 +1617,15 @@ impl Qwen4ExpEngine {
     pub(super) fn teacher_forced_verify(&mut self, tokens: &[i32], split: usize, rows: usize,
                                         on_logits: &mut dyn FnMut(usize, &[f32], bool) -> Result<()>) -> Result<()> {
         let mut snapshot = if verify_fresh() { Some(Snapshot::new(&self.model.dev, &self.state)?) } else { None };
+        let step_rows = if self.is_ark_gdn() {
+            rows.min(self.model.dev.max_verify_rows())
+        } else {
+            rows
+        };
         let mut start = split;
         while start < tokens.len() {
             let pos = self.state.position;
-            let n = self.state.tile_rows(pos, (tokens.len() - start).min(rows));
+            let n = self.state.tile_rows(pos, (tokens.len() - start).min(step_rows));
             let chunk = &tokens[start..start + n];
             if let Some(s) = snapshot.as_mut() {
                 s.save(&self.model.dev, &self.state)?;
@@ -1515,10 +1637,14 @@ impl Qwen4ExpEngine {
             }
             self.check_decode()?;
             if let Some(s) = snapshot.as_ref() {
-                s.restore(&self.model.dev, &mut self.state)?;
-                for &token in chunk {
-                    self.model.forward(&mut self.state, &[token])?;
+                if chunk.len() >= 2 || !self.is_ark_gdn() {
+                    s.restore(&self.model.dev, &mut self.state)?;
+                    for &token in chunk {
+                        self.model.forward(&mut self.state, &[token])?;
+                    }
                 }
+            } else if chunk.len() >= 2 && self.is_ark_gdn() {
+                self.commit_ark_gdn_verify(pos, n)?;
             } else {
                 self.state.commit_kv(&self.model.dev, pos, n)?;
             }
@@ -1533,6 +1659,21 @@ impl Qwen4ExpEngine {
     /// gap so a trace can split the phases.
     /// Returns the mean wall milliseconds per forward for each width.
     pub fn verify_timing(&mut self, tokens: &[i32], at: usize, n: usize, widths: &[usize]) -> Result<Vec<f64>> {
+        if self.is_ark_gdn() {
+            let max_v = self.model.dev.max_verify_rows();
+            if max_v < 2 {
+                return Err(
+                    "verify_timing with --ark-gdn requires max_verify_rows >= 2 (adapter supports serial decode only)"
+                        .into(),
+                );
+            }
+            if widths.iter().any(|&w| w < 2 || w > max_v) {
+                return Err(format!(
+                    "verify_timing with --ark-gdn supports read-only verify widths in 2..={max_v}"
+                )
+                .into());
+            }
+        }
         let widest = widths.iter().copied().max().unwrap_or(1);
         if at == 0 || at + widest > tokens.len() || at + widest > self.max_ctx() {
             return Err("invalid verify timing range".into());
@@ -1569,6 +1710,9 @@ impl Qwen4ExpEngine {
     /// `forced` feeds each stage of the wide forward the one-row results of the stage before,
     /// so a point differs only when its own multi-row kernels differ per row.
     pub fn verify_layer_drift(&mut self, tokens: &[i32], at: usize, rows: usize, forced: bool) -> Result<Vec<LayerDrift>> {
+        if self.is_ark_gdn() {
+            return Err("verify_layer_drift is not supported with --ark-gdn".into());
+        }
         if at == 0 || rows == 0 || at + rows > tokens.len() || at + rows > self.max_ctx() {
             return Err("invalid verify drift range".into());
         }

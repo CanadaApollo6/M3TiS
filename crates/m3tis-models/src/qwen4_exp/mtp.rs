@@ -133,6 +133,7 @@ impl MtpHead {
             }
             self.scales.push(packed);
         }
+        // Optional native MTP head retains its single trained QSA layer even when trunk layers use --ark-gdn.
         self.state = Some(Qwen4ExpModel::attn_state_with_paging(d, max_ctx, cfg, paged_layer)?);
         let max_r = MAX_VERIFY_GRAPH_ROWS;
         self.draft_upload_done = Some(d.ctx.event()?);

@@ -7,6 +7,10 @@ use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, uploa
 use crate::weight_cache::PinnedUploader;
 use m3tis_cache::kv_pool::{GlobalSparseKvPool, SparseKvPoolConfig, SparseKvPoolStats};
 use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
+use m3tis_cuda::ark_gdn::{
+    ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnParams, ArkGdnScratch,
+    ArkGdnVerifyBufs,
+};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType, MoePart};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
@@ -16,6 +20,7 @@ use m3tis_cuda::sparse_kv_pool::{KV_DOORBELL_MAX_MISSES, PagedKvF16View};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::{
+    ark_gdn::ArkGdnAdapter,
     json::{JsonVal, parse_json},
     lora::PeftLoraAdapter,
     safetensors::SafetensorsIndex,
@@ -347,6 +352,7 @@ fn decode_settings(
     dflash_block: Option<usize>,
     paged_kv: bool,
     lora_label: Option<&str>,
+    ark_gdn_desc: Option<&str>,
 ) -> String {
     use m3tis_cuda::qwen4_exp_ops::{multi_row_radix, one_row_radix};
     let on = |b: bool| if b { "on" } else { "off" };
@@ -360,11 +366,14 @@ fn decode_settings(
     let lora_desc = lora_label
         .map(|l| format!(" lora={l}"))
         .unwrap_or_default();
+    let ark_desc = ark_gdn_desc
+        .map(|a| format!(" ark_gdn={a}"))
+        .unwrap_or_default();
     let split = graphs.and_then(DecodeGraphs::split_use);
     if split.is_some_and(|s| s.resident) {
         let graph = if paged_kv { "paged KV" } else { "zero-sync graph" };
         return format!(
-            "resident=on ({graph}) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}",
+            "resident=on ({graph}) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}{ark_desc}",
             on(one_row_radix()),
             on(multi_row_radix()),
             if hc_int8() { "int8" } else { "fp16" },
@@ -377,7 +386,7 @@ fn decode_settings(
     };
     let pregate = split.map_or(0, |s| s.pregate);
     format!(
-        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}",
+        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}{ark_desc}",
         if pregate == 0 { "off".to_owned() } else { pregate.to_string() },
         on(split.is_some_and(|s| s.miss_branch)),
         on(one_row_radix()),
@@ -710,6 +719,11 @@ enum MixerState {
         kv: TieredKvLayer,
         index: Option<IndexPlanes>,
     },
+    ArkGdn {
+        layer_idx: usize,
+        state: ArkGdnLayerState,
+        verify: ArkGdnVerifyBufs,
+    },
 }
 struct IndexPlanes {
     raw: DeviceBuf,
@@ -732,6 +746,10 @@ pub struct Qwen4ExpState {
     position: usize,
     rope_delta: i32,
     max_ctx: usize,
+    /// Worst-case committing steps guaranteed to fit in every Ark-GDN global KV pool without growth.
+    ark_pool_safe_steps: usize,
+    /// Monotonic counter incremented immediately whenever ANY Ark-GDN layer reallocates its KV pool.
+    ark_pool_gen: u64,
 }
 
 impl MixerState {
@@ -787,6 +805,45 @@ impl Qwen4ExpState {
             }
         }
         Ok(())
+    }
+
+    fn ensure_ark_pool_headroom(&mut self, d: &Device, extra_tokens: usize) -> Result<bool> {
+        let Some(ark) = d.ark_gdn.as_deref() else {
+            return Ok(false);
+        };
+        self.ensure_ark_pool_headroom_with(
+            ark.params.kv_block_size,
+            ark.params.nh_kv,
+            extra_tokens,
+            |_layer_idx, state, extra_blocks| Ok(state.ensure_pool_blocks(&d.ctx, &d.s, extra_blocks)?),
+        )
+    }
+
+    fn ensure_ark_pool_headroom_with(
+        &mut self,
+        kv_block_size: usize,
+        nh_kv: usize,
+        extra_tokens: usize,
+        mut grow_layer: impl FnMut(usize, &mut ArkGdnLayerState, usize) -> Result<bool>,
+    ) -> Result<bool> {
+        if extra_tokens == 0 || self.ark_pool_safe_steps >= extra_tokens {
+            return Ok(false);
+        }
+        let target_steps = extra_tokens.max(512);
+        let extra_blocks = ((target_steps + kv_block_size - 1) / kv_block_size + 1) * nh_kv;
+        let mut grew = false;
+        for mixer in &mut self.mixers {
+            if let MixerState::ArkGdn { layer_idx, state, .. } = mixer
+                && grow_layer(*layer_idx, state, extra_blocks)?
+            {
+                // Bump immediately before attempting the next layer so a later-layer OOM
+                // always invalidates any cached CUDA graph holding the old buffer pointer.
+                self.ark_pool_gen = self.ark_pool_gen.wrapping_add(1);
+                grew = true;
+            }
+        }
+        self.ark_pool_safe_steps = target_steps;
+        Ok(grew)
     }
 
     fn start_prefill_tail(&mut self, model: &mut Qwen4ExpModel, prompt_len: usize) -> Result<()> {
@@ -1115,6 +1172,17 @@ impl Drop for MropeGuard<'_> {
     }
 }
 
+struct ArkGdnRuntime {
+    ops: ArkGdnOps,
+    params: ArkGdnParams,
+    weights: Vec<ArkGdnLayerWeights>,
+    scratch: ArkGdnScratch,
+    threshold_scale: f32,
+    initial_blocks: usize,
+    weights_bytes: usize,
+    desc: String,
+}
+
 struct Device {
     kv_pool: Option<RefCell<GlobalSparseKvPool>>,
     // Weak owners let snapshots retire on eviction without doing I/O in Drop.
@@ -1157,6 +1225,10 @@ struct Device {
     /// Dedicated fixed-address scratch for runtime PEFT LoRA intermediate `[rows, max_rank]` F32
     /// so CUDA graphs never depend on `Scratch::for_graph` having a rank-specific byte size.
     lora_mid: Option<DeviceBuf>,
+    /// Optional Block-Exit Ark-GDN runtime replacing QSA on all full-attention trunk layers.
+    ark_gdn: Option<Box<ArkGdnRuntime>>,
+    /// True during multi-row speculative verify so Ark-GDN runs read-only and stages `verify` bufs.
+    ark_verify_mode: std::cell::Cell<bool>,
 }
 
 /// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
@@ -1290,14 +1362,168 @@ impl Qwen4ExpModel {
         let gdn_done = ctx.alloc_device(16 * 4)?;
         s.memset_d32_async(gdn_done.ptr(), 0, 16)?;
         let tiered_kv = opts.tiered_kv.with_fp16().with_min_hot_window(2048);
+        let ark_gdn: Option<Box<ArkGdnRuntime>> = match opts.ark_gdn_dir.as_deref() {
+            Some(ark_dir) => {
+                if opts.kv_offload_mib > 0 {
+                    return Err("--ark-gdn cannot be combined with --kv-offload-mib on qwen4_exp".into());
+                }
+                let ad = ArkGdnAdapter::open(ark_dir)?;
+                let full_attn_mask: Vec<bool> = (0..cfg.num_layers).map(|i| (i + 1) % 4 == 0).collect();
+                ad.validate_against_qwen4_model(
+                    cfg.num_layers,
+                    dims.d,
+                    dims.attn_heads,
+                    2,
+                    256,
+                    64,
+                    VOCAB,
+                    4,
+                    &full_attn_mask,
+                )?;
+                if ad.config.sink_tokens + ad.config.local_window > 256 {
+                    return Err(format!(
+                        "ark_gdn sink_tokens ({}) + local_window ({}) exceeds kernel shared-memory limit of 256",
+                        ad.config.sink_tokens, ad.config.local_window
+                    )
+                    .into());
+                }
+                if ad.config.local_window <= ad.config.block_span {
+                    return Err(format!(
+                        "ark_gdn local_window ({}) must be > block_span ({})",
+                        ad.config.local_window, ad.config.block_span
+                    )
+                    .into());
+                }
+                if ad.config.gdn_q_lora_rank > 256
+                    || ad.config.gdn_k_lora_rank > 256
+                    || ad.config.gdn_v_lora_rank > 256
+                {
+                    return Err(format!(
+                        "ark_gdn LoRA ranks ({}/{}/{}) exceed kernel shared-memory limit of 256",
+                        ad.config.gdn_q_lora_rank, ad.config.gdn_k_lora_rank, ad.config.gdn_v_lora_rank
+                    )
+                    .into());
+                }
+                let ops = ArkGdnOps::load(ctx)?;
+                let ac = &ad.config;
+                let params = ArkGdnParams {
+                    hidden_size: dims.d,
+                    nh_q: dims.attn_heads,
+                    nh_kv: 2,
+                    head_dim: 256,
+                    sink_tokens: ac.sink_tokens,
+                    local_window: ac.local_window,
+                    block_span: ac.block_span,
+                    kv_block_size: ac.kv_block_size,
+                    r_q: ac.gdn_q_lora_rank,
+                    r_k: ac.gdn_k_lora_rank,
+                    r_v: ac.gdn_v_lora_rank,
+                    rope_theta: 1e7,
+                    rope_linear_factor: ac.rope_linear_factor,
+                    rms_norm_eps: 1e-6,
+                    attn_scale: ac.attn_scale.unwrap_or(1.0 / 16.0),
+                    qk_norm: true,
+                    add_one_norm: true,
+                    router_sem_zscore: ac.router_sem_zscore,
+                    router_sem_scale: ac.router_sem_scale,
+                    router_hnov_scale: ac.router_hnov_scale,
+                    rotary_dim: 64,
+                    attn_output_gate: true,
+                    mrope_h: 11,
+                    mrope_w: 10,
+                };
+                let mut weights = Vec::with_capacity(depth / 4);
+                let mut weights_bytes = 0usize;
+                for i in 0..depth {
+                    if (i + 1) % 4 == 0 {
+                        let lt = ad.read_layer(i)?;
+                        let w = ArkGdnLayerWeights::upload(
+                            ctx,
+                            &s,
+                            &lt.q_rec_lora_a_bf16,
+                            &lt.q_rec_lora_b_t_bf16,
+                            &lt.k_rec_lora_a_bf16,
+                            &lt.k_rec_lora_b_t_bf16,
+                            &lt.v_rec_lora_a_bf16,
+                            &lt.v_rec_lora_b_t_bf16,
+                            lt.q_norm_rec_bf16.as_deref(),
+                            lt.k_norm_rec_bf16.as_deref(),
+                            &lt.a_proj_bf16,
+                            &lt.a_log_f32,
+                            &lt.dt_bias_f32,
+                            &lt.b_proj_bf16,
+                            &lt.b_proj_bias_f32,
+                            &lt.gdn_scale_f32,
+                            &lt.router_proj_bf16,
+                            &lt.router_proj_bias_f32,
+                            &lt.router_stat_weights_f32,
+                            &lt.router_threshold_f32,
+                            &lt.mass_proj_bf16,
+                            &lt.mass_proj_bias_f32,
+                            &lt.raw_mass_scale_f32,
+                        )?;
+                        weights_bytes += w.vram_bytes();
+                        weights.push(w);
+                    }
+                }
+                let max_chunk = expert_rows.min(MIXER_ROWS).max(MAX_VERIFY_GRAPH_ROWS);
+                let scratch = ArkGdnScratch::new(ctx, &params, max_chunk)?;
+                let scale = opts.ark_gdn_threshold_scale.clamp(0.5, 2.0);
+                let est_frac = ((ac.target_global_kv_budget / scale) * 1.5).clamp(0.20, 0.40);
+                let est_toks = ((opts.max_ctx as f32) * est_frac).ceil() as usize;
+                let max_blocks_per_head = (opts.max_ctx + params.kv_block_size - 1) / params.kv_block_size;
+                let blocks_per_head = ((est_toks + params.kv_block_size - 1) / params.kv_block_size)
+                    .min(max_blocks_per_head);
+                let initial_blocks = (blocks_per_head * params.nh_kv).max(params.nh_kv * 4);
+                let desc = format!(
+                    "on ({}L S={} W={} span={} thr={:.2} sem={}/hnov={:.2})",
+                    weights.len(),
+                    params.sink_tokens,
+                    params.local_window,
+                    params.block_span,
+                    opts.ark_gdn_threshold_scale,
+                    if params.router_sem_zscore { "zscore" } else { "tanh" },
+                    params.router_hnov_scale,
+                );
+                eprintln!(
+                    "[{}] Block-Exit Ark-GDN active on {} full-attn layers (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
+                    dims.arch.as_str(),
+                    weights.len(),
+                    weights_bytes as f64 / (1024.0 * 1024.0),
+                    params.sink_tokens,
+                    params.local_window,
+                    params.block_span,
+                    params.kv_block_size,
+                    opts.ark_gdn_threshold_scale,
+                    if params.router_sem_zscore { "zscore" } else { "tanh" },
+                    params.router_hnov_scale,
+                    initial_blocks,
+                );
+                Some(Box::new(ArkGdnRuntime {
+                    ops,
+                    params,
+                    weights,
+                    scratch,
+                    threshold_scale: opts.ark_gdn_threshold_scale,
+                    initial_blocks,
+                    weights_bytes,
+                    desc,
+                }))
+            }
+            None => None,
+        };
         // The checkpoint already validated the GDN/GDN/GDN/QSA layer layout.
         // Allocate the pool before either expert-budget path reads free VRAM.
-        let kv_pool = open_kv_pool(ctx, opts, depth / 4 + usize::from(with_mtp))?;
+        let kv_pool = if ark_gdn.is_some() {
+            None
+        } else {
+            open_kv_pool(ctx, opts, depth / 4 + usize::from(with_mtp))?
+        };
         let mtp_layer = kv_pool.as_ref().map(|_| (depth / 4) as u16);
         if let Some(pool) = &kv_pool {
             eprintln!("[load {}] kv_offload={} MiB ({} slots)", dims.arch.as_str(),
                 opts.kv_offload_mib, pool.borrow().config().pool_slots);
-        } else if tiered_kv.is_active_for(opts.max_ctx) {
+        } else if ark_gdn.is_none() && tiered_kv.is_active_for(opts.max_ctx) {
             eprintln!("[tiered-kv] {} FP16 sinks={} hot_window={} flush_block={}",
                 tiered_kv.cold_fmt.as_str(), tiered_kv.n_sink, tiered_kv.hot_window, tiered_kv.flush_block);
         }
@@ -1334,6 +1560,8 @@ impl Qwen4ExpModel {
             replay_capture: RefCell::new(None),
             tap_capture: RefCell::new(None),
             lora_mid,
+            ark_gdn,
+            ark_verify_mode: std::cell::Cell::new(false),
             ctx: ctx.clone(),
             s,
         };
@@ -1637,6 +1865,9 @@ impl Qwen4ExpModel {
                     scales,
                 )
             };
+        if let Some(ref ark) = dev.ark_gdn {
+            dense_bytes += ark.weights_bytes;
+        }
         let (lora_digest, lora_label, lora_pairs, lora_bytes) = if let Some(loaded) = loaded_lora {
             for (layer, al) in layers.iter_mut().zip(loaded.per_layer) {
                 if let (Mixer::Attn(a), Some(al)) = (&mut layer.mixer, al) {
@@ -1762,9 +1993,25 @@ impl Qwen4ExpModel {
                     recurrent: d.zeros(dims.gdn_v_heads * 128 * 128 * 4)?,
                 },
                 Mixer::Attn(_) => {
-                    let paged_layer = d.kv_pool.as_ref().map(|_| attn);
+                    let attn_idx = attn as usize;
                     attn += 1;
-                    Self::attn_state_with_paging(d, max_ctx, tiered_kv, paged_layer)?
+                    if let Some(ark) = d.ark_gdn.as_deref() {
+                        // Trunk full-attention layers allocate zero TieredKvLayer and zero QSA IndexPlanes.
+                        MixerState::ArkGdn {
+                            layer_idx: attn_idx,
+                            state: ArkGdnLayerState::new(
+                                &d.ctx,
+                                &d.s,
+                                &ark.params,
+                                max_ctx,
+                                ark.initial_blocks,
+                            )?,
+                            verify: ArkGdnVerifyBufs::new(&d.ctx, &ark.params, d.max_verify_rows())?,
+                        }
+                    } else {
+                        let paged_layer = d.kv_pool.as_ref().map(|_| attn_idx as u16);
+                        Self::attn_state_with_paging(d, max_ctx, tiered_kv, paged_layer)?
+                    }
                 }
             });
         }
@@ -1777,11 +2024,28 @@ impl Qwen4ExpModel {
             position: 0,
             rope_delta: 0,
             max_ctx,
+            ark_pool_safe_steps: 0,
+            ark_pool_gen: 0,
         })
     }
 }
 
 impl Device {
+    #[inline]
+    pub(super) fn is_ark_gdn(&self) -> bool {
+        self.ark_gdn.is_some()
+    }
+
+    #[inline]
+    pub(super) fn max_verify_rows(&self) -> usize {
+        match self.ark_gdn.as_deref() {
+            Some(ark) => MAX_VERIFY_GRAPH_ROWS
+                .min(ark.params.local_window.saturating_sub(ark.params.block_span))
+                .max(1),
+            None => MAX_VERIFY_GRAPH_ROWS,
+        }
+    }
+
     fn own_kv_session(&self, id: u64) -> Arc<u64> {
         let owner = Arc::new(id);
         self.kv_sessions.borrow_mut().push((id, Arc::downgrade(&owner)));
@@ -2037,6 +2301,49 @@ impl Device {
         let res = self.exl(out, InputDType::F16, &a.out, r, InputDType::F32)?;
         if let Some(lora) = a.lora.as_deref() {
             self.apply_lora_branch(out, true, lora.out.as_ref(), res.ptr(), false, r)?;
+        }
+        Ok(res)
+    }
+    fn project_attn_qkv_bf16(&self, x: &DeviceBuf, a: &Attn, r: usize) -> Result<[Temporary; 3]> {
+        if let Some(lora) = a.lora.as_deref()
+            && (lora.q.is_some() || lora.k.is_some() || lora.v.is_some())
+        {
+            let dims = self.dims;
+            let [qg_f32, k_f32, v_f32] = if r == 1 {
+                self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::F32, None)?
+            } else {
+                let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::F32)?;
+                let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::F32)?;
+                [qg, k, v]
+            };
+            self.apply_lora_branch(x.ptr(), false, lora.q.as_ref(), qg_f32.ptr(), false, r)?;
+            self.apply_lora_branch(x.ptr(), false, lora.k.as_ref(), k_f32.ptr(), false, r)?;
+            self.apply_lora_branch(x.ptr(), false, lora.v.as_ref(), v_f32.ptr(), false, r)?;
+            let qg = self.temp(r * dims.qg_dim * 2)?;
+            let k = self.temp(r * 2 * 256 * 2)?;
+            let v = self.temp(r * 2 * 256 * 2)?;
+            self.q.f32_to_bf16(&self.s, qg_f32.ptr(), qg.ptr(), r * dims.qg_dim)?;
+            self.q.f32_to_bf16(&self.s, k_f32.ptr(), k.ptr(), r * 2 * 256)?;
+            self.q.f32_to_bf16(&self.s, v_f32.ptr(), v.ptr(), r * 2 * 256)?;
+            return Ok([qg, k, v]);
+        }
+        if r == 1 {
+            self.exl_multi(x.ptr(), InputDType::F32, [&a.q, &a.k, &a.v], InputDType::Bf16, None)
+        } else {
+            let qg = self.exl(x.ptr(), InputDType::F32, &a.q, r, InputDType::Bf16)?;
+            let (k, v) = self.exl_pair(x, &a.k, &a.v, r, InputDType::Bf16)?;
+            Ok([qg, k, v])
+        }
+    }
+    fn project_attn_out_bf16(&self, out_bf16: CuDevicePtr, a: &Attn, r: usize) -> Result<Temporary> {
+        let res = self.exl(out_bf16, InputDType::Bf16, &a.out, r, InputDType::F32)?;
+        if let Some(lora) = a.lora.as_deref()
+            && lora.out.is_some()
+        {
+            let out_f32 = self.temp(r * self.dims.q_dim * 4)?;
+            self.q
+                .bf16_to_f32(&self.s, out_bf16, out_f32.ptr(), r * self.dims.q_dim)?;
+            self.apply_lora_branch(out_f32.ptr(), false, lora.out.as_ref(), res.ptr(), false, r)?;
         }
         Ok(res)
     }
@@ -2436,6 +2743,92 @@ impl Device {
                 }
                 self.project_attn_out(out.ptr(), a, r)
             }
+            (Mixer::Attn(a), MixerState::ArkGdn { layer_idx, state, verify }) => {
+                let ark = self
+                    .ark_gdn
+                    .as_deref()
+                    .ok_or("MixerState::ArkGdn active without ArkGdnRuntime")?;
+                let x_bf16 = self.temp(r * dims.d * 2)?;
+                self.q.f32_to_bf16(&self.s, x.ptr(), x_bf16.ptr(), r * dims.d)?;
+                let [qg, k, v] = self.project_attn_qkv_bf16(x, a, r)?;
+                let out_bf16 = self.temp(r * dims.q_dim * 2)?;
+                let w = &ark.weights[*layer_idx];
+                let mrope_ptr = self.mrope_pos.get();
+                if self.ark_verify_mode.get() {
+                    ark.ops.forward_ark_gdn_verify_d256(
+                        &self.linear,
+                        &self.s,
+                        &ark.params,
+                        w,
+                        state,
+                        &ark.scratch,
+                        verify,
+                        x_bf16.ptr(),
+                        qg.ptr(),
+                        k.ptr(),
+                        v.ptr(),
+                        dims.qg_dim,
+                        2 * 256,
+                        a.qn.ptr(),
+                        a.kn.ptr(),
+                        out_bf16.ptr(),
+                        r,
+                        pos,
+                        self.rope_delta.get(),
+                        ArkGdnForceMode::Learned,
+                        ark.threshold_scale,
+                        self.decode_position,
+                    )?;
+                } else if r == 1 && mrope_ptr == 0 {
+                    ark.ops.forward_ark_gdn_decode_d256(
+                        &self.linear,
+                        &self.s,
+                        &ark.params,
+                        w,
+                        state,
+                        &ark.scratch,
+                        x_bf16.ptr(),
+                        qg.ptr(),
+                        k.ptr(),
+                        v.ptr(),
+                        dims.qg_dim,
+                        2 * 256,
+                        a.qn.ptr(),
+                        a.kn.ptr(),
+                        out_bf16.ptr(),
+                        pos,
+                        self.rope_delta.get(),
+                        ArkGdnForceMode::Learned,
+                        ark.threshold_scale,
+                        self.decode_position,
+                    )?;
+                } else {
+                    ark.ops.forward_ark_gdn_prefill_chunk_d256(
+                        &self.linear,
+                        &self.s,
+                        &ark.params,
+                        w,
+                        state,
+                        &ark.scratch,
+                        x_bf16.ptr(),
+                        qg.ptr(),
+                        k.ptr(),
+                        v.ptr(),
+                        dims.qg_dim,
+                        2 * 256,
+                        a.qn.ptr(),
+                        a.kn.ptr(),
+                        mrope_ptr,
+                        out_bf16.ptr(),
+                        r,
+                        pos,
+                        self.rope_delta.get(),
+                        ArkGdnForceMode::Learned,
+                        ark.threshold_scale,
+                    )?;
+                }
+                self.project_attn_out_bf16(out_bf16.ptr(), a, r)
+            }
             _ => Err("mixer state belongs to a different layer".into()),
         }
     }
@@ -2827,6 +3220,9 @@ impl Qwen4ExpModel {
         if st.position + r > st.max_ctx {
             return Err("Qwen4 context exceeded".into());
         }
+        if !self.dev.ark_verify_mode.get() {
+            st.ensure_ark_pool_headroom(&self.dev, r)?;
+        }
         self.dev.activate_kv_session(st)?;
         let d_mrope = mrope_pos.map(|mp| self.dev.upload(mp)).transpose()?;
         let width = |st: &Qwen4ExpState, remaining| {
@@ -2853,6 +3249,9 @@ impl Qwen4ExpModel {
                 if split { routes_by_layer[i].extend(routes?); } else { observe(i, &routes?); }
             }
             if commit_kv { st.commit_kv(&self.dev, pos, n)?; }
+            if !self.dev.ark_verify_mode.get() && self.dev.is_ark_gdn() {
+                st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(n);
+            }
             st.position += n;
             let Some(dest) = &output else { return Ok(x) };
             self.dev.s.dtod_async(dest.at(offset * self.dev.dims.hd * 4), x.ptr(), x.len())?;
@@ -3091,6 +3490,7 @@ impl Qwen4ExpModel {
         if tokens.len() > PREFILL_BATCH || tokens.len() > st.max_ctx - st.position {
             return Err("Flash-Next prefill batch exceeds capacity".into());
         }
+        st.ensure_ark_pool_headroom(&self.dev, tokens.len())?;
         self.dev.activate_kv_session(st)?;
         let d_mrope = match mrope_pos {
             Some(mp) => Some(self.dev.upload(mp)?),
@@ -3133,6 +3533,9 @@ impl Qwen4ExpModel {
         })();
         if plan.is_some() { self.moe.pool.finish_layer_prefetch(); }
         result?;
+        if self.dev.is_ark_gdn() {
+            st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(tokens.len());
+        }
         st.position += tokens.len();
         Ok(streams)
     }
@@ -3282,16 +3685,20 @@ impl Qwen4ExpEngine {
         let dflash_id = drafter.as_ref().zip(model.dflash_taps.as_ref()).map(|(d, taps)| {
             (d.cfg.config_digest, d.content_digest, d.pack_mode, taps.source.fingerprint_tag())
         });
-        let disk = prefix_cache::open_disk_store(
-            pack,
-            model.pack_meta.as_ref(),
-            &model,
-            opts.max_ctx,
-            opts.prefix_cache_dir.as_deref(),
-            opts.prefix_cache_max_gib,
-            &vision_tag,
-            dflash_id,
-        );
+        let disk = if model.dev.is_ark_gdn() {
+            None
+        } else {
+            prefix_cache::open_disk_store(
+                pack,
+                model.pack_meta.as_ref(),
+                &model,
+                opts.max_ctx,
+                opts.prefix_cache_dir.as_deref(),
+                opts.prefix_cache_max_gib,
+                &vision_tag,
+                dflash_id,
+            )
+        };
         Self::from_parts(model, state, opts, start, disk, dir.to_path_buf(), vision, drafter)
     }
     #[cfg(test)]
@@ -3321,7 +3728,14 @@ impl Qwen4ExpEngine {
             None
         };
         let pager_bytes = model.dev.kv_pool.as_ref().map_or(0, |pool| pool.borrow().vram_bytes());
-        let state_bytes = state.ple_conv.len() + pager_bytes
+        let ark_scratch_bytes = model
+            .dev
+            .ark_gdn
+            .as_deref()
+            .map_or(0, |ark| ark.scratch.vram_bytes());
+        let state_bytes = state.ple_conv.len()
+            + pager_bytes
+            + ark_scratch_bytes
             + state
                 .mixers
                 .iter()
@@ -3334,6 +3748,7 @@ impl Qwen4ExpEngine {
                                 .map_or(0, |p| p.raw.len() + p.pooled.len() + p.selected.len()
                                     + p.paging.as_ref().map_or(0, |paging| paging.tail_counts.len()))
                     }
+                    MixerState::ArkGdn { state, verify, .. } => state.vram_bytes() + verify.vram_bytes(),
                 })
                 .sum::<usize>();
         let pool = &model.moe.pool;
@@ -3365,6 +3780,8 @@ impl Qwen4ExpEngine {
             // Preserve the original tile boundaries for non-multiple batch limits.
             if rows < CHUNK { rows } else { rows / CHUNK * CHUNK }
         };
+        let pfx_slots = if model.dev.is_ark_gdn() { 0 } else { opts.prefix_cache_slots };
+        let pfx_disk = if model.dev.is_ark_gdn() { None } else { disk };
         Ok(Self {
             graphs,
             model,
@@ -3377,12 +3794,81 @@ impl Qwen4ExpEngine {
             mtp_snapshot,
             drafter,
             drafter_ctx_log: Vec::new(),
-            prefix_cache: prefix_cache::PrefixCache::new(opts.prefix_cache_slots, disk),
+            prefix_cache: prefix_cache::PrefixCache::new(pfx_slots, pfx_disk),
         })
     }
+    #[inline]
+    pub fn is_ark_gdn(&self) -> bool {
+        self.model.dev.is_ark_gdn()
+    }
+    #[inline]
+    fn drop_stale_graphs(&mut self) {
+        if self
+            .graphs
+            .as_ref()
+            .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
+        {
+            // Ensure any async graph consumers (e.g. DFlash tap ingest) finish before freeing graph buffers,
+            // and evict DFlash ingest graphs keyed by retired tap buffer addresses.
+            let _ = self.model.dev.s.synchronize();
+            if let Some(ref mut dr) = self.drafter {
+                dr.clear_ingest_graphs();
+            }
+            self.graphs = None;
+        }
+    }
+    fn ensure_ark_pool_headroom(&mut self, extra_tokens: usize) -> Result<()> {
+        let res = self.state.ensure_ark_pool_headroom(&self.model.dev, extra_tokens);
+        // Drop stale graphs immediately even on partial-growth OOM so no freed pointer can survive.
+        self.drop_stale_graphs();
+        let _ = res?;
+        Ok(())
+    }
+    fn ensure_graphs_fresh(&mut self) -> Result<()> {
+        self.drop_stale_graphs();
+        if self.graphs.is_none() && std::env::var_os("M3TIS_NO_GRAPH").is_none() {
+            self.graphs = Some(DecodeGraphs::capture(&mut self.model, &mut self.state)?);
+        }
+        Ok(())
+    }
+    fn commit_ark_gdn_verify(&mut self, pos: usize, accept_len: usize) -> Result<()> {
+        if accept_len == 0 || !self.is_ark_gdn() {
+            return Ok(());
+        }
+        self.ensure_ark_pool_headroom(accept_len)?;
+        let d = &self.model.dev;
+        let ark = d.ark_gdn.as_deref().expect("is_ark_gdn");
+        for mixer in &self.state.mixers {
+            if let MixerState::ArkGdn { layer_idx, state, verify } = mixer {
+                ark.ops.commit_ark_gdn_verify_d256(
+                    &d.s,
+                    &ark.params,
+                    &ark.weights[*layer_idx],
+                    state,
+                    &ark.scratch,
+                    verify,
+                    accept_len,
+                    pos,
+                    ArkGdnForceMode::Learned,
+                    ark.threshold_scale,
+                    0,
+                )?;
+            }
+        }
+        self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(accept_len);
+        Ok(())
+    }
     fn decode_device_logits(&mut self, token: i32) -> Result<Temporary> {
+        if self.is_ark_gdn() {
+            self.ensure_ark_pool_headroom(1)?;
+        }
+        self.ensure_graphs_fresh()?;
         if let Some(graphs) = &mut self.graphs {
-            graphs.step(&mut self.model, &mut self.state, token)
+            let logits = graphs.step(&mut self.model, &mut self.state, token)?;
+            if self.model.dev.is_ark_gdn() {
+                self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(1);
+            }
+            Ok(logits)
         } else {
             let x = self.model.forward(&mut self.state, &[token])?;
             self.model.last_device_logits(&x, 1)
@@ -3486,8 +3972,11 @@ impl Qwen4ExpEngine {
             match mixer {
                 MixerState::Gdn { conv, recurrent } => { clear(conv)?; clear(recurrent)?; }
                 MixerState::Attn { kv, .. } => kv.reset(),
+                MixerState::ArkGdn { state, .. } => state.reset(s)?,
             }
         }
+        self.state.ark_pool_safe_steps = 0;
+        self.drop_stale_graphs();
         self.state.position = 0;
         self.state.rope_delta = 0;
         self.model.dev.rope_delta.set(0);
@@ -3519,6 +4008,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             self.drafter.as_ref().map(|d| d.cfg.block_size),
             self.model.dev.kv_pool.is_some(),
             self.model.lora_label.as_deref(),
+            self.model.dev.ark_gdn.as_deref().map(|a| a.desc.as_str()),
         ))
     }
     fn max_ctx(&self) -> usize {
@@ -3624,7 +4114,11 @@ impl InferenceEngine for Qwen4ExpEngine {
             return Ok(result);
         }
         let greedy = req.temperature <= 1e-5;
-        if req.max_drafts > 0 && self.drafter.is_some() && forced.is_empty() {
+        if req.max_drafts > 0
+            && self.drafter.is_some()
+            && forced.is_empty()
+            && self.model.dev.max_verify_rows() >= 2
+        {
             let res = self.generate_dflash(
                 prompt,
                 req.vision_spans,
@@ -3639,13 +4133,18 @@ impl InferenceEngine for Qwen4ExpEngine {
                 &mut result,
             );
             if res.is_err() {
+                self.drop_stale_graphs();
                 self.state.clear_prefill_tail(&mut self.model);
                 self.prefix_cache.invalidate_live();
             }
             res?;
             return Ok(result);
         }
-        if req.max_drafts > 0 && self.model.mtp.is_some() && forced.is_empty() {
+        if req.max_drafts > 0
+            && self.model.mtp.is_some()
+            && forced.is_empty()
+            && self.model.dev.max_verify_rows() >= 2
+        {
             let res = self.generate_mtp(
                 prompt,
                 req.vision_spans,
@@ -3659,6 +4158,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 &mut result,
             );
             if res.is_err() {
+                self.drop_stale_graphs();
                 self.state.clear_prefill_tail(&mut self.model);
                 self.prefix_cache.invalidate_live();
             }
@@ -3771,6 +4271,14 @@ impl InferenceEngine for Qwen4ExpEngine {
                 first.expect("nonempty Flash-Next prompt")
             };
             result.prefill_secs = start.elapsed().as_secs_f64();
+            if self.is_ark_gdn()
+                && self
+                    .graphs
+                    .as_ref()
+                    .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
+            {
+                self.ensure_graphs_fresh()?;
+            }
             let after_prefill = self.pool_stats();
             let start = Instant::now();
             let mut rng = if req.seed == 0 {
@@ -3850,6 +4358,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             Ok(())
         })();
         if run_res.is_err() {
+            self.drop_stale_graphs();
             self.state.clear_prefill_tail(&mut self.model);
             self.prefix_cache.invalidate_live();
         }
@@ -4045,6 +4554,513 @@ mod lora_tests {
             } else {
                 assert!(loaded.per_layer[i].is_none());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ark_gdn_tests {
+    use super::*;
+    use m3tis_format::ark_gdn::ArkGdnAdapterConfig;
+
+    fn make_qwen4_adapter_json(dims: Qwen4Dims, hc_count: usize, vocab_size: usize) -> String {
+        let mut lt = Vec::with_capacity(dims.num_layers);
+        for i in 0..dims.num_layers {
+            lt.push(if (i + 1) % 4 == 0 {
+                "\"full_attention\""
+            } else {
+                "\"linear_attention\""
+            });
+        }
+        format!(
+            r#"{{
+                "adapter_type": "block_exit_ark_gdn",
+                "m3tis_adapter_version": 2,
+                "vocab_size": {vocab_size},
+                "hidden_size": {},
+                "intermediate_size": {},
+                "num_hidden_layers": {},
+                "num_heads": {},
+                "num_kv_heads": 2,
+                "head_dim": 256,
+                "rotary_dim": 64,
+                "attn_output_gate": true,
+                "hc_count": {hc_count},
+                "layer_types": [{}],
+                "sink_tokens": 4,
+                "local_window": 64,
+                "block_span": 16,
+                "target_global_kv_budget": 0.10,
+                "router_sem_mode": "zscore",
+                "router_sem_scale": 0.6,
+                "router_hnov_scale": 0.5,
+                "gdn_q_lora_rank": 64,
+                "gdn_k_lora_rank": 64,
+                "gdn_v_lora_rank": 32,
+                "kv_block_size": 32
+            }}"#,
+            dims.d,
+            dims.moe_inter,
+            dims.num_layers,
+            dims.attn_heads,
+            lt.join(","),
+        )
+    }
+
+    #[test]
+    fn qwen4_ark_gdn_adapter_validation_checks_dims_hc_and_layers() {
+        for dims in [Qwen4Dims::EXP_125B, Qwen4Dims::MOE_35B] {
+            let mask: Vec<bool> = (0..dims.num_layers).map(|i| (i + 1) % 4 == 0).collect();
+            let cfg = ArkGdnAdapterConfig::parse_json_str(&make_qwen4_adapter_json(dims, 4, VOCAB))
+                .expect("parse valid Qwen4 Ark-GDN config");
+            assert_eq!(cfg.adapted_layer_count(), dims.num_layers / 4);
+            assert_eq!(cfg.hc_count, 4);
+            assert!(cfg.router_sem_zscore);
+            cfg.validate_against_qwen4_model(
+                dims.num_layers,
+                dims.d,
+                dims.attn_heads,
+                2,
+                256,
+                64,
+                VOCAB,
+                4,
+                &mask,
+            )
+            .expect("valid Qwen4 adapter must pass");
+
+            // Reject non-HC (hc_count=1) adapter on Qwen4.
+            let wrong_hc = ArkGdnAdapterConfig::parse_json_str(&make_qwen4_adapter_json(dims, 1, VOCAB))
+                .expect("parse hc_count=1");
+            let err = wrong_hc
+                .validate_against_qwen4_model(
+                    dims.num_layers,
+                    dims.d,
+                    dims.attn_heads,
+                    2,
+                    256,
+                    64,
+                    VOCAB,
+                    4,
+                    &mask,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("hc_count"), "unexpected err: {err}");
+
+            // Reject wrong vocab_size.
+            let wrong_vocab =
+                ArkGdnAdapterConfig::parse_json_str(&make_qwen4_adapter_json(dims, 4, 151936))
+                    .expect("parse wrong vocab");
+            let err = wrong_vocab
+                .validate_against_qwen4_model(
+                    dims.num_layers,
+                    dims.d,
+                    dims.attn_heads,
+                    2,
+                    256,
+                    64,
+                    VOCAB,
+                    4,
+                    &mask,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("vocab_size"), "unexpected err: {err}");
+        }
+    }
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let round = 0x7FFF + ((bits >> 16) & 1);
+        ((bits.wrapping_add(round)) >> 16) as u16
+    }
+
+    fn make_synth_bf16(len: usize, seed: usize, scale: f32) -> Vec<u16> {
+        (0..len)
+            .map(|i| {
+                let x = ((((i.wrapping_mul(37).wrapping_add(seed * 13 + 7)) % 199) as f32) - 99.0) * scale;
+                f32_to_bf16_bits(x)
+            })
+            .collect()
+    }
+
+    fn make_synth_weights(ctx: &Arc<CudaContext>, stream: &Stream, p: &ArkGdnParams) -> ArkGdnLayerWeights {
+        let h = p.hidden_size;
+        let hq = p.nh_q;
+        let hkv = p.nh_kv;
+        let d = p.head_dim;
+        ArkGdnLayerWeights::upload(
+            ctx,
+            stream,
+            &make_synth_bf16(p.r_q * h, 1, 0.002),
+            &make_synth_bf16(p.r_q * hq * d, 2, 0.002),
+            &make_synth_bf16(p.r_k * h, 3, 0.002),
+            &make_synth_bf16(p.r_k * hkv * d, 4, 0.002),
+            &make_synth_bf16(p.r_v * h, 5, 0.002),
+            &make_synth_bf16(p.r_v * hkv * d, 6, 0.002),
+            Some(&vec![f32_to_bf16_bits(0.0); d]),
+            Some(&vec![f32_to_bf16_bits(0.0); d]),
+            &make_synth_bf16(hkv * h, 7, 0.002),
+            &vec![-1.5f32; hkv],
+            &vec![-2.0f32; hkv],
+            &make_synth_bf16(hkv * h, 8, 0.002),
+            &vec![-0.5f32; hkv],
+            &vec![0.15f32; hq * d],
+            &make_synth_bf16(hkv * h, 9, 0.003),
+            &vec![0.1f32; hkv],
+            &vec![0.5f32; hkv * 3],
+            &vec![0.25f32; hkv],
+            &make_synth_bf16(hq * h, 10, 0.002),
+            &vec![-0.2f32; hq],
+            &vec![0.5f32; hq],
+        )
+        .expect("upload synthetic Qwen4 Ark-GDN layer weights")
+    }
+
+    #[test]
+    fn qwen4_ark_gdn_d256_prefill_decode_and_verify_commit_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+        let dims = Qwen4Dims::EXP_125B;
+        let params = ArkGdnParams {
+            hidden_size: dims.d,
+            nh_q: dims.attn_heads,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 64,
+            block_span: 16,
+            kv_block_size: 32,
+            r_q: 32,
+            r_k: 32,
+            r_v: 16,
+            rope_theta: 1e7,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 1.0 / 16.0,
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+        };
+        let w = make_synth_weights(&ctx, &stream, &params);
+        let scratch = ArkGdnScratch::new(&ctx, &params, 128).unwrap();
+
+        let total = 97usize;
+        let split = 80usize;
+        let x_all = make_synth_bf16(total * dims.d, 11, 0.01);
+        let qg_all = make_synth_bf16(total * dims.qg_dim, 12, 0.01);
+        let k_all = make_synth_bf16(total * 2 * 256, 13, 0.01);
+        let v_all = make_synth_bf16(total * 2 * 256, 14, 0.01);
+        let qn_host = vec![f32_to_bf16_bits(0.0); 256];
+        let kn_host = vec![f32_to_bf16_bits(0.0); 256];
+
+        let upload_u16 = |vals: &[u16]| -> DeviceBuf {
+            let b = ctx.alloc_device(vals.len() * 2).unwrap();
+            unsafe { stream.htod_async(b.ptr(), vals.as_ptr().cast(), vals.len() * 2).unwrap() };
+            b
+        };
+        let d_x = upload_u16(&x_all);
+        let d_qg = upload_u16(&qg_all);
+        let d_k = upload_u16(&k_all);
+        let d_v = upload_u16(&v_all);
+        let d_qn = upload_u16(&qn_host);
+        let d_kn = upload_u16(&kn_host);
+
+        let read_bf16_as_f32 = |buf: &DeviceBuf, n: usize| -> Vec<f32> {
+            let mut raw = vec![0u16; n];
+            unsafe { stream.dtoh_async(raw.as_mut_ptr().cast(), buf.ptr(), n * 2).unwrap() };
+            stream.synchronize().unwrap();
+            raw.into_iter()
+                .map(|b| f32::from_bits((b as u32) << 16))
+                .collect()
+        };
+        let read_i32 = |buf: &DeviceBuf, n: usize| -> Vec<i32> {
+            let mut raw = vec![0i32; n];
+            unsafe { stream.dtoh_async(raw.as_mut_ptr().cast(), buf.ptr(), n * 4).unwrap() };
+            stream.synchronize().unwrap();
+            raw
+        };
+        let read_f32 = |buf: &DeviceBuf, n: usize| -> Vec<f32> {
+            let mut raw = vec![0f32; n];
+            unsafe { stream.dtoh_async(raw.as_mut_ptr().cast(), buf.ptr(), n * 4).unwrap() };
+            stream.synchronize().unwrap();
+            raw
+        };
+
+        // Path A: pure serial decode 0..97.
+        let st_a = ArkGdnLayerState::new(&ctx, &stream, &params, 256, 32).unwrap();
+        let d_out_a = ctx.alloc_device(total * dims.q_dim * 2).unwrap();
+        for pos in 0..total {
+            ops.forward_ark_gdn_decode_d256(
+                &linear,
+                &stream,
+                &params,
+                &w,
+                &st_a,
+                &scratch,
+                d_x.at(pos * dims.d * 2),
+                d_qg.at(pos * dims.qg_dim * 2),
+                d_k.at(pos * 2 * 256 * 2),
+                d_v.at(pos * 2 * 256 * 2),
+                dims.qg_dim,
+                2 * 256,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                d_out_a.at(pos * dims.q_dim * 2),
+                pos,
+                0,
+                ArkGdnForceMode::Learned,
+                1.0,
+                0,
+            )
+            .unwrap();
+        }
+        let out_a = read_bf16_as_f32(&d_out_a, total * dims.q_dim);
+        let lens_a = read_i32(&st_a.kv_lens, params.nh_kv);
+        let gdn_a = read_f32(&st_a.gdn_state, params.nh_kv * 256 * 256);
+
+        // Path B: prefill 0..80 + verify/commit (partial 5 of 8, full 8 of 8, tail 3 of 3) + serial 96.
+        let st_b = ArkGdnLayerState::new(&ctx, &stream, &params, 256, 32).unwrap();
+        let verify_b = ArkGdnVerifyBufs::new(&ctx, &params, MAX_VERIFY_GRAPH_ROWS).unwrap();
+        let d_out_b = ctx.alloc_device(total * dims.q_dim * 2).unwrap();
+        ops.forward_ark_gdn_prefill_chunk_d256(
+            &linear,
+            &stream,
+            &params,
+            &w,
+            &st_b,
+            &scratch,
+            d_x.ptr(),
+            d_qg.ptr(),
+            d_k.ptr(),
+            d_v.ptr(),
+            dims.qg_dim,
+            2 * 256,
+            d_qn.ptr(),
+            d_kn.ptr(),
+            0,
+            d_out_b.ptr(),
+            split,
+            0,
+            0,
+            ArkGdnForceMode::Learned,
+            1.0,
+        )
+        .unwrap();
+
+        let mut cursor = split;
+        for &(verify_rows, accept_rows) in &[(8usize, 5usize), (8usize, 8usize), (3usize, 3usize)] {
+            let lens_before = read_i32(&st_b.kv_lens, params.nh_kv);
+            let deff_before = read_f32(&st_b.d_eff, params.nh_kv);
+            let tmp_v = ctx.alloc_device(verify_rows * dims.q_dim * 2).unwrap();
+            ops.forward_ark_gdn_verify_d256(
+                &linear,
+                &stream,
+                &params,
+                &w,
+                &st_b,
+                &scratch,
+                &verify_b,
+                d_x.at(cursor * dims.d * 2),
+                d_qg.at(cursor * dims.qg_dim * 2),
+                d_k.at(cursor * 2 * 256 * 2),
+                d_v.at(cursor * 2 * 256 * 2),
+                dims.qg_dim,
+                2 * 256,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                tmp_v.ptr(),
+                verify_rows,
+                cursor,
+                0,
+                ArkGdnForceMode::Learned,
+                1.0,
+                0,
+            )
+            .unwrap();
+            // Verify MUST be read-only on Ark-GDN state before commit.
+            assert_eq!(read_i32(&st_b.kv_lens, params.nh_kv), lens_before);
+            assert_eq!(read_f32(&st_b.d_eff, params.nh_kv), deff_before);
+            stream
+                .dtod_async(
+                    d_out_b.at(cursor * dims.q_dim * 2),
+                    tmp_v.ptr(),
+                    accept_rows * dims.q_dim * 2,
+                )
+                .unwrap();
+            ops.commit_ark_gdn_verify_d256(
+                &stream,
+                &params,
+                &w,
+                &st_b,
+                &scratch,
+                &verify_b,
+                accept_rows,
+                cursor,
+                ArkGdnForceMode::Learned,
+                1.0,
+                0,
+            )
+            .unwrap();
+            cursor += accept_rows;
+        }
+        assert_eq!(cursor, total - 1);
+        ops.forward_ark_gdn_decode_d256(
+            &linear,
+            &stream,
+            &params,
+            &w,
+            &st_b,
+            &scratch,
+            d_x.at(cursor * dims.d * 2),
+            d_qg.at(cursor * dims.qg_dim * 2),
+            d_k.at(cursor * 2 * 256 * 2),
+            d_v.at(cursor * 2 * 256 * 2),
+            dims.qg_dim,
+            2 * 256,
+            d_qn.ptr(),
+            d_kn.ptr(),
+            d_out_b.at(cursor * dims.q_dim * 2),
+            cursor,
+            0,
+            ArkGdnForceMode::Learned,
+            1.0,
+            0,
+        )
+        .unwrap();
+
+        let out_b = read_bf16_as_f32(&d_out_b, total * dims.q_dim);
+        let lens_b = read_i32(&st_b.kv_lens, params.nh_kv);
+        let gdn_b = read_f32(&st_b.gdn_state, params.nh_kv * 256 * 256);
+
+        assert_eq!(lens_b, lens_a, "kv_lens mismatch between serial decode and prefill+verify+commit");
+        let max_gdn_err = gdn_a
+            .iter()
+            .zip(gdn_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_gdn_err < 1e-4, "gdn_state drift after prefill+verify+commit: {max_gdn_err}");
+        let max_out_err = out_a
+            .iter()
+            .zip(out_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_out_err < 5e-3, "output drift across prefill/verify/commit/decode: {max_out_err}");
+
+        // Verify Scratch::for_graph allocates cleanly for both Qwen4 architectures with/without LoRA.
+        for d_cfg in [Qwen4Dims::EXP_125B, Qwen4Dims::MOE_35B] {
+            let _ = Scratch::for_graph(&ctx, d_cfg, 262_144, true, false).unwrap();
+            let _ = Scratch::for_graph(&ctx, d_cfg, 262_144, true, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn qwen4_ark_gdn_pool_growth_bumps_generation_and_resets() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let dims = Qwen4Dims::EXP_125B;
+        let params = ArkGdnParams {
+            hidden_size: dims.d,
+            nh_q: dims.attn_heads,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 64,
+            block_span: 16,
+            kv_block_size: 32,
+            r_q: 16,
+            r_k: 16,
+            r_v: 16,
+            rope_theta: 1e7,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 1.0 / 16.0,
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+        };
+        let st0 = ArkGdnLayerState::new(&ctx, &stream, &params, 4096, 4).unwrap();
+        let st1 = ArkGdnLayerState::new(&ctx, &stream, &params, 4096, 4).unwrap();
+        let v0 = ArkGdnVerifyBufs::new(&ctx, &params, MAX_VERIFY_GRAPH_ROWS).unwrap();
+        let v1 = ArkGdnVerifyBufs::new(&ctx, &params, MAX_VERIFY_GRAPH_ROWS).unwrap();
+        let mut qstate = Qwen4ExpState {
+            kv_session: None,
+            last_tail_warmup: Vec::new(),
+            mixers: vec![
+                MixerState::ArkGdn { layer_idx: 0, state: st0, verify: v0 },
+                MixerState::ArkGdn { layer_idx: 1, state: st1, verify: v1 },
+            ],
+            ple_conv: ctx.alloc_device(16).unwrap(),
+            history: [0, 0],
+            position: 0,
+            rope_delta: 0,
+            max_ctx: 4096,
+            ark_pool_safe_steps: 0,
+            ark_pool_gen: 0,
+        };
+
+        // 1. Production headroom growth bumps `ark_pool_gen` on every grown layer and sets safe steps.
+        let grew = qstate
+            .ensure_ark_pool_headroom_with(params.kv_block_size, params.nh_kv, 64, |_idx, st, extra| {
+                Ok(st.ensure_pool_blocks(&ctx, &stream, extra)?)
+            })
+            .unwrap();
+        assert!(grew, "both layers must grow from 4 initial blocks");
+        assert_eq!(qstate.ark_pool_gen, 2);
+        assert_eq!(qstate.ark_pool_safe_steps, 512);
+
+        // 2. Fast-path skip when `ark_pool_safe_steps >= extra_tokens`.
+        let grew_again = qstate
+            .ensure_ark_pool_headroom_with(params.kv_block_size, params.nh_kv, 64, |_idx, _st, _extra| {
+                panic!("fast-path must not invoke layer growth")
+            })
+            .unwrap();
+        assert!(!grew_again);
+        assert_eq!(qstate.ark_pool_gen, 2);
+
+        // 3. Partial-growth OOM invariant: layer 0 grows, layer 1 fails -> `ark_pool_gen` MUST have
+        //    bumped past `cached_graph_gen` so stale CUDA graphs are dropped immediately, and
+        //    `ark_pool_safe_steps` stays 0.
+        let cached_graph_gen = qstate.ark_pool_gen;
+        qstate.ark_pool_safe_steps = 0;
+        let oom_res = qstate.ensure_ark_pool_headroom_with(
+            params.kv_block_size,
+            params.nh_kv,
+            2048,
+            |idx, st, extra| {
+                if idx == 0 {
+                    Ok(st.ensure_pool_blocks(&ctx, &stream, extra)?)
+                } else {
+                    Err("injected CUDA_ERROR_OUT_OF_MEMORY on layer 1".into())
+                }
+            },
+        );
+        assert!(oom_res.is_err());
+        assert_ne!(
+            qstate.ark_pool_gen, cached_graph_gen,
+            "partial pool growth must invalidate cached graphs immediately"
+        );
+        assert_eq!(qstate.ark_pool_safe_steps, 0);
+
+        if let MixerState::ArkGdn { state, .. } = &qstate.mixers[0] {
+            state.reset(&stream).unwrap();
+            let mut lens = [99i32; 2];
+            unsafe { stream.dtoh_async(lens.as_mut_ptr().cast(), state.kv_lens.ptr(), 8).unwrap() };
+            stream.synchronize().unwrap();
+            assert_eq!(lens, [0, 0]);
         }
     }
 }

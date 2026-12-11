@@ -781,11 +781,15 @@ pub fn open_engine(
     if opts.ark_gdn_dir.is_some()
         && !matches!(
             arch,
-            ModelArch::Qwen3 | ModelArch::Qwen35Moe | ModelArch::Qwen35Dense
+            ModelArch::Qwen3
+                | ModelArch::Qwen35Moe
+                | ModelArch::Qwen35Dense
+                | ModelArch::Qwen4Exp
+                | ModelArch::Qwen4Moe
         )
     {
         return Err(format!(
-            "--ark-gdn is currently only supported for 'qwen3', 'qwen3_5_moe', and 'qwen3_5' checkpoints (detected '{}')",
+            "--ark-gdn is currently only supported for 'qwen3', 'qwen3_5_moe', 'qwen3_5', 'qwen4_exp', and 'qwen4_moe' checkpoints (detected '{}')",
             arch.as_str()
         )
         .into());

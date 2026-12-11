@@ -39,6 +39,7 @@ pub struct ArkGdnAdapterConfig {
     pub rope_local_theta: Option<f32>,
     pub rotary_dim: Option<usize>,
     pub attn_output_gate: bool,
+    pub hc_count: usize,
     pub layer_types: Option<Vec<String>>,
     pub layer_sliding_windows: Option<Vec<Option<usize>>>,
     pub sink_tokens: usize,
@@ -219,6 +220,20 @@ impl ArkGdnAdapterConfig {
             }
         };
         let attn_output_gate = cfg.get_bool("attn_output_gate").unwrap_or(false);
+        let hc_count = match cfg.get("hc_count") {
+            None | Some(JsonVal::Null) => 1usize,
+            Some(JsonVal::Num(f))
+                if f.is_finite() && f.fract() == 0.0 && *f >= 1.0 && *f <= (i64::MAX as f64) =>
+            {
+                *f as usize
+            }
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("hc_count must be a positive integer >= 1, got {other:?}"),
+                ));
+            }
+        };
         let layer_types = match cfg.get("layer_types") {
             None | Some(JsonVal::Null) => None,
             Some(JsonVal::Arr(arr)) => {
@@ -379,6 +394,7 @@ impl ArkGdnAdapterConfig {
             rope_local_theta,
             rotary_dim,
             attn_output_gate,
+            hc_count,
             layer_types,
             layer_sliding_windows,
             sink_tokens,
@@ -428,6 +444,7 @@ impl ArkGdnAdapterConfig {
         check("num_kv_heads", self.num_kv_heads, num_kv_heads)?;
         check("head_dim", self.head_dim, head_dim)?;
         check("rotary_dim", self.effective_rotary_dim(), rotary_dim)?;
+        check("hc_count", self.hc_count, 1)?;
         if !self.qk_norm {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -477,6 +494,94 @@ impl ArkGdnAdapterConfig {
                     io::ErrorKind::InvalidData,
                     format!(
                         "Ark-GDN adapter layer {l} adapted={} does not match Qwen3.5 full_attention={want_full}",
+                        self.is_layer_adapted(l)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_against_qwen4_model(
+        &self,
+        num_layers: usize,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        vocab_size: usize,
+        hc_count: usize,
+        full_attn_mask: &[bool],
+    ) -> io::Result<()> {
+        let check = |name: &str, got: usize, want: usize| -> io::Result<()> {
+            if got != want {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Ark-GDN adapter {name} mismatch: adapter={got}, base model={want}"),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check("num_hidden_layers", self.num_hidden_layers, num_layers)?;
+        check("hidden_size", self.hidden_size, hidden_size)?;
+        check("num_heads", self.num_heads, num_heads)?;
+        check("num_kv_heads", self.num_kv_heads, num_kv_heads)?;
+        check("head_dim", self.head_dim, head_dim)?;
+        check("rotary_dim", self.effective_rotary_dim(), rotary_dim)?;
+        check("vocab_size", self.vocab_size, vocab_size)?;
+        check("hc_count", self.hc_count, hc_count)?;
+        if !self.qk_norm {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Qwen4 Ark-GDN adapter must have qk_norm=true",
+            ));
+        }
+        if !self.attn_output_gate {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Qwen4 Ark-GDN adapter must have attn_output_gate=true",
+            ));
+        }
+        if self.layer_sliding_windows.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Qwen4 Ark-GDN adapter must not specify layer_sliding_windows",
+            ));
+        }
+        if full_attn_mask.len() != num_layers {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "full_attn_mask length mismatch",
+            ));
+        }
+        for (l, &want_full) in full_attn_mask.iter().enumerate() {
+            let want_kind = if want_full {
+                "full_attention"
+            } else {
+                "linear_attention"
+            };
+            let declared_kind = self
+                .layer_types
+                .as_deref()
+                .and_then(|v| v.get(l))
+                .map(String::as_str)
+                .unwrap_or("full_attention");
+            if declared_kind != want_kind {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Ark-GDN adapter layer {l} type '{declared_kind}' does not match Qwen4 expected '{want_kind}'"
+                    ),
+                ));
+            }
+            if self.is_layer_adapted(l) != want_full {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Ark-GDN adapter layer {l} adapted={} does not match Qwen4 full_attention={want_full}",
                         self.is_layer_adapted(l)
                     ),
                 ));
@@ -575,10 +680,10 @@ impl ArkGdnAdapter {
                 ),
             ));
         }
-        if c.attn_output_gate || c.rotary_dim.is_some() || c.layer_types.is_some() {
+        if c.attn_output_gate || c.rotary_dim.is_some() || c.layer_types.is_some() || c.hc_count != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Ark-GDN adapter requires Qwen3.5/Ornith hybrid gated partial-RoPE engine",
+                "Ark-GDN adapter requires Qwen3.5/Qwen4 hybrid gated partial-RoPE engine",
             ));
         }
         Ok(())
@@ -602,6 +707,32 @@ impl ArkGdnAdapter {
             num_kv_heads,
             head_dim,
             rotary_dim,
+            full_attn_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_against_qwen4_model(
+        &self,
+        num_layers: usize,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        vocab_size: usize,
+        hc_count: usize,
+        full_attn_mask: &[bool],
+    ) -> io::Result<()> {
+        self.config.validate_against_qwen4_model(
+            num_layers,
+            hidden_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            vocab_size,
+            hc_count,
             full_attn_mask,
         )
     }
@@ -957,5 +1088,58 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("layer_sliding_windows"));
+
+        // Qwen4Exp (hc_count=4) validation + cross-architecture rejection.
+        let q4_json = q35_json
+            .replace("\"hidden_size\": 2048", "\"hidden_size\": 2560")
+            .replace("\"num_heads\": 16", "\"num_heads\": 24")
+            .replace("\"gdn_v_lora_rank\": 32", "\"gdn_v_lora_rank\": 32, \"hc_count\": 4");
+        let q4 = ArkGdnAdapterConfig::parse_json_str(&q4_json).expect("parse Qwen4Exp hybrid");
+        assert_eq!(q4.hc_count, 4);
+        q4.validate_against_qwen4_model(
+            4,
+            2560,
+            24,
+            2,
+            256,
+            64,
+            248320,
+            4,
+            &[false, false, false, true],
+        )
+        .expect("valid Qwen4Exp hybrid adapter");
+        let q35_err = q4
+            .validate_against_qwen35_model(4, 2560, 24, 2, 256, 64, &[false, false, false, true])
+            .unwrap_err();
+        assert_eq!(q35_err.kind(), io::ErrorKind::InvalidData);
+        assert!(q35_err.to_string().contains("hc_count"));
+
+        let q4_err = q35
+            .validate_against_qwen4_model(
+                4,
+                2048,
+                16,
+                2,
+                256,
+                64,
+                248320,
+                4,
+                &[false, false, false, true],
+            )
+            .unwrap_err();
+        assert_eq!(q4_err.kind(), io::ErrorKind::InvalidData);
+        assert!(q4_err.to_string().contains("hc_count"));
+
+        let bad_hc = q4_json.replace("\"hc_count\": 4", "\"hc_count\": 0");
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&bad_hc).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let frac_hc = q4_json.replace("\"hc_count\": 4", "\"hc_count\": 4.5");
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&frac_hc).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
