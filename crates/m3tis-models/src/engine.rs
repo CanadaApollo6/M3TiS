@@ -770,6 +770,180 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
     .into())
 }
 
+/// Shared Ark-GDN kernel shared-memory and window/rank bounds validated by both CPU preflight
+/// and the Qwen3, Qwen3.5, and Qwen4 loaders (S7).
+pub(crate) fn validate_ark_gdn_kernel_limits(
+    cfg: &m3tis_format::ark_gdn::ArkGdnAdapterConfig,
+) -> Result<(), Box<dyn Error>> {
+    if cfg.sink_tokens + cfg.local_window > 256 {
+        return Err(format!(
+            "ark_gdn sink_tokens ({}) + local_window ({}) exceeds kernel shared-memory limit of 256",
+            cfg.sink_tokens, cfg.local_window
+        )
+        .into());
+    }
+    if cfg.local_window <= cfg.block_span {
+        return Err(format!(
+            "ark_gdn local_window ({}) must be > block_span ({})",
+            cfg.local_window, cfg.block_span
+        )
+        .into());
+    }
+    if cfg.gdn_q_lora_rank > 256 || cfg.gdn_k_lora_rank > 256 || cfg.gdn_v_lora_rank > 256 {
+        return Err(format!(
+            "ark_gdn LoRA ranks ({}/{}/{}) exceed kernel shared-memory limit of 256",
+            cfg.gdn_q_lora_rank, cfg.gdn_k_lora_rank, cfg.gdn_v_lora_rank
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// CPU-only prerequisite check mirroring [`open_engine`]'s architecture dispatch, config parsing,
+/// pack validation, and Ark-GDN adapter compatibility rules without touching CUDA.
+pub fn preflight_engine_cpu(
+    ckpt_dir: &Path,
+    pack_path: &Path,
+    opts: &LoadOptions,
+) -> Result<ModelArch, Box<dyn Error>> {
+    let arch = detect_model_arch(ckpt_dir)?;
+    if opts.ark_gdn_dir.is_some()
+        && !matches!(
+            arch,
+            ModelArch::Qwen3
+                | ModelArch::Qwen35Moe
+                | ModelArch::Qwen35Dense
+                | ModelArch::Qwen4Exp
+                | ModelArch::Qwen4Moe
+        )
+    {
+        return Err(format!(
+            "--ark-gdn is currently only supported for 'qwen3', 'qwen3_5_moe', 'qwen3_5', 'qwen4_exp', and 'qwen4_moe' checkpoints (detected '{}')",
+            arch.as_str()
+        )
+        .into());
+    }
+    let st = m3tis_format::safetensors::SafetensorsIndex::open_dir(ckpt_dir)?;
+    match arch {
+        ModelArch::Glm5Next => {
+            let catalog = m3tis_format::PackCatalog::open_exl3(pack_path)?;
+            let cfg = crate::glm53::Glm53Config::default();
+            if catalog.layers != cfg.moe_layers() || catalog.experts_per_layer != cfg.num_experts {
+                return Err(format!(
+                    "pack catalog mismatch: pack={}x{} vs GLM-5.3 config={}x{}",
+                    catalog.layers,
+                    catalog.experts_per_layer,
+                    cfg.moe_layers(),
+                    cfg.num_experts
+                )
+                .into());
+            }
+        }
+        ModelArch::Qwen3 => {
+            let cfg = crate::dense_rope::DenseRopeConfig::from_ckpt_dir(ckpt_dir, &st)?;
+            if let Some(ark_dir) = opts.ark_gdn_dir.as_deref() {
+                let ad = m3tis_format::ark_gdn::ArkGdnAdapter::open(ark_dir)?;
+                ad.validate_against_model(
+                    cfg.num_layers,
+                    cfg.hidden_size,
+                    cfg.nh_q,
+                    cfg.nh_kv,
+                    cfg.head_dim,
+                    cfg.qk_norm,
+                )?;
+                if ad.config.layer_sliding_windows.is_some() {
+                    return Err(
+                        "sliding-window hybrid adapters (Gemma 3) are not yet supported in DenseRopeEngine"
+                            .into(),
+                    );
+                }
+                validate_ark_gdn_kernel_limits(&ad.config)?;
+            }
+        }
+        ModelArch::Ernie55 => {
+            crate::ernie55::Ernie55Engine::preflight_cpu(ckpt_dir, pack_path)?;
+        }
+        ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
+            let cfg = crate::qwen35_moe::Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
+            if !cfg.is_dense {
+                let catalog = m3tis_format::PackCatalog::open_exl3(pack_path)?;
+                if catalog.layers != cfg.num_hidden_layers
+                    || catalog.experts_per_layer != cfg.num_experts
+                {
+                    return Err(format!(
+                        "pack catalog mismatch: pack={}x{} vs config={}x{}",
+                        catalog.layers,
+                        catalog.experts_per_layer,
+                        cfg.num_hidden_layers,
+                        cfg.num_experts
+                    )
+                    .into());
+                }
+            }
+            if let Some(ark_dir) = opts.ark_gdn_dir.as_deref() {
+                let ad = m3tis_format::ark_gdn::ArkGdnAdapter::open(ark_dir)?;
+                let full_attn_mask: Vec<bool> = cfg
+                    .layer_types
+                    .iter()
+                    .map(|&t| t == crate::qwen35_moe::LayerKind::FullAttention)
+                    .collect();
+                ad.validate_against_qwen35_model(
+                    cfg.num_hidden_layers,
+                    cfg.hidden_size,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rotary_dim,
+                    &full_attn_mask,
+                )?;
+                validate_ark_gdn_kernel_limits(&ad.config)?;
+                if !opts.disable_drafter
+                    && opts.drafter_dir.is_some()
+                    && ad.config.local_window.saturating_sub(ad.config.block_span) < 16
+                {
+                    return Err(format!(
+                        "ark_gdn local_window ({}) - block_span ({}) must be >= 16 for DFlash speculative verify",
+                        ad.config.local_window, ad.config.block_span
+                    )
+                    .into());
+                }
+            }
+        }
+        ModelArch::Qwen4Exp | ModelArch::Qwen4Moe => {
+            crate::qwen4_exp::preflight_cpu(ckpt_dir, &st, pack_path, opts)?;
+        }
+        ModelArch::Inkling2Loop | ModelArch::Inkling2 => {
+            let cfg = crate::inkling2::Inkling2Config::from_ckpt_dir(ckpt_dir)?;
+            let expert_prefix = "model.llm.layers.0.mlp.experts.0.gate_proj";
+            let tiered_exl3 = !cfg.has_loop()
+                || st.tensors.contains_key(&format!("{expert_prefix}.suh"))
+                || st.tensors.contains_key(&format!("{expert_prefix}.trellis"));
+            if tiered_exl3 {
+                let eff_pack = if pack_path.as_os_str().is_empty() {
+                    ckpt_dir.join("experts.m3tis")
+                } else {
+                    pack_path.to_path_buf()
+                };
+                let pack = m3tis_format::PackCatalog::open(&eff_pack).map_err(|e| {
+                    format!(
+                        "cannot open Inkling-2 expert pack {} ({e})",
+                        eff_pack.display()
+                    )
+                })?;
+                crate::inkling2_exl3::validate_pack(ckpt_dir, &st, &eff_pack, &pack, &cfg)?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",
+                other.as_str()
+            )
+            .into());
+        }
+    }
+    Ok(arch)
+}
+
 /// Open the appropriate [`InferenceEngine`] implementation for `<ckpt_dir>`.
 pub fn open_engine(
     ctx: &Arc<CudaContext>,
@@ -1288,5 +1462,43 @@ mod tests {
         assert_eq!(ok.seqs[0].prompt_tokens, 8);
         assert_eq!(eng.calls, 1);
         assert_eq!(events, 2); // Token + BranchDone
+    }
+
+    #[test]
+    fn validate_ark_gdn_kernel_limits_enforces_shared_memory_bounds() {
+        let mk = |sink: usize, local: usize, span: usize, rq: usize, rk: usize, rv: usize| {
+            let s = format!(
+                r#"{{
+                    "adapter_type": "block_exit_ark_gdn",
+                    "m3tis_adapter_version": 1,
+                    "vocab_size": 16,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 1,
+                    "num_heads": 2,
+                    "num_kv_heads": 2,
+                    "head_dim": 128,
+                    "qk_norm": false,
+                    "sink_tokens": {sink},
+                    "local_window": {local},
+                    "block_span": {span},
+                    "kv_block_size": 16,
+                    "gdn_q_lora_rank": {rq},
+                    "gdn_k_lora_rank": {rk},
+                    "gdn_v_lora_rank": {rv},
+                    "rope_linear_factor": 1.0
+                }}"#
+            );
+            m3tis_format::ark_gdn::ArkGdnAdapterConfig::parse_json_str(&s).unwrap()
+        };
+        assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 16, 8)).is_ok());
+        assert!(validate_ark_gdn_kernel_limits(&mk(4, 252, 16, 256, 256, 256)).is_ok());
+        assert!(validate_ark_gdn_kernel_limits(&mk(5, 252, 16, 16, 16, 8)).is_err());
+        let mut eq_span = mk(4, 32, 16, 16, 16, 8);
+        eq_span.local_window = eq_span.block_span;
+        assert!(validate_ark_gdn_kernel_limits(&eq_span).is_err());
+        assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 320, 16, 8)).is_err());
+        assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 257, 8)).is_err());
+        assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 16, 257)).is_err());
     }
 }

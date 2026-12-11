@@ -69,6 +69,8 @@ fn main() {
         std::process::exit(2);
     }
     let res = match args.get(1).map_or("pick", String::as_str) {
+        "tool" => m3tis_acp::run_tool_cli(&args[2..]),
+        "acp" => cmd_acp(&args[2..]),
         "pick" => launcher::run(args.get(2..).unwrap_or(&[])),
         "models" => {
             registry::print_models_catalog();
@@ -121,6 +123,8 @@ fn print_usage() {
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
+    eprintln!("  m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
+    eprintln!("  m3tis tool [list|search|schema|call] ...  (MCP control-plane CLI used inside `m3tis acp` sessions)");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force]");
     eprintln!("      (build an expert pack for a supported EXL3 checkpoint or ERNIE-5.5 MXFP4)");
@@ -2481,6 +2485,372 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         default_thinking,
     };
     server::run_server(engine.as_mut(), &tokenizer, &srv_cfg)
+}
+
+fn discover_local_ark_gdn_dir(model_id: &str, local_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = local_dir {
+        candidates.push(dir.join("ark_gdn"));
+    }
+    candidates.push(registry::home_dir().join(".cache/m3tis/ark-gdn").join(model_id));
+    candidates
+        .into_iter()
+        .find(|d| m3tis_acp::daemon::is_valid_ark_gdn_dir(d))
+}
+
+fn build_acp_catalog() -> Vec<m3tis_acp::CatalogModelInfo> {
+    registry::CATALOG
+        .iter()
+        .map(|entry| {
+            let local_dir = registry::find_local_repo_dir_rev(entry.hf_repo, entry.hf_revision);
+            let ark_gdn_dir = discover_local_ark_gdn_dir(entry.id, local_dir.as_deref());
+            m3tis_acp::CatalogModelInfo {
+                id: entry.id.to_owned(),
+                display_name: entry.display_name.to_owned(),
+                default_preset: entry.default_preset.to_owned(),
+                default_max_ctx: entry.default_max_ctx,
+                default_thinking: entry.default_thinking,
+                supports_vision: entry.supports_vision,
+                max_output_tokens: entry.max_output_tokens,
+                on_disk: local_dir.is_some(),
+                local_dir,
+                ark_gdn_dir,
+            }
+        })
+        .collect()
+}
+
+fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let state_dir = registry::home_dir().join(".cache/m3tis");
+    match args.first().map(String::as_str) {
+        Some("stop") => {
+            let mut port: u16 = 8080;
+            let rest = &args[1..];
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" | "help" => {
+                        eprintln!("Usage: m3tis acp stop [--port <1..=65535>]");
+                        return Ok(());
+                    }
+                    "--port" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --port")?;
+                        port = v
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&p| p > 0)
+                            .ok_or_else(|| format!("invalid --port '{v}' (expected 1..=65535)"))?;
+                        i += 2;
+                    }
+                    s if s.starts_with("--port=") => {
+                        let v = &s["--port=".len()..];
+                        port = v
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&p| p > 0)
+                            .ok_or_else(|| format!("invalid --port '{v}' (expected 1..=65535)"))?;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown `m3tis acp stop` option '{other}' (expected --port <port> or --help)"
+                        )
+                        .into());
+                    }
+                }
+            }
+            if m3tis_acp::daemon::stop_managed_daemon(&state_dir, port)? {
+                eprintln!("Stopped managed m3tis serve on port {port}.");
+            } else {
+                eprintln!("No managed m3tis serve found on port {port}.");
+            }
+            return Ok(());
+        }
+        Some("status") => {
+            let mut url = "http://127.0.0.1:8080".to_owned();
+            let rest = &args[1..];
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" | "help" => {
+                        eprintln!("Usage: m3tis acp status [--url http://127.0.0.1:8080]");
+                        return Ok(());
+                    }
+                    "--url" => {
+                        url = rest.get(i + 1).ok_or("missing value for --url")?.clone();
+                        i += 2;
+                    }
+                    s if s.starts_with("--url=") => {
+                        url = s["--url=".len()..].to_owned();
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown `m3tis acp status` option '{other}' (expected --url <url> or --help)"
+                        )
+                        .into());
+                    }
+                }
+            }
+            let (norm, host, port) = m3tis_acp::daemon::parse_http_base_url(&url)?;
+            match m3tis_acp::daemon::probe_health_url(&host, port) {
+                Some(h) => {
+                    println!(
+                        "running\t{norm}\tmodel={}\tarch={}\tmax_ctx={}\tvision={}\tdrafter={}",
+                        h.model,
+                        h.arch,
+                        h.max_ctx,
+                        h.vision,
+                        h.drafter.as_deref().unwrap_or("none")
+                    );
+                }
+                None => {
+                    println!("stopped\t{norm}");
+                }
+            }
+            return Ok(());
+        }
+        Some("-h" | "--help" | "help") => {
+            eprintln!("Usage:");
+            eprintln!("  m3tis acp [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>]");
+            eprintln!("            [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
+            eprintln!("  m3tis acp status [--url http://127.0.0.1:8080]");
+            eprintln!("  m3tis acp stop [--port 8080]");
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let (acp_args, extra_serve_args) = match args.iter().position(|a| a == "--") {
+        Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
+
+    let mut server_url = "http://127.0.0.1:8080".to_owned();
+    let mut default_model: Option<String> = None;
+    let mut default_preset: Option<String> = None;
+    let mut ark_gdn_dir: Option<PathBuf> = None;
+    let mut default_runtime = m3tis_acp::RuntimeMode::Bash;
+    let mut default_mode = m3tis_acp::PermissionMode::Code;
+    let mut no_spawn = false;
+    let mut stop_on_exit = false;
+    let mut llm_timeout_secs: u64 = 600;
+
+    let mut i = 0;
+    while i < acp_args.len() {
+        let arg = acp_args[i].as_str();
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg, None),
+        };
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            if let Some(v) = inline_val {
+                *idx += 1;
+                Ok(v.to_owned())
+            } else {
+                let v = acp_args
+                    .get(*idx + 1)
+                    .ok_or_else(|| format!("missing value for {name}"))?;
+                *idx += 2;
+                Ok(v.clone())
+            }
+        };
+        match flag {
+            "-h" | "--help" => {
+                eprintln!("Usage:");
+                eprintln!("  m3tis acp [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>]");
+                eprintln!("            [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
+                return Ok(());
+            }
+            "--url" => {
+                server_url = next_val(&mut i, "--url")?;
+            }
+            "--model" => {
+                let raw = next_val(&mut i, "--model")?;
+                let resolved = registry::lookup_catalog(&raw)
+                    .map(|e| e.id.to_owned())
+                    .unwrap_or(raw);
+                default_model = Some(resolved);
+            }
+            "--preset" => {
+                let v = next_val(&mut i, "--preset")?.to_ascii_lowercase();
+                if !matches!(v.as_str(), "auto" | "exact" | "balanced" | "turbo" | "ludicrous" | "warp") {
+                    return Err(format!("unknown --preset '{v}'").into());
+                }
+                default_preset = Some(v);
+            }
+            "--ark-gdn" => {
+                ark_gdn_dir = Some(PathBuf::from(next_val(&mut i, "--ark-gdn")?));
+            }
+            "--runtime" => {
+                let v = next_val(&mut i, "--runtime")?;
+                default_runtime = m3tis_acp::RuntimeMode::parse(&v)
+                    .ok_or_else(|| format!("invalid --runtime '{v}' (expected bash|python|both)"))?;
+            }
+            "--mode" => {
+                let v = next_val(&mut i, "--mode")?;
+                default_mode = m3tis_acp::PermissionMode::parse(&v)
+                    .ok_or_else(|| format!("invalid --mode '{v}' (expected code|ask|yolo)"))?;
+            }
+            "--timeout-secs" => {
+                let v = next_val(&mut i, "--timeout-secs")?;
+                llm_timeout_secs = v.parse()?;
+            }
+            "--no-spawn" if inline_val.is_none() => {
+                no_spawn = true;
+                i += 1;
+            }
+            "--stop-on-exit" if inline_val.is_none() => {
+                stop_on_exit = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown `m3tis acp` option '{other}' (put extra serve flags after `--`)").into());
+            }
+        }
+    }
+
+    // Validate URL scheme eagerly before starting the ACP transport.
+    let (norm_url, _, _) = m3tis_acp::daemon::parse_http_base_url(&server_url)?;
+
+    // Real serving-path prerequisite check run before stopping a healthy running daemon (S7).
+    // Validates the exact effective serve argument list using cmd_serve's own flag parsers and
+    // m3tis-models' CPU preflight_engine_cpu (architecture, config, pack, and adapter rules).
+    let preflight_target: m3tis_acp::PreflightTargetFn =
+        std::sync::Arc::new(|dir: &Path, serve_args: &[String]| {
+            let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let drafter =
+                DrafterChoice::from_args(serve_args, m3tis_models::qwen4_exp::mtp_enabled())
+                    .map_err(|e| format!("model preflight failed: {e}"))?;
+            let no_lora = has_flag(serve_args, "--no-lora");
+            let lora_str: String = parse_flag(serve_args, "--lora", String::new());
+            let arch = detect_model_arch(dir).map_err(|e| {
+                format!(
+                    "model preflight failed: unsupported config in {}: {e}",
+                    dir.display()
+                )
+            })?;
+            if kv_offload_mib > 0 && !arch.is_qwen4() {
+                return Err(
+                    "model preflight failed: --kv-offload-mib is supported by Qwen4 models"
+                        .to_owned(),
+                );
+            }
+            if !matches!(
+                arch,
+                ModelArch::Glm5Next
+                    | ModelArch::Qwen3
+                    | ModelArch::Ernie55
+                    | ModelArch::Qwen35Dense
+                    | ModelArch::Qwen35Moe
+                    | ModelArch::Qwen4Exp
+                    | ModelArch::Qwen4Moe
+                    | ModelArch::Inkling2Loop
+                    | ModelArch::Inkling2
+            ) {
+                return Err(format!(
+                    "model preflight failed: detected architecture '{}' from config.json, which is not yet wired into this build of M3TiS",
+                    arch.as_str()
+                ));
+            }
+            let resolved = registry::resolve_model_target_no_build(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let default_preset = resolved.catalog.map_or(
+                if matches!(arch, ModelArch::Inkling2 | ModelArch::Ernie55) {
+                    "warp"
+                } else {
+                    ""
+                },
+                |c| c.default_preset,
+            );
+            let _ = parse_decode_tuning(serve_args, default_preset, arch.is_qwen4())
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let dense_exl3 = parse_dense_exl3_mode(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let (weight_cache_dir, weight_cache_max_gib) = parse_weight_cache_opts(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let tiered_kv = parse_tiered_kv(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let ark_gdn_str: String = parse_flag_checked(serve_args, "--ark-gdn", String::new())
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let ark_gdn_dir =
+                (!ark_gdn_str.trim().is_empty()).then(|| PathBuf::from(ark_gdn_str.trim()));
+            let ark_scale: f32 =
+                parse_flag_checked(serve_args, "--ark-gdn-threshold-scale", 1.0f32)
+                    .map_err(|e| format!("model preflight failed: {e}"))?;
+            if !ark_scale.is_finite() || ark_scale <= 0.0 {
+                return Err(format!(
+                    "model preflight failed: invalid --ark-gdn-threshold-scale '{ark_scale}'"
+                ));
+            }
+            if let Some(ref explicit_drafter) = drafter.explicit {
+                m3tis_format::safetensors::SafetensorsIndex::open_dir(explicit_drafter).map_err(
+                    |e| {
+                        format!(
+                            "model preflight failed: invalid --drafter {}: {e}",
+                            explicit_drafter.display()
+                        )
+                    },
+                )?;
+            }
+            if !no_lora && !lora_str.is_empty() {
+                let lora_dir = registry::resolve_lora_spec(&lora_str, false).map_err(|e| {
+                    format!("model preflight failed: invalid --lora '{lora_str}': {e}")
+                })?;
+                m3tis_format::lora::PeftLoraAdapter::open(&lora_dir).map_err(|e| {
+                    format!(
+                        "model preflight failed: invalid LoRA adapter {}: {e}",
+                        lora_dir.display()
+                    )
+                })?;
+            }
+            let drafter_dir = drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter);
+            let load_opts = LoadOptions {
+                dense_exl3,
+                weight_cache_dir,
+                weight_cache_max_gib,
+                tiered_kv,
+                kv_offload_mib,
+                kv_offload_dir,
+                drafter_dir,
+                disable_drafter: drafter.disabled,
+                ark_gdn_dir,
+                ark_gdn_threshold_scale: ark_scale,
+                ..LoadOptions::default()
+            };
+            m3tis_models::engine::preflight_engine_cpu(
+                &resolved.ckpt_dir,
+                &resolved.pack_path,
+                &load_opts,
+            )
+            .map_err(|e| format!("model preflight failed: {e}"))?;
+            BpeTokenizer::from_path(&resolved.ckpt_dir).map_err(|e| {
+                format!(
+                    "model preflight failed: tokenizer load failed in {}: {e}",
+                    resolved.ckpt_dir.display()
+                )
+            })?;
+            Ok(())
+        });
+
+    let cfg = m3tis_acp::AcpConfig {
+        server_url: norm_url,
+        default_model,
+        default_preset,
+        ark_gdn_dir,
+        extra_serve_args,
+        m3tis_bin: env::current_exe()?,
+        catalog: build_acp_catalog(),
+        preflight_target: Some(preflight_target),
+        no_spawn,
+        stop_on_exit,
+        state_dir,
+        default_runtime,
+        default_mode,
+        llm_timeout_secs,
+    };
+    m3tis_acp::run_acp(cfg)
 }
 
 #[cfg(test)]

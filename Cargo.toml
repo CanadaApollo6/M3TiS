@@ -6,6 +6,7 @@ members = [
     "crates/m3tis-io",
     "crates/m3tis-cache",
     "crates/m3tis-models",
+    "crates/m3tis-acp",
     "crates/m3tis-cli",
 ]
 

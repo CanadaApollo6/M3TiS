@@ -14,6 +14,7 @@ m3tis-cuda = { path = "../m3tis-cuda" }
 m3tis-io = { path = "../m3tis-io" }
 m3tis-cache = { path = "../m3tis-cache" }
 m3tis-models = { path = "../m3tis-models" }
+m3tis-acp = { path = "../m3tis-acp" }
 rustix = { version = "1", features = ["fs", "process"] }
 regex = "1"
 ring = "0.17"

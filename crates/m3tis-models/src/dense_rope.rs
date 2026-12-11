@@ -374,32 +374,7 @@ impl DenseRopeEngine {
                             .into(),
                     );
                 }
-                if ad.config.sink_tokens + ad.config.local_window > 256 {
-                    return Err(format!(
-                        "ark_gdn sink_tokens ({}) + local_window ({}) exceeds kernel shared-memory limit of 256",
-                        ad.config.sink_tokens, ad.config.local_window
-                    )
-                    .into());
-                }
-                if ad.config.local_window <= ad.config.block_span {
-                    return Err(format!(
-                        "ark_gdn local_window ({}) must be > block_span ({})",
-                        ad.config.local_window, ad.config.block_span
-                    )
-                    .into());
-                }
-                if ad.config.gdn_q_lora_rank > 256
-                    || ad.config.gdn_k_lora_rank > 256
-                    || ad.config.gdn_v_lora_rank > 256
-                {
-                    return Err(format!(
-                        "ark_gdn LoRA ranks ({}/{}/{}) exceed kernel shared-memory limit of 256",
-                        ad.config.gdn_q_lora_rank,
-                        ad.config.gdn_k_lora_rank,
-                        ad.config.gdn_v_lora_rank
-                    )
-                    .into());
-                }
+                crate::engine::validate_ark_gdn_kernel_limits(&ad.config)?;
                 Some(ad)
             }
             None => None,

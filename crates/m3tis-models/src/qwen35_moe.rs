@@ -3384,38 +3384,13 @@ impl Qwen35MoeModel {
                     cfg.rotary_dim,
                     &full_attn_mask,
                 )?;
-                if ad.config.sink_tokens + ad.config.local_window > 256 {
-                    return Err(format!(
-                        "ark_gdn sink_tokens ({}) + local_window ({}) exceeds kernel shared-memory limit of 256",
-                        ad.config.sink_tokens, ad.config.local_window
-                    )
-                    .into());
-                }
-                if ad.config.local_window <= ad.config.block_span {
-                    return Err(format!(
-                        "ark_gdn local_window ({}) must be > block_span ({})",
-                        ad.config.local_window, ad.config.block_span
-                    )
-                    .into());
-                }
+                crate::engine::validate_ark_gdn_kernel_limits(&ad.config)?;
                 if drafter.is_some()
                     && ad.config.local_window.saturating_sub(ad.config.block_span) < VERIFY_MAX_ROWS
                 {
                     return Err(format!(
                         "ark_gdn local_window ({}) - block_span ({}) must be >= {} for DFlash speculative verify",
                         ad.config.local_window, ad.config.block_span, VERIFY_MAX_ROWS
-                    )
-                    .into());
-                }
-                if ad.config.gdn_q_lora_rank > 256
-                    || ad.config.gdn_k_lora_rank > 256
-                    || ad.config.gdn_v_lora_rank > 256
-                {
-                    return Err(format!(
-                        "ark_gdn LoRA ranks ({}/{}/{}) exceed kernel shared-memory limit of 256",
-                        ad.config.gdn_q_lora_rank,
-                        ad.config.gdn_k_lora_rank,
-                        ad.config.gdn_v_lora_rank
                     )
                     .into());
                 }

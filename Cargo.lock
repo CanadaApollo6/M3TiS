@@ -130,6 +130,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "m3tis-acp"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "m3tis-cache"
 version = "0.1.0"
 dependencies = [
@@ -142,6 +153,7 @@ dependencies = [
 name = "m3tis-cli"
 version = "0.1.0"
 dependencies = [
+ "m3tis-acp",
  "m3tis-cache",
  "m3tis-cuda",
  "m3tis-format",

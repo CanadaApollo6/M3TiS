@@ -75,6 +75,25 @@ pub struct Ernie55Engine {
 }
 
 impl Ernie55Engine {
+    pub(crate) fn preflight_cpu(dir: &Path, pack: &Path) -> Result<()> {
+        let raw_config = std::fs::read(dir.join("config.json"))?;
+        let _cfg = Ernie55Config::parse(&raw_config)?;
+        let catalog = PackCatalog::open(pack)?;
+        if catalog.version != PackVersion::V4Mxfp4
+            || catalog.layers < LAYERS - 1
+            || catalog.experts_per_layer != EXPERTS
+            || catalog.max_strides != [EXPERT_COMPONENT_BYTES.next_multiple_of(4096); 3]
+            || catalog
+                .entries
+                .iter()
+                .flat_map(|entry| entry.components)
+                .any(|part| part.len != EXPERT_COMPONENT_BYTES)
+        {
+            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts".into());
+        }
+        Ok(())
+    }
+
     pub fn load(
         ctx: &Arc<CudaContext>,
         dir: &Path,

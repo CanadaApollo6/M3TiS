@@ -395,6 +395,40 @@ fn decode_settings(
     )
 }
 
+pub(crate) fn preflight_cpu(
+    dir: &Path,
+    st: &SafetensorsIndex,
+    pack: &Path,
+    opts: &LoadOptions,
+) -> Result<()> {
+    let cfg = Qwen4ExpConfig::load(dir)?;
+    let dims = cfg.dims;
+    let catalog = m3tis_format::PackCatalog::open_exl3(pack)
+        .map_err(|e| format!("{}: {e}", pack.display()))?;
+    let idx_raw = pack_identity::read_index_bytes(dir)?;
+    pack_identity::check_with_index_bytes(dir, st, &catalog, pack, idx_raw.as_deref(), dims)?;
+    if let Some(ark_dir) = opts.ark_gdn_dir.as_deref() {
+        if opts.kv_offload_mib > 0 {
+            return Err("--ark-gdn cannot be combined with --kv-offload-mib on qwen4_exp".into());
+        }
+        let ad = ArkGdnAdapter::open(ark_dir)?;
+        let full_attn_mask: Vec<bool> = (0..cfg.num_layers).map(|i| (i + 1) % 4 == 0).collect();
+        ad.validate_against_qwen4_model(
+            cfg.num_layers,
+            dims.d,
+            dims.attn_heads,
+            2,
+            256,
+            64,
+            VOCAB,
+            4,
+            &full_attn_mask,
+        )?;
+        crate::engine::validate_ark_gdn_kernel_limits(&ad.config)?;
+    }
+    Ok(())
+}
+
 pub fn default_ram_gib() -> f64 {
     // The embed, scale bank, host-side streamer and desktop share MemAvailable.
     crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
@@ -1380,30 +1414,7 @@ impl Qwen4ExpModel {
                     4,
                     &full_attn_mask,
                 )?;
-                if ad.config.sink_tokens + ad.config.local_window > 256 {
-                    return Err(format!(
-                        "ark_gdn sink_tokens ({}) + local_window ({}) exceeds kernel shared-memory limit of 256",
-                        ad.config.sink_tokens, ad.config.local_window
-                    )
-                    .into());
-                }
-                if ad.config.local_window <= ad.config.block_span {
-                    return Err(format!(
-                        "ark_gdn local_window ({}) must be > block_span ({})",
-                        ad.config.local_window, ad.config.block_span
-                    )
-                    .into());
-                }
-                if ad.config.gdn_q_lora_rank > 256
-                    || ad.config.gdn_k_lora_rank > 256
-                    || ad.config.gdn_v_lora_rank > 256
-                {
-                    return Err(format!(
-                        "ark_gdn LoRA ranks ({}/{}/{}) exceed kernel shared-memory limit of 256",
-                        ad.config.gdn_q_lora_rank, ad.config.gdn_k_lora_rank, ad.config.gdn_v_lora_rank
-                    )
-                    .into());
-                }
+                crate::engine::validate_ark_gdn_kernel_limits(&ad.config)?;
                 let ops = ArkGdnOps::load(ctx)?;
                 let ac = &ad.config;
                 let params = ArkGdnParams {
