@@ -1436,7 +1436,26 @@ impl Qwen35Ops {
         experts: usize,
         top_k: usize,
     ) -> Result<()> {
-        self.softmax_topk_missing(stream, logits, out_picks, out_wts, rows, experts, top_k, None)
+        self.softmax_topk_missing_calibrated(
+            stream, logits, out_picks, out_wts, rows, experts, top_k, 0, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_topk_calibrated(
+        &self,
+        stream: &Stream,
+        logits: CuDevicePtr,
+        out_picks: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        norm_k: usize,
+    ) -> Result<()> {
+        self.softmax_topk_missing_calibrated(
+            stream, logits, out_picks, out_wts, rows, experts, top_k, norm_k, None,
+        )
     }
 
     /// [`Self::softmax_topk`] that also stores the bit mask of picks with no slot in `map`
@@ -1445,24 +1464,46 @@ impl Qwen35Ops {
     pub fn softmax_topk_missing(
         &self,
         stream: &Stream,
+        logits: CuDevicePtr,
+        out_picks: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        miss: Option<(CuDevicePtr, CuDevicePtr)>,
+    ) -> Result<()> {
+        self.softmax_topk_missing_calibrated(
+            stream, logits, out_picks, out_wts, rows, experts, top_k, 0, miss,
+        )
+    }
+
+    /// [`Self::softmax_topk_missing`] with optional test-time `token_alpha` norm calibration
+    /// (`norm_k == 0` or `norm_k == top_k` for standard renormalization; `norm_k > 0` normalizes
+    /// the top-`top_k` probabilities by the top-`norm_k` probability mass, arXiv:2612.13386 Eq. 4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_topk_missing_calibrated(
+        &self,
+        stream: &Stream,
         mut logits: CuDevicePtr,
         mut out_picks: CuDevicePtr,
         mut out_wts: CuDevicePtr,
         rows: usize,
         experts: usize,
         top_k: usize,
+        norm_k: usize,
         miss: Option<(CuDevicePtr, CuDevicePtr)>,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        assert!(experts <= 1024 && top_k <= 32);
+        assert!(experts <= 1024 && top_k > 0 && top_k <= 32 && norm_k <= 32);
         assert!(miss.is_none() || rows == 1);
         let (mut map, mut missing) = miss.unwrap_or((0, 0));
         let mut r_i = rows as i32;
         let mut e_i = experts as i32;
         let mut k_i = top_k as i32;
-        let mut args: [*mut c_void; 8] = [
+        let mut nk_i = norm_k as i32;
+        let mut args: [*mut c_void; 9] = [
             &mut logits as *mut _ as *mut c_void,
             &mut out_picks as *mut _ as *mut c_void,
             &mut out_wts as *mut _ as *mut c_void,
@@ -1471,6 +1512,7 @@ impl Qwen35Ops {
             &mut k_i as *mut _ as *mut c_void,
             &mut map as *mut _ as *mut c_void,
             &mut missing as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
         ];
         unsafe { self.softmax_topk.launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
@@ -1512,6 +1554,43 @@ impl Qwen35Ops {
     pub fn route_remap_group(
         &self,
         stream: &Stream,
+        logits: CuDevicePtr,
+        logits_stride: usize,
+        layer_map: CuDevicePtr,
+        out_mapped: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        out_uids: CuDevicePtr,
+        out_ucount: CuDevicePtr,
+        out_members: CuDevicePtr,
+        out_sh_gate: CuDevicePtr, // 0 if not stacked
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        vram_slots: usize,
+    ) -> Result<()> {
+        self.route_remap_group_calibrated(
+            stream,
+            logits,
+            logits_stride,
+            layer_map,
+            out_mapped,
+            out_wts,
+            out_uids,
+            out_ucount,
+            out_members,
+            out_sh_gate,
+            rows,
+            experts,
+            top_k,
+            vram_slots,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_remap_group_calibrated(
+        &self,
+        stream: &Stream,
         mut logits: CuDevicePtr,
         logits_stride: usize,
         mut layer_map: CuDevicePtr,
@@ -1525,17 +1604,19 @@ impl Qwen35Ops {
         experts: usize,
         top_k: usize,
         vram_slots: usize,
+        norm_k: usize,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        assert!(rows <= 16 && experts <= 512 && top_k <= 16 && rows * top_k <= 256);
+        assert!(rows <= 16 && experts <= 512 && top_k > 0 && top_k <= 16 && norm_k <= 32 && rows * top_k <= 256);
         let mut ls_i = logits_stride as i32;
         let mut r_i = rows as i32;
         let mut e_i = experts as i32;
         let mut k_i = top_k as i32;
         let mut vs_i = vram_slots as i32;
-        let mut args: [*mut c_void; 13] = [
+        let mut nk_i = norm_k as i32;
+        let mut args: [*mut c_void; 14] = [
             &mut logits as *mut _ as *mut c_void,
             &mut ls_i as *mut _ as *mut c_void,
             &mut layer_map as *mut _ as *mut c_void,
@@ -1549,6 +1630,7 @@ impl Qwen35Ops {
             &mut e_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
             &mut vs_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.route_remap_group
@@ -1558,6 +1640,39 @@ impl Qwen35Ops {
 
     #[allow(clippy::too_many_arguments)]
     pub fn softmax_topk_biased(
+        &self,
+        stream: &Stream,
+        logits: CuDevicePtr,
+        layer_map: CuDevicePtr,
+        out_picks: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        residency_bias: f32,
+        strict_k: usize,
+        dyn_topk_mass: f32,
+        dyn_topk_min_k: usize,
+    ) -> Result<()> {
+        self.softmax_topk_biased_calibrated(
+            stream,
+            logits,
+            layer_map,
+            out_picks,
+            out_wts,
+            rows,
+            experts,
+            top_k,
+            residency_bias,
+            strict_k,
+            dyn_topk_mass,
+            dyn_topk_min_k,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_topk_biased_calibrated(
         &self,
         stream: &Stream,
         mut logits: CuDevicePtr,
@@ -1571,17 +1686,19 @@ impl Qwen35Ops {
         strict_k: usize,
         mut dyn_topk_mass: f32,
         dyn_topk_min_k: usize,
+        norm_k: usize,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        assert!(experts <= 1024 && top_k <= 32);
+        assert!(experts <= 1024 && top_k > 0 && top_k <= 32 && norm_k <= 32);
         let mut r_i = rows as i32;
         let mut e_i = experts as i32;
         let mut k_i = top_k as i32;
         let mut sk_i = strict_k as i32;
         let mut mk_i = dyn_topk_min_k as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut nk_i = norm_k as i32;
+        let mut args: [*mut c_void; 12] = [
             &mut logits as *mut _ as *mut c_void,
             &mut layer_map as *mut _ as *mut c_void,
             &mut out_picks as *mut _ as *mut c_void,
@@ -1593,6 +1710,7 @@ impl Qwen35Ops {
             &mut sk_i as *mut _ as *mut c_void,
             &mut dyn_topk_mass as *mut _ as *mut c_void,
             &mut mk_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.softmax_topk_biased
@@ -3604,6 +3722,464 @@ mod tests {
                 stream.synchronize().unwrap();
                 assert_eq!(hb, hr, "prefix_len={prefix_len} step={step}: batched FP16 shared-prefix flash decode must match B=1 bit-for-bit");
             }
+        }
+    }
+
+    #[test]
+    fn moe_topk_token_alpha_calibration_matches_reference() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 0x5150_cafe_1234_5678u64;
+
+        // 1. softmax_topk_calibrated + route_remap_group_calibrated across r < k_train, r == k_train, r > k_train.
+        for &(e_cnt, k_train, top_k) in &[
+            (256usize, 8usize, 4usize),
+            (256, 8, 8),
+            (256, 8, 16),
+            (512, 10, 4),
+            (512, 10, 10),
+            (512, 10, 16),
+        ] {
+            let rows = 4usize;
+            let logits: Vec<f32> = (0..rows * e_cnt).map(|_| lcg(&mut seed) * 3.0).collect();
+            let d_l = ctx.alloc_device(logits.len() * 4).unwrap();
+            let d_p = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_w = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_w_std = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_p_std = ctx.alloc_device(rows * top_k * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_l.ptr(), logits.as_ptr() as *const u8, logits.len() * 4).unwrap();
+            }
+            ops.softmax_topk_calibrated(&stream, d_l.ptr(), d_p.ptr(), d_w.ptr(), rows, e_cnt, top_k, k_train)
+                .unwrap();
+            ops.softmax_topk(&stream, d_l.ptr(), d_p_std.ptr(), d_w_std.ptr(), rows, e_cnt, top_k)
+                .unwrap();
+
+            // Also verify fused route_remap_group_calibrated matches softmax_topk_calibrated.
+            let lmap: Vec<i32> = (0..e_cnt as i32).map(|e| e ^ 3).collect();
+            let d_map = ctx.alloc_device(e_cnt * 4).unwrap();
+            let d_mapped = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_w_grp = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_uids = ctx.alloc_device(rows * top_k * 4).unwrap();
+            let d_ucount = ctx.alloc_device(4).unwrap();
+            let d_members = ctx.alloc_device(rows * top_k * rows * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_map.ptr(), lmap.as_ptr() as *const u8, e_cnt * 4).unwrap();
+            }
+            ops.route_remap_group_calibrated(
+                &stream,
+                d_l.ptr(),
+                e_cnt,
+                d_map.ptr(),
+                d_mapped.ptr(),
+                d_w_grp.ptr(),
+                d_uids.ptr(),
+                d_ucount.ptr(),
+                d_members.ptr(),
+                0,
+                rows,
+                e_cnt,
+                top_k,
+                e_cnt,
+                k_train,
+            )
+            .unwrap();
+
+            let mut picks = vec![0i32; rows * top_k];
+            let mut picks_std = vec![0i32; rows * top_k];
+            let mut wts = vec![0.0f32; rows * top_k];
+            let mut wts_std = vec![0.0f32; rows * top_k];
+            let mut mapped_grp = vec![0i32; rows * top_k];
+            let mut wts_grp = vec![0.0f32; rows * top_k];
+            unsafe {
+                stream.dtoh_async(picks.as_mut_ptr() as *mut u8, d_p.ptr(), picks.len() * 4).unwrap();
+                stream.dtoh_async(picks_std.as_mut_ptr() as *mut u8, d_p_std.ptr(), picks_std.len() * 4).unwrap();
+                stream.dtoh_async(wts.as_mut_ptr() as *mut u8, d_w.ptr(), wts.len() * 4).unwrap();
+                stream.dtoh_async(wts_std.as_mut_ptr() as *mut u8, d_w_std.ptr(), wts_std.len() * 4).unwrap();
+                stream.dtoh_async(mapped_grp.as_mut_ptr() as *mut u8, d_mapped.ptr(), mapped_grp.len() * 4).unwrap();
+                stream.dtoh_async(wts_grp.as_mut_ptr() as *mut u8, d_w_grp.ptr(), wts_grp.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            assert_eq!(picks, picks_std, "picks must not change under token_alpha");
+            for r in 0..rows {
+                let row_l = &logits[r * e_cnt..(r + 1) * e_cnt];
+                let mx = row_l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let mut exps: Vec<(usize, f64)> =
+                    row_l.iter().enumerate().map(|(i, &v)| (i, ((v as f64) - mx).exp())).collect();
+                let sum: f64 = exps.iter().map(|&(_, v)| v).sum();
+                for (_, v) in &mut exps {
+                    *v /= sum;
+                }
+                exps.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
+                let mass_r: f64 = exps[..top_k].iter().map(|&(_, v)| v).sum();
+                let mass_train: f64 = exps[..k_train].iter().map(|&(_, v)| v).sum();
+                let alpha = mass_r / mass_train;
+                let mut w_sum = 0.0f64;
+                for k in 0..top_k {
+                    let idx = r * top_k + k;
+                    assert_eq!(picks[idx] as usize, exps[k].0);
+                    assert_eq!(mapped_grp[idx], lmap[exps[k].0]);
+                    let want = ((exps[k].1 / mass_r) * alpha) as f32;
+                    assert!(
+                        (wts[idx] - want).abs() < 1e-5,
+                        "E={e_cnt} k_train={k_train} top_k={top_k} r={r} k={k}: got {} want {want}",
+                        wts[idx]
+                    );
+                    assert!(
+                        (wts_grp[idx] - want).abs() < 1e-5,
+                        "route_remap_group E={e_cnt} k_train={k_train} top_k={top_k}: got {} want {want}",
+                        wts_grp[idx]
+                    );
+                    if top_k == k_train {
+                        assert_eq!(wts[idx].to_bits(), wts_std[idx].to_bits());
+                    }
+                    w_sum += wts[idx] as f64;
+                }
+                assert!((w_sum - alpha).abs() < 1e-4, "sum of calibrated weights must equal alpha={alpha}, got {w_sum}");
+            }
+        }
+
+        // 2. softmax_topk_biased_calibrated uses true unbiased top-k_train mass even with residency bias & dyn_topk.
+        let e_cnt = 256usize;
+        let k_train = 8usize;
+        let top_k = 6usize;
+        let logits: Vec<f32> = (0..e_cnt).map(|_| lcg(&mut seed) * 2.5).collect();
+        let lmap: Vec<i32> = (0..e_cnt).map(|e| if e % 5 == 0 { (e / 5) as i32 } else { -1 }).collect();
+        let d_l = ctx.alloc_device(e_cnt * 4).unwrap();
+        let d_m = ctx.alloc_device(e_cnt * 4).unwrap();
+        let d_p = ctx.alloc_device(top_k * 4).unwrap();
+        let d_w = ctx.alloc_device(top_k * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_l.ptr(), logits.as_ptr() as *const u8, e_cnt * 4).unwrap();
+            stream.htod_async(d_m.ptr(), lmap.as_ptr() as *const u8, e_cnt * 4).unwrap();
+        }
+        ops.softmax_topk_biased_calibrated(
+            &stream, d_l.ptr(), d_m.ptr(), d_p.ptr(), d_w.ptr(), 1, e_cnt, top_k, 0.05, 2, 0.70, 3, k_train,
+        )
+        .unwrap();
+        let mut picks = vec![0i32; top_k];
+        let mut wts = vec![0.0f32; top_k];
+        unsafe {
+            stream.dtoh_async(picks.as_mut_ptr() as *mut u8, d_p.ptr(), top_k * 4).unwrap();
+            stream.dtoh_async(wts.as_mut_ptr() as *mut u8, d_w.ptr(), top_k * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mut probs: Vec<f64> = logits.iter().map(|&v| ((v as f64) - mx).exp()).collect();
+        let s: f64 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= s;
+        }
+        let mut sorted = probs.clone();
+        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let ub_mass_train: f64 = sorted[..k_train].iter().sum();
+        for k in 0..top_k {
+            if picks[k] >= 0 {
+                let want = (probs[picks[k] as usize] / ub_mass_train) as f32;
+                assert!(
+                    (wts[k] - want).abs() < 1e-5,
+                    "biased calibrated k={k} pick={}: got {} want {want}",
+                    picks[k],
+                    wts[k]
+                );
+            } else {
+                assert_eq!(wts[k], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn moe_topk_calibrated_handles_nan_logits_without_oob() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+
+        let e_cnt = 256usize;
+        let lmap: Vec<i32> = (0..e_cnt as i32).collect();
+        let d_map = ctx.alloc_device(e_cnt * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_map.ptr(), lmap.as_ptr() as *const u8, e_cnt * 4).unwrap();
+        }
+
+        // Case A: 4 finite logits + 252 NaNs with top_k=4, norm_k=8 (reproduces candidate exhaustion at k>=4).
+        // Case B: all-256 NaNs with top_k=4, norm_k=8.
+        for all_nan in [false, true] {
+            let mut logits = vec![f32::NAN; e_cnt];
+            if !all_nan {
+                logits[3] = 2.0;
+                logits[17] = 1.0;
+                logits[42] = 0.5;
+                logits[129] = -0.25;
+            }
+            let top_k = 4usize;
+            let norm_k = 8usize;
+            let d_l = ctx.alloc_device(e_cnt * 4).unwrap();
+            let d_p = ctx.alloc_device(top_k * 4).unwrap();
+            let d_w = ctx.alloc_device(top_k * 4).unwrap();
+            let d_mapped = ctx.alloc_device(top_k * 4).unwrap();
+            let d_w_grp = ctx.alloc_device(top_k * 4).unwrap();
+            let d_uids = ctx.alloc_device(top_k * 4).unwrap();
+            let d_ucount = ctx.alloc_device(4).unwrap();
+            let d_members = ctx.alloc_device(top_k * 4).unwrap();
+            let d_pb = ctx.alloc_device(top_k * 4).unwrap();
+            let d_wb = ctx.alloc_device(top_k * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_l.ptr(), logits.as_ptr() as *const u8, e_cnt * 4).unwrap();
+            }
+
+            ops.softmax_topk_calibrated(&stream, d_l.ptr(), d_p.ptr(), d_w.ptr(), 1, e_cnt, top_k, norm_k)
+                .unwrap();
+            ops.route_remap_group_calibrated(
+                &stream, d_l.ptr(), e_cnt, d_map.ptr(), d_mapped.ptr(), d_w_grp.ptr(),
+                d_uids.ptr(), d_ucount.ptr(), d_members.ptr(), 0, 1, e_cnt, top_k, e_cnt, norm_k,
+            )
+            .unwrap();
+            ops.softmax_topk_biased_calibrated(
+                &stream, d_l.ptr(), d_map.ptr(), d_pb.ptr(), d_wb.ptr(), 1, e_cnt, top_k, 0.05, 1, 0.80, 2, norm_k,
+            )
+            .unwrap();
+
+            let mut picks = vec![0i32; top_k];
+            let mut wts = vec![0.0f32; top_k];
+            let mut mapped = vec![0i32; top_k];
+            let mut wts_grp = vec![0.0f32; top_k];
+            let mut pb = vec![0i32; top_k];
+            let mut wb = vec![0.0f32; top_k];
+            unsafe {
+                stream.dtoh_async(picks.as_mut_ptr() as *mut u8, d_p.ptr(), top_k * 4).unwrap();
+                stream.dtoh_async(wts.as_mut_ptr() as *mut u8, d_w.ptr(), top_k * 4).unwrap();
+                stream.dtoh_async(mapped.as_mut_ptr() as *mut u8, d_mapped.ptr(), top_k * 4).unwrap();
+                stream.dtoh_async(wts_grp.as_mut_ptr() as *mut u8, d_w_grp.ptr(), top_k * 4).unwrap();
+                stream.dtoh_async(pb.as_mut_ptr() as *mut u8, d_pb.ptr(), top_k * 4).unwrap();
+                stream.dtoh_async(wb.as_mut_ptr() as *mut u8, d_wb.ptr(), top_k * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            for k in 0..top_k {
+                assert!((0..e_cnt as i32).contains(&picks[k]), "out-of-range pick {}", picks[k]);
+                assert!((0..e_cnt as i32).contains(&mapped[k]), "out-of-range mapped {}", mapped[k]);
+                assert!(pb[k] == -1 || (0..e_cnt as i32).contains(&pb[k]), "out-of-range biased pick {}", pb[k]);
+                assert!(wts[k].is_finite() && wts[k] >= 0.0, "bad wt {}", wts[k]);
+                assert!(wts_grp[k].is_finite() && wts_grp[k] >= 0.0, "bad grp wt {}", wts_grp[k]);
+                assert!(wb[k].is_finite() && wb[k] >= 0.0, "bad biased wt {}", wb[k]);
+            }
+            if !all_nan {
+                assert_eq!(picks, vec![3, 17, 42, 129]);
+                assert_eq!(mapped, vec![3, 17, 42, 129]);
+            } else {
+                assert_eq!(picks, vec![0, 1, 2, 3]);
+                assert_eq!(mapped, vec![0, 1, 2, 3]);
+                assert_eq!(pb, vec![0, 1, 2, 3]);
+                assert_eq!(wts, vec![0.0; top_k]);
+                assert_eq!(wts_grp, vec![0.0; top_k]);
+                assert_eq!(wb, vec![0.0; top_k]);
+            }
+        }
+    }
+
+    #[test]
+    fn moe_topk_mixed_nan_and_finite_rows_preserve_neighbor_outputs() {
+        use crate::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
+
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let exl3 = Exl3MoeKernels::load(&ctx).unwrap();
+
+        let e_cnt = 256usize;
+        let top_k = 4usize;
+        let norm_k = 8usize;
+        let rows = 2usize;
+        let dims = 256usize;
+        let inter = 128usize;
+
+        // Row 0: all NaN (triggers exhausted fallback); Row 1: finite with expert 0 as top winner.
+        let mut logits = vec![f32::NAN; rows * e_cnt];
+        for e in 0..e_cnt {
+            logits[e_cnt + e] = -5.0 + (e as f32) * 1e-3;
+        }
+        logits[e_cnt + 0] = 4.0;
+        logits[e_cnt + 1] = 3.0;
+        logits[e_cnt + 2] = 2.0;
+        logits[e_cnt + 5] = 1.5;
+
+        let lmap: Vec<i32> = (0..e_cnt as i32).collect();
+        let d_map = ctx.alloc_device(e_cnt * 4).unwrap();
+        let d_l2 = ctx.alloc_device(rows * e_cnt * 4).unwrap();
+        let d_l1 = ctx.alloc_device(e_cnt * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_map.ptr(), lmap.as_ptr() as *const u8, e_cnt * 4).unwrap();
+            stream.htod_async(d_l2.ptr(), logits.as_ptr() as *const u8, logits.len() * 4).unwrap();
+            stream.htod_async(d_l1.ptr(), logits[e_cnt..].as_ptr() as *const u8, e_cnt * 4).unwrap();
+        }
+
+        // Verify softmax_topk_calibrated + softmax_topk_biased_calibrated emit distinct fallback experts.
+        let d_p2 = ctx.alloc_device(rows * top_k * 4).unwrap();
+        let d_w2 = ctx.alloc_device(rows * top_k * 4).unwrap();
+        let d_pb2 = ctx.alloc_device(rows * top_k * 4).unwrap();
+        let d_wb2 = ctx.alloc_device(rows * top_k * 4).unwrap();
+        ops.softmax_topk_calibrated(&stream, d_l2.ptr(), d_p2.ptr(), d_w2.ptr(), rows, e_cnt, top_k, norm_k)
+            .unwrap();
+        ops.softmax_topk_biased_calibrated(
+            &stream, d_l2.ptr(), d_map.ptr(), d_pb2.ptr(), d_wb2.ptr(), rows, e_cnt, top_k, 0.05, 1, 0.0, 1, norm_k,
+        )
+        .unwrap();
+        let mut p2_h = vec![0i32; rows * top_k];
+        let mut pb2_h = vec![0i32; rows * top_k];
+        unsafe {
+            stream.dtoh_async(p2_h.as_mut_ptr() as *mut u8, d_p2.ptr(), p2_h.len() * 4).unwrap();
+            stream.dtoh_async(pb2_h.as_mut_ptr() as *mut u8, d_pb2.ptr(), pb2_h.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(&p2_h[..top_k], &[0, 1, 2, 3]);
+        assert_eq!(&pb2_h[..top_k], &[0, 1, 2, 3]);
+        assert_eq!(&p2_h[top_k..], &[0, 1, 2, 5]);
+
+        // End-to-end EXL3 pregrouped MoE execution: Row 1 output beside all-NaN Row 0 must match
+        // running Row 1 alone bit-for-bit across all 256 output elements!
+        let mut seed = 0x1357_2468_9abc_def0u64;
+        let k2 = 4usize; // 2 bpw
+        let gu_bytes = (dims * inter * k2) / 16;
+        let dn_bytes = (inter * dims * k2) / 16;
+        let mut gt_dev = Vec::with_capacity(e_cnt);
+        let mut ut_dev = Vec::with_capacity(e_cnt);
+        let mut dt_dev = Vec::with_capacity(e_cnt);
+        let fill_bytes = |n: usize, s: &mut u64| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (*s >> 33) as u8
+                })
+                .collect()
+        };
+        for _ in 0..e_cnt {
+            let g = ctx.alloc_device(gu_bytes).unwrap();
+            let u = ctx.alloc_device(gu_bytes).unwrap();
+            let d = ctx.alloc_device(dn_bytes).unwrap();
+            let gb = fill_bytes(gu_bytes, &mut seed);
+            let ub = fill_bytes(gu_bytes, &mut seed);
+            let db = fill_bytes(dn_bytes, &mut seed);
+            unsafe {
+                stream.htod_async(g.ptr(), gb.as_ptr(), gu_bytes).unwrap();
+                stream.htod_async(u.ptr(), ub.as_ptr(), gu_bytes).unwrap();
+                stream.htod_async(d.ptr(), db.as_ptr(), dn_bytes).unwrap();
+            }
+            gt_dev.push(g);
+            ut_dev.push(u);
+            dt_dev.push(d);
+        }
+        let gt_ptrs: Vec<u64> = gt_dev.iter().map(|b| b.ptr()).collect();
+        let ut_ptrs: Vec<u64> = ut_dev.iter().map(|b| b.ptr()).collect();
+        let dt_ptrs: Vec<u64> = dt_dev.iter().map(|b| b.ptr()).collect();
+        let k2_i32 = vec![k2 as i32; e_cnt];
+        let d_gt = ctx.alloc_device(e_cnt * 8).unwrap();
+        let d_ut = ctx.alloc_device(e_cnt * 8).unwrap();
+        let d_dt = ctx.alloc_device(e_cnt * 8).unwrap();
+        let d_k2 = ctx.alloc_device(e_cnt * 4).unwrap();
+        let f16_one = vec![0x3c00u16; e_cnt * dims];
+        let f16_one_i = vec![0x3c00u16; e_cnt * inter];
+        let d_sg = ctx.alloc_device(f16_one.len() * 2).unwrap();
+        let d_su = ctx.alloc_device(f16_one.len() * 2).unwrap();
+        let d_vg = ctx.alloc_device(f16_one_i.len() * 2).unwrap();
+        let d_vu = ctx.alloc_device(f16_one_i.len() * 2).unwrap();
+        let d_sd = ctx.alloc_device(f16_one_i.len() * 2).unwrap();
+        let d_vd = ctx.alloc_device(f16_one.len() * 2).unwrap();
+        let x_bf16: Vec<u16> = (0..rows * dims)
+            .map(|i| f32_to_bf16((((i * 29 + 7) % 100) as f32 - 50.0) * 0.02))
+            .collect();
+        let d_x2 = ctx.alloc_device(x_bf16.len() * 2).unwrap();
+        let d_x1 = ctx.alloc_device(dims * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_gt.ptr(), gt_ptrs.as_ptr() as *const u8, e_cnt * 8).unwrap();
+            stream.htod_async(d_ut.ptr(), ut_ptrs.as_ptr() as *const u8, e_cnt * 8).unwrap();
+            stream.htod_async(d_dt.ptr(), dt_ptrs.as_ptr() as *const u8, e_cnt * 8).unwrap();
+            stream.htod_async(d_k2.ptr(), k2_i32.as_ptr() as *const u8, e_cnt * 4).unwrap();
+            stream.htod_async(d_sg.ptr(), f16_one.as_ptr() as *const u8, f16_one.len() * 2).unwrap();
+            stream.htod_async(d_su.ptr(), f16_one.as_ptr() as *const u8, f16_one.len() * 2).unwrap();
+            stream.htod_async(d_vg.ptr(), f16_one_i.as_ptr() as *const u8, f16_one_i.len() * 2).unwrap();
+            stream.htod_async(d_vu.ptr(), f16_one_i.as_ptr() as *const u8, f16_one_i.len() * 2).unwrap();
+            stream.htod_async(d_sd.ptr(), f16_one_i.as_ptr() as *const u8, f16_one_i.len() * 2).unwrap();
+            stream.htod_async(d_vd.ptr(), f16_one.as_ptr() as *const u8, f16_one.len() * 2).unwrap();
+            stream.htod_async(d_x2.ptr(), x_bf16.as_ptr() as *const u8, x_bf16.len() * 2).unwrap();
+            stream.htod_async(d_x1.ptr(), x_bf16[dims..].as_ptr() as *const u8, dims * 2).unwrap();
+        }
+        let view = Exl3ExpertsView {
+            experts: e_cnt,
+            dims,
+            inter,
+            gt_ptrs: d_gt.ptr(),
+            ut_ptrs: d_ut.ptr(),
+            dt_ptrs: d_dt.ptr(),
+            k2_g: d_k2.ptr(),
+            k2_u: d_k2.ptr(),
+            k2_d: d_k2.ptr(),
+            suh_g: d_sg.ptr(),
+            suh_u: d_su.ptr(),
+            svh_g: d_vg.ptr(),
+            svh_u: d_vu.ptr(),
+            suh_d: d_sd.ptr(),
+            svh_d: d_vd.ptr(),
+            codebook: Codebook::Mcg,
+            swiglu_limit: 0.0,
+            up_limit: 0.0,
+            act_mode: 1,
+        };
+        let sc2 = Exl3MoeScratch::alloc(&ctx, rows, top_k, dims, inter, 4).unwrap();
+        let sc1 = Exl3MoeScratch::alloc(&ctx, 1, top_k, dims, inter, 4).unwrap();
+        let d_m2 = ctx.alloc_device(rows * top_k * 4).unwrap();
+        let d_m1 = ctx.alloc_device(top_k * 4).unwrap();
+        let d_w1 = ctx.alloc_device(top_k * 4).unwrap();
+        let d_out2 = ctx.alloc_device(rows * dims * 4).unwrap();
+        let d_out1 = ctx.alloc_device(dims * 4).unwrap();
+
+        ops.route_remap_group_calibrated(
+            &stream, d_l2.ptr(), e_cnt, d_map.ptr(), d_m2.ptr(), d_w2.ptr(),
+            sc2.uids.ptr(), sc2.ucount.ptr(), sc2.members.ptr(), 0,
+            rows, e_cnt, top_k, e_cnt, norm_k,
+        )
+        .unwrap();
+        exl3.run_moe_ext_pregrouped(
+            &stream, &view, &sc2, d_x2.ptr(), dims, InputDType::Bf16,
+            d_m2.ptr(), d_w2.ptr(), d_out2.ptr(), rows, top_k, true, rows * top_k, false,
+        )
+        .unwrap();
+
+        ops.route_remap_group_calibrated(
+            &stream, d_l1.ptr(), e_cnt, d_map.ptr(), d_m1.ptr(), d_w1.ptr(),
+            sc1.uids.ptr(), sc1.ucount.ptr(), sc1.members.ptr(), 0,
+            1, e_cnt, top_k, e_cnt, norm_k,
+        )
+        .unwrap();
+        exl3.run_moe_ext_pregrouped(
+            &stream, &view, &sc1, d_x1.ptr(), dims, InputDType::Bf16,
+            d_m1.ptr(), d_w1.ptr(), d_out1.ptr(), 1, top_k, true, top_k, false,
+        )
+        .unwrap();
+
+        let mut out2 = vec![0.0f32; rows * dims];
+        let mut out1 = vec![0.0f32; dims];
+        unsafe {
+            stream.dtoh_async(out2.as_mut_ptr() as *mut u8, d_out2.ptr(), out2.len() * 4).unwrap();
+            stream.dtoh_async(out1.as_mut_ptr() as *mut u8, d_out1.ptr(), out1.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        assert!(out2[..dims].iter().all(|&v| v == 0.0), "all-NaN row 0 must emit exact zeros");
+        for d in 0..dims {
+            assert!(
+                (out2[dims + d] - out1[d]).abs() <= 1e-5,
+                "neighbor finite row corrupted at d={d}: mixed={} alone={}",
+                out2[dims + d],
+                out1[d]
+            );
         }
     }
 }

@@ -36,8 +36,9 @@ use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
 use m3tis_format::PackCatalog;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
 use m3tis_models::engine::{
-    derive_branch_seed, detect_model_arch, open_engine, BatchSeqSpec, ChatTemplateKind,
-    GenerateRequest, LoadOptions, ModelArch, SharedPrefixBatchRequest, MAX_SHARED_PREFIX_BATCH,
+    derive_branch_seed, detect_model_arch, open_engine, validate_moe_routing_arch, BatchSeqSpec,
+    ChatTemplateKind, GenerateRequest, LoadOptions, ModelArch, MoeTopkNormCalibration,
+    SharedPrefixBatchRequest, MAX_MOE_TOP_K, MAX_SHARED_PREFIX_BATCH,
 };
 use m3tis_models::glm53::{DenseExl3Mode, ForwardOpts, Glm53LoadOptions, Glm53Model};
 use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout};
@@ -116,7 +117,7 @@ fn print_usage() {
         "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
     );
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
-    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
@@ -133,7 +134,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
-    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
+    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -266,6 +267,77 @@ fn parse_kv_offload(args: &[String]) -> Result<(usize, Option<PathBuf>), Box<dyn
     Ok((mib, (!dir.is_empty()).then(|| PathBuf::from(dir))))
 }
 
+fn parse_moe_routing_opts(
+    args: &[String],
+) -> Result<(Option<usize>, MoeTopkNormCalibration), Box<dyn std::error::Error>> {
+    let mut moe_top_k: Option<usize> = None;
+    let mut cal = MoeTopkNormCalibration::None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k == "--moe-top-k" || k == "--moe-topk-norm-calibration" => (k, Some(v)),
+            _ => (arg, None),
+        };
+        match flag {
+            "--moe-top-k" => {
+                let (raw, step) = if let Some(v) = inline_val {
+                    if v.is_empty() {
+                        return Err("missing value for --moe-top-k".into());
+                    }
+                    (v, 1usize)
+                } else {
+                    let v = args
+                        .get(i + 1)
+                        .ok_or("missing value for --moe-top-k")?
+                        .as_str();
+                    if is_known_cli_flag(v) {
+                        return Err(format!("missing value for --moe-top-k (got option '{v}')").into());
+                    }
+                    (v, 2usize)
+                };
+                let k: usize = raw
+                    .parse()
+                    .map_err(|e| format!("invalid value '{raw}' for --moe-top-k: {e}"))?;
+                if k == 0 || k > MAX_MOE_TOP_K {
+                    return Err(format!(
+                        "invalid --moe-top-k {k}: expected 1..={MAX_MOE_TOP_K}"
+                    )
+                    .into());
+                }
+                moe_top_k = Some(k);
+                i += step;
+            }
+            "--moe-topk-norm-calibration" => {
+                let (raw, step) = if let Some(v) = inline_val {
+                    if v.is_empty() {
+                        return Err("missing value for --moe-topk-norm-calibration".into());
+                    }
+                    (v, 1usize)
+                } else {
+                    let v = args
+                        .get(i + 1)
+                        .ok_or("missing value for --moe-topk-norm-calibration")?
+                        .as_str();
+                    if is_known_cli_flag(v) {
+                        return Err(format!(
+                            "missing value for --moe-topk-norm-calibration (got option '{v}')"
+                        )
+                        .into());
+                    }
+                    (v, 2usize)
+                };
+                cal = MoeTopkNormCalibration::parse(raw)?;
+                i += step;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok((moe_top_k, cal))
+}
+
 fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     for i in 0..args.len().saturating_sub(1) {
         if args[i] == name {
@@ -325,6 +397,8 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--model",
     "--model-name",
     "--models-json",
+    "--moe-top-k",
+    "--moe-topk-norm-calibration",
     "--no-adaptive-draft",
     "--no-dense-exl3",
     "--no-dense-q3",
@@ -1424,6 +1498,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     if !ark_gdn_threshold_scale.is_finite() || ark_gdn_threshold_scale <= 0.0 {
         return Err(format!("invalid --ark-gdn-threshold-scale '{ark_gdn_threshold_scale}'").into());
     }
+    let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(args)?;
     let pfx_dir_str: String = parse_flag(args, "--prefix-cache-dir", String::new());
     let prefix_cache_dir = if pfx_dir_str.is_empty() {
         None
@@ -1470,6 +1545,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         lora_dir,
         ark_gdn_dir,
         ark_gdn_threshold_scale,
+        moe_top_k,
+        moe_topk_norm_calibration,
         prefix_cache_slots,
         prefix_cache_dir: prefix_cache_dir.clone(),
         prefix_cache_max_gib,
@@ -1477,6 +1554,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         prewarm_ram: tuning.prewarm_ram,
         ..Glm53LoadOptions::default()
     };
+    validate_moe_routing_arch(arch, &load_opts)?;
 
     let ctx = CudaContext::new(0)?;
     let (free0, tot0) = ctx.mem_info()?;
@@ -2321,6 +2399,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     if !ark_gdn_threshold_scale.is_finite() || ark_gdn_threshold_scale <= 0.0 {
         return Err(format!("invalid --ark-gdn-threshold-scale '{ark_gdn_threshold_scale}'").into());
     }
+    let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(args)?;
 
     let t_tok = Instant::now();
     let tokenizer = BpeTokenizer::from_path(&ckpt_dir)?;
@@ -2370,6 +2449,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         lora_dir,
         ark_gdn_dir,
         ark_gdn_threshold_scale,
+        moe_top_k,
+        moe_topk_norm_calibration,
         prewarm_vram: tuning.prewarm_vram,
         prewarm_ram: tuning.prewarm_ram,
         ..LoadOptions::default()
@@ -2710,8 +2791,9 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Validate URL scheme eagerly before starting the ACP transport.
+    // Validate URL scheme and forwarded MoE routing flags eagerly before starting the ACP transport.
     let (norm_url, _, _) = m3tis_acp::daemon::parse_http_base_url(&server_url)?;
+    let _ = parse_moe_routing_opts(&extra_serve_args)?;
 
     // Real serving-path prerequisite check run before stopping a healthy running daemon (S7).
     // Validates the exact effective serve argument list using cmd_serve's own flag parsers and
@@ -2784,6 +2866,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "model preflight failed: invalid --ark-gdn-threshold-scale '{ark_scale}'"
                 ));
             }
+            let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
             if let Some(ref explicit_drafter) = drafter.explicit {
                 m3tis_format::safetensors::SafetensorsIndex::open_dir(explicit_drafter).map_err(
                     |e| {
@@ -2817,6 +2901,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 disable_drafter: drafter.disabled,
                 ark_gdn_dir,
                 ark_gdn_threshold_scale: ark_scale,
+                moe_top_k,
+                moe_topk_norm_calibration,
                 ..LoadOptions::default()
             };
             m3tis_models::engine::preflight_engine_cpu(
@@ -2874,6 +2960,43 @@ mod tests {
         }
         assert!(parse(&["--kv-offload-mib"]).is_err());
         assert!(parse(&["--kv-offload-dir", "--warm-runs"]).is_err());
+    }
+
+    #[test]
+    fn parses_moe_routing_flags() {
+        let parse = |args: &[&str]| {
+            parse_moe_routing_opts(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        assert!(is_known_cli_flag("--moe-top-k"));
+        assert!(is_known_cli_flag("--moe-topk-norm-calibration"));
+        assert_eq!(parse(&[]).unwrap(), (None, MoeTopkNormCalibration::None));
+        assert_eq!(
+            parse(&["--moe-top-k", "4", "--moe-topk-norm-calibration", "token_alpha"]).unwrap(),
+            (Some(4), MoeTopkNormCalibration::TokenAlpha)
+        );
+        assert_eq!(
+            parse(&["--moe-top-k", "16", "--moe-topk-norm-calibration", "token-alpha"]).unwrap(),
+            (Some(16), MoeTopkNormCalibration::TokenAlpha)
+        );
+        assert_eq!(
+            parse(&["--moe-top-k=4", "--moe-topk-norm-calibration=token_alpha"]).unwrap(),
+            (Some(4), MoeTopkNormCalibration::TokenAlpha)
+        );
+        assert_eq!(
+            parse(&["--moe-top-k", "4", "--moe-top-k", "12"]).unwrap(),
+            (Some(12), MoeTopkNormCalibration::None)
+        );
+        for bad in ["0", "17", "-1", "abc", "--moe-topk-norm-calibration"] {
+            assert!(parse(&["--moe-top-k", bad]).is_err(), "expected err for --moe-top-k {bad}");
+        }
+        for bad in ["--moe-top-k=", "--moe-top-k=0", "--moe-top-k=17", "--moe-topk-norm-calibration=", "--moe-topk-norm-calibration=global_alpha"] {
+            assert!(parse(&[bad]).is_err(), "expected err for {bad}");
+        }
+        assert!(parse(&["--moe-top-k"]).is_err());
+        assert!(parse(&["--moe-topk-norm-calibration"]).is_err());
+        assert!(parse(&["--moe-topk-norm-calibration", "global_alpha"]).is_err());
+        assert!(parse(&["--moe-topk-norm-calibration", "--moe-top-k"]).is_err());
+        assert!(parse(&["--moe-top-k", "4", "--moe-top-k", "0"]).is_err());
     }
 
     #[test]

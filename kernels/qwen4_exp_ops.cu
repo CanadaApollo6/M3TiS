@@ -1035,7 +1035,7 @@ __device__ __forceinline__ void q4_wait_routes_impl(const unsigned* row, const u
         unsigned long long start, now;
         asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
         while (!value) {
-            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(row + 11) : "memory");
+            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(row + Q4_ROUTE_GRANT) : "memory");
             if (value) break;
             asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
             if (now - start > timeout_ns) {
@@ -1075,6 +1075,54 @@ extern "C" __global__ void q4_wait_routes_e256(const unsigned* row, const unsign
     q4_wait_routes_impl<256, 8>(row, missing, picks, map, slots, mapped, uids, count, members, miss_only, fault, timeout_ns);
 }
 
+extern "C" __global__ void q4_publish_routes_topk(
+        const int* picks, const int* map, unsigned* row, unsigned* missing,
+        int* mapped, int* uids, int* count, int* members, int num_experts, int top_k) {
+    const unsigned lane = threadIdx.x;
+    const bool active = lane < unsigned(top_k);
+    const unsigned expert = active ? unsigned(picks[lane]) : 0u;
+    const int slot = (active && expert < unsigned(num_experts)) ? map[expert] : -1;
+    const unsigned misses = __ballot_sync(0xffffffffu, active && slot < 0);
+    if (mapped) q4_record_singleton_groups_dyn(lane, top_k, slot, slot >= 0, mapped, uids, count, members);
+    if (active) row[lane] = expert;
+    __threadfence_system();
+    __syncwarp();
+    if (!lane) {
+        if (missing) *missing = misses;
+        const unsigned status = misses ? 2u : 1u;
+        asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(row + Q4_ROUTE_STATUS), "r"(status) : "memory");
+    }
+}
+
+extern "C" __global__ void q4_wait_routes_topk(
+        const unsigned* row, const unsigned* missing, const int* picks, const int* map,
+        int slots, int* mapped, int* uids, int* count, int* members, int miss_only,
+        unsigned* fault, unsigned long long timeout_ns, int num_experts, int top_k) {
+    const unsigned lane = threadIdx.x;
+    if (!lane && *missing) {
+        unsigned value;
+        asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(fault) : "memory");
+        unsigned long long start, now;
+        asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(start));
+        while (!value) {
+            asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(value) : "l"(row + Q4_ROUTE_GRANT) : "memory");
+            if (value) break;
+            asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(now));
+            if (now - start > timeout_ns) {
+                asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(fault), "r"(1u) : "memory");
+                break;
+            }
+            __nanosleep(128);
+        }
+    }
+    __syncwarp();
+    const unsigned expert = lane < unsigned(top_k) ? unsigned(picks[lane]) : unsigned(num_experts);
+    const int slot = expert < unsigned(num_experts) ? map[expert] : -1;
+    const bool valid = slot >= 0 && slot < slots;
+    q4_record_singleton_groups_dyn(lane, top_k, slot, valid && (!miss_only || (*missing & (1u << lane))),
+                                   mapped, uids, count, members);
+}
+
 // Pre-gating: before a layer routes, wait until the host has finished prefetching
 // that layer's predicted experts and flushed the slot map. Bounded like q4_wait_routes.
 extern "C" __global__ void q4_wait_flag(const unsigned* flag, unsigned* fault,
@@ -1095,10 +1143,10 @@ extern "C" __global__ void q4_wait_flag(const unsigned* flag, unsigned* fault,
     }
 }
 
-// Verify graph route rows: a layer's mapped row holds `count` (at most 96) expert IDs, then
+// Verify graph route rows: a layer's mapped row holds `count` (at most 128) expert IDs, then
 // the status word at Q4_VERIFY_STATUS (1, or 2 when an expert has no VRAM slot) and the host's
 // grant at Q4_VERIFY_GRANT. One block of 128 threads.
-#define Q4_VERIFY_STATUS 96
+#define Q4_VERIFY_STATUS 128
 extern "C" __global__ void q4_publish_rows(const int* picks, const int* map, unsigned* row,
                                            unsigned* missing, int count, int num_experts) {
     const int i = threadIdx.x;
@@ -1141,7 +1189,7 @@ extern "C" __global__ void q4_wait_rows(const unsigned* grant, const unsigned* m
 // Verify graph split-wave route rows: publish expert IDs to host, record resident slots
 // into `hit_slots` (-1 on miss) and per-pick miss flags so the hit wave can run beside
 // host RAM->VRAM demand transfers while `q4_wait_rows_split` resolves only the misses.
-#define Q4_VERIFY_STATUS 96
+#define Q4_VERIFY_STATUS 128
 extern "C" __global__ void q4_publish_rows_split(
     const int* picks, const int* map, unsigned* row, unsigned* missing,
     int* hit_slots, unsigned char* miss_flags, int vram_slots, int count, int num_experts) {

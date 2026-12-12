@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Widest verify graph: the q4_flash_decode and per-row HC site limit.
 pub(in crate::qwen4_exp) const MAX_ROWS: usize = 8;
-/// Words per layer in the mapped route rows: up to 96 expert IDs, the status, the grant.
-const WORDS: usize = 128;
-const STATUS: usize = 96;
-const GRANT: usize = 97;
+/// Words per layer in the mapped route rows: up to 128 expert IDs, the status, the grant.
+const WORDS: usize = 160;
+const STATUS: usize = 128;
+const GRANT: usize = 129;
 /// Control row offsets (at `layers * WORDS + offset`): timeout fault and layer-1 PLE ready flag.
 const CTRL_FAULT: usize = 0;
 const CTRL_PLE_READY: usize = 1;

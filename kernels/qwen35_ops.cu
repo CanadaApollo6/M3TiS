@@ -174,8 +174,8 @@ __device__ __forceinline__ float load_logit(const float* p) { return Coherent ? 
 
 template<bool Coherent>
 __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, int r, int32_t E, int32_t top_k,
-        int32_t* __restrict__ out_picks, float* __restrict__ out_wts, const int32_t* __restrict__ miss_map,
-        uint32_t* __restrict__ missing) {
+        int32_t norm_k, int32_t* __restrict__ out_picks, float* __restrict__ out_wts,
+        const int32_t* __restrict__ miss_map, uint32_t* __restrict__ missing) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -220,7 +220,8 @@ __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, i
     for (int e = tid; e < E; e += 256) {
         probs[e] *= inv_sum;
     }
-    if (E == 512 && top_k == 10) {
+    const int32_t eff_norm_k = (norm_k > 0) ? min(norm_k, E) : top_k;
+    if (E == 512 && top_k == 10 && eff_norm_k == 10) {
         // Each thread just normalized its two entries. Preserve the general router's
         // handling of nonfinite probabilities as well as its original tie order.
         if (__syncthreads_and(isfinite(probs[tid]) && isfinite(probs[tid + 256]))) {
@@ -228,7 +229,7 @@ __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, i
             if (miss_map && warp == 0) record_misses(out_picks + r * 10, top_k, E, miss_map, missing);
             return;
         }
-    } else if (E == 256 && top_k == 8) {
+    } else if (E == 256 && top_k == 8 && eff_norm_k == 8) {
         if (__syncthreads_and(isfinite(probs[tid]))) {
             select_top8(probs, out_picks + r * 8, out_wts + r * 8);
             if (miss_map && warp == 0) record_misses(out_picks + r * 8, top_k, E, miss_map, missing);
@@ -240,8 +241,9 @@ __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, i
 
     __shared__ int32_t chosen_idx[32];
     __shared__ float chosen_val[32];
+    const int32_t n_pick = max(top_k, eff_norm_k);
     float w_sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < n_pick; ++k) {
         float best_v = -1.0f;
         int32_t best_i = -1;
         for (int e = tid; e < E; e += 256) {
@@ -268,22 +270,35 @@ __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, i
         __syncthreads();
         if (tid == 0) {
             float gv = -1.0f;
-            int32_t gi = 0;
+            int32_t gi = -1;
             for (int w = 0; w < 8; ++w) {
-                if (smem_v[w] > gv || (smem_v[w] == gv && smem_i[w] < gi)) {
+                if (smem_i[w] >= 0 && (smem_v[w] > gv || (smem_v[w] == gv && (gi < 0 || smem_i[w] < gi)))) {
                     gv = smem_v[w];
                     gi = smem_i[w];
                 }
             }
-            chosen_idx[k] = gi;
-            chosen_val[k] = gv;
-            probs[gi] = -2.0f;
+            if (gi >= 0) {
+                chosen_idx[k] = gi;
+                chosen_val[k] = gv;
+                probs[gi] = -2.0f;
+            } else {
+                int32_t fb = 0;
+                for (int e = 0; e < E; ++e) {
+                    if (!(probs[e] == -2.0f)) {
+                        fb = e;
+                        probs[e] = -2.0f;
+                        break;
+                    }
+                }
+                chosen_idx[k] = fb;
+                chosen_val[k] = 0.0f;
+            }
         }
         __syncthreads();
     }
 
     if (tid == 0) {
-        for (int k = 0; k < top_k; ++k) w_sum += chosen_val[k];
+        for (int k = 0; k < eff_norm_k; ++k) w_sum += chosen_val[k];
         const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
         for (int k = 0; k < top_k; ++k) {
             out_picks[(size_t)r * top_k + k] = chosen_idx[k];
@@ -1653,11 +1668,13 @@ __global__ void m3tis_qwen35_softmax_topk(
     int32_t E,
     int32_t top_k,
     const int32_t* __restrict__ miss_map, // optional [E] -> slot (< 0: not resident), rows == 1 only
-    uint32_t* __restrict__ missing        // bit k set when pick k has no slot
+    uint32_t* __restrict__ missing,       // bit k set when pick k has no slot
+    int32_t norm_k                        // 0 or top_k = standard renorm; >0 = token_alpha denominator top-norm_k mass
 ) {
     const int r = blockIdx.x;
     if (r >= rows) return;
-    m3tis_q35::softmax_topk_row<false>(logits + (size_t)r * E, r, E, top_k, out_picks, out_wts, miss_map, missing);
+    m3tis_q35::softmax_topk_row<false>(
+        logits + (size_t)r * E, r, E, top_k, norm_k, out_picks, out_wts, miss_map, missing);
 }
 
 // 7a1. Qwen4 decode router for one row: the 2,560 x 512 FP16 projection and softmax top-10 in one
@@ -1736,7 +1753,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
         e = m3tis_q35::store_top10(key, probs, out_picks, out_wts);
     } else {
         // Nonfinite probabilities: the general router's tie order, as m3tis_qwen35_softmax_topk.
-        m3tis_q35::softmax_topk_row<true>(logits, 0, 512, 10, out_picks, out_wts, nullptr, nullptr);
+        m3tis_q35::softmax_topk_row<true>(logits, 0, 512, 10, 0, out_picks, out_wts, nullptr, nullptr);
         __syncthreads();
         if (warp) return;
         e = lane < 10 ? out_picks[lane] : 0;
@@ -1819,7 +1836,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one_e256(
         if (warp) return;
         e = m3tis_q35::store_top8(key, probs, out_picks, out_wts);
     } else {
-        m3tis_q35::softmax_topk_row<true>(logits, 0, 256, 8, out_picks, out_wts, nullptr, nullptr);
+        m3tis_q35::softmax_topk_row<true>(logits, 0, 256, 8, 0, out_picks, out_wts, nullptr, nullptr);
         __syncthreads();
         if (warp) return;
         e = lane < 8 ? out_picks[lane] : 0;
@@ -1854,7 +1871,8 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
     int32_t rows,
     int32_t E,
     int32_t top_k,
-    int32_t vram_slots
+    int32_t vram_slots,
+    int32_t norm_k
 ) {
     __shared__ int32_t sh_pick[256];
     __shared__ int32_t warp_tot[16];
@@ -1930,10 +1948,12 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
         }
     }
 
+    const int32_t eff_norm_k = (norm_k > 0) ? min(norm_k, E) : top_k;
+    const int32_t n_pick = max(top_k, eff_norm_k);
     int32_t my_e = -1;
     float my_v = 0.0f;
     float w_sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < n_pick; ++k) {
         float best_v = -1.0f;
         int32_t best_i = -1;
         if (E <= 256) {
@@ -1968,6 +1988,32 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
                 best_i = oi;
             }
         }
+        if (best_i < 0) {
+            int32_t fb_i = E;
+            if (E <= 256) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int e = (i << 5) + lane;
+                    if (e < E && !(p[i] == -2.0f) && e < fb_i) fb_i = e;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (i < n_it) {
+                        const int e = (i << 5) + lane;
+                        if (e < E && !(p[i] == -2.0f) && e < fb_i) fb_i = e;
+                    }
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                fb_i = min(fb_i, __shfl_xor_sync(0xffffffffu, fb_i, off));
+            }
+            if (fb_i < E) {
+                best_i = fb_i;
+                best_v = 0.0f;
+            }
+        }
         if (best_i >= 0 && (best_i & 31) == lane) {
             const int bi = best_i >> 5;
             if (E <= 256) {
@@ -1982,11 +2028,11 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
                 }
             }
         }
-        if (lane == k) {
+        if (k < top_k && lane == k) {
             my_e = best_i;
-            my_v = best_v;
+            my_v = (best_i >= 0) ? best_v : 0.0f;
         }
-        w_sum += best_v;
+        if (k < eff_norm_k && best_i >= 0) w_sum += best_v;
     }
 
     if (lane < top_k) {
@@ -2065,7 +2111,8 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
     float residency_bias,
     int32_t strict_k,
     float dyn_topk_mass,
-    int32_t dyn_topk_min_k
+    int32_t dyn_topk_min_k,
+    int32_t norm_k
 ) {
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -2122,6 +2169,65 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
 
     __shared__ int32_t chosen_idx[32];
     __shared__ float chosen_val[32];
+    __shared__ float sh_ub_mass;
+    const int32_t eff_norm_k = (norm_k > 0) ? min(norm_k, E) : 0;
+    if (eff_norm_k > 0) {
+        for (int k = 0; k < eff_norm_k; ++k) {
+            float best_v = -1.0f;
+            int32_t best_i = -1;
+            for (int e = tid; e < E; e += 256) {
+                const float p = probs[e];
+                if (p > best_v || (p == best_v && (best_i < 0 || e < best_i))) {
+                    best_v = p;
+                    best_i = e;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+                if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0) {
+                smem_v[warp] = best_v;
+                smem_i[warp] = best_i;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float gv = -1.0f;
+                int32_t gi = -1;
+                for (int w = 0; w < 8; ++w) {
+                    if (smem_i[w] >= 0 && (smem_v[w] > gv || (smem_v[w] == gv && (gi < 0 || smem_i[w] < gi)))) {
+                        gv = smem_v[w];
+                        gi = smem_i[w];
+                    }
+                }
+                if (gi >= 0) {
+                    chosen_idx[k] = gi;
+                    chosen_val[k] = probs[gi];
+                    probs[gi] = -2.0f;
+                } else {
+                    chosen_idx[k] = -1;
+                    chosen_val[k] = 0.0f;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float ub = 0.0f;
+            for (int k = 0; k < eff_norm_k; ++k) {
+                if (chosen_idx[k] >= 0) {
+                    ub += chosen_val[k];
+                    probs[chosen_idx[k]] = chosen_val[k];
+                }
+            }
+            sh_ub_mass = ub;
+        }
+        __syncthreads();
+    }
     for (int k = 0; k < top_k; ++k) {
         const bool apply_rb = has_rb && (k >= strict_k);
         float best_v = -1.0f;
@@ -2155,16 +2261,29 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
         __syncthreads();
         if (tid == 0) {
             float gv = -1.0f;
-            int32_t gi = 0;
+            int32_t gi = -1;
             for (int w = 0; w < 8; ++w) {
-                if (smem_v[w] > gv || (smem_v[w] == gv && smem_i[w] < gi)) {
+                if (smem_i[w] >= 0 && (smem_v[w] > gv || (smem_v[w] == gv && (gi < 0 || smem_i[w] < gi)))) {
                     gv = smem_v[w];
                     gi = smem_i[w];
                 }
             }
-            chosen_idx[k] = gi;
-            chosen_val[k] = probs[gi]; // ALWAYS use true unbiased softmax probability!
-            probs[gi] = -2.0f;
+            if (gi >= 0) {
+                chosen_idx[k] = gi;
+                chosen_val[k] = probs[gi]; // ALWAYS use true unbiased softmax probability!
+                probs[gi] = -2.0f;
+            } else {
+                int32_t fb = 0;
+                for (int e = 0; e < E; ++e) {
+                    if (!(probs[e] == -2.0f)) {
+                        fb = e;
+                        probs[e] = -2.0f;
+                        break;
+                    }
+                }
+                chosen_idx[k] = fb;
+                chosen_val[k] = 0.0f;
+            }
         }
         __syncthreads();
     }
@@ -2188,7 +2307,8 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
             kept_sum = cum;
         }
 
-        const float inv_w = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 1.0f;
+        const float denom = (eff_norm_k > 0) ? sh_ub_mass : kept_sum;
+        const float inv_w = (denom > 0.0f) ? (1.0f / denom) : 1.0f;
         for (int k = 0; k < top_k; ++k) {
             if (k < kept) {
                 out_picks[(size_t)r * top_k + k] = chosen_idx[k];

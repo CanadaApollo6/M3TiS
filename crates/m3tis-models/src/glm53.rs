@@ -172,6 +172,37 @@ impl DenseExl3Mode {
     }
 }
 
+/// Test-time MoE Top-K norm calibration ("Watch Your Norms", arXiv:2612.13386 Eq. 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoeTopkNormCalibration {
+    /// Standard post-selection renormalization (`sum(topk_weights) == 1`).
+    #[default]
+    None,
+    /// Per-token probability mass calibration: multiplies renormalized top-`r` weights by
+    /// `mass_r / mass_{k_train}`, equivalently normalizing selected probabilities by the
+    /// original top-`k_train` softmax mass (`p_i / sum_{j in top-k_train} p_j`).
+    TokenAlpha,
+}
+
+impl MoeTopkNormCalibration {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "token_alpha" | "token-alpha" => Ok(Self::TokenAlpha),
+            other => Err(format!(
+                "invalid --moe-topk-norm-calibration '{other}' (expected none|token_alpha)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TokenAlpha => "token_alpha",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Glm53LoadOptions {
     /// Pack large dense/attention/shared linears to on-GPU affine Q4 (`gs=64`).
@@ -228,6 +259,10 @@ pub struct Glm53LoadOptions {
     /// Runtime multiplier applied to learned Block-Exit Ark-GDN router thresholds (`1.0` = default trained budget;
     /// meaningful for positive learned thresholds).
     pub ark_gdn_threshold_scale: f32,
+    /// Optional test-time MoE active expert count override (`1..=16`; `None` = checkpoint `num_experts_per_tok`).
+    pub moe_top_k: Option<usize>,
+    /// Test-time MoE Top-K norm calibration mode (`None` = standard renormalization; `TokenAlpha` = Eq. 4 mass ratio).
+    pub moe_topk_norm_calibration: MoeTopkNormCalibration,
     /// Pack DFlash2 drafter linears to Q4 (`gs=64`, ~650 MiB VRAM vs ~2.2 GiB BF16).
     pub pack_drafter_q4: bool,
     /// Pack DFlash2 drafter linears to Q3 (`gs=64`, ~505 MiB VRAM -> +20 VRAM experts & -22% draft HBM, 100% lossless!).
@@ -274,6 +309,8 @@ impl Default for Glm53LoadOptions {
             lora_dir: None,
             ark_gdn_dir: None,
             ark_gdn_threshold_scale: 1.0,
+            moe_top_k: None,
+            moe_topk_norm_calibration: MoeTopkNormCalibration::None,
             pack_drafter_q4: true,
             pack_drafter_q3: false,
             prefix_cache_slots: 4,
@@ -3047,6 +3084,7 @@ impl Glm53Model {
         pack_path: &Path,
         opts: &Glm53LoadOptions,
     ) -> Result<(Self, Glm53State), Box<dyn Error>> {
+        crate::engine::validate_moe_routing_arch(crate::engine::ModelArch::Glm5Next, opts)?;
         let t0 = Instant::now();
         m3tis_format::PackCatalog::open_exl3(pack_path)?;
         let cfg = Glm53Config::default();

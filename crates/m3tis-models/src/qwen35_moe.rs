@@ -75,6 +75,7 @@ pub struct Qwen35MoeConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_experts: usize,
+    pub k_train: usize,
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
@@ -266,6 +267,7 @@ impl Qwen35MoeConfig {
             hidden_size,
             intermediate_size,
             num_experts,
+            k_train: num_experts_per_tok,
             num_experts_per_tok,
             moe_intermediate_size,
             shared_expert_intermediate_size,
@@ -2699,6 +2701,8 @@ pub struct Qwen35MoeModel {
     ark_params: Option<ArkGdnParams>,
     ark_weights: Vec<ArkGdnLayerWeights>,
     ark_threshold_scale: f32,
+    moe_norm_k: usize,
+    moe_norm_cal: crate::engine::MoeTopkNormCalibration,
     compute_stream: Stream,
     graphs_enabled: bool,
     use_ngram_copy: bool,
@@ -2720,7 +2724,32 @@ impl Qwen35MoeModel {
         if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
             st.enable_content_digest();
         }
-        let cfg = Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
+        let mut cfg = Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
+        let moe_norm_cal = opts.moe_topk_norm_calibration;
+        let moe_norm_k = if cfg.is_dense {
+            if opts.moe_top_k.is_some()
+                || moe_norm_cal != crate::engine::MoeTopkNormCalibration::None
+            {
+                return Err(
+                    "--moe-top-k / --moe-topk-norm-calibration are only supported for MoE checkpoints"
+                        .into(),
+                );
+            }
+            0
+        } else {
+            let (active_top_k, norm_k) =
+                crate::engine::resolve_moe_routing(cfg.k_train, cfg.num_experts, opts)?;
+            cfg.num_experts_per_tok = active_top_k;
+            if active_top_k != cfg.k_train || norm_k != 0 {
+                eprintln!(
+                    "[qwen35_moe] MoE routing override: top_k={}/{} (norm_calibration={})",
+                    active_top_k,
+                    cfg.k_train,
+                    moe_norm_cal.as_str()
+                );
+            }
+            norm_k
+        };
         let vision_spec = detect_vision_spec(ckpt_dir)?;
         let compute_stream = ctx.stream()?;
         let linear = LinearKernels::load(ctx)?;
@@ -3716,8 +3745,15 @@ impl Qwen35MoeModel {
                 } else {
                     String::new()
                 };
+                let moe_route_suffix = if !cfg.is_dense
+                    && (cfg.num_experts_per_tok != cfg.k_train || moe_norm_k != 0)
+                {
+                    format!(":topk={}:nk={}", cfg.num_experts_per_tok, moe_norm_k)
+                } else {
+                    String::new()
+                };
                 let fp_str = format!(
-                    "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}{}:lora={}:{:016x}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
+                    "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}{}{}:lora={}:{:016x}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
                     cfg.is_dense as u8,
                     cfg.num_hidden_layers,
                     cfg.hidden_size,
@@ -3736,6 +3772,7 @@ impl Qwen35MoeModel {
                     wp,
                     hp,
                     dexl3_suffix,
+                    moe_route_suffix,
                     lora_applied,
                     lora_cid,
                     dr_mode,
@@ -3810,6 +3847,8 @@ impl Qwen35MoeModel {
                 ark_params,
                 ark_weights,
                 ark_threshold_scale: opts.ark_gdn_threshold_scale,
+                moe_norm_k,
+                moe_norm_cal,
                 compute_stream,
                 graphs_enabled,
                 use_ngram_copy,
@@ -4152,7 +4191,7 @@ impl Qwen35MoeModel {
                     d,
                     true,
                 )?;
-                self.ops.route_remap_group(
+                self.ops.route_remap_group_calibrated(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
                     e_cnt + 1,
@@ -4167,6 +4206,7 @@ impl Qwen35MoeModel {
                     e_cnt,
                     top_k,
                     vram_slots,
+                    self.moe_norm_k,
                 )?;
                 self.exl3.run_moe_ext_pregrouped(
                     &self.compute_stream,
@@ -4197,7 +4237,7 @@ impl Qwen35MoeModel {
                     d,
                     true,
                 )?;
-                self.ops.softmax_topk(
+                self.ops.softmax_topk_calibrated(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
                     ms.d_picks.ptr(),
@@ -4205,6 +4245,7 @@ impl Qwen35MoeModel {
                     m,
                     e_cnt,
                     top_k,
+                    self.moe_norm_k,
                 )?;
                 self.remap.remap_i32(
                     &self.compute_stream,
@@ -4267,7 +4308,14 @@ impl Qwen35MoeModel {
                 && (fwd_opts.residency_bias > 0.0 || fwd_opts.dyn_topk_mass > 0.0);
             if use_biased {
                 st.live_is_exact = false;
-                self.ops.softmax_topk_biased(
+                let biased_norm_k = if self.moe_norm_cal
+                    == crate::engine::MoeTopkNormCalibration::TokenAlpha
+                {
+                    self.cfg.k_train
+                } else {
+                    0
+                };
+                self.ops.softmax_topk_biased_calibrated(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
                     layer_map_ptr,
@@ -4277,12 +4325,13 @@ impl Qwen35MoeModel {
                     e_cnt,
                     top_k,
                     fwd_opts.residency_bias,
-                    fwd_opts.residency_strict_k,
+                    fwd_opts.residency_strict_k.min(top_k),
                     fwd_opts.dyn_topk_mass,
-                    fwd_opts.dyn_topk_min_k,
+                    fwd_opts.dyn_topk_min_k.min(top_k),
+                    biased_norm_k,
                 )?;
             } else {
-                self.ops.softmax_topk(
+                self.ops.softmax_topk_calibrated(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
                     ms.d_picks.ptr(),
@@ -4290,6 +4339,7 @@ impl Qwen35MoeModel {
                     m,
                     e_cnt,
                     top_k,
+                    self.moe_norm_k,
                 )?;
             }
 
@@ -6125,7 +6175,7 @@ impl Qwen35MoeModel {
                         d,
                         true,
                     )?;
-                    self.ops.softmax_topk(
+                    self.ops.softmax_topk_calibrated(
                         &self.compute_stream,
                         ms.router_logits.ptr(),
                         picks_slice,
@@ -6133,6 +6183,7 @@ impl Qwen35MoeModel {
                         m,
                         e_cnt,
                         top_k,
+                        self.moe_norm_k,
                     )?;
                 }
 
@@ -9150,6 +9201,7 @@ mod tests {
             hidden_size: 256,
             intermediate_size: 256,
             num_experts: 0,
+            k_train: 0,
             num_experts_per_tok: 0,
             moe_intermediate_size: 0,
             shared_expert_intermediate_size: 0,

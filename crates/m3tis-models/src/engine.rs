@@ -8,6 +8,7 @@ use crate::glm53::{
     ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary,
     SpecDecodeStats,
 };
+pub use crate::glm53::MoeTopkNormCalibration;
 use crate::inkling2::Inkling2LoopEngine;
 use crate::qwen35_moe::Qwen35MoeEngine;
 use crate::vision::{EncodedImage, VisionEmbedSpan, VisionSpec};
@@ -799,6 +800,83 @@ pub(crate) fn validate_ark_gdn_kernel_limits(
     Ok(())
 }
 
+/// Maximum supported active MoE experts per token across M3TiS fused/graph routers.
+pub const MAX_MOE_TOP_K: usize = 16;
+
+/// Validate whether `--moe-top-k` / `--moe-topk-norm-calibration` are supported for `arch`.
+pub fn validate_moe_routing_arch(
+    arch: ModelArch,
+    opts: &LoadOptions,
+) -> Result<(), Box<dyn Error>> {
+    if opts.moe_top_k.is_some()
+        || opts.moe_topk_norm_calibration != MoeTopkNormCalibration::None
+    {
+        if !matches!(
+            arch,
+            ModelArch::Qwen35Moe | ModelArch::Qwen4Exp | ModelArch::Qwen4Moe
+        ) {
+            return Err(format!(
+                "--moe-top-k / --moe-topk-norm-calibration are currently only supported for 'qwen3_5_moe', 'qwen4_exp', and 'qwen4_moe' checkpoints (detected '{}')",
+                arch.as_str()
+            )
+            .into());
+        }
+        if let Some(k) = opts.moe_top_k
+            && (k == 0 || k > MAX_MOE_TOP_K)
+        {
+            return Err(format!(
+                "invalid --moe-top-k {k}: expected 1..={MAX_MOE_TOP_K}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `(active_top_k, exact_norm_k)` for a softmax-routed MoE checkpoint with trained
+/// expert count `k_train` and `num_experts` routed experts.
+///
+/// `exact_norm_k` is `0` when standard renormalization applies (including when `TokenAlpha` is
+/// requested with `active_top_k == k_train`, where `mass_r / mass_{k_train} == 1`), and `k_train`
+/// when `TokenAlpha` is active with `active_top_k != k_train`.
+pub(crate) fn resolve_moe_routing(
+    k_train: usize,
+    num_experts: usize,
+    opts: &LoadOptions,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    if num_experts == 0 || k_train == 0 || k_train > num_experts {
+        return Err(format!(
+            "invalid checkpoint MoE routing config: num_experts_per_tok={k_train}, num_experts={num_experts}"
+        )
+        .into());
+    }
+    let max_k = MAX_MOE_TOP_K.min(num_experts);
+    let active_top_k = opts.moe_top_k.unwrap_or(k_train);
+    if active_top_k == 0 || active_top_k > max_k {
+        return Err(format!(
+            "invalid --moe-top-k {active_top_k}: expected 1..={max_k} (num_experts={num_experts})"
+        )
+        .into());
+    }
+    let norm_k = match opts.moe_topk_norm_calibration {
+        MoeTopkNormCalibration::None => 0,
+        MoeTopkNormCalibration::TokenAlpha => {
+            if k_train > 32 {
+                return Err(format!(
+                    "token_alpha norm calibration requires checkpoint num_experts_per_tok <= 32 (got {k_train})"
+                )
+                .into());
+            }
+            if active_top_k != k_train {
+                k_train
+            } else {
+                0
+            }
+        }
+    };
+    Ok((active_top_k, norm_k))
+}
+
 /// CPU-only prerequisite check mirroring [`open_engine`]'s architecture dispatch, config parsing,
 /// pack validation, and Ark-GDN adapter compatibility rules without touching CUDA.
 pub fn preflight_engine_cpu(
@@ -807,6 +885,7 @@ pub fn preflight_engine_cpu(
     opts: &LoadOptions,
 ) -> Result<ModelArch, Box<dyn Error>> {
     let arch = detect_model_arch(ckpt_dir)?;
+    validate_moe_routing_arch(arch, opts)?;
     if opts.ark_gdn_dir.is_some()
         && !matches!(
             arch,
@@ -866,6 +945,7 @@ pub fn preflight_engine_cpu(
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             let cfg = crate::qwen35_moe::Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
             if !cfg.is_dense {
+                resolve_moe_routing(cfg.num_experts_per_tok, cfg.num_experts, opts)?;
                 let catalog = m3tis_format::PackCatalog::open_exl3(pack_path)?;
                 if catalog.layers != cfg.num_hidden_layers
                     || catalog.experts_per_layer != cfg.num_experts
@@ -952,6 +1032,7 @@ pub fn open_engine(
     opts: &LoadOptions,
 ) -> Result<Box<dyn InferenceEngine>, Box<dyn Error>> {
     let arch = detect_model_arch(ckpt_dir)?;
+    validate_moe_routing_arch(arch, opts)?;
     if opts.ark_gdn_dir.is_some()
         && !matches!(
             arch,
@@ -1500,5 +1581,37 @@ mod tests {
         assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 320, 16, 8)).is_err());
         assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 257, 8)).is_err());
         assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 16, 257)).is_err());
+    }
+
+    #[test]
+    fn resolve_moe_routing_and_arch_validation() {
+        let mut opts = LoadOptions::default();
+        assert_eq!(resolve_moe_routing(8, 256, &opts).unwrap(), (8, 0));
+        assert!(validate_moe_routing_arch(ModelArch::Qwen3, &opts).is_ok());
+
+        opts.moe_top_k = Some(4);
+        opts.moe_topk_norm_calibration = MoeTopkNormCalibration::TokenAlpha;
+        assert_eq!(resolve_moe_routing(8, 256, &opts).unwrap(), (4, 8));
+        assert!(validate_moe_routing_arch(ModelArch::Qwen35Moe, &opts).is_ok());
+        assert!(validate_moe_routing_arch(ModelArch::Qwen4Exp, &opts).is_ok());
+        assert!(validate_moe_routing_arch(ModelArch::Qwen4Moe, &opts).is_ok());
+        assert!(validate_moe_routing_arch(ModelArch::Qwen35Dense, &opts).is_err());
+        assert!(validate_moe_routing_arch(ModelArch::Glm5Next, &opts).is_err());
+
+        opts.moe_top_k = Some(16);
+        assert_eq!(resolve_moe_routing(8, 256, &opts).unwrap(), (16, 8));
+        assert_eq!(resolve_moe_routing(10, 512, &opts).unwrap(), (16, 10));
+
+        // Same active top_k as k_train collapses exact norm_k to 0 (identity mass ratio).
+        opts.moe_top_k = Some(8);
+        assert_eq!(resolve_moe_routing(8, 256, &opts).unwrap(), (8, 0));
+
+        // Out-of-bounds top_k rejected cleanly.
+        opts.moe_top_k = Some(0);
+        assert!(resolve_moe_routing(8, 256, &opts).is_err());
+        opts.moe_top_k = Some(MAX_MOE_TOP_K + 1);
+        assert!(resolve_moe_routing(8, 256, &opts).is_err());
+        opts.moe_top_k = Some(12);
+        assert!(resolve_moe_routing(4, 8, &opts).is_err());
     }
 }

@@ -114,11 +114,34 @@ impl Qwen4ExpOps {
 
     /// Load Qwen4 CUDA ops specialized for `dim = 2560` (`qwen4_exp` 125B) or `dim = 2048` (`qwen4_moe` 35B-A3B).
     pub fn load_for_dim(ctx: &Arc<CudaContext>, dim: usize) -> Result<Self> {
-        let (d, r, e, top_k, nh_v, d_suf, r_suf, e_suf, k_suf, h_suf, v_suf, ng_suf, rtr_tc) = match dim {
-            2560 => (2560, 320, 512, 10, 48, "", "", "", "", "", "", "", "q4_router_tc"),
-            2048 => (2048, 256, 256, 8, 32, "_d2048", "_r256", "_e256", "_k2048", "_h16", "_v32", "_128", "q4_router_tc_k2048_n256"),
+        let default_top_k = match dim {
+            2560 => 10,
+            2048 => 8,
+            _ => {
+                return Err(crate::CudaError {
+                    op: "Qwen4ExpOps::load_for_dim",
+                    code: -1,
+                    msg: format!("unsupported Qwen4 hidden dim: {dim}"),
+                });
+            }
+        };
+        Self::load_for_dim_with_top_k(ctx, dim, default_top_k)
+    }
+
+    /// Load Qwen4 CUDA ops specialized for `dim` and an active MoE `top_k` (`1..=16`).
+    pub fn load_for_dim_with_top_k(ctx: &Arc<CudaContext>, dim: usize, top_k: usize) -> Result<Self> {
+        if !(1..=16).contains(&top_k) {
+            return Err(crate::CudaError {
+                op: "Qwen4ExpOps::load_for_dim_with_top_k",
+                code: -1,
+                msg: format!("unsupported Qwen4 top_k: {top_k} (expected 1..=16)"),
+            });
+        }
+        let (d, r, e, nh_v, d_suf, r_suf, _e_suf, k_suf, h_suf, v_suf, ng_suf, rtr_tc) = match dim {
+            2560 => (2560, 320, 512, 48, "", "", "", "", "", "", "", "q4_router_tc"),
+            2048 => (2048, 256, 256, 32, "_d2048", "_r256", "_e256", "_k2048", "_h16", "_v32", "_128", "q4_router_tc_k2048_n256"),
             _ => return Err(crate::CudaError {
-                op: "Qwen4ExpOps::load_for_dim",
+                op: "Qwen4ExpOps::load_for_dim_with_top_k",
                 code: -1,
                 msg: format!("unsupported Qwen4 hidden dim: {dim}"),
             }),
@@ -135,8 +158,8 @@ impl Qwen4ExpOps {
             top_k,
             nh_v,
             expand: m.function("q4_expand")?,
-            publish_routes: f(format!("q4_publish_routes{e_suf}"))?,
-            wait_routes: f(format!("q4_wait_routes{e_suf}"))?,
+            publish_routes: m.function("q4_publish_routes_topk")?,
+            wait_routes: m.function("q4_wait_routes_topk")?,
             wait_flag: m.function("q4_wait_flag")?,
             publish_rows: m.function("q4_publish_rows")?,
             wait_rows: m.function("q4_wait_rows")?,
@@ -244,11 +267,14 @@ impl Qwen4ExpOps {
     pub fn publish_routes(&self, stream: &Stream, mut ids: CuDevicePtr, mut map: CuDevicePtr,
                           mut row: CuDevicePtr, mut miss: CuDevicePtr, groups: Option<[CuDevicePtr; 4]>) -> Result<()> {
         let [mut mapped, mut uids, mut count, mut members] = groups.unwrap_or([0; 4]);
+        let mut num_experts = self.e as i32;
+        let mut top_k = self.top_k as i32;
         let mut args = [(&raw mut ids).cast(), (&raw mut map).cast(), (&raw mut row).cast(), (&raw mut miss).cast(),
-            (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(), (&raw mut members).cast()];
+            (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(), (&raw mut members).cast(),
+            (&raw mut num_experts).cast(), (&raw mut top_k).cast()];
         unsafe { self.publish_routes.launch((1,1,1), (32,1,1), 0, stream, &mut args) }
     }
-    /// Resolve the singleton graph's ten slot IDs after the host has serviced any misses.
+    /// Resolve the singleton graph's slot IDs after the host has serviced any misses.
     /// A wait longer than `timeout_ns` sets the mapped `fault` word, and later waits that
     /// see it stop waiting; the host must read `fault` after the replay.
     #[allow(clippy::too_many_arguments)]
@@ -258,19 +284,22 @@ impl Qwen4ExpOps {
                        miss_only: bool, mut fault: CuDevicePtr, mut timeout_ns: u64) -> Result<()> {
         let mut size = slots as i32;
         let mut filter = i32::from(miss_only);
+        let mut num_experts = self.e as i32;
+        let mut top_k = self.top_k as i32;
         let mut args = [(&raw mut row).cast(), (&raw mut miss).cast(), (&raw mut picks).cast(),
             (&raw mut map).cast(), (&raw mut size).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(),
             (&raw mut count).cast(), (&raw mut members).cast(), (&raw mut filter).cast(),
-            (&raw mut fault).cast(), (&raw mut timeout_ns).cast()];
+            (&raw mut fault).cast(), (&raw mut timeout_ns).cast(),
+            (&raw mut num_experts).cast(), (&raw mut top_k).cast()];
         unsafe { self.wait_routes.launch((1, 1, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 
-    /// Verify graph: copy `count` routed expert IDs (10 per row, at most 96) to the layer's
+    /// Verify graph: copy `count` routed expert IDs (up to 128) to the layer's
     /// mapped `row` and release its status word (1, or 2 when `map` has no slot for one);
     /// `missing` keeps whether any expert was missing for `wait_rows`.
     pub fn publish_rows(&self, stream: &Stream, mut picks: CuDevicePtr, mut map: CuDevicePtr,
                         mut row: CuDevicePtr, mut missing: CuDevicePtr, count: usize) -> Result<()> {
-        assert!(count <= 96);
+        assert!(count <= 128);
         let mut count = count as i32;
         let mut num_experts = self.e as i32;
         let mut args = [(&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut row).cast(),
@@ -295,7 +324,7 @@ impl Qwen4ExpOps {
         mut row: CuDevicePtr, mut missing: CuDevicePtr, mut hit_slots: CuDevicePtr,
         mut miss_flags: CuDevicePtr, vram_slots: usize, count: usize,
     ) -> Result<()> {
-        assert!(count <= 96);
+        assert!(count <= 128);
         let (mut slots_i, mut count_i, mut num_experts) = (vram_slots as i32, count as i32, self.e as i32);
         let mut args = [
             (&raw mut picks).cast(), (&raw mut map).cast(), (&raw mut row).cast(),
@@ -314,7 +343,7 @@ impl Qwen4ExpOps {
         mut miss_slots: CuDevicePtr, vram_slots: usize, count: usize,
         mut fault: CuDevicePtr, mut timeout_ns: u64,
     ) -> Result<()> {
-        assert!(count <= 96);
+        assert!(count <= 128);
         let (mut slots_i, mut count_i, mut num_experts) = (vram_slots as i32, count as i32, self.e as i32);
         let mut args = [
             (&raw mut grant).cast(), (&raw mut missing).cast(), (&raw mut picks).cast(),

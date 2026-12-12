@@ -62,7 +62,9 @@ pub(super) struct Qwen4Dims {
     pub hc_lowrank: usize,
     pub num_layers: usize,
     pub num_experts: usize,
+    pub k_train: usize,
     pub top_k: usize,
+    pub norm_k: usize,
     pub moe_inter: usize,
     pub attn_heads: usize,
     pub q_dim: usize,
@@ -84,7 +86,9 @@ impl Qwen4Dims {
         hc_lowrank: 320,
         num_layers: 48,
         num_experts: 512,
+        k_train: 10,
         top_k: 10,
+        norm_k: 0,
         moe_inter: 640,
         attn_heads: 24,
         q_dim: 6144,
@@ -106,7 +110,9 @@ impl Qwen4Dims {
         hc_lowrank: 256,
         num_layers: 40,
         num_experts: 256,
+        k_train: 8,
         top_k: 8,
+        norm_k: 0,
         moe_inter: 512,
         attn_heads: 16,
         q_dim: 4096,
@@ -119,6 +125,11 @@ impl Qwen4Dims {
         ngram_token_bytes: 16 * 130,
         compact_down_cols: 512,
     };
+
+    #[inline]
+    pub const fn uses_default_routing(self) -> bool {
+        self.top_k == self.k_train && self.norm_k == 0
+    }
 }
 // Arithmetic kernels retain the unit-4 tile shape. A prefill batch keeps several tiles'
 // residual streams resident while visiting each layer once.
@@ -403,6 +414,7 @@ pub(crate) fn preflight_cpu(
 ) -> Result<()> {
     let cfg = Qwen4ExpConfig::load(dir)?;
     let dims = cfg.dims;
+    crate::engine::resolve_moe_routing(dims.k_train, dims.num_experts, opts)?;
     let catalog = m3tis_format::PackCatalog::open_exl3(pack)
         .map_err(|e| format!("{}: {e}", pack.display()))?;
     let idx_raw = pack_identity::read_index_bytes(dir)?;
@@ -463,7 +475,7 @@ impl Qwen4ExpConfig {
             ("hc_lowrank", dims.hc_lowrank),
             ("num_hidden_layers", dims.num_layers),
             ("num_experts", dims.num_experts),
-            ("num_experts_per_tok", dims.top_k),
+            ("num_experts_per_tok", dims.k_train),
             ("moe_intermediate_size", dims.moe_inter),
             ("shared_expert_intermediate_size", dims.moe_inter),
             ("num_attention_heads", dims.attn_heads),
@@ -1320,8 +1332,21 @@ impl Qwen4ExpModel {
         // Read config.json once and reuse the exact buffer for config parsing, vision detection,
         // and cache fingerprinting so no rollback window can feed different bytes to validation.
         let cfg_raw = std::fs::read(dir.join("config.json"))?;
-        let cfg = Qwen4ExpConfig::from_bytes(&cfg_raw)?;
+        let mut cfg = Qwen4ExpConfig::from_bytes(&cfg_raw)?;
+        let (active_top_k, norm_k) =
+            crate::engine::resolve_moe_routing(cfg.dims.k_train, cfg.dims.num_experts, opts)?;
+        cfg.dims.top_k = active_top_k;
+        cfg.dims.norm_k = norm_k;
         let dims = cfg.dims;
+        if !dims.uses_default_routing() {
+            eprintln!(
+                "[{}] MoE routing override: top_k={}/{} (norm_calibration={})",
+                dims.arch.as_str(),
+                dims.top_k,
+                dims.k_train,
+                opts.moe_topk_norm_calibration.as_str()
+            );
+        }
         let depth = depth.unwrap_or(cfg.num_layers);
         if depth == 0 || depth > cfg.num_layers {
             return Err("invalid Qwen4 trunk depth".into());
@@ -1390,7 +1415,7 @@ impl Qwen4ExpModel {
         let compact = CompactMoe::new(ctx, dims, expert_rows)?;
         let route_counter = ctx.alloc_device(4)?;
         s.memset_d32_async(route_counter.ptr(), 0, 1)?;
-        let op = Qwen4ExpOps::load_for_dim(ctx, dims.d)?;
+        let op = Qwen4ExpOps::load_for_dim_with_top_k(ctx, dims.d, dims.top_k)?;
         let index_freqs = ctx.alloc_device(32 * 4)?;
         op.index_freqs(&s, index_freqs.ptr())?;
         let gdn_done = ctx.alloc_device(16 * 4)?;
@@ -2992,7 +3017,7 @@ impl Device {
     fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize,
              miss: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
         let dims = self.dims;
-        if let (1, Some((map, missing)), true) = (r, miss, fused_route()) {
+        if let (1, Some((map, missing)), true) = (r, miss, dims.uses_default_routing() && fused_route()) {
             let logits = self.temp(dims.num_experts * 4)?;
             self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
                 weights.ptr(), map, missing, self.route_counter.ptr(), None)?;
@@ -3010,7 +3035,8 @@ impl Device {
         } else {
             self.project(x, &m.router, dims.d, dims.num_experts, r, Projection::Plain)?
         };
-        self.q.softmax_topk_missing(&self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, dims.num_experts, dims.top_k, miss)?;
+        self.q.softmax_topk_missing_calibrated(
+            &self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, dims.num_experts, dims.top_k, dims.norm_k, miss)?;
         Ok(())
     }
 
@@ -3019,7 +3045,7 @@ impl Device {
     fn route_publish(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, map: CuDevicePtr,
                      missing: CuDevicePtr, row: CuDevicePtr, groups: [CuDevicePtr; 4]) -> Result<()> {
         let dims = self.dims;
-        if fused_route() {
+        if dims.uses_default_routing() && fused_route() {
             let logits = self.temp(dims.num_experts * 4)?;
             self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
                 weights.ptr(), map, missing, self.route_counter.ptr(), Some((row, groups)))?;

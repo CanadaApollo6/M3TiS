@@ -765,11 +765,14 @@ fn engine_manager_spawns_reuses_and_stops_managed_daemon_without_killing_externa
     let script = r#"#!/usr/bin/env python3
 import http.server, json, signal, sys
 
+host = "127.0.0.1"
 port = 8080
 model = "mock"
 args = sys.argv[1:]
 for i, a in enumerate(args):
-    if a == "--port" and i + 1 < len(args):
+    if a == "--host" and i + 1 < len(args):
+        host = args[i + 1]
+    elif a == "--port" and i + 1 < len(args):
         port = int(args[i + 1])
     elif a == "--model-name" and i + 1 < len(args):
         model = args[i + 1]
@@ -786,7 +789,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-srv = http.server.HTTPServer(("127.0.0.1", port), H)
+srv = http.server.HTTPServer((host, port), H)
 def _stop(*a):
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, _stop)
@@ -3557,6 +3560,267 @@ fn round5_regressions_s13_upload_r3_5_sid_r3_6_64m_s17_paused_ping() {
     st_r5.store(true, Ordering::Release);
     h_r5.join().unwrap();
 }
+
+#[test]
+fn engine_manager_enforces_extra_serve_args_on_managed_and_attached_servers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_ckpt = tmp.path().join("fake-model");
+    fs::create_dir_all(&fake_ckpt).unwrap();
+    fs::write(fake_ckpt.join("config.json"), "{}").unwrap();
+    fs::write(fake_ckpt.join("model.safetensors"), "").unwrap();
+
+    let probe_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe_l.local_addr().unwrap().port();
+    drop(probe_l);
+
+    let fake_bin = tmp.path().join("fake-m3tis");
+    let script = r#"#!/usr/bin/env python3
+import http.server, json, signal, sys
+
+host = "127.0.0.1"
+port = 8080
+model = "mock"
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--host" and i + 1 < len(args):
+        host = args[i + 1]
+    elif a == "--port" and i + 1 < len(args):
+        port = int(args[i + 1])
+    elif a == "--model-name" and i + 1 < len(args):
+        model = args[i + 1]
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            b = json.dumps({"status":"ok","model":model,"arch":"mock","vision":False,"max_ctx":32768}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+    def log_message(self, *a):
+        pass
+
+srv = http.server.HTTPServer((host, port), H)
+def _stop(*a):
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, _stop)
+srv.serve_forever()
+"#;
+    fs::write(&fake_bin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let state_dir = tmp.path().join("state");
+    let catalog = vec![CatalogModelInfo {
+        id: "model-a".to_owned(),
+        display_name: "Model A".to_owned(),
+        default_preset: "warp".to_owned(),
+        default_max_ctx: 32_768,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 4096,
+        on_disk: true,
+        local_dir: Some(fake_ckpt.clone()),
+        ark_gdn_dir: None,
+    }];
+
+    // 1. Start an UNMANAGED external server serving `model-a` on `port`.
+    let mut ext_child = std::process::Command::new(&fake_bin)
+        .args(["serve", "external", "--port", &port.to_string(), "--model-name", "model-a"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mgr_with_override = EngineManager::new(
+        format!("http://127.0.0.1:{port}"),
+        fake_bin.clone(),
+        catalog.clone(),
+        None,
+        None,
+        vec!["--moe-top-k=4".to_owned()],
+        false,
+        false,
+        state_dir.clone(),
+    )
+    .unwrap();
+    while Instant::now() < deadline && mgr_with_override.probe_health().is_none() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(mgr_with_override.probe_health().is_some());
+
+    // Unmanaged server MUST NOT be reused when extra_serve_args are requested, for either explicit or "attached".
+    for model_id in ["model-a", "attached"] {
+        let err = mgr_with_override
+            .ensure_ready(
+                &EngineSelection {
+                    model_id: model_id.to_owned(),
+                    preset: "auto".to_owned(),
+                    ark_gdn: "auto".to_owned(),
+                },
+                None,
+                &|_| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("external") || err.contains("unverified serve args"),
+            "expected unmanaged reuse rejection for {model_id}, got: {err}"
+        );
+    }
+    let _ = ext_child.kill();
+    let _ = ext_child.wait();
+
+    // 2. Spawn a MANAGED server with `--moe-top-k=4`, confirm reuse only when args match!
+    let r1 = mgr_with_override
+        .ensure_ready(
+            &EngineSelection {
+                model_id: "model-a".to_owned(),
+                preset: "auto".to_owned(),
+                ark_gdn: "auto".to_owned(),
+            },
+            None,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(!r1.attached_existing);
+    drop(r1);
+
+    let r_attached = mgr_with_override
+        .ensure_ready(
+            &EngineSelection {
+                model_id: "attached".to_owned(),
+                preset: "auto".to_owned(),
+                ark_gdn: "auto".to_owned(),
+            },
+            None,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(r_attached.attached_existing, "verified matching managed record should allow attached reuse");
+    drop(r_attached);
+
+    let mgr_different = EngineManager::new(
+        format!("http://127.0.0.1:{port}"),
+        fake_bin.clone(),
+        catalog.clone(),
+        Some(Arc::new(|_, args| {
+            if args.iter().any(|a| a == "--moe-top-k=16") {
+                return Err("rejected by preflight".to_owned());
+            }
+            Ok(())
+        })),
+        None,
+        vec!["--moe-top-k=16".to_owned()],
+        false,
+        false,
+        state_dir.clone(),
+    )
+    .unwrap();
+    let preflight_err = mgr_different
+        .ensure_ready(
+            &EngineSelection {
+                model_id: "model-a".to_owned(),
+                preset: "auto".to_owned(),
+                ark_gdn: "auto".to_owned(),
+            },
+            None,
+            &|_| {},
+        )
+        .unwrap_err();
+    assert!(preflight_err.contains("rejected by preflight"), "got: {preflight_err}");
+    // Original managed daemon must remain alive after failed preflight.
+    assert!(mgr_with_override.probe_health().is_some());
+
+    // 3. Cross-host isolation on the same port: unmanaged server on 127.0.0.2:port must NOT
+    // match the 127.0.0.1:port managed record, nor cause a swap to kill the 127.0.0.1 daemon!
+    let mut ext_other_host = std::process::Command::new(&fake_bin)
+        .args([
+            "serve",
+            "external",
+            "--host",
+            "127.0.0.2",
+            "--port",
+            &port.to_string(),
+            "--model-name",
+            "model-a",
+        ])
+        .spawn()
+        .unwrap();
+    let mgr_host2_override = EngineManager::new(
+        format!("http://127.0.0.2:{port}"),
+        fake_bin.clone(),
+        catalog.clone(),
+        None,
+        None,
+        vec!["--moe-top-k=4".to_owned()],
+        false,
+        false,
+        state_dir.clone(),
+    )
+    .unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2 && mgr_host2_override.probe_health().is_none() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(mgr_host2_override.probe_health().is_some());
+
+    for model_id in ["model-a", "attached"] {
+        let err = mgr_host2_override
+            .ensure_ready(
+                &EngineSelection {
+                    model_id: model_id.to_owned(),
+                    preset: "auto".to_owned(),
+                    ark_gdn: "auto".to_owned(),
+                },
+                None,
+                &|_| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("external") || err.contains("unverified serve args"),
+            "cross-host {model_id} with override must reject unmanaged 127.0.0.2 server, got: {err}"
+        );
+    }
+
+    // With empty overrides on 127.0.0.2:port, incompatible model swap must NOT stop 127.0.0.1:port!
+    let mgr_host2_default = EngineManager::new(
+        format!("http://127.0.0.2:{port}"),
+        fake_bin.clone(),
+        catalog,
+        None,
+        None,
+        Vec::new(),
+        false,
+        false,
+        state_dir.clone(),
+    )
+    .unwrap();
+    let r_host2 = mgr_host2_default
+        .ensure_ready(
+            &EngineSelection {
+                model_id: "model-a".to_owned(),
+                preset: "auto".to_owned(),
+                ark_gdn: "auto".to_owned(),
+            },
+            None,
+            &|_| {},
+        )
+        .unwrap();
+    assert!(r_host2.attached_existing, "empty overrides on matching unmanaged 127.0.0.2 may attach");
+    drop(r_host2);
+    // And the unrelated managed daemon on 127.0.0.1:port must still be healthy!
+    assert!(
+        mgr_with_override.probe_health().is_some(),
+        "127.0.0.2 operations must never stop the unrelated 127.0.0.1 managed daemon"
+    );
+
+    let _ = ext_other_host.kill();
+    let _ = ext_other_host.wait();
+    let _ = stop_managed_daemon(&state_dir, port);
+}
+
 
 
 

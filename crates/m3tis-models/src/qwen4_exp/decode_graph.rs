@@ -308,7 +308,7 @@ impl DecodeGraphs {
             layers.route_ready.synchronize()?;
             let ids = layers.host_ids.as_i32_mut();
             let runtime = &mut model.moe;
-            let mut keys = [0usize; 10];
+            let mut keys = [0usize; crate::engine::MAX_MOE_TOP_K];
             let keys = &mut keys[..top_k];
             for (key, &id) in keys.iter_mut().zip(ids[..top_k].iter()) {
                 *key = i * num_experts + id as usize;

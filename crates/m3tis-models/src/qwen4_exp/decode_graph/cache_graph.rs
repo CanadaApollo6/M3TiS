@@ -1,9 +1,9 @@
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const WORDS: usize = 16;
-const ROUTES_READY: usize = 10;
-const SLOTS_READY: usize = 11;
+const WORDS: usize = 32;
+const ROUTES_READY: usize = 16;
+const SLOTS_READY: usize = 17;
 /// `M3TIS_QWEN4_PREGATE=<n>`: in a split graph, each layer also runs the next layer's
 /// router on its own MoE input and publishes the top ten to a hint row (same layout as a
 /// route row). After servicing a layer, the host stages up to `n` hinted experts of the
@@ -12,7 +12,13 @@ const SLOTS_READY: usize = 11;
 /// `M3TIS_QWEN4_PREGATE_RANKS=<r>` stages only from the hint's top `r` (default all ten).
 fn pregate_ranks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("M3TIS_QWEN4_PREGATE_RANKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10).min(10))
+    *N.get_or_init(|| {
+        std::env::var("M3TIS_QWEN4_PREGATE_RANKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(crate::engine::MAX_MOE_TOP_K)
+            .min(crate::engine::MAX_MOE_TOP_K)
+    })
 }
 fn pregate_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -222,7 +228,7 @@ impl CacheGraph {
                     drop(carry.take());
                     let map = moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
                     let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
-                    if fused_route() {
+                    if dims.uses_default_routing() && fused_route() {
                         let logits = d.temp(dims.num_experts * 4)?;
                         d.q.q4_route_one(
                             &d.s, mixed.ptr(), l.moe.router.ptr(), logits.ptr(), b.picks.ptr(),
@@ -359,7 +365,8 @@ impl CacheGraph {
                     let [logits, picks, weights, unread] = &pregate;
                     d.op.linear(&gate_stream, mixed.ptr(), layers[i + 1].moe.router.ptr(), logits.ptr(),
                         dims.d, dims.num_experts, 1, Projection::Plain)?;
-                    d.q.softmax_topk(&gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, dims.num_experts, dims.top_k)?;
+                    d.q.softmax_topk_calibrated(
+                        &gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, dims.num_experts, dims.top_k, dims.norm_k)?;
                     d.op.publish_routes(&gate_stream, picks.ptr(), map + (dims.num_experts * 4) as u64,
                         hinted + ((i + 1) * WORDS * 4) as u64, unread.ptr(), None)?;
                     gate_done.record(&gate_stream)?;
@@ -524,7 +531,7 @@ impl CacheGraph {
                 };
                 let top_k = self.dims.top_k;
                 let num_experts = self.dims.num_experts;
-                let mut keys_buf = [0usize; 10];
+                let mut keys_buf = [0usize; crate::engine::MAX_MOE_TOP_K];
                 let keys = &mut keys_buf[..top_k];
                 for (slot, key) in keys.iter_mut().enumerate() {
                     // Only the GPU writes the IDs, before publishing this layer's ready flag.
@@ -532,7 +539,7 @@ impl CacheGraph {
                     if id >= num_experts { return Err("invalid Flash-Next graph expert ID".into()); }
                     *key = layer * num_experts + id;
                 }
-                let mut ids_i32 = [0i32; 10];
+                let mut ids_i32 = [0i32; crate::engine::MAX_MOE_TOP_K];
                 for (dst, &k) in ids_i32[..top_k].iter_mut().zip(keys.iter()) {
                     *dst = (k - layer * num_experts) as i32;
                 }
@@ -610,7 +617,7 @@ impl CacheGraph {
         if status == 2 && stage {
             let top_k = self.dims.top_k;
             let num_experts = self.dims.num_experts;
-            let mut keys_buf = [0usize; 10];
+            let mut keys_buf = [0usize; crate::engine::MAX_MOE_TOP_K];
             let keys = &mut keys_buf[..top_k];
             for (slot, key) in keys.iter_mut().enumerate() {
                 let id = unsafe { grants.hints.add(layer * WORDS + slot).read_volatile() } as usize;
@@ -795,6 +802,67 @@ mod tests {
         }
         assert!(elapsed >= std::time::Duration::from_nanos(TIMEOUT_NS), "{elapsed:?}");
         assert!(elapsed < std::time::Duration::from_nanos(2 * TIMEOUT_NS), "later layers waited: {elapsed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn unit5c_publish_and_wait_routes_support_top_k_4_and_16() -> Result<()> {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return Ok(());
+        };
+        let stream = ctx.stream()?;
+        for &(dim, e_cnt, top_k) in &[(2048usize, 256usize, 4usize), (2048, 256, 16), (2560, 512, 16)] {
+            let op = Qwen4ExpOps::load_for_dim_with_top_k(&ctx, dim, top_k)?;
+            let picks = ctx.alloc_device(top_k * 4)?;
+            let map = ctx.alloc_device(e_cnt * 4)?;
+            let missing = ctx.alloc_device(4)?;
+            let mut host = ctx.alloc_pinned(2 * WORDS * 4)?;
+            let mapped = host.device_ptr()?;
+            let fault = mapped + (WORDS * 4) as u64;
+            let groups = ctx.alloc_device((top_k * 3 + 1) * 4)?;
+            for i in 0..top_k {
+                stream.memset_d32_async(picks.at(i * 4), (10 + i * 3) as u32, 1)?;
+            }
+            stream.memset_d32_async(map.ptr(), u32::MAX, e_cnt)?;
+            for i in 0..top_k {
+                stream.memset_d32_async(map.at((10 + i * 3) * 4), (200 - i) as u32, 1)?;
+            }
+            host.as_mut_slice().fill(0);
+            op.publish_routes(&stream, picks.ptr(), map.ptr(), mapped, missing.ptr(), None)?;
+            op.wait_routes(
+                &stream,
+                mapped,
+                missing.ptr(),
+                picks.ptr(),
+                map.ptr(),
+                e_cnt,
+                groups.ptr(),
+                groups.at(top_k * 4),
+                groups.at(2 * top_k * 4),
+                groups.at((2 * top_k + 1) * 4),
+                false,
+                fault,
+                GRANT_TIMEOUT_NS,
+            )?;
+            let mut result = ctx.alloc_pinned((top_k * 3 + 1) * 4)?;
+            unsafe {
+                stream.dtoh_async(result.as_mut_ptr(), groups.ptr(), result.len())?;
+            }
+            stream.synchronize()?;
+            let words = host.as_i32_mut();
+            assert_eq!(words[ROUTES_READY], 1, "all-hit status for dim={dim} top_k={top_k}");
+            for i in 0..top_k {
+                assert_eq!(words[i], (10 + i * 3) as i32);
+            }
+            let data = result.as_i32_mut();
+            assert_eq!(data[2 * top_k], top_k as i32);
+            for i in 0..top_k {
+                assert_eq!(
+                    (data[i], data[top_k + i], data[2 * top_k + 1 + i]),
+                    (200 - i as i32, 200 - i as i32, i as i32)
+                );
+            }
+        }
         Ok(())
     }
 }

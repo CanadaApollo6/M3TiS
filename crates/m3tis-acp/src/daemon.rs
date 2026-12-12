@@ -77,6 +77,8 @@ struct ManagedDaemonRecord {
     model_id: String,
     preset: String,
     ark_gdn: Option<String>,
+    #[serde(default)]
+    extra_serve_args: Vec<String>,
     log_path: String,
     started_at: u64,
 }
@@ -165,6 +167,12 @@ impl EngineManager {
                     });
                 }
                 if self.no_spawn {
+                    if !self.extra_serve_args.is_empty() {
+                        return Err(format!(
+                            "m3tis serve at {} (serving '{}') could not be verified to match requested serve args {:?} (and --no-spawn is set).",
+                            self.base_url, health.model, self.extra_serve_args
+                        ));
+                    }
                     return Err(format!(
                         "m3tis serve at {} is serving '{}', not requested '{}' (and --no-spawn is set).",
                         self.base_url, health.model, sel.model_id
@@ -220,7 +228,7 @@ impl EngineManager {
         if let Some(health) = self.probe_health() {
             let rec = existing_record
                 .as_ref()
-                .filter(|r| r.port == self.port)
+                .filter(|r| r.port == self.port && r.host.eq_ignore_ascii_case(&self.host))
                 .ok_or_else(|| {
                     format!(
                         "An external m3tis serve is already running on {}:{} (serving '{}'). Stop it first or pick '{}' to attach without restarting.",
@@ -317,6 +325,7 @@ impl EngineManager {
             model_id: sel.model_id.clone(),
             preset: effective_preset.clone().unwrap_or_else(|| "auto".to_owned()),
             ark_gdn: effective_ark_gdn.as_ref().map(|p| p.display().to_string()),
+            extra_serve_args: self.extra_serve_args.clone(),
             log_path: log_path.display().to_string(),
             started_at: unix_now(),
         };
@@ -402,6 +411,21 @@ impl EngineManager {
         sel: &EngineSelection,
         record: Option<&ManagedDaemonRecord>,
     ) -> bool {
+        let verified_rec = record.filter(|r| {
+            r.port == self.port
+                && r.host.eq_ignore_ascii_case(&self.host)
+                && open_verified_daemon_pidfd(r, self.port).is_some()
+        });
+        if !self.extra_serve_args.is_empty() {
+            match verified_rec {
+                Some(rec) if rec.extra_serve_args == self.extra_serve_args => {}
+                _ => return false,
+            }
+        } else if let Some(rec) = verified_rec {
+            if !rec.extra_serve_args.is_empty() {
+                return false;
+            }
+        }
         if sel.model_id == "attached" {
             return true;
         }
@@ -418,9 +442,7 @@ impl EngineManager {
         if !model_matches {
             return false;
         }
-        if let Some(rec) = record
-            .filter(|r| r.port == self.port && open_verified_daemon_pidfd(r, self.port).is_some())
-        {
+        if let Some(rec) = verified_rec {
             if sel.preset != "auto" && !rec.preset.eq_ignore_ascii_case(&sel.preset) {
                 return false;
             }
@@ -484,6 +506,12 @@ impl EngineManager {
         &self,
         sel: &EngineSelection,
     ) -> Result<(String, Option<String>, Option<PathBuf>, Vec<String>), String> {
+        if sel.model_id == "attached" {
+            return Err(format!(
+                "Cannot reuse attached server at {} with unverified serve args {:?}. Pass an explicit --model or restart the server with matching flags.",
+                self.base_url, self.extra_serve_args
+            ));
+        }
         let ark = self.resolve_ark_gdn_for(sel);
         if let Some(ref d) = ark {
             if !is_valid_ark_gdn_dir(d) {
