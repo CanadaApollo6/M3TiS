@@ -280,6 +280,8 @@ static int consume_cqes(m3tis_uring_t* h, struct io_uring_cqe** cqes, unsigned g
     return (int)got;
 }
 
+#define M3TIS_MAX_BATCH_SQES 256
+
 // Reap up to `max_cqes` completions. If `wait_nr == 0`, strictly non-blocking user-space peek!
 int m3tis_uring_reap(
     m3tis_uring_t* h,
@@ -289,8 +291,8 @@ int m3tis_uring_reap(
     unsigned wait_nr
 ) {
     if (max_cqes == 0) return 0;
-    struct io_uring_cqe* cqes[64];
-    unsigned cap = max_cqes > 64 ? 64 : max_cqes;
+    struct io_uring_cqe* cqes[M3TIS_MAX_BATCH_SQES];
+    unsigned cap = max_cqes > M3TIS_MAX_BATCH_SQES ? M3TIS_MAX_BATCH_SQES : max_cqes;
     unsigned got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     if (got == 0 && wait_nr > 0) {
         struct io_uring_cqe* first = NULL;
@@ -307,8 +309,8 @@ int m3tis_uring_reap(
 int m3tis_uring_reap_timeout(m3tis_uring_t* h, uint64_t* out_ud, int32_t* out_res,
                              unsigned max_cqes, unsigned wait_nr, uint64_t timeout_ns) {
     if (max_cqes == 0) return 0;
-    struct io_uring_cqe* cqes[64];
-    unsigned cap = max_cqes > 64 ? 64 : max_cqes;
+    struct io_uring_cqe* cqes[M3TIS_MAX_BATCH_SQES];
+    unsigned cap = max_cqes > M3TIS_MAX_BATCH_SQES ? M3TIS_MAX_BATCH_SQES : max_cqes;
     unsigned got = io_uring_peek_batch_cqe(&h->ring, cqes, cap);
     if (got == 0 && wait_nr > 0) {
         if (timeout_ns == 0) return 0;

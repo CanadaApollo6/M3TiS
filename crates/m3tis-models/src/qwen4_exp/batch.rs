@@ -369,7 +369,9 @@ impl Qwen4ExpEngine {
         }
         let mut first_logits: Option<Vec<f32>> = None;
         let mut base = hit.cached_len;
-        for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
+        let mut chunks = prompt[hit.cached_len..].chunks(self.chunk).peekable();
+        while let Some(tokens) = chunks.next() {
+            let _ngram_pf = self.arm_next_ngram_prefetch(tokens, chunks.peek().copied());
             let chunk_mr = mrope_all
                 .as_ref()
                 .map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
@@ -444,20 +446,14 @@ impl Qwen4ExpEngine {
             .embed
             .gather_f32(tokens, &mut ws.host_emb.as_f32_mut()[..b * dims.d]);
         let has_ple = self.model.layers.len() > 1;
-        if has_ple {
-            let dst = ws.host_packed.as_mut_slice();
-            let tb = dims.ngram_token_bytes;
-            for k in 0..b {
-                let slot = slot_map[k] as usize;
-                let bytes = self
-                    .model
-                    .store
-                    .start(&[tokens[k]], histories[slot])?
-                    .finish(&mut histories[slot])?;
-                let off = k * tb;
-                dst[off..off + tb].copy_from_slice(&bytes);
-            }
-        }
+        let mut pending_ple = if has_ple {
+            let items: Vec<(i32, [i32; 2])> = (0..b)
+                .map(|k| (tokens[k], histories[slot_map[k] as usize]))
+                .collect();
+            Some(self.model.store.start_batch(&items)?)
+        } else {
+            None
+        };
 
         let s = &self.model.dev.s;
         unsafe {
@@ -467,13 +463,6 @@ impl Qwen4ExpEngine {
             s.htod_async(ws.d_row_suffix_idx.ptr(), row_suffix_idx.as_ptr().cast(), b * 4)?;
             s.htod_async(ws.d_row_lengths.ptr(), row_lengths.as_ptr().cast(), b * 4)?;
             s.htod_async(ws.d_emb.ptr(), ws.host_emb.as_ptr(), b * dims.d * 4)?;
-            if has_ple {
-                s.htod_async(
-                    ws.d_packed.ptr(),
-                    ws.host_packed.as_ptr(),
-                    b * dims.ngram_token_bytes,
-                )?;
-            }
         }
         self.model
             .dev
@@ -484,7 +473,19 @@ impl Qwen4ExpEngine {
         let mut attn_i = 0usize;
         for layer_idx in 0..self.model.layers.len() {
             if layer_idx == 1 {
+                let (bytes, next_hists) = pending_ple
+                    .take()
+                    .expect("layer one batched n-grams")
+                    .finish()?;
+                let tb = dims.ngram_token_bytes;
+                ws.host_packed.as_mut_slice()[..b * tb].copy_from_slice(&bytes);
+                for (k, next_h) in next_hists.into_iter().enumerate() {
+                    histories[slot_map[k] as usize] = next_h;
+                }
                 let d = &self.model.dev;
+                unsafe {
+                    d.s.htod_async(ws.d_packed.ptr(), ws.host_packed.as_ptr(), b * tb)?;
+                }
                 let p = &self.model.ple;
                 let e = d.temp(b * dims.d * 2)?;
                 d.op.ngram(&d.s, ws.d_packed.ptr(), p.bias.ptr(), e.ptr(), b * 16)?;

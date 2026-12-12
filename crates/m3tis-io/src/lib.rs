@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const SECTOR_BYTES: usize = 4096;
-pub const MAX_BATCH_SQES: usize = 64;
+pub const MAX_BATCH_SQES: usize = 256;
 pub const MAX_WRITE_INFLIGHT: usize = 4;
 
 const AT_FDCWD: RawFd = -100;
@@ -544,6 +544,7 @@ pub struct IoRing {
     inflight_sqes: usize,
     inflight_ids: Vec<u64>,
     poisoned: bool,
+    retired: bool,
     ioprio: u16,
     // Keep the request until its final CQE to validate length and retry EINTR.
     writes: Vec<WriteOp>,
@@ -596,6 +597,7 @@ impl IoRing {
             inflight_sqes: 0,
             inflight_ids: Vec::with_capacity(MAX_BATCH_SQES),
             poisoned: false,
+            retired: false,
             ioprio: priority.requested(),
             writes: Vec::new(),
         };
@@ -642,7 +644,7 @@ impl IoRing {
 
     #[inline]
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.poisoned || self.retired
     }
 
     #[inline]
@@ -675,7 +677,7 @@ impl IoRing {
     }
 
     fn require_idle(&self) -> io::Result<()> {
-        if self.poisoned || self.inflight_sqes != 0 || self.sq_ready() != 0 {
+        if self.is_poisoned() || self.inflight_sqes != 0 || self.sq_ready() != 0 {
             return Err(io::Error::other("io_uring ring busy or retired"));
         }
         Ok(())
@@ -954,7 +956,7 @@ impl IoRing {
         if ops.is_empty() {
             return Ok(0);
         }
-        if self.poisoned
+        if self.is_poisoned()
             || self.sq_ready() != 0
             || self.writes.len() != self.inflight_sqes
             || ops.len() > self.capacity().saturating_sub(self.inflight_sqes)
@@ -1006,7 +1008,7 @@ impl IoRing {
             let wait = wait_nr.min(self.inflight_sqes as u32);
             let n = self.reap(out_ud, out_res, wait, deadline)?;
             if self.writes.is_empty() {
-                if self.inflight_sqes == 0 && self.sq_ready() == 0 {
+                if self.inflight_sqes == 0 && self.sq_ready() == 0 && !self.retired {
                     self.poisoned = false;
                 }
                 for &r in &out_res[..n] {
@@ -1095,7 +1097,12 @@ impl IoRing {
         true
     }
 
-    fn cancel_and_drain(&mut self) -> bool {
+    /// Cancel and drain all in-flight SQEs on the owning thread, permanently retiring this ring.
+    /// Returns `true` only when every in-flight operation has been reaped and its buffers
+    /// are no longer referenced by the kernel.
+    pub fn cancel_and_drain(&mut self) -> bool {
+        self.retired = true;
+        self.poisoned = true;
         self.cancel_and_drain_inner(true)
     }
 
@@ -2133,5 +2140,89 @@ mod tests {
         io.read_demand(&ops).unwrap();
         assert_eq!(dst.0[0], 1, "open_from_fd must stay pinned to original inode v1.bin");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wide_ring_submits_full_max_batch_in_one_submission() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("m3tis_wide_batch_{}.bin", std::process::id()));
+        let mut data = vec![0u8; MAX_BATCH_SQES * SECTOR_BYTES];
+        for (i, chunk) in data.chunks_exact_mut(SECTOR_BYTES).enumerate() {
+            chunk[0] = (i & 0xff) as u8;
+            chunk[SECTOR_BYTES - 1] = ((i.wrapping_mul(31) ^ 0x5a) & 0xff) as u8;
+        }
+        std::fs::File::create(&tmp).unwrap().write_all(&data).unwrap();
+        let df = DirectFile::open(&tmp).unwrap();
+
+        #[repr(align(4096))]
+        #[derive(Clone)]
+        struct AlignedPage([u8; SECTOR_BYTES]);
+        // Declare `dsts` before `ring` so `ring` unregisters and exits before `dsts` is freed.
+        let mut dsts = vec![AlignedPage([0u8; SECTOR_BYTES]); MAX_BATCH_SQES].into_boxed_slice();
+        let mut ring = IoRing::new(MAX_BATCH_SQES as u32, false).unwrap();
+        let fixed_idx = if ring
+            .register_buffers(&[(dsts.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(dsts.as_ref()))])
+            .is_ok()
+        {
+            0
+        } else {
+            -1
+        };
+        let ops: Vec<ReadOp> = (0..MAX_BATCH_SQES)
+            .map(|i| {
+                // Reverse page order to exercise scattered offsets within one batch.
+                let page = MAX_BATCH_SQES - 1 - i;
+                ReadOp {
+                    fd: df.fd(),
+                    offset: (page * SECTOR_BYTES) as u64,
+                    dst: dsts[i].0.as_mut_ptr(),
+                    len: SECTOR_BYTES,
+                    user_data: i as u64,
+                    fixed_buf_idx: fixed_idx,
+                }
+            })
+            .collect();
+        let mut stats = IoStats::default();
+        if let Err((err, drained)) = ring.read_batch_sync_checked(&ops, &mut stats) {
+            if !drained && !ring.cancel_and_drain() {
+                std::mem::forget(dsts);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            panic!("wide batch read failed: {err}");
+        }
+        assert_eq!(stats.ops, MAX_BATCH_SQES as u64);
+        assert_eq!(stats.submissions, 1, "256-entry ring must submit 256 ops in one batch");
+        for i in 0..MAX_BATCH_SQES {
+            let page = MAX_BATCH_SQES - 1 - i;
+            assert_eq!(dsts[i].0[0], (page & 0xff) as u8);
+            assert_eq!(dsts[i].0[SECTOR_BYTES - 1], ((page.wrapping_mul(31) ^ 0x5a) & 0xff) as u8);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cancel_and_drain_permanently_retires_ring() {
+        let zero = File::open("/dev/zero").unwrap();
+        #[repr(align(4096))]
+        struct AlignedPage([u8; SECTOR_BYTES]);
+        let mut dst = Box::new(AlignedPage([0u8; SECTOR_BYTES]));
+        let mut ring = IoRing::new(4, false).unwrap();
+        assert!(ring.cancel_and_drain());
+        assert!(ring.is_poisoned());
+        // Empty reap_async must not clear permanent retirement.
+        let mut stats = IoStats::default();
+        assert_eq!(ring.reap_async(&mut [], &mut [], 0, &mut stats).unwrap(), 0);
+        assert!(ring.is_poisoned());
+        let op = ReadOp {
+            fd: zero.as_raw_fd(),
+            offset: 0,
+            dst: dst.0.as_mut_ptr(),
+            len: SECTOR_BYTES,
+            user_data: 1,
+            fixed_buf_idx: -1,
+        };
+        let (err, drained) = ring.read_batch_sync_checked(&[op], &mut stats).unwrap_err();
+        assert!(drained);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
     }
 }

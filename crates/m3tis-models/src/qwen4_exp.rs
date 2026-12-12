@@ -3937,13 +3937,29 @@ impl Qwen4ExpEngine {
             Ok(SamplerInput::Scores(d.read(logits)?))
         }
     }
+    fn arm_next_ngram_prefetch(
+        &self,
+        cur_tokens: &[i32],
+        next_tokens: Option<&[i32]>,
+    ) -> ngram::DeferredPrefetchGuard {
+        if self.model.layers.len() > 1 {
+            self.model
+                .store
+                .arm_next_prefetch(self.state.history, cur_tokens, next_tokens)
+        } else {
+            ngram::DeferredPrefetchGuard::empty()
+        }
+    }
+
     /// Consume completed diagnostic tiles before allocating the next prefill batch.
     fn visit_prefill_tiles(&mut self, tokens: &[i32],
         mut visit: impl FnMut(&mut Self, usize, &DeviceBuf, usize) -> Result<()>,
     ) -> Result<()> {
         let row_bytes = self.model.dev.dims.hd * 4;
         let mut start = 0;
-        for batch in tokens.chunks(PREFILL_BATCH) {
+        let mut chunks = tokens.chunks(PREFILL_BATCH).peekable();
+        while let Some(batch) = chunks.next() {
+            let _ngram_pf = self.arm_next_ngram_prefetch(batch, chunks.peek().copied());
             let tiles = if batch.len() <= CHUNK {
                 vec![self.model.forward(&mut self.state, batch)?]
             } else {
@@ -4256,7 +4272,9 @@ impl InferenceEngine for Qwen4ExpEngine {
                 self.state.start_prefill_tail(&mut self.model, prompt.len())?;
                 let suffix = &prompt[hit.cached_len..];
                 let mut base = hit.cached_len;
-                for tokens in suffix.chunks(self.chunk) {
+                let mut chunks = suffix.chunks(self.chunk).peekable();
+                while let Some(tokens) = chunks.next() {
+                    let _ngram_pf = self.arm_next_ngram_prefetch(tokens, chunks.peek().copied());
                     let chunk_mr = mrope_all
                         .as_ref()
                         .map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);

@@ -805,7 +805,9 @@ impl Qwen4ExpEngine {
             let mut first = None;
             let mut base = hit.cached_len;
             self.state.start_prefill_tail(&mut self.model, n)?;
-            for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
+            let mut chunks = prompt[hit.cached_len..].chunks(self.chunk).peekable();
+            while let Some(tokens) = chunks.next() {
+                let _ngram_pf = self.arm_next_ngram_prefetch(tokens, chunks.peek().copied());
                 let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let (x, taps) = self.model.prefill_batch_multimodal_with_taps(
                     &mut self.state,
@@ -1192,7 +1194,9 @@ impl Qwen4ExpEngine {
             }
             let mut first = None;
             let mut base = hit.cached_len;
-            for tokens in prompt[hit.cached_len..].chunks(self.chunk) {
+            let mut chunks = prompt[hit.cached_len..].chunks(self.chunk).peekable();
+            while let Some(tokens) = chunks.next() {
+                let _ngram_pf = self.arm_next_ngram_prefetch(tokens, chunks.peek().copied());
                 let chunk_mr = mrope_all.map(|(mp, _)| &mp[base * 3..(base + tokens.len()) * 3]);
                 let tiles = if tokens.len() <= CHUNK {
                     vec![self.model.forward_multimodal(
