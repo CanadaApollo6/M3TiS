@@ -2581,11 +2581,24 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
 }
 
 fn discover_local_ark_gdn_dir(model_id: &str, local_dir: Option<&Path>) -> Option<PathBuf> {
+    discover_local_ark_gdn_dir_with_cache(
+        model_id,
+        local_dir,
+        &registry::home_dir().join(".cache/m3tis/ark-gdn"),
+    )
+}
+
+fn discover_local_ark_gdn_dir_with_cache(
+    model_id: &str,
+    local_dir: Option<&Path>,
+    cache_root: &Path,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = local_dir {
+        candidates.push(dir.join("ark-gdn"));
         candidates.push(dir.join("ark_gdn"));
     }
-    candidates.push(registry::home_dir().join(".cache/m3tis/ark-gdn").join(model_id));
+    candidates.push(cache_root.join(model_id));
     candidates
         .into_iter()
         .find(|d| m3tis_acp::daemon::is_valid_ark_gdn_dir(d))
@@ -3199,5 +3212,57 @@ mod tests {
         assert!(build_pi_setup_opts(&s(&["--context", "0"])).is_err());
         assert!(build_pi_setup_opts(&s(&["--max-tokens", "oops"])).is_err());
         assert!(build_pi_setup_opts(&s(&["--max-tokens", "0"])).is_err());
+    }
+
+    #[test]
+    fn discover_local_ark_gdn_dir_prefers_hyphen_and_falls_back() {
+        let mk_valid = |d: &Path| {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("adapter_config.json"), "{}").unwrap();
+            std::fs::write(d.join("ark_gdn_adapter.safetensors"), b"").unwrap();
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("cache");
+        let model_dir = tmp.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        // Nothing present -> None.
+        assert_eq!(
+            discover_local_ark_gdn_dir_with_cache("ornith-1.5-122b", Some(&model_dir), &cache_root),
+            None
+        );
+
+        // Cache fallback works when model dir has no bundled adapter.
+        let cached = cache_root.join("ornith-1.5-122b");
+        mk_valid(&cached);
+        assert_eq!(
+            discover_local_ark_gdn_dir_with_cache("ornith-1.5-122b", Some(&model_dir), &cache_root),
+            Some(cached.clone())
+        );
+
+        // Legacy underscore dir in model bundle overrides cache.
+        let under = model_dir.join("ark_gdn");
+        mk_valid(&under);
+        assert_eq!(
+            discover_local_ark_gdn_dir_with_cache("ornith-1.5-122b", Some(&model_dir), &cache_root),
+            Some(under.clone())
+        );
+
+        // Partial/invalid hyphen dir falls through cleanly to valid underscore dir.
+        let hyphen = model_dir.join("ark-gdn");
+        std::fs::create_dir_all(&hyphen).unwrap();
+        std::fs::write(hyphen.join("adapter_config.json"), "{}").unwrap();
+        assert_eq!(
+            discover_local_ark_gdn_dir_with_cache("ornith-1.5-122b", Some(&model_dir), &cache_root),
+            Some(under)
+        );
+
+        // Valid hyphen dir (HF bundle layout) wins over underscore and cache.
+        mk_valid(&hyphen);
+        assert_eq!(
+            discover_local_ark_gdn_dir_with_cache("ornith-1.5-122b", Some(&model_dir), &cache_root),
+            Some(hyphen)
+        );
     }
 }

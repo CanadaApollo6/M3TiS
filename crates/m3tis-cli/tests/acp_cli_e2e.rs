@@ -536,11 +536,44 @@ fn real_m3tis_binary_s7_preflight_and_r3_8_umask_and_r3_4_threads() {
         }"#,
     )
     .unwrap();
-    fs::write(
-        ark_bad_rank.join("ark_gdn_adapter.safetensors"),
-        b"\x02\x00\x00\x00\x00\x00\x00\x00{}",
-    )
-    .unwrap();
+    {
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for suffix in [
+            "q_rec_lora_a.weight",
+            "q_rec_lora_b.weight",
+            "k_rec_lora_a.weight",
+            "k_rec_lora_b.weight",
+            "v_rec_lora_a.weight",
+            "v_rec_lora_b.weight",
+            "a_proj.weight",
+            "A_log",
+            "dt_bias",
+            "b_proj.weight",
+            "b_proj.bias",
+            "gdn_scale",
+            "router_proj.weight",
+            "router_proj.bias",
+            "router_stat_weights",
+            "router_threshold",
+            "mass_proj.weight",
+            "mass_proj.bias",
+            "raw_mass_scale",
+        ] {
+            let start = data.len();
+            data.extend_from_slice(&0.0f32.to_le_bytes());
+            let end = data.len();
+            entries.push(format!(
+                "\"layers.0.mixer.{suffix}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[{start},{end}]}}"
+            ));
+        }
+        let hdr = format!("{{{}}}", entries.join(","));
+        let mut raw = Vec::with_capacity(8 + hdr.len() + data.len());
+        raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw.extend_from_slice(hdr.as_bytes());
+        raw.extend_from_slice(&data);
+        fs::write(ark_bad_rank.join("ark_gdn_adapter.safetensors"), raw).unwrap();
+    }
     for (extra_args, expected_err) in [
         (
             vec!["--ark-gdn".to_owned(), tmp.path().join("does_not_exist_ark").display().to_string()],
