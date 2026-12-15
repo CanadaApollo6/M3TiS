@@ -6035,6 +6035,7 @@ impl InferenceEngine for Inkling2LoopEngine {
         };
         EngineHealth {
             arch: self.arch().as_str(),
+            pure_attention: false,
             drafter: self.has_drafter(),
             vision: self.vision_spec.is_some(),
             max_ctx: self.max_ctx,

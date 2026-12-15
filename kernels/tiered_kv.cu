@@ -1205,6 +1205,100 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     }
 }
 
+// ============================================================================
+// AKV Cache Engineering: In-Place KV Drop (Compaction) + RoPE Repositioning
+// ============================================================================
+// Copies `count` tokens from `[src_pos0 .. src_pos0 + count)` to `[dst_pos0 .. dst_pos0 + count)`
+// (modulo `cap`) across `nh_kv` heads (`head_dim <= 256`), applying exact FP64-phase RoPE rotation
+// `R(pos_delta)` on `[rotary_start .. rotary_start + rotary_dim)` when `rotary_dim > 0 && pos_delta != 0`.
+// Launch: grid(count, nh_kv, 1), block(head_dim, 1, 1)
+template <typename T>
+__device__ __forceinline__ void kv_compact_repos_impl(
+    T* k_buf,
+    T* v_buf,
+    int32_t src_pos0,
+    int32_t dst_pos0,
+    int32_t pos_delta,
+    int32_t count,
+    int32_t nh_kv,
+    int32_t head_dim,
+    int32_t cap,
+    int32_t rotary_start,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    double rope_theta,
+    float rope_scale
+) {
+    const int t = blockIdx.x;
+    const int kh = blockIdx.y;
+    const int d = threadIdx.x;
+    if (t >= count || kh >= nh_kv || d >= head_dim) return;
+
+    const int src_slot = (src_pos0 + t) % cap;
+    const int dst_slot = (dst_pos0 + t) % cap;
+    const size_t src_base = ((size_t)src_slot * (size_t)nh_kv + (size_t)kh) * (size_t)head_dim;
+    const size_t dst_base = ((size_t)dst_slot * (size_t)nh_kv + (size_t)kh) * (size_t)head_dim;
+
+    if (dst_slot != src_slot && v_buf != nullptr) {
+        v_buf[dst_base + (size_t)d] = v_buf[src_base + (size_t)d];
+    }
+
+    const int r_end = rotary_start + rotary_dim;
+    const bool do_rot = (rotary_dim > 0 && pos_delta != 0);
+    if (!do_rot) {
+        if (dst_slot != src_slot) {
+            k_buf[dst_base + (size_t)d] = k_buf[src_base + (size_t)d];
+        }
+        return;
+    }
+
+    __shared__ float k_sh[256];
+    const T raw_k = k_buf[src_base + (size_t)d];
+    float kv;
+    if constexpr (std::is_same_v<T, half>) {
+        kv = __half2float(raw_k);
+    } else {
+        kv = __bfloat162float(raw_k);
+    }
+    k_sh[d] = kv;
+    __syncthreads();
+
+    if (d >= rotary_start && d < r_end) {
+        const int rd = d - rotary_start;
+        const int half_rot = rotary_dim >> 1;
+        int pair_i;
+        float k0, k1;
+        bool is_first;
+        if (interleaved != 0) {
+            pair_i = rd >> 1;
+            is_first = ((rd & 1) == 0);
+            const int partner = is_first ? (d + 1) : (d - 1);
+            k0 = is_first ? kv : k_sh[partner];
+            k1 = is_first ? k_sh[partner] : kv;
+        } else {
+            is_first = (rd < half_rot);
+            pair_i = is_first ? rd : (rd - half_rot);
+            const int partner = is_first ? (d + half_rot) : (d - half_rot);
+            k0 = is_first ? kv : k_sh[partner];
+            k1 = is_first ? k_sh[partner] : kv;
+        }
+        const double inv_freq = pow(rope_theta, -2.0 * (double)pair_i / (double)rotary_dim);
+        const double angle = (double)pos_delta * (double)rope_scale * inv_freq;
+        double s_d, c_d;
+        sincos(angle, &s_d, &c_d);
+        const float c = (float)c_d;
+        const float s = (float)s_d;
+        const float out_k = is_first ? (k0 * c - k1 * s) : (k1 * c + k0 * s);
+        if constexpr (std::is_same_v<T, half>) {
+            k_buf[dst_base + (size_t)d] = __float2half_rn(out_k);
+        } else {
+            k_buf[dst_base + (size_t)d] = __float2bfloat16_rn(out_k);
+        }
+    } else if (dst_slot != src_slot) {
+        k_buf[dst_base + (size_t)d] = raw_k;
+    }
+}
+
 } // namespace m3tis_tkv
 
 extern "C" {
@@ -1483,6 +1577,52 @@ __global__ void __launch_bounds__(256) m3tis_tiered_kv_reduce_splits(
         out_l[rh] = l_tot;
     }
     out_o[rh * (size_t)D + (size_t)d] = o_tot;
+}
+
+// 5. AKV Cache Engineering: In-Place KV Drop (Compaction) + RoPE Repositioning (arXiv:2610.28577).
+// Launch: grid(count, nh_kv, 1), block(head_dim, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_kv_compact_repos_bf16(
+    __nv_bfloat16* k_buf,
+    __nv_bfloat16* v_buf,
+    int32_t src_pos0,
+    int32_t dst_pos0,
+    int32_t pos_delta,
+    int32_t count,
+    int32_t nh_kv,
+    int32_t head_dim,
+    int32_t cap,
+    int32_t rotary_start,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    double rope_theta,
+    float rope_scale
+) {
+    m3tis_tkv::kv_compact_repos_impl<__nv_bfloat16>(
+        k_buf, v_buf, src_pos0, dst_pos0, pos_delta, count, nh_kv, head_dim, cap,
+        rotary_start, rotary_dim, interleaved, rope_theta, rope_scale
+    );
+}
+
+__global__ void __launch_bounds__(256) m3tis_kv_compact_repos_f16(
+    half* k_buf,
+    half* v_buf,
+    int32_t src_pos0,
+    int32_t dst_pos0,
+    int32_t pos_delta,
+    int32_t count,
+    int32_t nh_kv,
+    int32_t head_dim,
+    int32_t cap,
+    int32_t rotary_start,
+    int32_t rotary_dim,
+    int32_t interleaved,
+    double rope_theta,
+    float rope_scale
+) {
+    m3tis_tkv::kv_compact_repos_impl<half>(
+        k_buf, v_buf, src_pos0, dst_pos0, pos_delta, count, nh_kv, head_dim, cap,
+        rotary_start, rotary_dim, interleaved, rope_theta, rope_scale
+    );
 }
 
 } // extern "C"

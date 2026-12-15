@@ -2,7 +2,7 @@
 
 use crate::acp::{AcpTransport, IncomingRpc};
 use crate::daemon::{EngineManager, EngineSelection, HealthInfo};
-use crate::llm::{ChatRequest, stream_chat_completion};
+use crate::llm::{AkvRequestCacheOps, ChatRequest, LlmResponse, stream_chat_completion};
 use crate::mcp_hub::{McpHub, McpServerSpec, PermissionState};
 use crate::repl::PythonRepl;
 use crate::tools::{ToolExecCtx, describe_tool_call, execute_tool, tool_definitions};
@@ -19,6 +19,12 @@ use std::time::Duration;
 
 const PROTOCOL_VERSION: u16 = 1;
 const MAX_TOOL_ROUNDS: usize = 48;
+/// Retain the latest 12 `role: "tool"` outputs verbatim on pure-attention models; older tool
+/// outputs are dropped statelessly via AKV `cache_ops` without mutating `SessionState::messages`.
+const AKV_KEEP_RECENT_TOOL_OUTPUTS: usize = 12;
+/// Under high context pressure (>=82% of `max_ctx`), tighten the pure-attention AKV tool window
+/// while still preserving the 4 most recent tool outputs and all non-tool turns.
+const AKV_PRESSURE_KEEP_TOOL_OUTPUTS: usize = 4;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -76,6 +82,10 @@ struct SessionState {
     mcp_hub: Arc<McpHub>,
     repl: Arc<Mutex<PythonRepl>>,
     messages: Vec<Value>,
+    akv_dropped_indices: Vec<usize>,
+    /// True once AKV has statelessly dropped earlier tool outputs in this session, so
+    /// `last_prompt_tokens` understates raw `messages` size until fallback compaction runs.
+    akv_ever_dropped: bool,
     system_prompt_runtime: RuntimeMode,
     active_prompt: Arc<AtomicBool>,
     current_cancel: Arc<AtomicBool>,
@@ -436,6 +446,8 @@ fn handle_incoming(
                         mcp_hub,
                         repl,
                         messages: Vec::new(),
+                        akv_dropped_indices: Vec::new(),
+                        akv_ever_dropped: false,
                         system_prompt_runtime: w_cfg.default_runtime,
                         active_prompt: Arc::new(AtomicBool::new(false)),
                         current_cancel: cancel,
@@ -811,14 +823,23 @@ fn run_prompt_turn(
             return Ok("cancelled");
         }
 
-        let (messages_snapshot, runtime, thought_level, max_ctx) = {
-            let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+        let (messages_snapshot, cache_ops, runtime, thought_level, max_ctx) = {
+            let mut st_guard = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+            let st = &mut *st_guard;
             st.ensure_system_prompt();
-            if st.last_prompt_tokens > 0 && st.last_prompt_tokens * 100 >= st.last_max_ctx * 82 {
-                compact_old_tool_outputs(&mut st.messages);
-            }
+            let high_pressure =
+                st.last_prompt_tokens > 0 && st.last_prompt_tokens * 100 >= st.last_max_ctx * 82;
+            let use_akv = ready.health.pure_attention && !messages_contain_images(&st.messages);
+            let cache_ops = prepare_turn_context_policy(
+                &mut st.messages,
+                &mut st.akv_dropped_indices,
+                &mut st.akv_ever_dropped,
+                use_akv,
+                high_pressure,
+            );
             (
                 st.messages.clone(),
+                cache_ops,
                 st.runtime,
                 st.thought_level,
                 st.last_max_ctx,
@@ -837,6 +858,7 @@ fn run_prompt_turn(
             temperature: 0.2,
             max_tokens: max_output_tokens.min(max_ctx / 2).max(512),
             timeout_secs: cfg.llm_timeout_secs,
+            cache_ops: cache_ops.as_ref(),
         };
 
         let sid_r = session_id.clone();
@@ -844,7 +866,7 @@ fn run_prompt_turn(
         let tr_r = transport.clone();
         let tr_c = transport.clone();
 
-        let llm_res = stream_chat_completion(
+        let llm_res = stream_chat_with_akv_fallback(
             &req,
             Some(cancel),
             move |chunk| tr_r.send_thought_chunk(&sid_r, chunk),
@@ -1189,6 +1211,194 @@ fn build_user_message(blocks: &[Value], supports_vision: bool) -> (Value, Vec<St
     (msg, warnings)
 }
 
+/// Returns `true` if any message in `messages` carries an `image_url` content part.
+fn messages_contain_images(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+            })
+    })
+}
+
+/// Plan monotonic stateless AKV KV drops for pure-attention models: keeps `messages` append-only
+/// (zero prefix mutation!), retains the latest `keep_recent` `role: "tool"` outputs and ALL
+/// `system`/`user`/`assistant`/reasoning turns, and latches older dropped tool message indices so
+/// the server's `op_seq_hash` stays monotonically extendable across subsequent turns.
+fn plan_akv_tool_drops(
+    messages: &[Value],
+    latched: &mut Vec<usize>,
+    keep_recent: usize,
+) -> Option<AkvRequestCacheOps> {
+    latched.retain(|&idx| {
+        idx > 0
+            && idx < messages.len()
+            && messages[idx].get("role").and_then(Value::as_str) == Some("tool")
+    });
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, msg)| {
+            if msg.get("role").and_then(Value::as_str) != Some("tool") {
+                return None;
+            }
+            let non_empty = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            non_empty.then_some(idx)
+        })
+        .collect();
+    if tool_indices.len() > keep_recent {
+        let drop_upto = tool_indices.len() - keep_recent;
+        for &idx in &tool_indices[..drop_upto] {
+            latched.push(idx);
+        }
+        latched.sort_unstable();
+        latched.dedup();
+    }
+    if latched.is_empty() {
+        None
+    } else {
+        Some(AkvRequestCacheOps {
+            drop_message_indices: latched.clone(),
+            repos: true,
+        })
+    }
+}
+
+fn is_akv_boundary_rejection(err: &str) -> bool {
+    !err.starts_with("m3tis serve error:")
+        && err.contains("cache_ops.drop_message_indices")
+        && err.contains("crosses a BPE token boundary")
+}
+
+fn snapshot_with_emptied_payloads(messages: &[Value], drop_indices: &[usize]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    for &idx in drop_indices {
+        if let Some(msg) = out.get_mut(idx) {
+            if msg.get("role").and_then(Value::as_str) == Some("tool")
+                || msg.get("content").is_some_and(Value::is_string)
+            {
+                msg["content"] = Value::String(String::new());
+            }
+            if msg.get("reasoning_content").is_some() {
+                msg["reasoning_content"] = Value::String(String::new());
+            }
+        }
+    }
+    out
+}
+
+/// Stream a chat completion, retrying once without `cache_ops` and with the selected payloads
+/// emptied in the outbound snapshot if the server rejects automatic AKV drops pre-inference
+/// because a payload crosses a BPE token boundary (S8). Session history is never mutated.
+fn stream_chat_with_akv_fallback(
+    req: &ChatRequest<'_>,
+    cancel: Option<&AtomicBool>,
+    mut on_reasoning: impl FnMut(&str),
+    mut on_content: impl FnMut(&str),
+) -> Result<LlmResponse, String> {
+    let emitted_any = AtomicBool::new(false);
+    let first = stream_chat_completion(
+        req,
+        cancel,
+        |chunk| {
+            emitted_any.store(true, Ordering::Release);
+            on_reasoning(chunk);
+        },
+        |chunk| {
+            emitted_any.store(true, Ordering::Release);
+            on_content(chunk);
+        },
+    );
+    match first {
+        Ok(resp) => Ok(resp),
+        Err(err)
+            if !emitted_any.load(Ordering::Acquire)
+                && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                && req.cache_ops.is_some()
+                && is_akv_boundary_rejection(&err) =>
+        {
+            let ops = req.cache_ops.unwrap();
+            let fallback_messages =
+                snapshot_with_emptied_payloads(req.messages, &ops.drop_message_indices);
+            let mut retry_req = req.clone();
+            retry_req.messages = &fallback_messages;
+            retry_req.cache_ops = None;
+            stream_chat_completion(&retry_req, cancel, on_reasoning, on_content)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Apply per-turn context policy:
+/// - Pure-attention text sessions (`use_akv == true`): keep `messages` append-only and plan
+///   monotonically latched AKV tool-output drops, setting `*akv_ever_dropped = true` whenever
+///   any earlier tool output is dropped.
+/// - Hybrid or multimodal sessions (`use_akv == false`): never emit `cache_ops`. Compact any
+///   previously AKV-dropped bulky tool outputs regardless of the recent-message tail cutoff,
+///   plus older bulky tool outputs when under pressure or leaving AKV, before clearing the latch (S3).
+fn prepare_turn_context_policy(
+    messages: &mut [Value],
+    latched: &mut Vec<usize>,
+    akv_ever_dropped: &mut bool,
+    use_akv: bool,
+    high_pressure: bool,
+) -> Option<AkvRequestCacheOps> {
+    if use_akv {
+        let keep = if high_pressure {
+            AKV_PRESSURE_KEEP_TOOL_OUTPUTS
+        } else {
+            AKV_KEEP_RECENT_TOOL_OUTPUTS
+        };
+        let ops = plan_akv_tool_drops(messages, latched, keep);
+        if ops.is_some() {
+            *akv_ever_dropped = true;
+        }
+        ops
+    } else {
+        let leaving_akv = *akv_ever_dropped || !latched.is_empty();
+        if leaving_akv {
+            for &idx in latched.iter() {
+                if let Some(msg) = messages.get_mut(idx) {
+                    compact_bulky_tool_message(msg);
+                }
+            }
+        }
+        if high_pressure || leaving_akv {
+            compact_old_tool_outputs(messages);
+        }
+        latched.clear();
+        *akv_ever_dropped = false;
+        None
+    }
+}
+
+fn compact_bulky_tool_message(msg: &mut Value) {
+    if msg.get("role").and_then(Value::as_str) != Some("tool") {
+        return;
+    }
+    if let Some(text) = msg.get("content").and_then(Value::as_str) {
+        if text.len() > 600 {
+            let mut end = 400.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let compacted = format!(
+                "{}\n... [compacted earlier tool output ({} bytes)]",
+                &text[..end],
+                text.len()
+            );
+            msg["content"] = Value::String(compacted);
+        }
+    }
+}
+
 /// Compact bulky older `role: "tool"` outputs when approaching the active model's context ceiling,
 /// keeping the system prompt and recent 8 messages intact.
 fn compact_old_tool_outputs(messages: &mut [Value]) {
@@ -1198,22 +1408,7 @@ fn compact_old_tool_outputs(messages: &mut [Value]) {
     }
     let cutoff = messages.len() - keep_tail;
     for msg in &mut messages[1..cutoff] {
-        if msg.get("role").and_then(Value::as_str) == Some("tool") {
-            if let Some(text) = msg.get("content").and_then(Value::as_str) {
-                if text.len() > 600 {
-                    let mut end = 400.min(text.len());
-                    while end > 0 && !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let compacted = format!(
-                        "{}\n... [compacted earlier tool output ({} bytes)]",
-                        &text[..end],
-                        text.len()
-                    );
-                    msg["content"] = Value::String(compacted);
-                }
-            }
-        }
+        compact_bulky_tool_message(msg);
     }
 }
 
@@ -1286,4 +1481,342 @@ fn build_model_options(
         );
     }
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn akv_rolling_tool_drop_retains_latest_k_and_never_mutates_messages() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "You are a helpful coding assistant."}),
+            json!({"role": "user", "content": "Inspect the codebase."}),
+        ];
+        let mut expected_tool_indices = Vec::new();
+        for round in 0..16 {
+            msgs.push(json!({
+                "role": "assistant",
+                "reasoning_content": format!("plan round {round}"),
+                "content": "",
+                "tool_calls": [{"id": format!("c{round}"), "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }));
+            expected_tool_indices.push(msgs.len());
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{round}"),
+                "content": format!("tool output payload #{round} {}", "x".repeat(800)),
+            }));
+        }
+        let original_snapshot = msgs.clone();
+        let mut latched = Vec::new();
+
+        // Keeping latest 12 drops only the oldest 4 tool outputs and never touches non-tool turns.
+        let ops = plan_akv_tool_drops(&msgs, &mut latched, AKV_KEEP_RECENT_TOOL_OUTPUTS)
+            .expect("16 tool outputs > 12 must emit AKV drops");
+        assert!(ops.repos);
+        assert_eq!(ops.drop_message_indices, expected_tool_indices[..4]);
+        assert_eq!(msgs, original_snapshot, "AKV must never mutate append-only messages");
+        for &idx in &ops.drop_message_indices {
+            assert_eq!(msgs[idx]["role"], "tool");
+        }
+
+        // Next round appends another assistant + tool turn: dropped set grows monotonically by 1.
+        msgs.push(json!({"role": "assistant", "reasoning_content": "next", "content": ""}));
+        expected_tool_indices.push(msgs.len());
+        msgs.push(json!({"role": "tool", "tool_call_id": "c16", "content": "payload #16"}));
+        let ops2 = plan_akv_tool_drops(&msgs, &mut latched, AKV_KEEP_RECENT_TOOL_OUTPUTS).unwrap();
+        assert_eq!(ops2.drop_message_indices, expected_tool_indices[..5]);
+
+        // High context pressure tightens to latest 4 without mutating messages, and stays latched
+        // even if a later turn drops back to normal keep_recent=12.
+        let ops3 = plan_akv_tool_drops(&msgs, &mut latched, AKV_PRESSURE_KEEP_TOOL_OUTPUTS).unwrap();
+        assert_eq!(ops3.drop_message_indices, expected_tool_indices[..13]);
+        let ops4 = plan_akv_tool_drops(&msgs, &mut latched, AKV_KEEP_RECENT_TOOL_OUTPUTS).unwrap();
+        assert_eq!(
+            ops4.drop_message_indices,
+            expected_tool_indices[..13],
+            "previously dropped tool indices must stay latched for prefix stability"
+        );
+    }
+
+    #[test]
+    fn akv_detects_images_and_hybrid_compaction_fallback_still_works() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}),
+        ];
+        assert!(messages_contain_images(&msgs));
+        let big = "y".repeat(1200);
+        msgs.push(json!({"role": "tool", "content": big}));
+        for i in 0..10 {
+            msgs.push(json!({"role": "user", "content": format!("u{i}")}));
+        }
+        compact_old_tool_outputs(&mut msgs);
+        assert!(
+            msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[compacted earlier tool output"),
+            "hybrid/image fallback compaction must still compact old bulky tool outputs"
+        );
+    }
+
+    #[test]
+    fn switching_from_akv_to_hybrid_or_pure_preserves_and_compacts_dropped_outputs_s3() {
+        // Build a parallel 5-result tool batch where the oldest dropped result (index 3) sits
+        // inside the last 8 messages (`messages.len() == 8`).
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "read 5 files"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+        ];
+        for i in 0..5 {
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": format!("file-{i}-{}", "z".repeat(4000)),
+            }));
+        }
+        assert_eq!(msgs.len(), 8);
+
+        let (transport, _rx, reader_handle) = AcpTransport::spawn(io::empty(), io::sink());
+        let permissions = Arc::new(Mutex::new(PermissionState::new(PermissionMode::Code)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mcp_hub = Arc::new(
+            McpHub::start(
+                format!("s3_test_{}", std::process::id()),
+                Path::new("/tmp"),
+                Path::new("/bin/true"),
+                &[],
+                transport,
+                Arc::clone(&permissions),
+                Arc::clone(&cancel),
+            )
+            .unwrap(),
+        );
+        let repl = Arc::new(Mutex::new(PythonRepl::new(
+            PathBuf::from("/tmp"),
+            mcp_hub.sock_path().to_path_buf(),
+            mcp_hub.bin_dir().to_path_buf(),
+        )));
+
+        let mut st = SessionState {
+            id: "s-test".to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            model_id: "qwen3-dense-a".to_owned(),
+            thought_level: ThoughtLevel::On,
+            runtime: RuntimeMode::Bash,
+            preset: "auto".to_owned(),
+            ark_gdn: "off".to_owned(),
+            permissions,
+            mcp_hub,
+            repl,
+            messages: msgs,
+            akv_dropped_indices: Vec::new(),
+            akv_ever_dropped: false,
+            system_prompt_runtime: RuntimeMode::Bash,
+            active_prompt: Arc::new(AtomicBool::new(false)),
+            current_cancel: cancel,
+            last_prompt_tokens: 7000,
+            last_max_ctx: 8192,
+        };
+
+        // High-pressure pure-attention turn keeps 4 tool results -> latches index 3.
+        let ops = prepare_turn_context_policy(
+            &mut st.messages,
+            &mut st.akv_dropped_indices,
+            &mut st.akv_ever_dropped,
+            true,
+            true,
+        )
+        .expect("high-pressure 5-result batch must drop oldest tool index");
+        assert_eq!(ops.drop_message_indices, vec![3]);
+        assert!(st.akv_ever_dropped);
+        assert!(st.messages[3]["content"].as_str().unwrap().len() > 4000);
+
+        // Pure-to-pure model switch (and ark_gdn config change) must preserve latched drops so the
+        // oversized message is NOT restored on the next turn even when high_pressure is now false.
+        apply_config_change(&mut st, "model", "qwen3-dense-b").unwrap();
+        assert_eq!(st.akv_dropped_indices, vec![3]);
+        let ops_pure2 = prepare_turn_context_policy(
+            &mut st.messages,
+            &mut st.akv_dropped_indices,
+            &mut st.akv_ever_dropped,
+            true,
+            false,
+        )
+        .expect("pure-to-pure model switch must retain latched drops");
+        assert_eq!(ops_pure2.drop_message_indices, vec![3]);
+
+        // Switching to a hybrid model (`use_akv = false`) must compact index 3 even though it lies
+        // inside the last 8 messages (`messages.len() == 8`), and then clear the latch.
+        apply_config_change(&mut st, "ark_gdn", "on").unwrap();
+        assert_eq!(st.akv_dropped_indices, vec![3]);
+        let hyb_ops = prepare_turn_context_policy(
+            &mut st.messages,
+            &mut st.akv_dropped_indices,
+            &mut st.akv_ever_dropped,
+            false,
+            false,
+        );
+        assert!(hyb_ops.is_none());
+        assert!(!st.akv_ever_dropped);
+        assert!(st.akv_dropped_indices.is_empty());
+        assert!(
+            st.messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[compacted earlier tool output"),
+            "leaving AKV for hybrid must compact previously dropped recent tool output regardless of 8-message cutoff"
+        );
+        // Untouched recent tool result (index 4) remains intact.
+        assert!(st.messages[4]["content"].as_str().unwrap().len() > 4000);
+        let _ = reader_handle.join();
+    }
+
+    #[test]
+    fn akv_boundary_rejection_retries_once_with_emptied_payloads_and_preserves_history_s8() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_bodies);
+
+        let srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let hdr = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len: usize = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = sock.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&raw[header_end..header_end + content_len]).unwrap();
+                seen_srv.lock().unwrap().push(body);
+
+                if attempt == 0 {
+                    let err_json = r#"{"error":{"message":"cache_ops.drop_message_indices[3]: payload span 12..88 crosses a BPE token boundary and cannot be dropped cleanly without damaging template framing","type":"invalid_request_error"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_json.len(),
+                        err_json
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let sse = concat!(
+                        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered ok\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1512,\"completion_tokens\":2,\"total_tokens\":1514}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "read file"}),
+            json!({"role": "assistant", "content": ""}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": "1: hello\n[1 lines shown]"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "recent tool output"}),
+        ];
+        let original_messages = messages.clone();
+        let ops = AkvRequestCacheOps {
+            drop_message_indices: vec![3],
+            repos: true,
+        };
+        let base_url = format!("http://{addr}");
+        let req = ChatRequest {
+            base_url: &base_url,
+            model: "qwen3-dense",
+            messages: &messages,
+            tools: &[],
+            enable_thinking: true,
+            reasoning_effort: None,
+            temperature: 0.2,
+            max_tokens: 512,
+            timeout_secs: 15,
+            cache_ops: Some(&ops),
+        };
+
+        let mut streamed = String::new();
+        let resp =
+            stream_chat_with_akv_fallback(&req, None, |_| {}, |chunk| streamed.push_str(chunk))
+                .expect("BPE boundary rejection must recover via emptied-payload retry");
+        srv.join().unwrap();
+
+        assert_eq!(resp.content, "recovered ok");
+        assert_eq!(streamed, "recovered ok");
+        assert_eq!(
+            messages, original_messages,
+            "session messages must never be mutated by fallback retry"
+        );
+
+        let recorded = seen_bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0]["cache_ops"]["drop_message_indices"],
+            json!([3]),
+            "first attempt sends original cache_ops"
+        );
+        assert_eq!(
+            recorded[0]["messages"][3]["content"],
+            json!("1: hello\n[1 lines shown]")
+        );
+        assert!(
+            recorded[1].get("cache_ops").is_none(),
+            "fallback retry omits cache_ops"
+        );
+        assert_eq!(
+            recorded[1]["messages"][3]["content"],
+            json!(""),
+            "fallback retry empties only the selected dropped payload"
+        );
+        assert_eq!(
+            recorded[1]["messages"][4]["content"],
+            json!("recent tool output"),
+            "non-dropped payloads stay intact on fallback retry"
+        );
+
+        // Non-boundary errors and mid-stream errors must never trigger automatic retry.
+        assert!(is_akv_boundary_rejection(
+            "cache_ops.drop_message_indices[3]: payload span 12..88 crosses a BPE token boundary and cannot be dropped cleanly without damaging template framing"
+        ));
+        assert!(!is_akv_boundary_rejection(
+            "m3tis serve error: cache_ops.drop_message_indices[3]: payload span 12..88 crosses a BPE token boundary"
+        ));
+        assert!(!is_akv_boundary_rejection(
+            "effective prompt length 9000 exceeds max_ctx 8192"
+        ));
+    }
 }

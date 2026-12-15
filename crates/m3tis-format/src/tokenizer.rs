@@ -417,6 +417,52 @@ impl BpeTokenizer {
         out
     }
 
+    /// Encode text into `(token_id, byte_start, byte_end)` tuples matching [`Self::encode`]
+    /// token-for-token with exact UTF-8 byte spans inside `text`.
+    pub fn encode_with_offsets(&self, text: &str) -> Vec<(i32, usize, usize)> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 8);
+        let mut pos = 0usize;
+        let mut plain_start = 0usize;
+        let bytes = text.as_bytes();
+
+        while pos < bytes.len() {
+            let mut matched: Option<(usize, i32)> = None;
+            let b0 = bytes[pos];
+            if b0 == b'<' || b0 == b'[' || b0 == b'/' {
+                let tail = &text[pos..];
+                for (tok_s, id, _) in &self.added_tokens {
+                    if tail.starts_with(tok_s.as_str()) {
+                        matched = Some((tok_s.len(), *id));
+                        break;
+                    }
+                }
+            }
+            if let Some((len, id)) = matched {
+                if plain_start < pos {
+                    self.encode_plain_with_offsets(&text[plain_start..pos], plain_start, &mut out);
+                }
+                out.push((id, pos, pos + len));
+                pos += len;
+                plain_start = pos;
+            } else {
+                let ch = text[pos..].chars().next().unwrap();
+                pos += ch.len_utf8();
+            }
+        }
+        if plain_start < text.len() {
+            self.encode_plain_with_offsets(&text[plain_start..], plain_start, &mut out);
+        }
+        out
+    }
+
+    /// Encode text strictly as ordinary BPE `(token_id, byte_start, byte_end)` tuples matching
+    /// [`Self::encode_plain_text`] token-for-token.
+    pub fn encode_plain_text_with_offsets(&self, text: &str) -> Vec<(i32, usize, usize)> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 8);
+        self.encode_plain_with_offsets(text, 0, &mut out);
+        out
+    }
+
     /// Decode a slice of token IDs back into a UTF-8 string.
     pub fn decode(&self, ids: &[i32], skip_special: bool) -> String {
         let mut dec = StreamDecoder::new();
@@ -476,8 +522,23 @@ impl BpeTokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<i32>) {
+        self.for_each_plain_piece(text, |piece, _| self.encode_piece(piece, out));
+    }
+
+    fn encode_plain_with_offsets(
+        &self,
+        text: &str,
+        base_byte: usize,
+        out: &mut Vec<(i32, usize, usize)>,
+    ) {
+        self.for_each_plain_piece(text, |piece, off| {
+            self.encode_piece_with_offsets(piece, base_byte + off, out);
+        });
+    }
+
+    fn for_each_plain_piece(&self, text: &str, mut emit: impl FnMut(&str, usize)) {
         if self.is_ernie55 {
-            self.encode_ernie55_plain(text, out);
+            self.for_each_ernie55_piece(text, emit);
             return;
         }
         let mut pos = 0usize;
@@ -487,15 +548,14 @@ impl BpeTokenizer {
             } else {
                 next_cl100k_piece(text, pos, self.max_digit_run, self.include_marks)
             };
-            let piece = &text[pos..next];
-            self.encode_piece(piece, out);
+            emit(&text[pos..next], pos);
             pos = next;
         }
     }
 
     /// Exact ERNIE-5.5 pre-tokenizer pipeline (`Digits` -> right-aligned 3-digit groups ->
     /// CJK/Kana isolation -> ERNIE regex -> ByteLevel BPE).
-    fn encode_ernie55_plain(&self, text: &str, out: &mut Vec<i32>) {
+    fn for_each_ernie55_piece(&self, text: &str, mut emit: impl FnMut(&str, usize)) {
         let mut pos = 0usize;
         while pos < text.len() {
             let tail = &text[pos..];
@@ -534,13 +594,13 @@ impl BpeTokenizer {
                         if rem > 0 {
                             let b0 = char_offsets[0];
                             let b1 = if rem < n { char_offsets[rem] } else { end };
-                            self.encode_piece(&ntail[b0..b1], out);
+                            emit(&ntail[b0..b1], pos + np + b0);
                             ci = rem;
                         }
                         while ci < n {
                             let b0 = char_offsets[ci];
                             let b1 = if ci + 3 < n { char_offsets[ci + 3] } else { end };
-                            self.encode_piece(&ntail[b0..b1], out);
+                            emit(&ntail[b0..b1], pos + np + b0);
                             ci += 3;
                         }
                         np += end;
@@ -553,7 +613,7 @@ impl BpeTokenizer {
                                 break;
                             }
                         }
-                        self.encode_piece(&ntail[..end], out);
+                        emit(&ntail[..end], pos + np);
                         np += end;
                     }
                 }
@@ -586,7 +646,7 @@ impl BpeTokenizer {
                     let mut rp = 0usize;
                     while rp < sub.len() {
                         if let Some(rnext) = match_ernie55_regex_piece(sub, rp) {
-                            self.encode_piece(&sub[rp..rnext], out);
+                            emit(&sub[rp..rnext], pos + sp + rp);
                             rp = rnext;
                         } else {
                             // HF Split(..., behavior="Isolated") merges consecutive unmatched chars.
@@ -595,7 +655,7 @@ impl BpeTokenizer {
                             while rp < sub.len() && match_ernie55_regex_piece(sub, rp).is_none() {
                                 rp += sub[rp..].chars().next().unwrap().len_utf8();
                             }
-                            self.encode_piece(&sub[gap_start..rp], out);
+                            emit(&sub[gap_start..rp], pos + sp + gap_start);
                         }
                     }
                     sp += sub_end;
@@ -646,6 +706,58 @@ impl BpeTokenizer {
                             out.push(id);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fn encode_piece_with_offsets(
+        &self,
+        piece: &str,
+        base_byte: usize,
+        out: &mut Vec<(i32, usize, usize)>,
+    ) {
+        let mut encoded = String::with_capacity(piece.len() * 2);
+        for &b in piece.as_bytes() {
+            encoded.push(self.byte_to_char[b as usize]);
+        }
+        if let Some(&id) = self.vocab.get(&encoded) {
+            out.push((id, base_byte, base_byte + piece.len()));
+            return;
+        }
+        let mut parts: Vec<String> = encoded.chars().map(|c| c.to_string()).collect();
+        while parts.len() > 1 {
+            let mut best_rank = usize::MAX;
+            let mut best_idx = usize::MAX;
+            for i in 0..parts.len() - 1 {
+                if let Some(&rank) = self.merges.get(&(parts[i].clone(), parts[i + 1].clone())) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = i;
+                    }
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            let right = parts.remove(best_idx + 1);
+            parts[best_idx].push_str(&right);
+        }
+        let mut off = base_byte;
+        for tok in parts {
+            let byte_len = tok.chars().count();
+            if let Some(&id) = self.vocab.get(&tok) {
+                out.push((id, off, off + byte_len));
+                off += byte_len;
+            } else {
+                for ch in tok.chars() {
+                    if let Some(&b) = self.char_to_byte.get(&ch) {
+                        let s = self.byte_to_char[b as usize].to_string();
+                        if let Some(&id) = self.vocab.get(&s) {
+                            out.push((id, off, off + 1));
+                        }
+                    }
+                    off += 1;
                 }
             }
         }

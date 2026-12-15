@@ -65,6 +65,68 @@ pub enum KvHotDtype {
     Fp16,
 }
 
+/// RoPE geometry for AKV in-place key repositioning (`K <- R(q - p) K`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AkvRopeParams {
+    /// First rotary channel index inside `[0, head_dim)`.
+    pub rotary_start: usize,
+    /// Number of rotary channels (`0` disables RoPE repositioning -> pure lossless KV compaction).
+    pub rotary_dim: usize,
+    /// RoPE base frequency `theta` (e.g. `10_000.0`, `1_000_000.0`, `10_000_000.0`).
+    pub rope_theta: f64,
+    /// Position scale multiplier (`1.0 / linear_factor`; `1.0` for standard unscaled RoPE).
+    pub rope_scale: f32,
+    /// `false` for half-split (`rotate_half`), `true` for interleaved `(2i, 2i+1)` pairs.
+    pub interleaved: bool,
+}
+
+impl AkvRopeParams {
+    /// Disable RoPE rotation (exact bitwise KV compaction for NoPE / non-repositioned drop).
+    pub const fn none() -> Self {
+        Self {
+            rotary_start: 0,
+            rotary_dim: 0,
+            rope_theta: 10_000.0,
+            rope_scale: 1.0,
+            interleaved: false,
+        }
+    }
+
+    /// Standard half-split (`rotate_half`) RoPE across `[0, rotary_dim)`.
+    pub const fn standard(rotary_dim: usize, rope_theta: f64) -> Self {
+        Self {
+            rotary_start: 0,
+            rotary_dim,
+            rope_theta,
+            rope_scale: 1.0,
+            interleaved: false,
+        }
+    }
+
+    pub fn validate(&self, head_dim: usize) -> Result<()> {
+        if self.rotary_dim == 0 {
+            return Ok(());
+        }
+        if self.rotary_dim % 2 != 0
+            || self.rotary_start.checked_add(self.rotary_dim).is_none_or(|end| end > head_dim)
+            || !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.0
+            || !self.rope_scale.is_finite()
+            || self.rope_scale <= 0.0
+        {
+            return Err(CudaError {
+                op: "AkvRopeParams::validate",
+                code: 1,
+                msg: format!(
+                    "invalid AKV RoPE params (start={}, dim={}, head_dim={head_dim}, theta={}, scale={})",
+                    self.rotary_start, self.rotary_dim, self.rope_theta, self.rope_scale
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// By-value kernel argument for Qwen4 sparse attention. Matches m3tis_tkv::F16View.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -240,6 +302,8 @@ pub struct TieredKvKernels {
     attend_tc_kvarn2_128: CudaFunction,
     attend_tc_kvarn2_256: CudaFunction,
     reduce_splits: CudaFunction,
+    kv_compact_repos_bf16: CudaFunction,
+    kv_compact_repos_f16: CudaFunction,
 }
 
 impl TieredKvKernels {
@@ -284,6 +348,8 @@ impl TieredKvKernels {
             attend_tc_kvarn2_128: module.function("m3tis_tiered_kv_attend_tc_kvarn2_128")?,
             attend_tc_kvarn2_256: module.function("m3tis_tiered_kv_attend_tc_kvarn2_256")?,
             reduce_splits: module.function("m3tis_tiered_kv_reduce_splits")?,
+            kv_compact_repos_bf16: module.function("m3tis_kv_compact_repos_bf16")?,
+            kv_compact_repos_f16: module.function("m3tis_kv_compact_repos_f16")?,
             _module: module,
         })
     }
@@ -785,6 +851,236 @@ impl TieredKvKernels {
                 &mut args,
             )
         }
+    }
+
+    /// Launch one chunk of `m3tis_kv_compact_repos_{bf16,f16}` copying `[src_pos0 .. src_pos0 + count)`
+    /// to `[dst_pos0 .. dst_pos0 + count)` (modulo `cap`) with RoPE shift `pos_delta`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_compact_repos_chunk(
+        &self,
+        stream: &Stream,
+        dtype: KvHotDtype,
+        mut k_buf: CuDevicePtr,
+        mut v_buf: CuDevicePtr,
+        src_pos0: usize,
+        dst_pos0: usize,
+        pos_delta: i32,
+        count: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        cap: usize,
+        rope: AkvRopeParams,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if head_dim == 0 || head_dim > 256 || nh_kv == 0 || cap == 0 {
+            return Err(CudaError {
+                op: "TieredKvKernels::kv_compact_repos_chunk",
+                code: 1,
+                msg: format!("invalid KV geometry (nh_kv={nh_kv}, head_dim={head_dim}, cap={cap})"),
+            });
+        }
+        if k_buf == 0 || (v_buf != 0 && k_buf == v_buf) {
+            return Err(CudaError {
+                op: "TieredKvKernels::kv_compact_repos_chunk",
+                code: 1,
+                msg: "invalid or aliased K/V pointers".to_owned(),
+            });
+        }
+        if count > cap {
+            return Err(CudaError {
+                op: "TieredKvKernels::kv_compact_repos_chunk",
+                code: 1,
+                msg: format!("chunk count ({count}) exceeds KV ring capacity ({cap})"),
+            });
+        }
+        let s_mod = src_pos0 % cap;
+        let d_mod = dst_pos0 % cap;
+        if s_mod != d_mod {
+            let fwd = if d_mod >= s_mod {
+                d_mod - s_mod
+            } else {
+                cap - (s_mod - d_mod)
+            };
+            let bwd = cap - fwd;
+            if count > fwd.min(bwd) {
+                return Err(CudaError {
+                    op: "TieredKvKernels::kv_compact_repos_chunk",
+                    code: 1,
+                    msg: format!(
+                        "overlapping cyclic chunk copy (src={src_pos0}, dst={dst_pos0}, count={count}, cap={cap})"
+                    ),
+                });
+            }
+        }
+        rope.validate(head_dim)?;
+        let func = match dtype {
+            KvHotDtype::Bf16 => &self.kv_compact_repos_bf16,
+            KvHotDtype::Fp16 => &self.kv_compact_repos_f16,
+        };
+        let mut src_i = i32::try_from(src_pos0).map_err(|_| CudaError {
+            op: "TieredKvKernels::kv_compact_repos_chunk",
+            code: 1,
+            msg: "src_pos0 exceeds i32::MAX".to_owned(),
+        })?;
+        let mut dst_i = i32::try_from(dst_pos0).map_err(|_| CudaError {
+            op: "TieredKvKernels::kv_compact_repos_chunk",
+            code: 1,
+            msg: "dst_pos0 exceeds i32::MAX".to_owned(),
+        })?;
+        let mut delta_i = pos_delta;
+        let mut cnt_i = i32::try_from(count).map_err(|_| CudaError {
+            op: "TieredKvKernels::kv_compact_repos_chunk",
+            code: 1,
+            msg: "count exceeds i32::MAX".to_owned(),
+        })?;
+        let mut nkv_i = nh_kv as i32;
+        let mut hd_i = head_dim as i32;
+        let mut cap_i = i32::try_from(cap).map_err(|_| CudaError {
+            op: "TieredKvKernels::kv_compact_repos_chunk",
+            code: 1,
+            msg: "cap exceeds i32::MAX".to_owned(),
+        })?;
+        let mut rs_i = rope.rotary_start as i32;
+        let mut rd_i = rope.rotary_dim as i32;
+        let mut il_i = i32::from(rope.interleaved);
+        let mut theta_d = rope.rope_theta;
+        let mut scale_f = rope.rope_scale;
+        let mut args: [*mut c_void; 14] = [
+            &mut k_buf as *mut _ as *mut c_void,
+            &mut v_buf as *mut _ as *mut c_void,
+            &mut src_i as *mut _ as *mut c_void,
+            &mut dst_i as *mut _ as *mut c_void,
+            &mut delta_i as *mut _ as *mut c_void,
+            &mut cnt_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut rs_i as *mut _ as *mut c_void,
+            &mut rd_i as *mut _ as *mut c_void,
+            &mut il_i as *mut _ as *mut c_void,
+            &mut theta_d as *mut _ as *mut c_void,
+            &mut scale_f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            func.launch(
+                (count as u32, nh_kv as u32, 1),
+                (head_dim as u32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Execute AKV in-place `drop` + RoPE `repos` on a raw `[cap, nh_kv, head_dim]` KV cache
+    /// covering live positions `[min_pos .. seq_len)`.
+    ///
+    /// Dispatches strictly disjoint chunked GPU copies (`step <= src - dst`) in ascending order,
+    /// requiring 0 extra VRAM and guaranteeing zero read/write hazards. Returns `new_seq_len`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn akv_drop_and_repos_raw(
+        &self,
+        stream: &Stream,
+        dtype: KvHotDtype,
+        k_buf: CuDevicePtr,
+        v_buf: CuDevicePtr,
+        min_pos: usize,
+        seq_len: usize,
+        nh_kv: usize,
+        head_dim: usize,
+        cap: usize,
+        drop_ranges: &[(usize, usize)],
+        rope: AkvRopeParams,
+    ) -> Result<usize> {
+        let err = |msg: String| Err(CudaError {
+            op: "TieredKvKernels::akv_drop_and_repos_raw",
+            code: 1,
+            msg,
+        });
+        if seq_len < min_pos || seq_len - min_pos > cap {
+            return err(format!(
+                "invalid live KV span [{min_pos}..{seq_len}) for cap={cap}"
+            ));
+        }
+        rope.validate(head_dim)?;
+        if drop_ranges.is_empty() {
+            return Ok(seq_len);
+        }
+
+        // Validate, sort, and merge drop intervals strictly inside `[min_pos, seq_len]`.
+        let mut sorted: Vec<(usize, usize)> = Vec::with_capacity(drop_ranges.len());
+        for &(s, e) in drop_ranges {
+            if s >= e || s < min_pos || e > seq_len {
+                return err(format!(
+                    "drop range [{s}, {e}) out of valid live range [{min_pos}, {seq_len}]"
+                ));
+            }
+            sorted.push((s, e));
+        }
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (s, e) in sorted {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        // Build surviving keep segments inside `[min_pos, seq_len)` and compact left in disjoint chunks.
+        let mut dst = min_pos;
+        let mut cur = min_pos;
+        let mut keep_segs: Vec<(usize, usize, usize)> = Vec::with_capacity(merged.len() + 1);
+        for &(ds, de) in &merged {
+            if ds > cur {
+                let len = ds - cur;
+                keep_segs.push((cur, dst, len));
+                dst += len;
+            }
+            cur = de;
+        }
+        if cur < seq_len {
+            let len = seq_len - cur;
+            keep_segs.push((cur, dst, len));
+            dst += len;
+        }
+
+        for (src_start, dst_start, seg_len) in keep_segs {
+            debug_assert!(dst_start <= src_start);
+            if dst_start == src_start {
+                continue;
+            }
+            let gap = src_start - dst_start;
+            let pos_delta = -i32::try_from(gap).map_err(|_| CudaError {
+                op: "TieredKvKernels::akv_drop_and_repos_raw",
+                code: 1,
+                msg: "AKV position delta exceeds i32::MAX".to_owned(),
+            })?;
+            let mut moved = 0usize;
+            while moved < seg_len {
+                let step = gap.min(seg_len - moved);
+                self.kv_compact_repos_chunk(
+                    stream,
+                    dtype,
+                    k_buf,
+                    v_buf,
+                    src_start + moved,
+                    dst_start + moved,
+                    pos_delta,
+                    step,
+                    nh_kv,
+                    head_dim,
+                    cap,
+                    rope,
+                )?;
+                moved += step;
+            }
+        }
+        Ok(dst)
     }
 }
 
@@ -1680,6 +1976,84 @@ impl TieredKvLayer {
         }
         self.cold_end = snap.cold_end;
         Ok(())
+    }
+
+    /// Execute AKV in-place `drop` + RoPE `repos` on this layer's live hot KV range
+    /// `[self.cold_end .. cur_pos)`. Rejects ranges overlapping already-evicted cold tokens (`< cold_end`).
+    /// For pre-eviction tiered layers (`cold_end == 0` with pinned sinks), also refreshes `sink_k`/`sink_v`
+    /// if any drop modified positions `< n_sink`.
+    pub fn akv_drop_and_repos(
+        &self,
+        kernels: &TieredKvKernels,
+        stream: &Stream,
+        cur_pos: usize,
+        drop_ranges: &[(usize, usize)],
+        rope: AkvRopeParams,
+    ) -> Result<usize> {
+        if self.is_paged() && !drop_ranges.is_empty() {
+            let mut prev_end = self.cold_end;
+            let mut dropped = 0usize;
+            for &(s, e) in drop_ranges {
+                if s >= e || s < prev_end || e > cur_pos {
+                    return Err(CudaError {
+                        op: "TieredKvLayer::akv_drop_and_repos",
+                        code: 1,
+                        msg: format!(
+                            "invalid or out-of-range drop [{s}, {e}) for live hot span [{}..{cur_pos})",
+                            self.cold_end
+                        ),
+                    });
+                }
+                prev_end = e;
+                dropped += e - s;
+            }
+            let new_len = cur_pos - dropped;
+            let expected_cold_end = self.committed_cold_end(new_len);
+            if expected_cold_end != self.cold_end {
+                return Err(CudaError {
+                    op: "TieredKvLayer::akv_drop_and_repos",
+                    code: 1,
+                    msg: format!(
+                        "paged drop from pos={cur_pos} to {new_len} crosses committed eviction frontier \
+                         (cold_end={}, expected {expected_cold_end})",
+                        self.cold_end
+                    ),
+                });
+            }
+        }
+        let new_len = kernels.akv_drop_and_repos_raw(
+            stream,
+            self.cfg.hot_dtype,
+            self.hot_k.ptr(),
+            self.hot_v.ptr(),
+            self.cold_end,
+            cur_pos,
+            self.nh_kv,
+            self.head_dim,
+            self.hot_cap,
+            drop_ranges,
+            rope,
+        )?;
+        if self.cold_end == 0 && self.sinks.is_some() {
+            let touched_sinks = drop_ranges.iter().any(|&(s, _)| s < self.cfg.n_sink);
+            if touched_sinks && new_len > 0 {
+                let n = new_len.min(self.cfg.n_sink);
+                let (sk, sv) = self.sink_ptrs();
+                kernels.copy_sinks(
+                    stream,
+                    self.hot_k.ptr(),
+                    self.hot_v.ptr(),
+                    sk,
+                    sv,
+                    0,
+                    n,
+                    self.nh_kv,
+                    self.head_dim,
+                    self.hot_cap,
+                )?;
+            }
+        }
+        Ok(new_len)
     }
 }
 
@@ -2807,5 +3181,330 @@ mod tests {
                 .all(|&b| b == 0x33),
             "pinned ref plane was mutated despite failed GPU transfer"
         );
+    }
+
+    #[test]
+    fn gpu_akv_drop_and_repos_bf16_f16_exact_rope_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA RTX 3090 required");
+        let stream = ctx.stream().unwrap();
+        let kernels = TieredKvKernels::load(&ctx).unwrap();
+
+        fn f32_to_f16(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32;
+            let mant = bits & 0x7fffff;
+            if exp == 255 {
+                return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+            }
+            let h_exp = exp - 127 + 15;
+            if h_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            if h_exp <= 0 {
+                return sign;
+            }
+            let r = mant + 0x1000;
+            if r >= 0x800000 {
+                sign | (((h_exp + 1) as u16) << 10)
+            } else {
+                sign | ((h_exp as u16) << 10) | ((r >> 13) as u16)
+            }
+        }
+        fn f16_to_f32(h: u16) -> f32 {
+            let sign = ((h & 0x8000) as u32) << 16;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let mant = (h & 0x3ff) as u32;
+            if exp == 0 {
+                if mant == 0 {
+                    return f32::from_bits(sign);
+                }
+                let mut m = mant;
+                let mut e = -14i32;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3ff;
+                return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
+            }
+            if exp == 31 {
+                return f32::from_bits(sign | 0x7f800000 | (mant << 13));
+            }
+            f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        }
+        let apply_rope = |vec: &[f32], pos: usize, rope: AkvRopeParams| -> Vec<f32> {
+            let mut out = vec.to_vec();
+            if rope.rotary_dim == 0 {
+                return out;
+            }
+            let half = rope.rotary_dim / 2;
+            for p in 0..half {
+                let inv_freq = rope.rope_theta.powf(-2.0 * (p as f64) / (rope.rotary_dim as f64));
+                let angle = (pos as f64) * (rope.rope_scale as f64) * inv_freq;
+                let (s, c) = angle.sin_cos();
+                let (i0, i1) = if rope.interleaved {
+                    (rope.rotary_start + 2 * p, rope.rotary_start + 2 * p + 1)
+                } else {
+                    (rope.rotary_start + p, rope.rotary_start + p + half)
+                };
+                let (x0, x1) = (vec[i0] as f64, vec[i1] as f64);
+                out[i0] = (x0 * c - x1 * s) as f32;
+                out[i1] = (x1 * c + x0 * s) as f32;
+            }
+            out
+        };
+
+        let mut rng = 0xA470_2610_2857_7001u64;
+        let seq_len = 192usize;
+        let nh_kv = 4usize;
+        let head_dim = 128usize;
+        // Include a tiny 3-token gap (`[10, 13)`) followed by a long segment to exercise multi-chunk
+        // disjoint stepping (`step = gap.min(rem)`), plus unsorted & overlapping input intervals!
+        let drop_ranges = [(110usize, 145usize), (10usize, 13usize), (140usize, 155usize)];
+        let keep_positions: Vec<usize> = (0..seq_len)
+            .filter(|&p| !(10..13).contains(&p) && !(110..155).contains(&p))
+            .collect();
+        let expected_new_len = keep_positions.len();
+        assert_eq!(expected_new_len, seq_len - 3 - 45);
+
+        let mut k_raw = vec![0.0f32; seq_len * nh_kv * head_dim];
+        let mut v_raw = vec![0.0f32; seq_len * nh_kv * head_dim];
+        for x in &mut k_raw {
+            *x = lcg(&mut rng) * 1.5;
+        }
+        for x in &mut v_raw {
+            *x = lcg(&mut rng) * 1.5;
+        }
+
+        let cases = [
+            (KvHotDtype::Bf16, AkvRopeParams::standard(128, 1_000_000.0), 0.03f32),
+            (KvHotDtype::Bf16, AkvRopeParams { rotary_start: 16, rotary_dim: 64, rope_theta: 10_000.0, rope_scale: 0.5, interleaved: true }, 0.03f32),
+            (KvHotDtype::Bf16, AkvRopeParams::none(), 0.0f32),
+            (KvHotDtype::Fp16, AkvRopeParams::standard(128, 1_000_000.0), 0.004f32),
+            (KvHotDtype::Fp16, AkvRopeParams { rotary_start: 0, rotary_dim: 64, rope_theta: 500_000.0, rope_scale: 1.0, interleaved: true }, 0.004f32),
+            (KvHotDtype::Fp16, AkvRopeParams::none(), 0.0f32),
+        ];
+
+        for (dtype, rope, max_k_tol) in cases {
+            let mut k_init = vec![0u16; seq_len * nh_kv * head_dim];
+            let mut v_init = vec![0u16; seq_len * nh_kv * head_dim];
+            for t in 0..seq_len {
+                for h in 0..nh_kv {
+                    let base = (t * nh_kv + h) * head_dim;
+                    let k_rot = apply_rope(&k_raw[base..base + head_dim], t, rope);
+                    for d in 0..head_dim {
+                        k_init[base + d] = match dtype {
+                            KvHotDtype::Bf16 => f32_to_bf16(k_rot[d]),
+                            KvHotDtype::Fp16 => f32_to_f16(k_rot[d]),
+                        };
+                        v_init[base + d] = match dtype {
+                            KvHotDtype::Bf16 => f32_to_bf16(v_raw[base + d]),
+                            KvHotDtype::Fp16 => f32_to_f16(v_raw[base + d]),
+                        };
+                    }
+                }
+            }
+
+            let d_k = ctx.alloc_device(k_init.len() * 2).unwrap();
+            let d_v = ctx.alloc_device(v_init.len() * 2).unwrap();
+            unsafe {
+                stream.htod_async(d_k.ptr(), k_init.as_ptr() as *const u8, k_init.len() * 2).unwrap();
+                stream.htod_async(d_v.ptr(), v_init.as_ptr() as *const u8, v_init.len() * 2).unwrap();
+            }
+
+            let new_len = kernels
+                .akv_drop_and_repos_raw(
+                    &stream,
+                    dtype,
+                    d_k.ptr(),
+                    d_v.ptr(),
+                    0,
+                    seq_len,
+                    nh_kv,
+                    head_dim,
+                    seq_len,
+                    &drop_ranges,
+                    rope,
+                )
+                .unwrap();
+            assert_eq!(new_len, expected_new_len);
+
+            let mut k_out = vec![0u16; new_len * nh_kv * head_dim];
+            let mut v_out = vec![0u16; new_len * nh_kv * head_dim];
+            unsafe {
+                stream.dtoh_async(k_out.as_mut_ptr() as *mut u8, d_k.ptr(), k_out.len() * 2).unwrap();
+                stream.dtoh_async(v_out.as_mut_ptr() as *mut u8, d_v.ptr(), v_out.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            let mut max_k_err = 0.0f32;
+            let mut k_got_f = Vec::with_capacity(k_out.len());
+            let mut k_exp_f = Vec::with_capacity(k_out.len());
+            for (new_t, &old_t) in keep_positions.iter().enumerate() {
+                for h in 0..nh_kv {
+                    let old_base = (old_t * nh_kv + h) * head_dim;
+                    let new_base = (new_t * nh_kv + h) * head_dim;
+                    // V must be 100% bit-identical to original V[old_t]!
+                    assert_eq!(
+                        &v_out[new_base..new_base + head_dim],
+                        &v_init[old_base..old_base + head_dim],
+                        "V mismatch at new_t={new_t} (old_t={old_t}) dtype={dtype:?}"
+                    );
+                    if rope.rotary_dim == 0 {
+                        assert_eq!(
+                            &k_out[new_base..new_base + head_dim],
+                            &k_init[old_base..old_base + head_dim],
+                            "NoPE K must be bit-identical at new_t={new_t}"
+                        );
+                        continue;
+                    }
+                    let k_fresh = apply_rope(&k_raw[old_base..old_base + head_dim], new_t, rope);
+                    for d in 0..head_dim {
+                        let got = match dtype {
+                            KvHotDtype::Bf16 => bf16_to_f32(k_out[new_base + d]),
+                            KvHotDtype::Fp16 => f16_to_f32(k_out[new_base + d]),
+                        };
+                        let exp = k_fresh[d];
+                        k_got_f.push(got);
+                        k_exp_f.push(exp);
+                        max_k_err = max_k_err.max((got - exp).abs());
+                    }
+                }
+            }
+            if rope.rotary_dim > 0 {
+                let cs = cos_sim(&k_got_f, &k_exp_f);
+                assert!(
+                    cs > 0.9999 && max_k_err <= max_k_tol,
+                    "AKV repos mismatch dtype={dtype:?} interleaved={}: cos={cs:.6} max_err={max_k_err:.5} > {max_k_tol}",
+                    rope.interleaved
+                );
+            }
+        }
+
+        // Verify pure in-place RoPE shift (`src_pos0 == dst_pos0`, `pos_delta = -37`) on BF16!
+        let inplace_rope = AkvRopeParams::standard(head_dim, 1_000_000.0);
+        let orig_pos = 100usize;
+        let delta = -37i32;
+        let mut k_in = vec![0u16; nh_kv * head_dim];
+        for h in 0..nh_kv {
+            let base = h * head_dim;
+            let kr = apply_rope(&k_raw[base..base + head_dim], orig_pos, inplace_rope);
+            for d in 0..head_dim {
+                k_in[base + d] = f32_to_bf16(kr[d]);
+            }
+        }
+        let d_kin = ctx.alloc_device(k_in.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_kin.ptr(), k_in.as_ptr() as *const u8, k_in.len() * 2).unwrap();
+        }
+        kernels
+            .kv_compact_repos_chunk(
+                &stream, KvHotDtype::Bf16, d_kin.ptr(), 0, 0, 0, delta, 1, nh_kv, head_dim, 1, inplace_rope,
+            )
+            .unwrap();
+        let mut k_in_out = vec![0u16; nh_kv * head_dim];
+        unsafe {
+            stream.dtoh_async(k_in_out.as_mut_ptr() as *mut u8, d_kin.ptr(), k_in_out.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for h in 0..nh_kv {
+            let base = h * head_dim;
+            let k_exp = apply_rope(&k_raw[base..base + head_dim], (orig_pos as i32 + delta) as usize, inplace_rope);
+            for d in 0..head_dim {
+                let err = (bf16_to_f32(k_in_out[base + d]) - k_exp[d]).abs();
+                assert!(err <= 0.03, "in-place RoPE shift err={err} at h={h} d={d}");
+            }
+        }
+
+        // Verify tiered cold-guard rejection and hot-ring wrapped drop.
+        let cfg_t = TieredKvConfig::tiered(ColdKvFormat::WhtQ4, 64, 256);
+        let mut tlayer = TieredKvLayer::alloc(&ctx, cfg_t, 1024, 2, 64, 64).unwrap();
+        let row_b = 2 * 64 * 2;
+        let zeros = vec![0u8; 64 * row_b];
+        for p in (0..512).step_by(64) {
+            let slot = p % tlayer.hot_cap;
+            let first = (tlayer.hot_cap - slot).min(64);
+            unsafe {
+                stream.htod_async(tlayer.hot_k.at(slot * row_b), zeros.as_ptr(), first * row_b).unwrap();
+                stream.htod_async(tlayer.hot_v.at(slot * row_b), zeros.as_ptr(), first * row_b).unwrap();
+            }
+            if first < 64 {
+                unsafe {
+                    stream.htod_async(tlayer.hot_k.ptr(), zeros.as_ptr(), (64 - first) * row_b).unwrap();
+                    stream.htod_async(tlayer.hot_v.ptr(), zeros.as_ptr(), (64 - first) * row_b).unwrap();
+                }
+            }
+            tlayer.on_kv_written(&kernels, &stream, p, 64).unwrap();
+            tlayer.maybe_evict(&kernels, &stream, p + 64).unwrap();
+        }
+        assert_eq!(tlayer.cold_end(), 192);
+        // Dropping inside immutable cold archive `< 192` MUST be rejected!
+        assert!(tlayer
+            .akv_drop_and_repos(&kernels, &stream, 512, &[(100, 140)], AkvRopeParams::standard(64, 10_000.0))
+            .is_err());
+        // Dropping strictly inside live hot ring `[192..512)` succeeds cleanly even across ring wrap!
+        let nl = tlayer
+            .akv_drop_and_repos(&kernels, &stream, 512, &[(220, 280)], AkvRopeParams::standard(64, 10_000.0))
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(nl, 452);
+
+        // S7 regression: kv_compact_repos_chunk rejects partially overlapping linear & wrapped spans.
+        let d_ov = ctx.alloc_device(16 * nh_kv * head_dim * 2).unwrap();
+        assert!(kernels
+            .kv_compact_repos_chunk(
+                &stream, KvHotDtype::Bf16, d_ov.ptr(), 0, 0, 4, 4, 12, nh_kv, head_dim, 16, inplace_rope,
+            )
+            .is_err());
+        assert!(kernels
+            .kv_compact_repos_chunk(
+                &stream, KvHotDtype::Bf16, d_ov.ptr(), 0, 14, 2, 4, 5, nh_kv, head_dim, 16, inplace_rope,
+            )
+            .is_err());
+        assert!(kernels
+            .kv_compact_repos_chunk(
+                &stream, KvHotDtype::Bf16, d_ov.ptr(), 0, 14, 2, 4, 4, nh_kv, head_dim, 16, inplace_rope,
+            )
+            .is_ok());
+
+        // S5 regression: paged layer rejects drop crossing committed eviction frontier BEFORE mutation.
+        let cfg_p = TieredKvConfig {
+            n_sink: 4,
+            hot_window: 256,
+            flush_block: 128,
+            ..TieredKvConfig::fp16()
+        };
+        let mut player = TieredKvLayer::alloc_paged(&ctx, cfg_p, 1024, 2, 64, 64).unwrap();
+        let row_p = 2 * 64 * 2;
+        let p_zeros = vec![0u8; 64 * row_p];
+        for p in (0..388).step_by(64) {
+            let chunk = (388 - p).min(64);
+            let slot = p % player.hot_cap;
+            let first = (player.hot_cap - slot).min(chunk);
+            unsafe {
+                stream.htod_async(player.hot_k.at(slot * row_p), p_zeros.as_ptr(), first * row_p).unwrap();
+                stream.htod_async(player.hot_v.at(slot * row_p), p_zeros.as_ptr(), first * row_p).unwrap();
+            }
+            if first < chunk {
+                unsafe {
+                    stream.htod_async(player.hot_k.ptr(), p_zeros.as_ptr(), (chunk - first) * row_p).unwrap();
+                    stream.htod_async(player.hot_v.ptr(), p_zeros.as_ptr(), (chunk - first) * row_p).unwrap();
+                }
+            }
+            player.on_kv_written(&kernels, &stream, p, chunk).unwrap();
+            if let Some((_, _, end)) = player.pending_evict_range(p + chunk) {
+                player.advance_cold_end(end);
+            }
+        }
+        assert_eq!(player.cold_end(), 132);
+        // Dropping [200, 201) would move pos 388 -> 387 where committed_cold_end(387) == 0 != 132!
+        assert!(player
+            .akv_drop_and_repos(&kernels, &stream, 388, &[(200, 201)], AkvRopeParams::standard(64, 10_000.0))
+            .is_err());
+        // Snapshot at unchanged cur_pos=388 must still restore cleanly.
+        let snap_p = player.snapshot_hot_sink(&stream, 388).unwrap();
+        player.restore(&stream, &snap_p, 388).unwrap();
+        stream.synchronize().unwrap();
     }
 }

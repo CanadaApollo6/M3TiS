@@ -9409,6 +9409,7 @@ impl InferenceEngine for Qwen35MoeEngine {
         });
         EngineHealth {
             arch: self.arch().as_str(),
+            pure_attention: false,
             drafter: self.model.drafter.is_some(),
             vision: self.model.vision_spec.is_some(),
             max_ctx: self.state.max_ctx,

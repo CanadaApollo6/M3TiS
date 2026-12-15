@@ -310,6 +310,7 @@ impl InferenceEngine for Ernie55Engine {
     fn health(&self) -> EngineHealth {
         EngineHealth {
             arch: self.arch().as_str(),
+            pure_attention: false,
             drafter: self.has_drafter(),
             vision: false,
             max_ctx: self.max_ctx(),

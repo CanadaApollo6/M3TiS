@@ -10,17 +10,18 @@
 
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
-    ernie55, format_ernie55_messages_segments, format_glm53_messages,
-    format_inkling2_messages_segments, format_qwen35_messages_segments,
-    format_qwen38_messages_segments, format_qwen4_messages_segments, parse_ernie55_tools,
-    parse_openai_message_content, parse_openai_tools, parse_openai_tools_ernie55,
-    parse_tool_call_args_kv, ControlTag,
-    Ernie55StreamParser, Glm53StreamParser, Inkling2StreamParser, ParsedToolCall, PromptSegment,
+    ernie55, format_ernie55_messages_segments_with_spans, format_glm53_messages_with_spans,
+    format_inkling2_messages_segments_with_spans, format_qwen35_messages_segments_with_spans,
+    format_qwen38_messages_segments_with_spans, format_qwen4_messages_segments_with_spans,
+    parse_ernie55_tools, parse_openai_message_content, parse_openai_tools,
+    parse_openai_tools_ernie55, parse_tool_call_args_kv, ControlTag, Ernie55StreamParser,
+    Glm53StreamParser, Inkling2StreamParser, MessagePayloadSpan, ParsedToolCall, PromptSegment,
     RichChatMessage, StreamDelta, ToolCallMsg, ToolSpec,
 };
 use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
+use m3tis_models::akv::AkvCacheOps;
 use m3tis_models::engine::{
     aggregate_batch_metrics, derive_branch_seed, BatchEvent, BatchSeqResult, BatchSeqSpec,
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, SharedPrefixBatchRequest,
@@ -160,6 +161,54 @@ pub(crate) fn tokenize_prompt_segments(
     (tokens, spans)
 }
 
+/// Tokenize multimodal [`PromptSegment`]s while recording per-segment `(tok_idx, byte_start, byte_end)`
+/// offsets matching [`tokenize_prompt_segments`] token-for-token.
+fn tokenize_prompt_segments_with_offsets(
+    tokenizer: &BpeTokenizer,
+    segments: &[PromptSegment],
+    layouts: &[VisionImageLayout],
+    image_token_id: i32,
+) -> (Vec<i32>, Vec<PlannedImageSpan>, Vec<Vec<(usize, usize, usize)>>) {
+    let mut tokens = Vec::new();
+    let mut spans = Vec::new();
+    let mut seg_offsets = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let mut off_vec = Vec::new();
+        match seg {
+            PromptSegment::Text(t) => {
+                if !t.is_empty() {
+                    for (id, bs, be) in tokenizer.encode_with_offsets(t) {
+                        let ti = tokens.len();
+                        tokens.push(id);
+                        off_vec.push((ti, bs, be));
+                    }
+                }
+            }
+            PromptSegment::LiteralText(t) => {
+                if !t.is_empty() {
+                    for (id, bs, be) in tokenizer.encode_plain_text_with_offsets(t) {
+                        let ti = tokens.len();
+                        tokens.push(id);
+                        off_vec.push((ti, bs, be));
+                    }
+                }
+            }
+            PromptSegment::ImagePlaceholder { image_idx } => {
+                let lay = layouts[*image_idx];
+                let start = tokens.len();
+                tokens.resize(start + lay.token_count, image_token_id);
+                spans.push(PlannedImageSpan {
+                    image_idx: *image_idx,
+                    token_start: start,
+                    token_len: lay.token_count,
+                });
+            }
+        }
+        seg_offsets.push(off_vec);
+    }
+    (tokens, spans, seg_offsets)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ImageSpanFingerprint {
     token_start: usize,
@@ -171,6 +220,9 @@ trait CoalesceCandidate {
     fn prompt_tokens(&self) -> &[i32];
     fn seq_count(&self) -> usize;
     fn image_fingerprints(&self) -> &[ImageSpanFingerprint];
+    fn has_cache_ops(&self) -> bool {
+        false
+    }
 }
 
 struct CoalescedBatch<T> {
@@ -199,7 +251,11 @@ fn coalesce_batch_jobs<T: CoalesceCandidate>(
         let cand_lcp = common_prefix_len(chosen[0].prompt_tokens(), cand.prompt_tokens());
         let new_shared = shared_prefix_len.min(cand_lcp);
 
-        let compatible = if can_fit && new_shared >= 1 {
+        let compatible = if can_fit
+            && new_shared >= 1
+            && !chosen[0].has_cache_ops()
+            && !cand.has_cache_ops()
+        {
             let any_divergent = chosen
                 .iter()
                 .any(|j| j.prompt_tokens().len() > new_shared)
@@ -248,6 +304,7 @@ struct EngineJob {
     top_p: f32,
     seed: u64,
     fwd_opts: ForwardOpts,
+    cache_ops: Option<AkvCacheOps>,
     choice_cancels: Vec<Arc<AtomicBool>>,
     tok_tx: Option<SyncSender<(usize, i32)>>,
     done_tx: Option<SyncSender<Result<InferDone, String>>>,
@@ -263,6 +320,251 @@ impl CoalesceCandidate for EngineJob {
     fn image_fingerprints(&self) -> &[ImageSpanFingerprint] {
         &self.image_fps
     }
+    fn has_cache_ops(&self) -> bool {
+        self.cache_ops.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawCacheOps {
+    drop_ranges: Vec<(usize, usize)>,
+    drop_message_indices: Vec<usize>,
+    repos: bool,
+    allow_hybrid_approx: bool,
+}
+
+impl RawCacheOps {
+    fn is_empty(&self) -> bool {
+        self.drop_ranges.is_empty() && self.drop_message_indices.is_empty()
+    }
+}
+
+fn parse_exact_usize(v: &JsonVal, field: &str) -> Result<usize, String> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
+    match v {
+        JsonVal::Num(x)
+            if x.is_finite()
+                && x.fract() == 0.0
+                && *x >= 0.0
+                && *x <= MAX_EXACT_F64_INT
+                && (*x as u64) <= (usize::MAX as u64) =>
+        {
+            Ok(*x as usize)
+        }
+        _ => Err(format!("invalid {field}: expected non-negative integer")),
+    }
+}
+
+fn parse_cache_ops_param(req: &JsonVal, allow_message_indices: bool) -> Result<Option<RawCacheOps>, String> {
+    let Some(v) = req.get("cache_ops") else {
+        return Ok(None);
+    };
+    let obj = match v {
+        JsonVal::Null => return Ok(None),
+        JsonVal::Obj(entries) => entries,
+        _ => return Err("invalid cache_ops: expected object or null".to_owned()),
+    };
+    for (k, _) in obj {
+        if !matches!(
+            k.as_str(),
+            "drop_ranges" | "drop_message_indices" | "repos" | "allow_hybrid_approx"
+        ) {
+            return Err(format!("unknown cache_ops field '{k}'"));
+        }
+    }
+    let repos = match v.get("repos") {
+        None | Some(JsonVal::Null) => true,
+        Some(JsonVal::Bool(b)) => *b,
+        Some(_) => return Err("invalid cache_ops.repos: expected boolean or null".to_owned()),
+    };
+    let allow_hybrid_approx = match v.get("allow_hybrid_approx") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Bool(b)) => *b,
+        Some(_) => {
+            return Err(
+                "invalid cache_ops.allow_hybrid_approx: expected boolean or null".to_owned(),
+            );
+        }
+    };
+    let mut drop_ranges = Vec::new();
+    if let Some(dr_val) = v.get("drop_ranges") {
+        match dr_val {
+            JsonVal::Null => {}
+            JsonVal::Arr(arr) => {
+                drop_ranges.reserve(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(pair) = item.as_arr() else {
+                        return Err(format!(
+                            "invalid cache_ops.drop_ranges[{i}]: expected [start, end]"
+                        ));
+                    };
+                    if pair.len() != 2 {
+                        return Err(format!(
+                            "invalid cache_ops.drop_ranges[{i}]: expected 2-element [start, end]"
+                        ));
+                    }
+                    let s = parse_exact_usize(&pair[0], "cache_ops.drop_ranges start")?;
+                    let e = parse_exact_usize(&pair[1], "cache_ops.drop_ranges end")?;
+                    if s >= e {
+                        return Err(format!(
+                            "invalid cache_ops.drop_ranges[{i}]: start ({s}) must be < end ({e})"
+                        ));
+                    }
+                    drop_ranges.push((s, e));
+                }
+            }
+            _ => return Err("invalid cache_ops.drop_ranges: expected array or null".to_owned()),
+        }
+    }
+    let mut drop_message_indices = Vec::new();
+    if let Some(dmi_val) = v.get("drop_message_indices") {
+        match dmi_val {
+            JsonVal::Null => {}
+            JsonVal::Arr(arr) => {
+                if !arr.is_empty() && !allow_message_indices {
+                    return Err(
+                        "cache_ops.drop_message_indices is only supported on /v1/chat/completions"
+                            .to_owned(),
+                    );
+                }
+                drop_message_indices.reserve(arr.len());
+                for item in arr {
+                    let idx = parse_exact_usize(item, "cache_ops.drop_message_indices entry")?;
+                    drop_message_indices.push(idx);
+                }
+                drop_message_indices.sort_unstable();
+                drop_message_indices.dedup();
+            }
+            _ => {
+                return Err(
+                    "invalid cache_ops.drop_message_indices: expected array or null".to_owned(),
+                );
+            }
+        }
+    }
+    let raw = RawCacheOps {
+        drop_ranges,
+        drop_message_indices,
+        repos,
+        allow_hybrid_approx,
+    };
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(raw))
+    }
+}
+
+fn render_chat_segments_with_spans(
+    chat_template: ChatTemplateKind,
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    parallel_tool_calls: bool,
+    has_images: bool,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    match chat_template {
+        ChatTemplateKind::Glm5 => {
+            if has_images {
+                Err("this model does not support image inputs".to_owned())
+            } else {
+                Ok(format_glm53_messages_with_spans(
+                    messages,
+                    tools,
+                    enable_thinking,
+                    reasoning_effort,
+                ))
+            }
+        }
+        ChatTemplateKind::ChatMl => {
+            format_qwen35_messages_segments_with_spans(messages, tools, enable_thinking)
+        }
+        ChatTemplateKind::ChatMlQwen38 => format_qwen38_messages_segments_with_spans(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        ),
+        ChatTemplateKind::ChatMlQwen4 => format_qwen4_messages_segments_with_spans(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        ),
+        ChatTemplateKind::Inkling2 => format_inkling2_messages_segments_with_spans(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        ),
+        ChatTemplateKind::Ernie55 => format_ernie55_messages_segments_with_spans(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+            parallel_tool_calls,
+        ),
+    }
+}
+
+/// Map recorded per-message payload byte spans into exact `[tok_start, tok_end)` token ranges using
+/// per-segment tokenizer byte offsets. Emits separate ranges for distinct payload parts (e.g.
+/// assistant reasoning vs content) so template framing stays intact, never aliases identical
+/// messages, and rejects any payload boundary straddled by a BPE token.
+fn resolve_payload_spans_to_token_ranges(
+    msg_count: usize,
+    payload_spans: &[MessagePayloadSpan],
+    seg_offsets: &[Vec<(usize, usize, usize)>],
+    drop_message_indices: &[usize],
+) -> Result<Vec<(usize, usize)>, String> {
+    if drop_message_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    for &idx in drop_message_indices {
+        if idx >= msg_count {
+            return Err(format!(
+                "cache_ops.drop_message_indices contains out-of-bounds index {idx} for messages.len()={msg_count}"
+            ));
+        }
+    }
+    let mut out = Vec::with_capacity(drop_message_indices.len());
+    for &idx in drop_message_indices {
+        for sp in payload_spans
+            .iter()
+            .filter(|sp| sp.msg_idx == idx && sp.byte_start < sp.byte_end)
+        {
+            let Some(toks) = seg_offsets.get(sp.seg_idx) else {
+                return Err(format!(
+                    "cache_ops.drop_message_indices[{idx}]: internal segment index out of range"
+                ));
+            };
+            let start_tok = toks
+                .iter()
+                .find(|&&(_, bs, _)| bs == sp.byte_start)
+                .map(|&(ti, _, _)| ti);
+            let end_tok = toks
+                .iter()
+                .rev()
+                .find(|&&(_, _, be)| be == sp.byte_end)
+                .map(|&(ti, _, _)| ti + 1);
+            let exact_no_straddle = toks.iter().all(|&(_, bs, be)| {
+                be <= sp.byte_start
+                    || bs >= sp.byte_end
+                    || (bs >= sp.byte_start && be <= sp.byte_end)
+            });
+            match (start_tok, end_tok) {
+                (Some(s), Some(e)) if s < e && exact_no_straddle => out.push((s, e)),
+                _ => {
+                    return Err(format!(
+                        "cache_ops.drop_message_indices[{idx}]: payload span {}..{} crosses a BPE token boundary and cannot be dropped cleanly without damaging template framing",
+                        sp.byte_start, sp.byte_end
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_n_param(req: &JsonVal) -> Result<usize, String> {
@@ -582,7 +884,7 @@ pub fn run_server(
             while let Ok(j) = job_rx.try_recv() {
                 pending.push_back(j);
             }
-            if first.n < MAX_SHARED_PREFIX_BATCH {
+            if first.n < MAX_SHARED_PREFIX_BATCH && first.cache_ops.is_none() {
                 let deadline = Instant::now() + COALESCE_WAIT;
                 while meta.active_gen.load(Ordering::Acquire) > 1 + pending.len() {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -658,14 +960,18 @@ pub fn run_server(
                             seed: job.seed,
                             fwd_opts: job.fwd_opts,
                         };
-                        engine.generate_stream(&gen_req, &mut |tok_id| {
-                            send_tok_with_backpressure(
-                                &tok_tx,
-                                cancel,
-                                (0, tok_id),
-                                &mut send_timed_out,
-                            )
-                        })
+                        engine.generate_stream_with_cache_ops(
+                            &gen_req,
+                            job.cache_ops.as_ref(),
+                            &mut |tok_id| {
+                                send_tok_with_backpressure(
+                                    &tok_tx,
+                                    cancel,
+                                    (0, tok_id),
+                                    &mut send_timed_out,
+                                )
+                            },
+                        )
                     }
                     Err(e) => Err(e),
                 };
@@ -1098,9 +1404,10 @@ fn handle_connection(
         ("GET", "/health") => {
             let h = *meta.health.lock().unwrap();
             let body = format!(
-                r#"{{"status":"ok","model":{},"arch":{},"drafter":{},"vision":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
+                r#"{{"status":"ok","model":{},"arch":{},"pure_attention":{},"drafter":{},"vision":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
                 json_quote(&cfg.model_name),
                 json_quote(h.arch),
+                h.pure_attention,
                 h.drafter,
                 h.vision,
                 h.max_ctx,
@@ -1525,6 +1832,7 @@ fn submit_engine_job(
     temperature: f32,
     top_p: f32,
     seed: u64,
+    cache_ops: Option<AkvCacheOps>,
     cfg: &ServerConfig,
 ) -> Result<
     Option<(
@@ -1559,6 +1867,7 @@ fn submit_engine_job(
         top_p,
         seed,
         fwd_opts: cfg.fwd_opts,
+        cache_ops,
         choice_cancels: choice_cancels.clone(),
         tok_tx: Some(tok_tx),
         done_tx: Some(done_tx),
@@ -1576,6 +1885,18 @@ fn submit_engine_job(
             Ok(None)
         }
         Err(TrySendError::Disconnected(_)) => Err("engine worker stopped".into()),
+    }
+}
+
+fn write_infer_error(stream: &mut TcpStream, msg: &str) {
+    if msg.contains("cache_ops") {
+        let body = format!(
+            r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+            json_quote(msg)
+        );
+        let _ = write_response(stream, 400, "Bad Request", "application/json", body.as_bytes());
+    } else {
+        write_server_error(stream, msg);
     }
 }
 
@@ -1947,49 +2268,27 @@ fn handle_chat_completions(
         (Vec::new(), Vec::new(), 0i32)
     };
 
-    let segments_res: Result<Vec<PromptSegment>, String> = match meta.chat_template {
-        ChatTemplateKind::Glm5 => {
-            if !decoded_images.is_empty() {
-                Err("this model does not support image inputs".to_owned())
-            } else {
-                Ok(vec![PromptSegment::Text(format_glm53_messages(
-                    &messages,
-                    &tools,
-                    enable_thinking,
-                    reasoning_effort.as_deref(),
-                ))])
-            }
+    let raw_cache_ops = match parse_cache_ops_param(&req, true) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+            return Ok(());
         }
-        ChatTemplateKind::ChatMl => {
-            format_qwen35_messages_segments(&messages, &tools, enable_thinking)
-        }
-        ChatTemplateKind::ChatMlQwen38 => format_qwen38_messages_segments(
-            &messages,
-            &tools,
-            enable_thinking,
-            reasoning_effort.as_deref(),
-        ),
-        ChatTemplateKind::ChatMlQwen4 => format_qwen4_messages_segments(
-            &messages,
-            &tools,
-            enable_thinking,
-            reasoning_effort.as_deref(),
-        ),
-        ChatTemplateKind::Inkling2 => format_inkling2_messages_segments(
-            &messages,
-            &tools,
-            enable_thinking,
-            reasoning_effort.as_deref(),
-        ),
-        ChatTemplateKind::Ernie55 => format_ernie55_messages_segments(
-            &messages,
-            &tools,
-            enable_thinking,
-            reasoning_effort.as_deref(),
-            req.get_bool("parallel_tool_calls").unwrap_or(true),
-        ),
     };
-    let segments = match segments_res {
+    let parallel_tool_calls = req.get_bool("parallel_tool_calls").unwrap_or(true);
+    let (segments, payload_spans) = match render_chat_segments_with_spans(
+        meta.chat_template,
+        &messages,
+        &tools,
+        enable_thinking,
+        reasoning_effort.as_deref(),
+        parallel_tool_calls,
+        !decoded_images.is_empty(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!(
@@ -2001,13 +2300,105 @@ fn handle_chat_completions(
         }
     };
 
-    let (prompt_tokens, image_spans) =
-        tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
-    let prompt_len = prompt_tokens.len();
-    if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
+    let need_offsets = raw_cache_ops
+        .as_ref()
+        .is_some_and(|o| !o.drop_message_indices.is_empty());
+    let (prompt_tokens, image_spans, seg_offsets) = if need_offsets {
+        tokenize_prompt_segments_with_offsets(tokenizer, &segments, &image_layouts, image_token_id)
+    } else {
+        let (toks, spans) =
+            tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
+        (toks, spans, Vec::new())
+    };
+
+    let (cache_ops, effective_prompt_len) = if let Some(raw_ops) = raw_cache_ops {
+        let h = *meta.health.lock().unwrap();
+        let bad_req = |stream: &mut TcpStream, msg: &str| -> Result<(), Box<dyn Error>> {
+            let body = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(msg)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", body.as_bytes())?;
+            Ok(())
+        };
+        if !h.pure_attention && !raw_ops.allow_hybrid_approx {
+            bad_req(
+                stream,
+                &format!(
+                    "cache_ops requires a pure-attention engine (arch='{}' has pure_attention=false); \
+                     set cache_ops.allow_hybrid_approx=true to opt into approximate token excision",
+                    h.arch
+                ),
+            )?;
+            return Ok(());
+        }
+        if !decoded_images.is_empty() || !image_spans.is_empty() {
+            bad_req(stream, "cache_ops is not supported on requests containing images")?;
+            return Ok(());
+        }
+        if n_choices > 1 {
+            bad_req(stream, "cache_ops currently requires n == 1")?;
+            return Ok(());
+        }
+        if !raw_ops.drop_message_indices.is_empty() {
+            let raw_msg_count = req
+                .get("messages")
+                .and_then(JsonVal::as_arr)
+                .map_or(0, <[JsonVal]>::len);
+            if raw_msg_count != messages.len() {
+                bad_req(
+                    stream,
+                    "cache_ops.drop_message_indices cannot be used with non-object entries in messages",
+                )?;
+                return Ok(());
+            }
+        }
+        let msg_ranges = match resolve_payload_spans_to_token_ranges(
+            messages.len(),
+            &payload_spans,
+            &seg_offsets,
+            &raw_ops.drop_message_indices,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                bad_req(stream, &e)?;
+                return Ok(());
+            }
+        };
+        let mut combined = raw_ops.drop_ranges;
+        combined.extend(msg_ranges);
+        let normalized = match AkvCacheOps::normalize(
+            &combined,
+            raw_ops.repos,
+            raw_ops.allow_hybrid_approx,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                bad_req(stream, &e)?;
+                return Ok(());
+            }
+        };
+        if normalized.is_empty() {
+            (None, prompt_tokens.len())
+        } else {
+            let eff = match normalized.validate_for_prompt(prompt_tokens.len()) {
+                Ok(n) => n,
+                Err(e) => {
+                    bad_req(stream, &e)?;
+                    return Ok(());
+                }
+            };
+            (Some(normalized), eff)
+        }
+    } else {
+        (None, prompt_tokens.len())
+    };
+
+    let prompt_len = effective_prompt_len;
+    if prompt_len == 0 || prompt_len >= meta.max_ctx {
         let msg = format!(
             r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
-            prompt_tokens.len(),
+            prompt_len,
             meta.max_ctx
         );
         write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
@@ -2030,6 +2421,7 @@ fn handle_chat_completions(
         temperature,
         top_p,
         seed,
+        cache_ops,
         cfg,
     )?
     else {
@@ -2109,8 +2501,13 @@ fn handle_chat_completions(
             Ok(Ok(d)) => d,
             Ok(Err(e)) => {
                 if !write_failed {
+                    let err_type = if e.contains("cache_ops") {
+                        "invalid_request_error"
+                    } else {
+                        "server_error"
+                    };
                     let err_chunk = format!(
-                        "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\n",
+                        "data: {{\"error\":{{\"message\":{},\"type\":\"{err_type}\"}}}}\n\n",
                         json_quote(&e)
                     );
                     let _ = stream.write_all(err_chunk.as_bytes());
@@ -2215,7 +2612,7 @@ fn handle_chat_completions(
         let done = match done_rx.recv() {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => {
-                write_server_error(stream, &e);
+                write_infer_error(stream, &e);
                 return Ok(());
             }
             Err(_) => {
@@ -2373,12 +2770,69 @@ fn handle_completions(
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
     let do_stream = req.get_bool("stream").unwrap_or(false);
+    let raw_cache_ops = match parse_cache_ops_param(&req, false) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(&e)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
+            return Ok(());
+        }
+    };
     let prompt_tokens = tokenizer.encode(prompt);
-    let prompt_len = prompt_tokens.len();
-    if prompt_tokens.is_empty() || prompt_tokens.len() >= meta.max_ctx {
+    let (cache_ops, prompt_len) = if let Some(raw_ops) = raw_cache_ops {
+        let h = *meta.health.lock().unwrap();
+        let bad_req = |stream: &mut TcpStream, msg: &str| -> Result<(), Box<dyn Error>> {
+            let body = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_quote(msg)
+            );
+            write_response(stream, 400, "Bad Request", "application/json", body.as_bytes())?;
+            Ok(())
+        };
+        if !h.pure_attention && !raw_ops.allow_hybrid_approx {
+            bad_req(
+                stream,
+                &format!(
+                    "cache_ops requires a pure-attention engine (arch='{}' has pure_attention=false); \
+                     set cache_ops.allow_hybrid_approx=true to opt into approximate token excision",
+                    h.arch
+                ),
+            )?;
+            return Ok(());
+        }
+        if n_choices > 1 {
+            bad_req(stream, "cache_ops currently requires n == 1")?;
+            return Ok(());
+        }
+        let normalized = match AkvCacheOps::normalize(
+            &raw_ops.drop_ranges,
+            raw_ops.repos,
+            raw_ops.allow_hybrid_approx,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                bad_req(stream, &e)?;
+                return Ok(());
+            }
+        };
+        let eff = match normalized.validate_for_prompt(prompt_tokens.len()) {
+            Ok(n) => n,
+            Err(e) => {
+                bad_req(stream, &e)?;
+                return Ok(());
+            }
+        };
+        (Some(normalized), eff)
+    } else {
+        (None, prompt_tokens.len())
+    };
+    if prompt_len == 0 || prompt_len >= meta.max_ctx {
         let msg = format!(
             r#"{{"error":{{"message":"prompt {} tokens out of range 1..{}","type":"invalid_request_error"}}}}"#,
-            prompt_tokens.len(),
+            prompt_len,
             meta.max_ctx
         );
         write_response(stream, 400, "Bad Request", "application/json", msg.as_bytes())?;
@@ -2397,6 +2851,7 @@ fn handle_completions(
         temperature,
         top_p,
         seed,
+        cache_ops,
         cfg,
     )?
     else {
@@ -2474,8 +2929,13 @@ fn handle_completions(
             Ok(Ok(d)) => d,
             Ok(Err(e)) => {
                 if !write_failed {
+                    let err_type = if e.contains("cache_ops") {
+                        "invalid_request_error"
+                    } else {
+                        "server_error"
+                    };
                     let err_chunk = format!(
-                        "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\n",
+                        "data: {{\"error\":{{\"message\":{},\"type\":\"{err_type}\"}}}}\n\n",
                         json_quote(&e)
                     );
                     let _ = stream.write_all(err_chunk.as_bytes());
@@ -2565,7 +3025,7 @@ fn handle_completions(
     let done = match done_rx.recv() {
         Ok(Ok(d)) => d,
         Ok(Err(e)) => {
-            write_server_error(stream, &e);
+            write_infer_error(stream, &e);
             return Ok(());
         }
         Err(_) => {
@@ -2743,6 +3203,11 @@ fn decode_and_plan_request_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use m3tis_format::chat::{
+        format_ernie55_messages_segments, format_inkling2_messages_segments,
+        format_qwen35_messages_segments, format_qwen38_messages_segments,
+        format_qwen4_messages_segments,
+    };
 
     #[test]
     fn openai_request_parses_tools_thinking_dialects_and_sse_tool_chunks() {
@@ -3972,6 +4437,350 @@ mod tests {
             assert_eq!(content, case.get_str("content").unwrap(), "parse case {n}");
             let want: Vec<_> = list(case, "calls").iter().map(pair).collect();
             assert_eq!(calls, want, "parse case {n}");
+        }
+    }
+
+    #[test]
+    fn akv_cache_ops_health_message_spans_and_hybrid_guardrails() {
+        let tok = BpeTokenizer::from_json_bytes(
+            r#"{
+            "model": {
+                "vocab": {
+                    "sys": 1, "user": 2, "assistant": 3, "hi": 4, "ok": 5, "alpha": 6,
+                    "beta": 7, "done": 8, "Ċ": 9, "Ġ": 10, "<": 11, ">": 12, "/": 13,
+                    "tool_response": 14, "think": 15
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 100, "content": "<|im_start|>", "special": true},
+                {"id": 101, "content": "<|im_end|>", "special": true},
+                {"id": 102, "content": "<tool_response>", "special": false},
+                {"id": 103, "content": "</tool_response>", "special": false},
+                {"id": 104, "content": "<think>", "special": false},
+                {"id": 105, "content": "</think>", "special": false}
+            ]
+        }"#
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            model_name: "test-akv".into(),
+            fwd_opts: ForwardOpts::default(),
+            max_drafts: 0,
+            draft_conf: 0.0,
+            default_thinking: false,
+        };
+
+        let run_http = |pure_attention: bool, req_raw: &str| -> (String, Option<EngineJob>) {
+            let meta = ServerMeta {
+                chat_template: ChatTemplateKind::ChatMl,
+                vision_spec: None,
+                max_ctx: 256,
+                health: Mutex::new(EngineHealth {
+                    arch: if pure_attention { "qwen3" } else { "qwen3_5_moe" },
+                    pure_attention,
+                    drafter: false,
+                    vision: false,
+                    max_ctx: 256,
+                    vram_slots: 0,
+                    ram_slots: 0,
+                    vram_am_pinned: 0,
+                    ram_am_pinned: 0,
+                }),
+                active_gen: AtomicUsize::new(0),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (job_tx, job_rx) = mpsc::sync_channel::<EngineJob>(4);
+            let req_owned = req_raw.to_owned();
+            let client = std::thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).unwrap();
+                c.write_all(req_owned.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = c.read_to_string(&mut resp);
+                resp
+            });
+            let (mut srv, _) = listener.accept().unwrap();
+            let worker = std::thread::spawn(move || {
+                if let Ok(mut job) = job_rx.recv_timeout(Duration::from_millis(250)) {
+                    if let Some(tx) = job.tok_tx.take() {
+                        let _ = tx.send((0, 8));
+                        drop(tx);
+                    }
+                    if let Some(dtx) = job.done_tx.take() {
+                        let eff_len = job
+                            .cache_ops
+                            .as_ref()
+                            .map_or(job.prompt_tokens.len(), |o| {
+                                o.apply_to_tokens(&job.prompt_tokens).len()
+                            });
+                        let _ = dtx.send(Ok(InferDone {
+                            choices: vec![BatchSeqResult {
+                                generated_tokens: vec![8],
+                                finish_reason: "stop",
+                                prompt_tokens: eff_len,
+                                prefix_cached_tokens: 0,
+                                prefix_from_disk: false,
+                                executed_steps: 1,
+                                shared_prefill_tokens: 0,
+                                shared_prefill_secs: 0.0,
+                                shared_prefill_cached_tokens: None,
+                                shared_prefill_pool_delta: PoolStats::default(),
+                                wave_prefill_tokens: 0,
+                                wave_prefill_secs: 0.0,
+                                scalar_prefill_tokens: eff_len,
+                                scalar_prefill_secs: 0.01,
+                                decode_secs: 0.01,
+                                spec_stats: SpecDecodeStats::default(),
+                                wave_id: 1,
+                                pool_stats_start: PoolStats::default(),
+                                pool_stats: PoolStats::default(),
+                                native_batched: false,
+                            }],
+                            prompt_tokens: eff_len,
+                            prefill_tokens: eff_len,
+                            prefix_cached_tokens: 0,
+                            prefix_from_disk: false,
+                            prefill_secs: 0.01,
+                            decode_secs: 0.01,
+                            spec_stats: SpecDecodeStats::default(),
+                            native_batched: false,
+                            batch_size: 1,
+                            pre_stats: PoolStats::default(),
+                            post_stats: PoolStats::default(),
+                        }));
+                    }
+                    Some(job)
+                } else {
+                    None
+                }
+            });
+            handle_connection(&mut srv, &meta, &job_tx, &tok, &cfg).unwrap();
+            drop(srv);
+            drop(job_tx);
+            let resp = client.join().unwrap();
+            let job = worker.join().unwrap();
+            (resp, job)
+        };
+
+        // 1. GET /health exposes pure_attention=true on pure-attention, false on hybrid.
+        let (h_pure, _) = run_http(true, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(h_pure.contains("\"pure_attention\":true"), "{h_pure}");
+        let (h_hyb, _) = run_http(false, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(h_hyb.contains("\"pure_attention\":false"), "{h_hyb}");
+
+        // 2. Two identical consecutive tool messages resolve to distinct monotonic ranges!
+        let chat_body = r#"{
+            "messages":[
+                {"role":"system","content":"sys"},
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":"alpha"},
+                {"role":"tool","content":"ok"},
+                {"role":"tool","content":"ok"},
+                {"role":"assistant","content":"beta"}
+            ],
+            "cache_ops":{"drop_message_indices":[3,4],"repos":true}
+        }"#;
+        let http_post = |body: &str| {
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+        let (r_pure, job_pure) = run_http(true, &http_post(chat_body));
+        assert!(r_pure.starts_with("HTTP/1.1 200 OK"), "{r_pure}");
+        let job = job_pure.expect("pure-attention request must submit job");
+        let ops = job.cache_ops.expect("cache_ops must be populated");
+        assert!(ops.repos);
+        assert!(!ops.allow_hybrid_approx);
+        // Dropping indices 3 and 4 separately must remove BOTH occurrences of token 5 ("ok").
+        assert_eq!(ops.drop_ranges.len(), 2, "two distinct non-overlapping ranges: {ops:?}");
+        assert!(ops.drop_ranges[0].1 < ops.drop_ranges[1].0);
+        let kept = ops.apply_to_tokens(&job.prompt_tokens);
+        assert!(!kept.contains(&5), "both 'ok' tool payloads must be excised: {kept:?}");
+        assert!(kept.contains(&6) && kept.contains(&7), "assistant turns must remain");
+
+        // 3. Hybrid model rejects cache_ops by default with 400 Bad Request!
+        let (r_hyb_reject, job_hyb_reject) = run_http(false, &http_post(chat_body));
+        assert!(r_hyb_reject.starts_with("HTTP/1.1 400 Bad Request"), "{r_hyb_reject}");
+        assert!(r_hyb_reject.contains("pure_attention=false"), "{r_hyb_reject}");
+        assert!(job_hyb_reject.is_none());
+
+        // 4. Hybrid model accepts cache_ops when allow_hybrid_approx=true is explicitly passed.
+        let opt_in_body = r#"{
+            "messages":[
+                {"role":"user","content":"hi"},
+                {"role":"tool","content":"ok"}
+            ],
+            "cache_ops":{"drop_message_indices":[1],"allow_hybrid_approx":true}
+        }"#;
+        let (r_opt_in, job_opt_in) = run_http(false, &http_post(opt_in_body));
+        assert!(r_opt_in.starts_with("HTTP/1.1 200 OK"), "{r_opt_in}");
+        let ops_opt = job_opt_in.unwrap().cache_ops.unwrap();
+        assert!(ops_opt.allow_hybrid_approx);
+
+        // 5. Out-of-bounds drop_ranges, out-of-bounds message index, unknown field, and n>1 fail with 400.
+        for bad_body in [
+            r#"{"messages":[{"role":"user","content":"hi"}],"cache_ops":{"drop_ranges":[[0,9999]]}}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"cache_ops":{"drop_message_indices":[5]}}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"cache_ops":{"bogus":true}}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"n":2,"cache_ops":{"drop_ranges":[[0,1]]}}"#,
+        ] {
+            let (r_bad, job_bad) = run_http(true, &http_post(bad_body));
+            assert!(
+                r_bad.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for {bad_body}, got {r_bad}"
+            );
+            assert!(job_bad.is_none());
+        }
+
+        // 6. S2 regression: two identical leading `system: "alpha"` messages resolve to distinct
+        //    non-aliasing spans, and dropping an assistant message with BOTH reasoning and answer
+        //    preserves `<think>` and `</think>` framing delimiters intact!
+        let s2_body = r#"{
+            "messages":[
+                {"role":"system","content":"alpha"},
+                {"role":"system","content":"alpha"},
+                {"role":"user","content":"hi"},
+                {"role":"assistant","reasoning_content":"beta","content":"done"}
+            ],
+            "cache_ops":{"drop_message_indices":[0,1,3],"repos":true}
+        }"#;
+        let (r_s2, job_s2) = run_http(true, &http_post(s2_body));
+        assert!(r_s2.starts_with("HTTP/1.1 200 OK"), "{r_s2}");
+        let job_s2 = job_s2.unwrap();
+        let ops_s2 = job_s2.cache_ops.unwrap();
+        // Expect 4 distinct spans: sys[0] "alpha", sys[1] "alpha", asst[3] reasoning "beta", asst[3] answer "done".
+        assert_eq!(ops_s2.drop_ranges.len(), 4, "expected 4 distinct spans: {ops_s2:?}");
+        let kept_s2 = ops_s2.apply_to_tokens(&job_s2.prompt_tokens);
+        assert!(!kept_s2.contains(&6), "both leading 'alpha' system payloads must be dropped: {kept_s2:?}");
+        assert!(!kept_s2.contains(&7), "assistant reasoning 'beta' must be dropped: {kept_s2:?}");
+        assert!(!kept_s2.contains(&8), "assistant answer 'done' must be dropped: {kept_s2:?}");
+        // Framing delimiters <think> (104) and </think> (105) must stay balanced!
+        let n_think_open = kept_s2.iter().filter(|&&id| id == 104).count();
+        let n_think_close = kept_s2.iter().filter(|&&id| id == 105).count();
+        assert_eq!(n_think_open, n_think_close, "<think>/<\\/think> delimiters must stay balanced: {kept_s2:?}");
+        assert!(n_think_open >= 2, "expected both assistant turn and generation prompt <think> delimiters");
+
+        // 7. S2 boundary-straddle rejection: a tokenizer that merges framing '\n' with payload text
+        //    must reject `drop_message_indices` cleanly with 400 instead of damaging framing.
+        let tok_merge = BpeTokenizer::from_json_bytes(
+            r#"{
+            "model": {
+                "vocab": {
+                    "user": 1, "Ċ": 2, "alpha": 3, "Ċalpha": 4, "assistant": 5, "think": 6
+                },
+                "merges": ["Ċ alpha"]
+            },
+            "added_tokens": [
+                {"id": 100, "content": "<|im_start|>", "special": true},
+                {"id": 101, "content": "<|im_end|>", "special": true},
+                {"id": 104, "content": "<think>", "special": false},
+                {"id": 105, "content": "</think>", "special": false}
+            ]
+        }"#
+            .as_bytes(),
+        )
+        .unwrap();
+        let merge_msgs = vec![RichChatMessage {
+            role: "user".into(),
+            content: "alpha".into(),
+            content_parts: vec![],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let (m_segs, m_spans) =
+            format_qwen35_messages_segments_with_spans(&merge_msgs, &[], false).unwrap();
+        let (_, _, m_offs) = tokenize_prompt_segments_with_offsets(&tok_merge, &m_segs, &[], 0);
+        // Verify that even if tokenizer merges across a boundary (e.g. if a payload span starts
+        // mid-token), resolve_payload_spans_to_token_ranges rejects it explicitly!
+        let synthetic_straddle = vec![MessagePayloadSpan {
+            msg_idx: 0,
+            seg_idx: 0,
+            byte_start: m_spans[0].byte_start + 1,
+            byte_end: m_spans[0].byte_end,
+        }];
+        let err_straddle = resolve_payload_spans_to_token_ranges(
+            1,
+            &synthetic_straddle,
+            &m_offs,
+            &[0],
+        )
+        .unwrap_err();
+        assert!(err_straddle.contains("crosses a BPE token boundary"), "{err_straddle}");
+
+        // 8. Real Qwen3.8 tokenizer S2 verification if present on disk:
+        //    identical leading system messages never alias, and dropping an assistant turn with
+        //    reasoning + answer preserves `<think>`/`</think>` delimiters verbatim.
+        let q38_tok_path =
+            std::path::Path::new("/mnt/models/m3tis/Qwen3.8-27B-M3TiS-v2/tokenizer.json");
+        if q38_tok_path.exists() {
+            let q38 = BpeTokenizer::from_path(q38_tok_path).unwrap();
+            let msgs = vec![
+                RichChatMessage {
+                    role: "system".into(),
+                    content: "alpha".into(),
+                    content_parts: vec![],
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+                RichChatMessage {
+                    role: "system".into(),
+                    content: "alpha".into(),
+                    content_parts: vec![],
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+                RichChatMessage {
+                    role: "user".into(),
+                    content: "question".into(),
+                    content_parts: vec![],
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+                RichChatMessage {
+                    role: "assistant".into(),
+                    content: "final answer".into(),
+                    content_parts: vec![],
+                    reasoning_content: Some("private thoughts".into()),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+            ];
+            let (segs, spans) =
+                format_qwen38_messages_segments_with_spans(&msgs, &[], false, None).unwrap();
+            let (ids_plain, _) = tokenize_prompt_segments(&q38, &segs, &[], 0);
+            let (ids_off, _, offs) = tokenize_prompt_segments_with_offsets(&q38, &segs, &[], 0);
+            assert_eq!(ids_off, ids_plain, "encode_with_offsets must be bit-identical to encode");
+
+            let r0 = resolve_payload_spans_to_token_ranges(msgs.len(), &spans, &offs, &[0]).unwrap();
+            let r1 = resolve_payload_spans_to_token_ranges(msgs.len(), &spans, &offs, &[1]).unwrap();
+            assert_eq!(r0.len(), 1);
+            assert_eq!(r1.len(), 1);
+            assert!(r0[0].1 < r1[0].0, "identical leading system messages must not alias: {r0:?} vs {r1:?}");
+
+            let r_all =
+                resolve_payload_spans_to_token_ranges(msgs.len(), &spans, &offs, &[0, 1, 3]).unwrap();
+            let ops = AkvCacheOps::normalize(&r_all, true, false).unwrap();
+            let kept = ops.apply_to_tokens(&ids_off);
+            let decoded = q38.decode(&kept, false);
+            assert!(!decoded.contains("alpha"), "both 'alpha' messages must be removed: {decoded}");
+            assert!(!decoded.contains("private thoughts"), "reasoning must be removed: {decoded}");
+            assert!(!decoded.contains("final answer"), "answer must be removed: {decoded}");
+            assert_eq!(
+                decoded.matches("<think>").count(),
+                decoded.matches("</think>").count(),
+                "<think>/<\\/think> must stay balanced: {decoded}"
+            );
         }
     }
 }

@@ -4135,6 +4135,7 @@ impl InferenceEngine for Qwen4ExpEngine {
         let p = &self.model.moe.pool;
         EngineHealth {
             arch: self.arch().as_str(),
+            pure_attention: false,
             drafter: self.has_drafter(),
             vision: self.vision.is_some(),
             max_ctx: self.max_ctx(),

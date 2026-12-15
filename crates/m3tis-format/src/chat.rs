@@ -145,6 +145,18 @@ pub fn parse_openai_message_content(
     }
 }
 
+/// Exact payload byte range within one rendered [`PromptSegment`] attributed to `messages[msg_idx]`.
+/// Framing delimiters (`<|im_start|>`, `<think>`, `</think>`, `<tool_response>`, etc.) are never
+/// included in payload spans; multi-part messages (e.g., assistant reasoning + answer) emit
+/// separate spans so dropping a message preserves balanced template delimiters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessagePayloadSpan {
+    pub msg_idx: usize,
+    pub seg_idx: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
 fn push_seg_text(segs: &mut Vec<PromptSegment>, text: &str) {
     if text.is_empty() {
         return;
@@ -156,9 +168,75 @@ fn push_seg_text(segs: &mut Vec<PromptSegment>, text: &str) {
     }
 }
 
+fn push_tracked_seg_text(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (seg_idx, byte_start) = match segs.last() {
+        Some(PromptSegment::Text(last)) => (segs.len() - 1, last.len()),
+        _ => (segs.len(), 0),
+    };
+    push_seg_text(segs, text);
+    if let Some(out) = spans.as_deref_mut() {
+        out.push(MessagePayloadSpan {
+            msg_idx,
+            seg_idx,
+            byte_start,
+            byte_end: byte_start + text.len(),
+        });
+    }
+}
+
 fn push_seg_literal(segs: &mut Vec<PromptSegment>, text: &str) {
     if !text.is_empty() {
         segs.push(PromptSegment::LiteralText(text.to_owned()));
+    }
+}
+
+fn push_tracked_seg_literal(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let seg_idx = segs.len();
+    push_seg_literal(segs, text);
+    if let Some(out) = spans.as_deref_mut() {
+        out.push(MessagePayloadSpan {
+            msg_idx,
+            seg_idx,
+            byte_start: 0,
+            byte_end: text.len(),
+        });
+    }
+}
+
+fn push_tracked_str(
+    s: &mut String,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let byte_start = s.len();
+    s.push_str(text);
+    if let Some(out) = spans.as_deref_mut() {
+        out.push(MessagePayloadSpan {
+            msg_idx,
+            seg_idx: 0,
+            byte_start,
+            byte_end: s.len(),
+        });
     }
 }
 
@@ -323,6 +401,34 @@ pub fn format_glm53_messages(
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
 ) -> String {
+    format_glm53_messages_inner(messages, tools, enable_thinking, reasoning_effort, None)
+}
+
+/// Format GLM-5.3 messages while recording exact per-message payload byte spans inside segment 0.
+pub fn format_glm53_messages_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> (Vec<PromptSegment>, Vec<MessagePayloadSpan>) {
+    let mut spans = Vec::new();
+    let s = format_glm53_messages_inner(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        Some(&mut spans),
+    );
+    (vec![PromptSegment::Text(s)], spans)
+}
+
+fn format_glm53_messages_inner(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    mut spans: Option<&mut Vec<MessagePayloadSpan>>,
+) -> String {
     let mut s = String::with_capacity(512);
     s.push_str("[gMASK]<sop>");
 
@@ -363,12 +469,12 @@ pub fn format_glm53_messages(
         match m.role.as_str() {
             "system" | "developer" => {
                 s.push_str("<|system|>");
-                s.push_str(&m.content);
+                push_tracked_str(&mut s, &mut spans, i, &m.content);
                 i += 1;
             }
             "user" => {
                 s.push_str("<|user|>");
-                s.push_str(&m.content);
+                push_tracked_str(&mut s, &mut spans, i, &m.content);
                 i += 1;
             }
             "assistant" => {
@@ -382,17 +488,14 @@ pub fn format_glm53_messages(
                     }
                 }
                 let keep_reasoning = last_user_idx.map_or(true, |lu| i > lu);
+                s.push_str("<think>");
                 if keep_reasoning {
                     if let Some(r) = reasoning {
-                        s.push_str("<think>");
-                        s.push_str(r);
-                        s.push_str("</think>");
-                    } else {
-                        s.push_str("<think></think>");
+                        push_tracked_str(&mut s, &mut spans, i, r);
                     }
-                } else {
-                    s.push_str("<think></think>");
                 }
+                s.push_str("</think>");
+                let post_start = s.len();
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
                     s.push_str(trimmed);
@@ -408,6 +511,16 @@ pub fn format_glm53_messages(
                         s.push_str("</arg_value>");
                     }
                     s.push_str("</tool_call>");
+                }
+                if s.len() > post_start {
+                    if let Some(out) = spans.as_deref_mut() {
+                        out.push(MessagePayloadSpan {
+                            msg_idx: i,
+                            seg_idx: 0,
+                            byte_start: post_start,
+                            byte_end: s.len(),
+                        });
+                    }
                 }
                 i += 1;
             }
@@ -445,7 +558,7 @@ pub fn format_glm53_messages(
                             if tm.tool_call_id.as_deref() == Some(tc.id.as_str()) {
                                 used[bi] = true;
                                 s.push_str("<tool_response>");
-                                s.push_str(&tm.content);
+                                push_tracked_str(&mut s, &mut spans, block_start + bi, &tm.content);
                                 s.push_str("</tool_response>");
                             }
                         }
@@ -453,21 +566,21 @@ pub fn format_glm53_messages(
                     for (bi, tm) in block.iter().enumerate() {
                         if !used[bi] {
                             s.push_str("<tool_response>");
-                            s.push_str(&tm.content);
+                            push_tracked_str(&mut s, &mut spans, block_start + bi, &tm.content);
                             s.push_str("</tool_response>");
                         }
                     }
                 } else {
-                    for tm in block {
+                    for (bi, tm) in block.iter().enumerate() {
                         s.push_str("<tool_response>");
-                        s.push_str(&tm.content);
+                        push_tracked_str(&mut s, &mut spans, block_start + bi, &tm.content);
                         s.push_str("</tool_response>");
                     }
                 }
             }
             _ => {
                 s.push_str("<|user|>");
-                s.push_str(&m.content);
+                push_tracked_str(&mut s, &mut spans, i, &m.content);
                 i += 1;
             }
         }
@@ -491,7 +604,19 @@ pub fn format_qwen35_messages_segments(
     tools: &[ToolSpec],
     enable_thinking: bool,
 ) -> Result<Vec<PromptSegment>, String> {
-    format_qwen_chatml_segments(messages, tools, enable_thinking, "")
+    format_qwen_chatml_segments_inner(messages, tools, enable_thinking, "", None)
+}
+
+/// Format Qwen3 / Qwen3.5 ChatML segments while recording exact per-message payload byte spans.
+pub fn format_qwen35_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let mut spans = Vec::new();
+    let segs =
+        format_qwen_chatml_segments_inner(messages, tools, enable_thinking, "", Some(&mut spans))?;
+    Ok((segs, spans))
 }
 
 /// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s for Qwen3.8.
@@ -502,7 +627,26 @@ pub fn format_qwen38_messages_segments(
     reasoning_effort: Option<&str>,
 ) -> Result<Vec<PromptSegment>, String> {
     let reasoning_instructions = qwen38_reasoning_instructions(enable_thinking, reasoning_effort);
-    format_qwen_chatml_segments(messages, tools, enable_thinking, reasoning_instructions)
+    format_qwen_chatml_segments_inner(messages, tools, enable_thinking, reasoning_instructions, None)
+}
+
+/// Format Qwen3.8 ChatML segments while recording exact per-message payload byte spans.
+pub fn format_qwen38_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let reasoning_instructions = qwen38_reasoning_instructions(enable_thinking, reasoning_effort);
+    let mut spans = Vec::new();
+    let segs = format_qwen_chatml_segments_inner(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_instructions,
+        Some(&mut spans),
+    )?;
+    Ok((segs, spans))
 }
 
 fn qwen38_reasoning_instructions(enable_thinking: bool, reasoning_effort: Option<&str>) -> &'static str {
@@ -547,13 +691,14 @@ fn push_qwen_parts_trimmed(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPa
     }
 }
 
-fn format_qwen_chatml_segments(
+fn format_qwen_chatml_segments_inner(
     messages: &[RichChatMessage],
     tools: &[ToolSpec],
     enable_thinking: bool,
     reasoning_instructions: &str,
+    mut spans: Option<&mut Vec<MessagePayloadSpan>>,
 ) -> Result<Vec<PromptSegment>, String> {
-    if !messages.iter().any(RichChatMessage::has_images) {
+    if spans.is_none() && !messages.iter().any(RichChatMessage::has_images) {
         return Ok(vec![PromptSegment::Text(format_qwen_chatml_messages(
             messages,
             tools,
@@ -564,7 +709,7 @@ fn format_qwen_chatml_segments(
 
     let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
 
-    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut sys_items: Vec<(usize, &str)> = Vec::new();
     let mut non_sys_start = 0usize;
     while non_sys_start < messages.len()
         && matches!(messages[non_sys_start].role.as_str(), "system" | "developer")
@@ -574,11 +719,20 @@ fn format_qwen_chatml_segments(
         }
         let t = messages[non_sys_start].content.trim();
         if !t.is_empty() {
-            sys_parts.push(t);
+            sys_items.push((non_sys_start, t));
         }
         non_sys_start += 1;
     }
-    let sys_text = sys_parts.join("\n\n");
+
+    let push_sys_items =
+        |segs: &mut Vec<PromptSegment>, spans: &mut Option<&mut Vec<MessagePayloadSpan>>| {
+            for (si, &(msg_idx, text)) in sys_items.iter().enumerate() {
+                if si > 0 {
+                    push_seg_text(segs, "\n\n");
+                }
+                push_tracked_seg_text(segs, spans, msg_idx, text);
+            }
+        };
 
     if !tools.is_empty() {
         push_seg_text(&mut segs, "<|im_start|>system\n");
@@ -595,18 +749,18 @@ fn format_qwen_chatml_segments(
             }
         }
         push_seg_text(&mut segs, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
-        if !sys_text.is_empty() {
+        if !sys_items.is_empty() {
             push_seg_text(&mut segs, "\n\n");
-            push_seg_text(&mut segs, &sys_text);
+            push_sys_items(&mut segs, &mut spans);
         }
         push_seg_text(&mut segs, "<|im_end|>\n");
-    } else if !sys_text.is_empty() {
+    } else if !sys_items.is_empty() {
         push_seg_text(&mut segs, "<|im_start|>system\n");
         if !reasoning_instructions.is_empty() {
             push_seg_text(&mut segs, reasoning_instructions);
             push_seg_text(&mut segs, "\n\n");
         }
-        push_seg_text(&mut segs, &sys_text);
+        push_sys_items(&mut segs, &mut spans);
         push_seg_text(&mut segs, "<|im_end|>\n");
     } else if !reasoning_instructions.is_empty() {
         push_seg_text(&mut segs, "<|im_start|>system\n");
@@ -623,7 +777,7 @@ fn format_qwen_chatml_segments(
                     return Err("system message cannot contain images".to_owned());
                 }
                 push_seg_text(&mut segs, "<|im_start|>system\n");
-                push_seg_text(&mut segs, m.content.trim());
+                push_tracked_seg_text(&mut segs, &mut spans, i, m.content.trim());
                 push_seg_text(&mut segs, "<|im_end|>\n");
                 i += 1;
             }
@@ -632,7 +786,7 @@ fn format_qwen_chatml_segments(
                 if m.has_images() {
                     push_qwen_parts_trimmed(&mut segs, &m.content_parts);
                 } else {
-                    push_seg_text(&mut segs, m.content.trim());
+                    push_tracked_seg_text(&mut segs, &mut spans, i, m.content.trim());
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
                 i += 1;
@@ -652,8 +806,12 @@ fn format_qwen_chatml_segments(
                 }
                 let reasoning = reasoning.trim();
                 push_seg_text(&mut segs, "<|im_start|>assistant\n<think>\n");
-                push_seg_text(&mut segs, reasoning);
+                push_tracked_seg_text(&mut segs, &mut spans, i, reasoning);
                 push_seg_text(&mut segs, "\n</think>\n\n");
+                let (post_seg, post_start) = match segs.last() {
+                    Some(PromptSegment::Text(last)) => (segs.len() - 1, last.len()),
+                    _ => (segs.len(), 0),
+                };
                 push_seg_text(&mut segs, content);
                 for (tci, tc) in m.tool_calls.iter().enumerate() {
                     if tci == 0 {
@@ -676,6 +834,18 @@ fn format_qwen_chatml_segments(
                     }
                     push_seg_text(&mut segs, "</function>\n</tool_call>");
                 }
+                if let Some(PromptSegment::Text(last)) = segs.get(post_seg) {
+                    if last.len() > post_start {
+                        if let Some(out) = spans.as_deref_mut() {
+                            out.push(MessagePayloadSpan {
+                                msg_idx: i,
+                                seg_idx: post_seg,
+                                byte_start: post_start,
+                                byte_end: last.len(),
+                            });
+                        }
+                    }
+                }
                 push_seg_text(&mut segs, "<|im_end|>\n");
                 i += 1;
             }
@@ -686,7 +856,7 @@ fn format_qwen_chatml_segments(
                     if messages[i].has_images() {
                         push_qwen_parts_trimmed(&mut segs, &messages[i].content_parts);
                     } else {
-                        push_seg_text(&mut segs, messages[i].content.trim());
+                        push_tracked_seg_text(&mut segs, &mut spans, i, messages[i].content.trim());
                     }
                     push_seg_text(&mut segs, "\n</tool_response>");
                     i += 1;
@@ -698,7 +868,7 @@ fn format_qwen_chatml_segments(
                 if m.has_images() {
                     push_qwen_parts_trimmed(&mut segs, &m.content_parts);
                 } else {
-                    push_seg_text(&mut segs, m.content.trim());
+                    push_tracked_seg_text(&mut segs, &mut spans, i, m.content.trim());
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
                 i += 1;
@@ -927,9 +1097,32 @@ fn push_qwen4_parts(segs: &mut Vec<PromptSegment>, parts: &[ChatContentPart]) {
     }
 }
 
-fn push_qwen4_assistant_content(segs: &mut Vec<PromptSegment>, m: &RichChatMessage) {
+fn push_qwen4_parts_tracked(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    parts: &[ChatContentPart],
+) {
+    for part in parts {
+        match part {
+            ChatContentPart::Text(t) => push_tracked_seg_literal(segs, spans, msg_idx, t),
+            ChatContentPart::Image(img_idx) => {
+                push_seg_text(segs, "<|vision_start|>");
+                segs.push(PromptSegment::ImagePlaceholder { image_idx: *img_idx });
+                push_seg_text(segs, "<|vision_end|>");
+            }
+        }
+    }
+}
+
+fn push_qwen4_assistant_content_tracked(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    m: &RichChatMessage,
+) {
     if m.content_parts.is_empty() {
-        push_seg_literal(segs, m.content.trim());
+        push_tracked_seg_literal(segs, spans, msg_idx, m.content.trim());
         return;
     }
     // Mirror `encoding_qwen4.py`: canonicalize outer whitespace on leading/trailing text parts
@@ -969,7 +1162,7 @@ fn push_qwen4_assistant_content(segs: &mut Vec<PromptSegment>, m: &RichChatMessa
     for seg in block {
         match seg {
             PromptSegment::Text(t) => push_seg_text(segs, &t),
-            PromptSegment::LiteralText(t) => push_seg_literal(segs, &t),
+            PromptSegment::LiteralText(t) => push_tracked_seg_literal(segs, spans, msg_idx, &t),
             PromptSegment::ImagePlaceholder { image_idx } => {
                 segs.push(PromptSegment::ImagePlaceholder { image_idx });
             }
@@ -984,6 +1177,34 @@ pub fn format_qwen4_messages_segments(
     tools: &[ToolSpec],
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
+) -> Result<Vec<PromptSegment>, String> {
+    format_qwen4_messages_segments_inner(messages, tools, enable_thinking, reasoning_effort, None)
+}
+
+/// Format Qwen4 segments while recording exact per-message payload byte spans.
+pub fn format_qwen4_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let mut spans = Vec::new();
+    let segs = format_qwen4_messages_segments_inner(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        Some(&mut spans),
+    )?;
+    Ok((segs, spans))
+}
+
+fn format_qwen4_messages_segments_inner(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    mut spans: Option<&mut Vec<MessagePayloadSpan>>,
 ) -> Result<Vec<PromptSegment>, String> {
     let effort = qwen4_effort(enable_thinking, reasoning_effort)?;
     let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
@@ -1007,7 +1228,7 @@ pub fn format_qwen4_messages_segments(
 
     // Sort contiguous text-only tool-result runs when every tool_call_id resolves to the
     // preceding assistant's tool_calls (matching Qwen4 `chat_template.jinja`).
-    let mut ordered: Vec<&RichChatMessage> = Vec::with_capacity(messages.len());
+    let mut ordered: Vec<(usize, &RichChatMessage)> = Vec::with_capacity(messages.len());
     let mut call_ids: Vec<&str> = Vec::new();
     let mut i = 0usize;
     while i < messages.len() {
@@ -1031,17 +1252,19 @@ pub fn format_qwen4_messages_segments(
                 positions.push(pos);
             }
             if !unresolved {
-                let mut pairs: Vec<(usize, &RichChatMessage)> = positions
+                let mut pairs: Vec<(usize, usize, &RichChatMessage)> = positions
                     .into_iter()
-                    .zip(run.iter())
-                    .map(|(p, m)| (p.unwrap(), m))
+                    .zip(run.iter().enumerate())
+                    .map(|(p, (off, m))| (p.unwrap(), start + off, m))
                     .collect();
-                pairs.sort_by_key(|(p, _)| *p);
-                for (_, m) in pairs {
-                    ordered.push(m);
+                pairs.sort_by_key(|(p, _, _)| *p);
+                for (_, orig_idx, m) in pairs {
+                    ordered.push((orig_idx, m));
                 }
             } else {
-                ordered.extend(run.iter());
+                for (off, m) in run.iter().enumerate() {
+                    ordered.push((start + off, m));
+                }
             }
         } else {
             if messages[i].role == "assistant" {
@@ -1052,37 +1275,37 @@ pub fn format_qwen4_messages_segments(
                     }
                 }
             }
-            ordered.push(&messages[i]);
+            ordered.push((i, &messages[i]));
             i += 1;
         }
     }
 
-    for m in ordered {
+    for (orig_idx, m) in ordered {
         match m.role.as_str() {
             "system" | "developer" => {
                 push_seg_text(&mut segs, "<|im_start|>system\n");
                 if !m.content_parts.is_empty() {
-                    push_qwen4_parts(&mut segs, &m.content_parts);
+                    push_qwen4_parts_tracked(&mut segs, &mut spans, orig_idx, &m.content_parts);
                 } else {
-                    push_seg_literal(&mut segs, &m.content);
+                    push_tracked_seg_literal(&mut segs, &mut spans, orig_idx, &m.content);
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
             "user" => {
                 push_seg_text(&mut segs, "<|im_start|>user\n");
                 if !m.content_parts.is_empty() {
-                    push_qwen4_parts(&mut segs, &m.content_parts);
+                    push_qwen4_parts_tracked(&mut segs, &mut spans, orig_idx, &m.content_parts);
                 } else {
-                    push_seg_literal(&mut segs, &m.content);
+                    push_tracked_seg_literal(&mut segs, &mut spans, orig_idx, &m.content);
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
             "assistant" => {
                 let reasoning = m.reasoning_content.as_deref().unwrap_or("").trim();
                 push_seg_text(&mut segs, "<|im_start|>assistant\n<think>");
-                push_seg_literal(&mut segs, reasoning);
+                push_tracked_seg_literal(&mut segs, &mut spans, orig_idx, reasoning);
                 push_seg_text(&mut segs, "</think>");
-                push_qwen4_assistant_content(&mut segs, m);
+                push_qwen4_assistant_content_tracked(&mut segs, &mut spans, orig_idx, m);
                 for tc in &m.tool_calls {
                     push_seg_text(&mut segs, "<tool_call>\n");
                     let mut body = String::with_capacity(64);
@@ -1097,7 +1320,7 @@ pub fn format_qwen4_messages_segments(
                         body.push_str("\n</parameter>\n");
                     }
                     body.push_str("</function>\n");
-                    push_seg_literal(&mut segs, &body);
+                    push_tracked_seg_literal(&mut segs, &mut spans, orig_idx, &body);
                     push_seg_text(&mut segs, "</tool_call>");
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
@@ -1105,18 +1328,18 @@ pub fn format_qwen4_messages_segments(
             "tool" => {
                 push_seg_text(&mut segs, "<|im_start|>tool\n");
                 if !m.content_parts.is_empty() {
-                    push_qwen4_parts(&mut segs, &m.content_parts);
+                    push_qwen4_parts_tracked(&mut segs, &mut spans, orig_idx, &m.content_parts);
                 } else {
-                    push_seg_literal(&mut segs, &m.content);
+                    push_tracked_seg_literal(&mut segs, &mut spans, orig_idx, &m.content);
                 }
                 push_seg_text(&mut segs, "\n<|im_end|>\n");
             }
             _ => {
                 push_seg_text(&mut segs, "<|im_start|>user\n");
                 if !m.content_parts.is_empty() {
-                    push_qwen4_parts(&mut segs, &m.content_parts);
+                    push_qwen4_parts_tracked(&mut segs, &mut spans, orig_idx, &m.content_parts);
                 } else {
-                    push_seg_literal(&mut segs, &m.content);
+                    push_tracked_seg_literal(&mut segs, &mut spans, orig_idx, &m.content);
                 }
                 push_seg_text(&mut segs, "<|im_end|>\n");
             }
@@ -1780,7 +2003,35 @@ pub fn format_inkling2_messages_segments(
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
 ) -> Result<Vec<PromptSegment>, String> {
-    if !messages.iter().any(RichChatMessage::has_images) {
+    format_inkling2_messages_segments_inner(messages, tools, enable_thinking, reasoning_effort, None)
+}
+
+/// Format Inkling-2 segments while recording exact per-message payload byte spans.
+pub fn format_inkling2_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let mut spans = Vec::new();
+    let segs = format_inkling2_messages_segments_inner(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        Some(&mut spans),
+    )?;
+    Ok((segs, spans))
+}
+
+fn format_inkling2_messages_segments_inner(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    mut spans: Option<&mut Vec<MessagePayloadSpan>>,
+) -> Result<Vec<PromptSegment>, String> {
+    if spans.is_none() && !messages.iter().any(RichChatMessage::has_images) {
         return Ok(vec![PromptSegment::Text(format_inkling2_messages(
             messages,
             tools,
@@ -1823,7 +2074,7 @@ pub fn format_inkling2_messages_segments(
     };
 
     let mut effort_emitted = false;
-    for m in messages {
+    for (msg_idx, m) in messages.iter().enumerate() {
         let role_norm = if m.role == "developer" { "system" } else { m.role.as_str() };
         if !effort_emitted && role_norm != "system" {
             emit_effort(&mut segs);
@@ -1861,7 +2112,7 @@ pub fn format_inkling2_messages_segments(
                 if !r.is_empty() {
                     push_seg_text(&mut segs, &header);
                     push_seg_text(&mut segs, "<|content_thinking|>");
-                    push_seg_text(&mut segs, r);
+                    push_tracked_seg_text(&mut segs, &mut spans, msg_idx, r);
                     push_seg_text(&mut segs, "<|end_message|>");
                 }
             }
@@ -1871,30 +2122,34 @@ pub fn format_inkling2_messages_segments(
             {
                 push_seg_text(&mut segs, &header);
                 push_seg_text(&mut segs, "<|content_text|>");
-                push_seg_text(&mut segs, &m.content);
+                push_tracked_seg_text(&mut segs, &mut spans, msg_idx, &m.content);
                 push_seg_text(&mut segs, "<|end_message|>");
             }
             for tc in &m.tool_calls {
                 push_seg_text(&mut segs, "<|message_model|>");
                 push_seg_text(&mut segs, &tc.name);
-                push_seg_text(&mut segs, "<|content_invoke_tool_json|>{\"name\":");
-                push_seg_text(&mut segs, &json_quote(&tc.name));
-                push_seg_text(&mut segs, ",\"args\":{");
+                push_seg_text(&mut segs, "<|content_invoke_tool_json|>");
+                let mut tc_json = String::with_capacity(64);
+                tc_json.push_str("{\"name\":");
+                tc_json.push_str(&json_quote(&tc.name));
+                tc_json.push_str(",\"args\":{");
                 let mut sorted_kv = tc.args_kv.clone();
                 sorted_kv.sort_by(|a, b| a.0.cmp(&b.0));
                 let tool_spec = tools.iter().find(|t| t.name == tc.name);
                 for (ki, (k, v)) in sorted_kv.iter().enumerate() {
                     if ki > 0 {
-                        push_seg_text(&mut segs, ",");
+                        tc_json.push(',');
                     }
-                    push_seg_text(&mut segs, &json_quote(k));
-                    push_seg_text(&mut segs, ":");
+                    tc_json.push_str(&json_quote(k));
+                    tc_json.push(':');
                     let ptype = tool_spec
                         .and_then(|ts| ts.param_types.get(k).copied())
                         .unwrap_or(ToolParamType::Any);
-                    push_seg_text(&mut segs, &format_typed_arg_value(v, ptype));
+                    tc_json.push_str(&format_typed_arg_value(v, ptype));
                 }
-                push_seg_text(&mut segs, "}}<|end_message|>");
+                tc_json.push_str("}}");
+                push_tracked_seg_text(&mut segs, &mut spans, msg_idx, &tc_json);
+                push_seg_text(&mut segs, "<|end_message|>");
             }
             push_seg_text(&mut segs, "<|content_model_end_sampling|>");
         } else if m.has_images() {
@@ -1906,7 +2161,7 @@ pub fn format_inkling2_messages_segments(
                     ChatContentPart::Text(t) => {
                         push_seg_text(&mut segs, &header);
                         push_seg_text(&mut segs, "<|content_text|>");
-                        push_seg_text(&mut segs, t);
+                        push_tracked_seg_text(&mut segs, &mut spans, msg_idx, t);
                         push_seg_text(&mut segs, "<|end_message|>");
                     }
                     ChatContentPart::Image(img_idx) => {
@@ -1920,7 +2175,7 @@ pub fn format_inkling2_messages_segments(
         } else {
             push_seg_text(&mut segs, &header);
             push_seg_text(&mut segs, "<|content_text|>");
-            push_seg_text(&mut segs, &m.content);
+            push_tracked_seg_text(&mut segs, &mut spans, msg_idx, &m.content);
             push_seg_text(&mut segs, "<|end_message|>");
         }
     }
@@ -2619,8 +2874,34 @@ fn push_ernie55_plain(segs: &mut Vec<PromptSegment>, text: &str) {
     }
 }
 
+fn push_tracked_ernie55_plain(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (seg_idx, byte_start) = match segs.last() {
+        Some(PromptSegment::LiteralText(last)) => (segs.len() - 1, last.len()),
+        _ => (segs.len(), 0),
+    };
+    push_ernie55_plain(segs, text);
+    if let Some(out) = spans.as_deref_mut() {
+        out.push(MessagePayloadSpan {
+            msg_idx,
+            seg_idx,
+            byte_start,
+            byte_end: byte_start + text.len(),
+        });
+    }
+}
+
 fn push_ernie55_assistant(
     segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
     m: &RichChatMessage,
     enable_thinking: bool,
 ) -> Result<(), String> {
@@ -2641,15 +2922,16 @@ fn push_ernie55_assistant(
 
     push_seg_text(segs, THINK);
     if enable_thinking && !blank {
-        push_ernie55_plain(segs, reasoning);
+        push_tracked_ernie55_plain(segs, spans, msg_idx, reasoning);
     }
     push_seg_text(segs, THINK_END);
-    push_ernie55_plain(segs, content);
+    push_tracked_ernie55_plain(segs, spans, msg_idx, content);
     if m.tool_calls.is_empty() {
         return Ok(());
     }
     push_seg_text(segs, CALL);
     push_ernie55_plain(segs, "\n");
+    let mut call_buf = String::new();
     for tc in &m.tool_calls {
         let mut args = if tc.arguments_json.trim().is_empty() {
             Vec::new()
@@ -2662,16 +2944,17 @@ fn push_ernie55_assistant(
             ));
         };
         args.sort_by(|a, b| a.0.cmp(&b.0));
-        push_ernie55_plain(segs, &format!("<invoke name=\"{}\">", tc.name));
+        call_buf.push_str(&format!("<invoke name=\"{}\">", tc.name));
         for (key, val) in args {
             let val = match val {
                 PyJson::Str(s) => s,
                 other => other.render(true),
             };
-            push_ernie55_plain(segs, &format!("<parameter name=\"{key}\">{val}</parameter>"));
+            call_buf.push_str(&format!("<parameter name=\"{key}\">{val}</parameter>"));
         }
-        push_ernie55_plain(segs, "</invoke>\n");
+        call_buf.push_str("</invoke>\n");
     }
+    push_tracked_ernie55_plain(segs, spans, msg_idx, &call_buf);
     push_seg_text(segs, CALL_END);
     Ok(())
 }
@@ -2687,6 +2970,44 @@ pub fn format_ernie55_messages_segments(
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
     parallel_tool_calls: bool,
+) -> Result<Vec<PromptSegment>, String> {
+    format_ernie55_messages_segments_inner(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        parallel_tool_calls,
+        None,
+    )
+}
+
+/// Format ERNIE-5.5 segments while recording exact per-message payload byte spans.
+pub fn format_ernie55_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    parallel_tool_calls: bool,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let mut spans = Vec::new();
+    let segs = format_ernie55_messages_segments_inner(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        parallel_tool_calls,
+        Some(&mut spans),
+    )?;
+    Ok((segs, spans))
+}
+
+fn format_ernie55_messages_segments_inner(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    parallel_tool_calls: bool,
+    mut spans: Option<&mut Vec<MessagePayloadSpan>>,
 ) -> Result<Vec<PromptSegment>, String> {
     use ernie55::*;
     if messages.iter().any(RichChatMessage::has_images) {
@@ -2712,7 +3033,7 @@ pub fn format_ernie55_messages_segments(
     if has_system {
         push_seg_text(&mut segs, SYSTEM_SETTING);
         push_ernie55_plain(&mut segs, "\n");
-        push_ernie55_plain(&mut segs, &first.content);
+        push_tracked_ernie55_plain(&mut segs, &mut spans, 0, &first.content);
         push_ernie55_plain(&mut segs, "\n");
         push_seg_text(&mut segs, SYSTEM_SETTING_END);
         push_ernie55_plain(&mut segs, "\n");
@@ -2757,20 +3078,22 @@ pub fn format_ernie55_messages_segments(
     push_seg_text(&mut segs, END);
     push_ernie55_plain(&mut segs, "\n");
 
-    let body = &messages[usize::from(has_system)..];
+    let body_off = usize::from(has_system);
+    let body = &messages[body_off..];
     for (i, m) in body.iter().enumerate() {
+        let orig_idx = body_off + i;
         let role = role(m);
         match role {
             "user" | "system" => {
                 push_seg_text(&mut segs, START);
                 push_ernie55_plain(&mut segs, role);
                 push_ernie55_plain(&mut segs, "\n");
-                push_ernie55_plain(&mut segs, &m.content);
+                push_tracked_ernie55_plain(&mut segs, &mut spans, orig_idx, &m.content);
             }
             "assistant" => {
                 push_seg_text(&mut segs, START);
                 push_ernie55_plain(&mut segs, "assistant\n");
-                push_ernie55_assistant(&mut segs, m, enable_thinking)?;
+                push_ernie55_assistant(&mut segs, &mut spans, orig_idx, m, enable_thinking)?;
             }
             "tool" => {
                 if i == 0 || body[i - 1].role != "tool" {
@@ -2779,7 +3102,7 @@ pub fn format_ernie55_messages_segments(
                 }
                 push_ernie55_plain(&mut segs, "\n");
                 push_seg_text(&mut segs, OUTPUT);
-                push_ernie55_plain(&mut segs, &m.content);
+                push_tracked_ernie55_plain(&mut segs, &mut spans, orig_idx, &m.content);
                 push_seg_text(&mut segs, OUTPUT_END);
                 if body.get(i + 1).is_some_and(|next| next.role == "tool") {
                     continue;

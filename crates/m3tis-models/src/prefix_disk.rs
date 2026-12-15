@@ -98,6 +98,8 @@ const FLAG_HAS_LOGITS: u32 = 1 << 0;
 const FLAG_HAS_DRAFTER: u32 = 1 << 1;
 const FLAG_HAS_TIERED_KV: u32 = 1 << 2;
 const FLAG_HAS_VISION: u32 = 1 << 3;
+const FLAG_HAS_OP_SEQ_HASH: u32 = 1 << 4;
+const OP_SEQ_HASH_BYTES: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -151,6 +153,7 @@ pub struct DiskPrefixMeta<'a> {
 pub struct LoadedDiskMeta {
     pub tokens: Vec<i32>,
     pub vision_spans: Vec<VisionSpanKey>,
+    pub op_seq_hash: u64,
     pub pos: usize,
     pub has_logits: bool,
     pub has_drafter: bool,
@@ -162,6 +165,7 @@ struct DiskEntry {
     name: String,
     tokens: Vec<i32>,
     vision_spans: Vec<VisionSpanKey>,
+    op_seq_hash: u64,
     pos: usize,
     has_logits: bool,
     has_drafter: bool,
@@ -465,6 +469,31 @@ pub fn hash_tokens(tokens: &[i32]) -> u64 {
 
 pub fn hash_prefix_key(tokens: &[i32], vision_spans: &[VisionSpanKey]) -> u64 {
     let mut h = StreamingHasher::new();
+    h.update(&(tokens.len() as u64).to_le_bytes());
+    for &t in tokens {
+        h.update(&t.to_le_bytes());
+    }
+    h.update(&(vision_spans.len() as u64).to_le_bytes());
+    for sp in vision_spans {
+        h.update(&(sp.token_start as u64).to_le_bytes());
+        h.update(&(sp.token_len as u64).to_le_bytes());
+        h.update(&sp.content_sha256);
+    }
+    h.finish()
+}
+
+/// Prefix filename key incorporating an AKV `op_seq_hash` (`0` preserves exact legacy v2 hashes).
+pub fn hash_prefix_key_with_op_hash(
+    tokens: &[i32],
+    vision_spans: &[VisionSpanKey],
+    op_seq_hash: u64,
+) -> u64 {
+    if op_seq_hash == 0 {
+        return hash_prefix_key(tokens, vision_spans);
+    }
+    let mut h = StreamingHasher::new();
+    h.update(b"M3AKVOP1");
+    h.update(&op_seq_hash.to_le_bytes());
     h.update(&(tokens.len() as u64).to_le_bytes());
     for &t in tokens {
         h.update(&t.to_le_bytes());
@@ -925,13 +954,43 @@ fn read_envelope<R: Read>(r: &mut R) -> io::Result<ParsedEnvelope> {
     })
 }
 
-fn expected_file_size(num_tokens: usize, num_vision_spans: usize, payload_bytes: u64) -> Option<u64> {
+fn expected_file_size(
+    num_tokens: usize,
+    num_vision_spans: usize,
+    has_op_seq_hash: bool,
+    payload_bytes: u64,
+) -> Option<u64> {
     let tok_bytes = (num_tokens as u64).checked_mul(4)?;
     let vis_bytes = (num_vision_spans as u64).checked_mul(VISION_SPAN_BYTES)?;
+    let op_bytes = if has_op_seq_hash { OP_SEQ_HASH_BYTES } else { 0 };
     HEADER_BYTES
         .checked_add(tok_bytes)?
         .checked_add(vis_bytes)?
+        .checked_add(op_bytes)?
         .checked_add(payload_bytes)
+}
+
+fn read_op_seq_hash<R: Read>(
+    r: &mut R,
+    has_op_seq_hash: bool,
+    mut hasher: Option<&mut StreamingHasher>,
+) -> io::Result<u64> {
+    if !has_op_seq_hash {
+        return Ok(0);
+    }
+    let mut raw = [0u8; OP_SEQ_HASH_BYTES as usize];
+    r.read_exact(&mut raw)?;
+    if let Some(ref mut h) = hasher {
+        h.update(&raw);
+    }
+    let op_hash = u64::from_le_bytes(raw);
+    if op_hash == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt M3TISPFX: FLAG_HAS_OP_SEQ_HASH set with zero op_seq_hash",
+        ));
+    }
+    Ok(op_hash)
 }
 
 fn read_tokens<R: Read>(
@@ -1055,8 +1114,13 @@ impl DiskPrefixStore {
             {
                 continue;
             }
-            if expected_file_size(hdr.num_tokens, hdr.num_vision_spans, hdr.payload_bytes)
-                != Some(file_size)
+            let has_op_seq_hash = (hdr.flags & FLAG_HAS_OP_SEQ_HASH) != 0;
+            if expected_file_size(
+                hdr.num_tokens,
+                hdr.num_vision_spans,
+                has_op_seq_hash,
+                hdr.payload_bytes,
+            ) != Some(file_size)
             {
                 continue;
             }
@@ -1068,6 +1132,10 @@ impl DiskPrefixStore {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            let op_seq_hash = match read_op_seq_hash(&mut r, has_op_seq_hash, None) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
             if validate_vision_span_keys(hdr.pos, &vision_spans).is_err() {
                 continue;
             }
@@ -1076,6 +1144,7 @@ impl DiskPrefixStore {
                 name,
                 tokens,
                 vision_spans,
+                op_seq_hash,
                 pos: hdr.pos,
                 has_logits: (hdr.flags & FLAG_HAS_LOGITS) != 0,
                 has_drafter: (hdr.flags & FLAG_HAS_DRAFTER) != 0,
@@ -1153,7 +1222,7 @@ impl DiskPrefixStore {
     }
 
     /// Find the longest vision-compatible on-disk prefix matching `prompt` with optional drafter
-    /// requirement (`require_drafter`). Returns `(entry_idx, matched_len)`.
+    /// requirement (`require_drafter`) for raw (`op_seq_hash == 0`) snapshots.
     pub fn find_best_keys_filtered(
         &self,
         prompt: &[i32],
@@ -1162,10 +1231,31 @@ impl DiskPrefixStore {
         allow_exact_with_logits: bool,
         require_drafter: bool,
     ) -> Option<(usize, usize)> {
+        self.find_best_keys_for_op_hash(
+            prompt,
+            req_keys,
+            max_pos,
+            allow_exact_with_logits,
+            require_drafter,
+            0,
+        )
+    }
+
+    /// Find the longest vision-compatible on-disk prefix matching `(prompt, op_seq_hash)` so AKV
+    /// transformed caches (`op_seq_hash != 0`) are strictly isolated from raw snapshots (`0`).
+    pub fn find_best_keys_for_op_hash(
+        &self,
+        prompt: &[i32],
+        req_keys: &[VisionSpanKey],
+        max_pos: usize,
+        allow_exact_with_logits: bool,
+        require_drafter: bool,
+        op_seq_hash: u64,
+    ) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
-            if n == 0 || n > prompt.len() || e.pos > max_pos {
+            if e.op_seq_hash != op_seq_hash || n == 0 || n > prompt.len() || e.pos > max_pos {
                 continue;
             }
             if require_drafter && !e.has_drafter {
@@ -1262,6 +1352,7 @@ impl DiskPrefixStore {
         name: &str,
         tokens: &[i32],
         vision_spans: &[VisionSpanKey],
+        op_seq_hash: u64,
         require_logits: bool,
         require_drafter: bool,
     ) -> Option<(u64, bool, bool)> {
@@ -1275,18 +1366,24 @@ impl DiskPrefixStore {
         let hdr = read_envelope(&mut r).ok()?;
         let has_logits = (hdr.flags & FLAG_HAS_LOGITS) != 0;
         let has_drafter = (hdr.flags & FLAG_HAS_DRAFTER) != 0;
+        let has_op_seq_hash = (hdr.flags & FLAG_HAS_OP_SEQ_HASH) != 0;
         if hdr.engine_kind != self.engine_kind
             || hdr.fingerprint != self.fingerprint
             || hdr.pos != tokens.len()
             || hdr.num_tokens != tokens.len()
             || hdr.num_vision_spans != vision_spans.len()
+            || has_op_seq_hash != (op_seq_hash != 0)
             || (require_logits && !has_logits)
             || (require_drafter && !has_drafter)
         {
             return None;
         }
-        if expected_file_size(hdr.num_tokens, hdr.num_vision_spans, hdr.payload_bytes)
-            != Some(file_size)
+        if expected_file_size(
+            hdr.num_tokens,
+            hdr.num_vision_spans,
+            has_op_seq_hash,
+            hdr.payload_bytes,
+        ) != Some(file_size)
         {
             return None;
         }
@@ -1294,7 +1391,8 @@ impl DiskPrefixStore {
         hasher.update(&hdr.header_prefix);
         let etoks = read_tokens(&mut r, hdr.num_tokens, Some(&mut hasher)).ok()?;
         let evis = read_vision_spans(&mut r, hdr.num_vision_spans, Some(&mut hasher)).ok()?;
-        if etoks != tokens || evis != vision_spans {
+        let eop = read_op_seq_hash(&mut r, has_op_seq_hash, Some(&mut hasher)).ok()?;
+        if etoks != tokens || evis != vision_spans || eop != op_seq_hash {
             return None;
         }
         if validate_vision_span_keys(hdr.pos, &evis).is_err() {
@@ -1318,10 +1416,12 @@ impl DiskPrefixStore {
         Some((file_size, has_logits, has_drafter))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_entry(
         &mut self,
         name: String,
         meta: &DiskPrefixMeta<'_>,
+        op_seq_hash: u64,
         has_logits: bool,
         has_drafter: bool,
         file_size: u64,
@@ -1335,6 +1435,7 @@ impl DiskPrefixStore {
                 .saturating_sub(old_sz)
                 .saturating_add(file_size);
             self.entries[idx].name = name;
+            self.entries[idx].op_seq_hash = op_seq_hash;
             self.entries[idx].has_logits = has_logits;
             self.entries[idx].has_drafter = has_drafter;
             self.entries[idx].file_size = file_size;
@@ -1349,6 +1450,7 @@ impl DiskPrefixStore {
                 name,
                 tokens: meta.tokens.to_vec(),
                 vision_spans: meta.vision_spans.to_vec(),
+                op_seq_hash,
                 pos: meta.pos,
                 has_logits,
                 has_drafter,
@@ -1515,8 +1617,13 @@ impl DiskPrefixStore {
                     "corrupt M3TISPFX header bounds",
                 ));
             }
-            if expected_file_size(hdr.num_tokens, hdr.num_vision_spans, hdr.payload_bytes)
-                != Some(file_size)
+            let has_op_seq_hash = (hdr.flags & FLAG_HAS_OP_SEQ_HASH) != 0;
+            if expected_file_size(
+                hdr.num_tokens,
+                hdr.num_vision_spans,
+                has_op_seq_hash,
+                hdr.payload_bytes,
+            ) != Some(file_size)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1527,13 +1634,17 @@ impl DiskPrefixStore {
             hasher.update(&hdr.header_prefix);
             let tokens = read_tokens(&mut r, hdr.num_tokens, Some(&mut hasher))?;
             let vision_spans = read_vision_spans(&mut r, hdr.num_vision_spans, Some(&mut hasher))?;
+            let op_seq_hash = read_op_seq_hash(&mut r, has_op_seq_hash, Some(&mut hasher))?;
             validate_vision_span_keys(hdr.pos, &vision_spans).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("corrupt M3TISPFX vision spans: {e}"),
                 )
             })?;
-            if tokens != self.entries[idx].tokens || vision_spans != self.entries[idx].vision_spans {
+            if tokens != self.entries[idx].tokens
+                || vision_spans != self.entries[idx].vision_spans
+                || op_seq_hash != self.entries[idx].op_seq_hash
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "M3TISPFX metadata changed on disk since open",
@@ -1566,6 +1677,7 @@ impl DiskPrefixStore {
                 LoadedDiskMeta {
                     tokens,
                     vision_spans,
+                    op_seq_hash,
                     pos: hdr.pos,
                     has_logits: (hdr.flags & FLAG_HAS_LOGITS) != 0,
                     has_drafter: (hdr.flags & FLAG_HAS_DRAFTER) != 0,
@@ -1602,6 +1714,21 @@ impl DiskPrefixStore {
     where
         F: FnOnce(&mut dyn Write) -> io::Result<()>,
     {
+        self.save_stream_with_op_hash(meta, 0, write_payload)
+    }
+
+    /// Persist a snapshot keyed by `(tokens, vision_spans, op_seq_hash)` (`op_seq_hash == 0` emits
+    /// bit-identical legacy `M3TISPFX` v2 files; non-zero sets `FLAG_HAS_OP_SEQ_HASH` and writes the
+    /// 8-byte LE `op_seq_hash` inside the integrity-checked metadata section).
+    pub fn save_stream_with_op_hash<F>(
+        &mut self,
+        meta: &DiskPrefixMeta<'_>,
+        op_seq_hash: u64,
+        write_payload: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce(&mut dyn Write) -> io::Result<()>,
+    {
         if self.max_bytes == 0 || meta.tokens.is_empty() || meta.pos != meta.tokens.len() {
             return Ok(());
         }
@@ -1615,7 +1742,7 @@ impl DiskPrefixStore {
             ));
         }
         let dir_fd = self.dir_fd.as_raw_fd();
-        let kh = hash_prefix_key(meta.tokens, meta.vision_spans);
+        let kh = hash_prefix_key_with_op_hash(meta.tokens, meta.vision_spans, op_seq_hash);
         let fname = format!(
             "pfx_v2_{}_{:016x}_{:016x}_{}.m3tispfx",
             self.engine_kind.tag(),
@@ -1624,10 +1751,11 @@ impl DiskPrefixStore {
             meta.tokens.len()
         );
 
-        let mut existing_idx = self
-            .entries
-            .iter()
-            .position(|e| e.tokens == meta.tokens && e.vision_spans == meta.vision_spans);
+        let mut existing_idx = self.entries.iter().position(|e| {
+            e.tokens == meta.tokens
+                && e.vision_spans == meta.vision_spans
+                && e.op_seq_hash == op_seq_hash
+        });
         if let Some(idx) = existing_idx {
             if should_keep_existing_record(
                 self.entries[idx].has_logits,
@@ -1641,6 +1769,7 @@ impl DiskPrefixStore {
                         &fname,
                         meta.tokens,
                         meta.vision_spans,
+                        op_seq_hash,
                         false,
                         false,
                     )
@@ -1655,6 +1784,7 @@ impl DiskPrefixStore {
                             self.upsert_entry(
                                 fname.clone(),
                                 meta,
+                                op_seq_hash,
                                 on_disk_logits,
                                 on_disk_drafter,
                                 on_disk_sz,
@@ -1689,6 +1819,9 @@ impl DiskPrefixStore {
         }
         if !meta.vision_spans.is_empty() {
             flags |= FLAG_HAS_VISION;
+        }
+        if op_seq_hash != 0 {
+            flags |= FLAG_HAS_OP_SEQ_HASH;
         }
 
         let mut hdr_prefix = [0u8; 48];
@@ -1732,6 +1865,11 @@ impl DiskPrefixStore {
                 sb[16..48].copy_from_slice(&sp.content_sha256);
                 hasher.update(&sb);
                 w.write_all(&sb)?;
+            }
+            if op_seq_hash != 0 {
+                let opb = op_seq_hash.to_le_bytes();
+                hasher.update(&opb);
+                w.write_all(&opb)?;
             }
 
             let mut hcw = HashingCountingWriter::with_hasher(w, hasher);
@@ -1800,6 +1938,7 @@ impl DiskPrefixStore {
                 &fname,
                 meta.tokens,
                 meta.vision_spans,
+                op_seq_hash,
                 false,
                 false,
             ) {
@@ -1811,6 +1950,7 @@ impl DiskPrefixStore {
                     self.upsert_entry(
                         fname.clone(),
                         meta,
+                        op_seq_hash,
                         on_disk_logits,
                         on_disk_drafter,
                         on_disk_sz,
@@ -1833,6 +1973,7 @@ impl DiskPrefixStore {
         self.upsert_entry(
             fname.clone(),
             meta,
+            op_seq_hash,
             meta.has_logits,
             meta.has_drafter,
             file_size,
@@ -2787,6 +2928,109 @@ mod tests {
             .find_best_keys_filtered(&healthy_tokens, &[], 128, true, true)
             .expect("unrelated healthy entry must remain indexed after corrupt load_stream");
         assert!(reopened.load_stream(ih, |r| read_blob(r, 1024)).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn akv_op_seq_hash_isolates_disk_entries_and_verifies_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_pfx_akv_op_hash_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let fp = 0x55aa_1234_9988_7766u64;
+        let toks = vec![10i32, 20, 30, 40, 50];
+        let op_a = crate::akv::AkvCacheOps::normalize(&[(2, 4)], true, false)
+            .unwrap()
+            .op_seq_hash();
+        let op_b = crate::akv::AkvCacheOps::normalize(&[(2, 4)], false, false)
+            .unwrap()
+            .op_seq_hash();
+        assert_ne!(op_a, 0);
+        assert_ne!(op_b, 0);
+        assert_ne!(op_a, op_b);
+
+        let meta = DiskPrefixMeta {
+            tokens: &toks,
+            vision_spans: &[],
+            pos: toks.len(),
+            has_logits: true,
+            has_drafter: false,
+            has_tiered_kv: false,
+        };
+
+        {
+            let mut store =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, fp, 64 << 20).unwrap();
+            store.save_stream(&meta, |w| write_blob(w, b"raw-kv")).unwrap();
+            store
+                .save_stream_with_op_hash(&meta, op_a, |w| write_blob(w, b"akv-repos-on"))
+                .unwrap();
+            store
+                .save_stream_with_op_hash(&meta, op_b, |w| write_blob(w, b"akv-repos-off"))
+                .unwrap();
+            assert_eq!(store.len(), 3, "raw and distinct op_seq_hash entries must coexist");
+
+            // Raw lookup returns ONLY raw-kv.
+            let (i_raw, n_raw) = store.find_best(&toks, &[], 128, true).unwrap();
+            assert_eq!(n_raw, toks.len());
+            let (m_raw, p_raw) = store.load_stream(i_raw, |r| read_blob(r, 1024)).unwrap();
+            assert_eq!(m_raw.op_seq_hash, 0);
+            assert_eq!(p_raw, b"raw-kv");
+
+            // AKV lookups return only their matching op_seq_hash.
+            let (i_a, _) = store
+                .find_best_keys_for_op_hash(&toks, &[], 128, true, false, op_a)
+                .unwrap();
+            let (m_a, p_a) = store.load_stream(i_a, |r| read_blob(r, 1024)).unwrap();
+            assert_eq!(m_a.op_seq_hash, op_a);
+            assert_eq!(p_a, b"akv-repos-on");
+
+            let (i_b, _) = store
+                .find_best_keys_for_op_hash(&toks, &[], 128, true, false, op_b)
+                .unwrap();
+            let (m_b, p_b) = store.load_stream(i_b, |r| read_blob(r, 1024)).unwrap();
+            assert_eq!(m_b.op_seq_hash, op_b);
+            assert_eq!(p_b, b"akv-repos-off");
+
+            // Unseen op_seq_hash misses cleanly.
+            assert!(store
+                .find_best_keys_for_op_hash(&toks, &[], 128, true, false, op_a ^ op_b ^ 1)
+                .is_none());
+        }
+
+        // Reopen across restart: all 3 entries survive and remain strictly isolated.
+        let mut reopened =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, fp, 64 << 20).unwrap();
+        assert_eq!(reopened.len(), 3);
+        let (i_a, _) = reopened
+            .find_best_keys_for_op_hash(&toks, &[], 128, true, false, op_a)
+            .unwrap();
+        let akv_a_fname = reopened.entries[i_a].name.clone();
+        let (m_a, p_a) = reopened.load_stream(i_a, |r| read_blob(r, 1024)).unwrap();
+        assert_eq!(m_a.op_seq_hash, op_a);
+        assert_eq!(p_a, b"akv-repos-on");
+
+        // Flip a bit inside the stored op_seq_hash (bytes 64 + 4*5 .. +8) -> digest/metadata check rejects it.
+        let akv_path = dir.join(&akv_a_fname);
+        let mut raw_bytes = fs::read(&akv_path).unwrap();
+        let op_off = HEADER_BYTES as usize + toks.len() * 4;
+        raw_bytes[op_off] ^= 0x01;
+        fs::write(&akv_path, &raw_bytes).unwrap();
+        let mut reopened_tampered =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen35, fp, 64 << 20).unwrap();
+        let tampered_hash = op_a ^ 0x01;
+        let (i_t, _) = reopened_tampered
+            .find_best_keys_for_op_hash(&toks, &[], 128, true, false, tampered_hash)
+            .expect("header scan indexes tampered hash before load_stream digest verification");
+        assert!(
+            reopened_tampered
+                .load_stream(i_t, |r| read_blob(r, 1024))
+                .is_err(),
+            "tampered op_seq_hash must fail whole-record digest check on load_stream"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

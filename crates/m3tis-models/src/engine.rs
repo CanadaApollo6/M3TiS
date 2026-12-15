@@ -4,6 +4,7 @@
 //! GPU forward pass, KV/recurrent state, and speculative drafter while exposing one uniform
 //! interface to the OpenAI/SSE HTTP server and CLI.
 
+use crate::akv::AkvCacheOps;
 use crate::glm53::{
     ForwardOpts, GenerateResult, Glm53LoadOptions, Glm53Model, Glm53State, LoadSummary,
     SpecDecodeStats,
@@ -97,6 +98,7 @@ pub enum ChatTemplateKind {
 #[derive(Debug, Clone, Copy)]
 pub struct EngineHealth {
     pub arch: &'static str,
+    pub pure_attention: bool,
     pub drafter: bool,
     pub vision: bool,
     pub max_ctx: usize,
@@ -506,6 +508,52 @@ pub trait InferenceEngine {
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>>;
 
+    /// Streaming generation with optional AKV stateless cache operations (`drop` + RoPE `repos`).
+    ///
+    /// Enforces the pure-attention guardrail by default: engines with recurrent/compressed state
+    /// (`!self.health().pure_attention`) reject non-empty `cache_ops` unless the caller explicitly
+    /// sets `allow_hybrid_approx: true`. Pure-attention engines (`DenseRopeEngine` in Dense KV mode)
+    /// override this to perform zero-recompute in-place GPU KV compaction and RoPE repositioning.
+    fn generate_stream_with_cache_ops(
+        &mut self,
+        req: &GenerateRequest<'_>,
+        cache_ops: Option<&AkvCacheOps>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<GenerateResult, Box<dyn Error>> {
+        let Some(ops) = cache_ops.filter(|o| !o.is_empty()) else {
+            return self.generate_stream(req, on_token);
+        };
+        if !req.vision_spans.is_empty() {
+            return Err("cache_ops is not supported on requests containing vision spans".into());
+        }
+        let eff_len = ops
+            .validate_for_prompt(req.prompt_tokens.len())
+            .map_err(Box::<dyn Error>::from)?;
+        let h = self.health();
+        if !h.pure_attention && !ops.allow_hybrid_approx {
+            return Err(format!(
+                "cache_ops is disabled by default on hybrid/compressed-state engine '{}' \
+                 (pure_attention=false); set cache_ops.allow_hybrid_approx=true to opt into \
+                 approximate token excision",
+                h.arch
+            )
+            .into());
+        }
+        if eff_len > self.max_ctx() {
+            return Err(format!(
+                "effective prompt length {eff_len} after cache_ops exceeds max_ctx {}",
+                self.max_ctx()
+            )
+            .into());
+        }
+        let effective_tokens = ops.apply_to_tokens(req.prompt_tokens);
+        let adj = GenerateRequest {
+            prompt_tokens: &effective_tokens,
+            ..*req
+        };
+        self.generate_stream(&adj, on_token)
+    }
+
     /// Generate multiple sequences sharing `req.shared_prefix_tokens` (+ optional `shared_vision_spans`).
     ///
     /// Engines supporting native lockstep GPU batching (`Qwen35MoeEngine`, `Inkling2LoopEngine`)
@@ -683,6 +731,7 @@ impl InferenceEngine for Glm53Engine {
         let ls = &self.model.load_summary;
         EngineHealth {
             arch: self.arch().as_str(),
+            pure_attention: false,
             drafter: self.model.drafter.is_some(),
             vision: false,
             max_ctx: self.state.max_ctx,
@@ -1420,6 +1469,7 @@ mod tests {
             fn health(&self) -> EngineHealth {
                 EngineHealth {
                     arch: "glm5_next",
+                    pure_attention: false,
                     drafter: false,
                     vision: false,
                     max_ctx: self.max_ctx,
@@ -1613,5 +1663,110 @@ mod tests {
         assert!(resolve_moe_routing(8, 256, &opts).is_err());
         opts.moe_top_k = Some(12);
         assert!(resolve_moe_routing(4, 8, &opts).is_err());
+    }
+
+    #[test]
+    fn default_generate_stream_with_cache_ops_enforces_hybrid_guard_and_excision() {
+        struct CapEngine {
+            pure_attention: bool,
+            max_ctx: usize,
+            summary: LoadSummary,
+            seen_prompts: Vec<Vec<i32>>,
+        }
+        impl InferenceEngine for CapEngine {
+            fn arch(&self) -> ModelArch {
+                if self.pure_attention {
+                    ModelArch::Qwen3
+                } else {
+                    ModelArch::Qwen35Moe
+                }
+            }
+            fn chat_template(&self) -> ChatTemplateKind {
+                ChatTemplateKind::ChatMl
+            }
+            fn load_summary(&self) -> &LoadSummary {
+                &self.summary
+            }
+            fn max_ctx(&self) -> usize {
+                self.max_ctx
+            }
+            fn has_drafter(&self) -> bool {
+                false
+            }
+            fn pool_stats(&self) -> PoolStats {
+                PoolStats::default()
+            }
+            fn expert_hits(&self) -> &[u64] {
+                &[]
+            }
+            fn health(&self) -> EngineHealth {
+                EngineHealth {
+                    arch: self.arch().as_str(),
+                    pure_attention: self.pure_attention,
+                    drafter: false,
+                    vision: false,
+                    max_ctx: self.max_ctx,
+                    vram_slots: 0,
+                    ram_slots: 0,
+                    vram_am_pinned: 0,
+                    ram_am_pinned: 0,
+                }
+            }
+            fn think_token_ids(&self) -> Option<(i32, i32)> {
+                None
+            }
+            fn generate_stream(
+                &mut self,
+                req: &GenerateRequest<'_>,
+                on_token: &mut dyn FnMut(i32) -> bool,
+            ) -> Result<GenerateResult, Box<dyn Error>> {
+                self.seen_prompts.push(req.prompt_tokens.to_vec());
+                let _ = on_token(99);
+                Ok(GenerateResult {
+                    prompt_tokens: req.prompt_tokens.len(),
+                    prefix_cached_tokens: 0,
+                    prefix_from_disk: false,
+                    generated_tokens: vec![99],
+                    decode_steps: 1,
+                    prefill_secs: 0.0,
+                    decode_secs: 0.0,
+                    spec_stats: SpecDecodeStats::default(),
+                    finish_reason: "stop",
+                })
+            }
+        }
+
+        let prompt = [10, 20, 30, 40, 50, 60];
+        let req = GenerateRequest {
+            prompt_tokens: &prompt,
+            vision_spans: &[],
+            max_tokens: 4,
+            max_drafts: 0,
+            conf_threshold: 0.0,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 1,
+            fwd_opts: ForwardOpts::default(),
+        };
+
+        let mut hybrid = CapEngine {
+            pure_attention: false,
+            max_ctx: 64,
+            summary: LoadSummary::default(),
+            seen_prompts: Vec::new(),
+        };
+        let ops_no_approx = AkvCacheOps::normalize(&[(2, 4)], true, false).unwrap();
+        let err = hybrid
+            .generate_stream_with_cache_ops(&req, Some(&ops_no_approx), &mut |_| true)
+            .unwrap_err();
+        assert!(err.to_string().contains("pure_attention=false"), "{err}");
+        assert!(hybrid.seen_prompts.is_empty());
+
+        let ops_approx = AkvCacheOps::normalize(&[(2, 4)], true, true).unwrap();
+        let ok = hybrid
+            .generate_stream_with_cache_ops(&req, Some(&ops_approx), &mut |_| true)
+            .unwrap();
+        assert_eq!(ok.prompt_tokens, 4);
+        assert_eq!(hybrid.seen_prompts, vec![vec![10, 20, 50, 60]]);
     }
 }

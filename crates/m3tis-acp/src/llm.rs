@@ -35,6 +35,13 @@ pub struct LlmResponse {
     pub cancelled: bool,
 }
 
+/// AKV stateless cache-drop specification sent to pure-attention `m3tis serve` endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AkvRequestCacheOps {
+    pub drop_message_indices: Vec<usize>,
+    pub repos: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatRequest<'a> {
     pub base_url: &'a str,
@@ -46,6 +53,7 @@ pub struct ChatRequest<'a> {
     pub temperature: f64,
     pub max_tokens: usize,
     pub timeout_secs: u64,
+    pub cache_ops: Option<&'a AkvRequestCacheOps>,
 }
 
 /// Stream a chat completion, invoking `on_reasoning` and `on_content` as deltas arrive.
@@ -90,6 +98,14 @@ pub fn stream_chat_completion(
     }
     if let Some(eff) = req.reasoning_effort {
         payload["reasoning_effort"] = Value::String(eff.to_owned());
+    }
+    if let Some(ops) = req.cache_ops {
+        if !ops.drop_message_indices.is_empty() {
+            payload["cache_ops"] = json!({
+                "drop_message_indices": ops.drop_message_indices,
+                "repos": ops.repos,
+            });
+        }
     }
     let body_bytes =
         serde_json::to_vec(&payload).map_err(|e| format!("serialize chat request: {e}"))?;
@@ -658,4 +674,90 @@ fn parse_non_streaming_response(
         usage,
         cancelled: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn stream_chat_completion_serializes_akv_cache_ops_only_when_non_empty() {
+        let capture_body = |ops: Option<&AkvRequestCacheOps>| -> Value {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let hdr_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+                let cl: usize = hdr_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap();
+                while buf.len() < header_end + cl {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&buf[header_end..header_end + cl]).unwrap();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                    data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+                    data: [DONE]\n\n";
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                body
+            });
+            let base = format!("http://127.0.0.1:{port}");
+            let msgs = vec![json!({"role": "user", "content": "hi"})];
+            let res = stream_chat_completion(
+                &ChatRequest {
+                    base_url: &base,
+                    model: "m",
+                    messages: &msgs,
+                    tools: &[],
+                    enable_thinking: false,
+                    reasoning_effort: None,
+                    temperature: 0.0,
+                    max_tokens: 16,
+                    timeout_secs: 5,
+                    cache_ops: ops,
+                },
+                None,
+                |_| {},
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(res.content, "ok");
+            srv.join().unwrap()
+        };
+
+        let body_none = capture_body(None);
+        assert!(body_none.get("cache_ops").is_none());
+
+        let ops = AkvRequestCacheOps {
+            drop_message_indices: vec![3, 5, 7],
+            repos: true,
+        };
+        let body_some = capture_body(Some(&ops));
+        assert_eq!(
+            body_some.get("cache_ops"),
+            Some(&json!({"drop_message_indices": [3, 5, 7], "repos": true}))
+        );
+    }
 }

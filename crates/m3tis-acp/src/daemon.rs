@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct HealthInfo {
     pub model: String,
     pub arch: String,
+    pub pure_attention: bool,
     pub drafter: Option<String>,
     pub vision: bool,
     pub max_ctx: usize,
@@ -808,6 +809,10 @@ pub fn probe_health_url(host: &str, port: u16) -> Option<HealthInfo> {
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
+    let pure_attention = v
+        .get("pure_attention")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let drafter = v
         .get("drafter")
         .and_then(Value::as_str)
@@ -822,6 +827,7 @@ pub fn probe_health_url(host: &str, port: u16) -> Option<HealthInfo> {
     Some(HealthInfo {
         model,
         arch,
+        pure_attention,
         drafter,
         vision,
         max_ctx,

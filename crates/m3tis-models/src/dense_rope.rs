@@ -10,6 +10,7 @@
 //!   dynamically paged ~10% global KV pool + register-resident shared-state GDN + CUDA Driver
 //!   Graph capture on decode.
 
+use crate::akv::{apply_drop_ranges_to_slice, AkvCacheOps};
 use crate::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
 };
@@ -20,6 +21,7 @@ use m3tis_cuda::ark_gdn::{
     ARK_GDN_DECODE_SPLITS,
 };
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
+use m3tis_cuda::tiered_kv::{AkvRopeParams, KvHotDtype, TieredKvKernels};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Stream};
 use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::f32_to_bf16;
@@ -295,6 +297,7 @@ pub struct DenseRopeEngine {
     stream: Stream,
     linear: LinearKernels,
     ops: ArkGdnOps,
+    tiered_kernels: TieredKvKernels,
     pub cfg: DenseRopeConfig,
     embed_host_bf16: Vec<u16>,
     layers: Vec<DenseRopeLayer>,
@@ -309,6 +312,13 @@ pub struct DenseRopeEngine {
     max_chunk: usize,
     pos: usize,
     ark_pool_safe_steps: usize,
+    live_tokens: Vec<i32>,
+    live_raw_tokens: Vec<i32>,
+    live_applied_ops: AkvCacheOps,
+    /// Number of leading compacted KV slots whose keys retain original pre-compaction RoPE
+    /// positions (`0` when `repos == true` or no `repos == false` compaction was applied).
+    live_norepos_compacted_len: usize,
+    live_last_logits: Option<Vec<f32>>,
 
     // Shared layer scratch buffers ([max_chunk, ...])
     d_x: DeviceBuf,
@@ -350,6 +360,7 @@ impl DenseRopeEngine {
         let stream = ctx.stream()?;
         let linear = LinearKernels::load(ctx)?;
         let ops = ArkGdnOps::load(ctx)?;
+        let tiered_kernels = TieredKvKernels::load(ctx)?;
         let index = SafetensorsIndex::open_dir(ckpt_dir)?;
         let cfg = DenseRopeConfig::from_ckpt_dir(ckpt_dir, &index)?;
 
@@ -681,6 +692,7 @@ impl DenseRopeEngine {
             stream,
             linear,
             ops,
+            tiered_kernels,
             cfg,
             embed_host_bf16,
             layers,
@@ -695,6 +707,11 @@ impl DenseRopeEngine {
             max_chunk,
             pos: 0,
             ark_pool_safe_steps: 0,
+            live_tokens: Vec::new(),
+            live_raw_tokens: Vec::new(),
+            live_applied_ops: AkvCacheOps::default(),
+            live_norepos_compacted_len: 0,
+            live_last_logits: None,
             d_x,
             d_norm,
             d_qkv,
@@ -728,9 +745,18 @@ impl DenseRopeEngine {
         self.pos
     }
 
+    fn invalidate_live_prefix(&mut self) {
+        self.live_tokens.clear();
+        self.live_raw_tokens.clear();
+        self.live_applied_ops = AkvCacheOps::default();
+        self.live_norepos_compacted_len = 0;
+        self.live_last_logits = None;
+    }
+
     pub fn reset_state(&mut self) -> Result<(), Box<dyn Error>> {
         self.pos = 0;
         self.ark_pool_safe_steps = 0;
+        self.invalidate_live_prefix();
         for kv in &self.kv_states {
             if let LayerKvState::ArkGdn(st) = kv {
                 st.reset(&self.stream)?;
@@ -1156,59 +1182,306 @@ impl DenseRopeEngine {
         Ok(())
     }
 
+    fn apply_dense_kv_drop_and_repos(
+        &mut self,
+        seq_len: usize,
+        delta_ranges: &[(usize, usize)],
+        repos: bool,
+    ) -> Result<usize, Box<dyn Error>> {
+        if self.is_ark_gdn() {
+            return Err("in-place dense KV compaction is unavailable in Ark-GDN mode".into());
+        }
+        let rope = if repos {
+            AkvRopeParams::standard(self.cfg.head_dim, self.cfg.rope_theta as f64)
+        } else {
+            AkvRopeParams::none()
+        };
+        let mut surviving = seq_len;
+        for kv in &self.kv_states {
+            let LayerKvState::Dense { k_cache, v_cache } = kv else {
+                unreachable!();
+            };
+            match self.tiered_kernels.akv_drop_and_repos_raw(
+                &self.stream,
+                KvHotDtype::Bf16,
+                k_cache.ptr(),
+                v_cache.ptr(),
+                0,
+                seq_len,
+                self.cfg.nh_kv,
+                self.cfg.head_dim,
+                self.max_ctx,
+                delta_ranges,
+                rope,
+            ) {
+                Ok(new_len) => surviving = new_len,
+                Err(e) => {
+                    let _ = self.stream.synchronize();
+                    self.pos = 0;
+                    self.invalidate_live_prefix();
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(surviving)
+    }
+
+    fn prefill_tail_and_logits(&mut self, tail: &[i32]) -> Result<Vec<f32>, Box<dyn Error>> {
+        if tail.is_empty() {
+            return Err("empty prefill tail".into());
+        }
+        if self.pos.saturating_add(tail.len()) > self.max_ctx {
+            return Err(format!(
+                "prefill end {} exceeds max_ctx {}",
+                self.pos.saturating_add(tail.len()),
+                self.max_ctx
+            )
+            .into());
+        }
+        let res = (|| -> Result<Vec<f32>, Box<dyn Error>> {
+            let mut offset = 0usize;
+            let mut last_chunk = 0usize;
+            while offset < tail.len() {
+                let chunk = (tail.len() - offset).min(self.max_chunk);
+                let pos0 = self.pos;
+                self.ensure_ark_pool_headroom(chunk)?;
+                self.upload_embeddings(&tail[offset..offset + chunk])?;
+                self.run_layers_prefill_chunk(chunk, pos0)?;
+                offset += chunk;
+                self.pos = pos0 + chunk;
+                last_chunk = chunk;
+            }
+            self.ark_pool_safe_steps = 0;
+            let h = self.cfg.hidden_size;
+            let last_x = self.d_x.at((last_chunk - 1) * h * 2);
+            self.ops.rmsnorm_bf16(
+                &self.stream,
+                last_x,
+                self.final_norm.ptr(),
+                self.d_norm.ptr(),
+                1,
+                h,
+                self.cfg.rms_norm_eps,
+                false,
+            )?;
+            self.lm_head.forward(
+                &self.linear,
+                &self.stream,
+                self.d_norm.ptr(),
+                h,
+                self.d_logits.ptr(),
+                self.cfg.vocab_size,
+                1,
+                true,
+            )?;
+            let mut logits = vec![0f32; self.cfg.vocab_size];
+            unsafe {
+                self.stream.dtoh_async(
+                    logits.as_mut_ptr() as *mut u8,
+                    self.d_logits.ptr(),
+                    logits.len() * 4,
+                )?;
+            }
+            self.stream.synchronize()?;
+            Ok(logits)
+        })();
+        if res.is_err() {
+            self.pos = 0;
+            self.invalidate_live_prefix();
+        }
+        res
+    }
+
     /// Prefill `tokens` from `pos = 0` (resetting state first) and return FP32 logits for the last token.
     pub fn prefill_and_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, Box<dyn Error>> {
         if tokens.is_empty() {
             return Err("empty prompt tokens".into());
         }
         if tokens.len() > self.max_ctx {
-            return Err(format!("prompt length {} exceeds max_ctx {}", tokens.len(), self.max_ctx).into());
+            return Err(
+                format!("prompt length {} exceeds max_ctx {}", tokens.len(), self.max_ctx).into(),
+            );
         }
         self.reset_state()?;
-        let mut cursor = 0usize;
-        while cursor < tokens.len() {
-            let chunk = (tokens.len() - cursor).min(self.max_chunk);
-            self.ensure_ark_pool_headroom(chunk)?;
-            self.upload_embeddings(&tokens[cursor..cursor + chunk])?;
-            self.run_layers_prefill_chunk(chunk, cursor)?;
-            cursor += chunk;
-            self.pos = cursor;
+        let logits = self.prefill_tail_and_logits(tokens)?;
+        if !self.is_ark_gdn() {
+            self.live_tokens = tokens.to_vec();
+            self.live_raw_tokens = tokens.to_vec();
+            self.live_applied_ops = AkvCacheOps::default();
+            self.live_norepos_compacted_len = 0;
+            self.live_last_logits = Some(logits.clone());
         }
-        self.ark_pool_safe_steps = 0;
-        // Final RMSNorm + lm_head on the last row of the last chunk
-        let last_chunk = ((tokens.len() - 1) % self.max_chunk) + 1;
-        let h = self.cfg.hidden_size;
-        let last_x = self.d_x.at((last_chunk - 1) * h * 2);
-        self.ops.rmsnorm_bf16(
-            &self.stream,
-            last_x,
-            self.final_norm.ptr(),
-            self.d_norm.ptr(),
-            1,
-            h,
-            self.cfg.rms_norm_eps,
-            false,
-        )?;
-        self.lm_head.forward(
-            &self.linear,
-            &self.stream,
-            self.d_norm.ptr(),
-            h,
-            self.d_logits.ptr(),
-            self.cfg.vocab_size,
-            1,
-            true,
-        )?;
-        let mut logits = vec![0f32; self.cfg.vocab_size];
-        unsafe {
-            self.stream.dtoh_async(
-                logits.as_mut_ptr() as *mut u8,
-                self.d_logits.ptr(),
-                logits.len() * 4,
-            )?;
-        }
-        self.stream.synchronize()?;
         Ok(logits)
+    }
+
+    fn prefill_with_cache_ops(
+        &mut self,
+        prompt: &[i32],
+        ops: &AkvCacheOps,
+    ) -> Result<(Vec<f32>, usize), Box<dyn Error>> {
+        let eff_len = ops
+            .validate_for_prompt(prompt.len())
+            .map_err(Box::<dyn Error>::from)?;
+        if eff_len > self.max_ctx {
+            return Err(format!(
+                "effective prompt length {eff_len} exceeds max_ctx {}",
+                self.max_ctx
+            )
+            .into());
+        }
+        let effective_tokens = ops.apply_to_tokens(prompt);
+
+        if !self.is_ark_gdn() {
+            if self.live_tokens.len() == self.pos {
+                let raw_matched = common_prefix_len(&self.live_raw_tokens, prompt);
+                if raw_matched >= ops.max_drop_end() {
+                    if let Some(delta) = ops.incremental_delta_from(&self.live_applied_ops) {
+                        if delta.is_empty() {
+                            let matched_eff = ops.surviving_before(raw_matched);
+                            if raw_matched == prompt.len()
+                                && self.live_raw_tokens.len() == prompt.len()
+                            {
+                                if let Some(logits) = self.live_last_logits.clone() {
+                                    return Ok((logits, matched_eff));
+                                }
+                            }
+                            // With `repos == false`, replaying `effective_tokens[last]` when there
+                            // is no post-prefix tail would overwrite a surviving pre-compaction key
+                            // at the compacted slot index instead of its original RoPE position (S9).
+                            let replay_overwrites_norepos = !ops.repos
+                                && matched_eff >= effective_tokens.len()
+                                && (ops.max_drop_end() == prompt.len()
+                                    || effective_tokens.len() - 1
+                                        < self.live_norepos_compacted_len);
+                            if matched_eff > 0 && !replay_overwrites_norepos {
+                                let reuse = matched_eff.min(effective_tokens.len() - 1);
+                                self.pos = reuse;
+                                self.live_tokens.truncate(reuse);
+                                self.live_norepos_compacted_len =
+                                    self.live_norepos_compacted_len.min(reuse);
+                                self.live_last_logits = None;
+                                let tail = &effective_tokens[reuse..];
+                                let logits = self.prefill_tail_and_logits(tail)?;
+                                self.live_tokens.extend_from_slice(tail);
+                                self.live_raw_tokens = prompt.to_vec();
+                                self.live_last_logits = Some(logits.clone());
+                                return Ok((logits, reuse));
+                            }
+                        } else {
+                            let matched_in_live =
+                                self.live_applied_ops.surviving_before(raw_matched);
+                            let delta_max_end = delta.last().map_or(0, |&(_, e)| e);
+                            let delta_dropped: usize = delta.iter().map(|&(s, e)| e - s).sum();
+                            let surviving_after_delta =
+                                matched_in_live.saturating_sub(delta_dropped);
+                            // With `repos == false`, Path B requires both a surviving post-drop
+                            // tail (so terminal logits are computed without replaying slot
+                            // `surviving - 1` at the wrong RoPE position) and an unmodified raw
+                            // live cache (since a prior `repos == false` drop already encoded
+                            // post-drop tokens at shifted positions, S9).
+                            let norepos_incompatible = !ops.repos
+                                && (surviving_after_delta >= effective_tokens.len()
+                                    || !self.live_applied_ops.is_empty());
+                            if matched_in_live >= delta_max_end
+                                && matched_in_live > delta_dropped
+                                && !norepos_incompatible
+                            {
+                                let surviving = self.apply_dense_kv_drop_and_repos(
+                                    matched_in_live,
+                                    &delta,
+                                    ops.repos,
+                                )?;
+                                let compacted = apply_drop_ranges_to_slice(
+                                    &self.live_tokens[..matched_in_live],
+                                    &delta,
+                                );
+                                debug_assert_eq!(surviving, compacted.len());
+                                debug_assert_eq!(
+                                    compacted.as_slice(),
+                                    &effective_tokens[..surviving]
+                                );
+                                let reuse = surviving.min(effective_tokens.len() - 1);
+                                self.pos = reuse;
+                                self.live_tokens = compacted[..reuse].to_vec();
+                                self.live_applied_ops = ops.clone();
+                                self.live_norepos_compacted_len =
+                                    if ops.repos { 0 } else { surviving };
+                                self.live_last_logits = None;
+                                let tail = &effective_tokens[reuse..];
+                                let logits = self.prefill_tail_and_logits(tail)?;
+                                self.live_tokens.extend_from_slice(tail);
+                                self.live_raw_tokens = prompt.to_vec();
+                                self.live_last_logits = Some(logits.clone());
+                                return Ok((logits, reuse));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cold miss with `repos == false` and 2+ drop ranges: only surviving tokens sandwiched
+            // between earlier drops and the final drop need raw prefill at original RoPE positions.
+            let raw_prefill_end = ops.cold_norepos_raw_prefill_end();
+            if raw_prefill_end > 0 {
+                if raw_prefill_end > self.max_ctx {
+                    return Err(format!(
+                        "cold cache_ops with repos=false requires pre-final-drop raw prefix ({raw_prefill_end}) <= max_ctx ({})",
+                        self.max_ctx
+                    )
+                    .into());
+                }
+                let prefix_drops = &ops.drop_ranges[..ops.drop_ranges.len() - 1];
+                let prefix_dropped: usize = prefix_drops.iter().map(|&(s, e)| e - s).sum();
+                if raw_prefill_end > prefix_dropped {
+                    self.reset_state()?;
+                    let raw_logits = self.prefill_tail_and_logits(&prompt[..raw_prefill_end])?;
+                    let surviving =
+                        self.apply_dense_kv_drop_and_repos(raw_prefill_end, prefix_drops, false)?;
+                    let compacted =
+                        apply_drop_ranges_to_slice(&prompt[..raw_prefill_end], prefix_drops);
+                    debug_assert_eq!(surviving, compacted.len());
+                    debug_assert_eq!(compacted.as_slice(), &effective_tokens[..surviving]);
+                    if surviving == effective_tokens.len() {
+                        // Final drop consumed the prompt suffix: preserve all surviving KV rows
+                        // at their original RoPE positions and return the exact raw-prefill logits
+                        // without replaying the last surviving token at slot `surviving - 1` (S9).
+                        self.pos = surviving;
+                        self.live_tokens = compacted;
+                        self.live_raw_tokens = prompt.to_vec();
+                        self.live_applied_ops = ops.clone();
+                        self.live_norepos_compacted_len = surviving;
+                        self.live_last_logits = Some(raw_logits.clone());
+                        return Ok((raw_logits, 0));
+                    }
+                    self.pos = surviving;
+                    self.live_tokens = compacted;
+                    self.live_applied_ops = ops.clone();
+                    self.live_norepos_compacted_len = surviving;
+                    self.live_last_logits = None;
+                    let tail = &effective_tokens[surviving..];
+                    let logits = self.prefill_tail_and_logits(tail)?;
+                    self.live_tokens.extend_from_slice(tail);
+                    self.live_raw_tokens = prompt.to_vec();
+                    self.live_last_logits = Some(logits.clone());
+                    return Ok((logits, 0));
+                }
+            }
+
+            // Standard cold miss (`ops.is_empty()`, `ops.repos == true`, or single/prefix-only drop).
+            self.reset_state()?;
+            let logits = self.prefill_tail_and_logits(&effective_tokens)?;
+            self.live_tokens = effective_tokens;
+            self.live_raw_tokens = prompt.to_vec();
+            self.live_applied_ops = ops.clone();
+            self.live_norepos_compacted_len = 0;
+            self.live_last_logits = Some(logits.clone());
+            return Ok((logits, 0));
+        }
+
+        // Ark-GDN hybrid mode (no incremental dense KV compaction; always cold-prefill).
+        self.reset_state()?;
+        let logits = self.prefill_tail_and_logits(&effective_tokens)?;
+        Ok((logits, 0))
     }
 
     /// Single-token autoregressive decode step via captured CUDA Driver Graph (returns greedy token ID).
@@ -1219,33 +1492,50 @@ impl DenseRopeEngine {
         if self.is_ark_gdn() && self.ark_pool_safe_steps == 0 {
             self.ensure_ark_pool_headroom(64)?;
         }
-        let pos_i32 = self.pos as i32;
-        self.ensure_decode_graph(true)?;
-        let h = self.cfg.hidden_size;
-        let tid = (token.max(0) as usize).min(self.cfg.vocab_size - 1);
-        let emb = &self.embed_host_bf16[tid * h..(tid + 1) * h];
-        unsafe {
-            self.stream
-                .htod_async(self.d_ctrl_pos.ptr(), &pos_i32 as *const i32 as *const u8, 4)?;
-            self.stream
-                .htod_async(self.d_x.ptr(), emb.as_ptr() as *const u8, h * 2)?;
+        let step_res = (|| -> Result<i32, Box<dyn Error>> {
+            let pos_i32 = self.pos as i32;
+            self.ensure_decode_graph(true)?;
+            let h = self.cfg.hidden_size;
+            let tid = (token.max(0) as usize).min(self.cfg.vocab_size - 1);
+            let emb = &self.embed_host_bf16[tid * h..(tid + 1) * h];
+            unsafe {
+                self.stream
+                    .htod_async(self.d_ctrl_pos.ptr(), &pos_i32 as *const i32 as *const u8, 4)?;
+                self.stream
+                    .htod_async(self.d_x.ptr(), emb.as_ptr() as *const u8, h * 2)?;
+            }
+            self.decode_graph_greedy
+                .as_ref()
+                .unwrap()
+                .launch(&self.stream)?;
+            let mut next_tok = 0i32;
+            unsafe {
+                self.stream.dtoh_async(
+                    &mut next_tok as *mut i32 as *mut u8,
+                    self.d_argmax_out.ptr(),
+                    4,
+                )?;
+            }
+            self.stream.synchronize()?;
+            Ok(next_tok)
+        })();
+        match step_res {
+            Ok(next_tok) => {
+                self.pos += 1;
+                self.ark_pool_safe_steps = self.ark_pool_safe_steps.saturating_sub(1);
+                if !self.is_ark_gdn() && self.live_tokens.len() + 1 == self.pos {
+                    self.live_tokens.push(token);
+                    self.live_raw_tokens.push(token);
+                    self.live_last_logits = None;
+                }
+                Ok(next_tok)
+            }
+            Err(e) => {
+                self.pos = 0;
+                self.invalidate_live_prefix();
+                Err(e)
+            }
         }
-        self.decode_graph_greedy
-            .as_ref()
-            .unwrap()
-            .launch(&self.stream)?;
-        let mut next_tok = 0i32;
-        unsafe {
-            self.stream.dtoh_async(
-                &mut next_tok as *mut i32 as *mut u8,
-                self.d_argmax_out.ptr(),
-                4,
-            )?;
-        }
-        self.stream.synchronize()?;
-        self.pos += 1;
-        self.ark_pool_safe_steps = self.ark_pool_safe_steps.saturating_sub(1);
-        Ok(next_tok)
     }
 
     /// Single-token autoregressive decode step via captured CUDA Driver Graph (returns FP32 logits).
@@ -1256,33 +1546,50 @@ impl DenseRopeEngine {
         if self.is_ark_gdn() && self.ark_pool_safe_steps == 0 {
             self.ensure_ark_pool_headroom(64)?;
         }
-        let pos_i32 = self.pos as i32;
-        self.ensure_decode_graph(false)?;
-        let h = self.cfg.hidden_size;
-        let tid = (token.max(0) as usize).min(self.cfg.vocab_size - 1);
-        let emb = &self.embed_host_bf16[tid * h..(tid + 1) * h];
-        unsafe {
-            self.stream
-                .htod_async(self.d_ctrl_pos.ptr(), &pos_i32 as *const i32 as *const u8, 4)?;
-            self.stream
-                .htod_async(self.d_x.ptr(), emb.as_ptr() as *const u8, h * 2)?;
+        let step_res = (|| -> Result<Vec<f32>, Box<dyn Error>> {
+            let pos_i32 = self.pos as i32;
+            self.ensure_decode_graph(false)?;
+            let h = self.cfg.hidden_size;
+            let tid = (token.max(0) as usize).min(self.cfg.vocab_size - 1);
+            let emb = &self.embed_host_bf16[tid * h..(tid + 1) * h];
+            unsafe {
+                self.stream
+                    .htod_async(self.d_ctrl_pos.ptr(), &pos_i32 as *const i32 as *const u8, 4)?;
+                self.stream
+                    .htod_async(self.d_x.ptr(), emb.as_ptr() as *const u8, h * 2)?;
+            }
+            self.decode_graph_logits
+                .as_ref()
+                .unwrap()
+                .launch(&self.stream)?;
+            let mut logits = vec![0f32; self.cfg.vocab_size];
+            unsafe {
+                self.stream.dtoh_async(
+                    logits.as_mut_ptr() as *mut u8,
+                    self.d_logits.ptr(),
+                    logits.len() * 4,
+                )?;
+            }
+            self.stream.synchronize()?;
+            Ok(logits)
+        })();
+        match step_res {
+            Ok(logits) => {
+                self.pos += 1;
+                self.ark_pool_safe_steps = self.ark_pool_safe_steps.saturating_sub(1);
+                if !self.is_ark_gdn() && self.live_tokens.len() + 1 == self.pos {
+                    self.live_tokens.push(token);
+                    self.live_raw_tokens.push(token);
+                    self.live_last_logits = Some(logits.clone());
+                }
+                Ok(logits)
+            }
+            Err(e) => {
+                self.pos = 0;
+                self.invalidate_live_prefix();
+                Err(e)
+            }
         }
-        self.decode_graph_logits
-            .as_ref()
-            .unwrap()
-            .launch(&self.stream)?;
-        let mut logits = vec![0f32; self.cfg.vocab_size];
-        unsafe {
-            self.stream.dtoh_async(
-                logits.as_mut_ptr() as *mut u8,
-                self.d_logits.ptr(),
-                logits.len() * 4,
-            )?;
-        }
-        self.stream.synchronize()?;
-        self.pos += 1;
-        self.ark_pool_safe_steps = self.ark_pool_safe_steps.saturating_sub(1);
-        Ok(logits)
     }
 
     pub fn runtime_stats(&self) -> Result<ArkGdnRuntimeStats, Box<dyn Error>> {
@@ -1382,6 +1689,7 @@ impl InferenceEngine for DenseRopeEngine {
     fn health(&self) -> EngineHealth {
         EngineHealth {
             arch: self.arch().as_str(),
+            pure_attention: self.ark_params.is_none(),
             drafter: false,
             vision: false,
             max_ctx: self.max_ctx,
@@ -1401,6 +1709,26 @@ impl InferenceEngine for DenseRopeEngine {
         req: &GenerateRequest<'_>,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult, Box<dyn Error>> {
+        self.generate_stream_inner(req, None, on_token)
+    }
+
+    fn generate_stream_with_cache_ops(
+        &mut self,
+        req: &GenerateRequest<'_>,
+        cache_ops: Option<&AkvCacheOps>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<GenerateResult, Box<dyn Error>> {
+        self.generate_stream_inner(req, cache_ops, on_token)
+    }
+}
+
+impl DenseRopeEngine {
+    fn generate_stream_inner(
+        &mut self,
+        req: &GenerateRequest<'_>,
+        cache_ops: Option<&AkvCacheOps>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<GenerateResult, Box<dyn Error>> {
         if !req.vision_spans.is_empty() {
             return Err("DenseRopeEngine does not have a vision encoder".into());
         }
@@ -1408,18 +1736,36 @@ impl InferenceEngine for DenseRopeEngine {
         if prompt.is_empty() {
             return Err("empty prompt_tokens".into());
         }
-        if prompt.len() > self.max_ctx {
-            return Err(format!("prompt length {} exceeds max_ctx {}", prompt.len(), self.max_ctx).into());
+        let owned_ops = cache_ops.cloned().unwrap_or_default();
+        if !owned_ops.is_empty() && !self.health().pure_attention && !owned_ops.allow_hybrid_approx
+        {
+            return Err(
+                "cache_ops is disabled by default when Ark-GDN side-adapter is active \
+                 (pure_attention=false); set cache_ops.allow_hybrid_approx=true to opt into \
+                 approximate token excision"
+                    .into(),
+            );
+        }
+        let effective_len = owned_ops
+            .validate_for_prompt(prompt.len())
+            .map_err(Box::<dyn Error>::from)?;
+        if effective_len > self.max_ctx {
+            return Err(format!(
+                "prompt length {effective_len} exceeds max_ctx {}",
+                self.max_ctx
+            )
+            .into());
         }
 
         let t_pf = Instant::now();
-        let first_logits = self.prefill_and_logits(prompt)?;
+        let (first_logits, prefix_cached_tokens) =
+            self.prefill_with_cache_ops(prompt, &owned_ops)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
         if req.max_tokens == 0 {
             return Ok(GenerateResult {
-                prompt_tokens: prompt.len(),
-                prefix_cached_tokens: 0,
+                prompt_tokens: effective_len,
+                prefix_cached_tokens,
                 prefix_from_disk: false,
                 generated_tokens: Vec::new(),
                 decode_steps: 0,
@@ -1446,8 +1792,8 @@ impl InferenceEngine for DenseRopeEngine {
             finish_reason = "stop";
             let _ = on_token(next_tok);
             return Ok(GenerateResult {
-                prompt_tokens: prompt.len(),
-                prefix_cached_tokens: 0,
+                prompt_tokens: effective_len,
+                prefix_cached_tokens,
                 prefix_from_disk: false,
                 generated_tokens: generated,
                 decode_steps: 0,
@@ -1459,8 +1805,8 @@ impl InferenceEngine for DenseRopeEngine {
         }
         if !on_token(next_tok) {
             return Ok(GenerateResult {
-                prompt_tokens: prompt.len(),
-                prefix_cached_tokens: 0,
+                prompt_tokens: effective_len,
+                prefix_cached_tokens,
                 prefix_from_disk: false,
                 generated_tokens: generated,
                 decode_steps: 0,
@@ -1507,8 +1853,8 @@ impl InferenceEngine for DenseRopeEngine {
         let decode_secs = t_dec.elapsed().as_secs_f64();
 
         Ok(GenerateResult {
-            prompt_tokens: prompt.len(),
-            prefix_cached_tokens: 0,
+            prompt_tokens: effective_len,
+            prefix_cached_tokens,
             prefix_from_disk: false,
             generated_tokens: generated,
             decode_steps,
@@ -1518,6 +1864,11 @@ impl InferenceEngine for DenseRopeEngine {
             finish_reason,
         })
     }
+}
+
+#[inline]
+fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 fn read_bf16_vec(index: &SafetensorsIndex, name: &str) -> Result<Vec<u16>, Box<dyn Error>> {
@@ -1617,4 +1968,436 @@ fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) ->
         }
     }
     probs[kept - 1].0 as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glm53::ForwardOpts;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SYNTH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn write_synthetic_qwen3_ckpt(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let cfg_json = r#"{
+            "model_type": "qwen3",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+            "eos_token_id": [63]
+        }"#;
+        fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        // Deterministic small BF16 weights with non-trivial variance so attention & RoPE deltas are clear.
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_bf16 = |scale: f32, bias: f32| -> u16 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            f32_to_bf16(u * scale + bias)
+        };
+
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u16>)> = Vec::new();
+        let mut add = |name: String, shape: Vec<usize>, scale: f32, bias: f32| {
+            let n: usize = shape.iter().product();
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                vals.push(next_bf16(scale, bias));
+            }
+            tensors.push((name, shape, vals));
+        };
+
+        add("model.embed_tokens.weight".into(), vec![64, 256], 0.25, 0.0);
+        add("model.norm.weight".into(), vec![256], 0.05, 1.0);
+        for l in 0..2 {
+            let p = format!("model.layers.{l}");
+            add(format!("{p}.input_layernorm.weight"), vec![256], 0.05, 1.0);
+            add(format!("{p}.self_attn.q_proj.weight"), vec![256, 256], 0.08, 0.0);
+            add(format!("{p}.self_attn.k_proj.weight"), vec![256, 256], 0.08, 0.0);
+            add(format!("{p}.self_attn.v_proj.weight"), vec![256, 256], 0.08, 0.0);
+            add(format!("{p}.self_attn.q_norm.weight"), vec![128], 0.05, 1.0);
+            add(format!("{p}.self_attn.k_norm.weight"), vec![128], 0.05, 1.0);
+            add(format!("{p}.self_attn.o_proj.weight"), vec![256, 256], 0.06, 0.0);
+            add(format!("{p}.post_attention_layernorm.weight"), vec![256], 0.05, 1.0);
+            add(format!("{p}.mlp.gate_proj.weight"), vec![512, 256], 0.06, 0.0);
+            add(format!("{p}.mlp.up_proj.weight"), vec![512, 256], 0.06, 0.0);
+            add(format!("{p}.mlp.down_proj.weight"), vec![256, 512], 0.06, 0.0);
+        }
+
+        // Write standard safetensors binary: u64 LE header_len + JSON header + raw BF16 payload.
+        let mut header_entries = Vec::with_capacity(tensors.len());
+        let mut data_bytes = Vec::new();
+        for (name, shape, vals) in &tensors {
+            let start = data_bytes.len();
+            for &v in vals {
+                data_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = data_bytes.len();
+            let shape_str: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            header_entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                shape_str.join(",")
+            ));
+        }
+        let header_json = format!("{{{}}}", header_entries.join(","));
+        let mut f = fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(header_json.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header_json.as_bytes()).unwrap();
+        f.write_all(&data_bytes).unwrap();
+    }
+
+    #[test]
+    fn gpu_dense_rope_akv_in_place_drop_repos_and_rolling_delta() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_dense_rope_akv_{}_{}",
+            std::process::id(),
+            SYNTH_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        write_synthetic_qwen3_ckpt(&dir);
+
+        let ctx = CudaContext::new(0).expect("CUDA GPU required");
+        let mut opts = LoadOptions::default();
+        opts.max_ctx = 160;
+        opts.max_chunk_rows = 32;
+        opts.pack_dense_q4 = false;
+        opts.pack_head_q4 = false;
+        let mut eng = DenseRopeEngine::load(&ctx, &dir, &opts).unwrap();
+        assert!(eng.health().pure_attention, "Dense KV Qwen3 must advertise pure_attention=true");
+
+        fn mk_req<'a>(prompt: &'a [i32], max_tokens: usize) -> GenerateRequest<'a> {
+            GenerateRequest {
+                prompt_tokens: prompt,
+                vision_spans: &[],
+                max_tokens,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: 42,
+                fwd_opts: ForwardOpts::default(),
+            }
+        }
+
+        let prompt_base: Vec<i32> = (0..180).map(|i| ((i * 7 + 3) % 62) as i32).collect();
+
+        // 1. Live prefix reuse (Path A, no AKV ops): chunk-aligned reuse (96 -> 115) is bit-exact
+        //    against cold prefill_and_logits; non-chunk-aligned reuse (100 -> 115) matches within
+        //    BF16 GEMM kernel-dispatch rounding (tc16 vs m8/scalar).
+        let r0 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..96], 0), None, &mut |_| true)
+            .unwrap();
+        assert_eq!(r0.prefix_cached_tokens, 0);
+        let (logits_aligned, cached_aligned) = eng
+            .prefill_with_cache_ops(&prompt_base[..115], &AkvCacheOps::default())
+            .unwrap();
+        assert_eq!(cached_aligned, 96);
+        let logits_cold = eng.prefill_and_logits(&prompt_base[..115]).unwrap();
+        let max_diff_aligned = logits_aligned
+            .iter()
+            .zip(logits_cold.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_aligned == 0.0,
+            "chunk-aligned live prefix reuse must be bit-exact vs cold prefill: {max_diff_aligned}"
+        );
+
+        let r1 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..100], 0), None, &mut |_| true)
+            .unwrap();
+        assert_eq!(r1.prefix_cached_tokens, 99);
+        let (logits_reuse, cached_2) = eng
+            .prefill_with_cache_ops(&prompt_base[..115], &AkvCacheOps::default())
+            .unwrap();
+        assert_eq!(cached_2, 100);
+        let max_diff_reuse = logits_reuse
+            .iter()
+            .zip(logits_cold.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_reuse < 0.05,
+            "non-aligned live prefix reuse logits diverged from cold prefill: {max_diff_reuse}"
+        );
+
+        // 2. Path B: in-place GPU akv_drop_and_repos_raw on live KV (drops [20, 60) -> 75 surviving reused).
+        let ops1 = AkvCacheOps::normalize(&[(20, 60)], true, false).unwrap();
+        let r3 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..130], 3), Some(&ops1), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(r3.prompt_tokens, 90);
+        assert_eq!(r3.prefix_cached_tokens, 75);
+        assert_eq!(r3.generated_tokens.len(), 3);
+
+        // 3. Path A: same latched ops1 on Turn 4 gets 100% prefix hit on all 90 compacted prompt tokens!
+        let r4 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..142], 0), Some(&ops1), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(r4.prompt_tokens, 102);
+        assert_eq!(r4.prefix_cached_tokens, 90);
+
+        // 4. Path B incremental monotonic delta: adds second drop [115, 130) on top of live [20, 60)!
+        let ops2 = AkvCacheOps::normalize(&[(20, 60), (115, 130)], true, false).unwrap();
+        let r5 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..155], 0), Some(&ops2), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(r5.prompt_tokens, 100);
+        assert_eq!(r5.prefix_cached_tokens, 87);
+
+        // 5. Raw prompt length 180 > max_ctx (160) succeeds because effective length is 125 <= 160!
+        let r6 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..180], 2), Some(&ops2), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(r6.prompt_tokens, 125);
+        assert_eq!(r6.prefix_cached_tokens, 100);
+        assert_eq!(r6.generated_tokens.len(), 2);
+
+        // 6. Verify repos=true vs repos=false produces distinct logits from the same live KV cache.
+        let ops_repos = AkvCacheOps::normalize(&[(20, 52)], true, false).unwrap();
+        let ops_norepos = AkvCacheOps::normalize(&[(20, 52)], false, false).unwrap();
+        let _ = eng.prefill_and_logits(&prompt_base[..96]).unwrap();
+        let (logits_repos, cached_r) = eng
+            .prefill_with_cache_ops(&prompt_base[..104], &ops_repos)
+            .unwrap();
+        assert_eq!(cached_r, 64);
+        let _ = eng.prefill_and_logits(&prompt_base[..96]).unwrap();
+        let (logits_norepos, cached_nr) = eng
+            .prefill_with_cache_ops(&prompt_base[..104], &ops_norepos)
+            .unwrap();
+        assert_eq!(cached_nr, 64);
+        assert!(logits_repos.iter().all(|v| v.is_finite()));
+        assert!(logits_norepos.iter().all(|v| v.is_finite()));
+        let repos_diff = logits_repos
+            .iter()
+            .zip(logits_norepos.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            repos_diff > 1e-4,
+            "repos=true RoPE rotation must visibly change attention logits vs repos=false (diff={repos_diff})"
+        );
+
+        // 7. S1 regression: two prompts differing ONLY inside dropped range [8, 72) must NEVER
+        //    reuse each other's compacted KV cache or cached logits (neither Path A nor rolling Path B).
+        let prompt_a: Vec<i32> = (0..104).map(|i| ((i * 5 + 1) % 62) as i32).collect();
+        let mut prompt_b = prompt_a.clone();
+        for tok in &mut prompt_b[8..72] {
+            *tok = (*tok + 17) % 62;
+        }
+        let ops_s1 = AkvCacheOps::normalize(&[(8, 72)], true, false).unwrap();
+        let _ = eng.prefill_and_logits(&prompt_a).unwrap();
+        let (logits_a, cached_a) = eng.prefill_with_cache_ops(&prompt_a, &ops_s1).unwrap();
+        assert_eq!(cached_a, 39);
+        let (logits_b_after_a, cached_b) = eng.prefill_with_cache_ops(&prompt_b, &ops_s1).unwrap();
+        assert_eq!(
+            cached_b, 0,
+            "different raw dropped history [8,72) must miss live cache instead of reusing prompt A"
+        );
+        let diff_ab = logits_a
+            .iter()
+            .zip(logits_b_after_a.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_ab > 1e-3, "prompt B must not return prompt A's warmed logits");
+        // Rolling extension [8, 72) + [86, 89) after warming A must also miss for B.
+        let ops_s1_roll = AkvCacheOps::normalize(&[(8, 72), (86, 89)], true, false).unwrap();
+        let _ = eng.prefill_and_logits(&prompt_a).unwrap();
+        let _ = eng.prefill_with_cache_ops(&prompt_a, &ops_s1).unwrap();
+        let (_, cached_b_roll) = eng.prefill_with_cache_ops(&prompt_b, &ops_s1_roll).unwrap();
+        assert_eq!(cached_b_roll, 0);
+
+        // 8. S4 regression: cold repos=false deleting prefix [0, 170) on 180-tok prompt (> max_ctx=160)
+        //    requires zero raw prefix prefill and succeeds cleanly.
+        eng.reset_state().unwrap();
+        let ops_s4 = AkvCacheOps::normalize(&[(0, 170)], false, false).unwrap();
+        let r_s4 = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..180], 1), Some(&ops_s4), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(r_s4.prompt_tokens, 10);
+        assert_eq!(r_s4.prefix_cached_tokens, 0);
+
+        // 9. S9 regression: trailing drop [80, 95) with earlier drop [8, 24) and repos=false must
+        //    preserve raw token 79's key at original RoPE pos 79 (slot 63) across cold, Path A,
+        //    and Path B, and match cold 99-token extension bit-for-bit.
+        let read_layer0_k_slot = |engine: &DenseRopeEngine, slot: usize| -> Vec<u16> {
+            let kv_dim = engine.cfg.kv_dim();
+            let k_ptr = match &engine.kv_states[0] {
+                LayerKvState::Dense { k_cache, .. } => k_cache.at(slot * kv_dim * 2),
+                _ => panic!("expected dense KV layer"),
+            };
+            let mut host = vec![0u16; kv_dim];
+            unsafe {
+                engine
+                    .stream
+                    .dtoh_async(host.as_mut_ptr() as *mut u8, k_ptr, kv_dim * 2)
+                    .unwrap();
+            }
+            engine.stream.synchronize().unwrap();
+            host
+        };
+
+        let ops_s9 = AkvCacheOps::normalize(&[(8, 24), (80, 95)], false, false).unwrap();
+        let ops_s9_prefix = AkvCacheOps::normalize(&[(8, 24)], false, false).unwrap();
+
+        // Reference raw key at pos 79 and reference cold 99-token logits.
+        let logits_raw80 = eng.prefill_and_logits(&prompt_base[..80]).unwrap();
+        let ref_k79 = read_layer0_k_slot(&eng, 79);
+        eng.reset_state().unwrap();
+        let (logits_cold99, cached_cold99) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_cold99, 0);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+
+        // 9a. Cold 95-token trailing drop: preserves exact key at slot 63 and raw80 terminal logits,
+        //     then warm extension to 99 matches cold99 bit-for-bit.
+        eng.reset_state().unwrap();
+        let (logits_cold95, cached_cold95) = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_cold95, 0);
+        assert_eq!(logits_cold95, logits_raw80);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+        // Exact repeat hits Path A cached terminal logits with 0 writes.
+        let (logits_repeat95, cached_repeat95) = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_repeat95, 64);
+        assert_eq!(logits_repeat95, logits_raw80);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+        // Extending 95 -> 99 via Path A matches cold99 bit-for-bit.
+        let (logits_ext99_a, cached_ext99_a) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_ext99_a, 64);
+        assert_eq!(logits_ext99_a, logits_cold99);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+
+        // 9b. Path A lacking valid terminal logits (shrinking 99 -> 95) falls back to cold without
+        //     rewriting slot 63 at RoPE pos 63, and subsequent 95 -> 99 extension is bit-exact.
+        let (logits_shrink95, cached_shrink95) = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_shrink95, 0);
+        assert_eq!(logits_shrink95, logits_raw80);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+        let (logits_ext99_shrink, cached_ext99_shrink) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_ext99_shrink, 64);
+        assert_eq!(logits_ext99_shrink, logits_cold99);
+
+        // 9c. Path B from raw 95-token live cache (and from [(8, 24)] 95-token cache) with trailing
+        //     drop on 95 tokens falls back cleanly to cold; slot 63 key and 99-tok extension match.
+        let _ = eng.prefill_and_logits(&prompt_base[..95]).unwrap();
+        let (logits_b95, cached_b95) = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_b95, 0);
+        assert_eq!(logits_b95, logits_raw80);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+
+        let _ = eng.prefill_and_logits(&prompt_base[..80]).unwrap();
+        let _ = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9_prefix)
+            .unwrap();
+        let (logits_b95_roll, cached_b95_roll) = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_b95_roll, 0);
+        assert_eq!(logits_b95_roll, logits_raw80);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+        let (logits_ext99_b, cached_ext99_b) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_ext99_b, 64);
+        assert_eq!(logits_ext99_b, logits_cold99);
+
+        // 9d. Path B with post-drop tail (raw 95 -> 99 with ops_s9) compacts in-place (`cached == 64`),
+        //     keeps slot 63 at original RoPE pos 79, and matches cold99 bit-for-bit.
+        let _ = eng.prefill_and_logits(&prompt_base[..95]).unwrap();
+        let (logits_b99, cached_b99) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_b99, 64);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+        assert_eq!(logits_b99, logits_cold99);
+
+        // 9e. Cold single-drop [(8, 24)] on 95 tokens (which encoded token 79 at pos 63) followed
+        //     by simultaneously adding [(80, 95)] and extending to 99 tokens with repos=false must
+        //     fall back to cold and match cold99 key, logits, and generated token bit-for-bit.
+        eng.reset_state().unwrap();
+        let r_cold99_gen = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..99], 1), Some(&ops_s9), &mut |_| {
+                true
+            })
+            .unwrap();
+        eng.reset_state().unwrap();
+        let _ = eng
+            .generate_stream_with_cache_ops(
+                &mk_req(&prompt_base[..95], 0),
+                Some(&ops_s9_prefix),
+                &mut |_| true,
+            )
+            .unwrap();
+        let (logits_s9e, cached_s9e) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9)
+            .unwrap();
+        assert_eq!(cached_s9e, 0);
+        assert_eq!(read_layer0_k_slot(&eng, 63), ref_k79);
+        assert_eq!(logits_s9e, logits_cold99);
+        eng.reset_state().unwrap();
+        let _ = eng
+            .generate_stream_with_cache_ops(
+                &mk_req(&prompt_base[..95], 0),
+                Some(&ops_s9_prefix),
+                &mut |_| true,
+            )
+            .unwrap();
+        let r_s9e_gen = eng
+            .generate_stream_with_cache_ops(&mk_req(&prompt_base[..99], 1), Some(&ops_s9), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(r_s9e_gen.prefix_cached_tokens, 0);
+        assert_eq!(r_s9e_gen.generated_tokens, r_cold99_gen.generated_tokens);
+
+        // 9f. Extending an existing drop range [(8, 24)] -> [(8, 30)] with repos=false also falls
+        //     back cleanly and matches cold bit-for-bit.
+        let ops_s9_ext = AkvCacheOps::normalize(&[(8, 30)], false, false).unwrap();
+        eng.reset_state().unwrap();
+        let (logits_cold_ext, _) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9_ext)
+            .unwrap();
+        eng.reset_state().unwrap();
+        let _ = eng
+            .prefill_with_cache_ops(&prompt_base[..95], &ops_s9_prefix)
+            .unwrap();
+        let (logits_warm_ext, cached_warm_ext) = eng
+            .prefill_with_cache_ops(&prompt_base[..99], &ops_s9_ext)
+            .unwrap();
+        assert_eq!(cached_warm_ext, 0);
+        assert_eq!(logits_warm_ext, logits_cold_ext);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
