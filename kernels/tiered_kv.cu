@@ -7,6 +7,11 @@
 //         (`5.0 bits/elem`, `3.20x` compression vs BF16; orthogonal so `(H S q).(H S k) = q.k` and
 //         `S H sum(p_t H S v_t) = sum(p_t v_t)` with ZERO inverse WHT inside the inner KV loop!).
 //       * Int8 (`mode == 2`): per-head-token symmetric INT8 + FP32 scale (`~1.94x` compression).
+//       * KVarN2Nested (`mode == 4`, StrataFlux-KV): Randomized Hadamard + nested 6-bit affine
+//         (`gs = 64`): top 2 bits + half2 scale/zero in VRAM (`2.50 bpw` = `2.00x` less VRAM than
+//         `WhtQ4`, `6.40x` less than BF16), lower 4 refinement bits in zero-copy pinned host RAM.
+//         Decode scans 2-bit VRAM only, selects top `1/128` 2-token groups (min 1, max 8/split),
+//         reads `+4b` over zero-copy PCIe, and applies exact StrataFlux-KV Eq. (8) delta refinement.
 //   - Hot window:  positions `hot_start .. pos` in BF16 circular ring buffer (`hot_k`, `hot_v`).
 //
 // Kernels:
@@ -91,6 +96,65 @@ __device__ __forceinline__ void evict_impl(
             lane
         );
     }
+}
+
+// ============================================================================
+// Templated Eviction for StrataFlux-KV KVarN2Nested (2-bit VRAM + 4-bit Pinned RAM)
+// ============================================================================
+template <int D, typename T>
+__device__ __forceinline__ void evict_kvarn2_impl(
+    const T* __restrict__ hot_k,
+    const T* __restrict__ hot_v,
+    void* __restrict__ cold_k_q,
+    void* __restrict__ cold_k_s,
+    void* __restrict__ cold_v_q,
+    void* __restrict__ cold_v_s,
+    uint8_t* __restrict__ cold_k_ref,
+    uint8_t* __restrict__ cold_v_ref,
+    int32_t evict_pos0,
+    int32_t n_evict,
+    int32_t n_sink,
+    int32_t nh_kv,
+    int32_t hot_cap
+) {
+    const int t = blockIdx.x;
+    const int kh = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (t >= n_evict || kh >= nh_kv) return;
+
+    constexpr int E = D / 32;
+    const int pos = evict_pos0 + t;
+    const int h_slot = pos % hot_cap;
+    const int c_slot = pos - n_sink;
+    const size_t h_off = ((size_t)h_slot * (size_t)nh_kv + (size_t)kh) * (size_t)D;
+
+    float k_reg[E], v_reg[E];
+    if constexpr (std::is_same_v<T, half>) {
+        load_f16_vec<E>(hot_k + h_off, k_reg, lane);
+        load_f16_vec<E>(hot_v + h_off, v_reg, lane);
+    } else {
+        load_bf16_vec<E>(hot_k + h_off, k_reg, lane);
+        load_bf16_vec<E>(hot_v + h_off, v_reg, lane);
+    }
+
+    rht_fwd<E>(k_reg, lane);
+    rht_fwd<E>(v_reg, lane);
+
+    const size_t c_idx = (size_t)c_slot * (size_t)nh_kv + (size_t)kh;
+    pack_kvarn2_gs64<D>(
+        k_reg,
+        static_cast<uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 4),
+        cold_k_ref ? (cold_k_ref + c_idx * (size_t)(D / 2)) : nullptr,
+        static_cast<half2*>(cold_k_s) + c_idx * (size_t)(D / 64),
+        lane
+    );
+    pack_kvarn2_gs64<D>(
+        v_reg,
+        static_cast<uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 4),
+        cold_v_ref ? (cold_v_ref + c_idx * (size_t)(D / 2)) : nullptr,
+        static_cast<half2*>(cold_v_s) + c_idx * (size_t)(D / 64),
+        lane
+    );
 }
 
 // ============================================================================
@@ -302,6 +366,395 @@ __device__ __forceinline__ void attend_cold_splitk_impl(
     }
 }
 
+// ============================================================================
+// StrataFlux-KV 4-Row-Tiled Split-K Cold + Sink Attention (2b VRAM + 4b Pinned-RAM)
+// ============================================================================
+// Pass 1: Scan cold archive in VRAM-only 2-bit RHT space while lane 0 of each warp tracks the
+//         top `n_ref = min(8, min(n_groups, max(1, (n_groups + 127) >> 7)))` 2-token groups
+//         in warp-private SMEM (`top_sc[ty][row][k]`, `top_grp[ty][row][k]`, zero cross-lane sharing!).
+// Pass 2: Read `+4b` refinement nibbles over zero-copy pinned host RAM for the selected groups
+//         and apply exact StrataFlux-KV Eq. (8) attention delta updates in rotated space (with
+//         an exact per-row rescan fallback if a 2-bit false positive triggers FP32 cancellation).
+// Pass 3: Single `rht_inv` per row + exact BF16 sinks folded on split 0.
+// Launch: grid(n_cold_splits, (nh_q + 3) / 4, (rows + 3) / 4), block(32, 4, 1)
+template <int D>
+__device__ __forceinline__ void attend_cold_splitk_kvarn2_impl(
+    const __nv_bfloat16* __restrict__ q,
+    int32_t q_row_stride,
+    const __nv_bfloat16* __restrict__ sink_k,
+    const __nv_bfloat16* __restrict__ sink_v,
+    const void* __restrict__ cold_k_q,
+    const void* __restrict__ cold_k_s,
+    const void* __restrict__ cold_v_q,
+    const void* __restrict__ cold_v_s,
+    const uint8_t* __restrict__ cold_k_ref,
+    const uint8_t* __restrict__ cold_v_ref,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t n_sink,
+    int32_t cold_len,
+    int32_t n_cold_splits,
+    int32_t total_splits,
+    float scale,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int sp = blockIdx.x;
+    const int ty = threadIdx.y;
+    const int h = blockIdx.y * 4 + ty;
+    const int r0 = blockIdx.z * 4;
+    const int lane = threadIdx.x;
+    if (sp >= n_cold_splits || h >= nh_q || r0 >= rows) return;
+    if (ctrl_ptr != nullptr) {
+        cold_len = ctrl_ptr[1];
+        n_sink = ctrl_ptr[3];
+    }
+
+    constexpr int E = D / 32;
+    constexpr int MAX_REF_GRPS = 8;
+    const int nr = min(4, rows - r0);
+    const int kh = h / (nh_q / nh_kv);
+
+    // Accessed exclusively by lane 0 of warp `ty` and broadcast via `__shfl_sync` -> zero races!
+    __shared__ float top_sc[4][4][MAX_REF_GRPS];
+    __shared__ int32_t top_grp[4][4][MAX_REF_GRPS];
+
+    float q_reg[4][E];
+    float m_c[4], l_c[4], acc_c[4][E];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        m_c[j] = -1e30f;
+        l_c[j] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) {
+            q_reg[j][i] = 0.0f;
+            acc_c[j][i] = 0.0f;
+        }
+        if (j < nr) {
+            const __nv_bfloat16* qh = q + (size_t)(r0 + j) * (size_t)q_row_stride + (size_t)h * (size_t)D;
+            load_bf16_vec<E>(qh, q_reg[j], lane);
+#pragma unroll
+            for (int i = 0; i < E; ++i) q_reg[j][i] *= scale;
+        }
+    }
+
+    const int chunk = (cold_len + n_cold_splits - 1) / n_cold_splits;
+    const int c0 = sp * chunk;
+    const int c1 = min(cold_len, c0 + chunk);
+
+    if (c0 < c1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < nr) rht_fwd<E>(q_reg[j], lane);
+        }
+
+        const uint8_t* ck_q = static_cast<const uint8_t*>(cold_k_q);
+        const half2* ck_s = static_cast<const half2*>(cold_k_s);
+        const uint8_t* cv_q = static_cast<const uint8_t*>(cold_v_q);
+        const half2* cv_s = static_cast<const half2*>(cold_v_s);
+
+        const int n_groups = (c1 - c0 + 1) >> 1;
+        const bool has_ref = (cold_k_ref != nullptr && cold_v_ref != nullptr);
+        const int n_ref = has_ref
+            ? min(MAX_REF_GRPS, min(n_groups, max(1, (n_groups + 127) >> 7)))
+            : 0;
+
+        if (lane == 0 && n_ref > 0) {
+            for (int j = 0; j < nr; ++j) {
+                for (int k = 0; k < n_ref; ++k) {
+                    top_sc[ty][j][k] = -1e38f;
+                    top_grp[ty][j][k] = -1;
+                }
+            }
+        }
+
+        // Pass 1: VRAM-only 2-bit coarse scan in 2-token groups.
+        for (int lg = 0; lg < n_groups; ++lg) {
+            float grp_sc[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) grp_sc[j] = -1e38f;
+
+            const int t0 = c0 + (lg << 1);
+            const int t_end = min(c1, t0 + 2);
+            for (int ci = t0; ci < t_end; ++ci) {
+                const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
+                float kf[E];
+                dequant_kvarn2_2b_gs64<D>(
+                    ck_q + c_idx * (size_t)(D / 4),
+                    ck_s + c_idx * (size_t)(D / 64),
+                    kf,
+                    lane
+                );
+
+                float alpha_j[4], p_j[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (j < nr) {
+                        float dot = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < E; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
+                        const float score = warp_sum(dot);
+                        grp_sc[j] = fmaxf(grp_sc[j], score);
+                        const float m_new = fmaxf(m_c[j], score);
+                        alpha_j[j] = (l_c[j] > 0.0f) ? expf(m_c[j] - m_new) : 0.0f;
+                        p_j[j] = expf(score - m_new);
+                        l_c[j] = l_c[j] * alpha_j[j] + p_j[j];
+                        m_c[j] = m_new;
+                    } else {
+                        alpha_j[j] = 1.0f;
+                        p_j[j] = 0.0f;
+                    }
+                }
+
+                float vf[E];
+                dequant_kvarn2_2b_gs64<D>(
+                    cv_q + c_idx * (size_t)(D / 4),
+                    cv_s + c_idx * (size_t)(D / 64),
+                    vf,
+                    lane
+                );
+
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (j >= nr) break;
+                    const float aj = alpha_j[j];
+                    const float pj = p_j[j];
+#pragma unroll
+                    for (int i = 0; i < E; ++i) acc_c[j][i] = fmaf(pj, vf[i], acc_c[j][i] * aj);
+                }
+            }
+
+            if (lane == 0 && n_ref > 0) {
+                for (int j = 0; j < nr; ++j) {
+                    float min_v = top_sc[ty][j][0];
+                    int min_k = 0;
+                    for (int k = 1; k < n_ref; ++k) {
+                        if (top_sc[ty][j][k] < min_v) {
+                            min_v = top_sc[ty][j][k];
+                            min_k = k;
+                        }
+                    }
+                    if (grp_sc[j] > min_v) {
+                        top_sc[ty][j][min_k] = grp_sc[j];
+                        top_grp[ty][j][min_k] = lg;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Zero-copy pinned-RAM +4b refinement + exact StrataFlux-KV Eq. (8) delta update.
+        if (n_ref > 0) {
+            for (int j = 0; j < nr; ++j) {
+                bool need_rescan = false;
+                for (int k = 0; k < n_ref; ++k) {
+                    int lg = (lane == 0) ? top_grp[ty][j][k] : -1;
+                    lg = __shfl_sync(0xffffffffu, lg, 0);
+                    if (lg < 0) continue;
+
+                    const int t0 = c0 + (lg << 1);
+                    const int t_end = min(c1, t0 + 2);
+                    for (int ci = t0; ci < t_end; ++ci) {
+                        const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
+                        float k_2b[E], k_6b[E], v_2b[E], v_6b[E];
+                        dequant_kvarn2_2b_gs64<D>(
+                            ck_q + c_idx * (size_t)(D / 4),
+                            ck_s + c_idx * (size_t)(D / 64),
+                            k_2b,
+                            lane
+                        );
+                        dequant_kvarn2_6b_gs64<D>(
+                            ck_q + c_idx * (size_t)(D / 4),
+                            cold_k_ref + c_idx * (size_t)(D / 2),
+                            ck_s + c_idx * (size_t)(D / 64),
+                            k_6b,
+                            lane
+                        );
+                        float d_old = 0.0f, d_new = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < E; ++i) {
+                            d_old = fmaf(q_reg[j][i], k_2b[i], d_old);
+                            d_new = fmaf(q_reg[j][i], k_6b[i], d_new);
+                        }
+                        const float l_old = warp_sum(d_old);
+                        const float l_new = warp_sum(d_new);
+
+                        if (l_new > m_c[j]) {
+                            const float rescale = expf(m_c[j] - l_new);
+                            l_c[j] *= rescale;
+#pragma unroll
+                            for (int i = 0; i < E; ++i) acc_c[j][i] *= rescale;
+                            m_c[j] = l_new;
+                        }
+                        const float w_old = expf(l_old - m_c[j]);
+                        const float w_new = expf(l_new - m_c[j]);
+                        const float l_rem = l_c[j] - w_old;
+                        if (l_rem < 0.0f || (l_rem <= 1e-4f * w_old && w_new < 1e-3f * w_old)) {
+                            need_rescan = true;
+                            break;
+                        }
+
+                        dequant_kvarn2_2b_gs64<D>(
+                            cv_q + c_idx * (size_t)(D / 4),
+                            cv_s + c_idx * (size_t)(D / 64),
+                            v_2b,
+                            lane
+                        );
+                        dequant_kvarn2_6b_gs64<D>(
+                            cv_q + c_idx * (size_t)(D / 4),
+                            cold_v_ref + c_idx * (size_t)(D / 2),
+                            cv_s + c_idx * (size_t)(D / 64),
+                            v_6b,
+                            lane
+                        );
+
+                        l_c[j] = fmaxf(l_rem, 0.0f) + w_new;
+#pragma unroll
+                        for (int i = 0; i < E; ++i) {
+                            acc_c[j][i] = fmaf(w_new, v_6b[i], fmaf(-w_old, v_2b[i], acc_c[j][i]));
+                        }
+                    }
+                    if (need_rescan) break;
+                }
+
+                // Condition-number guard: since every removed weight satisfies `w_old <= 1.0f`,
+                // keeping `l_c[j] >= 1.0f` bounds subtraction condition number by `<= 1 + 2*n_ref`
+                // (~4 bits max). If `l_c[j] < 1.0f`, fall back to the exact cancellation-free rescan.
+                if (!need_rescan && l_c[j] < 1.0f) {
+                    need_rescan = true;
+                }
+
+                // Exact cancellation-free fallback for row `j` if one or more 2-bit false positives
+                // held >99.99% of split mass and dropped sharply upon 6-bit refinement.
+                if (need_rescan) {
+                    m_c[j] = -1e30f;
+                    l_c[j] = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < E; ++i) acc_c[j][i] = 0.0f;
+
+                    for (int lg = 0; lg < n_groups; ++lg) {
+                        int matched = 0;
+                        if (lane == 0) {
+                            for (int k = 0; k < n_ref; ++k) {
+                                if (top_grp[ty][j][k] == lg) {
+                                    matched = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        const bool use_6b = (__shfl_sync(0xffffffffu, matched, 0) != 0);
+                        const int t0 = c0 + (lg << 1);
+                        const int t_end = min(c1, t0 + 2);
+                        for (int ci = t0; ci < t_end; ++ci) {
+                            const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
+                            float kf[E], vf[E];
+                            if (use_6b) {
+                                dequant_kvarn2_6b_gs64<D>(
+                                    ck_q + c_idx * (size_t)(D / 4),
+                                    cold_k_ref + c_idx * (size_t)(D / 2),
+                                    ck_s + c_idx * (size_t)(D / 64),
+                                    kf,
+                                    lane
+                                );
+                                dequant_kvarn2_6b_gs64<D>(
+                                    cv_q + c_idx * (size_t)(D / 4),
+                                    cold_v_ref + c_idx * (size_t)(D / 2),
+                                    cv_s + c_idx * (size_t)(D / 64),
+                                    vf,
+                                    lane
+                                );
+                            } else {
+                                dequant_kvarn2_2b_gs64<D>(
+                                    ck_q + c_idx * (size_t)(D / 4),
+                                    ck_s + c_idx * (size_t)(D / 64),
+                                    kf,
+                                    lane
+                                );
+                                dequant_kvarn2_2b_gs64<D>(
+                                    cv_q + c_idx * (size_t)(D / 4),
+                                    cv_s + c_idx * (size_t)(D / 64),
+                                    vf,
+                                    lane
+                                );
+                            }
+                            float dot = 0.0f;
+#pragma unroll
+                            for (int i = 0; i < E; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
+                            const float score = warp_sum(dot);
+                            const float m_new = fmaxf(m_c[j], score);
+                            const float alpha = (l_c[j] > 0.0f) ? expf(m_c[j] - m_new) : 0.0f;
+                            const float p = expf(score - m_new);
+                            l_c[j] = l_c[j] * alpha + p;
+                            m_c[j] = m_new;
+#pragma unroll
+                            for (int i = 0; i < E; ++i) acc_c[j][i] = fmaf(p, vf[i], acc_c[j][i] * alpha);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3a: Single inverse RHT per row brings refined `acc_c` back to unrotated domain.
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < nr && l_c[j] > 0.0f) rht_inv<E>(acc_c[j], lane);
+        }
+    }
+
+    // Pass 3b: Split 0 folds exact unrotated BF16 sinks `0 .. n_sink`.
+    if (sp == 0 && n_sink > 0) {
+        if (c0 < c1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < nr) {
+                    const __nv_bfloat16* qh =
+                        q + (size_t)(r0 + j) * (size_t)q_row_stride + (size_t)h * (size_t)D;
+                    load_bf16_vec<E>(qh, q_reg[j], lane);
+#pragma unroll
+                    for (int i = 0; i < E; ++i) q_reg[j][i] *= scale;
+                }
+            }
+        }
+        for (int t = 0; t < n_sink; ++t) {
+            const size_t off = ((size_t)t * (size_t)nh_kv + (size_t)kh) * (size_t)D;
+            float kf[E], vf[E];
+            load_bf16_vec<E>(sink_k + off, kf, lane);
+            load_bf16_vec<E>(sink_v + off, vf, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j >= nr) break;
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < E; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
+                const float score = warp_sum(dot);
+                const float m_new = fmaxf(m_c[j], score);
+                const float alpha = (l_c[j] > 0.0f) ? expf(m_c[j] - m_new) : 0.0f;
+                const float p = expf(score - m_new);
+                l_c[j] = l_c[j] * alpha + p;
+                m_c[j] = m_new;
+#pragma unroll
+                for (int i = 0; i < E; ++i) acc_c[j][i] = fmaf(p, vf[i], acc_c[j][i] * alpha);
+            }
+        }
+    }
+
+    // Store `(m_c, l_c, acc_c)` into `part_{m,l,o}`.
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j >= nr) break;
+        const size_t slot = ((size_t)(r0 + j) * (size_t)nh_q + (size_t)h) * (size_t)total_splits + (size_t)sp;
+        if (lane == 0) {
+            part_m[slot] = m_c[j];
+            part_l[slot] = l_c[j];
+        }
+        float* po = part_o + slot * (size_t)D + (size_t)lane * (size_t)E;
+#pragma unroll
+        for (int i = 0; i < E; ++i) po[i] = acc_c[j][i];
+    }
+}
+
 template <int E>
 __device__ __forceinline__ void store_bf16_vec(__nv_bfloat16* __restrict__ dst, const float x[E], int lane) {
     __nv_bfloat16* p = dst + lane * E;
@@ -485,8 +938,9 @@ __device__ __forceinline__ void tc_step_16(
 // ============================================================================
 // Cooperatively dequantizes 16 cold tokens into BF16 SMEM once and reuses across
 // all 16 query rows via `mma.sync.m16n8k16` (4 warps split `D` into `D/4` each).
-// Launch: grid((rows + 15) / 16, nh_q, 1), block(128, 1, 1)
-template <int D, bool USE_Q4>
+// `MODE`: 0 = Int8, 1 = WhtQ4, 4 = KVarN2Nested (full 6-bit nested decode).
+// Launch: grid((rows + 15) / 16, nh_q, n_splits), block(128, 1, 1)
+template <int D, int MODE>
 __device__ __forceinline__ void attend_cold_tc_impl(
     const __nv_bfloat16* __restrict__ q,
     int32_t q_row_stride,
@@ -496,6 +950,8 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     const void* __restrict__ cold_k_s,
     const void* __restrict__ cold_v_q,
     const void* __restrict__ cold_v_s,
+    const uint8_t* __restrict__ cold_k_ref,
+    const uint8_t* __restrict__ cold_v_ref,
     float* __restrict__ out_m, // [rows, nh_q, total_splits]
     float* __restrict__ out_l, // [rows, nh_q, total_splits]
     float* __restrict__ out_o, // [rows, nh_q, total_splits, D]
@@ -508,6 +964,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     int32_t total_splits,
     float scale
 ) {
+    constexpr bool ROTATED = (MODE == 1 || MODE == 4);
     const int r0 = blockIdx.x * 16;
     const int h = blockIdx.y;
     const int sp = blockIdx.z;
@@ -585,13 +1042,13 @@ __device__ __forceinline__ void attend_cold_tc_impl(
         __syncthreads();
     };
 
-    // 1. Cold compressed archive loop (in rotated space if USE_Q4), sharded across `blockIdx.z`.
+    // 1. Cold compressed archive loop (in rotated space if ROTATED), sharded across `blockIdx.z`.
     const int n_tiles = (cold_len + 15) >> 4;
     const int tiles_per_sp = (n_tiles + n_splits - 1) / n_splits;
     const int cb_beg = min(cold_len, sp * tiles_per_sp * 16);
     const int cb_end = min(cold_len, (sp + 1) * tiles_per_sp * 16);
     if (cb_beg < cb_end) {
-        load_q(USE_Q4);
+        load_q(ROTATED);
         for (int cb = cb_beg; cb < cb_end; cb += 16) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -600,7 +1057,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
                 if (ci < cb_end) {
                     const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
                     float kf[E], vf[E];
-                    if constexpr (USE_Q4) {
+                    if constexpr (MODE == 1) {
                         dequant_q4_gs32<D>(
                             static_cast<const uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 2),
                             static_cast<const half2*>(cold_k_s) + c_idx * (size_t)E,
@@ -610,6 +1067,21 @@ __device__ __forceinline__ void attend_cold_tc_impl(
                         dequant_q4_gs32<D>(
                             static_cast<const uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 2),
                             static_cast<const half2*>(cold_v_s) + c_idx * (size_t)E,
+                            vf,
+                            lane
+                        );
+                    } else if constexpr (MODE == 4) {
+                        dequant_kvarn2_6b_gs64<D>(
+                            static_cast<const uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 4),
+                            cold_k_ref ? (cold_k_ref + c_idx * (size_t)(D / 2)) : nullptr,
+                            static_cast<const half2*>(cold_k_s) + c_idx * (size_t)(D / 64),
+                            kf,
+                            lane
+                        );
+                        dequant_kvarn2_6b_gs64<D>(
+                            static_cast<const uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 4),
+                            cold_v_ref ? (cold_v_ref + c_idx * (size_t)(D / 2)) : nullptr,
+                            static_cast<const half2*>(cold_v_s) + c_idx * (size_t)(D / 64),
                             vf,
                             lane
                         );
@@ -633,7 +1105,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
             );
         }
 
-        if constexpr (USE_Q4) {
+        if constexpr (ROTATED) {
             // Unrotate FP32 accumulator ONCE in-place via unioned `smem.o`.
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
@@ -672,7 +1144,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
 
     // 2. Fold exact unrotated BF16 sinks `0 .. n_sink` into `(m_max, l_sum, o_acc)` on split 0 only.
     if (sp == 0 && n_sink > 0) {
-        if constexpr (USE_Q4) {
+        if constexpr (ROTATED) {
             load_q(false);
         } else if (cb_beg >= cb_end) {
             load_q(false);
@@ -796,6 +1268,34 @@ DEFINE_EVICT(m3tis_tiered_kv_evict_f16_int8_64,  64,  false, half)
 DEFINE_EVICT(m3tis_tiered_kv_evict_f16_int8_128, 128, false, half)
 DEFINE_EVICT(m3tis_tiered_kv_evict_f16_int8_256, 256, false, half)
 
+#define DEFINE_EVICT_KVARN2(NAME, D, T) \
+__global__ void __launch_bounds__(32) NAME( \
+    const T* __restrict__ hot_k, \
+    const T* __restrict__ hot_v, \
+    void* __restrict__ cold_k_q, \
+    void* __restrict__ cold_k_s, \
+    void* __restrict__ cold_v_q, \
+    void* __restrict__ cold_v_s, \
+    uint8_t* __restrict__ cold_k_ref, \
+    uint8_t* __restrict__ cold_v_ref, \
+    int32_t evict_pos0, \
+    int32_t n_evict, \
+    int32_t n_sink, \
+    int32_t nh_kv, \
+    int32_t hot_cap \
+) { \
+    m3tis_tkv::evict_kvarn2_impl<D>( \
+        hot_k, hot_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, cold_k_ref, cold_v_ref, \
+        evict_pos0, n_evict, n_sink, nh_kv, hot_cap); \
+}
+
+DEFINE_EVICT_KVARN2(m3tis_tiered_kv_evict_kvarn2_64,      64,  __nv_bfloat16)
+DEFINE_EVICT_KVARN2(m3tis_tiered_kv_evict_kvarn2_128,     128, __nv_bfloat16)
+DEFINE_EVICT_KVARN2(m3tis_tiered_kv_evict_kvarn2_256,     256, __nv_bfloat16)
+DEFINE_EVICT_KVARN2(m3tis_tiered_kv_evict_f16_kvarn2_64,  64,  half)
+DEFINE_EVICT_KVARN2(m3tis_tiered_kv_evict_f16_kvarn2_128, 128, half)
+DEFINE_EVICT_KVARN2(m3tis_tiered_kv_evict_f16_kvarn2_256, 256, half)
+
 // 3. 4-Row-Tiled Split-K Cold + Sink Attention for D in {64, 128, 256} (both Decode & Prefill!).
 // Launch: grid(n_cold_splits, (nh_q + 3) / 4, (rows + 3) / 4), block(32, 4, 1)
 #define DEFINE_ATTEND(NAME, D, USE_Q4) \
@@ -834,9 +1334,44 @@ DEFINE_ATTEND(m3tis_tiered_kv_attend_int8_64,  64,  false)
 DEFINE_ATTEND(m3tis_tiered_kv_attend_int8_128, 128, false)
 DEFINE_ATTEND(m3tis_tiered_kv_attend_int8_256, 256, false)
 
+#define DEFINE_ATTEND_KVARN2(NAME, D) \
+__global__ void __launch_bounds__(128, 2) NAME( \
+    const __nv_bfloat16* __restrict__ q, \
+    int32_t q_row_stride, \
+    const __nv_bfloat16* __restrict__ sink_k, \
+    const __nv_bfloat16* __restrict__ sink_v, \
+    const void* __restrict__ cold_k_q, \
+    const void* __restrict__ cold_k_s, \
+    const void* __restrict__ cold_v_q, \
+    const void* __restrict__ cold_v_s, \
+    const uint8_t* __restrict__ cold_k_ref, \
+    const uint8_t* __restrict__ cold_v_ref, \
+    float* __restrict__ part_m, \
+    float* __restrict__ part_l, \
+    float* __restrict__ part_o, \
+    int32_t rows, \
+    int32_t nh_q, \
+    int32_t nh_kv, \
+    int32_t n_sink, \
+    int32_t cold_len, \
+    int32_t n_cold_splits, \
+    int32_t total_splits, \
+    float scale, \
+    const int32_t* __restrict__ ctrl_ptr \
+) { \
+    m3tis_tkv::attend_cold_splitk_kvarn2_impl<D>( \
+        q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
+        cold_k_ref, cold_v_ref, part_m, part_l, part_o, rows, nh_q, nh_kv, n_sink, \
+        cold_len, n_cold_splits, total_splits, scale, ctrl_ptr); \
+}
+
+DEFINE_ATTEND_KVARN2(m3tis_tiered_kv_attend_kvarn2_64,  64)
+DEFINE_ATTEND_KVARN2(m3tis_tiered_kv_attend_kvarn2_128, 128)
+DEFINE_ATTEND_KVARN2(m3tis_tiered_kv_attend_kvarn2_256, 256)
+
 // 3b. Ampere sm_86 Tensor Core Cold + Sink Prefill Attention for D in {64, 128, 256} (`rows >= 16`).
 // Launch: grid((rows + 15) / 16, nh_q, n_splits), block(128, 1, 1)
-#define DEFINE_ATTEND_TC(NAME, D, USE_Q4) \
+#define DEFINE_ATTEND_TC(NAME, D, MODE) \
 __global__ void __launch_bounds__(128) NAME( \
     const __nv_bfloat16* __restrict__ q, \
     int32_t q_row_stride, \
@@ -858,17 +1393,52 @@ __global__ void __launch_bounds__(128) NAME( \
     int32_t total_splits, \
     float scale \
 ) { \
-    m3tis_tkv::attend_cold_tc_impl<D, USE_Q4>( \
+    m3tis_tkv::attend_cold_tc_impl<D, MODE>( \
         q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
-        out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, n_splits, total_splits, scale); \
+        nullptr, nullptr, out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, \
+        n_splits, total_splits, scale); \
 }
 
-DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_64,    64,  true)
-DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_128,   128, true)
-DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_256,   256, true)
-DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_int8_64,  64,  false)
-DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_int8_128, 128, false)
-DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_int8_256, 256, false)
+DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_64,    64,  1)
+DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_128,   128, 1)
+DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_256,   256, 1)
+DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_int8_64,  64,  0)
+DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_int8_128, 128, 0)
+DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_int8_256, 256, 0)
+
+#define DEFINE_ATTEND_TC_KVARN2(NAME, D) \
+__global__ void __launch_bounds__(128) NAME( \
+    const __nv_bfloat16* __restrict__ q, \
+    int32_t q_row_stride, \
+    const __nv_bfloat16* __restrict__ sink_k, \
+    const __nv_bfloat16* __restrict__ sink_v, \
+    const void* __restrict__ cold_k_q, \
+    const void* __restrict__ cold_k_s, \
+    const void* __restrict__ cold_v_q, \
+    const void* __restrict__ cold_v_s, \
+    const uint8_t* __restrict__ cold_k_ref, \
+    const uint8_t* __restrict__ cold_v_ref, \
+    float* __restrict__ out_m, \
+    float* __restrict__ out_l, \
+    float* __restrict__ out_o, \
+    int32_t rows, \
+    int32_t nh_q, \
+    int32_t nh_kv, \
+    int32_t n_sink, \
+    int32_t cold_len, \
+    int32_t n_splits, \
+    int32_t total_splits, \
+    float scale \
+) { \
+    m3tis_tkv::attend_cold_tc_impl<D, 4>( \
+        q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
+        cold_k_ref, cold_v_ref, out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, \
+        n_splits, total_splits, scale); \
+}
+
+DEFINE_ATTEND_TC_KVARN2(m3tis_tiered_kv_attend_tc_kvarn2_64,  64)
+DEFINE_ATTEND_TC_KVARN2(m3tis_tiered_kv_attend_tc_kvarn2_128, 128)
+DEFINE_ATTEND_TC_KVARN2(m3tis_tiered_kv_attend_tc_kvarn2_256, 256)
 
 // 4. Reduce `n_splits` partial softmax states into a single `(out_m, out_l, out_o)` per `(row, head)`.
 // Used when prefill tail `rows` is small (e.g. 9..32) so split-K saturates all SMs on long cold archives!

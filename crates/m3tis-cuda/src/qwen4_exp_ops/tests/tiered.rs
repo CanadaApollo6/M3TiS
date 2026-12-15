@@ -1,16 +1,24 @@
 use super::*;
 use crate::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer};
 
-// A signed Walsh basis vector rotates to one nonzero coefficient. Its amplitude is
-// a multiple of 15 so both archive formats can encode the fixture within FP16 precision.
-fn element(token: usize, head: usize, d: usize, value: bool) -> u16 {
+// A signed Walsh basis vector rotates to one nonzero coefficient. Its amplitude is a multiple
+// of the format's quantization denominator (15 for WhtQ4, 63 for KVarN2Nested) so the archive
+// scale is an exact FP16 power of two and the fixture encodes within FP16 precision.
+fn element(token: usize, head: usize, d: usize, value: bool, fmt: ColdKvFormat) -> u16 {
     let mut h = (d as u32 + 1).wrapping_mul(0x9e3779b1);
     h ^= h >> 15;
     h = h.wrapping_mul(0x85ebca6b);
     h ^= h >> 13;
     let band = token / 83 + 3 * head + 7 * usize::from(value);
     let negative = (h ^ ((band & d).count_ones()) ^ (band / 5) as u32) & 1;
-    ((negative as u16) << 15) | [0x3380, 0x3780, 0x3b80, 0x3f80][band % 4]
+    let amps = if fmt == ColdKvFormat::KVarN2Nested {
+        // 63/256, 63/128, 63/64, 63/32 (exact multiples of 63 in FP16)
+        [0x33e0, 0x37e0, 0x3be0, 0x3fe0]
+    } else {
+        // 15/64, 15/32, 15/16, 15/8 (exact multiples of 15 in FP16)
+        [0x3380, 0x3780, 0x3b80, 0x3f80]
+    };
+    ((negative as u16) << 15) | amps[band % 4]
 }
 
 fn parity(nh: usize, fmt: ColdKvFormat) {
@@ -44,7 +52,7 @@ fn parity(nh: usize, fmt: ColdKvFormat) {
             let n = (end - written).min(32).min(kv.hot_cap - slot);
             for (value, buf) in [(false, &kv.hot_k), (true, &kv.hot_v)] {
                 let data: Vec<_> = (0..n * 512)
-                    .map(|i| element(written + i / 512, i / 256 % 2, i % 256, value))
+                    .map(|i| element(written + i / 512, i / 256 % 2, i % 256, value, fmt))
                     .collect();
                 unsafe {
                     s.htod_async(buf.at(slot * 1024), data.as_ptr().cast(), data.len() * 2)
@@ -81,6 +89,7 @@ fn parity(nh: usize, fmt: ColdKvFormat) {
                             i / 256 % 2,
                             i % 256,
                             value,
+                            fmt,
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -244,12 +253,12 @@ fn parity(nh: usize, fmt: ColdKvFormat) {
                         let token = band * 83;
                         let score: f64 = [(0, 8.), (39, -4.), (142, 4.), (251, -2.)]
                             .iter()
-                            .map(|&(d, q)| q * f64::from(f16_to_f32(element(token, kh, d, false))))
+                            .map(|&(d, q)| q * f64::from(f16_to_f32(element(token, kh, d, false, fmt))))
                             .sum();
                         let weight = count as f64 * (sign * score / 16.).exp();
                         total += weight;
                         for (d, sum) in acc.iter_mut().enumerate() {
-                            *sum += weight * f64::from(f16_to_f32(element(token, kh, d, true)));
+                            *sum += weight * f64::from(f16_to_f32(element(token, kh, d, true, fmt)));
                         }
                     }
                     for (d, sum) in acc.into_iter().enumerate() {
@@ -281,4 +290,79 @@ fn fp16_tiered_int8_h24() {
 #[test]
 fn fp16_tiered_int8_h16() {
     parity(16, ColdKvFormat::Int8);
+}
+#[test]
+fn fp16_tiered_kvarn2_h24() {
+    parity(24, ColdKvFormat::KVarN2Nested);
+}
+#[test]
+fn fp16_tiered_kvarn2_h16() {
+    parity(16, ColdKvFormat::KVarN2Nested);
+}
+
+#[test]
+fn fp16_tiered_kvarn2_extreme_boundary_stays_finite() {
+    // Regression: finite FP16 inputs near +/-65504 (e.g. 65472 and 17) must stay strictly finite
+    // across scalar, flash, shared, and Tensor Core paths for both nh=16 and nh=24.
+    let ctx = CudaContext::new(0).unwrap();
+    let s = ctx.stream().unwrap();
+    let kernels = TieredKvKernels::load(&ctx).unwrap();
+    let cfg = TieredKvConfig::tiered(ColdKvFormat::KVarN2Nested, 0, 256).with_fp16();
+    for nh in [16usize, 24] {
+        let ops = Qwen35Ops::load_fp16_attention_heads(&ctx, nh).unwrap();
+        let tc = Qwen4ExpOps::load_for_dim(&ctx, if nh == 24 { 2560 } else { 2048 }).unwrap();
+        let mut kv = TieredKvLayer::alloc(&ctx, cfg, 1024, 2, 256, 32).unwrap();
+        let total = 512usize; // cold_end = 256
+        let mut v_row = vec![0u16; 512];
+        // Place FP16 (65472 = 0x7bfe, 17 = 0x4c40) on channels 1 & 2 of each KV head so
+        // un-clamped RHT inverse quantization error overflows FP16 (>65504 -> Inf/NaN).
+        v_row[1] = 0x7bfe;
+        v_row[2] = 0x4c40;
+        v_row[257] = 0x7bfe;
+        v_row[258] = 0x4c40;
+        let k_zero = vec![0u16; 512];
+        let mut written = 0;
+        while written < total {
+            let slot = written % kv.hot_cap;
+            let v_src = if written == 0 { &v_row } else { &k_zero };
+            unsafe {
+                s.htod_async(kv.hot_k.at(slot * 1024), k_zero.as_ptr().cast(), 1024).unwrap();
+                s.htod_async(kv.hot_v.at(slot * 1024), v_src.as_ptr().cast(), 1024).unwrap();
+            }
+            s.synchronize().unwrap();
+            kv.on_kv_written(&kernels, &s, written, 1).unwrap();
+            written += 1;
+            kv.maybe_evict(&kernels, &s, written).unwrap();
+        }
+        assert!(kv.cold_end() > 0);
+        let view = kv.f16_view().unwrap();
+        let q = upload(&ctx, &s, &vec![0u16; 16 * nh * 256]);
+        let gate = upload(&ctx, &s, &vec![0u16; 16 * nh * 512]);
+        let out = ctx.alloc_device(16 * nh * 256 * 2).unwrap();
+        let scratch = ctx.alloc_device(ops.q4_flash_scratch_bytes_for(8)).unwrap();
+        let blocks = upload(&ctx, &s, &vec![0i32; 16 * 512]);
+
+        ops.sparse_gqa_tiered(&s, q.ptr(), gate.ptr(), view, out.ptr(), blocks.ptr(), 2, total - 2, 0).unwrap();
+        let scalar_out = read::<u16>(&s, &out);
+        assert!(scalar_out[..2 * nh * 256].iter().all(|&b| f16_to_f32(b).is_finite()), "scalar non-finite nh={nh}");
+
+        ops.q4_flash_decode_tiered(&s, q.ptr(), gate.ptr(), view, out.ptr(), blocks.ptr(), scratch.ptr(), 2, total - 2, 0).unwrap();
+        let flash_out = read::<u16>(&s, &out);
+        assert!(flash_out[..2 * nh * 256].iter().all(|&b| f16_to_f32(b).is_finite()), "flash non-finite nh={nh}");
+
+        let bk = upload(&ctx, &s, &vec![0u16; 4 * 512]);
+        let bv = upload(&ctx, &s, &vec![0u16; 4 * 512]);
+        let slots = upload(&ctx, &s, &[1i32, 0]);
+        let lengths = upload(&ctx, &s, &[total as i32 - 1, total as i32]);
+        ops.q4_flash_decode_shared_tiered(
+            &s, q.ptr(), gate.ptr(), view, bk.ptr(), bv.ptr(),
+            out.ptr(), blocks.ptr(), scratch.ptr(), slots.ptr(), lengths.ptr(), 2, total - 2, 2,
+        ).unwrap();
+        let shared_out = read::<u16>(&s, &out);
+        assert!(shared_out[..2 * nh * 256].iter().all(|&b| f16_to_f32(b).is_finite()), "shared non-finite nh={nh}");
+
+        tc.sparse_prefill_tc_tiered(&s, q.ptr(), gate.ptr(), view, out.ptr(), blocks.ptr(), 16, total - 16, 0).unwrap();
+        let tc_out = read::<u16>(&s, &out);
+        assert!(tc_out.iter().all(|&b| f16_to_f32(b).is_finite()), "tc non-finite nh={nh}");
+    }
 }

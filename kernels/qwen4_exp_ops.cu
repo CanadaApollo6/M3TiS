@@ -2489,6 +2489,8 @@ Q4_TC_TIERED(q4, 1, , 24)
 Q4_TC_TIERED(q4, 1, _h16, 16)
 Q4_TC_TIERED(int8, 2, , 24)
 Q4_TC_TIERED(int8, 2, _h16, 16)
+Q4_TC_TIERED(kvarn2, 4, , 24)
+Q4_TC_TIERED(kvarn2, 4, _h16, 16)
 #undef Q4_TC_TIERED
 
 // Prefill-only GatedDeltaNet recurrence, bit-identical to m3tis_qwen35_gdn_step (qwen35_ops.cu,

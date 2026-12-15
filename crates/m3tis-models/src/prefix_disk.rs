@@ -787,12 +787,30 @@ pub fn read_f32_vec(r: &mut PayloadReader<'_>, max_elems: usize) -> io::Result<V
     Ok(out)
 }
 
-/// Serialize one `TieredKvSnapshot` losslessly (preserving WHT-Q4/INT8 quantized cold archive).
+const TIERED_SNAP_HAS_REF_BIT: u64 = 1u64 << 63;
+
+/// Serialize one `TieredKvSnapshot` losslessly (preserving WHT-Q4/INT8/KVarN2Nested quantized cold archive).
+/// Sets bit 63 of `cold_end` only when `cold_{k,v}_ref` are non-empty, keeping legacy wire bytes bit-identical.
 pub fn write_tiered_kv_snapshot<W: Write + ?Sized>(
     w: &mut W,
     kv: &TieredKvSnapshot,
 ) -> io::Result<()> {
-    write_u64_le(w, kv.cold_end as u64)?;
+    let has_ref = !kv.cold_k_ref.is_empty() || !kv.cold_v_ref.is_empty();
+    let cold_end_u64 = u64::try_from(kv.cold_end).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "tiered KV cold_end overflow")
+    })?;
+    if cold_end_u64 & TIERED_SNAP_HAS_REF_BIT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tiered KV cold_end exceeds 63-bit wire limit",
+        ));
+    }
+    let header = if has_ref {
+        cold_end_u64 | TIERED_SNAP_HAS_REF_BIT
+    } else {
+        cold_end_u64
+    };
+    write_u64_le(w, header)?;
     write_blob(w, &kv.hot_k)?;
     write_blob(w, &kv.hot_v)?;
     write_blob(w, &kv.sink_k)?;
@@ -801,12 +819,18 @@ pub fn write_tiered_kv_snapshot<W: Write + ?Sized>(
     write_blob(w, &kv.cold_k_s)?;
     write_blob(w, &kv.cold_v_q)?;
     write_blob(w, &kv.cold_v_s)?;
+    if has_ref {
+        write_blob(w, &kv.cold_k_ref)?;
+        write_blob(w, &kv.cold_v_ref)?;
+    }
     Ok(())
 }
 
 /// Deserialize one `TieredKvSnapshot` with explicit byte-length and remaining-bytes checks.
 pub fn read_tiered_kv_snapshot(r: &mut PayloadReader<'_>) -> io::Result<TieredKvSnapshot> {
-    let cold_end = usize::try_from(read_u64_le(r)?).map_err(|_| {
+    let raw_header = read_u64_le(r)?;
+    let has_ref = (raw_header & TIERED_SNAP_HAS_REF_BIT) != 0;
+    let cold_end = usize::try_from(raw_header & !TIERED_SNAP_HAS_REF_BIT).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "tiered KV cold_end overflow")
     })?;
     let hot_k = read_blob(r, MAX_DISK_BLOB_BYTES)?;
@@ -817,6 +841,14 @@ pub fn read_tiered_kv_snapshot(r: &mut PayloadReader<'_>) -> io::Result<TieredKv
     let cold_k_s = read_blob(r, MAX_DISK_BLOB_BYTES)?;
     let cold_v_q = read_blob(r, MAX_DISK_BLOB_BYTES)?;
     let cold_v_s = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+    let (cold_k_ref, cold_v_ref) = if has_ref {
+        (
+            read_blob(r, MAX_DISK_BLOB_BYTES)?,
+            read_blob(r, MAX_DISK_BLOB_BYTES)?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(TieredKvSnapshot {
         cold_end,
         hot_k,
@@ -827,6 +859,8 @@ pub fn read_tiered_kv_snapshot(r: &mut PayloadReader<'_>) -> io::Result<TieredKv
         cold_k_s,
         cold_v_q,
         cold_v_s,
+        cold_k_ref,
+        cold_v_ref,
     })
 }
 
@@ -2029,7 +2063,34 @@ mod tests {
             cold_k_s: vec![0x66; 16],
             cold_v_q: vec![0x77; 64],
             cold_v_s: vec![0x88; 16],
+            cold_k_ref: Vec::new(),
+            cold_v_ref: Vec::new(),
         };
+        // Verify StrataFlux-KV nested refinement wire roundtrip + truncation guard
+        let kv_nested = TieredKvSnapshot {
+            cold_k_ref: vec![0x9A; 128],
+            cold_v_ref: vec![0xBC; 128],
+            ..kv_sample.clone()
+        };
+        let mut nested_wire = Vec::new();
+        write_tiered_kv_snapshot(&mut nested_wire, &kv_nested).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(nested_wire[..8].try_into().unwrap()),
+            192u64 | TIERED_SNAP_HAS_REF_BIT
+        );
+        let mut cursor = std::io::Cursor::new(&nested_wire[..]);
+        let mut pr = PayloadReader::new(&mut cursor, StreamingHasher::new(), nested_wire.len() as u64);
+        let decoded = read_tiered_kv_snapshot(&mut pr).unwrap();
+        assert_eq!(decoded.cold_end, 192);
+        assert_eq!(decoded.cold_k_ref, kv_nested.cold_k_ref);
+        assert_eq!(decoded.cold_v_ref, kv_nested.cold_v_ref);
+        let mut trunc_cursor = std::io::Cursor::new(&nested_wire[..nested_wire.len() - 4]);
+        let mut trunc_pr = PayloadReader::new(
+            &mut trunc_cursor,
+            StreamingHasher::new(),
+            (nested_wire.len() - 4) as u64,
+        );
+        assert!(read_tiered_kv_snapshot(&mut trunc_pr).is_err());
         let img_a = [0xAAu8; 32];
         let img_b = [0xBBu8; 32];
 

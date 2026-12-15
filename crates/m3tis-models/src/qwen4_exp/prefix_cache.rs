@@ -1730,6 +1730,8 @@ mod tests {
             cold_k_s: Vec::new(),
             cold_v_q: Vec::new(),
             cold_v_s: Vec::new(),
+            cold_k_ref: Vec::new(),
+            cold_v_ref: Vec::new(),
         }
     }
 
@@ -1954,12 +1956,13 @@ mod tests {
 
     #[test]
     fn fingerprint_isolates_tiered_kv_layouts() {
-        use m3tis_cuda::tiered_kv::ColdKvFormat::{Int8, WhtQ4};
+        use m3tis_cuda::tiered_kv::ColdKvFormat::{Int8, KVarN2Nested, WhtQ4};
         let q4 = TieredKvConfig::tiered(WhtQ4, 64, 2048).with_fp16();
         let hash = |cfg, ctx, chunk| fingerprint_from_identities("qwen4_exp", 2560,
             11, 22, 33, 44, ctx, cfg, chunk, true, 48, "v", None);
         let configs = [
             TieredKvConfig::fp16(), q4, TieredKvConfig { cold_fmt: Int8, ..q4 },
+            TieredKvConfig { cold_fmt: KVarN2Nested, ..q4 },
             TieredKvConfig { hot_window: 3072, ..q4 }, TieredKvConfig { n_sink: 0, ..q4 },
             TieredKvConfig { flush_block: 256, ..q4 }, TieredKvConfig::tiered(WhtQ4, 64, 2048),
         ];
@@ -1978,7 +1981,7 @@ mod tests {
         let kernels = TieredKvKernels::load(&ctx).unwrap();
         let dir = std::env::temp_dir().join(format!("m3tis_qwen4_tiered_{}", std::process::id()));
         let pos = 2563;
-        for fmt in [ColdKvFormat::Int8, ColdKvFormat::WhtQ4] {
+        for fmt in [ColdKvFormat::Int8, ColdKvFormat::WhtQ4, ColdKvFormat::KVarN2Nested] {
             let cfg = TieredKvConfig::tiered(fmt, 65, 2048).with_fp16();
             let alloc = || TieredKvLayer::alloc(&ctx, cfg, 4096, 2, 256, 16).unwrap();
             let mut snap = sample_snapshot(true, false);
@@ -2022,6 +2025,9 @@ mod tests {
                     (&written.cold_k_s, &restored.cold_k_s), (&written.cold_v_s, &restored.cold_v_s)] {
                     assert!(!a.is_empty() && a == b);
                 }
+                assert_eq!(written.cold_k_ref, restored.cold_k_ref);
+                assert_eq!(written.cold_v_ref, restored.cold_v_ref);
+                assert_eq!(!written.cold_k_ref.is_empty(), fmt == ColdKvFormat::KVarN2Nested);
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

@@ -67,7 +67,7 @@ pub struct Qwen4ExpOps {
     hc_inject_rows: CudaFunction,
     hc_up_tc: [CudaFunction; 2],
     sparse_prefill_tc: CudaFunction,
-    sparse_prefill_tc_tiered: [CudaFunction; 2],
+    sparse_prefill_tc_tiered: [CudaFunction; 3],
     mix: CudaFunction,
     apply: CudaFunction,
     ple_gate: CudaFunction,
@@ -190,6 +190,7 @@ impl Qwen4ExpOps {
             sparse_prefill_tc_tiered: [
                 f(format!("q4_sparse_prefill_tc_tiered_q4{h_suf}"))?,
                 f(format!("q4_sparse_prefill_tc_tiered_int8{h_suf}"))?,
+                f(format!("q4_sparse_prefill_tc_tiered_kvarn2{h_suf}"))?,
             ],
             mix: m.function("q4_mix")?,
             apply: m.function("q4_apply")?,
