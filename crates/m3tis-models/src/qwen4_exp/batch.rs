@@ -1175,8 +1175,25 @@ impl Qwen4ExpEngine {
                 continue;
             }
             if spec.suffix_tokens.is_empty() {
-                let first_tok = if spec.temperature <= 1e-5 {
+                let dice_seed = if spec.seed == 0 {
+                    0x9E37_79B9_7F4A_7C15
+                } else {
+                    spec.seed
+                };
+                let first_tok = if crate::dice::is_effective_greedy(spec.temperature, spec.top_p) {
                     argmax_host(&first_logits)
+                } else if let Some(dcfg) =
+                    crate::dice::dice_config(dice_seed, spec.temperature, spec.top_p)
+                {
+                    m3tis_cuda::dice::dice_sample_host_f32(
+                        &first_logits,
+                        VOCAB,
+                        dcfg.seed,
+                        prefix_len as u64,
+                        dcfg.temperature,
+                        dcfg.top_p,
+                        0.0,
+                    )
                 } else {
                     crate::qwen35_moe::sample_next_token(
                         &first_logits,
@@ -1458,7 +1475,7 @@ impl Qwen4ExpEngine {
                         };
                         if needs_l {
                             any_needs_logits = true;
-                            if br.spec.temperature > 1e-5 {
+                            if !crate::dice::is_effective_greedy(br.spec.temperature, br.spec.top_p) {
                                 all_greedy = false;
                             }
                         }
@@ -1506,7 +1523,7 @@ impl Qwen4ExpEngine {
                             StepOutputs::Greedy(picks) => picks[row],
                             StepOutputs::Logits(flat) => {
                                 let row_logits = &flat[row * VOCAB..(row + 1) * VOCAB];
-                                if br.spec.temperature <= 1e-5 {
+                                if crate::dice::is_effective_greedy(br.spec.temperature, br.spec.top_p) {
                                     argmax_host(row_logits)
                                 } else {
                                     crate::qwen35_moe::sample_next_token(

@@ -40,6 +40,7 @@ use crate::weight_cache::{
 };
 use m3tis_cache::scales::{Exl3HostScales, NUM_SCALES};
 use m3tis_cache::PoolStats;
+use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::inkling2_dspark::Inkling2DSparkKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
@@ -746,6 +747,7 @@ pub struct Inkling2LoopEngine {
     moe_backend: Inkling2MoeBackend,
     ops: Inkling2OpsKernels,
     tkv: TieredKvKernels,
+    dice: DiceOpsKernels,
     dspark_util: Option<Inkling2DSparkKernels>,
     visits: Vec<(usize, usize)>,
     first_global_visit: Option<usize>,
@@ -1203,6 +1205,7 @@ impl Inkling2LoopEngine {
         let lin = LinearKernels::load(ctx)?;
         let ops = Inkling2OpsKernels::load(ctx)?;
         let tkv = TieredKvKernels::load(ctx)?;
+        let dice = DiceOpsKernels::load(ctx)?;
         // Enforce `hot_window >= rel_extent (1024)` so cold/sink tokens never require RelSink bias!
         let tiered_kv = opts.tiered_kv.with_min_hot_window(cfg.rel_extent);
 
@@ -2288,6 +2291,7 @@ impl Inkling2LoopEngine {
             moe_backend,
             ops,
             tkv,
+            dice,
             dspark_util,
             visits,
             first_global_visit,
@@ -3147,6 +3151,65 @@ impl Inkling2LoopEngine {
             self.live_state_valid = false;
         }
         self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, true, &[], None)?;
+        unsafe {
+            self.stream.dtoh_async(
+                self.scratch.h_argmax.as_mut_ptr(),
+                self.scratch.d_argmax.ptr(),
+                out_rows * 4,
+            )?;
+        }
+        if !save_sconv_hist {
+            let committed_pos = self.cur_pos;
+            self.maybe_evict_tiered_kv(committed_pos)?;
+            self.ingest_drafter_context(tokens.len(), pos0, true, true)?;
+        }
+        self.stream.synchronize()?;
+        if !save_sconv_hist {
+            self.live_state_valid = true;
+        }
+        Ok(self.scratch.h_argmax.as_i32_mut()[..out_rows].to_vec())
+    }
+
+    fn forward_chunk_dice(
+        &mut self,
+        tokens: &[i32],
+        save_sconv_hist: bool,
+        all_rows: bool,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<Vec<i32>, Box<dyn Error>> {
+        let mode = if all_rows {
+            LogitsMode::AllRows
+        } else {
+            LogitsMode::LastOnly
+        };
+        let out_rows = if all_rows { tokens.len() } else { 1usize };
+        let pos0 = self.cur_pos;
+        let pos_base = if all_rows {
+            (pos0 + 1) as u64
+        } else {
+            (pos0 + tokens.len()) as u64
+        };
+        let capture_taps = self.drafter.is_some();
+        if !save_sconv_hist {
+            self.live_state_valid = false;
+        }
+        self.forward_chunk_to_logits_mm(tokens, capture_taps, save_sconv_hist, mode, true, true, &[], None)?;
+        let vocab = self.cfg.unpadded_vocab_size;
+        self.dice.sample_f32(
+            &self.stream,
+            self.scratch.logits_f32.ptr(),
+            self.scratch.d_argmax.ptr(),
+            0,
+            0,
+            out_rows,
+            vocab,
+            vocab,
+            dcfg.seed,
+            pos_base,
+            dcfg.temperature,
+            dcfg.top_p,
+            0.0,
+        )?;
         unsafe {
             self.stream.dtoh_async(
                 self.scratch.h_argmax.as_mut_ptr(),
@@ -6023,17 +6086,35 @@ impl InferenceEngine for Inkling2LoopEngine {
             self.prefill_prompt_cached(prompt, req.vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
+        let dice_seed = if req.seed == 0 {
+            0x9E37_79B9_7F4A_7C15u64
+        } else {
+            req.seed
+        };
         let mut rng_state = req.seed ^ 0x9E37_79B9_7F4A_7C15u64;
+        let dice_cfg = crate::dice::dice_config(dice_seed, req.temperature, req.top_p);
         let mut generated = Vec::with_capacity(req.max_tokens.min(self.max_ctx).min(4096));
-        let mut next_tok = sample_logits(&logits, req.temperature, req.top_p, &mut rng_state);
+        let vocab = self.cfg.unpadded_vocab_size;
+        let mut next_tok = if let Some(dcfg) = dice_cfg {
+            dice_sample_host_f32(
+                &logits,
+                vocab,
+                dcfg.seed,
+                prompt.len() as u64,
+                dcfg.temperature,
+                dcfg.top_p,
+                0.0,
+            )
+        } else {
+            sample_logits(&logits, req.temperature, req.top_p, &mut rng_state)
+        };
         let mut finish_reason = "length";
         let mut spec_stats = SpecDecodeStats::default();
         let mut decode_steps = 0usize;
-        let vocab = self.cfg.unpadded_vocab_size;
 
         let t_dec = Instant::now();
         if self.drafter.is_some() && req.max_drafts > 0 {
-            let is_greedy = req.temperature <= 1e-5;
+            let is_greedy = crate::dice::is_effective_greedy(req.temperature, req.top_p);
             let eos = self.cfg.eos_token_id;
 
             // Emit the first token sampled from prefill logits (`anchor_tok`)
@@ -6060,6 +6141,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                             // Final single token or near context boundary (avoid wrapping full draft block onto prefix slots 0..)
                             let t = if is_greedy {
                                 self.forward_chunk_argmax(&[anchor_tok], false, false)?[0]
+                            } else if let Some(dcfg) = dice_cfg {
+                                self.forward_chunk_dice(&[anchor_tok], false, false, dcfg)?[0]
                             } else {
                                 let logits = self
                                     .forward_chunk_mm_with_keys(&[anchor_tok], true, &[], None, true)?
@@ -6132,20 +6215,36 @@ impl InferenceEngine for Inkling2LoopEngine {
                                     lm_head.forward(lin, s, hn_ptr, d_hidden, logits_ptr, vocab, rows, true)?;
                                     Ok(())
                                 };
-                                let (toks, dists) = rt.drafter.propose_with_x_prep(
-                                    stream,
-                                    lin,
-                                    gather_fn,
-                                    prep_x_fn,
-                                    lm_head_f32,
-                                    anchor_tok,
-                                    pos0,
-                                    k_draft,
-                                    conf,
-                                    if is_greedy { 0.0 } else { req.temperature },
-                                    if is_greedy { 1.0 } else { req.top_p },
-                                    if is_greedy { None } else { Some(&mut rng_state) },
-                                )?;
+                                let (toks, dists) = if let Some(dcfg) = dice_cfg {
+                                    let (ts, _) = rt.drafter.propose_dice_with_x_prep(
+                                        stream,
+                                        lin,
+                                        gather_fn,
+                                        prep_x_fn,
+                                        lm_head_f32,
+                                        anchor_tok,
+                                        pos0,
+                                        k_draft,
+                                        conf,
+                                        dcfg,
+                                    )?;
+                                    (ts, Vec::new())
+                                } else {
+                                    rt.drafter.propose_with_x_prep(
+                                        stream,
+                                        lin,
+                                        gather_fn,
+                                        prep_x_fn,
+                                        lm_head_f32,
+                                        anchor_tok,
+                                        pos0,
+                                        k_draft,
+                                        conf,
+                                        if is_greedy { 0.0 } else { req.temperature },
+                                        if is_greedy { 1.0 } else { req.top_p },
+                                        if is_greedy { None } else { Some(&mut rng_state) },
+                                    )?
+                                };
                                 draft_dists = dists;
                                 toks
                             }
@@ -6171,6 +6270,40 @@ impl InferenceEngine for Inkling2LoopEngine {
                                         self.embed_norm.ptr(),
                                         lm_head_bf16,
                                         None,
+                                    )?
+                                } else if let Some(dcfg) = dice_cfg {
+                                    let mut step_idx = 0u64;
+                                    let eff_temp = crate::dice::dice_draft_eff_temp(dcfg);
+                                    let eff_top_p = if dcfg.top_p > 0.0 && dcfg.top_p < 1.0 {
+                                        (dcfg.top_p + 0.03).min(1.0)
+                                    } else {
+                                        dcfg.top_p
+                                    };
+                                    let sampler = |step_logits: &[f32]| -> i32 {
+                                        let dp = (pos0 + 1) as u64 + step_idx;
+                                        step_idx += 1;
+                                        dice_sample_host_f32(
+                                            step_logits,
+                                            vocab,
+                                            dcfg.seed,
+                                            dp,
+                                            eff_temp,
+                                            eff_top_p,
+                                            0.0,
+                                        )
+                                    };
+                                    dr.propose(
+                                        &self.stream,
+                                        &self.lin,
+                                        &self.ops,
+                                        anchor_tok,
+                                        pos0,
+                                        k_draft,
+                                        &self.embed_host,
+                                        self.cfg.vocab_size,
+                                        self.embed_norm.ptr(),
+                                        lm_head_bf16,
+                                        Some(sampler),
                                     )?
                                 } else {
                                     let temp = req.temperature;
@@ -6209,8 +6342,12 @@ impl InferenceEngine for Inkling2LoopEngine {
                         let t_ver = Instant::now();
                         let mut n_accepted = 0usize;
                         let mut final_tok = 0i32;
-                        if is_greedy {
-                            let argmax_ids = self.forward_chunk_argmax(&verify_tokens, true, true)?;
+                        if is_greedy || dice_cfg.is_some() {
+                            let argmax_ids = if let Some(dcfg) = dice_cfg {
+                                self.forward_chunk_dice(&verify_tokens, true, true, dcfg)?
+                            } else {
+                                self.forward_chunk_argmax(&verify_tokens, true, true)?
+                            };
                             spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
                             let mut matched_all = true;
                             for k in 0..n_draft {
@@ -6323,7 +6460,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 }
             }
         } else {
-            let is_greedy = req.temperature <= 1e-5;
+            let is_greedy = crate::dice::is_effective_greedy(req.temperature, req.top_p);
             for step in 0..req.max_tokens {
                 if next_tok == self.cfg.eos_token_id || next_tok == 199999 {
                     finish_reason = "stop";
@@ -6339,6 +6476,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                 }
                 next_tok = if is_greedy {
                     self.forward_chunk_argmax(&[next_tok], false, false)?[0]
+                } else if let Some(dcfg) = dice_cfg {
+                    self.forward_chunk_dice(&[next_tok], false, false, dcfg)?[0]
                 } else {
                     let logits = self
                         .forward_chunk_mm_with_keys(&[next_tok], true, &[], None, true)?
@@ -6753,12 +6892,31 @@ impl InferenceEngine for Inkling2LoopEngine {
                 continue;
             }
             if br.spec.suffix_tokens.is_empty() {
-                let tok = sample_logits(
-                    &first_logits,
-                    br.spec.temperature,
-                    br.spec.top_p,
-                    &mut br.rng_state,
-                );
+                let dice_seed = if br.spec.seed == 0 {
+                    0x9E37_79B9_7F4A_7C15u64
+                } else {
+                    br.spec.seed
+                };
+                let tok = if let Some(dcfg) =
+                    crate::dice::dice_config(dice_seed, br.spec.temperature, br.spec.top_p)
+                {
+                    dice_sample_host_f32(
+                        &first_logits,
+                        self.cfg.unpadded_vocab_size,
+                        dcfg.seed,
+                        req.shared_prefix_tokens.len() as u64,
+                        dcfg.temperature,
+                        dcfg.top_p,
+                        0.0,
+                    )
+                } else {
+                    sample_logits(
+                        &first_logits,
+                        br.spec.temperature,
+                        br.spec.top_p,
+                        &mut br.rng_state,
+                    )
+                };
                 if is_stop(tok) {
                     br.finish_reason = "stop";
                     finalize_branch(br, 0, 0.0, 0.0, 0, false, (PoolStats::default(), PoolStats::default()), &mut finalized, on_event);
@@ -7044,7 +7202,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                 };
                             if needs_l {
                                 any_needs_logits = true;
-                                if br.spec.temperature > 1e-5 {
+                                if !crate::dice::is_effective_greedy(br.spec.temperature, br.spec.top_p) {
                                     all_greedy = false;
                                 }
                             }
@@ -7551,7 +7709,7 @@ fn sample_residual(p: &[(usize, f32)], q: &[(usize, f32)], rng_state: &mut u64) 
 }
 
 fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> i32 {
-    if temperature <= 1e-5 {
+    if crate::dice::is_effective_greedy(temperature, top_p) {
         return argmax_logits(logits);
     }
     let dist = build_top_p_dist(logits, temperature, top_p);

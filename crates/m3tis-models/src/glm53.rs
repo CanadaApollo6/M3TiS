@@ -27,6 +27,7 @@ use crate::StagingFence;
 use m3tis_cache::cpu_exl3::{CpuExl3Engine, CpuExl3ExpertJob, MAX_CPU_JOB_ROWS};
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{EvictionPolicy, PF_WAVE_SLOTS, PoolStats, TieredExpertPool};
+use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
 use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
@@ -1126,6 +1127,8 @@ pub struct Glm53State {
     d_argmax_vals: DeviceBuf,      // [max_verify] f32 (also receives softmax top-1 prob in DraftResident)
     h_argmax_ids: PinnedHostBuf,   // [max_verify] i32
     h_argmax_probs: PinnedHostBuf, // [max_verify] f32
+    d_dice_offs: DeviceBuf,        // [max_verify] i32 (DICE tree branch draw_pos offsets)
+    h_dice_offs: PinnedHostBuf,    // [max_verify] i32
     // Self-healing WarpZeroSync heal counter (>0 triggers brief sync demand on cold domain shift)
     warp_heal_steps: usize,
     // Hybrid CPU-GPU Tier-2 RAM EXL3 execution & Split-Wave Async MoE scratch (tiny: ~642 KiB total!)
@@ -1384,6 +1387,8 @@ impl Glm53State {
         let d_argmax_vals = ctx.alloc_device(max_verify * 4)?;
         let h_argmax_ids = ctx.alloc_pinned(max_verify * 4)?;
         let h_argmax_probs = ctx.alloc_pinned(max_verify * 4)?;
+        let d_dice_offs = ctx.alloc_device(max_verify * 4)?;
+        let h_dice_offs = ctx.alloc_pinned(max_verify * 4)?;
         let h_normed = ctx.alloc_pinned(max_verify * cfg.hidden * 2)?;
         let h_cpu_out = ctx.alloc_pinned(max_verify * cfg.hidden * 4)?;
         let d_cpu_out = ctx.alloc_device(max_verify * cfg.hidden * 4)?;
@@ -1535,6 +1540,8 @@ impl Glm53State {
             d_argmax_vals,
             h_argmax_ids,
             h_argmax_probs,
+            d_dice_offs,
+            h_dice_offs,
             warp_heal_steps: 0,
             h_normed,
             h_cpu_out,
@@ -1618,6 +1625,7 @@ pub struct Glm53Model {
     picks_ready: Event,
     lin: LinearKernels,
     glm: GlmOpsKernels,
+    dice: DiceOpsKernels,
     router_remap: RouterRemapKernels,
     exl3: Exl3MoeKernels,
     embed_host: PinnedHostBuf, // [vocab, 4096] bf16 in pinned Host RAM (0 VRAM!)
@@ -1773,7 +1781,7 @@ pub struct GenerateResult {
 }
 
 fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> i32 {
-    if temperature <= 1e-5 {
+    if crate::dice::is_effective_greedy(temperature, top_p) {
         let (best_id, _) = logits
             .iter()
             .enumerate()
@@ -2383,7 +2391,21 @@ impl Glm53Model {
             self.prefill_with_prefix_cache(st, prompt_tokens, opts)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
-        let first_tok = sample_logits(&first_logits, temperature, top_p, &mut seed);
+        let dice_seed = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
+        let dice_cfg = crate::dice::dice_config(dice_seed, temperature, top_p);
+        let first_tok = if let Some(dcfg) = dice_cfg {
+            dice_sample_host_f32(
+                &first_logits,
+                self.cfg.vocab,
+                dcfg.seed,
+                prompt_tokens.len() as u64,
+                dcfg.temperature,
+                dcfg.top_p,
+                0.0,
+            )
+        } else {
+            sample_logits(&first_logits, temperature, top_p, &mut seed)
+        };
         let mut generated = Vec::with_capacity(max_tokens.min(4096));
         let mut committed_tokens = prompt_tokens.to_vec();
         let mut spec_stats = SpecDecodeStats::default();
@@ -2418,8 +2440,9 @@ impl Glm53Model {
             });
         }
 
-        let use_dflash = self.drafter.is_some() && temperature <= 1e-5;
-        let use_self_spec = !use_dflash && opts.self_spec_k > 0 && temperature <= 1e-5;
+        let is_greedy = crate::dice::is_effective_greedy(temperature, top_p);
+        let use_dflash = self.drafter.is_some() && (is_greedy || dice_cfg.is_some());
+        let use_self_spec = !use_dflash && opts.self_spec_k > 0 && is_greedy;
         let d = self.cfg.hidden;
         let vocab = self.cfg.vocab;
         let mut anchor = first_tok;
@@ -2428,11 +2451,17 @@ impl Glm53Model {
         if use_dflash {
             let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
-                let (cur_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
+                let remain_gen = max_tokens.saturating_sub(generated.len());
+                let (raw_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
+                let cur_k = raw_k.min(remain_gen.saturating_sub(1));
                 if cur_k == 0 {
                     // Ultra-fast serial step (keeps DFlash2 target KV rings 100% synchronized!)
                     let ts0 = Instant::now();
-                    let next_tok = self.forward_greedy_id(st, anchor, opts)?;
+                    let next_tok = if let Some(dcfg) = dice_cfg {
+                        self.forward_dice_id(st, anchor, opts, dcfg)?
+                    } else {
+                        self.forward_greedy_id(st, anchor, opts)?
+                    };
                     decode_steps += 1;
                     ctrl.record_serial(ts0.elapsed().as_secs_f64(), is_probe);
                     committed_tokens.push(anchor);
@@ -2459,34 +2488,69 @@ impl Glm53Model {
                     let lm_head = &self.lm_head;
                     let embed_slice = self.embed_host.as_slice();
                     if opts.tree_verify && st.max_verify > DF_BLOCK {
-                        dr.propose_tree(
-                            &self.compute_stream,
-                            lin,
-                            glm,
-                            embed_slice,
-                            |stream, x_ptr, out_ptr, r| {
-                                lm_head.apply(lin, stream, x_ptr, d, out_ptr, vocab, r, true)
-                            },
-                            anchor,
-                            st.pos,
-                            cur_k,
-                            conf_threshold,
-                            st.max_verify,
-                        )?
+                        if let Some(dcfg) = dice_cfg {
+                            dr.propose_tree_dice(
+                                &self.compute_stream,
+                                lin,
+                                glm,
+                                embed_slice,
+                                |stream, x_ptr, out_ptr, r| {
+                                    lm_head.apply(lin, stream, x_ptr, d, out_ptr, vocab, r, true)
+                                },
+                                anchor,
+                                st.pos,
+                                cur_k,
+                                conf_threshold,
+                                st.max_verify,
+                                dcfg,
+                            )?
+                        } else {
+                            dr.propose_tree(
+                                &self.compute_stream,
+                                lin,
+                                glm,
+                                embed_slice,
+                                |stream, x_ptr, out_ptr, r| {
+                                    lm_head.apply(lin, stream, x_ptr, d, out_ptr, vocab, r, true)
+                                },
+                                anchor,
+                                st.pos,
+                                cur_k,
+                                conf_threshold,
+                                st.max_verify,
+                            )?
+                        }
                     } else {
-                        let (primary, row_cum_probs) = dr.propose(
-                            &self.compute_stream,
-                            lin,
-                            glm,
-                            embed_slice,
-                            |stream, x_ptr, out_ptr, r| {
-                                lm_head.apply(lin, stream, x_ptr, d, out_ptr, vocab, r, true)
-                            },
-                            anchor,
-                            st.pos,
-                            cur_k,
-                            conf_threshold,
-                        )?;
+                        let (primary, row_cum_probs) = if let Some(dcfg) = dice_cfg {
+                            dr.propose_dice(
+                                &self.compute_stream,
+                                lin,
+                                glm,
+                                embed_slice,
+                                |stream, x_ptr, out_ptr, r| {
+                                    lm_head.apply(lin, stream, x_ptr, d, out_ptr, vocab, r, true)
+                                },
+                                anchor,
+                                st.pos,
+                                cur_k,
+                                conf_threshold,
+                                dcfg,
+                            )?
+                        } else {
+                            dr.propose(
+                                &self.compute_stream,
+                                lin,
+                                glm,
+                                embed_slice,
+                                |stream, x_ptr, out_ptr, r| {
+                                    lm_head.apply(lin, stream, x_ptr, d, out_ptr, vocab, r, true)
+                                },
+                                anchor,
+                                st.pos,
+                                cur_k,
+                                conf_threshold,
+                            )?
+                        };
                         let fpos = primary.len();
                         DraftTree {
                             primary,
@@ -2509,7 +2573,13 @@ impl Glm53Model {
 
                 let tv0 = Instant::now();
                 let pred_ids = if has_b {
-                    self.verify_tree(st, &verify_toks, trunk_len, branch_b_start, opts)?
+                    if let Some(dcfg) = dice_cfg {
+                        self.verify_tree_dice(st, &verify_toks, trunk_len, branch_b_start, opts, dcfg)?
+                    } else {
+                        self.verify_tree(st, &verify_toks, trunk_len, branch_b_start, opts)?
+                    }
+                } else if let Some(dcfg) = dice_cfg {
+                    self.verify_block_dice(st, &verify_toks, Some(&tree.row_cum_probs), opts, dcfg)?
                 } else {
                     self.verify_block_probs(st, &verify_toks, Some(&tree.row_cum_probs), opts)?
                 };
@@ -2518,56 +2588,67 @@ impl Glm53Model {
                 let (accepted_toks, next_anchor, branch_b_won) =
                     self.eval_tree_acceptance(&tree, &pred_ids, branch_b_start);
                 let accepted = accepted_toks.len();
-                let keep = accepted + 1;
-                spec_stats.rounds += 1;
-                spec_stats.total_drafted += tree.primary.len();
-                spec_stats.total_accepted += accepted;
-                if branch_b_won {
-                    spec_stats.tree_b_wins += 1;
-                    spec_stats.tree_b_accepted += accepted - tree.fork_pos;
-                }
 
                 let mut stop_now = false;
-                for &dtok in &accepted_toks {
+                let mut commit_acc = accepted;
+                for (i, &dtok) in accepted_toks.iter().enumerate() {
+                    if generated.len() >= max_tokens {
+                        stop_now = true;
+                        commit_acc = i;
+                        break;
+                    }
                     if self.cfg.eos_tokens.contains(&dtok) {
                         finish_reason = "stop";
                         stop_now = true;
-                        break;
-                    }
-                    if generated.len() >= max_tokens {
-                        stop_now = true;
+                        commit_acc = i;
                         break;
                     }
                     generated.push(dtok);
                     if !on_token(dtok) {
                         finish_reason = "stop";
                         stop_now = true;
+                        commit_acc = i;
+                        break;
+                    }
+                    if generated.len() >= max_tokens {
+                        stop_now = true;
+                        commit_acc = i;
                         break;
                     }
                 }
                 if !stop_now {
-                    if self.cfg.eos_tokens.contains(&next_anchor) {
+                    if generated.len() >= max_tokens {
+                        stop_now = true;
+                    } else if self.cfg.eos_tokens.contains(&next_anchor) {
                         finish_reason = "stop";
                         stop_now = true;
-                    } else if generated.len() < max_tokens {
+                    } else {
                         generated.push(next_anchor);
                         if !on_token(next_anchor) {
                             finish_reason = "stop";
                             stop_now = true;
                         }
-                    } else {
-                        stop_now = true;
                     }
+                }
+
+                let keep = commit_acc + 1;
+                let b_won_commit = branch_b_won && keep > trunk_len;
+                spec_stats.rounds += 1;
+                spec_stats.total_drafted += tree.primary.len();
+                spec_stats.total_accepted += commit_acc;
+                if b_won_commit {
+                    spec_stats.tree_b_wins += 1;
+                    spec_stats.tree_b_accepted += commit_acc.saturating_sub(tree.fork_pos);
                 }
 
                 let tc0 = Instant::now();
                 if has_b {
-                    self.commit_verify_tree(st, rows, trunk_len, branch_b_start, keep, branch_b_won)?;
+                    self.commit_verify_tree(st, rows, trunk_len, branch_b_start, keep, b_won_commit)?;
                 } else {
                     self.commit_verify(st, rows, keep)?;
                 }
                 committed_tokens.push(anchor);
-                committed_tokens.extend_from_slice(&accepted_toks);
+                committed_tokens.extend_from_slice(&accepted_toks[..commit_acc]);
                 decode_steps += keep;
                 spec_stats.commit_secs += tc0.elapsed().as_secs_f64();
                 ctrl.record_round(keep, tr_start.elapsed().as_secs_f64(), is_probe);
@@ -2747,10 +2828,12 @@ impl Glm53Model {
             }
             self.compute_stream.synchronize()?;
         } else {
-            let is_greedy = temperature <= 1e-5;
+            let is_greedy = crate::dice::is_effective_greedy(temperature, top_p);
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                 let next_tok = if is_greedy {
                     self.forward_greedy_id(st, anchor, opts)?
+                } else if let Some(dcfg) = dice_cfg {
+                    self.forward_dice_id(st, anchor, opts, dcfg)?
                 } else {
                     let logits = self.forward(st, &[anchor], opts)?;
                     sample_logits(&logits, temperature, top_p, &mut seed)
@@ -3092,6 +3175,7 @@ impl Glm53Model {
         let picks_ready = ctx.event()?;
         let lin = LinearKernels::load(ctx)?;
         let glm = GlmOpsKernels::load(ctx)?;
+        let dice = DiceOpsKernels::load(ctx)?;
         let router_remap = RouterRemapKernels::load(ctx)?;
         let exl3 = Exl3MoeKernels::load(ctx)?;
 
@@ -3897,6 +3981,7 @@ impl Glm53Model {
             picks_ready,
             lin,
             glm,
+            dice,
             router_remap,
             exl3,
             embed_host,
@@ -4149,6 +4234,191 @@ impl Glm53Model {
             None,
         )?;
         Ok(state.h_argmax_ids.as_i32_mut()[..eff_rows].to_vec())
+    }
+
+    /// Run a single-token serial decode step and sample on GPU via DICE Gumbel-Max (`4-byte D2H`).
+    pub fn forward_dice_id(
+        &mut self,
+        state: &mut Glm53State,
+        token: i32,
+        opts: ForwardOpts,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<i32, Box<dyn Error>> {
+        if state.pos + 1 > state.max_ctx {
+            return Err(format!(
+                "sequence length {} exceeds --max-ctx {}",
+                state.pos + 1,
+                state.max_ctx
+            )
+            .into());
+        }
+        let pos0 = state.pos;
+        let has_dr = self.drafter.is_some();
+        self.forward_chunk(state, &[token], opts, ChunkMode::DecodeSerialGreedy, has_dr, true)?;
+        self.dice.sample_f32(
+            &self.compute_stream,
+            state.d_logits.ptr(),
+            state.d_argmax_ids.ptr(),
+            0,
+            0,
+            1,
+            self.cfg.vocab,
+            self.cfg.vocab,
+            dcfg.seed,
+            (pos0 + 1) as u64,
+            dcfg.temperature,
+            dcfg.top_p,
+            0.0,
+        )?;
+        unsafe {
+            self.compute_stream
+                .dtoh_async(state.h_argmax_ids.as_mut_ptr(), state.d_argmax_ids.ptr(), 4)?;
+        }
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.ingest(
+                &self.compute_stream,
+                &self.lin,
+                &self.glm,
+                state.taps_buf.ptr(),
+                pos0,
+                1,
+            )?;
+        }
+        self.compute_stream.synchronize()?;
+        Ok(state.h_argmax_ids.as_i32_mut()[0])
+    }
+
+    /// Batched linear verify using DICE synchronized Gumbel-Max on GPU (`temp > 0`).
+    pub fn verify_block_dice(
+        &mut self,
+        state: &mut Glm53State,
+        tokens: &[i32],
+        row_cum_probs: Option<&[f32]>,
+        opts: ForwardOpts,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<Vec<i32>, Box<dyn Error>> {
+        let rows = tokens.len();
+        if rows == 0 || rows > state.max_verify {
+            return Err(format!("verify_block_dice rows={rows} out of 1..={}", state.max_verify).into());
+        }
+        let pos0 = state.pos;
+        let has_dr = self.drafter.is_some();
+        let eff_rows = self.forward_chunk_tree(
+            state,
+            tokens,
+            opts,
+            ChunkMode::Verify,
+            has_dr,
+            true,
+            None,
+            row_cum_probs,
+        )?;
+        let res = (|| -> Result<Vec<i32>, Box<dyn Error>> {
+            self.dice.sample_f32(
+                &self.compute_stream,
+                state.d_logits.ptr(),
+                state.d_argmax_ids.ptr(),
+                0,
+                0,
+                eff_rows,
+                self.cfg.vocab,
+                self.cfg.vocab,
+                dcfg.seed,
+                (pos0 + 1) as u64,
+                dcfg.temperature,
+                dcfg.top_p,
+                0.0,
+            )?;
+            unsafe {
+                self.compute_stream.dtoh_async(
+                    state.h_argmax_ids.as_mut_ptr(),
+                    state.d_argmax_ids.ptr(),
+                    eff_rows * 4,
+                )?;
+            }
+            self.compute_stream.synchronize()?;
+            Ok(state.h_argmax_ids.as_i32_mut()[..eff_rows].to_vec())
+        })();
+        if res.is_err() {
+            state.pending_verify = None;
+        }
+        res
+    }
+
+    /// Batched 2-branch speculative tree verify using DICE synchronized Gumbel-Max on GPU (`temp > 0`).
+    /// Branch B rows `branch_b_start + j` receive exact draw_pos offset `trunk_len + j`.
+    pub fn verify_tree_dice(
+        &mut self,
+        state: &mut Glm53State,
+        tokens: &[i32],
+        trunk_len: usize,
+        branch_b_start: usize,
+        opts: ForwardOpts,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<Vec<i32>, Box<dyn Error>> {
+        let rows = tokens.len();
+        if rows == 0 || rows > state.max_verify {
+            return Err(format!("verify_tree_dice rows={rows} out of 1..={}", state.max_verify).into());
+        }
+        let pos0 = state.pos;
+        let has_dr = self.drafter.is_some();
+        let eff_rows = self.forward_chunk_tree(
+            state,
+            tokens,
+            opts,
+            ChunkMode::Verify,
+            has_dr,
+            true,
+            Some((trunk_len, branch_b_start)),
+            None,
+        )?;
+        let res = (|| -> Result<Vec<i32>, Box<dyn Error>> {
+            {
+                let h_offs = &mut state.h_dice_offs.as_i32_mut()[..eff_rows];
+                for r in 0..eff_rows {
+                    h_offs[r] = if branch_b_start > 0 && r >= branch_b_start {
+                        (trunk_len + (r - branch_b_start)) as i32
+                    } else {
+                        r as i32
+                    };
+                }
+            }
+            unsafe {
+                self.compute_stream.htod_async(
+                    state.d_dice_offs.ptr(),
+                    state.h_dice_offs.as_ptr(),
+                    eff_rows * 4,
+                )?;
+            }
+            self.dice.sample_f32(
+                &self.compute_stream,
+                state.d_logits.ptr(),
+                state.d_argmax_ids.ptr(),
+                state.d_dice_offs.ptr(),
+                0,
+                eff_rows,
+                self.cfg.vocab,
+                self.cfg.vocab,
+                dcfg.seed,
+                (pos0 + 1) as u64,
+                dcfg.temperature,
+                dcfg.top_p,
+                0.0,
+            )?;
+            unsafe {
+                self.compute_stream.dtoh_async(
+                    state.h_argmax_ids.as_mut_ptr(),
+                    state.d_argmax_ids.ptr(),
+                    eff_rows * 4,
+                )?;
+            }
+            self.compute_stream.synchronize()?;
+            Ok(state.h_argmax_ids.as_i32_mut()[..eff_rows].to_vec())
+        })();
+        if res.is_err() {
+            state.pending_verify = None;
+        }
+        res
     }
 
     /// Exact lossless greedy acceptance evaluator for 1- or 2-branch DFlash2 draft trees.
@@ -8990,6 +9260,7 @@ mod tests {
         let picks_ready = ctx.event().unwrap();
         let lin = LinearKernels::load(ctx).unwrap();
         let glm = GlmOpsKernels::load(ctx).unwrap();
+        let dice = DiceOpsKernels::load(ctx).unwrap();
         let router_remap = RouterRemapKernels::load(ctx).unwrap();
         let exl3 = Exl3MoeKernels::load(ctx).unwrap();
 
@@ -9157,6 +9428,7 @@ mod tests {
             picks_ready,
             lin,
             glm,
+            dice,
             router_remap,
             exl3,
             embed_host,
@@ -9699,5 +9971,79 @@ mod tests {
         model.commit_verify(&mut st_bf_e, 4, 2).unwrap();
         model.commit_verify(&mut st_bf_g, 4, 2).unwrap();
         assert_states_bit_exact(&model.compute_stream, &st_bf_e, &st_bf_g, "S14 post-max_verify change partial commit");
+    }
+
+    #[test]
+    fn gpu_glm53_dice_linear_and_tree_match_serial_bit_exact() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let (mut model, _pack_guard) = build_synthetic_model(&ctx);
+        let cfg = model.cfg;
+        let opts = ForwardOpts::default();
+        let dcfg = crate::dice::DiceConfig {
+            seed: 0x1234_5678_9abc_def1,
+            temperature: 0.85,
+            top_p: 0.90,
+            alpha: 1.0,
+            sigma: 1.0,
+        };
+        let prompt = [3i32, 7, 11, 19];
+
+        // 1. Ground-truth serial DICE decode (first token + 6 serial decode steps)
+        let mut st_ser = Glm53State::alloc(&ctx, &model.compute_stream, &cfg, 128, 16, 0, false, false).unwrap();
+        let first_logits = model.forward(&mut st_ser, &prompt, opts).unwrap();
+        let first_tok = dice_sample_host_f32(
+            &first_logits,
+            cfg.vocab,
+            dcfg.seed,
+            prompt.len() as u64,
+            dcfg.temperature,
+            dcfg.top_p,
+            0.0,
+        );
+        let mut serial = Vec::new();
+        let mut cur = first_tok;
+        for _ in 0..6 {
+            let nxt = model.forward_dice_id(&mut st_ser, cur, opts, dcfg).unwrap();
+            serial.push(nxt);
+            cur = nxt;
+        }
+
+        // 2. 2-branch speculative tree DICE verify where Branch B wins at fork_pos=1!
+        let mut st_spec = Glm53State::alloc(&ctx, &model.compute_stream, &cfg, 128, 16, 0, false, false).unwrap();
+        let _ = model.forward(&mut st_spec, &prompt, opts).unwrap();
+        let wrong0 = (serial[1] + 1) % (cfg.vocab as i32);
+        let wrong1 = (serial[2] + 2) % (cfg.vocab as i32);
+        let wrong_b = (serial[3] + 3) % (cfg.vocab as i32);
+        let tree = DraftTree {
+            primary: vec![serial[0], wrong0, wrong1],
+            row_cum_probs: vec![1.0, 0.9, 0.5, 0.3],
+            fork_pos: 1,
+            branch_b: vec![serial[1], serial[2], wrong_b],
+        };
+        let trunk_len = 1 + tree.fork_pos; // 2
+        let branch_b_start = 1 + tree.primary.len(); // 4
+        let mut verify_toks = vec![first_tok];
+        verify_toks.extend_from_slice(&tree.primary);
+        verify_toks.extend_from_slice(&tree.branch_b);
+        let pred_ids = model
+            .verify_tree_dice(&mut st_spec, &verify_toks, trunk_len, branch_b_start, opts, dcfg)
+            .unwrap();
+        let (acc_toks, next_anchor, branch_b_won) =
+            model.eval_tree_acceptance(&tree, &pred_ids, branch_b_start);
+        assert!(branch_b_won, "Branch B should have won at fork_pos=1");
+        assert_eq!(acc_toks, vec![serial[0], serial[1], serial[2]]);
+        assert_eq!(next_anchor, serial[3]);
+        model
+            .commit_verify_tree(&mut st_spec, verify_toks.len(), trunk_len, branch_b_start, acc_toks.len() + 1, true)
+            .unwrap();
+
+        // 3. Follow with linear DICE verify for serial[4], serial[5]
+        let lin_toks = vec![next_anchor, serial[4], (serial[5] + 1) % (cfg.vocab as i32)];
+        let lin_preds = model
+            .verify_block_dice(&mut st_spec, &lin_toks, None, opts, dcfg)
+            .unwrap();
+        assert_eq!(lin_preds[0], serial[4]);
+        assert_eq!(lin_preds[1], serial[5]);
+        model.commit_verify(&mut st_spec, lin_toks.len(), 2).unwrap();
     }
 }

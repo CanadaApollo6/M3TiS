@@ -440,6 +440,19 @@ impl Qwen4ExpModel {
         self.greedy_batch(&scores, rows)
     }
 
+    /// Batched DICE Gumbel-Max winners for `rows` verify rows (`temp > 0`): one `lm_head` read
+    /// + one batched GPU DICE sample (zero full-vocab logit DtoH!).
+    pub(super) fn verify_dice_picks(
+        &self,
+        x: CuDevicePtr,
+        rows: usize,
+        pos_base: u64,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<Vec<i32>> {
+        let scores = self.verify_scores_batch(x, rows)?;
+        self.dice_pick_batch(&scores, rows, pos_base, dcfg)
+    }
+
     /// Catch the MTP block up on `tokens.len()` rows starting at `pos` (`stacks` are the
     /// trunk stacks of those rows; `tokens` the tokens after them), then chain `k - 1` more
     /// drafts from its own output using pre-allocated zero-alloc buffers.
@@ -551,6 +564,72 @@ impl Qwen4ExpModel {
             at += 1;
         }
         Ok((drafts, probs))
+    }
+
+    /// GPU-native DICE synchronized Gumbel-Max MTP drafting (`temperature > 0`, 4-byte D2H/step).
+    /// Draft `j` predicts the token at `draw_pos = pos + tokens.len() + 1 + j`.
+    fn mtp_drafts_dice(
+        &mut self,
+        stacks: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        k: usize,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<Vec<i32>> {
+        let hd = self.dev.dims.hd;
+        if tokens.is_empty() || tokens.len() > self.mtp_room(pos) {
+            return Ok(Vec::new());
+        }
+        let mut drafts = Vec::with_capacity(k);
+        let draw_pos0 = (pos + tokens.len() + 1) as u64;
+        let (mut cur_ptr, mut cur_r) = if tokens.len() <= MAX_VERIFY_GRAPH_ROWS {
+            let (ptr, d0) =
+                self.mtp_forward_fast_dice(stacks, tokens, pos, draw_pos0, dcfg, true)?;
+            drafts.push(d0);
+            (ptr, tokens.len())
+        } else {
+            let catch = tokens.len();
+            let mut done = 0usize;
+            while done < catch - 1 {
+                let r = (catch - 1 - done).min(CHUNK);
+                self.mtp_forward(
+                    stacks + (done * hd * 4) as CuDevicePtr,
+                    &tokens[done..done + r],
+                    pos + done,
+                    false,
+                    true,
+                )?;
+                done += r;
+            }
+            let (ptr, d0) = self.mtp_forward_fast_dice(
+                stacks + ((catch - 1) * hd * 4) as CuDevicePtr,
+                &tokens[catch - 1..],
+                pos + catch - 1,
+                draw_pos0,
+                dcfg,
+                true,
+            )?;
+            drafts.push(d0);
+            (ptr, 1)
+        };
+        let mut at = pos + tokens.len();
+        while drafts.len() < k && self.mtp_room(at) > 0 {
+            let prev = *drafts.last().unwrap();
+            let draw_pos = (at + 2) as u64;
+            let (next_ptr, dj) = self.mtp_forward_fast_dice(
+                cur_ptr + ((cur_r - 1) * hd * 4) as CuDevicePtr,
+                &[prev],
+                at,
+                draw_pos,
+                dcfg,
+                false,
+            )?;
+            drafts.push(dj);
+            cur_ptr = next_ptr;
+            cur_r = 1;
+            at += 1;
+        }
+        Ok(drafts)
     }
 }
 
@@ -714,12 +793,14 @@ impl Qwen4ExpEngine {
         on_token: &mut dyn FnMut(i32) -> bool,
         result: &mut GenerateResult,
     ) -> Result<()> {
-        let greedy = temperature <= 1e-5;
-        let mut rng = if seed == 0 {
+        let greedy = crate::dice::is_effective_greedy(temperature, top_p);
+        let dice_seed = if seed == 0 {
             0x9E37_79B9_7F4A_7C15
         } else {
             seed
         };
+        let mut rng = dice_seed;
+        let dice_cfg = crate::dice::dice_config(dice_seed, temperature, top_p);
         let (block_size, ring_cap) = {
             let dr = self.drafter.as_ref().expect("generate_dflash requires drafter");
             (dr.cfg.block_size, dr.max_ring_cap())
@@ -793,6 +874,16 @@ impl Qwen4ExpEngine {
                 .expect("exact DFlash prefix hit must include last_logits");
             if greedy {
                 argmax_host(&logits)
+            } else if let Some(dcfg) = dice_cfg {
+                m3tis_cuda::dice::dice_sample_host_f32(
+                    &logits,
+                    VOCAB,
+                    dcfg.seed,
+                    n as u64,
+                    dcfg.temperature,
+                    dcfg.top_p,
+                    0.0,
+                )
             } else {
                 crate::qwen35_moe::sample_next_token(&logits, temperature, top_p, &mut rng)
             }
@@ -836,10 +927,20 @@ impl Qwen4ExpEngine {
                     self.model.dev.rope_delta.set(final_rope_delta);
                     let last_rows = (tokens.len() - 1) % CHUNK + 1;
                     let scores = self.model.last_device_logits(&x, last_rows)?;
-                    if use_cache || !greedy {
+                    if use_cache || (!greedy && dice_cfg.is_none()) {
                         let host_logits = self.model.dev.read::<f32>(&scores)?;
                         first = Some(if greedy {
                             argmax_host(&host_logits)
+                        } else if let Some(dcfg) = dice_cfg {
+                            m3tis_cuda::dice::dice_sample_host_f32(
+                                &host_logits,
+                                VOCAB,
+                                dcfg.seed,
+                                n as u64,
+                                dcfg.temperature,
+                                dcfg.top_p,
+                                0.0,
+                            )
                         } else {
                             crate::qwen35_moe::sample_next_token(
                                 &host_logits,
@@ -880,6 +981,8 @@ impl Qwen4ExpEngine {
                                 df_snap,
                             )?;
                         }
+                    } else if let Some(dcfg) = dice_cfg {
+                        first = Some(self.model.dice_pick(&scores, n as u64, dcfg)?);
                     } else {
                         let (mixed, _) = self.model.dev.mix(&x, &self.model.final_site, last_rows)?;
                         first = Some(self.model.greedy_row(&mixed, last_rows - 1)?);
@@ -937,23 +1040,42 @@ impl Qwen4ExpEngine {
                 let head = &self.model.head;
                 let embed = &self.model.embed;
                 let mask_id = dr.cfg.mask_token_id;
-                let pair = dr.propose_sampled(
-                    &d.s,
-                    &d.linear,
-                    |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
-                    |s, hn_ptr, logits_ptr, rows| {
-                        d.dense
-                            .linear_exl3(s, &d.ds, hn_ptr, d_dim, head, logits_ptr, VOCAB, rows, true)
-                            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
-                    },
-                    token,
-                    position,
-                    want_k,
-                    conf_threshold,
-                    temperature,
-                    top_p,
-                    if greedy { None } else { Some(&mut rng) },
-                )?;
+                let pair = if let Some(dcfg) = dice_cfg {
+                    let (ds, _) = dr.propose_dice(
+                        &d.s,
+                        &d.linear,
+                        |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                        |s, hn_ptr, logits_ptr, rows| {
+                            d.dense
+                                .linear_exl3(s, &d.ds, hn_ptr, d_dim, head, logits_ptr, VOCAB, rows, true)
+                                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+                        },
+                        token,
+                        position,
+                        want_k,
+                        conf_threshold,
+                        dcfg,
+                    )?;
+                    (ds, Vec::new())
+                } else {
+                    dr.propose_sampled(
+                        &d.s,
+                        &d.linear,
+                        |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                        |s, hn_ptr, logits_ptr, rows| {
+                            d.dense
+                                .linear_exl3(s, &d.ds, hn_ptr, d_dim, head, logits_ptr, VOCAB, rows, true)
+                                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+                        },
+                        token,
+                        position,
+                        want_k,
+                        conf_threshold,
+                        temperature,
+                        top_p,
+                        if greedy { None } else { Some(&mut rng) },
+                    )?
+                };
                 stats.draft_secs += t.elapsed().as_secs_f64();
                 pair
             } else {
@@ -974,8 +1096,13 @@ impl Qwen4ExpEngine {
             }
             let (x, taps) = self.verify_rows_with_taps(&rows)?;
             let used_verify_graph = matches!(x, Stacks::Graph(_)) && rows.len() >= 2;
-            let (accepted, bonus) = if greedy {
-                let picks = self.model.verify_greedy_picks(x.ptr(), rows.len())?;
+            let (accepted, bonus) = if greedy || dice_cfg.is_some() {
+                let picks = if let Some(dcfg) = dice_cfg {
+                    self.model
+                        .verify_dice_picks(x.ptr(), rows.len(), (position + 1) as u64, dcfg)?
+                } else {
+                    self.model.verify_greedy_picks(x.ptr(), rows.len())?
+                };
                 let mut acc = 0usize;
                 let b = loop {
                     let pick = picks[acc];
@@ -1087,12 +1214,14 @@ impl Qwen4ExpEngine {
         on_token: &mut dyn FnMut(i32) -> bool,
         result: &mut GenerateResult,
     ) -> Result<()> {
-        let greedy = temperature <= 1e-5;
-        let mut rng = if seed == 0 {
+        let greedy = crate::dice::is_effective_greedy(temperature, top_p);
+        let dice_seed = if seed == 0 {
             0x9E37_79B9_7F4A_7C15
         } else {
             seed
         };
+        let mut rng = dice_seed;
+        let dice_cfg = crate::dice::dice_config(dice_seed, temperature, top_p);
         let max_k = MAX_K.min(self.model.dev.max_verify_rows().saturating_sub(1).max(1));
         let k = env_mtp_k().unwrap_or(max_drafts).clamp(1, max_k);
         let max_room = limit
@@ -1156,6 +1285,16 @@ impl Qwen4ExpEngine {
             self.model.dev.s.synchronize()?;
             if greedy {
                 argmax_host(&logits)
+            } else if let Some(dcfg) = dice_cfg {
+                m3tis_cuda::dice::dice_sample_host_f32(
+                    &logits,
+                    VOCAB,
+                    dcfg.seed,
+                    n as u64,
+                    dcfg.temperature,
+                    dcfg.top_p,
+                    0.0,
+                )
             } else {
                 crate::qwen35_moe::sample_next_token(&logits, temperature, top_p, &mut rng)
             }
@@ -1249,11 +1388,21 @@ impl Qwen4ExpEngine {
                     let tail_rows = tail.len() / (hd * 4);
                     let (mixed, _) = self.model.dev.mix(&tail, &self.model.final_site, tail_rows)?;
                     self.model.dev.s.dtod_async(last_stack.ptr(), tail.at((tail_rows - 1) * hd * 4), hd * 4)?;
-                    if use_cache || !greedy {
+                    if use_cache || (!greedy && dice_cfg.is_none()) {
                         let scores = self.model.device_logits_row(&mixed, tail_rows - 1)?;
                         let host_logits = self.model.dev.read::<f32>(&scores)?;
                         first = Some(if greedy {
                             argmax_host(&host_logits)
+                        } else if let Some(dcfg) = dice_cfg {
+                            m3tis_cuda::dice::dice_sample_host_f32(
+                                &host_logits,
+                                VOCAB,
+                                dcfg.seed,
+                                n as u64,
+                                dcfg.temperature,
+                                dcfg.top_p,
+                                0.0,
+                            )
                         } else {
                             crate::qwen35_moe::sample_next_token(&host_logits, temperature, top_p, &mut rng)
                         });
@@ -1281,6 +1430,9 @@ impl Qwen4ExpEngine {
                                 None,
                             )?;
                         }
+                    } else if let Some(dcfg) = dice_cfg {
+                        let scores = self.model.device_logits_row(&mixed, tail_rows - 1)?;
+                        first = Some(self.model.dice_pick(&scores, n as u64, dcfg)?);
                     } else {
                         first = Some(self.model.greedy_row(&mixed, tail_rows - 1)?);
                     }
@@ -1318,6 +1470,11 @@ impl Qwen4ExpEngine {
             let t = Instant::now();
             let pair = if greedy {
                 (self.model.mtp_drafts(last_stack.ptr(), &[token], n - 1, k)?, Vec::new())
+            } else if let Some(dcfg) = dice_cfg {
+                (
+                    self.model.mtp_drafts_dice(last_stack.ptr(), &[token], n - 1, k, dcfg)?,
+                    Vec::new(),
+                )
             } else {
                 self.model.mtp_drafts_stochastic(
                     last_stack.ptr(),
@@ -1372,6 +1529,8 @@ impl Qwen4ExpEngine {
                 }
                 let next_tok = if greedy {
                     self.model.greedy(&scores)?
+                } else if let Some(dcfg) = dice_cfg {
+                    self.model.dice_pick(&scores, self.state.position as u64, dcfg)?
                 } else {
                     let host = self.model.dev.read::<f32>(&scores)?;
                     crate::qwen35_moe::sample_next_token(&host, temperature, top_p, &mut rng)
@@ -1390,6 +1549,12 @@ impl Qwen4ExpEngine {
                     let pair = if greedy {
                         (
                             self.model.mtp_drafts(buf, &pause_tokens, pause_start_pos, k)?,
+                            Vec::new(),
+                        )
+                    } else if let Some(dcfg) = dice_cfg {
+                        (
+                            self.model
+                                .mtp_drafts_dice(buf, &pause_tokens, pause_start_pos, k, dcfg)?,
                             Vec::new(),
                         )
                     } else {
@@ -1437,8 +1602,13 @@ impl Qwen4ExpEngine {
             }
             let x = self.verify_rows(&rows)?;
             let used_verify_graph = matches!(x, Stacks::Graph(_)) && rows.len() >= 2;
-            let (accepted, bonus) = if greedy {
-                let picks = self.model.verify_greedy_picks(x.ptr(), rows.len())?;
+            let (accepted, bonus) = if greedy || dice_cfg.is_some() {
+                let picks = if let Some(dcfg) = dice_cfg {
+                    self.model
+                        .verify_dice_picks(x.ptr(), rows.len(), (position + 1) as u64, dcfg)?
+                } else {
+                    self.model.verify_greedy_picks(x.ptr(), rows.len())?
+                };
                 let mut acc = 0usize;
                 let b = loop {
                     let pick = picks[acc];
@@ -1512,6 +1682,9 @@ impl Qwen4ExpEngine {
                 draft_probs.clear();
             } else if greedy {
                 drafts = self.model.mtp_drafts(x.ptr(), &next, position, k)?;
+            } else if let Some(dcfg) = dice_cfg {
+                drafts = self.model.mtp_drafts_dice(x.ptr(), &next, position, k, dcfg)?;
+                draft_probs.clear();
             } else {
                 let (d_toks, d_probs) = self.model.mtp_drafts_stochastic(
                     x.ptr(),

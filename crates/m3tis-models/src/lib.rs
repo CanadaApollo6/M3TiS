@@ -3,6 +3,7 @@
 pub mod dense_rope;
 pub mod dflash2;
 pub mod dflash_gen;
+pub mod dice;
 pub mod engine;
 pub mod ernie55;
 pub(crate) mod fs_private;

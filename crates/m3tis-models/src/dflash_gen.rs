@@ -1692,6 +1692,59 @@ impl DFlashGenDrafter {
         Ok((drafts, dists_f32))
     }
 
+    /// Propose up to `max_drafts` speculative tokens using DICE synchronized Gumbel-Max
+    /// (arXiv:2611.27891). Returns `(drafts, slot_probs)` where `slot_probs[t]` is the DICE
+    /// Eq. (3) path probability `r_t` at output position `pos + 1 + t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_dice<G, H>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        gather_bf16: G,
+        apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        dice_cfg: crate::dice::DiceConfig,
+    ) -> Result<(Vec<i32>, Vec<f64>), Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+    {
+        type NoPrep = fn(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>;
+        let n_draft = self.run_propose_gpu::<G, H, NoPrep>(
+            stream, lin, gather_bf16, None, apply_lm_head, anchor, pos, max_drafts,
+        )?;
+        Ok(self.select_draft_path_dice(anchor, pos, n_draft, conf_threshold, dice_cfg))
+    }
+
+    /// Same as `propose_dice` with an in-graph GPU input preparation hook (e.g. Inkling-2 `embed_norm`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_dice_with_x_prep<G, H, P>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        gather_bf16: G,
+        prepare_x: P,
+        apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        dice_cfg: crate::dice::DiceConfig,
+    ) -> Result<(Vec<i32>, Vec<f64>), Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+        P: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>,
+    {
+        let n_draft = self.run_propose_gpu(
+            stream, lin, gather_bf16, Some(prepare_x), apply_lm_head, anchor, pos, max_drafts,
+        )?;
+        Ok(self.select_draft_path_dice(anchor, pos, n_draft, conf_threshold, dice_cfg))
+    }
+
     /// Drop cached CUDA tap-ingest graphs (e.g. when the target engine retires its tap buffers).
     pub fn clear_ingest_graphs(&mut self) {
         self.ingest_graphs.clear();
@@ -1851,6 +1904,106 @@ impl DFlashGenDrafter {
             }
         }
         (drafts, dists)
+    }
+
+    fn select_draft_path_dice(
+        &mut self,
+        anchor: i32,
+        pos: usize,
+        n_draft: usize,
+        conf_threshold: f64,
+        dice_cfg: crate::dice::DiceConfig,
+    ) -> (Vec<i32>, Vec<f64>) {
+        #[inline]
+        fn softcap(v: f32, cap: Option<f32>) -> f32 {
+            if !v.is_finite() {
+                return v;
+            }
+            match cap {
+                Some(c) if c > 0.0 => c * (v / c).tanh(),
+                _ => v,
+            }
+        }
+
+        let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * TOPK];
+        let vals_slice = &self.h_top_vals.as_f32_mut()[..n_draft * TOPK];
+        let valid_vocab = self.valid_vocab_size;
+        let cap = self.cfg.final_logit_softcapping;
+        let after_corr = self.cfg.selector_softcap_after_correction;
+        let mut drafts = Vec::with_capacity(n_draft);
+        let mut slot_probs = Vec::with_capacity(n_draft);
+
+        if let Some(ref mut sel) = self.selector {
+            let rank = sel.rank;
+            let book_vocab = (sel.pred_book.len() / rank).max(1);
+            let g_slice = &sel.h_g.as_f32_mut()[..n_draft * rank];
+            let mut prev = (anchor.max(0) as usize).min(book_vocab - 1);
+            let mut cum_prob = 1.0f64;
+            let mut pg = vec![0.0f32; rank];
+            let mut scores = [f32::NEG_INFINITY; TOPK];
+
+            #[inline]
+            fn bf(u: u16) -> f32 {
+                f32::from_bits((u as u32) << 16)
+            }
+
+            for t in 0..n_draft {
+                let g_row = &g_slice[t * rank..(t + 1) * rank];
+                let p_row = &sel.pred_book[prev * rank..(prev + 1) * rank];
+                for j in 0..rank {
+                    pg[j] = bf(p_row[j]) * g_row[j];
+                }
+                let c_ids = &ids_slice[t * TOPK..(t + 1) * TOPK];
+                let c_vals = &vals_slice[t * TOPK..(t + 1) * TOPK];
+                for m in 0..TOPK {
+                    if c_ids[m] < 0 || (c_ids[m] as usize) >= valid_vocab || !c_vals[m].is_finite() {
+                        scores[m] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let cid = (c_ids[m] as usize).min(book_vocab - 1);
+                    let s_row = &sel.succ_book[cid * rank..(cid + 1) * rank];
+                    let mut dot = 0.0f32;
+                    for j in 0..rank {
+                        dot += pg[j] * bf(s_row[j]);
+                    }
+                    let unary = if after_corr { c_vals[m] } else { softcap(c_vals[m], cap) };
+                    let raw = unary + dot;
+                    scores[m] = if after_corr { softcap(raw, cap) } else { raw };
+                }
+                let draw_pos = (pos + 1 + t) as u64;
+                let (chosen, r1, _, _) =
+                    crate::dice::dice_select_top2(c_ids, &scores, valid_vocab, dice_cfg, draw_pos);
+                if t > 0 && conf_threshold > 0.0 && cum_prob * r1 < conf_threshold {
+                    break;
+                }
+                cum_prob *= r1;
+                drafts.push(chosen);
+                slot_probs.push(r1);
+                prev = (chosen.max(0) as usize).min(book_vocab - 1);
+            }
+        } else {
+            let mut cum_prob = 1.0f64;
+            for t in 0..n_draft {
+                let c_ids = &ids_slice[t * TOPK..(t + 1) * TOPK];
+                let c_vals = &vals_slice[t * TOPK..(t + 1) * TOPK];
+                let mut scores = [f32::NEG_INFINITY; TOPK];
+                for m in 0..TOPK {
+                    if c_ids[m] >= 0 && (c_ids[m] as usize) < valid_vocab && c_vals[m].is_finite() {
+                        scores[m] = softcap(c_vals[m], cap);
+                    }
+                }
+                let draw_pos = (pos + 1 + t) as u64;
+                let (chosen, r1, _, _) =
+                    crate::dice::dice_select_top2(c_ids, &scores, valid_vocab, dice_cfg, draw_pos);
+                if t > 0 && conf_threshold > 0.0 && cum_prob * r1 < conf_threshold {
+                    break;
+                }
+                cum_prob *= r1;
+                drafts.push(chosen);
+                slot_probs.push(r1);
+            }
+        }
+        (drafts, slot_probs)
     }
 }
 

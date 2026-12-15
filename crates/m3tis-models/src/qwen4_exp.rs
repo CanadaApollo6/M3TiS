@@ -11,6 +11,7 @@ use m3tis_cuda::ark_gdn::{
     ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnParams, ArkGdnScratch,
     ArkGdnVerifyBufs,
 };
+use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType, MoePart};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
@@ -1257,6 +1258,7 @@ struct Device {
     experts: Exl3MoeKernels,
     es: Exl3MoeScratch,
     remap: RouterRemapKernels,
+    dice: DiceOpsKernels,
     scratch: Scratch,
     /// FP16 expansions of the two most recent INT8 sites used with more than one row,
     /// keyed by site address, so a prefill layer expands each site once for all tiles.
@@ -1590,6 +1592,7 @@ impl Qwen4ExpModel {
             // Routed tiles outside the compact path have at most MIXER_ROWS rows.
             es: Exl3MoeScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), dims.top_k, dims.d, dims.moe_inter, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
+            dice: DiceOpsKernels::load(ctx)?,
             scratch: Scratch::default(),
             hc_expanded: RefCell::new(Vec::new()),
             exact_rows: std::cell::Cell::new(false),
@@ -4166,7 +4169,13 @@ impl InferenceEngine for Qwen4ExpEngine {
         if limit == 0 {
             return Ok(result);
         }
-        let greedy = req.temperature <= 1e-5;
+        let greedy = crate::dice::is_effective_greedy(req.temperature, req.top_p);
+        let dice_seed = if req.seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            req.seed
+        };
+        let dice_cfg = crate::dice::dice_config(dice_seed, req.temperature, req.top_p);
         if req.max_drafts > 0
             && self.drafter.is_some()
             && forced.is_empty()
@@ -4257,6 +4266,16 @@ impl InferenceEngine for Qwen4ExpEngine {
                 let logits = hit.last_logits.expect("exact prefix hit must include last_logits");
                 if greedy {
                     SamplerInput::Greedy(argmax_host(&logits))
+                } else if let Some(dcfg) = dice_cfg {
+                    SamplerInput::Greedy(dice_sample_host_f32(
+                        &logits,
+                        VOCAB,
+                        dcfg.seed,
+                        prompt.len() as u64,
+                        dcfg.temperature,
+                        dcfg.top_p,
+                        0.0,
+                    ))
                 } else {
                     SamplerInput::Scores(logits)
                 }
@@ -4295,6 +4314,16 @@ impl InferenceEngine for Qwen4ExpEngine {
                             let host_logits = self.model.dev.read::<f32>(&scores)?;
                             first = Some(if greedy {
                                 SamplerInput::Greedy(argmax_host(&host_logits))
+                            } else if let Some(dcfg) = dice_cfg {
+                                SamplerInput::Greedy(dice_sample_host_f32(
+                                    &host_logits,
+                                    VOCAB,
+                                    dcfg.seed,
+                                    prompt.len() as u64,
+                                    dcfg.temperature,
+                                    dcfg.top_p,
+                                    0.0,
+                                ))
                             } else {
                                 SamplerInput::Scores(host_logits.clone())
                             });
@@ -4318,6 +4347,12 @@ impl InferenceEngine for Qwen4ExpEngine {
                                 None,
                                 None,
                             )?;
+                        } else if let Some(dcfg) = dice_cfg {
+                            first = Some(SamplerInput::Greedy(self.model.dice_pick(
+                                &scores,
+                                prompt.len() as u64,
+                                dcfg,
+                            )?));
                         } else {
                             first = Some(self.sampler_input(&scores, greedy)?);
                         }
@@ -4362,7 +4397,15 @@ impl InferenceEngine for Qwen4ExpEngine {
                     break;
                 }
                 let scores = self.decode_device_logits(token)?;
-                input = self.sampler_input(&scores, greedy)?;
+                input = if let Some(dcfg) = dice_cfg {
+                    SamplerInput::Greedy(self.model.dice_pick(
+                        &scores,
+                        self.state.position as u64,
+                        dcfg,
+                    )?)
+                } else {
+                    self.sampler_input(&scores, greedy)?
+                };
                 self.check_decode()?;
                 if use_cache {
                     self.prefix_cache.push_live_token(token);

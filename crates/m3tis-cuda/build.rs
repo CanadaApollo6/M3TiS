@@ -26,13 +26,13 @@ fn main() {
         println!("cargo:rerun-if-changed={}", h.display());
     }
 
-    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops", "ark_gdn_ops"] {
+    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops", "ark_gdn_ops", "dice_ops"] {
         let src = root.join(format!("kernels/{name}.cu"));
         let cubin = out_dir.join(format!("{name}.cubin"));
         println!("cargo:rerun-if-changed={}", src.display());
 
-        // ERNIE and Ark-GDN preserve FP32 subnormals / exact threshold & LSE math.
-        let math_mode = if name == "ernie55_ops" || name == "ark_gdn_ops" { "--ftz=false" } else { "--use_fast_math" };
+        // ERNIE, Ark-GDN, and DICE preserve FP32 subnormals / exact IEEE logf & threshold math.
+        let math_mode = if name == "ernie55_ops" || name == "ark_gdn_ops" || name == "dice_ops" { "--ftz=false" } else { "--use_fast_math" };
         let status = Command::new(&nvcc)
             .args([
                 &format!("-arch={arch}"),

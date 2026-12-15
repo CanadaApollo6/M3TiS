@@ -42,6 +42,7 @@ use m3tis_cuda::ark_gdn::{
     ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnParams, ArkGdnScratch,
     ArkGdnVerifyBufs,
 };
+use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
@@ -2697,6 +2698,7 @@ pub struct Qwen35MoeModel {
     ops: Qwen35Ops,
     tkv: TieredKvKernels,
     remap: RouterRemapKernels,
+    dice: DiceOpsKernels,
     ark_ops: Option<ArkGdnOps>,
     ark_params: Option<ArkGdnParams>,
     ark_weights: Vec<ArkGdnLayerWeights>,
@@ -2756,6 +2758,7 @@ impl Qwen35MoeModel {
         let exl3 = Exl3MoeKernels::load(ctx)?;
         let ops = Qwen35Ops::load(ctx)?;
         let tkv = TieredKvKernels::load(ctx)?;
+        let dice = DiceOpsKernels::load(ctx)?;
         let remap = RouterRemapKernels::load(ctx)?;
 
         let weight_pack = if opts.pack_dense_q3 {
@@ -3843,6 +3846,7 @@ impl Qwen35MoeModel {
                 ops,
                 tkv,
                 remap,
+                dice,
                 ark_ops,
                 ark_params,
                 ark_weights,
@@ -7102,11 +7106,25 @@ impl Qwen35MoeModel {
             self.prefill_cached(st, prompt_tokens, vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
-        let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
+        let dice_seed = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
+        let mut rng = dice_seed;
+        let dice_cfg = crate::dice::dice_config(dice_seed, temperature, top_p);
         let mut generated = Vec::with_capacity(max_tokens.min(4096));
         let mut finish_reason: &'static str = "length";
 
-        let first_tok = sample_next_token(&first_logits, temperature, top_p, &mut rng);
+        let first_tok = if let Some(dcfg) = dice_cfg {
+            dice_sample_host_f32(
+                &first_logits,
+                self.cfg.vocab_size,
+                dcfg.seed,
+                prompt_tokens.len() as u64,
+                dcfg.temperature,
+                dcfg.top_p,
+                0.0,
+            )
+        } else {
+            sample_next_token(&first_logits, temperature, top_p, &mut rng)
+        };
         if self.cfg.is_stop(first_tok) {
             return Ok(GenerateResult {
                 generated_tokens: generated,
@@ -7141,7 +7159,9 @@ impl Qwen35MoeModel {
         let vocab = self.cfg.vocab_size;
         let mut spec_stats = SpecDecodeStats::default();
         let mut decode_steps = 0usize;
-        let use_dflash = self.drafter.is_some() && max_drafts > 0 && temperature <= 1e-5;
+        let greedy = crate::dice::is_effective_greedy(temperature, top_p);
+        let use_dflash =
+            self.drafter.is_some() && max_drafts > 0 && (greedy || dice_cfg.is_some());
 
         let decode_res: Result<(), Box<dyn Error>> = (|| {
             if use_dflash {
@@ -7171,6 +7191,30 @@ impl Qwen35MoeModel {
                         st.live_logits = None;
                         self.forward_chunk(st, &[cur_tok], pos0, true, 1, true, true, fwd_opts)?;
                         decode_steps += 1;
+                        if let Some(dcfg) = dice_cfg {
+                            self.dice.sample_f32(
+                                &self.compute_stream,
+                                st.d_logits.ptr(),
+                                st.d_argmax.ptr(),
+                                0,
+                                0,
+                                1,
+                                vocab,
+                                vocab,
+                                dcfg.seed,
+                                (pos0 + 1) as u64,
+                                dcfg.temperature,
+                                dcfg.top_p,
+                                0.0,
+                            )?;
+                            unsafe {
+                                self.compute_stream.dtoh_async(
+                                    st.h_argmax.as_mut_ptr(),
+                                    st.d_argmax.ptr(),
+                                    4,
+                                )?;
+                            }
+                        }
                         if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                             dr.ingest_taps(
                                 &self.compute_stream,
@@ -7240,8 +7284,7 @@ impl Qwen35MoeModel {
                         .min(7)
                         .min(max_room.saturating_sub(1))
                         .min(remain_gen.saturating_sub(1));
-                    let drafts = if let Some(copied) = self
-                        .use_ngram_copy
+                    let drafts = if let Some(copied) = (self.use_ngram_copy && dice_cfg.is_none())
                         .then(|| crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d))
                         .flatten()
                     {
@@ -7253,18 +7296,35 @@ impl Qwen35MoeModel {
                         let lin = &self.linear;
                         let exl3_dense = self.exl3_dense.as_ref().map(|(k, s)| (k, s));
                         let stream = &self.compute_stream;
-                        dr.propose(
-                            stream,
-                            lin,
-                            |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
-                            |s, hn_ptr, logits_ptr, rows| {
-                                lm_head.forward(lin, exl3_dense, s, hn_ptr, d, logits_ptr, vocab, rows, true)
-                            },
-                            cur_tok,
-                            pos0,
-                            want_d,
-                            conf_threshold,
-                        )?
+                        if let Some(dcfg) = dice_cfg {
+                            dr.propose_dice(
+                                stream,
+                                lin,
+                                |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                                |s, hn_ptr, logits_ptr, rows| {
+                                    lm_head.forward(lin, exl3_dense, s, hn_ptr, d, logits_ptr, vocab, rows, true)
+                                },
+                                cur_tok,
+                                pos0,
+                                want_d,
+                                conf_threshold,
+                                dcfg,
+                            )?
+                            .0
+                        } else {
+                            dr.propose(
+                                stream,
+                                lin,
+                                |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
+                                |s, hn_ptr, logits_ptr, rows| {
+                                    lm_head.forward(lin, exl3_dense, s, hn_ptr, d, logits_ptr, vocab, rows, true)
+                                },
+                                cur_tok,
+                                pos0,
+                                want_d,
+                                conf_threshold,
+                            )?
+                        }
                     };
                     spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
                     let k = drafts.len();
@@ -7273,13 +7333,37 @@ impl Qwen35MoeModel {
                     verify_toks.extend_from_slice(&drafts);
                     let m = verify_toks.len();
 
-                    // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps + GPU greedy argmax
+                    // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps + GPU greedy/DICE pick
                     let t_ver = Instant::now();
                     self.forward_chunk(st, &verify_toks, pos0, false, m, true, true, fwd_opts)?;
+                    if let Some(dcfg) = dice_cfg {
+                        self.dice.sample_f32(
+                            &self.compute_stream,
+                            st.d_logits.ptr(),
+                            st.d_argmax.ptr(),
+                            0,
+                            0,
+                            m,
+                            vocab,
+                            vocab,
+                            dcfg.seed,
+                            (pos0 + 1) as u64,
+                            dcfg.temperature,
+                            dcfg.top_p,
+                            0.0,
+                        )?;
+                        unsafe {
+                            self.compute_stream.dtoh_async(
+                                st.h_argmax.as_mut_ptr(),
+                                st.d_argmax.ptr(),
+                                m * 4,
+                            )?;
+                        }
+                    }
                     self.compute_stream.synchronize()?;
                     spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
 
-                    // 3. Exact greedy verification loop (reads 32-byte GPU argmax directly; zero 8 MB logit DtoH!)
+                    // 3. Exact greedy / DICE verification loop (reads 32-byte GPU pick directly; zero 8 MB logit DtoH!)
                     let argmax_ids = &st.h_argmax.as_i32_mut()[..m];
                     let mut emitted = Vec::with_capacity(m);
                     let mut accept_len = 0usize;
@@ -7297,17 +7381,45 @@ impl Qwen35MoeModel {
                         }
                     }
 
-                    // 4. Commit ONLY accepted prefix `[0..accept_len)` to GDN/conv state + drafter KV rings (ZERO sync!)
+                    // 4. Stream emitted tokens BEFORE committing so callback aborts or max_tokens
+                    //    caps never commit un-emitted tokens into GDN/conv/KV state or live_tokens!
+                    let mut aborted = false;
+                    let mut emitted_cnt = 0usize;
+                    for &tok in &emitted {
+                        if generated.len() >= max_tokens {
+                            hit_stop_tok = None;
+                            break;
+                        }
+                        generated.push(tok);
+                        cur_tok = tok;
+                        emitted_cnt += 1;
+                        if !on_token(tok) {
+                            finish_reason = "stop";
+                            aborted = true;
+                            hit_stop_tok = None;
+                            break;
+                        }
+                    }
+                    if generated.len() >= max_tokens && !aborted {
+                        hit_stop_tok = None;
+                    }
+                    let commit_len = if aborted || emitted_cnt < emitted.len() {
+                        emitted_cnt.max(1)
+                    } else {
+                        accept_len
+                    };
+
+                    // 5. Commit ONLY consumed prefix `[0..commit_len)` to GDN/conv state + drafter KV rings (ZERO sync!)
                     st.live_logits_tokens.clear();
                     st.live_logits = None;
                     let t_com = Instant::now();
-                    self.commit_verify(st, &verify_toks[..accept_len])?;
+                    self.commit_verify(st, &verify_toks[..commit_len])?;
                     if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                         dr.ingest_taps_async(
                             &self.compute_stream,
                             &self.linear,
                             taps.ptr(),
-                            accept_len,
+                            commit_len,
                             pos0,
                             self.ark_params.is_none().then_some(&mut st.drafter_ctx_log),
                         )?;
@@ -7316,23 +7428,9 @@ impl Qwen35MoeModel {
 
                     spec_stats.rounds += 1;
                     spec_stats.total_drafted += k;
-                    spec_stats.total_accepted += accept_len.saturating_sub(1);
-                    decode_steps += accept_len;
+                    spec_stats.total_accepted += commit_len.saturating_sub(1);
+                    decode_steps += commit_len;
 
-                    // 5. Stream emitted tokens
-                    let mut aborted = false;
-                    for &tok in &emitted {
-                        if generated.len() >= max_tokens {
-                            break;
-                        }
-                        generated.push(tok);
-                        cur_tok = tok;
-                        if !on_token(tok) {
-                            finish_reason = "stop";
-                            aborted = true;
-                            break;
-                        }
-                    }
                     if aborted {
                         break;
                     }
@@ -7382,13 +7480,38 @@ impl Qwen35MoeModel {
                 }
             } else {
                 let has_dr = self.drafter.is_some();
-                let greedy = temperature <= 1e-5;
+                let greedy = crate::dice::is_effective_greedy(temperature, top_p);
+                let gpu_pick = greedy || dice_cfg.is_some();
                 while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                     let pos0 = st.pos;
                     st.live_logits_tokens.clear();
                     st.live_logits = None;
-                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, greedy, has_dr, fwd_opts)?;
+                    self.forward_chunk(st, &[cur_tok], pos0, true, 1, gpu_pick, has_dr, fwd_opts)?;
                     decode_steps += 1;
+                    if let Some(dcfg) = dice_cfg {
+                        self.dice.sample_f32(
+                            &self.compute_stream,
+                            st.d_logits.ptr(),
+                            st.d_argmax.ptr(),
+                            0,
+                            0,
+                            1,
+                            vocab,
+                            vocab,
+                            dcfg.seed,
+                            (pos0 + 1) as u64,
+                            dcfg.temperature,
+                            dcfg.top_p,
+                            0.0,
+                        )?;
+                        unsafe {
+                            self.compute_stream.dtoh_async(
+                                st.h_argmax.as_mut_ptr(),
+                                st.d_argmax.ptr(),
+                                4,
+                            )?;
+                        }
+                    }
                     if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                         dr.ingest_taps(
                             &self.compute_stream,
@@ -7403,7 +7526,7 @@ impl Qwen35MoeModel {
                     st.pos += 1;
                     st.live_tokens.push(cur_tok);
 
-                    let next_tok = if greedy {
+                    let next_tok = if gpu_pick {
                         st.h_argmax.as_i32_mut()[0]
                     } else {
                         let logits = &st.h_logits.as_f32_mut()[..vocab];
@@ -8379,12 +8502,31 @@ impl Qwen35MoeModel {
                 continue;
             }
             if br.spec.suffix_tokens.is_empty() {
-                let tok = sample_next_token(
-                    &first_logits,
-                    br.spec.temperature,
-                    br.spec.top_p,
-                    &mut br.rng,
-                );
+                let dice_seed = if br.spec.seed == 0 {
+                    0x9E37_79B9_7F4A_7C15u64
+                } else {
+                    br.spec.seed
+                };
+                let tok = if let Some(dcfg) =
+                    crate::dice::dice_config(dice_seed, br.spec.temperature, br.spec.top_p)
+                {
+                    dice_sample_host_f32(
+                        &first_logits,
+                        self.cfg.vocab_size,
+                        dcfg.seed,
+                        req.shared_prefix_tokens.len() as u64,
+                        dcfg.temperature,
+                        dcfg.top_p,
+                        0.0,
+                    )
+                } else {
+                    sample_next_token(
+                        &first_logits,
+                        br.spec.temperature,
+                        br.spec.top_p,
+                        &mut br.rng,
+                    )
+                };
                 if self.cfg.is_stop(tok) {
                     br.finish_reason = "stop";
                     finalize_branch(br, 0, 0.0, 0.0, 0, pre_wave_stats, pre_wave_stats, false, &mut finalized, on_event);
@@ -8690,7 +8832,7 @@ impl Qwen35MoeModel {
                                     };
                                 if needs_l {
                                     any_needs_logits = true;
-                                    if br.spec.temperature > 1e-5 {
+                                    if !crate::dice::is_effective_greedy(br.spec.temperature, br.spec.top_p) {
                                         all_greedy = false;
                                     }
                                 }
@@ -8985,7 +9127,7 @@ pub(crate) fn top_p_candidates(
 }
 
 pub(crate) fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut u64) -> i32 {
-    if temperature <= 1e-5 {
+    if crate::dice::is_effective_greedy(temperature, top_p) {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
         for (i, &v) in logits.iter().enumerate() {

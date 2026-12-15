@@ -337,6 +337,34 @@ impl Qwen4ExpModel {
         want_logits: bool,
         commit_kv: bool,
     ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>)> {
+        self.mtp_forward_fast_impl(stack, tokens, pos, draft_greedy, want_logits, None, commit_kv)
+    }
+
+    pub(super) fn mtp_forward_fast_dice(
+        &mut self,
+        stack: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        draw_pos: u64,
+        dcfg: crate::dice::DiceConfig,
+        commit_kv: bool,
+    ) -> Result<(CuDevicePtr, i32)> {
+        let (ptr, tok, _) =
+            self.mtp_forward_fast_impl(stack, tokens, pos, false, false, Some((draw_pos, dcfg)), commit_kv)?;
+        Ok((ptr, tok.expect("MTP DICE draft")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_fast_impl(
+        &mut self,
+        stack: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        draft_greedy: bool,
+        want_logits: bool,
+        dice_draft: Option<(u64, crate::dice::DiceConfig)>,
+        commit_kv: bool,
+    ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>)> {
         let r = tokens.len();
         if r == 0 || r > MAX_VERIFY_GRAPH_ROWS {
             return Err(format!("mtp_forward_fast expects 1..={MAX_VERIFY_GRAPH_ROWS} rows, got {r}").into());
@@ -347,8 +375,15 @@ impl Qwen4ExpModel {
         if commit_kv && first < r {
             let row_bytes = self.dev.dims.hd * 4;
             let (before, _) = self.mtp_forward(stack, &tokens[..first], pos, false, true)?;
-            let (after, token, logits) = self.mtp_forward_fast(stack + (first * row_bytes) as u64,
-                &tokens[first..], pos + first, draft_greedy, want_logits, true)?;
+            let (after, token, logits) = self.mtp_forward_fast_impl(
+                stack + (first * row_bytes) as u64,
+                &tokens[first..],
+                pos + first,
+                draft_greedy,
+                want_logits,
+                dice_draft,
+                true,
+            )?;
             let mtp = self.mtp.as_mut().unwrap();
             let joined = mtp.draft_x.as_ref().unwrap()[mtp.draft_ping & 1].ptr();
             mtp.draft_ping ^= 1;
@@ -392,14 +427,27 @@ impl Qwen4ExpModel {
         d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
         d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
         if commit_kv { state.commit_trunk_kv(d, d.active_kv_session(), at, r)?; }
-        if !draft_greedy && !want_logits {
+        if !draft_greedy && !want_logits && dice_draft.is_none() {
             return Ok((x_ptr, None, None));
         }
         let last = d.temp(dims.hd * 4)?;
         d.s.dtod_async(last.ptr(), x_ptr + ((r - 1) * dims.hd * 4) as CuDevicePtr, dims.hd * 4)?;
         let (mixed, _) = d.mix(&last, &mtp.final_site, 1)?;
         let scores = self.device_logits_row(&mixed, 0)?;
-        if want_logits {
+        if let Some((draw_pos, dcfg)) = dice_draft {
+            // argmax(alpha * d_x + T * g) == argmax(d_x + (T / alpha) * g)
+            let eff_cfg = crate::dice::DiceConfig {
+                temperature: crate::dice::dice_draft_eff_temp(dcfg),
+                top_p: if dcfg.top_p > 0.0 && dcfg.top_p < 1.0 {
+                    (dcfg.top_p + 0.03).min(1.0)
+                } else {
+                    dcfg.top_p
+                },
+                ..dcfg
+            };
+            let token = self.dice_pick(&scores, draw_pos, eff_cfg)?;
+            Ok((x_ptr, Some(token), None))
+        } else if want_logits {
             let host = d.read::<f32>(&scores)?;
             Ok((x_ptr, None, Some(host)))
         } else {
@@ -428,6 +476,50 @@ impl Qwen4ExpModel {
         let indices = d.temp(rows * 32 * 4)?;
         let winners = d.temp(rows * 4)?;
         d.q.argmax_f32(&d.s, scores.ptr(), values.ptr(), indices.ptr(), winners.ptr(), rows, VOCAB)?;
+        let mut ids = d.read::<i32>(&winners)?;
+        for id in &mut ids {
+            if !(0..VOCAB as i32).contains(id) {
+                *id = 0;
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Single-row GPU DICE Gumbel-Max sample (4-byte D2H).
+    pub(super) fn dice_pick(
+        &self,
+        scores: &DeviceBuf,
+        draw_pos: u64,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<i32> {
+        Ok(self.dice_pick_batch(scores, 1, draw_pos, dcfg)?[0])
+    }
+
+    /// Batched GPU DICE Gumbel-Max sample across `rows` contiguous `[rows, VOCAB]` logit vectors.
+    pub(super) fn dice_pick_batch(
+        &self,
+        scores: &DeviceBuf,
+        rows: usize,
+        pos_base: u64,
+        dcfg: crate::dice::DiceConfig,
+    ) -> Result<Vec<i32>> {
+        let d = &self.dev;
+        let winners = d.temp(rows * 4)?;
+        d.dice.sample_f32(
+            &d.s,
+            scores.ptr(),
+            winners.ptr(),
+            0,
+            0,
+            rows,
+            VOCAB,
+            VOCAB,
+            dcfg.seed,
+            pos_base,
+            dcfg.temperature,
+            dcfg.top_p,
+            0.0,
+        )?;
         let mut ids = d.read::<i32>(&winners)?;
         for id in &mut ids {
             if !(0..VOCAB as i32).contains(id) {

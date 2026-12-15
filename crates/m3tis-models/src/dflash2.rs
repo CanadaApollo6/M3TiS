@@ -1294,6 +1294,198 @@ impl DFlash2Drafter {
             branch_b,
         })
     }
+
+    /// DICE synchronized Gumbel-Max linear proposal (`temperature > 0`, arXiv:2611.27891).
+    /// Scores each slot `t` at `draw_pos = pos + 1 + t` using the exact shared Gumbel draw
+    /// used by the target verifier, returning `(drafts, row_cum_probs)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_dice<F>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        glm: &GlmOpsKernels,
+        embed_host: &[u8],
+        apply_lm_head: F,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        dice_cfg: crate::dice::DiceConfig,
+    ) -> Result<(Vec<i32>, Vec<f32>), Box<dyn Error>>
+    where
+        F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
+    {
+        let max_d = max_drafts.clamp(1, DF_BLOCK - 1);
+        let n_draft = max_d;
+        self.run_propose_gpu(stream, lin, glm, embed_host, apply_lm_head, anchor, pos, n_draft)?;
+
+        let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * DF_TOPK];
+        let vals_slice = &self.h_top_vals.as_f32_mut()[..n_draft * DF_TOPK];
+        let g_slice = &self.h_g.as_f32_mut()[..n_draft * DF_RANK];
+
+        #[inline]
+        fn bf(u: u16) -> f32 {
+            f32::from_bits((u as u32) << 16)
+        }
+
+        let mut drafts = Vec::with_capacity(max_d);
+        let mut row_cum_probs = Vec::with_capacity(1 + max_d);
+        row_cum_probs.push(1.0f32);
+        let mut prev = (anchor.max(0) as usize).min(DF_VOCAB - 1);
+        let mut cum_prob = 1.0f64;
+        let mut pg = [0.0f32; DF_RANK];
+        let mut scores = [f32::NEG_INFINITY; DF_TOPK];
+
+        for t in 0..max_d {
+            let g_row = &g_slice[t * DF_RANK..(t + 1) * DF_RANK];
+            let p_row = &self.pred_book[prev * DF_RANK..(prev + 1) * DF_RANK];
+            for j in 0..DF_RANK {
+                pg[j] = bf(p_row[j]) * g_row[j];
+            }
+            let c_ids = &ids_slice[t * DF_TOPK..(t + 1) * DF_TOPK];
+            let c_vals = &vals_slice[t * DF_TOPK..(t + 1) * DF_TOPK];
+            for m in 0..DF_TOPK {
+                if c_ids[m] < 0 || (c_ids[m] as usize) >= DF_VOCAB || !c_vals[m].is_finite() {
+                    scores[m] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let cid = c_ids[m] as usize;
+                let s_row = &self.succ_book[cid * DF_RANK..(cid + 1) * DF_RANK];
+                let mut dot = 0.0f32;
+                for j in 0..DF_RANK {
+                    dot += pg[j] * bf(s_row[j]);
+                }
+                scores[m] = c_vals[m] + dot;
+            }
+            let draw_pos = (pos + 1 + t) as u64;
+            let (chosen, r1, _, _) =
+                crate::dice::dice_select_top2(c_ids, &scores, DF_VOCAB, dice_cfg, draw_pos);
+            if t > 0 && conf_threshold > 0.0 && cum_prob * r1 < conf_threshold {
+                break;
+            }
+            cum_prob *= r1;
+            drafts.push(chosen);
+            row_cum_probs.push(cum_prob as f32);
+            prev = (chosen.max(0) as usize).min(DF_VOCAB - 1);
+        }
+        Ok((drafts, row_cum_probs))
+    }
+
+    /// DICE synchronized Gumbel-Max 2-branch speculative tree proposal (`temperature > 0`).
+    /// Primary branch and Branch B both share the exact target Gumbel draw at `pos + 1 + t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_tree_dice<F>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        glm: &GlmOpsKernels,
+        embed_host: &[u8],
+        apply_lm_head: F,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        max_verify_rows: usize,
+        dice_cfg: crate::dice::DiceConfig,
+    ) -> Result<DraftTree, Box<dyn Error>>
+    where
+        F: FnOnce(&Stream, CuDevicePtr, CuDevicePtr, usize) -> m3tis_cuda::Result<()>,
+    {
+        let max_d = max_drafts.clamp(1, DF_BLOCK - 1);
+        let n_draft = max_d;
+        self.run_propose_gpu(stream, lin, glm, embed_host, apply_lm_head, anchor, pos, n_draft)?;
+
+        let ids_slice = &self.h_top_ids.as_i32_mut()[..n_draft * DF_TOPK];
+        let vals_slice = &self.h_top_vals.as_f32_mut()[..n_draft * DF_TOPK];
+        let g_slice = &self.h_g.as_f32_mut()[..n_draft * DF_RANK];
+
+        #[inline]
+        fn bf(u: u16) -> f32 {
+            f32::from_bits((u as u32) << 16)
+        }
+
+        let mut pg = [0.0f32; DF_RANK];
+        let mut scores = [f32::NEG_INFINITY; DF_TOPK];
+        let score_slot = |t: usize, prev: usize, pg: &mut [f32; DF_RANK], scores: &mut [f32; DF_TOPK]| -> (i32, f64, i32, f64) {
+            let g_row = &g_slice[t * DF_RANK..(t + 1) * DF_RANK];
+            let p_row = &self.pred_book[prev * DF_RANK..(prev + 1) * DF_RANK];
+            for j in 0..DF_RANK {
+                pg[j] = bf(p_row[j]) * g_row[j];
+            }
+            let c_ids = &ids_slice[t * DF_TOPK..(t + 1) * DF_TOPK];
+            let c_vals = &vals_slice[t * DF_TOPK..(t + 1) * DF_TOPK];
+            for m in 0..DF_TOPK {
+                if c_ids[m] < 0 || (c_ids[m] as usize) >= DF_VOCAB || !c_vals[m].is_finite() {
+                    scores[m] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let cid = c_ids[m] as usize;
+                let s_row = &self.succ_book[cid * DF_RANK..(cid + 1) * DF_RANK];
+                let mut dot = 0.0f32;
+                for j in 0..DF_RANK {
+                    dot += pg[j] * bf(s_row[j]);
+                }
+                scores[m] = c_vals[m] + dot;
+            }
+            let draw_pos = (pos + 1 + t) as u64;
+            crate::dice::dice_select_top2(c_ids, scores, DF_VOCAB, dice_cfg, draw_pos)
+        };
+
+        let mut primary = Vec::with_capacity(max_d);
+        let mut row_cum_probs = Vec::with_capacity(1 + max_d);
+        row_cum_probs.push(1.0f32);
+        let mut prev = (anchor.max(0) as usize).min(DF_VOCAB - 1);
+        let mut cum_prob = 1.0f64;
+        let mut best_fork: Option<(f64, usize, i32)> = None;
+
+        for t in 0..max_d {
+            let (tok1, r1, tok2, r2) = score_slot(t, prev, &mut pg, &mut scores);
+            if t > 0 && conf_threshold > 0.0 && cum_prob * r1 < conf_threshold {
+                break;
+            }
+            let hit_prob = cum_prob * r2;
+            if tok2 != tok1 && best_fork.map_or(true, |(bs, _, _)| hit_prob > bs) {
+                best_fork = Some((hit_prob, t, tok2));
+            }
+            cum_prob *= r1;
+            primary.push(tok1);
+            row_cum_probs.push(cum_prob as f32);
+            prev = (tok1.max(0) as usize).min(DF_VOCAB - 1);
+        }
+
+        let mut fork_pos = primary.len();
+        let mut branch_b = Vec::new();
+        let max_b_rows = max_verify_rows.saturating_sub(1 + primary.len()).min(3);
+        if max_b_rows >= 1 {
+            if let Some((hit_prob, fpos, alt_tok)) = best_fork {
+                if hit_prob >= 0.18 {
+                    fork_pos = fpos;
+                    branch_b.push(alt_tok);
+                    let mut prev_b = (alt_tok.max(0) as usize).min(DF_VOCAB - 1);
+                    let mut cum_b = 1.0f64;
+                    for t in (fpos + 1)..max_d {
+                        if branch_b.len() >= max_b_rows {
+                            break;
+                        }
+                        let (tok1_b, r1_b, _, _) = score_slot(t, prev_b, &mut pg, &mut scores);
+                        if conf_threshold > 0.0 && cum_b * r1_b < (conf_threshold * 0.65).max(0.35) {
+                            break;
+                        }
+                        cum_b *= r1_b;
+                        branch_b.push(tok1_b);
+                        prev_b = (tok1_b.max(0) as usize).min(DF_VOCAB - 1);
+                    }
+                }
+            }
+        }
+
+        Ok(DraftTree {
+            primary,
+            row_cum_probs,
+            fork_pos,
+            branch_b,
+        })
+    }
 }
 
 #[cfg(test)]
