@@ -142,7 +142,7 @@ fn print_usage() {
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-budget 0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
-    eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--force]");
+    eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers] [--force]");
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
@@ -366,6 +366,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--cpu-hybrid-always",
     "--decode-text",
     "--dense-exl3",
+    "--dense-prefix",
     "--dense-q3",
     "--dense-q3-moe",
     "--draft-conf",
@@ -409,6 +410,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--no-prefix-cache-dir",
     "--no-prewarm",
     "--no-prewarm-ram",
+    "--no-protect-address-layers",
     "--no-thinking",
     "--no-tree",
     "--no-tree-verify",
@@ -431,6 +433,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--prompt-file",
     "--prewarm",
     "--prewarm-ram",
+    "--protect-address-layers",
     "--qd",
     "--ram-gib",
     "--requant-cold-2b",
@@ -2109,11 +2112,18 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let hot_pack = PathBuf::from(args.first().ok_or("missing <hot_3b.m3tis>")?);
     let out_path = PathBuf::from(args.get(1).ok_or("missing <out_v2.m3tis>")?);
-    let cold_str: String = parse_flag(args, "--cold-pack", String::new());
-    let zipf_str: String = parse_flag(args, "--zipf", String::new());
-    let hot_frac: f64 = parse_flag(args, "--hot-frac", 0.30);
+    let cold_str: String = parse_flag_checked(args, "--cold-pack", String::new())?;
+    let zipf_str: String = parse_flag_checked(args, "--zipf", String::new())?;
+    let hot_frac: f64 = parse_flag_checked(args, "--hot-frac", 0.30)?;
+    let dense_prefix: usize = parse_flag_checked(args, "--dense-prefix", 0)?;
     let requant_cold_2b = has_flag(args, "--requant-cold-2b");
-    let cb_str: String = parse_flag(args, "--codebook", "auto".to_string());
+    let flag_protect = has_flag(args, "--protect-address-layers");
+    let flag_no_protect = has_flag(args, "--no-protect-address-layers");
+    if flag_protect && flag_no_protect {
+        return Err("cannot pass both --protect-address-layers and --no-protect-address-layers".into());
+    }
+    let protect_address_layers = !flag_no_protect;
+    let cb_str: String = parse_flag_checked(args, "--codebook", "auto".to_string())?;
     let codebook = match cb_str.to_ascii_lowercase().as_str() {
         "mcg" => Codebook::Mcg,
         "mul1" => Codebook::Mul1,
@@ -2139,6 +2149,8 @@ fn cmd_pack_v2(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         hot_frac,
         requant_cold_2b,
         codebook,
+        protect_address_layers,
+        dense_prefix,
         force: has_flag(args, "--force"),
     })
 }
@@ -3091,6 +3103,20 @@ mod tests {
         assert!(parse_flag_checked::<String>(&s(&["--suffixes"]), "--suffixes", String::new()).is_err());
         assert!(parse_flag_checked::<usize>(&s(&["--batch", "-1"]), "--batch", 1).is_err());
         assert!(parse_flag_checked::<usize>(&s(&["--batch", "bogus"]), "--batch", 1).is_err());
+        assert_eq!(parse_flag_checked::<usize>(&s(&["--dense-prefix", "3"]), "--dense-prefix", 0).unwrap(), 3);
+        for bad_dp in [
+            vec!["--dense-prefix"],
+            vec!["--dense-prefix", "--force"],
+            vec!["--dense-prefix", "--protect-address-layers"],
+            vec!["--dense-prefix", "3x"],
+            vec!["--dense-prefix", "-3"],
+            vec!["--dense-prefix", ""],
+        ] {
+            assert!(
+                parse_flag_checked::<usize>(&s(&bad_dp), "--dense-prefix", 0).is_err(),
+                "expected error for {bad_dp:?}"
+            );
+        }
         assert_eq!(
             parse_flag_checked::<String>(&s(&["--suffixes", "France?|Japan?"]), "--suffixes", String::new()).unwrap(),
             "France?|Japan?"

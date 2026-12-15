@@ -339,9 +339,9 @@ python3 tools/m3tis_pack.py /path/to/exl3-3bpw-ckpt glm53_v1_3b.m3tis
 ./target/release/m3tis forward-check /path/to/exl3-3bpw-ckpt glm53_v1_3b.m3tis \
 	--prompt-file calibration.txt --max-tokens 256 --save-zipf zipf_hits.bin
 
-# 3. Build mixed 3b hot / 2b cold v2 pack on GPU (~81.5 GiB)
+# 3. Build mixed 3b hot / 2b cold v2 pack on GPU (~81.5 GiB; GLM-5.3 has 3 leading dense layers)
 ./target/release/m3tis pack-v2 glm53_v1_3b.m3tis glm53_v2_3b2b.m3tis \
-	--requant-cold-2b --zipf zipf_hits.bin --hot-frac 0.30
+	--requant-cold-2b --dense-prefix 3 --zipf zipf_hits.bin --hot-frac 0.30
 
 # 4. Build a self-contained ~98.5 GiB bundle (strips duplicate trellises, MTP, and vision)
 python3 tools/m3tis_bundle.py /path/to/exl3-3bpw-ckpt glm53_v2_3b2b.m3tis \
@@ -362,7 +362,7 @@ m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]
 m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]
 m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]
 m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...] [--lora <dir|repo[@rev]> | --no-lora] [--dense-q3] [--drafter-q3] [--dense-exl3 | --no-dense-exl3] [--kv-tier q4|int8|bf16] [--kv-sink 64] [--kv-window 2048] [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--batch 1..=8] [--temp 0.0] [--suffixes "a|b"] [options]
-m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--codebook auto|mcg|mul1] [--zipf <hits.bin>] [--hot-frac 0.30] [--force]
+m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--codebook auto|mcg|mul1] [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers] [--force]
 ```
 
 Built-in presets for `forward-check` and `serve`:

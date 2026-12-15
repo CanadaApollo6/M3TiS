@@ -4143,6 +4143,10 @@ impl InferenceEngine for Qwen4ExpEngine {
             ram_slots: self.summary.ram_slots,
             vram_am_pinned: p.vram_cache.protected_count(),
             ram_am_pinned: p.ram_cache.protected_count(),
+            address_protected_layers: m3tis_format::moe_guardrail::MoEAddressGuardrail::for_num_layers(
+                self.model.cfg.num_layers,
+            )
+            .effective_protected_layers(&p.catalog, 0),
         }
     }
     fn vision_spec(&self) -> Option<crate::vision::VisionSpec> {

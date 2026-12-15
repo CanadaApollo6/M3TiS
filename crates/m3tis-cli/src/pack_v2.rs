@@ -9,6 +9,7 @@
 use m3tis_cuda::exl3::Codebook;
 use m3tis_cuda::exl3_requant::Exl3RequantKernels;
 use m3tis_cuda::CudaContext;
+use m3tis_format::moe_guardrail::MoEAddressGuardrail;
 use m3tis_format::safetensors::drop_page_cache;
 use m3tis_format::{align_4k, PackCatalog, MAGIC_V2, SECTOR_BYTES};
 use std::error::Error;
@@ -27,13 +28,25 @@ pub struct PackV2Opts {
     pub hot_frac: f64,
     pub requant_cold_2b: bool,
     pub codebook: Codebook,
+    /// Pin Encode (L0) + mid-late Address layers (`arXiv:2611.01909`) at full hot precision.
+    pub protect_address_layers: bool,
+    /// Number of leading dense layers absent from the MoE pack (e.g. `3` for GLM-5.3, `1` for ERNIE-5.5).
+    pub dense_prefix: usize,
     /// Replace a file already at `out_path`.
     pub force: bool,
 }
 
-/// Load raw `[u64; total]` routing hit counts saved via `--save-zipf` and return `(ranks, is_hot)`
-/// where `ranks[key]` is global popularity rank (`0` = hottest) and `is_hot[key]` marks the top `hot_frac`.
-fn build_zipf_plan(total: usize, zipf_path: Option<&Path>, hot_frac: f64) -> Result<(Vec<u32>, Vec<bool>), Box<dyn Error>> {
+/// Load raw `[u64; total]` routing hit counts saved via `--save-zipf` and return
+/// `(ranks, is_hot, protected_experts)` where `ranks[key]` is global popularity rank (`0` = hottest)
+/// and `is_hot[key]` marks protected Encode/Address experts plus top Zipf experts up to `hot_frac`.
+fn build_zipf_plan(
+    layer_of: &[u16],
+    zipf_path: Option<&Path>,
+    hot_frac: f64,
+    guardrail: Option<&MoEAddressGuardrail>,
+    dense_prefix: usize,
+) -> Result<(Vec<u32>, Vec<bool>, usize), Box<dyn Error>> {
+    let total = layer_of.len();
     let hot_n = ((total as f64) * hot_frac.clamp(0.0, 1.0)).round() as usize;
     let mut counts = vec![0u64; total];
     if let Some(zp) = zipf_path {
@@ -56,13 +69,25 @@ fn build_zipf_plan(total: usize, zipf_path: Option<&Path>, hot_frac: f64) -> Res
 
     let mut ranks = vec![0u32; total];
     let mut is_hot = vec![false; total];
-    for (rank, &key) in order.iter().enumerate() {
-        ranks[key] = rank as u32;
-        if rank < hot_n {
-            is_hot[key] = true;
+    let mut protected_experts = 0usize;
+    if let Some(g) = guardrail {
+        for (key, &layer) in layer_of.iter().enumerate() {
+            let model_layer = (layer as usize).saturating_add(dense_prefix);
+            if g.is_layer_protected(model_layer) {
+                is_hot[key] = true;
+                protected_experts += 1;
+            }
         }
     }
-    Ok((ranks, is_hot))
+    let mut remaining_hot = hot_n.saturating_sub(protected_experts);
+    for (rank, &key) in order.iter().enumerate() {
+        ranks[key] = rank as u32;
+        if !is_hot[key] && remaining_hot > 0 {
+            is_hot[key] = true;
+            remaining_hot -= 1;
+        }
+    }
+    Ok((ranks, is_hot, protected_experts))
 }
 
 pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
@@ -104,7 +129,58 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
         return Err("pack-v2 requires whole-bit widths; use m3tis_pack.py for half-bit packs".into());
     }
 
-    let (ranks, is_hot) = build_zipf_plan(total, opts.zipf_path.as_deref(), opts.hot_frac)?;
+    let guardrail = opts
+        .protect_address_layers
+        .then(|| MoEAddressGuardrail::for_num_layers(layers.saturating_add(opts.dense_prefix)));
+    // Validate that every protected Encode/Address expert in the hot source actually has >2-bit
+    // precision before claiming protection or writing output (S2).
+    if let Some(g) = guardrail.as_ref() {
+        for (key, entry) in hot_cat.entries.iter().enumerate() {
+            let model_layer = (entry.layer as usize).saturating_add(opts.dense_prefix);
+            if !g.is_layer_protected(model_layer) {
+                continue;
+            }
+            for (p, c) in entry.components.iter().enumerate() {
+                if c.k2 <= 4 {
+                    return Err(format!(
+                        "pack-v2 guardrail cannot protect Encode/Address model layer {model_layer} (pack layer {}, expert {}, proj {p}): hot source {} already has {}-bit width (provide a >=3-bit hot source or pass --no-protect-address-layers)",
+                        entry.layer,
+                        entry.expert,
+                        opts.hot_pack.display(),
+                        c.k2 / 2
+                    )
+                    .into());
+                }
+                if let Some(cc) = cold_cat.as_ref()
+                    && c.len < cc.entries[key].components[p].len
+                {
+                    return Err(format!(
+                        "pack-v2 guardrail cannot protect Encode/Address model layer {model_layer} (pack layer {}, expert {}, proj {p}): hot source payload ({} B) is smaller than cold source ({} B)",
+                        entry.layer,
+                        entry.expert,
+                        c.len,
+                        cc.entries[key].components[p].len
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    let layer_of: Vec<u16> = hot_cat.entries.iter().map(|e| e.layer).collect();
+    let (ranks, is_hot, protected_experts) = build_zipf_plan(
+        &layer_of,
+        opts.zipf_path.as_deref(),
+        opts.hot_frac,
+        guardrail.as_ref(),
+        opts.dense_prefix,
+    )?;
+    if let Some(g) = guardrail.as_ref() {
+        println!(
+            "[pack-v2] MoE Address-Block precision guardrail: {} ({protected_experts}/{total} MoE experts pinned at full hot precision, dense_prefix={})",
+            g.summary_label(),
+            opts.dense_prefix
+        );
+    }
     let hot_count = is_hot.iter().filter(|&&h| h).count();
     let cold_count = total - hot_count;
     if let Some(zp) = opts.zipf_path.as_deref() {
@@ -131,23 +207,57 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Verify 3-bit source tile counts if GPU requantizing
-    let mut cold_lens = [0usize; 3];
-    let mut cold_bits = [2u8; 3];
-    if let Some(cc) = &cold_cat {
-        for p in 0..3 {
-            cold_lens[p] = cc.entries[0].components[p].len;
-            cold_bits[p] = cc.entries[0].components[p].k2 / 2;
-        }
-    } else {
-        for p in 0..3 {
-            let len3 = hot_cat.entries[0].components[p].len;
-            if len3 % 96 != 0 {
-                return Err(format!("hot trellis proj {p} len {len3} not divisible by 96 (3-bit tile)").into());
+    // Verify source tile counts & bitwidths before creating/modifying `out_path` (S2).
+    let mut needs_gpu_requant = false;
+    let mut max_gpu_in = 0usize;
+    let mut max_gpu_out = 0usize;
+    if cold_cat.is_none() {
+        let mut expected_tiles = [None::<usize>; 3];
+        for (key, entry) in hot_cat.entries.iter().enumerate() {
+            for (p, c) in entry.components.iter().enumerate() {
+                let bits = (c.k2 / 2) as usize;
+                let tile_bytes = bits.checked_mul(32).unwrap_or(0);
+                if bits == 0 || c.len == 0 || c.len % tile_bytes != 0 {
+                    return Err(format!(
+                        "pack-v2 --requant-cold-2b invalid source trellis at layer {} expert {} proj {p}: len={} not divisible by {tile_bytes} ({bits}-bit EXL3 tile)",
+                        entry.layer, entry.expert, c.len
+                    )
+                    .into());
+                }
+                let tiles = c.len / tile_bytes;
+                if let Some(exp) = expected_tiles[p] {
+                    if tiles != exp {
+                        return Err(format!(
+                            "pack-v2 --requant-cold-2b inconsistent tile count at layer {} expert {} proj {p}: got {tiles} tiles (len={}, {bits}-bit), expected {exp}",
+                            entry.layer, entry.expert, c.len
+                        )
+                        .into());
+                    }
+                } else {
+                    expected_tiles[p] = Some(tiles);
+                }
+
+                if !is_hot[key] {
+                    match c.k2 {
+                        6 => {
+                            let out_len = tiles * 64;
+                            needs_gpu_requant = true;
+                            max_gpu_in = max_gpu_in.max(c.len);
+                            max_gpu_out = max_gpu_out.max(out_len);
+                        }
+                        4 => {
+                            // Already 2-bit in an indexed V2 source pack: copy payload verbatim.
+                        }
+                        _ => {
+                            return Err(format!(
+                                "pack-v2 --requant-cold-2b requires 3-bit (or already 2-bit) cold source projections, got {bits}-bit at layer {} expert {} proj {p}",
+                                entry.layer, entry.expert
+                            )
+                            .into());
+                        }
+                    }
+                }
             }
-            let n_tiles = len3 / 96;
-            cold_lens[p] = n_tiles * 64; // exact 2-bit EXL3 MCG trellis bytes!
-            cold_bits[p] = 2;
         }
     }
 
@@ -179,7 +289,12 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
                 };
                 (c.len, inferred_bits)
             } else {
-                (cold_lens[p], cold_bits[p])
+                let c = he.components[p];
+                if c.k2 == 4 {
+                    (c.len, 2u8)
+                } else {
+                    ((c.len / 96) * 64, 2u8)
+                }
             };
             let al = align_4k(len);
             max_strides[p] = max_strides[p].max(al);
@@ -248,20 +363,24 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
     };
 
     // Optional GPU requantizer context & reusable staging buffers (holds 1 full projection at a time)
-    let gpu = if cold_cat.is_none() {
+    let gpu = if cold_cat.is_none() && needs_gpu_requant {
         let ctx = CudaContext::new(0)?;
         let stream = ctx.stream()?;
         let kern = Exl3RequantKernels::load(&ctx)?;
-        let max_in = hot_cat.max_strides.iter().copied().max().unwrap();
-        let max_out = cold_lens.iter().copied().max().unwrap();
-        let d_in = ctx.alloc_device(max_in)?;
-        let d_out = ctx.alloc_device(max_out)?;
+        let d_in = ctx.alloc_device(max_gpu_in)?;
+        let d_out = ctx.alloc_device(max_gpu_out)?;
         Some((ctx, stream, kern, d_in, d_out))
     } else {
         None
     };
 
-    let max_comp = hot_cat.max_strides.iter().copied().max().unwrap();
+    let max_comp = hot_cat
+        .max_strides
+        .iter()
+        .copied()
+        .chain(cold_cat.iter().flat_map(|c| c.max_strides))
+        .max()
+        .unwrap();
     let mut read_buf = vec![0u8; max_comp];
     let mut out_buf = vec![0u8; max_comp];
     let zero_page = [0u8; SECTOR_BYTES];
@@ -291,26 +410,36 @@ pub fn run_pack_v2(opts: &PackV2Opts) -> Result<(), Box<dyn Error>> {
                 }
                 written_bytes += align_4k(c.len) as u64;
             } else {
-                let (_ctx, stream, kern, d_in, d_out) = gpu.as_ref().unwrap();
                 let c = he.components[p];
                 hot_f.seek(SeekFrom::Start(c.offset))?;
                 hot_f.read_exact(&mut read_buf[..c.len])?;
-                let n_tiles = c.len / 96;
-                let out_len = n_tiles * 64;
-                unsafe {
-                    stream.htod_async(d_in.ptr(), read_buf.as_ptr(), c.len)?;
+                if c.k2 == 4 {
+                    // Existing 2-bit projection from a mixed V2 source pack: preserve bytes verbatim (S2).
+                    out.write_all(&read_buf[..c.len])?;
+                    let pad = align_4k(c.len) - c.len;
+                    if pad > 0 {
+                        out.write_all(&zero_page[..pad])?;
+                    }
+                    written_bytes += align_4k(c.len) as u64;
+                } else {
+                    let (_ctx, stream, kern, d_in, d_out) = gpu.as_ref().unwrap();
+                    let n_tiles = c.len / 96;
+                    let out_len = n_tiles * 64;
+                    unsafe {
+                        stream.htod_async(d_in.ptr(), read_buf.as_ptr(), c.len)?;
+                    }
+                    kern.requant_3b_to_2b_cb(stream, d_in.ptr(), d_out.ptr(), n_tiles, opts.codebook)?;
+                    unsafe {
+                        stream.dtoh_async(out_buf.as_mut_ptr(), d_out.ptr(), out_len)?;
+                    }
+                    stream.synchronize()?;
+                    out.write_all(&out_buf[..out_len])?;
+                    let pad = align_4k(out_len) - out_len;
+                    if pad > 0 {
+                        out.write_all(&zero_page[..pad])?;
+                    }
+                    written_bytes += align_4k(out_len) as u64;
                 }
-                kern.requant_3b_to_2b_cb(stream, d_in.ptr(), d_out.ptr(), n_tiles, opts.codebook)?;
-                unsafe {
-                    stream.dtoh_async(out_buf.as_mut_ptr(), d_out.ptr(), out_len)?;
-                }
-                stream.synchronize()?;
-                out.write_all(&out_buf[..out_len])?;
-                let pad = align_4k(out_len) - out_len;
-                if pad > 0 {
-                    out.write_all(&zero_page[..pad])?;
-                }
-                written_bytes += align_4k(out_len) as u64;
             }
         }
         if (key + 1) % e_per == 0 || key + 1 == total {
@@ -404,6 +533,8 @@ mod tests {
             hot_frac: 0.25,
             requant_cold_2b: false,
             codebook: Codebook::Mcg,
+            protect_address_layers: false,
+            dense_prefix: 0,
             force,
         };
         run_pack_v2(&opts(&out_p, false)).unwrap();
@@ -435,5 +566,286 @@ mod tests {
         let _ = std::fs::remove_file(&cold_p);
         let _ = std::fs::remove_file(&zipf_p);
         let _ = std::fs::remove_file(&out_p);
+    }
+
+    #[test]
+    fn dual_pack_v2_guardrail_protects_encode_and_address_layers() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let hot_p = dir.join(format!("m3tis_guard_hot_{pid}.m3tis"));
+        let cold_p = dir.join(format!("m3tis_guard_cold_{pid}.m3tis"));
+        let zipf_p = dir.join(format!("m3tis_guard_zipf_{pid}.bin"));
+        let out_guard = dir.join(format!("m3tis_guard_on_{pid}.m3tis"));
+        let out_small = dir.join(format!("m3tis_guard_small_{pid}.m3tis"));
+        let out_off = dir.join(format!("m3tis_guard_off_{pid}.m3tis"));
+
+        // 40 layers x 2 experts = 80 experts (Ornith-35B depth preset: L0 + L24..=34 protected = 24 experts).
+        write_tiny_v1_pack(&hot_p, 40, 2, 3072, 0x3B);
+        write_tiny_v1_pack(&cold_p, 40, 2, 2048, 0x2B);
+
+        let guardrail = MoEAddressGuardrail::for_num_layers(40);
+        // Assign ZERO Zipf hits to every protected Encode/Address expert and huge hits to unprotected experts.
+        let mut hits = vec![0u64; 80];
+        for l in 0..40 {
+            for e in 0..2 {
+                let key = l * 2 + e;
+                hits[key] = if guardrail.is_layer_protected(l) {
+                    0
+                } else {
+                    1000 + (key as u64)
+                };
+            }
+        }
+        let mut zbytes = Vec::with_capacity(80 * 8);
+        for h in &hits {
+            zbytes.extend_from_slice(&h.to_le_bytes());
+        }
+        std::fs::write(&zipf_p, &zbytes).unwrap();
+
+        // 1. hot_frac=0.35 (28 hot slots): all 24 protected experts stay 3b + top 4 unprotected stay 3b.
+        run_pack_v2(&PackV2Opts {
+            hot_pack: hot_p.clone(),
+            cold_pack: Some(cold_p.clone()),
+            out_path: out_guard.clone(),
+            zipf_path: Some(zipf_p.clone()),
+            hot_frac: 0.35,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap();
+        let cat = PackCatalog::open(&out_guard).unwrap();
+        let mut hot_total = 0usize;
+        for entry in &cat.entries {
+            let is_3b = entry.components[0].len == 3072 && entry.components[0].k2 == 6;
+            if is_3b {
+                hot_total += 1;
+            }
+            if guardrail.is_layer_protected(entry.layer as usize) {
+                assert!(is_3b, "protected Encode/Address layer {} downgraded to 2b", entry.layer);
+            }
+        }
+        assert_eq!(hot_total, 28, "expected 24 protected + 4 top unprotected hot experts");
+        // True Zipf rank is preserved even when protected layers are pinned hot
+        assert!(cat.entries[79].zipf_rank < cat.entries[0].zipf_rank);
+        // Highest-Zipf unprotected expert (L39 e1, key 79) stays 3b
+        assert_eq!(cat.entries[79].components[0].k2, 6);
+        // Effective protection on catalog matches the full preset!
+        assert_eq!(
+            guardrail.effective_protected_layers(&cat, 0),
+            guardrail.protected_layers()
+        );
+
+        // 2. hot_frac=0.10 (8 < 24 protected): all 24 protected experts still stay 3b, 0 unprotected hot.
+        run_pack_v2(&PackV2Opts {
+            hot_pack: hot_p.clone(),
+            cold_pack: Some(cold_p.clone()),
+            out_path: out_small.clone(),
+            zipf_path: Some(zipf_p.clone()),
+            hot_frac: 0.10,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap();
+        let cat_small = PackCatalog::open(&out_small).unwrap();
+        let hot_small = cat_small
+            .entries
+            .iter()
+            .filter(|e| e.components[0].k2 == 6)
+            .count();
+        assert_eq!(hot_small, 24);
+        assert_eq!(cat_small.entries[0].components[0].k2, 6);
+        assert_eq!(cat_small.entries[79].components[0].k2, 4);
+
+        // 3. protect_address_layers=false follows pure Zipf ranking (zero-hit L0/L24..=34 become 2b).
+        run_pack_v2(&PackV2Opts {
+            hot_pack: hot_p.clone(),
+            cold_pack: Some(cold_p.clone()),
+            out_path: out_off.clone(),
+            zipf_path: Some(zipf_p.clone()),
+            hot_frac: 0.35,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: false,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap();
+        let cat_off = PackCatalog::open(&out_off).unwrap();
+        assert_eq!(cat_off.entries[0].components[0].k2, 4);
+        assert_eq!(cat_off.entries[24 * 2].components[0].k2, 4);
+        assert_eq!(cat_off.entries[79].components[0].k2, 6);
+        assert!(guardrail.effective_protected_layers(&cat_off, 0).is_empty());
+
+        // 4. Repacking an existing mixed V2 pack whose protected layers are already 2-bit MUST fail (S2)
+        //    before creating or overwriting the output file.
+        let out_bad = dir.join(format!("m3tis_guard_bad_{pid}.m3tis"));
+        let _ = std::fs::remove_file(&out_bad);
+        let err = run_pack_v2(&PackV2Opts {
+            hot_pack: out_off.clone(),
+            cold_pack: Some(cold_p.clone()),
+            out_path: out_bad.clone(),
+            zipf_path: Some(zipf_p.clone()),
+            hot_frac: 0.35,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("2-bit width"), "{err}");
+        assert!(!out_bad.exists(), "must not create output file on guardrail width error");
+
+        // 5. Inverted V1 hot/cold sources (2b hot, 3b cold) also fail under guardrail (S2).
+        let err_inv = run_pack_v2(&PackV2Opts {
+            hot_pack: cold_p.clone(),
+            cold_pack: Some(hot_p.clone()),
+            out_path: out_bad.clone(),
+            zipf_path: Some(zipf_p.clone()),
+            hot_frac: 0.35,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err_inv.contains("smaller than cold source"), "{err_inv}");
+        assert!(!out_bad.exists());
+
+        // 6. GLM-style dense_prefix=3 on 42 MoE pack layers protects model L27..=38 (pack L24..=35)
+        //    and yields exact effective_protected_layers(&cat, 3) == [0, 27..=38] (S3).
+        let hot_glm = dir.join(format!("m3tis_glm_hot_{pid}.m3tis"));
+        let cold_glm = dir.join(format!("m3tis_glm_cold_{pid}.m3tis"));
+        let out_glm = dir.join(format!("m3tis_glm_out_{pid}.m3tis"));
+        write_tiny_v1_pack(&hot_glm, 42, 2, 3072, 0x3B);
+        write_tiny_v1_pack(&cold_glm, 42, 2, 2048, 0x2B);
+        run_pack_v2(&PackV2Opts {
+            hot_pack: hot_glm.clone(),
+            cold_pack: Some(cold_glm.clone()),
+            out_path: out_glm.clone(),
+            zipf_path: None,
+            hot_frac: 0.0,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 3,
+            force: true,
+        })
+        .unwrap();
+        let cat_glm = PackCatalog::open(&out_glm).unwrap();
+        let g45 = MoEAddressGuardrail::for_num_layers(45);
+        assert_eq!(
+            g45.effective_protected_layers(&cat_glm, 3),
+            g45.protected_layers()
+        );
+        // Pack layer 0 (model layer 3, unprotected) is 2b when hot_frac=0.0; pack layer 24 (model layer 27) is 3b!
+        assert_eq!(cat_glm.entries[0].components[0].k2, 4);
+        assert_eq!(cat_glm.entries[24 * 2].components[0].k2, 6);
+
+        for p in [
+            &hot_p, &cold_p, &zipf_p, &out_guard, &out_small, &out_off, &out_bad, &hot_glm,
+            &cold_glm, &out_glm,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn requant_cold_2b_preserves_existing_2b_and_rejects_bad_geometry_s2() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let hot_p = dir.join(format!("m3tis_s2_hot_{pid}.m3tis"));
+        let cold_p = dir.join(format!("m3tis_s2_cold_{pid}.m3tis"));
+        let mixed_p = dir.join(format!("m3tis_s2_mixed_{pid}.m3tis"));
+        let repacked_p = dir.join(format!("m3tis_s2_repacked_{pid}.m3tis"));
+        let bad_out_p = dir.join(format!("m3tis_s2_bad_out_{pid}.m3tis"));
+        let bad_v2_p = dir.join(format!("m3tis_s2_bad_v2_{pid}.m3tis"));
+
+        // 4 layers x 1 expert = 4 experts; L0, L2, L3 are protected (3b, 3072 B = 32 tiles * 96 B),
+        // L1 is cold (2b, 2048 B = 32 tiles * 64 B, filled with 0x2B).
+        write_tiny_v1_pack(&hot_p, 4, 1, 3072, 0x3B);
+        write_tiny_v1_pack(&cold_p, 4, 1, 2048, 0x2B);
+        run_pack_v2(&PackV2Opts {
+            hot_pack: hot_p.clone(),
+            cold_pack: Some(cold_p.clone()),
+            out_path: mixed_p.clone(),
+            zipf_path: None,
+            hot_frac: 0.25,
+            requant_cold_2b: false,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap();
+
+        // 1. Repacking the mixed [3, 2, 3, 3] V2 pack with --requant-cold-2b preserves L1's 2-bit
+        //    payload byte-for-byte verbatim (no 1408 trailing zeros corruption!).
+        run_pack_v2(&PackV2Opts {
+            hot_pack: mixed_p.clone(),
+            cold_pack: None,
+            out_path: repacked_p.clone(),
+            zipf_path: None,
+            hot_frac: 0.25,
+            requant_cold_2b: true,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .unwrap();
+        let cat = PackCatalog::open(&repacked_p).unwrap();
+        assert_eq!(cat.entries[0].components[0].k2, 6);
+        assert_eq!(cat.entries[1].components[0].k2, 4);
+        assert_eq!(cat.entries[1].components[0].len, 2048);
+        assert_eq!(cat.entries[2].components[0].k2, 6);
+        assert_eq!(cat.entries[3].components[0].k2, 6);
+        let mut f = File::open(&repacked_p).unwrap();
+        for p in 0..3 {
+            let c = cat.entries[1].components[p];
+            assert_eq!(c.len, 2048);
+            let mut buf = vec![0u8; c.len];
+            f.seek(SeekFrom::Start(c.offset)).unwrap();
+            f.read_exact(&mut buf).unwrap();
+            assert!(
+                buf.iter().all(|&b| b == 0x2B),
+                "L1 proj {p} 2-bit payload was corrupted during --requant-cold-2b repack"
+            );
+        }
+
+        // 2. Corrupting L1's TOC width byte in mixed_p to 4-bit (inconsistent with 3b->2b requant)
+        //    must fail cleanly BEFORE creating bad_out_p.
+        let mut raw = std::fs::read(&mixed_p).unwrap();
+        let l1_rec = SECTOR_BYTES + 64;
+        raw[l1_rec + 52] = 4; // mark proj 0 as 4-bit (invalid for 3b->2b requant + tile mismatch)
+        std::fs::write(&bad_v2_p, &raw).unwrap();
+        let _ = std::fs::remove_file(&bad_out_p);
+        assert!(run_pack_v2(&PackV2Opts {
+            hot_pack: bad_v2_p.clone(),
+            cold_pack: None,
+            out_path: bad_out_p.clone(),
+            zipf_path: None,
+            hot_frac: 0.25,
+            requant_cold_2b: true,
+            codebook: Codebook::Mcg,
+            protect_address_layers: true,
+            dense_prefix: 0,
+            force: true,
+        })
+        .is_err());
+        assert!(!bad_out_p.exists(), "must not create output on invalid cold source geometry");
+
+        for p in [&hot_p, &cold_p, &mixed_p, &repacked_p, &bad_out_p, &bad_v2_p] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

@@ -1402,9 +1402,15 @@ fn handle_connection(
 
     match (method.as_str(), clean_path) {
         ("GET", "/health") => {
-            let h = *meta.health.lock().unwrap();
+            let h = meta.health.lock().unwrap().clone();
+            let protected_json: String = h
+                .address_protected_layers
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             let body = format!(
-                r#"{{"status":"ok","model":{},"arch":{},"pure_attention":{},"drafter":{},"vision":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{}}}"#,
+                r#"{{"status":"ok","model":{},"arch":{},"pure_attention":{},"drafter":{},"vision":{},"max_ctx":{},"vram_slots":{},"ram_slots":{},"vram_am_pinned":{},"ram_am_pinned":{},"address_protected_layers":[{}]}}"#,
                 json_quote(&cfg.model_name),
                 json_quote(h.arch),
                 h.pure_attention,
@@ -1415,6 +1421,7 @@ fn handle_connection(
                 h.ram_slots,
                 h.vram_am_pinned,
                 h.ram_am_pinned,
+                protected_json,
             );
             write_response(stream, 200, "OK", "application/json", body.as_bytes())?;
         }
@@ -2312,7 +2319,7 @@ fn handle_chat_completions(
     };
 
     let (cache_ops, effective_prompt_len) = if let Some(raw_ops) = raw_cache_ops {
-        let h = *meta.health.lock().unwrap();
+        let h = meta.health.lock().unwrap().clone();
         let bad_req = |stream: &mut TcpStream, msg: &str| -> Result<(), Box<dyn Error>> {
             let body = format!(
                 r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
@@ -2783,7 +2790,7 @@ fn handle_completions(
     };
     let prompt_tokens = tokenizer.encode(prompt);
     let (cache_ops, prompt_len) = if let Some(raw_ops) = raw_cache_ops {
-        let h = *meta.health.lock().unwrap();
+        let h = meta.health.lock().unwrap().clone();
         let bad_req = |stream: &mut TcpStream, msg: &str| -> Result<(), Box<dyn Error>> {
             let body = format!(
                 r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
@@ -4490,6 +4497,13 @@ mod tests {
                     ram_slots: 0,
                     vram_am_pinned: 0,
                     ram_am_pinned: 0,
+                    address_protected_layers: if pure_attention {
+                        Vec::new()
+                    } else {
+                        m3tis_format::moe_guardrail::MoEAddressGuardrail::for_num_layers(40)
+                            .protected_layers()
+                            .to_vec()
+                    },
                 }),
                 active_gen: AtomicUsize::new(0),
             };
@@ -4567,11 +4581,16 @@ mod tests {
             (resp, job)
         };
 
-        // 1. GET /health exposes pure_attention=true on pure-attention, false on hybrid.
+        // 1. GET /health exposes pure_attention and address_protected_layers accurately.
         let (h_pure, _) = run_http(true, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(h_pure.contains("\"pure_attention\":true"), "{h_pure}");
+        assert!(h_pure.contains("\"address_protected_layers\":[]"), "{h_pure}");
         let (h_hyb, _) = run_http(false, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(h_hyb.contains("\"pure_attention\":false"), "{h_hyb}");
+        assert!(
+            h_hyb.contains("\"address_protected_layers\":[0,24,25,26,27,28,29,30,31,32,33,34]"),
+            "{h_hyb}"
+        );
 
         // 2. Two identical consecutive tool messages resolve to distinct monotonic ranges!
         let chat_body = r#"{

@@ -6043,6 +6043,17 @@ impl InferenceEngine for Inkling2LoopEngine {
             ram_slots,
             vram_am_pinned,
             ram_am_pinned,
+            address_protected_layers: {
+                let g = m3tis_format::moe_guardrail::MoEAddressGuardrail::for_num_layers(
+                    self.cfg.num_layers,
+                );
+                match &self.moe_backend {
+                    Inkling2MoeBackend::ResidentNvfp4 { .. } => g.protected_layers().to_vec(),
+                    Inkling2MoeBackend::TieredExl3(moe) => {
+                        g.effective_protected_layers(&moe.pool.catalog, 0)
+                    }
+                }
+            },
         }
     }
 

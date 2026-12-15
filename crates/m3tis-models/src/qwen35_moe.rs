@@ -9417,6 +9417,15 @@ impl InferenceEngine for Qwen35MoeEngine {
             ram_slots: ls.ram_slots,
             vram_am_pinned,
             ram_am_pinned,
+            address_protected_layers: {
+                let g = m3tis_format::moe_guardrail::MoEAddressGuardrail::for_num_layers(
+                    self.model.cfg.num_hidden_layers,
+                );
+                match self.model.moe.as_ref() {
+                    Some(m) => g.effective_protected_layers(&m.pool.catalog, 0),
+                    None => g.protected_layers().to_vec(),
+                }
+            },
         }
     }
 

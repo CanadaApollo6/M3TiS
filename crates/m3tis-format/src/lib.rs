@@ -20,6 +20,7 @@ pub mod exl3_ref;
 pub mod image;
 pub mod json;
 pub mod lora;
+pub mod moe_guardrail;
 pub mod safetensors;
 pub mod tokenizer;
 

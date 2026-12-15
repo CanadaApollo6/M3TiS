@@ -547,7 +547,7 @@ impl DenseRopeEngine {
             )?;
 
             let ark_gdn = match adapter.as_ref() {
-                Some(ad) => {
+                Some(ad) if ad.config.is_layer_adapted(l) => {
                     let lt = ad.read_layer(l)?;
                     Some(ArkGdnLayerWeights::upload(
                         ctx,
@@ -575,7 +575,7 @@ impl DenseRopeEngine {
                         &lt.raw_mass_scale_f32,
                     )?)
                 }
-                None => None,
+                _ => None,
             };
 
             let layer = DenseRopeLayer {
@@ -591,10 +591,11 @@ impl DenseRopeEngine {
             };
             backbone_bytes += layer.backbone_vram_bytes();
             adapter_bytes += layer.adapter_vram_bytes();
+            let layer_is_adapted = layer.ark_gdn.is_some();
             layers.push(layer);
 
             let kv = match ark_params.as_ref() {
-                Some(ap) => {
+                Some(ap) if layer_is_adapted => {
                     // Start small (2 blocks/head = 64 global tokens/head); grows dynamically per prompt!
                     let init_blocks = ap.nh_kv * 4;
                     LayerKvState::ArkGdn(ArkGdnLayerState::new(
@@ -605,7 +606,7 @@ impl DenseRopeEngine {
                         init_blocks,
                     )?)
                 }
-                None => {
+                _ => {
                     let bytes = max_ctx * cfg.kv_dim() * 2;
                     LayerKvState::Dense {
                         k_cache: ctx.alloc_device(bytes)?,
@@ -668,7 +669,16 @@ impl DenseRopeEngine {
                 .to_string()
         });
         let quant_tag = if opts.pack_dense_q4 { "Q4" } else { "BF16" };
+        let kept_readers = adapter
+            .as_ref()
+            .map_or(0, |ad| ad.config.keep_reader_layers.len());
         let mode_tag = match &adapter_label {
+            Some(name) if kept_readers > 0 => format!(
+                "Block-Exit Ark-GDN ({name}, adapter={:.1} MiB, readers={kept_readers}/{}, thr_scale={:.2})",
+                mib(adapter_bytes),
+                cfg.num_layers,
+                opts.ark_gdn_threshold_scale
+            ),
             Some(name) => format!(
                 "Block-Exit Ark-GDN ({name}, adapter={:.1} MiB, thr_scale={:.2})",
                 mib(adapter_bytes),
@@ -867,6 +877,11 @@ impl DenseRopeEngine {
                     )?;
                 }
                 (LayerKvState::Dense { k_cache, v_cache }, _, _, _) => {
+                    let rope_linear_factor =
+                        self.ark_params.map_or(1.0, |ap| ap.rope_linear_factor);
+                    let attn_scale = self
+                        .ark_params
+                        .map_or_else(|| self.cfg.attn_scale(), |ap| ap.attn_scale);
                     self.ops.qknorm_rope_d128(
                         &self.stream,
                         q_raw,
@@ -886,7 +901,7 @@ impl DenseRopeEngine {
                         pos0,
                         self.max_ctx,
                         self.cfg.rope_theta,
-                        1.0,
+                        rope_linear_factor,
                         self.cfg.rms_norm_eps,
                         false,
                         0,
@@ -901,7 +916,7 @@ impl DenseRopeEngine {
                         self.cfg.nh_q,
                         self.cfg.nh_kv,
                         pos0,
-                        self.cfg.attn_scale(),
+                        attn_scale,
                     )?;
                 }
                 _ => unreachable!(),
@@ -1025,6 +1040,11 @@ impl DenseRopeEngine {
                     )?;
                 }
                 (LayerKvState::Dense { k_cache, v_cache }, _, _, _) => {
+                    let rope_linear_factor =
+                        self.ark_params.map_or(1.0, |ap| ap.rope_linear_factor);
+                    let attn_scale = self
+                        .ark_params
+                        .map_or_else(|| self.cfg.attn_scale(), |ap| ap.attn_scale);
                     self.ops.qknorm_rope_d128(
                         &self.stream,
                         q_raw,
@@ -1044,7 +1064,7 @@ impl DenseRopeEngine {
                         0,
                         self.max_ctx,
                         self.cfg.rope_theta,
-                        1.0,
+                        rope_linear_factor,
                         self.cfg.rms_norm_eps,
                         false,
                         ctrl,
@@ -1061,7 +1081,7 @@ impl DenseRopeEngine {
                         self.cfg.nh_kv,
                         ARK_GDN_DECODE_SPLITS,
                         0,
-                        self.cfg.attn_scale(),
+                        attn_scale,
                         ctrl,
                     )?;
                 }
@@ -1610,9 +1630,14 @@ impl DenseRopeEngine {
                 }
             }
         }
+        let adapted_layers = self
+            .kv_states
+            .iter()
+            .filter(|kv| matches!(kv, LayerKvState::ArkGdn(_)))
+            .count();
         let evicted_head_tokens = match self.ark_params {
             Some(ap) => {
-                self.cfg.num_layers
+                adapted_layers
                     * ap.nh_kv
                     * self
                         .pos
@@ -1697,6 +1722,7 @@ impl InferenceEngine for DenseRopeEngine {
             ram_slots: 0,
             vram_am_pinned: 0,
             ram_am_pinned: 0,
+            address_protected_layers: Vec::new(),
         }
     }
 
@@ -2399,5 +2425,315 @@ mod tests {
         assert_eq!(logits_warm_ext, logits_cold_ext);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_synthetic_ark_gdn_adapter(
+        dir: &Path,
+        keep_reader_layers: &[usize],
+        use_integral_state: bool,
+        rope_linear_factor: f32,
+        attn_scale: Option<f32>,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        let readers_json: String = keep_reader_layers
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let attn_scale_json = match attn_scale {
+            Some(s) => format!(r#""attn_scale": {s},"#),
+            None => String::new(),
+        };
+        let cfg = format!(
+            r#"{{
+                "adapter_type": "block_exit_ark_gdn",
+                "m3tis_adapter_version": 2,
+                "vocab_size": 64,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 2,
+                "num_heads": 2,
+                "num_kv_heads": 2,
+                "head_dim": 128,
+                "qk_norm": true,
+                "sink_tokens": 4,
+                "local_window": 32,
+                "block_span": 8,
+                "kv_block_size": 16,
+                "router_sem_mode": "zscore",
+                "router_sem_scale": 0.6,
+                "router_hnov_scale": 0.5,
+                "gdn_q_lora_rank": 16,
+                "gdn_k_lora_rank": 16,
+                "gdn_v_lora_rank": 8,
+                {attn_scale_json}
+                "rope_linear_factor": {rope_linear_factor},
+                "keep_reader_layers": [{readers_json}],
+                "use_integral_state": {use_integral_state}
+            }}"#
+        );
+        fs::write(dir.join("adapter_config.json"), cfg).unwrap();
+
+        struct StBuilder {
+            headers: Vec<String>,
+            data: Vec<u8>,
+            rng: u64,
+        }
+        impl StBuilder {
+            fn next_f32(&mut self, scale: f32, bias: f32) -> f32 {
+                self.rng = self
+                    .rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                u * scale + bias
+            }
+            fn add_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.data.len();
+                for _ in 0..n {
+                    let v = f32_to_bf16(self.next_f32(scale, bias));
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+                self.headers.push(format!(
+                    "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                    shape_s.join(",")
+                ));
+            }
+            fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+                let start = self.data.len();
+                for v in vals {
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+                self.headers.push(format!(
+                    "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                    shape_s.join(",")
+                ));
+            }
+        }
+        let mut st = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+            rng: 0xfeed_face_cafe_beefu64,
+        };
+
+        for l in 0..2 {
+            if keep_reader_layers.contains(&l) {
+                continue;
+            }
+            let p = format!("layers.{l}.mixer");
+            st.add_bf16(format!("{p}.q_rec_lora_a.weight"), vec![16, 256], 0.05, 0.0);
+            st.add_bf16(format!("{p}.q_rec_lora_b.weight"), vec![256, 16], 0.05, 0.0);
+            st.add_bf16(format!("{p}.k_rec_lora_a.weight"), vec![16, 256], 0.05, 0.0);
+            st.add_bf16(format!("{p}.k_rec_lora_b.weight"), vec![256, 16], 0.05, 0.0);
+            st.add_bf16(format!("{p}.v_rec_lora_a.weight"), vec![8, 256], 0.05, 0.0);
+            st.add_bf16(format!("{p}.v_rec_lora_b.weight"), vec![256, 8], 0.05, 0.0);
+            st.add_bf16(format!("{p}.q_norm_rec.weight"), vec![128], 0.02, 1.0);
+            st.add_bf16(format!("{p}.k_norm_rec.weight"), vec![128], 0.02, 1.0);
+            st.add_bf16(format!("{p}.a_proj.weight"), vec![2, 256], 0.05, 0.0);
+            st.add_f32(format!("{p}.A_log"), vec![2], vec![0.5, 0.5]);
+            st.add_f32(format!("{p}.dt_bias"), vec![2], vec![-2.0, -2.0]);
+            st.add_bf16(format!("{p}.b_proj.weight"), vec![2, 256], 0.05, 0.0);
+            st.add_f32(format!("{p}.b_proj.bias"), vec![2], vec![0.0, 0.0]);
+            st.add_f32(format!("{p}.gdn_scale"), vec![1, 2, 1, 128], vec![1.0; 256]);
+            st.add_bf16(format!("{p}.router_proj.weight"), vec![2, 256], 0.05, 0.0);
+            st.add_f32(format!("{p}.router_proj.bias"), vec![2], vec![0.0, 0.0]);
+            st.add_f32(format!("{p}.router_stat_weights"), vec![2, 3], vec![1.0, 0.5, 0.3, 1.0, 0.5, 0.3]);
+            st.add_f32(format!("{p}.router_threshold"), vec![2], vec![0.5, 0.5]);
+            st.add_bf16(format!("{p}.mass_proj.weight"), vec![2, 256], 0.05, 0.0);
+            st.add_f32(format!("{p}.mass_proj.bias"), vec![2], vec![-0.5, -0.5]);
+            st.add_f32(format!("{p}.raw_mass_scale"), vec![2], vec![0.54, 0.54]);
+            if use_integral_state {
+                st.add_f32(format!("{p}.integral_lambda_logit"), vec![2], vec![-6.93, -6.93]);
+                st.add_bf16(format!("{p}.integral_gate_proj.weight"), vec![2, 256], 0.01, 0.0);
+                st.add_f32(format!("{p}.integral_gate_proj.bias"), vec![2], vec![-4.0, -4.0]);
+                st.add_f32(format!("{p}.integral_scale"), vec![1, 2, 1, 128], vec![1.0; 256]);
+            }
+        }
+
+        let header_json = format!("{{{}}}", st.headers.join(","));
+        let mut f = fs::File::create(dir.join("ark_gdn_adapter.safetensors")).unwrap();
+        f.write_all(&(header_json.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header_json.as_bytes()).unwrap();
+        f.write_all(&st.data).unwrap();
+    }
+
+    #[test]
+    fn gpu_dense_rope_ark_gdn_keep_reader_layers() {
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_dense_rope_reader_{}_{}",
+            std::process::id(),
+            SYNTH_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ckpt_dir = base.join("ckpt");
+        let ad_reader_dir = base.join("adapter_reader");
+        let ad_int_dir = base.join("adapter_integral");
+        let _ = fs::remove_dir_all(&base);
+        write_synthetic_qwen3_ckpt(&ckpt_dir);
+        write_synthetic_ark_gdn_adapter(&ad_reader_dir, &[1], false, 1.0, None);
+        write_synthetic_ark_gdn_adapter(&ad_int_dir, &[1], true, 1.0, None);
+
+        let ctx = CudaContext::new(0).expect("CUDA GPU required");
+
+        // 1. Integral state adapter is cleanly rejected at load time by CUDA runtime limits.
+        let mut bad_opts = LoadOptions::default();
+        bad_opts.max_ctx = 128;
+        bad_opts.max_chunk_rows = 32;
+        bad_opts.pack_dense_q4 = false;
+        bad_opts.pack_head_q4 = false;
+        bad_opts.ark_gdn_dir = Some(ad_int_dir.clone());
+        let err = match DenseRopeEngine::load(&ctx, &ckpt_dir, &bad_opts) {
+            Ok(_) => panic!("use_integral_state=true must be rejected by M3TiS CUDA runtime"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("use_integral_state"), "{err}");
+
+        // 2. Mixed Ark-GDN (layer 0) + kept full-softmax Reader (layer 1) loads and runs cleanly.
+        let mut opts = LoadOptions::default();
+        opts.max_ctx = 128;
+        opts.max_chunk_rows = 32;
+        opts.pack_dense_q4 = false;
+        opts.pack_head_q4 = false;
+        opts.ark_gdn_dir = Some(ad_reader_dir.clone());
+        let mut eng = DenseRopeEngine::load(&ctx, &ckpt_dir, &opts).unwrap();
+        assert!(eng.is_ark_gdn());
+        assert!(!eng.health().pure_attention);
+        assert!(eng.layers[0].ark_gdn.is_some());
+        assert!(eng.layers[1].ark_gdn.is_none());
+        assert!(matches!(eng.kv_states[0], LayerKvState::ArkGdn(_)));
+        assert!(matches!(eng.kv_states[1], LayerKvState::Dense { .. }));
+
+        // Prompt > S + W (4 + 32 = 36) so layer 0 exercises block eviction, GDN writes, and paging
+        // while layer 1 runs exact dense full-softmax attention.
+        let prompt: Vec<i32> = (0..64).map(|i| ((i * 5 + 1) % 62) as i32).collect();
+        let logits1 = eng.prefill_and_logits(&prompt).unwrap();
+        assert!(logits1.iter().all(|v| v.is_finite()));
+        let mut gen1 = Vec::new();
+        let mut tok = logits1
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as i32;
+        eng.prepare_decode_headroom(8).unwrap();
+        for _ in 0..6 {
+            tok = eng.decode_step_greedy(tok).unwrap();
+            gen1.push(tok);
+        }
+        let stats = eng.runtime_stats().unwrap();
+        assert!(stats.is_ark_gdn);
+        assert_eq!(stats.seq_len, 70);
+        // Only 1 adapted layer (layer 0) contributes evicted_head_tokens: 1 * nh_kv(2) * (70 - 36) = 68.
+        assert_eq!(stats.evicted_head_tokens, 68);
+        assert!(stats.gdn_state_mib > 0.0);
+        assert!((0.0..=1.0).contains(&stats.global_retained_fraction));
+
+        // Reset + replay produces exact identical logits and tokens (including CUDA graph decode path).
+        let logits2 = eng.prefill_and_logits(&prompt).unwrap();
+        assert_eq!(logits1, logits2);
+        let mut gen2 = Vec::new();
+        let mut tok2 = logits2
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as i32;
+        for _ in 0..6 {
+            tok2 = eng.decode_step_greedy(tok2).unwrap();
+            gen2.push(tok2);
+        }
+        assert_eq!(gen1, gen2);
+
+        // 3. Within the pre-eviction window (len 32 <= S + W = 36), mixed Ark-GDN+Reader matches
+        //    the pure-dense unadapted engine on the exact same checkpoint!
+        let short_prompt = &prompt[..32];
+        let logits_mixed_short = eng.prefill_and_logits(short_prompt).unwrap();
+        let mut dense_opts = LoadOptions::default();
+        dense_opts.max_ctx = 128;
+        dense_opts.max_chunk_rows = 32;
+        dense_opts.pack_dense_q4 = false;
+        dense_opts.pack_head_q4 = false;
+        let mut dense_eng = DenseRopeEngine::load(&ctx, &ckpt_dir, &dense_opts).unwrap();
+        let logits_dense_short = dense_eng.prefill_and_logits(short_prompt).unwrap();
+        let max_diff = logits_mixed_short
+            .iter()
+            .zip(logits_dense_short.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 0.05,
+            "mixed Ark-GDN+Reader pre-eviction logits diverged from dense baseline: {max_diff}"
+        );
+
+        // And past S+W, WindowOnly differs from Learned (confirming Layer 0 GDN/global routing is active).
+        eng.force_mode = ArkGdnForceMode::WindowOnly;
+        eng.decode_graph_greedy = None;
+        eng.decode_graph_logits = None;
+        let logits_win = eng.prefill_and_logits(&prompt).unwrap();
+        let win_diff = logits1
+            .iter()
+            .zip(logits_win.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            win_diff > 1e-4,
+            "expected Learned vs WindowOnly logits to differ past S+W (diff={win_diff})"
+        );
+
+        // 4. Regression for S1: kept Readers honor adapter rope_linear_factor and attn_scale identically
+        //    to all-adapted Ark-GDN layers on BOTH prefill and CUDA-graph decode before eviction!
+        for (tag, rlf, asc) in [("rope2", 2.0f32, None), ("scale018", 1.0f32, Some(0.18f32))] {
+            let ad_all = base.join(format!("adapter_all_{tag}"));
+            let ad_mix = base.join(format!("adapter_mix_{tag}"));
+            write_synthetic_ark_gdn_adapter(&ad_all, &[], false, rlf, asc);
+            write_synthetic_ark_gdn_adapter(&ad_mix, &[1], false, rlf, asc);
+
+            let mut o_all = LoadOptions::default();
+            o_all.max_ctx = 128;
+            o_all.max_chunk_rows = 32;
+            o_all.pack_dense_q4 = false;
+            o_all.pack_head_q4 = false;
+            o_all.ark_gdn_dir = Some(ad_all);
+            let mut e_all = DenseRopeEngine::load(&ctx, &ckpt_dir, &o_all).unwrap();
+
+            let mut o_mix = o_all.clone();
+            o_mix.ark_gdn_dir = Some(ad_mix);
+            let mut e_mix = DenseRopeEngine::load(&ctx, &ckpt_dir, &o_mix).unwrap();
+
+            // Pre-eviction prefix (len 24 < S+W = 36) + 3 CUDA-graph decode steps (pos 24..27 < 36)
+            let pf_all = e_all.prefill_and_logits(&prompt[..24]).unwrap();
+            let pf_mix = e_mix.prefill_and_logits(&prompt[..24]).unwrap();
+            let pf_diff = pf_all
+                .iter()
+                .zip(pf_mix.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                pf_diff < 1e-4,
+                "S1 prefill mismatch for {tag} (rope_linear_factor={rlf}, attn_scale={asc:?}): {pf_diff}"
+            );
+
+            e_all.prepare_decode_headroom(4).unwrap();
+            e_mix.prepare_decode_headroom(4).unwrap();
+            for &next_tok in &prompt[24..27] {
+                let d_all = e_all.decode_step_logits(next_tok).unwrap();
+                let d_mix = e_mix.decode_step_logits(next_tok).unwrap();
+                let d_diff = d_all
+                    .iter()
+                    .zip(d_mix.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    d_diff < 1e-4,
+                    "S1 graph-decode mismatch for {tag} (rope_linear_factor={rlf}, attn_scale={asc:?}): {d_diff}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

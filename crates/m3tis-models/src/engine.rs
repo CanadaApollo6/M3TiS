@@ -95,7 +95,7 @@ pub enum ChatTemplateKind {
 }
 
 /// Live server health snapshot returned by `GET /health`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EngineHealth {
     pub arch: &'static str,
     pub pure_attention: bool,
@@ -106,6 +106,8 @@ pub struct EngineHealth {
     pub ram_slots: usize,
     pub vram_am_pinned: usize,
     pub ram_am_pinned: usize,
+    /// Encode + mid-late Address layer indices (`arXiv:2611.01909`) protected at full precision.
+    pub address_protected_layers: Vec<usize>,
 }
 
 /// Maximum concurrent sequences per native GPU shared-prefix batch wave.
@@ -739,6 +741,16 @@ impl InferenceEngine for Glm53Engine {
             ram_slots: ls.ram_slots,
             vram_am_pinned: self.model.pool.vram_cache.protected_count(),
             ram_am_pinned: self.model.pool.ram_cache.protected_count(),
+            address_protected_layers: m3tis_format::moe_guardrail::MoEAddressGuardrail::for_num_layers(
+                self.model.cfg.num_layers,
+            )
+            .effective_protected_layers(
+                &self.model.pool.catalog,
+                self.model
+                    .cfg
+                    .num_layers
+                    .saturating_sub(self.model.cfg.moe_layers()),
+            ),
         }
     }
 
@@ -845,6 +857,18 @@ pub(crate) fn validate_ark_gdn_kernel_limits(
             cfg.gdn_q_lora_rank, cfg.gdn_k_lora_rank, cfg.gdn_v_lora_rank
         )
         .into());
+    }
+    if cfg.use_integral_state {
+        return Err(
+            "ark_gdn use_integral_state=true (Integral DeltaNet slow EMA state) is not yet supported by the M3TiS CUDA runtime kernels; export without integral state or run in Python ark-gdn"
+                .into(),
+        );
+    }
+    if cfg.adapted_layer_count() == 0 {
+        return Err(
+            "ark_gdn adapter has zero adapted full_attention layers after excluding keep_reader_layers"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1477,6 +1501,7 @@ mod tests {
                     ram_slots: 0,
                     vram_am_pinned: 0,
                     ram_am_pinned: 0,
+                    address_protected_layers: Vec::new(),
                 }
             }
             fn think_token_ids(&self) -> Option<(i32, i32)> {
@@ -1631,6 +1656,20 @@ mod tests {
         assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 320, 16, 8)).is_err());
         assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 257, 8)).is_err());
         assert!(validate_ark_gdn_kernel_limits(&mk(4, 128, 16, 16, 16, 257)).is_err());
+
+        let mut with_int = mk(4, 128, 16, 16, 16, 8);
+        with_int.use_integral_state = true;
+        let err = validate_ark_gdn_kernel_limits(&with_int)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("use_integral_state"), "{err}");
+
+        let mut all_readers = mk(4, 128, 16, 16, 16, 8);
+        all_readers.keep_reader_layers = vec![0];
+        let err = validate_ark_gdn_kernel_limits(&all_readers)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("zero adapted"), "{err}");
     }
 
     #[test]
@@ -1710,6 +1749,7 @@ mod tests {
                     ram_slots: 0,
                     vram_am_pinned: 0,
                     ram_am_pinned: 0,
+                    address_protected_layers: Vec::new(),
                 }
             }
             fn think_token_ids(&self) -> Option<(i32, i32)> {

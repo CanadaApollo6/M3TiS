@@ -318,6 +318,10 @@ impl InferenceEngine for Ernie55Engine {
             ram_slots: self.summary.ram_slots,
             vram_am_pinned: self.pool.vram_cache.protected_count(),
             ram_am_pinned: self.pool.ram_cache.protected_count(),
+            address_protected_layers: m3tis_format::moe_guardrail::MoEAddressGuardrail::for_num_layers(
+                LAYERS,
+            )
+            .effective_protected_layers(&self.pool.catalog, 1),
         }
     }
     fn think_token_ids(&self) -> Option<(i32, i32)> {

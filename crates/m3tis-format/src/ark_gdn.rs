@@ -42,6 +42,12 @@ pub struct ArkGdnAdapterConfig {
     pub hc_count: usize,
     pub layer_types: Option<Vec<String>>,
     pub layer_sliding_windows: Option<Vec<Option<usize>>>,
+    /// Full-attention layer indices kept as uncompressed full-softmax Reader layers (`arXiv:2611.32063`).
+    pub keep_reader_layers: Vec<usize>,
+    /// Whether adapted layers include an Integral DeltaNet slow EMA state (`arXiv:2611.32063`).
+    pub use_integral_state: bool,
+    /// Optional subset of adapted layer indices using Integral DeltaNet (empty => all adapted layers when `use_integral_state`).
+    pub integral_layers: Vec<usize>,
     pub sink_tokens: usize,
     pub local_window: usize,
     pub block_span: usize,
@@ -105,10 +111,29 @@ impl ArkGdnAdapterConfig {
     }
 
     #[inline]
+    pub fn is_layer_kept_reader(&self, layer_idx: usize) -> bool {
+        self.keep_reader_layers.binary_search(&layer_idx).is_ok()
+    }
+
+    #[inline]
     pub fn is_layer_adapted(&self, layer_idx: usize) -> bool {
         layer_idx < self.num_hidden_layers
             && self.layer_sliding_window(layer_idx).is_none()
-            && !self.is_layer_native_recurrent(layer_idx)
+            && self
+                .layer_types
+                .as_ref()
+                .and_then(|v| v.get(layer_idx))
+                .map(|s| s == "full_attention")
+                .unwrap_or(true)
+            && !self.is_layer_kept_reader(layer_idx)
+    }
+
+    #[inline]
+    pub fn layer_uses_integral_state(&self, layer_idx: usize) -> bool {
+        self.use_integral_state
+            && self.is_layer_adapted(layer_idx)
+            && (self.integral_layers.is_empty()
+                || self.integral_layers.binary_search(&layer_idx).is_ok())
     }
 
     pub fn adapted_layer_count(&self) -> usize {
@@ -320,6 +345,118 @@ impl ArkGdnAdapterConfig {
             }
         };
 
+        let parse_layer_index_list = |key: &str| -> io::Result<Vec<usize>> {
+            match cfg.get(key) {
+                None => Ok(Vec::new()),
+                Some(JsonVal::Arr(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item {
+                            JsonVal::Num(f)
+                                if f.is_finite()
+                                    && f.fract() == 0.0
+                                    && *f >= 0.0
+                                    && *f < (num_hidden_layers as f64) =>
+                            {
+                                out.push(*f as usize);
+                            }
+                            other => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "{key} entry {other:?} must be an integer in [0, {num_hidden_layers})"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out.sort_unstable();
+                    out.dedup();
+                    Ok(out)
+                }
+                Some(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{key} must be an array of layer indices, got {other:?}"),
+                )),
+            }
+        };
+
+        let keep_reader_layers = parse_layer_index_list("keep_reader_layers")?;
+        let use_integral_state = match cfg.get("use_integral_state") {
+            None => false,
+            Some(JsonVal::Bool(b)) => *b,
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("use_integral_state must be a boolean, got {other:?}"),
+                ));
+            }
+        };
+        let integral_layers = parse_layer_index_list("integral_layers")?;
+
+        if !use_integral_state && !integral_layers.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "integral_layers must be empty when use_integral_state is false",
+            ));
+        }
+
+        let check_full_target = |idx: usize, field: &str| -> io::Result<()> {
+            if let Some(lt) = layer_types.as_deref().and_then(|v| v.get(idx))
+                && lt != "full_attention"
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{field}[{idx}] must target a full_attention layer, got '{lt}'"),
+                ));
+            }
+            if layer_sliding_windows
+                .as_deref()
+                .and_then(|v| v.get(idx).copied().flatten())
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{field}[{idx}] cannot target a sliding_window layer"),
+                ));
+            }
+            Ok(())
+        };
+
+        for &idx in &keep_reader_layers {
+            check_full_target(idx, "keep_reader_layers")?;
+        }
+        for &idx in &integral_layers {
+            if keep_reader_layers.binary_search(&idx).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("integral_layers[{idx}] overlaps keep_reader_layers"),
+                ));
+            }
+            check_full_target(idx, "integral_layers")?;
+        }
+
+        let adapted_count = (0..num_hidden_layers)
+            .filter(|&l| {
+                keep_reader_layers.binary_search(&l).is_err()
+                    && layer_sliding_windows
+                        .as_deref()
+                        .and_then(|v| v.get(l).copied().flatten())
+                        .is_none()
+                    && layer_types
+                        .as_deref()
+                        .and_then(|v| v.get(l))
+                        .map(|s| s == "full_attention")
+                        .unwrap_or(true)
+            })
+            .count();
+        if adapted_count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "keep_reader_layers leaves zero adapted full_attention layers",
+            ));
+        }
+
         let attn_scale = match cfg.get("attn_scale") {
             None | Some(JsonVal::Null) => None,
             Some(v) => Some(v.as_f64().ok_or_else(|| {
@@ -397,6 +534,9 @@ impl ArkGdnAdapterConfig {
             hc_count,
             layer_types,
             layer_sliding_windows,
+            keep_reader_layers,
+            use_integral_state,
+            integral_layers,
             sink_tokens,
             local_window,
             block_span,
@@ -639,6 +779,7 @@ impl ArkGdnAdapter {
         let cfg_text = fs::read_to_string(&cfg_path)?;
         let config = ArkGdnAdapterConfig::parse_json_str(&cfg_text)?;
         let index = SafetensorsIndex::open_file(&weights_path)?;
+        validate_adapter_tensor_inventory(&config, &index)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             config,
@@ -739,6 +880,17 @@ impl ArkGdnAdapter {
 
     pub fn read_layer(&self, layer_idx: usize) -> io::Result<ArkGdnLayerTensors> {
         let c = &self.config;
+        if !c.is_layer_adapted(layer_idx) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Ark-GDN layer {layer_idx} is not an adapted layer (kept_reader={}, native_recurrent={}, sliding={})",
+                    c.is_layer_kept_reader(layer_idx),
+                    c.is_layer_native_recurrent(layer_idx),
+                    c.layer_sliding_window(layer_idx).is_some()
+                ),
+            ));
+        }
         let p = format!("layers.{layer_idx}.mixer");
         let h = c.hidden_size;
         let hq = c.num_heads;
@@ -838,6 +990,83 @@ impl ArkGdnAdapter {
             raw_mass_scale_f32,
         })
     }
+}
+
+fn validate_adapter_tensor_inventory(
+    config: &ArkGdnAdapterConfig,
+    index: &SafetensorsIndex,
+) -> io::Result<()> {
+    let mut expected = std::collections::HashSet::new();
+    for l in 0..config.num_hidden_layers {
+        if !config.is_layer_adapted(l) {
+            continue;
+        }
+        let p = format!("layers.{l}.mixer");
+        for suffix in [
+            "q_rec_lora_a.weight",
+            "q_rec_lora_b.weight",
+            "k_rec_lora_a.weight",
+            "k_rec_lora_b.weight",
+            "v_rec_lora_a.weight",
+            "v_rec_lora_b.weight",
+            "a_proj.weight",
+            "A_log",
+            "dt_bias",
+            "b_proj.weight",
+            "b_proj.bias",
+            "gdn_scale",
+            "router_proj.weight",
+            "router_proj.bias",
+            "router_stat_weights",
+            "router_threshold",
+            "mass_proj.weight",
+            "mass_proj.bias",
+            "raw_mass_scale",
+        ] {
+            expected.insert(format!("{p}.{suffix}"));
+        }
+        if config.qk_norm {
+            expected.insert(format!("{p}.q_norm_rec.weight"));
+            expected.insert(format!("{p}.k_norm_rec.weight"));
+        }
+        if config.layer_uses_integral_state(l) {
+            for suffix in [
+                "integral_lambda_logit",
+                "integral_gate_proj.weight",
+                "integral_gate_proj.bias",
+                "integral_scale",
+            ] {
+                expected.insert(format!("{p}.{suffix}"));
+            }
+        }
+    }
+
+    let mut missing: Vec<&str> = expected
+        .iter()
+        .filter(|k| !index.tensors.contains_key(k.as_str()))
+        .map(String::as_str)
+        .collect();
+    let mut unexpected: Vec<&str> = index
+        .tensors
+        .keys()
+        .filter(|k| !expected.contains(k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() || !unexpected.is_empty() {
+        missing.sort_unstable();
+        unexpected.sort_unstable();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Ark-GDN adapter tensor inventory mismatch: {} missing (first 5: {:?}), {} unexpected (first 5: {:?})",
+                missing.len(),
+                &missing[..missing.len().min(5)],
+                unexpected.len(),
+                &unexpected[..unexpected.len().min(5)]
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn transpose_2d_u16(src: &[u16], rows: usize, cols: usize) -> Vec<u16> {
@@ -1141,5 +1370,258 @@ mod tests {
             ArkGdnAdapterConfig::parse_json_str(&frac_hc).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn parses_and_validates_keep_reader_and_integral_config() {
+        let base = r#"{
+            "adapter_type": "block_exit_ark_gdn",
+            "m3tis_adapter_version": 2,
+            "vocab_size": 1000,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_heads": 4,
+            "num_kv_heads": 2,
+            "head_dim": 128,
+            "sink_tokens": 4,
+            "local_window": 64,
+            "block_span": 16,
+            "gdn_q_lora_rank": 16,
+            "gdn_k_lora_rank": 16,
+            "gdn_v_lora_rank": 8
+        }"#;
+        let default_cfg = ArkGdnAdapterConfig::parse_json_str(base).expect("legacy defaults");
+        assert!(default_cfg.keep_reader_layers.is_empty());
+        assert!(!default_cfg.use_integral_state);
+        assert!(default_cfg.integral_layers.is_empty());
+        assert_eq!(default_cfg.adapted_layer_count(), 4);
+
+        let reader_json = base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"keep_reader_layers\": [3, 1, 1], \"use_integral_state\": true, \"integral_layers\": [2]",
+        );
+        let rc = ArkGdnAdapterConfig::parse_json_str(&reader_json).expect("parse reader+integral");
+        assert_eq!(rc.keep_reader_layers, vec![1, 3]);
+        assert!(rc.use_integral_state);
+        assert_eq!(rc.integral_layers, vec![2]);
+        assert!(rc.is_layer_adapted(0) && !rc.layer_uses_integral_state(0));
+        assert!(rc.is_layer_kept_reader(1) && !rc.is_layer_adapted(1));
+        assert!(rc.is_layer_adapted(2) && rc.layer_uses_integral_state(2));
+        assert!(rc.is_layer_kept_reader(3) && !rc.is_layer_adapted(3));
+        assert_eq!(rc.adapted_layer_count(), 2);
+
+        // All full-attention layers kept as readers => zero adapted layers => rejected
+        let all_readers = base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"keep_reader_layers\": [0, 1, 2, 3]",
+        );
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&all_readers).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // integral_layers without use_integral_state => rejected
+        let bad_int_off = base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"use_integral_state\": false, \"integral_layers\": [0]",
+        );
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&bad_int_off).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // integral_layers overlapping keep_reader_layers => rejected
+        let overlap = base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"keep_reader_layers\": [1], \"use_integral_state\": true, \"integral_layers\": [1]",
+        );
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&overlap).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Out-of-range / fractional / non-bool / explicit null rejected (S5)
+        for bad in [
+            "\"keep_reader_layers\": [4]",
+            "\"keep_reader_layers\": [1.5]",
+            "\"keep_reader_layers\": [-1]",
+            "\"keep_reader_layers\": null",
+            "\"integral_layers\": null",
+            "\"use_integral_state\": \"true\"",
+            "\"use_integral_state\": null",
+        ] {
+            let s = base.replace("\"gdn_v_lora_rank\": 8", &format!("\"gdn_v_lora_rank\": 8, {bad}"));
+            assert_eq!(
+                ArkGdnAdapterConfig::parse_json_str(&s).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "expected InvalidData for {bad}"
+            );
+        }
+
+        // Targeting linear_attention or sliding_window layers in keep_reader_layers / integral_layers is rejected
+        let hyb_base = base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"layer_types\": [\"linear_attention\", \"full_attention\", \"linear_attention\", \"full_attention\"]",
+        );
+        let bad_lin_reader = hyb_base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"keep_reader_layers\": [0]",
+        );
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&bad_lin_reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_lin_int = hyb_base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"use_integral_state\": true, \"integral_layers\": [2]",
+        );
+        assert_eq!(
+            ArkGdnAdapterConfig::parse_json_str(&bad_lin_int).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Partial keep_reader_layers on hybrid Qwen3.5 / Qwen4 is cleanly rejected by those validators
+        let hyb_reader_json = hyb_base.replace(
+            "\"gdn_v_lora_rank\": 8",
+            "\"gdn_v_lora_rank\": 8, \"attn_output_gate\": true, \"rotary_dim\": 64, \"keep_reader_layers\": [1]",
+        );
+        let hyb_reader = ArkGdnAdapterConfig::parse_json_str(&hyb_reader_json).unwrap();
+        assert!(hyb_reader.is_layer_kept_reader(1) && !hyb_reader.is_layer_adapted(1));
+        assert!(hyb_reader.is_layer_adapted(3));
+        let err35 = hyb_reader
+            .validate_against_qwen35_model(4, 256, 4, 2, 128, 64, &[false, true, false, true])
+            .unwrap_err();
+        assert_eq!(err35.kind(), io::ErrorKind::InvalidData);
+        let err4 = hyb_reader
+            .validate_against_qwen4_model(4, 256, 4, 2, 128, 64, 1000, 1, &[false, true, false, true])
+            .unwrap_err();
+        assert_eq!(err4.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn open_validates_exact_adapter_tensor_inventory_s4() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("m3tis_ark_inv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_st = |keys: &[String]| {
+            let mut entries = Vec::with_capacity(keys.len());
+            let mut data = Vec::new();
+            for k in keys {
+                let start = data.len();
+                data.extend_from_slice(&0.0f32.to_le_bytes());
+                let end = data.len();
+                entries.push(format!(
+                    "\"{k}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[{start},{end}]}}"
+                ));
+            }
+            let hdr = format!("{{{}}}", entries.join(","));
+            let mut f = fs::File::create(dir.join("ark_gdn_adapter.safetensors")).unwrap();
+            f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(hdr.as_bytes()).unwrap();
+            f.write_all(&data).unwrap();
+        };
+
+        let layer_keys = |l: usize, with_int: bool| -> Vec<String> {
+            let p = format!("layers.{l}.mixer");
+            let mut ks: Vec<String> = [
+                "q_rec_lora_a.weight",
+                "q_rec_lora_b.weight",
+                "k_rec_lora_a.weight",
+                "k_rec_lora_b.weight",
+                "v_rec_lora_a.weight",
+                "v_rec_lora_b.weight",
+                "q_norm_rec.weight",
+                "k_norm_rec.weight",
+                "a_proj.weight",
+                "A_log",
+                "dt_bias",
+                "b_proj.weight",
+                "b_proj.bias",
+                "gdn_scale",
+                "router_proj.weight",
+                "router_proj.bias",
+                "router_stat_weights",
+                "router_threshold",
+                "mass_proj.weight",
+                "mass_proj.bias",
+                "raw_mass_scale",
+            ]
+            .into_iter()
+            .map(|s| format!("{p}.{s}"))
+            .collect();
+            if with_int {
+                for s in [
+                    "integral_lambda_logit",
+                    "integral_gate_proj.weight",
+                    "integral_gate_proj.bias",
+                    "integral_scale",
+                ] {
+                    ks.push(format!("{p}.{s}"));
+                }
+            }
+            ks
+        };
+
+        let mk_cfg = |readers: &str, use_int: bool| {
+            format!(
+                r#"{{
+                    "adapter_type": "block_exit_ark_gdn",
+                    "m3tis_adapter_version": 2,
+                    "vocab_size": 64,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 2,
+                    "num_heads": 2,
+                    "num_kv_heads": 2,
+                    "head_dim": 128,
+                    "qk_norm": true,
+                    "sink_tokens": 4,
+                    "local_window": 32,
+                    "block_span": 8,
+                    "gdn_q_lora_rank": 16,
+                    "gdn_k_lora_rank": 16,
+                    "gdn_v_lora_rank": 8,
+                    "keep_reader_layers": [{readers}],
+                    "use_integral_state": {use_int}
+                }}"#
+            )
+        };
+
+        // 1. Valid keep_reader_layers=[1] inventory opens cleanly; read_layer(1) rejected.
+        fs::write(dir.join("adapter_config.json"), mk_cfg("1", false)).unwrap();
+        write_st(&layer_keys(0, false));
+        let ad = ArkGdnAdapter::open(&dir).expect("matching inventory opens");
+        assert_eq!(ad.read_layer(1).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        // 2. Undeclared integral tensors on use_integral_state=false rejected at open().
+        write_st(&layer_keys(0, true));
+        let err = ArkGdnAdapter::open(&dir).err().expect("must reject undeclared integral tensors");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unexpected"), "{err}");
+
+        // 3. Unexpected tensors present on kept Reader layer 1 rejected at open().
+        let mut both = layer_keys(0, false);
+        both.extend(layer_keys(1, false));
+        write_st(&both);
+        let err = ArkGdnAdapter::open(&dir).err().expect("must reject reader layer tensors");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unexpected"), "{err}");
+
+        // 4. Swapped keep_reader_layers=[0] when tensors are on layer 0 rejected at open().
+        fs::write(dir.join("adapter_config.json"), mk_cfg("0", false)).unwrap();
+        write_st(&layer_keys(0, false));
+        let err = ArkGdnAdapter::open(&dir).err().expect("must reject swapped reader index");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("missing"), "{err}");
+
+        // 5. Valid integral adapter inventory opens cleanly (later gated by CUDA kernel limits).
+        fs::write(dir.join("adapter_config.json"), mk_cfg("1", true)).unwrap();
+        write_st(&layer_keys(0, true));
+        assert!(ArkGdnAdapter::open(&dir).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
