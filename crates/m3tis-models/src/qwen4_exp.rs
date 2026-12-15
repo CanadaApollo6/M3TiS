@@ -16,7 +16,7 @@ use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType, Moe
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
-use m3tis_cuda::qwen35_ops::Qwen35Ops;
+use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::sparse_kv_pool::{KV_DOORBELL_MAX_MISSES, PagedKvF16View};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
@@ -1200,6 +1200,7 @@ mod tap_tests {
 pub(super) struct ReplayCapture {
     pub ple_norm: CuDevicePtr,
     pub gdn_raw: Vec<CuDevicePtr>,
+    pub gdn_cv: Vec<CuDevicePtr>,
     pub gdn_a: Vec<CuDevicePtr>,
     pub gdn_b: Vec<CuDevicePtr>,
     pub gdn_cursor: usize,
@@ -1277,6 +1278,8 @@ struct Device {
     ark_gdn: Option<Box<ArkGdnRuntime>>,
     /// True during multi-row speculative verify so Ark-GDN runs read-only and stages `verify` bufs.
     ark_verify_mode: std::cell::Cell<bool>,
+    /// True during HybridSpec `VerifyGraph::capture` so GDN runs read-only (zero 115 MiB snapshot DtoD).
+    gdn_readonly_verify: std::cell::Cell<bool>,
 }
 
 /// Widest verify forward whose INT8 hyper-connection sites run per row (see `Device::exact_rows`).
@@ -1601,6 +1604,7 @@ impl Qwen4ExpModel {
             lora_mid,
             ark_gdn,
             ark_verify_mode: std::cell::Cell::new(false),
+            gdn_readonly_verify: std::cell::Cell::new(false),
             ctx: ctx.clone(),
             s,
         };
@@ -2579,13 +2583,17 @@ impl Device {
                         dims.gdn_v_heads, dims.gdn_v_heads, dims.gdn_v_dim, 1e-6, true)?;
                     return self.exl(gated.ptr(), InputDType::Bf16, &g.out, 1, InputDType::F32);
                 }
-                if let Some(rc) = self.replay_capture.borrow_mut().as_mut() {
+                let readonly_gdn = self.gdn_readonly_verify.get();
+                let replay_gi = if let Some(rc) = self.replay_capture.borrow_mut().as_mut() {
                     let gi = rc.gdn_cursor;
                     rc.gdn_cursor += 1;
                     self.s.dtod_async(rc.gdn_raw[gi], raw.ptr(), r * dims.hd * 2)?;
                     self.s.dtod_async(rc.gdn_a[gi], a.ptr(), r * dims.gdn_v_heads * 4)?;
                     self.s.dtod_async(rc.gdn_b[gi], b.ptr(), r * dims.gdn_v_heads * 4)?;
-                }
+                    Some(gi)
+                } else {
+                    None
+                };
                 let cv = self.temp(r * dims.hd * 2)?;
                 self.q.conv1d_silu(
                     &self.s,
@@ -2595,10 +2603,51 @@ impl Device {
                     cv.ptr(),
                     r,
                     dims.hd,
-                    true,
+                    !readonly_gdn,
                 )?;
+                if readonly_gdn {
+                    if let (Some(gi), Some(rc)) = (replay_gi, self.replay_capture.borrow().as_ref()) {
+                        if let Some(&cv_dst) = rc.gdn_cv.get(gi) {
+                            self.s.dtod_async(cv_dst, cv.ptr(), r * dims.hd * 2)?;
+                        }
+                    }
+                }
                 let o = self.temp(r * dims.gdn_v_dim * 4)?;
-                if r > 1 && gdn_prefill() {
+                if readonly_gdn {
+                    if crate::hybridspec::hybridspec_wy_enabled() {
+                        self.q.gdn_verify_wy(
+                            &self.s,
+                            cv.ptr(),
+                            a.ptr(),
+                            b.ptr(),
+                            g.a_log.ptr(),
+                            g.dt.ptr(),
+                            recurrent.ptr(),
+                            0,
+                            o.ptr(),
+                            r,
+                            16,
+                            dims.gdn_v_heads,
+                            dims.gdn_v_heads,
+                            0,
+                        )?;
+                    } else {
+                        self.q.gdn_step(
+                            &self.s,
+                            cv.ptr(),
+                            a.ptr(),
+                            b.ptr(),
+                            g.a_log.ptr(),
+                            g.dt.ptr(),
+                            recurrent.ptr(),
+                            0,
+                            o.ptr(),
+                            r,
+                            16,
+                            dims.gdn_v_heads,
+                        )?;
+                    }
+                } else if r > 1 && gdn_prefill() {
                     let scratch = self.temp(r * (16 * 256 + dims.gdn_v_heads * 2) * 4)?;
                     self.op.gdn_prefill(&self.s, cv.ptr(), a.ptr(), b.ptr(), g.a_log.ptr(), g.dt.ptr(),
                         recurrent.ptr(), o.ptr(), scratch.ptr(), r, 16, dims.gdn_v_heads)?;

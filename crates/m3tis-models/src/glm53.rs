@@ -1767,6 +1767,50 @@ impl AdaptiveDraftCtrl {
     }
 }
 
+/// Apply HybridSpec Dinkelbach width & Branch-B tree admission to a proposed `DraftTree`.
+/// Returns uncalibrated expected accepted draft count for the retained tree.
+fn trim_draft_tree_hybridspec(
+    tree: &mut DraftTree,
+    hs: &crate::hybridspec::HybridSpecController,
+) -> f64 {
+    if tree.primary.is_empty() {
+        tree.branch_b.clear();
+        tree.fork_pos = 0;
+        tree.branch_b_ev_gain = 0.0;
+        return 0.0;
+    }
+    let cum: Vec<f64> = tree
+        .row_cum_probs
+        .iter()
+        .skip(1)
+        .take(tree.primary.len())
+        .map(|&p| p as f64)
+        .collect();
+    let chosen_k = hs
+        .choose_draft_len_from_cumulative(&cum, 1, tree.primary.len())
+        .max(1)
+        .min(tree.primary.len());
+    tree.primary.truncate(chosen_k);
+    tree.row_cum_probs.truncate(1 + chosen_k);
+    if !tree.branch_b.is_empty() {
+        let keep_b = tree.fork_pos < chosen_k
+            && hs.should_include_branch_b(1 + chosen_k, tree.branch_b.len(), tree.branch_b_ev_gain);
+        if !keep_b {
+            tree.branch_b.clear();
+            tree.fork_pos = chosen_k;
+            tree.branch_b_ev_gain = 0.0;
+        }
+    } else {
+        tree.fork_pos = chosen_k;
+        tree.branch_b_ev_gain = 0.0;
+    }
+    let mut pred = crate::hybridspec::HybridSpecController::expected_accept_raw(&cum, chosen_k);
+    if !tree.branch_b.is_empty() {
+        pred += tree.branch_b_ev_gain;
+    }
+    pred
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerateResult {
     pub prompt_tokens: usize,
@@ -2450,6 +2494,11 @@ impl Glm53Model {
 
         if use_dflash {
             let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
+            let use_hs = crate::hybridspec::hybridspec_enabled();
+            let mut hs_ctrl = crate::hybridspec::HybridSpecController::new(
+                st.max_verify,
+                crate::hybridspec::VerifyCostTier::TieredStreaming,
+            );
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                 let remain_gen = max_tokens.saturating_sub(generated.len());
                 let (raw_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
@@ -2481,7 +2530,8 @@ impl Glm53Model {
                 let td0 = Instant::now();
                 // Always draft with DFlash2 when loaded: on 320B 3-tier streaming, DFlash2 (~2.8 ms/rd)
                 // outperforms blind 6-gram prompt copy (98.9% vs 86% edit accept -> avoids ~96 ms wasted verify rounds).
-                let tree: DraftTree = {
+                let eff_conf = if use_hs { 0.0 } else { conf_threshold };
+                let mut tree: DraftTree = {
                     let dr = self.drafter.as_mut().unwrap();
                     let lin = &self.lin;
                     let glm = &self.glm;
@@ -2500,7 +2550,7 @@ impl Glm53Model {
                                 anchor,
                                 st.pos,
                                 cur_k,
-                                conf_threshold,
+                                eff_conf,
                                 st.max_verify,
                                 dcfg,
                             )?
@@ -2516,7 +2566,7 @@ impl Glm53Model {
                                 anchor,
                                 st.pos,
                                 cur_k,
-                                conf_threshold,
+                                eff_conf,
                                 st.max_verify,
                             )?
                         }
@@ -2533,7 +2583,7 @@ impl Glm53Model {
                                 anchor,
                                 st.pos,
                                 cur_k,
-                                conf_threshold,
+                                eff_conf,
                                 dcfg,
                             )?
                         } else {
@@ -2548,7 +2598,7 @@ impl Glm53Model {
                                 anchor,
                                 st.pos,
                                 cur_k,
-                                conf_threshold,
+                                eff_conf,
                             )?
                         };
                         let fpos = primary.len();
@@ -2557,8 +2607,14 @@ impl Glm53Model {
                             row_cum_probs,
                             fork_pos: fpos,
                             branch_b: Vec::new(),
+                            branch_b_ev_gain: 0.0,
                         }
                     }
+                };
+                let hs_pred_acc = if use_hs {
+                    Some(trim_draft_tree_hybridspec(&mut tree, &hs_ctrl))
+                } else {
+                    None
                 };
                 spec_stats.draft_secs += td0.elapsed().as_secs_f64();
 
@@ -2634,7 +2690,7 @@ impl Glm53Model {
                 let keep = commit_acc + 1;
                 let b_won_commit = branch_b_won && keep > trunk_len;
                 spec_stats.rounds += 1;
-                spec_stats.total_drafted += tree.primary.len();
+                spec_stats.total_drafted += tree.primary.len() + tree.branch_b.len();
                 spec_stats.total_accepted += commit_acc;
                 if b_won_commit {
                     spec_stats.tree_b_wins += 1;
@@ -2651,7 +2707,13 @@ impl Glm53Model {
                 committed_tokens.extend_from_slice(&accepted_toks[..commit_acc]);
                 decode_steps += keep;
                 spec_stats.commit_secs += tc0.elapsed().as_secs_f64();
-                ctrl.record_round(keep, tr_start.elapsed().as_secs_f64(), is_probe);
+                let round_secs = tr_start.elapsed().as_secs_f64();
+                ctrl.record_round(keep, round_secs, is_probe);
+                if let Some(pred_acc) = hs_pred_acc {
+                    if !stop_now {
+                        hs_ctrl.observe_round(rows, pred_acc, accepted, round_secs * 1000.0);
+                    }
+                }
 
                 if stop_now || generated.len() >= max_tokens {
                     break;
@@ -4797,6 +4859,11 @@ impl Glm53Model {
         let d = self.cfg.hidden;
         let vocab = self.cfg.vocab;
         let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
+        let use_hs = crate::hybridspec::hybridspec_enabled();
+        let mut hs_ctrl = crate::hybridspec::HybridSpecController::new(
+            st.max_verify,
+            crate::hybridspec::VerifyCostTier::TieredStreaming,
+        );
 
         while generated.len() < max_tokens && st.pos + 1 < st.max_ctx && !self.cfg.eos_tokens.contains(&anchor) {
             let (cur_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
@@ -4814,7 +4881,8 @@ impl Glm53Model {
             //    (6-gram prompt copy stays enabled for resident self-speculation without DFlash2.)
             let tr_start = Instant::now();
             let td0 = Instant::now();
-            let tree: DraftTree = {
+            let eff_conf = if use_hs { 0.0 } else { conf_threshold };
+            let mut tree: DraftTree = {
                 let dr = self.drafter.as_mut().ok_or("DFlash2 drafter not loaded")?;
                 let lin = &self.lin;
                 let glm = &self.glm;
@@ -4832,7 +4900,7 @@ impl Glm53Model {
                         anchor,
                         st.pos,
                         cur_k,
-                        conf_threshold,
+                        eff_conf,
                         st.max_verify,
                     )?
                 } else {
@@ -4847,7 +4915,7 @@ impl Glm53Model {
                         anchor,
                         st.pos,
                         cur_k,
-                        conf_threshold,
+                        eff_conf,
                     )?;
                     let fpos = primary.len();
                     DraftTree {
@@ -4855,8 +4923,14 @@ impl Glm53Model {
                         row_cum_probs,
                         fork_pos: fpos,
                         branch_b: Vec::new(),
+                        branch_b_ev_gain: 0.0,
                     }
                 }
+            };
+            let hs_pred_acc = if use_hs {
+                Some(trim_draft_tree_hybridspec(&mut tree, &hs_ctrl))
+            } else {
+                None
             };
             stats.draft_secs += td0.elapsed().as_secs_f64();
 
@@ -4884,7 +4958,7 @@ impl Glm53Model {
             let accepted = accepted_toks.len();
             let keep = accepted + 1;
             stats.rounds += 1;
-            stats.total_drafted += tree.primary.len();
+            stats.total_drafted += tree.primary.len() + tree.branch_b.len();
             stats.total_accepted += accepted;
             if branch_b_won {
                 stats.tree_b_wins += 1;
@@ -4916,7 +4990,13 @@ impl Glm53Model {
                 self.commit_verify(st, rows, keep)?;
             }
             stats.commit_secs += tc0.elapsed().as_secs_f64();
-            ctrl.record_round(keep, tr_start.elapsed().as_secs_f64(), is_probe);
+            let round_secs = tr_start.elapsed().as_secs_f64();
+            ctrl.record_round(keep, round_secs, is_probe);
+            if let Some(pred_acc) = hs_pred_acc {
+                if !hit_eos {
+                    hs_ctrl.observe_round(rows, pred_acc, accepted, round_secs * 1000.0);
+                }
+            }
 
             if hit_eos {
                 break;
@@ -10019,6 +10099,7 @@ mod tests {
             row_cum_probs: vec![1.0, 0.9, 0.5, 0.3],
             fork_pos: 1,
             branch_b: vec![serial[1], serial[2], wrong_b],
+            branch_b_ev_gain: 0.4,
         };
         let trunk_len = 1 + tree.fork_pos; // 2
         let branch_b_start = 1 + tree.primary.len(); // 4

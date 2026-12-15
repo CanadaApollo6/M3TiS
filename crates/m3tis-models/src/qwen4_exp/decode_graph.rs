@@ -214,9 +214,20 @@ impl DecodeGraphs {
         Ok(self.rows_with_taps(model, state, tokens)?.0)
     }
 
+    /// Returns whether verify graph `verify_width` is already captured and its read-only GDN mode.
+    pub fn cached_verify_readonly_gdn(&self, verify_width: usize) -> Option<bool> {
+        if verify_width < 2 {
+            return None;
+        }
+        self.verify
+            .get(verify_width - 2)
+            .and_then(|slot| slot.as_ref())
+            .map(VerifyGraph::is_readonly_gdn)
+    }
+
     /// Replay only the GDN + PLE state transitions for the first `accepted_tokens.len()` rows
-    /// of the last `verify_width`-row verify graph after `Snapshot::restore`, avoiding a full
-    /// 48-layer trunk re-run on partial MTP acceptance. Returns `true` if the commit graph ran.
+    /// of the last `verify_width`-row verify graph. In read-only HybridSpec mode this commits all
+    /// `1..=verify_width` accepted lengths via 2 fused multi-layer launches.
     pub fn replay_commit(
         &self,
         model: &Qwen4ExpModel,
@@ -224,7 +235,7 @@ impl DecodeGraphs {
         verify_width: usize,
         accepted_tokens: &[i32],
     ) -> Result<bool> {
-        if verify_width < 2 || accepted_tokens.is_empty() || accepted_tokens.len() >= verify_width {
+        if verify_width < 2 || accepted_tokens.is_empty() || accepted_tokens.len() > verify_width {
             return Ok(false);
         }
         let Some(Some(graph)) = self.verify.get(verify_width - 2) else {

@@ -19,6 +19,7 @@ use crate::engine::{
     SharedPrefixBatchResult, WaveAllocOutcome, MAX_SHARED_PREFIX_BATCH,
 };
 use crate::glm53::{DenseExl3Mode, ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::hybridspec::{hybridspec_enabled, hybridspec_wy_enabled, HybridSpecController, VerifyCostTier};
 use crate::prefix_disk::{
     digest_pack_identity, fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec, read_i32_le,
     read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
@@ -46,7 +47,7 @@ use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
-use m3tis_cuda::qwen35_ops::Qwen35Ops;
+use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::ark_gdn::ArkGdnAdapter;
@@ -1980,8 +1981,9 @@ pub struct Qwen35MoeState {
     h_step_ctrl: PinnedHostBuf, // [8] i32
     d_commit_ctrl: DeviceBuf,   // [8] i32
     h_commit_ctrl: PinnedHostBuf, // [8] i32
-    decode_graphs: HashMap<(usize, bool, usize, bool, bool, bool), CudaGraphExec>,
-    commit_graph: Option<CudaGraphExec>,
+    decode_graphs: HashMap<(usize, bool, usize, bool, bool, bool, bool), CudaGraphExec>,
+    commit_graph: Option<(bool, bool, CudaGraphExec)>,
+    d_gdn_commit_descs: Option<(usize, DeviceBuf)>,
     // Optional DFlash / DFlash2 target tap buffer (`[max_chunk, n_taps * D]` bf16) + rolling ctx log
     taps_bf16: Option<DeviceBuf>,
     drafter_ctx_log: Vec<u16>,
@@ -2301,6 +2303,7 @@ impl Qwen35MoeState {
             h_commit_ctrl,
             decode_graphs: HashMap::new(),
             commit_graph: None,
+            d_gdn_commit_descs: None,
             taps_bf16,
             drafter_ctx_log: Vec::new(),
             drafter_ctx_cap: 0,
@@ -5339,7 +5342,8 @@ impl Qwen35MoeModel {
                 self.compute_stream
                     .htod_async(st.d_step_ctrl.ptr(), st.h_step_ctrl.as_ptr(), 32)?;
             }
-            let gkey = (m, commit_state, compute_logits_rows, greedy_argmax, capture_taps, has_cold);
+            let use_wy = !commit_state && m >= 2 && hybridspec_enabled() && hybridspec_wy_enabled();
+            let gkey = (m, commit_state, compute_logits_rows, greedy_argmax, capture_taps, has_cold, use_wy);
             if !st.decode_graphs.contains_key(&gkey) {
                 let ctrl_ptr = st.d_step_ctrl.ptr();
                 self.compute_stream.begin_capture()?;
@@ -5510,21 +5514,40 @@ impl Qwen35MoeModel {
                         commit_state,
                     )?;
                     let s_out_ptr = if commit_state { st.gdn_states[li].ptr() } else { 0 };
-                    self.ops.gdn_step_strided(
-                        &self.compute_stream,
-                        qkv_conv_ptr,
-                        a_ptr,
-                        b_ptr,
-                        la.a_log.ptr(),
-                        la.dt_bias.ptr(),
-                        st.gdn_states[li].ptr(),
-                        s_out_ptr,
-                        st.gdn_out_f32.ptr(),
-                        m,
-                        nh_k,
-                        nh_v,
-                        2 * nh_v,
-                    )?;
+                    if !commit_state && m >= 2 && hybridspec_enabled() && hybridspec_wy_enabled() {
+                        self.ops.gdn_verify_wy(
+                            &self.compute_stream,
+                            qkv_conv_ptr,
+                            a_ptr,
+                            b_ptr,
+                            la.a_log.ptr(),
+                            la.dt_bias.ptr(),
+                            st.gdn_states[li].ptr(),
+                            0,
+                            st.gdn_out_f32.ptr(),
+                            m,
+                            nh_k,
+                            nh_v,
+                            2 * nh_v,
+                            0,
+                        )?;
+                    } else {
+                        self.ops.gdn_step_strided(
+                            &self.compute_stream,
+                            qkv_conv_ptr,
+                            a_ptr,
+                            b_ptr,
+                            la.a_log.ptr(),
+                            la.dt_bias.ptr(),
+                            st.gdn_states[li].ptr(),
+                            s_out_ptr,
+                            st.gdn_out_f32.ptr(),
+                            m,
+                            nh_k,
+                            nh_v,
+                            2 * nh_v,
+                        )?;
+                    }
                     self.ops.rmsnorm_gated_strided(
                         &self.compute_stream,
                         st.gdn_out_f32.ptr(),
@@ -6518,6 +6541,46 @@ impl Qwen35MoeModel {
         let qkvz_stride = c_dim + val_dim;
         let nh_k = self.cfg.linear_num_key_heads;
         let nh_v = self.cfg.linear_num_value_heads;
+        let num_lin = st.conv_states.len();
+        let use_hs = hybridspec_enabled() && num_lin > 0;
+        let use_wy = use_hs && hybridspec_wy_enabled();
+        let gdn_descs_ptr = if use_hs {
+            let model_key = self.layers.as_ptr() as usize;
+            let needs_init = match &st.d_gdn_commit_descs {
+                Some((k, _)) => *k != model_key,
+                None => true,
+            };
+            if needs_init {
+                let mut descs = vec![GdnCommitLayerDesc::default(); num_lin];
+                for layer in &self.layers {
+                    if let LayerAttn::Linear(la) = &layer.attn {
+                        let li = la.lin_idx;
+                        descs[li] = GdnCommitLayerDesc {
+                            qkv_raw: st.verify_qkvz[li].ptr(),
+                            conv_state: st.conv_states[li].ptr(),
+                            qkv_conv: st.verify_qkv_conv[li].ptr(),
+                            a_f32: st.verify_ab[li].ptr(),
+                            b_f32: st.verify_ab[li].at(nh_v * 4),
+                            a_log: la.a_log.ptr(),
+                            dt_bias: la.dt_bias.ptr(),
+                            s_io: st.gdn_states[li].ptr(),
+                        };
+                    }
+                }
+                let bytes = descs.len() * std::mem::size_of::<GdnCommitLayerDesc>();
+                let d_buf = self.ctx.alloc_device(bytes)?;
+                unsafe {
+                    self.compute_stream
+                        .htod_async(d_buf.ptr(), descs.as_ptr() as *const u8, bytes)?;
+                }
+                self.compute_stream.synchronize()?;
+                st.d_gdn_commit_descs = Some((model_key, d_buf));
+                st.commit_graph = None;
+            }
+            st.d_gdn_commit_descs.as_ref().unwrap().1.ptr()
+        } else {
+            0
+        };
         if self.graphs_enabled {
             let cctrl = st.h_commit_ctrl.as_i32_mut();
             cctrl[0] = st.pos as i32;
@@ -6526,39 +6589,75 @@ impl Qwen35MoeModel {
                 self.compute_stream
                     .htod_async(st.d_commit_ctrl.ptr(), st.h_commit_ctrl.as_ptr(), 32)?;
             }
-            if st.commit_graph.is_none() {
+            if st.commit_graph.as_ref().is_none_or(|(hs, wy, _)| *hs != use_hs || *wy != use_wy) {
                 let ctrl_ptr = st.d_commit_ctrl.ptr();
                 self.compute_stream.begin_capture()?;
                 let cap_res: Result<(), Box<dyn Error>> = (|| {
+                    if use_hs {
+                        self.ops.conv1d_commit_multi(
+                            &self.compute_stream,
+                            gdn_descs_ptr,
+                            num_lin,
+                            accept_len,
+                            c_dim,
+                            qkvz_stride,
+                            ctrl_ptr,
+                        )?;
+                        if use_wy {
+                            self.ops.gdn_commit_wy_multi(
+                                &self.compute_stream,
+                                gdn_descs_ptr,
+                                num_lin,
+                                accept_len,
+                                nh_k,
+                                nh_v,
+                                2 * nh_v,
+                                ctrl_ptr,
+                            )?;
+                        } else {
+                            self.ops.gdn_commit_exact_multi(
+                                &self.compute_stream,
+                                gdn_descs_ptr,
+                                num_lin,
+                                accept_len,
+                                nh_k,
+                                nh_v,
+                                2 * nh_v,
+                                ctrl_ptr,
+                            )?;
+                        }
+                    }
                     for layer in &self.layers {
                         match &layer.attn {
                             LayerAttn::Linear(la) => {
-                                let li = la.lin_idx;
-                                self.ops.conv1d_commit_strided_ctrl(
-                                    &self.compute_stream,
-                                    st.verify_qkvz[li].ptr(),
-                                    st.conv_states[li].ptr(),
-                                    accept_len,
-                                    c_dim,
-                                    qkvz_stride,
-                                    ctrl_ptr,
-                                )?;
-                                self.ops.gdn_step_strided_ctrl(
-                                    &self.compute_stream,
-                                    st.verify_qkv_conv[li].ptr(),
-                                    st.verify_ab[li].ptr(),
-                                    st.verify_ab[li].at(nh_v * 4),
-                                    la.a_log.ptr(),
-                                    la.dt_bias.ptr(),
-                                    st.gdn_states[li].ptr(),
-                                    st.gdn_states[li].ptr(),
-                                    0,
-                                    accept_len,
-                                    nh_k,
-                                    nh_v,
-                                    2 * nh_v,
-                                    ctrl_ptr,
-                                )?;
+                                if !use_hs {
+                                    let li = la.lin_idx;
+                                    self.ops.conv1d_commit_strided_ctrl(
+                                        &self.compute_stream,
+                                        st.verify_qkvz[li].ptr(),
+                                        st.conv_states[li].ptr(),
+                                        accept_len,
+                                        c_dim,
+                                        qkvz_stride,
+                                        ctrl_ptr,
+                                    )?;
+                                    self.ops.gdn_step_strided_ctrl(
+                                        &self.compute_stream,
+                                        st.verify_qkv_conv[li].ptr(),
+                                        st.verify_ab[li].ptr(),
+                                        st.verify_ab[li].at(nh_v * 4),
+                                        la.a_log.ptr(),
+                                        la.dt_bias.ptr(),
+                                        st.gdn_states[li].ptr(),
+                                        st.gdn_states[li].ptr(),
+                                        0,
+                                        accept_len,
+                                        nh_k,
+                                        nh_v,
+                                        2 * nh_v,
+                                        ctrl_ptr,
+                                    )?;
+                                }
                             }
                             LayerAttn::Full(fa) => {
                                 if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
@@ -6588,37 +6687,73 @@ impl Qwen35MoeModel {
                     self.compute_stream.abort_capture();
                     return Err(e);
                 }
-                st.commit_graph = Some(self.compute_stream.end_capture_instantiate()?);
+                st.commit_graph = Some((use_hs, use_wy, self.compute_stream.end_capture_instantiate()?));
             }
-            st.commit_graph.as_ref().unwrap().launch(&self.compute_stream)?;
+            st.commit_graph.as_ref().unwrap().2.launch(&self.compute_stream)?;
         } else {
+            if use_hs {
+                self.ops.conv1d_commit_multi(
+                    &self.compute_stream,
+                    gdn_descs_ptr,
+                    num_lin,
+                    accept_len,
+                    c_dim,
+                    qkvz_stride,
+                    0,
+                )?;
+                if use_wy {
+                    self.ops.gdn_commit_wy_multi(
+                        &self.compute_stream,
+                        gdn_descs_ptr,
+                        num_lin,
+                        accept_len,
+                        nh_k,
+                        nh_v,
+                        2 * nh_v,
+                        0,
+                    )?;
+                } else {
+                    self.ops.gdn_commit_exact_multi(
+                        &self.compute_stream,
+                        gdn_descs_ptr,
+                        num_lin,
+                        accept_len,
+                        nh_k,
+                        nh_v,
+                        2 * nh_v,
+                        0,
+                    )?;
+                }
+            }
             for layer in &self.layers {
                 match &layer.attn {
                     LayerAttn::Linear(la) => {
-                        let li = la.lin_idx;
-                        self.ops.conv1d_commit_strided(
-                            &self.compute_stream,
-                            st.verify_qkvz[li].ptr(),
-                            st.conv_states[li].ptr(),
-                            accept_len,
-                            c_dim,
-                            qkvz_stride,
-                        )?;
-                        self.ops.gdn_step_strided(
-                            &self.compute_stream,
-                            st.verify_qkv_conv[li].ptr(),
-                            st.verify_ab[li].ptr(),
-                            st.verify_ab[li].at(nh_v * 4),
-                            la.a_log.ptr(),
-                            la.dt_bias.ptr(),
-                            st.gdn_states[li].ptr(),
-                            st.gdn_states[li].ptr(),
-                            0,
-                            accept_len,
-                            nh_k,
-                            nh_v,
-                            2 * nh_v,
-                        )?;
+                        if !use_hs {
+                            let li = la.lin_idx;
+                            self.ops.conv1d_commit_strided(
+                                &self.compute_stream,
+                                st.verify_qkvz[li].ptr(),
+                                st.conv_states[li].ptr(),
+                                accept_len,
+                                c_dim,
+                                qkvz_stride,
+                            )?;
+                            self.ops.gdn_step_strided(
+                                &self.compute_stream,
+                                st.verify_qkv_conv[li].ptr(),
+                                st.verify_ab[li].ptr(),
+                                st.verify_ab[li].at(nh_v * 4),
+                                la.a_log.ptr(),
+                                la.dt_bias.ptr(),
+                                st.gdn_states[li].ptr(),
+                                st.gdn_states[li].ptr(),
+                                0,
+                                accept_len,
+                                nh_k,
+                                nh_v,
+                                2 * nh_v,
+                            )?;
+                        }
                     }
                     LayerAttn::Full(fa) => {
                         if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
@@ -7168,6 +7303,15 @@ impl Qwen35MoeModel {
                 let block_size = self.drafter.as_ref().unwrap().cfg.block_size;
                 let mask_id = self.drafter.as_ref().unwrap().cfg.mask_token_id;
                 let d = self.cfg.hidden_size;
+                let use_hs = hybridspec_enabled();
+                let hs_tier = if self.all_experts_in_vram {
+                    VerifyCostTier::VramResident
+                } else if self.all_experts_in_vram_plus_ram {
+                    VerifyCostTier::TieredRam
+                } else {
+                    VerifyCostTier::TieredStreaming
+                };
+                let mut hs_ctrl = HybridSpecController::new(max_drafts.saturating_add(1), hs_tier);
 
                 while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                     let pos0 = st.pos;
@@ -7279,11 +7423,13 @@ impl Qwen35MoeModel {
 
                     // 1. Propose `k` speculative tokens: try exact 6-gram prompt/history copy first (<5 us CPU, 0 ms GPU!),
                     //    up to 7 tokens (stays in fast m8 swapped-operand graph!), falling back to DFlash on novel spans.
+                    let t_round = Instant::now();
                     let t_dr = Instant::now();
                     let copy_d = max_drafts
                         .min(7)
                         .min(max_room.saturating_sub(1))
                         .min(remain_gen.saturating_sub(1));
+                    let mut hs_pred_accept: Option<f64> = None;
                     let drafts = if let Some(copied) = (self.use_ngram_copy && dice_cfg.is_none())
                         .then(|| crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d))
                         .flatten()
@@ -7296,7 +7442,8 @@ impl Qwen35MoeModel {
                         let lin = &self.linear;
                         let exl3_dense = self.exl3_dense.as_ref().map(|(k, s)| (k, s));
                         let stream = &self.compute_stream;
-                        if let Some(dcfg) = dice_cfg {
+                        let eff_conf = if use_hs { 0.0 } else { conf_threshold };
+                        let (mut ds, slot_probs) = if let Some(dcfg) = dice_cfg {
                             dr.propose_dice(
                                 stream,
                                 lin,
@@ -7307,12 +7454,11 @@ impl Qwen35MoeModel {
                                 cur_tok,
                                 pos0,
                                 want_d,
-                                conf_threshold,
+                                eff_conf,
                                 dcfg,
                             )?
-                            .0
                         } else {
-                            dr.propose(
+                            dr.propose_with_probs(
                                 stream,
                                 lin,
                                 |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
@@ -7322,9 +7468,20 @@ impl Qwen35MoeModel {
                                 cur_tok,
                                 pos0,
                                 want_d,
-                                conf_threshold,
+                                eff_conf,
                             )?
+                        };
+                        if use_hs && !ds.is_empty() {
+                            let cum = HybridSpecController::marginals_to_cumulative(&slot_probs);
+                            let chosen_k = hs_ctrl
+                                .choose_draft_len_from_cumulative(&cum, 1, ds.len())
+                                .max(1)
+                                .min(ds.len());
+                            ds.truncate(chosen_k);
+                            hs_pred_accept =
+                                Some(HybridSpecController::expected_accept_raw(&cum, chosen_k));
                         }
+                        ds
                     };
                     spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
                     let k = drafts.len();
@@ -7334,8 +7491,10 @@ impl Qwen35MoeModel {
                     let m = verify_toks.len();
 
                     // 2. Single parallel target verify pass (non-mutating on conv/GDN state!) + capture taps + GPU greedy/DICE pick
+                    let graphs_before = st.decode_graphs.len();
                     let t_ver = Instant::now();
                     self.forward_chunk(st, &verify_toks, pos0, false, m, true, true, fwd_opts)?;
+                    let captured_graph = st.decode_graphs.len() > graphs_before;
                     if let Some(dcfg) = dice_cfg {
                         self.dice.sample_f32(
                             &self.compute_stream,
@@ -7430,6 +7589,17 @@ impl Qwen35MoeModel {
                     spec_stats.total_drafted += k;
                     spec_stats.total_accepted += commit_len.saturating_sub(1);
                     decode_steps += commit_len;
+                    if let Some(pred_acc) = hs_pred_accept {
+                        if !aborted && hit_stop_tok.is_none() {
+                            hs_ctrl.observe_round_ext(
+                                m,
+                                pred_acc,
+                                accept_len.saturating_sub(1),
+                                t_round.elapsed().as_secs_f64() * 1000.0,
+                                captured_graph,
+                            );
+                        }
+                    }
 
                     if aborted {
                         break;

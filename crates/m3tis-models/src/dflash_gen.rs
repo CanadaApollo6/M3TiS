@@ -1619,18 +1619,50 @@ impl DFlashGenDrafter {
         G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
     {
+        Ok(self
+            .propose_with_probs(
+                stream,
+                lin,
+                gather_bf16,
+                apply_lm_head,
+                anchor,
+                pos,
+                max_drafts,
+                conf_threshold,
+            )?
+            .0)
+    }
+
+    /// Same as `propose`, also returning per-slot marginal confidence `slot_probs[t]` for HybridSpec.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_with_probs<G, H>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        gather_bf16: G,
+        apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+    ) -> Result<(Vec<i32>, Vec<f64>), Box<dyn Error>>
+    where
+        G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+    {
         type NoPrep = fn(&Stream, CuDevicePtr, CuDevicePtr, usize, bool) -> Result<(), Box<dyn Error>>;
         let n_draft = self.run_propose_gpu::<G, H, NoPrep>(
             stream, lin, gather_bf16, None, apply_lm_head, anchor, pos, max_drafts,
         )?;
-        let (drafts, _) = self.select_draft_path(anchor, n_draft, conf_threshold, 0.0, 1.0, None);
-        Ok(drafts)
+        let (drafts, _, slot_probs) =
+            self.select_draft_path(anchor, n_draft, conf_threshold, 0.0, 1.0, None);
+        Ok((drafts, slot_probs))
     }
 
     /// Propose greedy (`rng_state = None`) or stochastic (`rng_state = Some(...)`) speculative draft tokens
-    /// without an extra GPU input transform hook, returning `(draft_tokens, draft_top16_f64_dists)`.
+    /// without an extra GPU input transform hook, returning `(draft_tokens, draft_top16_f64_dists, slot_probs)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn propose_sampled<G, H>(
+    pub(crate) fn propose_sampled_with_probs<G, H>(
         &mut self,
         stream: &Stream,
         lin: &LinearKernels,
@@ -1643,7 +1675,7 @@ impl DFlashGenDrafter {
         temperature: f32,
         top_p: f32,
         rng_state: Option<&mut u64>,
-    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f64)>>), Box<dyn Error>>
+    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f64)>>, Vec<f64>), Box<dyn Error>>
     where
         G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
@@ -1657,10 +1689,9 @@ impl DFlashGenDrafter {
 
     /// Propose greedy (`rng_state = None`) or stochastic (`rng_state = Some(...)`) speculative draft tokens
     /// with an in-graph GPU input preparation hook (`prepare_x(stream, src_y, dst_x, block, has_mask_ov)`),
-    /// e.g. Inkling-2's target `embed_norm` RMSNorm. Captured CUDA graphs replay the first callback's kernels
-    /// and device pointers for a given draft count, so the transform and its pointers must remain fixed.
+    /// e.g. Inkling-2's target `embed_norm` RMSNorm, returning `(draft_tokens, draft_top16_f32_dists, slot_probs)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn propose_with_x_prep<G, H, P>(
+    pub(crate) fn propose_with_x_prep_and_probs<G, H, P>(
         &mut self,
         stream: &Stream,
         lin: &LinearKernels,
@@ -1674,7 +1705,7 @@ impl DFlashGenDrafter {
         temperature: f32,
         top_p: f32,
         rng_state: Option<&mut u64>,
-    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f32)>>), Box<dyn Error>>
+    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f32)>>, Vec<f64>), Box<dyn Error>>
     where
         G: FnMut(&[i32], Option<&[u16]>, &mut [u16]),
         H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
@@ -1683,13 +1714,13 @@ impl DFlashGenDrafter {
         let n_draft = self.run_propose_gpu(
             stream, lin, gather_bf16, Some(prepare_x), apply_lm_head, anchor, pos, max_drafts,
         )?;
-        let (drafts, dists_f64) =
+        let (drafts, dists_f64, slot_probs) =
             self.select_draft_path(anchor, n_draft, conf_threshold, temperature, top_p, rng_state);
         let dists_f32 = dists_f64
             .into_iter()
             .map(|d| d.into_iter().map(|(id, p)| (id, p as f32)).collect())
             .collect();
-        Ok((drafts, dists_f32))
+        Ok((drafts, dists_f32, slot_probs))
     }
 
     /// Propose up to `max_drafts` speculative tokens using DICE synchronized Gumbel-Max
@@ -1763,7 +1794,7 @@ impl DFlashGenDrafter {
         temperature: f32,
         top_p: f32,
         mut rng_state: Option<&mut u64>,
-    ) -> (Vec<i32>, Vec<Vec<(usize, f64)>>) {
+    ) -> (Vec<i32>, Vec<Vec<(usize, f64)>>, Vec<f64>) {
         #[inline]
         fn softcap(v: f32, cap: Option<f32>) -> f32 {
             if !v.is_finite() {
@@ -1783,6 +1814,7 @@ impl DFlashGenDrafter {
         let stochastic = rng_state.is_some() && temperature > 1e-5;
         let mut drafts = Vec::with_capacity(n_draft);
         let mut dists = Vec::with_capacity(if stochastic { n_draft } else { 0 });
+        let mut slot_probs = Vec::with_capacity(n_draft);
 
         if let Some(ref mut sel) = self.selector {
             let rank = sel.rank;
@@ -1853,6 +1885,8 @@ impl DFlashGenDrafter {
                     c_ids[best]
                 };
                 drafts.push(chosen);
+                // Record distribution-only top-1 confidence (independent of stochastic RNG draw).
+                slot_probs.push(prob);
                 prev = (chosen.max(0) as usize).min(book_vocab - 1);
             }
         } else {
@@ -1870,20 +1904,20 @@ impl DFlashGenDrafter {
                         }
                     }
                 }
-                if conf_threshold > 0.0 {
-                    let max_v = scores[best];
-                    let mut z = 0.0f64;
+                let max_v = scores[best];
+                let mut z = 0.0f64;
+                if max_v.is_finite() {
                     for &v in &scores {
                         if v.is_finite() {
                             z += ((v - max_v) as f64).exp();
                         }
                     }
-                    let prob = 1.0 / z.max(1.0);
-                    if t > 0 && conf_threshold > 0.0 && cum_prob * prob < conf_threshold {
-                        break;
-                    }
-                    cum_prob *= prob;
                 }
+                let prob = 1.0 / z.max(1.0);
+                if t > 0 && conf_threshold > 0.0 && cum_prob * prob < conf_threshold {
+                    break;
+                }
+                cum_prob *= prob;
                 let chosen = if stochastic {
                     let u = next_u01_f64(rng_state.as_deref_mut().unwrap());
                     let (picked, kept) = sample_candidates_top_p_f64(
@@ -1901,9 +1935,11 @@ impl DFlashGenDrafter {
                     c_ids[best]
                 };
                 drafts.push(chosen);
+                // Record distribution-only top-1 confidence (independent of stochastic RNG draw).
+                slot_probs.push(prob);
             }
         }
-        (drafts, dists)
+        (drafts, dists, slot_probs)
     }
 
     fn select_draft_path_dice(

@@ -573,6 +573,569 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gdn_step(
     }
 }
 
+// Per-layer device-pointer descriptor for multi-layer fused conv1d + HybridSpec WY GDN commit.
+// Must match `#[repr(C)] pub struct GdnCommitLayerDesc` in `m3tis-cuda/src/qwen35_ops.rs`.
+struct M3tisGdnCommitLayerDesc {
+    const __nv_bfloat16* qkv_raw;
+    __nv_bfloat16* conv_state;
+    const __nv_bfloat16* qkv_conv;
+    const float* a_f32;
+    const float* b_f32;
+    const float* a_log;
+    const float* dt_bias;
+    float* s_io;
+};
+
+// 3b. Multi-layer fused conv1d state commit across `num_layers` linear layers in ONE launch.
+// Launch: grid((C + 255) / 256, num_layers, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_conv1d_commit_multi(
+    const M3tisGdnCommitLayerDesc* __restrict__ descs,
+    int32_t num_layers,
+    int32_t commit_rows,
+    int32_t C,
+    int32_t in_stride,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    const int li = blockIdx.y;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (ctrl_ptr != nullptr) commit_rows = ctrl_ptr[4];
+    if (li >= num_layers || c >= C || commit_rows <= 0) return;
+
+    const M3tisGdnCommitLayerDesc d = descs[li];
+    const __nv_bfloat16* __restrict__ qkv_raw = d.qkv_raw;
+    __nv_bfloat16* __restrict__ conv_state = d.conv_state;
+
+    __nv_bfloat16 n0, n1, n2;
+    if (commit_rows >= 3) {
+        n0 = qkv_raw[(size_t)(commit_rows - 3) * in_stride + c];
+        n1 = qkv_raw[(size_t)(commit_rows - 2) * in_stride + c];
+        n2 = qkv_raw[(size_t)(commit_rows - 1) * in_stride + c];
+    } else if (commit_rows == 2) {
+        n0 = conv_state[(size_t)2 * C + c];
+        n1 = qkv_raw[(size_t)0 * in_stride + c];
+        n2 = qkv_raw[(size_t)1 * in_stride + c];
+    } else {
+        n0 = conv_state[(size_t)1 * C + c];
+        n1 = conv_state[(size_t)2 * C + c];
+        n2 = qkv_raw[(size_t)0 * in_stride + c];
+    }
+    conv_state[(size_t)0 * C + c] = n0;
+    conv_state[(size_t)1 * C + c] = n1;
+    conv_state[(size_t)2 * C + c] = n2;
+}
+
+// 3c. HybridSpec (arXiv:2611.04055 Eq. 7) block-parallel WY GatedDeltaNet verify/step kernel.
+// Processes `rows` in chunks of up to 16 tokens with ONE read pass over S_0 per chunk,
+// parallel lower-triangular K-K / Q-K precomputation, and a register-only triangular solve
+// (zero sequential S mutations when `s_out == nullptr` and `rows <= 16`).
+// Launch: grid(nh_v, 4, 1), block(32, 4, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gdn_verify_wy(
+    const __nv_bfloat16* __restrict__ qkv_conv, // [rows, 2*nh_k*128 + nh_v*128]
+    const float* __restrict__ a_f32,            // [rows, ab_stride]
+    const float* __restrict__ b_f32,            // [rows, ab_stride]
+    const float* __restrict__ a_log,            // [nh_v] fp32
+    const float* __restrict__ dt_bias,          // [nh_v] fp32
+    const float* s_in,                          // [nh_v, 128, 128] fp32 (may alias s_out)
+    float* s_out,                               // nullable [nh_v, 128, 128] fp32 (may alias s_in)
+    float* __restrict__ out_f32,                // nullable [rows, nh_v, 128] fp32
+    int32_t rows,
+    int32_t nh_k,
+    int32_t nh_v,
+    int32_t ab_stride,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    if (ctrl_ptr != nullptr) rows = ctrl_ptr[4];
+    if (rows <= 0) return;
+
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y; // 0..3 -> 32 columns of V
+    const int tx = threadIdx.x;   // 0..31 -> local V column
+    const int ty = threadIdx.y;   // 0..3  -> 32 rows of K
+    const int tid = ty * 32 + tx; // 0..127
+    const int v_col = v_blk * 32 + tx;
+
+    const int groups = nh_v / nh_k;
+    const int hk = hv / groups;
+    const int key_dim = nh_k * 128;
+    const int C = 2 * key_dim + nh_v * 128;
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = s_in[s_base + (size_t)k_idx * 128 + v_col];
+    }
+
+    __shared__ float q_sh[16][128];
+    __shared__ float k_sh[16][128];
+    __shared__ float kk_sh[16][16];
+    __shared__ float qk_sh[16][16];
+    __shared__ float red[4][16][32];
+    __shared__ float g_sh[16];
+    __shared__ float beta_sh[16];
+    __shared__ float cum_dec_sh[16];
+
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+    const bool want_out = (out_f32 != nullptr);
+
+    for (int base = 0; base < rows; base += 16) {
+        const int m = (rows - base < 16) ? (rows - base) : 16;
+
+        // 1. Load unnormalized q, k + compute warp sums + load decay/beta scalars.
+        for (int t = 0; t < m; ++t) {
+            const size_t row_off = (size_t)(base + t) * C;
+            const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+            k_sh[t][tid] = kv;
+            const float k2 = m3tis_q35::warp_sum(kv * kv);
+            if (tx == 0) {
+                red[ty][t][1] = k2;
+            }
+            if (want_out) {
+                const float qv = __bfloat162float(qkv_conv[row_off + (size_t)hk * 128 + tid]);
+                q_sh[t][tid] = qv;
+                const float q2 = m3tis_q35::warp_sum(qv * qv);
+                if (tx == 0) {
+                    red[ty][t][0] = q2;
+                }
+            }
+        }
+        if (tid < m) {
+            const float a_val = a_f32[(size_t)(base + tid) * ab_stride + hv];
+            const float b_val = b_f32[(size_t)(base + tid) * ab_stride + hv];
+            g_sh[tid] = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_b);
+            beta_sh[tid] = m3tis_q35::sigmoid_f32(b_val);
+        }
+        __syncthreads();
+
+        // 2. Normalize q_sh, k_sh in place & compute cumulative log-decay exp(sum_{i=0..t} g_i).
+        if (tid == 0) {
+            float acc_g = 0.0f;
+            for (int t = 0; t < m; ++t) {
+                acc_g += g_sh[t];
+                cum_dec_sh[t] = expf(acc_g);
+            }
+        }
+        for (int t = 0; t < m; ++t) {
+            const float k_norm = rsqrtf(red[0][t][1] + red[1][t][1] + red[2][t][1] + red[3][t][1] + 1e-6f);
+            k_sh[t][tid] *= k_norm;
+            if (want_out) {
+                const float q_norm = rsqrtf(red[0][t][0] + red[1][t][0] + red[2][t][0] + red[3][t][0] + 1e-6f)
+                    * m3tis_q35::INV_SQRT_128;
+                q_sh[t][tid] *= q_norm;
+            }
+        }
+        __syncthreads();
+
+        // 3. Parallel lower-triangular K-K (j < t) and Q-K (j <= t) decayed Gram matrices.
+        // Direct sum of g_sh[j+1..=t] avoids prefix-sum cancellation under extreme decays.
+        const int n_kk = (m * (m - 1)) >> 1;
+        if (tid < n_kk) {
+            int t = 1;
+            int acc = 0;
+            while (acc + t <= tid) {
+                acc += t;
+                ++t;
+            }
+            const int j = tid - acc;
+            float dot = 0.0f;
+#pragma unroll 4
+            for (int d = 0; d < 128; ++d) {
+                dot = fmaf(k_sh[j][d], k_sh[t][d], dot);
+            }
+            float log_d = 0.0f;
+            for (int r = j + 1; r <= t; ++r) {
+                log_d += g_sh[r];
+            }
+            kk_sh[t][j] = dot * expf(log_d);
+        }
+        if (want_out) {
+            const int n_qk = (m * (m + 1)) >> 1;
+            for (int idx = tid; idx < n_qk; idx += 128) {
+                int t = 0;
+                int acc = 0;
+                while (acc + t + 1 <= idx) {
+                    acc += t + 1;
+                    ++t;
+                }
+                const int j = idx - acc;
+                float dot = 0.0f;
+#pragma unroll 4
+                for (int d = 0; d < 128; ++d) {
+                    dot = fmaf(k_sh[j][d], q_sh[t][d], dot);
+                }
+                float log_d = 0.0f;
+                for (int r = j + 1; r <= t; ++r) {
+                    log_d += g_sh[r];
+                }
+                qk_sh[t][j] = dot * expf(log_d);
+            }
+        }
+        __syncthreads();
+
+        // 4. Single pass over S_0 projecting all m keys (and m queries if want_out).
+        float u_part[16];
+        float o0_part[16];
+        for (int t = 0; t < m; ++t) {
+            u_part[t] = 0.0f;
+            o0_part[t] = 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float sv = s_reg[j];
+            const int k_idx = ty * 32 + j;
+            for (int t = 0; t < m; ++t) {
+                u_part[t] = fmaf(sv, k_sh[t][k_idx], u_part[t]);
+                if (want_out) {
+                    o0_part[t] = fmaf(sv, q_sh[t][k_idx], o0_part[t]);
+                }
+            }
+        }
+        for (int t = 0; t < m; ++t) {
+            red[ty][t][tx] = u_part[t];
+        }
+        __syncthreads();
+
+        // 5. Register-only lower-triangular solve for delta[0..m] on warp 0.
+        float delta[16];
+        if (ty == 0) {
+            for (int t = 0; t < m; ++t) {
+                const float u_t = red[0][t][tx] + red[1][t][tx] + red[2][t][tx] + red[3][t][tx];
+                const float v_val = __bfloat162float(
+                    qkv_conv[(size_t)(base + t) * C + (size_t)(2 * key_dim) + (size_t)hv * 128 + v_col]
+                );
+                float kv_mem = cum_dec_sh[t] * u_t;
+                for (int j = 0; j < t; ++j) {
+                    kv_mem = fmaf(kk_sh[t][j], delta[j], kv_mem);
+                }
+                delta[t] = (v_val - kv_mem) * beta_sh[t];
+            }
+        }
+
+        if (want_out) {
+            __syncthreads();
+            for (int t = 0; t < m; ++t) {
+                red[ty][t][tx] = o0_part[t];
+            }
+            __syncthreads();
+            if (ty == 0) {
+                for (int t = 0; t < m; ++t) {
+                    const float o0_t = red[0][t][tx] + red[1][t][tx] + red[2][t][tx] + red[3][t][tx];
+                    float o_val = cum_dec_sh[t] * o0_t;
+                    for (int j = 0; j <= t; ++j) {
+                        o_val = fmaf(qk_sh[t][j], delta[j], o_val);
+                    }
+                    out_f32[((size_t)(base + t) * nh_v + hv) * 128 + v_col] = o_val;
+                }
+            }
+        }
+
+        // 6. Optional rank-m state update (skipped completely on single-chunk read-only verify!).
+        const bool need_state_update = (s_out != nullptr) || (base + m < rows);
+        if (need_state_update) {
+            __syncthreads();
+            if (ty == 0) {
+                float tail_g = 0.0f;
+                for (int t = m - 1; t >= 0; --t) {
+                    red[0][t][tx] = delta[t] * expf(tail_g);
+                    tail_g += g_sh[t];
+                }
+            }
+            __syncthreads();
+            const float chunk_dec = cum_dec_sh[m - 1];
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                float acc = s_reg[j] * chunk_dec;
+                const int k_idx = ty * 32 + j;
+                for (int t = 0; t < m; ++t) {
+                    acc = fmaf(k_sh[t][k_idx], red[0][t][tx], acc);
+                }
+                s_reg[j] = acc;
+            }
+        }
+        if (base + m < rows) {
+            __syncthreads();
+        }
+    }
+
+    if (s_out != nullptr) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int k_idx = ty * 32 + j;
+            s_out[s_base + (size_t)k_idx * 128 + v_col] = s_reg[j];
+        }
+    }
+}
+
+// 3d. Multi-layer fused HybridSpec WY GDN state commit across `num_layers` linear layers in ONE launch.
+// Omits Q/output path completely (~19.2 KiB smem -> high SM occupancy across all layers in blockIdx.z).
+// Launch: grid(nh_v, 4, num_layers), block(32, 4, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gdn_commit_wy_multi(
+    const M3tisGdnCommitLayerDesc* __restrict__ descs,
+    int32_t num_layers,
+    int32_t rows,
+    int32_t nh_k,
+    int32_t nh_v,
+    int32_t ab_stride,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    if (ctrl_ptr != nullptr) rows = ctrl_ptr[4];
+    const int li = blockIdx.z;
+    if (li >= num_layers || rows <= 0) return;
+
+    const M3tisGdnCommitLayerDesc d = descs[li];
+    const __nv_bfloat16* __restrict__ qkv_conv = d.qkv_conv;
+    const float* __restrict__ a_f32 = d.a_f32;
+    const float* __restrict__ b_f32 = d.b_f32;
+    float* __restrict__ s_io = d.s_io;
+
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y; // 0..3 -> 32 columns of V
+    const int tx = threadIdx.x;   // 0..31 -> local V column
+    const int ty = threadIdx.y;   // 0..3  -> 32 rows of K
+    const int tid = ty * 32 + tx; // 0..127
+    const int v_col = v_blk * 32 + tx;
+
+    const int groups = nh_v / nh_k;
+    const int hk = hv / groups;
+    const int key_dim = nh_k * 128;
+    const int C = 2 * key_dim + nh_v * 128;
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = s_io[s_base + (size_t)k_idx * 128 + v_col];
+    }
+
+    __shared__ float k_sh[16][128];
+    __shared__ float kk_sh[16][16];
+    __shared__ float red[4][16][32];
+    __shared__ float wdelta_sh[16][32];
+    __shared__ float g_sh[16];
+    __shared__ float beta_sh[16];
+    __shared__ float cum_dec_sh[16];
+
+    const float neg_exp_a = -expf(d.a_log[hv]);
+    const float dt_b = d.dt_bias[hv];
+
+    for (int base = 0; base < rows; base += 16) {
+        const int m = (rows - base < 16) ? (rows - base) : 16;
+
+        for (int t = 0; t < m; ++t) {
+            const size_t row_off = (size_t)(base + t) * C;
+            const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+            k_sh[t][tid] = kv;
+            const float k2 = m3tis_q35::warp_sum(kv * kv);
+            if (tx == 0) {
+                red[ty][t][0] = k2;
+            }
+        }
+        if (tid < m) {
+            const float a_val = a_f32[(size_t)(base + tid) * ab_stride + hv];
+            const float b_val = b_f32[(size_t)(base + tid) * ab_stride + hv];
+            g_sh[tid] = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_b);
+            beta_sh[tid] = m3tis_q35::sigmoid_f32(b_val);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float acc_g = 0.0f;
+            for (int t = 0; t < m; ++t) {
+                acc_g += g_sh[t];
+                cum_dec_sh[t] = expf(acc_g);
+            }
+        }
+        for (int t = 0; t < m; ++t) {
+            const float k_norm = rsqrtf(red[0][t][0] + red[1][t][0] + red[2][t][0] + red[3][t][0] + 1e-6f);
+            k_sh[t][tid] *= k_norm;
+        }
+        __syncthreads();
+
+        const int n_kk = (m * (m - 1)) >> 1;
+        if (tid < n_kk) {
+            int t = 1;
+            int acc = 0;
+            while (acc + t <= tid) {
+                acc += t;
+                ++t;
+            }
+            const int j = tid - acc;
+            float dot = 0.0f;
+#pragma unroll 4
+            for (int dd = 0; dd < 128; ++dd) {
+                dot = fmaf(k_sh[j][dd], k_sh[t][dd], dot);
+            }
+            float log_d = 0.0f;
+            for (int r = j + 1; r <= t; ++r) {
+                log_d += g_sh[r];
+            }
+            kk_sh[t][j] = dot * expf(log_d);
+        }
+        __syncthreads();
+
+        float u_part[16];
+        for (int t = 0; t < m; ++t) {
+            u_part[t] = 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float sv = s_reg[j];
+            const int k_idx = ty * 32 + j;
+            for (int t = 0; t < m; ++t) {
+                u_part[t] = fmaf(sv, k_sh[t][k_idx], u_part[t]);
+            }
+        }
+        for (int t = 0; t < m; ++t) {
+            red[ty][t][tx] = u_part[t];
+        }
+        __syncthreads();
+
+        if (ty == 0) {
+            float delta[16];
+            for (int t = 0; t < m; ++t) {
+                const float u_t = red[0][t][tx] + red[1][t][tx] + red[2][t][tx] + red[3][t][tx];
+                const float v_val = __bfloat162float(
+                    qkv_conv[(size_t)(base + t) * C + (size_t)(2 * key_dim) + (size_t)hv * 128 + v_col]
+                );
+                float kv_mem = cum_dec_sh[t] * u_t;
+                for (int j = 0; j < t; ++j) {
+                    kv_mem = fmaf(kk_sh[t][j], delta[j], kv_mem);
+                }
+                delta[t] = (v_val - kv_mem) * beta_sh[t];
+            }
+            float tail_g = 0.0f;
+            for (int t = m - 1; t >= 0; --t) {
+                wdelta_sh[t][tx] = delta[t] * expf(tail_g);
+                tail_g += g_sh[t];
+            }
+        }
+        __syncthreads();
+
+        const float chunk_dec = cum_dec_sh[m - 1];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            float acc = s_reg[j] * chunk_dec;
+            const int k_idx = ty * 32 + j;
+            for (int t = 0; t < m; ++t) {
+                acc = fmaf(k_sh[t][k_idx], wdelta_sh[t][tx], acc);
+            }
+            s_reg[j] = acc;
+        }
+        if (base + m < rows) {
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_io[s_base + (size_t)k_idx * 128 + v_col] = s_reg[j];
+    }
+}
+
+// 3e. Bit-exact multi-layer fused GDN state commit across `num_layers` linear layers in ONE launch.
+// Executes the exact sequential FP32 arithmetic of `m3tis_qwen35_gdn_step` (0-ULP parity, ~1 KiB smem)
+// without computing Q/output so greedy verification matches 1-row serial decode bit for bit.
+// Launch: grid(nh_v, 4, num_layers), block(32, 4, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gdn_commit_exact_multi(
+    const M3tisGdnCommitLayerDesc* __restrict__ descs,
+    int32_t num_layers,
+    int32_t rows,
+    int32_t nh_k,
+    int32_t nh_v,
+    int32_t ab_stride,
+    const int32_t* __restrict__ ctrl_ptr
+) {
+    if (ctrl_ptr != nullptr) rows = ctrl_ptr[4];
+    const int li = blockIdx.z;
+    if (li >= num_layers || rows <= 0) return;
+
+    const M3tisGdnCommitLayerDesc d = descs[li];
+    const __nv_bfloat16* __restrict__ qkv_conv = d.qkv_conv;
+    const float* __restrict__ a_f32 = d.a_f32;
+    const float* __restrict__ b_f32 = d.b_f32;
+    float* __restrict__ s_io = d.s_io;
+
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y; // 0..3 -> 32 columns of V
+    const int tx = threadIdx.x;   // 0..31 -> local V column
+    const int ty = threadIdx.y;   // 0..3  -> 32 rows of K
+    const int tid = ty * 32 + tx; // 0..127
+    const int v_col = v_blk * 32 + tx;
+
+    const int groups = nh_v / nh_k;
+    const int hk = hv / groups;
+    const int key_dim = nh_k * 128;
+    const int C = 2 * key_dim + nh_v * 128;
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = s_io[s_base + (size_t)k_idx * 128 + v_col];
+    }
+
+    __shared__ float k_sh[128];
+    __shared__ float red[4][32];
+    __shared__ float scalars[2];
+
+    const float neg_exp_a = -expf(d.a_log[hv]);
+    const float dt_b = d.dt_bias[hv];
+
+    for (int t = 0; t < rows; ++t) {
+        const size_t row_off = (size_t)t * C;
+        const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+        const float k2 = m3tis_q35::warp_sum(kv * kv);
+        if (tx == 0) {
+            red[ty][0] = k2;
+        }
+        if (tid == 0) {
+            const float a_val = a_f32[(size_t)t * ab_stride + hv];
+            const float b_val = b_f32[(size_t)t * ab_stride + hv];
+            const float g = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_b);
+            scalars[0] = expf(g);
+            scalars[1] = m3tis_q35::sigmoid_f32(b_val);
+        }
+        __syncthreads();
+
+        const float k_norm = rsqrtf(red[0][0] + red[1][0] + red[2][0] + red[3][0] + 1e-6f);
+        k_sh[tid] = kv * k_norm;
+        __syncthreads();
+
+        const float decay = scalars[0];
+        const float beta = scalars[1];
+        float kv_part = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            s_reg[j] *= decay;
+            kv_part = fmaf(s_reg[j], k_sh[ty * 32 + j], kv_part);
+        }
+        red[ty][tx] = kv_part;
+        __syncthreads();
+
+        const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+        const float v_val = __bfloat162float(qkv_conv[row_off + (size_t)(2 * key_dim) + (size_t)hv * 128 + v_col]);
+        const float delta = (v_val - kv_mem) * beta;
+
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int k_idx = ty * 32 + j;
+            s_reg[j] = fmaf(k_sh[k_idx], delta, s_reg[j]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_io[s_base + (size_t)k_idx * 128 + v_col] = s_reg[j];
+    }
+}
+
 // 4. Qwen3_5MoeRMSNormGated (NO +1.0!):
 // out[h, d] = bf16(bf16(rmsnorm(o[h, d], eps)) * w[d] * silu(z[h, d])).
 // Launch: grid(rows * nh_v, 1, 1), block(128, 1, 1)

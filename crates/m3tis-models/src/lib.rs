@@ -8,6 +8,7 @@ pub mod engine;
 pub mod ernie55;
 pub(crate) mod fs_private;
 pub mod glm53;
+pub mod hybridspec;
 pub mod inkling2;
 pub mod inkling2_dspark;
 mod inkling2_exl3;

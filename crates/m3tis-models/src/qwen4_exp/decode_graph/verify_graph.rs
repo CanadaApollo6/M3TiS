@@ -44,14 +44,17 @@ fn verify_replay() -> bool {
 }
 
 struct ReplayTrace {
+    readonly_gdn: bool,
     _ple_norm: DeviceBuf,
     _gdn_raw: Vec<DeviceBuf>,
+    _gdn_cv_layers: Vec<DeviceBuf>,
     _gdn_a: Vec<DeviceBuf>,
     _gdn_b: Vec<DeviceBuf>,
+    _gdn_descs: Option<DeviceBuf>,
     _dummy_ple: DeviceBuf,
-    _gdn_cv: DeviceBuf,
-    _gdn_o: DeviceBuf,
-    _gdn_pf_sc: DeviceBuf,
+    _gdn_cv: Option<DeviceBuf>,
+    _gdn_o: Option<DeviceBuf>,
+    _gdn_pf_sc: Option<DeviceBuf>,
     commit_graphs: Vec<CudaGraphExec>,
 }
 
@@ -194,21 +197,32 @@ impl VerifyGraph {
         let (routes_ready, experts_done) = (d.ctx.event()?, d.ctx.event()?);
 
         // Allocate compact GDN + PLE replay buffers when replay commit is enabled.
+        let readonly_gdn = verify_replay() && crate::hybridspec::hybridspec_enabled();
         let replay_bufs = if verify_replay() {
             let ple_norm = d.ctx.alloc_device(rows * dims.hd * 4)?;
             let mut gdn_raw = Vec::with_capacity(n_gdn);
+            let mut gdn_cv_layers = Vec::with_capacity(if readonly_gdn { n_gdn } else { 0 });
             let mut gdn_a = Vec::with_capacity(n_gdn);
             let mut gdn_b = Vec::with_capacity(n_gdn);
             for _ in 0..n_gdn {
                 gdn_raw.push(d.ctx.alloc_device(rows * dims.hd * 2)?);
+                if readonly_gdn {
+                    gdn_cv_layers.push(d.ctx.alloc_device(rows * dims.hd * 2)?);
+                }
                 gdn_a.push(d.ctx.alloc_device(rows * dims.gdn_v_heads * 4)?);
                 gdn_b.push(d.ctx.alloc_device(rows * dims.gdn_v_heads * 4)?);
             }
             let dummy_ple = d.ctx.alloc_device(rows * dims.hd * 4)?;
-            let gdn_cv = d.ctx.alloc_device(rows * dims.hd * 2)?;
-            let gdn_o = d.ctx.alloc_device(rows * dims.gdn_v_dim * 4)?;
-            let gdn_pf_sc = d.ctx.alloc_device(rows * (16 * 256 + dims.gdn_v_heads * 2) * 4)?;
-            Some((ple_norm, gdn_raw, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc))
+            let (gdn_cv, gdn_o, gdn_pf_sc) = if readonly_gdn {
+                (None, None, None)
+            } else {
+                (
+                    Some(d.ctx.alloc_device(rows * dims.hd * 2)?),
+                    Some(d.ctx.alloc_device(rows * dims.gdn_v_dim * 4)?),
+                    Some(d.ctx.alloc_device(rows * (16 * 256 + dims.gdn_v_heads * 2) * 4)?),
+                )
+            };
+            Some((ple_norm, gdn_raw, gdn_cv_layers, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc))
         } else {
             None
         };
@@ -221,6 +235,7 @@ impl VerifyGraph {
         d.decode_position = position.ptr();
         d.exact_rows.set(true);
         d.ark_verify_mode.set(true);
+        d.gdn_readonly_verify.set(readonly_gdn);
         if let (Some(t), Some(capture)) = (&taps, &model.dflash_taps) {
             *d.tap_capture.borrow_mut() = Some(TapCapture::new(
                 t.ptr(),
@@ -228,10 +243,11 @@ impl VerifyGraph {
                 layers,
             ));
         }
-        if let Some((ref ple_norm, ref gdn_raw, ref gdn_a, ref gdn_b, ..)) = replay_bufs {
+        if let Some((ref ple_norm, ref gdn_raw, ref gdn_cv_layers, ref gdn_a, ref gdn_b, ..)) = replay_bufs {
             *d.replay_capture.borrow_mut() = Some(ReplayCapture {
                 ple_norm: if has_ple { ple_norm.ptr() } else { 0 },
                 gdn_raw: gdn_raw.iter().map(DeviceBuf::ptr).collect(),
+                gdn_cv: gdn_cv_layers.iter().map(DeviceBuf::ptr).collect(),
                 gdn_a: gdn_a.iter().map(DeviceBuf::ptr).collect(),
                 gdn_b: gdn_b.iter().map(DeviceBuf::ptr).collect(),
                 gdn_cursor: 0,
@@ -418,6 +434,7 @@ impl VerifyGraph {
         let d = &mut model.dev;
         *d.tap_capture.borrow_mut() = None;
         *d.replay_capture.borrow_mut() = None;
+        d.gdn_readonly_verify.set(false);
         d.ark_verify_mode.set(false);
         d.exact_rows.set(false);
         d.decode_position = 0;
@@ -425,102 +442,208 @@ impl VerifyGraph {
         scratch.seal();
         let (dense, sparse) = graphs?;
 
-        // Capture lightweight GDN+PLE replay-commit graphs for widths `1..rows`.
-        let replay = if let Some((ple_norm, gdn_raw, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc)) = replay_bufs {
+        // Capture lightweight GDN+PLE replay-commit graphs.
+        // In HybridSpec read-only mode, captures `1..=rows` using 2 fused multi-layer launches
+        // (eliminating the 115 MiB GDN snapshot and 72 sequential per-layer launches!).
+        let replay = if let Some((ple_norm, gdn_raw, gdn_cv_layers, gdn_a, gdn_b, dummy_ple, gdn_cv, gdn_o, gdn_pf_sc)) = replay_bufs {
             let d = &model.dev;
-            let mut commit_graphs = Vec::with_capacity(rows - 1);
-            for keep in 1..rows {
-                let g = record_relaxed(&d.s, || {
-                    if has_ple {
-                        d.op.ple_conv(
-                            &d.s,
-                            dummy_ple.ptr(),
-                            dummy_ple.ptr(),
-                            ple_norm.ptr(),
-                            model.ple.conv.ptr(),
-                            state.ple_conv.ptr(),
-                            dims.hd,
-                            keep,
-                        )?;
-                    }
+            if readonly_gdn {
+                let gdn_descs = if n_gdn > 0 {
+                    let mut descs = Vec::with_capacity(n_gdn);
                     let mut gi = 0usize;
                     for (layer, mstate) in model.layers.iter().zip(&state.mixers) {
                         if let (Mixer::Gdn(gdn), MixerState::Gdn { conv, recurrent }) = (&layer.mixer, mstate) {
-                            if keep == 1 && fused_gdn() {
-                                d.op.gdn_conv_step(
-                                    &d.s,
-                                    gdn_raw[gi].ptr(),
-                                    gdn.conv.ptr(),
-                                    conv.ptr(),
-                                    gdn_a[gi].ptr(),
-                                    gdn_b[gi].ptr(),
-                                    gdn.a_log.ptr(),
-                                    gdn.dt.ptr(),
-                                    recurrent.ptr(),
-                                    gdn_o.ptr(),
-                                    d.gdn_done.ptr(),
-                                )?;
-                            } else {
-                                d.q.conv1d_silu(
-                                    &d.s,
-                                    gdn_raw[gi].ptr(),
-                                    gdn.conv.ptr(),
-                                    conv.ptr(),
-                                    gdn_cv.ptr(),
-                                    keep,
-                                    dims.hd,
-                                    true,
-                                )?;
-                                if keep > 1 && gdn_prefill() {
-                                    d.op.gdn_prefill(
-                                        &d.s,
-                                        gdn_cv.ptr(),
-                                        gdn_a[gi].ptr(),
-                                        gdn_b[gi].ptr(),
-                                        gdn.a_log.ptr(),
-                                        gdn.dt.ptr(),
-                                        recurrent.ptr(),
-                                        gdn_o.ptr(),
-                                        gdn_pf_sc.ptr(),
-                                        keep,
-                                        16,
-                                        dims.gdn_v_heads,
-                                    )?;
-                                } else {
-                                    d.q.gdn_step(
-                                        &d.s,
-                                        gdn_cv.ptr(),
-                                        gdn_a[gi].ptr(),
-                                        gdn_b[gi].ptr(),
-                                        gdn.a_log.ptr(),
-                                        gdn.dt.ptr(),
-                                        recurrent.ptr(),
-                                        recurrent.ptr(),
-                                        gdn_o.ptr(),
-                                        keep,
-                                        16,
-                                        dims.gdn_v_heads,
-                                    )?;
-                                }
-                            }
+                            descs.push(GdnCommitLayerDesc {
+                                qkv_raw: gdn_raw[gi].ptr(),
+                                conv_state: conv.ptr(),
+                                qkv_conv: gdn_cv_layers[gi].ptr(),
+                                a_f32: gdn_a[gi].ptr(),
+                                b_f32: gdn_b[gi].ptr(),
+                                a_log: gdn.a_log.ptr(),
+                                dt_bias: gdn.dt.ptr(),
+                                s_io: recurrent.ptr(),
+                            });
                             gi += 1;
                         }
                     }
-                    Ok(())
-                })?;
-                commit_graphs.push(g);
+                    let bytes = descs.len() * std::mem::size_of::<GdnCommitLayerDesc>();
+                    let buf = d.ctx.alloc_device(bytes)?;
+                    unsafe {
+                        d.s.htod_async(buf.ptr(), descs.as_ptr() as *const u8, bytes)?;
+                    }
+                    d.s.synchronize()?;
+                    Some(buf)
+                } else {
+                    None
+                };
+                let mut commit_graphs = Vec::with_capacity(rows);
+                for keep in 1..=rows {
+                    let g = record_relaxed(&d.s, || {
+                        if has_ple && keep < rows {
+                            d.op.ple_conv(
+                                &d.s,
+                                dummy_ple.ptr(),
+                                dummy_ple.ptr(),
+                                ple_norm.ptr(),
+                                model.ple.conv.ptr(),
+                                state.ple_conv.ptr(),
+                                dims.hd,
+                                keep,
+                            )?;
+                        }
+                        if let Some(ref descs_buf) = gdn_descs {
+                            d.q.conv1d_commit_multi(
+                                &d.s,
+                                descs_buf.ptr(),
+                                n_gdn,
+                                keep,
+                                dims.hd,
+                                dims.hd,
+                                0,
+                            )?;
+                            if crate::hybridspec::hybridspec_wy_enabled() {
+                                d.q.gdn_commit_wy_multi(
+                                    &d.s,
+                                    descs_buf.ptr(),
+                                    n_gdn,
+                                    keep,
+                                    16,
+                                    dims.gdn_v_heads,
+                                    dims.gdn_v_heads,
+                                    0,
+                                )?;
+                            } else {
+                                d.q.gdn_commit_exact_multi(
+                                    &d.s,
+                                    descs_buf.ptr(),
+                                    n_gdn,
+                                    keep,
+                                    16,
+                                    dims.gdn_v_heads,
+                                    dims.gdn_v_heads,
+                                    0,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    commit_graphs.push(g);
+                }
+                Some(ReplayTrace {
+                    readonly_gdn: true,
+                    _ple_norm: ple_norm,
+                    _gdn_raw: gdn_raw,
+                    _gdn_cv_layers: gdn_cv_layers,
+                    _gdn_a: gdn_a,
+                    _gdn_b: gdn_b,
+                    _gdn_descs: gdn_descs,
+                    _dummy_ple: dummy_ple,
+                    _gdn_cv: gdn_cv,
+                    _gdn_o: gdn_o,
+                    _gdn_pf_sc: gdn_pf_sc,
+                    commit_graphs,
+                })
+            } else {
+                let gdn_cv_buf = gdn_cv.as_ref().unwrap();
+                let gdn_o_buf = gdn_o.as_ref().unwrap();
+                let gdn_pf_sc_buf = gdn_pf_sc.as_ref().unwrap();
+                let mut commit_graphs = Vec::with_capacity(rows - 1);
+                for keep in 1..rows {
+                    let g = record_relaxed(&d.s, || {
+                        if has_ple {
+                            d.op.ple_conv(
+                                &d.s,
+                                dummy_ple.ptr(),
+                                dummy_ple.ptr(),
+                                ple_norm.ptr(),
+                                model.ple.conv.ptr(),
+                                state.ple_conv.ptr(),
+                                dims.hd,
+                                keep,
+                            )?;
+                        }
+                        let mut gi = 0usize;
+                        for (layer, mstate) in model.layers.iter().zip(&state.mixers) {
+                            if let (Mixer::Gdn(gdn), MixerState::Gdn { conv, recurrent }) = (&layer.mixer, mstate) {
+                                if keep == 1 && fused_gdn() {
+                                    d.op.gdn_conv_step(
+                                        &d.s,
+                                        gdn_raw[gi].ptr(),
+                                        gdn.conv.ptr(),
+                                        conv.ptr(),
+                                        gdn_a[gi].ptr(),
+                                        gdn_b[gi].ptr(),
+                                        gdn.a_log.ptr(),
+                                        gdn.dt.ptr(),
+                                        recurrent.ptr(),
+                                        gdn_o_buf.ptr(),
+                                        d.gdn_done.ptr(),
+                                    )?;
+                                } else {
+                                    d.q.conv1d_silu(
+                                        &d.s,
+                                        gdn_raw[gi].ptr(),
+                                        gdn.conv.ptr(),
+                                        conv.ptr(),
+                                        gdn_cv_buf.ptr(),
+                                        keep,
+                                        dims.hd,
+                                        true,
+                                    )?;
+                                    if keep > 1 && gdn_prefill() {
+                                        d.op.gdn_prefill(
+                                            &d.s,
+                                            gdn_cv_buf.ptr(),
+                                            gdn_a[gi].ptr(),
+                                            gdn_b[gi].ptr(),
+                                            gdn.a_log.ptr(),
+                                            gdn.dt.ptr(),
+                                            recurrent.ptr(),
+                                            gdn_o_buf.ptr(),
+                                            gdn_pf_sc_buf.ptr(),
+                                            keep,
+                                            16,
+                                            dims.gdn_v_heads,
+                                        )?;
+                                    } else {
+                                        d.q.gdn_step(
+                                            &d.s,
+                                            gdn_cv_buf.ptr(),
+                                            gdn_a[gi].ptr(),
+                                            gdn_b[gi].ptr(),
+                                            gdn.a_log.ptr(),
+                                            gdn.dt.ptr(),
+                                            recurrent.ptr(),
+                                            recurrent.ptr(),
+                                            gdn_o_buf.ptr(),
+                                            keep,
+                                            16,
+                                            dims.gdn_v_heads,
+                                        )?;
+                                    }
+                                }
+                                gi += 1;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    commit_graphs.push(g);
+                }
+                Some(ReplayTrace {
+                    readonly_gdn: false,
+                    _ple_norm: ple_norm,
+                    _gdn_raw: gdn_raw,
+                    _gdn_cv_layers: gdn_cv_layers,
+                    _gdn_a: gdn_a,
+                    _gdn_b: gdn_b,
+                    _gdn_descs: None,
+                    _dummy_ple: dummy_ple,
+                    _gdn_cv: gdn_cv,
+                    _gdn_o: gdn_o,
+                    _gdn_pf_sc: gdn_pf_sc,
+                    commit_graphs,
+                })
             }
-            Some(ReplayTrace {
-                _ple_norm: ple_norm,
-                _gdn_raw: gdn_raw,
-                _gdn_a: gdn_a,
-                _gdn_b: gdn_b,
-                _dummy_ple: dummy_ple,
-                _gdn_cv: gdn_cv,
-                _gdn_o: gdn_o,
-                _gdn_pf_sc: gdn_pf_sc,
-                commit_graphs,
-            })
         } else {
             None
         };
@@ -564,7 +687,13 @@ impl VerifyGraph {
         self.taps.as_ref().map(DeviceBuf::ptr)
     }
 
-    /// Replay only the GDN + PLE recurrent transitions for `accepted_tokens` after `Snapshot::restore`.
+    pub(super) fn is_readonly_gdn(&self) -> bool {
+        self.replay.as_ref().is_some_and(|r| r.readonly_gdn)
+    }
+
+    /// Replay only the GDN + PLE recurrent transitions for `accepted_tokens`.
+    /// In read-only GDN mode (`readonly_gdn == true`), handles `1..=self.rows` (for `keep == self.rows`,
+    /// `ple_conv`/`history`/`position` were already advanced by `run` so only GDN is committed).
     pub(super) fn replay_commit(
         &self,
         model: &Qwen4ExpModel,
@@ -575,6 +704,20 @@ impl VerifyGraph {
             return Ok(false);
         };
         let keep = accepted_tokens.len();
+        if replay.readonly_gdn {
+            if keep == 0 || keep > self.rows {
+                return Ok(false);
+            }
+            replay.commit_graphs[keep - 1].launch(&model.dev.s)?;
+            if keep < self.rows {
+                let eos = model.cfg.eos;
+                for &t in accepted_tokens {
+                    state.history = if t == eos { [t, t] } else { [state.history[1], t] };
+                }
+                state.position += keep;
+            }
+            return Ok(true);
+        }
         if keep == 0 || keep >= self.rows {
             return Ok(false);
         }

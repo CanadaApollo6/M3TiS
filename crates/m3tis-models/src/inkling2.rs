@@ -6127,6 +6127,12 @@ impl InferenceEngine for Inkling2LoopEngine {
                 } else {
                     let mut anchor_tok = next_tok;
                     let draft_bs = self.drafter.as_ref().map_or(1, Inkling2Drafter::block_size);
+                    let use_hs = (is_greedy || dice_cfg.is_some())
+                        && crate::hybridspec::hybridspec_enabled();
+                    let mut hs_ctrl = crate::hybridspec::HybridSpecController::new(
+                        8,
+                        crate::hybridspec::VerifyCostTier::VramResident,
+                    );
                     while generated.len() < req.max_tokens && self.cur_pos < self.max_ctx {
                         let rem_tokens = req.max_tokens - generated.len();
                         let rem_ctx = self.max_ctx - self.cur_pos;
@@ -6164,10 +6170,12 @@ impl InferenceEngine for Inkling2LoopEngine {
                         }
 
                         // 1. Draft `k_draft` tokens with DFlash2 OR native DSpark + Markov RNN head
+                        let t_round = Instant::now();
                         let t_dr = Instant::now();
                         let pos0 = self.cur_pos;
                         let k_draft = (max_verify - 1).min(req.max_drafts).min(draft_bs.saturating_sub(1)).min(7);
                         let mut draft_dists: Vec<Vec<(usize, f32)>> = Vec::new();
+                        let mut hs_pred_accept: Option<f64> = None;
                         let drafted = match self.drafter.as_mut().unwrap() {
                             Inkling2Drafter::DFlash(rt) => {
                                 let d_hidden = self.cfg.hidden;
@@ -6180,7 +6188,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                                 let lm_head = &self.lm_head;
                                 let lin = &self.lin;
                                 let stream = &self.stream;
-                                let conf = req.conf_threshold;
+                                let conf = if use_hs { 0.0 } else { req.conf_threshold };
                                 let gather_fn = |toks: &[i32], mask_ov: Option<&[u16]>, dst: &mut [u16]| {
                                     gather_raw_bf16(
                                         embed_host,
@@ -6215,8 +6223,8 @@ impl InferenceEngine for Inkling2LoopEngine {
                                     lm_head.forward(lin, s, hn_ptr, d_hidden, logits_ptr, vocab, rows, true)?;
                                     Ok(())
                                 };
-                                let (toks, dists) = if let Some(dcfg) = dice_cfg {
-                                    let (ts, _) = rt.drafter.propose_dice_with_x_prep(
+                                let (mut toks, mut dists, slot_probs) = if let Some(dcfg) = dice_cfg {
+                                    let (ts, sp) = rt.drafter.propose_dice_with_x_prep(
                                         stream,
                                         lin,
                                         gather_fn,
@@ -6228,9 +6236,9 @@ impl InferenceEngine for Inkling2LoopEngine {
                                         conf,
                                         dcfg,
                                     )?;
-                                    (ts, Vec::new())
+                                    (ts, Vec::new(), sp)
                                 } else {
-                                    rt.drafter.propose_with_x_prep(
+                                    rt.drafter.propose_with_x_prep_and_probs(
                                         stream,
                                         lin,
                                         gather_fn,
@@ -6245,6 +6253,20 @@ impl InferenceEngine for Inkling2LoopEngine {
                                         if is_greedy { None } else { Some(&mut rng_state) },
                                     )?
                                 };
+                                if use_hs && !toks.is_empty() {
+                                    let cum = crate::hybridspec::HybridSpecController::marginals_to_cumulative(&slot_probs);
+                                    let chosen_k = hs_ctrl
+                                        .choose_draft_len_from_cumulative(&cum, 1, toks.len())
+                                        .max(1)
+                                        .min(toks.len());
+                                    toks.truncate(chosen_k);
+                                    if !dists.is_empty() {
+                                        dists.truncate(chosen_k);
+                                    }
+                                    hs_pred_accept = Some(
+                                        crate::hybridspec::HybridSpecController::expected_accept_raw(&cum, chosen_k),
+                                    );
+                                }
                                 draft_dists = dists;
                                 toks
                             }
@@ -6451,6 +6473,16 @@ impl InferenceEngine for Inkling2LoopEngine {
                         self.ingest_drafter_context(n_commit, pos0, true, true)?;
                         decode_steps += n_commit;
                         spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
+                        if let Some(pred_acc) = hs_pred_accept {
+                            if !stopped {
+                                hs_ctrl.observe_round(
+                                    t_len,
+                                    pred_acc,
+                                    n_accepted,
+                                    t_round.elapsed().as_secs_f64() * 1000.0,
+                                );
+                            }
+                        }
 
                         if stopped {
                             break;

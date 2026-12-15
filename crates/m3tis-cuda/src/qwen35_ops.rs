@@ -8,13 +8,32 @@ use std::sync::Arc;
 
 const QWEN35_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen35_ops.cubin"));
 
+/// Per-layer device-pointer descriptor for multi-layer fused `conv1d_commit_multi`
+/// and `gdn_commit_wy_multi` (HybridSpec Stage B). Must match `M3tisGdnCommitLayerDesc` in `qwen35_ops.cu`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GdnCommitLayerDesc {
+    pub qkv_raw: CuDevicePtr,
+    pub conv_state: CuDevicePtr,
+    pub qkv_conv: CuDevicePtr,
+    pub a_f32: CuDevicePtr,
+    pub b_f32: CuDevicePtr,
+    pub a_log: CuDevicePtr,
+    pub dt_bias: CuDevicePtr,
+    pub s_io: CuDevicePtr,
+}
+
 pub struct Qwen35Ops {
     _module: CudaModule,
     q4_nh_q: usize,
     rmsnorm: CudaFunction,
     conv1d_silu: CudaFunction,
     conv1d_commit: CudaFunction,
+    conv1d_commit_multi: CudaFunction,
     gdn_step: CudaFunction,
+    gdn_verify_wy: CudaFunction,
+    gdn_commit_wy_multi: CudaFunction,
+    gdn_commit_exact_multi: CudaFunction,
     rmsnorm_gated: CudaFunction,
     qkv_prep_rope_kv: CudaFunction,
     qkv_prep_mrope_kv: CudaFunction,
@@ -93,7 +112,11 @@ impl Qwen35Ops {
             rmsnorm: module.function("m3tis_qwen35_rmsnorm")?,
             conv1d_silu: module.function("m3tis_qwen35_conv1d_silu")?,
             conv1d_commit: module.function("m3tis_qwen35_conv1d_commit")?,
+            conv1d_commit_multi: module.function("m3tis_qwen35_conv1d_commit_multi")?,
             gdn_step: module.function("m3tis_qwen35_gdn_step")?,
+            gdn_verify_wy: module.function("m3tis_qwen35_gdn_verify_wy")?,
+            gdn_commit_wy_multi: module.function("m3tis_qwen35_gdn_commit_wy_multi")?,
+            gdn_commit_exact_multi: module.function("m3tis_qwen35_gdn_commit_exact_multi")?,
             rmsnorm_gated: module.function("m3tis_qwen35_rmsnorm_gated")?,
             qkv_prep_rope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_rope_kv_f16" } else { "m3tis_qwen35_qkv_prep_rope_kv" })?,
             qkv_prep_mrope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_mrope_kv_f16" } else { "m3tis_qwen35_qkv_prep_mrope_kv" })?,
@@ -370,6 +393,164 @@ impl Qwen35Ops {
         unsafe {
             self.gdn_step
                 .launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Multi-layer fused `conv1d_commit` across `num_layers` linear layers in one CUDA launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_commit_multi(
+        &self,
+        stream: &Stream,
+        mut descs: CuDevicePtr,
+        num_layers: usize,
+        commit_rows: usize,
+        channels: usize,
+        in_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        if num_layers == 0 || (ctrl_ptr == 0 && commit_rows == 0) {
+            return Ok(());
+        }
+        let mut nl_i = num_layers as i32;
+        let mut r_i = commit_rows as i32;
+        let mut c_i = channels as i32;
+        let mut is_i = in_stride as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut nl_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut is_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+        ];
+        let gx = ((channels + 255) / 256) as u32;
+        unsafe {
+            self.conv1d_commit_multi
+                .launch((gx, num_layers as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// HybridSpec (arXiv:2611.04055 Eq. 7) block-parallel WY GatedDeltaNet verify/step kernel.
+    /// Passes `s_out == 0` for non-mutating speculative verification with one read pass over `s_in`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_verify_wy(
+        &self,
+        stream: &Stream,
+        mut qkv_conv: CuDevicePtr,
+        mut a_f32: CuDevicePtr,
+        mut b_f32: CuDevicePtr,
+        mut a_log: CuDevicePtr,
+        mut dt_bias: CuDevicePtr,
+        mut s_in: CuDevicePtr,
+        mut s_out: CuDevicePtr,
+        mut out_f32: CuDevicePtr,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+        ab_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        if ctrl_ptr == 0 && rows == 0 {
+            return Ok(());
+        }
+        assert!(nh_k > 0 && nh_v > 0 && nh_v % nh_k == 0);
+        let mut r_i = rows as i32;
+        let mut nk_i = nh_k as i32;
+        let mut nv_i = nh_v as i32;
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 13] = [
+            &mut qkv_conv as *mut _ as *mut c_void,
+            &mut a_f32 as *mut _ as *mut c_void,
+            &mut b_f32 as *mut _ as *mut c_void,
+            &mut a_log as *mut _ as *mut c_void,
+            &mut dt_bias as *mut _ as *mut c_void,
+            &mut s_in as *mut _ as *mut c_void,
+            &mut s_out as *mut _ as *mut c_void,
+            &mut out_f32 as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gdn_verify_wy
+                .launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Multi-layer fused HybridSpec WY GDN state commit across `num_layers` linear layers in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_commit_wy_multi(
+        &self,
+        stream: &Stream,
+        mut descs: CuDevicePtr,
+        num_layers: usize,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+        ab_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        if num_layers == 0 || (ctrl_ptr == 0 && rows == 0) {
+            return Ok(());
+        }
+        assert!(nh_k > 0 && nh_v > 0 && nh_v % nh_k == 0);
+        let mut nl_i = num_layers as i32;
+        let mut r_i = rows as i32;
+        let mut nk_i = nh_k as i32;
+        let mut nv_i = nh_v as i32;
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut nl_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gdn_commit_wy_multi
+                .launch((nh_v as u32, 4, num_layers as u32), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Bit-exact multi-layer fused GDN state commit across `num_layers` linear layers in one launch.
+    /// Matches sequential `gdn_step` bit-for-bit (0-ULP) with zero output path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_commit_exact_multi(
+        &self,
+        stream: &Stream,
+        mut descs: CuDevicePtr,
+        num_layers: usize,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+        ab_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        if num_layers == 0 || (ctrl_ptr == 0 && rows == 0) {
+            return Ok(());
+        }
+        assert!(nh_k > 0 && nh_v > 0 && nh_v % nh_k == 0);
+        let mut nl_i = num_layers as i32;
+        let mut r_i = rows as i32;
+        let mut nk_i = nh_k as i32;
+        let mut nv_i = nh_v as i32;
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut nl_i as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gdn_commit_exact_multi
+                .launch((nh_v as u32, 4, num_layers as u32), (32, 4, 1), 0, stream, &mut args)
         }
     }
 
@@ -4181,5 +4362,372 @@ mod tests {
                 out1[d]
             );
         }
+    }
+
+    #[test]
+    fn gpu_hybridspec_gdn_verify_wy_and_multi_commit_parity() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+
+        let nh_k = 2usize;
+        let nh_v = 4usize;
+        let key_dim = nh_k * 128;
+        let val_dim = nh_v * 128;
+        let c_dim = 2 * key_dim + val_dim;
+        let in_stride = c_dim + val_dim; // matches Qwen3.5 qkvz_stride
+        let ab_stride = 2 * nh_v;
+        let s_elems = nh_v * 128 * 128;
+
+        let mut rng: u64 = 0x51A7_1234_9876_CAFE;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        // Test rows across single-step, verify widths, exact chunk boundary (16), and multi-chunk (20).
+        for &rows in &[1usize, 2, 4, 8, 16, 20] {
+            let s_init: Vec<f32> = (0..s_elems).map(|_| next_f() * 0.25).collect();
+            let qkv_conv: Vec<u16> = (0..rows * c_dim).map(|_| f32_to_bf16(next_f() * 0.8)).collect();
+            let mut ab: Vec<f32> = (0..rows * ab_stride).map(|_| next_f() * 1.5).collect();
+            let a_log: Vec<f32> = (0..nh_v).map(|_| next_f() * 0.5).collect();
+            let dt_bias: Vec<f32> = (0..nh_v).map(|_| next_f() * 0.5).collect();
+            // Inject extreme decay on step 0 followed by gentle decay on step 1 (tests zero cancellation!).
+            if rows >= 2 {
+                ab[0] = 800.0; // huge positive a -> very negative g_0
+                ab[ab_stride] = -20.0; // tiny softplus -> gentle g_1
+            }
+
+            let d_qkv = ctx.alloc_device(qkv_conv.len() * 2).unwrap();
+            let d_ab = ctx.alloc_device(ab.len() * 4).unwrap();
+            let d_alog = ctx.alloc_device(a_log.len() * 4).unwrap();
+            let d_dt = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+            let d_s_ref = ctx.alloc_device(s_elems * 4).unwrap();
+            let d_s_ro = ctx.alloc_device(s_elems * 4).unwrap();
+            let d_s_rw = ctx.alloc_device(s_elems * 4).unwrap();
+            let d_o_ref = ctx.alloc_device(rows * val_dim * 4).unwrap();
+            let d_o_ro = ctx.alloc_device(rows * val_dim * 4).unwrap();
+            let d_o_rw = ctx.alloc_device(rows * val_dim * 4).unwrap();
+
+            unsafe {
+                stream.htod_async(d_qkv.ptr(), qkv_conv.as_ptr() as *const u8, qkv_conv.len() * 2).unwrap();
+                stream.htod_async(d_ab.ptr(), ab.as_ptr() as *const u8, ab.len() * 4).unwrap();
+                stream.htod_async(d_alog.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+                stream.htod_async(d_dt.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+                stream.htod_async(d_s_ref.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+                stream.htod_async(d_s_ro.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+                stream.htod_async(d_s_rw.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+            }
+
+            let a_ptr = d_ab.ptr();
+            let b_ptr = d_ab.at(nh_v * 4);
+            ops.gdn_step_strided(
+                &stream, d_qkv.ptr(), a_ptr, b_ptr, d_alog.ptr(), d_dt.ptr(),
+                d_s_ref.ptr(), d_s_ref.ptr(), d_o_ref.ptr(), rows, nh_k, nh_v, ab_stride,
+            ).unwrap();
+            ops.gdn_verify_wy(
+                &stream, d_qkv.ptr(), a_ptr, b_ptr, d_alog.ptr(), d_dt.ptr(),
+                d_s_ro.ptr(), 0, d_o_ro.ptr(), rows, nh_k, nh_v, ab_stride, 0,
+            ).unwrap();
+            ops.gdn_verify_wy(
+                &stream, d_qkv.ptr(), a_ptr, b_ptr, d_alog.ptr(), d_dt.ptr(),
+                d_s_rw.ptr(), d_s_rw.ptr(), d_o_rw.ptr(), rows, nh_k, nh_v, ab_stride, 0,
+            ).unwrap();
+
+            let mut o_ref = vec![0.0f32; rows * val_dim];
+            let mut o_ro = vec![0.0f32; rows * val_dim];
+            let mut o_rw = vec![0.0f32; rows * val_dim];
+            let mut s_ref = vec![0.0f32; s_elems];
+            let mut s_ro = vec![0.0f32; s_elems];
+            let mut s_rw = vec![0.0f32; s_elems];
+            unsafe {
+                stream.dtoh_async(o_ref.as_mut_ptr() as *mut u8, d_o_ref.ptr(), o_ref.len() * 4).unwrap();
+                stream.dtoh_async(o_ro.as_mut_ptr() as *mut u8, d_o_ro.ptr(), o_ro.len() * 4).unwrap();
+                stream.dtoh_async(o_rw.as_mut_ptr() as *mut u8, d_o_rw.ptr(), o_rw.len() * 4).unwrap();
+                stream.dtoh_async(s_ref.as_mut_ptr() as *mut u8, d_s_ref.ptr(), s_elems * 4).unwrap();
+                stream.dtoh_async(s_ro.as_mut_ptr() as *mut u8, d_s_ro.ptr(), s_elems * 4).unwrap();
+                stream.dtoh_async(s_rw.as_mut_ptr() as *mut u8, d_s_rw.ptr(), s_elems * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            // Read-only verify must leave s_in bit-exact untouched!
+            assert_eq!(s_ro, s_init, "gdn_verify_wy mutated s_in when s_out == 0 (rows={rows})");
+
+            let max_o_ro = o_ref.iter().zip(&o_ro).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_o_rw = o_ref.iter().zip(&o_rw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_s_rw = s_ref.iter().zip(&s_rw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_o_ro < 1e-5, "gdn_verify_wy(ro) out max_abs={max_o_ro} at rows={rows}");
+            assert!(max_o_rw < 1e-5, "gdn_verify_wy(rw) out max_abs={max_o_rw} at rows={rows}");
+            assert!(max_s_rw < 1e-5, "gdn_verify_wy(rw) state max_abs={max_s_rw} at rows={rows}");
+        }
+
+        // Multi-layer fused conv1d_commit_multi + gdn_commit_wy_multi across 4 layers + ctrl_ptr.
+        let num_layers = 4usize;
+        for &(rows, ctrl_override) in &[(1usize, None), (2, None), (3, None), (8, None), (16, None), (20, None), (8, Some(0i32)), (8, Some(5i32))] {
+            let eff_rows = ctrl_override.map_or(rows, |v| v as usize);
+            let alloc_rows = rows.max(eff_rows).max(1);
+
+            let mut d_raws = Vec::new();
+            let mut d_convs_ref = Vec::new();
+            let mut d_convs_multi = Vec::new();
+            let mut d_qkv_convs = Vec::new();
+            let mut d_abs = Vec::new();
+            let mut d_alogs = Vec::new();
+            let mut d_dts = Vec::new();
+            let mut d_s_refs = Vec::new();
+            let mut d_s_multis = Vec::new();
+            let mut d_s_exacts = Vec::new();
+            let mut descs = Vec::new();
+            let mut descs_exact = Vec::new();
+
+            for _ in 0..num_layers {
+                let raw: Vec<u16> = (0..alloc_rows * in_stride).map(|_| f32_to_bf16(next_f())).collect();
+                let conv_init: Vec<u16> = (0..3 * c_dim).map(|_| f32_to_bf16(next_f())).collect();
+                let qkv_conv: Vec<u16> = (0..alloc_rows * c_dim).map(|_| f32_to_bf16(next_f() * 0.7)).collect();
+                let ab: Vec<f32> = (0..alloc_rows * ab_stride).map(|_| next_f() * 1.2).collect();
+                let a_log: Vec<f32> = (0..nh_v).map(|_| next_f() * 0.5).collect();
+                let dt_bias: Vec<f32> = (0..nh_v).map(|_| next_f() * 0.5).collect();
+                let s_init: Vec<f32> = (0..s_elems).map(|_| next_f() * 0.25).collect();
+
+                let d_raw = ctx.alloc_device(raw.len() * 2).unwrap();
+                let d_cr = ctx.alloc_device(conv_init.len() * 2).unwrap();
+                let d_cm = ctx.alloc_device(conv_init.len() * 2).unwrap();
+                let d_qc = ctx.alloc_device(qkv_conv.len() * 2).unwrap();
+                let d_ab = ctx.alloc_device(ab.len() * 4).unwrap();
+                let d_al = ctx.alloc_device(a_log.len() * 4).unwrap();
+                let d_dt = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+                let d_sr = ctx.alloc_device(s_elems * 4).unwrap();
+                let d_sm = ctx.alloc_device(s_elems * 4).unwrap();
+                let d_se = ctx.alloc_device(s_elems * 4).unwrap();
+                unsafe {
+                    stream.htod_async(d_raw.ptr(), raw.as_ptr() as *const u8, raw.len() * 2).unwrap();
+                    stream.htod_async(d_cr.ptr(), conv_init.as_ptr() as *const u8, conv_init.len() * 2).unwrap();
+                    stream.htod_async(d_cm.ptr(), conv_init.as_ptr() as *const u8, conv_init.len() * 2).unwrap();
+                    stream.htod_async(d_qc.ptr(), qkv_conv.as_ptr() as *const u8, qkv_conv.len() * 2).unwrap();
+                    stream.htod_async(d_ab.ptr(), ab.as_ptr() as *const u8, ab.len() * 4).unwrap();
+                    stream.htod_async(d_al.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+                    stream.htod_async(d_dt.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+                    stream.htod_async(d_sr.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+                    stream.htod_async(d_sm.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+                    stream.htod_async(d_se.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+                }
+                descs.push(GdnCommitLayerDesc {
+                    qkv_raw: d_raw.ptr(),
+                    conv_state: d_cm.ptr(),
+                    qkv_conv: d_qc.ptr(),
+                    a_f32: d_ab.ptr(),
+                    b_f32: d_ab.at(nh_v * 4),
+                    a_log: d_al.ptr(),
+                    dt_bias: d_dt.ptr(),
+                    s_io: d_sm.ptr(),
+                });
+                descs_exact.push(GdnCommitLayerDesc {
+                    qkv_raw: d_raw.ptr(),
+                    conv_state: d_cm.ptr(),
+                    qkv_conv: d_qc.ptr(),
+                    a_f32: d_ab.ptr(),
+                    b_f32: d_ab.at(nh_v * 4),
+                    a_log: d_al.ptr(),
+                    dt_bias: d_dt.ptr(),
+                    s_io: d_se.ptr(),
+                });
+                d_raws.push(d_raw);
+                d_convs_ref.push(d_cr);
+                d_convs_multi.push(d_cm);
+                d_qkv_convs.push(d_qc);
+                d_abs.push(d_ab);
+                d_alogs.push(d_al);
+                d_dts.push(d_dt);
+                d_s_refs.push(d_sr);
+                d_s_multis.push(d_sm);
+                d_s_exacts.push(d_se);
+            }
+
+            let d_descs = ctx.alloc_device(descs.len() * std::mem::size_of::<GdnCommitLayerDesc>()).unwrap();
+            let d_descs_exact = ctx.alloc_device(descs_exact.len() * std::mem::size_of::<GdnCommitLayerDesc>()).unwrap();
+            let d_ctrl = ctx.alloc_device(8 * 4).unwrap();
+            let ctrl_ptr = if let Some(ov) = ctrl_override {
+                let ctrl = [0i32, 0, 0, 0, ov, 0, 0, 0];
+                unsafe {
+                    stream.htod_async(d_ctrl.ptr(), ctrl.as_ptr() as *const u8, 32).unwrap();
+                }
+                d_ctrl.ptr()
+            } else {
+                0
+            };
+            unsafe {
+                stream.htod_async(
+                    d_descs.ptr(),
+                    descs.as_ptr() as *const u8,
+                    descs.len() * std::mem::size_of::<GdnCommitLayerDesc>(),
+                ).unwrap();
+                stream.htod_async(
+                    d_descs_exact.ptr(),
+                    descs_exact.as_ptr() as *const u8,
+                    descs_exact.len() * std::mem::size_of::<GdnCommitLayerDesc>(),
+                ).unwrap();
+            }
+
+            for li in 0..num_layers {
+                ops.conv1d_commit_strided_ctrl(
+                    &stream, d_raws[li].ptr(), d_convs_ref[li].ptr(), rows, c_dim, in_stride, ctrl_ptr,
+                ).unwrap();
+                ops.gdn_step_strided_ctrl(
+                    &stream, d_qkv_convs[li].ptr(), d_abs[li].ptr(), d_abs[li].at(nh_v * 4),
+                    d_alogs[li].ptr(), d_dts[li].ptr(), d_s_refs[li].ptr(), d_s_refs[li].ptr(),
+                    0, rows, nh_k, nh_v, ab_stride, ctrl_ptr,
+                ).unwrap();
+            }
+            ops.conv1d_commit_multi(&stream, d_descs.ptr(), num_layers, rows, c_dim, in_stride, ctrl_ptr).unwrap();
+            ops.gdn_commit_wy_multi(&stream, d_descs.ptr(), num_layers, rows, nh_k, nh_v, ab_stride, ctrl_ptr).unwrap();
+            ops.gdn_commit_exact_multi(&stream, d_descs_exact.ptr(), num_layers, rows, nh_k, nh_v, ab_stride, ctrl_ptr).unwrap();
+            stream.synchronize().unwrap();
+
+            for li in 0..num_layers {
+                let mut c_ref = vec![0u16; 3 * c_dim];
+                let mut c_mul = vec![0u16; 3 * c_dim];
+                let mut s_ref = vec![0.0f32; s_elems];
+                let mut s_mul = vec![0.0f32; s_elems];
+                let mut s_ex = vec![0.0f32; s_elems];
+                unsafe {
+                    stream.dtoh_async(c_ref.as_mut_ptr() as *mut u8, d_convs_ref[li].ptr(), c_ref.len() * 2).unwrap();
+                    stream.dtoh_async(c_mul.as_mut_ptr() as *mut u8, d_convs_multi[li].ptr(), c_mul.len() * 2).unwrap();
+                    stream.dtoh_async(s_ref.as_mut_ptr() as *mut u8, d_s_refs[li].ptr(), s_elems * 4).unwrap();
+                    stream.dtoh_async(s_mul.as_mut_ptr() as *mut u8, d_s_multis[li].ptr(), s_elems * 4).unwrap();
+                    stream.dtoh_async(s_ex.as_mut_ptr() as *mut u8, d_s_exacts[li].ptr(), s_elems * 4).unwrap();
+                }
+                stream.synchronize().unwrap();
+                assert_eq!(c_mul, c_ref, "conv1d_commit_multi mismatch layer={li} rows={rows} ctrl={ctrl_override:?}");
+                let ref_bits: Vec<u32> = s_ref.iter().map(|v| v.to_bits()).collect();
+                let ex_bits: Vec<u32> = s_ex.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    ex_bits, ref_bits,
+                    "gdn_commit_exact_multi must match gdn_step bit-for-bit layer={li} rows={rows} ctrl={ctrl_override:?}"
+                );
+                let max_s = s_ref.iter().zip(&s_mul).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(
+                    max_s < 1e-5,
+                    "gdn_commit_wy_multi state max_abs={max_s} layer={li} rows={rows} ctrl={ctrl_override:?}"
+                );
+            }
+        }
+
+        // Multi-chunk read-only verify (`gdn_step(..., s_out=0)`) + `gdn_commit_exact_multi`
+        // must stay 0-ULP bit-exact to 1-row serial `gdn_step` across consecutive partial & full commits!
+        let total_toks = 24usize;
+        let qkv_all: Vec<u16> = (0..total_toks * c_dim).map(|_| f32_to_bf16(next_f() * 0.7)).collect();
+        let ab_all: Vec<f32> = (0..total_toks * ab_stride).map(|_| next_f() * 1.1).collect();
+        let a_log: Vec<f32> = (0..nh_v).map(|_| next_f() * 0.5).collect();
+        let dt_bias: Vec<f32> = (0..nh_v).map(|_| next_f() * 0.5).collect();
+        let s_init: Vec<f32> = (0..s_elems).map(|_| next_f() * 0.25).collect();
+
+        let d_qkv_all = ctx.alloc_device(qkv_all.len() * 2).unwrap();
+        let d_ab_all = ctx.alloc_device(ab_all.len() * 4).unwrap();
+        let d_al = ctx.alloc_device(a_log.len() * 4).unwrap();
+        let d_dt = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+        let d_s_serial = ctx.alloc_device(s_elems * 4).unwrap();
+        let d_s_serial_alt = ctx.alloc_device(s_elems * 4).unwrap();
+        let d_s_spec = ctx.alloc_device(s_elems * 4).unwrap();
+        let d_o_serial = ctx.alloc_device(total_toks * val_dim * 4).unwrap();
+        let d_o_spec = ctx.alloc_device(total_toks * val_dim * 4).unwrap();
+        let d_desc_one = ctx.alloc_device(std::mem::size_of::<GdnCommitLayerDesc>()).unwrap();
+        unsafe {
+            stream.htod_async(d_qkv_all.ptr(), qkv_all.as_ptr() as *const u8, qkv_all.len() * 2).unwrap();
+            stream.htod_async(d_ab_all.ptr(), ab_all.as_ptr() as *const u8, ab_all.len() * 4).unwrap();
+            stream.htod_async(d_al.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+            stream.htod_async(d_dt.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+            stream.htod_async(d_s_serial.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+            stream.htod_async(d_s_spec.ptr(), s_init.as_ptr() as *const u8, s_elems * 4).unwrap();
+        }
+        for t in 0..total_toks {
+            let (s_in_p, s_out_p) = if t % 2 == 0 {
+                (d_s_serial.ptr(), d_s_serial_alt.ptr())
+            } else {
+                (d_s_serial_alt.ptr(), d_s_serial.ptr())
+            };
+            ops.gdn_step_strided(
+                &stream,
+                d_qkv_all.at(t * c_dim * 2),
+                d_ab_all.at(t * ab_stride * 4),
+                d_ab_all.at((t * ab_stride + nh_v) * 4),
+                d_al.ptr(),
+                d_dt.ptr(),
+                s_in_p,
+                s_out_p,
+                d_o_serial.at(t * val_dim * 4),
+                1,
+                nh_k,
+                nh_v,
+                ab_stride,
+            )
+            .unwrap();
+        }
+        // Replay in speculative chunks (verify 8 keep 3, verify 8 keep 8, verify 6 keep 5, verify 8 keep 8).
+        let plan: &[(usize, usize)] = &[(8, 3), (8, 8), (6, 5), (8, 8)];
+        let mut cur = 0usize;
+        for &(verify_w, keep) in plan {
+            let vw = verify_w.min(total_toks - cur);
+            ops.gdn_step_strided(
+                &stream,
+                d_qkv_all.at(cur * c_dim * 2),
+                d_ab_all.at(cur * ab_stride * 4),
+                d_ab_all.at((cur * ab_stride + nh_v) * 4),
+                d_al.ptr(),
+                d_dt.ptr(),
+                d_s_spec.ptr(),
+                0,
+                d_o_spec.at(cur * val_dim * 4),
+                vw,
+                nh_k,
+                nh_v,
+                ab_stride,
+            )
+            .unwrap();
+            let desc = GdnCommitLayerDesc {
+                qkv_raw: 0,
+                conv_state: 0,
+                qkv_conv: d_qkv_all.at(cur * c_dim * 2),
+                a_f32: d_ab_all.at(cur * ab_stride * 4),
+                b_f32: d_ab_all.at((cur * ab_stride + nh_v) * 4),
+                a_log: d_al.ptr(),
+                dt_bias: d_dt.ptr(),
+                s_io: d_s_spec.ptr(),
+            };
+            unsafe {
+                stream
+                    .htod_async(
+                        d_desc_one.ptr(),
+                        &desc as *const GdnCommitLayerDesc as *const u8,
+                        std::mem::size_of::<GdnCommitLayerDesc>(),
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            ops.gdn_commit_exact_multi(&stream, d_desc_one.ptr(), 1, keep, nh_k, nh_v, ab_stride, 0)
+                .unwrap();
+            cur += keep;
+        }
+        assert_eq!(cur, total_toks);
+        let mut o_ser = vec![0.0f32; total_toks * val_dim];
+        let mut o_spc = vec![0.0f32; total_toks * val_dim];
+        let mut s_ser = vec![0.0f32; s_elems];
+        let mut s_spc = vec![0.0f32; s_elems];
+        unsafe {
+            stream.dtoh_async(o_ser.as_mut_ptr() as *mut u8, d_o_serial.ptr(), o_ser.len() * 4).unwrap();
+            stream.dtoh_async(o_spc.as_mut_ptr() as *mut u8, d_o_spec.ptr(), o_spc.len() * 4).unwrap();
+            stream.dtoh_async(s_ser.as_mut_ptr() as *mut u8, d_s_serial.ptr(), s_elems * 4).unwrap();
+            stream.dtoh_async(s_spc.as_mut_ptr() as *mut u8, d_s_spec.ptr(), s_elems * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(
+            o_spc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            o_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "multi-chunk read-only verify + gdn_commit_exact_multi outputs must match 1-row serial bit-for-bit"
+        );
+        assert_eq!(
+            s_spc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            s_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "multi-chunk read-only verify + gdn_commit_exact_multi state must match 1-row serial bit-for-bit"
+        );
     }
 }

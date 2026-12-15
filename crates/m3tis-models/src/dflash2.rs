@@ -53,6 +53,8 @@ pub struct DraftTree {
     /// Alternative branch drafted tokens starting at `fork_pos`: `[alt_f, b_1, ...]`.
     /// Empty when primary confidence is high enough that no fork is needed (pure linear verify).
     pub branch_b: Vec<i32>,
+    /// Expected additional accepted tokens contributed by `branch_b` (`0.0` when `branch_b` is empty).
+    pub branch_b_ev_gain: f64,
 }
 
 #[inline]
@@ -1263,6 +1265,7 @@ impl DFlash2Drafter {
         // 2. Decode Branch B ONLY on genuine high-EV 2-way ties (capped to <=3 rows so verify stays fast!)
         let mut fork_pos = primary.len();
         let mut branch_b = Vec::new();
+        let mut branch_b_ev_gain = 0.0f64;
         let max_b_rows = max_verify_rows.saturating_sub(1 + primary.len()).min(3);
         if max_b_rows >= 1 {
             if let Some((hit_prob, fpos, alt_tok)) = best_fork {
@@ -1271,6 +1274,7 @@ impl DFlash2Drafter {
                     branch_b.push(alt_tok);
                     let mut prev_b = alt_tok as usize;
                     let mut cum_b = 1.0f64;
+                    let mut ev_sum = 1.0f64;
                     for t in (fpos + 1)..max_d {
                         if branch_b.len() >= max_b_rows {
                             break;
@@ -1280,9 +1284,11 @@ impl DFlash2Drafter {
                             break;
                         }
                         cum_b *= p1_b;
+                        ev_sum += cum_b;
                         branch_b.push(tok1_b);
                         prev_b = tok1_b as usize;
                     }
+                    branch_b_ev_gain = hit_prob * ev_sum;
                 }
             }
         }
@@ -1292,6 +1298,7 @@ impl DFlash2Drafter {
             row_cum_probs,
             fork_pos,
             branch_b,
+            branch_b_ev_gain,
         })
     }
 
@@ -1455,6 +1462,7 @@ impl DFlash2Drafter {
 
         let mut fork_pos = primary.len();
         let mut branch_b = Vec::new();
+        let mut branch_b_ev_gain = 0.0f64;
         let max_b_rows = max_verify_rows.saturating_sub(1 + primary.len()).min(3);
         if max_b_rows >= 1 {
             if let Some((hit_prob, fpos, alt_tok)) = best_fork {
@@ -1463,6 +1471,7 @@ impl DFlash2Drafter {
                     branch_b.push(alt_tok);
                     let mut prev_b = (alt_tok.max(0) as usize).min(DF_VOCAB - 1);
                     let mut cum_b = 1.0f64;
+                    let mut ev_sum = 1.0f64;
                     for t in (fpos + 1)..max_d {
                         if branch_b.len() >= max_b_rows {
                             break;
@@ -1472,9 +1481,11 @@ impl DFlash2Drafter {
                             break;
                         }
                         cum_b *= r1_b;
+                        ev_sum += cum_b;
                         branch_b.push(tok1_b);
                         prev_b = (tok1_b.max(0) as usize).min(DF_VOCAB - 1);
                     }
+                    branch_b_ev_gain = hit_prob * ev_sum;
                 }
             }
         }
@@ -1484,6 +1495,7 @@ impl DFlash2Drafter {
             row_cum_probs,
             fork_pos,
             branch_b,
+            branch_b_ev_gain,
         })
     }
 }

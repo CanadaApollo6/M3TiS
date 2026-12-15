@@ -280,34 +280,48 @@ fn verify_fresh() -> bool {
 }
 
 /// The recurrent state a verify forward advances past the accepted rows.
+/// Under HybridSpec read-only GDN verification, `gdn` stays unallocated (`None`),
+/// saving ~115 MiB VRAM and ~230 MiB/round DtoD while `ple` (~96 KiB) covers partial rollback.
 pub(super) struct Snapshot {
-    gdn: Vec<Option<(DeviceBuf, DeviceBuf)>>,
+    gdn: Option<Vec<Option<(DeviceBuf, DeviceBuf)>>>,
     ple: DeviceBuf,
     history: [i32; 2],
     position: usize,
 }
 
 impl Snapshot {
-    /// About 115 MB in 73 buffers; the engine keeps one for generate_mtp (`mtp_snapshot`).
+    /// Allocates only the tiny PLE conv buffer upfront; GDN buffers (~115 MiB) are allocated
+    /// lazily on first full `save()` (eager verify or `M3TIS_HYBRIDSPEC=0`).
     pub(super) fn new(d: &Device, st: &Qwen4ExpState) -> Result<Self> {
-        let gdn = st.mixers.iter().map(|m| match m {
-            MixerState::Gdn { conv, recurrent } =>
-                Ok(Some((d.ctx.alloc_device(conv.len())?, d.ctx.alloc_device(recurrent.len())?))),
-            MixerState::Attn { .. } | MixerState::ArkGdn { .. } => Ok(None),
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(Self { gdn, ple: d.ctx.alloc_device(st.ple_conv.len())?, history: st.history, position: st.position })
+        Ok(Self { gdn: None, ple: d.ctx.alloc_device(st.ple_conv.len())?, history: st.history, position: st.position })
     }
 
-    fn copy(d: &Device, st: &Qwen4ExpState, snap: &Snapshot, save: bool) -> Result<()> {
+    fn ensure_gdn(&mut self, d: &Device, st: &Qwen4ExpState) -> Result<()> {
+        if self.gdn.is_none() {
+            let gdn = st.mixers.iter().map(|m| match m {
+                MixerState::Gdn { conv, recurrent } =>
+                    Ok(Some((d.ctx.alloc_device(conv.len())?, d.ctx.alloc_device(recurrent.len())?))),
+                MixerState::Attn { .. } | MixerState::ArkGdn { .. } => Ok(None),
+            }).collect::<Result<Vec<_>>>()?;
+            self.gdn = Some(gdn);
+        }
+        Ok(())
+    }
+
+    fn copy(d: &Device, st: &Qwen4ExpState, snap: &Snapshot, save: bool, include_gdn: bool) -> Result<()> {
         let pair = |live: &DeviceBuf, saved: &DeviceBuf| if save {
             d.s.dtod_async(saved.ptr(), live.ptr(), live.len())
         } else {
             d.s.dtod_async(live.ptr(), saved.ptr(), live.len())
         };
-        for (m, saved) in st.mixers.iter().zip(&snap.gdn) {
-            if let (MixerState::Gdn { conv, recurrent }, Some((c, r))) = (m, saved) {
-                pair(conv, c)?;
-                pair(recurrent, r)?;
+        if include_gdn {
+            if let Some(ref gdn) = snap.gdn {
+                for (m, saved) in st.mixers.iter().zip(gdn) {
+                    if let (MixerState::Gdn { conv, recurrent }, Some((c, r))) = (m, saved) {
+                        pair(conv, c)?;
+                        pair(recurrent, r)?;
+                    }
+                }
             }
         }
         pair(&st.ple_conv, &snap.ple)?;
@@ -315,14 +329,29 @@ impl Snapshot {
     }
 
     fn save(&mut self, d: &Device, st: &Qwen4ExpState) -> Result<()> {
-        Self::copy(d, st, self, true)?;
+        self.ensure_gdn(d, st)?;
+        Self::copy(d, st, self, true, true)?;
+        self.history = st.history;
+        self.position = st.position;
+        Ok(())
+    }
+
+    fn save_ple_only(&mut self, d: &Device, st: &Qwen4ExpState) -> Result<()> {
+        Self::copy(d, st, self, true, false)?;
         self.history = st.history;
         self.position = st.position;
         Ok(())
     }
 
     fn restore(&self, d: &Device, st: &mut Qwen4ExpState) -> Result<()> {
-        Self::copy(d, st, self, false)?;
+        Self::copy(d, st, self, false, true)?;
+        st.history = self.history;
+        st.position = self.position;
+        Ok(())
+    }
+
+    fn restore_ple_only(&self, d: &Device, st: &mut Qwen4ExpState) -> Result<()> {
+        Self::copy(d, st, self, false, false)?;
         st.history = self.history;
         st.position = self.position;
         Ok(())
@@ -667,14 +696,80 @@ impl Qwen4ExpEngine {
         }
     }
 
+    /// Reserve Ark headroom, refresh graphs, materialize the `rows`-wide `VerifyGraph` (when enabled),
+    /// and return `(readonly_gdn, captured_new_graph)` from the live materialized graph BEFORE saving
+    /// any snapshot so snapshot mode can never go stale across pool growth or graph refresh.
+    fn prepare_and_check_readonly_verify(&mut self, rows: usize) -> Result<(bool, bool)> {
+        if rows < 2 {
+            return Ok((false, false));
+        }
+        if self.is_ark_gdn() {
+            let max_v = self.model.dev.max_verify_rows();
+            if rows > max_v {
+                return Err(format!(
+                    "Ark-GDN verify width {rows} exceeds adapter limit {max_v}"
+                )
+                .into());
+            }
+            self.ensure_ark_pool_headroom(rows)?;
+        }
+        self.ensure_graphs_fresh()?;
+        if rows > MAX_VERIFY_GRAPH_ROWS || !verify_graph() {
+            return Ok((false, false));
+        }
+        let was_cached = self
+            .graphs
+            .as_ref()
+            .is_some_and(|g| g.cached_verify_readonly_gdn(rows).is_some());
+        if let Some(ref mut graphs) = self.graphs {
+            graphs.prepare_verify(&mut self.model, &mut self.state, std::iter::once(rows))?;
+            let ro = graphs.cached_verify_readonly_gdn(rows).unwrap_or(false);
+            Ok((ro, !was_cached))
+        } else {
+            Ok((false, false))
+        }
+    }
+
     /// Restore recurrent state for a partial acceptance, then archive only the consumed KV rows.
     fn commit_verified(&mut self, pos: usize, rows: &[i32], keep: usize, graph: bool) -> Result<()> {
         let accepted = &rows[..keep];
-        if self.is_ark_gdn() {
-            if rows.len() <= 1 {
-                // Single-row verify ran the decode path, which already committed Ark-GDN, GDN, and PLE.
+        if rows.len() <= 1 {
+            if self.is_ark_gdn() {
                 return Ok(());
             }
+            return self.state.commit_kv(&self.model.dev, pos, keep);
+        }
+        let readonly_gdn = graph
+            && self
+                .graphs
+                .as_ref()
+                .filter(|g| !self.is_ark_gdn() || g.ark_pool_gen == self.state.ark_pool_gen)
+                .and_then(|g| g.cached_verify_readonly_gdn(rows.len()))
+                .unwrap_or(false);
+        if readonly_gdn {
+            if keep < rows.len() {
+                self.mtp_snapshot
+                    .as_ref()
+                    .expect("speculative snapshot")
+                    .restore_ple_only(&self.model.dev, &mut self.state)?;
+            }
+            let replayed = self
+                .graphs
+                .as_ref()
+                .expect("verify graph")
+                .replay_commit(&self.model, &mut self.state, rows.len(), accepted)?;
+            debug_assert!(replayed, "read-only GDN VerifyGraph must replay_commit for 1..=rows");
+            if self.is_ark_gdn() {
+                self.commit_ark_gdn_verify(pos, keep)?;
+            } else {
+                self.state.commit_kv(&self.model.dev, pos, keep)?;
+            }
+            if keep < rows.len() {
+                self.check_decode()?;
+            }
+            return Ok(());
+        }
+        if self.is_ark_gdn() {
             if keep < rows.len() {
                 self.mtp_snapshot
                     .as_ref()
@@ -1010,6 +1105,16 @@ impl Qwen4ExpEngine {
         if prep_k > 0 && self.mtp_snapshot.is_none() {
             self.mtp_snapshot = Some(Snapshot::new(&self.model.dev, &self.state)?);
         }
+        let use_hs = (greedy || dice_cfg.is_some())
+            && crate::hybridspec::hybridspec_enabled()
+            && env_dflash_k().is_none()
+            && env_dflash_conf().is_none();
+        let hs_tier = if self.model.all_experts_vram_resident() {
+            crate::hybridspec::VerifyCostTier::VramResident
+        } else {
+            crate::hybridspec::VerifyCostTier::TieredStreaming
+        };
+        let mut hs_ctrl = crate::hybridspec::HybridSpecController::new(k.saturating_add(1), hs_tier);
 
         loop {
             if token == self.model.cfg.eos || token == 248046 {
@@ -1028,11 +1133,13 @@ impl Qwen4ExpEngine {
                 break;
             }
 
+            let t_round = Instant::now();
             let room = (limit - result.generated_tokens.len())
                 .min(self.max_ctx().saturating_sub(self.state.position).saturating_sub(1));
             let room = self.state.tile_rows(self.state.position, room + 1) - 1;
             let want_k = k.min(room);
             let position = self.state.position;
+            let mut hs_pred_accept: Option<f64> = None;
             let (drafts, draft_dists) = if want_k > 0 {
                 let t = Instant::now();
                 let dr = self.drafter.as_mut().expect("dflash drafter");
@@ -1040,8 +1147,9 @@ impl Qwen4ExpEngine {
                 let head = &self.model.head;
                 let embed = &self.model.embed;
                 let mask_id = dr.cfg.mask_token_id;
-                let pair = if let Some(dcfg) = dice_cfg {
-                    let (ds, _) = dr.propose_dice(
+                let eff_conf = if use_hs { 0.0 } else { conf_threshold };
+                let (mut ds, mut dists, slot_probs) = if let Some(dcfg) = dice_cfg {
+                    let (ds, sp) = dr.propose_dice(
                         &d.s,
                         &d.linear,
                         |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
@@ -1053,12 +1161,12 @@ impl Qwen4ExpEngine {
                         token,
                         position,
                         want_k,
-                        conf_threshold,
+                        eff_conf,
                         dcfg,
                     )?;
-                    (ds, Vec::new())
+                    (ds, Vec::new(), sp)
                 } else {
-                    dr.propose_sampled(
+                    dr.propose_sampled_with_probs(
                         &d.s,
                         &d.linear,
                         |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
@@ -1070,14 +1178,39 @@ impl Qwen4ExpEngine {
                         token,
                         position,
                         want_k,
-                        conf_threshold,
+                        eff_conf,
                         temperature,
                         top_p,
                         if greedy { None } else { Some(&mut rng) },
                     )?
                 };
+                if use_hs && !ds.is_empty() {
+                    // Use a compact ladder of at most 4 widths so VerifyGraph capture stays minimal.
+                    let n_avail = ds.len();
+                    let mut ladder = [0usize; 4];
+                    let mut ln = 0usize;
+                    for &cand in &[1usize, 2, 4, n_avail] {
+                        let c = cand.min(n_avail);
+                        if c > 0 && !ladder[..ln].contains(&c) {
+                            ladder[ln] = c;
+                            ln += 1;
+                        }
+                    }
+                    let cum = crate::hybridspec::HybridSpecController::marginals_to_cumulative(&slot_probs);
+                    let chosen_k = hs_ctrl
+                        .choose_draft_len_from_candidates(&cum, &ladder[..ln])
+                        .max(1)
+                        .min(n_avail);
+                    ds.truncate(chosen_k);
+                    if !dists.is_empty() {
+                        dists.truncate(chosen_k);
+                    }
+                    hs_pred_accept = Some(
+                        crate::hybridspec::HybridSpecController::expected_accept_raw(&cum, chosen_k),
+                    );
+                }
                 stats.draft_secs += t.elapsed().as_secs_f64();
-                pair
+                (ds, dists)
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -1088,12 +1221,19 @@ impl Qwen4ExpEngine {
             rows.extend_from_slice(&drafts[..drafted]);
 
             let t = Instant::now();
-            if drafted > 0 {
-                self.mtp_snapshot
-                    .as_mut()
-                    .expect("DFlash snapshot")
-                    .save(&self.model.dev, &self.state)?;
-            }
+            let (ro_verify, captured_verify_graph) = if drafted > 0 {
+                let (ro, cap) = self.prepare_and_check_readonly_verify(rows.len())?;
+                let snap = self.mtp_snapshot.as_mut().expect("DFlash snapshot");
+                if ro {
+                    snap.save_ple_only(&self.model.dev, &self.state)?;
+                } else {
+                    snap.save(&self.model.dev, &self.state)?;
+                }
+                (ro, cap)
+            } else {
+                (false, false)
+            };
+            let _ = ro_verify;
             let (x, taps) = self.verify_rows_with_taps(&rows)?;
             let used_verify_graph = matches!(x, Stacks::Graph(_)) && rows.len() >= 2;
             let (accepted, bonus) = if greedy || dice_cfg.is_some() {
@@ -1189,6 +1329,17 @@ impl Qwen4ExpEngine {
             let t_c = Instant::now();
             self.commit_verified(position, &rows, keep, used_verify_graph)?;
             stats.commit_secs += t_c.elapsed().as_secs_f64();
+            if let Some(pred_acc) = hs_pred_accept {
+                if !stopped {
+                    hs_ctrl.observe_round_ext(
+                        rows.len(),
+                        pred_acc,
+                        accepted,
+                        t_round.elapsed().as_secs_f64() * 1000.0,
+                        captured_verify_graph,
+                    );
+                }
+            }
             if stopped { break; }
             token = bonus;
         }
@@ -1598,7 +1749,13 @@ impl Qwen4ExpEngine {
             let position = self.state.position;
             let t = Instant::now();
             if drafted > 0 {
-                self.mtp_snapshot.as_mut().expect("MTP snapshot").save(&self.model.dev, &self.state)?;
+                let (ro, _) = self.prepare_and_check_readonly_verify(rows.len())?;
+                let snap = self.mtp_snapshot.as_mut().expect("MTP snapshot");
+                if ro {
+                    snap.save_ple_only(&self.model.dev, &self.state)?;
+                } else {
+                    snap.save(&self.model.dev, &self.state)?;
+                }
             }
             let x = self.verify_rows(&rows)?;
             let used_verify_graph = matches!(x, Stacks::Graph(_)) && rows.len() >= 2;
@@ -1808,6 +1965,7 @@ impl Qwen4ExpEngine {
                 s.save(&self.model.dev, &self.state)?;
             }
             let x = self.verify_rows(chunk)?;
+            let used_graph = matches!(x, Stacks::Graph(_)) && chunk.len() >= 2;
             for row in 0..chunk.len() {
                 let scores = self.model.row_scores(x.ptr(), row)?;
                 on_logits(start + row, &self.model.dev.read::<f32>(&scores)?, true)?;
@@ -1820,10 +1978,8 @@ impl Qwen4ExpEngine {
                         self.model.forward(&mut self.state, &[token])?;
                     }
                 }
-            } else if chunk.len() >= 2 && self.is_ark_gdn() {
-                self.commit_ark_gdn_verify(pos, n)?;
             } else {
-                self.state.commit_kv(&self.model.dev, pos, n)?;
+                self.commit_verified(pos, chunk, chunk.len(), used_graph)?;
             }
             start += n;
         }
