@@ -1706,7 +1706,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     int32_t kv_start_override,
     int32_t split_offset,
     int32_t total_splits,
-    const int32_t* __restrict__ ctrl_ptr
+    const int32_t* __restrict__ ctrl_ptr,
+    int32_t bidirectional
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -1718,7 +1719,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
         kv_start_override = ctrl_ptr[2];
     }
 
-    const int kv_len = pos0 + r + 1;
+    const int kv_len = bidirectional ? (pos0 + rows) : (pos0 + r + 1);
     const int span = kv_len - kv_start_override;
     const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
     const int t0 = kv_start_override + sp * chunk;
@@ -1808,7 +1809,8 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     int32_t kv_start_override,
     int32_t split_offset,
     int32_t total_splits,
-    const int32_t* __restrict__ ctrl_ptr
+    const int32_t* __restrict__ ctrl_ptr,
+    int32_t bidirectional
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -1821,7 +1823,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     }
 
     const int nr = (rows - r0 < 4) ? (rows - r0) : 4;
-    const int kv_max = pos0 + r0 + nr;
+    const int kv_max = bidirectional ? (pos0 + rows) : (pos0 + r0 + nr);
     const int span = kv_max - kv_start_override;
     const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
     const int t0 = kv_start_override + sp * chunk;
@@ -1864,7 +1866,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
         float alpha_j[4], p_j[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if (j < nr && t <= pos0 + r0 + j) {
+            if (j < nr && (bidirectional || t <= pos0 + r0 + j)) {
                 float dot = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
@@ -1890,7 +1892,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if (j < nr && t <= pos0 + r0 + j) {
+            if (j < nr && (bidirectional || t <= pos0 + r0 + j)) {
                 const float aj = alpha_j[j];
                 const float pj = p_j[j];
 #pragma unroll
@@ -3054,6 +3056,158 @@ __global__ void __launch_bounds__(32) m3tis_qwen35_argmax_reduce_f32(
     if (lane == 0) {
         // The CPU scan starts with winner zero and only accepts a strictly larger score.
         out_argmax[r] = (bi < vocab && bv > -__int_as_float(0x7f800000)) ? bi : 0;
+    }
+}
+
+// 10b. Suppress a single token column (`mask_id`) to -INFINITY across `rows` rows of FP32 logits.
+// Launch: grid((rows + 31) / 32, 1, 1), block(32, 1, 1)
+__global__ void m3tis_qwen35_solospec_mask_logit_f32(
+    float* __restrict__ logits,
+    int32_t rows,
+    int32_t vocab,
+    int32_t mask_id
+) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || mask_id < 0 || mask_id >= vocab) return;
+    logits[(size_t)r * (size_t)vocab + (size_t)mask_id] = -__int_as_float(0x7f800000);
+}
+
+// 10c. Exact GPU top-8 + softmax Prediction Carry kernel for SoloSpec (`carry_rows <= 30`).
+// Extracts top-8 finite non-`mask_id` logits from `logits[row_offset + r, :]`, breaks exact ties
+// by lowest token ID, and writes softmax-normalized `(out_ids[r, 8], out_wts[r, 8])`.
+// Launch: grid(carry_rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_solospec_carry_topk8_f32(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_wts,
+    int32_t carry_rows,
+    int32_t row_offset,
+    int32_t vocab,
+    int32_t mask_id
+) {
+    const int r = blockIdx.x;
+    if (r >= carry_rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float neg_inf = -__int_as_float(0x7f800000);
+
+    float tv[8];
+    int32_t ti[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        tv[k] = neg_inf;
+        ti[k] = vocab;
+    }
+
+    const float* row = logits + (size_t)(row_offset + r) * (size_t)vocab;
+    for (int i = tid; i < vocab; i += 256) {
+        if (i == mask_id) continue;
+        const float v = row[i];
+        if (!isfinite(v)) continue;
+        if (v > tv[7] || (v == tv[7] && i < ti[7])) {
+            int pos = 7;
+            while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && i < ti[pos - 1]))) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                --pos;
+            }
+            tv[pos] = v;
+            ti[pos] = i;
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ int32_t sm_t[8];
+    __shared__ int32_t win_tid;
+
+    float global_v[8];
+    int32_t global_i[8];
+    int head = 0;
+
+    for (int p = 0; p < 8; ++p) {
+        float cv = (head < 8) ? tv[head] : neg_inf;
+        int32_t ci = (head < 8) ? ti[head] : vocab;
+        int32_t ct = tid;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, cv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, ci, off);
+            const int32_t ot = __shfl_xor_sync(0xffffffffu, ct, off);
+            if (ov > cv || (ov == cv && oi < ci)) {
+                cv = ov;
+                ci = oi;
+                ct = ot;
+            }
+        }
+        if (lane == 0) {
+            sm_v[warp] = cv;
+            sm_i[warp] = ci;
+            sm_t[warp] = ct;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float bv = (lane < 8) ? sm_v[lane] : neg_inf;
+            int32_t bi = (lane < 8) ? sm_i[lane] : vocab;
+            int32_t bt = (lane < 8) ? sm_t[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int32_t ot = __shfl_xor_sync(0xffffffffu, bt, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bt = ot;
+                }
+            }
+            if (lane == 0) {
+                global_v[p] = bv;
+                global_i[p] = bi;
+                win_tid = bt;
+            }
+        }
+        __syncthreads();
+        if (tid == win_tid && head < 8) {
+            head += 1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float max_v = global_v[0];
+        if (global_i[0] >= vocab || !isfinite(max_v)) {
+            out_ids[(size_t)r * 8 + 0] = mask_id;
+            out_wts[(size_t)r * 8 + 0] = 1.0f;
+            for (int k = 1; k < 8; ++k) {
+                out_ids[(size_t)r * 8 + k] = mask_id;
+                out_wts[(size_t)r * 8 + k] = 0.0f;
+            }
+            return;
+        }
+        float exps[8];
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (global_i[k] < vocab && isfinite(global_v[k])) {
+                exps[k] = expf(global_v[k] - max_v);
+                sum += exps[k];
+            } else {
+                exps[k] = 0.0f;
+            }
+        }
+        const float inv = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (global_i[k] < vocab && isfinite(global_v[k]) && inv > 0.0f) {
+                out_ids[(size_t)r * 8 + k] = global_i[k];
+                out_wts[(size_t)r * 8 + k] = exps[k] * inv;
+            } else {
+                out_ids[(size_t)r * 8 + k] = mask_id;
+                out_wts[(size_t)r * 8 + k] = (k == 0 && inv == 0.0f) ? 1.0f : 0.0f;
+            }
+        }
     }
 }
 

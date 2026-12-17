@@ -72,6 +72,8 @@ pub struct Qwen35Ops {
     copy_tap_f32_to_bf16: CudaFunction,
     argmax_part_f32: CudaFunction,
     argmax_reduce_f32: CudaFunction,
+    solospec_mask_logit_f32: CudaFunction,
+    solospec_carry_topk8_f32: CudaFunction,
     conv1d_silu_batched: CudaFunction,
     gdn_step_batched: CudaFunction,
     qkv_prep_rope_kv_batched: CudaFunction,
@@ -167,6 +169,8 @@ impl Qwen35Ops {
             copy_tap_f32_to_bf16: module.function("m3tis_qwen35_copy_tap_f32_to_bf16")?,
             argmax_part_f32: module.function("m3tis_qwen35_argmax_part_f32")?,
             argmax_reduce_f32: module.function("m3tis_qwen35_argmax_reduce_f32")?,
+            solospec_mask_logit_f32: module.function("m3tis_qwen35_solospec_mask_logit_f32")?,
+            solospec_carry_topk8_f32: module.function("m3tis_qwen35_solospec_carry_topk8_f32")?,
             conv1d_silu_batched: module.function("m3tis_qwen35_conv1d_silu_batched")?,
             gdn_step_batched: module.function("m3tis_qwen35_gdn_step_batched")?,
             qkv_prep_rope_kv_batched: module.function("m3tis_qwen35_qkv_prep_rope_kv_batched")?,
@@ -1407,6 +1411,46 @@ impl Qwen35Ops {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attend_split_gated_strided_bidir(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        qg_raw: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        qg_stride: usize,
+        bidirectional: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if splits <= 1 && !bidirectional {
+            return self.gqa_attend_gated_strided(
+                stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale, qg_stride,
+            );
+        }
+        let eff_splits = splits.max(1);
+        self.gqa_split_part_ctrl_bidir(
+            stream, q, k_cache, v_cache, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, eff_splits, pos0, max_seq, scale, 0, 0, eff_splits, 0, bidirectional,
+        )?;
+        self.gqa_split_reduce_gated_strided(
+            stream, part_m, part_l, part_o, qg_raw, out_bf16, rows, nh_q, eff_splits, qg_stride,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn gqa_attend_split_gated_strided(
         &self,
         stream: &Stream,
@@ -1427,20 +1471,9 @@ impl Qwen35Ops {
         scale: f32,
         qg_stride: usize,
     ) -> Result<()> {
-        if rows == 0 {
-            return Ok(());
-        }
-        if splits <= 1 {
-            return self.gqa_attend_gated_strided(
-                stream, q, qg_raw, k_cache, v_cache, out_bf16, rows, nh_q, nh_kv, pos0, max_seq, scale, qg_stride,
-            );
-        }
-        self.gqa_split_part(
-            stream, q, k_cache, v_cache, part_m, part_l, part_o,
-            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, 0, 0, splits,
-        )?;
-        self.gqa_split_reduce_gated_strided(
-            stream, part_m, part_l, part_o, qg_raw, out_bf16, rows, nh_q, splits, qg_stride,
+        self.gqa_attend_split_gated_strided_bidir(
+            stream, q, qg_raw, k_cache, v_cache, part_m, part_l, part_o, out_bf16,
+            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, qg_stride, false,
         )
     }
 
@@ -1465,14 +1498,42 @@ impl Qwen35Ops {
         split_offset: usize,
         total_splits: usize,
     ) -> Result<()> {
-        self.gqa_split_part_ctrl(
+        self.gqa_split_part_ctrl_bidir(
             stream, q, k_cache, v_cache, part_m, part_l, part_o,
-            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, kv_start_override, split_offset, total_splits, 0,
+            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, kv_start_override, split_offset, total_splits, 0, false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn gqa_split_part_ctrl(
+        &self,
+        stream: &Stream,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.gqa_split_part_ctrl_bidir(
+            stream, q, k_cache, v_cache, part_m, part_l, part_o,
+            rows, nh_q, nh_kv, splits, pos0, max_seq, scale, kv_start_override, split_offset, total_splits, ctrl_ptr, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_part_ctrl_bidir(
         &self,
         stream: &Stream,
         mut q: CuDevicePtr,
@@ -1492,6 +1553,7 @@ impl Qwen35Ops {
         split_offset: usize,
         total_splits: usize,
         mut ctrl_ptr: CuDevicePtr,
+        bidirectional: bool,
     ) -> Result<()> {
         if rows == 0 || splits == 0 {
             return Ok(());
@@ -1505,7 +1567,8 @@ impl Qwen35Ops {
         let mut kso_i = kv_start_override as i32;
         let mut so_i = split_offset as i32;
         let mut ts_i = total_splits as i32;
-        let mut args: [*mut c_void; 17] = [
+        let mut bidir_i: i32 = if bidirectional { 1 } else { 0 };
+        let mut args: [*mut c_void; 18] = [
             &mut q as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
             &mut v_cache as *mut _ as *mut c_void,
@@ -1523,6 +1586,7 @@ impl Qwen35Ops {
             &mut so_i as *mut _ as *mut c_void,
             &mut ts_i as *mut _ as *mut c_void,
             &mut ctrl_ptr as *mut _ as *mut c_void,
+            &mut bidir_i as *mut _ as *mut c_void,
         ];
         let q_groups = ((nh_q + 7) / 8) as u32;
         if rows >= 2 {
@@ -2092,6 +2156,70 @@ impl Qwen35Ops {
         unsafe {
             self.argmax_reduce_f32
                 .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
+        }
+    }
+
+    /// Suppress a single token column (`mask_id`) to `-INFINITY` across `rows` rows of FP32 logits.
+    pub fn solospec_mask_logit_f32(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        rows: usize,
+        vocab: usize,
+        mask_id: i32,
+    ) -> Result<()> {
+        if rows == 0 || mask_id < 0 || (mask_id as usize) >= vocab {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut v_i = vocab as i32;
+        let mut m_i = mask_id;
+        let mut args: [*mut c_void; 4] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+            &mut m_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((rows + 31) / 32) as u32;
+        unsafe {
+            self.solospec_mask_logit_f32
+                .launch((gx, 1, 1), (32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Extract exact top-8 finite non-`mask_id` logits + softmax weights for `carry_rows` starting
+    /// at `row_offset` from `logits[*, vocab]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solospec_carry_topk8_f32(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut out_ids: CuDevicePtr,
+        mut out_wts: CuDevicePtr,
+        carry_rows: usize,
+        row_offset: usize,
+        vocab: usize,
+        mask_id: i32,
+    ) -> Result<()> {
+        if carry_rows == 0 {
+            return Ok(());
+        }
+        let mut cr_i = carry_rows as i32;
+        let mut ro_i = row_offset as i32;
+        let mut v_i = vocab as i32;
+        let mut m_i = mask_id;
+        let mut args: [*mut c_void; 7] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut out_ids as *mut _ as *mut c_void,
+            &mut out_wts as *mut _ as *mut c_void,
+            &mut cr_i as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+            &mut m_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.solospec_carry_topk8_f32
+                .launch((carry_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
 
@@ -4732,5 +4860,302 @@ mod tests {
             s_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "multi-chunk read-only verify + gdn_commit_exact_multi state must match 1-row serial bit-for-bit"
         );
+    }
+
+    #[test]
+    fn gpu_solospec_bidir_gqa_matches_cpu_ref() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 0x5010_5bec_1234u64;
+
+        let nh_q = 8usize;
+        let nh_kv = 2usize;
+        let head_dim = 256usize;
+        let pos0 = 13usize;
+        let rows = 32usize;
+        let max_seq = 64usize;
+        let total_kv = pos0 + rows;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let qg_stride = nh_q * 512;
+
+        let q_bf16: Vec<u16> = (0..rows * nh_q * head_dim)
+            .map(|_| f32_to_bf16(lcg(&mut seed) * 0.5))
+            .collect();
+        let qg_bf16: Vec<u16> = (0..rows * qg_stride)
+            .map(|_| f32_to_bf16(lcg(&mut seed) * 0.5))
+            .collect();
+        let k_bf16: Vec<u16> = (0..max_seq * nh_kv * head_dim)
+            .map(|_| f32_to_bf16(lcg(&mut seed) * 0.5))
+            .collect();
+        let v_bf16: Vec<u16> = (0..max_seq * nh_kv * head_dim)
+            .map(|_| f32_to_bf16(lcg(&mut seed) * 0.5))
+            .collect();
+
+        // CPU FP64 bidirectional reference (every row attends to 0..total_kv).
+        let groups = nh_q / nh_kv;
+        let mut ref_out = vec![0.0f32; rows * nh_q * head_dim];
+        for r in 0..rows {
+            for h in 0..nh_q {
+                let kh = h / groups;
+                let mut scores = vec![0.0f64; total_kv];
+                let mut m = f64::NEG_INFINITY;
+                for t in 0..total_kv {
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        let qv = bf16_to_f32(q_bf16[(r * nh_q + h) * head_dim + d]) as f64;
+                        let kv = bf16_to_f32(k_bf16[(t * nh_kv + kh) * head_dim + d]) as f64;
+                        dot += qv * kv;
+                    }
+                    let s = dot * (scale as f64);
+                    scores[t] = s;
+                    if s > m {
+                        m = s;
+                    }
+                }
+                let mut sum = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - m).exp();
+                    sum += *s;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0f64;
+                    for t in 0..total_kv {
+                        let vv = bf16_to_f32(v_bf16[(t * nh_kv + kh) * head_dim + d]) as f64;
+                        acc += (scores[t] / sum) * vv;
+                    }
+                    let g_raw = bf16_to_f32(qg_bf16[r * qg_stride + h * 512 + 256 + d]) as f64;
+                    let gate = 1.0 / (1.0 + (-g_raw).exp());
+                    ref_out[(r * nh_q + h) * head_dim + d] = (acc * gate) as f32;
+                }
+            }
+        }
+
+        let d_q = ctx.alloc_device(q_bf16.len() * 2).unwrap();
+        let d_qg = ctx.alloc_device(qg_bf16.len() * 2).unwrap();
+        let d_k = ctx.alloc_device(k_bf16.len() * 2).unwrap();
+        let d_v = ctx.alloc_device(v_bf16.len() * 2).unwrap();
+        let d_out = ctx.alloc_device(rows * nh_q * head_dim * 2).unwrap();
+        let max_splits = 16usize;
+        let d_pm = ctx.alloc_device(rows * nh_q * max_splits * 4).unwrap();
+        let d_pl = ctx.alloc_device(rows * nh_q * max_splits * 4).unwrap();
+        let d_po = ctx.alloc_device(rows * nh_q * max_splits * head_dim * 4).unwrap();
+        let ctrl_host: [i32; 8] = [pos0 as i32, 0, 0, 0, rows as i32, 0, 0, 0];
+        let d_ctrl = ctx.alloc_device(32).unwrap();
+        unsafe {
+            stream.htod_async(d_q.ptr(), q_bf16.as_ptr() as *const u8, q_bf16.len() * 2).unwrap();
+            stream.htod_async(d_qg.ptr(), qg_bf16.as_ptr() as *const u8, qg_bf16.len() * 2).unwrap();
+            stream.htod_async(d_k.ptr(), k_bf16.as_ptr() as *const u8, k_bf16.len() * 2).unwrap();
+            stream.htod_async(d_v.ptr(), v_bf16.as_ptr() as *const u8, v_bf16.len() * 2).unwrap();
+            stream.htod_async(d_ctrl.ptr(), ctrl_host.as_ptr() as *const u8, 32).unwrap();
+        }
+
+        for &(splits, use_ctrl) in &[(1usize, false), (16usize, false), (16usize, true)] {
+            let cptr = if use_ctrl { d_ctrl.ptr() } else { 0 };
+            let p0_arg = if use_ctrl { 0 } else { pos0 };
+            ops.gqa_split_part_ctrl_bidir(
+                &stream,
+                d_q.ptr(),
+                d_k.ptr(),
+                d_v.ptr(),
+                d_pm.ptr(),
+                d_pl.ptr(),
+                d_po.ptr(),
+                rows,
+                nh_q,
+                nh_kv,
+                splits,
+                p0_arg,
+                max_seq,
+                scale,
+                0,
+                0,
+                splits,
+                cptr,
+                true,
+            )
+            .unwrap();
+            ops.gqa_split_reduce_gated_strided(
+                &stream,
+                d_pm.ptr(),
+                d_pl.ptr(),
+                d_po.ptr(),
+                d_qg.ptr(),
+                d_out.ptr(),
+                rows,
+                nh_q,
+                splits,
+                qg_stride,
+            )
+            .unwrap();
+            let mut got_bf16 = vec![0u16; rows * nh_q * head_dim];
+            unsafe {
+                stream
+                    .dtoh_async(got_bf16.as_mut_ptr() as *mut u8, d_out.ptr(), got_bf16.len() * 2)
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got: Vec<f32> = got_bf16.into_iter().map(bf16_to_f32).collect();
+            let max_diff = got
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 5e-3,
+                "bidir GQA (splits={splits}, ctrl={use_ctrl}) max_diff={max_diff}"
+            );
+            assert!(
+                cos_sim(&got, &ref_out) > 0.99999,
+                "bidir GQA (splits={splits}, ctrl={use_ctrl}) cos_sim too low"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_solospec_mask_and_carry_topk8_matches_cpu_ref() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 0xca44_7008u64;
+
+        let rows = 6usize;
+        let vocab = 12345usize;
+        let mask_id = 777i32;
+        let mut logits = vec![0.0f32; rows * vocab];
+        for v in &mut logits {
+            *v = lcg(&mut seed) * 4.0;
+        }
+        // Row 0: mask_id is strictly highest -> must be suppressed in mask_logit + argmax.
+        logits[mask_id as usize] = 100.0;
+        // Row 1: exact ties across multiple threads (>256 apart) + NaN + +Inf + mask_id highest.
+        let r1 = vocab;
+        logits[r1 + mask_id as usize] = 50.0;
+        for &idx in &[10usize, 266, 522, 778, 1034, 1290, 1546, 1802, 2058] {
+            logits[r1 + idx] = 9.25;
+        }
+        logits[r1 + 42] = f32::NAN;
+        logits[r1 + 43] = f32::INFINITY;
+        logits[r1 + 44] = f32::NEG_INFINITY;
+        // Row 2: all -Inf / NaN -> carry fallback to one-hot mask_id.
+        for j in 0..vocab {
+            logits[2 * vocab + j] = if j % 2 == 0 { f32::NEG_INFINITY } else { f32::NAN };
+        }
+        // Row 3: only 3 finite non-mask entries.
+        for j in 0..vocab {
+            logits[3 * vocab + j] = f32::NEG_INFINITY;
+        }
+        logits[3 * vocab + 500] = 2.0;
+        logits[3 * vocab + 1200] = 1.0;
+        logits[3 * vocab + 3000] = 3.0;
+        logits[3 * vocab + mask_id as usize] = 99.0;
+
+        let d_logits = ctx.alloc_device(logits.len() * 4).unwrap();
+        let d_part_v = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_part_i = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_argmax = ctx.alloc_device(rows * 4).unwrap();
+        let d_cids = ctx.alloc_device(rows * 8 * 4).unwrap();
+        let d_cwts = ctx.alloc_device(rows * 8 * 4).unwrap();
+        unsafe {
+            stream
+                .htod_async(d_logits.ptr(), logits.as_ptr() as *const u8, logits.len() * 4)
+                .unwrap();
+        }
+
+        // Test carry_topk8 starting at row_offset=1 for 5 rows (rows 1..6) BEFORE mutating logits.
+        ops.solospec_carry_topk8_f32(
+            &stream,
+            d_logits.ptr(),
+            d_cids.ptr(),
+            d_cwts.ptr(),
+            5,
+            1,
+            vocab,
+            mask_id,
+        )
+        .unwrap();
+        let mut got_ids = vec![0i32; 5 * 8];
+        let mut got_wts = vec![0.0f32; 5 * 8];
+        unsafe {
+            stream
+                .dtoh_async(got_ids.as_mut_ptr() as *mut u8, d_cids.ptr(), got_ids.len() * 4)
+                .unwrap();
+            stream
+                .dtoh_async(got_wts.as_mut_ptr() as *mut u8, d_cwts.ptr(), got_wts.len() * 4)
+                .unwrap();
+        }
+        // Test mask suppression + argmax on all rows.
+        ops.solospec_mask_logit_f32(&stream, d_logits.ptr(), rows, vocab, mask_id)
+            .unwrap();
+        ops.argmax_f32(
+            &stream,
+            d_logits.ptr(),
+            d_part_v.ptr(),
+            d_part_i.ptr(),
+            d_argmax.ptr(),
+            rows,
+            vocab,
+        )
+        .unwrap();
+        let mut got_argmax = vec![0i32; rows];
+        unsafe {
+            stream
+                .dtoh_async(got_argmax.as_mut_ptr() as *mut u8, d_argmax.ptr(), rows * 4)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // Check row 0 argmax excluded mask_id.
+        assert_ne!(got_argmax[0], mask_id);
+        let expected_r0 = (0..vocab)
+            .filter(|&i| i as i32 != mask_id)
+            .max_by(|&a, &b| {
+                logits[a]
+                    .total_cmp(&logits[b])
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap() as i32;
+        assert_eq!(got_argmax[0], expected_r0);
+
+        // Verify carry top-8 against exact CPU reference for rows 1..6.
+        for rr in 0..5usize {
+            let src_r = rr + 1;
+            let row = &logits[src_r * vocab..(src_r + 1) * vocab];
+            let mut cands: Vec<(f32, i32)> = row
+                .iter()
+                .enumerate()
+                .filter(|&(i, &v)| i as i32 != mask_id && v.is_finite())
+                .map(|(i, &v)| (v, i as i32))
+                .collect();
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            cands.truncate(8);
+            let ids_slice = &got_ids[rr * 8..(rr + 1) * 8];
+            let wts_slice = &got_wts[rr * 8..(rr + 1) * 8];
+            if cands.is_empty() {
+                assert_eq!(ids_slice, &[mask_id; 8]);
+                assert_eq!(wts_slice[0], 1.0);
+                for &w in &wts_slice[1..] {
+                    assert_eq!(w, 0.0);
+                }
+            } else {
+                let m = cands[0].0;
+                let exps: Vec<f32> = cands.iter().map(|&(v, _)| (v - m).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for k in 0..8 {
+                    if k < cands.len() {
+                        assert_eq!(ids_slice[k], cands[k].1, "row={src_r} k={k}");
+                        assert!(
+                            (wts_slice[k] - exps[k] / sum).abs() < 1e-6,
+                            "row={src_r} k={k} got={} exp={}",
+                            wts_slice[k],
+                            exps[k] / sum
+                        );
+                    } else {
+                        assert_eq!(ids_slice[k], mask_id, "row={src_r} pad k={k}");
+                        assert_eq!(wts_slice[k], 0.0, "row={src_r} pad k={k}");
+                    }
+                }
+            }
+        }
     }
 }

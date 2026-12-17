@@ -117,7 +117,7 @@ fn print_usage() {
         "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
     );
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
-    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
@@ -134,7 +134,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
-    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
+    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -206,6 +206,30 @@ impl DrafterChoice {
                 .then(|| ckpt_dir.to_path_buf())
         })
     }
+}
+
+fn parse_solospec_dir(
+    args: &[String],
+    drafter: &DrafterChoice,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let raw: String = parse_flag_checked(args, "--solospec", String::new())?;
+    let trimmed = raw.trim();
+    if has_flag(args, "--solospec") && trimmed.is_empty() {
+        return Err("missing value for --solospec".into());
+    }
+    let dir = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    if dir.is_some() {
+        if drafter.disabled {
+            return Err(
+                "--solospec cannot be combined with --no-drafter (--solospec already disables external drafters)"
+                    .into(),
+            );
+        }
+        if has_flag(args, "--drafter") {
+            return Err("--solospec cannot be combined with --drafter".into());
+        }
+    }
+    Ok(dir)
 }
 
 fn parse_dense_exl3_mode(args: &[String]) -> Result<DenseExl3Mode, Box<dyn std::error::Error>> {
@@ -444,6 +468,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--save-zipf",
     "--self-spec",
     "--self-spec-conf",
+    "--solospec",
     "--spec",
     "--sqpoll",
     "--suffixes",
@@ -1476,15 +1501,20 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     };
     let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
     let no_drafter = drafter.disabled;
-    let drafter_dir = drafter.dir(Some(arch), &ckpt_dir, || {
-        if arch.is_qwen4() || arch.is_inkling2() {
-            resolved.catalog
-                .and_then(|c| c.drafter_hf_repo)
-                .and_then(registry::find_local_repo_dir)
-        } else {
-            None
-        }
-    });
+    let solospec_dir = parse_solospec_dir(args, &drafter)?;
+    let drafter_dir = if solospec_dir.is_some() {
+        None
+    } else {
+        drafter.dir(Some(arch), &ckpt_dir, || {
+            if arch.is_qwen4() || arch.is_inkling2() {
+                resolved.catalog
+                    .and_then(|c| c.drafter_hf_repo)
+                    .and_then(registry::find_local_repo_dir)
+            } else {
+                None
+            }
+        })
+    };
     let lora_str: String = parse_flag(args, "--lora", String::new());
     let lora_dir = if has_flag(args, "--no-lora") {
         None
@@ -1546,6 +1576,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         drafter_dir,
         disable_drafter: no_drafter,
         lora_dir,
+        solospec_dir,
         ark_gdn_dir,
         ark_gdn_threshold_scale,
         moe_top_k,
@@ -1570,7 +1601,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         tot0 as f64 / (1u64 << 30) as f64,
         if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
-        if builtin_mtp { "MTP" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
+        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
         load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
@@ -1598,7 +1629,13 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
-        let eff_max_drafts = if no_drafter {
+        let eff_max_drafts = if load_opts.solospec_dir.is_some() {
+            if has_flag(args, "--max-drafts") {
+                max_drafts
+            } else {
+                31
+            }
+        } else if no_drafter {
             0
         } else if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
             max_drafts
@@ -1821,7 +1858,15 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     let tok_rd = (res.spec_stats.rounds + res.spec_stats.total_accepted) as f64
                         / res.spec_stats.rounds as f64;
                     let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
-                    let spec_name = if arch == ModelArch::Ernie55 { "DSpark" } else if builtin_mtp { "MTP" } else { "DFlash" };
+                    let spec_name = if arch == ModelArch::Ernie55 {
+                        "DSpark"
+                    } else if builtin_mtp {
+                        "MTP"
+                    } else if load_opts.solospec_dir.is_some() {
+                        "SoloSpec"
+                    } else {
+                        "DFlash"
+                    };
                     format!(
                         " | {spec_name}={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
                         res.spec_stats.rounds,
@@ -2321,12 +2366,13 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
     let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
     let no_drafter = drafter.disabled;
+    let solospec_dir = parse_solospec_dir(args, &drafter)?;
     let no_lora = has_flag(args, "--no-lora");
     let lora_str: String = parse_flag(args, "--lora", String::new());
     let resolved = registry::resolve_model_target(
         args,
         auto_pull,
-        |entry| drafter.allow_catalog(entry),
+        |entry| solospec_dir.is_none() && drafter.allow_catalog(entry),
         !no_lora && lora_str.is_empty(),
     )?;
     let ckpt_dir = resolved.ckpt_dir;
@@ -2396,7 +2442,11 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else {
         cat.map_or(false, |c| c.default_thinking)
     };
-    let drafter_dir = drafter.dir(detected_arch, &ckpt_dir, || resolved.auto_drafter);
+    let drafter_dir = if solospec_dir.is_some() {
+        None
+    } else {
+        drafter.dir(detected_arch, &ckpt_dir, || resolved.auto_drafter)
+    };
     let lora_dir = if no_lora {
         None
     } else if !lora_str.is_empty() {
@@ -2459,6 +2509,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         drafter_dir,
         disable_drafter: no_drafter,
         lora_dir,
+        solospec_dir,
         ark_gdn_dir,
         ark_gdn_threshold_scale,
         moe_top_k,
@@ -2524,7 +2575,13 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         );
     }
 
-    let eff_max_drafts = if no_drafter {
+    let eff_max_drafts = if load_opts.solospec_dir.is_some() {
+        if has_flag(args, "--max-drafts") {
+            max_drafts
+        } else {
+            31
+        }
+    } else if no_drafter {
         0
     } else if has_flag(args, "--max-drafts") {
         max_drafts
@@ -2914,7 +2971,13 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     )
                 })?;
             }
-            let drafter_dir = drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter);
+            let solospec_dir = parse_solospec_dir(serve_args, &drafter)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let drafter_dir = if solospec_dir.is_some() {
+                None
+            } else {
+                drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter)
+            };
             let load_opts = LoadOptions {
                 dense_exl3,
                 weight_cache_dir,
@@ -2924,6 +2987,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 kv_offload_dir,
                 drafter_dir,
                 disable_drafter: drafter.disabled,
+                solospec_dir,
                 ark_gdn_dir,
                 ark_gdn_threshold_scale: ark_scale,
                 moe_top_k,
@@ -3134,6 +3198,12 @@ mod tests {
             parse_flag_checked::<String>(&s(&["--suffixes", "France?|Japan?"]), "--suffixes", String::new()).unwrap(),
             "France?|Japan?"
         );
+        assert!(parse_flag_checked::<String>(&s(&["--solospec"]), "--solospec", String::new()).is_err());
+        assert!(parse_flag_checked::<String>(&s(&["--solospec", "--no-lora"]), "--solospec", String::new()).is_err());
+        assert_eq!(
+            parse_flag_checked::<String>(&s(&["--solospec", "/tmp/ss"]), "--solospec", String::new()).unwrap(),
+            "/tmp/ss"
+        );
     }
 
     #[test]
@@ -3264,5 +3334,30 @@ mod tests {
             discover_local_ark_gdn_dir_with_cache("ornith-1.5-122b", Some(&model_dir), &cache_root),
             Some(hyphen)
         );
+    }
+
+    #[test]
+    fn parse_solospec_dir_trims_and_rejects_conflicts() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let args = s(&["--solospec", "  /tmp/ss  "]);
+        let dr = DrafterChoice::from_args(&args, false).unwrap();
+        assert_eq!(
+            parse_solospec_dir(&args, &dr).unwrap(),
+            Some(PathBuf::from("/tmp/ss"))
+        );
+
+        let args_nodr = s(&["--solospec", "/tmp/ss", "--no-drafter"]);
+        let dr_no = DrafterChoice::from_args(&args_nodr, false).unwrap();
+        let err = parse_solospec_dir(&args_nodr, &dr_no).unwrap_err();
+        assert!(err.to_string().contains("--no-drafter"), "{err}");
+
+        let args_dr = s(&["--solospec", "/tmp/ss", "--drafter", "/tmp/dr"]);
+        let dr_ex = DrafterChoice::from_args(&args_dr, false).unwrap();
+        let err = parse_solospec_dir(&args_dr, &dr_ex).unwrap_err();
+        assert!(err.to_string().contains("--drafter"), "{err}");
+
+        let args_empty = s(&["--solospec", "   "]);
+        let dr_empty = DrafterChoice::from_args(&args_empty, false).unwrap();
+        assert!(parse_solospec_dir(&args_empty, &dr_empty).is_err());
     }
 }

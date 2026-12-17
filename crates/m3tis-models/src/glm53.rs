@@ -255,6 +255,9 @@ pub struct Glm53LoadOptions {
     /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
     /// fused directly into BF16 dense weights on GPU at load time (zero runtime overhead).
     pub lora_dir: Option<PathBuf>,
+    /// Optional SoloSpec self-speculative draft-only LoRA adapter directory (`adapter_config.json`
+    /// + `adapter_model.safetensors`, applied unmerged during bidirectional draft passes only).
+    pub solospec_dir: Option<PathBuf>,
     /// Optional Block-Exit Ark-GDN side-adapter directory (`adapter_config.json` + `ark_gdn_adapter.safetensors`).
     pub ark_gdn_dir: Option<PathBuf>,
     /// Runtime multiplier applied to learned Block-Exit Ark-GDN router thresholds (`1.0` = default trained budget;
@@ -308,6 +311,7 @@ impl Default for Glm53LoadOptions {
             drafter_dir: None,
             disable_drafter: false,
             lora_dir: None,
+            solospec_dir: None,
             ark_gdn_dir: None,
             ark_gdn_threshold_scale: 1.0,
             moe_top_k: None,

@@ -975,6 +975,27 @@ pub fn preflight_engine_cpu(
         )
         .into());
     }
+    if opts.solospec_dir.is_some() {
+        if !matches!(arch, ModelArch::Qwen35Dense | ModelArch::Qwen35Moe) {
+            return Err(format!(
+                "--solospec is currently only supported for 'qwen3_5' and 'qwen3_5_moe' checkpoints (detected '{}')",
+                arch.as_str()
+            )
+            .into());
+        }
+        if opts.ark_gdn_dir.is_some() {
+            return Err("--solospec is not yet supported together with --ark-gdn".into());
+        }
+        if opts.disable_drafter {
+            return Err(
+                "--solospec cannot be combined with --no-drafter (--solospec already disables external drafters)"
+                    .into(),
+            );
+        }
+        if opts.drafter_dir.is_some() {
+            return Err("--solospec cannot be combined with --drafter".into());
+        }
+    }
     let st = m3tis_format::safetensors::SafetensorsIndex::open_dir(ckpt_dir)?;
     match arch {
         ModelArch::Glm5Next => {
@@ -1061,6 +1082,9 @@ pub fn preflight_engine_cpu(
                     .into());
                 }
             }
+            if let Some(ss_dir) = opts.solospec_dir.as_deref() {
+                crate::qwen35_moe::validate_solospec_cpu(ckpt_dir, &cfg, ss_dir)?;
+            }
         }
         ModelArch::Qwen4Exp | ModelArch::Qwen4Moe => {
             crate::qwen4_exp::preflight_cpu(ckpt_dir, &st, pack_path, opts)?;
@@ -1121,6 +1145,27 @@ pub fn open_engine(
             arch.as_str()
         )
         .into());
+    }
+    if opts.solospec_dir.is_some() {
+        if !matches!(arch, ModelArch::Qwen35Dense | ModelArch::Qwen35Moe) {
+            return Err(format!(
+                "--solospec is currently only supported for 'qwen3_5' and 'qwen3_5_moe' checkpoints (detected '{}')",
+                arch.as_str()
+            )
+            .into());
+        }
+        if opts.ark_gdn_dir.is_some() {
+            return Err("--solospec is not yet supported together with --ark-gdn".into());
+        }
+        if opts.disable_drafter {
+            return Err(
+                "--solospec cannot be combined with --no-drafter (--solospec already disables external drafters)"
+                    .into(),
+            );
+        }
+        if opts.drafter_dir.is_some() {
+            return Err("--solospec cannot be combined with --drafter".into());
+        }
     }
     match arch {
         ModelArch::Glm5Next => Ok(Box::new(Glm53Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
@@ -1808,5 +1853,52 @@ mod tests {
             .unwrap();
         assert_eq!(ok.prompt_tokens, 4);
         assert_eq!(hybrid.seen_prompts, vec![vec![10, 20, 50, 60]]);
+    }
+
+    #[test]
+    fn preflight_solospec_guards_arch_and_conflicts() {
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_preflight_solospec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let q3_dir = base.join("qwen3");
+        let q35_dir = base.join("qwen35");
+        let fake_ss = base.join("ss");
+        fs::create_dir_all(&q3_dir).unwrap();
+        fs::create_dir_all(&q35_dir).unwrap();
+        fs::create_dir_all(&fake_ss).unwrap();
+        fs::write(q3_dir.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        fs::write(
+            q35_dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text"}}"#,
+        )
+        .unwrap();
+
+        // Unsupported arch rejected.
+        let mut opts = LoadOptions::default();
+        opts.solospec_dir = Some(fake_ss.clone());
+        let err = preflight_engine_cpu(&q3_dir, Path::new(""), &opts).unwrap_err();
+        assert!(err.to_string().contains("--solospec"), "{err}");
+
+        // Conflict with --ark-gdn rejected.
+        opts.ark_gdn_dir = Some(fake_ss.clone());
+        let err = preflight_engine_cpu(&q35_dir, Path::new(""), &opts).unwrap_err();
+        assert!(err.to_string().contains("--ark-gdn"), "{err}");
+
+        // Conflict with --drafter rejected.
+        opts.ark_gdn_dir = None;
+        opts.drafter_dir = Some(fake_ss.clone());
+        opts.disable_drafter = false;
+        let err = preflight_engine_cpu(&q35_dir, Path::new(""), &opts).unwrap_err();
+        assert!(err.to_string().contains("--drafter"), "{err}");
+
+        // Conflict with --no-drafter rejected.
+        opts.drafter_dir = None;
+        opts.disable_drafter = true;
+        let err = preflight_engine_cpu(&q35_dir, Path::new(""), &opts).unwrap_err();
+        assert!(err.to_string().contains("--no-drafter"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
