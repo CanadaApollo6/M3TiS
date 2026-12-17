@@ -443,7 +443,7 @@ impl LinearKernels {
                 self.linear_bf16_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if ((rows >= 16 && n >= 32 && tc16_ctas >= 16) || (rows >= 2 && n >= 1024))
+        } else if ((rows >= 128 && n >= 256 && tc16_ctas >= 16) || (rows >= 2 && n >= 1024))
             && k % 64 == 0
             && x_stride % 8 == 0
         {

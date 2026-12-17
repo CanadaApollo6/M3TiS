@@ -48,7 +48,7 @@ use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
-use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
+use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
@@ -1088,39 +1088,150 @@ struct DequantScratch {
     chunk_n: usize,
 }
 
-struct SoloSpecLayerLora {
-    lora_a: DeviceBuf,        // [rank, in_dim] BF16
-    lora_b_scaled: DeviceBuf, // [hidden_size, rank] BF16 (pre-scaled by alpha / rank)
+struct SoloSpecLoraFactor {
+    lora_a: DeviceBuf,        // [rank, in_dim] BF16 (rank padded to multiple of 8)
+    lora_b_scaled: DeviceBuf, // [out_dim, rank] BF16 (pre-scaled by alpha / orig_rank)
     rank: usize,
     in_dim: usize,
+    out_dim: usize,
 }
 
-/// Unmerged draft-only PEFT LoRA adapter for SoloSpec two-pass self-speculative decoding.
-/// Applied exclusively during the bidirectional draft pass so target weights stay 0-ULP untouched.
+#[derive(Default)]
+struct SoloSpecLayerLoras {
+    // LinearAttention (GDN) projections
+    in_proj_qkv: Option<SoloSpecLoraFactor>,
+    in_proj_z: Option<SoloSpecLoraFactor>,
+    in_proj_qkvz: Option<SoloSpecLoraFactor>,
+    in_proj_a: Option<SoloSpecLoraFactor>,
+    in_proj_b: Option<SoloSpecLoraFactor>,
+    // FullAttention projections
+    q_proj: Option<SoloSpecLoraFactor>,
+    k_proj: Option<SoloSpecLoraFactor>,
+    v_proj: Option<SoloSpecLoraFactor>,
+    // Output projection (`linear_attn.out_proj` or `self_attn.o_proj`)
+    out_proj: Option<SoloSpecLoraFactor>,
+}
+
+/// Learned LiteTree candidate scorer variant (`TwoPass` r=512 or `OnePass` r=256 `head.py::OnePassScorer`).
+pub(crate) enum SoloSpecTreeHead {
+    TwoPass(LiteTreeHead),
+    OnePass(OnePassLiteTreeHead),
+}
+
+impl SoloSpecTreeHead {
+    fn vram_bytes(&self) -> usize {
+        match self {
+            SoloSpecTreeHead::TwoPass(h) => h.vram_bytes,
+            SoloSpecTreeHead::OnePass(h) => h.vram_bytes,
+        }
+    }
+
+    fn is_onepass(&self) -> bool {
+        matches!(self, SoloSpecTreeHead::OnePass(_))
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            SoloSpecTreeHead::TwoPass(_) => "LiteTree",
+            SoloSpecTreeHead::OnePass(_) => "OnePass-LiteTree",
+        }
+    }
+}
+
+/// Unmerged draft-only PEFT LoRA adapter for SoloSpec two-pass & one-pass self-speculative decoding.
+/// Applied exclusively to draft rows so verifier weights and verify rows stay 0-ULP untouched.
 pub(crate) struct SoloSpecAdapter {
-    layers: Vec<Option<SoloSpecLayerLora>>,
+    layers: Vec<SoloSpecLayerLoras>,
     max_rank: usize,
+    max_out_dim: usize,
     pub width: usize,
     pub mask_token_id: i32,
+    pub checkpoint_onepass: bool,
     mask_embed_f32: Vec<f32>,
-    pub litetree: Option<LiteTreeHead>,
+    pub litetree: Option<SoloSpecTreeHead>,
     pub vram_bytes: usize,
     pub applied_modules: usize,
 }
 
 const SOLOSPEC_DEFAULT_WIDTH: usize = 32;
 const SOLOSPEC_CARRY_TOPK: usize = 8;
+const SOLOSPEC_SPARSE_LOCAL_WIN: usize = 2048;
+const SOLOSPEC_SPARSE_TILE_KEYS: usize = 64;
+const SOLOSPEC_SPARSE_MAX_TILES: usize = 128;
 
 const LITETREE_D: usize = 31;
 const LITETREE_K: usize = 20;
 const LITETREE_NS: usize = LITETREE_K + 1;
 const LITETREE_HID: usize = 512;
 const LITETREE_R: usize = 512;
+const LITETREE_OP_R: usize = 256;
 const LITETREE_MH: usize = 32;
 const LITETREE_NO: usize = LITETREE_K + 2;
 const LITETREE_IN_DIM: usize = 2 * LITETREE_K + 1 + LITETREE_D + LITETREE_NS + 1 + LITETREE_NS + LITETREE_MH; // 147
-const LITETREE_MAX_UNIQUE: usize = LITETREE_D * LITETREE_K + 1; // 621
+const LITETREE_MAX_UNIQUE: usize = LITETREE_D * LITETREE_K + 2; // 622 (root + mask + 31*20)
 const LITETREE_BUDGET: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoloSpecOnePassPref {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+fn solospec_onepass_pref() -> SoloSpecOnePassPref {
+    match std::env::var("M3TIS_SOLOSPEC_ONEPASS").as_deref() {
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("on") => SoloSpecOnePassPref::ForceOn,
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") => SoloSpecOnePassPref::ForceOff,
+        _ => SoloSpecOnePassPref::Auto,
+    }
+}
+
+fn solospec_width_override() -> Option<usize> {
+    std::env::var("M3TIS_SOLOSPEC_WIDTH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&w| (2..=SOLOSPEC_DEFAULT_WIDTH).contains(&w))
+}
+
+fn solospec_sparse_tiles() -> usize {
+    std::env::var("M3TIS_SOLOSPEC_SPARSE_TILES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(64)
+        .min(SOLOSPEC_SPARSE_MAX_TILES)
+}
+
+fn solospec_moe_block_shared_enabled() -> bool {
+    std::env::var("M3TIS_SOLOSPEC_MOE_BLOCK_SHARED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+fn solospec_moe_draft_experts(top_k: usize) -> usize {
+    std::env::var("M3TIS_SOLOSPEC_DRAFT_EXPERTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&k| k >= 1)
+        .unwrap_or(top_k)
+        .min(top_k)
+        .min(16)
+}
+
+fn solospec_moe_draft_vram_only(all_experts_in_vram: bool) -> bool {
+    match std::env::var("M3TIS_SOLOSPEC_DRAFT_VRAM_ONLY").as_deref() {
+        Ok("1") | Ok("true") | Ok("TRUE") => true,
+        Ok("0") | Ok("false") | Ok("FALSE") => false,
+        _ => !all_experts_in_vram,
+    }
+}
+
+fn solospec_moe_draft_eta() -> f32 {
+    std::env::var("M3TIS_SOLOSPEC_DRAFT_ETA")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.8)
+}
 
 fn solospec_litetree_enabled() -> bool {
     std::env::var("M3TIS_SOLOSPEC_LITETREE")
@@ -1317,9 +1428,10 @@ impl LiteTreeHead {
         }))
     }
 
-    /// Score all `[31, 21, 20]` candidate edges given already-populated `ws.d_top20_ids`,
-    /// `ws.d_top20_lp`, `ws.h_top20_ids`, and `d_hidden_bf16[31, d_embed]`.
-    /// Synchronizes `stream` and populates `ws.h_scores[31 * 21 * 20]`.
+    /// Score all `[31, 21, 20]` candidate edges given already-populated `ws.d_top20_ids[0..live_rows]`,
+    /// `ws.d_top20_lp[0..live_rows]`, and `d_hidden_bf16[0..live_rows, d_embed]`.
+    /// Masks rows `live_rows..31` when `live_rows < 31` (for one-pass packed schedules).
+    /// Synchronizes `stream` and populates `ws.h_scores[31 * 21 * 20]` and `ws.h_top20_ids[31 * 20]`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_from_top20_gpu(
         &self,
@@ -1329,10 +1441,50 @@ impl LiteTreeHead {
         embed: &EmbedTable,
         ws: &mut LiteTreeWorkspace,
         d_hidden_bf16: CuDevicePtr,
+        live_rows: usize,
         root_id: i32,
+        mask_id: i32,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.d_embed;
-        // 1. Deduplicate `root_id` + `31 * 20` candidate IDs on host (`u_root = 0`, `U <= 621`).
+        let live_rows = live_rows.min(LITETREE_D);
+        // 1. RMSNorm live hidden rows + compute `none0`, then mask tail `live_rows..31` if needed.
+        if live_rows > 0 {
+            ops.litetree_rmsnorm_bf16(
+                stream,
+                d_hidden_bf16,
+                ws.d_h_norm_bf16.ptr(),
+                ws.d_top20_lp.ptr(),
+                ws.d_none0.ptr(),
+                live_rows,
+                d,
+                false,
+                LITETREE_K,
+            )?;
+        }
+        if live_rows < LITETREE_D {
+            ops.litetree_mask_tail(
+                stream,
+                ws.d_top20_ids.ptr(),
+                ws.d_top20_lp.ptr(),
+                ws.d_none0.ptr(),
+                ws.d_h_norm_bf16.ptr(),
+                LITETREE_D,
+                live_rows,
+                d,
+                mask_id,
+                false,
+            )?;
+        }
+        unsafe {
+            stream.dtoh_async(
+                ws.h_top20_ids.as_mut_ptr(),
+                ws.d_top20_ids.ptr(),
+                LITETREE_D * LITETREE_K * 4,
+            )?;
+        }
+        stream.synchronize()?;
+
+        // 2. Deduplicate `root_id` + `31 * 20` candidate IDs on host (`u_root = 0`, `U <= 622`).
         let mut unique_ids: Vec<i32> = Vec::with_capacity(LITETREE_MAX_UNIQUE);
         let mut id_to_u: HashMap<i32, i32> = HashMap::with_capacity(LITETREE_MAX_UNIQUE);
         unique_ids.push(root_id);
@@ -1369,18 +1521,7 @@ impl LiteTreeHead {
             )?;
         }
 
-        // 2. Hidden branch: RMSNorm + `none0` -> `Wh` -> LayerNorm + `[M; Wm]`.
-        ops.litetree_rmsnorm_bf16(
-            stream,
-            d_hidden_bf16,
-            ws.d_h_norm_bf16.ptr(),
-            ws.d_top20_lp.ptr(),
-            ws.d_none0.ptr(),
-            LITETREE_D,
-            d,
-            false,
-            LITETREE_K,
-        )?;
+        // 3. Hidden branch: `Wh` -> LayerNorm + `[M; Wm]`.
         linear.linear_bf16(
             stream,
             ws.d_h_norm_bf16.ptr(),
@@ -1402,7 +1543,7 @@ impl LiteTreeHead {
             LITETREE_D,
         )?;
 
-        // 3. On-the-fly unique-ID embedding projection: RMSNorm -> `w`, `Wu` + LN, `Wv`.
+        // 4. On-the-fly unique-ID embedding projection: RMSNorm -> `w`, `Wu` + LN, `Wv`.
         ops.litetree_rmsnorm_bf16(
             stream,
             ws.d_u_embed_f32.ptr(),
@@ -1458,7 +1599,7 @@ impl LiteTreeHead {
             true,
         )?;
 
-        // 4. Exact fused LiteTree MLP + bilinear + log-softmax scorer + 52 KB async DtoH.
+        // 5. Exact fused LiteTree MLP + bilinear + log-softmax scorer + 52 KB async DtoH.
         ops.litetree_score_f32(
             stream,
             ws.d_top20_ids.ptr(),
@@ -1494,6 +1635,499 @@ impl LiteTreeHead {
         }
         stream.synchronize()?;
         Ok(())
+    }
+}
+
+/// Learned One-Pass LiteTree candidate scorer (`NVlabs/SoloSpec/serving/sglang_qwen38_onepass/head.py`,
+/// `D=31, K=20, NS=21, R=256, MH=32, HID<=1024`).
+pub(crate) struct OnePassLiteTreeHead {
+    d_embed: usize,
+    hid: usize,
+    wh_bf16: DeviceBuf,    // [256, d_embed] BF16
+    wm_bf16: DeviceBuf,    // [32, d_embed] BF16
+    wu_bf16: DeviceBuf,    // [256, d_embed] BF16
+    wv_bf16: DeviceBuf,    // [256, d_embed] BF16
+    w_tok_bf16: DeviceBuf, // [1, d_embed] BF16
+    m_bf16: DeviceBuf,     // [256, 256] BF16
+    ln_h_w_f32: DeviceBuf, // [256] FP32
+    ln_h_b_f32: DeviceBuf, // [256] FP32
+    ln_u_w_f32: DeviceBuf, // [256] FP32
+    ln_u_b_f32: DeviceBuf, // [256] FP32
+    w1_t_f32: DeviceBuf,   // [147, hid] FP32 = mlp1.weight^T
+    b1_f32: DeviceBuf,     // [hid] FP32
+    w2_f32: DeviceBuf,     // [22, hid] FP32 = mlp2.weight
+    b2_f32: DeviceBuf,     // [22] FP32
+    cross_w_f32: DeviceBuf,// [42] FP32 = cross.weight[0]
+    g_f32: DeviceBuf,      // [31, 256] FP32
+    gh_f32: DeviceBuf,     // [31, 256] FP32
+    log_a_f32: DeviceBuf,  // [31] FP32
+    tlat_f32: DeviceBuf,   // [31, 21, 20] FP32
+    eqw_f32: DeviceBuf,    // [31] FP32
+    bn_f32: DeviceBuf,     // [31] FP32
+    pub vram_bytes: usize,
+}
+
+impl OnePassLiteTreeHead {
+    pub(crate) fn load_from_safetensors(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        d_embed: usize,
+        weights_path: &Path,
+        width: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        if width != LITETREE_BUDGET {
+            return Err(format!(
+                "SoloSpec OnePass LiteTree requires width={LITETREE_BUDGET}, got {width} in {}",
+                weights_path.display()
+            )
+            .into());
+        }
+        if d_embed % 8 != 0 {
+            return Err(format!(
+                "SoloSpec OnePass LiteTree requires hidden_size % 8 == 0, got {d_embed}"
+            )
+            .into());
+        }
+        let st = SafetensorsIndex::open_file(weights_path)?;
+        let read_f32_checked = |name: &str, expected_shape: &[usize]| -> Result<Vec<f32>, Box<dyn Error>> {
+            let loc = st.get(name)?;
+            if loc.shape.as_slice() != expected_shape {
+                return Err(format!(
+                    "OnePass LiteTree tensor `{name}` shape mismatch: got {:?}, expected {:?}",
+                    loc.shape, expected_shape
+                )
+                .into());
+            }
+            let raw = st.read_vec(name)?;
+            bytes_to_f32_vec(&raw, &loc.dtype)
+        };
+        let upload_f32_slice = |data: &[f32]| -> Result<DeviceBuf, Box<dyn Error>> {
+            let buf = ctx.alloc_device(data.len() * 4)?;
+            unsafe {
+                stream.htod_async(buf.ptr(), data.as_ptr() as *const u8, data.len() * 4)?;
+            }
+            Ok(buf)
+        };
+        let upload_bf16_from_f32 = |data: &[f32]| -> Result<DeviceBuf, Box<dyn Error>> {
+            let bf16: Vec<u16> = data.iter().map(|&v| f32_to_bf16(v)).collect();
+            let buf = ctx.alloc_device(bf16.len() * 2)?;
+            unsafe {
+                stream.htod_async(buf.ptr(), bf16.as_ptr() as *const u8, bf16.len() * 2)?;
+            }
+            Ok(buf)
+        };
+
+        let mlp1_loc = st.get("mlp1.weight")?;
+        if mlp1_loc.shape.len() != 2 || mlp1_loc.shape[1] != LITETREE_IN_DIM {
+            return Err(format!(
+                "OnePass LiteTree `mlp1.weight` shape mismatch: got {:?}, expected [hid, {LITETREE_IN_DIM}]",
+                mlp1_loc.shape
+            )
+            .into());
+        }
+        let hid = mlp1_loc.shape[0];
+        if hid == 0 || hid > 1024 {
+            return Err(format!("OnePass LiteTree unsupported hid={hid} (expected 1..=1024)").into());
+        }
+
+        let wh_bf16 = upload_bf16_from_f32(&read_f32_checked("Wh.weight", &[LITETREE_OP_R, d_embed])?)?;
+        let wm_bf16 = upload_bf16_from_f32(&read_f32_checked("Wm.weight", &[LITETREE_MH, d_embed])?)?;
+        let wu_bf16 = upload_bf16_from_f32(&read_f32_checked("Wu.weight", &[LITETREE_OP_R, d_embed])?)?;
+        let wv_bf16 = upload_bf16_from_f32(&read_f32_checked("Wv.weight", &[LITETREE_OP_R, d_embed])?)?;
+        let w_tok_bf16 = upload_bf16_from_f32(&read_f32_checked("w_tok.weight", &[1, d_embed])?)?;
+        let m_raw = read_f32_checked("M", &[LITETREE_OP_R, LITETREE_OP_R])
+            .or_else(|_| read_f32_checked("M.weight", &[LITETREE_OP_R, LITETREE_OP_R]))?;
+        let m_bf16 = upload_bf16_from_f32(&m_raw)?;
+
+        let ln_h_w_f32 = upload_f32_slice(&read_f32_checked("ln_h.weight", &[LITETREE_OP_R])?)?;
+        let ln_h_b_f32 = upload_f32_slice(&read_f32_checked("ln_h.bias", &[LITETREE_OP_R])?)?;
+        let ln_u_w_f32 = upload_f32_slice(&read_f32_checked("ln_u.weight", &[LITETREE_OP_R])?)?;
+        let ln_u_b_f32 = upload_f32_slice(&read_f32_checked("ln_u.bias", &[LITETREE_OP_R])?)?;
+
+        let w1_orig = read_f32_checked("mlp1.weight", &[hid, LITETREE_IN_DIM])?;
+        let mut w1_t = vec![0.0f32; LITETREE_IN_DIM * hid];
+        for h in 0..hid {
+            for f in 0..LITETREE_IN_DIM {
+                w1_t[f * hid + h] = w1_orig[h * LITETREE_IN_DIM + f];
+            }
+        }
+        let w1_t_f32 = upload_f32_slice(&w1_t)?;
+        let b1_f32 = upload_f32_slice(&read_f32_checked("mlp1.bias", &[hid])?)?;
+        let w2_f32 = upload_f32_slice(&read_f32_checked("mlp2.weight", &[LITETREE_NO, hid])?)?;
+        let b2_f32 = upload_f32_slice(&read_f32_checked("mlp2.bias", &[LITETREE_NO])?)?;
+        let cross_w_f32 = upload_f32_slice(&read_f32_checked("cross.weight", &[1, 2 * LITETREE_NS])?)?;
+        let g_f32 = upload_f32_slice(&read_f32_checked("g", &[LITETREE_D, LITETREE_OP_R])?)?;
+        let gh_f32 = upload_f32_slice(&read_f32_checked("gh", &[LITETREE_D, LITETREE_OP_R])?)?;
+        let log_a_f32 = upload_f32_slice(&read_f32_checked("log_a", &[LITETREE_D])?)?;
+        let tlat_f32 = upload_f32_slice(&read_f32_checked("T", &[LITETREE_D, LITETREE_NS, LITETREE_K])?)?;
+        let eqw_f32 = upload_f32_slice(&read_f32_checked("eq", &[LITETREE_D])?)?;
+        let bn_f32 = upload_f32_slice(&read_f32_checked("bn", &[LITETREE_D])?)?;
+        let vram_bytes = wh_bf16.len()
+            + wm_bf16.len()
+            + wu_bf16.len()
+            + wv_bf16.len()
+            + w_tok_bf16.len()
+            + m_bf16.len()
+            + ln_h_w_f32.len()
+            + ln_h_b_f32.len()
+            + ln_u_w_f32.len()
+            + ln_u_b_f32.len()
+            + w1_t_f32.len()
+            + b1_f32.len()
+            + w2_f32.len()
+            + b2_f32.len()
+            + cross_w_f32.len()
+            + g_f32.len()
+            + gh_f32.len()
+            + log_a_f32.len()
+            + tlat_f32.len()
+            + eqw_f32.len()
+            + bn_f32.len();
+        stream.synchronize()?;
+
+        Ok(Self {
+            d_embed,
+            hid,
+            wh_bf16,
+            wm_bf16,
+            wu_bf16,
+            wv_bf16,
+            w_tok_bf16,
+            m_bf16,
+            ln_h_w_f32,
+            ln_h_b_f32,
+            ln_u_w_f32,
+            ln_u_b_f32,
+            w1_t_f32,
+            b1_f32,
+            w2_f32,
+            b2_f32,
+            cross_w_f32,
+            g_f32,
+            gh_f32,
+            log_a_f32,
+            tlat_f32,
+            eqw_f32,
+            bn_f32,
+            vram_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_from_top20_gpu(
+        &self,
+        ops: &Qwen35Ops,
+        linear: &LinearKernels,
+        stream: &Stream,
+        embed: &EmbedTable,
+        ws: &mut LiteTreeWorkspace,
+        d_hidden_bf16: CuDevicePtr,
+        live_rows: usize,
+        root_id: i32,
+        mask_id: i32,
+    ) -> Result<(), Box<dyn Error>> {
+        let d = self.d_embed;
+        let live_rows = live_rows.min(LITETREE_D);
+        // 1. RMSNorm live hidden rows (`head.py:16-18` `rms_bf16`: eps=1e-6, BF16-rounded inv) +
+        //    `none0` (`1e-7` floor per `qwen_onepass_runtime.py:136`), then mask tail and zero `h[16..31]`.
+        if live_rows > 0 {
+            ops.litetree_rmsnorm_bf16_ext(
+                stream,
+                d_hidden_bf16,
+                ws.d_h_norm_bf16.ptr(),
+                ws.d_top20_lp.ptr(),
+                ws.d_none0.ptr(),
+                live_rows,
+                d,
+                false,
+                LITETREE_K,
+                1e-6f32,
+                true,
+                1e-7f32,
+            )?;
+        }
+        ops.litetree_mask_tail(
+            stream,
+            ws.d_top20_ids.ptr(),
+            ws.d_top20_lp.ptr(),
+            ws.d_none0.ptr(),
+            ws.d_h_norm_bf16.ptr(),
+            LITETREE_D,
+            live_rows,
+            d,
+            mask_id,
+            true,
+        )?;
+        unsafe {
+            stream.dtoh_async(
+                ws.h_top20_ids.as_mut_ptr(),
+                ws.d_top20_ids.ptr(),
+                LITETREE_D * LITETREE_K * 4,
+            )?;
+        }
+        stream.synchronize()?;
+
+        // 2. Deduplicate `root_id` + `31 * 20` candidate IDs on host (`u_root = 0`, `U <= 622`).
+        let mut unique_ids: Vec<i32> = Vec::with_capacity(LITETREE_MAX_UNIQUE);
+        let mut id_to_u: HashMap<i32, i32> = HashMap::with_capacity(LITETREE_MAX_UNIQUE);
+        unique_ids.push(root_id);
+        id_to_u.insert(root_id, 0);
+        {
+            let h_ids = &ws.h_top20_ids.as_i32_mut()[..LITETREE_D * LITETREE_K];
+            let h_uids = &mut ws.h_uids.as_i32_mut()[..LITETREE_D * LITETREE_K];
+            for (dst, &tok) in h_uids.iter_mut().zip(h_ids.iter()) {
+                let u = match id_to_u.get(&tok) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = unique_ids.len() as i32;
+                        unique_ids.push(tok);
+                        id_to_u.insert(tok, idx);
+                        idx
+                    }
+                };
+                *dst = u;
+            }
+        }
+        let u_cnt = unique_ids.len();
+        embed.gather_f32(&unique_ids, &mut ws.h_u_embed_f32.as_f32_mut()[..u_cnt * d]);
+
+        unsafe {
+            stream.htod_async(
+                ws.d_uids.ptr(),
+                ws.h_uids.as_ptr(),
+                LITETREE_D * LITETREE_K * 4,
+            )?;
+            stream.htod_async(
+                ws.d_u_embed_f32.ptr(),
+                ws.h_u_embed_f32.as_ptr(),
+                u_cnt * d * 4,
+            )?;
+        }
+
+        // 3. Hidden branch: `h -> Wh -> ln_h -> M` and `h -> Wm`.
+        linear.linear_bf16(
+            stream,
+            ws.d_h_norm_bf16.ptr(),
+            d,
+            self.wh_bf16.ptr(),
+            ws.d_hp_raw.ptr(),
+            LITETREE_OP_R,
+            LITETREE_D,
+            LITETREE_OP_R,
+            d,
+            true,
+        )?;
+        ops.litetree_layernorm_affine_f32(
+            stream,
+            ws.d_hp_raw.ptr(),
+            self.ln_h_w_f32.ptr(),
+            self.ln_h_b_f32.ptr(),
+            ws.d_hp.ptr(),
+            LITETREE_D,
+            LITETREE_OP_R,
+        )?;
+        ops.f32_to_bf16(stream, ws.d_hp.ptr(), ws.d_hp_bf16.ptr(), LITETREE_D * LITETREE_OP_R)?;
+        linear.linear_bf16(
+            stream,
+            ws.d_hp_bf16.ptr(),
+            LITETREE_OP_R,
+            self.m_bf16.ptr(),
+            ws.d_mph_op.ptr(),
+            LITETREE_OP_R,
+            LITETREE_D,
+            LITETREE_OP_R,
+            LITETREE_OP_R,
+            true,
+        )?;
+        linear.linear_bf16(
+            stream,
+            ws.d_h_norm_bf16.ptr(),
+            d,
+            self.wm_bf16.ptr(),
+            ws.d_hm_op.ptr(),
+            LITETREE_MH,
+            LITETREE_D,
+            LITETREE_MH,
+            d,
+            true,
+        )?;
+
+        // 4. Unique-ID embedding branch: `rms_bf16` (`eps=1e-6`, BF16-rounded inv) -> `w_tok`, `Wu` + `ln_u`, `Wv`.
+        ops.litetree_rmsnorm_bf16_ext(
+            stream,
+            ws.d_u_embed_f32.ptr(),
+            ws.d_u_embed_bf16.ptr(),
+            0,
+            0,
+            u_cnt,
+            d,
+            true,
+            0,
+            1e-6f32,
+            true,
+            1e-7f32,
+        )?;
+        linear.linear_bf16(
+            stream,
+            ws.d_u_embed_bf16.ptr(),
+            d,
+            self.w_tok_bf16.ptr(),
+            ws.d_u_unary.ptr(),
+            1,
+            u_cnt,
+            1,
+            d,
+            true,
+        )?;
+        linear.linear_bf16(
+            stream,
+            ws.d_u_embed_bf16.ptr(),
+            d,
+            self.wu_bf16.ptr(),
+            ws.d_u_parent_raw.ptr(),
+            LITETREE_OP_R,
+            u_cnt,
+            LITETREE_OP_R,
+            d,
+            true,
+        )?;
+        ops.litetree_layernorm_affine_f32(
+            stream,
+            ws.d_u_parent_raw.ptr(),
+            self.ln_u_w_f32.ptr(),
+            self.ln_u_b_f32.ptr(),
+            ws.d_u_parent.ptr(),
+            u_cnt,
+            LITETREE_OP_R,
+        )?;
+        linear.linear_bf16(
+            stream,
+            ws.d_u_embed_bf16.ptr(),
+            d,
+            self.wv_bf16.ptr(),
+            ws.d_u_child.ptr(),
+            LITETREE_OP_R,
+            u_cnt,
+            LITETREE_OP_R,
+            d,
+            true,
+        )?;
+
+        // 5. Fused OnePassScorer MLP + bilinear + neighbor cross + log-softmax (FP32 head over
+        //    BF16 linear projections, ~1e-3 rel vs FP32 `head.py`) + 52 KB async DtoH.
+        ops.litetree_onepass_score_f32(
+            stream,
+            ws.d_top20_ids.ptr(),
+            ws.d_uids.ptr(),
+            ws.d_top20_lp.ptr(),
+            ws.d_none0.ptr(),
+            ws.d_hm_op.ptr(),
+            ws.d_hp.ptr(),
+            ws.d_mph_op.ptr(),
+            self.w1_t_f32.ptr(),
+            self.b1_f32.ptr(),
+            self.w2_f32.ptr(),
+            self.b2_f32.ptr(),
+            self.cross_w_f32.ptr(),
+            self.g_f32.ptr(),
+            self.gh_f32.ptr(),
+            self.log_a_f32.ptr(),
+            self.tlat_f32.ptr(),
+            self.eqw_f32.ptr(),
+            self.bn_f32.ptr(),
+            ws.d_u_unary.ptr(),
+            ws.d_u_parent.ptr(),
+            ws.d_u_child.ptr(),
+            ws.d_scores.ptr(),
+            self.hid,
+            root_id,
+            0,
+            mask_id,
+        )?;
+        unsafe {
+            stream.dtoh_async(
+                ws.h_scores.as_mut_ptr(),
+                ws.d_scores.ptr(),
+                LITETREE_D * LITETREE_NS * LITETREE_K * 4,
+            )?;
+        }
+        stream.synchronize()?;
+        Ok(())
+    }
+}
+
+impl SoloSpecTreeHead {
+    pub(crate) fn load_if_present(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        d_embed: usize,
+        solospec_dir: &Path,
+        width: usize,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        if !solospec_litetree_enabled() {
+            return Ok(None);
+        }
+        // Check root `head.safetensors` first (NVIDIA One-Pass checkpoint layout),
+        // then `litetree/head.safetensors` (which may hold either Two-Pass or One-Pass weights).
+        let root_head = solospec_dir.join("head.safetensors");
+        if root_head.is_file() {
+            let st = SafetensorsIndex::open_file(&root_head)?;
+            if st.get("mlp1.weight").is_ok() {
+                return Ok(Some(SoloSpecTreeHead::OnePass(
+                    OnePassLiteTreeHead::load_from_safetensors(ctx, stream, d_embed, &root_head, width)?,
+                )));
+            }
+        }
+        let lt_head = solospec_dir.join("litetree").join("head.safetensors");
+        if lt_head.is_file() {
+            let st = SafetensorsIndex::open_file(&lt_head)?;
+            if st.get("mlp1.weight").is_ok() {
+                return Ok(Some(SoloSpecTreeHead::OnePass(
+                    OnePassLiteTreeHead::load_from_safetensors(ctx, stream, d_embed, &lt_head, width)?,
+                )));
+            }
+        }
+        Ok(LiteTreeHead::load_if_present(ctx, stream, d_embed, solospec_dir, width)?
+            .map(SoloSpecTreeHead::TwoPass))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_from_top20_gpu(
+        &self,
+        ops: &Qwen35Ops,
+        linear: &LinearKernels,
+        stream: &Stream,
+        embed: &EmbedTable,
+        ws: &mut LiteTreeWorkspace,
+        d_hidden_bf16: CuDevicePtr,
+        live_rows: usize,
+        root_id: i32,
+        mask_id: i32,
+    ) -> Result<(), Box<dyn Error>> {
+        match self {
+            SoloSpecTreeHead::TwoPass(h) => h.score_from_top20_gpu(
+                ops,
+                linear,
+                stream,
+                embed,
+                ws,
+                d_hidden_bf16,
+                live_rows,
+                root_id,
+                mask_id,
+            ),
+            SoloSpecTreeHead::OnePass(h) => h.score_from_top20_gpu(
+                ops,
+                linear,
+                stream,
+                embed,
+                ws,
+                d_hidden_bf16,
+                live_rows,
+                root_id,
+                mask_id,
+            ),
+        }
     }
 }
 
@@ -1617,6 +2251,112 @@ pub(crate) fn build_litetree_cpu(
     (tokens, parents, depths, anc_mask)
 }
 
+/// Exact CPU mirror of `NVlabs/SoloSpec/serving/sglang_qwen38_onepass/qwen_onepass_runtime.py::best_first`:
+/// expands up to `live_rows` (`0..=31`) live draft rows by cumulative FP64 log-probability
+/// (tie-breaking on parent insertion order, then candidate rank) and pads any remaining slots
+/// up to `LITETREE_BUDGET` (`32`) with `mask_id` while returning `valid` (`1..=32`).
+pub(crate) fn build_litetree_cpu_live(
+    scores: &[f32],
+    top20_ids: &[i32],
+    live_rows: usize,
+    root_id: i32,
+    mask_id: i32,
+) -> (
+    [i32; LITETREE_BUDGET],
+    [i32; LITETREE_BUDGET],
+    [i32; LITETREE_BUDGET],
+    [u32; LITETREE_BUDGET],
+    usize,
+) {
+    assert_eq!(scores.len(), LITETREE_D * LITETREE_NS * LITETREE_K);
+    assert_eq!(top20_ids.len(), LITETREE_D * LITETREE_K);
+    let live_rows = live_rows.min(LITETREE_D);
+
+    #[derive(Clone, Copy)]
+    struct HeapEntry {
+        cum_lp: f64,
+        parent: usize,
+        rank: usize,
+    }
+    impl PartialEq for HeapEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.cum_lp.to_bits() == other.cum_lp.to_bits()
+                && self.parent == other.parent
+                && self.rank == other.rank
+        }
+    }
+    impl Eq for HeapEntry {}
+    impl PartialOrd for HeapEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for HeapEntry {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Max-heap on `cum_lp`, tie-break smallest `parent`, then smallest `rank`.
+            self.cum_lp
+                .total_cmp(&other.cum_lp)
+                .then_with(|| other.parent.cmp(&self.parent))
+                .then_with(|| other.rank.cmp(&self.rank))
+        }
+    }
+
+    let mut tokens = [mask_id; LITETREE_BUDGET];
+    let mut parents = [-1i32; LITETREE_BUDGET];
+    let mut depths = [0i32; LITETREE_BUDGET];
+    let mut anc_mask = [0u32; LITETREE_BUDGET];
+    tokens[0] = root_id;
+    parents[0] = -1;
+    depths[0] = 0;
+    anc_mask[0] = 1u32;
+
+    let mut heap: std::collections::BinaryHeap<HeapEntry> =
+        std::collections::BinaryHeap::with_capacity(LITETREE_BUDGET * LITETREE_K);
+    let offer = |heap: &mut std::collections::BinaryHeap<HeapEntry>,
+                 parent: usize,
+                 depth: usize,
+                 slot: usize,
+                 cum_lp: f64| {
+        if depth < live_rows {
+            let base = (depth * LITETREE_NS + slot) * LITETREE_K;
+            for rank in 0..LITETREE_K {
+                let lp = scores[base + rank];
+                let lp64 = if lp.is_finite() { lp as f64 } else { -1e30 };
+                heap.push(HeapEntry {
+                    cum_lp: cum_lp + lp64,
+                    parent,
+                    rank,
+                });
+            }
+        }
+    };
+    offer(&mut heap, 0, 0, LITETREE_K, 0.0);
+
+    let mut valid = 1usize;
+    while valid < LITETREE_BUDGET {
+        let Some(top) = heap.pop() else {
+            break;
+        };
+        let level = depths[top.parent] as usize;
+        let node = valid;
+        tokens[node] = top20_ids[level * LITETREE_K + top.rank];
+        parents[node] = top.parent as i32;
+        depths[node] = (level + 1) as i32;
+        anc_mask[node] = anc_mask[top.parent] | (1u32 << node);
+        valid += 1;
+        offer(&mut heap, node, level + 1, top.rank, top.cum_lp);
+    }
+
+    for node in valid..LITETREE_BUDGET {
+        let parent = (node - 1) / LITETREE_K;
+        tokens[node] = mask_id;
+        parents[node] = parent as i32;
+        depths[node] = depths[parent] + 1;
+        anc_mask[node] = anc_mask[parent] | (1u32 << node);
+    }
+    (tokens, parents, depths, anc_mask, valid)
+}
+
 /// Reusable on-GPU + pinned-host scratch for SoloSpec LiteTree scoring & tree verification.
 /// Allocated only when `SoloSpecAdapter::litetree` is present (~24 MiB at `d = 5120`, 0 bytes otherwise).
 pub(crate) struct LiteTreeWorkspace {
@@ -1635,7 +2375,10 @@ pub(crate) struct LiteTreeWorkspace {
     d_h_norm_bf16: DeviceBuf,
     d_hp_raw: DeviceBuf,
     d_hp: DeviceBuf,
+    d_hp_bf16: DeviceBuf,
     d_mhm: DeviceBuf,
+    d_hm_op: DeviceBuf,
+    d_mph_op: DeviceBuf,
     d_none0: DeviceBuf,
     d_scores: DeviceBuf,
     h_scores: PinnedHostBuf,
@@ -1680,7 +2423,10 @@ impl LiteTreeWorkspace {
         let d_h_norm_bf16 = alloc_d(LITETREE_D * d_embed * 2)?;
         let d_hp_raw = alloc_d(LITETREE_D * LITETREE_R * 4)?;
         let d_hp = alloc_d(LITETREE_D * LITETREE_R * 4)?;
+        let d_hp_bf16 = alloc_d(LITETREE_D * LITETREE_OP_R * 2)?;
         let d_mhm = alloc_d(LITETREE_D * (LITETREE_R + LITETREE_MH) * 4)?;
+        let d_hm_op = alloc_d(LITETREE_D * LITETREE_MH * 4)?;
+        let d_mph_op = alloc_d(LITETREE_D * LITETREE_OP_R * 4)?;
         let d_none0 = alloc_d(LITETREE_D * 4)?;
         let d_scores = alloc_d(LITETREE_D * LITETREE_NS * LITETREE_K * 4)?;
         let h_scores = ctx.alloc_pinned(LITETREE_D * LITETREE_NS * LITETREE_K * 4)?;
@@ -1722,7 +2468,10 @@ impl LiteTreeWorkspace {
             d_h_norm_bf16,
             d_hp_raw,
             d_hp,
+            d_hp_bf16,
             d_mhm,
+            d_hm_op,
+            d_mph_op,
             d_none0,
             d_scores,
             h_scores,
@@ -1743,9 +2492,10 @@ fn resolve_solospec_mask_and_width(
     ckpt_dir: &Path,
     solospec_dir: &Path,
     vocab_size: usize,
-) -> Result<(i32, usize), Box<dyn Error>> {
+) -> Result<(i32, usize, bool), Box<dyn Error>> {
     let mut cfg_mask_id: Option<i64> = None;
     let mut width_i64: i64 = SOLOSPEC_DEFAULT_WIDTH as i64;
+    let mut checkpoint_onepass = false;
     let ss_cfg_path = solospec_dir.join("solospec_config.json");
     if ss_cfg_path.is_file() {
         let raw = fs::read(&ss_cfg_path)?;
@@ -1755,6 +2505,11 @@ fn resolve_solospec_mask_and_width(
         }
         if let Some(w) = j.get_i64("width").or_else(|| j.get_i64("block_size")) {
             width_i64 = w;
+        }
+        if j.get_bool("one_pass").unwrap_or(false)
+            || matches!(j.get_str("schedule"), Some("one_pass" | "onepass" | "one-pass"))
+        {
+            checkpoint_onepass = true;
         }
     }
     if !(2..=SOLOSPEC_DEFAULT_WIDTH as i64).contains(&width_i64) {
@@ -1775,7 +2530,7 @@ fn resolve_solospec_mask_and_width(
             )
             .into());
         };
-        return Ok((mid_i32, width));
+        return Ok((mid_i32, width, checkpoint_onepass));
     }
 
     // Fast path (~18 KiB): tokenizer_config.json `added_tokens_decoder`
@@ -1788,7 +2543,7 @@ fn resolve_solospec_mask_and_width(
                     if entry.get_str("content") == Some("<|fim_pad|>") {
                         if let Ok(mid) = id_str.parse::<i64>() {
                             if let Some(mid_i32) = check_mask_id(mid) {
-                                return Ok((mid_i32, width));
+                                return Ok((mid_i32, width, checkpoint_onepass));
                             }
                         }
                     }
@@ -1807,7 +2562,7 @@ fn resolve_solospec_mask_and_width(
                     if entry.get_str("content") == Some("<|fim_pad|>") {
                         if let Some(mid) = entry.get_i64("id") {
                             if let Some(mid_i32) = check_mask_id(mid) {
-                                return Ok((mid_i32, width));
+                                return Ok((mid_i32, width, checkpoint_onepass));
                             }
                         }
                     }
@@ -1823,63 +2578,82 @@ fn resolve_solospec_mask_and_width(
     .into())
 }
 
+/// Supported attention & GDN SoloSpec draft LoRA targets for a single decoder layer.
+fn solospec_layer_target_specs(
+    cfg: &Qwen35MoeConfig,
+    l: usize,
+) -> Vec<(String, usize, usize)> {
+    let pfx = cfg.prefix.as_str();
+    let d = cfg.hidden_size;
+    let c_dim = cfg.linear_qkv_dim();
+    let val_dim = cfg.linear_val_dim();
+    let nh_v = cfg.linear_num_value_heads;
+    let qg_dim = cfg.num_attention_heads * 2 * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let full_in_dim = cfg.num_attention_heads * cfg.head_dim;
+    match cfg.layer_types[l] {
+        LayerKind::LinearAttention => vec![
+            (format!("{pfx}layers.{l}.linear_attn.in_proj_qkv.weight"), d, c_dim),
+            (format!("{pfx}layers.{l}.linear_attn.in_proj_z.weight"), d, val_dim),
+            (format!("{pfx}layers.{l}.linear_attn.in_proj_qkvz.weight"), d, c_dim + val_dim),
+            (format!("{pfx}layers.{l}.linear_attn.in_proj_a.weight"), d, nh_v),
+            (format!("{pfx}layers.{l}.linear_attn.in_proj_b.weight"), d, nh_v),
+            (format!("{pfx}layers.{l}.linear_attn.out_proj.weight"), val_dim, d),
+        ],
+        LayerKind::FullAttention => vec![
+            (format!("{pfx}layers.{l}.self_attn.q_proj.weight"), d, qg_dim),
+            (format!("{pfx}layers.{l}.self_attn.k_proj.weight"), d, kv_dim),
+            (format!("{pfx}layers.{l}.self_attn.v_proj.weight"), d, kv_dim),
+            (format!("{pfx}layers.{l}.self_attn.o_proj.weight"), full_in_dim, d),
+        ],
+    }
+}
+
 /// CPU-only validation of a SoloSpec adapter directory against a Qwen3.5/Qwen3.8 config.
 pub(crate) fn validate_solospec_cpu(
     ckpt_dir: &Path,
     cfg: &Qwen35MoeConfig,
     solospec_dir: &Path,
-) -> Result<(PeftLoraAdapter, i32, usize), Box<dyn Error>> {
+) -> Result<(PeftLoraAdapter, i32, usize, bool), Box<dyn Error>> {
     let adapter = PeftLoraAdapter::open(solospec_dir)?;
     if adapter.fan_in_fan_out {
         return Err("SoloSpec does not support fan_in_fan_out=true LoRA adapters".into());
     }
-    let (mask_token_id, width) =
+    let (mask_token_id, width, checkpoint_onepass) =
         resolve_solospec_mask_and_width(ckpt_dir, solospec_dir, cfg.vocab_size)?;
 
-    let d = cfg.hidden_size;
-    let val_dim = cfg.linear_val_dim();
-    let full_in_dim = cfg.num_attention_heads * cfg.head_dim;
-    let pfx = cfg.prefix.as_str();
     let mut matched: HashSet<String> = HashSet::new();
     for l in 0..cfg.num_hidden_layers {
-        let (w_name, expected_in) = match cfg.layer_types[l] {
-            LayerKind::LinearAttention => (
-                format!("{pfx}layers.{l}.linear_attn.out_proj.weight"),
-                val_dim,
-            ),
-            LayerKind::FullAttention => (
-                format!("{pfx}layers.{l}.self_attn.o_proj.weight"),
-                full_in_dim,
-            ),
-        };
-        if let Some(pair) = adapter.find_for_weight(&w_name) {
-            if pair.rank == 0 {
-                return Err(format!(
-                    "SoloSpec LoRA rank must be >= 1 on layer {l} ({})",
-                    pair.module_key
-                )
-                .into());
+        for (w_name, expected_in, expected_out) in solospec_layer_target_specs(cfg, l) {
+            if let Some(pair) = adapter.find_for_weight(&w_name) {
+                if pair.rank == 0 {
+                    return Err(format!(
+                        "SoloSpec LoRA rank must be >= 1 on layer {l} ({})",
+                        pair.module_key
+                    )
+                    .into());
+                }
+                if expected_in > 8 && expected_in % 8 != 0 {
+                    return Err(format!(
+                        "SoloSpec LoRA input dimension {expected_in} on layer {l} ({}) must be a multiple of 8 for 16-byte BF16 GEMM loads",
+                        pair.module_key
+                    )
+                    .into());
+                }
+                if pair.in_features != expected_in || pair.out_features != expected_out {
+                    return Err(format!(
+                        "SoloSpec LoRA shape mismatch on layer {l} ({}): got [{}, {}], expected [{expected_out}, {expected_in}]",
+                        pair.module_key, pair.out_features, pair.in_features
+                    )
+                    .into());
+                }
+                matched.insert(pair.module_key.clone());
             }
-            if expected_in > 8 && expected_in % 8 != 0 {
-                return Err(format!(
-                    "SoloSpec LoRA input dimension {expected_in} on layer {l} ({}) must be a multiple of 8 for 16-byte BF16 GEMM loads",
-                    pair.module_key
-                )
-                .into());
-            }
-            if pair.in_features != expected_in || pair.out_features != d {
-                return Err(format!(
-                    "SoloSpec LoRA shape mismatch on layer {l} ({}): got [{}, {}], expected [{d}, {expected_in}]",
-                    pair.module_key, pair.out_features, pair.in_features
-                )
-                .into());
-            }
-            matched.insert(pair.module_key.clone());
         }
     }
     if matched.is_empty() {
         return Err(format!(
-            "SoloSpec adapter {} matched 0 o_proj/out_proj layers in model",
+            "SoloSpec adapter {} matched 0 supported attention/GDN layers in model",
             solospec_dir.display()
         )
         .into());
@@ -1887,17 +2661,72 @@ pub(crate) fn validate_solospec_cpu(
     let unmatched = adapter.unmatched_keys(&matched);
     if !unmatched.is_empty() {
         return Err(format!(
-            "SoloSpec adapter {} has {} unsupported/unmatched LoRA target(s) (only linear_attn.out_proj and self_attn.o_proj are supported in Phase 1): {:?}",
+            "SoloSpec adapter {} has {} unsupported/unmatched LoRA target(s) (supported: self_attn.{{q,k,v,o}}_proj and linear_attn.{{in_proj_qkv,in_proj_z,in_proj_qkvz,in_proj_a,in_proj_b,out_proj}}): {:?}",
             solospec_dir.display(),
             unmatched.len(),
             &unmatched[..unmatched.len().min(6)]
         )
         .into());
     }
-    Ok((adapter, mask_token_id, width))
+    Ok((adapter, mask_token_id, width, checkpoint_onepass))
 }
 
 impl SoloSpecAdapter {
+    fn upload_factor(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        adapter: &PeftLoraAdapter,
+        w_name: &str,
+        expected_in: usize,
+        expected_out: usize,
+        max_rank: &mut usize,
+        max_out_dim: &mut usize,
+        vram_bytes: &mut usize,
+        applied_modules: &mut usize,
+    ) -> Result<Option<SoloSpecLoraFactor>, Box<dyn Error>> {
+        let Some(pair) = adapter.find_for_weight(w_name) else {
+            return Ok(None);
+        };
+        let (a_f32, b_f32) = adapter.read_ab_f32(pair)?;
+        // Pad rank up to a multiple of 8 so `m3tis_linear_bf16`'s 16-byte (`uint4`)
+        // row loads on `lora_B[out_dim, K]` and `d_lora_mid[m, K]` are always aligned for
+        // arbitrary PEFT ranks (e.g. rank 12 or 20), with exact zero contribution.
+        let padded_rank = pair.rank.div_ceil(8) * 8;
+        let mut a_bf16 = vec![0u16; padded_rank * expected_in];
+        for (dst, &v) in a_bf16[..pair.rank * expected_in].iter_mut().zip(a_f32.iter()) {
+            *dst = f32_to_bf16(v);
+        }
+        let mut b_bf16 = vec![0u16; expected_out * padded_rank];
+        for row in 0..expected_out {
+            let src_row = &b_f32[row * pair.rank..(row + 1) * pair.rank];
+            let dst_row = &mut b_bf16[row * padded_rank..row * padded_rank + pair.rank];
+            for (dst, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst = f32_to_bf16(v * pair.scale);
+            }
+        }
+        let lora_a = ctx.alloc_device(a_bf16.len() * 2)?;
+        let lora_b_scaled = ctx.alloc_device(b_bf16.len() * 2)?;
+        unsafe {
+            stream.htod_async(lora_a.ptr(), a_bf16.as_ptr() as *const u8, a_bf16.len() * 2)?;
+            stream.htod_async(
+                lora_b_scaled.ptr(),
+                b_bf16.as_ptr() as *const u8,
+                b_bf16.len() * 2,
+            )?;
+        }
+        *vram_bytes += lora_a.len() + lora_b_scaled.len();
+        *max_rank = (*max_rank).max(padded_rank);
+        *max_out_dim = (*max_out_dim).max(expected_out);
+        *applied_modules += 1;
+        Ok(Some(SoloSpecLoraFactor {
+            lora_a,
+            lora_b_scaled,
+            rank: padded_rank,
+            in_dim: expected_in,
+            out_dim: expected_out,
+        }))
+    }
+
     fn load(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
@@ -1907,83 +2736,102 @@ impl SoloSpecAdapter {
         solospec_dir: &Path,
         pfx: &str,
     ) -> Result<Self, Box<dyn Error>> {
-        let (adapter, mask_token_id, width) = validate_solospec_cpu(ckpt_dir, cfg, solospec_dir)?;
+        let (adapter, mask_token_id, width, mut checkpoint_onepass) =
+            validate_solospec_cpu(ckpt_dir, cfg, solospec_dir)?;
 
         let d = cfg.hidden_size;
+        let c_dim = cfg.linear_qkv_dim();
         let val_dim = cfg.linear_val_dim();
+        let nh_v = cfg.linear_num_value_heads;
+        let qg_dim = cfg.num_attention_heads * 2 * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let full_in_dim = cfg.num_attention_heads * cfg.head_dim;
-        let mut layers: Vec<Option<SoloSpecLayerLora>> = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layers: Vec<SoloSpecLayerLoras> = Vec::with_capacity(cfg.num_hidden_layers);
         let mut applied_modules = 0usize;
         let mut max_rank = 0usize;
+        let mut max_out_dim = d;
         let mut vram_bytes = 0usize;
 
         for l in 0..cfg.num_hidden_layers {
-            let (w_name, expected_in) = match cfg.layer_types[l] {
-                LayerKind::LinearAttention => (
-                    format!("{pfx}layers.{l}.linear_attn.out_proj.weight"),
-                    val_dim,
-                ),
-                LayerKind::FullAttention => (
-                    format!("{pfx}layers.{l}.self_attn.o_proj.weight"),
-                    full_in_dim,
-                ),
-            };
-            if let Some(pair) = adapter.find_for_weight(&w_name) {
-                let (a_f32, b_f32) = adapter.read_ab_f32(pair)?;
-                // Pad rank up to a multiple of 8 so `m3tis_linear_bf16`'s 16-byte (`uint4`)
-                // row loads on `lora_B[d, K]` and `d_lora_mid[m, K]` are always aligned for
-                // arbitrary PEFT ranks (e.g. rank 12 or 20), with exact zero contribution.
-                let padded_rank = pair.rank.div_ceil(8) * 8;
-                let mut a_bf16 = vec![0u16; padded_rank * expected_in];
-                for (dst, &v) in a_bf16[..pair.rank * expected_in].iter_mut().zip(a_f32.iter()) {
-                    *dst = f32_to_bf16(v);
-                }
-                let mut b_bf16 = vec![0u16; d * padded_rank];
-                for row in 0..d {
-                    let src_row = &b_f32[row * pair.rank..(row + 1) * pair.rank];
-                    let dst_row = &mut b_bf16[row * padded_rank..row * padded_rank + pair.rank];
-                    for (dst, &v) in dst_row.iter_mut().zip(src_row.iter()) {
-                        *dst = f32_to_bf16(v * pair.scale);
-                    }
-                }
-                let lora_a = ctx.alloc_device(a_bf16.len() * 2)?;
-                let lora_b_scaled = ctx.alloc_device(b_bf16.len() * 2)?;
-                unsafe {
-                    stream.htod_async(lora_a.ptr(), a_bf16.as_ptr() as *const u8, a_bf16.len() * 2)?;
-                    stream.htod_async(
-                        lora_b_scaled.ptr(),
-                        b_bf16.as_ptr() as *const u8,
-                        b_bf16.len() * 2,
+            let mut ll = SoloSpecLayerLoras::default();
+            match cfg.layer_types[l] {
+                LayerKind::LinearAttention => {
+                    ll.in_proj_qkv = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.linear_attn.in_proj_qkv.weight"),
+                        d, c_dim, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.in_proj_z = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.linear_attn.in_proj_z.weight"),
+                        d, val_dim, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.in_proj_qkvz = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.linear_attn.in_proj_qkvz.weight"),
+                        d, c_dim + val_dim, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.in_proj_a = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.linear_attn.in_proj_a.weight"),
+                        d, nh_v, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.in_proj_b = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.linear_attn.in_proj_b.weight"),
+                        d, nh_v, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.out_proj = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.linear_attn.out_proj.weight"),
+                        val_dim, d, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
                     )?;
                 }
-                vram_bytes += lora_a.len() + lora_b_scaled.len();
-                max_rank = max_rank.max(padded_rank);
-                applied_modules += 1;
-                layers.push(Some(SoloSpecLayerLora {
-                    lora_a,
-                    lora_b_scaled,
-                    rank: padded_rank,
-                    in_dim: expected_in,
-                }));
-            } else {
-                layers.push(None);
+                LayerKind::FullAttention => {
+                    ll.q_proj = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.self_attn.q_proj.weight"),
+                        d, qg_dim, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.k_proj = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.self_attn.k_proj.weight"),
+                        d, kv_dim, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.v_proj = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.self_attn.v_proj.weight"),
+                        d, kv_dim, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                    ll.out_proj = Self::upload_factor(
+                        ctx, stream, &adapter,
+                        &format!("{pfx}layers.{l}.self_attn.o_proj.weight"),
+                        full_in_dim, d, &mut max_rank, &mut max_out_dim, &mut vram_bytes, &mut applied_modules,
+                    )?;
+                }
             }
+            layers.push(ll);
         }
         stream.synchronize()?;
 
         let mut mask_embed_f32 = vec![0.0f32; d];
         embed.gather_f32(&[mask_token_id], &mut mask_embed_f32);
 
-        let litetree = LiteTreeHead::load_if_present(ctx, stream, d, solospec_dir, width)?;
+        let litetree = SoloSpecTreeHead::load_if_present(ctx, stream, d, solospec_dir, width)?;
         if let Some(ref lt) = litetree {
-            vram_bytes += lt.vram_bytes;
+            vram_bytes += lt.vram_bytes();
+            if lt.is_onepass() {
+                checkpoint_onepass = true;
+            }
         }
 
         Ok(Self {
             layers,
             max_rank,
+            max_out_dim,
             width,
             mask_token_id,
+            checkpoint_onepass,
             mask_embed_f32,
             litetree,
             vram_bytes,
@@ -2906,10 +3754,220 @@ struct MoeState {
     h_macro_wts: Option<PinnedHostBuf>,   // [pf_macro_batch, top_k] f32
 }
 
+/// SoloSpec execution mode for a single forward chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SoloSpecPassMode {
+    Normal,
+    TwoPassDraft {
+        use_sparse_draft: bool,
+    },
+    TwoPassVerify {
+        tree_verify: bool,
+        record_tile_max: bool,
+    },
+    OnePassPacked {
+        v_rows: usize,
+        tree_verify: bool,
+        record_tile_max: bool,
+        use_sparse_draft: bool,
+    },
+}
+
+impl SoloSpecPassMode {
+    #[inline]
+    fn is_two_pass_draft(self) -> bool {
+        matches!(self, SoloSpecPassMode::TwoPassDraft { .. })
+    }
+
+    #[inline]
+    fn is_onepass(self) -> bool {
+        matches!(self, SoloSpecPassMode::OnePassPacked { .. })
+    }
+
+    #[inline]
+    fn is_tree_verify(self) -> bool {
+        matches!(
+            self,
+            SoloSpecPassMode::TwoPassVerify { tree_verify: true, .. }
+                | SoloSpecPassMode::OnePassPacked { tree_verify: true, .. }
+        )
+    }
+
+    #[inline]
+    fn record_tile_max(self) -> bool {
+        matches!(
+            self,
+            SoloSpecPassMode::TwoPassVerify { record_tile_max: true, .. }
+                | SoloSpecPassMode::OnePassPacked { record_tile_max: true, .. }
+        )
+    }
+
+    #[inline]
+    fn use_sparse_draft(self) -> bool {
+        matches!(
+            self,
+            SoloSpecPassMode::TwoPassDraft { use_sparse_draft: true }
+                | SoloSpecPassMode::OnePassPacked { use_sparse_draft: true, .. }
+        )
+    }
+
+    /// `(row_off, row_count)` of rows that receive draft-only SoloSpec LoRA.
+    #[inline]
+    fn lora_row_span(self, m: usize) -> Option<(usize, usize)> {
+        match self {
+            SoloSpecPassMode::TwoPassDraft { .. } => Some((0, m)),
+            SoloSpecPassMode::OnePassPacked { v_rows, .. } => {
+                let cnt = m.saturating_sub(v_rows + 1);
+                (cnt > 0).then_some((v_rows + 1, cnt))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecodeGraphKey {
+    m: usize,
+    commit_state: bool,
+    compute_logits_rows: usize,
+    greedy_argmax: bool,
+    capture_taps: bool,
+    has_cold: bool,
+    use_wy: bool,
+    solospec_mode: SoloSpecPassMode,
+}
+
+/// On-GPU scratch for SoloSpec Phase 3 (One-Pass 64-row packed mask/depths + Sparse Draft Attention).
+/// Allocated only when a SoloSpec adapter is loaded (~160 KiB at 36K ctx, 0 bytes otherwise).
+struct SoloSpecPhase3Scratch {
+    d_packed_depths: DeviceBuf, // [64] i32
+    d_packed_mask64: DeviceBuf, // [64] u64
+    d_tile_max: Option<DeviceBuf>,     // [n_full, nh_kv, max_cold_tiles] f32
+    d_sparse_tiles: Option<DeviceBuf>, // [n_full, nh_kv, sparse_k] i32
+    num_full_kv: usize,
+    nh_kv: usize,
+    max_cold_tiles: usize,
+    sparse_k: usize,
+    allow_sparse_cold: bool,
+    sparse_tiles_valid: bool,
+    sparse_tiles_was_cold: bool,
+    vram_bytes: usize,
+}
+
+impl SoloSpecPhase3Scratch {
+    fn alloc(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        num_full_kv: usize,
+        nh_kv: usize,
+        max_ctx: usize,
+        allow_sparse_cold: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut vram_bytes = 0usize;
+        let mut alloc_d = |bytes: usize| -> Result<DeviceBuf, Box<dyn Error>> {
+            let b = ctx.alloc_device(bytes.max(8))?;
+            vram_bytes += b.len();
+            Ok(b)
+        };
+        let d_packed_depths = alloc_d(64 * 4)?;
+        let d_packed_mask64 = alloc_d(64 * 8)?;
+        stream.memset_d32_async(d_packed_depths.ptr(), 0, 64)?;
+        stream.memset_d32_async(d_packed_mask64.ptr(), 0, 128)?;
+
+        let sparse_k = solospec_sparse_tiles();
+        let max_cold_tiles = max_ctx.div_ceil(SOLOSPEC_SPARSE_TILE_KEYS).max(1);
+        let (d_tile_max, d_sparse_tiles) = if sparse_k > 0 && num_full_kv > 0 {
+            let tm_elems = num_full_kv * nh_kv * max_cold_tiles;
+            let st_elems = num_full_kv * nh_kv * sparse_k;
+            let tm = alloc_d(tm_elems * 4)?;
+            let st = alloc_d(st_elems * 4)?;
+            stream.memset_d32_async(tm.ptr(), (-1e30f32).to_bits(), tm_elems)?;
+            stream.memset_d32_async(st.ptr(), u32::MAX, st_elems)?;
+            (Some(tm), Some(st))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            d_packed_depths,
+            d_packed_mask64,
+            d_tile_max,
+            d_sparse_tiles,
+            num_full_kv,
+            nh_kv,
+            max_cold_tiles,
+            sparse_k,
+            allow_sparse_cold,
+            sparse_tiles_valid: false,
+            sparse_tiles_was_cold: false,
+            vram_bytes,
+        })
+    }
+
+    fn reset_sparse(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
+        self.sparse_tiles_valid = false;
+        self.sparse_tiles_was_cold = false;
+        if let Some(ref tm) = self.d_tile_max {
+            let elems = self.num_full_kv * self.nh_kv * self.max_cold_tiles;
+            stream.memset_d32_async(tm.ptr(), (-1e30f32).to_bits(), elems)?;
+        }
+        if let Some(ref st) = self.d_sparse_tiles {
+            let elems = self.num_full_kv * self.nh_kv * self.sparse_k;
+            stream.memset_d32_async(st.ptr(), u32::MAX, elems)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn can_record_tile_max(&self, cold_len: usize, verify_rows: usize, pos0: usize) -> bool {
+        if self.sparse_k == 0 || self.d_tile_max.is_none() || self.num_full_kv == 0 {
+            return false;
+        }
+        if cold_len > 0 {
+            // Tiered TC cold attend requires >= 16 rows (and 16-aligned sparse_row_start in One-Pass).
+            // Never enable on `KVarN2Nested`, which stays on its selective 2-bit+4-bit scalar scan
+            // to avoid reading pinned-RAM refinement bytes over PCIe across all cold tokens.
+            self.allow_sparse_cold && verify_rows >= 16 && verify_rows % 16 == 0
+        } else {
+            pos0 > SOLOSPEC_SPARSE_LOCAL_WIN + SOLOSPEC_SPARSE_TILE_KEYS
+        }
+    }
+
+    #[inline]
+    fn can_use_sparse_draft(&self, cold_len: usize, pos0: usize) -> bool {
+        if self.sparse_k == 0 || !self.sparse_tiles_valid || self.d_sparse_tiles.is_none() {
+            return false;
+        }
+        if cold_len > 0 {
+            self.allow_sparse_cold
+                && self.sparse_tiles_was_cold
+                && cold_len > self.sparse_k * SOLOSPEC_SPARSE_TILE_KEYS
+        } else {
+            !self.sparse_tiles_was_cold
+                && pos0 > (self.sparse_k + 1) * SOLOSPEC_SPARSE_TILE_KEYS + SOLOSPEC_SPARSE_LOCAL_WIN
+        }
+    }
+
+    #[inline]
+    fn tile_max_layer_ptr(&self, fi: usize) -> CuDevicePtr {
+        self.d_tile_max.as_ref().map_or(0, |b| {
+            b.ptr() + (fi * self.nh_kv * self.max_cold_tiles * 4) as u64
+        })
+    }
+
+    #[inline]
+    fn sparse_tiles_layer_ptr(&self, fi: usize) -> CuDevicePtr {
+        self.d_sparse_tiles.as_ref().map_or(0, |b| {
+            b.ptr() + (fi * self.nh_kv * self.sparse_k * 4) as u64
+        })
+    }
+}
+
 pub struct Qwen35MoeState {
     pub max_ctx: usize,
     pub max_chunk: usize,
+    scratch_max_rows: usize,
     verify_max_rows: usize,
+    logits_max_rows: usize,
     pub pos: usize,
     pub live_tokens: Vec<i32>,
     pub live_vision: Vec<VisionSpanKey>,
@@ -2955,27 +4013,28 @@ pub struct Qwen35MoeState {
     // Layer-by-Layer Macro-Batch Prefill (`0` disables macro-batch; always `0` for dense)
     pf_macro_batch: usize,
     moe: Option<MoeState>,
-    // Logits & GPU greedy argmax scratch (sized for up to `verify_max_rows` verify rows)
-    d_logits: DeviceBuf,        // [verify_max_rows, vocab] f32
+    // Logits & GPU greedy argmax scratch (sized for up to `logits_max_rows` rows, `2 * verify_max_rows` when SoloSpec loaded)
+    d_logits: DeviceBuf,        // [logits_max_rows, vocab] f32
     h_logits: PinnedHostBuf,    // [verify_max_rows, vocab] f32
-    argmax_part_val: DeviceBuf, // [verify_max_rows, 32] f32
-    argmax_part_idx: DeviceBuf, // [verify_max_rows, 32] i32
-    d_argmax: DeviceBuf,        // [verify_max_rows] i32
-    h_argmax: PinnedHostBuf,    // [verify_max_rows] i32
-    // Optional SoloSpec draft-only LoRA & Prediction Carry scratch
+    argmax_part_val: DeviceBuf, // [logits_max_rows, 32] f32
+    argmax_part_idx: DeviceBuf, // [logits_max_rows, 32] i32
+    d_argmax: DeviceBuf,        // [logits_max_rows] i32
+    h_argmax: PinnedHostBuf,    // [logits_max_rows] i32
+    // Optional SoloSpec draft-only LoRA, Prediction Carry, LiteTree, & Phase 3 One-Pass/Sparse scratch
     d_lora_mid: Option<DeviceBuf>,      // [verify_max_rows, max_rank] bf16
-    d_lora_out: Option<DeviceBuf>,      // [verify_max_rows, D] f32
+    d_lora_out: Option<DeviceBuf>,      // [verify_max_rows, max_lora_out] f32
     d_carry_ids: Option<DeviceBuf>,     // [verify_max_rows, 8] i32
     d_carry_wts: Option<DeviceBuf>,     // [verify_max_rows, 8] f32
     h_carry_ids: Option<PinnedHostBuf>, // [verify_max_rows, 8] i32
     h_carry_wts: Option<PinnedHostBuf>, // [verify_max_rows, 8] f32
     litetree: Option<LiteTreeWorkspace>,
+    solospec_p3: Option<SoloSpecPhase3Scratch>,
     // CUDA Graph device step-control (`[pos0, cold_len, hot_start, n_sink, accept_len, 0, 0, 0]`) + exec cache
     d_step_ctrl: DeviceBuf,     // [8] i32
     h_step_ctrl: PinnedHostBuf, // [8] i32
     d_commit_ctrl: DeviceBuf,   // [8] i32
     h_commit_ctrl: PinnedHostBuf, // [8] i32
-    decode_graphs: HashMap<(usize, bool, usize, bool, bool, bool, bool, bool, bool), CudaGraphExec>,
+    decode_graphs: HashMap<DecodeGraphKey, CudaGraphExec>,
     commit_graph: Option<(bool, bool, CudaGraphExec)>,
     d_gdn_commit_descs: Option<(usize, DeviceBuf)>,
     // Optional DFlash / DFlash2 target tap buffer (`[max_chunk, n_taps * D]` bf16) + rolling ctx log
@@ -3014,6 +4073,8 @@ impl Qwen35MoeState {
         ark_initial_blocks: usize,
         verify_max_rows: usize,
         solospec_max_rank: usize,
+        solospec_max_out_dim: usize,
+        has_solospec: bool,
         has_litetree: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let d = cfg.hidden_size;
@@ -3024,7 +4085,13 @@ impl Qwen35MoeState {
         let nh_kv = cfg.num_key_value_heads;
         let ffn_i = cfg.ffn_scratch_inter();
         let verify_max_rows = verify_max_rows.max(VERIFY_MAX_ROWS);
-        let mc = max_chunk.max(verify_max_rows);
+        let logits_max_rows = if has_solospec {
+            verify_max_rows * 2
+        } else {
+            verify_max_rows
+        };
+        let user_max_chunk = max_chunk.max(verify_max_rows);
+        let mc = user_max_chunk.max(logits_max_rows);
 
         let n_lin = cfg.layer_types.iter().filter(|&&t| t == LayerKind::LinearAttention).count();
         let n_full = cfg.layer_types.iter().filter(|&&t| t == LayerKind::FullAttention).count();
@@ -3147,7 +4214,9 @@ impl Qwen35MoeState {
                 let split_rows = verify_max_rows.min(mc);
                 let max_splits = 32usize;
                 let tiered_active = tiered_kv.is_active_for(max_ctx);
-                let part_slots = (split_rows * max_splits).max(if tiered_active { 32 * 8 } else { 0 });
+                let part_slots = (split_rows * max_splits)
+                    .max(logits_max_rows * 16)
+                    .max(if tiered_active { 32 * 8 } else { 0 });
                 let part_m = alloc_d(part_slots * nh_q * 4)?;
                 let part_l = alloc_d(part_slots * nh_q * 4)?;
                 let part_o = alloc_d(part_slots * nh_q * 256 * 4)?;
@@ -3184,25 +4253,26 @@ impl Qwen35MoeState {
             let d_picks = alloc_d(mc * top_k * 4)?;
             let d_mapped = alloc_d(mc * top_k * 4)?;
             let d_wts = alloc_d(mc * top_k * 4)?;
-            let d_wts_tmp = alloc_d(VERIFY_MAX_ROWS * top_k * 4)?;
+            let moe_small_rows = verify_max_rows;
+            let d_wts_tmp = alloc_d(moe_small_rows * top_k * 4)?;
             let h_picks = ctx.alloc_pinned(mc * top_k * 4)?;
             let h_wts = ctx.alloc_pinned(mc * top_k * 4)?;
-            let h_w1_mapped = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-            let h_w2_mapped = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-            let h_w1_wts = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
-            let h_w2_wts = ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?;
+            let h_w1_mapped = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
+            let h_w2_mapped = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
+            let h_w1_wts = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
+            let h_w2_wts = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
             let h_st_mapped = [
-                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
-                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
+                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
+                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
             ];
             let h_st_wts = [
-                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
-                ctx.alloc_pinned(VERIFY_MAX_ROWS * top_k * 4)?,
+                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
+                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
             ];
             let sh_out_f32 = alloc_d(mc * d * 4)?;
             let sh_gate_logit = alloc_d(mc * 4)?;
             let routed_out_f32 = alloc_d(mc * d * 4)?;
-            let exl3_sc = Exl3MoeScratch::alloc(ctx, VERIFY_MAX_ROWS, top_k, d, cfg.moe_intermediate_size, 4)?;
+            let exl3_sc = Exl3MoeScratch::alloc(ctx, moe_small_rows, top_k, d, cfg.moe_intermediate_size, 4)?;
             stream.memset_d32_async(exl3_sc.slot_y.ptr(), 0, exl3_sc.slot_y.len() / 4)?;
             let max_pairs = pf_max_pairs.max(mc * top_k);
             let max_tiles = max_pairs + cfg.num_experts;
@@ -3256,17 +4326,18 @@ impl Qwen35MoeState {
             })
         };
 
-        let d_logits = alloc_d(verify_max_rows * cfg.vocab_size * 4)?;
+        let d_logits = alloc_d(logits_max_rows * cfg.vocab_size * 4)?;
         let h_logits = ctx.alloc_pinned(verify_max_rows * cfg.vocab_size * 4)?;
-        let argmax_part_val = alloc_d(verify_max_rows * 32 * 4)?;
-        let argmax_part_idx = alloc_d(verify_max_rows * 32 * 4)?;
-        let d_argmax = alloc_d(verify_max_rows * 4)?;
-        let h_argmax = ctx.alloc_pinned(verify_max_rows * 4)?;
+        let argmax_part_val = alloc_d(logits_max_rows * 32 * 4)?;
+        let argmax_part_idx = alloc_d(logits_max_rows * 32 * 4)?;
+        let d_argmax = alloc_d(logits_max_rows * 4)?;
+        let h_argmax = ctx.alloc_pinned(logits_max_rows * 4)?;
+        let lora_out_dim = solospec_max_out_dim.max(d);
         let (d_lora_mid, d_lora_out, d_carry_ids, d_carry_wts, h_carry_ids, h_carry_wts) =
             if solospec_max_rank > 0 {
                 (
                     Some(alloc_d(verify_max_rows * solospec_max_rank * 2)?),
-                    Some(alloc_d(verify_max_rows * d * 4)?),
+                    Some(alloc_d(verify_max_rows * lora_out_dim * 4)?),
                     Some(alloc_d(verify_max_rows * SOLOSPEC_CARRY_TOPK * 4)?),
                     Some(alloc_d(verify_max_rows * SOLOSPEC_CARRY_TOPK * 4)?),
                     Some(ctx.alloc_pinned(verify_max_rows * SOLOSPEC_CARRY_TOPK * 4)?),
@@ -3302,13 +4373,30 @@ impl Qwen35MoeState {
         } else {
             None
         };
+        let solospec_p3 = if has_solospec {
+            let allow_sparse_cold = tiered_kv.cold_fmt != ColdKvFormat::KVarN2Nested;
+            let p3 = SoloSpecPhase3Scratch::alloc(
+                ctx,
+                stream,
+                kv_layer_count,
+                nh_kv,
+                max_ctx,
+                allow_sparse_cold,
+            )?;
+            vram += p3.vram_bytes;
+            Some(p3)
+        } else {
+            None
+        };
         vram += kv_vram + moe_extra_vram;
         stream.synchronize()?;
 
         Ok(Self {
             max_ctx,
-            max_chunk: mc,
+            max_chunk: user_max_chunk,
+            scratch_max_rows: mc,
             verify_max_rows,
+            logits_max_rows,
             pos: 0,
             live_tokens: Vec::new(),
             live_vision: Vec::new(),
@@ -3358,6 +4446,7 @@ impl Qwen35MoeState {
             h_carry_ids,
             h_carry_wts,
             litetree,
+            solospec_p3,
             d_step_ctrl,
             h_step_ctrl,
             d_commit_ctrl,
@@ -3392,6 +4481,9 @@ impl Qwen35MoeState {
         self.drafter_ctx_log.clear();
         self.live_is_exact = true;
         self.ark_pool_safe_steps = 0;
+        if let Some(ref mut p3) = self.solospec_p3 {
+            p3.sparse_tiles_valid = false;
+        }
     }
 
     #[inline]
@@ -3417,6 +4509,9 @@ impl Qwen35MoeState {
         }
         for ark in self.ark_states.iter().flatten() {
             ark.reset(stream)?;
+        }
+        if let Some(ref mut p3) = self.solospec_p3 {
+            p3.reset_sparse(stream)?;
         }
         Ok(())
     }
@@ -3672,6 +4767,9 @@ impl Qwen35MoeState {
             }
             for (i, kv) in self.kv_caches.iter_mut().flatten().enumerate() {
                 kv.restore(stream, &snap.kv_caches[i], snap.tokens.len())?;
+            }
+            if let Some(ref mut p3) = self.solospec_p3 {
+                p3.reset_sparse(stream)?;
             }
             Ok(())
         })();
@@ -4508,7 +5606,7 @@ impl Qwen35MoeModel {
                     pfx,
                 )?;
                 println!(
-                    "[{}] loaded SoloSpec draft LoRA ({} modules, max_rank={}, width={}, mask_id={}, {:.2} MiB BF16{}) from {}",
+                    "[{}] loaded SoloSpec draft LoRA ({} modules, max_rank={}, width={}, mask_id={}, {:.2} MiB BF16{}{}) from {}",
                     cfg.arch().as_str(),
                     ss.applied_modules,
                     ss.max_rank,
@@ -4516,9 +5614,18 @@ impl Qwen35MoeModel {
                     ss.mask_token_id,
                     ss.vram_bytes as f64 / (1024.0 * 1024.0),
                     if let Some(ref lt) = ss.litetree {
-                        format!(", LiteTree head {:.2} MiB", lt.vram_bytes as f64 / (1024.0 * 1024.0))
+                        format!(
+                            ", {} head {:.2} MiB",
+                            lt.label(),
+                            lt.vram_bytes() as f64 / (1024.0 * 1024.0)
+                        )
                     } else {
                         String::new()
+                    },
+                    if ss.checkpoint_onepass {
+                        ", one-pass"
+                    } else {
+                        ""
                     },
                     ss_dir.display(),
                 );
@@ -4535,6 +5642,8 @@ impl Qwen35MoeModel {
             .as_ref()
             .map_or(VERIFY_MAX_ROWS, |s| s.width.max(VERIFY_MAX_ROWS));
         let solospec_max_rank = solospec.as_ref().map_or(0, |s| s.max_rank);
+        let solospec_max_out_dim = solospec.as_ref().map_or(0, |s| s.max_out_dim);
+        let has_solospec = solospec.is_some();
         let has_litetree = solospec.as_ref().is_some_and(|s| s.litetree.is_some());
 
         // Optional Block-Exit Ark-GDN side-adapter (replaces full-attention KV caches on all `full_attention` layers)
@@ -4704,6 +5813,8 @@ impl Qwen35MoeModel {
             ark_initial_blocks,
             verify_max_rows,
             solospec_max_rank,
+            solospec_max_out_dim,
+            has_solospec,
             has_litetree,
         )?;
 
@@ -5307,14 +6418,17 @@ impl Qwen35MoeModel {
     }
 
     /// Execute shared + routed MoE for one layer `l` on `m` tokens (`normed[m, D]` -> `sh_out_f32`, `sh_gate_logit`, `routed_out_f32`).
-    /// On tiered decode/verify (`!all_experts_in_vram && m <= 16`), uses Split-Wave Resident-First Async MoE so
+    /// On tiered decode/verify (`!all_experts_in_vram && m <= verify_max_rows`), uses Split-Wave Resident-First Async MoE so
     /// BOTH `shared_expert` AND Wave-1 VRAM-resident experts overlap concurrently with Tier-2 PCIe HtoD / NVMe reads!
+    /// On `SoloSpecPassMode::TwoPassDraft`, uses SoloSpec App A.3 Eq. (9) block-shared expert routing (and zero-miss
+    /// VRAM-only routing on 3-tier offloaded MoEs) while leaving exact verification and `st.live_is_exact` untouched.
     fn run_layer_moe_block(
         &mut self,
         st: &mut Qwen35MoeState,
         l: usize,
         m: usize,
         fwd_opts: ForwardOpts,
+        solospec_mode: SoloSpecPassMode,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let e_cnt = self.cfg.num_experts;
@@ -5328,10 +6442,93 @@ impl Qwen35MoeModel {
             LayerFfn::Moe { router_shgate_w, .. } => router_shgate_w.ptr(),
             LayerFfn::Dense { .. } => unreachable!("run_layer_moe_block called on dense layer"),
         };
-        let do_prof = self.prof_enabled && m <= VERIFY_MAX_ROWS;
+        let do_prof = self.prof_enabled && m <= st.verify_max_rows;
+
+        // SoloSpec Lossy Draft Path (App A.3 Eq. 9 Block-Shared + optional Zero-Miss VRAM-Only MoE):
+        // Never touches live verifier state (`st.live_is_exact` stays exact!) and on `vram_only` /
+        // `all_experts_in_vram` runs 100% on GPU with zero CPU-GPU syncs and zero RAM/NVMe misses.
+        let use_solospec_block_shared = solospec_mode.is_two_pass_draft()
+            && solospec_moe_block_shared_enabled()
+            && m <= st.verify_max_rows
+            && e_cnt <= 512
+            && top_k <= 16;
+        if use_solospec_block_shared {
+            let draft_k = solospec_moe_draft_experts(top_k);
+            let vram_only = solospec_moe_draft_vram_only(self.all_experts_in_vram);
+            let eta = solospec_moe_draft_eta();
+            if vram_only || self.all_experts_in_vram {
+                let t_sh = if do_prof {
+                    self.compute_stream.synchronize()?;
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                self.run_layer_shared_mlp_ptr(st, l, st.normed.ptr(), m, true)?;
+                if let Some(t) = t_sh {
+                    self.compute_stream.synchronize()?;
+                    self.prof.shared_mlp_secs += t.elapsed().as_secs_f64();
+                }
+                let t_moe = if do_prof { Some(Instant::now()) } else { None };
+                let view = Self::vram_view_for(self.moe.as_ref().unwrap(), &self.cfg);
+                let ms = st.moe.as_ref().expect("MoE state required");
+                self.linear.linear_bf16(
+                    &self.compute_stream,
+                    st.normed.ptr(),
+                    d,
+                    router_shgate_ptr,
+                    ms.router_logits.ptr(),
+                    e_cnt + 1,
+                    m,
+                    e_cnt + 1,
+                    d,
+                    true,
+                )?;
+                self.ops.block_shared_route(
+                    &self.compute_stream,
+                    ms.router_logits.ptr(),
+                    e_cnt + 1,
+                    layer_map_ptr,
+                    0,
+                    ms.d_mapped.ptr(),
+                    ms.d_wts.ptr(),
+                    ms.exl3_sc.uids.ptr(),
+                    ms.exl3_sc.ucount.ptr(),
+                    ms.exl3_sc.members.ptr(),
+                    ms.sh_gate_logit.ptr(),
+                    m,
+                    e_cnt,
+                    top_k,
+                    draft_k,
+                    vram_slots,
+                    vram_only && !self.all_experts_in_vram,
+                    eta,
+                )?;
+                self.exl3.run_moe_ext_pregrouped(
+                    &self.compute_stream,
+                    &view,
+                    &ms.exl3_sc,
+                    st.normed.ptr(),
+                    d,
+                    InputDType::Bf16,
+                    ms.d_mapped.ptr(),
+                    ms.d_wts.ptr(),
+                    ms.routed_out_f32.ptr(),
+                    m,
+                    top_k,
+                    true,
+                    draft_k,
+                    false,
+                )?;
+                if let Some(t) = t_moe {
+                    self.compute_stream.synchronize()?;
+                    self.prof.moe_secs += t.elapsed().as_secs_f64();
+                }
+                return Ok(());
+            }
+        }
 
         // Fast Path A: 100% VRAM-resident small batch / decode (ZERO CPU-GPU sync!)
-        if self.all_experts_in_vram && m <= VERIFY_MAX_ROWS {
+        if self.all_experts_in_vram && m <= st.verify_max_rows {
             let can_fuse_route = m <= 16 && e_cnt <= 512 && top_k <= 16 && m * top_k <= 256;
             let t_sh = if do_prof {
                 self.compute_stream.synchronize()?;
@@ -5472,10 +6669,36 @@ impl Qwen35MoeModel {
                 d,
                 true,
             )?;
-            let use_biased = m <= VERIFY_MAX_ROWS
+            let use_biased = !use_solospec_block_shared
+                && m <= st.verify_max_rows
                 && !self.all_experts_in_vram
                 && (fwd_opts.residency_bias > 0.0 || fwd_opts.dyn_topk_mass > 0.0);
-            if use_biased {
+            if use_solospec_block_shared {
+                // Non-VRAM-only block-shared draft on 3-tier offloaded MoE: limits distinct experts
+                // fetched from RAM/NVMe per layer to `<= draft_k` across all `m` draft rows!
+                let draft_k = solospec_moe_draft_experts(top_k);
+                let eta = solospec_moe_draft_eta();
+                self.ops.block_shared_route(
+                    &self.compute_stream,
+                    ms.router_logits.ptr(),
+                    e_cnt,
+                    layer_map_ptr,
+                    ms.d_picks.ptr(),
+                    0,
+                    ms.d_wts.ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    m,
+                    e_cnt,
+                    top_k,
+                    draft_k,
+                    vram_slots,
+                    false,
+                    eta,
+                )?;
+            } else if use_biased {
                 st.live_is_exact = false;
                 let biased_norm_k = if self.moe_norm_cal
                     == crate::engine::MoeTopkNormCalibration::TokenAlpha
@@ -5525,7 +6748,7 @@ impl Qwen35MoeModel {
         // If a small prefill/verify chunk routes more distinct experts than any cache partition
         // holds, fall straight through to the unbounded flat-tile streaming prefill path below.
         let mut small_active_keys: Vec<usize> = Vec::new();
-        let fits_small_cache = if m <= VERIFY_MAX_ROWS {
+        let fits_small_cache = if m <= st.verify_max_rows {
             let cache_safe_cap = {
                 let mr = self.moe.as_ref().unwrap();
                 let (vh, vc) = mr.pool.vram_hot_cold_slots();
@@ -6089,7 +7312,8 @@ impl Qwen35MoeModel {
     }
 
     /// Execute full-attention GQA over `st.kv_caches[fi]` (uniform BF16 or tiered Sinks+Cold+Hot),
-    /// covering both prefill (Tensor Core FlashAttn-2 on hot window) and decode/verify (4-row split-K).
+    /// covering prefill (Tensor Core FlashAttn-2 on hot window), decode/verify (4-row split-K + 16-row
+    /// TC cold attend), One-Pass packed mixed masks (`packed_mask64`), and Sparse Draft Attention.
     #[allow(clippy::too_many_arguments)]
     fn run_full_attn_kv(
         &self,
@@ -6101,12 +7325,42 @@ impl Qwen35MoeModel {
         commit: bool,
         prefer_tc_ge16: bool,
         ctrl_ptr: CuDevicePtr,
-        bidirectional: bool,
+        solospec_mode: SoloSpecPassMode,
         tree_anc_mask: CuDevicePtr,
     ) -> Result<(), Box<dyn Error>> {
         let nh_q = self.cfg.num_attention_heads;
         let nh_kv = self.cfg.num_key_value_heads;
         let qkv_stride = nh_q * 512 + 2 * nh_kv * 256;
+        let bidirectional = solospec_mode.is_two_pass_draft();
+        let (packed_mask64, packed_v_rows, sparse_row_start) = match solospec_mode {
+            SoloSpecPassMode::OnePassPacked { v_rows, .. } => {
+                let pm = st
+                    .solospec_p3
+                    .as_ref()
+                    .ok_or("missing SoloSpecPhase3Scratch for OnePassPacked")?
+                    .d_packed_mask64
+                    .ptr();
+                (pm, v_rows, v_rows)
+            }
+            _ => (0, 0, 0),
+        };
+        let (tile_max_ptr, tile_max_stride, sparse_tiles_ptr, n_sparse_tiles) =
+            if let Some(ref p3) = st.solospec_p3 {
+                let tm = if solospec_mode.record_tile_max() {
+                    p3.tile_max_layer_ptr(fi)
+                } else {
+                    0
+                };
+                let (sp, nsp) = if solospec_mode.use_sparse_draft() {
+                    (p3.sparse_tiles_layer_ptr(fi), p3.sparse_k)
+                } else {
+                    (0, 0)
+                };
+                (tm, p3.max_cold_tiles, sp, nsp)
+            } else {
+                (0, 0, 0, 0)
+            };
+
         let kv = st.kv_caches[fi]
             .as_mut()
             .ok_or("run_full_attn_kv called on an Ark-GDN-adapted layer")?;
@@ -6115,10 +7369,23 @@ impl Qwen35MoeModel {
             // Graphed fast path: fixed split counts + dynamic `(pos0, cold_len, hot_start, n_sink)` from `ctrl_ptr`.
             // Caller ensures `!tiered || pos0 >= n_sink` (so `on_kv_written` is a no-op) and runs `maybe_evict` after replay.
             if cold_len > 0 {
-                let n_cold_splits = 28usize;
-                let n_hot_splits = 4usize;
-                let total_splits = 32usize;
-                kv.attend_cold_splitk_ctrl(
+                // Use 16-row Tensor Core cold attend (`12 cold + 4 hot = 16 splits`) whenever `m >= 16`
+                // on `WhtQ4`/`Int8` (or when `m * 32 > st.part_slots`, e.g. `m = 64`), and preserve
+                // `28 + 4 = 32` scalar splits for small `m` and graphed `KVarN2Nested` (`m <= 32`) so
+                // `KVarN2Nested` keeps its selective 2-bit+4-bit scalar occupancy.
+                let use_tc_cold = TieredKvKernels::should_use_tc_cold(
+                    kv.cfg.cold_fmt,
+                    m,
+                    ctrl_ptr,
+                    sparse_row_start,
+                );
+                let (n_cold_splits, n_hot_splits, total_splits) =
+                    if use_tc_cold || m * 32 > st.part_slots {
+                        (12usize, 4usize, 16usize)
+                    } else {
+                        (28usize, 4usize, 32usize)
+                    };
+                kv.attend_cold_splitk_ctrl_sparse(
                     &self.tkv,
                     &self.compute_stream,
                     st.q_rot.ptr(),
@@ -6132,8 +7399,13 @@ impl Qwen35MoeModel {
                     total_splits,
                     scale,
                     ctrl_ptr,
+                    tile_max_ptr,
+                    tile_max_stride,
+                    sparse_tiles_ptr,
+                    n_sparse_tiles,
+                    sparse_row_start,
                 )?;
-                self.ops.gqa_split_part_ctrl_tree(
+                self.ops.gqa_split_part_ctrl_packed_sparse(
                     &self.compute_stream,
                     st.q_rot.ptr(),
                     kv.hot_k_ptr(),
@@ -6153,7 +7425,15 @@ impl Qwen35MoeModel {
                     total_splits,
                     ctrl_ptr,
                     bidirectional,
-                    tree_anc_mask,
+                    if packed_mask64 != 0 { 0 } else { tree_anc_mask },
+                    packed_mask64,
+                    packed_v_rows,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
                 )?;
                 self.ops.gqa_split_reduce_gated_strided(
                     &self.compute_stream,
@@ -6169,7 +7449,7 @@ impl Qwen35MoeModel {
                 )?;
             } else {
                 let splits = if m <= 4 { 24usize } else { 16usize };
-                self.ops.gqa_split_part_ctrl_tree(
+                self.ops.gqa_split_part_ctrl_packed_sparse(
                     &self.compute_stream,
                     st.q_rot.ptr(),
                     kv.hot_k_ptr(),
@@ -6189,7 +7469,15 @@ impl Qwen35MoeModel {
                     splits,
                     ctrl_ptr,
                     bidirectional,
-                    tree_anc_mask,
+                    if packed_mask64 != 0 { 0 } else { tree_anc_mask },
+                    packed_mask64,
+                    packed_v_rows,
+                    tile_max_ptr,
+                    tile_max_stride,
+                    sparse_tiles_ptr,
+                    n_sparse_tiles,
+                    SOLOSPEC_SPARSE_LOCAL_WIN,
+                    sparse_row_start,
                 )?;
                 self.ops.gqa_split_reduce_gated_strided(
                     &self.compute_stream,
@@ -6212,6 +7500,9 @@ impl Qwen35MoeModel {
         }
         let use_tc = !bidirectional
             && tree_anc_mask == 0
+            && packed_mask64 == 0
+            && tile_max_ptr == 0
+            && sparse_tiles_ptr == 0
             && if prefer_tc_ge16 {
                 m >= 16
             } else {
@@ -6305,12 +7596,18 @@ impl Qwen35MoeModel {
                 )?;
             } else {
                 let hot_len = (pos0 + m).saturating_sub(hot_start);
-                let n_hot_splits = ((hot_len + 511) / 512).clamp(1, 6);
-                let max_total = 32usize;
-                let n_cold_splits = (max_total - n_hot_splits)
-                    .min(((cold_len + 255) / 256).max(1));
+                let max_total = (st.part_slots / m).clamp(2, 32);
+                let n_hot_splits = ((hot_len + 511) / 512).clamp(1, 6.min(max_total - 1));
+                let cold_cap = if m >= 16 {
+                    (max_total - n_hot_splits).min(12)
+                } else {
+                    max_total - n_hot_splits
+                };
+                let n_cold_splits = cold_cap
+                    .min(((cold_len + 255) / 256).max(1))
+                    .max(1);
                 let total_splits = n_cold_splits + n_hot_splits;
-                kv.attend_cold_splitk(
+                kv.attend_cold_splitk_ctrl_sparse(
                     &self.tkv,
                     &self.compute_stream,
                     st.q_rot.ptr(),
@@ -6323,8 +7620,14 @@ impl Qwen35MoeModel {
                     n_cold_splits,
                     total_splits,
                     scale,
+                    0,
+                    tile_max_ptr,
+                    tile_max_stride,
+                    sparse_tiles_ptr,
+                    n_sparse_tiles,
+                    sparse_row_start,
                 )?;
-                self.ops.gqa_split_part_ctrl_tree(
+                self.ops.gqa_split_part_ctrl_packed_sparse(
                     &self.compute_stream,
                     st.q_rot.ptr(),
                     kv.hot_k_ptr(),
@@ -6344,7 +7647,15 @@ impl Qwen35MoeModel {
                     total_splits,
                     0,
                     bidirectional,
-                    tree_anc_mask,
+                    if packed_mask64 != 0 { 0 } else { tree_anc_mask },
+                    packed_mask64,
+                    packed_v_rows,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
                 )?;
                 self.ops.gqa_split_reduce_gated_strided(
                     &self.compute_stream,
@@ -6379,7 +7690,13 @@ impl Qwen35MoeModel {
                 0,
                 qkv_stride,
             )?;
-        } else if prefer_tc_ge16 && !bidirectional && tree_anc_mask == 0 {
+        } else if prefer_tc_ge16
+            && !bidirectional
+            && tree_anc_mask == 0
+            && packed_mask64 == 0
+            && tile_max_ptr == 0
+            && sparse_tiles_ptr == 0
+        {
             self.ops.gqa_attend_gated_strided(
                 &self.compute_stream,
                 st.q_rot.ptr(),
@@ -6398,12 +7715,19 @@ impl Qwen35MoeModel {
         } else {
             let q_groups = (nh_q + 7) / 8;
             let r_tiles = if m >= 2 { (m + 3) / 4 } else { 1 };
+            let max_splits = (st.part_slots / m).clamp(1, 32);
             let splits = if pos0 + m >= 128 {
-                (82 / (r_tiles * q_groups).max(1)).clamp(1, 32)
+                (82 / (r_tiles * q_groups).max(1)).clamp(1, max_splits)
             } else {
                 1
             };
-            if tree_anc_mask == 0 && splits <= 1 && !bidirectional {
+            if tree_anc_mask == 0
+                && packed_mask64 == 0
+                && tile_max_ptr == 0
+                && sparse_tiles_ptr == 0
+                && splits <= 1
+                && !bidirectional
+            {
                 self.ops.gqa_attend_gated_strided(
                     &self.compute_stream,
                     st.q_rot.ptr(),
@@ -6420,7 +7744,7 @@ impl Qwen35MoeModel {
                     qkv_stride,
                 )?;
             } else {
-                self.ops.gqa_split_part_ctrl_tree(
+                self.ops.gqa_split_part_ctrl_packed_sparse(
                     &self.compute_stream,
                     st.q_rot.ptr(),
                     kv.hot_k_ptr(),
@@ -6440,7 +7764,15 @@ impl Qwen35MoeModel {
                     splits,
                     0,
                     bidirectional,
-                    tree_anc_mask,
+                    if packed_mask64 != 0 { 0 } else { tree_anc_mask },
+                    packed_mask64,
+                    packed_v_rows,
+                    tile_max_ptr,
+                    tile_max_stride,
+                    sparse_tiles_ptr,
+                    n_sparse_tiles,
+                    SOLOSPEC_SPARSE_LOCAL_WIN,
+                    sparse_row_start,
                 )?;
                 self.ops.gqa_split_reduce_gated_strided(
                     &self.compute_stream,
@@ -6530,16 +7862,16 @@ impl Qwen35MoeModel {
             capture_taps,
             fwd_opts,
             mrope_ptr,
-            false,
-            false,
+            SoloSpecPassMode::Normal,
             !greedy_argmax,
         )
     }
 
     /// Run a SoloSpec bidirectional draft pass over `m` soft-weighted embeddings already gathered
     /// into `st.h_embed[..m * D]`. Leaves live KV/GDN/conv state untouched, applies unmerged draft
-    /// LoRA on `out_proj`/`o_proj`, suppresses `mask_token_id` in `st.d_logits`, and optionally
-    /// computes GPU greedy argmax into `st.h_argmax` (never copies full FP32 logits to host).
+    /// LoRA on all configured attention/GDN projections, suppresses `mask_token_id` in `st.d_logits`,
+    /// optionally uses sparse draft attention (`64 tiles x 64 keys` + sinks + `2048` local window),
+    /// and optionally computes GPU greedy argmax into `st.h_argmax`.
     #[allow(clippy::too_many_arguments)]
     fn forward_chunk_solospec_draft(
         &mut self,
@@ -6547,6 +7879,7 @@ impl Qwen35MoeModel {
         m: usize,
         pos0: usize,
         greedy_argmax: bool,
+        use_sparse_draft: bool,
         fwd_opts: ForwardOpts,
     ) -> Result<(), Box<dyn Error>> {
         assert!(m > 0 && m <= st.verify_max_rows && m <= st.max_chunk);
@@ -6560,27 +7893,31 @@ impl Qwen35MoeModel {
             false,
             fwd_opts,
             0,
-            true,
-            false,
+            SoloSpecPassMode::TwoPassDraft { use_sparse_draft },
             false,
         )
     }
 
-    /// Run a SoloSpec LiteTree target verify pass over `tokens[0..m]` (`m <= 32`) using tree
-    /// parent/depth/ancestor-mask metadata already uploaded into `st.litetree`.
-    /// Leaves live GDN/conv state untouched, populates `verify_*` replay buffers, and writes
+    /// Run a SoloSpec Two-Pass target verify pass (chain or LiteTree) over `tokens[0..m]`.
+    /// Leaves live GDN/conv state untouched, populates `verify_*` replay buffers, optionally records
+    /// per-64-key-tile max logits and updates `sparse_tiles` inside the CUDA Graph, and writes
     /// target logits to `st.d_logits` (plus optional GPU argmax to `st.h_argmax`).
     #[allow(clippy::too_many_arguments)]
-    fn forward_chunk_solospec_tree_verify(
+    fn forward_chunk_solospec_verify(
         &mut self,
         st: &mut Qwen35MoeState,
         tokens: &[i32],
         pos0: usize,
         greedy_argmax: bool,
+        tree_verify: bool,
+        record_tile_max: bool,
         fwd_opts: ForwardOpts,
     ) -> Result<(), Box<dyn Error>> {
         let m = tokens.len();
-        assert!(m > 0 && m <= LITETREE_BUDGET && m <= st.verify_max_rows && m <= st.max_chunk);
+        assert!(m > 0 && m <= st.verify_max_rows && m <= st.max_chunk);
+        if tree_verify {
+            assert!(m <= LITETREE_BUDGET);
+        }
         let d = self.cfg.hidden_size;
         {
             let emb_dst = &mut st.h_embed.as_f32_mut()[..m * d];
@@ -6596,24 +7933,71 @@ impl Qwen35MoeModel {
             false,
             fwd_opts,
             0,
-            false,
-            true,
+            SoloSpecPassMode::TwoPassVerify {
+                tree_verify,
+                record_tile_max,
+            },
             false,
         )
     }
 
-    /// Score draft rows `1..32` using the loaded LiteTree head and build the 32-node verification tree.
-    /// Expects `st.d_logits[1..32]` and `st.normed[1..32]` to still hold the draft pass outputs.
-    fn build_solospec_litetree(
+    /// Run a SoloSpec One-Pass packed (`2 * v_rows`, up to 64 rows) verify + redraft pass over
+    /// embeddings already populated in `st.h_embed[0 .. 2 * v_rows * D]`:
+    /// - Rows `0..v_rows`: causal tree/chain verify (LoRA OFF, dense attention, writes `verify_*`)
+    /// - Row `v_rows`: duplicate `P' = cur_tok` at `pos0` (LoRA OFF, starts independent GDN Lane 1)
+    /// - Rows `v_rows+1..2*v_rows`: redraft canvas `D[0..v_rows-1]` (row-selective LoRA ON, attends
+    ///   to prefix + `V` + `D` excluding `P'`, optional sparse draft attention).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_solospec_onepass(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        v_rows: usize,
+        pos0: usize,
+        greedy_argmax: bool,
+        tree_verify: bool,
+        record_tile_max: bool,
+        use_sparse_draft: bool,
+        fwd_opts: ForwardOpts,
+    ) -> Result<(), Box<dyn Error>> {
+        let m = v_rows * 2;
+        assert!(v_rows >= 2 && v_rows <= st.verify_max_rows && m <= st.logits_max_rows && m <= st.scratch_max_rows);
+        self.forward_chunk_prepared(
+            st,
+            m,
+            pos0,
+            false,
+            m,
+            greedy_argmax,
+            false,
+            fwd_opts,
+            0,
+            SoloSpecPassMode::OnePassPacked {
+                v_rows,
+                tree_verify,
+                record_tile_max,
+                use_sparse_draft,
+            },
+            false,
+        )
+    }
+
+    /// Score `live_rows` (`0..=31`) draft rows starting at `src_row_offset` inside `st.d_logits`
+    /// and `st.normed` using the loaded LiteTree / OnePassLiteTree head and build a 32-node tree.
+    /// Returns `(tokens, parents, depths, anc_mask, valid)`.
+    fn build_solospec_litetree_from_rows(
         &self,
         st: &mut Qwen35MoeState,
+        src_row_offset: usize,
+        live_rows: usize,
         root_id: i32,
+        use_best_first: bool,
     ) -> Result<
         (
             [i32; LITETREE_BUDGET],
             [i32; LITETREE_BUDGET],
             [i32; LITETREE_BUDGET],
             [u32; LITETREE_BUDGET],
+            usize,
         ),
         Box<dyn Error>,
     > {
@@ -6622,39 +8006,46 @@ impl Qwen35MoeModel {
         let ws = st.litetree.as_mut().ok_or("missing LiteTreeWorkspace")?;
         let d = self.cfg.hidden_size;
         let vocab = self.cfg.vocab_size;
+        let live_rows = live_rows.min(LITETREE_D);
 
-        self.ops.solospec_topk20_logp_f32(
-            &self.compute_stream,
-            st.d_logits.ptr(),
-            ws.d_top20_ids.ptr(),
-            ws.d_top20_lp.ptr(),
-            LITETREE_D,
-            1,
-            vocab,
-            ss.mask_token_id,
-        )?;
-        unsafe {
-            self.compute_stream.dtoh_async(
-                ws.h_top20_ids.as_mut_ptr(),
+        if live_rows > 0 {
+            self.ops.solospec_topk20_logp_f32(
+                &self.compute_stream,
+                st.d_logits.ptr(),
                 ws.d_top20_ids.ptr(),
-                LITETREE_D * LITETREE_K * 4,
+                ws.d_top20_lp.ptr(),
+                live_rows,
+                src_row_offset,
+                vocab,
+                ss.mask_token_id,
             )?;
         }
-        self.compute_stream.synchronize()?;
-
         head.score_from_top20_gpu(
             &self.ops,
             &self.linear,
             &self.compute_stream,
             &self.embed,
             ws,
-            st.normed.at(d * 2),
+            st.normed.at(src_row_offset * d * 2),
+            live_rows,
             root_id,
+            ss.mask_token_id,
         )?;
 
         let scores = &ws.h_scores.as_f32_mut()[..LITETREE_D * LITETREE_NS * LITETREE_K];
         let top20_ids = &ws.h_top20_ids.as_i32_mut()[..LITETREE_D * LITETREE_K];
-        Ok(build_litetree_cpu(scores, top20_ids, root_id))
+        if use_best_first || live_rows < LITETREE_D || head.is_onepass() {
+            Ok(build_litetree_cpu_live(
+                scores,
+                top20_ids,
+                live_rows,
+                root_id,
+                ss.mask_token_id,
+            ))
+        } else {
+            let (toks, parents, depths, anc) = build_litetree_cpu(scores, top20_ids, root_id);
+            Ok((toks, parents, depths, anc, LITETREE_BUDGET))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6669,8 +8060,7 @@ impl Qwen35MoeModel {
         capture_taps: bool,
         fwd_opts: ForwardOpts,
         mrope_ptr: CuDevicePtr,
-        solospec_draft: bool,
-        tree_verify: bool,
+        solospec_mode: SoloSpecPassMode,
         copy_logits_to_host: bool,
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
@@ -6683,6 +8073,23 @@ impl Qwen35MoeModel {
             self.ensure_ark_pool_headroom(st, m.max(64))?;
         }
 
+        // For 3-tier offloaded MoEs running Zero-Miss VRAM-Only SoloSpec drafting, sync GPU `dev_map`,
+        // `d_k2`, and VRAM scales once before the layer loop so all layers execute 100% asynchronously on GPU.
+        let moe_vram_only_draft = !self.cfg.is_dense
+            && !self.all_experts_in_vram
+            && solospec_mode.is_two_pass_draft()
+            && solospec_moe_block_shared_enabled()
+            && solospec_moe_draft_vram_only(false)
+            && m <= st.verify_max_rows
+            && self.cfg.num_experts <= 512
+            && self.cfg.num_experts_per_tok <= 16;
+        if moe_vram_only_draft {
+            if let Some(ref mut mr) = self.moe {
+                mr.pool
+                    .sync_vram_metadata_for_readonly_gpu(&self.compute_stream, &mut mr.scales)?;
+            }
+        }
+
         // 2. Capture/replay CUDA Graph when 100% VRAM-resident small batch (collapses ~700 launches -> 1!)
         let tiered_active = st.first_kv().is_some_and(|kv| kv.is_tiered());
         let n_sink = st.first_kv().map_or(0, |kv| kv.cfg.n_sink);
@@ -6691,15 +8098,29 @@ impl Qwen35MoeModel {
             .map_or((0, 0), |kv| (kv.cold_len(), kv.hot_start()));
         let has_cold = cold_len > 0;
         let ark_graph_ok = !self.is_ark_gdn() || !commit_state || m == 1;
+        let max_graph_rows = if commit_state {
+            VERIFY_MAX_ROWS
+        } else if solospec_mode.is_onepass() {
+            st.logits_max_rows
+        } else {
+            st.verify_max_rows
+        };
+        let moe_graph_ok = self.cfg.is_dense
+            || (self.all_experts_in_vram
+                && ((m <= VERIFY_MAX_ROWS
+                    && self.cfg.num_experts <= 512
+                    && self.cfg.num_experts_per_tok <= 16
+                    && m * self.cfg.num_experts_per_tok <= 256)
+                    || (solospec_mode.is_two_pass_draft()
+                        && solospec_moe_block_shared_enabled()
+                        && m <= st.verify_max_rows
+                        && self.cfg.num_experts <= 512
+                        && self.cfg.num_experts_per_tok <= 16)));
         let can_graph = self.graphs_enabled
             && ark_graph_ok
             && mrope_ptr == 0
-            && m <= if commit_state { VERIFY_MAX_ROWS } else { st.verify_max_rows }
-            && (self.cfg.is_dense
-                || (m <= VERIFY_MAX_ROWS
-                    && self.cfg.num_experts <= 512
-                    && self.cfg.num_experts_per_tok <= 16
-                    && m * self.cfg.num_experts_per_tok <= 256))
+            && m <= max_graph_rows
+            && moe_graph_ok
             && (!tiered_active || pos0 >= n_sink);
 
         if can_graph {
@@ -6714,9 +8135,9 @@ impl Qwen35MoeModel {
                 self.compute_stream
                     .htod_async(st.d_step_ctrl.ptr(), st.h_step_ctrl.as_ptr(), 32)?;
             }
-            let use_wy = tree_verify
+            let use_wy = solospec_mode.is_tree_verify()
                 || (!commit_state && m >= 2 && hybridspec_enabled() && hybridspec_wy_enabled());
-            let gkey = (
+            let gkey = DecodeGraphKey {
                 m,
                 commit_state,
                 compute_logits_rows,
@@ -6724,9 +8145,8 @@ impl Qwen35MoeModel {
                 capture_taps,
                 has_cold,
                 use_wy,
-                solospec_draft,
-                tree_verify,
-            );
+                solospec_mode,
+            };
             if !st.decode_graphs.contains_key(&gkey) {
                 let ctrl_ptr = st.d_step_ctrl.ptr();
                 self.compute_stream.begin_capture()?;
@@ -6741,8 +8161,7 @@ impl Qwen35MoeModel {
                     fwd_opts,
                     ctrl_ptr,
                     0,
-                    solospec_draft,
-                    tree_verify,
+                    solospec_mode,
                 );
                 if let Err(e) = cap_res {
                     self.compute_stream.abort_capture();
@@ -6769,23 +8188,41 @@ impl Qwen35MoeModel {
                 fwd_opts,
                 0,
                 mrope_ptr,
-                solospec_draft,
-                tree_verify,
+                solospec_mode,
             )?;
+        }
+        if moe_vram_only_draft {
+            if let Some(ref mut mr) = self.moe {
+                mr.pool.mark_compute_done(&self.compute_stream)?;
+            }
+        }
+        if solospec_mode.record_tile_max() {
+            if let Some(ref mut p3) = st.solospec_p3 {
+                p3.sparse_tiles_valid = true;
+                p3.sparse_tiles_was_cold = has_cold;
+            }
         }
         if self.is_ark_gdn() && commit_state {
             st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(m);
         }
 
-        // 3. Async DtoH for logits or 32-byte greedy argmax token IDs
+        // 3. Async DtoH for logits or greedy argmax token IDs
         if compute_logits_rows > 0 {
             let n_rows = if compute_logits_rows == 1 { 1 } else { m };
             if greedy_argmax {
+                let argmax_rows = match solospec_mode {
+                    SoloSpecPassMode::OnePassPacked {
+                        v_rows,
+                        tree_verify: true,
+                        ..
+                    } => v_rows,
+                    _ => n_rows,
+                };
                 unsafe {
                     self.compute_stream.dtoh_async(
                         st.h_argmax.as_mut_ptr(),
                         st.d_argmax.ptr(),
-                        n_rows * 4,
+                        argmax_rows * 4,
                     )?;
                 }
             } else if copy_logits_to_host {
@@ -6801,18 +8238,23 @@ impl Qwen35MoeModel {
         Ok(())
     }
 
-    fn apply_solospec_lora(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_solospec_lora_factor(
         &self,
         st: &Qwen35MoeState,
-        layer_idx: usize,
-        m: usize,
+        lora: &SoloSpecLoraFactor,
+        src_bf16: CuDevicePtr,
+        src_stride: usize,
+        dst: CuDevicePtr,
+        dst_stride: usize,
+        dst_col_off: usize,
+        dst_is_bf16: bool,
+        row_off: usize,
+        row_count: usize,
     ) -> Result<(), Box<dyn Error>> {
-        let Some(ref ss) = self.solospec else {
+        if row_count == 0 {
             return Ok(());
-        };
-        let Some(ref lora) = ss.layers[layer_idx] else {
-            return Ok(());
-        };
+        }
         let d_mid = st
             .d_lora_mid
             .as_ref()
@@ -6823,15 +8265,15 @@ impl Qwen35MoeModel {
             .as_ref()
             .ok_or("missing SoloSpec d_lora_out scratch")?
             .ptr();
-        let d = self.cfg.hidden_size;
+        let src_ptr = src_bf16 + (row_off * src_stride * 2) as u64;
         self.linear.linear_bf16(
             &self.compute_stream,
-            st.attn_out_bf16.ptr(),
-            lora.in_dim,
+            src_ptr,
+            src_stride,
             lora.lora_a.ptr(),
             d_mid,
             lora.rank,
-            m,
+            row_count,
             lora.rank,
             lora.in_dim,
             false,
@@ -6842,15 +8284,151 @@ impl Qwen35MoeModel {
             lora.rank,
             lora.lora_b_scaled.ptr(),
             d_out,
-            d,
-            m,
-            d,
+            lora.out_dim,
+            row_count,
+            lora.out_dim,
             lora.rank,
             true,
         )?;
-        self.linear
-            .add_f32_inplace(&self.compute_stream, st.sub_out_f32.ptr(), d_out, m * d)?;
+        if dst_is_bf16 {
+            self.ops.add_strided_bf16_f32(
+                &self.compute_stream,
+                dst,
+                d_out,
+                row_count,
+                lora.out_dim,
+                dst_stride,
+                row_off,
+                dst_col_off,
+            )?;
+        } else if dst_col_off == 0 && dst_stride == lora.out_dim {
+            self.linear.add_f32_inplace(
+                &self.compute_stream,
+                dst + (row_off * dst_stride * 4) as u64,
+                d_out,
+                row_count * lora.out_dim,
+            )?;
+        } else {
+            self.ops.add_strided_f32(
+                &self.compute_stream,
+                dst,
+                d_out,
+                row_count,
+                lora.out_dim,
+                dst_stride,
+                row_off,
+                dst_col_off,
+            )?;
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_solospec_linear_in_loras(
+        &self,
+        st: &Qwen35MoeState,
+        layer_idx: usize,
+        qkvz_ptr: CuDevicePtr,
+        qkvz_stride: usize,
+        ab_ptr: CuDevicePtr,
+        c_dim: usize,
+        nh_v: usize,
+        row_off: usize,
+        row_count: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(ref ss) = self.solospec else {
+            return Ok(());
+        };
+        let ll = &ss.layers[layer_idx];
+        let d = self.cfg.hidden_size;
+        if let Some(ref f) = ll.in_proj_qkv {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, 0, true, row_off, row_count,
+            )?;
+        }
+        if let Some(ref f) = ll.in_proj_z {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, c_dim, true, row_off, row_count,
+            )?;
+        }
+        if let Some(ref f) = ll.in_proj_qkvz {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, 0, true, row_off, row_count,
+            )?;
+        }
+        if let Some(ref f) = ll.in_proj_a {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, ab_ptr, 2 * nh_v, 0, false, row_off, row_count,
+            )?;
+        }
+        if let Some(ref f) = ll.in_proj_b {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, ab_ptr, 2 * nh_v, nh_v, false, row_off, row_count,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_solospec_full_qkv_loras(
+        &self,
+        st: &Qwen35MoeState,
+        layer_idx: usize,
+        qkv_stride: usize,
+        qg_dim: usize,
+        kv_dim: usize,
+        row_off: usize,
+        row_count: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(ref ss) = self.solospec else {
+            return Ok(());
+        };
+        let ll = &ss.layers[layer_idx];
+        let d = self.cfg.hidden_size;
+        if let Some(ref f) = ll.q_proj {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, 0, true, row_off, row_count,
+            )?;
+        }
+        if let Some(ref f) = ll.k_proj {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, qg_dim, true, row_off, row_count,
+            )?;
+        }
+        if let Some(ref f) = ll.v_proj {
+            self.apply_solospec_lora_factor(
+                st, f, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, qg_dim + kv_dim, true, row_off, row_count,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_solospec_out_lora(
+        &self,
+        st: &Qwen35MoeState,
+        layer_idx: usize,
+        row_off: usize,
+        row_count: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(ref ss) = self.solospec else {
+            return Ok(());
+        };
+        let Some(ref lora) = ss.layers[layer_idx].out_proj else {
+            return Ok(());
+        };
+        let d = self.cfg.hidden_size;
+        self.apply_solospec_lora_factor(
+            st,
+            lora,
+            st.attn_out_bf16.ptr(),
+            lora.in_dim,
+            st.sub_out_f32.ptr(),
+            d,
+            0,
+            false,
+            row_off,
+            row_count,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6866,9 +8444,10 @@ impl Qwen35MoeModel {
         fwd_opts: ForwardOpts,
         ctrl_ptr: CuDevicePtr,
         mrope_ptr: CuDevicePtr,
-        solospec_draft: bool,
-        tree_verify: bool,
+        solospec_mode: SoloSpecPassMode,
     ) -> Result<(), Box<dyn Error>> {
+        let tree_verify = solospec_mode.is_tree_verify();
+        let lora_span = solospec_mode.lora_row_span(m);
         let (tree_parents_ptr, tree_depths_ptr, tree_anc_mask_ptr) = if tree_verify {
             let ws = st
                 .litetree
@@ -6881,6 +8460,15 @@ impl Qwen35MoeModel {
             )
         } else {
             (0, 0, 0)
+        };
+        let packed_depths_ptr = if solospec_mode.is_onepass() {
+            st.solospec_p3
+                .as_ref()
+                .ok_or("missing SoloSpecPhase3Scratch for OnePassPacked")?
+                .d_packed_depths
+                .ptr()
+        } else {
+            0
         };
         let d = self.cfg.hidden_size;
         let c_dim = self.cfg.linear_qkv_dim();
@@ -6923,92 +8511,158 @@ impl Qwen35MoeModel {
                 LayerAttn::Linear(la) => {
                     let li = la.lin_idx;
                     let qkvz_stride = c_dim + val_dim;
-                    let qkvz_ptr = if commit_state || solospec_draft {
-                        st.qkvz_raw.ptr()
-                    } else {
-                        st.verify_qkvz[li].ptr()
-                    };
-                    let qkv_conv_ptr = if commit_state || solospec_draft {
-                        st.qkv_conv.ptr()
-                    } else {
-                        st.verify_qkv_conv[li].ptr()
-                    };
-                    let ab_ptr = if commit_state || solospec_draft {
-                        st.ab_f32.ptr()
-                    } else {
-                        st.verify_ab[li].ptr()
-                    };
-                    let a_ptr = ab_ptr;
-                    let b_ptr = ab_ptr + (nh_v * 4) as u64;
-
-                    la.in_proj_qkvz.forward(
-                        &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
-                    )?;
-                    self.linear.linear_bf16(
-                        &self.compute_stream,
-                        st.normed.ptr(),
-                        d,
-                        la.in_proj_ab.ptr(),
-                        ab_ptr,
-                        2 * nh_v,
-                        m,
-                        2 * nh_v,
-                        d,
-                        true,
-                    )?;
-                    if tree_verify {
-                        self.ops.conv1d_silu_tree(
-                            &self.compute_stream,
-                            qkvz_ptr,
-                            la.conv1d_w.ptr(),
-                            st.conv_states[li].ptr(),
-                            qkv_conv_ptr,
-                            tree_parents_ptr,
-                            m,
-                            c_dim,
-                            qkvz_stride,
+                    if let SoloSpecPassMode::OnePassPacked {
+                        v_rows,
+                        tree_verify: op_tree,
+                        ..
+                    } = solospec_mode
+                    {
+                        // One-Pass Packed Dual-Lane GDN (`0..v_rows` verify Lane 0 + `v_rows..2*v_rows` draft Lane 1):
+                        // Base projections run once across all `2 * v_rows` rows (`pf64` at 64 rows!),
+                        // row-selective LoRA applies strictly to `[v_rows + 1 .. 2 * v_rows)`, and
+                        // Lane 0 mirrors `verify_*[li]` so `commit_verify`/`commit_verify_tree` stay unchanged.
+                        let qkvz_ptr = st.qkvz_raw.ptr();
+                        let qkv_conv_ptr = st.qkv_conv.ptr();
+                        let ab_ptr = st.ab_f32.ptr();
+                        la.in_proj_qkvz.forward(
+                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream,
+                            st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
                         )?;
-                        self.ops.gdn_verify_wy_tree(
+                        self.linear.linear_bf16(
                             &self.compute_stream,
-                            qkv_conv_ptr,
-                            a_ptr,
-                            b_ptr,
-                            la.a_log.ptr(),
-                            la.dt_bias.ptr(),
-                            st.gdn_states[li].ptr(),
-                            st.gdn_out_f32.ptr(),
-                            tree_parents_ptr,
-                            tree_anc_mask_ptr,
-                            m,
-                            nh_k,
-                            nh_v,
+                            st.normed.ptr(),
+                            d,
+                            la.in_proj_ab.ptr(),
+                            ab_ptr,
                             2 * nh_v,
+                            m,
+                            2 * nh_v,
+                            d,
+                            true,
                         )?;
-                    } else {
+                        if let Some((roff, rcnt)) = lora_span {
+                            self.apply_solospec_linear_in_loras(
+                                st, l, qkvz_ptr, qkvz_stride, ab_ptr, c_dim, nh_v, roff, rcnt,
+                            )?;
+                        }
+                        // Populate `verify_qkvz[li]` and `verify_ab[li]` from unmodified Lane 0 rows `0..v_rows`.
+                        self.compute_stream.dtod_async(
+                            st.verify_qkvz[li].ptr(),
+                            qkvz_ptr,
+                            v_rows * qkvz_stride * 2,
+                        )?;
+                        self.compute_stream.dtod_async(
+                            st.verify_ab[li].ptr(),
+                            ab_ptr,
+                            v_rows * 2 * nh_v * 4,
+                        )?;
+                        let v_a_ptr = st.verify_ab[li].ptr();
+                        let v_b_ptr = st.verify_ab[li].at(nh_v * 4);
+                        // Lane 0 (Verify `0..v_rows`, read-only from committed `conv_states`/`gdn_states`)
+                        if op_tree {
+                            self.ops.conv1d_silu_tree(
+                                &self.compute_stream,
+                                st.verify_qkvz[li].ptr(),
+                                la.conv1d_w.ptr(),
+                                st.conv_states[li].ptr(),
+                                st.verify_qkv_conv[li].ptr(),
+                                tree_parents_ptr,
+                                v_rows,
+                                c_dim,
+                                qkvz_stride,
+                            )?;
+                            self.ops.gdn_verify_wy_tree(
+                                &self.compute_stream,
+                                st.verify_qkv_conv[li].ptr(),
+                                v_a_ptr,
+                                v_b_ptr,
+                                la.a_log.ptr(),
+                                la.dt_bias.ptr(),
+                                st.gdn_states[li].ptr(),
+                                st.gdn_out_f32.ptr(),
+                                tree_parents_ptr,
+                                tree_anc_mask_ptr,
+                                v_rows,
+                                nh_k,
+                                nh_v,
+                                2 * nh_v,
+                            )?;
+                        } else {
+                            self.ops.conv1d_silu_strided(
+                                &self.compute_stream,
+                                st.verify_qkvz[li].ptr(),
+                                la.conv1d_w.ptr(),
+                                st.conv_states[li].ptr(),
+                                st.verify_qkv_conv[li].ptr(),
+                                v_rows,
+                                c_dim,
+                                qkvz_stride,
+                                false,
+                            )?;
+                            if v_rows >= 2 && hybridspec_enabled() && hybridspec_wy_enabled() {
+                                self.ops.gdn_verify_wy(
+                                    &self.compute_stream,
+                                    st.verify_qkv_conv[li].ptr(),
+                                    v_a_ptr,
+                                    v_b_ptr,
+                                    la.a_log.ptr(),
+                                    la.dt_bias.ptr(),
+                                    st.gdn_states[li].ptr(),
+                                    0,
+                                    st.gdn_out_f32.ptr(),
+                                    v_rows,
+                                    nh_k,
+                                    nh_v,
+                                    2 * nh_v,
+                                    0,
+                                )?;
+                            } else {
+                                self.ops.gdn_step_strided(
+                                    &self.compute_stream,
+                                    st.verify_qkv_conv[li].ptr(),
+                                    v_a_ptr,
+                                    v_b_ptr,
+                                    la.a_log.ptr(),
+                                    la.dt_bias.ptr(),
+                                    st.gdn_states[li].ptr(),
+                                    0,
+                                    st.gdn_out_f32.ptr(),
+                                    v_rows,
+                                    nh_k,
+                                    nh_v,
+                                    2 * nh_v,
+                                )?;
+                            }
+                        }
+                        // Lane 1 (Redraft `v_rows..2*v_rows`: `P'` + `D[0..v_rows-1]`, independent causal read-only scan)
+                        let d_qkvz = qkvz_ptr + (v_rows * qkvz_stride * 2) as u64;
+                        let d_conv = qkv_conv_ptr + (v_rows * c_dim * 2) as u64;
+                        let d_a = ab_ptr + (v_rows * 2 * nh_v * 4) as u64;
+                        let d_b = d_a + (nh_v * 4) as u64;
+                        let d_gdn_out = st.gdn_out_f32.at(v_rows * val_dim * 4);
                         self.ops.conv1d_silu_strided(
                             &self.compute_stream,
-                            qkvz_ptr,
+                            d_qkvz,
                             la.conv1d_w.ptr(),
                             st.conv_states[li].ptr(),
-                            qkv_conv_ptr,
-                            m,
+                            d_conv,
+                            v_rows,
                             c_dim,
                             qkvz_stride,
-                            commit_state,
+                            false,
                         )?;
-                        let s_out_ptr = if commit_state { st.gdn_states[li].ptr() } else { 0 };
-                        if !commit_state && m >= 2 && hybridspec_enabled() && hybridspec_wy_enabled() {
+                        if v_rows >= 2 && hybridspec_enabled() && hybridspec_wy_enabled() {
                             self.ops.gdn_verify_wy(
                                 &self.compute_stream,
-                                qkv_conv_ptr,
-                                a_ptr,
-                                b_ptr,
+                                d_conv,
+                                d_a,
+                                d_b,
                                 la.a_log.ptr(),
                                 la.dt_bias.ptr(),
                                 st.gdn_states[li].ptr(),
                                 0,
-                                st.gdn_out_f32.ptr(),
-                                m,
+                                d_gdn_out,
+                                v_rows,
                                 nh_k,
                                 nh_v,
                                 2 * nh_v,
@@ -7017,37 +8671,171 @@ impl Qwen35MoeModel {
                         } else {
                             self.ops.gdn_step_strided(
                                 &self.compute_stream,
+                                d_conv,
+                                d_a,
+                                d_b,
+                                la.a_log.ptr(),
+                                la.dt_bias.ptr(),
+                                st.gdn_states[li].ptr(),
+                                0,
+                                d_gdn_out,
+                                v_rows,
+                                nh_k,
+                                nh_v,
+                                2 * nh_v,
+                            )?;
+                        }
+                        self.ops.rmsnorm_gated_strided(
+                            &self.compute_stream,
+                            st.gdn_out_f32.ptr(),
+                            qkvz_ptr + (c_dim * 2) as u64,
+                            la.norm_w.ptr(),
+                            st.attn_out_bf16.ptr(),
+                            m * nh_v,
+                            nh_v,
+                            qkvz_stride,
+                            eps,
+                        )?;
+                        la.out_proj.forward(
+                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream,
+                            st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
+                        )?;
+                        if let Some((roff, rcnt)) = lora_span {
+                            self.apply_solospec_out_lora(st, l, roff, rcnt)?;
+                        }
+                    } else {
+                        let is_draft = solospec_mode.is_two_pass_draft();
+                        let qkvz_ptr = if commit_state || is_draft {
+                            st.qkvz_raw.ptr()
+                        } else {
+                            st.verify_qkvz[li].ptr()
+                        };
+                        let qkv_conv_ptr = if commit_state || is_draft {
+                            st.qkv_conv.ptr()
+                        } else {
+                            st.verify_qkv_conv[li].ptr()
+                        };
+                        let ab_ptr = if commit_state || is_draft {
+                            st.ab_f32.ptr()
+                        } else {
+                            st.verify_ab[li].ptr()
+                        };
+                        let a_ptr = ab_ptr;
+                        let b_ptr = ab_ptr + (nh_v * 4) as u64;
+
+                        la.in_proj_qkvz.forward(
+                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
+                        )?;
+                        self.linear.linear_bf16(
+                            &self.compute_stream,
+                            st.normed.ptr(),
+                            d,
+                            la.in_proj_ab.ptr(),
+                            ab_ptr,
+                            2 * nh_v,
+                            m,
+                            2 * nh_v,
+                            d,
+                            true,
+                        )?;
+                        if let Some((roff, rcnt)) = lora_span {
+                            self.apply_solospec_linear_in_loras(
+                                st, l, qkvz_ptr, qkvz_stride, ab_ptr, c_dim, nh_v, roff, rcnt,
+                            )?;
+                        }
+                        if tree_verify {
+                            self.ops.conv1d_silu_tree(
+                                &self.compute_stream,
+                                qkvz_ptr,
+                                la.conv1d_w.ptr(),
+                                st.conv_states[li].ptr(),
+                                qkv_conv_ptr,
+                                tree_parents_ptr,
+                                m,
+                                c_dim,
+                                qkvz_stride,
+                            )?;
+                            self.ops.gdn_verify_wy_tree(
+                                &self.compute_stream,
                                 qkv_conv_ptr,
                                 a_ptr,
                                 b_ptr,
                                 la.a_log.ptr(),
                                 la.dt_bias.ptr(),
                                 st.gdn_states[li].ptr(),
-                                s_out_ptr,
                                 st.gdn_out_f32.ptr(),
+                                tree_parents_ptr,
+                                tree_anc_mask_ptr,
                                 m,
                                 nh_k,
                                 nh_v,
                                 2 * nh_v,
                             )?;
+                        } else {
+                            self.ops.conv1d_silu_strided(
+                                &self.compute_stream,
+                                qkvz_ptr,
+                                la.conv1d_w.ptr(),
+                                st.conv_states[li].ptr(),
+                                qkv_conv_ptr,
+                                m,
+                                c_dim,
+                                qkvz_stride,
+                                commit_state,
+                            )?;
+                            let s_out_ptr = if commit_state { st.gdn_states[li].ptr() } else { 0 };
+                            if !commit_state && m >= 2 && hybridspec_enabled() && hybridspec_wy_enabled() {
+                                self.ops.gdn_verify_wy(
+                                    &self.compute_stream,
+                                    qkv_conv_ptr,
+                                    a_ptr,
+                                    b_ptr,
+                                    la.a_log.ptr(),
+                                    la.dt_bias.ptr(),
+                                    st.gdn_states[li].ptr(),
+                                    0,
+                                    st.gdn_out_f32.ptr(),
+                                    m,
+                                    nh_k,
+                                    nh_v,
+                                    2 * nh_v,
+                                    0,
+                                )?;
+                            } else {
+                                self.ops.gdn_step_strided(
+                                    &self.compute_stream,
+                                    qkv_conv_ptr,
+                                    a_ptr,
+                                    b_ptr,
+                                    la.a_log.ptr(),
+                                    la.dt_bias.ptr(),
+                                    st.gdn_states[li].ptr(),
+                                    s_out_ptr,
+                                    st.gdn_out_f32.ptr(),
+                                    m,
+                                    nh_k,
+                                    nh_v,
+                                    2 * nh_v,
+                                )?;
+                            }
                         }
-                    }
-                    self.ops.rmsnorm_gated_strided(
-                        &self.compute_stream,
-                        st.gdn_out_f32.ptr(),
-                        qkvz_ptr + (c_dim * 2) as u64,
-                        la.norm_w.ptr(),
-                        st.attn_out_bf16.ptr(),
-                        m * nh_v,
-                        nh_v,
-                        qkvz_stride,
-                        eps,
-                    )?;
-                    la.out_proj.forward(
-                        &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
-                    )?;
-                    if solospec_draft {
-                        self.apply_solospec_lora(st, l, m)?;
+                        self.ops.rmsnorm_gated_strided(
+                            &self.compute_stream,
+                            st.gdn_out_f32.ptr(),
+                            qkvz_ptr + (c_dim * 2) as u64,
+                            la.norm_w.ptr(),
+                            st.attn_out_bf16.ptr(),
+                            m * nh_v,
+                            nh_v,
+                            qkvz_stride,
+                            eps,
+                        )?;
+                        la.out_proj.forward(
+                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
+                        )?;
+                        if let Some((roff, rcnt)) = lora_span {
+                            self.apply_solospec_out_lora(st, l, roff, rcnt)?;
+                        }
                     }
                 }
                 LayerAttn::Full(fa) => {
@@ -7058,6 +8846,9 @@ impl Qwen35MoeModel {
                     fa.qkv_proj.forward(
                         &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                     )?;
+                    if let Some((roff, rcnt)) = lora_span {
+                        self.apply_solospec_full_qkv_loras(st, l, qkv_stride, qg_dim, kv_dim, roff, rcnt)?;
+                    }
                     if let (Some(ark_ops), Some(ap), Some(ark_sc), Some(aw), Some(ark_st)) = (
                         &self.ark_ops,
                         &self.ark_params,
@@ -7176,7 +8967,12 @@ impl Qwen35MoeModel {
                                 self.cfg.mrope_section[1],
                                 self.cfg.mrope_section[2],
                             )?;
-                        } else if tree_verify {
+                        } else if packed_depths_ptr != 0 || tree_verify {
+                            let depths_ptr = if packed_depths_ptr != 0 {
+                                packed_depths_ptr
+                            } else {
+                                tree_depths_ptr
+                            };
                             self.ops.qkv_prep_rope_kv_tree(
                                 &self.compute_stream,
                                 st.qkv_full_raw.ptr(),
@@ -7199,7 +8995,7 @@ impl Qwen35MoeModel {
                                 qkv_stride,
                                 ctrl_ptr,
                                 st.rope_delta,
-                                tree_depths_ptr,
+                                depths_ptr,
                             )?;
                         } else {
                             self.ops.qkv_prep_rope_kv_strided_ctrl_delta(
@@ -7235,15 +9031,15 @@ impl Qwen35MoeModel {
                             commit_state,
                             false,
                             ctrl_ptr,
-                            solospec_draft,
+                            solospec_mode,
                             tree_anc_mask_ptr,
                         )?;
                     }
                     fa.o_proj.forward(
                         &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                     )?;
-                    if solospec_draft {
-                        self.apply_solospec_lora(st, l, m)?;
+                    if let Some((roff, rcnt)) = lora_span {
+                        self.apply_solospec_out_lora(st, l, roff, rcnt)?;
                     }
                 }
             }
@@ -7328,7 +9124,7 @@ impl Qwen35MoeModel {
                     }
                 }
                 LayerFfn::Moe { .. } => {
-                    self.run_layer_moe_block(st, l, m, fwd_opts)?;
+                    self.run_layer_moe_block(st, l, m, fwd_opts, solospec_mode)?;
                     let ms = st.moe.as_ref().expect("MoE state required");
                     self.ops.moe_residual_add(
                         &self.compute_stream,
@@ -7394,31 +9190,85 @@ impl Qwen35MoeModel {
                 n_rows,
                 true,
             )?;
-            if solospec_draft {
-                if let Some(ref ss) = self.solospec {
-                    self.ops.solospec_mask_logit_f32(
-                        &self.compute_stream,
-                        st.d_logits.ptr(),
-                        n_rows,
-                        self.cfg.vocab_size,
-                        ss.mask_token_id,
-                    )?;
+            if let Some(ref ss) = self.solospec {
+                match solospec_mode {
+                    SoloSpecPassMode::TwoPassDraft { .. } => {
+                        self.ops.solospec_mask_logit_f32(
+                            &self.compute_stream,
+                            st.d_logits.ptr(),
+                            n_rows,
+                            self.cfg.vocab_size,
+                            ss.mask_token_id,
+                        )?;
+                    }
+                    SoloSpecPassMode::OnePassPacked { v_rows, .. } => {
+                        // Suppress `mask_token_id` ONLY on redraft rows `[v_rows + 1 .. 2 * v_rows)`.
+                        // Verifier rows `0..v_rows` remain 100% unmodified.
+                        let d_off = v_rows + 1;
+                        let d_cnt = n_rows.saturating_sub(d_off);
+                        if d_cnt > 0 {
+                            self.ops.solospec_mask_logit_f32(
+                                &self.compute_stream,
+                                st.d_logits.at(d_off * self.cfg.vocab_size * 4),
+                                d_cnt,
+                                self.cfg.vocab_size,
+                                ss.mask_token_id,
+                            )?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if greedy_argmax {
+                let argmax_rows = match solospec_mode {
+                    SoloSpecPassMode::OnePassPacked {
+                        v_rows,
+                        tree_verify: true,
+                        ..
+                    } => v_rows,
+                    _ => n_rows,
+                };
                 self.ops.argmax_f32(
                     &self.compute_stream,
                     st.d_logits.ptr(),
                     st.argmax_part_val.ptr(),
                     st.argmax_part_idx.ptr(),
                     st.d_argmax.ptr(),
-                    n_rows,
+                    argmax_rows,
                     self.cfg.vocab_size,
                 )?;
             }
             if let Some(t) = t_hd {
                 self.compute_stream.synchronize()?;
                 self.prof.lm_head_secs += t.elapsed().as_secs_f64();
+            }
+        }
+
+        // 4. Optional Sparse Draft Attention top-K tile selection + tile_max reset (CUDA-Graph-safe!)
+        if solospec_mode.record_tile_max() {
+            if let Some(ref p3) = st.solospec_p3 {
+                if let (Some(tm), Some(sp)) = (&p3.d_tile_max, &p3.d_sparse_tiles) {
+                    let tiered_cold = st.first_kv().is_some_and(|kv| kv.cold_len() > 0);
+                    let n_valid_tiles = if tiered_cold {
+                        st.first_kv().map_or(0, |kv| kv.cold_len()) / SOLOSPEC_SPARSE_TILE_KEYS
+                    } else {
+                        pos0.saturating_sub(SOLOSPEC_SPARSE_LOCAL_WIN + SOLOSPEC_SPARSE_TILE_KEYS)
+                            / SOLOSPEC_SPARSE_TILE_KEYS
+                    };
+                    self.ops.select_sparse_tiles(
+                        &self.compute_stream,
+                        tm.ptr(),
+                        sp.ptr(),
+                        p3.num_full_kv,
+                        p3.nh_kv,
+                        p3.max_cold_tiles,
+                        p3.sparse_k,
+                        n_valid_tiles,
+                        SOLOSPEC_SPARSE_LOCAL_WIN,
+                        ctrl_ptr,
+                        tiered_cold,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -7708,7 +9558,7 @@ impl Qwen35MoeModel {
                                     st.rope_delta,
                                 )?;
                             }
-                            self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0, false, 0)?;
+                            self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0, SoloSpecPassMode::Normal, 0)?;
                         }
                         fa.o_proj.forward(
                             &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
@@ -8973,15 +10823,22 @@ impl Qwen35MoeModel {
 
         let decode_res: Result<(), Box<dyn Error>> = (|| {
             if use_solospec {
-                let (ss_width, mask_id, has_litetree) = {
+                let (ss_width, mask_id, has_litetree, checkpoint_onepass) = {
                     let ss = self.solospec.as_ref().unwrap();
+                    let base_w = solospec_width_override().unwrap_or(ss.width);
                     (
-                        ss.width
+                        base_w
                             .min(max_drafts.saturating_add(1))
                             .min(st.verify_max_rows),
                         ss.mask_token_id,
                         ss.litetree.is_some() && st.litetree.is_some(),
+                        ss.checkpoint_onepass,
                     )
+                };
+                let want_onepass = match solospec_onepass_pref() {
+                    SoloSpecOnePassPref::ForceOn => true,
+                    SoloSpecOnePassPref::ForceOff => false,
+                    SoloSpecOnePassPref::Auto => checkpoint_onepass && self.cfg.is_dense,
                 };
                 let d = self.cfg.hidden_size;
                 let mut carry_ids = vec![mask_id; ss_width * SOLOSPEC_CARRY_TOPK];
@@ -8990,6 +10847,17 @@ impl Qwen35MoeModel {
                     carry_wts[r * SOLOSPEC_CARRY_TOPK] = 1.0;
                 }
                 let mut proposal = vec![0i32; ss_width];
+
+                // One-Pass packed rolling state (Tree when `has_litetree && ss_width == 32`, else Chain).
+                let use_op_tree = has_litetree && ss_width == LITETREE_BUDGET;
+                let mut onepass_primed = false;
+                let mut op_tree_tokens = [mask_id; LITETREE_BUDGET];
+                let mut op_tree_parents = [-1i32; LITETREE_BUDGET];
+                let mut op_tree_depths = [0i32; LITETREE_BUDGET];
+                let mut op_tree_anc_mask = [0u32; LITETREE_BUDGET];
+                let mut op_tree_valid = 1usize;
+                let mut op_chain_tokens = vec![mask_id; ss_width];
+                let mut op_chain_valid = 1usize;
 
                 while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                     let pos0 = st.pos;
@@ -9004,6 +10872,7 @@ impl Qwen35MoeModel {
                     let m = ss_width.min(max_room).min(remain_gen);
 
                     if m < 2 || remain_gen <= 1 {
+                        onepass_primed = false;
                         // Single-token step (final token, max_ctx boundary, or eviction boundary)
                         st.live_logits_tokens.clear();
                         st.live_logits = None;
@@ -9081,6 +10950,557 @@ impl Qwen35MoeModel {
                         continue;
                     }
 
+                    let cold_len = st.first_kv().map_or(0, |kv| kv.cold_len());
+                    let hot_room_ok = st.first_kv().map_or(true, |kv| {
+                        pos0.saturating_sub(kv.hot_start()) + 2 * ss_width <= kv.hot_cap
+                    });
+                    let can_onepass_round = want_onepass
+                        && ss_width >= 2
+                        && max_room >= ss_width
+                        && pos0 + 2 * ss_width <= st.max_ctx
+                        && 2 * ss_width <= st.logits_max_rows
+                        && 2 * ss_width <= st.scratch_max_rows
+                        && hot_room_ok
+                        && st.solospec_p3.is_some();
+
+                    if can_onepass_round {
+                        let w = ss_width;
+                        let m_packed = 2 * w;
+
+                        // Bootstrap once on Round 0 (or after a full-block accept where `live_rows == 0`).
+                        // Intentionally uses a single `W`-row draft-only forward rather than upstream's
+                        // root-only `2W` packed round (`valid=1`): avoids wasting a 64-row packed pass on
+                        // 1 token at the minor tradeoff that those rare transition rounds see Two-Pass
+                        // draft attention (output exactness is unaffected).
+                        if !onepass_primed {
+                            let t_dr = Instant::now();
+                            let use_sparse_boot = st
+                                .solospec_p3
+                                .as_ref()
+                                .is_some_and(|p3| p3.can_use_sparse_draft(cold_len, pos0));
+                            carry_ids[..SOLOSPEC_CARRY_TOPK].fill(mask_id);
+                            carry_ids[0] = cur_tok;
+                            carry_wts[..SOLOSPEC_CARRY_TOPK].fill(0.0);
+                            carry_wts[0] = 1.0;
+                            {
+                                let mask_embed = &self.solospec.as_ref().unwrap().mask_embed_f32;
+                                let emb_dst = &mut st.h_embed.as_f32_mut()[..w * d];
+                                self.embed.gather_weighted_f32(
+                                    &carry_ids[..w * SOLOSPEC_CARRY_TOPK],
+                                    &carry_wts[..w * SOLOSPEC_CARRY_TOPK],
+                                    w,
+                                    SOLOSPEC_CARRY_TOPK,
+                                    mask_id,
+                                    mask_embed,
+                                    emb_dst,
+                                );
+                            }
+                            self.forward_chunk_solospec_draft(
+                                st,
+                                w,
+                                pos0,
+                                !use_op_tree && dice_cfg.is_none(),
+                                use_sparse_boot,
+                                fwd_opts,
+                            )?;
+                            if use_op_tree {
+                                let (tt, tp, td, tm, tv) = self.build_solospec_litetree_from_rows(
+                                    st,
+                                    1,
+                                    LITETREE_D,
+                                    cur_tok,
+                                    true,
+                                )?;
+                                op_tree_tokens = tt;
+                                op_tree_parents = tp;
+                                op_tree_depths = td;
+                                op_tree_anc_mask = tm;
+                                op_tree_valid = tv;
+                            } else {
+                                if let Some(dcfg) = dice_cfg {
+                                    self.dice.sample_f32(
+                                        &self.compute_stream,
+                                        st.d_logits.at(vocab * 4),
+                                        st.d_argmax.at(4),
+                                        0,
+                                        0,
+                                        w - 1,
+                                        vocab,
+                                        vocab,
+                                        dcfg.seed,
+                                        (pos0 + 1) as u64,
+                                        dcfg.temperature,
+                                        dcfg.top_p,
+                                        0.0,
+                                    )?;
+                                    unsafe {
+                                        self.compute_stream.dtoh_async(
+                                            st.h_argmax.as_mut_ptr().add(4),
+                                            st.d_argmax.at(4),
+                                            (w - 1) * 4,
+                                        )?;
+                                    }
+                                }
+                                self.compute_stream.synchronize()?;
+                                op_chain_tokens[0] = cur_tok;
+                                op_chain_tokens[1..w]
+                                    .copy_from_slice(&st.h_argmax.as_i32_mut()[1..w]);
+                                op_chain_valid = w;
+                            }
+                            // Seed redraft canvas `D[0..w-1]` with top-8 carry from bootstrap draft rows `1..w`.
+                            carry_ids.fill(mask_id);
+                            carry_wts.fill(0.0);
+                            for r in 0..w {
+                                carry_wts[r * SOLOSPEC_CARRY_TOPK] = 1.0;
+                            }
+                            if solospec_carry_enabled() && w > 1 {
+                                let d_cids = st.d_carry_ids.as_ref().unwrap().ptr();
+                                let d_cwts = st.d_carry_wts.as_ref().unwrap().ptr();
+                                let h_cids_ptr = st.h_carry_ids.as_mut().unwrap().as_mut_ptr();
+                                let h_cwts_ptr = st.h_carry_wts.as_mut().unwrap().as_mut_ptr();
+                                self.ops.solospec_carry_topk8_f32(
+                                    &self.compute_stream,
+                                    st.d_logits.ptr(),
+                                    d_cids,
+                                    d_cwts,
+                                    w - 1,
+                                    1,
+                                    vocab,
+                                    mask_id,
+                                )?;
+                                unsafe {
+                                    self.compute_stream.dtoh_async(
+                                        h_cids_ptr,
+                                        d_cids,
+                                        (w - 1) * SOLOSPEC_CARRY_TOPK * 4,
+                                    )?;
+                                    self.compute_stream.dtoh_async(
+                                        h_cwts_ptr,
+                                        d_cwts,
+                                        (w - 1) * SOLOSPEC_CARRY_TOPK * 4,
+                                    )?;
+                                }
+                                self.compute_stream.synchronize()?;
+                                let src_ids = &st.h_carry_ids.as_mut().unwrap().as_i32_mut()
+                                    [..(w - 1) * SOLOSPEC_CARRY_TOPK];
+                                let src_wts = &st.h_carry_wts.as_mut().unwrap().as_f32_mut()
+                                    [..(w - 1) * SOLOSPEC_CARRY_TOPK];
+                                carry_ids[SOLOSPEC_CARRY_TOPK..w * SOLOSPEC_CARRY_TOPK]
+                                    .copy_from_slice(src_ids);
+                                carry_wts[SOLOSPEC_CARRY_TOPK..w * SOLOSPEC_CARRY_TOPK]
+                                    .copy_from_slice(src_wts);
+                            }
+                            spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
+                        }
+
+                        // Single Packed Forward Pass (`m_packed = 2 * w`, up to 64 rows):
+                        // Rows `0..w`: verify `V` (LoRA OFF, dense attention, tree/chain causal mask)
+                        // Row `w`: duplicate `P' = cur_tok` at `pos0` (LoRA OFF, isolated prefix+self mask)
+                        // Rows `w+1..2*w`: redraft `D[0..w-1]` (row-selective LoRA ON, attends to prefix + V + D excl. P')
+                        let t_ver = Instant::now();
+                        let mut packed_depths = [0i32; 64];
+                        let mut packed_mask64 = [0u64; 64];
+                        let v_mask_bits = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                        let d_mask_bits = ((1u64 << (w - 1)) - 1) << (w + 1);
+                        let draft_row_mask = v_mask_bits | d_mask_bits;
+                        if use_op_tree {
+                            for r in 0..w {
+                                packed_depths[r] = op_tree_depths[r];
+                                packed_mask64[r] = op_tree_anc_mask[r] as u64;
+                            }
+                        } else {
+                            for r in 0..w {
+                                packed_depths[r] = r as i32;
+                                packed_mask64[r] = (1u64 << (r + 1)) - 1;
+                            }
+                        }
+                        packed_depths[w] = 0;
+                        packed_mask64[w] = 1u64 << w;
+                        for j in 0..(w - 1) {
+                            packed_depths[w + 1 + j] = (j + 1) as i32;
+                            packed_mask64[w + 1 + j] = draft_row_mask;
+                        }
+                        {
+                            let p3 = st.solospec_p3.as_ref().unwrap();
+                            unsafe {
+                                self.compute_stream.htod_async(
+                                    p3.d_packed_depths.ptr(),
+                                    packed_depths.as_ptr() as *const u8,
+                                    m_packed * 4,
+                                )?;
+                                self.compute_stream.htod_async(
+                                    p3.d_packed_mask64.ptr(),
+                                    packed_mask64.as_ptr() as *const u8,
+                                    m_packed * 8,
+                                )?;
+                            }
+                        }
+                        if use_op_tree {
+                            let ws = st.litetree.as_ref().unwrap();
+                            unsafe {
+                                self.compute_stream.htod_async(
+                                    ws.d_tree_parents.ptr(),
+                                    op_tree_parents.as_ptr() as *const u8,
+                                    LITETREE_BUDGET * 4,
+                                )?;
+                                self.compute_stream.htod_async(
+                                    ws.d_tree_depths.ptr(),
+                                    op_tree_depths.as_ptr() as *const u8,
+                                    LITETREE_BUDGET * 4,
+                                )?;
+                                self.compute_stream.htod_async(
+                                    ws.d_tree_anc_mask.ptr(),
+                                    op_tree_anc_mask.as_ptr() as *const u8,
+                                    LITETREE_BUDGET * 4,
+                                )?;
+                            }
+                        }
+                        {
+                            let mask_embed = &self.solospec.as_ref().unwrap().mask_embed_f32;
+                            let emb_dst = &mut st.h_embed.as_f32_mut()[..m_packed * d];
+                            let v_slice = if use_op_tree {
+                                &op_tree_tokens[..w]
+                            } else {
+                                &op_chain_tokens[..w]
+                            };
+                            self.embed.gather_f32(v_slice, &mut emb_dst[..w * d]);
+                            // Row `w` (`P'`) duplicates row `0` (`cur_tok`).
+                            emb_dst.copy_within(0..d, w * d);
+                            self.embed.gather_weighted_f32(
+                                &carry_ids[SOLOSPEC_CARRY_TOPK..w * SOLOSPEC_CARRY_TOPK],
+                                &carry_wts[SOLOSPEC_CARRY_TOPK..w * SOLOSPEC_CARRY_TOPK],
+                                w - 1,
+                                SOLOSPEC_CARRY_TOPK,
+                                mask_id,
+                                mask_embed,
+                                &mut emb_dst[(w + 1) * d..m_packed * d],
+                            );
+                        }
+
+                        let record_tile_max = st
+                            .solospec_p3
+                            .as_ref()
+                            .is_some_and(|p3| p3.can_record_tile_max(cold_len, w, pos0));
+                        let use_sparse_draft = st
+                            .solospec_p3
+                            .as_ref()
+                            .is_some_and(|p3| p3.can_use_sparse_draft(cold_len, pos0));
+                        self.forward_chunk_solospec_onepass(
+                            st,
+                            w,
+                            pos0,
+                            dice_cfg.is_none(),
+                            use_op_tree,
+                            record_tile_max,
+                            use_sparse_draft,
+                            fwd_opts,
+                        )?;
+                        if let Some(dcfg) = dice_cfg {
+                            if use_op_tree {
+                                let d_depths = st.litetree.as_ref().unwrap().d_tree_depths.ptr();
+                                self.dice.sample_f32(
+                                    &self.compute_stream,
+                                    st.d_logits.ptr(),
+                                    st.d_argmax.ptr(),
+                                    d_depths,
+                                    0,
+                                    w,
+                                    vocab,
+                                    vocab,
+                                    dcfg.seed,
+                                    (pos0 + 1) as u64,
+                                    dcfg.temperature,
+                                    dcfg.top_p,
+                                    0.0,
+                                )?;
+                                unsafe {
+                                    self.compute_stream.dtoh_async(
+                                        st.h_argmax.as_mut_ptr(),
+                                        st.d_argmax.ptr(),
+                                        w * 4,
+                                    )?;
+                                }
+                            } else {
+                                // Shared-seed DICE coupling: verify rows `0..w` use `pos0 + 1 + i`, and
+                                // redraft rows `w+1..2*w` (`D[0..w-1]`) also use `pos0 + 1 + j`, so after
+                                // committing `commit_len` tokens, `D[commit_len + k]` has the EXACT seed
+                                // `(seed, pos_next + 1 + k)` that verifier row `k` uses on the next round!
+                                self.dice.sample_f32(
+                                    &self.compute_stream,
+                                    st.d_logits.ptr(),
+                                    st.d_argmax.ptr(),
+                                    0,
+                                    0,
+                                    w,
+                                    vocab,
+                                    vocab,
+                                    dcfg.seed,
+                                    (pos0 + 1) as u64,
+                                    dcfg.temperature,
+                                    dcfg.top_p,
+                                    0.0,
+                                )?;
+                                self.dice.sample_f32(
+                                    &self.compute_stream,
+                                    st.d_logits.at((w + 1) * vocab * 4),
+                                    st.d_argmax.at((w + 1) * 4),
+                                    0,
+                                    0,
+                                    w - 1,
+                                    vocab,
+                                    vocab,
+                                    dcfg.seed,
+                                    (pos0 + 1) as u64,
+                                    dcfg.temperature,
+                                    dcfg.top_p,
+                                    0.0,
+                                )?;
+                                unsafe {
+                                    self.compute_stream.dtoh_async(
+                                        st.h_argmax.as_mut_ptr(),
+                                        st.d_argmax.ptr(),
+                                        m_packed * 4,
+                                    )?;
+                                }
+                            }
+                        }
+                        self.compute_stream.synchronize()?;
+                        spec_stats.verify_secs += t_ver.elapsed().as_secs_f64();
+
+                        // Exact Greedy / DICE verification over `V[0..w]`.
+                        let argmax_copy: Vec<i32> = if use_op_tree {
+                            st.h_argmax.as_i32_mut()[..w].to_vec()
+                        } else {
+                            st.h_argmax.as_i32_mut()[..m_packed].to_vec()
+                        };
+                        let mut accepted_nodes: Vec<i32> = Vec::with_capacity(w);
+                        let mut accepted_tokens: Vec<i32> = Vec::with_capacity(w);
+                        let mut emitted: Vec<i32> = Vec::with_capacity(w);
+                        let mut hit_stop_tok: Option<i32> = None;
+                        let drafted_this_round: usize;
+
+                        if use_op_tree {
+                            drafted_this_round = op_tree_valid.saturating_sub(1);
+                            let mut cur_node = 0usize;
+                            accepted_nodes.push(0);
+                            loop {
+                                let t_pred = argmax_copy[cur_node];
+                                if self.cfg.is_stop(t_pred) {
+                                    hit_stop_tok = Some(t_pred);
+                                    break;
+                                }
+                                emitted.push(t_pred);
+                                let mut next_node: Option<usize> = None;
+                                for child in (cur_node + 1)..op_tree_valid {
+                                    if op_tree_parents[child] == cur_node as i32
+                                        && op_tree_tokens[child] == t_pred
+                                    {
+                                        next_node = Some(child);
+                                        break;
+                                    }
+                                }
+                                match next_node {
+                                    Some(child) => {
+                                        accepted_nodes.push(child as i32);
+                                        cur_node = child;
+                                    }
+                                    None => break,
+                                }
+                            }
+                        } else {
+                            drafted_this_round = op_chain_valid.saturating_sub(1);
+                            for i in 0..w {
+                                let t_i = argmax_copy[i];
+                                accepted_nodes.push(i as i32);
+                                if self.cfg.is_stop(t_i) {
+                                    hit_stop_tok = Some(t_i);
+                                    break;
+                                }
+                                emitted.push(t_i);
+                                if i + 1 >= op_chain_valid || t_i != op_chain_tokens[i + 1] {
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Stream emitted tokens BEFORE committing so aborts / max_tokens never over-commit.
+                        let mut aborted = false;
+                        let mut emitted_cnt = 0usize;
+                        for &tok in &emitted {
+                            if generated.len() >= max_tokens {
+                                hit_stop_tok = None;
+                                break;
+                            }
+                            generated.push(tok);
+                            cur_tok = tok;
+                            emitted_cnt += 1;
+                            if !on_token(tok) {
+                                finish_reason = "stop";
+                                aborted = true;
+                                hit_stop_tok = None;
+                                break;
+                            }
+                        }
+                        if generated.len() >= max_tokens && !aborted {
+                            hit_stop_tok = None;
+                        }
+                        let commit_len = if aborted || emitted_cnt < emitted.len() {
+                            emitted_cnt.max(1)
+                        } else {
+                            accepted_nodes.len()
+                        };
+                        if use_op_tree {
+                            for &n in &accepted_nodes[..commit_len] {
+                                accepted_tokens.push(op_tree_tokens[n as usize]);
+                            }
+                        } else {
+                            accepted_tokens.extend_from_slice(&op_chain_tokens[..commit_len]);
+                        }
+
+                        // Prepare NEXT round's proposal (`V_next`) & soft carry (`D_next`) from `D[commit_len..w-1]`.
+                        let need_next_round = !aborted
+                            && hit_stop_tok.is_none()
+                            && generated.len() < max_tokens
+                            && pos0 + commit_len + 1 < st.max_ctx;
+                        let live_rows = (w - 1).saturating_sub(commit_len);
+                        let carry_len = if need_next_round && solospec_carry_enabled() && live_rows > 0 {
+                            live_rows
+                        } else {
+                            0
+                        };
+                        if carry_len > 0 {
+                            let d_cids = st.d_carry_ids.as_ref().unwrap().ptr();
+                            let d_cwts = st.d_carry_wts.as_ref().unwrap().ptr();
+                            let h_cids_ptr = st.h_carry_ids.as_mut().unwrap().as_mut_ptr();
+                            let h_cwts_ptr = st.h_carry_wts.as_mut().unwrap().as_mut_ptr();
+                            self.ops.solospec_carry_topk8_f32(
+                                &self.compute_stream,
+                                st.d_logits.ptr(),
+                                d_cids,
+                                d_cwts,
+                                carry_len,
+                                (w + 1) + commit_len,
+                                vocab,
+                                mask_id,
+                            )?;
+                            unsafe {
+                                self.compute_stream.dtoh_async(
+                                    h_cids_ptr,
+                                    d_cids,
+                                    carry_len * SOLOSPEC_CARRY_TOPK * 4,
+                                )?;
+                                self.compute_stream.dtoh_async(
+                                    h_cwts_ptr,
+                                    d_cwts,
+                                    carry_len * SOLOSPEC_CARRY_TOPK * 4,
+                                )?;
+                            }
+                        }
+
+                        if need_next_round && live_rows > 0 {
+                            if use_op_tree {
+                                let t_lt = Instant::now();
+                                let (tt, tp, td, tm, tv) = self.build_solospec_litetree_from_rows(
+                                    st,
+                                    (w + 1) + commit_len,
+                                    live_rows,
+                                    cur_tok,
+                                    true,
+                                )?;
+                                op_tree_tokens = tt;
+                                op_tree_parents = tp;
+                                op_tree_depths = td;
+                                op_tree_anc_mask = tm;
+                                op_tree_valid = tv;
+                                spec_stats.draft_secs += t_lt.elapsed().as_secs_f64();
+                            } else {
+                                op_chain_tokens.fill(mask_id);
+                                op_chain_tokens[0] = cur_tok;
+                                op_chain_tokens[1..1 + live_rows]
+                                    .copy_from_slice(&argmax_copy[(w + 1) + commit_len..m_packed]);
+                                op_chain_valid = 1 + live_rows;
+                            }
+                            onepass_primed = true;
+                        } else {
+                            onepass_primed = false;
+                        }
+
+                        st.live_logits_tokens.clear();
+                        st.live_logits = None;
+                        let t_com = Instant::now();
+                        if use_op_tree {
+                            self.commit_verify_tree(
+                                st,
+                                &accepted_tokens,
+                                &accepted_nodes[..commit_len],
+                            )?;
+                        } else {
+                            self.commit_verify(st, &accepted_tokens)?;
+                        }
+                        self.compute_stream.synchronize()?;
+                        spec_stats.commit_secs += t_com.elapsed().as_secs_f64();
+
+                        carry_ids.fill(mask_id);
+                        carry_wts.fill(0.0);
+                        for r in 0..w {
+                            carry_wts[r * SOLOSPEC_CARRY_TOPK] = 1.0;
+                        }
+                        if carry_len > 0 {
+                            let src_ids = &st.h_carry_ids.as_mut().unwrap().as_i32_mut()
+                                [..carry_len * SOLOSPEC_CARRY_TOPK];
+                            let src_wts = &st.h_carry_wts.as_mut().unwrap().as_f32_mut()
+                                [..carry_len * SOLOSPEC_CARRY_TOPK];
+                            carry_ids[SOLOSPEC_CARRY_TOPK..(1 + carry_len) * SOLOSPEC_CARRY_TOPK]
+                                .copy_from_slice(src_ids);
+                            carry_wts[SOLOSPEC_CARRY_TOPK..(1 + carry_len) * SOLOSPEC_CARRY_TOPK]
+                                .copy_from_slice(src_wts);
+                        }
+
+                        spec_stats.rounds += 1;
+                        spec_stats.total_drafted += drafted_this_round;
+                        spec_stats.total_accepted += commit_len.saturating_sub(1);
+                        decode_steps += commit_len;
+
+                        if aborted {
+                            break;
+                        }
+                        if let Some(eos_tok) = hit_stop_tok {
+                            if eos_tok == 248_046 && st.pos + 1 < st.max_ctx {
+                                let p_eos = st.pos;
+                                let eos_ok = (|| -> Result<(), Box<dyn Error>> {
+                                    self.forward_chunk(
+                                        st,
+                                        &[eos_tok],
+                                        p_eos,
+                                        true,
+                                        0,
+                                        false,
+                                        false,
+                                        fwd_opts,
+                                    )?;
+                                    self.compute_stream.synchronize()?;
+                                    Ok(())
+                                })();
+                                if eos_ok.is_ok() {
+                                    decode_steps += 1;
+                                    st.pos += 1;
+                                    st.live_tokens.push(eos_tok);
+                                } else {
+                                    let _ = self.compute_stream.synchronize();
+                                    st.invalidate_live();
+                                }
+                            }
+                            finish_reason = "stop";
+                            break;
+                        }
+                        continue;
+                    }
+
+                    onepass_primed = false;
+                    let use_sparse_draft = st
+                        .solospec_p3
+                        .as_ref()
+                        .is_some_and(|p3| p3.can_use_sparse_draft(cold_len, pos0));
                     let use_litetree_round =
                         has_litetree && ss_width == LITETREE_BUDGET && max_room >= LITETREE_BUDGET;
 
@@ -9110,10 +11530,17 @@ impl Qwen35MoeModel {
                             LITETREE_BUDGET,
                             pos0,
                             false,
+                            use_sparse_draft,
                             fwd_opts,
                         )?;
-                        let (tree_tokens, tree_parents, tree_depths, tree_anc_mask) =
-                            self.build_solospec_litetree(st, cur_tok)?;
+                        let (tree_tokens, tree_parents, tree_depths, tree_anc_mask, _) =
+                            self.build_solospec_litetree_from_rows(
+                                st,
+                                1,
+                                LITETREE_D,
+                                cur_tok,
+                                false,
+                            )?;
                         spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
 
                         // 2. Pass 2 (Tree Target Verify): unmodified base model over 32-node tree
@@ -9139,11 +11566,17 @@ impl Qwen35MoeModel {
                                 )?;
                             }
                         }
-                        self.forward_chunk_solospec_tree_verify(
+                        let record_tile_max = st
+                            .solospec_p3
+                            .as_ref()
+                            .is_some_and(|p3| p3.can_record_tile_max(cold_len, LITETREE_BUDGET, pos0));
+                        self.forward_chunk_solospec_verify(
                             st,
                             &tree_tokens,
                             pos0,
                             dice_cfg.is_none(),
+                            true,
+                            record_tile_max,
                             fwd_opts,
                         )?;
                         if let Some(dcfg) = dice_cfg {
@@ -9389,7 +11822,7 @@ impl Qwen35MoeModel {
                             emb_dst,
                         );
                     }
-                    self.forward_chunk_solospec_draft(st, m, pos0, true, fwd_opts)?;
+                    self.forward_chunk_solospec_draft(st, m, pos0, dice_cfg.is_none(), use_sparse_draft, fwd_opts)?;
                     if let Some(dcfg) = dice_cfg {
                         // Draft row j (1..m) denoises position `pos0 + j`, matching verifier row `j - 1`!
                         self.dice.sample_f32(
@@ -9424,7 +11857,19 @@ impl Qwen35MoeModel {
 
                     // 2. Pass 2 (Target Verify): unmodified base model (LoRA OFF, causal full-attn, read-only GDN).
                     let t_ver = Instant::now();
-                    self.forward_chunk(st, &proposal[..m], pos0, false, m, true, false, fwd_opts)?;
+                    let record_tile_max = st
+                        .solospec_p3
+                        .as_ref()
+                        .is_some_and(|p3| p3.can_record_tile_max(cold_len, m, pos0));
+                    self.forward_chunk_solospec_verify(
+                        st,
+                        &proposal[..m],
+                        pos0,
+                        dice_cfg.is_none(),
+                        false,
+                        record_tile_max,
+                        fwd_opts,
+                    )?;
                     if let Some(dcfg) = dice_cfg {
                         self.dice.sample_f32(
                             &self.compute_stream,
@@ -10512,7 +12957,7 @@ impl Qwen35MoeModel {
                     )?;
                 }
                 LayerFfn::Moe { .. } => {
-                    self.run_layer_moe_block(st, l, b, fwd_opts)?;
+                    self.run_layer_moe_block(st, l, b, fwd_opts, SoloSpecPassMode::Normal)?;
                     let ms = st.moe.as_ref().expect("MoE state required");
                     self.ops.moe_residual_add(
                         &self.compute_stream,
@@ -11865,6 +14310,8 @@ mod tests {
             0,
             VERIFY_MAX_ROWS,
             0,
+            0,
+            false,
             false,
         )
         .expect("alloc tiny state");
@@ -13047,7 +15494,7 @@ mod tests {
             "mask_token_id = 2^32 + 5 must be rejected without i64->i32 wrap"
         );
 
-        // Write an invalid SoloSpec LoRA with an unsupported target module (`q_proj`) -> must fail fast.
+        // Write an invalid SoloSpec LoRA with an unsupported target module (`mlp.gate_proj`) -> must fail fast.
         fs::write(ss_bad_dir.join("adapter_config.json"), lora_cfg).unwrap();
         let mut bad_st = StBuilder {
             headers: Vec::new(),
@@ -13055,14 +15502,14 @@ mod tests {
             rng: 0xbad0_1234u64,
         };
         bad_st.add_f32(
-            "base_model.model.model.layers.1.self_attn.q_proj.lora_A.weight".to_owned(),
+            "base_model.model.model.layers.1.mlp.gate_proj.lora_A.weight".to_owned(),
             vec![16, d],
             vec![0.01; 16 * d],
         );
         bad_st.add_f32(
-            "base_model.model.model.layers.1.self_attn.q_proj.lora_B.weight".to_owned(),
-            vec![1024, 16],
-            vec![0.01; 1024 * 16],
+            "base_model.model.model.layers.1.mlp.gate_proj.lora_B.weight".to_owned(),
+            vec![inter, 16],
+            vec![0.01; inter * 16],
         );
         bad_st.write_to(&ss_bad_dir.join("adapter_model.safetensors"));
 
@@ -13126,7 +15573,7 @@ mod tests {
             "20-token prefill logits must be bit-identical with and without --solospec"
         );
         assert!(
-            !st.decode_graphs.keys().any(|k| k.1 && k.0 > VERIFY_MAX_ROWS),
+            !st.decode_graphs.keys().any(|k| k.commit_state && k.m > VERIFY_MAX_ROWS),
             "SoloSpec must not capture commit graphs for m > VERIFY_MAX_ROWS"
         );
         // Also test a 72-token prompt (crosses eviction at 52 -> chunk 20 with cold_len > 0).
@@ -13143,7 +15590,7 @@ mod tests {
             "72-token prefill logits (with cold_len > 0 tail chunk of 20) must be bit-identical with and without --solospec"
         );
         assert!(
-            !st.decode_graphs.keys().any(|k| k.1 && k.0 > VERIFY_MAX_ROWS),
+            !st.decode_graphs.keys().any(|k| k.commit_state && k.m > VERIFY_MAX_ROWS),
             "SoloSpec must not capture commit graphs for m > VERIFY_MAX_ROWS even with cold_len > 0"
         );
         drop((base_model, base_st));
@@ -13201,7 +15648,7 @@ mod tests {
             "SoloSpec generation crossing pos=52 must trigger tiered KV eviction"
         );
         assert!(
-            st.decode_graphs.keys().any(|k| k.7),
+            st.decode_graphs.keys().any(|k| k.solospec_mode.is_two_pass_draft()),
             "expected CUDA graph capture for SoloSpec draft pass"
         );
 
@@ -13565,7 +16012,7 @@ mod tests {
         assert_eq!(st.live_tokens, ar_live);
         assert_eq!(st.first_kv().unwrap().cold_len(), 16);
         assert!(
-            st.decode_graphs.keys().any(|k| k.8),
+            st.decode_graphs.keys().any(|k| k.solospec_mode.is_tree_verify()),
             "expected CUDA graph capture for SoloSpec LiteTree tree_verify pass"
         );
         // Second turn on live LiteTree-committed state must match AR bit-for-bit!
@@ -13619,6 +16066,992 @@ mod tests {
         assert_eq!(lt_abort.finish_reason, "stop");
         assert_eq!(st.pos, 5 + 6);
         assert_eq!(st.live_tokens.len(), st.pos);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gpu_qwen35_solospec_phase3_onepass_and_sparse_parity() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct StBuilder {
+            headers: Vec<(String, String, Vec<usize>, usize, usize)>,
+            data: Vec<u8>,
+            rng: u64,
+        }
+        impl StBuilder {
+            fn next_f32(&mut self) -> f32 {
+                self.rng = self
+                    .rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
+                u * 2.0 - 1.0
+            }
+            fn add_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.data.len();
+                for _ in 0..n {
+                    let v = bias + self.next_f32() * scale;
+                    self.data.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                let end = self.data.len();
+                self.headers.push((name, "BF16".to_owned(), shape, start, end));
+            }
+            fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+                let n: usize = shape.iter().product();
+                assert_eq!(n, vals.len());
+                let start = self.data.len();
+                for v in vals {
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                self.headers.push((name, "F32".to_owned(), shape, start, end));
+            }
+            fn add_f32_rand(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n).map(|_| bias + self.next_f32() * scale).collect();
+                self.add_f32(name, shape, vals);
+            }
+            fn write_to(&self, path: &Path) {
+                let mut hdr = String::from("{");
+                for (i, (name, dtype, shape, s, e)) in self.headers.iter().enumerate() {
+                    if i > 0 {
+                        hdr.push(',');
+                    }
+                    let sh: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+                    hdr.push_str(&format!(
+                        "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{s},{e}]}}",
+                        sh.join(",")
+                    ));
+                }
+                hdr.push('}');
+                let hbytes = hdr.as_bytes();
+                let mut out = Vec::with_capacity(8 + hbytes.len() + self.data.len());
+                out.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+                out.extend_from_slice(hbytes);
+                out.extend_from_slice(&self.data);
+                fs::write(path, out).unwrap();
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_qwen35_solospec_p3_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ckpt_dir = base.join("ckpt");
+        let ss_op_tree_dir = base.join("solospec_op_tree");
+        let ss_op_chain16_dir = base.join("solospec_op_chain16");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ckpt_dir).unwrap();
+        fs::create_dir_all(&ss_op_tree_dir).unwrap();
+        fs::create_dir_all(&ss_op_chain16_dir).unwrap();
+
+        let cfg_json = r#"{
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 64,
+                "rope_parameters": {
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_section": [11, 11, 10]
+                },
+                "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                "eos_token_id": 63
+            }
+        }"#;
+        fs::write(ckpt_dir.join("config.json"), cfg_json).unwrap();
+        fs::write(
+            ckpt_dir.join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder":{"62":{"content":"<|fim_pad|>"}}}"#,
+        )
+        .unwrap();
+
+        let pfx = "model.";
+        let d = 256usize;
+        let inter = 512usize;
+        let vocab = 64usize;
+        let c_dim = 768usize;
+        let val_dim = 256usize;
+        let mut st_b = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+            rng: 0x5010_5bec_3333u64,
+        };
+        st_b.add_bf16(format!("{pfx}embed_tokens.weight"), vec![vocab, d], 0.15, 0.0);
+        for l in 0..4 {
+            let lp = format!("{pfx}layers.{l}");
+            st_b.add_bf16(format!("{lp}.input_layernorm.weight"), vec![d], 0.02, 0.0);
+            st_b.add_bf16(format!("{lp}.post_attention_layernorm.weight"), vec![d], 0.02, 0.0);
+            if l % 2 == 0 {
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![c_dim, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![2, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![2, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![c_dim, 1, 4], 0.05, 0.0);
+                st_b.add_f32(format!("{lp}.linear_attn.A_log"), vec![2], vec![-1.0, -1.2]);
+                st_b.add_f32(format!("{lp}.linear_attn.dt_bias"), vec![2], vec![-2.0, -2.0]);
+                st_b.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![128], 0.02, 1.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![d, val_dim], 0.05, 0.0);
+            } else {
+                st_b.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![2 * 512, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![d, 2 * 256], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![256], 0.02, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![256], 0.02, 0.0);
+            }
+            st_b.add_bf16(format!("{lp}.mlp.gate_proj.weight"), vec![inter, d], 0.05, 0.0);
+            st_b.add_bf16(format!("{lp}.mlp.up_proj.weight"), vec![inter, d], 0.05, 0.0);
+            st_b.add_bf16(format!("{lp}.mlp.down_proj.weight"), vec![d, inter], 0.05, 0.0);
+        }
+        st_b.add_bf16(format!("{pfx}norm.weight"), vec![d], 0.02, 0.0);
+        st_b.add_bf16("lm_head.weight".to_owned(), vec![vocab, d], 0.08, 0.0);
+        st_b.write_to(&ckpt_dir.join("model.safetensors"));
+
+        // Multi-projection LoRA across ALL 9 standard attention + GDN modules (rank=16, alpha=32).
+        let lora_cfg = r#"{
+            "peft_type": "LORA",
+            "r": 16,
+            "lora_alpha": 32,
+            "target_modules": ["q_proj","k_proj","v_proj","o_proj","in_proj_qkv","in_proj_z","in_proj_a","in_proj_b","out_proj"],
+            "fan_in_fan_out": false
+        }"#;
+        let mut lst = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+            rng: 0x3333_104a_beefu64,
+        };
+        for l in 0..4 {
+            let specs: Vec<(&str, usize, usize)> = if l % 2 == 0 {
+                vec![
+                    ("linear_attn.in_proj_qkv", d, c_dim),
+                    ("linear_attn.in_proj_z", d, val_dim),
+                    ("linear_attn.in_proj_a", d, 2),
+                    ("linear_attn.in_proj_b", d, 2),
+                    ("linear_attn.out_proj", val_dim, d),
+                ]
+            } else {
+                vec![
+                    ("self_attn.q_proj", d, 2 * 512),
+                    ("self_attn.k_proj", d, 2 * 256),
+                    ("self_attn.v_proj", d, 2 * 256),
+                    ("self_attn.o_proj", 2 * 256, d),
+                ]
+            };
+            for (sub, in_d, out_d) in specs {
+                lst.add_f32_rand(
+                    format!("base_model.model.model.layers.{l}.{sub}.lora_A.weight"),
+                    vec![16, in_d],
+                    0.03,
+                    0.0,
+                );
+                lst.add_f32_rand(
+                    format!("base_model.model.model.layers.{l}.{sub}.lora_B.weight"),
+                    vec![out_d, 16],
+                    0.03,
+                    0.0,
+                );
+            }
+        }
+        fs::write(ss_op_tree_dir.join("adapter_config.json"), lora_cfg).unwrap();
+        lst.write_to(&ss_op_tree_dir.join("adapter_model.safetensors"));
+        fs::write(
+            ss_op_tree_dir.join("solospec_config.json"),
+            r#"{"mask_token_id": 62, "width": 32, "schedule": "one_pass"}"#,
+        )
+        .unwrap();
+
+        // Build exact `OnePassScorer` `head.safetensors` (`R=256, hid=256, MH=32`).
+        let mut hst = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+            rng: 0x09e9_a551_0001u64,
+        };
+        hst.add_f32_rand("Wh.weight".to_owned(), vec![256, d], 0.05, 0.0);
+        hst.add_f32_rand("Wm.weight".to_owned(), vec![32, d], 0.05, 0.0);
+        hst.add_f32_rand("Wu.weight".to_owned(), vec![256, d], 0.05, 0.0);
+        hst.add_f32_rand("Wv.weight".to_owned(), vec![256, d], 0.05, 0.0);
+        hst.add_f32_rand("w_tok.weight".to_owned(), vec![1, d], 0.05, 0.0);
+        hst.add_f32_rand("M".to_owned(), vec![256, 256], 0.04, 0.0);
+        hst.add_f32_rand("ln_h.weight".to_owned(), vec![256], 0.05, 1.0);
+        hst.add_f32_rand("ln_h.bias".to_owned(), vec![256], 0.05, 0.0);
+        hst.add_f32_rand("ln_u.weight".to_owned(), vec![256], 0.05, 1.0);
+        hst.add_f32_rand("ln_u.bias".to_owned(), vec![256], 0.05, 0.0);
+        hst.add_f32_rand("mlp1.weight".to_owned(), vec![256, LITETREE_IN_DIM], 0.04, 0.0);
+        hst.add_f32_rand("mlp1.bias".to_owned(), vec![256], 0.04, 0.0);
+        hst.add_f32_rand("mlp2.weight".to_owned(), vec![LITETREE_NO, 256], 0.04, 0.0);
+        hst.add_f32_rand("mlp2.bias".to_owned(), vec![LITETREE_NO], 0.04, 0.0);
+        hst.add_f32_rand("cross.weight".to_owned(), vec![1, 2 * LITETREE_NS], 0.04, 0.0);
+        hst.add_f32_rand("g".to_owned(), vec![LITETREE_D, 256], 0.05, 0.1);
+        hst.add_f32_rand("gh".to_owned(), vec![LITETREE_D, 256], 0.05, 0.0);
+        hst.add_f32_rand("log_a".to_owned(), vec![LITETREE_D], 0.05, 0.0);
+        hst.add_f32_rand("T".to_owned(), vec![LITETREE_D, LITETREE_NS, LITETREE_K], 0.04, 0.0);
+        hst.add_f32_rand("eq".to_owned(), vec![LITETREE_D], 0.05, 0.0);
+        hst.add_f32_rand("bn".to_owned(), vec![LITETREE_D], 0.05, 0.0);
+        hst.write_to(&ss_op_tree_dir.join("head.safetensors"));
+
+        // Second adapter: One-Pass Chain (`width=16`, 32 packed rows, no LiteTree head).
+        fs::write(ss_op_chain16_dir.join("adapter_config.json"), lora_cfg).unwrap();
+        fs::copy(
+            ss_op_tree_dir.join("adapter_model.safetensors"),
+            ss_op_chain16_dir.join("adapter_model.safetensors"),
+        )
+        .unwrap();
+        fs::write(
+            ss_op_chain16_dir.join("solospec_config.json"),
+            r#"{"mask_token_id": 62, "width": 16, "schedule": "one_pass"}"#,
+        )
+        .unwrap();
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+
+        // === (A) Tiered WHT-Q4 KV + One-Pass 64-row Tree + Sparse Cold Draft Attention ===
+        let tiered_cfg = TieredKvConfig {
+            cold_fmt: m3tis_cuda::tiered_kv::ColdKvFormat::WhtQ4,
+            n_sink: 4,
+            hot_window: 64,
+            flush_block: 64,
+            hot_dtype: m3tis_cuda::tiered_kv::KvHotDtype::Bf16,
+        };
+        let opts_tree = LoadOptions {
+            max_ctx: 1024,
+            max_chunk_rows: 64,
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            tiered_kv: tiered_cfg,
+            solospec_dir: Some(ss_op_tree_dir.clone()),
+            ..Default::default()
+        };
+        let (mut model, mut st) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &opts_tree).unwrap();
+        assert_eq!(model.solospec.as_ref().unwrap().applied_modules, 18);
+        assert!(model.solospec.as_ref().unwrap().checkpoint_onepass);
+        assert!(model.solospec.as_ref().unwrap().litetree.as_ref().unwrap().is_onepass());
+        // Lower `sparse_k = 2` (128 cold keys) so a 512-tok prompt (`cold_len = 384 > 128`) triggers sparse cold draft!
+        if let Some(ref mut p3) = st.solospec_p3 {
+            p3.sparse_k = 2;
+            p3.reset_sparse(&model.compute_stream).unwrap();
+        }
+        model.compute_stream.synchronize().unwrap();
+
+        let prompt512: Vec<i32> = (0..512).map(|i| ((i * 7 + 3) % (vocab - 2)) as i32).collect();
+        let ar_g = model
+            .generate_stream(&mut st, &prompt512, &[], 40, 0, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        let ar_pos = st.pos;
+        let ar_live = st.live_tokens.clone();
+
+        st.reset(&model.compute_stream).unwrap();
+        let op_g = model
+            .generate_stream(&mut st, &prompt512, &[], 40, 31, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert!(op_g.spec_stats.rounds >= 2, "expected multi-round One-Pass Tree decoding");
+        assert_eq!(
+            op_g.generated_tokens, ar_g.generated_tokens,
+            "One-Pass 64-row Tree + Sparse Cold Draft greedy tokens must match AR bit-for-bit"
+        );
+        assert_eq!(st.pos, ar_pos);
+        assert_eq!(st.live_tokens, ar_live);
+        assert!(
+            st.decode_graphs.keys().any(|k| matches!(
+                k.solospec_mode,
+                SoloSpecPassMode::OnePassPacked { v_rows: 32, tree_verify: true, record_tile_max: true, use_sparse_draft: true }
+            )),
+            "expected CUDA graph capture for One-Pass 64-row Tree with BOTH record_tile_max AND sparse cold draft active"
+        );
+
+        // Direct verify-row isolation proof: rows `0..32` of `OnePassPacked (m=64)` (with multi-proj
+        // LoRA ON for rows `33..64`, `P'` at row `32`, and sparse cold draft ON for rows `32..64`)
+        // must match `TwoPassVerify (m=32)` (LoRA OFF, dense cold verify) to within BF16 GEMM rounding
+        // (and 0-ULP on attention!) — proving ZERO leakage from draft LoRA, `P'`, `D`, or sparse tiles!
+        st.reset(&model.compute_stream).unwrap();
+        let _ = model.prefill_cached(&mut st, &prompt512, &[]).unwrap();
+        let test_pos0 = st.pos;
+        let test_toks: Vec<i32> = (0..32).map(|i| ((i * 3 + 1) % (vocab - 2)) as i32).collect();
+        let mut test_parents = [-1i32; LITETREE_BUDGET];
+        let mut test_depths = [0i32; LITETREE_BUDGET];
+        let mut test_anc = [0u32; LITETREE_BUDGET];
+        for i in 0..32 {
+            test_parents[i] = if i == 0 { -1 } else { (i - 1) as i32 };
+            test_depths[i] = i as i32;
+            test_anc[i] = if i == 31 { u32::MAX } else { (1u32 << (i + 1)) - 1 };
+        }
+        {
+            let ws = st.litetree.as_ref().unwrap();
+            unsafe {
+                model.compute_stream.htod_async(ws.d_tree_parents.ptr(), test_parents.as_ptr() as *const u8, 32 * 4).unwrap();
+                model.compute_stream.htod_async(ws.d_tree_depths.ptr(), test_depths.as_ptr() as *const u8, 32 * 4).unwrap();
+                model.compute_stream.htod_async(ws.d_tree_anc_mask.ptr(), test_anc.as_ptr() as *const u8, 32 * 4).unwrap();
+            }
+        }
+        model.forward_chunk_solospec_verify(&mut st, &test_toks, test_pos0, false, true, true, ForwardOpts::default()).unwrap();
+        let mut tp_logits = vec![0.0f32; 32 * vocab];
+        unsafe {
+            model.compute_stream.dtoh_async(tp_logits.as_mut_ptr() as *mut u8, st.d_logits.ptr(), 32 * vocab * 4).unwrap();
+        }
+        model.compute_stream.synchronize().unwrap();
+
+        let mut p_depths = [0i32; 64];
+        let mut p_mask = [0u64; 64];
+        let v_bits = (1u64 << 32) - 1;
+        let d_bits = ((1u64 << 31) - 1) << 33;
+        for i in 0..32 {
+            p_depths[i] = test_depths[i];
+            p_mask[i] = test_anc[i] as u64;
+        }
+        p_depths[32] = 0;
+        p_mask[32] = 1u64 << 32;
+        for j in 0..31 {
+            p_depths[33 + j] = (j + 1) as i32;
+            p_mask[33 + j] = v_bits | d_bits;
+        }
+        {
+            let p3 = st.solospec_p3.as_ref().unwrap();
+            unsafe {
+                model.compute_stream.htod_async(p3.d_packed_depths.ptr(), p_depths.as_ptr() as *const u8, 64 * 4).unwrap();
+                model.compute_stream.htod_async(p3.d_packed_mask64.ptr(), p_mask.as_ptr() as *const u8, 64 * 8).unwrap();
+            }
+            let emb_dst = &mut st.h_embed.as_f32_mut()[..64 * d];
+            model.embed.gather_f32(&test_toks, &mut emb_dst[..32 * d]);
+            emb_dst.copy_within(0..d, 32 * d);
+            let dummy_d: Vec<i32> = (0..31).map(|i| ((i * 5 + 9) % (vocab - 2)) as i32).collect();
+            model.embed.gather_f32(&dummy_d, &mut emb_dst[33 * d..64 * d]);
+        }
+        model.forward_chunk_solospec_onepass(&mut st, 32, test_pos0, false, true, true, true, ForwardOpts::default()).unwrap();
+        let mut op_logits = vec![0.0f32; 32 * vocab];
+        unsafe {
+            model.compute_stream.dtoh_async(op_logits.as_mut_ptr() as *mut u8, st.d_logits.ptr(), 32 * vocab * 4).unwrap();
+        }
+        model.compute_stream.synchronize().unwrap();
+        // 1. Strict 0-ULP isolation proof inside OnePassPacked (m=64): changing all 31 draft
+        //    tokens (`D1` -> `D2`), toggling sparse cold draft attention ON vs OFF, and toggling
+        //    all 18 multi-projection LoRA adapters ON vs OFF must produce EXACT `0.0` diff across
+        //    all `32 * vocab` verify-row logits!
+        model.forward_chunk_solospec_onepass(&mut st, 32, test_pos0, false, true, true, false, ForwardOpts::default()).unwrap();
+        let mut op_nosparse = vec![0.0f32; 32 * vocab];
+        unsafe {
+            model.compute_stream.dtoh_async(op_nosparse.as_mut_ptr() as *mut u8, st.d_logits.ptr(), 32 * vocab * 4).unwrap();
+        }
+        model.compute_stream.synchronize().unwrap();
+        let diff_sp_vs_ns = op_logits.iter().zip(op_nosparse.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(diff_sp_vs_ns, 0.0, "sparse cold draft leaked into verify rows 0..32: {diff_sp_vs_ns:.3e}");
+
+        let saved_ss = model.solospec.take();
+        st.decode_graphs.clear();
+        model.forward_chunk_solospec_onepass(&mut st, 32, test_pos0, false, true, true, false, ForwardOpts::default()).unwrap();
+        let mut op_nolora = vec![0.0f32; 32 * vocab];
+        unsafe {
+            model.compute_stream.dtoh_async(op_nolora.as_mut_ptr() as *mut u8, st.d_logits.ptr(), 32 * vocab * 4).unwrap();
+        }
+        model.compute_stream.synchronize().unwrap();
+        model.solospec = saved_ss;
+        st.decode_graphs.clear();
+        let diff_lora_vs_nl = op_nosparse.iter().zip(op_nolora.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(diff_lora_vs_nl, 0.0, "multi-projection LoRA leaked into verify rows 0..32: {diff_lora_vs_nl:.3e}");
+
+        {
+            let emb_dst = &mut st.h_embed.as_f32_mut()[..64 * d];
+            model.embed.gather_f32(&test_toks, &mut emb_dst[..32 * d]);
+            emb_dst.copy_within(0..d, 32 * d);
+            let dummy_d2: Vec<i32> = (0..31).map(|i| ((i * 13 + 29) % (vocab - 2)) as i32).collect();
+            model.embed.gather_f32(&dummy_d2, &mut emb_dst[33 * d..64 * d]);
+        }
+        model.forward_chunk_solospec_onepass(&mut st, 32, test_pos0, false, true, true, true, ForwardOpts::default()).unwrap();
+        let mut op_diff_draft = vec![0.0f32; 32 * vocab];
+        unsafe {
+            model.compute_stream.dtoh_async(op_diff_draft.as_mut_ptr() as *mut u8, st.d_logits.ptr(), 32 * vocab * 4).unwrap();
+        }
+        model.compute_stream.synchronize().unwrap();
+        let diff_draft_toks = op_logits.iter().zip(op_diff_draft.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(diff_draft_toks, 0.0, "draft canvas tokens leaked into verify rows 0..32: {diff_draft_toks:.3e}");
+
+        // 2. Cross-schedule parity (`OnePassPacked m=64` vs `TwoPassVerify m=32`): with consistent
+        //    `tc16` dispatch across `m=32` and `m=64`, verify rows `0..32` must match BIT-EXACTLY!
+        let max_v_diff = tp_logits
+            .iter()
+            .zip(op_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_v_diff < 1e-5,
+            "OnePassPacked verify rows 0..32 diverged from TwoPassVerify: max_abs_diff={max_v_diff:.3e}"
+        );
+        for r in 0..32 {
+            let tp_arg = tp_logits[r * vocab..(r + 1) * vocab]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let op_arg = op_logits[r * vocab..(r + 1) * vocab]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_eq!(op_arg, tp_arg, "verify row {r} argmax mismatch between OnePass and TwoPass");
+        }
+
+        // DICE stochastic (`T=0.8, top_p=0.95`): One-Pass 64-row Tree vs Two-Pass 32-row Tree
+        // (both use 16-row TC cold attention, whereas `m=1` AR uses FP32 scalar cold attend).
+        st.reset(&model.compute_stream).unwrap();
+        let tp_d = {
+            // Temporarily toggle `checkpoint_onepass` off on the loaded adapter to compare Two-Pass vs One-Pass DICE.
+            model.solospec.as_mut().unwrap().checkpoint_onepass = false;
+            let r = model
+                .generate_stream(&mut st, &prompt512, &[], 32, 31, 0.0, 0.8, 0.95, 7777, ForwardOpts::default(), &mut |_| true)
+                .unwrap();
+            model.solospec.as_mut().unwrap().checkpoint_onepass = true;
+            r
+        };
+        st.reset(&model.compute_stream).unwrap();
+        let op_d = model
+            .generate_stream(&mut st, &prompt512, &[], 32, 31, 0.0, 0.8, 0.95, 7777, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            op_d.generated_tokens, tp_d.generated_tokens,
+            "One-Pass 64-row Tree + Sparse Cold Draft DICE tokens must match Two-Pass 32-row Tree bit-for-bit"
+        );
+        drop((model, st));
+
+        // === (B) Uniform BF16 KV (2304-tok prompt > 64+2048+128) + One-Pass 32-row Chain (`W=16`) ===
+        let opts_chain16 = LoadOptions {
+            max_ctx: 2600,
+            max_chunk_rows: 128,
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            tiered_kv: TieredKvConfig::bf16(),
+            solospec_dir: Some(ss_op_chain16_dir.clone()),
+            ..Default::default()
+        };
+        let (mut m16, mut st16) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &opts_chain16).unwrap();
+        if let Some(ref mut p3) = st16.solospec_p3 {
+            p3.sparse_k = 2;
+            p3.reset_sparse(&m16.compute_stream).unwrap();
+        }
+        m16.compute_stream.synchronize().unwrap();
+
+        let prompt_bf16: Vec<i32> = (0..2304).map(|i| ((i * 11 + 5) % (vocab - 2)) as i32).collect();
+        let ar16_g = m16
+            .generate_stream(&mut st16, &prompt_bf16, &[], 36, 0, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        st16.reset(&m16.compute_stream).unwrap();
+        let op16_g = m16
+            .generate_stream(&mut st16, &prompt_bf16, &[], 36, 15, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert!(op16_g.spec_stats.rounds >= 2);
+        assert_eq!(
+            op16_g.generated_tokens, ar16_g.generated_tokens,
+            "One-Pass 32-row Chain (W=16) + Uniform BF16 Sparse Draft greedy must match AR bit-for-bit"
+        );
+        assert!(
+            st16.decode_graphs.keys().any(|k| matches!(
+                k.solospec_mode,
+                SoloSpecPassMode::OnePassPacked { v_rows: 16, tree_verify: false, record_tile_max: true, use_sparse_draft: true }
+            )),
+            "expected CUDA graph capture for One-Pass 32-row Chain with Uniform BF16 sparse draft active"
+        );
+
+        // Shared-seed DICE stochastic parity in One-Pass 32-row Chain!
+        st16.reset(&m16.compute_stream).unwrap();
+        let ar16_d = m16
+            .generate_stream(&mut st16, &prompt_bf16, &[], 28, 0, 0.0, 0.8, 0.95, 9999, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        st16.reset(&m16.compute_stream).unwrap();
+        let op16_d = m16
+            .generate_stream(&mut st16, &prompt_bf16, &[], 28, 15, 0.0, 0.8, 0.95, 9999, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            op16_d.generated_tokens, ar16_d.generated_tokens,
+            "One-Pass 32-row Chain DICE shared-seed tokens must match AR bit-for-bit"
+        );
+
+        // R1-1 / R2-3 regression check: actually load with `ColdKvFormat::KVarN2Nested`, verify
+        // `Qwen35MoeModel::load` derives `allow_sparse_cold == false`, confirm both `can_record_tile_max`
+        // and `can_use_sparse_draft` stay `false` even when `sparse_tiles_valid` & `sparse_tiles_was_cold`
+        // are forced true, and verify graphed `m = 32` verify does not capture `record_tile_max = true`.
+        let kvar_cfg = TieredKvConfig {
+            cold_fmt: ColdKvFormat::KVarN2Nested,
+            n_sink: 4,
+            hot_window: 64,
+            flush_block: 64,
+            hot_dtype: m3tis_cuda::tiered_kv::KvHotDtype::Bf16,
+        };
+        let opts_kvar = LoadOptions {
+            max_ctx: 1024,
+            max_chunk_rows: 64,
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            tiered_kv: kvar_cfg,
+            solospec_dir: Some(ss_op_tree_dir.clone()),
+            ..Default::default()
+        };
+        let (mut mk, mut stk) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &opts_kvar).unwrap();
+        {
+            let p3 = stk.solospec_p3.as_mut().unwrap();
+            assert!(!p3.allow_sparse_cold, "KVarN2Nested load must derive allow_sparse_cold = false");
+            p3.sparse_k = 2;
+            p3.sparse_tiles_valid = true;
+            p3.sparse_tiles_was_cold = true;
+            assert!(!p3.can_record_tile_max(384, 32, 512));
+            assert!(!p3.can_use_sparse_draft(384, 512));
+            p3.reset_sparse(&mk.compute_stream).unwrap();
+        }
+        let kvar_ss = mk
+            .generate_stream(&mut stk, &prompt512, &[], 12, 31, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert!(kvar_ss.spec_stats.rounds >= 1);
+        assert!(
+            !stk.decode_graphs.is_empty(),
+            "KVarN2Nested SoloSpec test must exercise CUDA graph capture"
+        );
+        assert!(
+            !stk.decode_graphs.keys().any(|k| k.solospec_mode.record_tile_max() || k.solospec_mode.use_sparse_draft()),
+            "KVarN2Nested SoloSpec must never capture record_tile_max or use_sparse_draft graphs"
+        );
+        drop((mk, stk));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gpu_qwen35_solospec_phase3_moe_block_shared_vram_only_parity() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct StBuilder {
+            headers: Vec<(String, String, Vec<usize>, usize, usize)>,
+            data: Vec<u8>,
+            rng: u64,
+        }
+        impl StBuilder {
+            fn next_f32(&mut self) -> f32 {
+                self.rng = self
+                    .rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
+                u * 2.0 - 1.0
+            }
+            fn add_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.data.len();
+                for _ in 0..n {
+                    let v = bias + self.next_f32() * scale;
+                    self.data.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                let end = self.data.len();
+                self.headers.push((name, "BF16".to_owned(), shape, start, end));
+            }
+            fn add_f16_const(&mut self, name: String, shape: Vec<usize>, bits: u16) {
+                let n: usize = shape.iter().product();
+                let start = self.data.len();
+                let b = bits.to_le_bytes();
+                for _ in 0..n {
+                    self.data.extend_from_slice(&b);
+                }
+                let end = self.data.len();
+                self.headers.push((name, "F16".to_owned(), shape, start, end));
+            }
+            fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+                let n: usize = shape.iter().product();
+                assert_eq!(n, vals.len());
+                let start = self.data.len();
+                for v in vals {
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                self.headers.push((name, "F32".to_owned(), shape, start, end));
+            }
+            fn add_f32_rand(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n).map(|_| bias + self.next_f32() * scale).collect();
+                self.add_f32(name, shape, vals);
+            }
+            fn write_to(&self, path: &Path) {
+                let mut hdr = String::from("{");
+                for (i, (name, dtype, shape, s, e)) in self.headers.iter().enumerate() {
+                    if i > 0 {
+                        hdr.push(',');
+                    }
+                    let sh: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+                    hdr.push_str(&format!(
+                        "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{s},{e}]}}",
+                        sh.join(",")
+                    ));
+                }
+                hdr.push('}');
+                let hbytes = hdr.as_bytes();
+                let mut out = Vec::with_capacity(8 + hbytes.len() + self.data.len());
+                out.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+                out.extend_from_slice(hbytes);
+                out.extend_from_slice(&self.data);
+                fs::write(path, out).unwrap();
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_qwen35_solospec_moe_p3_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ckpt_dir = base.join("ckpt");
+        let ss_dir = base.join("solospec");
+        let pack_path = base.join("experts.m3tis");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ckpt_dir).unwrap();
+        fs::create_dir_all(&ss_dir).unwrap();
+
+        let n_layers = 4usize;
+        let d = 256usize;
+        let moe_inter = 256usize;
+        let sh_inter = 256usize;
+        let num_experts = 48usize;
+        let top_k = 4usize;
+        let vocab = 64usize;
+        let c_dim = 768usize;
+        let val_dim = 256usize;
+
+        let cfg_json = format!(
+            r#"{{
+                "model_type": "qwen3_5_moe",
+                "text_config": {{
+                    "model_type": "qwen3_5_moe_text",
+                    "hidden_size": {d},
+                    "moe_intermediate_size": {moe_inter},
+                    "shared_expert_intermediate_size": {sh_inter},
+                    "num_experts": {num_experts},
+                    "num_experts_per_tok": {top_k},
+                    "num_hidden_layers": {n_layers},
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "linear_num_key_heads": 2,
+                    "linear_num_value_heads": 2,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "rms_norm_eps": 1e-6,
+                    "vocab_size": {vocab},
+                    "rope_parameters": {{
+                        "rope_theta": 1000000.0,
+                        "partial_rotary_factor": 0.25,
+                        "mrope_section": [11, 11, 10]
+                    }},
+                    "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                    "eos_token_id": 63
+                }}
+            }}"#
+        );
+        fs::write(ckpt_dir.join("config.json"), cfg_json).unwrap();
+        fs::write(
+            ckpt_dir.join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder":{"62":{"content":"<|fim_pad|>"}}}"#,
+        )
+        .unwrap();
+
+        let pfx = "model.";
+        let mut st_b = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+            rng: 0x0e0e_5010_0001u64,
+        };
+        st_b.add_bf16(format!("{pfx}embed_tokens.weight"), vec![vocab, d], 0.15, 0.0);
+        for l in 0..n_layers {
+            let lp = format!("{pfx}layers.{l}");
+            st_b.add_bf16(format!("{lp}.input_layernorm.weight"), vec![d], 0.02, 0.0);
+            st_b.add_bf16(format!("{lp}.post_attention_layernorm.weight"), vec![d], 0.02, 0.0);
+            if l % 2 == 0 {
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![c_dim, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![2, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![2, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![c_dim, 1, 4], 0.05, 0.0);
+                st_b.add_f32(format!("{lp}.linear_attn.A_log"), vec![2], vec![-1.0, -1.2]);
+                st_b.add_f32(format!("{lp}.linear_attn.dt_bias"), vec![2], vec![-2.0, -2.0]);
+                st_b.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![128], 0.02, 1.0);
+                st_b.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![d, val_dim], 0.05, 0.0);
+            } else {
+                st_b.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![2 * 512, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![d, 2 * 256], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![256], 0.02, 0.0);
+                st_b.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![256], 0.02, 0.0);
+            }
+            st_b.add_bf16(format!("{lp}.mlp.gate.weight"), vec![num_experts, d], 0.25, 0.0);
+            st_b.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, d], 0.05, 0.0);
+            st_b.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
+            st_b.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
+            st_b.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![d, sh_inter], 0.05, 0.0);
+            for e in 0..num_experts {
+                let ep = format!("{lp}.mlp.experts.{e}");
+                st_b.add_f16_const(format!("{ep}.gate_proj.suh"), vec![d], 0x3800); // 0.5
+                st_b.add_f16_const(format!("{ep}.up_proj.suh"), vec![d], 0x3800);
+                st_b.add_f16_const(format!("{ep}.gate_proj.svh"), vec![moe_inter], 0x2c00); // 0.0625
+                st_b.add_f16_const(format!("{ep}.up_proj.svh"), vec![moe_inter], 0x2c00);
+                st_b.add_f16_const(format!("{ep}.down_proj.suh"), vec![moe_inter], 0x3800);
+                st_b.add_f16_const(format!("{ep}.down_proj.svh"), vec![d], 0x2c00);
+            }
+        }
+        st_b.add_bf16(format!("{pfx}norm.weight"), vec![d], 0.02, 0.0);
+        st_b.add_bf16("lm_head.weight".to_owned(), vec![vocab, d], 0.08, 0.0);
+        st_b.write_to(&ckpt_dir.join("model.safetensors"));
+
+        // Write valid 2-bit EXL3 pack (`4 * 48 = 192` experts; 256x256 @ 2b = 16 KiB/proj = 48 KiB/expert = 9.0 MiB total).
+        let mut pseed = 0x55aa_1234_9876_fedcu64;
+        let trellises: Vec<[Vec<u8>; 3]> = (0..n_layers * num_experts)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    let n_u32 = (d / 16) * (moe_inter / 16) * (2 * 8); // k2=4 (2b) -> 16 u32s (64 B) per 16x16 tile
+                    let mut buf = Vec::with_capacity(n_u32 * 4);
+                    for _ in 0..n_u32 {
+                        pseed ^= pseed << 13;
+                        pseed ^= pseed >> 7;
+                        pseed ^= pseed << 17;
+                        buf.extend_from_slice(&(pseed as u32).to_le_bytes());
+                    }
+                    buf
+                })
+            })
+            .collect();
+        let payloads: Vec<_> = trellises
+            .iter()
+            .enumerate()
+            .map(|(k, comps)| (k as u32, comps.each_ref().map(|c| (c.as_slice(), 2u8))))
+            .collect();
+        PackCatalog::write_v2(&pack_path, n_layers, num_experts, &payloads).unwrap();
+
+        // Write multi-projection SoloSpec LoRA (`width=16`, two-pass MoE).
+        let lora_cfg = r#"{
+            "peft_type": "LORA",
+            "r": 16,
+            "lora_alpha": 32,
+            "target_modules": ["q_proj","o_proj","in_proj_qkv","out_proj"],
+            "fan_in_fan_out": false
+        }"#;
+        fs::write(ss_dir.join("adapter_config.json"), lora_cfg).unwrap();
+        fs::write(
+            ss_dir.join("solospec_config.json"),
+            r#"{"mask_token_id": 62, "width": 16}"#,
+        )
+        .unwrap();
+        let mut lst = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+            rng: 0x0e0e_104a_0002u64,
+        };
+        for l in 0..n_layers {
+            let specs: Vec<(&str, usize, usize)> = if l % 2 == 0 {
+                vec![
+                    ("linear_attn.in_proj_qkv", d, c_dim),
+                    ("linear_attn.out_proj", val_dim, d),
+                ]
+            } else {
+                vec![
+                    ("self_attn.q_proj", d, 2 * 512),
+                    ("self_attn.o_proj", 2 * 256, d),
+                ]
+            };
+            for (sub, in_d, out_d) in specs {
+                lst.add_f32_rand(
+                    format!("base_model.model.model.layers.{l}.{sub}.lora_A.weight"),
+                    vec![16, in_d],
+                    0.03,
+                    0.0,
+                );
+                lst.add_f32_rand(
+                    format!("base_model.model.model.layers.{l}.{sub}.lora_B.weight"),
+                    vec![out_d, 16],
+                    0.03,
+                    0.0,
+                );
+            }
+        }
+        lst.write_to(&ss_dir.join("adapter_model.safetensors"));
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+
+        // === (A) 3-Tier Offloaded MoE (`!all_experts_in_vram`): Zero RAM/NVMe misses during draft! ===
+        let opts_tiered = LoadOptions {
+            max_ctx: 128,
+            max_chunk_rows: 32,
+            vram_gib: Some(0.002),
+            ram_gib: 0.004,
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            solospec_dir: Some(ss_dir.clone()),
+            ..Default::default()
+        };
+        let (mut model, mut st) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, &pack_path, &opts_tiered).unwrap();
+        assert!(
+            !model.all_experts_in_vram,
+            "test must exercise genuine 3-tier offloaded MoE (!all_experts_in_vram)"
+        );
+
+        let prompt = [3i32, 7, 11, 19, 23, 29];
+        // Prime VRAM cache via prefill, then directly verify ZERO RAM/NVMe misses & ZERO evictions in draft pass!
+        let _ = model.prefill_cached(&mut st, &prompt, &[]).unwrap();
+        let stats_before = model.moe.as_ref().unwrap().pool.stats;
+        {
+            let mask_embed = &model.solospec.as_ref().unwrap().mask_embed_f32;
+            let ids = [3i32, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62];
+            let emb_dst = &mut st.h_embed.as_f32_mut()[..16 * d];
+            for (r, &tok) in ids.iter().enumerate() {
+                if tok == 62 {
+                    emb_dst[r * d..(r + 1) * d].copy_from_slice(mask_embed);
+                } else {
+                    model.embed.gather_f32(&[tok], &mut emb_dst[r * d..(r + 1) * d]);
+                }
+            }
+        }
+        let cur_pos = st.pos;
+        model
+            .forward_chunk_solospec_draft(&mut st, 16, cur_pos, true, false, ForwardOpts::default())
+            .unwrap();
+        model.compute_stream.synchronize().unwrap();
+        let stats_after = model.moe.as_ref().unwrap().pool.stats;
+        assert_eq!(
+            stats_after.vram_misses, stats_before.vram_misses,
+            "VRAM-only SoloSpec draft pass must incur 0 VRAM misses / evictions"
+        );
+        assert_eq!(
+            stats_after.ram_hits, stats_before.ram_hits,
+            "VRAM-only SoloSpec draft pass must incur 0 Tier-2 RAM fetches"
+        );
+        assert_eq!(
+            stats_after.disk_misses, stats_before.disk_misses,
+            "VRAM-only SoloSpec draft pass must incur 0 Tier-3 NVMe misses"
+        );
+        assert!(st.live_is_exact, "lossy draft pass must keep st.live_is_exact == true");
+
+        // Full end-to-end Greedy + DICE parity vs AR on 3-tier offloaded MoE!
+        st.reset(&model.compute_stream).unwrap();
+        let ar_g = model
+            .generate_stream(&mut st, &prompt, &[], 28, 0, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        let ar_pos = st.pos;
+        let ar_live = st.live_tokens.clone();
+
+        st.reset(&model.compute_stream).unwrap();
+        let ss_g = model
+            .generate_stream(&mut st, &prompt, &[], 28, 15, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert!(ss_g.spec_stats.rounds > 0);
+        assert_eq!(
+            ss_g.generated_tokens, ar_g.generated_tokens,
+            "3-tier offloaded MoE SoloSpec VRAM-only draft greedy tokens must match AR bit-for-bit"
+        );
+        assert_eq!(st.pos, ar_pos);
+        assert_eq!(st.live_tokens, ar_live);
+        assert!(st.live_is_exact);
+
+        st.reset(&model.compute_stream).unwrap();
+        let ar_d = model
+            .generate_stream(&mut st, &prompt, &[], 24, 0, 0.0, 0.8, 0.95, 5555, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        st.reset(&model.compute_stream).unwrap();
+        let ss_d = model
+            .generate_stream(&mut st, &prompt, &[], 24, 15, 0.0, 0.8, 0.95, 5555, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            ss_d.generated_tokens, ar_d.generated_tokens,
+            "3-tier offloaded MoE SoloSpec VRAM-only draft DICE tokens must match AR bit-for-bit"
+        );
+        drop((model, st));
+
+        // === (B) 100% VRAM-Resident MoE (`all_experts_in_vram == true`): CUDA-Graphed Block-Shared Draft! ===
+        let opts_vram = LoadOptions {
+            max_ctx: 128,
+            max_chunk_rows: 32,
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            solospec_dir: Some(ss_dir.clone()),
+            ..Default::default()
+        };
+        let (mut mv, mut stv) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, &pack_path, &opts_vram).unwrap();
+        assert!(mv.all_experts_in_vram);
+
+        // Verify zero live-state leakage from CUDA-graphed block-shared draft pass!
+        let _ = mv.prefill_cached(&mut stv, &prompt, &[]).unwrap();
+        let p_chk = stv.pos;
+        mv.forward_chunk(&mut stv, &[prompt[0]], p_chk, false, 1, false, false, ForwardOpts::default()).unwrap();
+        let mut before_dr = vec![0.0f32; vocab];
+        unsafe {
+            mv.compute_stream.dtoh_async(before_dr.as_mut_ptr() as *mut u8, stv.d_logits.ptr(), vocab * 4).unwrap();
+        }
+        mv.compute_stream.synchronize().unwrap();
+        {
+            let mask_embed = &mv.solospec.as_ref().unwrap().mask_embed_f32;
+            let emb_dst = &mut stv.h_embed.as_f32_mut()[..16 * d];
+            mv.embed.gather_f32(&[prompt[0]], &mut emb_dst[..d]);
+            for r in 1..16 {
+                emb_dst[r * d..(r + 1) * d].copy_from_slice(mask_embed);
+            }
+        }
+        mv.forward_chunk_solospec_draft(&mut stv, 16, p_chk, true, false, ForwardOpts::default()).unwrap();
+        mv.forward_chunk(&mut stv, &[prompt[0]], p_chk, false, 1, false, false, ForwardOpts::default()).unwrap();
+        let mut after_dr = vec![0.0f32; vocab];
+        unsafe {
+            mv.compute_stream.dtoh_async(after_dr.as_mut_ptr() as *mut u8, stv.d_logits.ptr(), vocab * 4).unwrap();
+        }
+        mv.compute_stream.synchronize().unwrap();
+        let dr_leak = before_dr.iter().zip(after_dr.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(dr_leak, 0.0, "CUDA-graphed block-shared MoE draft leaked into live verifier state: {dr_leak:.3e}");
+
+        stv.reset(&mv.compute_stream).unwrap();
+        let arv_g = mv
+            .generate_stream(&mut stv, &prompt, &[], 24, 0, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        stv.reset(&mv.compute_stream).unwrap();
+        let ssv_g = mv
+            .generate_stream(&mut stv, &prompt, &[], 24, 15, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            ssv_g.generated_tokens, arv_g.generated_tokens,
+            "VRAM-resident MoE CUDA-graphed block-shared SoloSpec greedy must match AR bit-for-bit"
+        );
+        assert!(
+            stv.decode_graphs.keys().any(|k| k.solospec_mode.is_two_pass_draft()),
+            "expected CUDA graph capture for VRAM-resident MoE block-shared draft pass"
+        );
+        stv.reset(&mv.compute_stream).unwrap();
+        let arv_d = mv
+            .generate_stream(&mut stv, &prompt, &[], 24, 0, 0.0, 0.8, 0.95, 6666, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        stv.reset(&mv.compute_stream).unwrap();
+        let ssv_d = mv
+            .generate_stream(&mut stv, &prompt, &[], 24, 15, 0.0, 0.8, 0.95, 6666, ForwardOpts::default(), &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            ssv_d.generated_tokens, arv_d.generated_tokens,
+            "VRAM-resident MoE CUDA-graphed block-shared SoloSpec DICE must match AR bit-for-bit"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

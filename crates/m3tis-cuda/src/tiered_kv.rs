@@ -623,6 +623,55 @@ impl TieredKvKernels {
         stream: &Stream,
         fmt: ColdKvFormat,
         head_dim: usize,
+        q: CuDevicePtr,
+        q_row_stride: usize,
+        sink_k: CuDevicePtr,
+        sink_v: CuDevicePtr,
+        cold_k_q: CuDevicePtr,
+        cold_k_s: CuDevicePtr,
+        cold_v_q: CuDevicePtr,
+        cold_v_s: CuDevicePtr,
+        cold_k_ref: CuDevicePtr,
+        cold_v_ref: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        n_sink: usize,
+        cold_len: usize,
+        n_cold_splits: usize,
+        total_splits: usize,
+        scale: f32,
+        ctrl_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.attend_cold_splitk_ctrl_sparse(
+            stream, fmt, head_dim, q, q_row_stride, sink_k, sink_v,
+            cold_k_q, cold_k_s, cold_v_q, cold_v_s, cold_k_ref, cold_v_ref,
+            part_m, part_l, part_o, rows, nh_q, nh_kv, n_sink, cold_len,
+            n_cold_splits, total_splits, scale, ctrl_ptr, 0, 0, 0, 0, 0,
+        )
+    }
+
+    #[inline]
+    pub fn should_use_tc_cold(
+        fmt: ColdKvFormat,
+        rows: usize,
+        ctrl_ptr: CuDevicePtr,
+        sparse_row_start: usize,
+    ) -> bool {
+        rows >= 16
+            && (fmt != ColdKvFormat::KVarN2Nested || ctrl_ptr == 0)
+            && (sparse_row_start == 0 || sparse_row_start % 16 == 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_cold_splitk_ctrl_sparse(
+        &self,
+        stream: &Stream,
+        fmt: ColdKvFormat,
+        head_dim: usize,
         mut q: CuDevicePtr,
         q_row_stride: usize,
         mut sink_k: CuDevicePtr,
@@ -645,11 +694,21 @@ impl TieredKvKernels {
         total_splits: usize,
         mut scale: f32,
         mut ctrl_ptr: CuDevicePtr,
+        mut tile_max_out: CuDevicePtr,
+        tile_max_stride: usize,
+        mut sparse_tiles: CuDevicePtr,
+        n_sparse_tiles: usize,
+        sparse_row_start: usize,
     ) -> Result<()> {
         if rows == 0 || n_cold_splits == 0 {
             return Ok(());
         }
-        if ctrl_ptr == 0 && rows >= 16 {
+        // Use 16-row Tensor Core cold attention whenever `rows >= 16` (including CUDA Graph `ctrl_ptr != 0`,
+        // tile-max recording during verify, and sparse cold draft attention). For `KVarN2Nested`, TC uses
+        // the full 6-bit path reading pinned-RAM refinement bytes over PCIe, so never switch `KVarN2Nested`
+        // onto TC inside graphed decode/verify (`ctrl_ptr != 0`).
+        let use_tc = Self::should_use_tc_cold(fmt, rows, ctrl_ptr, sparse_row_start);
+        if use_tc {
             let mut qs_i = q_row_stride as i32;
             let mut r_i = rows as i32;
             let mut nq_i = nh_q as i32;
@@ -658,6 +717,9 @@ impl TieredKvKernels {
             let mut cl_i = cold_len as i32;
             let mut nsp_i = n_cold_splits as i32;
             let mut tsp_i = total_splits as i32;
+            let mut tms_i = tile_max_stride as i32;
+            let mut nst_i = n_sparse_tiles as i32;
+            let mut srs_i = sparse_row_start as i32;
             let gx = ((rows + 15) / 16) as u32;
             if fmt == ColdKvFormat::KVarN2Nested {
                 let func = match head_dim {
@@ -666,7 +728,7 @@ impl TieredKvKernels {
                     256 => &self.attend_tc_kvarn2_256,
                     _ => panic!("unsupported tiered KV TC attend ({fmt:?}, head_dim={head_dim})"),
                 };
-                let mut args: [*mut c_void; 21] = [
+                let mut args: [*mut c_void; 27] = [
                     &mut q as *mut _ as *mut c_void,
                     &mut qs_i as *mut _ as *mut c_void,
                     &mut sink_k as *mut _ as *mut c_void,
@@ -688,6 +750,12 @@ impl TieredKvKernels {
                     &mut nsp_i as *mut _ as *mut c_void,
                     &mut tsp_i as *mut _ as *mut c_void,
                     &mut scale as *mut _ as *mut c_void,
+                    &mut ctrl_ptr as *mut _ as *mut c_void,
+                    &mut tile_max_out as *mut _ as *mut c_void,
+                    &mut tms_i as *mut _ as *mut c_void,
+                    &mut sparse_tiles as *mut _ as *mut c_void,
+                    &mut nst_i as *mut _ as *mut c_void,
+                    &mut srs_i as *mut _ as *mut c_void,
                 ];
                 return unsafe {
                     func.launch((gx, nh_q as u32, n_cold_splits as u32), (128, 1, 1), 0, stream, &mut args)
@@ -702,7 +770,7 @@ impl TieredKvKernels {
                 (ColdKvFormat::Int8, 256) => &self.attend_tc_int8_256,
                 _ => panic!("unsupported tiered KV TC attend ({fmt:?}, head_dim={head_dim})"),
             };
-            let mut args: [*mut c_void; 19] = [
+            let mut args: [*mut c_void; 25] = [
                 &mut q as *mut _ as *mut c_void,
                 &mut qs_i as *mut _ as *mut c_void,
                 &mut sink_k as *mut _ as *mut c_void,
@@ -722,6 +790,12 @@ impl TieredKvKernels {
                 &mut nsp_i as *mut _ as *mut c_void,
                 &mut tsp_i as *mut _ as *mut c_void,
                 &mut scale as *mut _ as *mut c_void,
+                &mut ctrl_ptr as *mut _ as *mut c_void,
+                &mut tile_max_out as *mut _ as *mut c_void,
+                &mut tms_i as *mut _ as *mut c_void,
+                &mut sparse_tiles as *mut _ as *mut c_void,
+                &mut nst_i as *mut _ as *mut c_void,
+                &mut srs_i as *mut _ as *mut c_void,
             ];
             return unsafe {
                 func.launch((gx, nh_q as u32, n_cold_splits as u32), (128, 1, 1), 0, stream, &mut args)
@@ -1486,7 +1560,7 @@ impl TieredKvLayer {
         let cold_len = self.cold_len();
         let (cold_k_ref, cold_v_ref) = cold.ref_ptrs();
         debug_assert!(ctrl_ptr != 0 || cold_len > 0);
-        kernels.attend_cold_splitk_ctrl_with_ref(
+        kernels.attend_cold_splitk_ctrl_sparse(
             stream,
             self.cfg.cold_fmt,
             self.head_dim,
@@ -1512,6 +1586,71 @@ impl TieredKvLayer {
             total_splits,
             scale,
             ctrl_ptr,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_cold_splitk_ctrl_sparse(
+        &self,
+        kernels: &TieredKvKernels,
+        stream: &Stream,
+        q: CuDevicePtr,
+        q_row_stride: usize,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        n_cold_splits: usize,
+        total_splits: usize,
+        scale: f32,
+        ctrl_ptr: CuDevicePtr,
+        tile_max_out: CuDevicePtr,
+        tile_max_stride: usize,
+        sparse_tiles: CuDevicePtr,
+        n_sparse_tiles: usize,
+        sparse_row_start: usize,
+    ) -> Result<()> {
+        let cold = self.cold.as_ref().expect("attend_cold_splitk_ctrl_sparse called on non-tiered layer");
+        let cold_len = self.cold_len();
+        let (cold_k_ref, cold_v_ref) = cold.ref_ptrs();
+        debug_assert!(ctrl_ptr != 0 || cold_len > 0);
+        kernels.attend_cold_splitk_ctrl_sparse(
+            stream,
+            self.cfg.cold_fmt,
+            self.head_dim,
+            q,
+            q_row_stride,
+            self.sink_ptrs().0,
+            self.sink_ptrs().1,
+            cold.cold_k_q.ptr(),
+            cold.cold_k_s.ptr(),
+            cold.cold_v_q.ptr(),
+            cold.cold_v_s.ptr(),
+            cold_k_ref,
+            cold_v_ref,
+            part_m,
+            part_l,
+            part_o,
+            rows,
+            nh_q,
+            self.nh_kv,
+            self.cfg.n_sink,
+            cold_len,
+            n_cold_splits,
+            total_splits,
+            scale,
+            ctrl_ptr,
+            tile_max_out,
+            tile_max_stride,
+            sparse_tiles,
+            n_sparse_tiles,
+            sparse_row_start,
         )
     }
 
@@ -3506,5 +3645,166 @@ mod tests {
         let snap_p = player.snapshot_hot_sink(&stream, 388).unwrap();
         player.restore(&stream, &snap_p, 388).unwrap();
         stream.synchronize().unwrap();
+    }
+
+    #[test]
+    fn gpu_tiered_kv_tc_ctrl_sparse_draft_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let kernels = TieredKvKernels::load(&ctx).unwrap();
+        let qops = crate::qwen35_ops::Qwen35Ops::load(&ctx).unwrap();
+
+        let nh_q = 8usize;
+        let nh_kv = 2usize;
+        let head_dim = 256usize;
+        let n_sink = 64usize;
+        let hot_window = 256usize;
+        let flush_block = 128usize;
+        let max_ctx = 1536usize;
+        let cfg = TieredKvConfig {
+            n_sink,
+            hot_window,
+            flush_block,
+            cold_fmt: ColdKvFormat::WhtQ4,
+            ..TieredKvConfig::bf16()
+        };
+        let mut layer = TieredKvLayer::alloc(&ctx, cfg, max_ctx, nh_kv, head_dim, 64).unwrap();
+
+        let mut rng: u64 = 0x59A5_E001u64;
+        let next_f = |s: &mut u64| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((*s >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+
+        // Populate 960 tokens -> triggers eviction into cold WHT-Q4 (cold_len = 640 = 10 tiles of 64).
+        let pos0 = 960usize;
+        let mut k_all = vec![0u16; pos0 * nh_kv * head_dim];
+        let mut v_all = vec![0u16; pos0 * nh_kv * head_dim];
+        for x in &mut k_all { *x = to_bf16(next_f(&mut rng) * 0.4); }
+        for x in &mut v_all { *x = to_bf16(next_f(&mut rng) * 0.4); }
+
+        let rows = 32usize;
+        let mut q_h = vec![0u16; rows * nh_q * head_dim];
+        for x in &mut q_h { *x = to_bf16(next_f(&mut rng) * 0.4); }
+        // Spike cold tiles 2 and 7 on kv_head 0 (cold idx 128+5 -> global 197, cold idx 448+9 -> global 521)
+        // and cold tiles 0 and 8 on kv_head 1.
+        for d in 0..head_dim {
+            let q0 = f32::from_bits((q_h[d] as u32) << 16);
+            k_all[((n_sink + 2 * 64 + 5) * nh_kv + 0) * head_dim + d] = to_bf16(q0 * 14.0);
+            k_all[((n_sink + 7 * 64 + 9) * nh_kv + 0) * head_dim + d] = to_bf16(q0 * 11.0);
+            let q1 = f32::from_bits((q_h[4 * head_dim + d] as u32) << 16);
+            k_all[((n_sink + 0 * 64 + 3) * nh_kv + 1) * head_dim + d] = to_bf16(q1 * 14.0);
+            k_all[((n_sink + 8 * 64 + 11) * nh_kv + 1) * head_dim + d] = to_bf16(q1 * 11.0);
+        }
+
+        let row_bytes = nh_kv * head_dim * 2;
+        for p in (0..pos0).step_by(64) {
+            let chunk = (pos0 - p).min(64);
+            let slot = p % layer.hot_cap;
+            let first = (layer.hot_cap - slot).min(chunk);
+            unsafe {
+                stream.htod_async(layer.hot_k.at(slot * row_bytes), k_all[p * nh_kv * head_dim..].as_ptr() as *const u8, first * row_bytes).unwrap();
+                stream.htod_async(layer.hot_v.at(slot * row_bytes), v_all[p * nh_kv * head_dim..].as_ptr() as *const u8, first * row_bytes).unwrap();
+            }
+            if first < chunk {
+                unsafe {
+                    stream.htod_async(layer.hot_k.ptr(), k_all[(p + first) * nh_kv * head_dim..].as_ptr() as *const u8, (chunk - first) * row_bytes).unwrap();
+                    stream.htod_async(layer.hot_v.ptr(), v_all[(p + first) * nh_kv * head_dim..].as_ptr() as *const u8, (chunk - first) * row_bytes).unwrap();
+                }
+            }
+            layer.on_kv_written(&kernels, &stream, p, chunk).unwrap();
+            layer.maybe_evict(&kernels, &stream, p + chunk).unwrap();
+        }
+        let cold_len = layer.cold_len();
+        assert_eq!(cold_len, 640);
+
+        let d_q = ctx.alloc_device(q_h.len() * 2).unwrap();
+        let n_splits = 8usize;
+        let d_pm_eager = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_pl_eager = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_po_eager = ctx.alloc_device(rows * nh_q * n_splits * head_dim * 4).unwrap();
+        let d_pm_graph = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_pl_graph = ctx.alloc_device(rows * nh_q * n_splits * 4).unwrap();
+        let d_po_graph = ctx.alloc_device(rows * nh_q * n_splits * head_dim * 4).unwrap();
+        let d_ctrl = ctx.alloc_device(32).unwrap();
+        let ctrl_h: [i32; 8] = [pos0 as i32, cold_len as i32, layer.hot_start() as i32, n_sink as i32, rows as i32, 0, 0, 0];
+        let max_tiles = 16usize;
+        let k_tiles = 2usize;
+        let d_tm = ctx.alloc_device(nh_kv * max_tiles * 4).unwrap();
+        let d_st = ctx.alloc_device(nh_kv * k_tiles * 4).unwrap();
+        let init_tm = vec![-1e30f32; nh_kv * max_tiles];
+        unsafe {
+            stream.htod_async(d_q.ptr(), q_h.as_ptr() as *const u8, q_h.len() * 2).unwrap();
+            stream.htod_async(d_ctrl.ptr(), ctrl_h.as_ptr() as *const u8, 32).unwrap();
+            stream.htod_async(d_tm.ptr(), init_tm.as_ptr() as *const u8, init_tm.len() * 4).unwrap();
+        }
+
+        // Eager TC cold attend (ctrl=0) vs CUDA-Graphed TC cold attend (ctrl!=0 + tile_max recording)
+        layer.attend_cold_splitk(
+            &kernels, &stream, d_q.ptr(), nh_q * head_dim,
+            d_pm_eager.ptr(), d_pl_eager.ptr(), d_po_eager.ptr(),
+            rows, nh_q, n_splits, n_splits, 1.0 / (head_dim as f32).sqrt(),
+        ).unwrap();
+
+        stream.begin_capture().unwrap();
+        layer.attend_cold_splitk_ctrl_sparse(
+            &kernels, &stream, d_q.ptr(), nh_q * head_dim,
+            d_pm_graph.ptr(), d_pl_graph.ptr(), d_po_graph.ptr(),
+            rows, nh_q, n_splits, n_splits, 1.0 / (head_dim as f32).sqrt(),
+            d_ctrl.ptr(), d_tm.ptr(), max_tiles, 0, 0, 0,
+        ).unwrap();
+        qops.select_sparse_tiles(
+            &stream, d_tm.ptr(), d_st.ptr(), 1, nh_kv, max_tiles, k_tiles, 0, 0, d_ctrl.ptr(), true,
+        ).unwrap();
+        let exec = stream.end_capture_instantiate().unwrap();
+        exec.launch(&stream).unwrap();
+
+        let mut h_me = vec![0.0f32; rows * nh_q * n_splits];
+        let mut h_mg = vec![0.0f32; rows * nh_q * n_splits];
+        let mut h_oe = vec![0.0f32; rows * nh_q * n_splits * head_dim];
+        let mut h_og = vec![0.0f32; rows * nh_q * n_splits * head_dim];
+        let mut h_tiles = vec![0i32; nh_kv * k_tiles];
+        unsafe {
+            stream.dtoh_async(h_me.as_mut_ptr() as *mut u8, d_pm_eager.ptr(), h_me.len() * 4).unwrap();
+            stream.dtoh_async(h_mg.as_mut_ptr() as *mut u8, d_pm_graph.ptr(), h_mg.len() * 4).unwrap();
+            stream.dtoh_async(h_oe.as_mut_ptr() as *mut u8, d_po_eager.ptr(), h_oe.len() * 4).unwrap();
+            stream.dtoh_async(h_og.as_mut_ptr() as *mut u8, d_po_graph.ptr(), h_og.len() * 4).unwrap();
+            stream.dtoh_async(h_tiles.as_mut_ptr() as *mut u8, d_st.ptr(), h_tiles.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // Graphed TC with tile_max recording must be BITWISE IDENTICAL to eager TC!
+        assert_eq!(h_me, h_mg, "TC ctrl_ptr + tile_max m mismatch");
+        assert_eq!(h_oe, h_og, "TC ctrl_ptr + tile_max o mismatch");
+        assert_eq!(&h_tiles[0..2], &[2, 7], "tiered cold kv_head 0 sparse tiles mismatch");
+        assert_eq!(&h_tiles[2..4], &[0, 8], "tiered cold kv_head 1 sparse tiles mismatch");
+
+        // Now run TC Sparse Draft (`sparse_row_start = 16`, so rows 0..16 stay dense exact, rows 16..32 use sparse tiles!)
+        layer.attend_cold_splitk_ctrl_sparse(
+            &kernels, &stream, d_q.ptr(), nh_q * head_dim,
+            d_pm_graph.ptr(), d_pl_graph.ptr(), d_po_graph.ptr(),
+            rows, nh_q, n_splits, n_splits, 1.0 / (head_dim as f32).sqrt(),
+            d_ctrl.ptr(), 0, 0, d_st.ptr(), k_tiles, 16,
+        ).unwrap();
+        unsafe {
+            stream.dtoh_async(h_mg.as_mut_ptr() as *mut u8, d_pm_graph.ptr(), h_mg.len() * 4).unwrap();
+            stream.dtoh_async(h_og.as_mut_ptr() as *mut u8, d_po_graph.ptr(), h_og.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let half_m = 16 * nh_q * n_splits;
+        let half_o = half_m * head_dim;
+        assert_eq!(&h_me[..half_m], &h_mg[..half_m], "TC sparse_row_start=16 altered dense rows 0..16");
+        assert_eq!(&h_oe[..half_o], &h_og[..half_o], "TC sparse_row_start=16 altered dense rows 0..16 output");
+        assert!(h_og[half_o..].iter().all(|x| x.is_finite()), "TC sparse draft produced non-finite output");
+
+        // R1-1 / R2-3 kernel-level gate check: `KVarN2Nested` stays off TC whenever `ctrl_ptr != 0`
+        // (even at `rows >= 16` and `sparse_row_start` aligned), while `WhtQ4`/`Int8` use TC.
+        assert!(!TieredKvKernels::should_use_tc_cold(ColdKvFormat::KVarN2Nested, 32, d_ctrl.ptr(), 0));
+        assert!(!TieredKvKernels::should_use_tc_cold(ColdKvFormat::KVarN2Nested, 64, d_ctrl.ptr(), 32));
+        assert!(TieredKvKernels::should_use_tc_cold(ColdKvFormat::KVarN2Nested, 32, 0, 0));
+        assert!(TieredKvKernels::should_use_tc_cold(ColdKvFormat::WhtQ4, 32, d_ctrl.ptr(), 0));
+        assert!(TieredKvKernels::should_use_tc_cold(ColdKvFormat::WhtQ4, 64, d_ctrl.ptr(), 32));
+        assert!(TieredKvKernels::should_use_tc_cold(ColdKvFormat::Int8, 16, d_ctrl.ptr(), 0));
     }
 }

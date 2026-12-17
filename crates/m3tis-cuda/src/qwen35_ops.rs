@@ -84,6 +84,13 @@ pub struct Qwen35Ops {
     litetree_layernorm_f32: CudaFunction,
     litetree_ln_mix_f32: CudaFunction,
     litetree_score_f32: CudaFunction,
+    add_strided_f32: CudaFunction,
+    add_strided_bf16_f32: CudaFunction,
+    select_sparse_tiles: CudaFunction,
+    litetree_mask_tail: CudaFunction,
+    litetree_layernorm_affine_f32: CudaFunction,
+    litetree_onepass_score_f32: CudaFunction,
+    block_shared_route: CudaFunction,
     conv1d_silu_batched: CudaFunction,
     gdn_step_batched: CudaFunction,
     qkv_prep_rope_kv_batched: CudaFunction,
@@ -191,6 +198,13 @@ impl Qwen35Ops {
             litetree_layernorm_f32: module.function("m3tis_qwen35_litetree_layernorm_f32")?,
             litetree_ln_mix_f32: module.function("m3tis_qwen35_litetree_ln_mix_f32")?,
             litetree_score_f32: module.function("m3tis_qwen35_litetree_score_f32")?,
+            add_strided_f32: module.function("m3tis_qwen35_add_strided_f32")?,
+            add_strided_bf16_f32: module.function("m3tis_qwen35_add_strided_bf16_f32")?,
+            select_sparse_tiles: module.function("m3tis_qwen35_select_sparse_tiles")?,
+            litetree_mask_tail: module.function("m3tis_qwen35_litetree_mask_tail")?,
+            litetree_layernorm_affine_f32: module.function("m3tis_qwen35_litetree_layernorm_affine_f32")?,
+            litetree_onepass_score_f32: module.function("m3tis_qwen35_litetree_onepass_score_f32")?,
+            block_shared_route: module.function("m3tis_qwen35_block_shared_route")?,
             conv1d_silu_batched: module.function("m3tis_qwen35_conv1d_silu_batched")?,
             gdn_step_batched: module.function("m3tis_qwen35_gdn_step_batched")?,
             qkv_prep_rope_kv_batched: module.function("m3tis_qwen35_qkv_prep_rope_kv_batched")?,
@@ -1757,6 +1771,62 @@ impl Qwen35Ops {
     pub fn gqa_split_part_ctrl_tree(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+        ctrl_ptr: CuDevicePtr,
+        bidirectional: bool,
+        tree_anc_mask: CuDevicePtr,
+    ) -> Result<()> {
+        self.gqa_split_part_ctrl_packed_sparse(
+            stream,
+            q,
+            k_cache,
+            v_cache,
+            part_m,
+            part_l,
+            part_o,
+            rows,
+            nh_q,
+            nh_kv,
+            splits,
+            pos0,
+            max_seq,
+            scale,
+            kv_start_override,
+            split_offset,
+            total_splits,
+            ctrl_ptr,
+            bidirectional,
+            tree_anc_mask,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_part_ctrl_packed_sparse(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut k_cache: CuDevicePtr,
         mut v_cache: CuDevicePtr,
@@ -1776,6 +1846,14 @@ impl Qwen35Ops {
         mut ctrl_ptr: CuDevicePtr,
         bidirectional: bool,
         mut tree_anc_mask: CuDevicePtr,
+        mut packed_mask64: CuDevicePtr,
+        packed_v_rows: usize,
+        mut tile_max_out: CuDevicePtr,
+        tile_max_stride: usize,
+        mut sparse_tiles: CuDevicePtr,
+        n_sparse_tiles: usize,
+        sparse_local_win: usize,
+        sparse_row_start: usize,
     ) -> Result<()> {
         if rows == 0 || splits == 0 {
             return Ok(());
@@ -1790,7 +1868,12 @@ impl Qwen35Ops {
         let mut so_i = split_offset as i32;
         let mut ts_i = total_splits as i32;
         let mut bidir_i: i32 = if bidirectional { 1 } else { 0 };
-        let mut args: [*mut c_void; 19] = [
+        let mut pvr_i = packed_v_rows as i32;
+        let mut tms_i = tile_max_stride as i32;
+        let mut nst_i = n_sparse_tiles as i32;
+        let mut slw_i = sparse_local_win as i32;
+        let mut srs_i = sparse_row_start as i32;
+        let mut args: [*mut c_void; 27] = [
             &mut q as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
             &mut v_cache as *mut _ as *mut c_void,
@@ -1810,6 +1893,14 @@ impl Qwen35Ops {
             &mut ctrl_ptr as *mut _ as *mut c_void,
             &mut bidir_i as *mut _ as *mut c_void,
             &mut tree_anc_mask as *mut _ as *mut c_void,
+            &mut packed_mask64 as *mut _ as *mut c_void,
+            &mut pvr_i as *mut _ as *mut c_void,
+            &mut tile_max_out as *mut _ as *mut c_void,
+            &mut tms_i as *mut _ as *mut c_void,
+            &mut sparse_tiles as *mut _ as *mut c_void,
+            &mut nst_i as *mut _ as *mut c_void,
+            &mut slw_i as *mut _ as *mut c_void,
+            &mut srs_i as *mut _ as *mut c_void,
         ];
         let q_groups = ((nh_q + 7) / 8) as u32;
         if rows >= 2 {
@@ -2597,6 +2688,27 @@ impl Qwen35Ops {
     pub fn litetree_rmsnorm_bf16(
         &self,
         stream: &Stream,
+        x: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        lp_in: CuDevicePtr,
+        none0_out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        in_f32: bool,
+        k: usize,
+    ) -> Result<()> {
+        self.litetree_rmsnorm_bf16_ext(
+            stream, x, out_bf16, lp_in, none0_out, rows, dim, in_f32, k, 1e-5f32, false, 1e-6f32,
+        )
+    }
+
+    /// Extended LiteTree RMSNorm supporting One-Pass `head.py:16-18` `rms_bf16` (`eps=1e-6`,
+    /// BF16-rounded inverse before multiply, `none_floor=1e-7`) as well as Two-Pass (`1e-5`,
+    /// FP32 inverse, `1e-6`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_rmsnorm_bf16_ext(
+        &self,
+        stream: &Stream,
         mut x: CuDevicePtr,
         mut out_bf16: CuDevicePtr,
         mut lp_in: CuDevicePtr,
@@ -2605,6 +2717,9 @@ impl Qwen35Ops {
         dim: usize,
         in_f32: bool,
         k: usize,
+        mut eps: f32,
+        round_inv_bf16: bool,
+        mut none_floor: f32,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -2613,7 +2728,8 @@ impl Qwen35Ops {
         let mut d_i = dim as i32;
         let mut f_i: i32 = if in_f32 { 1 } else { 0 };
         let mut k_i = k as i32;
-        let mut args: [*mut c_void; 8] = [
+        let mut rib_i: i32 = if round_inv_bf16 { 1 } else { 0 };
+        let mut args: [*mut c_void; 11] = [
             &mut x as *mut _ as *mut c_void,
             &mut out_bf16 as *mut _ as *mut c_void,
             &mut lp_in as *mut _ as *mut c_void,
@@ -2622,6 +2738,9 @@ impl Qwen35Ops {
             &mut d_i as *mut _ as *mut c_void,
             &mut f_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut rib_i as *mut _ as *mut c_void,
+            &mut none_floor as *mut _ as *mut c_void,
         ];
         unsafe {
             self.litetree_rmsnorm_bf16
@@ -2740,6 +2859,321 @@ impl Qwen35Ops {
         unsafe {
             self.litetree_score_f32
                 .launch((31, 21, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_strided_f32(
+        &self,
+        stream: &Stream,
+        mut dst: CuDevicePtr,
+        mut src: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        dst_stride: usize,
+        dst_row_off: usize,
+        dst_col_off: usize,
+    ) -> Result<()> {
+        let tot = rows * cols;
+        if tot == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let mut ds_i = dst_stride as i32;
+        let mut ro_i = dst_row_off as i32;
+        let mut co_i = dst_col_off as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut dst as *mut _ as *mut c_void,
+            &mut src as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut ds_i as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut co_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.add_strided_f32
+                .launch((tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_strided_bf16_f32(
+        &self,
+        stream: &Stream,
+        mut dst: CuDevicePtr,
+        mut src: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        dst_stride: usize,
+        dst_row_off: usize,
+        dst_col_off: usize,
+    ) -> Result<()> {
+        let tot = rows * cols;
+        if tot == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let mut ds_i = dst_stride as i32;
+        let mut ro_i = dst_row_off as i32;
+        let mut co_i = dst_col_off as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut dst as *mut _ as *mut c_void,
+            &mut src as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut ds_i as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut co_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.add_strided_bf16_f32
+                .launch((tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Select top-`k_tiles` (`<= 128`) 64-key tiles per `(full_layer, kv_head)` sorted ascending
+    /// and reset `tile_max` to `-1e30f` for the next verify pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_sparse_tiles(
+        &self,
+        stream: &Stream,
+        mut tile_max: CuDevicePtr,
+        mut sparse_tiles: CuDevicePtr,
+        num_full: usize,
+        nh_kv: usize,
+        max_tiles: usize,
+        k_tiles: usize,
+        n_valid_tiles: usize,
+        sparse_local_win: usize,
+        mut ctrl_ptr: CuDevicePtr,
+        is_tiered: bool,
+    ) -> Result<()> {
+        if num_full == 0 || nh_kv == 0 || max_tiles == 0 || k_tiles == 0 {
+            return Ok(());
+        }
+        let mut nf_i = num_full as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut mt_i = max_tiles as i32;
+        let mut kt_i = k_tiles as i32;
+        let mut nv_i = n_valid_tiles as i32;
+        let mut slw_i = sparse_local_win as i32;
+        let mut tr_i: i32 = if is_tiered { 1 } else { 0 };
+        let mut args: [*mut c_void; 10] = [
+            &mut tile_max as *mut _ as *mut c_void,
+            &mut sparse_tiles as *mut _ as *mut c_void,
+            &mut nf_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut mt_i as *mut _ as *mut c_void,
+            &mut kt_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut slw_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+            &mut tr_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.select_sparse_tiles.launch(
+                (num_full as u32, nh_kv as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_mask_tail(
+        &self,
+        stream: &Stream,
+        mut ids: CuDevicePtr,
+        mut lp: CuDevicePtr,
+        mut none0: CuDevicePtr,
+        mut h_norm: CuDevicePtr,
+        total_rows: usize,
+        live_rows: usize,
+        dim: usize,
+        mut mask_id: i32,
+        zero_h_ge16: bool,
+    ) -> Result<()> {
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let mut tr_i = total_rows as i32;
+        let mut lr_i = live_rows as i32;
+        let mut d_i = dim as i32;
+        let mut z16_i: i32 = if zero_h_ge16 { 1 } else { 0 };
+        let mut args: [*mut c_void; 9] = [
+            &mut ids as *mut _ as *mut c_void,
+            &mut lp as *mut _ as *mut c_void,
+            &mut none0 as *mut _ as *mut c_void,
+            &mut h_norm as *mut _ as *mut c_void,
+            &mut tr_i as *mut _ as *mut c_void,
+            &mut lr_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut mask_id as *mut _ as *mut c_void,
+            &mut z16_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_mask_tail
+                .launch((total_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_layernorm_affine_f32(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut w: CuDevicePtr,
+        mut b: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_layernorm_affine_f32
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Exact One-Pass LiteTree scorer (`head.py::OnePassScorer`, `D=31, K=20, NS=21, R=256`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_onepass_score_f32(
+        &self,
+        stream: &Stream,
+        mut ids: CuDevicePtr,
+        mut uids: CuDevicePtr,
+        mut lp: CuDevicePtr,
+        mut none_lp: CuDevicePtr,
+        mut hm: CuDevicePtr,
+        mut proj_h: CuDevicePtr,
+        mut m_proj_h: CuDevicePtr,
+        mut w1_t: CuDevicePtr,
+        mut b1: CuDevicePtr,
+        mut w2: CuDevicePtr,
+        mut b2: CuDevicePtr,
+        mut cross_w: CuDevicePtr,
+        mut g: CuDevicePtr,
+        mut gh: CuDevicePtr,
+        mut log_a: CuDevicePtr,
+        mut tlat: CuDevicePtr,
+        mut eqw: CuDevicePtr,
+        mut bn: CuDevicePtr,
+        mut unary_u: CuDevicePtr,
+        mut parent_u: CuDevicePtr,
+        mut child_u: CuDevicePtr,
+        mut out_scores: CuDevicePtr,
+        hid: usize,
+        mut root_id: i32,
+        mut u_root: i32,
+        mut mask_id: i32,
+    ) -> Result<()> {
+        let mut hid_i = hid as i32;
+        let mut args: [*mut c_void; 26] = [
+            &mut ids as *mut _ as *mut c_void,
+            &mut uids as *mut _ as *mut c_void,
+            &mut lp as *mut _ as *mut c_void,
+            &mut none_lp as *mut _ as *mut c_void,
+            &mut hm as *mut _ as *mut c_void,
+            &mut proj_h as *mut _ as *mut c_void,
+            &mut m_proj_h as *mut _ as *mut c_void,
+            &mut w1_t as *mut _ as *mut c_void,
+            &mut b1 as *mut _ as *mut c_void,
+            &mut w2 as *mut _ as *mut c_void,
+            &mut b2 as *mut _ as *mut c_void,
+            &mut cross_w as *mut _ as *mut c_void,
+            &mut g as *mut _ as *mut c_void,
+            &mut gh as *mut _ as *mut c_void,
+            &mut log_a as *mut _ as *mut c_void,
+            &mut tlat as *mut _ as *mut c_void,
+            &mut eqw as *mut _ as *mut c_void,
+            &mut bn as *mut _ as *mut c_void,
+            &mut unary_u as *mut _ as *mut c_void,
+            &mut parent_u as *mut _ as *mut c_void,
+            &mut child_u as *mut _ as *mut c_void,
+            &mut out_scores as *mut _ as *mut c_void,
+            &mut hid_i as *mut _ as *mut c_void,
+            &mut root_id as *mut _ as *mut c_void,
+            &mut u_root as *mut _ as *mut c_void,
+            &mut mask_id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_onepass_score_f32
+                .launch((31, 21, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// SoloSpec MoE Block-Shared & optional VRAM-Only Lossy Draft Router (`arXiv:2612.23239` App A.3 Eq. 9).
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_shared_route(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        logits_stride: usize,
+        mut layer_map: CuDevicePtr,
+        mut out_picks: CuDevicePtr,
+        mut out_mapped: CuDevicePtr,
+        mut out_wts: CuDevicePtr,
+        mut out_uids: CuDevicePtr,
+        mut out_ucount: CuDevicePtr,
+        mut out_members: CuDevicePtr,
+        mut out_sh_gate: CuDevicePtr,
+        rows: usize,
+        num_experts: usize,
+        top_k: usize,
+        draft_k: usize,
+        vram_slots: usize,
+        vram_only: bool,
+        mut eta: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut ls_i = logits_stride as i32;
+        let mut r_i = rows as i32;
+        let mut e_i = num_experts as i32;
+        let mut tk_i = top_k as i32;
+        let mut dk_i = draft_k as i32;
+        let mut vs_i = vram_slots as i32;
+        let mut vo_i: i32 = if vram_only { 1 } else { 0 };
+        let mut args: [*mut c_void; 17] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut ls_i as *mut _ as *mut c_void,
+            &mut layer_map as *mut _ as *mut c_void,
+            &mut out_picks as *mut _ as *mut c_void,
+            &mut out_mapped as *mut _ as *mut c_void,
+            &mut out_wts as *mut _ as *mut c_void,
+            &mut out_uids as *mut _ as *mut c_void,
+            &mut out_ucount as *mut _ as *mut c_void,
+            &mut out_members as *mut _ as *mut c_void,
+            &mut out_sh_gate as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut e_i as *mut _ as *mut c_void,
+            &mut tk_i as *mut _ as *mut c_void,
+            &mut dk_i as *mut _ as *mut c_void,
+            &mut vs_i as *mut _ as *mut c_void,
+            &mut vo_i as *mut _ as *mut c_void,
+            &mut eta as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.block_shared_route
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
 
@@ -6097,6 +6531,560 @@ mod tests {
                 assert_eq!(got_cids[o_idx * 8 + k], cands[k].1);
                 assert!((got_cwts[o_idx * 8 + k] - exps[k] / sum).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn gpu_solospec_phase3_packed_sparse_and_block_shared_route() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+
+        let mut seed: u64 = 0x5010_59EC_0003u64;
+        let lcg = |s: &mut u64| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bits = ((*s >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            bits * 2.0 - 1.0
+        };
+
+        // 1. Packed 64-row mixed attention mask (`V[0..32]` tree + `P'[32]` + `D[33..64]` bidir)
+        //    AND uniform-BF16 tile-max recording + select_sparse_tiles + sparse draft parity!
+        let nh_q = 8usize;
+        let nh_kv = 2usize;
+        let head_dim = 256usize;
+        let pos0 = 64 + 12 * 64 + 128; // 960 prefix tokens: 64 sinks + 12 cold tiles + 128 local window
+        let w_v = 32usize;
+        let packed_rows = 64usize;
+        let max_seq = pos0 + packed_rows + 16;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut q_h = vec![0u16; packed_rows * nh_q * head_dim];
+        let mut qg_h = vec![0u16; packed_rows * nh_q * 512];
+        let mut k_h = vec![0u16; max_seq * nh_kv * head_dim];
+        let mut v_h = vec![0u16; max_seq * nh_kv * head_dim];
+        for x in &mut q_h { *x = f32_to_bf16(lcg(&mut seed) * 0.4); }
+        for x in &mut qg_h { *x = f32_to_bf16(lcg(&mut seed) * 0.3); }
+        for x in &mut k_h { *x = f32_to_bf16(lcg(&mut seed) * 0.4); }
+        for x in &mut v_h { *x = f32_to_bf16(lcg(&mut seed) * 0.4); }
+        // Inject huge matching keys on cold tile 3 (tokens 64 + 3*64..+64) and tile 9 for kv_head 0,
+        // and tile 1 and tile 11 for kv_head 1 so tile_max & select_sparse_tiles are unambiguously tested!
+        for d in 0..head_dim {
+            let q0 = bf16_to_f32(q_h[d]);
+            k_h[((64 + 3 * 64 + 5) * nh_kv + 0) * head_dim + d] = f32_to_bf16(q0 * 12.0);
+            k_h[((64 + 9 * 64 + 17) * nh_kv + 0) * head_dim + d] = f32_to_bf16(q0 * 10.0);
+            let q1 = bf16_to_f32(q_h[4 * head_dim + d]);
+            k_h[((64 + 1 * 64 + 9) * nh_kv + 1) * head_dim + d] = f32_to_bf16(q1 * 12.0);
+            k_h[((64 + 11 * 64 + 2) * nh_kv + 1) * head_dim + d] = f32_to_bf16(q1 * 10.0);
+        }
+
+        // Build a branching 32-node tree on V[0..32]
+        let mut tree_anc32 = [0u32; 32];
+        tree_anc32[0] = 1u32;
+        for r in 1..32usize {
+            let par = if r <= 4 { 0 } else { (r - 1) / 2 };
+            tree_anc32[r] = tree_anc32[par] | (1u32 << r);
+        }
+        let mut packed_mask64 = [0u64; 64];
+        for r in 0..32 {
+            packed_mask64[r] = tree_anc32[r] as u64;
+        }
+        packed_mask64[32] = 1u64 << 32;
+        let draft_bits: u64 = 0xFFFF_FFFF_u64 | (0xFFFF_FFFE_0000_0000_u64);
+        for r in 33..64 {
+            packed_mask64[r] = draft_bits;
+        }
+
+        let d_q = ctx.alloc_device(q_h.len() * 2).unwrap();
+        let d_qg = ctx.alloc_device(qg_h.len() * 2).unwrap();
+        let d_k = ctx.alloc_device(k_h.len() * 2).unwrap();
+        let d_v = ctx.alloc_device(v_h.len() * 2).unwrap();
+        let d_anc32 = ctx.alloc_device(32 * 4).unwrap();
+        let d_mask64 = ctx.alloc_device(64 * 8).unwrap();
+        let splits = 8usize;
+        let d_pm = ctx.alloc_device(packed_rows * nh_q * splits * 4).unwrap();
+        let d_pl = ctx.alloc_device(packed_rows * nh_q * splits * 4).unwrap();
+        let d_po = ctx.alloc_device(packed_rows * nh_q * splits * head_dim * 4).unwrap();
+        let d_out_tree = ctx.alloc_device(w_v * nh_q * head_dim * 2).unwrap();
+        let d_out_packed = ctx.alloc_device(packed_rows * nh_q * head_dim * 2).unwrap();
+        let max_tiles = 16usize;
+        let k_tiles = 2usize;
+        let d_tile_max = ctx.alloc_device(nh_kv * max_tiles * 4).unwrap();
+        let d_sparse_tiles = ctx.alloc_device(nh_kv * k_tiles * 4).unwrap();
+        let init_tm = vec![-1e30f32; nh_kv * max_tiles];
+        unsafe {
+            stream.htod_async(d_q.ptr(), q_h.as_ptr() as *const u8, q_h.len() * 2).unwrap();
+            stream.htod_async(d_qg.ptr(), qg_h.as_ptr() as *const u8, qg_h.len() * 2).unwrap();
+            stream.htod_async(d_k.ptr(), k_h.as_ptr() as *const u8, k_h.len() * 2).unwrap();
+            stream.htod_async(d_v.ptr(), v_h.as_ptr() as *const u8, v_h.len() * 2).unwrap();
+            stream.htod_async(d_anc32.ptr(), tree_anc32.as_ptr() as *const u8, 32 * 4).unwrap();
+            stream.htod_async(d_mask64.ptr(), packed_mask64.as_ptr() as *const u8, 64 * 8).unwrap();
+            stream.htod_async(d_tile_max.ptr(), init_tm.as_ptr() as *const u8, init_tm.len() * 4).unwrap();
+        }
+
+        // Phase 2 tree verify on rows 0..32
+        ops.gqa_split_part_ctrl_tree(
+            &stream, d_q.ptr(), d_k.ptr(), d_v.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+            w_v, nh_q, nh_kv, splits, pos0, max_seq, scale, 0, 0, splits, 0, false, d_anc32.ptr(),
+        ).unwrap();
+        ops.gqa_split_reduce_gated_strided(
+            &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_qg.ptr(), d_out_tree.ptr(), w_v, nh_q, splits, nh_q * 512,
+        ).unwrap();
+
+        // Phase 3 packed 64-row (verify 0..32 + P' 32 + draft 33..64), recording tile_max on verify!
+        ops.gqa_split_part_ctrl_packed_sparse(
+            &stream, d_q.ptr(), d_k.ptr(), d_v.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+            packed_rows, nh_q, nh_kv, splits, pos0, max_seq, scale, 0, 0, splits, 0, false, 0,
+            d_mask64.ptr(), w_v, d_tile_max.ptr(), max_tiles, 0, 0, 128, w_v,
+        ).unwrap();
+        ops.gqa_split_reduce_gated_strided(
+            &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_qg.ptr(), d_out_packed.ptr(), packed_rows, nh_q, splits, nh_q * 512,
+        ).unwrap();
+        ops.select_sparse_tiles(
+            &stream, d_tile_max.ptr(), d_sparse_tiles.ptr(), 1, nh_kv, max_tiles, k_tiles, 12, 128, 0, false,
+        ).unwrap();
+
+        let mut got_tree = vec![0u16; w_v * nh_q * head_dim];
+        let mut got_packed = vec![0u16; packed_rows * nh_q * head_dim];
+        let mut got_tiles = vec![0i32; nh_kv * k_tiles];
+        let mut got_tm_reset = vec![0.0f32; nh_kv * max_tiles];
+        unsafe {
+            stream.dtoh_async(got_tree.as_mut_ptr() as *mut u8, d_out_tree.ptr(), got_tree.len() * 2).unwrap();
+            stream.dtoh_async(got_packed.as_mut_ptr() as *mut u8, d_out_packed.ptr(), got_packed.len() * 2).unwrap();
+            stream.dtoh_async(got_tiles.as_mut_ptr() as *mut u8, d_sparse_tiles.ptr(), got_tiles.len() * 4).unwrap();
+            stream.dtoh_async(got_tm_reset.as_mut_ptr() as *mut u8, d_tile_max.ptr(), got_tm_reset.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // Verify rows 0..32 MUST be 0-ULP bit-identical to Phase 2 tree verify!
+        assert_eq!(&got_packed[..got_tree.len()], &got_tree[..], "One-Pass packed verify rows must be 0-ULP identical to Phase 2 tree verify");
+        // Selected top-2 tiles (sorted ascending!) must match our injected spikes!
+        assert_eq!(&got_tiles[0..2], &[3, 9], "kv_head 0 sparse tiles mismatch");
+        assert_eq!(&got_tiles[2..4], &[1, 11], "kv_head 1 sparse tiles mismatch");
+        // tile_max must have been cleanly reset to -1e30f!
+        assert!(got_tm_reset.iter().all(|&x| x == -1e30f32));
+
+        // Now run packed 64-row WITH sparse draft on rows 32..64 (`sparse_row_start = 32`, `k_tiles = 2`, `local_win = 128`)
+        // and verify rows 0..32 STAY 0-ULP identical while row 33 matches exact CPU sparse attention!
+        let d_out_sp = ctx.alloc_device(packed_rows * nh_q * head_dim * 2).unwrap();
+        ops.gqa_split_part_ctrl_packed_sparse(
+            &stream, d_q.ptr(), d_k.ptr(), d_v.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+            packed_rows, nh_q, nh_kv, splits, pos0, max_seq, scale, 0, 0, splits, 0, false, 0,
+            d_mask64.ptr(), w_v, 0, 0, d_sparse_tiles.ptr(), k_tiles, 128, w_v,
+        ).unwrap();
+        ops.gqa_split_reduce_gated_strided(
+            &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_qg.ptr(), d_out_sp.ptr(), packed_rows, nh_q, splits, nh_q * 512,
+        ).unwrap();
+        let mut got_sp = vec![0u16; packed_rows * nh_q * head_dim];
+        unsafe {
+            stream.dtoh_async(got_sp.as_mut_ptr() as *mut u8, d_out_sp.ptr(), got_sp.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(&got_sp[..got_tree.len()], &got_tree[..], "Sparse draft must NOT alter verify rows 0..32");
+
+        // Exact CPU check for draft row 33, head 0 (kh=0, tiles=[3,9], local=[832..960), intra=V[0..32]+D[33..64])
+        let r_chk = 33usize;
+        let h_chk = 0usize;
+        let kh_chk = 0usize;
+        let mut vis_ts: Vec<usize> = (0..64).collect();
+        for &tid in &[3usize, 9usize] {
+            for off in 0..64 { vis_ts.push(64 + tid * 64 + off); }
+        }
+        for t in (pos0 - 128)..pos0 { vis_ts.push(t); }
+        for rel in 0..64usize {
+            if ((packed_mask64[r_chk] >> rel) & 1) != 0 { vis_ts.push(pos0 + rel); }
+        }
+        let q_vec: Vec<f64> = (0..head_dim).map(|d| bf16_to_f32(q_h[(r_chk * nh_q + h_chk) * head_dim + d]) as f64).collect();
+        let mut scores = Vec::with_capacity(vis_ts.len());
+        let mut max_s = f64::NEG_INFINITY;
+        for &t in &vis_ts {
+            let mut dot = 0.0f64;
+            for d in 0..head_dim {
+                dot += q_vec[d] * bf16_to_f32(k_h[(t * nh_kv + kh_chk) * head_dim + d]) as f64;
+            }
+            let s = dot * (scale as f64);
+            if s > max_s { max_s = s; }
+            scores.push(s);
+        }
+        let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+        let sum_e: f64 = exps.iter().sum();
+        let mut max_err = 0.0f32;
+        for d in 0..head_dim {
+            let mut acc = 0.0f64;
+            for (i, &t) in vis_ts.iter().enumerate() {
+                acc += (exps[i] / sum_e) * bf16_to_f32(v_h[(t * nh_kv + kh_chk) * head_dim + d]) as f64;
+            }
+            let g_raw = bf16_to_f32(qg_h[r_chk * nh_q * 512 + h_chk * 512 + 256 + d]) as f64;
+            let ref_v = (acc / (1.0 + (-g_raw).exp())) as f32;
+            let got_v = bf16_to_f32(got_sp[(r_chk * nh_q + h_chk) * head_dim + d]);
+            max_err = max_err.max((ref_v - got_v).abs());
+        }
+        assert!(max_err < 1.5e-2, "sparse draft row 33 CPU parity error={max_err}");
+
+        // 2. MoE Block-Shared & VRAM-Only Lossy Draft Router (`App A.3 Eq. 9`) parity!
+        for &vram_only in &[false, true] {
+            let m = 8usize;
+            let e_cnt = 64usize;
+            let top_k = 8usize;
+            let draft_k = 6usize;
+            let vram_slots = 32usize;
+            let eta = 0.8f32;
+            let mut r_logits = vec![0.0f32; m * (e_cnt + 1)];
+            for v in &mut r_logits { *v = lcg(&mut seed) * 2.5; }
+            let mut lmap = vec![-2i32; e_cnt];
+            // Only odd experts in [0..32) are VRAM-resident (16 VRAM experts total).
+            let mut vslot = 0i32;
+            for e in 0..32usize {
+                if e % 2 == 1 {
+                    lmap[e] = vslot;
+                    vslot += 1;
+                }
+            }
+            let d_rl = ctx.alloc_device(r_logits.len() * 4).unwrap();
+            let d_lm = ctx.alloc_device(lmap.len() * 4).unwrap();
+            let d_picks = ctx.alloc_device(m * top_k * 4).unwrap();
+            let d_mapped = ctx.alloc_device(m * top_k * 4).unwrap();
+            let d_wts = ctx.alloc_device(m * top_k * 4).unwrap();
+            let d_uids = ctx.alloc_device(top_k * 4).unwrap();
+            let d_ucnt = ctx.alloc_device(4).unwrap();
+            let d_mem = ctx.alloc_device(top_k * m * 4).unwrap();
+            let d_shg = ctx.alloc_device(m * 4).unwrap();
+            unsafe {
+                stream.htod_async(d_rl.ptr(), r_logits.as_ptr() as *const u8, r_logits.len() * 4).unwrap();
+                stream.htod_async(d_lm.ptr(), lmap.as_ptr() as *const u8, lmap.len() * 4).unwrap();
+            }
+            ops.block_shared_route(
+                &stream, d_rl.ptr(), e_cnt + 1, d_lm.ptr(),
+                d_picks.ptr(), d_mapped.ptr(), d_wts.ptr(),
+                d_uids.ptr(), d_ucnt.ptr(), d_mem.ptr(), d_shg.ptr(),
+                m, e_cnt, top_k, draft_k, vram_slots, vram_only, eta,
+            ).unwrap();
+            let mut h_picks = vec![0i32; m * top_k];
+            let mut h_mapped = vec![0i32; m * top_k];
+            let mut h_wts = vec![0.0f32; m * top_k];
+            let mut h_uids = vec![0i32; top_k];
+            let mut h_ucnt = [0i32; 1];
+            let mut h_mem = vec![0i32; top_k * m];
+            let mut h_shg = vec![0.0f32; m];
+            unsafe {
+                stream.dtoh_async(h_picks.as_mut_ptr() as *mut u8, d_picks.ptr(), h_picks.len() * 4).unwrap();
+                stream.dtoh_async(h_mapped.as_mut_ptr() as *mut u8, d_mapped.ptr(), h_mapped.len() * 4).unwrap();
+                stream.dtoh_async(h_wts.as_mut_ptr() as *mut u8, d_wts.ptr(), h_wts.len() * 4).unwrap();
+                stream.dtoh_async(h_uids.as_mut_ptr() as *mut u8, d_uids.ptr(), h_uids.len() * 4).unwrap();
+                stream.dtoh_async(h_ucnt.as_mut_ptr() as *mut u8, d_ucnt.ptr(), 4).unwrap();
+                stream.dtoh_async(h_mem.as_mut_ptr() as *mut u8, d_mem.ptr(), h_mem.len() * 4).unwrap();
+                stream.dtoh_async(h_shg.as_mut_ptr() as *mut u8, d_shg.ptr(), h_shg.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            // Exact CPU Eq. (9) mirror
+            let nu8 = [0.0f64, 10.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0];
+            let mut probs = vec![vec![0.0f64; e_cnt]; m];
+            let mut pool = vec![0.0f64; e_cnt];
+            let elig = |e: usize| !vram_only || (lmap[e] >= 0 && (lmap[e] as usize) < vram_slots);
+            for r in 0..m {
+                assert_eq!(h_shg[r], r_logits[r * (e_cnt + 1) + e_cnt]);
+                let row = &r_logits[r * (e_cnt + 1)..r * (e_cnt + 1) + e_cnt];
+                let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let ex: Vec<f64> = row.iter().map(|&v| ((v as f64) - mx).exp()).collect();
+                let s: f64 = ex.iter().sum();
+                for e in 0..e_cnt {
+                    probs[r][e] = ex[e] / s;
+                    pool[e] += nu8[r] * probs[r][e];
+                }
+            }
+            let top_e = |arr: &[f64], ex0: Option<usize>| -> usize {
+                (0..e_cnt)
+                    .filter(|&e| elig(e) && Some(e) != ex0)
+                    .max_by(|&a, &b| arr[a].total_cmp(&arr[b]).then_with(|| b.cmp(&a)))
+                    .unwrap()
+            };
+            let mut sel: Vec<usize> = Vec::new();
+            let r1a = top_e(&probs[1], None);
+            let r1b = top_e(&probs[1], Some(r1a));
+            let r0a = top_e(&probs[0], None);
+            let r0b = top_e(&probs[0], Some(r0a));
+            let r2a = top_e(&probs[2], None);
+            let r3a = top_e(&probs[3], None);
+            for c in [r1a, r1b, r0a, r0b, r2a, r3a] {
+                if sel.len() < draft_k && !sel.contains(&c) { sel.push(c); }
+            }
+            while sel.len() < draft_k {
+                let next = (0..e_cnt)
+                    .filter(|&e| elig(e) && !sel.contains(&e))
+                    .max_by(|&a, &b| pool[a].total_cmp(&pool[b]).then_with(|| b.cmp(&a)))
+                    .unwrap();
+                sel.push(next);
+            }
+            for r in 0..m {
+                let raw: Vec<f64> = sel.iter().map(|&e| probs[r][e].max(1e-30).powf(eta as f64)).collect();
+                let s: f64 = raw.iter().sum();
+                for k in 0..top_k {
+                    if k < draft_k {
+                        assert_eq!(h_picks[r * top_k + k], sel[k] as i32, "vram_only={vram_only} r={r} k={k}");
+                        if vram_only {
+                            assert!(h_mapped[r * top_k + k] >= 0 && (h_mapped[r * top_k + k] as usize) < vram_slots);
+                        }
+                        assert!((h_wts[r * top_k + k] - (raw[k] / s) as f32).abs() < 1e-5);
+                    } else {
+                        assert_eq!(h_picks[r * top_k + k], -1);
+                        assert_eq!(h_mapped[r * top_k + k], vram_slots as i32);
+                        assert_eq!(h_wts[r * top_k + k], 0.0);
+                    }
+                }
+            }
+            if vram_only {
+                assert_eq!(h_ucnt[0], draft_k as i32);
+                for u in 0..draft_k {
+                    assert_eq!(h_uids[u], lmap[sel[u]]);
+                    for r in 0..m {
+                        assert_eq!(h_mem[u * m + r], (r * 32 + u) as i32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_solospec_onepass_litetree_scorer_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+
+        let d_pos = 31usize;
+        let k_cand = 20usize;
+        let ns = 21usize;
+        let r_dim = 256usize;
+        let mh = 32usize;
+        let hid = 256usize;
+        let no = 22usize;
+        let in_dim = 147usize;
+        let u_cnt = 128usize;
+        let root_id = 7i32;
+        let u_root = 0i32;
+        let mask_id = 999i32;
+
+        let mut seed: u64 = 0x1111_2222_3333_4444u64;
+        let lcg = |s: &mut u64| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bits = ((*s >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            bits * 2.0 - 1.0
+        };
+
+        let mut ids = vec![0i32; d_pos * k_cand];
+        let mut uids = vec![0i32; d_pos * k_cand];
+        let mut lp = vec![0.0f32; d_pos * k_cand];
+        let mut none_lp = vec![0.0f32; d_pos];
+        for j in 0..d_pos {
+            let mut sum = 0.0f64;
+            for c in 0..k_cand {
+                let u = ((j * 7 + c * 3 + 1) % (u_cnt - 1)) + 1;
+                uids[j * k_cand + c] = u as i32;
+                ids[j * k_cand + c] = (u as i32) + 10;
+                let p = 0.045 - (c as f64) * 0.0015;
+                lp[j * k_cand + c] = p.ln() as f32;
+                sum += p;
+            }
+            none_lp[j] = (1.0 - sum).max(1e-7).ln() as f32;
+        }
+        let mut hm = vec![0.0f32; d_pos * mh];
+        let mut proj_h = vec![0.0f32; d_pos * r_dim];
+        let mut m_proj_h = vec![0.0f32; d_pos * r_dim];
+        let mut w1_t = vec![0.0f32; in_dim * hid];
+        let mut b1 = vec![0.0f32; hid];
+        let mut w2 = vec![0.0f32; no * hid];
+        let mut b2 = vec![0.0f32; no];
+        let mut cross_w = vec![0.0f32; 2 * ns];
+        let mut g = vec![0.0f32; d_pos * r_dim];
+        let mut gh = vec![0.0f32; d_pos * r_dim];
+        let mut log_a = vec![0.0f32; d_pos];
+        let mut tlat = vec![0.0f32; d_pos * ns * k_cand];
+        let mut eqw = vec![0.0f32; d_pos];
+        let mut bn = vec![0.0f32; d_pos];
+        let mut unary_u = vec![0.0f32; u_cnt];
+        let mut parent_u = vec![0.0f32; u_cnt * r_dim];
+        let mut child_u = vec![0.0f32; u_cnt * r_dim];
+        for buf in [
+            &mut hm[..], &mut proj_h[..], &mut m_proj_h[..], &mut w1_t[..], &mut b1[..],
+            &mut w2[..], &mut b2[..], &mut cross_w[..], &mut g[..], &mut gh[..],
+            &mut log_a[..], &mut tlat[..], &mut eqw[..], &mut bn[..],
+            &mut unary_u[..], &mut parent_u[..], &mut child_u[..],
+        ] {
+            for v in buf.iter_mut() { *v = lcg(&mut seed) * 0.2; }
+        }
+
+        let upload = |v: &[f32]| -> crate::DeviceBuf {
+            let b = ctx.alloc_device(v.len() * 4).unwrap();
+            unsafe { stream.htod_async(b.ptr(), v.as_ptr() as *const u8, v.len() * 4).unwrap(); }
+            b
+        };
+        let d_ids = ctx.alloc_device(ids.len() * 4).unwrap();
+        let d_uids = ctx.alloc_device(uids.len() * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_ids.ptr(), ids.as_ptr() as *const u8, ids.len() * 4).unwrap();
+            stream.htod_async(d_uids.ptr(), uids.as_ptr() as *const u8, uids.len() * 4).unwrap();
+        }
+        let d_lp = upload(&lp);
+        let d_none = upload(&none_lp);
+        let d_hm = upload(&hm);
+        let d_ph = upload(&proj_h);
+        let d_mph = upload(&m_proj_h);
+        let d_w1t = upload(&w1_t);
+        let d_b1 = upload(&b1);
+        let d_w2 = upload(&w2);
+        let d_b2 = upload(&b2);
+        let d_cross = upload(&cross_w);
+        let d_g = upload(&g);
+        let d_gh = upload(&gh);
+        let d_loga = upload(&log_a);
+        let d_tlat = upload(&tlat);
+        let d_eqw = upload(&eqw);
+        let d_bn = upload(&bn);
+        let d_un = upload(&unary_u);
+        let d_pu = upload(&parent_u);
+        let d_cu = upload(&child_u);
+        let d_out = ctx.alloc_device(d_pos * ns * k_cand * 4).unwrap();
+
+        ops.litetree_onepass_score_f32(
+            &stream, d_ids.ptr(), d_uids.ptr(), d_lp.ptr(), d_none.ptr(), d_hm.ptr(),
+            d_ph.ptr(), d_mph.ptr(), d_w1t.ptr(), d_b1.ptr(), d_w2.ptr(), d_b2.ptr(),
+            d_cross.ptr(), d_g.ptr(), d_gh.ptr(), d_loga.ptr(), d_tlat.ptr(), d_eqw.ptr(),
+            d_bn.ptr(), d_un.ptr(), d_pu.ptr(), d_cu.ptr(), d_out.ptr(),
+            hid, root_id, u_root, mask_id,
+        ).unwrap();
+        let mut got = vec![0.0f32; d_pos * ns * k_cand];
+        unsafe { stream.dtoh_async(got.as_mut_ptr() as *mut u8, d_out.ptr(), got.len() * 4).unwrap(); }
+        stream.synchronize().unwrap();
+
+        let mut max_err = 0.0f32;
+        for j in 0..d_pos {
+            let sum8: f64 = (0..8).map(|c| (lp[j * k_cand + c] as f64).exp()).sum();
+            let soft_miss = (1.0 - sum8).max(1e-7).ln() as f32;
+            for s in 0..ns {
+                let valid_slot = (j == 0) == (s == k_cand);
+                if !valid_slot {
+                    for c in 0..k_cand {
+                        assert_eq!(got[(j * ns + s) * k_cand + c], -1e9f32);
+                    }
+                    continue;
+                }
+                let has_par = j >= 1 && s < k_cand;
+                let ptok = if has_par { ids[(j - 1) * k_cand + s] } else { root_id };
+                let uptok = if has_par { uids[(j - 1) * k_cand + s] as usize } else { u_root as usize };
+                let plp = if has_par { lp[(j - 1) * k_cand + s] } else { 0.0 };
+                let pin = (0..k_cand).position(|c| ids[j * k_cand + c] == ptok).unwrap_or(k_cand);
+                let mut act = vec![0.0f64; hid];
+                for h in 0..hid {
+                    let mut pre = b1[h] as f64
+                        + (soft_miss as f64) * w1_t[40 * hid + h] as f64
+                        + w1_t[(41 + j) * hid + h] as f64
+                        + w1_t[(72 + s) * hid + h] as f64
+                        + (plp as f64) * w1_t[93 * hid + h] as f64
+                        + w1_t[(94 + pin) * hid + h] as f64;
+                    for c in 0..k_cand {
+                        pre += lp[j * k_cand + c] as f64 * w1_t[c * hid + h] as f64;
+                        if j >= 1 {
+                            pre += lp[(j - 1) * k_cand + c] as f64 * w1_t[(k_cand + c) * hid + h] as f64;
+                        }
+                    }
+                    for im in 0..mh {
+                        pre += hm[j * mh + im] as f64 * w1_t[(115 + im) * hid + h] as f64;
+                    }
+                    act[h] = pre / (1.0 + (-pre).exp());
+                }
+                let mut o = [0.0f64; 22];
+                for oo in 0..no {
+                    let mut a = b2[oo] as f64;
+                    for h in 0..hid { a += act[h] * w2[oo * hid + h] as f64; }
+                    o[oo] = a;
+                }
+                let qv_q: Vec<f64> = (0..r_dim)
+                    .map(|h| parent_u[uptok * r_dim + h] as f64 * (g[j * r_dim + h] as f64 + m_proj_h[j * r_dim + h] as f64)
+                        + gh[j * r_dim + h] as f64 * proj_h[j * r_dim + h] as f64)
+                    .collect();
+                let temp = (log_a[j] as f64 + o[k_cand + 1]).exp();
+                let zn = none_lp[j] as f64 + bn[j] as f64 + o[k_cand];
+                let mut zc = [0.0f64; 20];
+                let mut mx = zn;
+                for c in 0..k_cand {
+                    let id_c = ids[j * k_cand + c];
+                    let uc = uids[j * k_cand + c] as usize;
+                    let rp = if j == 0 {
+                        if id_c == root_id { 0 } else if id_c == mask_id { 1 } else { k_cand }
+                    } else {
+                        (0..k_cand).position(|cc| ids[(j - 1) * k_cand + cc] == id_c).unwrap_or(k_cand)
+                    };
+                    let rn = if j + 1 < d_pos {
+                        (0..k_cand).position(|cc| ids[(j + 1) * k_cand + cc] == id_c).unwrap_or(k_cand)
+                    } else { k_cand };
+                    let sim: f64 = (0..r_dim).map(|h| qv_q[h] * child_u[uc * r_dim + h] as f64).sum::<f64>() / 16.0;
+                    zc[c] = temp * lp[j * k_cand + c] as f64
+                        + o[c]
+                        + tlat[(j * ns + s) * k_cand + c] as f64
+                        + unary_u[uc] as f64
+                        + cross_w[rp] as f64 + cross_w[ns + rn] as f64
+                        + eqw[j] as f64 * if id_c == ptok { 1.0 } else { 0.0 }
+                        + sim;
+                    if zc[c] > mx { mx = zc[c]; }
+                }
+                let lse = mx + (zc.iter().map(|&z| (z - mx).exp()).sum::<f64>() + (zn - mx).exp()).ln();
+                for c in 0..k_cand {
+                    let ref_v = (zc[c] - lse) as f32;
+                    let got_v = got[(j * ns + s) * k_cand + c];
+                    max_err = max_err.max((ref_v - got_v).abs());
+                }
+            }
+        }
+        assert!(max_err < 2e-5, "OnePassScorer GPU parity error={max_err}");
+
+        // 4. Verify One-Pass `rms_bf16` (`eps=1e-6`, BF16-rounded inv, `none_floor=1e-7`) on
+        //    realistic small-norm embeddings (`ms ~ 1e-4`, where `1e-5` vs `1e-6` differs by >3%)
+        //    and confident top-20 log-probs (`none0` hits `log(1e-7)` floor, not `log(1e-6)`).
+        let rms_rows = 4usize;
+        let rms_dim = 256usize;
+        let mut rms_in_f32 = vec![0.0f32; rms_rows * rms_dim];
+        for (i, v) in rms_in_f32.iter_mut().enumerate() {
+            // Typical BF16 embedding scale (~0.01 -> ms ~ 1e-4).
+            let raw = ((((i * 37 + 11) % 97) as f32) / 48.0 - 1.0) * 0.017;
+            *v = bf16_to_f32(f32_to_bf16(raw));
+        }
+        let mut lp_conf = vec![-25.0f32; rms_rows * k_cand];
+        for r in 0..rms_rows {
+            // Confident row: sum(exp(lp)) ~= 1 - 1e-8 -> clamped by `none_floor` (`1e-7` vs `1e-6`).
+            lp_conf[r * k_cand] = -1e-8f32;
+        }
+        let d_rms_in = ctx.alloc_device(rms_in_f32.len() * 4).unwrap();
+        let d_rms_out = ctx.alloc_device(rms_in_f32.len() * 2).unwrap();
+        let d_lp_conf = ctx.alloc_device(lp_conf.len() * 4).unwrap();
+        let d_none_conf = ctx.alloc_device(rms_rows * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_rms_in.ptr(), rms_in_f32.as_ptr() as *const u8, rms_in_f32.len() * 4).unwrap();
+            stream.htod_async(d_lp_conf.ptr(), lp_conf.as_ptr() as *const u8, lp_conf.len() * 4).unwrap();
+        }
+        ops.litetree_rmsnorm_bf16_ext(
+            &stream, d_rms_in.ptr(), d_rms_out.ptr(), d_lp_conf.ptr(), d_none_conf.ptr(),
+            rms_rows, rms_dim, true, k_cand, 1e-6f32, true, 1e-7f32,
+        ).unwrap();
+        let mut got_rms = vec![0u16; rms_rows * rms_dim];
+        let mut got_none = vec![0.0f32; rms_rows];
+        unsafe {
+            stream.dtoh_async(got_rms.as_mut_ptr() as *mut u8, d_rms_out.ptr(), got_rms.len() * 2).unwrap();
+            stream.dtoh_async(got_none.as_mut_ptr() as *mut u8, d_none_conf.ptr(), got_none.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for r in 0..rms_rows {
+            let ms: f32 = rms_in_f32[r * rms_dim..(r + 1) * rms_dim].iter().map(|&v| v * v).sum::<f32>() / (rms_dim as f32);
+            let inv_ref = bf16_to_f32(f32_to_bf16(1.0f32 / (ms + 1e-6f32).sqrt()));
+            for c in 0..rms_dim {
+                let ref_bits = f32_to_bf16(rms_in_f32[r * rms_dim + c] * inv_ref);
+                let got_bits = got_rms[r * rms_dim + c];
+                assert_eq!(got_bits, ref_bits, "One-Pass rms_bf16 mismatch at ({r},{c})");
+            }
+            assert!(
+                (got_none[r] - (1e-7f32).ln()).abs() < 1e-4,
+                "One-Pass none_floor mismatch: got={}, expected={}",
+                got_none[r],
+                (1e-7f32).ln()
+            );
         }
     }
 }

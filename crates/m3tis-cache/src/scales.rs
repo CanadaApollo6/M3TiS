@@ -250,6 +250,12 @@ impl Exl3ScaleBank {
     }
 
     #[inline]
+    pub fn slot_owner_key(&self, vram_slot: usize) -> Option<usize> {
+        let k = self.slot_owner.get(vram_slot).copied().unwrap_or(-1);
+        (k >= 0).then_some(k as usize)
+    }
+
+    #[inline]
     pub fn vram_ptr(&self, idx: usize) -> CuDevicePtr {
         self.vram[idx].ptr()
     }

@@ -49,6 +49,17 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
+__device__ __forceinline__ void atomic_max_f32(float* addr, float val) {
+    int* iaddr = reinterpret_cast<int*>(addr);
+    int old = *iaddr;
+    int assumed;
+    do {
+        assumed = old;
+        if (__int_as_float(assumed) >= val) break;
+        old = atomicCAS(iaddr, assumed, __float_as_int(val));
+    } while (assumed != old);
+}
+
 template<bool Merge>
 __device__ __forceinline__ unsigned long long sort_warp_descending(unsigned long long x) {
     const int lane = threadIdx.x & 31;
@@ -1785,7 +1796,15 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     int32_t total_splits,
     const int32_t* __restrict__ ctrl_ptr,
     int32_t bidirectional,
-    const uint32_t* __restrict__ tree_anc_mask
+    const uint32_t* __restrict__ tree_anc_mask,
+    const uint64_t* __restrict__ packed_mask64,
+    int32_t packed_v_rows,
+    float* __restrict__ tile_max_out,
+    int32_t tile_max_stride,
+    const int32_t* __restrict__ sparse_tiles,
+    int32_t n_sparse_tiles,
+    int32_t sparse_local_win,
+    int32_t sparse_row_start
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -1797,16 +1816,35 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
         kv_start_override = ctrl_ptr[2];
     }
 
-    const int kv_len = (tree_anc_mask != nullptr) ? (pos0 + r + 1)
-        : (bidirectional ? (pos0 + rows) : (pos0 + r + 1));
-    const int span = kv_len - kv_start_override;
+    const int kv_len = (packed_mask64 != nullptr)
+        ? ((r < packed_v_rows) ? (pos0 + r + 1) : (pos0 + rows))
+        : ((tree_anc_mask != nullptr) ? (pos0 + r + 1)
+            : (bidirectional ? (pos0 + rows) : (pos0 + r + 1)));
+    const int local_start = (pos0 > sparse_local_win + 64) ? (pos0 - sparse_local_win) : 64;
+    const bool use_sparse = (sparse_tiles != nullptr)
+        && (n_sparse_tiles > 0)
+        && (kv_start_override == 0)
+        && (r >= sparse_row_start)
+        && (pos0 > (n_sparse_tiles + 1) * 64 + sparse_local_win);
+    const bool record_tile_max = (tile_max_out != nullptr)
+        && (tile_max_stride > 0)
+        && (kv_start_override == 0)
+        && !use_sparse
+        && (sparse_row_start == 0 || r < sparse_row_start)
+        && (local_start > 64);
+
+    const int n_sel = n_sparse_tiles * 64;
+    const int span = use_sparse
+        ? (64 + n_sel + (kv_len - local_start))
+        : (kv_len - kv_start_override);
     const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
-    const int t0 = kv_start_override + sp * chunk;
-    const int t1 = (t0 + chunk < kv_len) ? (t0 + chunk) : kv_len;
+    const int i0 = use_sparse ? (sp * chunk) : (kv_start_override + sp * chunk);
+    const int i_end = use_sparse ? span : kv_len;
+    const int i1 = (i0 + chunk < i_end) ? (i0 + chunk) : i_end;
 
     const size_t slot = ((size_t)r * nh_q + h) * total_splits + (split_offset + sp);
     const int d0 = lane * 8;
-    if (t0 >= t1) {
+    if (i0 >= i1) {
         if (lane == 0) {
             part_m[slot] = -1e30f;
             part_l[slot] = 0.0f;
@@ -1819,6 +1857,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
 
     const int groups = nh_q / nh_kv;
     const int kh = h / groups;
+    const int32_t* kh_tiles = use_sparse ? (sparse_tiles + (size_t)kh * (size_t)n_sparse_tiles) : nullptr;
     const uint4 q_u4 = *reinterpret_cast<const uint4*>(q + ((size_t)r * nh_q + h) * 256 + d0);
     const __nv_bfloat162* q_b2 = reinterpret_cast<const __nv_bfloat162*>(&q_u4);
     float q_reg[8];
@@ -1832,8 +1871,29 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     float m_val = -1e30f;
     float l_val = 0.0f;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int t = t0; t < t1; ++t) {
-        if (tree_anc_mask != nullptr && t >= pos0) {
+    int cur_tile = -1;
+    float cur_tmax = -1e30f;
+    for (int idx = i0; idx < i1; ++idx) {
+        int t;
+        if (use_sparse) {
+            if (idx < 64) {
+                t = idx;
+            } else if (idx < 64 + n_sel) {
+                const int rel_s = idx - 64;
+                const int tile_id = kh_tiles[rel_s >> 6];
+                if (tile_id < 0) continue;
+                t = 64 + tile_id * 64 + (rel_s & 63);
+                if (t >= local_start) continue;
+            } else {
+                t = local_start + (idx - 64 - n_sel);
+            }
+        } else {
+            t = idx;
+        }
+        if (packed_mask64 != nullptr && t >= pos0) {
+            const int rel = t - pos0;
+            if (rel >= 64 || ((packed_mask64[r] >> rel) & 1ULL) == 0ULL) continue;
+        } else if (tree_anc_mask != nullptr && t >= pos0) {
             const int rel = t - pos0;
             if (rel >= 32 || ((tree_anc_mask[r] >> rel) & 1u) == 0u) continue;
         }
@@ -1848,6 +1908,18 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
             dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
         }
         const float score = m3tis_q35::warp_sum(dot);
+        if (record_tile_max && t >= 64 && t < local_start) {
+            const int tid64 = (t - 64) >> 6;
+            if (tid64 != cur_tile) {
+                if (cur_tile >= 0 && cur_tile < tile_max_stride && lane == 0) {
+                    m3tis_q35::atomic_max_f32(tile_max_out + (size_t)kh * (size_t)tile_max_stride + (size_t)cur_tile, cur_tmax);
+                }
+                cur_tile = tid64;
+                cur_tmax = score;
+            } else {
+                cur_tmax = fmaxf(cur_tmax, score);
+            }
+        }
         const float m_new = fmaxf(m_val, score);
         const float alpha = __expf(m_val - m_new);
         const float p = __expf(score - m_new);
@@ -1862,6 +1934,9 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
             acc[2 * i]     = fmaf(p, vf.x, acc[2 * i] * alpha);
             acc[2 * i + 1] = fmaf(p, vf.y, acc[2 * i + 1] * alpha);
         }
+    }
+    if (record_tile_max && cur_tile >= 0 && cur_tile < tile_max_stride && lane == 0) {
+        m3tis_q35::atomic_max_f32(tile_max_out + (size_t)kh * (size_t)tile_max_stride + (size_t)cur_tile, cur_tmax);
     }
 
     if (lane == 0) {
@@ -1894,7 +1969,15 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     int32_t total_splits,
     const int32_t* __restrict__ ctrl_ptr,
     int32_t bidirectional,
-    const uint32_t* __restrict__ tree_anc_mask
+    const uint32_t* __restrict__ tree_anc_mask,
+    const uint64_t* __restrict__ packed_mask64,
+    int32_t packed_v_rows,
+    float* __restrict__ tile_max_out,
+    int32_t tile_max_stride,
+    const int32_t* __restrict__ sparse_tiles,
+    int32_t n_sparse_tiles,
+    int32_t sparse_local_win,
+    int32_t sparse_row_start
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -1907,12 +1990,32 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     }
 
     const int nr = (rows - r0 < 4) ? (rows - r0) : 4;
-    const int kv_max = (tree_anc_mask != nullptr) ? (pos0 + r0 + nr)
-        : (bidirectional ? (pos0 + rows) : (pos0 + r0 + nr));
-    const int span = kv_max - kv_start_override;
+    const bool all_verify_cta = (packed_mask64 != nullptr) && (r0 + nr <= packed_v_rows);
+    const int kv_max = (packed_mask64 != nullptr)
+        ? (all_verify_cta ? (pos0 + r0 + nr) : (pos0 + rows))
+        : ((tree_anc_mask != nullptr) ? (pos0 + r0 + nr)
+            : (bidirectional ? (pos0 + rows) : (pos0 + r0 + nr)));
+    const int local_start = (pos0 > sparse_local_win + 64) ? (pos0 - sparse_local_win) : 64;
+    const bool use_sparse = (sparse_tiles != nullptr)
+        && (n_sparse_tiles > 0)
+        && (kv_start_override == 0)
+        && (r0 >= sparse_row_start)
+        && (pos0 > (n_sparse_tiles + 1) * 64 + sparse_local_win);
+    const bool record_tile_max = (tile_max_out != nullptr)
+        && (tile_max_stride > 0)
+        && (kv_start_override == 0)
+        && !use_sparse
+        && (sparse_row_start == 0 || r0 + nr <= sparse_row_start)
+        && (local_start > 64);
+
+    const int n_sel = n_sparse_tiles * 64;
+    const int span = use_sparse
+        ? (64 + n_sel + (kv_max - local_start))
+        : (kv_max - kv_start_override);
     const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
-    const int t0 = kv_start_override + sp * chunk;
-    const int t1 = (t0 + chunk < kv_max) ? (t0 + chunk) : kv_max;
+    const int i0 = use_sparse ? (sp * chunk) : (kv_start_override + sp * chunk);
+    const int i_end = use_sparse ? span : kv_max;
+    const int i1 = (i0 + chunk < i_end) ? (i0 + chunk) : i_end;
     const int d0 = lane * 8;
 
     float q_reg[4][8];
@@ -1923,7 +2026,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
         l_val[j] = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[j][i] = 0.0f;
-        if (j < nr && t0 < t1) {
+        if (j < nr && i0 < i1) {
             const uint4 q_u4 = *reinterpret_cast<const uint4*>(q + ((size_t)(r0 + j) * nh_q + h) * 256 + d0);
             const __nv_bfloat162* q_b2 = reinterpret_cast<const __nv_bfloat162*>(&q_u4);
 #pragma unroll
@@ -1937,7 +2040,26 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
 
     const int groups = nh_q / nh_kv;
     const int kh = h / groups;
-    for (int t = t0; t < t1; ++t) {
+    const int32_t* kh_tiles = use_sparse ? (sparse_tiles + (size_t)kh * (size_t)n_sparse_tiles) : nullptr;
+    int cur_tile = -1;
+    float cur_tmax = -1e30f;
+    for (int idx = i0; idx < i1; ++idx) {
+        int t;
+        if (use_sparse) {
+            if (idx < 64) {
+                t = idx;
+            } else if (idx < 64 + n_sel) {
+                const int rel_s = idx - 64;
+                const int tile_id = kh_tiles[rel_s >> 6];
+                if (tile_id < 0) continue;
+                t = 64 + tile_id * 64 + (rel_s & 63);
+                if (t >= local_start) continue;
+            } else {
+                t = local_start + (idx - 64 - n_sel);
+            }
+        } else {
+            t = idx;
+        }
         const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d0;
         const uint4 k_u4 = __ldg(reinterpret_cast<const uint4*>(k_cache + kv_off));
         const __nv_bfloat162* k_b2 = reinterpret_cast<const __nv_bfloat162*>(&k_u4);
@@ -1953,6 +2075,13 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
         for (int j = 0; j < 4; ++j) {
             if (j >= nr) {
                 vis[j] = false;
+            } else if (packed_mask64 != nullptr) {
+                if (t < pos0) {
+                    vis[j] = true;
+                } else {
+                    const int rel = t - pos0;
+                    vis[j] = (rel < 64) && (((packed_mask64[r0 + j] >> rel) & 1ULL) != 0ULL);
+                }
             } else if (tree_anc_mask != nullptr) {
                 if (t < pos0) {
                     vis[j] = true;
@@ -1965,6 +2094,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
             }
         }
         float alpha_j[4], p_j[4];
+        float row_max_sc = -1e30f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (vis[j]) {
@@ -1972,6 +2102,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
                 const float score = m3tis_q35::warp_sum(dot);
+                row_max_sc = fmaxf(row_max_sc, score);
                 const float m_new = fmaxf(m_val[j], score);
                 alpha_j[j] = __expf(m_val[j] - m_new);
                 p_j[j] = __expf(score - m_new);
@@ -1980,6 +2111,18 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
             } else {
                 alpha_j[j] = 1.0f;
                 p_j[j] = 0.0f;
+            }
+        }
+        if (record_tile_max && t >= 64 && t < local_start) {
+            const int tid64 = (t - 64) >> 6;
+            if (tid64 != cur_tile) {
+                if (cur_tile >= 0 && cur_tile < tile_max_stride && lane == 0) {
+                    m3tis_q35::atomic_max_f32(tile_max_out + (size_t)kh * (size_t)tile_max_stride + (size_t)cur_tile, cur_tmax);
+                }
+                cur_tile = tid64;
+                cur_tmax = row_max_sc;
+            } else {
+                cur_tmax = fmaxf(cur_tmax, row_max_sc);
             }
         }
         const uint4 v_u4 = __ldg(reinterpret_cast<const uint4*>(v_cache + kv_off));
@@ -2000,6 +2143,9 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
                 for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(pj, vf[i], acc[j][i] * aj);
             }
         }
+    }
+    if (record_tile_max && cur_tile >= 0 && cur_tile < tile_max_stride && lane == 0) {
+        m3tis_q35::atomic_max_f32(tile_max_out + (size_t)kh * (size_t)tile_max_stride + (size_t)cur_tile, cur_tmax);
     }
 
 #pragma unroll
@@ -4338,7 +4484,9 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_solospec_topk20_logp_f32(
     }
 }
 
-// 12e. LiteTree plain RMSNorm (eps=1e-5) -> BF16, plus optional `none0[rows]` from top-K log-probs.
+// 12e. LiteTree plain RMSNorm -> BF16, plus optional `none0[rows]` from top-K log-probs.
+// - Two-Pass (`litetree_head.py`): `eps=1e-5`, `round_inv_bf16=0`, `none_floor=1e-6`.
+// - One-Pass (`head.py:16-18` `rms_bf16`): `eps=1e-6`, `round_inv_bf16=1`, `none_floor=1e-7`.
 // Launch: grid(rows, 1, 1), block(256, 1, 1)
 __global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
     const void* __restrict__ x,
@@ -4348,7 +4496,10 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
     int32_t rows,
     int32_t dim,
     int32_t in_f32,
-    int32_t K
+    int32_t K,
+    float eps,
+    int32_t round_inv_bf16,
+    float none_floor
 ) {
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -4361,7 +4512,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
     if (in_f32) {
         const float* xr = reinterpret_cast<const float*>(x) + (size_t)r * dim;
         for (int i = tid; i < dim; i += 256) {
-            const float v = xr[i];
+            const float v = round_inv_bf16 ? __bfloat162float(__float2bfloat16_rn(xr[i])) : xr[i];
             sq = fmaf(v, v, sq);
         }
     } else {
@@ -4377,7 +4528,11 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
     if (warp == 0) {
         float tot = (lane < 8) ? smem[lane] : 0.0f;
         tot = m3tis_q35::warp_sum(tot);
-        if (lane == 0) smem[0] = rsqrtf(tot / (float)dim + 1e-5f);
+        if (lane == 0) {
+            float inv0 = rsqrtf(tot / (float)dim + eps);
+            if (round_inv_bf16) inv0 = __bfloat162float(__float2bfloat16_rn(inv0));
+            smem[0] = inv0;
+        }
     }
     __syncthreads();
     const float inv = smem[0];
@@ -4386,7 +4541,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
     if (in_f32) {
         const float* xr = reinterpret_cast<const float*>(x) + (size_t)r * dim;
         for (int i = tid; i < dim; i += 256) {
-            dst[i] = __float2bfloat16_rn(xr[i] * inv);
+            const float v = round_inv_bf16 ? __bfloat162float(__float2bfloat16_rn(xr[i])) : xr[i];
+            dst[i] = __float2bfloat16_rn(v * inv);
         }
     } else {
         const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x) + (size_t)r * dim;
@@ -4404,7 +4560,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
         const float s = m3tis_q35::warp_sum(e);
         if (lane == 0) {
             const float mass = fminf(logf(s) + m, 0.0f);
-            none0_out[r] = logf(fmaxf(-expm1f(mass), 1e-6f));
+            none0_out[r] = logf(fmaxf(-expm1f(mass), none_floor));
         }
     }
 }
@@ -4738,6 +4894,751 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_litetree_score_f32(
         if (lane < K) {
             out_scores[((size_t)j * NS + (size_t)s) * K + (size_t)lane] = zc - lse;
         }
+    }
+}
+
+// =================================================================================================
+// SoloSpec Phase 3 Kernels:
+// - Strided FP32/BF16 LoRA residual adds (generalized multi-projection & row-selective One-Pass)
+// - Sparse Draft Attention top-K 64-key tile selector (`m3tis_qwen35_select_sparse_tiles`)
+// - One-Pass LiteTree scorer (`head.py::OnePassScorer`, R=256, affine LN, live_rows tail mask)
+// - MoE Block-Shared & VRAM-Only Lossy Draft Router (`arXiv:2612.23239` App A.3 Eq. 9)
+// =================================================================================================
+
+// 13a. Add `[rows, cols]` FP32 into strided FP32 `[..., dst_stride]` at `(dst_row_off, dst_col_off)`.
+// Launch: grid((rows * cols + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_add_strided_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int32_t rows,
+    int32_t cols,
+    int32_t dst_stride,
+    int32_t dst_row_off,
+    int32_t dst_col_off
+) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int tot = rows * cols;
+    if (idx >= tot) return;
+    const int r = idx / cols;
+    const int c = idx % cols;
+    const size_t doff = (size_t)(dst_row_off + r) * (size_t)dst_stride + (size_t)(dst_col_off + c);
+    dst[doff] += src[idx];
+}
+
+// 13b. Add `[rows, cols]` FP32 residual into strided BF16 `[..., dst_stride]` at `(dst_row_off, dst_col_off)`.
+// Launch: grid((rows * cols + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_add_strided_bf16_f32(
+    __nv_bfloat16* __restrict__ dst,
+    const float* __restrict__ src,
+    int32_t rows,
+    int32_t cols,
+    int32_t dst_stride,
+    int32_t dst_row_off,
+    int32_t dst_col_off
+) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int tot = rows * cols;
+    if (idx >= tot) return;
+    const int r = idx / cols;
+    const int c = idx % cols;
+    const size_t doff = (size_t)(dst_row_off + r) * (size_t)dst_stride + (size_t)(dst_col_off + c);
+    dst[doff] = __float2bfloat16_rn(__bfloat162float(dst[doff]) + src[idx]);
+}
+
+// 13c. Select top-`k_tiles` (`<= 128`) 64-key KV tiles per `(full_layer, kv_head)` from per-tile max
+// logits recorded during exact verify, sort chosen tile IDs ascending for sequential HBM reads, and
+// reset `tile_max` to `-1e30f` for the next verify pass. Fully CUDA Graph safe via `ctrl_ptr`.
+// Launch: grid(num_full, nh_kv, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_select_sparse_tiles(
+    float* __restrict__ tile_max,        // [num_full, nh_kv, max_tiles]
+    int32_t* __restrict__ sparse_tiles,  // [num_full, nh_kv, k_tiles]
+    int32_t num_full,
+    int32_t nh_kv,
+    int32_t max_tiles,
+    int32_t k_tiles,
+    int32_t n_valid_tiles,
+    int32_t sparse_local_win,
+    const int32_t* __restrict__ ctrl_ptr,
+    int32_t is_tiered
+) {
+    const int fi = blockIdx.x;
+    const int kh = blockIdx.y;
+    if (fi >= num_full || kh >= nh_kv) return;
+    if (ctrl_ptr != nullptr) {
+        if (is_tiered) {
+            n_valid_tiles = ctrl_ptr[1] / 64;
+        } else {
+            const int avail = ctrl_ptr[0] - sparse_local_win - 64;
+            n_valid_tiles = (avail > 0) ? (avail / 64) : 0;
+        }
+    }
+    if (n_valid_tiles > max_tiles) n_valid_tiles = max_tiles;
+    if (n_valid_tiles < 0) n_valid_tiles = 0;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float* row_max = tile_max + ((size_t)fi * (size_t)nh_kv + (size_t)kh) * (size_t)max_tiles;
+    int32_t* row_out = sparse_tiles + ((size_t)fi * (size_t)nh_kv + (size_t)kh) * (size_t)k_tiles;
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ int32_t chosen[128];
+    __shared__ int32_t s_win;
+
+    const int eff_k = min(min(k_tiles, 128), n_valid_tiles);
+    for (int p = 0; p < eff_k; ++p) {
+        float best_v = -1e35f;
+        int32_t best_i = -1;
+        for (int t = tid; t < n_valid_tiles; t += 256) {
+            const float v = row_max[t];
+            if (v > best_v || (v == best_v && (best_i < 0 || t < best_i))) {
+                best_v = v;
+                best_i = t;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            sm_v[warp] = best_v;
+            sm_i[warp] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = -1e35f;
+            int32_t gi = -1;
+            for (int w = 0; w < 8; ++w) {
+                if (sm_i[w] >= 0 && (sm_v[w] > gv || (sm_v[w] == gv && (gi < 0 || sm_i[w] < gi)))) {
+                    gv = sm_v[w];
+                    gi = sm_i[w];
+                }
+            }
+            s_win = gi;
+            chosen[p] = gi;
+            if (gi >= 0) row_max[gi] = -1e36f;
+        }
+        __syncthreads();
+    }
+
+    // Sort `chosen[0..eff_k]` ascending on thread 0 (eff_k <= 128 -> tiny insertion sort, ~2 us).
+    if (tid == 0) {
+        for (int i = 1; i < eff_k; ++i) {
+            const int32_t key = chosen[i];
+            int j = i - 1;
+            while (j >= 0 && chosen[j] > key) {
+                chosen[j + 1] = chosen[j];
+                --j;
+            }
+            chosen[j + 1] = key;
+        }
+    }
+    __syncthreads();
+    if (tid < k_tiles) {
+        row_out[tid] = (tid < eff_k) ? chosen[tid] : -1;
+    }
+    // Reset `tile_max` to `-1e30f` for the next verify pass.
+    for (int t = tid; t < max_tiles; t += 256) {
+        row_max[t] = -1e30f;
+    }
+}
+
+// 13d. Fill inactive tail rows `[live_rows..total_rows)` for One-Pass LiteTree scoring
+// (`ids = mask_id`, `lp = -60.0f`, `none0 = -60.0f`, `h_norm_bf16 = 0`; optionally zeros `h` at `j >= 16`).
+// Launch: grid(total_rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_litetree_mask_tail(
+    int32_t* __restrict__ ids,            // [total_rows, 20]
+    float* __restrict__ lp,               // [total_rows, 20]
+    float* __restrict__ none0,            // [total_rows]
+    __nv_bfloat16* __restrict__ h_norm,   // nullable [total_rows, dim]
+    int32_t total_rows,
+    int32_t live_rows,
+    int32_t dim,
+    int32_t mask_id,
+    int32_t zero_h_ge16
+) {
+    const int r = blockIdx.x;
+    if (r >= total_rows) return;
+    const int tid = threadIdx.x;
+    if (r >= live_rows) {
+        if (tid < 20) {
+            ids[(size_t)r * 20 + tid] = mask_id;
+            lp[(size_t)r * 20 + tid] = -60.0f;
+        }
+        if (tid == 0 && none0 != nullptr) {
+            none0[r] = -60.0f;
+        }
+    }
+    if (h_norm != nullptr && (r >= live_rows || (zero_h_ge16 != 0 && r >= 16))) {
+        __nv_bfloat16* dst = h_norm + (size_t)r * (size_t)dim;
+        const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+        for (int i = tid; i < dim; i += 256) dst[i] = z;
+    }
+}
+
+// 13e. Affine LayerNorm (eps=1e-5) on FP32 [rows, dim] for One-Pass LiteTree (`ln_h`, `ln_u`).
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_litetree_layernorm_affine_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w, // [dim]
+    const float* __restrict__ b, // [dim]
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t dim
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[8];
+    __shared__ float s_mu;
+    __shared__ float s_inv;
+
+    const float* xr = x + (size_t)r * dim;
+    float s1 = 0.0f;
+    for (int i = tid; i < dim; i += 256) s1 += xr[i];
+    s1 = m3tis_q35::warp_sum(s1);
+    if (lane == 0) smem[warp] = s1;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) s_mu = tot / (float)dim;
+    }
+    __syncthreads();
+    const float mu = s_mu;
+
+    float s2 = 0.0f;
+    for (int i = tid; i < dim; i += 256) {
+        const float d = xr[i] - mu;
+        s2 = fmaf(d, d, s2);
+    }
+    s2 = m3tis_q35::warp_sum(s2);
+    if (lane == 0) smem[warp] = s2;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) s_inv = rsqrtf(tot / (float)dim + 1e-5f);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+
+    float* dst = out + (size_t)r * dim;
+    for (int i = tid; i < dim; i += 256) {
+        dst[i] = (xr[i] - mu) * inv * w[i] + b[i];
+    }
+}
+
+// 13f. Exact One-Pass LiteTree candidate scorer (`NVlabs/SoloSpec/serving/sglang_qwen38_onepass/head.py`,
+// `D=31, K=20, NS=21, R=256, MH=32, HID<=1024, NO=22`).
+// Launch: grid(31, 21, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_litetree_onepass_score_f32(
+    const int32_t* __restrict__ ids,      // [31, 20] raw vocab IDs
+    const int32_t* __restrict__ uids,     // [31, 20] unique-table indices in 0..U-1
+    const float* __restrict__ lp,         // [31, 20] log-probs
+    const float* __restrict__ none_lp,    // [31] residual log-prob outside top-20
+    const float* __restrict__ hm,         // [31, 32] compressed_h = Wm(h)
+    const float* __restrict__ proj_h,     // [31, 256] projected_h = ln_h(Wh(h))
+    const float* __restrict__ m_proj_h,   // [31, 256] proj_h @ M^T
+    const float* __restrict__ w1_t,       // [147, hid] transposed mlp1.weight
+    const float* __restrict__ b1,         // [hid]
+    const float* __restrict__ w2,         // [22, hid] mlp2.weight
+    const float* __restrict__ b2,         // [22]
+    const float* __restrict__ cross_w,    // [42] = [cross_prev(21), cross_next(21)]
+    const float* __restrict__ g,          // [31, 256]
+    const float* __restrict__ gh,         // [31, 256]
+    const float* __restrict__ log_a,      // [31]
+    const float* __restrict__ tlat,       // [31, 21, 20]
+    const float* __restrict__ eqw,        // [31]
+    const float* __restrict__ bn,         // [31]
+    const float* __restrict__ unary_u,    // [U]
+    const float* __restrict__ parent_u,   // [U, 256]
+    const float* __restrict__ child_u,    // [U, 256]
+    float* __restrict__ out_scores,       // [31, 21, 20]
+    int32_t hid,
+    int32_t root_id,
+    int32_t u_root,
+    int32_t mask_id
+) {
+    constexpr int D = 31;
+    constexpr int K = 20;
+    constexpr int NS = 21;
+    constexpr int R = 256;
+    constexpr int MH = 32;
+    constexpr int NO = 22;
+    constexpr float INV_SQRT_R = 0.0625f; // 1 / sqrt(256)
+
+    const int j = blockIdx.x;
+    const int s = blockIdx.y;
+    if (j >= D || s >= NS) return;
+    const int tid = threadIdx.x; // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const bool valid_slot = ((j == 0) == (s == K));
+    if (!valid_slot) {
+        if (tid < K) {
+            out_scores[((size_t)j * NS + (size_t)s) * K + (size_t)tid] = -1e9f;
+        }
+        return;
+    }
+
+    __shared__ float act_sh[1024];
+    __shared__ float q_sh[R];
+    __shared__ int32_t ids_j[K];
+    __shared__ int32_t uids_j[K];
+    __shared__ float lp_j[K];
+    __shared__ float lp_prev[K];
+    __shared__ float hm_j[MH];
+    __shared__ float cross_sh[K];
+    __shared__ float eqm_sh[K];
+    __shared__ float o_sh[NO];
+    __shared__ float qv_sh[K];
+    __shared__ int32_t s_ptok;
+    __shared__ int32_t s_uptok;
+    __shared__ int32_t s_pin;
+    __shared__ float s_plp;
+    __shared__ float s_soft_miss;
+
+    if (tid < K) {
+        ids_j[tid] = ids[j * K + tid];
+        uids_j[tid] = uids[j * K + tid];
+        lp_j[tid] = lp[j * K + tid];
+        lp_prev[tid] = (j >= 1) ? lp[(j - 1) * K + tid] : 0.0f;
+    }
+    if (tid < MH) {
+        hm_j[tid] = hm[j * MH + tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const bool has_par = (j >= 1) && (s < K);
+        const int32_t ptok = has_par ? ids[(j - 1) * K + s] : root_id;
+        const int32_t uptok = has_par ? uids[(j - 1) * K + s] : u_root;
+        const float plp = has_par ? lp[(j - 1) * K + s] : 0.0f;
+        int32_t pin = K;
+        for (int c = 0; c < K; ++c) {
+            if (ids_j[c] == ptok) {
+                pin = c;
+                break;
+            }
+        }
+        float sum8 = 0.0f;
+        for (int c = 0; c < 8; ++c) sum8 += expf(lp_j[c]);
+        s_soft_miss = logf(fmaxf(1.0f - sum8, 1e-7f));
+        s_ptok = ptok;
+        s_uptok = uptok;
+        s_pin = pin;
+        s_plp = plp;
+    }
+    __syncthreads();
+
+    const int32_t ptok = s_ptok;
+    const int32_t uptok = s_uptok;
+    const int32_t pin = s_pin;
+    const float plp = s_plp;
+    const float soft_miss = s_soft_miss;
+
+    if (tid < K) {
+        const int32_t id_c = ids_j[tid];
+        eqm_sh[tid] = (id_c == ptok) ? 1.0f : 0.0f;
+        int rp = K;
+        if (j == 0) {
+            if (id_c == root_id) rp = 0;
+            else if (id_c == mask_id) rp = 1;
+        } else {
+            const int32_t* ids_p = ids + (j - 1) * K;
+            for (int cc = 0; cc < K; ++cc) {
+                if (ids_p[cc] == id_c) {
+                    rp = cc;
+                    break;
+                }
+            }
+        }
+        int rn = K;
+        if (j + 1 < D) {
+            const int32_t* ids_n = ids + (j + 1) * K;
+            for (int cc = 0; cc < K; ++cc) {
+                if (ids_n[cc] == id_c) {
+                    rn = cc;
+                    break;
+                }
+            }
+        }
+        cross_sh[tid] = cross_w[rp] + cross_w[NS + rn];
+    }
+
+    const float* par_vec = parent_u + (size_t)uptok * R;
+    const float* g_j = g + (size_t)j * R;
+    const float* mh_j = m_proj_h + (size_t)j * R;
+    const float* gh_j = gh + (size_t)j * R;
+    const float* ph_j = proj_h + (size_t)j * R;
+
+    for (int h = tid; h < R; h += 128) {
+        q_sh[h] = fmaf(par_vec[h], g_j[h] + mh_j[h], gh_j[h] * ph_j[h]);
+    }
+    for (int h = tid; h < hid; h += 128) {
+        float pre = b1[h]
+            + soft_miss * w1_t[(size_t)40 * hid + h]
+            + w1_t[(size_t)(41 + j) * hid + h]
+            + w1_t[(size_t)(72 + s) * hid + h]
+            + plp * w1_t[(size_t)93 * hid + h]
+            + w1_t[(size_t)(94 + pin) * hid + h];
+#pragma unroll 4
+        for (int c = 0; c < K; ++c) {
+            pre = fmaf(lp_j[c], w1_t[(size_t)c * hid + h], pre);
+        }
+        if (j >= 1) {
+#pragma unroll 4
+            for (int c = 0; c < K; ++c) {
+                pre = fmaf(lp_prev[c], w1_t[(size_t)(K + c) * hid + h], pre);
+            }
+        }
+#pragma unroll 4
+        for (int im = 0; im < MH; ++im) {
+            pre = fmaf(hm_j[im], w1_t[(size_t)(115 + im) * hid + h], pre);
+        }
+        act_sh[h] = m3tis_q35::silu_f32(pre);
+    }
+    __syncthreads();
+
+    for (int oo = warp; oo < NO; oo += 4) {
+        const float* w2_row = w2 + (size_t)oo * hid;
+        float acc = 0.0f;
+        for (int i = lane; i < hid; i += 32) {
+            acc = fmaf(act_sh[i], w2_row[i], acc);
+        }
+        acc = m3tis_q35::warp_sum(acc);
+        if (lane == 0) o_sh[oo] = acc + b2[oo];
+    }
+
+    for (int c = warp; c < K; c += 4) {
+        const float* ch_vec = child_u + (size_t)uids_j[c] * R;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = lane; i < R; i += 32) {
+            acc = fmaf(q_sh[i], ch_vec[i], acc);
+        }
+        acc = m3tis_q35::warp_sum(acc);
+        if (lane == 0) qv_sh[c] = acc * INV_SQRT_R;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const float temp = expf(log_a[j] + o_sh[K + 1]);
+        const float zn = none_lp[j] + bn[j] + o_sh[K];
+        const float neg_inf = -__int_as_float(0x7f800000);
+        float zc = neg_inf;
+        if (lane < K) {
+            const size_t t_off = ((size_t)j * NS + (size_t)s) * K + (size_t)lane;
+            zc = temp * lp_j[lane]
+                + o_sh[lane]
+                + tlat[t_off]
+                + unary_u[uids_j[lane]]
+                + cross_sh[lane]
+                + eqw[j] * eqm_sh[lane]
+                + qv_sh[lane];
+        }
+        float m = m3tis_q35::warp_max(zc);
+        m = fmaxf(m, zn);
+        const float e = (lane < K) ? expf(zc - m) : 0.0f;
+        const float sum_e = m3tis_q35::warp_sum(e) + expf(zn - m);
+        const float lse = m + logf(sum_e);
+        if (lane < K) {
+            out_scores[((size_t)j * NS + (size_t)s) * K + (size_t)lane] = zc - lse;
+        }
+    }
+}
+
+// 13g. SoloSpec MoE Block-Shared & VRAM-Only Lossy Draft Router (`arXiv:2612.23239` App A.3 Eq. 9).
+// Selects ONE shared expert set `S` of size `draft_k` (`<= top_k`) for all `rows` (`<= 32`) of the
+// draft block using depth-decaying pooled probabilities `nu_r * rho_{r,e}` + reserves (top-2 of
+// draft row 1, top-2 of pending row 0, top-1 of draft rows 2 & 3), optionally restricted strictly
+// to Tier-1 VRAM-resident experts (`layer_map[e] >= 0`) so 3-tier offloaded MoEs incur ZERO PCIe
+// or NVMe misses on draft passes while target verification stays 100% lossless!
+// Also populates pre-grouped EXL3 `(uids, ucount, members)` directly for zero-sync GPU execution.
+// Launch: grid(1, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_block_shared_route(
+    const float* __restrict__ logits,      // [rows, logits_stride] (first E cols = router, opt col E = sh_gate)
+    int32_t logits_stride,
+    const int32_t* __restrict__ layer_map, // nullable [E] (>= 0 VRAM slot, < 0 RAM/NVMe)
+    int32_t* __restrict__ out_picks,       // nullable [rows, top_k]
+    int32_t* __restrict__ out_mapped,      // nullable [rows, top_k]
+    float* __restrict__ out_wts,           // [rows, top_k]
+    int32_t* __restrict__ out_uids,        // nullable [top_k]
+    int32_t* __restrict__ out_ucount,      // nullable [1]
+    int32_t* __restrict__ out_members,     // nullable [top_k * rows]
+    float* __restrict__ out_sh_gate,       // nullable [rows]
+    int32_t rows,
+    int32_t E,
+    int32_t top_k,
+    int32_t draft_k,
+    int32_t vram_slots,
+    int32_t vram_only,
+    float eta
+) {
+    if (rows <= 0 || E <= 0 || E > 512 || top_k <= 0 || top_k > 16) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float sh_row[512];
+    __shared__ float sh_pool[512];
+    __shared__ uint8_t sh_elig[512];
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ float s_max;
+    __shared__ float s_inv;
+    __shared__ int32_t s_res[6];
+    __shared__ int32_t s_sel[16];
+    __shared__ int32_t s_nsel;
+    __shared__ int32_t s_elig_cnt;
+
+    for (int e = tid; e < E; e += 256) {
+        sh_pool[e] = 0.0f;
+        const bool ok = (layer_map == nullptr || vram_only == 0)
+            ? true
+            : (layer_map[e] >= 0 && layer_map[e] < vram_slots);
+        sh_elig[e] = ok ? 1u : 0u;
+    }
+    if (tid < 6) s_res[tid] = -1;
+    __syncthreads();
+
+    // Count eligible experts; if `vram_only` finds 0 VRAM experts on a cold layer, fall back to all.
+    {
+        int cnt = 0;
+        for (int e = tid; e < E; e += 256) cnt += (int)sh_elig[e];
+        cnt = (int)m3tis_q35::warp_sum((float)cnt);
+        if (lane == 0) sm_i[warp] = cnt;
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            for (int w = 0; w < 8; ++w) tot += sm_i[w];
+            s_elig_cnt = tot;
+        }
+        __syncthreads();
+        const int32_t elig0 = s_elig_cnt;
+        __syncthreads();
+        if (elig0 == 0) {
+            for (int e = tid; e < E; e += 256) sh_elig[e] = 1u;
+            if (tid == 0) s_elig_cnt = E;
+            __syncthreads();
+        }
+    }
+
+    auto compute_row_softmax = [&](int r) {
+        const float* lr = logits + (size_t)r * (size_t)logits_stride;
+        float lmax = -1e30f;
+        for (int e = tid; e < E; e += 256) lmax = fmaxf(lmax, lr[e]);
+        lmax = m3tis_q35::warp_max(lmax);
+        if (lane == 0) sm_v[warp] = lmax;
+        __syncthreads();
+        if (warp == 0) {
+            float m = (lane < 8) ? sm_v[lane] : -1e30f;
+            m = m3tis_q35::warp_max(m);
+            if (lane == 0) s_max = m;
+        }
+        __syncthreads();
+        const float mv = s_max;
+        float lsum = 0.0f;
+        for (int e = tid; e < E; e += 256) {
+            const float p = expf(lr[e] - mv);
+            sh_row[e] = p;
+            lsum += p;
+        }
+        lsum = m3tis_q35::warp_sum(lsum);
+        if (lane == 0) sm_v[warp] = lsum;
+        __syncthreads();
+        if (warp == 0) {
+            float s = (lane < 8) ? sm_v[lane] : 0.0f;
+            s = m3tis_q35::warp_sum(s);
+            if (lane == 0) s_inv = 1.0f / fmaxf(s, 1e-30f);
+        }
+        __syncthreads();
+        const float inv = s_inv;
+        for (int e = tid; e < E; e += 256) sh_row[e] *= inv;
+        __syncthreads();
+    };
+
+    auto pick_top_elig = [&](const float* arr, int32_t exclude0) -> int32_t {
+        float bv = -1.0f;
+        int32_t bi = -1;
+        for (int e = tid; e < E; e += 256) {
+            if (sh_elig[e] && e != exclude0) {
+                const float v = arr[e];
+                if (v > bv || (v == bv && (bi < 0 || e < bi))) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            sm_v[warp] = bv;
+            sm_i[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = -1.0f;
+            int32_t gi = -1;
+            for (int w = 0; w < 8; ++w) {
+                if (sm_i[w] >= 0 && (sm_v[w] > gv || (sm_v[w] == gv && (gi < 0 || sm_i[w] < gi)))) {
+                    gv = sm_v[w];
+                    gi = sm_i[w];
+                }
+            }
+            sm_i[0] = gi;
+        }
+        __syncthreads();
+        const int32_t res = sm_i[0];
+        __syncthreads();
+        return res;
+    };
+
+    // Pass 1: pool weighted probabilities `nu_r * rho_{r,e}` + capture Appendix A.3 reserves.
+    float nu_sum = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        if (out_sh_gate != nullptr && tid == 0) {
+            out_sh_gate[r] = logits[(size_t)r * (size_t)logits_stride + (size_t)E];
+        }
+        compute_row_softmax(r);
+        float nu = 0.0f;
+        if (rows == 1) {
+            nu = 1.0f;
+        } else if (rows == 8) {
+            static constexpr float NU8[8] = {0.0f, 10.0f, 8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f};
+            nu = NU8[r];
+        } else if (r >= 1) {
+            nu = (float)(rows - r + 2);
+        }
+        nu_sum += nu;
+        if (nu > 0.0f) {
+            for (int e = tid; e < E; e += 256) sh_pool[e] = fmaf(nu, sh_row[e], sh_pool[e]);
+        }
+        __syncthreads();
+
+        // Reserve order (App A.3): top-2 of draft row 1 (`s_res[0..2]`), top-2 of pending row 0 (`s_res[2..4]`),
+        // top-1 of draft row 2 (`s_res[4]`), top-1 of draft row 3 (`s_res[5]`).
+        if (r == 1) {
+            const int32_t a = pick_top_elig(sh_row, -1);
+            const int32_t b = pick_top_elig(sh_row, a);
+            if (tid == 0) { s_res[0] = a; s_res[1] = b; }
+        } else if (r == 0) {
+            const int32_t a = pick_top_elig(sh_row, -1);
+            const int32_t b = pick_top_elig(sh_row, a);
+            if (tid == 0) { s_res[2] = a; s_res[3] = b; }
+        } else if (r == 2) {
+            const int32_t a = pick_top_elig(sh_row, -1);
+            if (tid == 0) s_res[4] = a;
+        } else if (r == 3) {
+            const int32_t a = pick_top_elig(sh_row, -1);
+            if (tid == 0) s_res[5] = a;
+        }
+        __syncthreads();
+    }
+
+    if (nu_sum > 0.0f) {
+        const float inv_nu = 1.0f / nu_sum;
+        for (int e = tid; e < E; e += 256) sh_pool[e] *= inv_nu;
+    }
+    __syncthreads();
+
+    // Assemble shared set `S[0..k_eff]` from reserves first, then highest pooled score.
+    const int k_eff = min(min(draft_k, top_k), s_elig_cnt);
+    if (tid == 0) {
+        int nsel = 0;
+        for (int i = 0; i < 6 && nsel < k_eff; ++i) {
+            const int32_t cand = s_res[i];
+            if (cand < 0 || cand >= E || !sh_elig[cand]) continue;
+            bool dup = false;
+            for (int j = 0; j < nsel; ++j) {
+                if (s_sel[j] == cand) { dup = true; break; }
+            }
+            if (!dup) {
+                s_sel[nsel++] = cand;
+                sh_elig[cand] = 0u; // mark already picked
+            }
+        }
+        s_nsel = nsel;
+    }
+    __syncthreads();
+
+    while (s_nsel < k_eff) {
+        const int32_t next_e = pick_top_elig(sh_pool, -1);
+        if (next_e < 0) break;
+        if (tid == 0) {
+            s_sel[s_nsel++] = next_e;
+            sh_elig[next_e] = 0u;
+        }
+        __syncthreads();
+    }
+    const int nsel = s_nsel;
+
+    // Pass 2: compute Eq. (9) per-row renormalized gates `rho_{r,e}^eta / sum` over shared set `S`.
+    for (int r = 0; r < rows; ++r) {
+        compute_row_softmax(r);
+        if (tid == 0) {
+            float w_raw[16];
+            float w_sum = 0.0f;
+            for (int k = 0; k < nsel; ++k) {
+                const float p = fmaxf(sh_row[s_sel[k]], 1e-30f);
+                const float pw = (eta == 1.0f) ? p : powf(p, eta);
+                w_raw[k] = pw;
+                w_sum += pw;
+            }
+            const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : (nsel > 0 ? (1.0f / (float)nsel) : 0.0f);
+            for (int k = 0; k < top_k; ++k) {
+                const int idx = r * top_k + k;
+                if (k < nsel) {
+                    const int32_t eid = s_sel[k];
+                    if (out_picks != nullptr) out_picks[idx] = eid;
+                    if (out_mapped != nullptr) {
+                        int32_t mp = (layer_map != nullptr) ? layer_map[eid] : eid;
+                        if (mp < 0 || mp >= vram_slots) mp = vram_slots;
+                        out_mapped[idx] = mp;
+                    }
+                    out_wts[idx] = (w_sum > 0.0f) ? (w_raw[k] * inv_w) : inv_w;
+                } else {
+                    if (out_picks != nullptr) out_picks[idx] = -1;
+                    if (out_mapped != nullptr) out_mapped[idx] = vram_slots;
+                    out_wts[idx] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write pre-grouped EXL3 `(uids, ucount, members)` for zero-sync VRAM execution when requested.
+    if (out_uids != nullptr && out_ucount != nullptr && out_members != nullptr && tid == 0) {
+        int ucnt = 0;
+        for (int k = 0; k < nsel; ++k) {
+            const int32_t eid = s_sel[k];
+            const int32_t mp = (layer_map != nullptr) ? layer_map[eid] : eid;
+            if (mp >= 0 && mp < vram_slots) {
+                out_uids[ucnt] = mp;
+                for (int r = 0; r < rows; ++r) {
+                    out_members[ucnt * rows + r] = r * 32 + k;
+                }
+                ++ucnt;
+            }
+        }
+        out_ucount[0] = ucnt;
     }
 }
 

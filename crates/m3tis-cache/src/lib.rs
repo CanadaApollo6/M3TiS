@@ -2658,6 +2658,75 @@ impl TieredExpertPool {
         Ok((hit_len, miss_len))
     }
 
+    /// Synchronize GPU `dev_map`, `d_k2`, and VRAM-resident expert scales onto `compute_stream`
+    /// without mutating LRU/residency caches or touching RAM/NVMe.
+    ///
+    /// Used by SoloSpec VRAM-only MoE drafting so read-only GPU draft passes see coherent
+    /// `dev_map` / `d_k2` / scale metadata with zero CPU-GPU syncs and zero RAM/NVMe misses.
+    pub fn sync_vram_metadata_for_readonly_gpu(
+        &mut self,
+        compute_stream: &Stream,
+        scales: &mut scales::Exl3ScaleBank,
+    ) -> Result<(), m3tis_cuda::CudaError> {
+        let mut need_fence = self.bg_copy_pending;
+        let mut waited_prev = false;
+        let mut wait_prev = |copy_stream: &Stream, has_prev: bool, prev: &Event| -> Result<(), m3tis_cuda::CudaError> {
+            if has_prev && !waited_prev {
+                copy_stream.wait(prev)?;
+                waited_prev = true;
+            }
+            Ok(())
+        };
+        if self.dev_map_dirty {
+            wait_prev(&self.copy_stream, self.has_prev_compute, &self.prev_compute_done)?;
+            self.fill_host_map_tiered();
+            let total_bytes = self.vram_cache.map_slice().len() * std::mem::size_of::<i32>();
+            unsafe {
+                self.copy_stream
+                    .htod_async(self.dev_map.ptr(), self.host_map.as_ptr(), total_bytes)?;
+            }
+            self.dev_map_dirty = false;
+            need_fence = true;
+        }
+        if self.k2_dirty {
+            wait_prev(&self.copy_stream, self.has_prev_compute, &self.prev_compute_done)?;
+            let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
+            for p in 0..3 {
+                unsafe {
+                    self.copy_stream
+                        .htod_async(self.d_k2[p].ptr(), self.h_k2[p].as_ptr(), k2_bytes)?;
+                }
+            }
+            self.k2_dirty = false;
+            need_fence = true;
+        }
+        // Mirror scales for every currently resident VRAM slot if not already mirrored on GPU.
+        // In steady state every slot is already mirrored (`slot_owner[vslot] == key`) -> zero HtoD copies.
+        let mut unsynced: Vec<(usize, usize)> = Vec::new();
+        for (key, &slot) in self.vram_cache.map_slice().iter().enumerate() {
+            if slot >= 0 {
+                let vslot = slot as usize;
+                if scales.slot_owner_key(vslot) != Some(key) {
+                    unsynced.push((key, vslot));
+                }
+            }
+        }
+        if !unsynced.is_empty() {
+            wait_prev(&self.copy_stream, self.has_prev_compute, &self.prev_compute_done)?;
+            for (key, vslot) in unsynced {
+                if scales.sync_slot_async(&self.copy_stream, key, vslot)? {
+                    need_fence = true;
+                }
+            }
+        }
+        if need_fence {
+            self.copy_done.record(&self.copy_stream)?;
+            compute_stream.wait(&self.copy_done)?;
+            self.bg_copy_pending = false;
+        }
+        Ok(())
+    }
+
     /// Milestone 8 Split-Wave Resident-First Async MoE (Phase 2):
     /// Called IMMEDIATELY after Wave 1 EXL3 MoE is enqueued on `compute_stream`!
     /// Streams all `miss_buf` experts from Tier-2 Pinned RAM (23.5 GB/s PCIe) and cold NVMe (6.75 GB/s io_uring)

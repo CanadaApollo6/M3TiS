@@ -113,12 +113,12 @@ pub struct Exl3DenseScratch {
 
 impl Exl3DenseScratch {
     /// Allocate scratch sized for `max_rows` (e.g. `64`), `max_k` (e.g. `17408`), and split-K
-    /// partial buffer `8 * 32 * 8192` floats (8.0 MiB, covers `m <= 8` up to `N < 16384` at `sk <= 8`
-    /// and `m <= 32` up to `N <= 8192` at `sk = 8` / `N <= 16384` at `sk = 4` / `N <= 32768` at `sk = 2`).
+    /// partial buffer `16 * 32 * 8192` floats (16.0 MiB, covers `m <= 64` up to `N <= 16384` at
+    /// `sk = 4` and `N <= 32768` at `sk = 2` for packed 64-row One-Pass SoloSpec & wide prefill).
     pub fn alloc(ctx: &Arc<CudaContext>, max_rows: usize, max_k: usize) -> Result<Self> {
         let max_rows = max_rows.max(8);
         let max_k = max_k.max(128);
-        let max_z_elems = 8 * 32 * 8_192;
+        let max_z_elems = 16 * 32 * 8_192;
         let counters = ctx.alloc_device(FUSED_COUNTERS * 4)?;
         let stream = ctx.stream()?;
         stream.memset_d32_async(counters.ptr(), 0, FUSED_COUNTERS)?;
@@ -158,6 +158,7 @@ pub struct Exl3DenseKernels {
     pair_mul1_k14: CudaFunction,
     pair_reduce: CudaFunction,
     pf: [Vec<CudaFunction>; 2],
+    pf64: [Vec<CudaFunction>; 2],
 }
 
 impl Exl3DenseKernels {
@@ -180,6 +181,10 @@ impl Exl3DenseKernels {
             load_set("m3tis_exl3_dense_pf", 1)?,
             load_set("m3tis_exl3_dense_pf", 2)?,
         ];
+        let pf64 = [
+            load_set("m3tis_exl3_dense_pf64", 1)?,
+            load_set("m3tis_exl3_dense_pf64", 2)?,
+        ];
         let m1_k12_mul1 = module.function("m3tis_exl3_dense_m1_k12_cb2")?;
         let m1_k14_mul1 = module.function("m3tis_exl3_dense_m1_k14_cb2")?;
         Ok(Self {
@@ -200,6 +205,7 @@ impl Exl3DenseKernels {
             reduce_svh,
             m8,
             pf,
+            pf64,
         })
     }
 
@@ -223,12 +229,23 @@ impl Exl3DenseKernels {
         1
     }
 
-    /// Deterministic split-K factor for `rows > 8` (wide speculative verify / short prefill)
-    /// to saturate GPU SMs when `(N / 128) * ceil(rows / 32)` is small.
+    /// Deterministic split-K factor for `rows > 8` (`M_TILE = 32` or `64`) to saturate GPU SMs
+    /// when `(N / 128) * ceil(rows / m_tile)` is small.
     #[inline]
     pub fn choose_pf_split_k(n: usize, k: usize, rows: usize, max_z_elems: usize) -> usize {
+        Self::choose_pf_split_k_tiled(n, k, rows, if rows > 32 { 64 } else { 32 }, max_z_elems)
+    }
+
+    #[inline]
+    fn choose_pf_split_k_tiled(
+        n: usize,
+        k: usize,
+        rows: usize,
+        m_tile: usize,
+        max_z_elems: usize,
+    ) -> usize {
         let n_blocks = n / 128;
-        let m_tiles = rows.div_ceil(32);
+        let m_tiles = rows.div_ceil(m_tile);
         let base_ctas = n_blocks.saturating_mul(m_tiles);
         if base_ctas >= 164 {
             return 1;
@@ -588,7 +605,9 @@ impl Exl3DenseKernels {
                 }
             }
         } else {
-            let sk = Self::choose_pf_split_k(w.n, w.k, rows, scratch.max_z_elems);
+            let use_pf64 = rows > 32;
+            let m_tile = if use_pf64 { 64 } else { 32 };
+            let sk = Self::choose_pf_split_k_tiled(w.n, w.k, rows, m_tile, scratch.max_z_elems);
             let mut z_ptr = scratch.z_part.ptr();
             let mut sk_i = sk as i32;
             let mut pf_args: [*mut c_void; 11] = [
@@ -604,9 +623,14 @@ impl Exl3DenseKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut out_dtype_i as *mut _ as *mut c_void,
             ];
+            let kernel = if use_pf64 {
+                &self.pf64[cb_idx][b_idx]
+            } else {
+                &self.pf[cb_idx][b_idx]
+            };
             unsafe {
-                self.pf[cb_idx][b_idx].launch(
-                    ((w.n / 128) as u32, rows.div_ceil(32) as u32, sk as u32),
+                kernel.launch(
+                    ((w.n / 128) as u32, rows.div_ceil(m_tile) as u32, sk as u32),
                     (128, 1, 1),
                     0,
                     stream,
@@ -1212,6 +1236,120 @@ mod tests {
     }
 
     #[test]
+    fn gpu_exl3_dense_pf64_parity_and_graph() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let exl3_dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let exl3_moe = Exl3MoeKernels::load(&ctx).unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+
+        let scratch = Exl3DenseScratch::alloc(&ctx, 128, 5120).unwrap();
+        let mut rng = 0xBEEF_CAFE_2026_1217u64;
+        for &(n, k, k2, cb) in &[
+            (512usize, 512usize, 8i32, Codebook::Mul1),      // sk > 1
+            (512usize, 512usize, 12i32, Codebook::Mcg),      // sk > 1
+            (17_408usize, 256usize, 8i32, Codebook::Mul1),   // sk == 1 fused epilogue (large N)
+        ] {
+            let w = make_synthetic_exl3_weight(&ctx, &stream, n, k, k2, cb, rng);
+            rng = next_rng(&mut rng);
+            let max_rows = 96usize;
+            let x_stride = k + 16;
+            let out_stride = n + 32;
+            let mut x_bf16 = vec![0u16; max_rows * x_stride];
+            for r in 0..max_rows {
+                for c in 0..k {
+                    let f = (((next_rng(&mut rng) % 2001) as f32) / 1000.0 - 1.0) * 0.5;
+                    x_bf16[r * x_stride + c] = f32_to_bf16(f);
+                }
+            }
+            let d_x = ctx.alloc_device(x_bf16.len() * 2).unwrap();
+            unsafe {
+                stream.htod_async(d_x.ptr(), x_bf16.as_ptr() as *const u8, d_x.len()).unwrap();
+            }
+            let check_n = n.min(2048);
+            let d_tmp = ctx.alloc_device(k * check_n * 4).unwrap();
+            let d_w_bf16 = ctx.alloc_device(check_n * k * 2).unwrap();
+            exl3_moe
+                .dequant_to_bf16_chunk(
+                    &stream,
+                    w.trellis.ptr(),
+                    w.suh.ptr(),
+                    w.svh.ptr(),
+                    d_tmp.ptr(),
+                    d_w_bf16.ptr(),
+                    k,
+                    n,
+                    0,
+                    check_n,
+                    k2 as usize,
+                    cb,
+                )
+                .unwrap();
+            let d_ref = ctx.alloc_device(max_rows * check_n * 4).unwrap();
+            let d_out = ctx.alloc_device(max_rows * out_stride * 4).unwrap();
+            let d_out_graph = ctx.alloc_device(max_rows * out_stride * 4).unwrap();
+
+            for &rows in &[33usize, 48, 64, 96] {
+                lin.linear_bf16(
+                    &stream,
+                    d_x.ptr(),
+                    x_stride,
+                    d_w_bf16.ptr(),
+                    d_ref.ptr(),
+                    check_n,
+                    rows,
+                    check_n,
+                    k,
+                    true,
+                )
+                .unwrap();
+                exl3_dense
+                    .linear_exl3(&stream, &scratch, d_x.ptr(), x_stride, &w, d_out.ptr(), out_stride, rows, true)
+                    .unwrap();
+
+                // Verify CUDA Graph capture & replay on rows == 64 is bitwise identical.
+                if rows == 64 {
+                    stream.begin_capture().unwrap();
+                    exl3_dense
+                        .linear_exl3(&stream, &scratch, d_x.ptr(), x_stride, &w, d_out_graph.ptr(), out_stride, rows, true)
+                        .unwrap();
+                    let exec = stream.end_capture_instantiate().unwrap();
+                    exec.launch(&stream).unwrap();
+                }
+
+                let mut h_ref = vec![0.0f32; rows * check_n];
+                let mut h_out = vec![0.0f32; rows * out_stride];
+                let mut h_g = vec![0.0f32; rows * out_stride];
+                unsafe {
+                    stream.dtoh_async(h_ref.as_mut_ptr().cast(), d_ref.ptr(), h_ref.len() * 4).unwrap();
+                    stream.dtoh_async(h_out.as_mut_ptr().cast(), d_out.ptr(), h_out.len() * 4).unwrap();
+                    if rows == 64 {
+                        stream.dtoh_async(h_g.as_mut_ptr().cast(), d_out_graph.ptr(), h_g.len() * 4).unwrap();
+                    }
+                }
+                stream.synchronize().unwrap();
+
+                let mut out_flat = Vec::with_capacity(rows * check_n);
+                for r in 0..rows {
+                    out_flat.extend_from_slice(&h_out[r * out_stride..r * out_stride + check_n]);
+                    if rows == 64 {
+                        assert_eq!(
+                            &h_out[r * out_stride..r * out_stride + check_n],
+                            &h_g[r * out_stride..r * out_stride + check_n],
+                            "pf64 CUDA Graph mismatch at row {r} (n={n}, k={k}, k2={k2}, cb={cb:?})"
+                        );
+                    }
+                }
+                let (cos, max_d) = cosine_and_max_diff(&h_ref, &out_flat);
+                assert!(
+                    cos > 0.9999 && max_d < 0.08,
+                    "pf64 parity failed n={n} k={k} k2={k2} cb={cb:?} rows={rows}: cos={cos:.6} max_d={max_d:.6}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "GPU microbenchmark comparing EXL3 dense vs Q4 dense on Qwen3.8-27B shapes"]
     fn gpu_exl3_dense_bandwidth_vs_q4_bench() {
         bench_dense_shapes(&[
@@ -1257,7 +1395,7 @@ mod tests {
             };
             stream.synchronize().unwrap();
 
-            for &rows in &[1usize, 8, 64] {
+            for &rows in &[1usize, 8, 32, 64] {
                 let iters = if n > 50_000 { 20 } else { 100 };
                 for _ in 0..10 {
                     exl3_dense

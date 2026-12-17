@@ -765,6 +765,188 @@ __device__ __forceinline__ void dense_pf_impl(
     }
 }
 
+// =================================================================================================
+// Wide Prefill & One-Pass 64-Row Verify+Redraft (`rows > 32`):
+// 4 warps x 64x128 output tile (`M_TILE = 64`, `N_TILE = 128`, 4 M16 tiles x 2 N16 tiles/warp),
+// 4-stage single-barrier cooperative cp.async.cg pipeline, 4x weight & trellis-dequant reuse!
+// `pipe` SMEM is `<= 8,192 + 8,192 = 16,384 B` (identical to `sh_out[32][128]`), flushed in two
+// 32-row halves so SMEM stays at 16 KiB (high sm_86 occupancy).
+// Launch: grid(N / 128, (rows + 63) / 64, sk), block(128, 1, 1)
+// =================================================================================================
+template <int K2, int CB>
+__device__ __forceinline__ void dense_pf64_impl(
+    const half* __restrict__ x_hat,       // [rows, K] fp16 (contiguous stride K)
+    const uint32_t* __restrict__ trellis, // [K/16, N/16, 4*K2] u32
+    const half* __restrict__ svh,         // [N] fp16
+    float* __restrict__ z_part,           // [sk, rows, N] fp32 (only used when sk > 1)
+    void* __restrict__ out,               // [rows, out_stride] bf16 or f32 (only used when sk == 1)
+    int32_t out_stride,
+    int32_t rows,
+    int32_t N,
+    int32_t K,
+    int32_t sk,
+    int32_t split,
+    int32_t out_dtype
+) {
+    constexpr int NT_CTA = 8;
+    constexpr int TW = tile_words<K2>();
+    constexpr int VEC16_CTA = 2 * TW; // (8 * TW * 4B) / 16B
+
+    const int nblock = blockIdx.x;
+    const int r0 = blockIdx.y * 64;
+    if (r0 >= rows) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5; // 0..3
+    const int lane = tid & 31;
+    const int g = lane >> 2;   // 0..7
+    const int t = lane & 3;    // 0..3
+
+    const int ntiles = N >> 4;
+    const int nt0 = nblock * NT_CTA;
+    const int n0 = nblock * 128;
+    const int n_kt = K >> 4;
+    const int kt_count = n_kt / sk;
+    const int kt_start = split * kt_count;
+    const size_t kstride_u32 = (size_t)ntiles * (size_t)TW;
+
+    // 4 stages: sh_t <= 8,192 B (at K2=16) + sh_x = 8,192 B = 16,384 B == sh_out[32][128].
+    union Smem {
+        struct {
+            uint32_t sh_t[4][NT_CTA * TW];
+            half sh_x[4][64][16];
+        } pipe;
+        float sh_out[32][128];
+    };
+    __shared__ __align__(16) Smem smem;
+
+    auto issue_stage = [&](int stage, int kt) {
+        const uint32_t* src_t = trellis + (size_t)kt * kstride_u32 + (size_t)nt0 * (size_t)TW;
+        uint32_t* dst_t = smem.pipe.sh_t[stage];
+#pragma unroll
+        for (int idx = tid; idx < VEC16_CTA; idx += 128) {
+            cp_async_cg_16(dst_t + idx * 4, src_t + idx * 4);
+        }
+        const int xr = tid >> 1;       // 0..63
+        const int xc = (tid & 1) << 3; // 0 or 8
+        if (r0 + xr < rows) {
+            cp_async_ca_16(
+                &smem.pipe.sh_x[stage][xr][xc],
+                x_hat + (size_t)(r0 + xr) * (size_t)K + (size_t)kt * 16 + xc
+            );
+        } else {
+            *reinterpret_cast<uint4*>(&smem.pipe.sh_x[stage][xr][xc]) =
+                make_uint4(0u, 0u, 0u, 0u);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    float acc[4][2][2][4]; // [m_tile 0..3][n_local 0..1][n_half 0..1][4]
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[m][j][h][c] = 0.0f;
+
+    if (kt_count > 0) issue_stage(0, kt_start);
+    if (kt_count > 1) issue_stage(1, kt_start + 1);
+    if (kt_count > 2) issue_stage(2, kt_start + 2);
+
+    for (int idx = 0; idx < kt_count; ++idx) {
+        const int cur = idx & 3;
+        if (idx + 2 < kt_count) {
+            asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+        } else if (idx + 1 < kt_count) {
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        if (idx + 3 < kt_count) {
+            issue_stage((idx + 3) & 3, kt_start + idx + 3);
+        }
+
+        const uint32_t* base_t = smem.pipe.sh_t[cur] + (warp * 2) * TW;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint32_t b0[2], b1[2];
+            decode_tile_smem<K2, CB>(base_t + j * TW, lane, b0, b1);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int rb = m * 16 + g;
+                const uint32_t am[4] = {
+                    *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][rb][2 * t]),
+                    *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][rb + 8][2 * t]),
+                    *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][rb][2 * t + 8]),
+                    *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][rb + 8][2 * t + 8]),
+                };
+                mma_m16n8k16_f16(acc[m][j][0], am, b0);
+                mma_m16n8k16_f16(acc[m][j][1], am, b1);
+            }
+        }
+    }
+
+    const int col = 4 * lane;
+    float sv_f[4];
+    if (sk == 1) {
+        const half* sv = svh + n0 + col;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sv_f[j] = HAD_SCALE * __half2float(sv[j]);
+    }
+
+#pragma unroll
+    for (int half_m = 0; half_m < 2; ++half_m) {
+        const int r_half = r0 + half_m * 32;
+        if (r_half >= rows) break;
+        // Wait for K-loop readers of `smem.pipe` (half 0) or prior epilogue readers of `smem.sh_out` (half 1).
+        __syncthreads();
+#pragma unroll
+        for (int lm = 0; lm < 2; ++lm) {
+            const int m = half_m * 2 + lm;
+            const int rm0 = lm * 16 + g;
+            const int rm1 = rm0 + 8;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int c = (warp * 2 + j) * 16 + h * 8 + 2 * t;
+                    smem.sh_out[rm0][c]     = acc[m][j][h][0];
+                    smem.sh_out[rm0][c + 1] = acc[m][j][h][1];
+                    smem.sh_out[rm1][c]     = acc[m][j][h][2];
+                    smem.sh_out[rm1][c + 1] = acc[m][j][h][3];
+                }
+            }
+        }
+        __syncthreads();
+
+        if (sk == 1) {
+            for (int r = warp; r < 32; r += 4) {
+                if (r_half + r >= rows) break;
+                const float4 u = *reinterpret_cast<const float4*>(&smem.sh_out[r][col]);
+                float v[4] = {u.x, u.y, u.z, u.w};
+                fwht128(v, lane);
+                const size_t base_idx = (size_t)(r_half + r) * (size_t)out_stride + (size_t)(n0 + col);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * sv_f[j], out_dtype);
+            }
+        } else {
+            for (int r = warp; r < 32; r += 4) {
+                if (r_half + r >= rows) break;
+                const float4 u = *reinterpret_cast<const float4*>(&smem.sh_out[r][col]);
+                float* dst = z_part
+                    + ((size_t)split * (size_t)rows + (size_t)(r_half + r)) * (size_t)N
+                    + (size_t)(n0 + col);
+                *reinterpret_cast<float4*>(dst) = u;
+            }
+        }
+    }
+}
+
 } // namespace m3tis_exl3_dense
 
 extern "C" {
@@ -1057,6 +1239,24 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_pf_k##K2_##_cb##CB_( \
     int32_t out_dtype \
 ) { \
     m3tis_exl3_dense::dense_pf_impl<K2_, CB_>( \
+        x_hat, trellis, svh, z_part, out, out_stride, rows, N, K, sk, \
+        sk > 1 ? static_cast<int32_t>(blockIdx.z) : 0, out_dtype \
+    ); \
+} \
+__global__ void __launch_bounds__(128) m3tis_exl3_dense_pf64_k##K2_##_cb##CB_( \
+    const half* __restrict__ x_hat, \
+    const uint32_t* __restrict__ trellis, \
+    const half* __restrict__ svh, \
+    float* __restrict__ z_part, \
+    void* __restrict__ out, \
+    int32_t out_stride, \
+    int32_t rows, \
+    int32_t N, \
+    int32_t K, \
+    int32_t sk, \
+    int32_t out_dtype \
+) { \
+    m3tis_exl3_dense::dense_pf64_impl<K2_, CB_>( \
         x_hat, trellis, svh, z_part, out, out_stride, rows, N, K, sk, \
         sk > 1 ? static_cast<int32_t>(blockIdx.z) : 0, out_dtype \
     ); \

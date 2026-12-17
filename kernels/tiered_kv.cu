@@ -810,6 +810,17 @@ __device__ __forceinline__ void zero_bf16_vec(__nv_bfloat16* __restrict__ dst, i
     }
 }
 
+__device__ __forceinline__ void atomic_max_f32(float* addr, float val) {
+    int* iaddr = reinterpret_cast<int*>(addr);
+    int old = *iaddr;
+    int assumed;
+    do {
+        assumed = old;
+        if (__int_as_float(assumed) >= val) break;
+        old = atomicCAS(iaddr, assumed, __float_as_int(val));
+    } while (assumed != old);
+}
+
 // One 16-key Ampere sm_86 BF16 Tensor Core FlashAttention-2 step (`mma.sync.m16n8k16`),
 // shared by both the compressed cold archive loop and the exact BF16 sink loop.
 template <int D>
@@ -820,6 +831,7 @@ __device__ __forceinline__ void tc_step_16(
     float sh_s_part[4][16][16],
     __nv_bfloat16 sh_p[16][16],
     float sh_alpha[16],
+    float sh_row_max[16],
     float o_acc[D / 32][4],
     float m_max[2],
     float l_sum[2],
@@ -827,7 +839,8 @@ __device__ __forceinline__ void tc_step_16(
     int valid_keys,
     float scale,
     int warp,
-    int lane
+    int lane,
+    float* tile_max_dst
 ) {
     constexpr int D_W = D / 4;
     constexpr int K_STEPS = D_W / 16;
@@ -900,9 +913,17 @@ __device__ __forceinline__ void tc_step_16(
             m_max[ri] = m_new;
         }
         sh_p[qr][kk_lane] = __float2bfloat16_rn(p);
-        if (kk_lane == 0) sh_alpha[qr] = alpha;
+        if (kk_lane == 0) {
+            sh_alpha[qr] = alpha;
+            if (tile_max_dst != nullptr) sh_row_max[qr] = m_blk;
+        }
     }
     __syncthreads();
+    if (tile_max_dst != nullptr && warp == 0 && lane == 0) {
+        float tmax = -1e30f;
+        for (int q_i = 0; q_i < q_rows; ++q_i) tmax = fmaxf(tmax, sh_row_max[q_i]);
+        if (tmax > -1e29f) atomic_max_f32(tile_max_dst, tmax);
+    }
 
     const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sh_p[g][2 * t]);
     const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sh_p[g + 8][2 * t]);
@@ -962,13 +983,23 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     int32_t cold_len,
     int32_t n_splits,
     int32_t total_splits,
-    float scale
+    float scale,
+    const int32_t* __restrict__ ctrl_ptr,
+    float* __restrict__ tile_max_out,
+    int32_t tile_max_stride,
+    const int32_t* __restrict__ sparse_tiles,
+    int32_t n_sparse_tiles,
+    int32_t sparse_row_start
 ) {
     constexpr bool ROTATED = (MODE == 1 || MODE == 4);
     const int r0 = blockIdx.x * 16;
     const int h = blockIdx.y;
     const int sp = blockIdx.z;
     if (r0 >= rows || h >= nh_q || sp >= n_splits) return;
+    if (ctrl_ptr != nullptr) {
+        cold_len = ctrl_ptr[1];
+        n_sink = ctrl_ptr[3];
+    }
 
     constexpr int E = D / 32;
     constexpr int D_W = D / 4;
@@ -998,6 +1029,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     __shared__ float sh_s_part[4][16][16];
     __shared__ __nv_bfloat16 sh_p[16][16];
     __shared__ float sh_alpha[16];
+    __shared__ float sh_row_max[16];
 
     __nv_bfloat16* sh_k = reinterpret_cast<__nv_bfloat16*>(&smem.kv.k[0][0]);
     __nv_bfloat16* sh_v = reinterpret_cast<__nv_bfloat16*>(&smem.kv.v[0][0]);
@@ -1043,68 +1075,110 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     };
 
     // 1. Cold compressed archive loop (in rotated space if ROTATED), sharded across `blockIdx.z`.
-    const int n_tiles = (cold_len + 15) >> 4;
-    const int tiles_per_sp = (n_tiles + n_splits - 1) / n_splits;
-    const int cb_beg = min(cold_len, sp * tiles_per_sp * 16);
-    const int cb_end = min(cold_len, (sp + 1) * tiles_per_sp * 16);
-    if (cb_beg < cb_end) {
-        load_q(ROTATED);
-        for (int cb = cb_beg; cb < cb_end; cb += 16) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int kk = warp * 4 + i;
-                const int ci = cb + kk;
-                if (ci < cb_end) {
-                    const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
-                    float kf[E], vf[E];
-                    if constexpr (MODE == 1) {
-                        dequant_q4_gs32<D>(
-                            static_cast<const uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 2),
-                            static_cast<const half2*>(cold_k_s) + c_idx * (size_t)E,
-                            kf,
-                            lane
-                        );
-                        dequant_q4_gs32<D>(
-                            static_cast<const uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 2),
-                            static_cast<const half2*>(cold_v_s) + c_idx * (size_t)E,
-                            vf,
-                            lane
-                        );
-                    } else if constexpr (MODE == 4) {
-                        dequant_kvarn2_6b_gs64<D>(
-                            static_cast<const uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 4),
-                            cold_k_ref ? (cold_k_ref + c_idx * (size_t)(D / 2)) : nullptr,
-                            static_cast<const half2*>(cold_k_s) + c_idx * (size_t)(D / 64),
-                            kf,
-                            lane
-                        );
-                        dequant_kvarn2_6b_gs64<D>(
-                            static_cast<const uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 4),
-                            cold_v_ref ? (cold_v_ref + c_idx * (size_t)(D / 2)) : nullptr,
-                            static_cast<const half2*>(cold_v_s) + c_idx * (size_t)(D / 64),
-                            vf,
-                            lane
-                        );
-                    } else {
-                        const float ksc = __ldg(static_cast<const float*>(cold_k_s) + c_idx);
-                        const float vsc = __ldg(static_cast<const float*>(cold_v_s) + c_idx);
-                        dequant_int8_vec<D>(static_cast<const int8_t*>(cold_k_q) + c_idx * (size_t)D, ksc, kf, lane);
-                        dequant_int8_vec<D>(static_cast<const int8_t*>(cold_v_q) + c_idx * (size_t)D, vsc, vf, lane);
-                    }
-                    store_bf16_vec<E>(sh_k + kk * D, kf, lane);
-                    store_bf16_vec<E>(sh_v + kk * (D + 8), vf, lane);
-                } else {
-                    zero_bf16_vec<E>(sh_k + kk * D, lane);
-                    zero_bf16_vec<E>(sh_v + kk * (D + 8), lane);
-                }
-            }
-            __syncthreads();
-            tc_step_16<D>(
-                q_frag, sh_k, sh_v, sh_s_part, sh_p, sh_alpha,
-                o_acc, m_max, l_sum, q_rows, min(16, cb_end - cb), scale, warp, lane
-            );
-        }
+    //    Supports both exact full-cold verification (optionally recording per-64-key-tile max logits
+    //    into `tile_max_out`) and sparse cold drafting (`sparse_tiles`, `64` keys/tile) for rows >= `sparse_row_start`.
+    const bool use_sparse = (sparse_tiles != nullptr)
+        && (n_sparse_tiles > 0)
+        && (r0 >= sparse_row_start)
+        && (cold_len > n_sparse_tiles * 64);
+    const bool record_tile_max = (tile_max_out != nullptr)
+        && (tile_max_stride > 0)
+        && !use_sparse
+        && (sparse_row_start == 0 || r0 < sparse_row_start);
 
+    bool did_cold = false;
+    auto run_cold_block_16 = [&](int cb, int valid_keys, float* tmax_dst) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int kk = warp * 4 + i;
+            const int ci = cb + kk;
+            if (kk < valid_keys) {
+                const size_t c_idx = (size_t)ci * (size_t)nh_kv + (size_t)kh;
+                float kf[E], vf[E];
+                if constexpr (MODE == 1) {
+                    dequant_q4_gs32<D>(
+                        static_cast<const uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 2),
+                        static_cast<const half2*>(cold_k_s) + c_idx * (size_t)E,
+                        kf,
+                        lane
+                    );
+                    dequant_q4_gs32<D>(
+                        static_cast<const uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 2),
+                        static_cast<const half2*>(cold_v_s) + c_idx * (size_t)E,
+                        vf,
+                        lane
+                    );
+                } else if constexpr (MODE == 4) {
+                    dequant_kvarn2_6b_gs64<D>(
+                        static_cast<const uint8_t*>(cold_k_q) + c_idx * (size_t)(D / 4),
+                        cold_k_ref ? (cold_k_ref + c_idx * (size_t)(D / 2)) : nullptr,
+                        static_cast<const half2*>(cold_k_s) + c_idx * (size_t)(D / 64),
+                        kf,
+                        lane
+                    );
+                    dequant_kvarn2_6b_gs64<D>(
+                        static_cast<const uint8_t*>(cold_v_q) + c_idx * (size_t)(D / 4),
+                        cold_v_ref ? (cold_v_ref + c_idx * (size_t)(D / 2)) : nullptr,
+                        static_cast<const half2*>(cold_v_s) + c_idx * (size_t)(D / 64),
+                        vf,
+                        lane
+                    );
+                } else {
+                    const float ksc = __ldg(static_cast<const float*>(cold_k_s) + c_idx);
+                    const float vsc = __ldg(static_cast<const float*>(cold_v_s) + c_idx);
+                    dequant_int8_vec<D>(static_cast<const int8_t*>(cold_k_q) + c_idx * (size_t)D, ksc, kf, lane);
+                    dequant_int8_vec<D>(static_cast<const int8_t*>(cold_v_q) + c_idx * (size_t)D, vsc, vf, lane);
+                }
+                store_bf16_vec<E>(sh_k + kk * D, kf, lane);
+                store_bf16_vec<E>(sh_v + kk * (D + 8), vf, lane);
+            } else {
+                zero_bf16_vec<E>(sh_k + kk * D, lane);
+                zero_bf16_vec<E>(sh_v + kk * (D + 8), lane);
+            }
+        }
+        __syncthreads();
+        tc_step_16<D>(
+            q_frag, sh_k, sh_v, sh_s_part, sh_p, sh_alpha, sh_row_max,
+            o_acc, m_max, l_sum, q_rows, valid_keys, scale, warp, lane, tmax_dst
+        );
+    };
+
+    if (use_sparse) {
+        const int n_sub = n_sparse_tiles * 4;
+        const int sub_per_sp = (n_sub + n_splits - 1) / n_splits;
+        const int sb0 = min(n_sub, sp * sub_per_sp);
+        const int sb1 = min(n_sub, (sp + 1) * sub_per_sp);
+        if (sb0 < sb1) {
+            did_cold = true;
+            load_q(ROTATED);
+            const int32_t* kh_tiles = sparse_tiles + (size_t)kh * (size_t)n_sparse_tiles;
+            for (int sb = sb0; sb < sb1; ++sb) {
+                const int tile_idx = kh_tiles[sb >> 2];
+                if (tile_idx < 0) continue;
+                const int cb = tile_idx * 64 + (sb & 3) * 16;
+                if (cb >= cold_len) continue;
+                run_cold_block_16(cb, min(16, cold_len - cb), nullptr);
+            }
+        }
+    } else {
+        const int n_tiles = (cold_len + 15) >> 4;
+        const int tiles_per_sp = (n_tiles + n_splits - 1) / n_splits;
+        const int cb_beg = min(cold_len, sp * tiles_per_sp * 16);
+        const int cb_end = min(cold_len, (sp + 1) * tiles_per_sp * 16);
+        if (cb_beg < cb_end) {
+            did_cold = true;
+            load_q(ROTATED);
+            for (int cb = cb_beg; cb < cb_end; cb += 16) {
+                const int tile64 = cb >> 6;
+                float* tmax_dst = (record_tile_max && tile64 < tile_max_stride)
+                    ? (tile_max_out + (size_t)kh * (size_t)tile_max_stride + (size_t)tile64)
+                    : nullptr;
+                run_cold_block_16(cb, min(16, cb_end - cb), tmax_dst);
+            }
+        }
+    }
+
+    if (did_cold) {
         if constexpr (ROTATED) {
             // Unrotate FP32 accumulator ONCE in-place via unioned `smem.o`.
 #pragma unroll
@@ -1146,7 +1220,7 @@ __device__ __forceinline__ void attend_cold_tc_impl(
     if (sp == 0 && n_sink > 0) {
         if constexpr (ROTATED) {
             load_q(false);
-        } else if (cb_beg >= cb_end) {
+        } else if (!did_cold) {
             load_q(false);
         }
         for (int sb = 0; sb < n_sink; sb += 16) {
@@ -1165,8 +1239,8 @@ __device__ __forceinline__ void attend_cold_tc_impl(
             }
             __syncthreads();
             tc_step_16<D>(
-                q_frag, sh_k, sh_v, sh_s_part, sh_p, sh_alpha,
-                o_acc, m_max, l_sum, q_rows, min(16, n_sink - sb), scale, warp, lane
+                q_frag, sh_k, sh_v, sh_s_part, sh_p, sh_alpha, sh_row_max,
+                o_acc, m_max, l_sum, q_rows, min(16, n_sink - sb), scale, warp, lane, nullptr
             );
         }
     }
@@ -1463,7 +1537,9 @@ DEFINE_ATTEND_KVARN2(m3tis_tiered_kv_attend_kvarn2_64,  64)
 DEFINE_ATTEND_KVARN2(m3tis_tiered_kv_attend_kvarn2_128, 128)
 DEFINE_ATTEND_KVARN2(m3tis_tiered_kv_attend_kvarn2_256, 256)
 
-// 3b. Ampere sm_86 Tensor Core Cold + Sink Prefill Attention for D in {64, 128, 256} (`rows >= 16`).
+// 3b. Ampere sm_86 Tensor Core Cold + Sink Attention for D in {64, 128, 256} (`rows >= 16`).
+// Supports dynamic `ctrl_ptr` (CUDA Graph), per-64-key-tile max logit recording (`tile_max_out`),
+// and sparse cold draft attention (`sparse_tiles` for rows >= `sparse_row_start`).
 // Launch: grid((rows + 15) / 16, nh_q, n_splits), block(128, 1, 1)
 #define DEFINE_ATTEND_TC(NAME, D, MODE) \
 __global__ void __launch_bounds__(128) NAME( \
@@ -1485,12 +1561,19 @@ __global__ void __launch_bounds__(128) NAME( \
     int32_t cold_len, \
     int32_t n_splits, \
     int32_t total_splits, \
-    float scale \
+    float scale, \
+    const int32_t* __restrict__ ctrl_ptr, \
+    float* __restrict__ tile_max_out, \
+    int32_t tile_max_stride, \
+    const int32_t* __restrict__ sparse_tiles, \
+    int32_t n_sparse_tiles, \
+    int32_t sparse_row_start \
 ) { \
     m3tis_tkv::attend_cold_tc_impl<D, MODE>( \
         q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
         nullptr, nullptr, out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, \
-        n_splits, total_splits, scale); \
+        n_splits, total_splits, scale, ctrl_ptr, tile_max_out, tile_max_stride, \
+        sparse_tiles, n_sparse_tiles, sparse_row_start); \
 }
 
 DEFINE_ATTEND_TC(m3tis_tiered_kv_attend_tc_q4_64,    64,  1)
@@ -1522,12 +1605,19 @@ __global__ void __launch_bounds__(128) NAME( \
     int32_t cold_len, \
     int32_t n_splits, \
     int32_t total_splits, \
-    float scale \
+    float scale, \
+    const int32_t* __restrict__ ctrl_ptr, \
+    float* __restrict__ tile_max_out, \
+    int32_t tile_max_stride, \
+    const int32_t* __restrict__ sparse_tiles, \
+    int32_t n_sparse_tiles, \
+    int32_t sparse_row_start \
 ) { \
     m3tis_tkv::attend_cold_tc_impl<D, 4>( \
         q, q_row_stride, sink_k, sink_v, cold_k_q, cold_k_s, cold_v_q, cold_v_s, \
         cold_k_ref, cold_v_ref, out_m, out_l, out_o, rows, nh_q, nh_kv, n_sink, cold_len, \
-        n_splits, total_splits, scale); \
+        n_splits, total_splits, scale, ctrl_ptr, tile_max_out, tile_max_stride, \
+        sparse_tiles, n_sparse_tiles, sparse_row_start); \
 }
 
 DEFINE_ATTEND_TC_KVARN2(m3tis_tiered_kv_attend_tc_kvarn2_64,  64)
