@@ -435,6 +435,7 @@ impl LinearKernels {
             &mut f32_i as *mut _ as *mut c_void,
         ];
         let tc64_ctas = ((n + 127) / 128) * ((rows + 63) / 64);
+        let tc16_ctas = ((n + 63) / 64) * ((rows + 15) / 16);
         if rows >= 32 && n >= 256 && tc64_ctas >= 32 && k % 64 == 0 && x_stride % 8 == 0 {
             let gx = ((n + 127) / 128) as u32;
             let gy = ((rows + 63) / 64) as u32;
@@ -442,7 +443,7 @@ impl LinearKernels {
                 self.linear_bf16_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if ((rows >= 16 && n >= 32) || (rows >= 2 && n >= 1024))
+        } else if ((rows >= 16 && n >= 32 && tc16_ctas >= 16) || (rows >= 2 && n >= 1024))
             && k % 64 == 0
             && x_stride % 8 == 0
         {

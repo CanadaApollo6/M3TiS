@@ -28,14 +28,17 @@ pub struct Qwen35Ops {
     q4_nh_q: usize,
     rmsnorm: CudaFunction,
     conv1d_silu: CudaFunction,
+    conv1d_silu_tree: CudaFunction,
     conv1d_commit: CudaFunction,
     conv1d_commit_multi: CudaFunction,
     gdn_step: CudaFunction,
     gdn_verify_wy: CudaFunction,
+    gdn_verify_wy_tree: CudaFunction,
     gdn_commit_wy_multi: CudaFunction,
     gdn_commit_exact_multi: CudaFunction,
     rmsnorm_gated: CudaFunction,
     qkv_prep_rope_kv: CudaFunction,
+    qkv_prep_rope_kv_tree: CudaFunction,
     qkv_prep_mrope_kv: CudaFunction,
     gqa_attend_gated: CudaFunction,
     sparse_gqa: CudaFunction,
@@ -74,6 +77,13 @@ pub struct Qwen35Ops {
     argmax_reduce_f32: CudaFunction,
     solospec_mask_logit_f32: CudaFunction,
     solospec_carry_topk8_f32: CudaFunction,
+    gather_tree_verify_multi: CudaFunction,
+    kv_compact_tree: CudaFunction,
+    solospec_topk20_logp_f32: CudaFunction,
+    litetree_rmsnorm_bf16: CudaFunction,
+    litetree_layernorm_f32: CudaFunction,
+    litetree_ln_mix_f32: CudaFunction,
+    litetree_score_f32: CudaFunction,
     conv1d_silu_batched: CudaFunction,
     gdn_step_batched: CudaFunction,
     qkv_prep_rope_kv_batched: CudaFunction,
@@ -113,14 +123,17 @@ impl Qwen35Ops {
             q4_nh_q,
             rmsnorm: module.function("m3tis_qwen35_rmsnorm")?,
             conv1d_silu: module.function("m3tis_qwen35_conv1d_silu")?,
+            conv1d_silu_tree: module.function("m3tis_qwen35_conv1d_silu_tree")?,
             conv1d_commit: module.function("m3tis_qwen35_conv1d_commit")?,
             conv1d_commit_multi: module.function("m3tis_qwen35_conv1d_commit_multi")?,
             gdn_step: module.function("m3tis_qwen35_gdn_step")?,
             gdn_verify_wy: module.function("m3tis_qwen35_gdn_verify_wy")?,
+            gdn_verify_wy_tree: module.function("m3tis_qwen35_gdn_verify_wy_tree")?,
             gdn_commit_wy_multi: module.function("m3tis_qwen35_gdn_commit_wy_multi")?,
             gdn_commit_exact_multi: module.function("m3tis_qwen35_gdn_commit_exact_multi")?,
             rmsnorm_gated: module.function("m3tis_qwen35_rmsnorm_gated")?,
             qkv_prep_rope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_rope_kv_f16" } else { "m3tis_qwen35_qkv_prep_rope_kv" })?,
+            qkv_prep_rope_kv_tree: module.function("m3tis_qwen35_qkv_prep_rope_kv_tree")?,
             qkv_prep_mrope_kv: module.function(if fp16 { "m3tis_qwen35_qkv_prep_mrope_kv_f16" } else { "m3tis_qwen35_qkv_prep_mrope_kv" })?,
             gqa_attend_gated: module.function(if fp16 { "m3tis_qwen35_gqa_attend_gated_f16" } else { "m3tis_qwen35_gqa_attend_gated" })?,
             sparse_gqa: q4f(format!("m3tis_qwen4_sparse_gqa{h_suf}"))?,
@@ -171,6 +184,13 @@ impl Qwen35Ops {
             argmax_reduce_f32: module.function("m3tis_qwen35_argmax_reduce_f32")?,
             solospec_mask_logit_f32: module.function("m3tis_qwen35_solospec_mask_logit_f32")?,
             solospec_carry_topk8_f32: module.function("m3tis_qwen35_solospec_carry_topk8_f32")?,
+            gather_tree_verify_multi: module.function("m3tis_qwen35_gather_tree_verify_multi")?,
+            kv_compact_tree: module.function("m3tis_qwen35_kv_compact_tree")?,
+            solospec_topk20_logp_f32: module.function("m3tis_qwen35_solospec_topk20_logp_f32")?,
+            litetree_rmsnorm_bf16: module.function("m3tis_qwen35_litetree_rmsnorm_bf16")?,
+            litetree_layernorm_f32: module.function("m3tis_qwen35_litetree_layernorm_f32")?,
+            litetree_ln_mix_f32: module.function("m3tis_qwen35_litetree_ln_mix_f32")?,
+            litetree_score_f32: module.function("m3tis_qwen35_litetree_score_f32")?,
             conv1d_silu_batched: module.function("m3tis_qwen35_conv1d_silu_batched")?,
             gdn_step_batched: module.function("m3tis_qwen35_gdn_step_batched")?,
             qkv_prep_rope_kv_batched: module.function("m3tis_qwen35_qkv_prep_rope_kv_batched")?,
@@ -260,6 +280,40 @@ impl Qwen35Ops {
         ];
         let gx = ((channels + 255) / 256) as u32;
         unsafe { self.conv1d_silu.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Tree-indexed 4-tap causal depthwise Conv1D + SiLU (read-only over `conv_state[3, channels]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_silu_tree(
+        &self,
+        stream: &Stream,
+        mut qkv_raw: CuDevicePtr,
+        mut w_bf16: CuDevicePtr,
+        mut conv_state: CuDevicePtr,
+        mut out_qkv: CuDevicePtr,
+        mut tree_parents: CuDevicePtr,
+        rows: usize,
+        channels: usize,
+        in_stride: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut c_i = channels as i32;
+        let mut is_i = in_stride as i32;
+        let mut args: [*mut c_void; 8] = [
+            &mut qkv_raw as *mut _ as *mut c_void,
+            &mut w_bf16 as *mut _ as *mut c_void,
+            &mut conv_state as *mut _ as *mut c_void,
+            &mut out_qkv as *mut _ as *mut c_void,
+            &mut tree_parents as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut is_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((channels + 255) / 256) as u32;
+        unsafe { self.conv1d_silu_tree.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
 
     pub fn conv1d_commit(
@@ -482,6 +536,54 @@ impl Qwen35Ops {
         ];
         unsafe {
             self.gdn_verify_wy
+                .launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Block-parallel WY GatedDeltaNet tree verify (`rows <= 32`, read-only over `s_in`, 0 extra VRAM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_verify_wy_tree(
+        &self,
+        stream: &Stream,
+        mut qkv_conv: CuDevicePtr,
+        mut a_f32: CuDevicePtr,
+        mut b_f32: CuDevicePtr,
+        mut a_log: CuDevicePtr,
+        mut dt_bias: CuDevicePtr,
+        mut s_in: CuDevicePtr,
+        mut out_f32: CuDevicePtr,
+        mut tree_parents: CuDevicePtr,
+        mut tree_anc_mask: CuDevicePtr,
+        rows: usize,
+        nh_k: usize,
+        nh_v: usize,
+        ab_stride: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(rows <= 32 && nh_k > 0 && nh_v > 0 && nh_v % nh_k == 0);
+        let mut r_i = rows as i32;
+        let mut nk_i = nh_k as i32;
+        let mut nv_i = nh_v as i32;
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 13] = [
+            &mut qkv_conv as *mut _ as *mut c_void,
+            &mut a_f32 as *mut _ as *mut c_void,
+            &mut b_f32 as *mut _ as *mut c_void,
+            &mut a_log as *mut _ as *mut c_void,
+            &mut dt_bias as *mut _ as *mut c_void,
+            &mut s_in as *mut _ as *mut c_void,
+            &mut out_f32 as *mut _ as *mut c_void,
+            &mut tree_parents as *mut _ as *mut c_void,
+            &mut tree_anc_mask as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nk_i as *mut _ as *mut c_void,
+            &mut nv_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gdn_verify_wy_tree
                 .launch((nh_v as u32, 4, 1), (32, 4, 1), 0, stream, &mut args)
         }
     }
@@ -791,6 +893,78 @@ impl Qwen35Ops {
         ];
         unsafe {
             self.qkv_prep_rope_kv.launch(
+                (rows as u32, (nh_q + nh_kv) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Tree-depth RoPE + sequential KV slot write (`(pos0 + r) % max_seq`) for BF16 Full-Attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_tree(
+        &self,
+        stream: &Stream,
+        mut qg_raw: CuDevicePtr,
+        mut k_raw: CuDevicePtr,
+        mut v_raw: CuDevicePtr,
+        mut q_norm_w: CuDevicePtr,
+        mut k_norm_w: CuDevicePtr,
+        mut q_out: CuDevicePtr,
+        mut k_cache: CuDevicePtr,
+        mut v_cache: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        rotary_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        mut rope_theta: f32,
+        mut eps: f32,
+        qg_stride: usize,
+        kv_stride: usize,
+        mut ctrl_ptr: CuDevicePtr,
+        mut rope_delta: i32,
+        mut tree_depths: CuDevicePtr,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut nq_i = nh_q as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut rd_i = rotary_dim as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        let mut qgs_i = qg_stride as i32;
+        let mut kvs_i = kv_stride as i32;
+        let mut args: [*mut c_void; 21] = [
+            &mut qg_raw as *mut _ as *mut c_void,
+            &mut k_raw as *mut _ as *mut c_void,
+            &mut v_raw as *mut _ as *mut c_void,
+            &mut q_norm_w as *mut _ as *mut c_void,
+            &mut k_norm_w as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nq_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+            &mut rd_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut qgs_i as *mut _ as *mut c_void,
+            &mut kvs_i as *mut _ as *mut c_void,
+            &mut ctrl_ptr as *mut _ as *mut c_void,
+            &mut rope_delta as *mut _ as *mut c_void,
+            &mut tree_depths as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_rope_kv_tree.launch(
                 (rows as u32, (nh_q + nh_kv) as u32, 1),
                 (256, 1, 1),
                 0,
@@ -1536,6 +1710,53 @@ impl Qwen35Ops {
     pub fn gqa_split_part_ctrl_bidir(
         &self,
         stream: &Stream,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        part_m: CuDevicePtr,
+        part_l: CuDevicePtr,
+        part_o: CuDevicePtr,
+        rows: usize,
+        nh_q: usize,
+        nh_kv: usize,
+        splits: usize,
+        pos0: usize,
+        max_seq: usize,
+        scale: f32,
+        kv_start_override: usize,
+        split_offset: usize,
+        total_splits: usize,
+        ctrl_ptr: CuDevicePtr,
+        bidirectional: bool,
+    ) -> Result<()> {
+        self.gqa_split_part_ctrl_tree(
+            stream,
+            q,
+            k_cache,
+            v_cache,
+            part_m,
+            part_l,
+            part_o,
+            rows,
+            nh_q,
+            nh_kv,
+            splits,
+            pos0,
+            max_seq,
+            scale,
+            kv_start_override,
+            split_offset,
+            total_splits,
+            ctrl_ptr,
+            bidirectional,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_split_part_ctrl_tree(
+        &self,
+        stream: &Stream,
         mut q: CuDevicePtr,
         mut k_cache: CuDevicePtr,
         mut v_cache: CuDevicePtr,
@@ -1554,6 +1775,7 @@ impl Qwen35Ops {
         total_splits: usize,
         mut ctrl_ptr: CuDevicePtr,
         bidirectional: bool,
+        mut tree_anc_mask: CuDevicePtr,
     ) -> Result<()> {
         if rows == 0 || splits == 0 {
             return Ok(());
@@ -1568,7 +1790,7 @@ impl Qwen35Ops {
         let mut so_i = split_offset as i32;
         let mut ts_i = total_splits as i32;
         let mut bidir_i: i32 = if bidirectional { 1 } else { 0 };
-        let mut args: [*mut c_void; 18] = [
+        let mut args: [*mut c_void; 19] = [
             &mut q as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
             &mut v_cache as *mut _ as *mut c_void,
@@ -1587,6 +1809,7 @@ impl Qwen35Ops {
             &mut ts_i as *mut _ as *mut c_void,
             &mut ctrl_ptr as *mut _ as *mut c_void,
             &mut bidir_i as *mut _ as *mut c_void,
+            &mut tree_anc_mask as *mut _ as *mut c_void,
         ];
         let q_groups = ((nh_q + 7) / 8) as u32;
         if rows >= 2 {
@@ -2193,6 +2416,25 @@ impl Qwen35Ops {
     pub fn solospec_carry_topk8_f32(
         &self,
         stream: &Stream,
+        logits: CuDevicePtr,
+        out_ids: CuDevicePtr,
+        out_wts: CuDevicePtr,
+        carry_rows: usize,
+        row_offset: usize,
+        vocab: usize,
+        mask_id: i32,
+    ) -> Result<()> {
+        self.solospec_carry_topk8_indexed_f32(
+            stream, logits, out_ids, out_wts, carry_rows, row_offset, vocab, mask_id, 0,
+        )
+    }
+
+    /// Indexed variant of [`Self::solospec_carry_topk8_f32`]: when `src_rows != 0`, reads source
+    /// row `src_rows[r]` for output carry slot `r` (used for LiteTree prediction carry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solospec_carry_topk8_indexed_f32(
+        &self,
+        stream: &Stream,
         mut logits: CuDevicePtr,
         mut out_ids: CuDevicePtr,
         mut out_wts: CuDevicePtr,
@@ -2200,6 +2442,7 @@ impl Qwen35Ops {
         row_offset: usize,
         vocab: usize,
         mask_id: i32,
+        mut src_rows: CuDevicePtr,
     ) -> Result<()> {
         if carry_rows == 0 {
             return Ok(());
@@ -2208,7 +2451,7 @@ impl Qwen35Ops {
         let mut ro_i = row_offset as i32;
         let mut v_i = vocab as i32;
         let mut m_i = mask_id;
-        let mut args: [*mut c_void; 7] = [
+        let mut args: [*mut c_void; 8] = [
             &mut logits as *mut _ as *mut c_void,
             &mut out_ids as *mut _ as *mut c_void,
             &mut out_wts as *mut _ as *mut c_void,
@@ -2216,10 +2459,287 @@ impl Qwen35Ops {
             &mut ro_i as *mut _ as *mut c_void,
             &mut v_i as *mut _ as *mut c_void,
             &mut m_i as *mut _ as *mut c_void,
+            &mut src_rows as *mut _ as *mut c_void,
         ];
         unsafe {
             self.solospec_carry_topk8_f32
                 .launch((carry_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Multi-layer in-place compaction of accepted tree verify rows into `[0..accept_len]` inside
+    /// `verify_qkvz`, `verify_qkv_conv`, and `verify_ab`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_tree_verify_multi(
+        &self,
+        stream: &Stream,
+        mut descs: CuDevicePtr,
+        mut accepted_nodes: CuDevicePtr,
+        num_layers: usize,
+        accept_len: usize,
+        qkvz_stride: usize,
+        c_dim: usize,
+        ab_stride: usize,
+    ) -> Result<()> {
+        if num_layers == 0 || accept_len <= 1 {
+            return Ok(());
+        }
+        let max_cols = qkvz_stride.max(c_dim).max(ab_stride);
+        if max_cols == 0 {
+            return Ok(());
+        }
+        let mut nl_i = num_layers as i32;
+        let mut al_i = accept_len as i32;
+        let mut qs_i = qkvz_stride as i32;
+        let mut cd_i = c_dim as i32;
+        let mut abs_i = ab_stride as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut accepted_nodes as *mut _ as *mut c_void,
+            &mut nl_i as *mut _ as *mut c_void,
+            &mut al_i as *mut _ as *mut c_void,
+            &mut qs_i as *mut _ as *mut c_void,
+            &mut cd_i as *mut _ as *mut c_void,
+            &mut abs_i as *mut _ as *mut c_void,
+        ];
+        let gx = ((max_cols + 255) / 256) as u32;
+        unsafe {
+            self.gather_tree_verify_multi.launch(
+                (gx, num_layers as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Multi-layer ring-safe in-place compaction of accepted Full-Attention BF16 KV slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_compact_tree(
+        &self,
+        stream: &Stream,
+        mut k_ptrs: CuDevicePtr,
+        mut v_ptrs: CuDevicePtr,
+        mut accepted_nodes: CuDevicePtr,
+        num_full: usize,
+        accept_len: usize,
+        pos0: usize,
+        max_seq: usize,
+        nh_kv: usize,
+    ) -> Result<()> {
+        if num_full == 0 || accept_len <= 1 {
+            return Ok(());
+        }
+        let mut nf_i = num_full as i32;
+        let mut al_i = accept_len as i32;
+        let mut p0_i = pos0 as i32;
+        let mut ms_i = max_seq as i32;
+        let mut nkv_i = nh_kv as i32;
+        let mut args: [*mut c_void; 8] = [
+            &mut k_ptrs as *mut _ as *mut c_void,
+            &mut v_ptrs as *mut _ as *mut c_void,
+            &mut accepted_nodes as *mut _ as *mut c_void,
+            &mut nf_i as *mut _ as *mut c_void,
+            &mut al_i as *mut _ as *mut c_void,
+            &mut p0_i as *mut _ as *mut c_void,
+            &mut ms_i as *mut _ as *mut c_void,
+            &mut nkv_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.kv_compact_tree.launch(
+                (nh_kv as u32, num_full as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Exact per-row log-softmax + top-20 `(id, log_p)` extractor for LiteTree draft rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solospec_topk20_logp_f32(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut out_ids: CuDevicePtr,
+        mut out_lp: CuDevicePtr,
+        rows: usize,
+        row_offset: usize,
+        vocab: usize,
+        mask_id: i32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut ro_i = row_offset as i32;
+        let mut v_i = vocab as i32;
+        let mut m_i = mask_id;
+        let mut args: [*mut c_void; 7] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut out_ids as *mut _ as *mut c_void,
+            &mut out_lp as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut ro_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+            &mut m_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.solospec_topk20_logp_f32
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// LiteTree plain RMSNorm (eps=1e-5) -> BF16, plus optional `none0[rows]` from top-K log-probs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_rmsnorm_bf16(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        mut lp_in: CuDevicePtr,
+        mut none0_out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        in_f32: bool,
+        k: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut f_i: i32 = if in_f32 { 1 } else { 0 };
+        let mut k_i = k as i32;
+        let mut args: [*mut c_void; 8] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut lp_in as *mut _ as *mut c_void,
+            &mut none0_out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut f_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_rmsnorm_bf16
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// LiteTree plain LayerNorm (no affine, eps=1e-5) on FP32 `[rows, dim]`.
+    pub fn litetree_layernorm_f32(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_layernorm_f32
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Fused LiteTree plain LayerNorm (`[rows, 512]`) + exact FP32 `hp @ mix^T` (`[rows, 544]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_ln_mix_f32(
+        &self,
+        stream: &Stream,
+        mut hraw: CuDevicePtr,
+        mut mix: CuDevicePtr,
+        mut hp_out: CuDevicePtr,
+        mut mhm_out: CuDevicePtr,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut hraw as *mut _ as *mut c_void,
+            &mut mix as *mut _ as *mut c_void,
+            &mut hp_out as *mut _ as *mut c_void,
+            &mut mhm_out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_ln_mix_f32
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Exact LiteTree candidate scorer (`D=31, K=20, NS=21`) over compact unique-ID tables.
+    #[allow(clippy::too_many_arguments)]
+    pub fn litetree_score_f32(
+        &self,
+        stream: &Stream,
+        mut ids: CuDevicePtr,
+        mut uids: CuDevicePtr,
+        mut lp: CuDevicePtr,
+        mut none0: CuDevicePtr,
+        mut mhm: CuDevicePtr,
+        mut hp: CuDevicePtr,
+        mut w1_t: CuDevicePtr,
+        mut b1: CuDevicePtr,
+        mut w2: CuDevicePtr,
+        mut b2: CuDevicePtr,
+        mut q_w: CuDevicePtr,
+        mut g: CuDevicePtr,
+        mut gh: CuDevicePtr,
+        mut log_a: CuDevicePtr,
+        mut tlat: CuDevicePtr,
+        mut eqw: CuDevicePtr,
+        mut bn: CuDevicePtr,
+        mut unary_u: CuDevicePtr,
+        mut parent_u: CuDevicePtr,
+        mut child_u: CuDevicePtr,
+        mut out_scores: CuDevicePtr,
+        mut root_id: i32,
+        mut u_root: i32,
+    ) -> Result<()> {
+        let mut args: [*mut c_void; 23] = [
+            &mut ids as *mut _ as *mut c_void,
+            &mut uids as *mut _ as *mut c_void,
+            &mut lp as *mut _ as *mut c_void,
+            &mut none0 as *mut _ as *mut c_void,
+            &mut mhm as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut w1_t as *mut _ as *mut c_void,
+            &mut b1 as *mut _ as *mut c_void,
+            &mut w2 as *mut _ as *mut c_void,
+            &mut b2 as *mut _ as *mut c_void,
+            &mut q_w as *mut _ as *mut c_void,
+            &mut g as *mut _ as *mut c_void,
+            &mut gh as *mut _ as *mut c_void,
+            &mut log_a as *mut _ as *mut c_void,
+            &mut tlat as *mut _ as *mut c_void,
+            &mut eqw as *mut _ as *mut c_void,
+            &mut bn as *mut _ as *mut c_void,
+            &mut unary_u as *mut _ as *mut c_void,
+            &mut parent_u as *mut _ as *mut c_void,
+            &mut child_u as *mut _ as *mut c_void,
+            &mut out_scores as *mut _ as *mut c_void,
+            &mut root_id as *mut _ as *mut c_void,
+            &mut u_root as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.litetree_score_f32
+                .launch((31, 21, 1), (128, 1, 1), 0, stream, &mut args)
         }
     }
 
@@ -5155,6 +5675,427 @@ mod tests {
                         assert_eq!(wts_slice[k], 0.0, "row={src_r} pad k={k}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_solospec_tree_kernels_match_sequential_ar() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let ops = Qwen35Ops::load(&ctx).unwrap();
+        let mut seed = 0x74ee_5010u64;
+
+        // 16-node branching tree with depth up to 6 and multiple siblings/branches.
+        let parents: [i32; 16] = [-1, 0, 0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 8, 10, 11, 13];
+        let rows = parents.len();
+        let mut depths = vec![0i32; rows];
+        let mut anc_mask = vec![0u32; rows];
+        let mut paths: Vec<Vec<usize>> = Vec::with_capacity(rows);
+        for i in 0..rows {
+            if parents[i] < 0 {
+                depths[i] = 0;
+                anc_mask[i] = 1u32 << i;
+                paths.push(vec![i]);
+            } else {
+                let p = parents[i] as usize;
+                depths[i] = depths[p] + 1;
+                anc_mask[i] = anc_mask[p] | (1u32 << i);
+                let mut v = paths[p].clone();
+                v.push(i);
+                paths.push(v);
+            }
+        }
+
+        let d_parents = ctx.alloc_device(rows * 4).unwrap();
+        let d_depths = ctx.alloc_device(rows * 4).unwrap();
+        let d_anc = ctx.alloc_device(rows * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_parents.ptr(), parents.as_ptr() as *const u8, rows * 4).unwrap();
+            stream.htod_async(d_depths.ptr(), depths.as_ptr() as *const u8, rows * 4).unwrap();
+            stream.htod_async(d_anc.ptr(), anc_mask.as_ptr() as *const u8, rows * 4).unwrap();
+        }
+
+        // --- 1. conv1d_silu_tree + gdn_verify_wy_tree vs sequential branch-by-branch AR ---
+        let nh_k = 2usize;
+        let nh_v = 4usize;
+        let key_dim = nh_k * 128;
+        let val_dim = nh_v * 128;
+        let c_dim = 2 * key_dim + val_dim;
+        let qkvz_stride = c_dim + 64;
+        let ab_stride = nh_v + 4;
+
+        let qkv_raw: Vec<u16> = (0..rows * qkvz_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let conv_w: Vec<u16> = (0..c_dim * 4).map(|_| f32_to_bf16(lcg(&mut seed) * 0.4)).collect();
+        let conv_st0: Vec<u16> = (0..3 * c_dim).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let a_f32: Vec<f32> = (0..rows * ab_stride).map(|_| lcg(&mut seed) * 0.8 - 0.3).collect();
+        let b_f32: Vec<f32> = (0..rows * ab_stride).map(|_| lcg(&mut seed) * 1.2).collect();
+        let a_log: Vec<f32> = (0..nh_v).map(|_| lcg(&mut seed) * 0.4 - 0.6).collect();
+        let dt_bias: Vec<f32> = (0..nh_v).map(|_| lcg(&mut seed) * 0.3).collect();
+        let s_init: Vec<f32> = (0..nh_v * 128 * 128).map(|_| lcg(&mut seed) * 0.08).collect();
+
+        let d_qkv_raw = ctx.alloc_device(qkv_raw.len() * 2).unwrap();
+        let d_conv_w = ctx.alloc_device(conv_w.len() * 2).unwrap();
+        let d_conv_st = ctx.alloc_device(conv_st0.len() * 2).unwrap();
+        let d_conv_tree = ctx.alloc_device(rows * c_dim * 2).unwrap();
+        let d_a = ctx.alloc_device(a_f32.len() * 4).unwrap();
+        let d_b = ctx.alloc_device(b_f32.len() * 4).unwrap();
+        let d_alog = ctx.alloc_device(a_log.len() * 4).unwrap();
+        let d_dtb = ctx.alloc_device(dt_bias.len() * 4).unwrap();
+        let d_s0 = ctx.alloc_device(s_init.len() * 4).unwrap();
+        let d_gdn_tree = ctx.alloc_device(rows * nh_v * 128 * 4).unwrap();
+
+        unsafe {
+            stream.htod_async(d_qkv_raw.ptr(), qkv_raw.as_ptr() as *const u8, qkv_raw.len() * 2).unwrap();
+            stream.htod_async(d_conv_w.ptr(), conv_w.as_ptr() as *const u8, conv_w.len() * 2).unwrap();
+            stream.htod_async(d_conv_st.ptr(), conv_st0.as_ptr() as *const u8, conv_st0.len() * 2).unwrap();
+            stream.htod_async(d_a.ptr(), a_f32.as_ptr() as *const u8, a_f32.len() * 4).unwrap();
+            stream.htod_async(d_b.ptr(), b_f32.as_ptr() as *const u8, b_f32.len() * 4).unwrap();
+            stream.htod_async(d_alog.ptr(), a_log.as_ptr() as *const u8, a_log.len() * 4).unwrap();
+            stream.htod_async(d_dtb.ptr(), dt_bias.as_ptr() as *const u8, dt_bias.len() * 4).unwrap();
+            stream.htod_async(d_s0.ptr(), s_init.as_ptr() as *const u8, s_init.len() * 4).unwrap();
+        }
+
+        ops.conv1d_silu_tree(
+            &stream, d_qkv_raw.ptr(), d_conv_w.ptr(), d_conv_st.ptr(),
+            d_conv_tree.ptr(), d_parents.ptr(), rows, c_dim, qkvz_stride,
+        ).unwrap();
+        ops.gdn_verify_wy_tree(
+            &stream, d_conv_tree.ptr(), d_a.ptr(), d_b.ptr(), d_alog.ptr(), d_dtb.ptr(),
+            d_s0.ptr(), d_gdn_tree.ptr(), d_parents.ptr(), d_anc.ptr(),
+            rows, nh_k, nh_v, ab_stride,
+        ).unwrap();
+
+        let mut got_conv_tree = vec![0u16; rows * c_dim];
+        let mut got_gdn_tree = vec![0.0f32; rows * nh_v * 128];
+        let mut got_conv_st_after = vec![0u16; 3 * c_dim];
+        unsafe {
+            stream.dtoh_async(got_conv_tree.as_mut_ptr() as *mut u8, d_conv_tree.ptr(), got_conv_tree.len() * 2).unwrap();
+            stream.dtoh_async(got_gdn_tree.as_mut_ptr() as *mut u8, d_gdn_tree.ptr(), got_gdn_tree.len() * 4).unwrap();
+            stream.dtoh_async(got_conv_st_after.as_mut_ptr() as *mut u8, d_conv_st.ptr(), got_conv_st_after.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        // conv_state must stay untouched.
+        assert_eq!(got_conv_st_after, conv_st0);
+
+        // Verify every node by running sequential conv1d_silu + gdn_step along its root-to-node path.
+        let d_seq_qkv = ctx.alloc_device(rows * qkvz_stride * 2).unwrap();
+        let d_seq_conv = ctx.alloc_device(rows * c_dim * 2).unwrap();
+        let d_seq_st = ctx.alloc_device(3 * c_dim * 2).unwrap();
+        let d_seq_a = ctx.alloc_device(rows * ab_stride * 4).unwrap();
+        let d_seq_b = ctx.alloc_device(rows * ab_stride * 4).unwrap();
+        let d_seq_s = ctx.alloc_device(s_init.len() * 4).unwrap();
+        let d_seq_out = ctx.alloc_device(rows * nh_v * 128 * 4).unwrap();
+
+        for node in 0..rows {
+            let path = &paths[node];
+            let plen = path.len();
+            let mut p_qkv = vec![0u16; plen * qkvz_stride];
+            let mut p_a = vec![0.0f32; plen * ab_stride];
+            let mut p_b = vec![0.0f32; plen * ab_stride];
+            for (k, &n) in path.iter().enumerate() {
+                p_qkv[k * qkvz_stride..(k + 1) * qkvz_stride]
+                    .copy_from_slice(&qkv_raw[n * qkvz_stride..(n + 1) * qkvz_stride]);
+                p_a[k * ab_stride..(k + 1) * ab_stride]
+                    .copy_from_slice(&a_f32[n * ab_stride..(n + 1) * ab_stride]);
+                p_b[k * ab_stride..(k + 1) * ab_stride]
+                    .copy_from_slice(&b_f32[n * ab_stride..(n + 1) * ab_stride]);
+            }
+            unsafe {
+                stream.htod_async(d_seq_qkv.ptr(), p_qkv.as_ptr() as *const u8, p_qkv.len() * 2).unwrap();
+                stream.htod_async(d_seq_st.ptr(), conv_st0.as_ptr() as *const u8, conv_st0.len() * 2).unwrap();
+                stream.htod_async(d_seq_a.ptr(), p_a.as_ptr() as *const u8, p_a.len() * 4).unwrap();
+                stream.htod_async(d_seq_b.ptr(), p_b.as_ptr() as *const u8, p_b.len() * 4).unwrap();
+                stream.htod_async(d_seq_s.ptr(), s_init.as_ptr() as *const u8, s_init.len() * 4).unwrap();
+            }
+            ops.conv1d_silu_strided(
+                &stream, d_seq_qkv.ptr(), d_conv_w.ptr(), d_seq_st.ptr(),
+                d_seq_conv.ptr(), plen, c_dim, qkvz_stride, true,
+            ).unwrap();
+            ops.gdn_step_strided(
+                &stream, d_seq_conv.ptr(), d_seq_a.ptr(), d_seq_b.ptr(),
+                d_alog.ptr(), d_dtb.ptr(), d_seq_s.ptr(), d_seq_s.ptr(),
+                d_seq_out.ptr(), plen, nh_k, nh_v, ab_stride,
+            ).unwrap();
+            let mut ref_conv = vec![0u16; plen * c_dim];
+            let mut ref_gdn = vec![0.0f32; plen * nh_v * 128];
+            unsafe {
+                stream.dtoh_async(ref_conv.as_mut_ptr() as *mut u8, d_seq_conv.ptr(), ref_conv.len() * 2).unwrap();
+                stream.dtoh_async(ref_gdn.as_mut_ptr() as *mut u8, d_seq_out.ptr(), ref_gdn.len() * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(
+                &got_conv_tree[node * c_dim..(node + 1) * c_dim],
+                &ref_conv[(plen - 1) * c_dim..plen * c_dim],
+                "conv1d_silu_tree mismatch at node {node}"
+            );
+            let got_row = &got_gdn_tree[node * nh_v * 128..(node + 1) * nh_v * 128];
+            let ref_row = &ref_gdn[(plen - 1) * nh_v * 128..plen * nh_v * 128];
+            let max_diff = got_row.iter().zip(ref_row.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 5e-5, "gdn_verify_wy_tree node {node} max_diff={max_diff}");
+            assert!(cos_sim(got_row, ref_row) > 0.999999, "gdn_verify_wy_tree node {node} cos_sim");
+        }
+
+        // --- 2. qkv_prep_rope_kv_tree + gqa_split_part_ctrl_tree vs sequential branch AR ---
+        let nh_q = 8usize;
+        let nh_kv = 2usize;
+        let head_dim = 256usize;
+        let rotary_dim = 64usize;
+        let max_seq = 48usize;
+        let pos0 = 20usize;
+        let qg_stride = nh_q * 512;
+        let kv_stride = nh_kv * 256;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let rope_theta = 10_000_000.0f32;
+        let eps = 1e-6f32;
+
+        let qg_raw: Vec<u16> = (0..rows * qg_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let k_raw: Vec<u16> = (0..rows * kv_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let v_raw: Vec<u16> = (0..rows * kv_stride).map(|_| f32_to_bf16(lcg(&mut seed) * 0.5)).collect();
+        let q_nw: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.2)).collect();
+        let k_nw: Vec<u16> = (0..256).map(|_| f32_to_bf16(lcg(&mut seed) * 0.2)).collect();
+        let kv_init_k: Vec<u16> = (0..max_seq * nh_kv * head_dim).map(|_| f32_to_bf16(lcg(&mut seed) * 0.4)).collect();
+        let kv_init_v: Vec<u16> = (0..max_seq * nh_kv * head_dim).map(|_| f32_to_bf16(lcg(&mut seed) * 0.4)).collect();
+
+        let d_qg = ctx.alloc_device(qg_raw.len() * 2).unwrap();
+        let d_kr = ctx.alloc_device(k_raw.len() * 2).unwrap();
+        let d_vr = ctx.alloc_device(v_raw.len() * 2).unwrap();
+        let d_qnw = ctx.alloc_device(q_nw.len() * 2).unwrap();
+        let d_knw = ctx.alloc_device(k_nw.len() * 2).unwrap();
+        let d_qout = ctx.alloc_device(rows * nh_q * head_dim * 2).unwrap();
+        let d_kc = ctx.alloc_device(kv_init_k.len() * 2).unwrap();
+        let d_vc = ctx.alloc_device(kv_init_v.len() * 2).unwrap();
+        let d_pm = ctx.alloc_device(rows * nh_q * 4 * 4).unwrap();
+        let d_pl = ctx.alloc_device(rows * nh_q * 4 * 4).unwrap();
+        let d_po = ctx.alloc_device(rows * nh_q * 4 * head_dim * 4).unwrap();
+        let d_att_out = ctx.alloc_device(rows * nh_q * head_dim * 2).unwrap();
+        let d_ctrl = ctx.alloc_device(32).unwrap();
+        let ctrl_host: [i32; 8] = [pos0 as i32, 0, 0, 0, 0, 0, 0, 0];
+        unsafe {
+            stream.htod_async(d_qg.ptr(), qg_raw.as_ptr() as *const u8, qg_raw.len() * 2).unwrap();
+            stream.htod_async(d_kr.ptr(), k_raw.as_ptr() as *const u8, k_raw.len() * 2).unwrap();
+            stream.htod_async(d_vr.ptr(), v_raw.as_ptr() as *const u8, v_raw.len() * 2).unwrap();
+            stream.htod_async(d_qnw.ptr(), q_nw.as_ptr() as *const u8, q_nw.len() * 2).unwrap();
+            stream.htod_async(d_knw.ptr(), k_nw.as_ptr() as *const u8, k_nw.len() * 2).unwrap();
+            stream.htod_async(d_kc.ptr(), kv_init_k.as_ptr() as *const u8, kv_init_k.len() * 2).unwrap();
+            stream.htod_async(d_vc.ptr(), kv_init_v.as_ptr() as *const u8, kv_init_v.len() * 2).unwrap();
+            stream.htod_async(d_ctrl.ptr(), ctrl_host.as_ptr() as *const u8, 32).unwrap();
+        }
+
+        // Reference sequential path attention per leaf/node.
+        let mut ref_att_by_node = vec![0.0f32; rows * nh_q * head_dim];
+        let d_rkc = ctx.alloc_device(kv_init_k.len() * 2).unwrap();
+        let d_rvc = ctx.alloc_device(kv_init_v.len() * 2).unwrap();
+        let d_rqg = ctx.alloc_device(rows * qg_stride * 2).unwrap();
+        let d_rkr = ctx.alloc_device(rows * kv_stride * 2).unwrap();
+        let d_rvr = ctx.alloc_device(rows * kv_stride * 2).unwrap();
+        let d_rqo = ctx.alloc_device(rows * nh_q * head_dim * 2).unwrap();
+        let d_rout = ctx.alloc_device(rows * nh_q * head_dim * 2).unwrap();
+        for node in 0..rows {
+            let path = &paths[node];
+            let plen = path.len();
+            let mut pqg = vec![0u16; plen * qg_stride];
+            let mut pkr = vec![0u16; plen * kv_stride];
+            let mut pvr = vec![0u16; plen * kv_stride];
+            for (k, &n) in path.iter().enumerate() {
+                pqg[k * qg_stride..(k + 1) * qg_stride].copy_from_slice(&qg_raw[n * qg_stride..(n + 1) * qg_stride]);
+                pkr[k * kv_stride..(k + 1) * kv_stride].copy_from_slice(&k_raw[n * kv_stride..(n + 1) * kv_stride]);
+                pvr[k * kv_stride..(k + 1) * kv_stride].copy_from_slice(&v_raw[n * kv_stride..(n + 1) * kv_stride]);
+            }
+            unsafe {
+                stream.htod_async(d_rkc.ptr(), kv_init_k.as_ptr() as *const u8, kv_init_k.len() * 2).unwrap();
+                stream.htod_async(d_rvc.ptr(), kv_init_v.as_ptr() as *const u8, kv_init_v.len() * 2).unwrap();
+                stream.htod_async(d_rqg.ptr(), pqg.as_ptr() as *const u8, pqg.len() * 2).unwrap();
+                stream.htod_async(d_rkr.ptr(), pkr.as_ptr() as *const u8, pkr.len() * 2).unwrap();
+                stream.htod_async(d_rvr.ptr(), pvr.as_ptr() as *const u8, pvr.len() * 2).unwrap();
+            }
+            ops.qkv_prep_rope_kv(
+                &stream, d_rqg.ptr(), d_rkr.ptr(), d_rvr.ptr(), d_qnw.ptr(), d_knw.ptr(),
+                d_rqo.ptr(), d_rkc.ptr(), d_rvc.ptr(), plen, nh_q, nh_kv, rotary_dim,
+                pos0, max_seq, rope_theta, eps,
+            ).unwrap();
+            ops.gqa_split_part(
+                &stream, d_rqo.ptr(), d_rkc.ptr(), d_rvc.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+                plen, nh_q, nh_kv, 1, pos0, max_seq, scale, 0, 0, 1,
+            ).unwrap();
+            ops.gqa_split_reduce_gated(
+                &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_rqg.ptr(), d_rout.ptr(),
+                plen, nh_q, 1,
+            ).unwrap();
+            let mut rout_bf16 = vec![0u16; plen * nh_q * head_dim];
+            unsafe {
+                stream.dtoh_async(rout_bf16.as_mut_ptr() as *mut u8, d_rout.ptr(), rout_bf16.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let row_start = (plen - 1) * nh_q * head_dim;
+            for j in 0..nh_q * head_dim {
+                ref_att_by_node[node * nh_q * head_dim + j] = bf16_to_f32(rout_bf16[row_start + j]);
+            }
+        }
+
+        for &(splits, use_ctrl) in &[(1usize, false), (4usize, true)] {
+            let ctrl = if use_ctrl { d_ctrl.ptr() } else { 0 };
+            let p0_arg = if use_ctrl { 0 } else { pos0 };
+            ops.qkv_prep_rope_kv_tree(
+                &stream, d_qg.ptr(), d_kr.ptr(), d_vr.ptr(), d_qnw.ptr(), d_knw.ptr(),
+                d_qout.ptr(), d_kc.ptr(), d_vc.ptr(), rows, nh_q, nh_kv, rotary_dim,
+                p0_arg, max_seq, rope_theta, eps, qg_stride, kv_stride, ctrl, 0, d_depths.ptr(),
+            ).unwrap();
+            ops.gqa_split_part_ctrl_tree(
+                &stream, d_qout.ptr(), d_kc.ptr(), d_vc.ptr(), d_pm.ptr(), d_pl.ptr(), d_po.ptr(),
+                rows, nh_q, nh_kv, splits, p0_arg, max_seq, scale, 0, 0, splits, ctrl, false, d_anc.ptr(),
+            ).unwrap();
+            ops.gqa_split_reduce_gated(
+                &stream, d_pm.ptr(), d_pl.ptr(), d_po.ptr(), d_qg.ptr(), d_att_out.ptr(),
+                rows, nh_q, splits,
+            ).unwrap();
+            let mut got_bf16 = vec![0u16; rows * nh_q * head_dim];
+            unsafe {
+                stream.dtoh_async(got_bf16.as_mut_ptr() as *mut u8, d_att_out.ptr(), got_bf16.len() * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got: Vec<f32> = got_bf16.into_iter().map(bf16_to_f32).collect();
+            let max_diff = got.iter().zip(ref_att_by_node.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 5e-3, "tree GQA (splits={splits}, ctrl={use_ctrl}) max_diff={max_diff}");
+            assert!(cos_sim(&got, &ref_att_by_node) > 0.99999);
+        }
+
+        // --- 3. gather_tree_verify_multi + kv_compact_tree (with ring wraparound!) ---
+        let acc_path: [i32; 6] = [0, 1, 3, 6, 10, 13];
+        let acc_len = acc_path.len();
+        let d_acc = ctx.alloc_device(acc_len * 4).unwrap();
+        let desc = GdnCommitLayerDesc {
+            qkv_raw: d_qkv_raw.ptr(),
+            conv_state: d_conv_st.ptr(),
+            qkv_conv: d_conv_tree.ptr(),
+            a_f32: d_a.ptr(),
+            b_f32: d_b.ptr(),
+            a_log: d_alog.ptr(),
+            dt_bias: d_dtb.ptr(),
+            s_io: d_s0.ptr(),
+        };
+        let d_descs = ctx.alloc_device(std::mem::size_of::<GdnCommitLayerDesc>()).unwrap();
+        // Compact KV at pos0 = max_seq - 4 so slots wrap around max_seq!
+        let wrap_pos0 = max_seq - 4;
+        ops.qkv_prep_rope_kv_tree(
+            &stream, d_qg.ptr(), d_kr.ptr(), d_vr.ptr(), d_qnw.ptr(), d_knw.ptr(),
+            d_qout.ptr(), d_kc.ptr(), d_vc.ptr(), rows, nh_q, nh_kv, rotary_dim,
+            wrap_pos0, max_seq, rope_theta, eps, qg_stride, kv_stride, 0, 0, d_depths.ptr(),
+        ).unwrap();
+        let mut kc_before = vec![0u16; max_seq * nh_kv * head_dim];
+        let mut vc_before = vec![0u16; max_seq * nh_kv * head_dim];
+        let k_ptrs: [u64; 1] = [d_kc.ptr()];
+        let v_ptrs: [u64; 1] = [d_vc.ptr()];
+        let d_kptrs = ctx.alloc_device(8).unwrap();
+        let d_vptrs = ctx.alloc_device(8).unwrap();
+        unsafe {
+            stream.dtoh_async(kc_before.as_mut_ptr() as *mut u8, d_kc.ptr(), kc_before.len() * 2).unwrap();
+            stream.dtoh_async(vc_before.as_mut_ptr() as *mut u8, d_vc.ptr(), vc_before.len() * 2).unwrap();
+            stream.htod_async(d_acc.ptr(), acc_path.as_ptr() as *const u8, acc_len * 4).unwrap();
+            stream.htod_async(d_descs.ptr(), &desc as *const _ as *const u8, std::mem::size_of::<GdnCommitLayerDesc>()).unwrap();
+            stream.htod_async(d_kptrs.ptr(), k_ptrs.as_ptr() as *const u8, 8).unwrap();
+            stream.htod_async(d_vptrs.ptr(), v_ptrs.as_ptr() as *const u8, 8).unwrap();
+        }
+        ops.gather_tree_verify_multi(
+            &stream, d_descs.ptr(), d_acc.ptr(), 1, acc_len, qkvz_stride, c_dim, ab_stride,
+        ).unwrap();
+        ops.kv_compact_tree(
+            &stream, d_kptrs.ptr(), d_vptrs.ptr(), d_acc.ptr(), 1, acc_len, wrap_pos0, max_seq, nh_kv,
+        ).unwrap();
+        let mut qkv_after = vec![0u16; rows * qkvz_stride];
+        let mut conv_after = vec![0u16; rows * c_dim];
+        let mut a_after = vec![0.0f32; rows * ab_stride];
+        let mut kc_after = vec![0u16; max_seq * nh_kv * head_dim];
+        let mut vc_after = vec![0u16; max_seq * nh_kv * head_dim];
+        unsafe {
+            stream.dtoh_async(qkv_after.as_mut_ptr() as *mut u8, d_qkv_raw.ptr(), qkv_after.len() * 2).unwrap();
+            stream.dtoh_async(conv_after.as_mut_ptr() as *mut u8, d_conv_tree.ptr(), conv_after.len() * 2).unwrap();
+            stream.dtoh_async(a_after.as_mut_ptr() as *mut u8, d_a.ptr(), a_after.len() * 4).unwrap();
+            stream.dtoh_async(kc_after.as_mut_ptr() as *mut u8, d_kc.ptr(), kc_after.len() * 2).unwrap();
+            stream.dtoh_async(vc_after.as_mut_ptr() as *mut u8, d_vc.ptr(), vc_after.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for (k, &src) in acc_path.iter().enumerate() {
+            let s = src as usize;
+            assert_eq!(&qkv_after[k * qkvz_stride..(k + 1) * qkvz_stride], &qkv_raw[s * qkvz_stride..(s + 1) * qkvz_stride]);
+            assert_eq!(&conv_after[k * c_dim..(k + 1) * c_dim], &got_conv_tree[s * c_dim..(s + 1) * c_dim]);
+            assert_eq!(&a_after[k * ab_stride..(k + 1) * ab_stride], &a_f32[s * ab_stride..(s + 1) * ab_stride]);
+            let dst_slot = (wrap_pos0 + k) % max_seq;
+            let src_slot = (wrap_pos0 + s) % max_seq;
+            let stride = nh_kv * head_dim;
+            assert_eq!(&kc_after[dst_slot * stride..(dst_slot + 1) * stride], &kc_before[src_slot * stride..(src_slot + 1) * stride]);
+            assert_eq!(&vc_after[dst_slot * stride..(dst_slot + 1) * stride], &vc_before[src_slot * stride..(src_slot + 1) * stride]);
+        }
+
+        // --- 4. solospec_topk20_logp_f32 + solospec_carry_topk8_indexed_f32 ---
+        let vocab = 4096usize;
+        let mask_id = 333i32;
+        let n_lrows = 5usize;
+        let mut logits = vec![0.0f32; n_lrows * vocab];
+        for v in &mut logits {
+            *v = lcg(&mut seed) * 5.0;
+        }
+        logits[vocab + mask_id as usize] = 50.0; // must be ignored in both topk20 and carry
+        for &idx in &[12usize, 268, 524, 780, 1036] {
+            logits[2 * vocab + idx] = 11.5; // exact tie -> lowest id first
+        }
+        logits[2 * vocab + 99] = f32::NAN;
+        logits[2 * vocab + 100] = f32::INFINITY;
+
+        let d_logits = ctx.alloc_device(logits.len() * 4).unwrap();
+        let d_t20_ids = ctx.alloc_device(4 * 20 * 4).unwrap();
+        let d_t20_lp = ctx.alloc_device(4 * 20 * 4).unwrap();
+        let d_src_rows = ctx.alloc_device(3 * 4).unwrap();
+        let d_cids = ctx.alloc_device(3 * 8 * 4).unwrap();
+        let d_cwts = ctx.alloc_device(3 * 8 * 4).unwrap();
+        let src_rows_h: [i32; 3] = [4, 1, 2];
+        unsafe {
+            stream.htod_async(d_logits.ptr(), logits.as_ptr() as *const u8, logits.len() * 4).unwrap();
+            stream.htod_async(d_src_rows.ptr(), src_rows_h.as_ptr() as *const u8, 12).unwrap();
+        }
+        ops.solospec_topk20_logp_f32(&stream, d_logits.ptr(), d_t20_ids.ptr(), d_t20_lp.ptr(), 4, 1, vocab, mask_id).unwrap();
+        ops.solospec_carry_topk8_indexed_f32(
+            &stream, d_logits.ptr(), d_cids.ptr(), d_cwts.ptr(), 3, 0, vocab, mask_id, d_src_rows.ptr(),
+        ).unwrap();
+        let mut got_t20_ids = vec![0i32; 4 * 20];
+        let mut got_t20_lp = vec![0.0f32; 4 * 20];
+        let mut got_cids = vec![0i32; 3 * 8];
+        let mut got_cwts = vec![0.0f32; 3 * 8];
+        unsafe {
+            stream.dtoh_async(got_t20_ids.as_mut_ptr() as *mut u8, d_t20_ids.ptr(), got_t20_ids.len() * 4).unwrap();
+            stream.dtoh_async(got_t20_lp.as_mut_ptr() as *mut u8, d_t20_lp.ptr(), got_t20_lp.len() * 4).unwrap();
+            stream.dtoh_async(got_cids.as_mut_ptr() as *mut u8, d_cids.ptr(), got_cids.len() * 4).unwrap();
+            stream.dtoh_async(got_cwts.as_mut_ptr() as *mut u8, d_cwts.ptr(), got_cwts.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        for rr in 0..4usize {
+            let row = &logits[(rr + 1) * vocab..(rr + 2) * vocab];
+            let mut cands: Vec<(f32, i32)> = row.iter().enumerate()
+                .filter(|&(i, &v)| i as i32 != mask_id && v.is_finite())
+                .map(|(i, &v)| (v, i as i32))
+                .collect();
+            let m = cands.iter().map(|&(v, _)| v).fold(f32::NEG_INFINITY, f32::max);
+            let lse = m + cands.iter().map(|&(v, _)| (v - m).exp()).sum::<f32>().ln();
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for k in 0..20 {
+                assert_eq!(got_t20_ids[rr * 20 + k], cands[k].1, "top20 id rr={rr} k={k}");
+                assert!((got_t20_lp[rr * 20 + k] - (cands[k].0 - lse)).abs() < 2e-5, "top20 lp rr={rr} k={k}");
+            }
+        }
+        for (o_idx, &src_r) in src_rows_h.iter().enumerate() {
+            let row = &logits[(src_r as usize) * vocab..(src_r as usize + 1) * vocab];
+            let mut cands: Vec<(f32, i32)> = row.iter().enumerate()
+                .filter(|&(i, &v)| i as i32 != mask_id && v.is_finite())
+                .map(|(i, &v)| (v, i as i32))
+                .collect();
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let m = cands[0].0;
+            let exps: Vec<f32> = cands.iter().take(8).map(|&(v, _)| (v - m).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for k in 0..8 {
+                assert_eq!(got_cids[o_idx * 8 + k], cands[k].1);
+                assert!((got_cwts[o_idx * 8 + k] - exps[k] / sum).abs() < 1e-6);
             }
         }
     }

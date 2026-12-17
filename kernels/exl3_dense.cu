@@ -582,21 +582,26 @@ __device__ __forceinline__ void m1f_small(const float* x, const M1fSmall& s, int
 }
 
 // =================================================================================================
-// Prefill (`rows > 8`):
-// 4 warps x 32x128 output tile (`M_TILE = 32`, `N_TILE = 128`, 2 N-tiles per warp), 2-stage
-// cooperative cp.async.cg pipeline, 2x weight reuse across M-tiles, fused FWHT128 * svh epilogue.
-// Launch: grid(N / 128, (rows + 31) / 32, 1), block(128, 1, 1)
+// Prefill & Wide Verify (`rows > 8`):
+// 4 warps x 32x128 output tile (`M_TILE = 32`, `N_TILE = 128`, 2 N-tiles per warp), 4-stage
+// single-barrier cooperative cp.async.cg pipeline, 2x weight reuse across M-tiles.
+// When sk == 1, runs fused FWHT128 * HAD_SCALE * svh epilogue directly into `out`.
+// When sk > 1, writes partial sums to `z_part[split, rows, N]` for deterministic reduction.
+// Launch: grid(N / 128, (rows + 31) / 32, sk), block(128, 1, 1)
 // =================================================================================================
 template <int K2, int CB>
 __device__ __forceinline__ void dense_pf_impl(
     const half* __restrict__ x_hat,       // [rows, K] fp16 (contiguous stride K)
     const uint32_t* __restrict__ trellis, // [K/16, N/16, 4*K2] u32
     const half* __restrict__ svh,         // [N] fp16
-    void* __restrict__ out,               // [rows, out_stride] bf16 or f32
+    float* __restrict__ z_part,           // [sk, rows, N] fp32 (only used when sk > 1)
+    void* __restrict__ out,               // [rows, out_stride] bf16 or f32 (only used when sk == 1)
     int32_t out_stride,
     int32_t rows,
     int32_t N,
     int32_t K,
+    int32_t sk,
+    int32_t split,
     int32_t out_dtype
 ) {
     constexpr int NT_CTA = 8;
@@ -617,12 +622,15 @@ __device__ __forceinline__ void dense_pf_impl(
     const int nt0 = nblock * NT_CTA;
     const int n0 = nblock * 128;
     const int n_kt = K >> 4;
+    const int kt_count = n_kt / sk;
+    const int kt_start = split * kt_count;
     const size_t kstride_u32 = (size_t)ntiles * (size_t)TW;
 
+    // 4 stages max 12,288 B at K2=16, strictly <= sh_out (16,384 B) -> 0 extra SMEM.
     union Smem {
         struct {
-            uint32_t sh_t[2][NT_CTA * TW];
-            half sh_x[2][32][16];
+            uint32_t sh_t[4][NT_CTA * TW];
+            half sh_x[4][32][16];
         } pipe;
         float sh_out[32][128];
     };
@@ -662,21 +670,26 @@ __device__ __forceinline__ void dense_pf_impl(
 #pragma unroll
                 for (int c = 0; c < 4; ++c) acc[m][j][h][c] = 0.0f;
 
-    if (n_kt > 0) {
-        issue_stage(0, 0);
-        if (n_kt > 1) {
-            issue_stage(1, 1);
-        }
-    }
+    if (kt_count > 0) issue_stage(0, kt_start);
+    if (kt_count > 1) issue_stage(1, kt_start + 1);
+    if (kt_count > 2) issue_stage(2, kt_start + 2);
 
-    for (int kt = 0; kt < n_kt; ++kt) {
-        const int cur = kt & 1;
-        if (kt + 1 < n_kt) {
+    for (int idx = 0; idx < kt_count; ++idx) {
+        const int cur = idx & 3;
+        if (idx + 2 < kt_count) {
+            asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+        } else if (idx + 1 < kt_count) {
             asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         }
+        // Single barrier per tile: makes `cur` visible across warps AND guarantees all
+        // warps finished reading `(idx - 1) & 3 == (idx + 3) & 3` before refilling it.
         __syncthreads();
+
+        if (idx + 3 < kt_count) {
+            issue_stage((idx + 3) & 3, kt_start + idx + 3);
+        }
 
         const uint32_t a0[4] = {
             *reinterpret_cast<const uint32_t*>(&smem.pipe.sh_x[cur][g][2 * t]),
@@ -701,11 +714,6 @@ __device__ __forceinline__ void dense_pf_impl(
             mma_m16n8k16_f16(acc[1][j][0], a1, b0);
             mma_m16n8k16_f16(acc[1][j][1], a1, b1);
         }
-
-        if (kt + 2 < n_kt) {
-            __syncthreads();
-            issue_stage(cur, kt + 2);
-        }
     }
 
     __syncthreads();
@@ -729,20 +737,31 @@ __device__ __forceinline__ void dense_pf_impl(
     __syncthreads();
 
     const int col = 4 * lane;
-    const half* sv = svh + n0 + col;
-    float sv_f[4];
+    if (sk == 1) {
+        const half* sv = svh + n0 + col;
+        float sv_f[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) sv_f[j] = HAD_SCALE * __half2float(sv[j]);
+        for (int j = 0; j < 4; ++j) sv_f[j] = HAD_SCALE * __half2float(sv[j]);
 
-    for (int r = warp; r < 32; r += 4) {
-        if (r0 + r >= rows) break;
-        const float4 u = *reinterpret_cast<const float4*>(&smem.sh_out[r][col]);
-        float v[4] = {u.x, u.y, u.z, u.w};
-        fwht128(v, lane);
-        const size_t base_idx = (size_t)(r0 + r) * (size_t)out_stride + (size_t)(n0 + col);
+        for (int r = warp; r < 32; r += 4) {
+            if (r0 + r >= rows) break;
+            const float4 u = *reinterpret_cast<const float4*>(&smem.sh_out[r][col]);
+            float v[4] = {u.x, u.y, u.z, u.w};
+            fwht128(v, lane);
+            const size_t base_idx = (size_t)(r0 + r) * (size_t)out_stride + (size_t)(n0 + col);
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * sv_f[j], out_dtype);
+            for (int j = 0; j < 4; ++j)
+                m3tis_exl3_dense::store_dense(out, base_idx + j, v[j] * sv_f[j], out_dtype);
+        }
+    } else {
+        for (int r = warp; r < 32; r += 4) {
+            if (r0 + r >= rows) break;
+            const float4 u = *reinterpret_cast<const float4*>(&smem.sh_out[r][col]);
+            float* dst = z_part
+                + ((size_t)split * (size_t)rows + (size_t)(r0 + r)) * (size_t)N
+                + (size_t)(n0 + col);
+            *reinterpret_cast<float4*>(dst) = u;
+        }
     }
 }
 
@@ -940,7 +959,7 @@ __global__ __launch_bounds__(128) void m3tis_exl3_pair_mul1(
     const half* sv = plane ? sv_b : sv_a;
     void* out = plane ? out_b : out_a;
     if (rows > 8) {
-        m3tis_exl3_dense::dense_pf_impl<12, 2>(x, tr, sv, out, n, rows, n, k, out_dtype);
+        m3tis_exl3_dense::dense_pf_impl<12, 2>(x, tr, sv, nullptr, out, n, rows, n, k, 1, 0, out_dtype);
     } else {
         float* z = partial + plane * rows * n * splits;
         if (rows == 1) {
@@ -961,7 +980,7 @@ __global__ __launch_bounds__(128) void m3tis_exl3_pair_mul1_k14(
     const half* sv = plane ? sv_b : sv_a;
     void* out = plane ? out_b : out_a;
     if (rows > 8) {
-        m3tis_exl3_dense::dense_pf_impl<14, 2>(x, tr, sv, out, n, rows, n, k, out_dtype);
+        m3tis_exl3_dense::dense_pf_impl<14, 2>(x, tr, sv, nullptr, out, n, rows, n, k, 1, 0, out_dtype);
     } else {
         float* z = partial + plane * rows * n * splits;
         if (rows == 1) {
@@ -1028,15 +1047,18 @@ __global__ void __launch_bounds__(128) m3tis_exl3_dense_pf_k##K2_##_cb##CB_( \
     const half* __restrict__ x_hat, \
     const uint32_t* __restrict__ trellis, \
     const half* __restrict__ svh, \
+    float* __restrict__ z_part, \
     void* __restrict__ out, \
     int32_t out_stride, \
     int32_t rows, \
     int32_t N, \
     int32_t K, \
+    int32_t sk, \
     int32_t out_dtype \
 ) { \
     m3tis_exl3_dense::dense_pf_impl<K2_, CB_>( \
-        x_hat, trellis, svh, out, out_stride, rows, N, K, out_dtype \
+        x_hat, trellis, svh, z_part, out, out_stride, rows, N, K, sk, \
+        sk > 1 ? static_cast<int32_t>(blockIdx.z) : 0, out_dtype \
     ); \
 }
 

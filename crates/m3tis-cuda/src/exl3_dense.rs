@@ -100,10 +100,10 @@ impl Exl3Weight {
     }
 }
 
-/// Reusable GPU scratch for [`Exl3DenseKernels::linear_exl3`] (~6 MiB total VRAM).
+/// Reusable GPU scratch for [`Exl3DenseKernels::linear_exl3`] (~10 MiB total VRAM).
 pub struct Exl3DenseScratch {
     pub x_hat: DeviceBuf,  // [max_rows, max_k] fp16
-    pub z_part: DeviceBuf, // [max_z_elems] fp32 (only used when rows <= 8 && sk > 1)
+    pub z_part: DeviceBuf, // [max_z_elems] fp32 (split-K partials for decode & prefill sk > 1)
     /// Segment arrival counters for the fused singleton kernels, zero between launches.
     pub counters: DeviceBuf, // [FUSED_COUNTERS] u32
     pub max_rows: usize,
@@ -113,12 +113,12 @@ pub struct Exl3DenseScratch {
 
 impl Exl3DenseScratch {
     /// Allocate scratch sized for `max_rows` (e.g. `64`), `max_k` (e.g. `17408`), and split-K
-    /// partial buffer `8 * 8 * 16384` floats (4.0 MiB, covers all `N < 16384` with `sk <= 8`).
+    /// partial buffer `8 * 32 * 8192` floats (8.0 MiB, covers `m <= 8` up to `N < 16384` at `sk <= 8`
+    /// and `m <= 32` up to `N <= 8192` at `sk = 8` / `N <= 16384` at `sk = 4` / `N <= 32768` at `sk = 2`).
     pub fn alloc(ctx: &Arc<CudaContext>, max_rows: usize, max_k: usize) -> Result<Self> {
         let max_rows = max_rows.max(8);
         let max_k = max_k.max(128);
-        // sk > 1 is only chosen when N / 128 < 128 (i.e. N <= 16256) and rows <= 8, max sk = 8.
-        let max_z_elems = 8 * 8 * 16_384;
+        let max_z_elems = 8 * 32 * 8_192;
         let counters = ctx.alloc_device(FUSED_COUNTERS * 4)?;
         let stream = ctx.stream()?;
         stream.memset_d32_async(counters.ptr(), 0, FUSED_COUNTERS)?;
@@ -216,6 +216,29 @@ impl Exl3DenseKernels {
             if k_groups % cand == 0
                 && n_blocks * cand <= 256
                 && cand.saturating_mul(8).saturating_mul(n) <= max_z_elems
+            {
+                return cand;
+            }
+        }
+        1
+    }
+
+    /// Deterministic split-K factor for `rows > 8` (wide speculative verify / short prefill)
+    /// to saturate GPU SMs when `(N / 128) * ceil(rows / 32)` is small.
+    #[inline]
+    pub fn choose_pf_split_k(n: usize, k: usize, rows: usize, max_z_elems: usize) -> usize {
+        let n_blocks = n / 128;
+        let m_tiles = rows.div_ceil(32);
+        let base_ctas = n_blocks.saturating_mul(m_tiles);
+        if base_ctas >= 164 {
+            return 1;
+        }
+        let n_kt = k / 16; // K % 128 == 0 -> multiple of 8
+        for &cand in &[8usize, 4, 2] {
+            if n_kt % cand == 0
+                && n_kt / cand >= 8
+                && base_ctas.saturating_mul(cand) <= 328
+                && cand.saturating_mul(rows).saturating_mul(n) <= max_z_elems
             {
                 return cand;
             }
@@ -565,25 +588,51 @@ impl Exl3DenseKernels {
                 }
             }
         } else {
-            let mut pf_args: [*mut c_void; 9] = [
+            let sk = Self::choose_pf_split_k(w.n, w.k, rows, scratch.max_z_elems);
+            let mut z_ptr = scratch.z_part.ptr();
+            let mut sk_i = sk as i32;
+            let mut pf_args: [*mut c_void; 11] = [
                 &mut xhat_ptr as *mut _ as *mut c_void,
                 &mut tr_ptr as *mut _ as *mut c_void,
                 &mut svh_ptr as *mut _ as *mut c_void,
+                &mut z_ptr as *mut _ as *mut c_void,
                 &mut out_ptr as *mut _ as *mut c_void,
                 &mut os_i as *mut _ as *mut c_void,
                 &mut r_i as *mut _ as *mut c_void,
                 &mut n_i as *mut _ as *mut c_void,
                 &mut k_i as *mut _ as *mut c_void,
+                &mut sk_i as *mut _ as *mut c_void,
                 &mut out_dtype_i as *mut _ as *mut c_void,
             ];
             unsafe {
                 self.pf[cb_idx][b_idx].launch(
-                    ((w.n / 128) as u32, ((rows + 31) / 32) as u32, 1),
+                    ((w.n / 128) as u32, rows.div_ceil(32) as u32, sk as u32),
                     (128, 1, 1),
                     0,
                     stream,
                     &mut pf_args,
                 )?;
+            }
+            if sk > 1 {
+                let mut red_args: [*mut c_void; 8] = [
+                    &mut z_ptr as *mut _ as *mut c_void,
+                    &mut svh_ptr as *mut _ as *mut c_void,
+                    &mut out_ptr as *mut _ as *mut c_void,
+                    &mut os_i as *mut _ as *mut c_void,
+                    &mut r_i as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut sk_i as *mut _ as *mut c_void,
+                    &mut out_dtype_i as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.reduce_svh.launch(
+                        ((w.n / 128) as u32, rows as u32, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        &mut red_args,
+                    )?;
+                }
             }
         }
         Ok(())

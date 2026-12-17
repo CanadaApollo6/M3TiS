@@ -454,6 +454,51 @@ __global__ void m3tis_qwen35_conv1d_commit(
     conv_state[(size_t)2 * C + c] = n2;
 }
 
+// 2c. Tree-indexed 4-tap causal depthwise Conv1D + SiLU (read-only over `conv_state[3, C]`).
+// `tree_parents[r]` gives the parent node index in `0..r` (or `-1` for root node 0).
+// Launch: grid((C + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_conv1d_silu_tree(
+    const __nv_bfloat16* __restrict__ qkv_raw, // [rows, in_stride]
+    const __nv_bfloat16* __restrict__ w,       // [C, 4]
+    const __nv_bfloat16* __restrict__ conv_state, // [3, C] (read-only)
+    __nv_bfloat16* __restrict__ out_qkv,       // [rows, C]
+    const int32_t* __restrict__ tree_parents,  // [rows]
+    int32_t rows,
+    int32_t C,
+    int32_t in_stride
+) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C || rows <= 0) return;
+
+    const float w0 = __bfloat162float(w[(size_t)c * 4 + 0]);
+    const float w1 = __bfloat162float(w[(size_t)c * 4 + 1]);
+    const float w2 = __bfloat162float(w[(size_t)c * 4 + 2]);
+    const float w3 = __bfloat162float(w[(size_t)c * 4 + 3]);
+
+    const float cs0 = __bfloat162float(conv_state[(size_t)0 * C + c]);
+    const float cs1 = __bfloat162float(conv_state[(size_t)1 * C + c]);
+    const float cs2 = __bfloat162float(conv_state[(size_t)2 * C + c]);
+
+    auto load_tap = [&](int32_t idx) -> float {
+        if (idx >= 0) return __bfloat162float(qkv_raw[(size_t)idx * in_stride + c]);
+        if (idx == -1) return cs2;
+        if (idx == -2) return cs1;
+        return cs0;
+    };
+
+    for (int r = 0; r < rows; ++r) {
+        const int32_t p1 = tree_parents[r];
+        const int32_t p2 = (p1 >= 0) ? tree_parents[p1] : (p1 - 1);
+        const int32_t p3 = (p2 >= 0) ? tree_parents[p2] : (p2 - 1);
+        const float x0 = __bfloat162float(qkv_raw[(size_t)r * in_stride + c]);
+        const float x1 = load_tap(p1);
+        const float x2 = load_tap(p2);
+        const float x3 = load_tap(p3);
+        const float acc = fmaf(w0, x3, fmaf(w1, x2, fmaf(w2, x1, w3 * x0)));
+        out_qkv[(size_t)r * C + c] = __float2bfloat16_rn(m3tis_q35::silu_f32(acc));
+    }
+}
+
 // 3. Register-resident GatedDeltaNet recurrence (key_head_dim = 128, val_head_dim = 128).
 // Reads S_in[nh_v, 128, 128] once into registers, steps `rows` tokens purely in registers+smem,
 // optionally writes out_f32[rows, nh_v, 128] (if non-null) and optionally writes S_out (if non-null).
@@ -1203,7 +1248,8 @@ __device__ __forceinline__ void qkv_prep_rope_kv(
     int32_t qg_stride,
     int32_t kv_stride,
     const int32_t* __restrict__ ctrl_ptr,
-    int32_t rope_delta
+    int32_t rope_delta,
+    const int32_t* __restrict__ tree_depths = nullptr
 ) {
     const int r = blockIdx.x;
     const int head_blk = blockIdx.y;
@@ -1251,12 +1297,13 @@ __device__ __forceinline__ void qkv_prep_rope_kv(
     const int half_rot = rotary_dim >> 1;
     if (d < rotary_dim) {
         const int pair_i = (d < half_rot) ? d : (d - half_rot);
+        const int32_t pos_off = (tree_depths != nullptr) ? tree_depths[r] : r;
         float s, c;
-        if (std::is_same_v<T, half> && pos0 + r >= QWEN4_DENSE_LIMIT) {
-            qwen4_rotary_sincos(pos0 + rope_delta + r, pair_i, half_rot, rope_theta, &s, &c);
+        if (std::is_same_v<T, half> && pos0 + pos_off >= QWEN4_DENSE_LIMIT) {
+            qwen4_rotary_sincos(pos0 + rope_delta + pos_off, pair_i, half_rot, rope_theta, &s, &c);
         } else {
             const float inv_freq = exp2f(-2.0f * (float)pair_i * (1.0f / (float)rotary_dim) * log2f(rope_theta));
-            double ang = (double)(pos0 + rope_delta + r) * (double)inv_freq;
+            double ang = (double)(pos0 + rope_delta + pos_off) * (double)inv_freq;
             ang -= floor(ang * 0.15915494309189533577) * 6.2831853071795864769;
             sincosf((float)ang, &s, &c);
         }
@@ -1307,6 +1354,36 @@ __global__ void NAME( \
 DEFINE_QKV_PREP_ROPE_KV(m3tis_qwen35_qkv_prep_rope_kv, __nv_bfloat16)
 DEFINE_QKV_PREP_ROPE_KV(m3tis_qwen35_qkv_prep_rope_kv_f16, half)
 #undef DEFINE_QKV_PREP_ROPE_KV
+
+__global__ void m3tis_qwen35_qkv_prep_rope_kv_tree(
+    const __nv_bfloat16* __restrict__ qg_raw,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int32_t rows,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t rotary_dim,
+    int32_t pos0,
+    int32_t max_seq,
+    float rope_theta,
+    float eps,
+    int32_t qg_stride,
+    int32_t kv_stride,
+    const int32_t* __restrict__ ctrl_ptr,
+    int32_t rope_delta,
+    const int32_t* __restrict__ tree_depths
+) {
+    qkv_prep_rope_kv<__nv_bfloat16>(
+        qg_raw, k_raw, v_raw, q_norm_w, k_norm_w, q_out, k_cache, v_cache,
+        rows, nh_q, nh_kv, rotary_dim, pos0, max_seq, rope_theta, eps,
+        qg_stride, kv_stride, ctrl_ptr, rope_delta, tree_depths
+    );
+}
 
 // 5b. Fused Full-Attention Q/K zero-centered norm + 3D Interleaved M-RoPE + BF16/FP16 KV cache write.
 // Used during multimodal prefill when image tokens carry 3D `(t, h, w)` positions while KV cache
@@ -1707,7 +1784,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     int32_t split_offset,
     int32_t total_splits,
     const int32_t* __restrict__ ctrl_ptr,
-    int32_t bidirectional
+    int32_t bidirectional,
+    const uint32_t* __restrict__ tree_anc_mask
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -1719,7 +1797,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
         kv_start_override = ctrl_ptr[2];
     }
 
-    const int kv_len = bidirectional ? (pos0 + rows) : (pos0 + r + 1);
+    const int kv_len = (tree_anc_mask != nullptr) ? (pos0 + r + 1)
+        : (bidirectional ? (pos0 + rows) : (pos0 + r + 1));
     const int span = kv_len - kv_start_override;
     const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
     const int t0 = kv_start_override + sp * chunk;
@@ -1754,6 +1833,10 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_split_part(
     float l_val = 0.0f;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int t = t0; t < t1; ++t) {
+        if (tree_anc_mask != nullptr && t >= pos0) {
+            const int rel = t - pos0;
+            if (rel >= 32 || ((tree_anc_mask[r] >> rel) & 1u) == 0u) continue;
+        }
         const size_t kv_off = ((size_t)(t % max_seq) * nh_kv + kh) * 256 + d0;
         const uint4 k_u4 = *reinterpret_cast<const uint4*>(k_cache + kv_off);
         const __nv_bfloat162* k_b2 = reinterpret_cast<const __nv_bfloat162*>(&k_u4);
@@ -1810,7 +1893,8 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     int32_t split_offset,
     int32_t total_splits,
     const int32_t* __restrict__ ctrl_ptr,
-    int32_t bidirectional
+    int32_t bidirectional,
+    const uint32_t* __restrict__ tree_anc_mask
 ) {
     const int sp = blockIdx.x;
     const int h = blockIdx.y * 8 + threadIdx.y;
@@ -1823,7 +1907,8 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
     }
 
     const int nr = (rows - r0 < 4) ? (rows - r0) : 4;
-    const int kv_max = bidirectional ? (pos0 + rows) : (pos0 + r0 + nr);
+    const int kv_max = (tree_anc_mask != nullptr) ? (pos0 + r0 + nr)
+        : (bidirectional ? (pos0 + rows) : (pos0 + r0 + nr));
     const int span = kv_max - kv_start_override;
     const int chunk = (span > 0) ? ((span + splits - 1) / splits) : 0;
     const int t0 = kv_start_override + sp * chunk;
@@ -1863,10 +1948,26 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
             kf[2 * i]     = f.x;
             kf[2 * i + 1] = f.y;
         }
+        bool vis[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j >= nr) {
+                vis[j] = false;
+            } else if (tree_anc_mask != nullptr) {
+                if (t < pos0) {
+                    vis[j] = true;
+                } else {
+                    const int rel = t - pos0;
+                    vis[j] = (rel < 32) && (((tree_anc_mask[r0 + j] >> rel) & 1u) != 0u);
+                }
+            } else {
+                vis[j] = bidirectional || (t <= pos0 + r0 + j);
+            }
+        }
         float alpha_j[4], p_j[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if (j < nr && (bidirectional || t <= pos0 + r0 + j)) {
+            if (vis[j]) {
                 float dot = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot = fmaf(q_reg[j][i], kf[i], dot);
@@ -1892,7 +1993,7 @@ __global__ void __launch_bounds__(256, 2) m3tis_qwen35_gqa_split_part_m4(
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if (j < nr && (bidirectional || t <= pos0 + r0 + j)) {
+            if (vis[j]) {
                 const float aj = alpha_j[j];
                 const float pj = p_j[j];
 #pragma unroll
@@ -3083,7 +3184,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_solospec_carry_topk8_f32(
     int32_t carry_rows,
     int32_t row_offset,
     int32_t vocab,
-    int32_t mask_id
+    int32_t mask_id,
+    const int32_t* __restrict__ src_rows
 ) {
     const int r = blockIdx.x;
     if (r >= carry_rows) return;
@@ -3100,7 +3202,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_solospec_carry_topk8_f32(
         ti[k] = vocab;
     }
 
-    const float* row = logits + (size_t)(row_offset + r) * (size_t)vocab;
+    const int32_t src_r = (src_rows != nullptr) ? src_rows[r] : (row_offset + r);
+    const float* row = logits + (size_t)src_r * (size_t)vocab;
     for (int i = tid; i < vocab; i += 256) {
         if (i == mask_id) continue;
         const float v = row[i];
@@ -3740,6 +3843,902 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_gqa_suffix_part_batched(
     float* po = part_o + p_slot * 256 + d0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) po[j] = acc[j];
+}
+
+// ============================================================================
+// 12. SoloSpec Phase 2 — Tree Verify (GDN WY Tree, Compaction) & LiteTree Head
+// ============================================================================
+
+// 12a. Block-parallel WY GatedDeltaNet tree verify (`rows <= 32`, read-only over `s_in`, 0 extra VRAM).
+// `tree_parents[r]` in `0..r` (`-1` for root 0); `tree_anc_mask[r]` has bit `j` set iff `j` is an
+// ancestor of `r` (including `r` itself). Zero stack frame, ~33 KiB SMEM (3 CTAs/SM on Ampere).
+// Launch: grid(nh_v, 4, 1), block(32, 4, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_gdn_verify_wy_tree(
+    const __nv_bfloat16* __restrict__ qkv_conv, // [rows, 2*nh_k*128 + nh_v*128]
+    const float* __restrict__ a_f32,            // [rows, ab_stride]
+    const float* __restrict__ b_f32,            // [rows, ab_stride]
+    const float* __restrict__ a_log,            // [nh_v] fp32
+    const float* __restrict__ dt_bias,          // [nh_v] fp32
+    const float* __restrict__ s_in,             // [nh_v, 128, 128] fp32 (read-only)
+    float* __restrict__ out_f32,                // [rows, nh_v, 128] fp32
+    const int32_t* __restrict__ tree_parents,   // [rows]
+    const uint32_t* __restrict__ tree_anc_mask, // [rows]
+    int32_t rows,
+    int32_t nh_k,
+    int32_t nh_v,
+    int32_t ab_stride
+) {
+    if (rows <= 0 || rows > 32) return;
+
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y; // 0..3 -> 32 columns of V
+    const int tx = threadIdx.x;   // 0..31 -> local V column
+    const int ty = threadIdx.y;   // 0..3  -> 32 rows of K
+    const int tid = ty * 32 + tx; // 0..127
+    const int v_col = v_blk * 32 + tx;
+
+    const int groups = nh_v / nh_k;
+    const int hk = hv / groups;
+    const int key_dim = nh_k * 128;
+    const int C = 2 * key_dim + nh_v * 128;
+
+    const size_t s_base = (size_t)hv * (128 * 128);
+    float s_reg[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k_idx = ty * 32 + j;
+        s_reg[j] = s_in[s_base + (size_t)k_idx * 128 + v_col];
+    }
+
+    __shared__ float k_sh[32][128];    // 16384 B
+    union PhaseBuf {
+        float kk[32][32];              //  4096 B (Phase A only)
+        struct {
+            float q_sh[4][128];        //  2048 B (Phase B only)
+            float qk[4][32];           //   512 B (Phase B only)
+        } b;
+    };
+    __shared__ PhaseBuf phase;         //  4096 B
+    __shared__ float delta_sh[32][32]; //  4096 B (delta[t][tx], zero register spill)
+    union RedBuf {
+        float norm[4][32];             //   512 B
+        float group[4][8][32];         //  4096 B
+    };
+    __shared__ RedBuf red;             //  4096 B
+    __shared__ float g_sh[32];
+    __shared__ float beta_sh[32];
+    __shared__ float cum_g_sh[32];
+    __shared__ float cum_dec_sh[32];
+    __shared__ int32_t par_sh[32];
+    __shared__ uint32_t anc_sh[32];
+
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+
+    // 1. Load & normalize all `rows` keys + tree metadata + decay/beta scalars.
+    for (int t = 0; t < rows; ++t) {
+        const size_t row_off = (size_t)t * C;
+        const float kv = __bfloat162float(qkv_conv[row_off + (size_t)key_dim + (size_t)hk * 128 + tid]);
+        k_sh[t][tid] = kv;
+        const float k2 = m3tis_q35::warp_sum(kv * kv);
+        if (tx == 0) red.norm[ty][t] = k2;
+    }
+    if (tid < rows) {
+        const float a_val = a_f32[(size_t)tid * ab_stride + hv];
+        const float b_val = b_f32[(size_t)tid * ab_stride + hv];
+        g_sh[tid] = neg_exp_a * m3tis_q35::softplus_f32(a_val + dt_b);
+        beta_sh[tid] = m3tis_q35::sigmoid_f32(b_val);
+        par_sh[tid] = tree_parents[tid];
+        anc_sh[tid] = tree_anc_mask[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        for (int t = 0; t < rows; ++t) {
+            const int p = par_sh[t];
+            const float cg = (p >= 0 ? cum_g_sh[p] : 0.0f) + g_sh[t];
+            cum_g_sh[t] = cg;
+            cum_dec_sh[t] = expf(cg);
+        }
+    }
+    for (int t = 0; t < rows; ++t) {
+        const float k_norm = rsqrtf(red.norm[0][t] + red.norm[1][t] + red.norm[2][t] + red.norm[3][t] + 1e-6f);
+        k_sh[t][tid] *= k_norm;
+    }
+    __syncthreads();
+
+    // 2. Parallel ancestor-masked K-K (j < t) decayed Gram matrix.
+    const int n_kk = (rows * (rows - 1)) >> 1;
+    for (int idx = tid; idx < n_kk; idx += 128) {
+        int t = 1;
+        int acc = 0;
+        while (acc + t <= idx) {
+            acc += t;
+            ++t;
+        }
+        const int j = idx - acc;
+        if (((anc_sh[t] >> j) & 1u) != 0u) {
+            float dot = 0.0f;
+#pragma unroll 4
+            for (int d = 0; d < 128; ++d) {
+                dot = fmaf(k_sh[j][d], k_sh[t][d], dot);
+            }
+            float log_d = 0.0f;
+            int u = t;
+            while (u != j && u >= 0) {
+                log_d += g_sh[u];
+                u = par_sh[u];
+            }
+            phase.kk[t][j] = dot * expf(log_d);
+        } else {
+            phase.kk[t][j] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // 3. Phase A: project `k_sh` against register-resident `s_reg` in 8-row tiles (pure scalar regs)
+    //    and immediately solve `delta_sh[t][tx]` along ancestor paths on warp 0.
+    for (int t0 = 0; t0 < rows; t0 += 8) {
+        const int ng = (rows - t0 < 8) ? (rows - t0) : 8;
+        const int last = rows - 1;
+        const int r0 = t0;
+        const int r1 = (t0 + 1 < rows) ? (t0 + 1) : last;
+        const int r2 = (t0 + 2 < rows) ? (t0 + 2) : last;
+        const int r3 = (t0 + 3 < rows) ? (t0 + 3) : last;
+        const int r4 = (t0 + 4 < rows) ? (t0 + 4) : last;
+        const int r5 = (t0 + 5 < rows) ? (t0 + 5) : last;
+        const int r6 = (t0 + 6 < rows) ? (t0 + 6) : last;
+        const int r7 = (t0 + 7 < rows) ? (t0 + 7) : last;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float sv = s_reg[j];
+            const int ki = ty * 32 + j;
+            u0 = fmaf(sv, k_sh[r0][ki], u0);
+            u1 = fmaf(sv, k_sh[r1][ki], u1);
+            u2 = fmaf(sv, k_sh[r2][ki], u2);
+            u3 = fmaf(sv, k_sh[r3][ki], u3);
+            u4 = fmaf(sv, k_sh[r4][ki], u4);
+            u5 = fmaf(sv, k_sh[r5][ki], u5);
+            u6 = fmaf(sv, k_sh[r6][ki], u6);
+            u7 = fmaf(sv, k_sh[r7][ki], u7);
+        }
+        red.group[ty][0][tx] = u0;
+        red.group[ty][1][tx] = u1;
+        red.group[ty][2][tx] = u2;
+        red.group[ty][3][tx] = u3;
+        red.group[ty][4][tx] = u4;
+        red.group[ty][5][tx] = u5;
+        red.group[ty][6][tx] = u6;
+        red.group[ty][7][tx] = u7;
+        __syncthreads();
+        if (ty == 0) {
+            for (int g = 0; g < ng; ++g) {
+                const int t = t0 + g;
+                const float ks0 = red.group[0][g][tx] + red.group[1][g][tx]
+                    + red.group[2][g][tx] + red.group[3][g][tx];
+                const float v_val = __bfloat162float(
+                    qkv_conv[(size_t)t * C + (size_t)(2 * key_dim) + (size_t)hv * 128 + v_col]
+                );
+                float kv_mem = cum_dec_sh[t] * ks0;
+                uint32_t mask = anc_sh[t] & ~(1u << t);
+                while (mask != 0u) {
+                    const int j = __ffs(mask) - 1;
+                    mask &= (mask - 1u);
+                    kv_mem = fmaf(phase.kk[t][j], delta_sh[j][tx], kv_mem);
+                }
+                delta_sh[t][tx] = (v_val - kv_mem) * beta_sh[t];
+            }
+        }
+        __syncthreads();
+    }
+
+    // 4. Phase B: load `phase.b.q_sh[4][128]` per 4-row tile (reusing dead `kk`), project `s_reg`, emit outputs.
+    for (int t0 = 0; t0 < rows; t0 += 4) {
+        const int ng = (rows - t0 < 4) ? (rows - t0) : 4;
+        for (int g = 0; g < ng; ++g) {
+            const size_t row_off = (size_t)(t0 + g) * C;
+            const float qv = __bfloat162float(qkv_conv[row_off + (size_t)hk * 128 + tid]);
+            phase.b.q_sh[g][tid] = qv;
+            const float q2 = m3tis_q35::warp_sum(qv * qv);
+            if (tx == 0) red.norm[ty][g] = q2;
+        }
+        __syncthreads();
+        for (int g = 0; g < ng; ++g) {
+            const float q_norm = rsqrtf(red.norm[0][g] + red.norm[1][g] + red.norm[2][g] + red.norm[3][g] + 1e-6f)
+                * m3tis_q35::INV_SQRT_128;
+            phase.b.q_sh[g][tid] *= q_norm;
+        }
+        __syncthreads();
+
+        const int n_pairs = ng * 32;
+        if (tid < n_pairs) {
+            const int g = tid >> 5;
+            const int j = tid & 31;
+            const int t = t0 + g;
+            if (j <= t && (((anc_sh[t] >> j) & 1u) != 0u)) {
+                float dot = 0.0f;
+#pragma unroll 4
+                for (int d = 0; d < 128; ++d) {
+                    dot = fmaf(k_sh[j][d], phase.b.q_sh[g][d], dot);
+                }
+                float log_d = 0.0f;
+                int u = t;
+                while (u != j && u >= 0) {
+                    log_d += g_sh[u];
+                    u = par_sh[u];
+                }
+                phase.b.qk[g][j] = dot * expf(log_d);
+            } else {
+                phase.b.qk[g][j] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const int last_g = ng - 1;
+        const int g0 = 0;
+        const int g1 = (1 < ng) ? 1 : last_g;
+        const int g2 = (2 < ng) ? 2 : last_g;
+        const int g3 = (3 < ng) ? 3 : last_g;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float sv = s_reg[j];
+            const int ki = ty * 32 + j;
+            u0 = fmaf(sv, phase.b.q_sh[g0][ki], u0);
+            u1 = fmaf(sv, phase.b.q_sh[g1][ki], u1);
+            u2 = fmaf(sv, phase.b.q_sh[g2][ki], u2);
+            u3 = fmaf(sv, phase.b.q_sh[g3][ki], u3);
+        }
+        red.group[ty][0][tx] = u0;
+        red.group[ty][1][tx] = u1;
+        red.group[ty][2][tx] = u2;
+        red.group[ty][3][tx] = u3;
+        __syncthreads();
+        if (ty == 0) {
+            for (int g = 0; g < ng; ++g) {
+                const int t = t0 + g;
+                const float o0_t = red.group[0][g][tx] + red.group[1][g][tx]
+                    + red.group[2][g][tx] + red.group[3][g][tx];
+                float o_val = cum_dec_sh[t] * o0_t;
+                uint32_t mask = anc_sh[t];
+                while (mask != 0u) {
+                    const int j = __ffs(mask) - 1;
+                    mask &= (mask - 1u);
+                    o_val = fmaf(phase.b.qk[g][j], delta_sh[j][tx], o_val);
+                }
+                out_f32[((size_t)t * nh_v + hv) * 128 + v_col] = o_val;
+            }
+        }
+        if (t0 + 4 < rows) {
+            __syncthreads();
+        }
+    }
+}
+
+// 12b. Multi-layer in-place compaction of accepted tree verify rows `[accepted_nodes[0..accept_len]]`
+// into contiguous `[0..accept_len]` inside `verify_qkvz`, `verify_qkv_conv`, and `verify_ab`
+// (strictly increasing `accepted_nodes[k] >= k` guarantees race-free in-place copy).
+// Launch: grid((max_cols + 255) / 256, num_layers, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_gather_tree_verify_multi(
+    const M3tisGdnCommitLayerDesc* __restrict__ descs,
+    const int32_t* __restrict__ accepted_nodes,
+    int32_t num_layers,
+    int32_t accept_len,
+    int32_t qkvz_stride,
+    int32_t c_dim,
+    int32_t ab_stride
+) {
+    const int li = blockIdx.y;
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    if (li >= num_layers || accept_len <= 1) return;
+
+    const M3tisGdnCommitLayerDesc d = descs[li];
+    __nv_bfloat16* qkv_raw = const_cast<__nv_bfloat16*>(d.qkv_raw);
+    __nv_bfloat16* qkv_conv = const_cast<__nv_bfloat16*>(d.qkv_conv);
+    float* ab = const_cast<float*>(d.a_f32);
+
+    if (col < qkvz_stride) {
+        for (int k = 0; k < accept_len; ++k) {
+            const int src = accepted_nodes[k];
+            if (src != k) {
+                qkv_raw[(size_t)k * qkvz_stride + col] = qkv_raw[(size_t)src * qkvz_stride + col];
+            }
+        }
+    }
+    if (col < c_dim) {
+        for (int k = 0; k < accept_len; ++k) {
+            const int src = accepted_nodes[k];
+            if (src != k) {
+                qkv_conv[(size_t)k * c_dim + col] = qkv_conv[(size_t)src * c_dim + col];
+            }
+        }
+    }
+    if (col < ab_stride) {
+        for (int k = 0; k < accept_len; ++k) {
+            const int src = accepted_nodes[k];
+            if (src != k) {
+                ab[(size_t)k * ab_stride + col] = ab[(size_t)src * ab_stride + col];
+            }
+        }
+    }
+}
+
+// 12c. Multi-layer ring-safe in-place compaction of accepted Full-Attention BF16 KV slots:
+// moves `(pos0 + accepted_nodes[k]) % max_seq -> (pos0 + k) % max_seq` for `k = 0..accept_len`.
+// Strictly increasing `accepted_nodes[k] >= k` with `accept_len <= m <= max_seq` is race-free.
+// Launch: grid(nh_kv, num_full_layers, 1), block(256, 1, 1)
+__global__ void m3tis_qwen35_kv_compact_tree(
+    const uint64_t* __restrict__ k_ptrs,
+    const uint64_t* __restrict__ v_ptrs,
+    const int32_t* __restrict__ accepted_nodes,
+    int32_t num_full,
+    int32_t accept_len,
+    int32_t pos0,
+    int32_t max_seq,
+    int32_t nh_kv
+) {
+    const int kh = blockIdx.x;
+    const int fi = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    if (kh >= nh_kv || fi >= num_full || accept_len <= 1) return;
+
+    __nv_bfloat16* k_cache = reinterpret_cast<__nv_bfloat16*>(k_ptrs[fi]);
+    __nv_bfloat16* v_cache = reinterpret_cast<__nv_bfloat16*>(v_ptrs[fi]);
+    for (int k = 0; k < accept_len; ++k) {
+        const int src_node = accepted_nodes[k];
+        if (src_node != k) {
+            const int src_slot = (pos0 + src_node) % max_seq;
+            const int dst_slot = (pos0 + k) % max_seq;
+            const size_t src_off = ((size_t)src_slot * nh_kv + kh) * 256 + d;
+            const size_t dst_off = ((size_t)dst_slot * nh_kv + kh) * 256 + d;
+            k_cache[dst_off] = k_cache[src_off];
+            v_cache[dst_off] = v_cache[src_off];
+        }
+    }
+}
+
+// 12d. Exact per-row log-softmax + top-20 `(id, log_p)` extractor for LiteTree draft rows.
+// Excludes `mask_id` and non-finite values; breaks ties by lowest token ID.
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_solospec_topk20_logp_f32(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids, // [rows, 20]
+    float* __restrict__ out_lp,    // [rows, 20]
+    int32_t rows,
+    int32_t row_offset,
+    int32_t vocab,
+    int32_t mask_id
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float neg_inf = -__int_as_float(0x7f800000);
+
+    float tv[20];
+    int32_t ti[20];
+#pragma unroll
+    for (int k = 0; k < 20; ++k) {
+        tv[k] = neg_inf;
+        ti[k] = vocab;
+    }
+
+    const float* row = logits + (size_t)(row_offset + r) * (size_t)vocab;
+    float local_max = neg_inf;
+    for (int i = tid; i < vocab; i += 256) {
+        if (i == mask_id) continue;
+        const float v = row[i];
+        if (!isfinite(v)) continue;
+        local_max = fmaxf(local_max, v);
+        if (v > tv[19] || (v == tv[19] && i < ti[19])) {
+            int pos = 19;
+            while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && i < ti[pos - 1]))) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                --pos;
+            }
+            tv[pos] = v;
+            ti[pos] = i;
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ int32_t sm_t[8];
+    __shared__ float sm_max;
+    __shared__ float sm_lse;
+    __shared__ int32_t win_tid;
+
+    local_max = m3tis_q35::warp_max(local_max);
+    if (lane == 0) sm_v[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? sm_v[lane] : neg_inf;
+        m = m3tis_q35::warp_max(m);
+        if (lane == 0) sm_max = m;
+    }
+    __syncthreads();
+    const float max_v = sm_max;
+
+    float local_sum = 0.0f;
+    if (isfinite(max_v)) {
+        for (int i = tid; i < vocab; i += 256) {
+            if (i == mask_id) continue;
+            const float v = row[i];
+            if (isfinite(v)) local_sum += expf(v - max_v);
+        }
+    }
+    local_sum = m3tis_q35::warp_sum(local_sum);
+    if (lane == 0) sm_v[warp] = local_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? sm_v[lane] : 0.0f;
+        s = m3tis_q35::warp_sum(s);
+        if (lane == 0) sm_lse = (isfinite(max_v) && s > 0.0f) ? (max_v + logf(s)) : 0.0f;
+    }
+    __syncthreads();
+    const float lse = sm_lse;
+
+    int head = 0;
+    for (int p = 0; p < 20; ++p) {
+        float cv = (head < 20) ? tv[head] : neg_inf;
+        int32_t ci = (head < 20) ? ti[head] : vocab;
+        int32_t ct = tid;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, cv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, ci, off);
+            const int32_t ot = __shfl_xor_sync(0xffffffffu, ct, off);
+            if (ov > cv || (ov == cv && oi < ci)) {
+                cv = ov;
+                ci = oi;
+                ct = ot;
+            }
+        }
+        if (lane == 0) {
+            sm_v[warp] = cv;
+            sm_i[warp] = ci;
+            sm_t[warp] = ct;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float bv = (lane < 8) ? sm_v[lane] : neg_inf;
+            int32_t bi = (lane < 8) ? sm_i[lane] : vocab;
+            int32_t bt = (lane < 8) ? sm_t[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int32_t ot = __shfl_xor_sync(0xffffffffu, bt, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bt = ot;
+                }
+            }
+            if (lane == 0) {
+                if (bi < vocab && isfinite(bv)) {
+                    out_ids[(size_t)r * 20 + p] = bi;
+                    out_lp[(size_t)r * 20 + p] = bv - lse;
+                } else {
+                    out_ids[(size_t)r * 20 + p] = (mask_id == 0 && vocab > 1) ? 1 : 0;
+                    out_lp[(size_t)r * 20 + p] = -1e9f;
+                }
+                win_tid = bt;
+            }
+        }
+        __syncthreads();
+        if (tid == win_tid && head < 20) {
+            head += 1;
+        }
+        __syncthreads();
+    }
+}
+
+// 12e. LiteTree plain RMSNorm (eps=1e-5) -> BF16, plus optional `none0[rows]` from top-K log-probs.
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_litetree_rmsnorm_bf16(
+    const void* __restrict__ x,
+    __nv_bfloat16* __restrict__ out_bf16,
+    const float* __restrict__ lp_in, // nullable [rows, K]
+    float* __restrict__ none0_out,   // nullable [rows]
+    int32_t rows,
+    int32_t dim,
+    int32_t in_f32,
+    int32_t K
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[8];
+
+    float sq = 0.0f;
+    if (in_f32) {
+        const float* xr = reinterpret_cast<const float*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            const float v = xr[i];
+            sq = fmaf(v, v, sq);
+        }
+    } else {
+        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            const float v = __bfloat162float(xr[i]);
+            sq = fmaf(v, v, sq);
+        }
+    }
+    sq = m3tis_q35::warp_sum(sq);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot / (float)dim + 1e-5f);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+
+    __nv_bfloat16* dst = out_bf16 + (size_t)r * dim;
+    if (in_f32) {
+        const float* xr = reinterpret_cast<const float*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            dst[i] = __float2bfloat16_rn(xr[i] * inv);
+        }
+    } else {
+        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x) + (size_t)r * dim;
+        for (int i = tid; i < dim; i += 256) {
+            dst[i] = __float2bfloat16_rn(__bfloat162float(xr[i]) * inv);
+        }
+    }
+
+    if (lp_in != nullptr && none0_out != nullptr && warp == 0) {
+        const float neg_inf = -__int_as_float(0x7f800000);
+        const float lv = (lane < K) ? lp_in[(size_t)r * K + lane] : neg_inf;
+        float m = m3tis_q35::warp_max(lv);
+        if (isinf(m)) m = 0.0f;
+        const float e = (lane < K) ? expf(lv - m) : 0.0f;
+        const float s = m3tis_q35::warp_sum(e);
+        if (lane == 0) {
+            const float mass = fminf(logf(s) + m, 0.0f);
+            none0_out[r] = logf(fmaxf(-expm1f(mass), 1e-6f));
+        }
+    }
+}
+
+// 12f. LiteTree plain LayerNorm (no affine, eps=1e-5) on FP32 [rows, dim].
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_litetree_layernorm_f32(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t dim
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[8];
+    __shared__ float s_mu;
+    __shared__ float s_inv;
+
+    const float* xr = x + (size_t)r * dim;
+    float s1 = 0.0f;
+    for (int i = tid; i < dim; i += 256) s1 += xr[i];
+    s1 = m3tis_q35::warp_sum(s1);
+    if (lane == 0) smem[warp] = s1;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) s_mu = tot / (float)dim;
+    }
+    __syncthreads();
+    const float mu = s_mu;
+
+    float s2 = 0.0f;
+    for (int i = tid; i < dim; i += 256) {
+        const float d = xr[i] - mu;
+        s2 = fmaf(d, d, s2);
+    }
+    s2 = m3tis_q35::warp_sum(s2);
+    if (lane == 0) smem[warp] = s2;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) s_inv = rsqrtf(tot / (float)dim + 1e-5f);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+
+    float* dst = out + (size_t)r * dim;
+    for (int i = tid; i < dim; i += 256) {
+        dst[i] = (xr[i] - mu) * inv;
+    }
+}
+
+// 12f2. Fused LiteTree plain LayerNorm (eps=1e-5) on `hraw[rows, 512]` -> `hp[rows, 512]` +
+// exact FP32 projection `mhm[rows, 544] = hp @ mix^T` (`mix[544, 512] = [M; Wm]`).
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void __launch_bounds__(256) m3tis_qwen35_litetree_ln_mix_f32(
+    const float* __restrict__ hraw, // [rows, 512]
+    const float* __restrict__ mix,  // [544, 512]
+    float* __restrict__ hp_out,     // [rows, 512]
+    float* __restrict__ mhm_out,    // [rows, 544]
+    int32_t rows
+) {
+    constexpr int R = 512;
+    constexpr int NCOL = 544;
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float hp_sh[R];
+    __shared__ float smem[8];
+    __shared__ float s_mu;
+    __shared__ float s_inv;
+
+    const float* xr = hraw + (size_t)r * R;
+    const float x0 = xr[tid];
+    const float x1 = xr[tid + 256];
+    float s1 = m3tis_q35::warp_sum(x0 + x1);
+    if (lane == 0) smem[warp] = s1;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) s_mu = tot * (1.0f / (float)R);
+    }
+    __syncthreads();
+    const float mu = s_mu;
+    const float d0 = x0 - mu;
+    const float d1 = x1 - mu;
+    float s2 = m3tis_q35::warp_sum(fmaf(d0, d0, d1 * d1));
+    if (lane == 0) smem[warp] = s2;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_q35::warp_sum(tot);
+        if (lane == 0) s_inv = rsqrtf(tot * (1.0f / (float)R) + 1e-5f);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    const float h0 = d0 * inv;
+    const float h1 = d1 * inv;
+    hp_sh[tid] = h0;
+    hp_sh[tid + 256] = h1;
+    float* hp_dst = hp_out + (size_t)r * R;
+    hp_dst[tid] = h0;
+    hp_dst[tid + 256] = h1;
+    __syncthreads();
+
+    float* mhm_dst = mhm_out + (size_t)r * NCOL;
+    for (int col = warp; col < NCOL; col += 8) {
+        const float* mw = mix + (size_t)col * R;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = lane; i < R; i += 32) {
+            acc = fmaf(hp_sh[i], mw[i], acc);
+        }
+        acc = m3tis_q35::warp_sum(acc);
+        if (lane == 0) mhm_dst[col] = acc;
+    }
+}
+
+// 12g. Exact LiteTree candidate scorer (`D=31, K=20, NS=21, HID=512, R=512, MH=32, NO=22`).
+// Matches NVIDIA `solospec/litetree_kernels.py::_head_scores_kernel` using compact on-the-fly
+// unique-ID projected tables `unary_u[U]`, `parent_u[U, 512]`, `child_u[U, 512]` (~26 MiB VRAM
+// instead of 1.05 GiB vocab tables).
+// Launch: grid(31, 21, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_qwen35_litetree_score_f32(
+    const int32_t* __restrict__ ids,      // [31, 20] raw vocab IDs
+    const int32_t* __restrict__ uids,     // [31, 20] unique-table indices in 0..U-1
+    const float* __restrict__ lp,         // [31, 20] log-probs
+    const float* __restrict__ none0,      // [31]
+    const float* __restrict__ mhm,        // [31, 544] = [Mh(512), hm(32)]
+    const float* __restrict__ hp,         // [31, 512]
+    const float* __restrict__ w1_t,       // [147, 512] transposed mlp.0.weight
+    const float* __restrict__ b1,         // [512]
+    const float* __restrict__ w2,         // [22, 512] mlp.2.weight
+    const float* __restrict__ b2,         // [22]
+    const float* __restrict__ q_w,        // [42] = [q_nxt(21), q_prv(21)]
+    const float* __restrict__ g,          // [31, 512]
+    const float* __restrict__ gh,         // [31, 512]
+    const float* __restrict__ log_a,      // [31]
+    const float* __restrict__ tlat,       // [31, 21, 20]
+    const float* __restrict__ eqw,        // [31]
+    const float* __restrict__ bn,         // [31]
+    const float* __restrict__ unary_u,    // [U]
+    const float* __restrict__ parent_u,   // [U, 512]
+    const float* __restrict__ child_u,    // [U, 512]
+    float* __restrict__ out_scores,       // [31, 21, 20]
+    int32_t root_id,
+    int32_t u_root
+) {
+    constexpr int D = 31;
+    constexpr int K = 20;
+    constexpr int NS = 21;
+    constexpr int HID = 512;
+    constexpr int R = 512;
+    constexpr int MH = 32;
+    constexpr int NO = 22;
+    constexpr float INV_SQRT_R = 0.044194173824159216f;
+
+    const int j = blockIdx.x;
+    const int s = blockIdx.y;
+    if (j >= D || s >= NS) return;
+    const int tid = threadIdx.x; // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;   // 0..3
+
+    __shared__ float act_sh[HID];
+    __shared__ float q_sh[R];
+    __shared__ int32_t ids_j[K];
+    __shared__ int32_t uids_j[K];
+    __shared__ float lp_j[K];
+    __shared__ float lp_prev[K];
+    __shared__ float hm_j[MH];
+    __shared__ float qcf_sh[K];
+    __shared__ float eqm_sh[K];
+    __shared__ float o_sh[NO];
+    __shared__ float qv_sh[K];
+    __shared__ int32_t s_ptok;
+    __shared__ int32_t s_uptok;
+    __shared__ int32_t s_pin;
+    __shared__ float s_plp;
+
+    if (tid < K) {
+        ids_j[tid] = ids[j * K + tid];
+        uids_j[tid] = uids[j * K + tid];
+        lp_j[tid] = lp[j * K + tid];
+        lp_prev[tid] = (j >= 1) ? lp[(j - 1) * K + tid] : 0.0f;
+    }
+    if (tid < MH) {
+        hm_j[tid] = mhm[j * (R + MH) + R + tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const bool has_par = (j >= 1) && (s < K);
+        const int32_t ptok = has_par ? ids[(j - 1) * K + s] : root_id;
+        const int32_t uptok = has_par ? uids[(j - 1) * K + s] : u_root;
+        const float plp = has_par ? lp[(j - 1) * K + s] : 0.0f;
+        int32_t pin = K;
+        for (int c = 0; c < K; ++c) {
+            if (ids_j[c] == ptok) {
+                pin = c;
+                break;
+            }
+        }
+        s_ptok = ptok;
+        s_uptok = uptok;
+        s_pin = pin;
+        s_plp = plp;
+    }
+    __syncthreads();
+
+    const int32_t ptok = s_ptok;
+    const int32_t uptok = s_uptok;
+    const int32_t pin = s_pin;
+    const float plp = s_plp;
+
+    if (tid < K) {
+        const int32_t id_c = ids_j[tid];
+        eqm_sh[tid] = (id_c == ptok) ? 1.0f : 0.0f;
+        int rn = K;
+        if (j + 1 < D) {
+            const int32_t* ids_n = ids + (j + 1) * K;
+            for (int cc = 0; cc < K; ++cc) {
+                if (ids_n[cc] == id_c) {
+                    rn = cc;
+                    break;
+                }
+            }
+        }
+        int rp = K;
+        if (j >= 1) {
+            const int32_t* ids_p = ids + (j - 1) * K;
+            for (int cc = 0; cc < K; ++cc) {
+                if (ids_p[cc] == id_c) {
+                    rp = cc;
+                    break;
+                }
+            }
+        }
+        qcf_sh[tid] = q_w[rn] + q_w[NS + rp];
+    }
+
+    const float none0_j = none0[j];
+    const float* par_vec = parent_u + (size_t)uptok * R;
+    const float* g_j = g + (size_t)j * R;
+    const float* mhm_j = mhm + (size_t)j * (R + MH);
+    const float* gh_j = gh + (size_t)j * R;
+    const float* hp_j = hp + (size_t)j * R;
+
+    // MLP Layer 1 (`147 -> 512` + SiLU) & bilinear query vector `Q(s)[512]`.
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int h = tid + k * 128;
+        float pre = b1[h]
+            + w1_t[(size_t)(41 + j) * HID + h]
+            + w1_t[(size_t)(72 + s) * HID + h]
+            + plp * w1_t[(size_t)93 * HID + h]
+            + w1_t[(size_t)(94 + pin) * HID + h]
+            + none0_j * w1_t[(size_t)40 * HID + h];
+#pragma unroll 4
+        for (int c = 0; c < K; ++c) {
+            pre = fmaf(lp_j[c], w1_t[(size_t)c * HID + h], pre);
+        }
+        if (j >= 1) {
+#pragma unroll 4
+            for (int c = 0; c < K; ++c) {
+                pre = fmaf(lp_prev[c], w1_t[(size_t)(K + c) * HID + h], pre);
+            }
+        }
+#pragma unroll 4
+        for (int im = 0; im < MH; ++im) {
+            pre = fmaf(hm_j[im], w1_t[(size_t)(115 + im) * HID + h], pre);
+        }
+        act_sh[h] = m3tis_q35::silu_f32(pre);
+        q_sh[h] = fmaf(par_vec[h], g_j[h] + mhm_j[h], gh_j[h] * hp_j[h]);
+    }
+    __syncthreads();
+
+    // MLP Layer 2 (`512 -> 22`) across 4 warps.
+    for (int oo = warp; oo < NO; oo += 4) {
+        const float* w2_row = w2 + (size_t)oo * HID;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = lane; i < HID; i += 32) {
+            acc = fmaf(act_sh[i], w2_row[i], acc);
+        }
+        acc = m3tis_q35::warp_sum(acc);
+        if (lane == 0) o_sh[oo] = acc + b2[oo];
+    }
+
+    // Bilinear dot products `Q(s) @ child_u[uids_j[c]]^T * inv_sqrt_r` across 4 warps.
+    for (int c = warp; c < K; c += 4) {
+        const float* ch_vec = child_u + (size_t)uids_j[c] * R;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = lane; i < R; i += 32) {
+            acc = fmaf(q_sh[i], ch_vec[i], acc);
+        }
+        acc = m3tis_q35::warp_sum(acc);
+        if (lane == 0) qv_sh[c] = acc * INV_SQRT_R;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const float temp = expf(log_a[j] + o_sh[K + 1]);
+        const float zn = none0_j + bn[j] + o_sh[K];
+        const float neg_inf = -__int_as_float(0x7f800000);
+        float zc = neg_inf;
+        if (lane < K) {
+            const size_t t_off = ((size_t)j * NS + (size_t)s) * K + (size_t)lane;
+            zc = temp * lp_j[lane]
+                + o_sh[lane]
+                + tlat[t_off]
+                + unary_u[uids_j[lane]]
+                + qcf_sh[lane]
+                + eqw[j] * eqm_sh[lane]
+                + qv_sh[lane];
+        }
+        float m = m3tis_q35::warp_max(zc);
+        m = fmaxf(m, zn);
+        const float e = (lane < K) ? expf(zc - m) : 0.0f;
+        const float sum_e = m3tis_q35::warp_sum(e) + expf(zn - m);
+        const float lse = m + logf(sum_e);
+        if (lane < K) {
+            out_scores[((size_t)j * NS + (size_t)s) * K + (size_t)lane] = zc - lse;
+        }
+    }
 }
 
 } // extern "C"
