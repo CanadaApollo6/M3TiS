@@ -1,0 +1,1375 @@
+//! Mistral 5 (`NemoChonk-Nano-95B` & `NemoChonk-Flash-422B`) unified inference engine.
+//!
+//! Architecture highlights:
+//! - 3-stream Wide Residual (`residual_in_fp32=false`, `max_forget=0.1`)
+//! - Hybrid mixer: 3-Householder Gated Delta Product (`GDP`) + DSA Sparse NoPE MQA (`FP8` KV + `FP8` Indexer)
+//! - Clamped-Squared-ReLU (`clamp_scale=16.0`) dense FFNs + Latent Shortcut MXFP4 MoE (`M3TISPK4` 2-matrix split)
+//! - Supports both `"score"` (Nano) and `"logit"` (Flash) router bias spaces, optional GDP decay lower bound
+//! - Sequential 1-layer `depth=3` MoE MTP speculative decoding with exact O(1) GDP snapshot rollback & DICE coupling
+//! - Lazy 0-MiB-idle 30L Pixtral vision encoder (`VisionSpec::Pixtral`)
+//! - RAM + `M3TISPFX` v2 persistent NVMe disk prefix cache + `M3TISWGT` v1 dense weight cache
+
+pub mod config;
+mod decode_graph;
+mod layers;
+mod prefix_cache;
+pub mod state;
+mod weight_cache;
+pub mod weights;
+
+use self::config::{EOS_TOKEN_ID, Mistral5Config, THINK_CLOSE_ID, THINK_OPEN_ID};
+use self::layers::{RouteIo, Scratch};
+use self::prefix_cache::PrefixCache;
+use self::state::{MTP_MAX_VERIFY, Mistral5State};
+use self::weights::{DenseMode, Mistral5Weights};
+use crate::engine::{
+    ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
+};
+use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::vision::{
+    EncodedImage, VisionSpanKey, VisionSpec, encode_images_on_demand, pixtral::PixtralVisionConfig,
+    validate_vision_spans,
+};
+use m3tis_cache::{PoolStats, TieredExpertPool};
+use m3tis_cuda::dice::DiceOpsKernels;
+use m3tis_cuda::glm_ops::GlmOpsKernels;
+use m3tis_cuda::linear::LinearKernels;
+use m3tis_cuda::mistral5_ops::Mistral5Ops;
+use m3tis_cuda::{CudaContext, Stream};
+use m3tis_format::image::DecodedImage;
+use m3tis_format::{PackCatalog, PackVersion};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const GIB: f64 = (1u64 << 30) as f64;
+const MIB: f64 = (1u64 << 20) as f64;
+const PREFILL_CHUNK_MAX: usize = 256;
+
+/// Name of the dense projection precision selected for Mistral 5.
+pub fn dense_format(opts: &LoadOptions) -> &'static str {
+    DenseMode::select(opts).as_str()
+}
+
+pub struct Mistral5Engine {
+    ctx: Arc<CudaContext>,
+    ckpt_dir: PathBuf,
+    pub cfg: Mistral5Config,
+    pub(crate) stream: Stream,
+    pub(crate) ops: Mistral5Ops,
+    pub(crate) glm: GlmOpsKernels,
+    pub(crate) linear: LinearKernels,
+    dice: DiceOpsKernels,
+    pub(crate) weights: Mistral5Weights,
+    pub(crate) state: Mistral5State,
+    pub(crate) pool: TieredExpertPool,
+    scratch: Scratch,
+    route_io: RouteIo,
+    decode_graphs: decode_graph::DecodeGraphs,
+    prefix_cache: PrefixCache,
+    vision: Option<VisionSpec>,
+    host_emb: Vec<u16>,
+    fwd_opts: ForwardOpts,
+    chunk_rows: usize,
+    summary: LoadSummary,
+}
+
+impl Mistral5Engine {
+    /// CPU-only validation of `params.json` and `experts.m3tis` pack compatibility.
+    pub fn preflight_cpu(ckpt_dir: &Path, pack_path: &Path) -> Result<()> {
+        let raw = std::fs::read(ckpt_dir.join("params.json"))?;
+        let cfg = Mistral5Config::parse(&raw)?;
+        let catalog = PackCatalog::open(pack_path)?;
+        validate_pack_catalog(&cfg, &catalog)
+    }
+
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        ckpt_dir: &Path,
+        pack_path: &Path,
+        opts: &LoadOptions,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let params_raw = std::fs::read(ckpt_dir.join("params.json"))?;
+        let cfg = Mistral5Config::parse(&params_raw)?;
+        let pack_meta = (opts.prefix_cache_slots != 0 && opts.prefix_cache_dir.is_some())
+            .then(|| std::fs::metadata(pack_path))
+            .transpose()?;
+        let catalog = PackCatalog::open(pack_path)?;
+        validate_pack_catalog(&cfg, &catalog)?;
+
+        let load_mtp = !opts.disable_drafter
+            && std::env::var("M3TIS_MISTRAL5_NO_MTP").as_deref() != Ok("1")
+            && cfg.mtp.is_some()
+            && catalog.layers >= cfg.total_pack_layers_with_mtp();
+
+        let stream = ctx.stream()?;
+        let ops = Mistral5Ops::load(ctx)?;
+        let glm = GlmOpsKernels::load(ctx)?;
+        let linear = LinearKernels::load(ctx)?;
+        let dice = DiceOpsKernels::load(ctx)?;
+
+        let (before_dense, _) = ctx.mem_info()?;
+        let weights = Mistral5Weights::load(
+            ctx,
+            &stream,
+            &linear,
+            ckpt_dir,
+            &params_raw,
+            &cfg,
+            opts,
+            load_mtp,
+        )?;
+        let (before_state, _) = ctx.mem_info()?;
+
+        let max_ctx = opts.max_ctx.min(cfg.max_position_embeddings);
+        let state = Mistral5State::new(ctx, &stream, &cfg, max_ctx, weights.mtp.is_some())?;
+
+        let chunk_rows = opts
+            .max_chunk_rows
+            .clamp(MTP_MAX_VERIFY, PREFILL_CHUNK_MAX)
+            .min(max_ctx);
+        let scratch = Scratch::new(ctx, &cfg, max_ctx, chunk_rows)?;
+        let route_io = RouteIo::new(ctx, chunk_rows, cfg.num_experts_per_tok, catalog.layers)?;
+        let (free_after_state, _) = ctx.mem_info()?;
+
+        let vram_gib = opts.vram_gib.unwrap_or_else(|| {
+            (free_after_state as f64 / GIB - opts.vram_headroom_gib.max(700.0 * MIB / GIB)).max(0.0)
+        });
+        let mut pool = TieredExpertPool::open(
+            ctx,
+            pack_path,
+            vram_gib,
+            opts.ram_gib,
+            opts.ram_policy,
+            opts.sqpoll,
+        )?;
+        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram {
+            pool.prewarm_vram_raw(&stream, opts.prewarm_cold, opts.prewarm_ram)?
+        } else {
+            (0, 0, 0.0)
+        };
+
+        let vision = cfg.vision.as_ref().and_then(|vc| {
+            let st = m3tis_format::safetensors::SafetensorsIndex::open_dir(ckpt_dir).ok()?;
+            st.tensors
+                .contains_key("vision_encoder.patch_conv.weight")
+                .then(|| VisionSpec::Pixtral(PixtralVisionConfig::from_mistral5(vc, cfg.dim)))
+        });
+
+        let prefix_cache = PrefixCache::new(
+            opts,
+            &params_raw,
+            &weights,
+            vision.as_ref(),
+            pack_path,
+            pack_meta.as_ref(),
+            &pool,
+        );
+
+        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let mtp_state_bytes = state.mtp.as_ref().map_or(0, |m| {
+            m.dsa.kv_cache.len() + m.dsa.idx_k_cache.len() + m.last_h.len() + m.verify_h.len()
+        });
+        let summary = LoadSummary {
+            load_secs: start.elapsed().as_secs_f64(),
+            dense_vram_mib: before_dense
+                .saturating_sub(before_state)
+                .saturating_sub(weights.mtp_vram_bytes) as f64
+                / MIB,
+            drafter_vram_mib: (weights.mtp_vram_bytes + mtp_state_bytes) as f64 / MIB,
+            state_vram_mib: before_state
+                .saturating_sub(free_after_state)
+                .saturating_sub(mtp_state_bytes) as f64
+                / MIB,
+            expert_vram_mib: pool.expert_vram_bytes() as f64 / MIB,
+            vram_slots: vram_hot_slots + vram_cold_slots,
+            vram_hot_slots,
+            vram_cold_slots,
+            ram_slots: ram_hot_slots + ram_cold_slots,
+            ram_hot_slots,
+            ram_cold_slots,
+            direct_io: pool.is_direct(),
+            fixed_io: pool.is_registered_bufs(),
+            prewarm_loaded,
+            prewarm_ram_loaded,
+            prewarm_secs,
+        };
+
+        Ok(Self {
+            ctx: Arc::clone(ctx),
+            ckpt_dir: ckpt_dir.to_path_buf(),
+            cfg: cfg.clone(),
+            stream,
+            ops,
+            glm,
+            linear,
+            dice,
+            weights,
+            state,
+            pool,
+            scratch,
+            route_io,
+            decode_graphs: decode_graph::DecodeGraphs::new(cfg.blocks.len()),
+            prefix_cache,
+            vision,
+            host_emb: Vec::with_capacity(chunk_rows * cfg.dim),
+            fwd_opts: ForwardOpts::default(),
+            chunk_rows,
+            summary,
+        })
+    }
+
+    /// Sample `rows` token IDs (`1..=MTP_MAX_VERIFY`) from `scratch.verify_logits[0..rows]`
+    /// using optional `min_p` filtering followed by DICE (`sample_f32`), returning the IDs.
+    ///
+    /// Never mutates `scratch.verify_logits` or `state.last_logits` (uses `scratch.filtered_logits`
+    /// whenever `min_p > 0.0`).
+    fn sample_verify_rows(
+        &self,
+        rows: usize,
+        pos_base: u64,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        eff_seed: u64,
+    ) -> Result<Vec<i32>> {
+        let vocab = self.cfg.vocab_size;
+        let eff_temp = if temperature <= 0.0 || top_p <= 0.0 {
+            0.0
+        } else {
+            temperature
+        };
+        let logits_ptr = if eff_temp > 0.0 && min_p > 0.0 {
+            self.stream.dtod_async(
+                self.scratch.filtered_logits.ptr(),
+                self.scratch.verify_logits.ptr(),
+                rows * vocab * 4,
+            )?;
+            self.ops.apply_min_p_f32(
+                &self.stream,
+                self.scratch.filtered_logits.ptr(),
+                rows,
+                vocab,
+                eff_temp,
+                min_p,
+            )?;
+            self.scratch.filtered_logits.ptr()
+        } else {
+            self.scratch.verify_logits.ptr()
+        };
+        self.dice.sample_f32(
+            &self.stream,
+            logits_ptr,
+            self.scratch.greedy_id.ptr(),
+            0,
+            0,
+            rows,
+            vocab,
+            vocab,
+            eff_seed,
+            pos_base,
+            eff_temp,
+            top_p,
+            0.0,
+        )?;
+        let mut ids = vec![0i32; rows];
+        unsafe {
+            self.stream.dtoh_async(
+                ids.as_mut_ptr() as *mut u8,
+                self.scratch.greedy_id.ptr(),
+                rows * 4,
+            )?;
+        }
+        self.stream.synchronize()?;
+        Ok(ids)
+    }
+
+    /// Sample 1 token from `state.last_logits` without mutating `state.last_logits`.
+    fn sample_last_logits(
+        &self,
+        draw_pos: u64,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        eff_seed: u64,
+    ) -> Result<i32> {
+        let vocab = self.cfg.vocab_size;
+        self.stream.dtod_async(
+            self.scratch.verify_logits.ptr(),
+            self.state.last_logits.ptr(),
+            vocab * 4,
+        )?;
+        let ids = self.sample_verify_rows(1, draw_pos, temperature, top_p, min_p, eff_seed)?;
+        Ok(ids[0])
+    }
+
+    /// Dump top-5 FP32 logits from `state.last_logits` when `M3TIS_MISTRAL5_TRACE_LOGITS=1` (for parity testing).
+    fn maybe_trace_logits(&self, tag: &str) -> Result<()> {
+        if std::env::var("M3TIS_MISTRAL5_TRACE_LOGITS").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        let v = self.cfg.vocab_size;
+        let mut logits = vec![0f32; v];
+        unsafe {
+            self.stream.dtoh_async(
+                logits.as_mut_ptr() as *mut u8,
+                self.state.last_logits.ptr(),
+                v * 4,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut top: Vec<(usize, f32)> = logits
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, x)| x.is_finite())
+            .collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        top.truncate(8);
+        eprintln!("[m5-logits] {tag} pos={} top8={top:?}", self.state.pos);
+        Ok(())
+    }
+
+    /// Run `draft_k` (`1..=3`) autoregressive MTP draft steps starting from `(tok_0, mtp.last_h)`
+    /// at MTP position `state.pos - 1`.
+    fn draft_mtp_tokens(
+        &mut self,
+        tok_0: i32,
+        draft_k: usize,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        eff_seed: u64,
+    ) -> Result<Vec<i32>> {
+        let d = self.cfg.dim;
+        let base_state_pos = self.state.pos;
+        debug_assert!(base_state_pos >= 1);
+        let mut drafts = Vec::with_capacity(draft_k);
+
+        // Step 0: `(emb(tok_0), mtp.last_h = h[L - 1])` at MTP pos `L - 1` -> predicts pos `L + 1`
+        self.upload_embeddings(&[tok_0], 0, &[], self.scratch.mtp_emb.ptr())?;
+        let h0_ptr = self.state.mtp.as_ref().unwrap().last_h.ptr();
+        self.run_mtp_rows(1, base_state_pos - 1, self.scratch.mtp_emb.ptr(), h0_ptr, true)?;
+        let d0 = self.sample_verify_rows(
+            1,
+            (base_state_pos + 1) as u64,
+            temperature,
+            top_p,
+            min_p,
+            eff_seed,
+        )?[0];
+        drafts.push(d0);
+        if d0 == EOS_TOKEN_ID {
+            return Ok(drafts);
+        }
+
+        // Steps 1..draft_k: feed `(emb(draft[k-1]), h_mtp_{k-1})` at MTP pos `L + k - 1`
+        for step in 1..draft_k {
+            // `scratch.x_attn[0..dim]` holds `h_mtp_{step-1}` from the previous `run_mtp_rows` -> copy to `scratch.mtp_h_in`
+            self.stream
+                .dtod_async(self.scratch.mtp_h_in.ptr(), self.scratch.x_attn.ptr(), d * 2)?;
+            let prev_tok = drafts[step - 1];
+            self.upload_embeddings(&[prev_tok], 0, &[], self.scratch.mtp_emb.ptr())?;
+            self.run_mtp_rows(
+                1,
+                base_state_pos - 1 + step,
+                self.scratch.mtp_emb.ptr(),
+                self.scratch.mtp_h_in.ptr(),
+                true,
+            )?;
+            let dk = self.sample_verify_rows(
+                1,
+                (base_state_pos + 1 + step) as u64,
+                temperature,
+                top_p,
+                min_p,
+                eff_seed,
+            )?[0];
+            drafts.push(dk);
+            if dk == EOS_TOKEN_ID {
+                break;
+            }
+        }
+        Ok(drafts)
+    }
+}
+
+fn validate_pack_catalog(cfg: &Mistral5Config, catalog: &PackCatalog) -> Result<()> {
+    let want_lens = cfg.pack_component_lens();
+    let want_strides = cfg.pack_component_strides();
+    if catalog.version != PackVersion::V4Mxfp4
+        || catalog.layers < cfg.num_moe_layers
+        || catalog.experts_per_layer != cfg.num_experts
+        || catalog.max_strides != want_strides
+    {
+        return Err(format!(
+            "Mistral 5 requires an M3TISPK4 MXFP4 pack with at least {} layers x {} experts and strides {:?} (found {:?}, {}x{}, strides {:?})",
+            cfg.num_moe_layers,
+            cfg.num_experts,
+            want_strides,
+            catalog.version,
+            catalog.layers,
+            catalog.experts_per_layer,
+            catalog.max_strides
+        )
+        .into());
+    }
+    for (idx, entry) in catalog.entries.iter().enumerate() {
+        for c in 0..3 {
+            if entry.components[c].len != want_lens[c] {
+                return Err(format!(
+                    "Mistral 5 pack entry {idx} component {c} len {} != expected {}",
+                    entry.components[c].len, want_lens[c]
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl InferenceEngine for Mistral5Engine {
+    fn arch(&self) -> ModelArch {
+        ModelArch::Mistral5
+    }
+
+    fn chat_template(&self) -> ChatTemplateKind {
+        ChatTemplateKind::Mistral5
+    }
+
+    fn load_summary(&self) -> &LoadSummary {
+        &self.summary
+    }
+
+    fn decode_settings(&self) -> Option<String> {
+        Some(format!(
+            "dense={} head={} mtp={}",
+            self.weights.dense_mode.as_str(),
+            if self.weights.head_q4 { "q4" } else { "bf16" },
+            if self.weights.mtp.is_some() {
+                format!("depth={}", self.cfg.mtp.as_ref().map_or(3, |m| m.depth))
+            } else {
+                "off".to_owned()
+            }
+        ))
+    }
+
+    fn max_ctx(&self) -> usize {
+        self.state.max_ctx
+    }
+
+    fn has_drafter(&self) -> bool {
+        self.weights.mtp.is_some()
+    }
+
+    fn vision_spec(&self) -> Option<VisionSpec> {
+        self.vision.clone()
+    }
+
+    fn encode_images(
+        &mut self,
+        images: &[DecodedImage],
+    ) -> std::result::Result<Vec<EncodedImage>, Box<dyn Error>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(spec) = self.vision.as_ref() else {
+            return Err("this Mistral 5 checkpoint does not include a vision encoder".into());
+        };
+        encode_images_on_demand(
+            spec,
+            &self.ctx,
+            &self.stream,
+            &self.linear,
+            None,
+            &self.ckpt_dir,
+            images,
+        )
+    }
+
+    fn pool_stats(&self) -> PoolStats {
+        self.pool.stats
+    }
+
+    fn reset_pool_stats(&mut self) {
+        self.pool.stats = PoolStats::default();
+    }
+
+    fn apply_forward_options(&mut self, opts: ForwardOpts) {
+        self.fwd_opts = opts;
+    }
+
+    fn expert_hits(&self) -> &[u64] {
+        &self.pool.expert_hits
+    }
+
+    fn health(&self) -> EngineHealth {
+        let (vram_slots, ram_slots) = (self.summary.vram_slots, self.summary.ram_slots);
+        EngineHealth {
+            arch: ModelArch::Mistral5.as_str(),
+            pure_attention: false,
+            drafter: self.weights.mtp.is_some(),
+            vision: self.vision.is_some(),
+            max_ctx: self.state.max_ctx,
+            vram_slots,
+            ram_slots,
+            vram_am_pinned: 0,
+            ram_am_pinned: 0,
+            address_protected_layers: Vec::new(),
+        }
+    }
+
+    fn think_token_ids(&self) -> Option<(i32, i32)> {
+        Some((THINK_OPEN_ID, THINK_CLOSE_ID))
+    }
+
+    fn generate_stream(
+        &mut self,
+        req: &GenerateRequest<'_>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> std::result::Result<GenerateResult, Box<dyn Error>> {
+        let prompt = req.prompt_tokens;
+        if prompt.is_empty() {
+            return Err("Mistral 5 prompt cannot be empty".into());
+        }
+        if prompt.len() > self.state.max_ctx {
+            return Err(format!(
+                "Mistral 5 prompt length {} exceeds max_ctx {}",
+                prompt.len(),
+                self.state.max_ctx
+            )
+            .into());
+        }
+        if !req.vision_spans.is_empty() && self.vision.is_none() {
+            return Err("this Mistral 5 checkpoint does not have a vision encoder".into());
+        }
+        validate_vision_spans(prompt.len(), self.cfg.dim, req.vision_spans)
+            .map_err(Box::<dyn Error>::from)?;
+
+        let res = self.generate_stream_inner(req, on_token);
+        if res.is_err() {
+            let _ = self.stream.synchronize();
+            let _ = self.state.reset(&self.stream);
+            self.decode_graphs.clear();
+        }
+        res
+    }
+}
+
+impl Mistral5Engine {
+    fn generate_stream_inner(
+        &mut self,
+        req: &GenerateRequest<'_>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> std::result::Result<GenerateResult, Box<dyn Error>> {
+        let prompt = req.prompt_tokens;
+        self.fwd_opts = req.fwd_opts;
+        let req_keys: Vec<VisionSpanKey> =
+            req.vision_spans.iter().map(VisionSpanKey::from_span).collect();
+
+        // 1. Prefix cache lookup + prompt prefill
+        let pf_t0 = Instant::now();
+        let hit = self.prefix_cache.prepare(
+            &self.stream,
+            &self.cfg,
+            &mut self.state,
+            prompt,
+            &req_keys,
+        )?;
+        if hit.tokens < prompt.len() {
+            let tail = &prompt[hit.tokens..];
+            self.forward_prefill(tail, req.vision_spans)?;
+            self.state.vision_spans = req_keys;
+        }
+        let prefill_secs = pf_t0.elapsed().as_secs_f64();
+        self.maybe_trace_logits("prefill")?;
+
+        // Snapshot prompt prefix before generation mutates live state
+        if self.prefix_cache.enabled() {
+            let _ = self
+                .prefix_cache
+                .save(&self.stream, &self.cfg, &self.state, hit);
+        }
+
+        if req.max_tokens == 0 {
+            return Ok(GenerateResult {
+                prompt_tokens: prompt.len(),
+                prefix_cached_tokens: hit.tokens,
+                prefix_from_disk: hit.disk,
+                generated_tokens: Vec::new(),
+                decode_steps: 0,
+                prefill_secs,
+                decode_secs: 0.0,
+                spec_stats: SpecDecodeStats::default(),
+                finish_reason: "length",
+            });
+        }
+
+        let eff_seed = if req.seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            req.seed
+        };
+        let dec_t0 = Instant::now();
+        let mut generated = Vec::with_capacity(req.max_tokens.min(4096));
+        let mut decode_steps = 0usize;
+        let mut spec_stats = SpecDecodeStats::default();
+        let mut finish_reason = "length";
+
+        // Sample first token from prefill logits
+        let mut cur_tok = self.sample_last_logits(
+            self.state.pos as u64,
+            req.temperature,
+            req.top_p,
+            req.min_p,
+            eff_seed,
+        )?;
+        generated.push(cur_tok);
+        if cur_tok == EOS_TOKEN_ID {
+            finish_reason = "stop";
+            let _ = on_token(cur_tok);
+        } else if !on_token(cur_tok) {
+            finish_reason = "cancelled";
+        } else if generated.len() < req.max_tokens && self.state.pos < self.state.max_ctx {
+            let mtp_max_depth = self
+                .cfg
+                .mtp
+                .as_ref()
+                .filter(|_| self.weights.mtp.is_some() && self.state.mtp.is_some())
+                .map_or(0, |m| m.depth)
+                .min(MTP_MAX_VERIFY - 1);
+            let max_drafts = req.max_drafts.min(mtp_max_depth);
+
+            'decode: while generated.len() < req.max_tokens && self.state.pos < self.state.max_ctx {
+                let rem_tokens = req.max_tokens - generated.len();
+                let rem_ctx = self.state.max_ctx - self.state.pos;
+                // How many speculative drafts can fit in both `rem_tokens` and `rem_ctx`?
+                let draft_k = if max_drafts > 0
+                    && rem_tokens > 1
+                    && rem_ctx > 1
+                    && self
+                        .state
+                        .mtp
+                        .as_ref()
+                        .is_some_and(|m| m.pos + 1 == self.state.pos)
+                {
+                    max_drafts.min(rem_tokens - 1).min(rem_ctx - 1)
+                } else {
+                    0
+                };
+
+                if draft_k == 0 {
+                    // Pure serial 1-token decode step
+                    let start_pos = self.state.pos;
+                    self.forward_decode_rows(&[cur_tok], false)?;
+                    // Keep MTP synchronized if present (1-row ingest of `(emb(cur_tok), prev_h)`)
+                    if self.weights.mtp.is_some()
+                        && self
+                            .state
+                            .mtp
+                            .as_ref()
+                            .is_some_and(|m| m.pos + 1 == start_pos)
+                    {
+                        self.upload_embeddings(&[cur_tok], 0, &[], self.scratch.mtp_emb.ptr())?;
+                        let prev_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
+                        self.run_mtp_rows(
+                            1,
+                            start_pos - 1,
+                            self.scratch.mtp_emb.ptr(),
+                            prev_h,
+                            false,
+                        )?;
+                        let dst_lh = self.state.mtp.as_ref().unwrap().last_h.ptr();
+                        self.stream.dtod_async(
+                            dst_lh,
+                            self.state.last_h.ptr(),
+                            self.cfg.dim * 2,
+                        )?;
+                    }
+                    self.state.pos += 1;
+                    self.state.prefix_tokens.push(cur_tok);
+                    self.state.has_logits = true;
+                    decode_steps += 1;
+
+                    let next_tok = self.sample_last_logits(
+                        self.state.pos as u64,
+                        req.temperature,
+                        req.top_p,
+                        req.min_p,
+                        eff_seed,
+                    )?;
+                    generated.push(next_tok);
+                    cur_tok = next_tok;
+                    if next_tok == EOS_TOKEN_ID {
+                        finish_reason = "stop";
+                        let _ = on_token(next_tok);
+                        break 'decode;
+                    }
+                    if !on_token(next_tok) {
+                        finish_reason = "cancelled";
+                        break 'decode;
+                    }
+                    continue;
+                }
+
+                // Speculative MTP round (`1 anchor + draft_k drafts`)
+                let t_draft = Instant::now();
+                let drafts = self.draft_mtp_tokens(
+                    cur_tok,
+                    draft_k,
+                    req.temperature,
+                    req.top_p,
+                    req.min_p,
+                    eff_seed,
+                )?;
+                spec_stats.draft_secs += t_draft.elapsed().as_secs_f64();
+
+                let mut verify_toks = Vec::with_capacity(1 + draft_k);
+                verify_toks.push(cur_tok);
+                verify_toks.extend_from_slice(&drafts);
+
+                let base_pos = self.state.pos;
+                let t_verify = Instant::now();
+                self.forward_decode_rows(&verify_toks, true)?;
+                // Sample all `1 + draft_k` target tokens at exact positions `base_pos + 1 ..`
+                let target_toks = self.sample_verify_rows(
+                    verify_toks.len(),
+                    (base_pos + 1) as u64,
+                    req.temperature,
+                    req.top_p,
+                    req.min_p,
+                    eff_seed,
+                )?;
+                spec_stats.verify_secs += t_verify.elapsed().as_secs_f64();
+                decode_steps += 1;
+
+                // Match drafts sequentially against coupled target draws and emit tokens immediately,
+                // stopping cleanly on mismatch, EOS, max_tokens, or caller cancellation so trunk & MTP
+                // commit the exact same prefix as serial decode.
+                let actual_drafts = drafts.len();
+                let mut committed = 0usize;
+                let mut stop_loop = false;
+                for i in 0..=actual_drafts {
+                    let tok = target_toks[i];
+                    committed = i + 1;
+                    generated.push(tok);
+                    cur_tok = tok;
+                    if tok == EOS_TOKEN_ID {
+                        finish_reason = "stop";
+                        let _ = on_token(tok);
+                        stop_loop = true;
+                        break;
+                    }
+                    if !on_token(tok) {
+                        finish_reason = "cancelled";
+                        stop_loop = true;
+                        break;
+                    }
+                    if generated.len() >= req.max_tokens {
+                        finish_reason = "length";
+                        stop_loop = true;
+                        break;
+                    }
+                    if i == actual_drafts || tok != drafts[i] {
+                        break;
+                    }
+                }
+                let accepted = committed - 1;
+
+                spec_stats.rounds += 1;
+                spec_stats.total_drafted += actual_drafts;
+                spec_stats.total_accepted += accepted;
+
+                // Roll back GDP recurrent state & finalize `last_h`/`last_logits` + MTP catch-up
+                let t_commit = Instant::now();
+                if committed < verify_toks.len() {
+                    self.state.restore_gdp_snapshot(&self.stream, committed - 1)?;
+                    let d = self.cfg.dim;
+                    let v = self.cfg.vocab_size;
+                    let vh_ptr = self.state.mtp.as_ref().unwrap().verify_h.at((committed - 1) * d * 2);
+                    self.stream
+                        .dtod_async(self.state.last_h.ptr(), vh_ptr, d * 2)?;
+                    self.stream.dtod_async(
+                        self.state.last_logits.ptr(),
+                        self.scratch.verify_logits.at((committed - 1) * v * 4),
+                        v * 4,
+                    )?;
+                }
+
+                // MTP catch-up: overwrite provisional positions `base_pos .. base_pos + accepted`
+                // with exact true-trunk `(emb(drafts[..accepted]), verify_h[..accepted])`.
+                if accepted > 0 {
+                    self.upload_embeddings(
+                        &drafts[..accepted],
+                        0,
+                        &[],
+                        self.scratch.mtp_emb.ptr(),
+                    )?;
+                    let vh_ptr = self.state.mtp.as_ref().unwrap().verify_h.ptr();
+                    self.run_mtp_rows(accepted, base_pos, self.scratch.mtp_emb.ptr(), vh_ptr, false)?;
+                } else if let Some(m) = &mut self.state.mtp {
+                    m.pos = base_pos;
+                }
+                if let Some(m) = &self.state.mtp {
+                    self.stream.dtod_async(
+                        m.last_h.ptr(),
+                        self.state.last_h.ptr(),
+                        self.cfg.dim * 2,
+                    )?;
+                }
+
+                self.state.pos = base_pos + committed;
+                self.state
+                    .prefix_tokens
+                    .extend_from_slice(&verify_toks[..committed]);
+                self.state.has_logits = true;
+                spec_stats.commit_secs += t_commit.elapsed().as_secs_f64();
+
+                if stop_loop {
+                    break 'decode;
+                }
+            }
+        }
+
+        let decode_secs = dec_t0.elapsed().as_secs_f64();
+
+        // Save end-of-turn state into prefix cache for multi-turn continuation hits
+        if self.prefix_cache.enabled() && self.state.pos > prompt.len() {
+            let _ = self
+                .prefix_cache
+                .save(&self.stream, &self.cfg, &self.state, hit);
+        }
+
+        Ok(GenerateResult {
+            prompt_tokens: prompt.len(),
+            prefix_cached_tokens: hit.tokens,
+            prefix_from_disk: hit.disk,
+            generated_tokens: generated,
+            decode_steps,
+            prefill_secs,
+            decode_secs,
+            spec_stats,
+            finish_reason,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vision::VisionEmbedSpan;
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis-m5-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f32(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bits = (self.0 >> 40) as u32;
+            (bits as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        }
+        fn bf16_bytes(&mut self, elems: usize, scale: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(elems * 2);
+            for _ in 0..elems {
+                let v = self.next_f32() * scale;
+                let b = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            out
+        }
+        fn f32_bytes(&mut self, elems: usize, scale: f32, bias: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(elems * 4);
+            for _ in 0..elems {
+                let v = self.next_f32() * scale + bias;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+    }
+
+    fn write_synthetic_mistral5(dir: &Path, flash_mode: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dim = 256usize;
+        let hidden = 512usize;
+        let vocab = 256usize;
+        let n_heads = 2usize;
+        let gdp_h = 2usize;
+        let hh = 3usize;
+        let dsa_h = 4usize;
+        let dsa_hd = 128usize;
+        let dsa_topk = 4usize;
+        let num_exp = 8usize;
+        let topk = 2usize;
+        let exp_h = 256usize;
+        let exp_lat = 256usize;
+        let half_h = exp_h / 2;
+
+        let lower_bound = if flash_mode { "-20.0" } else { "null" };
+        let bias_space = if flash_mode { "logit" } else { "score" };
+        let mtp_shortcut = if flash_mode { "false" } else { "true" };
+
+        let params = format!(
+            r#"{{
+  "dim": {dim},
+  "n_layers": 5,
+  "head_dim": 256,
+  "hidden_dim": {hidden},
+  "n_heads": {n_heads},
+  "n_kv_heads": 1,
+  "norm_eps": 1e-5,
+  "vocab_size": {vocab},
+  "max_position_embeddings": 1024,
+  "squared_relu_tanh_clamp_scale": 16.0,
+  "unemb_logits_in_fp32": true,
+  "hybrid_layer_pattern": "M-*EM",
+  "residual": {{
+    "wide_residual": {{
+      "num_residuals": 3,
+      "retention": {{ "max_forget": 0.1 }}
+    }}
+  }},
+  "gdp": {{
+    "n_qk_heads": {gdp_h},
+    "n_v_heads": {gdp_h},
+    "qk_head_dim": 128,
+    "v_head_dim": 64,
+    "conv_kernel_size": 4,
+    "num_householder": {hh},
+    "decay": {{ "activation": "softplus", "lower_bound": {lower_bound} }}
+  }},
+  "dsa": {{
+    "topk": {dsa_topk},
+    "n_heads": {dsa_h},
+    "head_dim": {dsa_hd},
+    "norm_eps": 1e-6,
+    "fp8_indexer": true,
+    "fp8_kv_cache": true
+  }},
+  "moe": {{
+    "num_experts": {num_exp},
+    "num_experts_per_tok": {topk},
+    "routed_scale": 2.0,
+    "expert_hidden_dim": {exp_h},
+    "expert_latent_dim": {exp_lat},
+    "num_shared_experts": 1,
+    "shortcut_moe_pos1": true,
+    "router_bias_space": "{bias_space}"
+  }},
+  "mtp": {{
+    "n_layers": 1,
+    "depth": 3,
+    "is_moe": true,
+    "shortcut_moe": {mtp_shortcut},
+    "dsa": {{
+      "topk": {dsa_topk},
+      "n_heads": {dsa_h},
+      "head_dim": {dsa_hd},
+      "norm_eps": 1e-6,
+      "fp8_indexer": true,
+      "fp8_kv_cache": false
+    }}
+  }},
+  "vision_encoder": {{
+    "image_token_id": 10,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+    "hidden_size": 256,
+    "intermediate_size": 256,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "patch_size": 14,
+    "spatial_merge_size": 2,
+    "max_image_size": 56,
+    "rope_theta": 10000.0,
+    "add_pre_mm_projector_layer_norm": true,
+    "projector_gelu_tanh_approximate": true
+  }}
+}}"#
+        );
+        std::fs::write(dir.join("params.json"), params).unwrap();
+
+        let mut rng = Lcg(if flash_mode { 0xF1A5_422B } else { 0x95B0_A7B0 });
+        type TensorRec = (String, &'static str, Vec<usize>, Vec<u8>);
+        let mut tensors: Vec<TensorRec> = Vec::new();
+        fn push_bf16(tensors: &mut Vec<TensorRec>, name: String, shape: Vec<usize>, scale: f32, rng: &mut Lcg) {
+            let n: usize = shape.iter().product();
+            tensors.push((name, "BF16", shape, rng.bf16_bytes(n, scale)));
+        }
+        fn push_f32(tensors: &mut Vec<TensorRec>, name: String, shape: Vec<usize>, scale: f32, bias: f32, rng: &mut Lcg) {
+            let n: usize = shape.iter().product();
+            tensors.push((name, "F32", shape, rng.f32_bytes(n, scale, bias)));
+        }
+        fn add_conn(tensors: &mut Vec<TensorRec>, prefix: &str, rng: &mut Lcg) {
+            push_f32(tensors, format!("{prefix}.reader.read_logit"), vec![3], 0.2, 0.0, rng);
+            push_f32(tensors, format!("{prefix}.writer.write_logit"), vec![3], 0.2, -1.0, rng);
+            push_f32(
+                tensors,
+                format!("{prefix}.writer.discount.retention_logit"),
+                vec![3],
+                0.2,
+                3.0,
+                rng,
+            );
+        }
+
+        push_bf16(&mut tensors, "tok_embeddings.weight".into(), vec![vocab, dim], 0.08, &mut rng);
+        push_bf16(&mut tensors, "output.weight".into(), vec![vocab, dim], 0.08, &mut rng);
+        push_bf16(&mut tensors, "norm.weight".into(), vec![dim], 0.1, &mut rng);
+        push_f32(&mut tensors, "wide_residual_readout.read_logit".into(), vec![3], 0.2, 0.0, &mut rng);
+
+        // Block 0 (slot 0 GDP + slot 1 Dense FFN) and Block 2 (slot 4 GDP only)
+        for &mslot in &[0usize, 4usize] {
+            let mp = format!("layers.{mslot}");
+            push_bf16(&mut tensors, format!("{mp}.attention_norm.weight"), vec![dim], 0.1, &mut rng);
+            add_conn(&mut tensors, &format!("{mp}.attention_connection"), &mut rng);
+            let q_dim = gdp_h * 128;
+            let k_dim = gdp_h * hh * 128;
+            let v_dim = gdp_h * hh * 64;
+            push_bf16(&mut tensors, format!("{mp}.attention.wq.weight"), vec![q_dim, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.wk.weight"), vec![k_dim, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.wv.weight"), vec![v_dim, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.wo_gate.weight"), vec![gdp_h * 64, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.wo.weight"), vec![dim, gdp_h * 64], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.q_conv1d.weight"), vec![q_dim, 4], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.k_conv1d.weight"), vec![k_dim, 4], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.v_conv1d.weight"), vec![v_dim, 4], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.w_decay.weight"), vec![gdp_h, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.w_beta.weight"), vec![gdp_h * hh, dim], 0.05, &mut rng);
+            push_f32(&mut tensors, format!("{mp}.attention.decay.A_log"), vec![gdp_h], 0.2, 0.0, &mut rng);
+            push_f32(&mut tensors, format!("{mp}.attention.decay.dt_bias"), vec![gdp_h], 0.2, -1.0, &mut rng);
+            push_bf16(&mut tensors, format!("{mp}.attention.o_norm.weight"), vec![gdp_h * 64], 0.1, &mut rng);
+        }
+        // Slot 1 dense FFN
+        push_bf16(&mut tensors, "layers.1.ffn_norm.weight".into(), vec![dim], 0.1, &mut rng);
+        add_conn(&mut tensors, "layers.1.ffn_connection", &mut rng);
+        push_bf16(&mut tensors, "layers.1.ffn.ffn.w1.weight".into(), vec![hidden, dim], 0.05, &mut rng);
+        push_bf16(&mut tensors, "layers.1.ffn.ffn.w2.weight".into(), vec![dim, hidden], 0.05, &mut rng);
+
+        // Block 1 (slot 2 DSA + slot 3 Shortcut MoE stored under layers.2.*)
+        push_bf16(&mut tensors, "layers.2.attention_norm.weight".into(), vec![dim], 0.1, &mut rng);
+        add_conn(&mut tensors, "layers.2.attention_connection", &mut rng);
+        for pref in ["layers.2", "mtp_layers.0"] {
+            push_bf16(&mut tensors, format!("{pref}.attention.wq.weight"), vec![n_heads * 256, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.wk.weight"), vec![256, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.wv.weight"), vec![256, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.wo.weight"), vec![dim, n_heads * 256], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.q_input_norm.weight"), vec![dim], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.q_input_norm.bias"), vec![dim], 0.02, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.wq_b.weight"), vec![dsa_h * dsa_hd, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.wk.weight"), vec![dsa_hd, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.weights_proj.weight"), vec![dsa_h, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.k_norm.weight"), vec![dsa_hd], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.attention.indexer.k_norm.bias"), vec![dsa_hd], 0.02, &mut rng);
+
+            push_bf16(&mut tensors, format!("{pref}.ffn_norm.weight"), vec![dim], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.gate.weight"), vec![num_exp, dim], 0.08, &mut rng);
+            push_f32(&mut tensors, format!("{pref}.router_biases"), vec![num_exp], 0.1, 0.0, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.routed_expert_down_proj.weight"), vec![exp_lat, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.routed_expert_norm.weight"), vec![exp_lat], 0.1, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.routed_expert_up_proj.weight"), vec![dim, exp_lat], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.shared_experts.w1.weight"), vec![exp_h, dim], 0.05, &mut rng);
+            push_bf16(&mut tensors, format!("{pref}.shared_experts.w2.weight"), vec![dim, exp_h], 0.05, &mut rng);
+        }
+        add_conn(&mut tensors, "layers.2.ffn_connection", &mut rng);
+        push_f32(&mut tensors, "layers.2.shortcut_moe_reader.read_logit".into(), vec![3], 0.2, 0.0, &mut rng);
+        push_bf16(&mut tensors, "layers.2.shortcut_moe_pre_norm.weight".into(), vec![dim], 0.1, &mut rng);
+
+        // MTP outer weights
+        push_bf16(&mut tensors, "mtp_norm_e.weight".into(), vec![dim], 0.1, &mut rng);
+        push_bf16(&mut tensors, "mtp_norm_h.weight".into(), vec![dim], 0.1, &mut rng);
+        push_bf16(&mut tensors, "mtp_linear.weight".into(), vec![dim, 2 * dim], 0.05, &mut rng);
+        push_bf16(&mut tensors, "mtp_norm.weight".into(), vec![dim], 0.1, &mut rng);
+        push_bf16(&mut tensors, "mtp_layers.0.attention_norm.weight".into(), vec![dim], 0.1, &mut rng);
+        if !flash_mode {
+            push_bf16(&mut tensors, "mtp_layers.0.shortcut_moe_pre_norm.weight".into(), vec![dim], 0.1, &mut rng);
+        }
+
+        // 1-layer synthetic Pixtral vision encoder + patch merger + GELU(tanh) adapter
+        let vd = 256usize;
+        let vi = 256usize;
+        push_bf16(&mut tensors, "vision_encoder.patch_conv.weight".into(), vec![vd, 3, 14, 14], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.ln_pre.weight".into(), vec![vd], 0.1, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.attention_norm.weight".into(), vec![vd], 0.1, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.attention.wq.weight".into(), vec![vd, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.attention.wk.weight".into(), vec![vd, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.attention.wv.weight".into(), vec![vd, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.attention.wo.weight".into(), vec![vd, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.ffn_norm.weight".into(), vec![vd], 0.1, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.feed_forward.w1.weight".into(), vec![vi, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.feed_forward.w2.weight".into(), vec![vd, vi], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_encoder.transformer.layers.0.feed_forward.w3.weight".into(), vec![vi, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "pre_mm_projector_norm.weight".into(), vec![vd], 0.1, &mut rng);
+        push_bf16(&mut tensors, "patch_merger.merging_layer.weight".into(), vec![vd, vd * 4], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_language_adapter.w_in.weight".into(), vec![dim, vd], 0.05, &mut rng);
+        push_bf16(&mut tensors, "vision_language_adapter.w_out.weight".into(), vec![dim, dim], 0.05, &mut rng);
+
+        // Write single consolidated.safetensors
+        let mut header_entries = Vec::with_capacity(tensors.len());
+        let mut data_offset = 0usize;
+        for (name, dtype, shape, bytes) in &tensors {
+            let end = data_offset + bytes.len();
+            let shape_s: Vec<String> = shape.iter().map(usize::to_string).collect();
+            header_entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{data_offset},{end}]}}",
+                shape_s.join(",")
+            ));
+            data_offset = end;
+        }
+        let header_json = format!("{{{}}}", header_entries.join(","));
+        let st_path = dir.join("consolidated.safetensors");
+        let mut sf = std::fs::File::create(&st_path).unwrap();
+        sf.write_all(&(header_json.len() as u64).to_le_bytes()).unwrap();
+        sf.write_all(header_json.as_bytes()).unwrap();
+        for (_, _, _, bytes) in &tensors {
+            sf.write_all(bytes).unwrap();
+        }
+        sf.flush().unwrap();
+
+        // Write M3TISPK4 pack for 2 MoE layers (trunk + MTP) x 8 experts
+        let pack_path = dir.join("experts.m3tis");
+        let layers = 2usize;
+        let w1_half_w = half_h * (exp_lat / 2);
+        let w1_half_s = half_h * (exp_lat / 32);
+        let w1_len = (w1_half_w + w1_half_s) as u64;
+        let w2_w = exp_lat * (exp_h / 2);
+        let w2_s = exp_lat * (exp_h / 32);
+        let w2_len = (w2_w + w2_s) as u64;
+        let align4k = |n: u64| (n + 4095) & !4095;
+        let strides = [align4k(w1_len), align4k(w1_len), align4k(w2_len)];
+        let zeros = [0u8; 4096];
+
+        let mut pf = std::fs::File::create(&pack_path).unwrap();
+        pf.write_all(&zeros).unwrap();
+        let mut written = 4096u64;
+        let mut toc = Vec::with_capacity(layers * num_exp * 64);
+
+        for key in 0..(layers * num_exp) {
+            let mut rec = [0u8; 64];
+            let lens = [w1_len, w1_len, w2_len];
+            let w_bytes = [w1_half_w, w1_half_w, w2_w];
+            let s_bytes = [w1_half_s, w1_half_s, w2_s];
+            for p in 0..3 {
+                let mut wb = vec![0u8; w_bytes[p]];
+                for b in &mut wb {
+                    rng.0 = rng.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (rng.0 >> 56) as u8;
+                }
+                // E8M0 scale = 123 (2^-4 = 0.0625) keeps activations well-scaled
+                let sb = vec![123u8; s_bytes[p]];
+                pf.write_all(&wb).unwrap();
+                pf.write_all(&sb).unwrap();
+                let pad = (strides[p] - lens[p]) as usize;
+                pf.write_all(&zeros[..pad]).unwrap();
+                rec[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
+                rec[24 + 4 * p..28 + 4 * p].copy_from_slice(&(lens[p] as u32).to_le_bytes());
+                rec[36 + 4 * p..40 + 4 * p].copy_from_slice(&(strides[p] as u32).to_le_bytes());
+                rec[52 + p] = 8; // k2=8 (4 bpw MXFP4)
+                written += strides[p];
+            }
+            rec[48..52].copy_from_slice(&(key as u32).to_le_bytes());
+            toc.extend_from_slice(&rec);
+        }
+        let toc_offset = written;
+        pf.write_all(&toc).unwrap();
+        let mut header = [0u8; 56];
+        header[..8].copy_from_slice(b"M3TISPK4");
+        header[8..12].copy_from_slice(&(layers as u32).to_le_bytes());
+        header[12..16].copy_from_slice(&(num_exp as u32).to_le_bytes());
+        for (i, v) in [toc_offset, toc.len() as u64]
+            .iter()
+            .chain(&strides)
+            .enumerate()
+        {
+            header[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        use std::io::{Seek, SeekFrom};
+        pf.seek(SeekFrom::Start(0)).unwrap();
+        pf.write_all(&header).unwrap();
+        pf.flush().unwrap();
+
+        (dir.to_path_buf(), pack_path)
+    }
+
+    #[test]
+    fn mistral5_synthetic_nano_and_flash_mtp_sparse_dsa_min_p_and_prefix_cache() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        for flash_mode in [false, true] {
+            let tag = if flash_mode { "flash" } else { "nano" };
+            let dir = temp_dir(tag);
+            let pfx_dir = dir.join("pfx");
+            let (ckpt, pack) = write_synthetic_mistral5(&dir, flash_mode);
+
+            let opts = LoadOptions {
+                pack_dense_q4: true,
+                pack_head_q4: true,
+                max_ctx: 64,
+                prefill_batch: 16,
+                ram_gib: 0.0,
+                vram_gib: Some(0.5),
+                prewarm_vram: false,
+                prewarm_ram: false,
+                prefix_cache_dir: Some(pfx_dir.clone()),
+                prefix_cache_max_gib: 0.1,
+                ..LoadOptions::default()
+            };
+
+            let mut eng = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            assert_eq!(eng.cfg.router_bias_on_logits, flash_mode);
+            assert_eq!(eng.cfg.gdp_decay_lower_bound.is_some(), flash_mode);
+
+            // 18 prompt tokens (>= MIN_TOKENS(16) for prefix cache, > chunk_rows(16) for multi-chunk
+            // prefill + MTP catch-up, and > dsa_topk(4) for FP8 indexer + sparse MQA!).
+            let prompt = [
+                1i32, 17, 42, 99, 13, 200, 77, 5, 31, 88, 120, 64, 9, 155, 211, 3, 44, 190,
+            ];
+
+            // 1. Greedy serial vs depth=3 MTP must be 100% bit-exact (including GDP O(1) rollback!).
+            let req_serial = GenerateRequest {
+                prompt_tokens: &prompt,
+                vision_spans: &[],
+                max_tokens: 12,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 7,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                fwd_opts: ForwardOpts {
+                    spec_prefetch_p: 0,
+                    ..Default::default()
+                },
+            };
+            let out_serial = eng.generate_stream(&req_serial, &mut |_| true).unwrap();
+            assert_eq!(out_serial.generated_tokens.len(), 12);
+
+            let req_mtp = GenerateRequest {
+                max_drafts: 3,
+                ..req_serial
+            };
+            let out_mtp = eng.generate_stream(&req_mtp, &mut |_| true).unwrap();
+            assert_eq!(
+                out_mtp.generated_tokens, out_serial.generated_tokens,
+                "{tag}: depth=3 MTP must match serial greedy bit-for-bit"
+            );
+            assert_eq!(out_mtp.prefix_cached_tokens, prompt.len(), "{tag}: RAM prefix cache hit");
+
+            // 2. Cross-engine M3TISPFX v2 disk prefix cache roundtrip must match bit-for-bit.
+            let mut eng2 = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            let out_disk = eng2.generate_stream(&req_mtp, &mut |_| true).unwrap();
+            assert_eq!(out_disk.prefix_cached_tokens, prompt.len(), "{tag}: disk prefix cache hit");
+            assert!(out_disk.prefix_from_disk, "{tag}: expected disk hit");
+            assert_eq!(
+                out_disk.generated_tokens, out_serial.generated_tokens,
+                "{tag}: disk prefix hit must match cold generation bit-for-bit"
+            );
+
+            // 3. Stochastic min_p sampling is deterministic for a fixed seed and never mutates last_logits.
+            let req_stoch = GenerateRequest {
+                temperature: 0.8,
+                top_p: 1.0,
+                min_p: 0.15,
+                seed: 12345,
+                max_tokens: 6,
+                max_drafts: 3,
+                ..req_serial
+            };
+            let s1 = eng.generate_stream(&req_stoch, &mut |_| true).unwrap();
+            let s2 = eng.generate_stream(&req_stoch, &mut |_| true).unwrap();
+            assert_eq!(s1.generated_tokens, s2.generated_tokens, "{tag}: DICE+min_p determinism");
+
+            // 4. End-to-end Pixtral vision encoder + splice (replaces ONLY image_token_id(10), keeps [IMG_END](13)).
+            let synth_img =
+                DecodedImage::from_rgba(56, 28, vec![128u8; 56 * 28 * 4], false).unwrap();
+            let encoded = eng.encode_images(&[synth_img]).unwrap();
+            assert_eq!(encoded.len(), 1);
+            assert_eq!(encoded[0].token_count, 3); // [IMG, IMG, IMG_END]
+            let vis_prompt = [1i32, 10, 10, 13, 5];
+            let vis_span = VisionEmbedSpan {
+                token_start: 1,
+                token_len: encoded[0].token_count,
+                embeds_bf16: &encoded[0].embeds_bf16,
+                content_sha256: encoded[0].content_sha256,
+                grid_thw: encoded[0].grid_thw,
+            };
+            let req_vis = GenerateRequest {
+                prompt_tokens: &vis_prompt,
+                vision_spans: &[vis_span],
+                max_tokens: 4,
+                max_drafts: 0,
+                ..req_serial
+            };
+            let out_vis = eng.generate_stream(&req_vis, &mut |_| true).unwrap();
+            assert_eq!(out_vis.generated_tokens.len(), 4);
+
+            // 5. S1 regression: a mid-decode error resets live recurrent state & clears graphs so
+            //    a subsequent request sharing the prefix cannot reuse half-advanced state.
+            let bad_prompt = prompt;
+            let req_clean = GenerateRequest {
+                prompt_tokens: &bad_prompt,
+                max_tokens: 4,
+                max_drafts: 0,
+                ..req_serial
+            };
+            eng.state.reset(&eng.stream).unwrap();
+            eng.prefix_cache = prefix_cache::PrefixCache::new(
+                &LoadOptions {
+                    prefix_cache_slots: 1,
+                    ..LoadOptions::default()
+                },
+                &[],
+                &eng.weights,
+                eng.vision.as_ref(),
+                &pack,
+                None,
+                &eng.pool,
+            );
+            eng.forward_prefill(&bad_prompt, &[]).unwrap();
+            assert_eq!(eng.state.pos, bad_prompt.len());
+            // With `prefix_cache_slots: 1`, `prepare` hits the live prefilled state and skips
+            // prefill; shrinking `scratch.positions` to 2 bytes (< 4 bytes per i32) causes
+            // `forward_decode_rows` to fail mid-decode, exercising the S1 error-reset wrapper.
+            let saved_pos_buf = std::mem::replace(
+                &mut eng.scratch.positions,
+                ctx.alloc_device(2).unwrap(),
+            );
+            let decode_err = eng.generate_stream(&req_clean, &mut |_| true);
+            assert!(decode_err.is_err(), "{tag}: expected decode-stage error");
+            assert_eq!(eng.state.pos, 0, "{tag}: S1 decode error must reset state.pos");
+            assert!(
+                eng.state.prefix_tokens.is_empty(),
+                "{tag}: S1 decode error must clear prefix_tokens"
+            );
+            assert!(
+                !eng.state.has_logits,
+                "{tag}: S1 decode error must clear has_logits"
+            );
+            eng.scratch.positions = saved_pos_buf;
+            let out_recovered = eng.generate_stream(&req_clean, &mut |_| true).unwrap();
+            assert_eq!(
+                out_recovered.generated_tokens,
+                out_serial.generated_tokens[..4],
+                "{tag}: S1 recovery after decode error must match clean baseline bit-for-bit"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

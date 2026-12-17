@@ -812,6 +812,7 @@ impl Qwen4ExpEngine {
                 conf_threshold: req.conf_threshold,
                 temperature: spec.temperature,
                 top_p: spec.top_p,
+                min_p: spec.min_p,
                 seed: spec.seed,
                 fwd_opts: req.fwd_opts,
             };
@@ -979,6 +980,7 @@ impl Qwen4ExpEngine {
                         conf_threshold: req.conf_threshold,
                         temperature: first.temperature,
                         top_p: first.top_p,
+                        min_p: first.min_p,
                         seed: first.seed,
                         fwd_opts: req.fwd_opts,
                     };
@@ -1012,6 +1014,7 @@ impl Qwen4ExpEngine {
                     conf_threshold: req.conf_threshold,
                     temperature: spec.temperature,
                     top_p: spec.top_p,
+                    min_p: spec.min_p,
                     seed: spec.seed,
                     fwd_opts: req.fwd_opts,
                 };
@@ -1362,6 +1365,7 @@ impl Qwen4ExpEngine {
                         conf_threshold: req.conf_threshold,
                         temperature: spec.temperature,
                         top_p: spec.top_p,
+                        min_p: spec.min_p,
                         seed: spec.seed,
                         fwd_opts: req.fwd_opts,
                     };

@@ -2108,6 +2108,7 @@ mod tests {
                 conf_threshold: 0.0,
                 temperature: 0.0,
                 top_p: 1.0,
+                min_p: 0.0,
                 seed: 42,
                 fwd_opts: ForwardOpts::default(),
             }

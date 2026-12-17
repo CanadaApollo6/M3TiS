@@ -35,6 +35,7 @@ enum ThoughtLevel {
     Low,
     Medium,
     High,
+    Max,
 }
 
 impl ThoughtLevel {
@@ -45,6 +46,7 @@ impl ThoughtLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Max => "max",
         }
     }
 
@@ -55,6 +57,7 @@ impl ThoughtLevel {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "max" | "xhigh" => Some(Self::Max),
             _ => None,
         }
     }
@@ -66,6 +69,7 @@ impl ThoughtLevel {
             Self::Low => (true, Some("low")),
             Self::Medium => (true, Some("medium")),
             Self::High => (true, Some("high")),
+            Self::Max => (true, Some("max")),
         }
     }
 }
@@ -719,7 +723,7 @@ fn apply_config_change(st: &mut SessionState, config_id: &str, value: &str) -> R
         }
         "thought_level" => {
             let tl = ThoughtLevel::parse(value).ok_or_else(|| {
-                format!("invalid thought_level '{value}' (expected on|off|low|medium|high)")
+                format!("invalid thought_level '{value}' (expected on|off|low|medium|high|max)")
             })?;
             st.thought_level = tl;
             Ok(())

@@ -313,6 +313,48 @@ pub const CATALOG: &[CatalogEntry] = &[
         max_ctx_ceiling: Some(1_048_576),
         pack_build_bytes: 0,
     },
+    CatalogEntry {
+        id: "mistral-5-nano",
+        aliases: &["mistral-5-nano", "nemochonk-nano", "mistral5-nano", "nemo-nano"],
+        directory_aliases: &["NemoChonk-Nano-95B-A7B-Preview"],
+        adopted_dirs: &[],
+        display_name: "Mistral 5 Nano (95B-A7B Native MXFP4 + MTP + Pixtral)",
+        hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        hf_revision: None,
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: 65_536,
+        default_prefill_batch: 2048,
+        default_kv_int8: false,
+        default_ram_gib: 32.0,
+        default_thinking: true,
+        supports_vision: true,
+        max_output_tokens: 16_384,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 49_630_000_000,
+    },
+    CatalogEntry {
+        id: "mistral-5-flash",
+        aliases: &["mistral-5-flash", "nemochonk-flash", "mistral5-flash", "nemo-flash"],
+        directory_aliases: &["NemoChonk-Flash-422B-A24B-Preview"],
+        adopted_dirs: &[],
+        display_name: "Mistral 5 Flash (422B-A24B Native MXFP4 + MTP + Pixtral)",
+        hf_repo: "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+        hf_revision: None,
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: 65_536,
+        default_prefill_batch: 2048,
+        default_kv_int8: false,
+        default_ram_gib: 48.0,
+        default_thinking: true,
+        supports_vision: true,
+        max_output_tokens: 16_384,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 221_610_000_000,
+    },
 ];
 
 /// Split `hf:owner/repo@rev` or `owner/repo@rev` into `(repo, Option<revision>)`.
@@ -980,8 +1022,11 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
             use m3tis_format::PackVersion;
             use m3tis_models::engine::{ModelArch, detect_model_arch};
 
-            // Prefer the native format for ERNIE or an indexed EXL3 pack over a uniform one.
-            let mxfp4 = matches!(detect_model_arch(ckpt_dir), Ok(ModelArch::Ernie55));
+            // Prefer the native format for ERNIE/Mistral 5 or an indexed EXL3 pack over a uniform one.
+            let mxfp4 = matches!(
+                detect_model_arch(ckpt_dir),
+                Ok(ModelArch::Ernie55 | ModelArch::Mistral5)
+            );
             let preferred: Vec<PathBuf> = packs
                 .iter()
                 .filter(|p| {
@@ -1368,7 +1413,10 @@ mod tests {
             .into_iter()
             .flatten()
             {
-                assert!(repo.starts_with("CanadaApollo6/"), "{repo}");
+                assert!(
+                    repo.starts_with("CanadaApollo6/") || repo.starts_with("mistralai/"),
+                    "{repo}"
+                );
             }
         }
         assert!(lookup_catalog_exact(flash.hf_repo, Some("4.00bpw")).is_none());
@@ -1602,5 +1650,15 @@ mod tests {
                 "dir alias {dir}"
             );
         }
+
+        // Mistral 5 (NemoChonk) Nano & Flash catalog resolution
+        let m5_nano = lookup_catalog("mistral-5-nano").expect("mistral-5-nano catalog entry");
+        assert_eq!(m5_nano.hf_repo, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
+        assert_eq!(lookup_catalog("nemochonk-nano").map(|c| c.id), Some("mistral-5-nano"));
+        assert!(m5_nano.supports_vision);
+        let m5_flash = lookup_catalog("mistral-5-flash").expect("mistral-5-flash catalog entry");
+        assert_eq!(m5_flash.hf_repo, "mistralai/NemoChonk-Flash-422B-A24B-Preview");
+        assert_eq!(lookup_catalog("nemochonk-flash").map(|c| c.id), Some("mistral-5-flash"));
+        assert!(m5_flash.supports_vision);
     }
 }

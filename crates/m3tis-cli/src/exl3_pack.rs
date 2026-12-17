@@ -33,6 +33,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub const PACK_NAME: &str = "experts.m3tis";
 const INDEX_NAME: &str = "model.safetensors.index.json";
+const CONSOLIDATED_INDEX_NAME: &str = "consolidated.safetensors.index.json";
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 const ERNIE_PROJS: [&str; 3] = ["w1", "w3", "w2"];
 /// Free space a build keeps beyond the pack itself. Download fit checks count it too.
@@ -172,6 +173,34 @@ fn is_ernie_expert(name: &str) -> bool {
     ernie_expert_layer(name).is_some()
 }
 
+/// Match a Mistral 5 (`NemoChonk`) MXFP4 routed expert weight or scale tensor in trunk (`layers.N`)
+/// or MTP (`mtp_layers.N`).
+fn is_mistral5_expert(name: &str) -> bool {
+    let rest = if let Some(r) = name.strip_prefix("layers.") {
+        r
+    } else if let Some(r) = name.strip_prefix("mtp_layers.") {
+        r
+    } else {
+        return false;
+    };
+    let Some((layer, rest)) = rest.split_once(".experts.") else {
+        return false;
+    };
+    if layer.parse::<usize>().is_err() {
+        return false;
+    }
+    let Some((expert, rest)) = rest.split_once('.') else {
+        return false;
+    };
+    if expert.parse::<usize>().is_err() {
+        return false;
+    }
+    let Some((proj, field)) = rest.split_once('.') else {
+        return false;
+    };
+    matches!(proj, "w1" | "w2") && matches!(field, "weight" | "weight_scale")
+}
+
 /// Check that a shard is as long as its header says. A download cut short keeps its header but
 /// loses the tail, and the experts read from it would be garbage.
 fn check_shard(path: &Path) -> Result<()> {
@@ -219,10 +248,19 @@ fn check_shard(path: &Path) -> Result<()> {
 
 /// Read the shard map and whether the index advertises a bundled pack.
 fn checkpoint_index(dir: &Path) -> Result<(BTreeMap<String, String>, bool)> {
-    let index = dir.join(INDEX_NAME);
-    if !index.is_file() {
-        return Ok((BTreeMap::new(), false));
-    }
+    let index = {
+        let primary = dir.join(INDEX_NAME);
+        if primary.is_file() {
+            primary
+        } else {
+            let consolidated = dir.join(CONSOLIDATED_INDEX_NAME);
+            if consolidated.is_file() {
+                consolidated
+            } else {
+                return Ok((BTreeMap::new(), false));
+            }
+        }
+    };
     let map = read_json(&index)?;
     let weights = map["weight_map"]
         .as_object()
@@ -275,6 +313,12 @@ fn check_listed(dir: &Path, listed: &BTreeMap<String, String>) -> Result<()> {
 
 impl Plan {
     fn open(dir: &Path, force_indexed: bool) -> Result<Self> {
+        let arch = detect_model_arch(dir).ok();
+        if matches!(arch, Some(ModelArch::Mistral5)) {
+            let _listed = check_shards(dir)?;
+            let index = open_index(dir)?;
+            return Self::open_mistral5(dir, index);
+        }
         let config = dir.join("config.json");
         let cfg = read_json(&config)?;
         let text = cfg.get("text_config").unwrap_or(&cfg);
@@ -295,7 +339,6 @@ impl Plan {
         // The GLM-5.3 loader has its geometry and tensor prefix built in (`Glm53Config`), and
         // `detect_model_arch` maps GLM-4.x (`glm4_moe`) to it too: refuse anything else before
         // writing tens of GB the loader cannot use.
-        let arch = detect_model_arch(dir).ok();
         let glm = matches!(arch, Some(ModelArch::Glm5Next)).then(Glm53Config::default);
         if let Some(g) = &glm {
             let model_type = text["model_type"]
@@ -503,6 +546,74 @@ impl Plan {
         })
     }
 
+    fn open_mistral5(dir: &Path, index: SafetensorsIndex) -> Result<Self> {
+        use m3tis_models::mistral5::config::{FfnKind, Mistral5Config};
+        let cfg = Mistral5Config::from_ckpt_dir(dir)?;
+        let experts = cfg.num_experts;
+        let mut layer_prefixes: Vec<String> = Vec::with_capacity(cfg.total_pack_layers_with_mtp());
+        for block in &cfg.blocks {
+            if let FfnKind::Moe { ffn_slot, .. } = block.ffn {
+                let mp = format!("layers.{}", block.mixer_slot);
+                let pref = if index
+                    .tensors
+                    .contains_key(&format!("{mp}.experts.0.w1.weight"))
+                {
+                    mp
+                } else {
+                    format!("layers.{ffn_slot}")
+                };
+                layer_prefixes.push(pref);
+            }
+        }
+        if let Some(mc) = &cfg.mtp
+            && mc.is_moe
+        {
+            for i in 0..mc.n_layers {
+                let p = format!("mtp_layers.{i}");
+                if index
+                    .tensors
+                    .contains_key(&format!("{p}.experts.0.w1.weight"))
+                {
+                    layer_prefixes.push(p);
+                }
+            }
+        }
+        if layer_prefixes.len() < cfg.num_moe_layers {
+            return Err(format!(
+                "Mistral 5 checkpoint missing routed expert layers: found {}, expected at least {}",
+                layer_prefixes.len(),
+                cfg.num_moe_layers
+            )
+            .into());
+        }
+        let mut tensors = Vec::with_capacity(layer_prefixes.len() * experts);
+        let mut max_lens = [0u64; 3];
+        for pref in &layer_prefixes {
+            for expert in 0..experts {
+                let ep = format!("{pref}.experts.{expert}");
+                let [w1_lo, w1_hi, w2] = mistral5_projections(
+                    &index,
+                    &ep,
+                    cfg.expert_hidden_dim,
+                    cfg.expert_latent_dim,
+                )?;
+                max_lens[0] = max_lens[0].max(w1_lo.len());
+                max_lens[1] = max_lens[1].max(w1_hi.len());
+                max_lens[2] = max_lens[2].max(w2.len());
+                tensors.push([w1_lo, w1_hi, w2]);
+            }
+        }
+        Ok(Self {
+            sources: expert_shards(&index, is_mistral5_expert),
+            index,
+            layers: layer_prefixes.len(),
+            experts,
+            tensors,
+            max_lens,
+            version: PackVersion::V4Mxfp4,
+        })
+    }
+
     fn magic(&self) -> &'static [u8; 8] {
         match self.version {
             PackVersion::V1Uniform => MAGIC_V1,
@@ -665,6 +776,89 @@ fn ernie_projection(index: &SafetensorsIndex, prefix: &str) -> Result<Projection
         scales: Some(ShardSpan::new(scale_name, scales)),
         k2: 8,
     })
+}
+
+/// Split Mistral 5's 2-matrix MXFP4 expert (`w1 [E_h, E_lat/2]`, `w2 [E_lat, E_h/2]`) into
+/// `[w1_lo, w1_hi, w2]` zero-copy shard spans matching M3TISPK4's 3-component slab catalog.
+fn mistral5_projections(
+    index: &SafetensorsIndex,
+    prefix: &str,
+    expert_hidden: usize,
+    expert_latent: usize,
+) -> Result<[Projection; 3]> {
+    let half_h = expert_hidden / 2;
+    let w1_w_name = format!("{prefix}.w1.weight");
+    let w1_s_name = format!("{prefix}.w1.weight_scale");
+    let w2_w_name = format!("{prefix}.w2.weight");
+    let w2_s_name = format!("{prefix}.w2.weight_scale");
+
+    let w1_w = index.get(&w1_w_name)?;
+    let w1_s = index.get(&w1_s_name)?;
+    let w2_w = index.get(&w2_w_name)?;
+    let w2_s = index.get(&w2_s_name)?;
+
+    let w1_w_exp = [expert_hidden, expert_latent / 2];
+    let w1_s_exp = [expert_hidden, expert_latent / 32];
+    let w2_w_exp = [expert_latent, expert_hidden / 2];
+    let w2_s_exp = [expert_latent, expert_hidden / 32];
+
+    let check = |name: &str, loc: &TensorLoc, exp: [usize; 2]| -> Result<()> {
+        if !matches!(loc.dtype.as_str(), "U8" | "I8" | "F8_E8M0")
+            || loc.shape != exp
+            || exp[0].checked_mul(exp[1]) != Some(loc.nbytes)
+        {
+            return Err(format!(
+                "invalid Mistral 5 MXFP4 tensor {name}: expected U8/F8_E8M0 {exp:?}, got {} {:?} ({} bytes)",
+                loc.dtype, loc.shape, loc.nbytes
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check(&w1_w_name, w1_w, w1_w_exp)?;
+    check(&w1_s_name, w1_s, w1_s_exp)?;
+    check(&w2_w_name, w2_w, w2_w_exp)?;
+    check(&w2_s_name, w2_s, w2_s_exp)?;
+
+    let w1_half_w_bytes = (half_h * (expert_latent / 2)) as u64;
+    let w1_half_s_bytes = (half_h * (expert_latent / 32)) as u64;
+
+    let w1_lo = Projection {
+        data: ShardSpan {
+            name: format!("{w1_w_name}[lo]"),
+            shard: w1_w.shard_idx,
+            offset: w1_w.file_offset,
+            bytes: w1_half_w_bytes,
+        },
+        scales: Some(ShardSpan {
+            name: format!("{w1_s_name}[lo]"),
+            shard: w1_s.shard_idx,
+            offset: w1_s.file_offset,
+            bytes: w1_half_s_bytes,
+        }),
+        k2: 8,
+    };
+    let w1_hi = Projection {
+        data: ShardSpan {
+            name: format!("{w1_w_name}[hi]"),
+            shard: w1_w.shard_idx,
+            offset: w1_w.file_offset + w1_half_w_bytes,
+            bytes: w1_half_w_bytes,
+        },
+        scales: Some(ShardSpan {
+            name: format!("{w1_s_name}[hi]"),
+            shard: w1_s.shard_idx,
+            offset: w1_s.file_offset + w1_half_s_bytes,
+            bytes: w1_half_s_bytes,
+        }),
+        k2: 8,
+    };
+    let w2 = Projection {
+        data: ShardSpan::new(w2_w_name, w2_w),
+        scales: Some(ShardSpan::new(w2_s_name, w2_s)),
+        k2: 8,
+    };
+    Ok([w1_lo, w1_hi, w2])
 }
 
 /// A shard changed between the stamps taken before a build read it and those taken after.
@@ -981,7 +1175,7 @@ fn build_locked(
 /// Check whether to manage routed expert packs for this model family.
 fn loads_pack(dir: &Path) -> bool {
     // Architecture detection defaults to GLM for directories without a config.
-    if !dir.join("config.json").is_file() {
+    if !dir.join("config.json").is_file() && !dir.join("params.json").is_file() {
         return false;
     }
     matches!(
@@ -991,7 +1185,8 @@ fn loads_pack(dir: &Path) -> bool {
             | ModelArch::Qwen35Moe
             | ModelArch::Glm5Next
             | ModelArch::Inkling2
-            | ModelArch::Ernie55)
+            | ModelArch::Ernie55
+            | ModelArch::Mistral5)
     )
 }
 
@@ -1012,11 +1207,12 @@ struct Shards {
 
 impl Shards {
     fn scan(dir: &Path) -> Self {
-        let mxfp4 = matches!(detect_model_arch(dir), Ok(ModelArch::Ernie55));
-        let routed: fn(&str) -> bool = if mxfp4 {
-            is_ernie_expert
-        } else {
-            is_routed_trellis
+        let arch = detect_model_arch(dir).ok();
+        let mxfp4 = matches!(arch, Some(ModelArch::Ernie55 | ModelArch::Mistral5));
+        let routed: fn(&str) -> bool = match arch {
+            Some(ModelArch::Ernie55) => is_ernie_expert,
+            Some(ModelArch::Mistral5) => is_mistral5_expert,
+            _ => is_routed_trellis,
         };
         let index = SafetensorsIndex::open_dir(dir);
         // A partial download of a full checkpoint may have no routed experts in the shards it

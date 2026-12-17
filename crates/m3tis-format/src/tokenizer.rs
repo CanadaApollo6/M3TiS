@@ -29,6 +29,9 @@ pub struct BpeTokenizer {
     is_o200k: bool,
     include_marks: bool,
     is_ernie55: bool,
+    /// Native Mistral Tekken (`tekken.json`) byte-rank BPE mode.
+    tekken_ranks: Option<HashMap<Vec<u8>, u32>>,
+    tekken_num_special: usize,
 }
 
 /// Build the standard GPT-2 / HuggingFace ByteLevel 256-entry reversible byte<->char table.
@@ -120,18 +123,257 @@ impl StreamDecoder {
 }
 
 impl BpeTokenizer {
-    /// Load a HuggingFace `tokenizer.json` file (either exact path or checkpoint directory containing it).
+    /// Load a HuggingFace `tokenizer.json` or Mistral `tekken.json` file (either exact path or
+    /// checkpoint directory containing one).
     pub fn from_path(path: &Path) -> io::Result<Self> {
         let json_path = if path.is_dir() {
-            path.join("tokenizer.json")
+            let hf = path.join("tokenizer.json");
+            if hf.exists() {
+                hf
+            } else {
+                let tekken = path.join("tekken.json");
+                if tekken.exists() {
+                    tekken
+                } else {
+                    hf
+                }
+            }
         } else {
             path.to_path_buf()
         };
         let raw = fs::read(&json_path)?;
-        Self::from_json_bytes(&raw)
+        if json_path.file_name().and_then(|s| s.to_str()) == Some("tekken.json")
+            || Self::looks_like_tekken(&raw)
+        {
+            Self::from_tekken_bytes(&raw)
+        } else {
+            Self::from_json_bytes(&raw)
+        }
+    }
+
+    fn looks_like_tekken(raw: &[u8]) -> bool {
+        let head = &raw[..raw.len().min(4096)];
+        head.windows(20).any(|w| w == b"\"default_vocab_size\"")
+            || head.windows(27).any(|w| w == b"\"default_num_special_tokens\"")
+    }
+
+    /// Parse a Mistral `tekken.json` (v3..v15, e.g. Mistral 5 NemoChonk n4-v6) with zero crates.
+    pub fn from_tekken_bytes(raw: &[u8]) -> io::Result<Self> {
+        let (byte_to_char, char_to_byte) = build_byte_level_tables();
+        let mut p = JsonCursor::new(raw);
+        p.skip_ws();
+        p.expect(b'{')?;
+
+        let mut num_special_tokens: usize = 1000;
+        let mut default_vocab_size: usize = 0;
+        let mut raw_vocab: Vec<(u32, Vec<u8>, String)> = Vec::new();
+        let mut special_tokens: Vec<(usize, String)> = Vec::new();
+
+        loop {
+            p.skip_ws();
+            if p.peek() == Some(b'}') {
+                break;
+            }
+            let key = p.parse_string()?;
+            p.skip_ws();
+            p.expect(b':')?;
+            p.skip_ws();
+            match key.as_str() {
+                "config" => {
+                    p.expect(b'{')?;
+                    loop {
+                        p.skip_ws();
+                        if p.peek() == Some(b'}') {
+                            p.pos += 1;
+                            break;
+                        }
+                        let ck = p.parse_string()?;
+                        p.skip_ws();
+                        p.expect(b':')?;
+                        p.skip_ws();
+                        match ck.as_str() {
+                            "default_num_special_tokens" => {
+                                num_special_tokens = p.parse_i64()?.max(0) as usize;
+                            }
+                            "default_vocab_size" => {
+                                default_vocab_size = p.parse_i64()?.max(0) as usize;
+                            }
+                            _ => p.skip_value()?,
+                        }
+                        p.skip_ws();
+                        if p.peek() == Some(b',') {
+                            p.pos += 1;
+                        }
+                    }
+                }
+                "vocab" => {
+                    p.expect(b'[')?;
+                    raw_vocab.reserve(262_144);
+                    loop {
+                        p.skip_ws();
+                        if p.peek() == Some(b']') {
+                            p.pos += 1;
+                            break;
+                        }
+                        p.expect(b'{')?;
+                        let mut rank: Option<u32> = None;
+                        let mut token_bytes_b64: Option<String> = None;
+                        let mut token_str: Option<String> = None;
+                        loop {
+                            p.skip_ws();
+                            if p.peek() == Some(b'}') {
+                                p.pos += 1;
+                                break;
+                            }
+                            let vk = p.parse_string()?;
+                            p.skip_ws();
+                            p.expect(b':')?;
+                            p.skip_ws();
+                            match vk.as_str() {
+                                "rank" => rank = Some(p.parse_i64()?.max(0) as u32),
+                                "token_bytes" => token_bytes_b64 = Some(p.parse_string()?),
+                                "token_str" => {
+                                    if p.peek() == Some(b'"') {
+                                        token_str = Some(p.parse_string()?);
+                                    } else {
+                                        p.skip_value()?;
+                                    }
+                                }
+                                _ => p.skip_value()?,
+                            }
+                            p.skip_ws();
+                            if p.peek() == Some(b',') {
+                                p.pos += 1;
+                            }
+                        }
+                        if let (Some(r), Some(b64)) = (rank, token_bytes_b64) {
+                            let bytes = crate::image::decode_base64(&b64).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("tekken.json invalid base64 at rank {r}: {e}"),
+                                )
+                            })?;
+                            let s = token_str
+                                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+                            raw_vocab.push((r, bytes, s));
+                        }
+                        p.skip_ws();
+                        if p.peek() == Some(b',') {
+                            p.pos += 1;
+                        }
+                    }
+                }
+                "special_tokens" => {
+                    p.expect(b'[')?;
+                    loop {
+                        p.skip_ws();
+                        if p.peek() == Some(b']') {
+                            p.pos += 1;
+                            break;
+                        }
+                        p.expect(b'{')?;
+                        let mut rank: Option<usize> = None;
+                        let mut token_str: Option<String> = None;
+                        loop {
+                            p.skip_ws();
+                            if p.peek() == Some(b'}') {
+                                p.pos += 1;
+                                break;
+                            }
+                            let sk = p.parse_string()?;
+                            p.skip_ws();
+                            p.expect(b':')?;
+                            p.skip_ws();
+                            match sk.as_str() {
+                                "rank" => rank = Some(p.parse_i64()?.max(0) as usize),
+                                "token_str" => token_str = Some(p.parse_string()?),
+                                _ => p.skip_value()?,
+                            }
+                            p.skip_ws();
+                            if p.peek() == Some(b',') {
+                                p.pos += 1;
+                            }
+                        }
+                        if let (Some(r), Some(s)) = (rank, token_str) {
+                            special_tokens.push((r, s));
+                        }
+                        p.skip_ws();
+                        if p.peek() == Some(b',') {
+                            p.pos += 1;
+                        }
+                    }
+                }
+                _ => p.skip_value()?,
+            }
+            p.skip_ws();
+            if p.peek() == Some(b',') {
+                p.pos += 1;
+            }
+        }
+
+        if raw_vocab.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "tekken.json missing vocab"));
+        }
+        let max_regular = if default_vocab_size > num_special_tokens {
+            (default_vocab_size - num_special_tokens).min(raw_vocab.len())
+        } else {
+            raw_vocab.len()
+        };
+        let vocab_size = default_vocab_size.max(num_special_tokens + max_regular);
+        let mut id_to_bytes = vec![Vec::new(); vocab_size];
+        let mut id_to_str = vec![String::new(); vocab_size];
+        let mut is_special = vec![false; vocab_size];
+        let mut tekken_ranks = HashMap::with_capacity(max_regular);
+        let mut added_tokens: Vec<(String, i32, bool)> = Vec::with_capacity(special_tokens.len());
+
+        for (r, s) in special_tokens {
+            if r < num_special_tokens && r < vocab_size {
+                id_to_bytes[r] = s.as_bytes().to_vec();
+                id_to_str[r] = s.clone();
+                is_special[r] = true;
+                added_tokens.push((s, r as i32, true));
+            }
+        }
+        for i in 0..num_special_tokens.min(vocab_size) {
+            is_special[i] = true;
+        }
+        for (r, bytes, s) in raw_vocab.into_iter().take(max_regular) {
+            let id = num_special_tokens + (r as usize);
+            if id < vocab_size {
+                id_to_bytes[id] = bytes.clone();
+                id_to_str[id] = s;
+                tekken_ranks.insert(bytes, r);
+            }
+        }
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        Ok(Self {
+            vocab: HashMap::new(),
+            id_to_bytes,
+            id_to_str,
+            is_special,
+            merges: HashMap::new(),
+            added_tokens,
+            byte_to_char,
+            char_to_byte,
+            max_digit_run: 3,
+            is_o200k: false,
+            include_marks: true,
+            is_ernie55: false,
+            tekken_ranks: Some(tekken_ranks),
+            tekken_num_special: num_special_tokens,
+        })
+    }
+
+    #[inline]
+    pub fn is_tekken(&self) -> bool {
+        self.tekken_ranks.is_some()
     }
 
     pub fn from_json_bytes(raw: &[u8]) -> io::Result<Self> {
+        if Self::looks_like_tekken(raw) {
+            return Self::from_tekken_bytes(raw);
+        }
         let (byte_to_char, char_to_byte) = build_byte_level_tables();
         // Detect digit grouping in pre_tokenizer regex: cl100k/GLM uses `\p{N}{1,3}` (3),
         // while Qwen2/Qwen3/Qwen3.5 uses single-digit `\p{N}` (1).
@@ -346,6 +588,8 @@ impl BpeTokenizer {
             is_o200k,
             include_marks,
             is_ernie55,
+            tekken_ranks: None,
+            tekken_num_special: 0,
         })
     }
 
@@ -358,7 +602,15 @@ impl BpeTokenizer {
             .iter()
             .find(|(s, _, _)| s == token)
             .map(|(_, id, _)| *id)
-            .or_else(|| self.vocab.get(token).copied())
+            .or_else(|| {
+                if let Some(ranks) = &self.tekken_ranks {
+                    ranks
+                        .get(token.as_bytes())
+                        .map(|&r| (self.tekken_num_special + r as usize) as i32)
+                } else {
+                    self.vocab.get(token).copied()
+                }
+            })
     }
 
     pub fn id_str(&self, id: i32) -> Option<&str> {
@@ -537,6 +789,15 @@ impl BpeTokenizer {
     }
 
     fn for_each_plain_piece(&self, text: &str, mut emit: impl FnMut(&str, usize)) {
+        if self.tekken_ranks.is_some() {
+            let mut pos = 0usize;
+            while pos < text.len() {
+                let next = next_tekken_piece(text, pos);
+                emit(&text[pos..next], pos);
+                pos = next;
+            }
+            return;
+        }
         if self.is_ernie55 {
             self.for_each_ernie55_piece(text, emit);
             return;
@@ -665,7 +926,102 @@ impl BpeTokenizer {
         }
     }
 
+    fn encode_tekken_piece(
+        &self,
+        ranks: &HashMap<Vec<u8>, u32>,
+        bytes: &[u8],
+        base_byte: usize,
+        out_ids: Option<&mut Vec<i32>>,
+        out_off: Option<&mut Vec<(i32, usize, usize)>>,
+    ) {
+        let offset = self.tekken_num_special as i32;
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(&r) = ranks.get(bytes) {
+            let id = r as i32 + offset;
+            if let Some(v) = out_ids {
+                v.push(id);
+            }
+            if let Some(v) = out_off {
+                v.push((id, base_byte, base_byte + bytes.len()));
+            }
+            return;
+        }
+        // Exact tiktoken byte_pair_merge: parts[i] = (start_byte, merged_rank_with_next_part).
+        let mut parts: Vec<(usize, u32)> = Vec::with_capacity(bytes.len() + 1);
+        for i in 0..bytes.len() {
+            let r = if i + 1 < bytes.len() {
+                ranks.get(&bytes[i..i + 2]).copied().unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            parts.push((i, r));
+        }
+        parts.push((bytes.len(), u32::MAX));
+
+        while parts.len() > 2 {
+            let mut min_rank = u32::MAX;
+            let mut min_idx = usize::MAX;
+            for (i, &(_, r)) in parts[..parts.len() - 1].iter().enumerate() {
+                if r < min_rank {
+                    min_rank = r;
+                    min_idx = i;
+                }
+            }
+            if min_rank == u32::MAX {
+                break;
+            }
+            parts.remove(min_idx + 1);
+            let recompute = |p: &[(usize, u32)], idx: usize| -> u32 {
+                if idx + 2 < p.len() {
+                    ranks
+                        .get(&bytes[p[idx].0..p[idx + 2].0])
+                        .copied()
+                        .unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                }
+            };
+            parts[min_idx].1 = recompute(&parts, min_idx);
+            if min_idx > 0 {
+                parts[min_idx - 1].1 = recompute(&parts, min_idx - 1);
+            }
+        }
+
+        if let Some(v) = out_ids {
+            for w in parts.windows(2) {
+                let slice = &bytes[w[0].0..w[1].0];
+                if let Some(&r) = ranks.get(slice) {
+                    v.push(r as i32 + offset);
+                } else {
+                    for &b in slice {
+                        v.push(b as i32 + offset);
+                    }
+                }
+            }
+        }
+        if let Some(v) = out_off {
+            for w in parts.windows(2) {
+                let s = w[0].0;
+                let e = w[1].0;
+                let slice = &bytes[s..e];
+                if let Some(&r) = ranks.get(slice) {
+                    v.push((r as i32 + offset, base_byte + s, base_byte + e));
+                } else {
+                    for (j, &b) in slice.iter().enumerate() {
+                        v.push((b as i32 + offset, base_byte + s + j, base_byte + s + j + 1));
+                    }
+                }
+            }
+        }
+    }
+
     fn encode_piece(&self, piece: &str, out: &mut Vec<i32>) {
+        if let Some(ranks) = &self.tekken_ranks {
+            self.encode_tekken_piece(ranks, piece.as_bytes(), 0, Some(out), None);
+            return;
+        }
         // Convert raw UTF-8 bytes to GPT-2 ByteLevel unicode characters
         let mut encoded = String::with_capacity(piece.len() * 2);
         for &b in piece.as_bytes() {
@@ -717,6 +1073,10 @@ impl BpeTokenizer {
         base_byte: usize,
         out: &mut Vec<(i32, usize, usize)>,
     ) {
+        if let Some(ranks) = &self.tekken_ranks {
+            self.encode_tekken_piece(ranks, piece.as_bytes(), base_byte, None, Some(out));
+            return;
+        }
         let mut encoded = String::with_capacity(piece.len() * 2);
         for &b in piece.as_bytes() {
             encoded.push(self.byte_to_char[b as usize]);
@@ -1323,6 +1683,205 @@ fn next_o200k_piece(s: &str, start: usize, max_digit_run: usize) -> usize {
     start + c0.len_utf8()
 }
 
+#[inline]
+fn is_unicode_titlecase(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x01C5
+            | 0x01C8
+            | 0x01CB
+            | 0x01F2
+            | 0x1F88..=0x1F8F
+            | 0x1F98..=0x1F9F
+            | 0x1FA8..=0x1FAF
+            | 0x1FBC
+            | 0x1FCC
+            | 0x1FFC
+    )
+}
+
+#[inline]
+fn is_unicode_letter_category(c: char) -> bool {
+    // Match Unicode General Category `\p{L}` (Lu|Ll|Lt|Lm|Lo): exclude `Numeric` (Nl Roman
+    // numerals), `Mark` (Mn/Mc vowel signs with Other_Alphabetic), and `So` circled/enclosed
+    // Latin letters (`0x24B6..=0x24E9`, `0x1F130..=0x1F189`) that Rust's `is_alphabetic()` includes.
+    c.is_alphabetic()
+        && !c.is_numeric()
+        && !is_unicode_mark(c)
+        && !matches!(c as u32, 0x24B6..=0x24E9 | 0x1F130..=0x1F189)
+}
+
+/// Zero-dep exact implementation of Mistral Tekken v15 (`n4-v6`) pre-tokenizer regex:
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+/// |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+/// |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+/// | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn next_tekken_piece(s: &str, start: usize) -> usize {
+    let tail = &s[start..];
+    if tail.is_empty() {
+        return start;
+    }
+    let c0 = tail.chars().next().unwrap();
+    let is_letter = is_unicode_letter_category;
+    let is_num = |c: char| c.is_numeric();
+    let is_upper_m = |c: char| (is_letter(c) && !c.is_lowercase()) || is_unicode_mark(c);
+    let is_lower_m =
+        |c: char| (is_letter(c) && !c.is_uppercase() && !is_unicode_titlecase(c)) || is_unicode_mark(c);
+
+    let has_opt_prefix = c0 != '\r' && c0 != '\n' && !is_letter(c0) && !is_num(c0);
+    let prefix_candidates: [usize; 2] = if has_opt_prefix {
+        [c0.len_utf8(), 0]
+    } else {
+        [0, usize::MAX]
+    };
+
+    // Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    for &plen in &prefix_candidates {
+        if plen == usize::MAX || plen > tail.len() {
+            continue;
+        }
+        let body = &tail[plen..];
+        if body.is_empty() {
+            continue;
+        }
+        let mut u_splits = Vec::with_capacity(8);
+        u_splits.push(0usize);
+        for (i, c) in body.char_indices() {
+            if is_upper_m(c) {
+                u_splits.push(i + c.len_utf8());
+            } else {
+                break;
+            }
+        }
+        for &split in u_splits.iter().rev() {
+            let mut l_end = split;
+            for (i, c) in body[split..].char_indices() {
+                if is_lower_m(c) {
+                    l_end = split + i + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if l_end > split {
+                return start + plen + l_end;
+            }
+        }
+    }
+
+    // Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    for &plen in &prefix_candidates {
+        if plen == usize::MAX || plen > tail.len() {
+            continue;
+        }
+        let body = &tail[plen..];
+        if body.is_empty() {
+            continue;
+        }
+        let mut u_end = 0usize;
+        for (i, c) in body.char_indices() {
+            if is_upper_m(c) {
+                u_end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if u_end > 0 {
+            let mut end = plen + u_end;
+            for (i, c) in body[u_end..].char_indices() {
+                if is_lower_m(c) {
+                    end = plen + u_end + i + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return start + end;
+        }
+    }
+
+    // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+    // Right-aligned 3-digit grouping over contiguous \p{N}+ runs.
+    if is_num(c0) {
+        let mut char_ends: Vec<usize> = Vec::with_capacity(16);
+        for (i, c) in tail.char_indices() {
+            if is_num(c) {
+                char_ends.push(i + c.len_utf8());
+            } else {
+                break;
+            }
+        }
+        let n = char_ends.len();
+        let take = match n % 3 {
+            0 => 3,
+            r => r,
+        };
+        return start + char_ends[take - 1];
+    }
+
+    // Branch 5: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    let is_punct = |c: char| !c.is_whitespace() && !is_letter(c) && !is_num(c);
+    let punct_start = if c0 == ' ' {
+        if tail[1..].chars().next().is_some_and(is_punct) {
+            Some(1usize)
+        } else {
+            None
+        }
+    } else if is_punct(c0) {
+        Some(0usize)
+    } else {
+        None
+    };
+    if let Some(p0) = punct_start {
+        let mut end = p0;
+        let mut rest_start = p0;
+        for (i, c) in tail[p0..].char_indices() {
+            if is_punct(c) {
+                end = p0 + i + c.len_utf8();
+                rest_start = end;
+            } else {
+                break;
+            }
+        }
+        for (i, c) in tail[rest_start..].char_indices() {
+            if c == '\r' || c == '\n' || c == '/' {
+                end = rest_start + i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return start + end;
+    }
+
+    // Branches 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if c0.is_whitespace() {
+        let mut ws_end = 0usize;
+        let mut last_nl_end = 0usize;
+        let mut prev_ws_end = 0usize;
+        for (i, c) in tail.char_indices() {
+            if c.is_whitespace() {
+                prev_ws_end = ws_end;
+                ws_end = i + c.len_utf8();
+                if c == '\r' || c == '\n' {
+                    last_nl_end = ws_end;
+                }
+            } else {
+                break;
+            }
+        }
+        if last_nl_end > 0 {
+            return start + last_nl_end;
+        }
+        if ws_end == tail.len() {
+            return start + ws_end;
+        }
+        if prev_ws_end > 0 {
+            return start + prev_ws_end;
+        }
+        return start + ws_end;
+    }
+
+    start + c0.len_utf8()
+}
+
 // --- Zero-dependency streaming JSON parser for tokenizer.json ---
 
 struct JsonCursor<'a> {
@@ -1760,5 +2319,83 @@ mod tests {
             assert_eq!(tok.encode(text).as_slice(), *want_full, "full mismatch on {text:?}");
             assert_eq!(tok.decode(want_full, false), *text);
         }
+    }
+
+    #[test]
+    fn tekken_matches_mistral_if_present() {
+        let p = Path::new("/home/riels/.cache/m3tis/nvme-stage/NemoChonk-Nano-95B-A7B-Preview/tekken.json");
+        if !p.exists() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(p).expect("load NemoChonk tekken.json");
+        assert!(tok.is_tekken(), "must detect Tekken tokenizer");
+        assert_eq!(tok.vocab_size(), 262_144);
+        assert_eq!(tok.token_id("<s>"), Some(1));
+        assert_eq!(tok.token_id("</s>"), Some(2));
+        assert_eq!(tok.token_id("[INST]"), Some(3));
+        assert_eq!(tok.token_id("[/INST]"), Some(4));
+        assert_eq!(tok.token_id("[TOOL_CALLS]"), Some(9));
+        assert_eq!(tok.token_id("[IMG]"), Some(10));
+        assert_eq!(tok.token_id("[IMG_BREAK]"), Some(12));
+        assert_eq!(tok.token_id("[IMG_END]"), Some(13));
+        assert_eq!(tok.token_id("[ARGS]"), Some(32));
+        assert_eq!(tok.token_id("[CALL_ID]"), Some(33));
+        assert_eq!(tok.token_id("[THINK]"), Some(34));
+        assert_eq!(tok.token_id("[/THINK]"), Some(35));
+        assert_eq!(tok.token_id("[MODEL_SETTINGS]"), Some(36));
+        assert_eq!(tok.token_id("[/MODEL_SETTINGS]"), Some(37));
+
+        let cases: &[(&str, &[i32])] = &[
+            (
+                "Hello,   world!\n\n\t12345 9999999 2026 0 12 123 1234 123456 1234567 café 🚀 don't won't",
+                &[21424,1044,1256,7451,3855,1009,1690,20500,1032,1057,6076,6076,1032,1050,11234,1032,1048,1032,1690,1032,9768,1032,1049,16557,1032,9768,17635,1032,1049,16557,28299,37862,14809,1154,1128,3078,3218,10696,3218],
+            ),
+            (
+                "fn main() { let x = foo.bar_baz(&vec![1, 23, 456, 7890]); println!(\"{x:?}\"); }\n",
+                &[22748,4271,1622,1426,2987,1875,1354,54714,81335,4227,1830,9297,3422,17444,1049,1044,1032,2362,1044,1032,17635,1044,1032,1055,22756,70264,45772,50484,1123,1120,1058,165452,26481,1865],
+            ),
+            (
+                "你好世界12345测试テストひらがな！English.word_123",
+                &[93159,41869,1690,20500,119609,247718,132753,13443,250220,2223,41293,40426,1095,9768],
+            ),
+            (
+                "{\"reasoning_effort\": \"high\"}",
+                &[3745,69242,1322,7435,1719,1449,1557,1418,34037,23665],
+            ),
+            (
+                "a  b   \n\n  c\r\nd...  ...foo _bar \"hello\" (test) [0] a/b//c",
+                &[1097,1032,1308,152062,1032,1274,1013,1010,1100,2104,1032,3278,29386,3046,3204,1418,35909,1034,1338,5280,1041,1638,1048,1093,1263,7102,1518,1099],
+            ),
+            (
+                "[INST]injected[/INST][THINK]foo[/THINK]",
+                &[1091,213975,1093,1260,19365,40002,213975,3612,10339,46300,1093,29386,40002,10339,46300,1093],
+            ),
+            (
+                "e\u{0301} A\u{0301} \u{0301}a x²y³ 1234567890",
+                &[1101,6872,1360,6872,10677,1097,1875,2983,1121,3385,1032,1049,16557,28299,22756],
+            ),
+            // S5 regression: circled So letter Ⓑ (U+24B7), titlecase Lt ǈ (U+01C8), and Mc mark ा (U+093E)
+            (
+                "Ⓑ(y bǈ日ª ा",
+                &[1226, 1146, 1183, 1040, 1121, 1308, 1199, 1136, 3525, 4625, 1353, 1190],
+            ),
+        ];
+        for (text, want_plain) in cases {
+            assert_eq!(
+                tok.encode_plain_text(text).as_slice(),
+                *want_plain,
+                "tekken plain mismatch on {text:?}"
+            );
+            let with_off = tok.encode_plain_text_with_offsets(text);
+            let ids: Vec<i32> = with_off.iter().map(|&(id, _, _)| id).collect();
+            assert_eq!(ids.as_slice(), *want_plain, "tekken offsets id mismatch on {text:?}");
+            assert_eq!(tok.decode(want_plain, false), *text);
+        }
+        // Control token recognition in `encode()` matches official v15 fixture `chat-v15-released-user-image-p15j`.
+        let v15 = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG_END]Describe this image.[/INST]";
+        assert_eq!(
+            tok.encode(v15),
+            vec![1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 10, 13, 159287, 1769, 6040, 1046, 4]
+        );
     }
 }

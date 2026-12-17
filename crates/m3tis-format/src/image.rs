@@ -529,6 +529,274 @@ pub fn resize_rgb_bicubic(
 }
 
 // =================================================================================================
+// 1b. Pixtral / Mistral 5 Vision Preprocessing (`cv2.INTER_AREA` + CLIP normalization)
+// =================================================================================================
+
+/// CLIP mean used by Mistral 5 / Pixtral (`mistral_common.tokens.tokenizers.image.DATASET_MEAN`).
+pub const PIXTRAL_DATASET_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+/// CLIP std used by Mistral 5 / Pixtral (`mistral_common.tokens.tokenizers.image.DATASET_STD`).
+pub const PIXTRAL_DATASET_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+
+/// Preprocessed Pixtral / Mistral 5 image tensor + token grid dimensions.
+#[derive(Debug, Clone)]
+pub struct PixtralPreprocessedImage {
+    /// Width in merged vision tokens (`new_width / (patch_size * spatial_merge_size)`).
+    pub width_tokens: usize,
+    /// Height in merged vision tokens (`new_height / (patch_size * spatial_merge_size)`).
+    pub height_tokens: usize,
+    /// Resized pixel width (`width_tokens * patch_size * spatial_merge_size`).
+    pub width: usize,
+    /// Resized pixel height (`height_tokens * patch_size * spatial_merge_size`).
+    pub height: usize,
+    /// Normalized `CHW` float32 pixel buffer (`3 * height * width`).
+    pub pixel_values_chw: Vec<f32>,
+}
+
+/// Compute Pixtral `(width_tokens, height_tokens)` matching `mistral_common.ImageEncoder._image_to_num_tokens`.
+pub fn pixtral_image_to_num_tokens(
+    width: u32,
+    height: u32,
+    patch_size: u32,
+    spatial_merge_size: u32,
+    max_image_size: u32,
+) -> Result<(usize, usize), String> {
+    if width == 0 || height == 0 || patch_size == 0 || spatial_merge_size == 0 || max_image_size == 0
+    {
+        return Err(format!(
+            "invalid Pixtral image config {width}x{height} patch={patch_size} merge={spatial_merge_size} max={max_image_size}"
+        ));
+    }
+    let py_round = |x: f64| -> u64 {
+        let fl = x.floor();
+        let diff = x - fl;
+        let r = if (diff - 0.5).abs() < 1e-12 {
+            if (fl as i64) % 2 == 0 { fl } else { fl + 1.0 }
+        } else {
+            x.round()
+        };
+        r.max(1.0) as u64
+    };
+    let ratio = (height as f64 / max_image_size as f64).max(width as f64 / max_image_size as f64);
+    let (w, h) = if ratio > 1.0 {
+        (
+            py_round(width as f64 / ratio),
+            py_round(height as f64 / ratio),
+        )
+    } else {
+        (width as u64, height as u64)
+    };
+    let step = (patch_size as u64) * (spatial_merge_size as u64);
+    let width_tokens = ((w - 1) / step + 1) as usize;
+    let height_tokens = ((h - 1) / step + 1) as usize;
+    Ok((width_tokens, height_tokens))
+}
+
+/// Build the Mistral 5 / Pixtral token sequence for one image:
+/// `([IMG] * width_tokens + [IMG_BREAK]) * height_tokens` with the final token replaced by `[IMG_END]`.
+pub fn pixtral_image_tokens(
+    width_tokens: usize,
+    height_tokens: usize,
+    img_id: u32,
+    img_break_id: u32,
+    img_end_id: u32,
+) -> Vec<u32> {
+    if width_tokens == 0 || height_tokens == 0 {
+        return Vec::new();
+    }
+    let total = (width_tokens + 1) * height_tokens;
+    let mut out = Vec::with_capacity(total);
+    for _ in 0..height_tokens {
+        for _ in 0..width_tokens {
+            out.push(img_id);
+        }
+        out.push(img_break_id);
+    }
+    if let Some(last) = out.last_mut() {
+        *last = img_end_id;
+    }
+    out
+}
+
+/// Separable `cv2.INTER_AREA`-equivalent float32 RGB resizer (`[src_h, src_w, 3]` -> `[dst_h, dst_w, 3]`).
+///
+/// Matches OpenCV `resizeArea` dispatch: uses exact box-area averaging when BOTH axes shrink or
+/// stay equal (`dst_w <= src_w && dst_h <= src_h`), and switches BOTH axes to OpenCV's 2-tap
+/// linear area formula (`scale = 1.0 / (dst / src)`) whenever either axis enlarges.
+pub fn resize_rgb_area_f32(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    if src_w == dst_w && src_h == dst_h {
+        return rgb.iter().map(|&b| b as f32).collect();
+    }
+
+    let use_box = dst_w <= src_w && dst_h <= src_h;
+
+    // Horizontal pass: [src_h, src_w, 3] u8 -> [src_h, dst_w, 3] f32
+    let mut tmp = vec![0.0f32; src_h * dst_w * 3];
+    if use_box {
+        let scale_x = src_w as f64 / dst_w as f64;
+        for dx in 0..dst_w {
+            let x0 = dx as f64 * scale_x;
+            let x1 = (dx + 1) as f64 * scale_x;
+            let s0 = (x0.floor() as usize).min(src_w - 1);
+            let s1 = (x1.ceil() as usize).min(src_w);
+            let inv_area = 1.0 / (x1 - x0);
+            for y in 0..src_h {
+                let mut acc = [0.0f64; 3];
+                let row = y * src_w * 3;
+                for sx in s0..s1 {
+                    let lo = x0.max(sx as f64);
+                    let hi = x1.min((sx + 1) as f64);
+                    let w = (hi - lo) * inv_area;
+                    if w > 0.0 {
+                        let p = row + sx * 3;
+                        acc[0] += rgb[p] as f64 * w;
+                        acc[1] += rgb[p + 1] as f64 * w;
+                        acc[2] += rgb[p + 2] as f64 * w;
+                    }
+                }
+                let o = (y * dst_w + dx) * 3;
+                tmp[o] = acc[0] as f32;
+                tmp[o + 1] = acc[1] as f32;
+                tmp[o + 2] = acc[2] as f32;
+            }
+        }
+    } else {
+        let inv_scale_x = dst_w as f64 / src_w as f64;
+        let scale_x = 1.0 / inv_scale_x;
+        for dx in 0..dst_w {
+            let mut sx = (dx as f64 * scale_x).floor() as isize;
+            let mut fx = ((dx as f64 + 1.0) - (sx as f64 + 1.0) * inv_scale_x) as f32;
+            fx = if fx <= 0.0 { 0.0 } else { fx - fx.floor() };
+            if sx < 0 {
+                sx = 0;
+                fx = 0.0;
+            } else if sx >= (src_w as isize) - 1 {
+                sx = (src_w as isize) - 1;
+                fx = 0.0;
+            }
+            let sx0 = sx as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let w0 = 1.0f32 - fx;
+            let w1 = fx;
+            for y in 0..src_h {
+                let p0 = (y * src_w + sx0) * 3;
+                let p1 = (y * src_w + sx1) * 3;
+                let o = (y * dst_w + dx) * 3;
+                tmp[o] = rgb[p0] as f32 * w0 + rgb[p1] as f32 * w1;
+                tmp[o + 1] = rgb[p0 + 1] as f32 * w0 + rgb[p1 + 1] as f32 * w1;
+                tmp[o + 2] = rgb[p0 + 2] as f32 * w0 + rgb[p1 + 2] as f32 * w1;
+            }
+        }
+    }
+
+    // Vertical pass: [src_h, dst_w, 3] f32 -> [dst_h, dst_w, 3] f32
+    let mut out = vec![0.0f32; dst_h * dst_w * 3];
+    if use_box {
+        let scale_y = src_h as f64 / dst_h as f64;
+        for dy in 0..dst_h {
+            let y0 = dy as f64 * scale_y;
+            let y1 = (dy + 1) as f64 * scale_y;
+            let s0 = (y0.floor() as usize).min(src_h - 1);
+            let s1 = (y1.ceil() as usize).min(src_h);
+            let inv_area = 1.0 / (y1 - y0);
+            for dx in 0..dst_w {
+                let mut acc = [0.0f64; 3];
+                for sy in s0..s1 {
+                    let lo = y0.max(sy as f64);
+                    let hi = y1.min((sy + 1) as f64);
+                    let w = (hi - lo) * inv_area;
+                    if w > 0.0 {
+                        let p = (sy * dst_w + dx) * 3;
+                        acc[0] += tmp[p] as f64 * w;
+                        acc[1] += tmp[p + 1] as f64 * w;
+                        acc[2] += tmp[p + 2] as f64 * w;
+                    }
+                }
+                let o = (dy * dst_w + dx) * 3;
+                out[o] = acc[0] as f32;
+                out[o + 1] = acc[1] as f32;
+                out[o + 2] = acc[2] as f32;
+            }
+        }
+    } else {
+        let inv_scale_y = dst_h as f64 / src_h as f64;
+        let scale_y = 1.0 / inv_scale_y;
+        for dy in 0..dst_h {
+            let mut sy = (dy as f64 * scale_y).floor() as isize;
+            let mut fy = ((dy as f64 + 1.0) - (sy as f64 + 1.0) * inv_scale_y) as f32;
+            fy = if fy <= 0.0 { 0.0 } else { fy - fy.floor() };
+            if sy < 0 {
+                sy = 0;
+                fy = 0.0;
+            } else if sy >= (src_h as isize) - 1 {
+                sy = (src_h as isize) - 1;
+                fy = 0.0;
+            }
+            let sy0 = sy as usize;
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            let w0 = 1.0f32 - fy;
+            let w1 = fy;
+            for dx in 0..dst_w {
+                let p0 = (sy0 * dst_w + dx) * 3;
+                let p1 = (sy1 * dst_w + dx) * 3;
+                let o = (dy * dst_w + dx) * 3;
+                out[o] = tmp[p0] * w0 + tmp[p1] * w1;
+                out[o + 1] = tmp[p0 + 1] * w0 + tmp[p1 + 1] * w1;
+                out[o + 2] = tmp[p0 + 2] * w0 + tmp[p1 + 2] * w1;
+            }
+        }
+    }
+    out
+}
+
+/// Preprocess a decoded image for the Mistral 5 / Pixtral vision encoder:
+/// RGBA -> white-composited RGB, resize via `INTER_AREA` to multiples of `patch_size * spatial_merge_size`,
+/// normalize with CLIP mean/std, and transpose to `CHW` float32.
+pub fn preprocess_pixtral_image(
+    img: &DecodedImage,
+    patch_size: u32,
+    spatial_merge_size: u32,
+    max_image_size: u32,
+) -> Result<PixtralPreprocessedImage, String> {
+    let (width_tokens, height_tokens) = pixtral_image_to_num_tokens(
+        img.width(),
+        img.height(),
+        patch_size,
+        spatial_merge_size,
+        max_image_size,
+    )?;
+    let step = (patch_size as usize) * (spatial_merge_size as usize);
+    let dst_w = width_tokens * step;
+    let dst_h = height_tokens * step;
+
+    let rgb = img.to_rgb_on_white();
+    let resized_hwc = resize_rgb_area_f32(&rgb, img.width() as usize, img.height() as usize, dst_w, dst_h);
+    let hw = dst_h * dst_w;
+    let mut chw = vec![0.0f32; 3 * hw];
+    let inv255 = 1.0f32 / 255.0f32;
+    for idx in 0..hw {
+        let p = idx * 3;
+        chw[idx] = (resized_hwc[p] * inv255 - PIXTRAL_DATASET_MEAN[0]) / PIXTRAL_DATASET_STD[0];
+        chw[hw + idx] =
+            (resized_hwc[p + 1] * inv255 - PIXTRAL_DATASET_MEAN[1]) / PIXTRAL_DATASET_STD[1];
+        chw[2 * hw + idx] =
+            (resized_hwc[p + 2] * inv255 - PIXTRAL_DATASET_MEAN[2]) / PIXTRAL_DATASET_STD[2];
+    }
+    Ok(PixtralPreprocessedImage {
+        width_tokens,
+        height_tokens,
+        width: dst_w,
+        height: dst_h,
+        pixel_values_chw: chw,
+    })
+}
+
+// =================================================================================================
 // 2. Clean-Room FIPS 180-4 SHA-256 (for collision-free multimodal prefix cache keys)
 // =================================================================================================
 
@@ -2559,5 +2827,71 @@ mod tests {
         assert!(px[0] >= 250 && px[1] <= 5 && px[2] <= 5, "solid-red YCCK decoded as {px:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pixtral_preprocess_grid_tokens_and_normalization() {
+        // 1. Small 20x10 image -> 1x1 tokens -> 28x28 pixels, tokens = [10, 13]
+        assert_eq!(pixtral_image_to_num_tokens(20, 10, 14, 2, 1540).unwrap(), (1, 1));
+        assert_eq!(pixtral_image_tokens(1, 1, 10, 12, 13), vec![10, 13]);
+        // 2. 56x56 -> 2x2 tokens -> [10, 10, 12, 10, 10, 13]
+        assert_eq!(pixtral_image_to_num_tokens(56, 56, 14, 2, 1540).unwrap(), (2, 2));
+        assert_eq!(pixtral_image_tokens(2, 2, 10, 12, 13), vec![10, 10, 12, 10, 10, 13]);
+        // 3. Large 3080x1540 image -> downscaled to 1540x770 -> 55x28 tokens
+        assert_eq!(pixtral_image_to_num_tokens(3080, 1540, 14, 2, 1540).unwrap(), (55, 28));
+
+        // 4. Constant-color image preserves exact CLIP-normalized values across resize.
+        let mut rgba = Vec::with_capacity(40 * 30 * 4);
+        for _ in 0..(40 * 30) {
+            rgba.extend_from_slice(&[128, 64, 255, 255]);
+        }
+        let img = DecodedImage::from_rgba(40, 30, rgba, false).unwrap();
+        let prep = preprocess_pixtral_image(&img, 14, 2, 1540).unwrap();
+        assert_eq!((prep.width_tokens, prep.height_tokens), (2, 2));
+        assert_eq!((prep.width, prep.height), (56, 56));
+        assert_eq!(prep.pixel_values_chw.len(), 3 * 56 * 56);
+        let expect = [
+            (128.0 / 255.0 - PIXTRAL_DATASET_MEAN[0]) / PIXTRAL_DATASET_STD[0],
+            (64.0 / 255.0 - PIXTRAL_DATASET_MEAN[1]) / PIXTRAL_DATASET_STD[1],
+            (255.0 / 255.0 - PIXTRAL_DATASET_MEAN[2]) / PIXTRAL_DATASET_STD[2],
+        ];
+        for c in 0..3 {
+            let v = prep.pixel_values_chw[c * 56 * 56 + 17];
+            assert!((v - expect[c]).abs() < 1e-5, "ch {c}: got {v} want {}", expect[c]);
+        }
+
+        // 5. S2 regression: mixed shrink+enlarge axes (200x20 -> 154x28 and 100x56 -> 108x56)
+        //    switch BOTH axes to OpenCV's 2-tap INTER_AREA formula (`scale = 1.0 / inv_scale`).
+        let mut strip = vec![0u8; 200 * 20 * 3];
+        for y in 0..20 {
+            for x in 0..200 {
+                let p = (y * 200 + x) * 3;
+                strip[p] = ((x * 7 + y * 13) % 256) as u8;
+                strip[p + 1] = ((x * 11 + y * 5) % 256) as u8;
+                strip[p + 2] = ((x * 3 + y * 17) % 256) as u8;
+            }
+        }
+        let out_strip = resize_rgb_area_f32(&strip, 200, 20, 154, 28);
+        assert_eq!(out_strip.len(), 154 * 28 * 3);
+        let sx1 = strip[1 * 3] as f32;
+        let sx2 = strip[2 * 3] as f32;
+        let expect_dx1_y0 = sx1 * (1.0f32 - 0.46f32) + sx2 * 0.46f32;
+        assert!(
+            (out_strip[1 * 3] - expect_dx1_y0).abs() < 1e-4,
+            "mixed-axis INTER_AREA dx=1 y=0: got {}, expect {expect_dx1_y0}",
+            out_strip[1 * 3]
+        );
+        let mut ramp = vec![0u8; 100 * 56 * 3];
+        for y in 0..56 {
+            for x in 0..100 {
+                ramp[(y * 100 + x) * 3] = x as u8;
+            }
+        }
+        let out_ramp = resize_rgb_area_f32(&ramp, 100, 56, 108, 56);
+        assert!(
+            (out_ramp[27 * 3] - 24.0).abs() < 1e-4,
+            "100x56->108x56 dx=27 must match OpenCV 1/inv_scale: got {}",
+            out_ramp[27 * 3]
+        );
     }
 }

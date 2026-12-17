@@ -13,9 +13,11 @@
 //!     Perception-Encoder ViT with CLS token, 1-indexed `(W, H)` pairwise 2D RoPE, and LayerScale.
 
 pub mod inkling2_vision;
+pub mod pixtral;
 pub mod qwen3_vl;
 
 use crate::vision::inkling2_vision::{encode_inkling2_images, Inkling2VisionConfig};
+use crate::vision::pixtral::{encode_pixtral_images, PixtralVisionConfig};
 use crate::vision::qwen3_vl::{encode_qwen3_vl_images, Qwen3VlVisionConfig};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels};
 use m3tis_cuda::linear::LinearKernels;
@@ -244,6 +246,7 @@ pub fn vision_prefix_compatible(
 pub enum VisionSpec {
     Qwen3Vl(Qwen3VlVisionConfig),
     Inkling2(Inkling2VisionConfig),
+    Pixtral(PixtralVisionConfig),
 }
 
 impl VisionSpec {
@@ -251,6 +254,7 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(_) => "qwen3_vl",
             VisionSpec::Inkling2(_) => "inkling2_vision",
+            VisionSpec::Pixtral(_) => "pixtral",
         }
     }
 
@@ -258,6 +262,7 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(c) => c.image_token_id,
             VisionSpec::Inkling2(c) => c.image_token_id,
+            VisionSpec::Pixtral(c) => c.image_token_id,
         }
     }
 
@@ -266,6 +271,7 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(c) => c.plan_image(img),
             VisionSpec::Inkling2(c) => c.plan_image(img),
+            VisionSpec::Pixtral(c) => c.plan_image(img),
         }
     }
 
@@ -324,6 +330,23 @@ impl VisionSpec {
                 c.image_std[2].to_bits(),
                 c.image_token_id,
             ),
+            VisionSpec::Pixtral(c) => format!(
+                "pixtral:l={}:h={}:i={}:nh={}:ps={}:sm={}:ms={}:th={}:rt={:08x}:pn={}:gt={}:tok={},{},{}",
+                c.num_hidden_layers,
+                c.hidden_size,
+                c.intermediate_size,
+                c.num_attention_heads,
+                c.patch_size,
+                c.spatial_merge_size,
+                c.max_image_size,
+                c.text_hidden_size,
+                c.rope_theta.to_bits(),
+                u8::from(c.add_pre_mm_projector_layer_norm),
+                u8::from(c.projector_gelu_tanh_approximate),
+                c.image_token_id,
+                c.image_break_token_id,
+                c.image_end_token_id,
+            ),
         }
     }
 }
@@ -333,6 +356,20 @@ impl VisionSpec {
 /// Pruned text-only checkpoints (such as `GLM-5.3-Flash-Uncensored-M3TiS-v2`, which retains
 /// `vision_config` in `config.json` but has 0 `model.visual.*` safetensors) return `Ok(None)`.
 pub fn detect_vision_spec(ckpt_dir: &Path) -> Result<Option<VisionSpec>, Box<dyn Error>> {
+    let params_path = ckpt_dir.join("params.json");
+    if params_path.exists() {
+        if let Ok(m5) = crate::mistral5::config::Mistral5Config::from_ckpt_dir(ckpt_dir) {
+            if let Some(vc) = &m5.vision {
+                let st = SafetensorsIndex::open_dir(ckpt_dir)?;
+                if st.tensors.contains_key("vision_encoder.patch_conv.weight") {
+                    return Ok(Some(VisionSpec::Pixtral(PixtralVisionConfig::from_mistral5(
+                        vc, m5.dim,
+                    ))));
+                }
+            }
+            return Ok(None);
+        }
+    }
     let cfg_path = ckpt_dir.join("config.json");
     if !cfg_path.exists() {
         return Ok(None);
@@ -434,6 +471,9 @@ pub fn encode_images_on_demand(
         }
         VisionSpec::Inkling2(cfg) => {
             encode_inkling2_images(cfg, ctx, stream, linear, &vis, &st, images)
+        }
+        VisionSpec::Pixtral(cfg) => {
+            encode_pixtral_images(cfg, ctx, stream, linear, &vis, &st, images)
         }
     }
 }

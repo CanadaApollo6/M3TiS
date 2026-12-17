@@ -37,6 +37,7 @@ fn run(engine: &mut Qwen4ExpEngine, prompt: &[i32], max_tokens: usize, drafts: u
         conf_threshold: 0.,
         temperature: 0.,
         top_p: 1.,
+        min_p: 0.,
         seed: 0,
         fwd_opts: ForwardOpts::default(),
     };

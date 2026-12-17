@@ -37,6 +37,7 @@ pub enum ModelArch {
     Inkling2Loop,
     Inkling2,
     Ernie55,
+    Mistral5,
 }
 
 impl ModelArch {
@@ -52,6 +53,7 @@ impl ModelArch {
             ModelArch::Inkling2Loop => "inkling2_loop",
             ModelArch::Inkling2 => "inkling2",
             ModelArch::Ernie55 => "ernie5_5_moe",
+            ModelArch::Mistral5 => "mistral5",
         }
     }
 
@@ -73,6 +75,7 @@ impl ModelArch {
             | ModelArch::MiMoV2 => ChatTemplateKind::ChatMl,
             ModelArch::Inkling2Loop | ModelArch::Inkling2 => ChatTemplateKind::Inkling2,
             ModelArch::Ernie55 => ChatTemplateKind::Ernie55,
+            ModelArch::Mistral5 => ChatTemplateKind::Mistral5,
         }
     }
 }
@@ -92,6 +95,8 @@ pub enum ChatTemplateKind {
     Inkling2,
     /// ERNIE-5.5 `<|ERNIE_MASK|><|ernie:im_start|>/<|ernie:im_end|>` with `<ernie:think>` and `<ernie:tool_call>`.
     Ernie55,
+    /// Mistral 5 (`NemoChonk`) Tekken v15 `[MODEL_SETTINGS]` / `[INST]` / `[THINK]` / `[TOOL_CALLS]`.
+    Mistral5,
 }
 
 /// Live server health snapshot returned by `GET /health`.
@@ -123,6 +128,7 @@ pub struct GenerateRequest<'a> {
     pub conf_threshold: f64,
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
     pub seed: u64,
     pub fwd_opts: ForwardOpts,
 }
@@ -135,6 +141,7 @@ pub struct BatchSeqSpec<'a> {
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
     pub seed: u64,
 }
 
@@ -620,6 +627,7 @@ pub trait InferenceEngine {
                 conf_threshold: req.conf_threshold,
                 temperature: spec.temperature,
                 top_p: spec.top_p,
+                min_p: spec.min_p,
                 seed: spec.seed,
                 fwd_opts: req.fwd_opts,
             };
@@ -781,8 +789,19 @@ impl InferenceEngine for Glm53Engine {
     }
 }
 
-/// Detect the model architecture from `<ckpt_dir>/config.json` with zero external crates.
+/// Detect the model architecture from `<ckpt_dir>/config.json` (or `params.json` for Mistral 5)
+/// with zero external crates.
 pub fn detect_model_arch(ckpt_dir: &Path) -> Result<ModelArch, Box<dyn Error>> {
+    let params_path = ckpt_dir.join("params.json");
+    if params_path.exists() {
+        let text = fs::read_to_string(&params_path)?;
+        if text.contains("\"hybrid_layer_pattern\"")
+            && text.contains("\"gdp\"")
+            && text.contains("\"wide_residual\"")
+        {
+            return Ok(ModelArch::Mistral5);
+        }
+    }
     let cfg_path = ckpt_dir.join("config.json");
     if !cfg_path.exists() {
         return Ok(ModelArch::Glm5Next);
@@ -1036,6 +1055,9 @@ pub fn preflight_engine_cpu(
         ModelArch::Ernie55 => {
             crate::ernie55::Ernie55Engine::preflight_cpu(ckpt_dir, pack_path)?;
         }
+        ModelArch::Mistral5 => {
+            crate::mistral5::Mistral5Engine::preflight_cpu(ckpt_dir, pack_path)?;
+        }
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             let cfg = crate::qwen35_moe::Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
             if !cfg.is_dense {
@@ -1171,6 +1193,7 @@ pub fn open_engine(
         ModelArch::Glm5Next => Ok(Box::new(Glm53Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Qwen3 => Ok(Box::new(crate::dense_rope::DenseRopeEngine::load(ctx, ckpt_dir, opts)?)),
         ModelArch::Ernie55 => Ok(Box::new(crate::ernie55::Ernie55Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
+        ModelArch::Mistral5 => Ok(Box::new(crate::mistral5::Mistral5Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?))
         }
@@ -1612,6 +1635,7 @@ mod tests {
                             max_tokens: 4,
                             temperature: 0.0,
                             top_p: 1.0,
+                            min_p: 0.0,
                             seed: 1,
                         },
                         BatchSeqSpec {
@@ -1619,6 +1643,7 @@ mod tests {
                             max_tokens: 0,
                             temperature: 0.0,
                             top_p: 1.0,
+                            min_p: 0.0,
                             seed: 2,
                         },
                     ],
@@ -1647,6 +1672,7 @@ mod tests {
                         max_tokens: 1,
                         temperature: 0.0,
                         top_p: 1.0,
+                        min_p: 0.0,
                         seed: 1,
                     }],
                     max_drafts: 0,
@@ -1830,6 +1856,7 @@ mod tests {
             conf_threshold: 0.0,
             temperature: 0.0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 1,
             fwd_opts: ForwardOpts::default(),
         };

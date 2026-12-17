@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         conf_threshold: 0.,
         temperature: 0.,
         top_p: 1.,
+        min_p: 0.,
         seed: 0,
         fwd_opts: ForwardOpts::default(),
     };

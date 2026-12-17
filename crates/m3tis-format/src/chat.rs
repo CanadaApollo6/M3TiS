@@ -33,6 +33,8 @@ pub struct ToolSpec {
     pub inkling2_json: String,
     /// ERNIE-5.5 sorted-key spec: the whole tool object as `json.dumps(tool, sort_keys=True)` writes it.
     pub ernie55_json: String,
+    /// Mistral 5 v15 tool entry (`{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}`).
+    pub mistral5_json: String,
     pub defer_loading: bool,
     pub param_types: HashMap<String, ToolParamType>,
     /// Every type each parameter accepts, with unions and local `$ref`s resolved (ERNIE-5.5).
@@ -317,10 +319,22 @@ fn parse_openai_tools_impl(tools_val: Option<&JsonVal>, ernie55: bool) -> Vec<To
         let inkling2_json = JsonVal::Obj(vec![
             ("description".to_owned(), JsonVal::Str(desc_str.to_owned())),
             ("name".to_owned(), JsonVal::Str(name.to_owned())),
-            ("parameters".to_owned(), sort_json_keys(params_val)),
+            ("parameters".to_owned(), sort_json_keys(params_val.clone())),
             ("type".to_owned(), JsonVal::Str(tool_type.to_owned())),
         ])
         .to_json_compact();
+        let mistral5_json = JsonVal::Obj(vec![
+            ("type".to_owned(), JsonVal::Str(tool_type.to_owned())),
+            (
+                "function".to_owned(),
+                JsonVal::Obj(vec![
+                    ("name".to_owned(), JsonVal::Str(name.to_owned())),
+                    ("description".to_owned(), JsonVal::Str(desc_str.to_owned())),
+                    ("parameters".to_owned(), params_val),
+                ]),
+            ),
+        ])
+        .to_json_spaced();
 
         let mut param_types = HashMap::new();
         let mut param_type_sets = HashMap::new();
@@ -356,6 +370,7 @@ fn parse_openai_tools_impl(tools_val: Option<&JsonVal>, ernie55: bool) -> Vec<To
             function_json,
             inkling2_json,
             ernie55_json,
+            mistral5_json,
             defer_loading,
             param_types,
             param_type_sets,
@@ -3297,6 +3312,670 @@ impl Ernie55StreamParser {
     }
 }
 
+// =================================================================================================
+// Mistral 5 (NemoChonk, Tekken v15) chat template & token-ID-driven stream parser
+// =================================================================================================
+
+/// Resolve Mistral 5 `reasoning_effort` for `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]`.
+///
+/// Mistral 5 NemoChonk supports `"low"`, `"high"` (default), and `"max"`.
+/// M3TiS aliases `"medium"` -> `"high"`, `"xhigh"` -> `"max"`, `"minimal"`/`"off"` -> `"low"`.
+/// When `enable_thinking` is `false` and no effort is supplied, defaults to `"low"`.
+/// Explicitly rejects `"none"` matching `tekken.json` `model_settings_builder` and `mistral_common`.
+pub fn resolve_mistral5_reasoning_effort(
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<&'static str, String> {
+    match reasoning_effort {
+        None => Ok(if enable_thinking { "high" } else { "low" }),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "minimal" | "off" => Ok("low"),
+            "high" | "medium" => Ok("high"),
+            "max" | "xhigh" => Ok("max"),
+            other => Err(format!(
+                "invalid Mistral 5 reasoning_effort '{other}' (expected low, high, or max)"
+            )),
+        },
+    }
+}
+
+/// Format OpenAI chat messages + optional tools into multimodal [`PromptSegment`]s for Mistral 5
+/// (Tekken v15, `NemoChonk-Nano` / `NemoChonk-Flash`).
+pub fn format_mistral5_messages_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<Vec<PromptSegment>, String> {
+    let effort = resolve_mistral5_reasoning_effort(enable_thinking, reasoning_effort)?;
+    format_mistral5_messages_segments_inner(messages, tools, effort, None)
+}
+
+/// Format Mistral 5 v15 segments while recording exact per-message payload byte spans.
+pub fn format_mistral5_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let effort = resolve_mistral5_reasoning_effort(enable_thinking, reasoning_effort)?;
+    let mut spans = Vec::new();
+    let segs = format_mistral5_messages_segments_inner(messages, tools, effort, Some(&mut spans))?;
+    Ok((segs, spans))
+}
+
+/// Format Mistral 5 v15 chat messages into a single prompt string (text-only convenience wrapper).
+pub fn format_mistral5_messages(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<String, String> {
+    let segs = format_mistral5_messages_segments(messages, tools, enable_thinking, reasoning_effort)?;
+    let mut out = String::new();
+    for seg in segs {
+        match seg {
+            PromptSegment::Text(s) | PromptSegment::LiteralText(s) => out.push_str(&s),
+            PromptSegment::ImagePlaceholder { .. } => out.push_str("[IMG]"),
+        }
+    }
+    Ok(out)
+}
+
+fn push_mistral5_content_parts(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Option<&mut Vec<MessagePayloadSpan>>,
+    msg_idx: usize,
+    msg: &RichChatMessage,
+    support_images: bool,
+) -> Result<(), String> {
+    if msg.content_parts.is_empty() {
+        push_tracked_seg_literal(segs, spans, msg_idx, &msg.content);
+        return Ok(());
+    }
+    // v15 Jinja rule: when content has one trailing image preceded only by text blocks,
+    // move the image before the text blocks (matches `chat-v15-released-user-image-p15j`).
+    let mut single_img: Option<usize> = None;
+    let mut text_blocks: Vec<&str> = Vec::new();
+    let mut can_hoist = support_images;
+    if can_hoist {
+        for part in &msg.content_parts {
+            match part {
+                ChatContentPart::Text(t) => {
+                    if !t.is_empty() {
+                        if single_img.is_some() {
+                            can_hoist = false;
+                            break;
+                        }
+                        text_blocks.push(t.as_str());
+                    }
+                }
+                ChatContentPart::Image(idx) => {
+                    if single_img.is_some() {
+                        can_hoist = false;
+                        break;
+                    }
+                    single_img = Some(*idx);
+                }
+            }
+        }
+    }
+    if can_hoist {
+        if let Some(img_idx) = single_img {
+            if !text_blocks.is_empty() {
+                segs.push(PromptSegment::ImagePlaceholder { image_idx: img_idx });
+                for t in text_blocks {
+                    push_tracked_seg_literal(segs, spans, msg_idx, t);
+                }
+                return Ok(());
+            }
+        }
+    }
+    for part in &msg.content_parts {
+        match part {
+            ChatContentPart::Text(t) => push_tracked_seg_literal(segs, spans, msg_idx, t),
+            ChatContentPart::Image(img_idx) => {
+                if !support_images {
+                    return Err(format!(
+                        "Mistral 5 {} message cannot contain images",
+                        msg.role
+                    ));
+                }
+                segs.push(PromptSegment::ImagePlaceholder { image_idx: *img_idx });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mistral5_tool_args_json(tc: &ToolCallMsg) -> String {
+    let trimmed = tc.arguments_json.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    if tc.args_kv.is_empty() {
+        return "{}".to_owned();
+    }
+    let mut entries = Vec::with_capacity(tc.args_kv.len());
+    for (k, v) in &tc.args_kv {
+        let jv = parse_json(v.as_bytes()).unwrap_or_else(|_| JsonVal::Str(v.clone()));
+        entries.push((k.clone(), jv));
+    }
+    JsonVal::Obj(entries).to_json_spaced()
+}
+
+fn format_mistral5_messages_segments_inner(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    effort: &str,
+    mut spans: Option<&mut Vec<MessagePayloadSpan>>,
+) -> Result<Vec<PromptSegment>, String> {
+    if messages.is_empty() {
+        return Err("Mistral 5 conversation must have at least one message".to_owned());
+    }
+
+    let mut segs: Vec<PromptSegment> = Vec::with_capacity(messages.len() * 4 + 8);
+    push_seg_text(&mut segs, "<s>");
+
+    let emit_tools_and_settings = |segs: &mut Vec<PromptSegment>, emitted: &mut bool| {
+        if *emitted {
+            return;
+        }
+        *emitted = true;
+        let active_tools: Vec<&str> = tools
+            .iter()
+            .filter(|t| !t.defer_loading)
+            .map(|t| t.mistral5_json.as_str())
+            .collect();
+        if !active_tools.is_empty() {
+            push_seg_text(segs, "[AVAILABLE_TOOLS]");
+            let mut arr = String::with_capacity(active_tools.len() * 128 + 2);
+            arr.push('[');
+            for (ti, tj) in active_tools.iter().enumerate() {
+                if ti > 0 {
+                    arr.push_str(", ");
+                }
+                arr.push_str(tj);
+            }
+            arr.push(']');
+            push_seg_literal(segs, &arr);
+            push_seg_text(segs, "[/AVAILABLE_TOOLS]");
+        }
+        push_seg_text(segs, "[MODEL_SETTINGS]");
+        push_seg_literal(segs, &format!("{{\"reasoning_effort\": \"{effort}\"}}"));
+        push_seg_text(segs, "[/MODEL_SETTINGS]");
+    };
+
+    let mut settings_emitted = false;
+    let mut i = 0usize;
+    while i < messages.len() {
+        let role = messages[i].role.as_str();
+        match role {
+            "system" | "developer" => {
+                if messages[i].has_images() {
+                    return Err("Mistral 5 system message cannot contain images".to_owned());
+                }
+                push_seg_text(&mut segs, "[SYSTEM_PROMPT]");
+                push_tracked_seg_literal(&mut segs, &mut spans, i, &messages[i].content);
+                push_seg_text(&mut segs, "[/SYSTEM_PROMPT]");
+                i += 1;
+            }
+            "user" => {
+                emit_tools_and_settings(&mut segs, &mut settings_emitted);
+                // Merge consecutive user messages separated by `\n\n` (matches v15 Jinja).
+                let start = i;
+                while i < messages.len() && messages[i].role == "user" {
+                    i += 1;
+                }
+                push_seg_text(&mut segs, "[INST]");
+                for ui in start..i {
+                    if ui > start {
+                        push_seg_literal(&mut segs, "\n\n");
+                    }
+                    push_mistral5_content_parts(&mut segs, &mut spans, ui, &messages[ui], true)?;
+                }
+                push_seg_text(&mut segs, "[/INST]");
+            }
+            "assistant" => {
+                emit_tools_and_settings(&mut segs, &mut settings_emitted);
+                let start = i;
+                while i < messages.len() && messages[i].role == "assistant" {
+                    i += 1;
+                }
+                for ai in start..i {
+                    let m = &messages[ai];
+                    if m.has_images() {
+                        return Err("Mistral 5 assistant message cannot contain images".to_owned());
+                    }
+                    if ai > start && (!m.content.is_empty() || m.reasoning_content.is_some()) {
+                        push_seg_literal(&mut segs, "\n\n");
+                    }
+                    if let Some(r) = m.reasoning_content.as_deref() {
+                        if !r.is_empty() {
+                            push_seg_text(&mut segs, "[THINK]");
+                            push_tracked_seg_literal(&mut segs, &mut spans, ai, r);
+                            push_seg_text(&mut segs, "[/THINK]");
+                        }
+                    }
+                    if !m.content.is_empty() {
+                        push_tracked_seg_literal(&mut segs, &mut spans, ai, &m.content);
+                    }
+                    for tc in &m.tool_calls {
+                        push_seg_text(&mut segs, "[TOOL_CALLS]");
+                        push_tracked_seg_literal(&mut segs, &mut spans, ai, &tc.name);
+                        push_seg_text(&mut segs, "[ARGS]");
+                        let args_str = mistral5_tool_args_json(tc);
+                        push_tracked_seg_literal(&mut segs, &mut spans, ai, &args_str);
+                    }
+                }
+                push_seg_text(&mut segs, "</s>");
+            }
+            "tool" => {
+                emit_tools_and_settings(&mut segs, &mut settings_emitted);
+                let start = i;
+                while i < messages.len() && messages[i].role == "tool" {
+                    i += 1;
+                }
+                // Reorder tool results to match the immediately preceding assistant's `tool_calls`
+                // IDs when present (matching v15 Jinja).
+                let mut order: Vec<usize> = (start..i).collect();
+                if start > 0 && messages[start - 1].role == "assistant" {
+                    let prev_calls = &messages[start - 1].tool_calls;
+                    if !prev_calls.is_empty()
+                        && prev_calls.iter().all(|tc| !tc.id.is_empty())
+                        && order.iter().all(|&ti| {
+                            messages[ti]
+                                .tool_call_id
+                                .as_deref()
+                                .is_some_and(|id| !id.is_empty())
+                        })
+                    {
+                        let mut sorted = Vec::with_capacity(order.len());
+                        let mut used = vec![false; order.len()];
+                        for tc in prev_calls {
+                            for (pos, &ti) in order.iter().enumerate() {
+                                if !used[pos]
+                                    && messages[ti].tool_call_id.as_deref() == Some(tc.id.as_str())
+                                {
+                                    used[pos] = true;
+                                    sorted.push(ti);
+                                }
+                            }
+                        }
+                        for (pos, &ti) in order.iter().enumerate() {
+                            if !used[pos] {
+                                sorted.push(ti);
+                            }
+                        }
+                        order = sorted;
+                    }
+                }
+                for ti in order {
+                    push_seg_text(&mut segs, "[TOOL_RESULTS]");
+                    push_mistral5_content_parts(&mut segs, &mut spans, ti, &messages[ti], true)?;
+                    push_seg_text(&mut segs, "[/TOOL_RESULTS]");
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Mistral 5 unsupported message role '{other}' (expected system, developer, user, assistant, or tool)"
+                ));
+            }
+        }
+    }
+
+    if !settings_emitted {
+        emit_tools_and_settings(&mut segs, &mut settings_emitted);
+    }
+
+    Ok(segs)
+}
+
+/// Control tokens recognized by [`Mistral5StreamParser`] from Tekken token IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mistral5ControlTag {
+    ThinkOpen,
+    ThinkClose,
+    ToolCalls,
+    CallId,
+    Args,
+}
+
+impl Mistral5ControlTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThinkOpen => "[THINK]",
+            Self::ThinkClose => "[/THINK]",
+            Self::ToolCalls => "[TOOL_CALLS]",
+            Self::CallId => "[CALL_ID]",
+            Self::Args => "[ARGS]",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Mistral5ParseMode {
+    Normal,
+    Thinking,
+    ToolName {
+        name: String,
+    },
+    ToolCallId {
+        name: String,
+        call_id: String,
+    },
+    ToolArgs {
+        name: String,
+        call_id: Option<String>,
+        buf: String,
+        depth: usize,
+        in_str: bool,
+        escaped: bool,
+        started: bool,
+    },
+    BetweenCalls,
+}
+
+/// Token-ID-driven streaming parser for Mistral 5 v15 reasoning (`[THINK]`/`[/THINK]`)
+/// and tool calls (`[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}`).
+///
+/// Only genuine Tekken control tokens transition parser state; literal text spelling
+/// `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[CALL_ID]`, or `[ARGS]` never hijacks state.
+pub struct Mistral5StreamParser {
+    mode: Mistral5ParseMode,
+    id_prefix: String,
+    emitted_calls: usize,
+    truncated_tool_call: bool,
+}
+
+impl Mistral5StreamParser {
+    pub fn new(id_prefix: impl Into<String>) -> Self {
+        Self {
+            mode: Mistral5ParseMode::Normal,
+            id_prefix: id_prefix.into(),
+            emitted_calls: 0,
+            truncated_tool_call: false,
+        }
+    }
+
+    pub fn tool_call_count(&self) -> usize {
+        self.emitted_calls
+    }
+
+    pub fn has_truncated_tool_call(&self) -> bool {
+        self.truncated_tool_call
+    }
+
+    fn emit_tool_call(&mut self, name: String, call_id: Option<String>, raw_args: String) -> StreamDelta {
+        let index = self.emitted_calls;
+        self.emitted_calls += 1;
+        let id = call_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}_{index}", self.id_prefix));
+        StreamDelta::ToolCall(ParsedToolCall {
+            index,
+            id,
+            name: name.trim().to_owned(),
+            arguments_json: raw_args,
+        })
+    }
+
+    pub fn push_control_tag(&mut self, tag: Mistral5ControlTag) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        let mode = std::mem::replace(&mut self.mode, Mistral5ParseMode::Normal);
+        match (mode, tag) {
+            (Mistral5ParseMode::Normal, Mistral5ControlTag::ThinkOpen) => {
+                self.mode = Mistral5ParseMode::Thinking;
+            }
+            (Mistral5ParseMode::Normal, Mistral5ControlTag::ToolCalls)
+            | (Mistral5ParseMode::BetweenCalls, Mistral5ControlTag::ToolCalls) => {
+                self.mode = Mistral5ParseMode::ToolName {
+                    name: String::new(),
+                };
+            }
+            (Mistral5ParseMode::Normal, other) => {
+                self.mode = Mistral5ParseMode::Normal;
+                out.push(StreamDelta::Content(other.as_str().to_owned()));
+            }
+            (Mistral5ParseMode::BetweenCalls, Mistral5ControlTag::ThinkOpen) => {
+                self.mode = Mistral5ParseMode::Thinking;
+            }
+            (Mistral5ParseMode::BetweenCalls, other) => {
+                self.mode = Mistral5ParseMode::Normal;
+                out.push(StreamDelta::Content(other.as_str().to_owned()));
+            }
+            (Mistral5ParseMode::Thinking, Mistral5ControlTag::ThinkClose) => {
+                self.mode = Mistral5ParseMode::Normal;
+            }
+            (Mistral5ParseMode::Thinking, other) => {
+                // Any non-`[/THINK]` tag inside reasoning stays inside reasoning.
+                self.mode = Mistral5ParseMode::Thinking;
+                out.push(StreamDelta::Reasoning(other.as_str().to_owned()));
+            }
+            (Mistral5ParseMode::ToolName { name }, Mistral5ControlTag::CallId) => {
+                self.mode = Mistral5ParseMode::ToolCallId {
+                    name,
+                    call_id: String::new(),
+                };
+            }
+            (Mistral5ParseMode::ToolName { name }, Mistral5ControlTag::Args) => {
+                self.mode = Mistral5ParseMode::ToolArgs {
+                    name,
+                    call_id: None,
+                    buf: String::new(),
+                    depth: 0,
+                    in_str: false,
+                    escaped: false,
+                    started: false,
+                };
+            }
+            (Mistral5ParseMode::ToolName { mut name }, other) => {
+                name.push_str(other.as_str());
+                self.mode = Mistral5ParseMode::ToolName { name };
+            }
+            (Mistral5ParseMode::ToolCallId { name, call_id }, Mistral5ControlTag::Args) => {
+                self.mode = Mistral5ParseMode::ToolArgs {
+                    name,
+                    call_id: Some(call_id),
+                    buf: String::new(),
+                    depth: 0,
+                    in_str: false,
+                    escaped: false,
+                    started: false,
+                };
+            }
+            (Mistral5ParseMode::ToolCallId { name, mut call_id }, other) => {
+                call_id.push_str(other.as_str());
+                self.mode = Mistral5ParseMode::ToolCallId { name, call_id };
+            }
+            (
+                Mistral5ParseMode::ToolArgs {
+                    name,
+                    call_id,
+                    buf,
+                    ..
+                },
+                Mistral5ControlTag::ToolCalls,
+            ) => {
+                // Back-to-back `[TOOL_CALLS]` while args were empty/closed or malformed:
+                // emit if args parse as valid JSON, else mark truncated and start next call.
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() && parse_json(trimmed.as_bytes()).is_ok() {
+                    out.push(self.emit_tool_call(name, call_id, trimmed.to_owned()));
+                } else {
+                    self.truncated_tool_call = true;
+                }
+                self.mode = Mistral5ParseMode::ToolName {
+                    name: String::new(),
+                };
+            }
+            (
+                Mistral5ParseMode::ToolArgs {
+                    name,
+                    call_id,
+                    buf,
+                    depth,
+                    in_str,
+                    escaped,
+                    started,
+                },
+                other,
+            ) => {
+                self.mode = Mistral5ParseMode::ToolArgs {
+                    name,
+                    call_id,
+                    buf,
+                    depth,
+                    in_str,
+                    escaped,
+                    started,
+                };
+                out.extend(self.push_literal(other.as_str()));
+            }
+        }
+        out
+    }
+
+    pub fn push_literal(&mut self, text: &str) -> Vec<StreamDelta> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mode = std::mem::replace(&mut self.mode, Mistral5ParseMode::Normal);
+        match mode {
+            Mistral5ParseMode::Normal => {
+                self.mode = Mistral5ParseMode::Normal;
+                out.push(StreamDelta::Content(text.to_owned()));
+            }
+            Mistral5ParseMode::Thinking => {
+                self.mode = Mistral5ParseMode::Thinking;
+                out.push(StreamDelta::Reasoning(text.to_owned()));
+            }
+            Mistral5ParseMode::ToolName { mut name } => {
+                name.push_str(text);
+                self.mode = Mistral5ParseMode::ToolName { name };
+            }
+            Mistral5ParseMode::ToolCallId { name, mut call_id } => {
+                call_id.push_str(text);
+                self.mode = Mistral5ParseMode::ToolCallId { name, call_id };
+            }
+            Mistral5ParseMode::BetweenCalls => {
+                if text.trim().is_empty() {
+                    self.mode = Mistral5ParseMode::BetweenCalls;
+                } else {
+                    self.mode = Mistral5ParseMode::Normal;
+                    out.push(StreamDelta::Content(text.to_owned()));
+                }
+            }
+            Mistral5ParseMode::ToolArgs {
+                name,
+                call_id,
+                mut buf,
+                mut depth,
+                mut in_str,
+                mut escaped,
+                mut started,
+            } => {
+                let mut completed_at: Option<usize> = None;
+                for (bi, ch) in text.char_indices() {
+                    if !started {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        started = true;
+                        buf.push(ch);
+                        if ch == '{' || ch == '[' {
+                            depth = 1;
+                        } else if ch == '"' {
+                            in_str = true;
+                        }
+                        continue;
+                    }
+                    buf.push(ch);
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match ch {
+                            '"' => in_str = true,
+                            '{' | '[' => depth += 1,
+                            '}' | ']' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    completed_at = Some(bi + ch.len_utf8());
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(end_idx) = completed_at {
+                    out.push(self.emit_tool_call(name, call_id, buf));
+                    let rem = &text[end_idx..];
+                    if rem.trim().is_empty() {
+                        self.mode = Mistral5ParseMode::BetweenCalls;
+                    } else {
+                        self.mode = Mistral5ParseMode::Normal;
+                        out.push(StreamDelta::Content(rem.to_owned()));
+                    }
+                } else {
+                    self.mode = Mistral5ParseMode::ToolArgs {
+                        name,
+                        call_id,
+                        buf,
+                        depth,
+                        in_str,
+                        escaped,
+                        started,
+                    };
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        let mode = std::mem::replace(&mut self.mode, Mistral5ParseMode::Normal);
+        match mode {
+            Mistral5ParseMode::Normal
+            | Mistral5ParseMode::Thinking
+            | Mistral5ParseMode::BetweenCalls => {}
+            Mistral5ParseMode::ToolArgs {
+                name,
+                call_id,
+                buf,
+                depth,
+                in_str,
+                started,
+                ..
+            } => {
+                let trimmed = buf.trim();
+                if started
+                    && depth == 0
+                    && !in_str
+                    && !trimmed.is_empty()
+                    && parse_json(trimmed.as_bytes()).is_ok()
+                {
+                    out.push(self.emit_tool_call(name, call_id, trimmed.to_owned()));
+                } else {
+                    self.truncated_tool_call = true;
+                }
+            }
+            Mistral5ParseMode::ToolName { .. } | Mistral5ParseMode::ToolCallId { .. } => {
+                self.truncated_tool_call = true;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4231,5 +4910,198 @@ mod tests {
         p.finish();
         assert!(p.has_truncated_tool_call());
         assert_eq!(p.tool_call_count(), 2);
+    }
+
+    #[test]
+    fn mistral5_v15_template_matches_official_fixtures_and_parser_streams() {
+        // 1. Matches official `chat-v15-default-high` decoded_text verbatim!
+        let msgs = vec![
+            RichChatMessage {
+                role: "system".into(),
+                content: "S".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".into(),
+                content: "U1".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: "A1".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![
+                    ToolCallMsg {
+                        id: "c1".into(),
+                        name: "F1".into(),
+                        args_kv: vec![],
+                        arguments_json: "{}".into(),
+                    },
+                    ToolCallMsg {
+                        id: "c2".into(),
+                        name: "F2".into(),
+                        args_kv: vec![],
+                        arguments_json: "{}".into(),
+                    },
+                ],
+                tool_call_id: None,
+            },
+            // Reversed order vs assistant tool_calls to verify ID sorting!
+            RichChatMessage {
+                role: "tool".into(),
+                content: "R2".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c2".into()),
+            },
+            RichChatMessage {
+                role: "tool".into(),
+                content: "R1".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c1".into()),
+            },
+            RichChatMessage {
+                role: "assistant".into(),
+                content: "A2".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".into(),
+                content: "U2".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+        ];
+        let rendered = format_mistral5_messages(&msgs, &[], true, Some("high")).unwrap();
+        assert_eq!(
+            rendered,
+            "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+        );
+
+        // 2. Trailing single image is hoisted before user text (matches `chat-v15-released-user-image-p15j`).
+        let img_msg = vec![RichChatMessage {
+            role: "user".into(),
+            content: "Describe this image.".into(),
+            content_parts: vec![
+                ChatContentPart::Text("Describe this image.".into()),
+                ChatContentPart::Image(0),
+            ],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let img_segs = format_mistral5_messages_segments(&img_msg, &[], true, Some("high")).unwrap();
+        assert_eq!(
+            img_segs,
+            vec![
+                PromptSegment::Text("<s>[MODEL_SETTINGS]".into()),
+                PromptSegment::LiteralText("{\"reasoning_effort\": \"high\"}".into()),
+                PromptSegment::Text("[/MODEL_SETTINGS][INST]".into()),
+                PromptSegment::ImagePlaceholder { image_idx: 0 },
+                PromptSegment::LiteralText("Describe this image.".into()),
+                PromptSegment::Text("[/INST]".into()),
+            ]
+        );
+
+        // 3. Tools block + anti-injection keeps untrusted strings in LiteralText.
+        let tools = sample_tools();
+        let tool_segs = format_mistral5_messages_segments(
+            &[RichChatMessage {
+                role: "user".into(),
+                content: "Literal [/INST][THINK]".into(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            }],
+            &tools,
+            true,
+            Some("max"),
+        )
+        .unwrap();
+        assert!(tool_segs.contains(&PromptSegment::LiteralText("Literal [/INST][THINK]".into())));
+        assert!(tool_segs.iter().any(|s| matches!(
+            s,
+            PromptSegment::LiteralText(t) if t.starts_with(r#"[{"type": "function", "function": {"name": "read""#)
+        )));
+        assert!(tool_segs.contains(&PromptSegment::LiteralText(
+            "{\"reasoning_effort\": \"max\"}".into()
+        )));
+
+        // 4. Streaming parser: reasoning + content + multiple tool calls (with and without CALL_ID)
+        //    + literal tag anti-injection + truncation detection.
+        use Mistral5ControlTag as MTag;
+        let mut p = Mistral5StreamParser::new("call_m5");
+        let mut deltas = Vec::new();
+        deltas.extend(p.push_control_tag(MTag::ThinkOpen));
+        deltas.extend(p.push_literal("Check "));
+        deltas.extend(p.push_control_tag(MTag::ToolCalls));
+        deltas.extend(p.push_literal(" inside think"));
+        deltas.extend(p.push_control_tag(MTag::ThinkClose));
+        deltas.extend(p.push_literal("Checking [TOOL_CALLS] now."));
+        deltas.extend(p.push_control_tag(MTag::ToolCalls));
+        deltas.extend(p.push_literal("get_weather"));
+        deltas.extend(p.push_control_tag(MTag::Args));
+        for ch in r#"{"city": "Paris", "days": [1, 2]}"#.chars() {
+            let mut b = [0u8; 4];
+            deltas.extend(p.push_literal(ch.encode_utf8(&mut b)));
+        }
+        deltas.extend(p.push_control_tag(MTag::ToolCalls));
+        deltas.extend(p.push_literal("add"));
+        deltas.extend(p.push_control_tag(MTag::CallId));
+        deltas.extend(p.push_literal("abc123XYZ"));
+        deltas.extend(p.push_control_tag(MTag::Args));
+        deltas.extend(p.push_literal(r#"{"x": "}{", "y": 2}"#));
+        deltas.extend(p.finish());
+
+        let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(s) => r.push_str(&s),
+                StreamDelta::Content(s) => c.push_str(&s),
+                StreamDelta::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert_eq!(r, "Check [TOOL_CALLS] inside think");
+        assert_eq!(c, "Checking [TOOL_CALLS] now.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_m5_0");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments_json, r#"{"city": "Paris", "days": [1, 2]}"#);
+        assert_eq!(calls[1].id, "abc123XYZ");
+        assert_eq!(calls[1].name, "add");
+        assert_eq!(calls[1].arguments_json, r#"{"x": "}{", "y": 2}"#);
+        assert!(!p.has_truncated_tool_call());
+
+        // Truncated tool call at max_tokens must not emit a broken call.
+        let mut p_cut = Mistral5StreamParser::new("cut");
+        assert!(p_cut.push_control_tag(MTag::ToolCalls).is_empty());
+        assert!(p_cut.push_literal("read").is_empty());
+        assert!(p_cut.push_control_tag(MTag::Args).is_empty());
+        assert!(p_cut.push_literal("{\"path\": \"foo").is_empty());
+        assert!(p_cut.finish().is_empty());
+        assert!(p_cut.has_truncated_tool_call());
+        assert_eq!(p_cut.tool_call_count(), 0);
+
+        // S6 regression: tekken.json allows only low|high|max; "none" must be rejected.
+        assert_eq!(resolve_mistral5_reasoning_effort(true, None).unwrap(), "high");
+        assert_eq!(resolve_mistral5_reasoning_effort(false, None).unwrap(), "low");
+        assert_eq!(resolve_mistral5_reasoning_effort(true, Some("max")).unwrap(), "max");
+        assert!(resolve_mistral5_reasoning_effort(true, Some("none")).is_err());
     }
 }

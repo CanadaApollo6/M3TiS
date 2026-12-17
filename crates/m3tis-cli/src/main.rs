@@ -1434,6 +1434,36 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     }
                     text
                 }
+                ChatTemplateKind::Mistral5 => {
+                    use m3tis_format::chat::{format_mistral5_messages_segments, PromptSegment};
+                    let effort_opt: String = parse_flag(args, "--reasoning-effort", String::new());
+                    let effort_ref = (!effort_opt.trim().is_empty()).then_some(effort_opt.as_str());
+                    let segs = format_mistral5_messages_segments(
+                        &[RichChatMessage {
+                            role: "user".to_string(),
+                            content: prompt_text.clone(),
+                            content_parts: vec![],
+                            reasoning_content: None,
+                            tool_calls: vec![],
+                            tool_call_id: None,
+                        }],
+                        &[],
+                        thinking,
+                        effort_ref,
+                    )?;
+                    let text: String = segs
+                        .iter()
+                        .map(|seg| match seg {
+                            PromptSegment::Text(t) | PromptSegment::LiteralText(t) => t.as_str(),
+                            PromptSegment::ImagePlaceholder { .. } => "",
+                        })
+                        .collect();
+                    let seg_ids = server::tokenize_prompt_segments(tok, &segs, &[], 0).0;
+                    if tok.encode(&text) != seg_ids {
+                        return Err("--prompt contains Mistral 5 control markers; pass --tokens instead".into());
+                    }
+                    text
+                }
             };
             tok.encode(&formatted)
         }
@@ -1449,6 +1479,15 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let temperature: f32 = parse_flag_checked(args, "--temp", 0.0)?;
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(format!("--temp must be a finite number >= 0 (got {temperature})").into());
+    }
+    let default_min_p = if arch == ModelArch::Mistral5 && temperature > 1e-5 {
+        0.005f32
+    } else {
+        0.0f32
+    };
+    let min_p: f32 = parse_flag_checked(args, "--min-p", default_min_p)?;
+    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+        return Err(format!("--min-p must be in 0..=1 (got {min_p})").into());
     }
     let suffixes_raw: String = parse_flag_checked(args, "--suffixes", String::new())?;
     let suffix_token_lists: Vec<Vec<i32>> = if suffixes_raw.is_empty() {
@@ -1483,6 +1522,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
         ModelArch::Qwen4Moe | ModelArch::Inkling2 => 0.0,
         ModelArch::Ernie55 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
+        ModelArch::Mistral5 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         _ => 10.0,
     };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
@@ -1599,9 +1639,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ctx.name,
         free0 as f64 / (1u64 << 30) as f64,
         tot0 as f64 / (1u64 << 30) as f64,
-        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
-        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
+        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
         load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
@@ -1643,6 +1683,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             if load_opts.drafter_dir.is_some() { 7 } else { 2 }
         } else if matches!(engine.arch(), ModelArch::Inkling2 | ModelArch::Ernie55) && engine.has_drafter() {
             max_drafts
+        } else if engine.arch() == ModelArch::Mistral5 && engine.has_drafter() {
+            3
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -1719,13 +1761,28 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 ChatTemplateKind::Inkling2 => {
                     format_inkling2_messages_segments(&msgs, &[], thinking, None)?
                 }
+                ChatTemplateKind::Mistral5 => {
+                    let effort_opt: String = parse_flag(args, "--reasoning-effort", String::new());
+                    let effort_ref = (!effort_opt.trim().is_empty()).then_some(effort_opt.as_str());
+                    m3tis_format::chat::format_mistral5_messages_segments(
+                        &msgs,
+                        &[],
+                        thinking,
+                        effort_ref,
+                    )?
+                }
                 ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 => {
                     return Err("this model does not support image inputs".into());
                 }
             };
             let tok = tokenizer.as_ref().unwrap();
-            let (toks, spans) =
-                server::tokenize_prompt_segments(tok, &segs, &layouts, vspec.image_token_id());
+            let (toks, spans) = server::tokenize_prompt_segments_for_vision(
+                tok,
+                &segs,
+                &layouts,
+                vspec.image_token_id(),
+                Some(&vspec),
+            );
             prompt_tokens = toks;
             planned_spans = spans;
             if prompt_tokens.is_empty() || prompt_tokens.len() >= engine.max_ctx() {
@@ -1769,7 +1826,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             let tag = if run_idx == 0 { "cold" } else { "warm" };
             let pre_stats = engine.pool_stats();
             let pre_kv = engine.kv_pool_stats();
-            let top_p = if temperature > 1e-5 { 0.95 } else { 1.0 };
+            let top_p = if temperature > 1e-5 {
+                if arch == ModelArch::Mistral5 { 1.0 } else { 0.95 }
+            } else {
+                1.0
+            };
             if batch_size > 1 || !suffixes_raw.is_empty() {
                 let (free_pre_b, _) = ctx.mem_info()?;
                 let seqs: Vec<BatchSeqSpec<'_>> = (0..batch_size)
@@ -1778,6 +1839,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         max_tokens,
                         temperature,
                         top_p,
+                        min_p,
                         seed: derive_branch_seed(42, i),
                     })
                     .collect();
@@ -1844,6 +1906,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     conf_threshold: eff_draft_conf,
                     temperature,
                     top_p,
+                    min_p,
                     seed: 42,
                     fwd_opts,
                 };
@@ -1860,7 +1923,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
                     let spec_name = if arch == ModelArch::Ernie55 {
                         "DSpark"
-                    } else if builtin_mtp {
+                    } else if builtin_mtp || arch == ModelArch::Mistral5 {
                         "MTP"
                     } else if load_opts.solospec_dir.is_some() {
                         "SoloSpec"
@@ -1887,6 +1950,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 let (decode_count, decode_note) = if arch == ModelArch::Ernie55 {
                     let skipped = post_stats.nvme_tail_skipped - pre_stats.nvme_tail_skipped;
                     (generated, format!(" ({dec_steps} steps, {skipped} NVMe routes skipped)"))
+                } else if arch == ModelArch::Mistral5 {
+                    (generated, format!(" ({dec_steps} steps)"))
                 } else {
                     (dec_steps, String::new())
                 };
@@ -2552,7 +2617,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             ls.prewarm_ram_loaded,
             ls.prewarm_secs,
             ls.dense_vram_mib,
-            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
             ls.drafter_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
@@ -2603,6 +2668,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         if ls.prewarm_ram_loaded == 0 { 5 } else { 7 }
     } else if engine.arch() == ModelArch::Ernie55 {
         if engine.has_drafter() { max_drafts } else { 0 }
+    } else if engine.arch() == ModelArch::Mistral5 {
+        if engine.has_drafter() { 3 } else { 0 }
     } else {
         max_drafts
     };
@@ -2906,6 +2973,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ModelArch::Glm5Next
                     | ModelArch::Qwen3
                     | ModelArch::Ernie55
+                    | ModelArch::Mistral5
                     | ModelArch::Qwen35Dense
                     | ModelArch::Qwen35Moe
                     | ModelArch::Qwen4Exp

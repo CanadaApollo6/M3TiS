@@ -11,14 +11,15 @@
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
     ernie55, format_ernie55_messages_segments_with_spans, format_glm53_messages_with_spans,
-    format_inkling2_messages_segments_with_spans, format_qwen35_messages_segments_with_spans,
-    format_qwen38_messages_segments_with_spans, format_qwen4_messages_segments_with_spans,
-    parse_ernie55_tools, parse_openai_message_content, parse_openai_tools,
-    parse_openai_tools_ernie55, parse_tool_call_args_kv, ControlTag, Ernie55StreamParser,
-    Glm53StreamParser, Inkling2StreamParser, MessagePayloadSpan, ParsedToolCall, PromptSegment,
-    RichChatMessage, StreamDelta, ToolCallMsg, ToolSpec,
+    format_inkling2_messages_segments_with_spans, format_mistral5_messages_segments_with_spans,
+    format_qwen35_messages_segments_with_spans, format_qwen38_messages_segments_with_spans,
+    format_qwen4_messages_segments_with_spans, parse_ernie55_tools, parse_openai_message_content,
+    parse_openai_tools, parse_openai_tools_ernie55, parse_tool_call_args_kv, ControlTag,
+    Ernie55StreamParser, Glm53StreamParser, Inkling2StreamParser, MessagePayloadSpan,
+    Mistral5ControlTag, Mistral5StreamParser, ParsedToolCall, PromptSegment, RichChatMessage,
+    StreamDelta, ToolCallMsg, ToolSpec,
 };
-use m3tis_format::image::{decode_image_url_with_budget, DecodedImage};
+use m3tis_format::image::{decode_image_url_with_budget, pixtral_image_tokens, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
 use m3tis_format::tokenizer::{BpeTokenizer, StreamDecoder};
 use m3tis_models::akv::AkvCacheOps;
@@ -124,6 +125,30 @@ pub(crate) struct PlannedImageSpan {
     pub token_len: usize,
 }
 
+fn push_image_placeholder_tokens(
+    tokens: &mut Vec<i32>,
+    lay: VisionImageLayout,
+    image_token_id: i32,
+    vision_spec: Option<&VisionSpec>,
+) {
+    if let Some(VisionSpec::Pixtral(p)) = vision_spec {
+        let [_, h_tok, w_tok] = lay.grid_thw;
+        tokens.extend(
+            pixtral_image_tokens(
+                w_tok,
+                h_tok,
+                p.image_token_id as u32,
+                p.image_break_token_id as u32,
+                p.image_end_token_id as u32,
+            )
+            .into_iter()
+            .map(|t| t as i32),
+        );
+    } else {
+        tokens.resize(tokens.len() + lay.token_count, image_token_id);
+    }
+}
+
 /// Tokenize multimodal [`PromptSegment`]s, replacing each [`PromptSegment::ImagePlaceholder`]
 /// directly with `layouts[image_idx].token_count` copies of `image_token_id` and recording exact spans.
 pub(crate) fn tokenize_prompt_segments(
@@ -131,6 +156,16 @@ pub(crate) fn tokenize_prompt_segments(
     segments: &[PromptSegment],
     layouts: &[VisionImageLayout],
     image_token_id: i32,
+) -> (Vec<i32>, Vec<PlannedImageSpan>) {
+    tokenize_prompt_segments_for_vision(tokenizer, segments, layouts, image_token_id, None)
+}
+
+pub(crate) fn tokenize_prompt_segments_for_vision(
+    tokenizer: &BpeTokenizer,
+    segments: &[PromptSegment],
+    layouts: &[VisionImageLayout],
+    image_token_id: i32,
+    vision_spec: Option<&VisionSpec>,
 ) -> (Vec<i32>, Vec<PlannedImageSpan>) {
     let mut tokens = Vec::new();
     let mut spans = Vec::new();
@@ -149,7 +184,7 @@ pub(crate) fn tokenize_prompt_segments(
             PromptSegment::ImagePlaceholder { image_idx } => {
                 let lay = layouts[*image_idx];
                 let start = tokens.len();
-                tokens.resize(start + lay.token_count, image_token_id);
+                push_image_placeholder_tokens(&mut tokens, lay, image_token_id, vision_spec);
                 spans.push(PlannedImageSpan {
                     image_idx: *image_idx,
                     token_start: start,
@@ -163,11 +198,28 @@ pub(crate) fn tokenize_prompt_segments(
 
 /// Tokenize multimodal [`PromptSegment`]s while recording per-segment `(tok_idx, byte_start, byte_end)`
 /// offsets matching [`tokenize_prompt_segments`] token-for-token.
+#[cfg(test)]
 fn tokenize_prompt_segments_with_offsets(
     tokenizer: &BpeTokenizer,
     segments: &[PromptSegment],
     layouts: &[VisionImageLayout],
     image_token_id: i32,
+) -> (Vec<i32>, Vec<PlannedImageSpan>, Vec<Vec<(usize, usize, usize)>>) {
+    tokenize_prompt_segments_with_offsets_for_vision(
+        tokenizer,
+        segments,
+        layouts,
+        image_token_id,
+        None,
+    )
+}
+
+fn tokenize_prompt_segments_with_offsets_for_vision(
+    tokenizer: &BpeTokenizer,
+    segments: &[PromptSegment],
+    layouts: &[VisionImageLayout],
+    image_token_id: i32,
+    vision_spec: Option<&VisionSpec>,
 ) -> (Vec<i32>, Vec<PlannedImageSpan>, Vec<Vec<(usize, usize, usize)>>) {
     let mut tokens = Vec::new();
     let mut spans = Vec::new();
@@ -196,7 +248,7 @@ fn tokenize_prompt_segments_with_offsets(
             PromptSegment::ImagePlaceholder { image_idx } => {
                 let lay = layouts[*image_idx];
                 let start = tokens.len();
-                tokens.resize(start + lay.token_count, image_token_id);
+                push_image_placeholder_tokens(&mut tokens, lay, image_token_id, vision_spec);
                 spans.push(PlannedImageSpan {
                     image_idx: *image_idx,
                     token_start: start,
@@ -302,6 +354,7 @@ struct EngineJob {
     conf_threshold: f64,
     temperature: f32,
     top_p: f32,
+    min_p: f32,
     seed: u64,
     fwd_opts: ForwardOpts,
     cache_ops: Option<AkvCacheOps>,
@@ -504,6 +557,12 @@ fn render_chat_segments_with_spans(
             enable_thinking,
             reasoning_effort,
             parallel_tool_calls,
+        ),
+        ChatTemplateKind::Mistral5 => format_mistral5_messages_segments_with_spans(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
         ),
     }
 }
@@ -957,6 +1016,7 @@ pub fn run_server(
                             conf_threshold: job.conf_threshold,
                             temperature: job.temperature,
                             top_p: job.top_p,
+                            min_p: job.min_p,
                             seed: job.seed,
                             fwd_opts: job.fwd_opts,
                         };
@@ -1095,6 +1155,7 @@ pub fn run_server(
                                     max_tokens: job.max_tokens,
                                     temperature: job.temperature,
                                     top_p: job.top_p,
+                                    min_p: job.min_p,
                                     seed: derive_branch_seed(job.seed, ci),
                                 });
                             }
@@ -1838,6 +1899,7 @@ fn submit_engine_job(
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
+    min_p: f32,
     seed: u64,
     cache_ops: Option<AkvCacheOps>,
     cfg: &ServerConfig,
@@ -1872,6 +1934,7 @@ fn submit_engine_job(
         conf_threshold: cfg.draft_conf,
         temperature,
         top_p,
+        min_p,
         seed,
         fwd_opts: cfg.fwd_opts,
         cache_ops,
@@ -1964,6 +2027,37 @@ impl ControlIds {
     }
 }
 
+/// Dedicated Tekken v15 control token IDs driving [`Mistral5StreamParser`].
+#[derive(Debug, Clone, Copy)]
+struct Mistral5ControlIds {
+    tags: [(Option<i32>, Mistral5ControlTag); 5],
+    turn_end: Option<i32>,
+}
+
+impl Mistral5ControlIds {
+    fn from_tokenizer(tokenizer: &BpeTokenizer) -> Self {
+        let tags = [
+            Mistral5ControlTag::ThinkOpen,
+            Mistral5ControlTag::ThinkClose,
+            Mistral5ControlTag::ToolCalls,
+            Mistral5ControlTag::CallId,
+            Mistral5ControlTag::Args,
+        ]
+        .map(|tag| (tokenizer.token_id(tag.as_str()), tag));
+        Self {
+            tags,
+            turn_end: tokenizer.token_id("</s>").or(Some(2)),
+        }
+    }
+
+    fn classify(&self, tid: i32) -> Option<Mistral5ControlTag> {
+        self.tags
+            .iter()
+            .find(|(id, _)| *id == Some(tid))
+            .map(|&(_, tag)| tag)
+    }
+}
+
 /// Per-choice token decoder + stop matcher + reasoning/tool parser shared by both SSE and JSON paths.
 struct ChoiceDecoder {
     dec: StreamDecoder,
@@ -1971,6 +2065,8 @@ struct ChoiceDecoder {
     glm_parser: Option<Glm53StreamParser>,
     ink_parser: Option<Inkling2StreamParser>,
     ernie_parser: Option<Ernie55StreamParser>,
+    mistral_parser: Option<Mistral5StreamParser>,
+    mistral_controls: Option<Mistral5ControlIds>,
     controls: Option<ControlIds>,
     skip_special_decode: bool,
     consumed_toks: usize,
@@ -1989,14 +2085,17 @@ impl ChoiceDecoder {
     ) -> Self {
         let is_inkling2 = chat_template == ChatTemplateKind::Inkling2;
         let is_ernie55 = chat_template == ChatTemplateKind::Ernie55;
+        let is_mistral5 = chat_template == ChatTemplateKind::Mistral5;
         Self {
             dec: StreamDecoder::new(),
             matcher: StopMatcher::new(stop_seqs),
-            glm_parser: (!is_inkling2 && !is_ernie55)
+            glm_parser: (!is_inkling2 && !is_ernie55 && !is_mistral5)
                 .then(|| Glm53StreamParser::new(enable_thinking, tools, call_prefix)),
             ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(call_prefix)),
             ernie_parser: is_ernie55
                 .then(|| Ernie55StreamParser::new(enable_thinking, tools, call_prefix)),
+            mistral_parser: is_mistral5.then(|| Mistral5StreamParser::new(call_prefix)),
+            mistral_controls: is_mistral5.then(|| Mistral5ControlIds::from_tokenizer(tokenizer)),
             controls: ControlIds::for_template(chat_template, tokenizer),
             skip_special_decode: !is_inkling2,
             consumed_toks: 0,
@@ -2011,6 +2110,8 @@ impl ChoiceDecoder {
         }
         if let Some(ref mut p) = self.ink_parser {
             out.extend(p.push(text));
+        } else if let Some(ref mut p) = self.mistral_parser {
+            out.extend(p.push_literal(text));
         } else {
             out.extend(self.glm_parser.as_mut().unwrap().push(text));
         }
@@ -2042,6 +2143,40 @@ impl ChoiceDecoder {
     }
 
     fn push_token(&mut self, tokenizer: &BpeTokenizer, tok_id: i32) -> (Vec<StreamDelta>, bool) {
+        if let Some(mc) = self.mistral_controls {
+            if mc.turn_end == Some(tok_id) {
+                self.turn_ended = true;
+                self.stopped = true;
+                return (Vec::new(), true);
+            }
+            self.consumed_toks += 1;
+            let mut deltas = Vec::new();
+            if let Some(tag) = mc.classify(tok_id) {
+                let tail = self.dec.flush();
+                if !tail.is_empty() && !self.matcher.matched() {
+                    let (ready, hit_stop) = self.matcher.push(&tail);
+                    self.feed_text(&ready, &mut deltas);
+                    if hit_stop {
+                        self.stopped = true;
+                        return (deltas, true);
+                    }
+                }
+                let pending = self.matcher.finish();
+                self.feed_text(&pending, &mut deltas);
+                deltas.extend(self.mistral_parser.as_mut().unwrap().push_control_tag(tag));
+                return (deltas, false);
+            }
+            let piece = self.dec.push(tokenizer, tok_id, true);
+            if piece.is_empty() {
+                return (deltas, false);
+            }
+            let (ready, hit_stop) = self.matcher.push(&piece);
+            self.feed_text(&ready, &mut deltas);
+            if hit_stop {
+                self.stopped = true;
+            }
+            return (deltas, hit_stop);
+        }
         if self.controls.is_some_and(|c| c.turn_ends.contains(&Some(tok_id))) {
             self.turn_ended = true;
             self.stopped = true;
@@ -2117,6 +2252,8 @@ impl ChoiceDecoder {
         self.feed_text(&tail, &mut deltas);
         if let Some(ref mut p) = self.ink_parser {
             deltas.extend(p.finish());
+        } else if let Some(ref mut p) = self.mistral_parser {
+            deltas.extend(p.finish());
         } else {
             deltas.extend(self.glm_parser.as_mut().unwrap().finish());
         }
@@ -2128,6 +2265,8 @@ impl ChoiceDecoder {
             p.tool_call_count()
         } else if let Some(ref p) = self.ernie_parser {
             p.tool_call_count()
+        } else if let Some(ref p) = self.mistral_parser {
+            p.tool_call_count()
         } else {
             self.glm_parser.as_ref().unwrap().tool_call_count()
         }
@@ -2135,6 +2274,9 @@ impl ChoiceDecoder {
 
     fn has_truncated_tool_call(&self) -> bool {
         if let Some(ref p) = self.ernie_parser {
+            return p.has_truncated_tool_call();
+        }
+        if let Some(ref p) = self.mistral_parser {
             return p.has_truncated_tool_call();
         }
         self.glm_parser
@@ -2209,7 +2351,21 @@ fn handle_chat_completions(
         .unwrap_or(2048)
         .clamp(1, max_cap) as usize;
     let temperature = req.get_f64("temperature").unwrap_or(0.0) as f32;
-    let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
+    let default_top_p = if meta.chat_template == ChatTemplateKind::Mistral5 {
+        1.0
+    } else {
+        0.95
+    };
+    let top_p = req.get_f64("top_p").unwrap_or(default_top_p) as f32;
+    let default_min_p = if meta.chat_template == ChatTemplateKind::Mistral5 && temperature > 0.0 {
+        0.005
+    } else {
+        0.0
+    };
+    let min_p = req
+        .get_f64("min_p")
+        .unwrap_or(default_min_p)
+        .clamp(0.0, 1.0) as f32;
     let do_stream = req.get_bool("stream").unwrap_or(false);
     let (enable_thinking, reasoning_effort) = match resolve_thinking_mode(&req, cfg.default_thinking) {
         Ok(v) => v,
@@ -2311,10 +2467,21 @@ fn handle_chat_completions(
         .as_ref()
         .is_some_and(|o| !o.drop_message_indices.is_empty());
     let (prompt_tokens, image_spans, seg_offsets) = if need_offsets {
-        tokenize_prompt_segments_with_offsets(tokenizer, &segments, &image_layouts, image_token_id)
+        tokenize_prompt_segments_with_offsets_for_vision(
+            tokenizer,
+            &segments,
+            &image_layouts,
+            image_token_id,
+            meta.vision_spec.as_ref(),
+        )
     } else {
-        let (toks, spans) =
-            tokenize_prompt_segments(tokenizer, &segments, &image_layouts, image_token_id);
+        let (toks, spans) = tokenize_prompt_segments_for_vision(
+            tokenizer,
+            &segments,
+            &image_layouts,
+            image_token_id,
+            meta.vision_spec.as_ref(),
+        );
         (toks, spans, Vec::new())
     };
 
@@ -2427,6 +2594,7 @@ fn handle_chat_completions(
         max_tokens,
         temperature,
         top_p,
+        min_p,
         seed,
         cache_ops,
         cfg,
@@ -2774,6 +2942,7 @@ fn handle_completions(
         .clamp(1, meta.max_ctx.min(32768) as i64) as usize;
     let temperature = req.get_f64("temperature").unwrap_or(0.0) as f32;
     let top_p = req.get_f64("top_p").unwrap_or(0.95) as f32;
+    let min_p = req.get_f64("min_p").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
     let seed = req.get_i64("seed").map(|v| v as u64).unwrap_or_else(unix_now);
     let stop_seqs = extract_stops(&req);
     let do_stream = req.get_bool("stream").unwrap_or(false);
@@ -2857,6 +3026,7 @@ fn handle_completions(
         max_tokens,
         temperature,
         top_p,
+        min_p,
         seed,
         cache_ops,
         cfg,
@@ -4367,6 +4537,52 @@ mod tests {
         let (_, content, calls) = collect_choice(&mut dec, &tok, &[17, 106, 107, 108]);
         assert!(content.is_empty() && calls.is_empty());
         assert_eq!(dec.finish_reason("length"), "length");
+    }
+
+    #[test]
+    fn mistral5_choice_decoder_streaming_tools_and_stops() {
+        let tok = BpeTokenizer::from_json_bytes(
+            br#"{
+                "model": {
+                    "vocab": {
+                        "plan": 100, "Hi": 101, "get_weather": 102,
+                        "{\"city\":\"Paris\"}": 103, "[/THINK]": 104, "extra": 105
+                    },
+                    "merges": []
+                },
+                "added_tokens": [
+                    {"id": 2, "content": "</s>", "special": true},
+                    {"id": 9, "content": "[TOOL_CALLS]", "special": true},
+                    {"id": 34, "content": "[THINK]", "special": true},
+                    {"id": 35, "content": "[/THINK]", "special": true},
+                    {"id": 36, "content": "[ARGS]", "special": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let decoder = |thinking, stops: &[&str]| {
+            let stops = stops.iter().map(|s| s.to_string()).collect();
+            ChoiceDecoder::new(ChatTemplateKind::Mistral5, &tok, thinking, &[], stops, "call")
+        };
+
+        // Real control IDs [THINK](34), [/THINK](35), [TOOL_CALLS](9), [ARGS](36), </s>(2) drive state;
+        // ordinary text token 104 ("[/THINK]") inside reasoning stays reasoning text!
+        let mut dec = decoder(true, &[]);
+        let ids = [34, 100, 104, 35, 101, 9, 102, 36, 103, 2, 105];
+        let (reasoning, content, calls) = collect_choice(&mut dec, &tok, &ids);
+        assert_eq!(reasoning, "plan[/THINK]");
+        assert_eq!(content, "Hi");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments_json, r#"{"city":"Paris"}"#);
+        assert_eq!(dec.finish_reason("length"), "tool_calls");
+        assert!(dec.stopped);
+
+        // User stop string cleanly terminates visible text.
+        let mut dec_stop = decoder(false, &["Hi"]);
+        let (r, c, tc) = collect_choice(&mut dec_stop, &tok, &[101, 105]);
+        assert!(r.is_empty() && c.is_empty() && tc.is_empty());
+        assert_eq!(dec_stop.finish_reason("length"), "stop");
     }
 
     /// Compare against cases written from Baidu's `encoding_ernie.py` and `decoding_ernie.py`.

@@ -6594,6 +6594,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                 conf_threshold: req.conf_threshold,
                 temperature: spec.temperature,
                 top_p: spec.top_p,
+                min_p: spec.min_p,
                 seed: spec.seed,
                 fwd_opts: req.fwd_opts,
             };
@@ -6775,6 +6776,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                     conf_threshold: req.conf_threshold,
                     temperature: spec.temperature,
                     top_p: spec.top_p,
+                    min_p: spec.min_p,
                     seed: spec.seed,
                     fwd_opts: req.fwd_opts,
                 };
@@ -7113,6 +7115,7 @@ impl InferenceEngine for Inkling2LoopEngine {
                             conf_threshold: req.conf_threshold,
                             temperature: spec.temperature,
                             top_p: spec.top_p,
+                            min_p: spec.min_p,
                             seed: spec.seed,
                             fwd_opts: req.fwd_opts,
                         };

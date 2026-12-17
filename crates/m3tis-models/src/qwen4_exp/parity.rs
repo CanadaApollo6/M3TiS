@@ -249,6 +249,7 @@ fn smoke2_trunk() -> super::Result<()> {
         conf_threshold: 0.,
         temperature: 0.,
         top_p: 1.,
+        min_p: 0.,
         seed: 42,
         fwd_opts: Default::default(),
     };

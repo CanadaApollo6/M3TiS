@@ -1495,7 +1495,7 @@ mod tests {
         use crate::engine::{GenerateRequest, InferenceEngine};
         engine.generate_stream(&GenerateRequest {
             prompt_tokens: prompt, vision_spans: &[], max_tokens: 1, max_drafts,
-            conf_threshold: 0.0, temperature: 0.0, top_p: 1.0, seed: 1, fwd_opts: Default::default(),
+            conf_threshold: 0.0, temperature: 0.0, top_p: 1.0, min_p: 0.0, seed: 1, fwd_opts: Default::default(),
         }, &mut |_| true)?;
         Ok(())
     }

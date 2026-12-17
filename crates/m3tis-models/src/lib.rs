@@ -13,6 +13,7 @@ pub mod hybridspec;
 pub mod inkling2;
 pub mod inkling2_dspark;
 mod inkling2_exl3;
+pub mod mistral5;
 mod pack_identity;
 pub mod prefix_disk;
 pub mod qwen35_moe;

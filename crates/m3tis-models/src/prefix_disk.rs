@@ -71,7 +71,10 @@ fn is_staging_tmp_filename(name: &str) -> bool {
     else {
         return false;
     };
-    if !matches!(tag, "glm53" | "qwen35" | "inkling2" | "qwen4exp" | "ernie55")
+    if !matches!(
+        tag,
+        "glm53" | "qwen35" | "inkling2" | "qwen4exp" | "ernie55" | "mistral5"
+    )
         || !is_lower_hex(fp_hex, 16)
         || !is_lower_hex(kh_hex, 16)
         || !is_ascii_digits(len_dec)
@@ -109,6 +112,7 @@ pub enum DiskEngineKind {
     Inkling2 = 3,
     Qwen4Exp = 4,
     Ernie55 = 5,
+    Mistral5 = 6,
 }
 
 impl DiskEngineKind {
@@ -123,6 +127,7 @@ impl DiskEngineKind {
             3 => Some(Self::Inkling2),
             4 => Some(Self::Qwen4Exp),
             5 => Some(Self::Ernie55),
+            6 => Some(Self::Mistral5),
             _ => None,
         }
     }
@@ -134,6 +139,7 @@ impl DiskEngineKind {
             Self::Inkling2 => "inkling2",
             Self::Qwen4Exp => "qwen4exp",
             Self::Ernie55 => "ernie55",
+            Self::Mistral5 => "mistral5",
         }
     }
 }
