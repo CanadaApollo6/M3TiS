@@ -1931,11 +1931,11 @@ pub struct Qwen35MoeState {
     // Recurrent linear-attention state (per linear layer)
     conv_states: Vec<DeviceBuf>, // [3, C] BF16
     gdn_states: Vec<DeviceBuf>,  // [nh_v, 128, 128] FP32
-    // Full-attention KV cache (per full layer: uniform BF16 or tiered Sinks+Cold+Hot)
-    kv_caches: Vec<TieredKvLayer>,
-    // Optional Block-Exit Ark-GDN state (replaces `kv_caches` on every `full_attention` layer)
-    ark_states: Vec<ArkGdnLayerState>,
-    ark_verify_bufs: Vec<ArkGdnVerifyBufs>,
+    // Full-attention KV cache (indexed by `full_idx`: `Some` on unadapted / kept-Reader layers, `None` on Ark-GDN layers)
+    kv_caches: Vec<Option<TieredKvLayer>>,
+    // Optional Block-Exit Ark-GDN state (empty when Ark-GDN is off; indexed by `full_idx` when on, with `None` on kept Readers)
+    ark_states: Vec<Option<ArkGdnLayerState>>,
+    ark_verify_bufs: Vec<Option<ArkGdnVerifyBufs>>,
     ark_scratch: Option<ArkGdnScratch>,
     ark_pool_safe_steps: usize,
     // Speculative verify replay buffers (per linear layer, up to VERIFY_MAX = 16 tokens)
@@ -2016,6 +2016,7 @@ impl Qwen35MoeState {
         tiered_kv: TieredKvConfig,
         prefix_cache_slots: usize,
         ark_params: Option<&ArkGdnParams>,
+        ark_adapted_full_mask: &[bool],
         ark_initial_blocks: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let d = cfg.hidden_size;
@@ -2054,31 +2055,58 @@ impl Qwen35MoeState {
             verify_ab.push(alloc_d(VERIFY_MAX_ROWS * 2 * nh_v * 4)?);
         }
 
-        let mut kv_caches = Vec::new();
-        let mut ark_states = Vec::new();
-        let mut ark_verify_bufs = Vec::new();
+        let mut kv_caches: Vec<Option<TieredKvLayer>> = Vec::with_capacity(n_full);
+        let mut ark_states: Vec<Option<ArkGdnLayerState>> = Vec::new();
+        let mut ark_verify_bufs: Vec<Option<ArkGdnVerifyBufs>> = Vec::new();
         let mut ark_scratch = None;
         let mut kv_vram = 0usize;
+        let mut kv_layer_count = 0usize;
         if let Some(ap) = ark_params {
+            if ark_adapted_full_mask.len() != n_full {
+                return Err(format!(
+                    "ark_adapted_full_mask length {} != full_attention layer count {n_full}",
+                    ark_adapted_full_mask.len()
+                )
+                .into());
+            }
             ark_states.reserve(n_full);
             ark_verify_bufs.reserve(n_full);
-            for _ in 0..n_full {
-                let ark_st = ArkGdnLayerState::new(ctx, stream, ap, max_ctx, ark_initial_blocks)?;
-                kv_vram += ark_st.vram_bytes();
-                ark_states.push(ark_st);
-                let vb = ArkGdnVerifyBufs::new(ctx, ap, VERIFY_MAX_ROWS)?;
-                kv_vram += vb.vram_bytes();
-                ark_verify_bufs.push(vb);
+            for &is_adapted in ark_adapted_full_mask {
+                if is_adapted {
+                    let ark_st = ArkGdnLayerState::new(ctx, stream, ap, max_ctx, ark_initial_blocks)?;
+                    kv_vram += ark_st.vram_bytes();
+                    ark_states.push(Some(ark_st));
+                    let vb = ArkGdnVerifyBufs::new(ctx, ap, VERIFY_MAX_ROWS)?;
+                    kv_vram += vb.vram_bytes();
+                    ark_verify_bufs.push(Some(vb));
+                    kv_caches.push(None);
+                } else {
+                    let kv = TieredKvLayer::alloc(ctx, tiered_kv, max_ctx, nh_kv, 256, mc)?;
+                    kv_vram += kv.vram_bytes();
+                    kv_caches.push(Some(kv));
+                    ark_states.push(None);
+                    ark_verify_bufs.push(None);
+                    kv_layer_count += 1;
+                }
             }
             let sc = ArkGdnScratch::new(ctx, ap, mc)?;
             kv_vram += sc.vram_bytes();
             ark_scratch = Some(sc);
+            if kv_layer_count > 0 && tiered_kv.is_active_for(max_ctx) {
+                println!(
+                    "[{}] tiered KV enabled on {kv_layer_count} kept-Reader full-attn layers: sinks={} BF16 | hot={} BF16 | cold={} (max_ctx={max_ctx})",
+                    cfg.arch().as_str(),
+                    tiered_kv.n_sink,
+                    tiered_kv.hot_window,
+                    tiered_kv.cold_fmt.as_str(),
+                );
+            }
         } else {
-            kv_caches.reserve(n_full);
             for _ in 0..n_full {
                 let kv = TieredKvLayer::alloc(ctx, tiered_kv, max_ctx, nh_kv, 256, mc)?;
                 kv_vram += kv.vram_bytes();
-                kv_caches.push(kv);
+                kv_caches.push(Some(kv));
+                kv_layer_count += 1;
             }
             if tiered_kv.is_active_for(max_ctx) {
                 println!(
@@ -2090,6 +2118,7 @@ impl Qwen35MoeState {
                 );
             }
         }
+        let has_kv_layers = kv_layer_count > 0;
 
         let h_embed = ctx.alloc_pinned(mc * d * 4)?;
         let x_f32 = alloc_d(mc * d * 4)?;
@@ -2104,7 +2133,7 @@ impl Qwen35MoeState {
 
         let qkv_full_raw = alloc_d(mc * (nh_q * 512 + 2 * nh_kv * 256) * 2)?;
         let (q_rot, part_slots, part_m, part_l, part_o, cold_init_m, cold_init_l, cold_init_o) =
-            if ark_params.is_some() {
+            if !has_kv_layers {
                 (
                     alloc_d(4)?,
                     0usize,
@@ -2333,6 +2362,16 @@ impl Qwen35MoeState {
         self.ark_pool_safe_steps = 0;
     }
 
+    #[inline]
+    fn first_kv(&self) -> Option<&TieredKvLayer> {
+        self.kv_caches.iter().flatten().next()
+    }
+
+    #[inline]
+    fn has_ark_gdn(&self) -> bool {
+        !self.ark_states.is_empty()
+    }
+
     pub fn reset(&mut self, stream: &Stream) -> Result<(), Box<dyn Error>> {
         self.invalidate_live();
         for cs in &self.conv_states {
@@ -2341,16 +2380,17 @@ impl Qwen35MoeState {
         for gs in &self.gdn_states {
             stream.memset_d32_async(gs.ptr(), 0, gs.len() / 4)?;
         }
-        for kv in &mut self.kv_caches {
+        for kv in self.kv_caches.iter_mut().flatten() {
             kv.reset();
         }
-        for ark in &self.ark_states {
+        for ark in self.ark_states.iter().flatten() {
             ark.reset(stream)?;
         }
         Ok(())
     }
 
     fn persist_snapshot_to_disk(&mut self, snap: &PrefixSnapshot) {
+        let has_tiered_kv = self.first_kv().is_some_and(|kv| kv.is_tiered());
         if let Some(ref mut disk) = self.prefix_disk {
             if snap.tokens.len() >= 16 {
                 let meta = DiskPrefixMeta {
@@ -2359,7 +2399,7 @@ impl Qwen35MoeState {
                     pos: snap.tokens.len(),
                     has_logits: snap.last_logits.is_some(),
                     has_drafter: !snap.drafter_ctx.is_empty(),
-                    has_tiered_kv: self.kv_caches.first().is_some_and(|kv| kv.is_tiered()),
+                    has_tiered_kv,
                 };
                 if let Err(e) = disk.save_stream(&meta, |w| write_qwen_snapshot_payload(w, snap)) {
                     eprintln!("[prefix-disk] warning: failed to persist Qwen snapshot: {e}");
@@ -2369,7 +2409,7 @@ impl Qwen35MoeState {
     }
 
     fn push_ram_snapshot(&mut self, snap: PrefixSnapshot) {
-        if self.prefix_cache_slots == 0 || !self.ark_states.is_empty() {
+        if self.prefix_cache_slots == 0 || self.has_ark_gdn() {
             return;
         }
         if let Some(existing) = self
@@ -2403,7 +2443,7 @@ impl Qwen35MoeState {
         last_logits: Option<Vec<f32>>,
     ) -> Result<(), Box<dyn Error>> {
         if !self.live_is_exact
-            || !self.ark_states.is_empty()
+            || self.has_ark_gdn()
             || (self.prefix_cache_slots == 0 && self.prefix_disk.is_none())
             || self.pos == 0
             || self.live_tokens.len() != self.pos
@@ -2420,6 +2460,7 @@ impl Qwen35MoeState {
                 self.snapshots[idx].last_logits = last_logits;
             }
             if self.prefix_disk.is_some() && self.snapshots[idx].tokens.len() >= 16 {
+                let has_tiered_kv = self.first_kv().is_some_and(|kv| kv.is_tiered());
                 let snap_ref = &self.snapshots[idx];
                 if let Some(ref mut disk) = self.prefix_disk {
                     let meta = DiskPrefixMeta {
@@ -2428,7 +2469,7 @@ impl Qwen35MoeState {
                         pos: snap_ref.tokens.len(),
                         has_logits: snap_ref.last_logits.is_some(),
                         has_drafter: !snap_ref.drafter_ctx.is_empty(),
-                        has_tiered_kv: self.kv_caches.first().is_some_and(|kv| kv.is_tiered()),
+                        has_tiered_kv,
                     };
                     if let Err(e) =
                         disk.save_stream(&meta, |w| write_qwen_snapshot_payload(w, snap_ref))
@@ -2457,7 +2498,7 @@ impl Qwen35MoeState {
                     stream.dtoh_async(gb.as_mut_ptr(), gs.ptr(), gs.len())?;
                 }
             }
-            for kv in &self.kv_caches {
+            for kv in self.kv_caches.iter().flatten() {
                 kv_caches.push(kv.snapshot(stream, self.pos)?);
             }
             Ok(())
@@ -2515,9 +2556,12 @@ impl Qwen35MoeState {
             ));
         }
         validate_vision_span_keys(snap.tokens.len(), &snap.vision_spans)?;
+        if self.has_ark_gdn() {
+            return Err("Qwen prefix snapshots are not supported when Ark-GDN is active".to_owned());
+        }
         if snap.conv_states.len() != self.conv_states.len()
             || snap.gdn_states.len() != self.gdn_states.len()
-            || snap.kv_caches.len() != self.kv_caches.len()
+            || snap.kv_caches.len() != self.kv_caches.iter().flatten().count()
         {
             return Err("Qwen snapshot layer count mismatch".to_owned());
         }
@@ -2531,7 +2575,7 @@ impl Qwen35MoeState {
                 return Err(format!("Qwen snapshot gdn[{i}] len {} != {}", sb.len(), gs.len()));
             }
         }
-        for (i, (kv, skv)) in self.kv_caches.iter().zip(snap.kv_caches.iter()).enumerate() {
+        for (i, (kv, skv)) in self.kv_caches.iter().flatten().zip(snap.kv_caches.iter()).enumerate() {
             kv.validate_snapshot(skv, snap.tokens.len())
                 .map_err(|e| format!("Qwen snapshot kv[{i}] invalid: {e}"))?;
         }
@@ -2594,7 +2638,7 @@ impl Qwen35MoeState {
                     stream.htod_async(gs.ptr(), snap.gdn_states[i].as_ptr(), snap.gdn_states[i].len())?;
                 }
             }
-            for (i, kv) in self.kv_caches.iter_mut().enumerate() {
+            for (i, kv) in self.kv_caches.iter_mut().flatten().enumerate() {
                 kv.restore(stream, &snap.kv_caches[i], snap.tokens.len())?;
             }
             Ok(())
@@ -2704,7 +2748,8 @@ pub struct Qwen35MoeModel {
     dice: DiceOpsKernels,
     ark_ops: Option<ArkGdnOps>,
     ark_params: Option<ArkGdnParams>,
-    ark_weights: Vec<ArkGdnLayerWeights>,
+    ark_weights: Vec<Option<ArkGdnLayerWeights>>,
+    ark_keep_reader_layers: Vec<usize>,
     ark_threshold_scale: f32,
     moe_norm_k: usize,
     moe_norm_cal: crate::engine::MoeTopkNormCalibration,
@@ -3469,38 +3514,47 @@ impl Qwen35MoeModel {
                 mrope_w: cfg.mrope_section[2].max(0) as usize,
             }
         });
-        let mut ark_weights = Vec::new();
+        let mut ark_weights: Vec<Option<ArkGdnLayerWeights>> = Vec::new();
+        let mut ark_adapted_full_mask: Vec<bool> = Vec::new();
+        let mut ark_keep_reader_layers: Vec<usize> = Vec::new();
         if let Some(ad) = ark_adapter.as_ref() {
             for (l, kind) in cfg.layer_types.iter().enumerate() {
                 if *kind == LayerKind::FullAttention {
-                    let lt = ad.read_layer(l)?;
-                    let w = ArkGdnLayerWeights::upload(
-                        ctx,
-                        &compute_stream,
-                        &lt.q_rec_lora_a_bf16,
-                        &lt.q_rec_lora_b_t_bf16,
-                        &lt.k_rec_lora_a_bf16,
-                        &lt.k_rec_lora_b_t_bf16,
-                        &lt.v_rec_lora_a_bf16,
-                        &lt.v_rec_lora_b_t_bf16,
-                        lt.q_norm_rec_bf16.as_deref(),
-                        lt.k_norm_rec_bf16.as_deref(),
-                        &lt.a_proj_bf16,
-                        &lt.a_log_f32,
-                        &lt.dt_bias_f32,
-                        &lt.b_proj_bf16,
-                        &lt.b_proj_bias_f32,
-                        &lt.gdn_scale_f32,
-                        &lt.router_proj_bf16,
-                        &lt.router_proj_bias_f32,
-                        &lt.router_stat_weights_f32,
-                        &lt.router_threshold_f32,
-                        &lt.mass_proj_bf16,
-                        &lt.mass_proj_bias_f32,
-                        &lt.raw_mass_scale_f32,
-                    )?;
-                    dense_vram_bytes += w.vram_bytes();
-                    ark_weights.push(w);
+                    if ad.config.is_layer_adapted(l) {
+                        let lt = ad.read_layer(l)?;
+                        let w = ArkGdnLayerWeights::upload(
+                            ctx,
+                            &compute_stream,
+                            &lt.q_rec_lora_a_bf16,
+                            &lt.q_rec_lora_b_t_bf16,
+                            &lt.k_rec_lora_a_bf16,
+                            &lt.k_rec_lora_b_t_bf16,
+                            &lt.v_rec_lora_a_bf16,
+                            &lt.v_rec_lora_b_t_bf16,
+                            lt.q_norm_rec_bf16.as_deref(),
+                            lt.k_norm_rec_bf16.as_deref(),
+                            &lt.a_proj_bf16,
+                            &lt.a_log_f32,
+                            &lt.dt_bias_f32,
+                            &lt.b_proj_bf16,
+                            &lt.b_proj_bias_f32,
+                            &lt.gdn_scale_f32,
+                            &lt.router_proj_bf16,
+                            &lt.router_proj_bias_f32,
+                            &lt.router_stat_weights_f32,
+                            &lt.router_threshold_f32,
+                            &lt.mass_proj_bf16,
+                            &lt.mass_proj_bias_f32,
+                            &lt.raw_mass_scale_f32,
+                        )?;
+                        dense_vram_bytes += w.vram_bytes();
+                        ark_weights.push(Some(w));
+                        ark_adapted_full_mask.push(true);
+                    } else {
+                        ark_weights.push(None);
+                        ark_adapted_full_mask.push(false);
+                        ark_keep_reader_layers.push(l);
+                    }
                 }
             }
         }
@@ -3515,16 +3569,22 @@ impl Qwen35MoeModel {
                 0
             };
         if let Some(ap) = ark_params.as_ref() {
+            let adapted_cnt = ark_weights.iter().flatten().count();
+            let total_full = ark_weights.len();
             let ark_w_mib: f64 = ark_weights
                 .iter()
+                .flatten()
                 .map(|w| w.vram_bytes() as f64)
                 .sum::<f64>()
                 / (1024.0 * 1024.0);
+            let readers_tag = if ark_keep_reader_layers.is_empty() {
+                String::new()
+            } else {
+                format!(", kept_readers={ark_keep_reader_layers:?}")
+            };
             println!(
-                "[{}] Block-Exit Ark-GDN active on {} full-attn layers (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
+                "[{}] Block-Exit Ark-GDN active on {adapted_cnt}/{total_full} full-attn layers{readers_tag} (adapter {ark_w_mib:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
                 cfg.arch().as_str(),
-                ark_weights.len(),
-                ark_w_mib,
                 ap.sink_tokens,
                 ap.local_window,
                 ap.block_span,
@@ -3549,6 +3609,7 @@ impl Qwen35MoeModel {
             opts.tiered_kv,
             opts.prefix_cache_slots,
             ark_params.as_ref(),
+            &ark_adapted_full_mask,
             ark_initial_blocks,
         )?;
 
@@ -3717,7 +3778,7 @@ impl Qwen35MoeModel {
                 } else {
                     (0u8, 0u64, 0u64, 0usize)
                 };
-                let kv_tag = if let Some(kv0) = state.kv_caches.first() {
+                let kv_tag = if let Some(kv0) = state.first_kv() {
                     if kv0.is_tiered() {
                         format!(
                             "1:{}:{}:{}:{}:{}",
@@ -3853,6 +3914,7 @@ impl Qwen35MoeModel {
                 ark_ops,
                 ark_params,
                 ark_weights,
+                ark_keep_reader_layers,
                 ark_threshold_scale: opts.ark_gdn_threshold_scale,
                 moe_norm_k,
                 moe_norm_cal,
@@ -3873,6 +3935,11 @@ impl Qwen35MoeModel {
         self.ark_params.is_some()
     }
 
+    #[inline]
+    pub fn ark_keep_reader_layers(&self) -> &[usize] {
+        &self.ark_keep_reader_layers
+    }
+
     fn ensure_ark_pool_headroom(
         &self,
         st: &mut Qwen35MoeState,
@@ -3883,7 +3950,7 @@ impl Qwen35MoeModel {
         };
         let bs = ap.kv_block_size;
         let extra_blocks = ((extra_tokens_worst_case + bs - 1) / bs + 1) * ap.nh_kv;
-        for ark in &mut st.ark_states {
+        for ark in st.ark_states.iter_mut().flatten() {
             if ark.ensure_pool_blocks(&self.ctx, &self.compute_stream, extra_blocks)? {
                 // Invalidate graphs immediately on every pool reallocation so a later layer OOM
                 // can never leave cached CUDA graphs referencing a freed pool buffer.
@@ -3895,7 +3962,7 @@ impl Qwen35MoeModel {
         Ok(())
     }
 
-    /// Return `(per_layer_mean_kv_len, total_pool_bytes, total_gdn_bytes)` when Ark-GDN is active.
+    /// Return `(per_adapted_layer_mean_kv_len, total_pool_bytes, total_gdn_bytes)` when Ark-GDN is active.
     pub fn ark_kv_stats(
         &self,
         st: &Qwen35MoeState,
@@ -3903,10 +3970,10 @@ impl Qwen35MoeModel {
         if !self.is_ark_gdn() {
             return Ok(None);
         }
-        let mut means = Vec::with_capacity(st.ark_states.len());
+        let mut means = Vec::with_capacity(st.ark_states.iter().flatten().count());
         let mut pool_bytes = 0usize;
         let mut gdn_bytes = 0usize;
-        for ark in &st.ark_states {
+        for ark in st.ark_states.iter().flatten() {
             let lens = ark.read_kv_lens(&self.compute_stream)?;
             let avg = lens.iter().map(|&v| v as f32).sum::<f32>() / lens.len().max(1) as f32;
             means.push(avg);
@@ -4943,7 +5010,9 @@ impl Qwen35MoeModel {
         let nh_q = self.cfg.num_attention_heads;
         let nh_kv = self.cfg.num_key_value_heads;
         let qkv_stride = nh_q * 512 + 2 * nh_kv * 256;
-        let kv = &mut st.kv_caches[fi];
+        let kv = st.kv_caches[fi]
+            .as_mut()
+            .ok_or("run_full_attn_kv called on an Ark-GDN-adapted layer")?;
         let cold_len = kv.cold_len();
         if ctrl_ptr != 0 {
             // Graphed fast path: fixed split counts + dynamic `(pos0, cold_len, hot_start, n_sink)` from `ctrl_ptr`.
@@ -5311,13 +5380,11 @@ impl Qwen35MoeModel {
         }
 
         // 2. Capture/replay CUDA Graph when 100% VRAM-resident small batch (collapses ~700 launches -> 1!)
-        let tiered_active = st.kv_caches.first().map(|kv| kv.is_tiered()).unwrap_or(false);
-        let n_sink = st.kv_caches.first().map(|kv| kv.cfg.n_sink).unwrap_or(0);
+        let tiered_active = st.first_kv().is_some_and(|kv| kv.is_tiered());
+        let n_sink = st.first_kv().map_or(0, |kv| kv.cfg.n_sink);
         let (cold_len, hot_start) = st
-            .kv_caches
-            .first()
-            .map(|kv| (kv.cold_len(), kv.hot_start()))
-            .unwrap_or((0, 0));
+            .first_kv()
+            .map_or((0, 0), |kv| (kv.cold_len(), kv.hot_start()));
         let has_cold = cold_len > 0;
         let ark_graph_ok = !self.is_ark_gdn() || !commit_state || m == 1;
         let can_graph = self.graphs_enabled
@@ -5368,7 +5435,7 @@ impl Qwen35MoeModel {
             }
             st.decode_graphs[&gkey].launch(&self.compute_stream)?;
             if commit_state {
-                for kv in &mut st.kv_caches {
+                for kv in st.kv_caches.iter_mut().flatten() {
                     kv.maybe_evict(&self.tkv, &self.compute_stream, pos0 + m)?;
                 }
             }
@@ -5571,14 +5638,16 @@ impl Qwen35MoeModel {
                     fa.qkv_proj.forward(
                         &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                     )?;
-                    if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
-                        (&self.ark_ops, &self.ark_params, &st.ark_scratch)
-                    {
+                    if let (Some(ark_ops), Some(ap), Some(ark_sc), Some(aw), Some(ark_st)) = (
+                        &self.ark_ops,
+                        &self.ark_params,
+                        &st.ark_scratch,
+                        self.ark_weights.get(fi).and_then(Option::as_ref),
+                        st.ark_states.get(fi).and_then(Option::as_ref),
+                    ) {
                         let q_raw = st.qkv_full_raw.ptr();
                         let k_raw = st.qkv_full_raw.at(qg_dim * 2);
                         let v_raw = st.qkv_full_raw.at((qg_dim + kv_dim) * 2);
-                        let aw = &self.ark_weights[fi];
-                        let ark_st = &st.ark_states[fi];
                         if m == 1 && commit_state && mrope_ptr == 0 {
                             ark_ops.forward_ark_gdn_decode_d256(
                                 &self.linear,
@@ -5603,6 +5672,9 @@ impl Qwen35MoeModel {
                                 ctrl_ptr,
                             )?;
                         } else if !commit_state {
+                            let ark_vb = st.ark_verify_bufs[fi]
+                                .as_ref()
+                                .ok_or("missing Ark-GDN verify buffers for adapted layer")?;
                             ark_ops.forward_ark_gdn_verify_d256(
                                 &self.linear,
                                 &self.compute_stream,
@@ -5610,7 +5682,7 @@ impl Qwen35MoeModel {
                                 aw,
                                 ark_st,
                                 ark_sc,
-                                &st.ark_verify_bufs[fi],
+                                ark_vb,
                                 st.normed.ptr(),
                                 q_raw,
                                 k_raw,
@@ -5653,6 +5725,12 @@ impl Qwen35MoeModel {
                             )?;
                         }
                     } else {
+                        let (hot_k, hot_v, hot_cap) = {
+                            let kv = st.kv_caches[fi]
+                                .as_ref()
+                                .ok_or("missing KV cache for non-adapted full_attention layer")?;
+                            (kv.hot_k_ptr(), kv.hot_v_ptr(), kv.hot_cap)
+                        };
                         if mrope_ptr != 0 {
                             self.ops.qkv_prep_mrope_kv_strided(
                                 &self.compute_stream,
@@ -5663,14 +5741,14 @@ impl Qwen35MoeModel {
                                 fa.k_norm_w.ptr(),
                                 mrope_ptr,
                                 st.q_rot.ptr(),
-                                st.kv_caches[fi].hot_k_ptr(),
-                                st.kv_caches[fi].hot_v_ptr(),
+                                hot_k,
+                                hot_v,
                                 m,
                                 nh_q,
                                 nh_kv,
                                 self.cfg.rotary_dim,
                                 pos0,
-                                st.kv_caches[fi].hot_cap,
+                                hot_cap,
                                 self.cfg.rope_theta,
                                 eps,
                                 qkv_stride,
@@ -5687,14 +5765,14 @@ impl Qwen35MoeModel {
                                 fa.q_norm_w.ptr(),
                                 fa.k_norm_w.ptr(),
                                 st.q_rot.ptr(),
-                                st.kv_caches[fi].hot_k_ptr(),
-                                st.kv_caches[fi].hot_v_ptr(),
+                                hot_k,
+                                hot_v,
                                 m,
                                 nh_q,
                                 nh_kv,
                                 self.cfg.rotary_dim,
                                 pos0,
-                                st.kv_caches[fi].hot_cap,
+                                hot_cap,
                                 self.cfg.rope_theta,
                                 eps,
                                 qkv_stride,
@@ -5972,9 +6050,9 @@ impl Qwen35MoeModel {
             let mut s = 0usize;
             while s < n {
                 let mut m = (n - s).min(sub_chunk);
-                if !st.kv_caches.is_empty() {
-                    if let LayerAttn::Full(fa) = &self.layers[l].attn {
-                        if let Some(ev_pos) = st.kv_caches[fa.full_idx].next_eviction_boundary(pos0 + s) {
+                if let LayerAttn::Full(fa) = &self.layers[l].attn {
+                    if let Some(kv) = st.kv_caches.get(fa.full_idx).and_then(Option::as_ref) {
+                        if let Some(ev_pos) = kv.next_eviction_boundary(pos0 + s) {
                             m = m.min(ev_pos - (pos0 + s));
                         }
                     }
@@ -6065,9 +6143,13 @@ impl Qwen35MoeModel {
                         fa.qkv_proj.forward(
                             &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                         )?;
-                        if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
-                            (&self.ark_ops, &self.ark_params, &st.ark_scratch)
-                        {
+                        if let (Some(ark_ops), Some(ap), Some(ark_sc), Some(aw), Some(ark_st)) = (
+                            &self.ark_ops,
+                            &self.ark_params,
+                            &st.ark_scratch,
+                            self.ark_weights.get(fi).and_then(Option::as_ref),
+                            st.ark_states.get(fi).and_then(Option::as_ref),
+                        ) {
                             let q_raw = st.qkv_full_raw.ptr();
                             let k_raw = st.qkv_full_raw.at(qg_dim * 2);
                             let v_raw = st.qkv_full_raw.at((qg_dim + kv_dim) * 2);
@@ -6080,8 +6162,8 @@ impl Qwen35MoeModel {
                                 &self.linear,
                                 &self.compute_stream,
                                 ap,
-                                &self.ark_weights[fi],
-                                &st.ark_states[fi],
+                                aw,
+                                ark_st,
                                 ark_sc,
                                 st.normed.ptr(),
                                 q_raw,
@@ -6100,6 +6182,12 @@ impl Qwen35MoeModel {
                                 self.ark_threshold_scale,
                             )?;
                         } else {
+                            let (hot_k, hot_v, hot_cap) = {
+                                let kv = st.kv_caches[fi]
+                                    .as_ref()
+                                    .ok_or("missing KV cache for non-adapted full_attention layer")?;
+                                (kv.hot_k_ptr(), kv.hot_v_ptr(), kv.hot_cap)
+                            };
                             if mrope_base_ptr != 0 {
                                 self.ops.qkv_prep_mrope_kv_strided(
                                     &self.compute_stream,
@@ -6110,14 +6198,14 @@ impl Qwen35MoeModel {
                                     fa.k_norm_w.ptr(),
                                     mrope_base_ptr + (s * 3 * 4) as u64,
                                     st.q_rot.ptr(),
-                                    st.kv_caches[fi].hot_k_ptr(),
-                                    st.kv_caches[fi].hot_v_ptr(),
+                                    hot_k,
+                                    hot_v,
                                     m,
                                     nh_q,
                                     nh_kv,
                                     self.cfg.rotary_dim,
                                     pos0 + s,
-                                    st.kv_caches[fi].hot_cap,
+                                    hot_cap,
                                     self.cfg.rope_theta,
                                     eps,
                                     qkv_stride,
@@ -6134,14 +6222,14 @@ impl Qwen35MoeModel {
                                     fa.q_norm_w.ptr(),
                                     fa.k_norm_w.ptr(),
                                     st.q_rot.ptr(),
-                                    st.kv_caches[fi].hot_k_ptr(),
-                                    st.kv_caches[fi].hot_v_ptr(),
+                                    hot_k,
+                                    hot_v,
                                     m,
                                     nh_q,
                                     nh_kv,
                                     self.cfg.rotary_dim,
                                     pos0 + s,
-                                    st.kv_caches[fi].hot_cap,
+                                    hot_cap,
                                     self.cfg.rope_theta,
                                     eps,
                                     qkv_stride,
@@ -6660,17 +6748,29 @@ impl Qwen35MoeModel {
                                 }
                             }
                             LayerAttn::Full(fa) => {
-                                if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
-                                    (&self.ark_ops, &self.ark_params, &st.ark_scratch)
-                                {
-                                    let fi = fa.full_idx;
+                                let fi = fa.full_idx;
+                                if let (
+                                    Some(ark_ops),
+                                    Some(ap),
+                                    Some(ark_sc),
+                                    Some(aw),
+                                    Some(ark_st),
+                                    Some(ark_vb),
+                                ) = (
+                                    &self.ark_ops,
+                                    &self.ark_params,
+                                    &st.ark_scratch,
+                                    self.ark_weights.get(fi).and_then(Option::as_ref),
+                                    st.ark_states.get(fi).and_then(Option::as_ref),
+                                    st.ark_verify_bufs.get(fi).and_then(Option::as_ref),
+                                ) {
                                     ark_ops.commit_ark_gdn_verify_d256(
                                         &self.compute_stream,
                                         ap,
-                                        &self.ark_weights[fi],
-                                        &st.ark_states[fi],
+                                        aw,
+                                        ark_st,
                                         ark_sc,
-                                        &st.ark_verify_bufs[fi],
+                                        ark_vb,
                                         accept_len,
                                         st.pos,
                                         ArkGdnForceMode::Learned,
@@ -6756,17 +6856,29 @@ impl Qwen35MoeModel {
                         }
                     }
                     LayerAttn::Full(fa) => {
-                        if let (Some(ark_ops), Some(ap), Some(ark_sc)) =
-                            (&self.ark_ops, &self.ark_params, &st.ark_scratch)
-                        {
-                            let fi = fa.full_idx;
+                        let fi = fa.full_idx;
+                        if let (
+                            Some(ark_ops),
+                            Some(ap),
+                            Some(ark_sc),
+                            Some(aw),
+                            Some(ark_st),
+                            Some(ark_vb),
+                        ) = (
+                            &self.ark_ops,
+                            &self.ark_params,
+                            &st.ark_scratch,
+                            self.ark_weights.get(fi).and_then(Option::as_ref),
+                            st.ark_states.get(fi).and_then(Option::as_ref),
+                            st.ark_verify_bufs.get(fi).and_then(Option::as_ref),
+                        ) {
                             ark_ops.commit_ark_gdn_verify_d256(
                                 &self.compute_stream,
                                 ap,
-                                &self.ark_weights[fi],
-                                &st.ark_states[fi],
+                                aw,
+                                ark_st,
                                 ark_sc,
-                                &st.ark_verify_bufs[fi],
+                                ark_vb,
                                 accept_len,
                                 st.pos,
                                 ArkGdnForceMode::Learned,
@@ -6782,7 +6894,7 @@ impl Qwen35MoeModel {
         if self.is_ark_gdn() {
             st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(accept_len);
         }
-        for kv in &mut st.kv_caches {
+        for kv in st.kv_caches.iter_mut().flatten() {
             kv.maybe_evict(&self.tkv, &self.compute_stream, st.pos)?;
         }
         st.live_tokens.extend_from_slice(accepted_tokens);
@@ -7080,8 +7192,7 @@ impl Qwen35MoeModel {
                     // never crosses a tiered-KV eviction boundary without running `maybe_evict` first.
                     if st.pf_macro_batch == 0 || end - off <= VERIFY_MAX_ROWS {
                         if let Some(ev_pos) = st
-                            .kv_caches
-                            .first()
+                            .first_kv()
                             .and_then(|kv| kv.next_eviction_boundary(off))
                         {
                             if ev_pos < end {
@@ -7317,8 +7428,7 @@ impl Qwen35MoeModel {
                     let pos0 = st.pos;
                     let mut max_room = (st.max_ctx - 1 - pos0).min(VERIFY_MAX_ROWS);
                     if let Some(ev_pos) = st
-                        .kv_caches
-                        .first()
+                        .first_kv()
                         .and_then(|kv| kv.next_eviction_boundary(pos0))
                     {
                         max_room = max_room.min(ev_pos - pos0);
@@ -8002,7 +8112,9 @@ impl Qwen35MoeModel {
                     // inside `ws.suffix_k/v`. We intentionally avoid evicting prefix hot rows mid-batch
                     // so shared prefix state is never mutated or duplicated per branch (yielding equal
                     // or strictly higher BF16 precision than mid-decode WHT-Q4 eviction).
-                    let kv = &st.kv_caches[fi];
+                    let kv = st.kv_caches[fi]
+                        .as_ref()
+                        .ok_or("shared-prefix batch decode is unsupported when Ark-GDN is active")?;
                     let cold_len = kv.cold_len();
                     let hot_start = kv.hot_start();
                     let hot_len = prefix_len.saturating_sub(hot_start);
@@ -8434,7 +8546,7 @@ impl Qwen35MoeModel {
         let nh_v = self.cfg.linear_num_value_heads;
         let nh_kv = self.cfg.num_key_value_heads;
         let n_lin = st.conv_states.len();
-        let n_full = st.kv_caches.len();
+        let n_full = st.kv_caches.iter().flatten().count();
         let kv_row_bytes = nh_kv * 256 * 2;
         let fixed_per_slot = n_lin * (3 * c_dim * 2 + nh_v * 128 * 128 * 4);
         let kv_per_slot_tok = n_full * 2 * kv_row_bytes;
@@ -9218,10 +9330,11 @@ impl Qwen35BatchWorkspace {
             conv_states.push(b_cs);
             gdn_states.push(b_gs);
         }
-        let mut suffix_k = Vec::with_capacity(st.kv_caches.len());
-        let mut suffix_v = Vec::with_capacity(st.kv_caches.len());
+        let n_full = st.kv_caches.iter().flatten().count();
+        let mut suffix_k = Vec::with_capacity(n_full);
+        let mut suffix_v = Vec::with_capacity(n_full);
         let kv_layer_bytes = wave_b * suffix_cap * kv_row_bytes;
-        for _ in 0..st.kv_caches.len() {
+        for _ in 0..n_full {
             suffix_k.push(ctx.alloc_device(kv_layer_bytes.max(4))?);
             suffix_v.push(ctx.alloc_device(kv_layer_bytes.max(4))?);
         }
@@ -9558,6 +9671,7 @@ mod tests {
             TieredKvConfig::bf16(),
             2,
             None,
+            &[],
             0,
         )
         .expect("alloc tiny state");
@@ -10017,5 +10131,517 @@ mod tests {
             let res = EmbedTable::load(&st, "p.", vocab, hidden);
             assert!(res.is_err(), "expected metadata byte-count error for case {case}");
         }
+    }
+
+    #[test]
+    fn gpu_qwen35_ark_gdn_keep_reader_layers() {
+        use m3tis_cuda::tiered_kv::{ColdKvFormat, KvHotDtype};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        struct StBuilder {
+            headers: Vec<String>,
+            data: Vec<u8>,
+            rng: u64,
+        }
+        impl StBuilder {
+            fn next_f32(&mut self, scale: f32, bias: f32) -> f32 {
+                self.rng = self
+                    .rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                u * scale + bias
+            }
+            fn add_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.data.len();
+                for _ in 0..n {
+                    let v = f32_to_bf16(self.next_f32(scale, bias));
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+                self.headers.push(format!(
+                    "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                    shape_s.join(",")
+                ));
+            }
+            fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+                let start = self.data.len();
+                for v in vals {
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+                self.headers.push(format!(
+                    "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                    shape_s.join(",")
+                ));
+            }
+            fn write_to(self, path: &Path) {
+                let hdr = format!("{{{}}}", self.headers.join(","));
+                let mut f = fs::File::create(path).unwrap();
+                f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+                f.write_all(hdr.as_bytes()).unwrap();
+                f.write_all(&self.data).unwrap();
+            }
+        }
+
+        let write_synth_qwen35_ckpt = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            // 4-layer dense Qwen3.5 hybrid: [linear, full, linear, full], D=256, I=512, V=64,
+            // Hq=2, Hkv=2, D_head=256, rotary_dim=64, linear_kh=2, linear_vh=2, kd=128, vd=128.
+            let cfg_json = r#"{
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "model_type": "qwen3_5_text",
+                    "vocab_size": 64,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "linear_num_key_heads": 2,
+                    "linear_num_value_heads": 2,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {
+                        "rope_theta": 10000000.0,
+                        "partial_rotary_factor": 0.25,
+                        "mrope_section": [11, 11, 10]
+                    },
+                    "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                    "eos_token_id": 63
+                }
+            }"#;
+            fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+            let mut st = StBuilder {
+                headers: Vec::new(),
+                data: Vec::new(),
+                rng: 0x1234_5678_9abc_def0u64,
+            };
+            let pfx = "model.";
+            let d = 256usize;
+            let inter = 512usize;
+            let vocab = 64usize;
+            let c_dim = 2 * (2 * 128) + (2 * 128); // 768
+            let val_dim = 2 * 128; // 256
+            st.add_bf16(format!("{pfx}embed_tokens.weight"), vec![vocab, d], 0.15, 0.0);
+            for l in 0..4 {
+                let lp = format!("{pfx}layers.{l}");
+                st.add_bf16(format!("{lp}.input_layernorm.weight"), vec![d], 0.02, 0.0);
+                st.add_bf16(format!("{lp}.post_attention_layernorm.weight"), vec![d], 0.02, 0.0);
+                if l % 2 == 0 {
+                    st.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![c_dim, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![2, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![2, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![c_dim, 1, 4], 0.05, 0.0);
+                    st.add_f32(format!("{lp}.linear_attn.A_log"), vec![2], vec![-1.0, -1.2]);
+                    st.add_f32(format!("{lp}.linear_attn.dt_bias"), vec![2], vec![-2.0, -2.0]);
+                    st.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![128], 0.02, 1.0);
+                    st.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![d, val_dim], 0.05, 0.0);
+                } else {
+                    st.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![2 * 512, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![d, 2 * 256], 0.05, 0.0);
+                    st.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![256], 0.02, 0.0);
+                    st.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![256], 0.02, 0.0);
+                }
+                st.add_bf16(format!("{lp}.mlp.gate_proj.weight"), vec![inter, d], 0.05, 0.0);
+                st.add_bf16(format!("{lp}.mlp.up_proj.weight"), vec![inter, d], 0.05, 0.0);
+                st.add_bf16(format!("{lp}.mlp.down_proj.weight"), vec![d, inter], 0.05, 0.0);
+            }
+            st.add_bf16(format!("{pfx}norm.weight"), vec![d], 0.02, 0.0);
+            st.add_bf16("lm_head.weight".to_owned(), vec![vocab, d], 0.08, 0.0);
+            st.write_to(&dir.join("model.safetensors"));
+        };
+
+        let write_synth_qwen35_adapter = |dir: &Path, keep_reader_layers: &[usize], use_integral: bool| {
+            fs::create_dir_all(dir).unwrap();
+            let readers_json: String = keep_reader_layers
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let cfg_json = format!(
+                r#"{{
+                    "adapter_type": "block_exit_ark_gdn",
+                    "m3tis_adapter_version": 2,
+                    "vocab_size": 64,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 4,
+                    "num_heads": 2,
+                    "num_kv_heads": 2,
+                    "head_dim": 256,
+                    "rotary_dim": 64,
+                    "qk_norm": true,
+                    "attn_output_gate": true,
+                    "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                    "sink_tokens": 4,
+                    "local_window": 32,
+                    "block_span": 8,
+                    "kv_block_size": 16,
+                    "router_sem_mode": "zscore",
+                    "router_sem_scale": 0.6,
+                    "router_hnov_scale": 0.5,
+                    "gdn_q_lora_rank": 16,
+                    "gdn_k_lora_rank": 16,
+                    "gdn_v_lora_rank": 8,
+                    "keep_reader_layers": [{readers_json}],
+                    "use_integral_state": {use_integral}
+                }}"#
+            );
+            fs::write(dir.join("adapter_config.json"), cfg_json).unwrap();
+            let mut st = StBuilder {
+                headers: Vec::new(),
+                data: Vec::new(),
+                rng: 0xfeed_face_cafe_beefu64,
+            };
+            for l in [1usize, 3usize] {
+                if keep_reader_layers.contains(&l) {
+                    continue;
+                }
+                let p = format!("layers.{l}.mixer");
+                st.add_bf16(format!("{p}.q_rec_lora_a.weight"), vec![16, 256], 0.05, 0.0);
+                st.add_bf16(format!("{p}.q_rec_lora_b.weight"), vec![512, 16], 0.05, 0.0);
+                st.add_bf16(format!("{p}.k_rec_lora_a.weight"), vec![16, 256], 0.05, 0.0);
+                st.add_bf16(format!("{p}.k_rec_lora_b.weight"), vec![512, 16], 0.05, 0.0);
+                st.add_bf16(format!("{p}.v_rec_lora_a.weight"), vec![8, 256], 0.05, 0.0);
+                st.add_bf16(format!("{p}.v_rec_lora_b.weight"), vec![512, 8], 0.05, 0.0);
+                st.add_bf16(format!("{p}.q_norm_rec.weight"), vec![256], 0.02, 1.0);
+                st.add_bf16(format!("{p}.k_norm_rec.weight"), vec![256], 0.02, 1.0);
+                st.add_bf16(format!("{p}.a_proj.weight"), vec![2, 256], 0.05, 0.0);
+                st.add_f32(format!("{p}.A_log"), vec![2], vec![0.5, 0.5]);
+                st.add_f32(format!("{p}.dt_bias"), vec![2], vec![-2.0, -2.0]);
+                st.add_bf16(format!("{p}.b_proj.weight"), vec![2, 256], 0.05, 0.0);
+                st.add_f32(format!("{p}.b_proj.bias"), vec![2], vec![0.0, 0.0]);
+                st.add_f32(format!("{p}.gdn_scale"), vec![1, 2, 1, 256], vec![1.0; 512]);
+                st.add_bf16(format!("{p}.router_proj.weight"), vec![2, 256], 0.05, 0.0);
+                st.add_f32(format!("{p}.router_proj.bias"), vec![2], vec![0.0, 0.0]);
+                st.add_f32(format!("{p}.router_stat_weights"), vec![2, 3], vec![1.0, 0.5, 0.3, 1.0, 0.5, 0.3]);
+                st.add_f32(format!("{p}.router_threshold"), vec![2], vec![0.5, 0.5]);
+                st.add_bf16(format!("{p}.mass_proj.weight"), vec![2, 256], 0.05, 0.0);
+                st.add_f32(format!("{p}.mass_proj.bias"), vec![2], vec![-0.5, -0.5]);
+                st.add_f32(format!("{p}.raw_mass_scale"), vec![2], vec![0.54, 0.54]);
+                if use_integral {
+                    st.add_f32(format!("{p}.integral_lambda_logit"), vec![2], vec![-6.93, -6.93]);
+                    st.add_bf16(format!("{p}.integral_gate_proj.weight"), vec![2, 256], 0.01, 0.0);
+                    st.add_f32(format!("{p}.integral_gate_proj.bias"), vec![2], vec![-4.0, -4.0]);
+                    st.add_f32(format!("{p}.integral_scale"), vec![1, 2, 1, 256], vec![1.0; 512]);
+                }
+            }
+            st.write_to(&dir.join("ark_gdn_adapter.safetensors"));
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_qwen35_reader_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ckpt_dir = base.join("ckpt");
+        let ad_reader_dir = base.join("ad_reader");
+        let ad_all_dir = base.join("ad_all");
+        let ad_int_dir = base.join("ad_int");
+        let _ = fs::remove_dir_all(&base);
+        write_synth_qwen35_ckpt(&ckpt_dir);
+        write_synth_qwen35_adapter(&ad_reader_dir, &[3], false);
+        write_synth_qwen35_adapter(&ad_all_dir, &[], false);
+        write_synth_qwen35_adapter(&ad_int_dir, &[3], true);
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let mk_opts = |ad: Option<&Path>, tiered: TieredKvConfig| LoadOptions {
+            max_ctx: 128,
+            max_chunk_rows: 32,
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            tiered_kv: tiered,
+            ark_gdn_dir: ad.map(Path::to_path_buf),
+            ..Default::default()
+        };
+
+        // 1. Integral state adapter rejected cleanly at load time.
+        let int_err = match Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &mk_opts(Some(&ad_int_dir), TieredKvConfig::bf16())) {
+            Ok(_) => panic!("use_integral_state=true must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(int_err.contains("use_integral_state"), "{int_err}");
+
+        // 2. Mixed Ark-GDN (layer 1) + kept full-softmax Reader (layer 3) loads with exact per-layer state.
+        let (mut m_mix, mut st_mix) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &mk_opts(Some(&ad_reader_dir), TieredKvConfig::bf16()))
+                .expect("load mixed Qwen3.5 Ark-GDN + Reader");
+        assert!(m_mix.is_ark_gdn());
+        assert_eq!(m_mix.ark_keep_reader_layers(), &[3]);
+        assert_eq!(m_mix.ark_weights.len(), 2);
+        assert!(m_mix.ark_weights[0].is_some() && m_mix.ark_weights[1].is_none());
+        assert!(st_mix.ark_states[0].is_some() && st_mix.ark_states[1].is_none());
+        assert!(st_mix.kv_caches[0].is_none() && st_mix.kv_caches[1].is_some());
+        assert!(st_mix.part_slots > 0, "kept Reader requires allocated split-K scratch");
+
+        // 3. Pre-eviction parity (len 32 <= S+W=36): mixed Ark-GDN+Reader matches unadapted dense baseline.
+        let prompt: Vec<i32> = (0..64).map(|i| ((i * 7 + 3) % 62) as i32).collect();
+        let (mut m_base, mut st_base) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &mk_opts(None, TieredKvConfig::bf16()))
+                .expect("load unadapted Qwen3.5 baseline");
+        let (logits_mix_short, _, _) = m_mix.prefill_cached(&mut st_mix, &prompt[..32], &[]).unwrap();
+        let (logits_base_short, _, _) = m_base.prefill_cached(&mut st_base, &prompt[..32], &[]).unwrap();
+        let short_diff = logits_mix_short
+            .iter()
+            .zip(logits_base_short.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(short_diff < 0.05, "pre-eviction parity drift: {short_diff}");
+        drop(st_base);
+        drop(m_base);
+
+        // 4. Post-eviction (len 64 > S+W=36) prefill + CUDA Graph decode vs eager decode parity.
+        st_mix.reset(&m_mix.compute_stream).unwrap();
+        m_mix.graphs_enabled = true;
+        let (pf_logits_g, _, _) = m_mix.prefill_cached(&mut st_mix, &prompt, &[]).unwrap();
+        assert!(pf_logits_g.iter().all(|v| v.is_finite()));
+        let mut graph_logits = Vec::new();
+        let mut tok = pf_logits_g
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as i32;
+        for step in 0..8 {
+            let pos = st_mix.pos;
+            m_mix.forward_chunk(&mut st_mix, &[tok], pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+            m_mix.compute_stream.synchronize().unwrap();
+            let row = st_mix.h_logits.as_f32_mut()[..64].to_vec();
+            assert!(row.iter().all(|v| v.is_finite()), "non-finite graph logits at step {step}");
+            tok = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as i32;
+            st_mix.pos += 1;
+            st_mix.live_tokens.push(tok);
+            graph_logits.push(row);
+        }
+        assert!(!st_mix.decode_graphs.is_empty(), "expected CUDA graph capture for mixed decode");
+        let (means, pool_bytes, gdn_bytes) = m_mix.ark_kv_stats(&st_mix).unwrap().unwrap();
+        assert_eq!(means.len(), 1, "ark_kv_stats must report only adapted layers");
+        assert!(pool_bytes > 0 && gdn_bytes > 0);
+
+        // Replay exact same sequence eagerly (graphs_enabled = false).
+        st_mix.reset(&m_mix.compute_stream).unwrap();
+        m_mix.graphs_enabled = false;
+        let (pf_logits_e, _, _) = m_mix.prefill_cached(&mut st_mix, &prompt, &[]).unwrap();
+        let mut tok_e = pf_logits_e
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as i32;
+        for step in 0..8 {
+            let pos = st_mix.pos;
+            m_mix.forward_chunk(&mut st_mix, &[tok_e], pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+            m_mix.compute_stream.synchronize().unwrap();
+            let row = &st_mix.h_logits.as_f32_mut()[..64];
+            let diff = row
+                .iter()
+                .zip(graph_logits[step].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "CUDA graph vs eager mismatch at step {step}: {diff}");
+            tok_e = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as i32;
+            st_mix.pos += 1;
+            st_mix.live_tokens.push(tok_e);
+        }
+
+        // Verify all-adapted adapter differs past S+W=36 (proving layer 3 truly uses full-softmax Reader).
+        let (mut m_all, mut st_all) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &mk_opts(Some(&ad_all_dir), TieredKvConfig::bf16()))
+                .expect("load all-adapted Qwen3.5 Ark-GDN");
+        let (pf_logits_all, _, _) = m_all.prefill_cached(&mut st_all, &prompt, &[]).unwrap();
+        let reader_vs_all = pf_logits_g
+            .iter()
+            .zip(pf_logits_all.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(reader_vs_all > 1e-3, "kept Reader layer 3 had no effect vs all-adapted: {reader_vs_all}");
+        drop(st_all);
+        drop(m_all);
+
+        // 5. Speculative verify + commit_verify (partial & full accept, graphed) parity vs serial decode.
+        let suffix: Vec<i32> = (0..10).map(|i| ((i * 11 + 5) % 62) as i32).collect();
+        st_mix.reset(&m_mix.compute_stream).unwrap();
+        m_mix.graphs_enabled = true;
+        let _ = m_mix.prefill_cached(&mut st_mix, &prompt[..48], &[]).unwrap();
+        let mut serial_final = vec![0.0f32; 64];
+        for &t in &suffix {
+            let pos = st_mix.pos;
+            m_mix.forward_chunk(&mut st_mix, &[t], pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+            m_mix.compute_stream.synchronize().unwrap();
+            serial_final.copy_from_slice(&st_mix.h_logits.as_f32_mut()[..64]);
+            st_mix.pos += 1;
+            st_mix.live_tokens.push(t);
+        }
+        let (serial_means, _, _) = m_mix.ark_kv_stats(&st_mix).unwrap().unwrap();
+
+        st_mix.reset(&m_mix.compute_stream).unwrap();
+        m_mix.graphs_enabled = true;
+        let _ = m_mix.prefill_cached(&mut st_mix, &prompt[..48], &[]).unwrap();
+        let mut spec_final = vec![0.0f32; 64];
+        let mut cursor = 0usize;
+        for &(verify_n, accept_n) in &[(6usize, 3usize), (5usize, 5usize), (4usize, 2usize)] {
+            let mut draft = Vec::with_capacity(verify_n);
+            for j in 0..verify_n {
+                if j < accept_n {
+                    draft.push(suffix[cursor + j]);
+                } else {
+                    draft.push(((j * 17 + 1) % 62) as i32);
+                }
+            }
+            let pos = st_mix.pos;
+            m_mix.forward_chunk(&mut st_mix, &draft, pos, false, 2, false, false, ForwardOpts::default()).unwrap();
+            m_mix.compute_stream.synchronize().unwrap();
+            let last_acc_row = &st_mix.h_logits.as_f32_mut()[(accept_n - 1) * 64..accept_n * 64];
+            spec_final.copy_from_slice(last_acc_row);
+            m_mix.commit_verify(&mut st_mix, &draft[..accept_n]).unwrap();
+            cursor += accept_n;
+        }
+        m_mix.compute_stream.synchronize().unwrap();
+        assert_eq!(cursor, suffix.len());
+        let (spec_means, _, _) = m_mix.ark_kv_stats(&st_mix).unwrap().unwrap();
+        assert_eq!(spec_means, serial_means, "ark_kv_stats mismatch after verify+commit");
+        let spec_diff = serial_final
+            .iter()
+            .zip(spec_final.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // Also compare one subsequent serial decode step (`pos = 58`) to prove post-commit
+        // recurrent + Ark-GDN + kept-Reader state matches serial state (not just verify row logits).
+        let probe_tok = 19i32;
+        let p_spec = st_mix.pos;
+        m_mix.forward_chunk(&mut st_mix, &[probe_tok], p_spec, true, 1, false, false, ForwardOpts::default()).unwrap();
+        m_mix.compute_stream.synchronize().unwrap();
+        let spec_next = st_mix.h_logits.as_f32_mut()[..64].to_vec();
+
+        // Repeat serial path + probe_tok (synchronizing each step before reusing `h_step_ctrl`!).
+        st_mix.reset(&m_mix.compute_stream).unwrap();
+        let _ = m_mix.prefill_cached(&mut st_mix, &prompt[..48], &[]).unwrap();
+        for &t in &suffix {
+            let pos = st_mix.pos;
+            m_mix.forward_chunk(&mut st_mix, &[t], pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+            m_mix.compute_stream.synchronize().unwrap();
+            st_mix.pos += 1;
+            st_mix.live_tokens.push(t);
+        }
+        let p_ser = st_mix.pos;
+        assert_eq!(p_ser, p_spec);
+        m_mix.forward_chunk(&mut st_mix, &[probe_tok], p_ser, true, 1, false, false, ForwardOpts::default()).unwrap();
+        m_mix.compute_stream.synchronize().unwrap();
+        let serial_next = st_mix.h_logits.as_f32_mut()[..64].to_vec();
+        let next_diff = serial_next
+            .iter()
+            .zip(spec_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // Also verify unadapted baseline (`m_base2`) has the same BF16 GEMV-vs-GEMM verify envelope.
+        let (mut m_base2, mut st_base2) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &mk_opts(None, TieredKvConfig::bf16()))
+                .expect("load unadapted baseline for verify reference");
+        let _ = m_base2.prefill_cached(&mut st_base2, &prompt[..48], &[]).unwrap();
+        for &t in &suffix {
+            let pos = st_base2.pos;
+            m_base2.forward_chunk(&mut st_base2, &[t], pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+            m_base2.compute_stream.synchronize().unwrap();
+            st_base2.pos += 1;
+            st_base2.live_tokens.push(t);
+        }
+        let b_pos = st_base2.pos;
+        m_base2.forward_chunk(&mut st_base2, &[probe_tok], b_pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+        m_base2.compute_stream.synchronize().unwrap();
+        let base_ser_next = st_base2.h_logits.as_f32_mut()[..64].to_vec();
+        st_base2.reset(&m_base2.compute_stream).unwrap();
+        let _ = m_base2.prefill_cached(&mut st_base2, &prompt[..48], &[]).unwrap();
+        let mut b_cur = 0usize;
+        for &(verify_n, accept_n) in &[(6usize, 3usize), (5usize, 5usize), (4usize, 2usize)] {
+            let mut draft = Vec::with_capacity(verify_n);
+            for j in 0..verify_n {
+                draft.push(if j < accept_n { suffix[b_cur + j] } else { ((j * 17 + 1) % 62) as i32 });
+            }
+            let pos = st_base2.pos;
+            m_base2.forward_chunk(&mut st_base2, &draft, pos, false, 2, false, false, ForwardOpts::default()).unwrap();
+            m_base2.compute_stream.synchronize().unwrap();
+            m_base2.commit_verify(&mut st_base2, &draft[..accept_n]).unwrap();
+            b_cur += accept_n;
+        }
+        let b_pos2 = st_base2.pos;
+        m_base2.forward_chunk(&mut st_base2, &[probe_tok], b_pos2, true, 1, false, false, ForwardOpts::default()).unwrap();
+        m_base2.compute_stream.synchronize().unwrap();
+        let base_spec_next = st_base2.h_logits.as_f32_mut()[..64].to_vec();
+        let base_next_diff = base_ser_next
+            .iter()
+            .zip(base_spec_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        drop(st_base2);
+        drop(m_base2);
+
+        let logit_peak = serial_final.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        println!(
+            "[qwen35 reader verify] logit_peak={logit_peak:.4} verify_row_diff={spec_diff:.6} post_commit_next_step_diff={next_diff:.6} unadapted_next_diff={base_next_diff:.6} top1=({},{})",
+            argmax(&serial_next),
+            argmax(&spec_next),
+        );
+        assert_eq!(argmax(&serial_final), argmax(&spec_final), "verify row top1 mismatch");
+        assert_eq!(argmax(&serial_next), argmax(&spec_next), "post-commit next-step top1 mismatch");
+        let tol = (base_next_diff * 2.0).max(5e-3);
+        assert!(spec_diff <= tol, "verify+commit vs serial decode drift: {spec_diff} > {tol}");
+        assert!(next_diff <= tol, "post-commit next-step drift: {next_diff} > {tol}");
+        drop(st_mix);
+        drop(m_mix);
+
+        // 6. Tiered KV (WhtQ4) active on kept Reader layer 3 across eviction boundaries (52 and 68).
+        let tiered_cfg = TieredKvConfig {
+            cold_fmt: ColdKvFormat::WhtQ4,
+            n_sink: 4,
+            hot_window: 32,
+            flush_block: 16,
+            hot_dtype: KvHotDtype::Bf16,
+        };
+        let (mut m_tier, mut st_tier) =
+            Qwen35MoeModel::load(&ctx, &ckpt_dir, Path::new(""), &mk_opts(Some(&ad_reader_dir), tiered_cfg))
+                .expect("load mixed Qwen3.5 Ark-GDN + tiered-KV Reader");
+        assert!(st_tier.first_kv().unwrap().is_tiered());
+        assert!(st_tier.cold_init_m.is_some(), "tiered kept Reader requires cold_init scratch");
+        let _ = m_tier.prefill_cached(&mut st_tier, &prompt[..50], &[]).unwrap();
+        assert_eq!(st_tier.first_kv().unwrap().cold_len(), 0);
+        // Decode 6 tokens crossing eviction boundary pos=52 (4 + 32 + 16).
+        for step in 0..6 {
+            let pos = st_tier.pos;
+            m_tier.forward_chunk(&mut st_tier, &[((step * 5 + 1) % 62) as i32], pos, true, 1, false, false, ForwardOpts::default()).unwrap();
+            m_tier.compute_stream.synchronize().unwrap();
+            assert!(st_tier.h_logits.as_f32_mut()[..64].iter().all(|v| v.is_finite()));
+            st_tier.pos += 1;
+            st_tier.live_tokens.push(((step * 5 + 1) % 62) as i32);
+        }
+        assert_eq!(st_tier.first_kv().unwrap().cold_len(), 16, "kept Reader must evict at boundary 52");
+        // Verify + commit crossing second eviction boundary pos=68.
+        let _ = m_tier.prefill_cached(&mut st_tier, &prompt[..64], &[]).unwrap();
+        assert_eq!(st_tier.first_kv().unwrap().cold_len(), 16);
+        let vdraft = [1i32, 2, 3, 4];
+        let vpos = st_tier.pos;
+        m_tier.forward_chunk(&mut st_tier, &vdraft, vpos, false, 2, false, false, ForwardOpts::default()).unwrap();
+        m_tier.commit_verify(&mut st_tier, &vdraft).unwrap();
+        m_tier.compute_stream.synchronize().unwrap();
+        assert_eq!(st_tier.first_kv().unwrap().cold_len(), 32, "commit_verify must evict kept Reader at boundary 68");
+        st_tier.reset(&m_tier.compute_stream).unwrap();
+        assert_eq!(st_tier.first_kv().unwrap().cold_len(), 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

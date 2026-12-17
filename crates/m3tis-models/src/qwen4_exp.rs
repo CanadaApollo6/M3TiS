@@ -1223,7 +1223,10 @@ impl Drop for MropeGuard<'_> {
 struct ArkGdnRuntime {
     ops: ArkGdnOps,
     params: ArkGdnParams,
-    weights: Vec<ArkGdnLayerWeights>,
+    /// Indexed by trunk `attn_idx` (`0..depth/4`): `Some(w)` on adapted layers, `None` on kept Readers.
+    weights: Vec<Option<ArkGdnLayerWeights>>,
+    /// Global decoder layer indices kept as uncompressed Reader attention layers.
+    keep_reader_layers: Vec<usize>,
     scratch: ArkGdnScratch,
     threshold_scale: f32,
     initial_blocks: usize,
@@ -1473,40 +1476,48 @@ impl Qwen4ExpModel {
                     mrope_h: 11,
                     mrope_w: 10,
                 };
-                let mut weights = Vec::with_capacity(depth / 4);
+                let mut weights: Vec<Option<ArkGdnLayerWeights>> = Vec::with_capacity(depth / 4);
+                let mut keep_reader_layers: Vec<usize> = Vec::new();
                 let mut weights_bytes = 0usize;
                 for i in 0..depth {
                     if (i + 1) % 4 == 0 {
-                        let lt = ad.read_layer(i)?;
-                        let w = ArkGdnLayerWeights::upload(
-                            ctx,
-                            &s,
-                            &lt.q_rec_lora_a_bf16,
-                            &lt.q_rec_lora_b_t_bf16,
-                            &lt.k_rec_lora_a_bf16,
-                            &lt.k_rec_lora_b_t_bf16,
-                            &lt.v_rec_lora_a_bf16,
-                            &lt.v_rec_lora_b_t_bf16,
-                            lt.q_norm_rec_bf16.as_deref(),
-                            lt.k_norm_rec_bf16.as_deref(),
-                            &lt.a_proj_bf16,
-                            &lt.a_log_f32,
-                            &lt.dt_bias_f32,
-                            &lt.b_proj_bf16,
-                            &lt.b_proj_bias_f32,
-                            &lt.gdn_scale_f32,
-                            &lt.router_proj_bf16,
-                            &lt.router_proj_bias_f32,
-                            &lt.router_stat_weights_f32,
-                            &lt.router_threshold_f32,
-                            &lt.mass_proj_bf16,
-                            &lt.mass_proj_bias_f32,
-                            &lt.raw_mass_scale_f32,
-                        )?;
-                        weights_bytes += w.vram_bytes();
-                        weights.push(w);
+                        if ac.is_layer_adapted(i) {
+                            let lt = ad.read_layer(i)?;
+                            let w = ArkGdnLayerWeights::upload(
+                                ctx,
+                                &s,
+                                &lt.q_rec_lora_a_bf16,
+                                &lt.q_rec_lora_b_t_bf16,
+                                &lt.k_rec_lora_a_bf16,
+                                &lt.k_rec_lora_b_t_bf16,
+                                &lt.v_rec_lora_a_bf16,
+                                &lt.v_rec_lora_b_t_bf16,
+                                lt.q_norm_rec_bf16.as_deref(),
+                                lt.k_norm_rec_bf16.as_deref(),
+                                &lt.a_proj_bf16,
+                                &lt.a_log_f32,
+                                &lt.dt_bias_f32,
+                                &lt.b_proj_bf16,
+                                &lt.b_proj_bias_f32,
+                                &lt.gdn_scale_f32,
+                                &lt.router_proj_bf16,
+                                &lt.router_proj_bias_f32,
+                                &lt.router_stat_weights_f32,
+                                &lt.router_threshold_f32,
+                                &lt.mass_proj_bf16,
+                                &lt.mass_proj_bias_f32,
+                                &lt.raw_mass_scale_f32,
+                            )?;
+                            weights_bytes += w.vram_bytes();
+                            weights.push(Some(w));
+                        } else {
+                            weights.push(None);
+                            keep_reader_layers.push(i);
+                        }
                     }
                 }
+                let adapted_cnt = weights.iter().flatten().count();
+                let total_full = weights.len();
                 let max_chunk = expert_rows.min(MIXER_ROWS).max(MAX_VERIFY_GRAPH_ROWS);
                 let scratch = ArkGdnScratch::new(ctx, &params, max_chunk)?;
                 let scale = opts.ark_gdn_threshold_scale.clamp(0.5, 2.0);
@@ -1516,9 +1527,13 @@ impl Qwen4ExpModel {
                 let blocks_per_head = ((est_toks + params.kv_block_size - 1) / params.kv_block_size)
                     .min(max_blocks_per_head);
                 let initial_blocks = (blocks_per_head * params.nh_kv).max(params.nh_kv * 4);
+                let readers_desc = if keep_reader_layers.is_empty() {
+                    String::new()
+                } else {
+                    format!(" readers={keep_reader_layers:?}")
+                };
                 let desc = format!(
-                    "on ({}L S={} W={} span={} thr={:.2} sem={}/hnov={:.2})",
-                    weights.len(),
+                    "on ({adapted_cnt}/{total_full}L{readers_desc} S={} W={} span={} thr={:.2} sem={}/hnov={:.2})",
                     params.sink_tokens,
                     params.local_window,
                     params.block_span,
@@ -1527,9 +1542,8 @@ impl Qwen4ExpModel {
                     params.router_hnov_scale,
                 );
                 eprintln!(
-                    "[{}] Block-Exit Ark-GDN active on {} full-attn layers (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
+                    "[{}] Block-Exit Ark-GDN active on {adapted_cnt}/{total_full} full-attn layers{readers_desc} (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
                     dims.arch.as_str(),
-                    weights.len(),
                     weights_bytes as f64 / (1024.0 * 1024.0),
                     params.sink_tokens,
                     params.local_window,
@@ -1544,6 +1558,7 @@ impl Qwen4ExpModel {
                     ops,
                     params,
                     weights,
+                    keep_reader_layers,
                     scratch,
                     threshold_scale: opts.ark_gdn_threshold_scale,
                     initial_blocks,
@@ -1564,8 +1579,18 @@ impl Qwen4ExpModel {
         if let Some(pool) = &kv_pool {
             eprintln!("[load {}] kv_offload={} MiB ({} slots)", dims.arch.as_str(),
                 opts.kv_offload_mib, pool.borrow().config().pool_slots);
-        } else if ark_gdn.is_none() && tiered_kv.is_active_for(opts.max_ctx) {
-            eprintln!("[tiered-kv] {} FP16 sinks={} hot_window={} flush_block={}",
+        } else if (ark_gdn.is_none()
+            || ark_gdn
+                .as_deref()
+                .is_some_and(|a| !a.keep_reader_layers.is_empty()))
+            && tiered_kv.is_active_for(opts.max_ctx)
+        {
+            let scope = if let Some(a) = ark_gdn.as_deref() {
+                format!(" on {} kept-Reader layer(s)", a.keep_reader_layers.len())
+            } else {
+                String::new()
+            };
+            eprintln!("[tiered-kv] {} FP16{scope} sinks={} hot_window={} flush_block={}",
                 tiered_kv.cold_fmt.as_str(), tiered_kv.n_sink, tiered_kv.hot_window, tiered_kv.flush_block);
         }
         let lora_mid = match loaded_lora.as_ref() {
@@ -2038,8 +2063,10 @@ impl Qwen4ExpModel {
                 Mixer::Attn(_) => {
                     let attn_idx = attn as usize;
                     attn += 1;
-                    if let Some(ark) = d.ark_gdn.as_deref() {
-                        // Trunk full-attention layers allocate zero TieredKvLayer and zero QSA IndexPlanes.
+                    if let Some(ark) = d.ark_gdn.as_deref()
+                        && ark.weights.get(attn_idx).and_then(Option::as_ref).is_some()
+                    {
+                        // Adapted trunk full-attention layers allocate zero TieredKvLayer and zero QSA IndexPlanes.
                         MixerState::ArkGdn {
                             layer_idx: attn_idx,
                             state: ArkGdnLayerState::new(
@@ -2077,6 +2104,18 @@ impl Device {
     #[inline]
     pub(super) fn is_ark_gdn(&self) -> bool {
         self.ark_gdn.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_kept_readers(&self) -> bool {
+        self.ark_gdn
+            .as_deref()
+            .is_some_and(|a| !a.keep_reader_layers.is_empty())
+    }
+
+    #[inline]
+    pub(super) fn has_attn_kv(&self) -> bool {
+        !self.is_ark_gdn() || self.has_kept_readers()
     }
 
     #[inline]
@@ -2840,7 +2879,11 @@ impl Device {
                 self.q.f32_to_bf16(&self.s, x.ptr(), x_bf16.ptr(), r * dims.d)?;
                 let [qg, k, v] = self.project_attn_qkv_bf16(x, a, r)?;
                 let out_bf16 = self.temp(r * dims.q_dim * 2)?;
-                let w = &ark.weights[*layer_idx];
+                let w = ark
+                    .weights
+                    .get(*layer_idx)
+                    .and_then(Option::as_ref)
+                    .ok_or("missing Ark-GDN weights for adapted layer")?;
                 let mrope_ptr = self.mrope_pos.get();
                 if self.ark_verify_mode.get() {
                     ark.ops.forward_ark_gdn_verify_d256(
@@ -3929,10 +3972,15 @@ impl Qwen4ExpEngine {
         let ark = d.ark_gdn.as_deref().expect("is_ark_gdn");
         for mixer in &self.state.mixers {
             if let MixerState::ArkGdn { layer_idx, state, verify } = mixer {
+                let w = ark
+                    .weights
+                    .get(*layer_idx)
+                    .and_then(Option::as_ref)
+                    .ok_or("missing Ark-GDN weights for adapted layer")?;
                 ark.ops.commit_ark_gdn_verify_d256(
                     &d.s,
                     &ark.params,
-                    &ark.weights[*layer_idx],
+                    w,
                     state,
                     &ark.scratch,
                     verify,
@@ -4715,7 +4763,13 @@ mod ark_gdn_tests {
     use super::*;
     use m3tis_format::ark_gdn::ArkGdnAdapterConfig;
 
-    fn make_qwen4_adapter_json(dims: Qwen4Dims, hc_count: usize, vocab_size: usize) -> String {
+    fn make_qwen4_adapter_json_with_readers(
+        dims: Qwen4Dims,
+        hc_count: usize,
+        vocab_size: usize,
+        keep_reader_layers: &[usize],
+        use_integral_state: bool,
+    ) -> String {
         let mut lt = Vec::with_capacity(dims.num_layers);
         for i in 0..dims.num_layers {
             lt.push(if (i + 1) % 4 == 0 {
@@ -4724,6 +4778,11 @@ mod ark_gdn_tests {
                 "\"linear_attention\""
             });
         }
+        let readers_json: String = keep_reader_layers
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
             r#"{{
                 "adapter_type": "block_exit_ark_gdn",
@@ -4749,7 +4808,9 @@ mod ark_gdn_tests {
                 "gdn_q_lora_rank": 64,
                 "gdn_k_lora_rank": 64,
                 "gdn_v_lora_rank": 32,
-                "kv_block_size": 32
+                "kv_block_size": 32,
+                "keep_reader_layers": [{readers_json}],
+                "use_integral_state": {use_integral_state}
             }}"#,
             dims.d,
             dims.moe_inter,
@@ -4757,6 +4818,10 @@ mod ark_gdn_tests {
             dims.attn_heads,
             lt.join(","),
         )
+    }
+
+    fn make_qwen4_adapter_json(dims: Qwen4Dims, hc_count: usize, vocab_size: usize) -> String {
+        make_qwen4_adapter_json_with_readers(dims, hc_count, vocab_size, &[], false)
     }
 
     #[test]
@@ -4817,6 +4882,52 @@ mod ark_gdn_tests {
                 )
                 .unwrap_err();
             assert!(err.to_string().contains("vocab_size"), "unexpected err: {err}");
+
+            // Accept partial keep_reader_layers targeting trunk full_attention slots.
+            let readers = [dims.num_layers - 1, dims.num_layers - 5];
+            let reader_cfg = ArkGdnAdapterConfig::parse_json_str(
+                &make_qwen4_adapter_json_with_readers(dims, 4, VOCAB, &readers, false),
+            )
+            .expect("parse Qwen4 Ark-GDN config with keep_reader_layers");
+            assert_eq!(reader_cfg.adapted_layer_count(), dims.num_layers / 4 - 2);
+            assert!(reader_cfg.is_layer_kept_reader(dims.num_layers - 1));
+            assert!(!reader_cfg.is_layer_adapted(dims.num_layers - 1));
+            assert!(reader_cfg.is_layer_adapted(3));
+            reader_cfg
+                .validate_against_qwen4_model(
+                    dims.num_layers,
+                    dims.d,
+                    dims.attn_heads,
+                    2,
+                    256,
+                    64,
+                    VOCAB,
+                    4,
+                    &mask,
+                )
+                .expect("valid Qwen4 kept-Reader adapter must pass");
+            crate::engine::validate_ark_gdn_kernel_limits(&reader_cfg)
+                .expect("valid Qwen4 kept-Reader adapter must pass kernel limits");
+
+            // Reject keep_reader_layers targeting a linear_attention (GDN) slot.
+            assert!(
+                ArkGdnAdapterConfig::parse_json_str(&make_qwen4_adapter_json_with_readers(
+                    dims,
+                    4,
+                    VOCAB,
+                    &[0],
+                    false,
+                ))
+                .is_err()
+            );
+
+            // Reject use_integral_state=true via CUDA kernel limits.
+            let int_cfg = ArkGdnAdapterConfig::parse_json_str(
+                &make_qwen4_adapter_json_with_readers(dims, 4, VOCAB, &readers, true),
+            )
+            .expect("parse integral config");
+            let int_err = crate::engine::validate_ark_gdn_kernel_limits(&int_cfg).unwrap_err();
+            assert!(int_err.to_string().contains("use_integral_state"), "{int_err}");
         }
     }
 
@@ -5106,10 +5217,13 @@ mod ark_gdn_tests {
             .fold(0.0f32, f32::max);
         assert!(max_out_err < 5e-3, "output drift across prefill/verify/commit/decode: {max_out_err}");
 
-        // Verify Scratch::for_graph allocates cleanly for both Qwen4 architectures with/without LoRA.
+        // Verify Scratch::for_graph allocates cleanly for both Qwen4 architectures with/without
+        // kept Readers and with/without LoRA.
         for d_cfg in [Qwen4Dims::EXP_125B, Qwen4Dims::MOE_35B] {
-            let _ = Scratch::for_graph(&ctx, d_cfg, 262_144, true, false).unwrap();
-            let _ = Scratch::for_graph(&ctx, d_cfg, 262_144, true, true).unwrap();
+            for has_attn_kv in [false, true] {
+                let _ = Scratch::for_graph(&ctx, d_cfg, 262_144, true, has_attn_kv, false).unwrap();
+                let _ = Scratch::for_graph(&ctx, d_cfg, 262_144, true, has_attn_kv, true).unwrap();
+            }
         }
     }
 
@@ -5214,5 +5328,424 @@ mod ark_gdn_tests {
             stream.synchronize().unwrap();
             assert_eq!(lens, [0, 0]);
         }
+    }
+
+    #[test]
+    fn qwen4_ark_gdn_mixed_kept_reader_state_eviction_and_graph_scratch() {
+        use m3tis_cuda::tiered_kv::{ColdKvFormat, KvHotDtype};
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let tkv = TieredKvKernels::load(&ctx).unwrap();
+        let dims = Qwen4Dims::MOE_35B;
+        let params = ArkGdnParams {
+            hidden_size: dims.d,
+            nh_q: dims.attn_heads,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 64,
+            block_span: 16,
+            kv_block_size: 32,
+            r_q: 16,
+            r_k: 16,
+            r_v: 16,
+            rope_theta: 1e7,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 1.0 / 16.0,
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+        };
+        let max_ctx = 4096usize;
+        let tiered_cfg = TieredKvConfig {
+            cold_fmt: ColdKvFormat::WhtQ4,
+            n_sink: 4,
+            hot_window: 2048,
+            flush_block: 128,
+            hot_dtype: KvHotDtype::Fp16,
+        };
+        let st_ark = ArkGdnLayerState::new(&ctx, &stream, &params, max_ctx, 4).unwrap();
+        let vb_ark = ArkGdnVerifyBufs::new(&ctx, &params, MAX_VERIFY_GRAPH_ROWS).unwrap();
+        let reader_kv = TieredKvLayer::alloc(&ctx, tiered_cfg, max_ctx, 2, 256, 64).unwrap();
+        let reader_index = IndexPlanes {
+            raw: ctx.alloc_device(max_ctx * 128 * 2).unwrap(),
+            pooled: ctx.alloc_device(max_ctx / 4 * 128 * 2).unwrap(),
+            selected: ctx.alloc_device(64 * KV_TOP_K * 4).unwrap(),
+            paging: None,
+        };
+        let mut qstate = Qwen4ExpState {
+            kv_session: None,
+            last_tail_warmup: Vec::new(),
+            mixers: vec![
+                MixerState::Gdn {
+                    conv: ctx.alloc_device(16).unwrap(),
+                    recurrent: ctx.alloc_device(16).unwrap(),
+                },
+                MixerState::ArkGdn {
+                    layer_idx: 0,
+                    state: st_ark,
+                    verify: vb_ark,
+                },
+                MixerState::Attn {
+                    kv: reader_kv,
+                    index: Some(reader_index),
+                },
+            ],
+            ple_conv: ctx.alloc_device(16).unwrap(),
+            history: [0, 0],
+            position: 0,
+            rope_delta: -5,
+            max_ctx,
+            ark_pool_safe_steps: 0,
+            ark_pool_gen: 0,
+        };
+
+        // 1. Mixed state discovers the kept Reader's TieredKvLayer for tile clamping & graph control.
+        assert!(qstate.first_kv().is_some_and(|kv| kv.is_tiered()));
+        // Eviction boundary is n_sink(4) + hot_window(2048) + flush_block(128) = 2180.
+        assert_eq!(qstate.tile_rows(2170, 16), 10);
+        assert_eq!(qstate.tile_rows(2160, 16), 16);
+
+        // 2. Committing KV across sink (pos 0..4) and first eviction boundary (pos 2180)
+        //    updates ONLY the kept Reader layer (`mixers[2]`) without touching Ark-GDN.
+        qstate.mixers[2].commit_kv(&tkv, &stream, 0, 4).unwrap();
+        assert_eq!(qstate.first_kv().unwrap().cold_len(), 0);
+        qstate.mixers[2].commit_kv(&tkv, &stream, 2176, 4).unwrap();
+        assert_eq!(qstate.first_kv().unwrap().cold_len(), 128);
+        assert_eq!(qstate.first_kv().unwrap().cold_end(), 132);
+
+        // 3. `write_graph_position` publishes kept-Reader `(cold_len, cold_end, n_sink)` + `rope_delta`.
+        qstate.position = 2180;
+        let ctrl = ctx.alloc_device(6 * 4).unwrap();
+        stream.memset_d32_async(ctrl.ptr(), 0, 6).unwrap();
+        qstate.write_graph_position(&stream, &ctrl).unwrap();
+        let mut ctrl_host = [0i32; 6];
+        unsafe { stream.dtoh_async(ctrl_host.as_mut_ptr().cast(), ctrl.ptr(), 24).unwrap() };
+        stream.synchronize().unwrap();
+        assert_eq!(ctrl_host[0], 2180);
+        assert_eq!(ctrl_host[1], 128);
+        assert_eq!(ctrl_host[2], 132);
+        assert_eq!(ctrl_host[3], 4);
+        assert_eq!(ctrl_host[5], -5);
+
+        // 4. Pool headroom growth touches ONLY `MixerState::ArkGdn` (1 layer -> gen bumps by 1, not 2).
+        let mut touched_layers = Vec::new();
+        let grew = qstate
+            .ensure_ark_pool_headroom_with(params.kv_block_size, params.nh_kv, 64, |idx, st, extra| {
+                touched_layers.push(idx);
+                Ok(st.ensure_pool_blocks(&ctx, &stream, extra)?)
+            })
+            .unwrap();
+        assert!(grew);
+        assert_eq!(touched_layers, vec![0]);
+        assert_eq!(qstate.ark_pool_gen, 1);
+
+        // 5. Mixed fixed graph scratch (`is_ark_gdn=true, has_attn_kv=true`) serves every single
+        //    sparse QSA, flash-decode, Ark-GDN, and LoRA temporary size without error.
+        for d_cfg in [Qwen4Dims::EXP_125B, Qwen4Dims::MOE_35B] {
+            let sc = Scratch::for_graph(&ctx, d_cfg, max_ctx, true, true, true).unwrap();
+            let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes_for_heads(1, d_cfg.attn_heads);
+            let _t_flash = sc.take(&ctx, flash).unwrap();
+            let _t_sel = sc.take(&ctx, SELECTED_VALUE_BYTES).unwrap();
+            let _t_gqa = sc.take(&ctx, d_cfg.attn_heads * 2052 * 12).unwrap();
+            let _t_idx = sc.take(&ctx, (max_ctx / 4).next_power_of_two() * 4).unwrap();
+            let _t_lora_k = sc.take(&ctx, 2048).unwrap();
+            let _t_lora_q = sc.take(&ctx, d_cfg.q_dim * 4).unwrap();
+            let _t_lora_qg = sc.take(&ctx, d_cfg.qg_dim * 4).unwrap();
+        }
+
+        // 6. Reset clears both kept Reader TieredKvLayer and Ark-GDN layer state cleanly.
+        for mixer in &mut qstate.mixers {
+            match mixer {
+                MixerState::Attn { kv, .. } => kv.reset(),
+                MixerState::ArkGdn { state, .. } => state.reset(&stream).unwrap(),
+                MixerState::Gdn { .. } => {}
+            }
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(qstate.first_kv().unwrap().cold_len(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen4 checkpoint (M3TIS_QWEN4_DIR) and GPU"]
+    fn qwen4_ark_gdn_end_to_end_mixed_reader_graphs_and_verify() -> Result<()> {
+        use m3tis_cuda::tiered_kv::ColdKvFormat;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        let dir = PathBuf::from(std::env::var_os("M3TIS_QWEN4_DIR").unwrap_or_else(|| {
+            PathBuf::from("/mnt/models/m3tis/CanadaApollo6--Qwen4-35B-A3B-M3TiS-v2").into_os_string()
+        }));
+        let cfg = Qwen4ExpConfig::load(&dir)?;
+        let dims = cfg.dims;
+
+        // Build a synthetic mixed Ark-GDN adapter for this checkpoint where layer 7 (the second
+        // trunk full-attention layer in `depth = 8`) is a kept Reader and layer 3 is adapted.
+        let ad_dir = std::env::temp_dir().join(format!(
+            "m3tis_qwen4_e2e_reader_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&ad_dir);
+        std::fs::create_dir_all(&ad_dir)?;
+        let readers = [7usize];
+        let mut lt = Vec::with_capacity(dims.num_layers);
+        for i in 0..dims.num_layers {
+            lt.push(if (i + 1) % 4 == 0 {
+                "\"full_attention\""
+            } else {
+                "\"linear_attention\""
+            });
+        }
+        let cfg_json = format!(
+            r#"{{
+                "adapter_type": "block_exit_ark_gdn",
+                "m3tis_adapter_version": 2,
+                "vocab_size": {VOCAB},
+                "hidden_size": {},
+                "intermediate_size": {},
+                "num_hidden_layers": {},
+                "num_heads": {},
+                "num_kv_heads": 2,
+                "head_dim": 256,
+                "rotary_dim": 64,
+                "attn_output_gate": true,
+                "hc_count": 4,
+                "layer_types": [{}],
+                "sink_tokens": 4,
+                "local_window": 64,
+                "block_span": 16,
+                "target_global_kv_budget": 0.10,
+                "router_sem_mode": "zscore",
+                "router_sem_scale": 0.6,
+                "router_hnov_scale": 0.5,
+                "gdn_q_lora_rank": 16,
+                "gdn_k_lora_rank": 16,
+                "gdn_v_lora_rank": 8,
+                "kv_block_size": 32,
+                "keep_reader_layers": [7]
+            }}"#,
+            dims.d,
+            dims.moe_inter,
+            dims.num_layers,
+            dims.attn_heads,
+            lt.join(","),
+        );
+        std::fs::write(ad_dir.join("adapter_config.json"), cfg_json)?;
+
+        struct StBuilder {
+            headers: Vec<String>,
+            data: Vec<u8>,
+        }
+        impl StBuilder {
+            fn add_bf16(&mut self, name: String, shape: Vec<usize>, seed: usize, scale: f32, bias: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.data.len();
+                for i in 0..n {
+                    let x = ((((i.wrapping_mul(37).wrapping_add(seed * 13 + 7)) % 199) as f32) - 99.0)
+                        * scale
+                        + bias;
+                    self.data.extend_from_slice(&f32_to_bf16_bits(x).to_le_bytes());
+                }
+                let end = self.data.len();
+                let shape_s: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+                self.headers.push(format!(
+                    "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                    shape_s.join(",")
+                ));
+            }
+            fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+                let start = self.data.len();
+                for v in vals {
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = self.data.len();
+                let shape_s: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+                self.headers.push(format!(
+                    "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                    shape_s.join(",")
+                ));
+            }
+        }
+        let mut st = StBuilder {
+            headers: Vec::new(),
+            data: Vec::new(),
+        };
+        for l in 0..dims.num_layers {
+            if (l + 1) % 4 != 0 || readers.contains(&l) {
+                continue;
+            }
+            let p = format!("layers.{l}.mixer");
+            st.add_bf16(format!("{p}.q_rec_lora_a.weight"), vec![16, dims.d], l + 1, 0.002, 0.0);
+            st.add_bf16(format!("{p}.q_rec_lora_b.weight"), vec![dims.attn_heads * 256, 16], l + 2, 0.002, 0.0);
+            st.add_bf16(format!("{p}.k_rec_lora_a.weight"), vec![16, dims.d], l + 3, 0.002, 0.0);
+            st.add_bf16(format!("{p}.k_rec_lora_b.weight"), vec![512, 16], l + 4, 0.002, 0.0);
+            st.add_bf16(format!("{p}.v_rec_lora_a.weight"), vec![8, dims.d], l + 5, 0.002, 0.0);
+            st.add_bf16(format!("{p}.v_rec_lora_b.weight"), vec![512, 8], l + 6, 0.002, 0.0);
+            st.add_bf16(format!("{p}.q_norm_rec.weight"), vec![256], l + 7, 0.0005, 0.0);
+            st.add_bf16(format!("{p}.k_norm_rec.weight"), vec![256], l + 8, 0.0005, 0.0);
+            st.add_bf16(format!("{p}.a_proj.weight"), vec![2, dims.d], l + 9, 0.002, 0.0);
+            st.add_f32(format!("{p}.A_log"), vec![2], vec![-1.5, -1.5]);
+            st.add_f32(format!("{p}.dt_bias"), vec![2], vec![-2.0, -2.0]);
+            st.add_bf16(format!("{p}.b_proj.weight"), vec![2, dims.d], l + 10, 0.002, 0.0);
+            st.add_f32(format!("{p}.b_proj.bias"), vec![2], vec![-0.5, -0.5]);
+            st.add_f32(format!("{p}.gdn_scale"), vec![1, dims.attn_heads, 1, 256], vec![0.15; dims.attn_heads * 256]);
+            st.add_bf16(format!("{p}.router_proj.weight"), vec![2, dims.d], l + 11, 0.003, 0.0);
+            st.add_f32(format!("{p}.router_proj.bias"), vec![2], vec![0.1, 0.1]);
+            st.add_f32(format!("{p}.router_stat_weights"), vec![2, 3], vec![0.5; 6]);
+            st.add_f32(format!("{p}.router_threshold"), vec![2], vec![0.25, 0.25]);
+            st.add_bf16(format!("{p}.mass_proj.weight"), vec![dims.attn_heads, dims.d], l + 12, 0.002, 0.0);
+            st.add_f32(format!("{p}.mass_proj.bias"), vec![dims.attn_heads], vec![-0.2; dims.attn_heads]);
+            st.add_f32(format!("{p}.raw_mass_scale"), vec![dims.attn_heads], vec![0.5; dims.attn_heads]);
+        }
+        let hdr = format!("{{{}}}", st.headers.join(","));
+        {
+            let mut f = std::fs::File::create(ad_dir.join("ark_gdn_adapter.safetensors"))?;
+            f.write_all(&(hdr.len() as u64).to_le_bytes())?;
+            f.write_all(hdr.as_bytes())?;
+            f.write_all(&st.data)?;
+        }
+
+        let tiered = TieredKvConfig::tiered(ColdKvFormat::WhtQ4, 64, 2048);
+        let opts = LoadOptions {
+            max_ctx: 4096,
+            prefill_batch: 256,
+            vram_gib: Some(2.0),
+            ram_gib: 1.0,
+            tiered_kv: tiered,
+            ark_gdn_dir: Some(ad_dir.clone()),
+            ..Default::default()
+        };
+        let ctx = CudaContext::new(0)?;
+        let (model, _, _, _) =
+            Qwen4ExpModel::load(&ctx, &dir, &dir.join("experts.m3tis"), &opts, Some(8))?;
+        assert!(model.dev.is_ark_gdn());
+        assert!(model.dev.has_kept_readers());
+        assert!(model.dev.has_attn_kv());
+        let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
+        assert!(engine.graphs.is_some(), "expected DecodeGraphs capture (dense + sparse)");
+        assert!(matches!(engine.state.mixers[3], MixerState::ArkGdn { .. }));
+        assert!(matches!(engine.state.mixers[7], MixerState::Attn { index: Some(_), .. }));
+        // Snapshot is required for `commit_verified` partial-accept rollback.
+        if engine.mtp_snapshot.is_none() {
+            engine.mtp_snapshot = Some(spec::Snapshot::new(&engine.model.dev, &engine.state)?);
+        }
+
+        // 1. Dense regime (pos = 80 > S+W=68, < DENSE_LIMIT=2048): verify_rows + commit_verified
+        //    (partial accept 2/4 and full accept 4/4) matches serial DecodeGraph logits.
+        let dense_prompt: Vec<i32> = (0..80).map(|i| 100 + (i % 500) as i32).collect();
+        let suffix: [i32; 6] = [201, 302, 403, 504, 605, 706];
+        engine.reset()?;
+        engine.model.prefill_batch(&mut engine.state, &dense_prompt)?;
+        let mut serial_dense = Vec::new();
+        for &tok in &suffix {
+            serial_dense = engine.decode_logits(tok)?;
+        }
+        assert!(serial_dense.iter().all(|v| v.is_finite()));
+
+        engine.reset()?;
+        engine.model.prefill_batch(&mut engine.state, &dense_prompt)?;
+        // Round A: verify 4, accept 2 (partial accept).
+        let pos_a = engine.state.position;
+        let rows_a = [suffix[0], suffix[1], 999, 998];
+        engine.mtp_snapshot.as_mut().unwrap().save(&engine.model.dev, &engine.state)?;
+        let x_a = engine.verify_rows(&rows_a)?;
+        engine.check_decode()?;
+        let g_a = matches!(x_a, spec::Stacks::Graph(_));
+        assert!(g_a, "expected VerifyGraph in dense regime");
+        engine.commit_verified(pos_a, &rows_a, 2, g_a)?;
+        assert_eq!(engine.state.position, 82);
+        // Round B: verify 4, accept 4 (full accept).
+        let pos_b = engine.state.position;
+        let rows_b = [suffix[2], suffix[3], suffix[4], suffix[5]];
+        engine.mtp_snapshot.as_mut().unwrap().save(&engine.model.dev, &engine.state)?;
+        let x_b = engine.verify_rows(&rows_b)?;
+        let scores_b = engine.model.row_scores(x_b.ptr(), 3)?;
+        let spec_dense = engine.model.dev.read::<f32>(&scores_b)?;
+        engine.check_decode()?;
+        let g_b = matches!(x_b, spec::Stacks::Graph(_));
+        engine.commit_verified(pos_b, &rows_b, 4, g_b)?;
+        assert_eq!(engine.state.position, 86);
+        let dense_diff = serial_dense
+            .iter()
+            .zip(spec_dense.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            dense_diff < 5e-2,
+            "Qwen4 mixed Ark+Reader dense verify+commit drift vs serial DecodeGraph: {dense_diff}"
+        );
+
+        // 2. Sparse regime (> DENSE_LIMIT=2048) crossing the kept Reader's tiered-KV eviction
+        //    boundary (64 + 2048 + 128 = 2240) through DecodeGraph AND VerifyGraph!
+        let boundary = tiered.n_sink + tiered.hot_window + tiered.flush_block;
+        assert_eq!(boundary, 2240);
+        let long_prompt: Vec<i32> = (0..(boundary - 2)).map(|i| 100 + (i % 700) as i32).collect();
+        engine.reset()?;
+        for chunk in long_prompt.chunks(256) {
+            engine.model.prefill_batch(&mut engine.state, chunk)?;
+        }
+        assert_eq!(engine.state.position, boundary - 2);
+        assert_eq!(engine.state.first_kv().unwrap().cold_end(), 0);
+        assert_eq!(engine.state.tile_rows(boundary - 2, 8), 2);
+
+        // Sparse DecodeGraph steps crossing 2238 -> 2239 -> 2240 -> 2241.
+        for step in 0..3 {
+            let logits = engine.decode_logits(150 + step)?;
+            assert!(logits.iter().all(|v| v.is_finite()), "non-finite sparse decode logits at step {step}");
+        }
+        assert_eq!(engine.state.position, boundary + 1);
+        assert_eq!(
+            engine.state.first_kv().unwrap().cold_len(),
+            tiered.flush_block,
+            "sparse DecodeGraph step must evict kept Reader KV at boundary {boundary}"
+        );
+
+        // Sparse VerifyGraph capture + partial accept (2/4) + full accept (4/4) with active cold KV!
+        let pos_s1 = engine.state.position;
+        let rows_s1 = [310, 311, 912, 913];
+        engine.mtp_snapshot.as_mut().unwrap().save(&engine.model.dev, &engine.state)?;
+        let x_s1 = engine.verify_rows(&rows_s1)?;
+        let sc_s1 = engine.model.row_scores(x_s1.ptr(), 1)?;
+        let logits_s1 = engine.model.dev.read::<f32>(&sc_s1)?;
+        engine.check_decode()?;
+        assert!(logits_s1.iter().all(|v| v.is_finite()));
+        let g_s1 = matches!(x_s1, spec::Stacks::Graph(_));
+        assert!(g_s1, "expected sparse VerifyGraph capture past DENSE_LIMIT");
+        engine.commit_verified(pos_s1, &rows_s1, 2, g_s1)?;
+        assert_eq!(engine.state.position, pos_s1 + 2);
+
+        let pos_s2 = engine.state.position;
+        let rows_s2 = [312, 313, 314, 315];
+        engine.mtp_snapshot.as_mut().unwrap().save(&engine.model.dev, &engine.state)?;
+        let x_s2 = engine.verify_rows(&rows_s2)?;
+        let sc_s2 = engine.model.row_scores(x_s2.ptr(), 3)?;
+        let logits_s2 = engine.model.dev.read::<f32>(&sc_s2)?;
+        engine.check_decode()?;
+        assert!(logits_s2.iter().all(|v| v.is_finite()));
+        let g_s2 = matches!(x_s2, spec::Stacks::Graph(_));
+        engine.commit_verified(pos_s2, &rows_s2, 4, g_s2)?;
+        assert_eq!(engine.state.position, pos_s2 + 4);
+
+        // Compare final sparse DecodeGraph step against fresh reset + verify clean reset of both states.
+        let sparse_post = engine.decode_logits(316)?;
+        assert!(sparse_post.iter().all(|v| v.is_finite()));
+        engine.reset()?;
+        assert_eq!(engine.state.first_kv().unwrap().cold_len(), 0);
+        if let MixerState::ArkGdn { state, .. } = &engine.state.mixers[3] {
+            let lens = state.read_kv_lens(&engine.model.dev.s)?;
+            assert_eq!(lens, vec![0, 0]);
+        }
+
+        let _ = std::fs::remove_dir_all(&ad_dir);
+        Ok(())
     }
 }

@@ -557,6 +557,26 @@ impl ArkGdnAdapterConfig {
         })
     }
 
+    fn validate_keep_reader_layers_invariant(&self, num_layers: usize) -> io::Result<()> {
+        if !self.keep_reader_layers.windows(2).all(|w| w[0] < w[1]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Ark-GDN adapter keep_reader_layers must be strictly sorted and unique",
+            ));
+        }
+        if let Some(&last) = self.keep_reader_layers.last()
+            && last >= num_layers
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Ark-GDN adapter keep_reader_layers index {last} out of bounds for {num_layers} layers"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn validate_against_qwen35_model(
         &self,
@@ -568,6 +588,7 @@ impl ArkGdnAdapterConfig {
         rotary_dim: usize,
         full_attn_mask: &[bool],
     ) -> io::Result<()> {
+        self.validate_keep_reader_layers_invariant(num_layers)?;
         let check = |name: &str, got: usize, want: usize| -> io::Result<()> {
             if got != want {
                 Err(io::Error::new(
@@ -629,15 +650,23 @@ impl ArkGdnAdapterConfig {
                     ),
                 ));
             }
-            if self.is_layer_adapted(l) != want_full {
+            let is_full_role = self.is_layer_adapted(l) || self.is_layer_kept_reader(l);
+            if is_full_role != want_full {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "Ark-GDN adapter layer {l} adapted={} does not match Qwen3.5 full_attention={want_full}",
-                        self.is_layer_adapted(l)
+                        "Ark-GDN adapter layer {l} adapted={} kept_reader={} does not match Qwen3.5 full_attention={want_full}",
+                        self.is_layer_adapted(l),
+                        self.is_layer_kept_reader(l),
                     ),
                 ));
             }
+        }
+        if self.adapted_layer_count() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Ark-GDN adapter has zero adapted full_attention layers for Qwen3.5 after excluding keep_reader_layers",
+            ));
         }
         Ok(())
     }
@@ -655,6 +684,7 @@ impl ArkGdnAdapterConfig {
         hc_count: usize,
         full_attn_mask: &[bool],
     ) -> io::Result<()> {
+        self.validate_keep_reader_layers_invariant(num_layers)?;
         let check = |name: &str, got: usize, want: usize| -> io::Result<()> {
             if got != want {
                 Err(io::Error::new(
@@ -717,15 +747,23 @@ impl ArkGdnAdapterConfig {
                     ),
                 ));
             }
-            if self.is_layer_adapted(l) != want_full {
+            let is_full_role = self.is_layer_adapted(l) || self.is_layer_kept_reader(l);
+            if is_full_role != want_full {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "Ark-GDN adapter layer {l} adapted={} does not match Qwen4 full_attention={want_full}",
-                        self.is_layer_adapted(l)
+                        "Ark-GDN adapter layer {l} adapted={} kept_reader={} does not match Qwen4 full_attention={want_full}",
+                        self.is_layer_adapted(l),
+                        self.is_layer_kept_reader(l),
                     ),
                 ));
             }
+        }
+        if self.adapted_layer_count() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Ark-GDN adapter has zero adapted full_attention layers for Qwen4 after excluding keep_reader_layers",
+            ));
         }
         Ok(())
     }
@@ -1481,22 +1519,79 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
-        // Partial keep_reader_layers on hybrid Qwen3.5 / Qwen4 is cleanly rejected by those validators
+        // Partial keep_reader_layers on hybrid Qwen3.5 / Qwen4 is accepted when kept Readers target
+        // full_attention layers and at least one full_attention layer remains adapted.
         let hyb_reader_json = hyb_base.replace(
             "\"gdn_v_lora_rank\": 8",
             "\"gdn_v_lora_rank\": 8, \"attn_output_gate\": true, \"rotary_dim\": 64, \"keep_reader_layers\": [1]",
         );
         let hyb_reader = ArkGdnAdapterConfig::parse_json_str(&hyb_reader_json).unwrap();
         assert!(hyb_reader.is_layer_kept_reader(1) && !hyb_reader.is_layer_adapted(1));
-        assert!(hyb_reader.is_layer_adapted(3));
-        let err35 = hyb_reader
+        assert!(hyb_reader.is_layer_adapted(3) && !hyb_reader.is_layer_kept_reader(3));
+        assert_eq!(hyb_reader.adapted_layer_count(), 1);
+        hyb_reader
             .validate_against_qwen35_model(4, 256, 4, 2, 128, 64, &[false, true, false, true])
-            .unwrap_err();
-        assert_eq!(err35.kind(), io::ErrorKind::InvalidData);
-        let err4 = hyb_reader
+            .expect("Qwen3.5 validator must accept partial keep_reader_layers");
+        hyb_reader
             .validate_against_qwen4_model(4, 256, 4, 2, 128, 64, 1000, 1, &[false, true, false, true])
-            .unwrap_err();
-        assert_eq!(err4.kind(), io::ErrorKind::InvalidData);
+            .expect("Qwen4 validator must accept partial keep_reader_layers");
+
+        // Reject if all full_attention layers are kept as Readers (zero adapted layers), even on
+        // manually mutated structs.
+        let mut all_reader_hyb = hyb_reader.clone();
+        all_reader_hyb.keep_reader_layers = vec![1, 3];
+        assert_eq!(
+            all_reader_hyb
+                .validate_against_qwen35_model(4, 256, 4, 2, 128, 64, &[false, true, false, true])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            all_reader_hyb
+                .validate_against_qwen4_model(4, 256, 4, 2, 128, 64, 1000, 1, &[false, true, false, true])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Reject if a kept Reader targets a linear_attention slot (even on manually mutated structs).
+        let mut lin_reader_hyb = hyb_reader.clone();
+        lin_reader_hyb.keep_reader_layers = vec![0];
+        assert_eq!(
+            lin_reader_hyb
+                .validate_against_qwen35_model(4, 256, 4, 2, 128, 64, &[false, true, false, true])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            lin_reader_hyb
+                .validate_against_qwen4_model(4, 256, 4, 2, 128, 64, 1000, 1, &[false, true, false, true])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Reject unsorted, duplicate, or out-of-range keep_reader_layers on manually built structs.
+        for bad_readers in [vec![3, 1], vec![1, 1], vec![1, 99]] {
+            let mut bad_hyb = hyb_reader.clone();
+            bad_hyb.keep_reader_layers = bad_readers;
+            assert_eq!(
+                bad_hyb
+                    .validate_against_qwen35_model(4, 256, 4, 2, 128, 64, &[false, true, false, true])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                bad_hyb
+                    .validate_against_qwen4_model(4, 256, 4, 2, 128, 64, 1000, 1, &[false, true, false, true])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

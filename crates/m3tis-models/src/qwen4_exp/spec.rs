@@ -328,7 +328,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn save(&mut self, d: &Device, st: &Qwen4ExpState) -> Result<()> {
+    pub(super) fn save(&mut self, d: &Device, st: &Qwen4ExpState) -> Result<()> {
         self.ensure_gdn(d, st)?;
         Self::copy(d, st, self, true, true)?;
         self.history = st.history;
@@ -731,12 +731,9 @@ impl Qwen4ExpEngine {
     }
 
     /// Restore recurrent state for a partial acceptance, then archive only the consumed KV rows.
-    fn commit_verified(&mut self, pos: usize, rows: &[i32], keep: usize, graph: bool) -> Result<()> {
+    pub(super) fn commit_verified(&mut self, pos: usize, rows: &[i32], keep: usize, graph: bool) -> Result<()> {
         let accepted = &rows[..keep];
         if rows.len() <= 1 {
-            if self.is_ark_gdn() {
-                return Ok(());
-            }
             return self.state.commit_kv(&self.model.dev, pos, keep);
         }
         let readonly_gdn = graph
@@ -761,9 +758,8 @@ impl Qwen4ExpEngine {
             debug_assert!(replayed, "read-only GDN VerifyGraph must replay_commit for 1..=rows");
             if self.is_ark_gdn() {
                 self.commit_ark_gdn_verify(pos, keep)?;
-            } else {
-                self.state.commit_kv(&self.model.dev, pos, keep)?;
             }
+            self.state.commit_kv(&self.model.dev, pos, keep)?;
             if keep < rows.len() {
                 self.check_decode()?;
             }
@@ -790,8 +786,10 @@ impl Qwen4ExpEngine {
                 };
                 if replayed {
                     self.commit_ark_gdn_verify(pos, keep)?;
+                    self.state.commit_kv(&self.model.dev, pos, keep)?;
                 } else {
                     // Replay accepted tokens serially so each row uses exact 1-row INT8 HC + Ark-GDN decode arithmetic.
+                    // `forward` commits both Ark-GDN and any kept-Reader KV layers at each step.
                     for &tok in accepted {
                         let res = self.model.forward(&mut self.state, &[tok]);
                         self.drop_stale_graphs();
@@ -801,6 +799,7 @@ impl Qwen4ExpEngine {
                 self.check_decode()?;
             } else {
                 self.commit_ark_gdn_verify(pos, keep)?;
+                self.state.commit_kv(&self.model.dev, pos, keep)?;
             }
             return Ok(());
         }
@@ -1977,6 +1976,8 @@ impl Qwen4ExpEngine {
                     for &token in chunk {
                         self.model.forward(&mut self.state, &[token])?;
                     }
+                } else {
+                    self.state.commit_kv(&self.model.dev, pos, chunk.len())?;
                 }
             } else {
                 self.commit_verified(pos, chunk, chunk.len(), used_graph)?;

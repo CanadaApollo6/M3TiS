@@ -141,6 +141,7 @@ impl DecodeGraphs {
             dims,
             state.max_ctx,
             d.is_ark_gdn(),
+            d.has_attn_kv(),
             model.lora_label.is_some(),
         )?;
         let old = std::mem::replace(&mut d.scratch, graph_scratch);
@@ -305,7 +306,7 @@ impl DecodeGraphs {
                 layers.ple.launch(&d.s)?;
             }
             let d = &model.dev;
-            let prefix = if !d.is_ark_gdn() && state.position >= DENSE_LIMIT {
+            let prefix = if d.has_attn_kv() && state.position >= DENSE_LIMIT {
                 layers.sparse_prefix[i].as_ref().unwrap_or(&layers.prefix[i])
             } else {
                 &layers.prefix[i]
@@ -400,7 +401,7 @@ impl LayerGraphs {
         let mut tail = Vec::with_capacity(layers.len());
             for (i, l) in layers.iter().enumerate() {
                 prefix.push(record(&d.s, || buffers.prefix(d, l, i, &mut state.mixers[i], 0))?);
-                sparse_prefix.push(if !d.is_ark_gdn() && matches!(l.mixer, Mixer::Attn(_)) && state.max_ctx > DENSE_LIMIT {
+                sparse_prefix.push(if matches!(state.mixers[i], MixerState::Attn { .. }) && state.max_ctx > DENSE_LIMIT {
                     // The score grid covers the allocation. Its kernels bound reads by the
                     // position supplied at replay, including incomplete four-token blocks.
                     Some(record(&d.s, || buffers.prefix(d, l, i, &mut state.mixers[i], state.max_ctx - 1))?)

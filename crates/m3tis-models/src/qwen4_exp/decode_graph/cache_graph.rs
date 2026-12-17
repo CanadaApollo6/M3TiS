@@ -278,7 +278,7 @@ impl CacheGraph {
                 Ok(())
             });
             let dense = capture_resident(0)?;
-            let sparse = if !d.is_ark_gdn() && state.max_ctx > DENSE_LIMIT {
+            let sparse = if d.has_attn_kv() && state.max_ctx > DENSE_LIMIT {
                 Some(capture_resident(state.max_ctx - 1)?)
             } else {
                 None
@@ -454,7 +454,7 @@ impl CacheGraph {
         });
         let dense_split = short_split();
         let dense = capture(0, dense_split)?;
-        let sparse = if !d.is_ark_gdn() && state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1, true)?) } else { None };
+        let sparse = if d.has_attn_kv() && state.max_ctx > DENSE_LIMIT { Some(capture(state.max_ctx - 1, true)?) } else { None };
         let gated = (sparse.is_some() || dense_split) && pregate_max() > 0;
         Ok(Self { dims, resident: false, dense, sparse, rows, hints, _pregate: pregate.into(), pregate: gated,
                   adaptive: AdaptivePregate::new(pregate_adaptive()), dense_split, staged: Vec::new(), stats: [0; 4],
@@ -465,7 +465,7 @@ impl CacheGraph {
         let d = &model.dev;
         d.activate_kv_session(state)?;
         let pos = state.position;
-        let is_sparse = !d.is_ark_gdn() && pos >= DENSE_LIMIT;
+        let is_sparse = d.has_attn_kv() && pos >= DENSE_LIMIT;
         let session = state.kv_session.as_deref().copied();
         let mut pool = d.kv_pool.as_ref().filter(|_| is_sparse).map(RefCell::borrow_mut);
         if self.resident {

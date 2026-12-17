@@ -423,7 +423,7 @@ impl VerifyGraph {
                 })
             };
             let dense = capture(0)?;
-            let sparse = if !d.is_ark_gdn() && state.max_ctx > DENSE_LIMIT {
+            let sparse = if d.has_attn_kv() && state.max_ctx > DENSE_LIMIT {
                 Some(capture(state.max_ctx - rows)?)
             } else {
                 None
@@ -743,7 +743,7 @@ impl VerifyGraph {
         if tokens.iter().any(|&t| !(0..VOCAB as i32).contains(&t)) {
             return Err("invalid Flash-Next verify token".into());
         }
-        let sparse = !model.dev.is_ark_gdn() && state.position + rows > DENSE_LIMIT;
+        let sparse = model.dev.has_attn_kv() && state.position + rows > DENSE_LIMIT;
         if sparse && self.sparse.is_none() {
             return Err("Flash-Next verify graph has no sparse regime".into());
         }

@@ -59,6 +59,7 @@ impl Scratch {
         dims: super::Qwen4Dims,
         max_ctx: usize,
         is_ark_gdn: bool,
+        has_attn_kv: bool,
         has_lora: bool,
     ) -> Result<Self> {
         let mut idle = Idle { fixed: true, ..Idle::default() };
@@ -97,7 +98,7 @@ impl Scratch {
                 idle.bytes += bytes;
             }
         }
-        if !is_ark_gdn {
+        if has_attn_kv {
             // Single-row flash attention partials, dense and sparse regimes alike.
             let flash = m3tis_cuda::qwen35_ops::Qwen35Ops::q4_flash_scratch_bytes_for_heads(1, dims.attn_heads);
             idle.buffers.push_back(ctx.alloc_device(flash)?);
