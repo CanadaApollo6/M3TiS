@@ -5,7 +5,10 @@ use crate::daemon::{EngineManager, EngineSelection, HealthInfo};
 use crate::llm::{AkvRequestCacheOps, ChatRequest, LlmResponse, stream_chat_completion};
 use crate::mcp_hub::{McpHub, McpServerSpec, PermissionState};
 use crate::repl::PythonRepl;
-use crate::tools::{ToolExecCtx, describe_tool_call, execute_tool, tool_definitions};
+use crate::tools::{
+    ToolExecCtx, ToolImageAttachment, create_exclusive_spill_with_ext, describe_tool_call,
+    execute_tool, normalize_tool_args, tool_definitions,
+};
 use crate::{AcpConfig, CatalogModelInfo, PermissionMode, RuntimeMode};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,9 +25,13 @@ const MAX_TOOL_ROUNDS: usize = 48;
 /// Retain the latest 12 `role: "tool"` outputs verbatim on pure-attention models; older tool
 /// outputs are dropped statelessly via AKV `cache_ops` without mutating `SessionState::messages`.
 const AKV_KEEP_RECENT_TOOL_OUTPUTS: usize = 12;
-/// Under high context pressure (>=82% of `max_ctx`), tighten the pure-attention AKV tool window
-/// while still preserving the 4 most recent tool outputs and all non-tool turns.
+/// Under high context pressure (>=80% of `max_ctx`), tighten the pure-attention AKV tool window
+/// while still preserving the 4 most recent tool outputs and all non-tool turns, and trigger
+/// prefix-reusing LLM summary compaction on hybrid/multimodal sessions.
 const AKV_PRESSURE_KEEP_TOOL_OUTPUTS: usize = 4;
+const CONTEXT_PRESSURE_PCT: usize = 80;
+const SUMMARY_COMPACT_KEEP_TAIL: usize = 6;
+const SUMMARY_COMPACT_FAILURE_COOLDOWN_ROUNDS: usize = 6;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -95,28 +102,54 @@ struct SessionState {
     current_cancel: Arc<AtomicBool>,
     last_prompt_tokens: usize,
     last_max_ctx: usize,
+    /// Rounds to wait before retrying LLM summary compaction after a failure/truncation or recent compaction.
+    compaction_cooldown_rounds: usize,
 }
 
 impl SessionState {
+    /// Ensure `messages[0]` holds the static system prompt.
+    /// Once the first user turn has been recorded (`messages.len() > 1`), `messages[0]` is kept
+    /// strictly immutable so mid-session runtime switches never invalidate the KV prefix cache.
     fn ensure_system_prompt(&mut self) {
-        let prompt = build_static_system_prompt(
-            &self.cwd,
-            self.runtime,
-            self.mcp_hub.server_names(),
-            self.mcp_hub.tool_count(),
-        );
         if self.messages.is_empty() {
+            let prompt = build_static_system_prompt(
+                &self.cwd,
+                self.runtime,
+                self.mcp_hub.server_names(),
+                self.mcp_hub.tool_count(),
+            );
             self.messages.push(json!({
                 "role": "system",
                 "content": prompt,
             }));
             self.system_prompt_runtime = self.runtime;
-        } else if self.system_prompt_runtime != self.runtime {
+        } else if self.messages.len() == 1 && self.system_prompt_runtime != self.runtime {
+            // No conversation turns have been sent yet; safe to update the initial system prompt.
+            let prompt = build_static_system_prompt(
+                &self.cwd,
+                self.runtime,
+                self.mcp_hub.server_names(),
+                self.mcp_hub.tool_count(),
+            );
             self.messages[0] = json!({
                 "role": "system",
                 "content": prompt,
             });
             self.system_prompt_runtime = self.runtime;
+        }
+    }
+
+    /// Consume a pending mid-session runtime change as an append-only notice instead of mutating
+    /// `messages[0]`, preserving the live KV prefix cache across runtime switches.
+    fn take_runtime_switch_notice(&mut self) -> Option<String> {
+        if self.messages.len() > 1 && self.system_prompt_runtime != self.runtime {
+            self.system_prompt_runtime = self.runtime;
+            Some(build_runtime_switch_notice(
+                self.runtime,
+                self.mcp_hub.tool_count(),
+            ))
+        } else {
+            None
         }
     }
 
@@ -164,7 +197,8 @@ impl SessionState {
                     { "value": "off", "name": "Off" },
                     { "value": "low", "name": "Low" },
                     { "value": "medium", "name": "Medium" },
-                    { "value": "high", "name": "High" }
+                    { "value": "high", "name": "High" },
+                    { "value": "max", "name": "Max" }
                 ]
             },
             {
@@ -457,6 +491,7 @@ fn handle_incoming(
                         current_cancel: cancel,
                         last_prompt_tokens: 0,
                         last_max_ctx: live_health.as_ref().map_or(65_536, |h| h.max_ctx),
+                        compaction_cooldown_rounds: 0,
                     };
                     st.ensure_system_prompt();
 
@@ -732,7 +767,11 @@ fn apply_config_change(st: &mut SessionState, config_id: &str, value: &str) -> R
             let rt = RuntimeMode::parse(value)
                 .ok_or_else(|| format!("invalid runtime '{value}' (expected bash|python|both)"))?;
             st.runtime = rt;
-            st.ensure_system_prompt();
+            // Before the first user turn, update messages[0] directly; once turns exist, keep
+            // messages[0] immutable and emit an append-only notice on the next prompt/round.
+            if st.messages.len() <= 1 {
+                st.ensure_system_prompt();
+            }
             Ok(())
         }
         "preset" => {
@@ -800,15 +839,31 @@ fn run_prompt_turn(
     };
 
     // 2. Append the user's ACP content blocks as an OpenAI user message (including blob resources, S22).
-    let (user_msg, resource_warnings) = build_user_message(prompt_blocks, ready.health.vision);
+    let (mut user_msg, resource_warnings) = build_user_message(prompt_blocks, ready.health.vision);
     for warn in resource_warnings {
         transport.send_thought_chunk(&session_id, &format!("[context note] {warn}\n"));
     }
-    {
+    let stripped_for_non_vision = {
         let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
         st.last_max_ctx = ready.health.max_ctx;
         st.ensure_system_prompt();
+        if let Some(notice) = st.take_runtime_switch_notice() {
+            prepend_notice_to_user_msg(&mut user_msg, &notice);
+        }
         st.messages.push(user_msg);
+        if !ready.health.vision {
+            strip_all_images_from_history(&mut st.messages)
+        } else {
+            0
+        }
+    };
+    if stripped_for_non_vision > 0 {
+        transport.send_thought_chunk(
+            &session_id,
+            &format!(
+                "[context note] active model has no vision encoder; stripped {stripped_for_non_vision} earlier image message(s) from history\n"
+            ),
+        );
     }
 
     let max_output_tokens = cfg
@@ -820,6 +875,11 @@ fn run_prompt_turn(
         .min(ready.health.max_ctx / 2)
         .max(1024);
 
+    // Static session tool schema (all 5 built-in tools) so mid-session runtime switches never
+    // mutate the `<tools>` prefix rendered at token 0 in Qwen/Mistral/Gemma chat templates.
+    // `execute_tool` enforces the active `RuntimeMode`.
+    let session_tools_schema = tool_definitions(RuntimeMode::Both);
+
     // 3. Multi-step tool loop.
     for _round in 0..MAX_TOOL_ROUNDS {
         if cancel.load(Ordering::Acquire) {
@@ -827,12 +887,117 @@ fn run_prompt_turn(
             return Ok("cancelled");
         }
 
+        // Check for hybrid/multimodal context pressure and run prefix-reusing LLM summary
+        // compaction off-lock (preserving raw transcript to disk before compacting).
+        let maybe_compact_job = {
+            let mut st_guard = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+            let st = &mut *st_guard;
+            st.ensure_system_prompt();
+            if let Some(notice) = st.take_runtime_switch_notice() {
+                if st
+                    .messages
+                    .last()
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("user")
+                {
+                    prepend_notice_to_user_msg(st.messages.last_mut().unwrap(), &notice);
+                } else {
+                    st.messages.push(json!({
+                        "role": "user",
+                        "content": notice,
+                    }));
+                }
+            }
+            let high_pressure = st.last_prompt_tokens > 0
+                && st.last_prompt_tokens * 100 >= st.last_max_ctx * CONTEXT_PRESSURE_PCT;
+            let use_akv = ready.health.pure_attention && !messages_contain_images(&st.messages);
+            let leaving_akv = !use_akv && (st.akv_ever_dropped || !st.akv_dropped_indices.is_empty());
+            if st.compaction_cooldown_rounds > 0 {
+                st.compaction_cooldown_rounds -= 1;
+                None
+            } else if !use_akv && high_pressure && !leaving_akv {
+                find_safe_compaction_split(&st.messages, SUMMARY_COMPACT_KEEP_TAIL).map(|split| {
+                    (
+                        st.messages.clone(),
+                        split,
+                        st.thought_level,
+                        st.last_max_ctx,
+                    )
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some((pre_messages, split, c_thought, c_max_ctx)) = maybe_compact_job {
+            let pre_len = pre_messages.len();
+            let (c_thinking, c_effort) = c_thought.to_llm_flags();
+            match run_prefix_reusing_summary_compaction(
+                &ready.base_url,
+                &ready.health.model,
+                &pre_messages,
+                &session_tools_schema,
+                c_thinking,
+                c_effort,
+                c_max_ctx,
+                cfg.llm_timeout_secs,
+                mcp_hub.spill_dir(),
+                cancel,
+            ) {
+                CompactionOutcome::Cancelled => {
+                    mcp_hub.wait_in_flight_settled(Duration::from_secs(3));
+                    return Ok("cancelled");
+                }
+                CompactionOutcome::Compacted {
+                    summary,
+                    transcript_path,
+                } => {
+                    let applied_new_len = {
+                        let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+                        if st.messages.len() == pre_len {
+                            st.messages = rebuild_compacted_messages(
+                                &st.messages,
+                                split,
+                                &summary,
+                                Some(&transcript_path),
+                            );
+                            st.last_prompt_tokens = 0;
+                            st.compaction_cooldown_rounds = 2;
+                            st.akv_dropped_indices.clear();
+                            st.akv_ever_dropped = false;
+                            Some(st.messages.len())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(new_len) = applied_new_len {
+                        transport.send_thought_chunk(
+                            &session_id,
+                            &format!(
+                                "[context compacted ({pre_len} -> {new_len} messages); raw transcript saved to {}]\n",
+                                transcript_path.display()
+                            ),
+                        );
+                    } else {
+                        let _ = std::fs::remove_file(&transcript_path);
+                    }
+                }
+                CompactionOutcome::Fallback => {
+                    if let Ok(mut st) = sess_arc.lock() {
+                        st.compaction_cooldown_rounds = SUMMARY_COMPACT_FAILURE_COOLDOWN_ROUNDS;
+                        compact_old_tool_outputs(&mut st.messages);
+                    }
+                }
+            }
+        }
+
         let (messages_snapshot, cache_ops, runtime, thought_level, max_ctx) = {
             let mut st_guard = sess_arc.lock().map_err(|_| "session lock poisoned")?;
             let st = &mut *st_guard;
             st.ensure_system_prompt();
-            let high_pressure =
-                st.last_prompt_tokens > 0 && st.last_prompt_tokens * 100 >= st.last_max_ctx * 82;
+            let high_pressure = st.last_prompt_tokens > 0
+                && st.last_prompt_tokens * 100 >= st.last_max_ctx * CONTEXT_PRESSURE_PCT;
             let use_akv = ready.health.pure_attention && !messages_contain_images(&st.messages);
             let cache_ops = prepare_turn_context_policy(
                 &mut st.messages,
@@ -850,13 +1015,12 @@ fn run_prompt_turn(
             )
         };
 
-        let tools_schema = tool_definitions(runtime);
         let (enable_thinking, reasoning_effort) = thought_level.to_llm_flags();
         let req = ChatRequest {
             base_url: &ready.base_url,
             model: &ready.health.model,
             messages: &messages_snapshot,
-            tools: &tools_schema,
+            tools: &session_tools_schema,
             enable_thinking,
             reasoning_effort,
             temperature: 0.2,
@@ -869,13 +1033,88 @@ fn run_prompt_turn(
         let sid_c = session_id.clone();
         let tr_r = transport.clone();
         let tr_c = transport.clone();
+        let emitted_any = Arc::new(AtomicBool::new(false));
+        let ea_r = Arc::clone(&emitted_any);
+        let ea_c = Arc::clone(&emitted_any);
 
         let llm_res = stream_chat_with_akv_fallback(
             &req,
             Some(cancel),
-            move |chunk| tr_r.send_thought_chunk(&sid_r, chunk),
-            move |chunk| tr_c.send_message_chunk(&sid_c, chunk),
+            move |chunk| {
+                ea_r.store(true, Ordering::Release);
+                tr_r.send_thought_chunk(&sid_r, chunk);
+            },
+            move |chunk| {
+                ea_c.store(true, Ordering::Release);
+                tr_c.send_message_chunk(&sid_c, chunk);
+            },
         );
+
+        let llm_res = match llm_res {
+            Err(e)
+                if !emitted_any.load(Ordering::Acquire)
+                    && !cancel.load(Ordering::Acquire)
+                    && messages_contain_images(&messages_snapshot)
+                    && is_image_recoverable_rejection(&e) =>
+            {
+                // Server rejected a request containing images (context overflow, 413 body limit,
+                // decoded RGBA budget, dimension/pixel limit, or decode failure). Strip all image
+                // payloads from session history so the session never stays wedged, and retry once.
+                let retry_snapshot = {
+                    let mut st_guard = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+                    let st = &mut *st_guard;
+                    if strip_all_images_from_history(&mut st.messages) > 0 {
+                        let high_pressure = st.last_prompt_tokens > 0
+                            && st.last_prompt_tokens * 100 >= st.last_max_ctx * CONTEXT_PRESSURE_PCT;
+                        let use_akv =
+                            ready.health.pure_attention && !messages_contain_images(&st.messages);
+                        let retry_ops = prepare_turn_context_policy(
+                            &mut st.messages,
+                            &mut st.akv_dropped_indices,
+                            &mut st.akv_ever_dropped,
+                            use_akv,
+                            high_pressure,
+                        );
+                        Some((st.messages.clone(), retry_ops))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((retry_msgs, retry_ops)) = retry_snapshot {
+                    transport.send_thought_chunk(
+                        &session_id,
+                        &format!(
+                            "[context note] server rejected image payload ({e}); stripped image pixels from history and retrying once\n"
+                        ),
+                    );
+                    let retry_req = ChatRequest {
+                        base_url: &ready.base_url,
+                        model: &ready.health.model,
+                        messages: &retry_msgs,
+                        tools: &session_tools_schema,
+                        enable_thinking,
+                        reasoning_effort,
+                        temperature: 0.2,
+                        max_tokens: max_output_tokens.min(max_ctx / 2).max(512),
+                        timeout_secs: cfg.llm_timeout_secs,
+                        cache_ops: retry_ops.as_ref(),
+                    };
+                    let sid_r2 = session_id.clone();
+                    let sid_c2 = session_id.clone();
+                    let tr_r2 = transport.clone();
+                    let tr_c2 = transport.clone();
+                    stream_chat_with_akv_fallback(
+                        &retry_req,
+                        Some(cancel),
+                        move |chunk| tr_r2.send_thought_chunk(&sid_r2, chunk),
+                        move |chunk| tr_c2.send_message_chunk(&sid_c2, chunk),
+                    )
+                } else {
+                    Err(e)
+                }
+            }
+            other => other,
+        };
 
         let resp = match llm_res {
             Ok(r) => r,
@@ -950,6 +1189,7 @@ fn run_prompt_turn(
         };
 
         let mut cancelled_mid_batch = false;
+        let mut batch_images: Vec<ToolImageAttachment> = Vec::new();
         for (idx, tc) in resp.tool_calls.iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
                 cancelled_mid_batch = true;
@@ -966,7 +1206,7 @@ fn run_prompt_turn(
                 break;
             }
             let parsed_args: Value = match serde_json::from_str(&tc.arguments) {
-                Ok(v) => v,
+                Ok(v) => normalize_tool_args(&tc.name, &v),
                 Err(e) => {
                     let err_msg = format!("Error: invalid JSON arguments for {}: {e}", tc.name);
                     transport.send_tool_call(
@@ -1012,11 +1252,27 @@ fn run_prompt_turn(
                 None,
             );
 
+            let mut tool_content = outcome.model_output;
+            if let Some(img) = outcome.image_attachment {
+                if ready.health.vision && is_supported_m3tis_image_mime(&img.mime) {
+                    batch_images.push(img);
+                } else if !ready.health.vision {
+                    tool_content.push_str(
+                        "\n[note: active model has no vision encoder; image pixels were not attached]",
+                    );
+                } else {
+                    tool_content.push_str(&format!(
+                        "\n[note: image format {} is not supported by M3TiS vision (supported: PNG, JPEG, BMP, PPM/PGM); image pixels were not attached]",
+                        img.mime
+                    ));
+                }
+            }
+
             if let Ok(mut st) = sess_arc.lock() {
                 st.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc.id,
-                    "content": outcome.model_output,
+                    "content": tool_content,
                 }));
             }
         }
@@ -1026,57 +1282,358 @@ fn run_prompt_turn(
             mcp_hub.wait_in_flight_settled(Duration::from_secs(3));
             return Ok("cancelled");
         }
+
+        if !batch_images.is_empty() {
+            let mut parts: Vec<Value> = Vec::with_capacity(batch_images.len() * 2);
+            for img in batch_images {
+                parts.push(json!({ "type": "text", "text": format!("Image {}:", img.path) }));
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": img.data_url },
+                }));
+            }
+            if let Ok(mut st) = sess_arc.lock() {
+                st.messages.push(json!({
+                    "role": "user",
+                    "content": parts,
+                }));
+            }
+        }
     }
 
     Ok("max_turn_requests")
 }
 
 /// Build a strictly static system prompt prefix (zero timestamps, zero MCP schemas)
-/// so M3TiS KV prefix caching hits across every turn of the session.
+/// so M3TiS KV prefix caching hits across every turn of the session, including mid-session
+/// runtime switches.
 fn build_static_system_prompt(
     cwd: &Path,
     runtime: RuntimeMode,
     mcp_servers: &[String],
     mcp_tool_count: usize,
 ) -> String {
+    let active_desc = match runtime {
+        RuntimeMode::Bash => "bash (python is currently disabled; call only enabled code tools)",
+        RuntimeMode::Python => "python (bash is currently disabled; call only enabled code tools)",
+        RuntimeMode::Both => "both bash and python",
+    };
     let mut s = format!(
         "You are M3TiS, a local coding agent running in {}.\n\
-         Be concise, direct, and verify changes before claiming they work.\n\n\
+         Be concise, direct, and verify changes before claiming they work.\n\
+         Prefer the facts given by the task, files, and tool outputs (versions, paths, dates, data) over prior assumptions.\n\
+         Active code runtime: {active_desc}.\n\n\
          Tools:\n\
-         - Use read_file, edit_file, and write_file for reading and editing files (edit_file requires an exact unique match unless replace_all=true).\n",
+         - read_file: view text files (targeted line ranges or offset/limit for large files) or image files (PNG, JPEG, BMP, PPM/PGM).\n\
+         - edit_file: exact-text replacements in an existing file; combine multiple non-overlapping changes to one file in one call via `edits`.\n\
+         - write_file: create or overwrite a file.\n\
+         - bash: each call runs in a fresh shell in {} (`cd` does not carry over). Default timeout is 120s (pass `timeout_secs` up to 600; exceeding 64 MiB output stops the command's process group). Background jobs (`&`, `nohup`) survive normal return until the session closes; start persistent daemons with `setsid CMD > /tmp/NAME.log 2>&1 < /dev/null &` so they also survive timeouts and session exit. Long output keeps start and end and saves full output to a file. Prefer `rg` over `grep`.\n\
+         - python: stateful exploration, data processing, and scripting in a persistent Python/IPython REPL (variables and imports persist across calls).\n",
+        cwd.display(),
         cwd.display()
     );
-    if runtime.has_bash() {
-        s.push_str(
-            "- Use bash for git, rg, builds, tests, and Unix pipelines. Prefer rg over grep.\n",
-        );
-    }
-    if runtime.has_python() {
-        s.push_str(
-            "- Use python for stateful exploration, data processing, and scripting in a persistent Python/IPython REPL (variables and imports persist across calls).\n",
-        );
-    }
 
     if mcp_tool_count > 0 {
         let servers_list = mcp_servers.join(", ");
         s.push_str(&format!(
-            "\nExternal MCP tools ({mcp_tool_count} tools across servers: {servers_list}) are exposed via the local control plane (kept out of this prompt to preserve context):\n"
+            "\nExternal MCP tools ({mcp_tool_count} tools across servers: {servers_list}) are exposed via the local control plane (kept out of this prompt to preserve context):\n\
+             - In bash, use `m3tis-tool` (already on PATH):\n\
+               `m3tis-tool list` | `m3tis-tool search <query>` | `m3tis-tool schema <name>` | `m3tis-tool call [--json] <name> '<json>'`\n\
+               `m3tis-tool call` emits full untruncated output; filter or aggregate with `jq`, `rg`, or `python3` in one turn before returning results to context.\n\
+             - In python, use the preloaded `tools` object:\n\
+               `tools.list()`, `tools.search(q)`, `tools.schema(name)`, `tools.call(name, **kwargs)`.\n"
         ));
-        if runtime.has_bash() {
-            s.push_str(
-                "- In bash, use `m3tis-tool` (already on PATH):\n\
-                   `m3tis-tool list` | `m3tis-tool search <query>` | `m3tis-tool schema <name>` | `m3tis-tool call <name> '<json>'`\n\
-                   Pipe outputs freely through jq, rg, python3, or shell loops in a single turn.\n",
-            );
-        }
-        if runtime.has_python() {
-            s.push_str(
-                "- In python, use the preloaded `tools` object:\n\
-                   `tools.list()`, `tools.search(q)`, `tools.schema(name)`, `tools.call(name, **kwargs)`.\n",
-            );
-        }
     }
     s
+}
+
+fn build_runtime_switch_notice(runtime: RuntimeMode, mcp_tool_count: usize) -> String {
+    let mut parts = vec![format!("[Runtime switched to '{}'.", runtime.as_str())];
+    match runtime {
+        RuntimeMode::Bash => {
+            parts.push("Active code tool: bash (python is disabled).".to_owned());
+            if mcp_tool_count > 0 {
+                parts.push("Use `m3tis-tool` in bash for external MCP tools.".to_owned());
+            }
+        }
+        RuntimeMode::Python => {
+            parts.push("Active code tool: python persistent REPL (bash is disabled).".to_owned());
+            if mcp_tool_count > 0 {
+                parts.push("Use the preloaded `tools` object in python for external MCP tools.".to_owned());
+            }
+        }
+        RuntimeMode::Both => {
+            parts.push("Active code tools: both bash and python persistent REPL.".to_owned());
+            if mcp_tool_count > 0 {
+                parts.push(
+                    "Use `m3tis-tool` in bash or `tools` in python for external MCP tools."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let mut joined = parts.join(" ");
+    joined.push(']');
+    joined
+}
+
+fn prepend_notice_to_user_msg(user_msg: &mut Value, notice: &str) {
+    match user_msg.get_mut("content") {
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                *s = notice.to_owned();
+            } else {
+                *s = format!("{notice}\n\n{s}");
+            }
+        }
+        Some(Value::Array(parts)) => {
+            parts.insert(0, json!({ "type": "text", "text": notice }));
+        }
+        _ => {
+            user_msg["content"] = Value::String(notice.to_owned());
+        }
+    }
+}
+
+enum CompactionOutcome {
+    Compacted {
+        summary: String,
+        transcript_path: PathBuf,
+    },
+    Fallback,
+    Cancelled,
+}
+
+/// Matches pre-stream server rejections that can be caused by attached images (all real
+/// `m3tis serve` context/vision/body limits, every `m3tis-format/src/image.rs` codec/dimension/
+/// aspect-ratio error, and generic OpenAI context/payload errors).
+fn is_image_recoverable_rejection(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("out of range 1..")
+        || low.contains("max_ctx")
+        || low.contains("request body exceeds")
+        || low.contains("write chat request")
+        || low.contains("http 413")
+        || low.contains("payload too large")
+        || low.contains("context length")
+        || low.contains("maximum context")
+        || low.contains("exceeds the context")
+        || low.contains("prompt is too long")
+        || low.contains("input is too long")
+        || low.contains("vision")
+        || low.contains("image")
+        || low.contains("data uri")
+        || low.contains("base64")
+        || low.contains("smart_resize")
+        || low.contains("rgba")
+        || low.contains("png")
+        || low.contains("jpeg")
+        || low.contains("jpg")
+        || low.contains("bmp")
+        || low.contains("pnm")
+        || low.contains("ppm")
+        || low.contains("pgm")
+        || low.contains("deflate")
+        || low.contains("zlib")
+        || low.contains("huffman")
+        || low.contains("pixtral")
+}
+
+/// Strip ALL `image_url` parts across the entire session history, replacing each multimodal
+/// message's image parts with a text-only note while preserving all text parts. Returns the count
+/// of messages stripped.
+fn strip_all_images_from_history(messages: &mut [Value]) -> usize {
+    let mut stripped = 0usize;
+    for msg in messages.iter_mut() {
+        let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        if !parts
+            .iter()
+            .any(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+        {
+            continue;
+        }
+        let mut kept_text: Vec<String> = parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        kept_text.push(
+            "[Image pixels omitted: attached image payload exceeded server context, size, or vision limits. Resize or crop images via bash/python before reading again.]"
+                .to_owned(),
+        );
+        msg["content"] = Value::String(kept_text.join("\n"));
+        stripped += 1;
+    }
+    stripped
+}
+
+/// Find a safe tail boundary `split >= 2` in `messages` so that `messages[split..]` retains at
+/// least `min_keep_tail` recent messages (when available) without EVER starting on an orphaned
+/// `role: "tool"` message or detaching an injected `read_file` image message from its tool batch.
+fn find_safe_compaction_split(messages: &[Value], min_keep_tail: usize) -> Option<usize> {
+    if min_keep_tail == 0 || messages.len() <= min_keep_tail + 2 {
+        return None;
+    }
+    let target = messages
+        .len()
+        .saturating_sub(min_keep_tail)
+        .min(messages.len() - 1);
+    let role_at = |i: usize| messages[i].get("role").and_then(Value::as_str);
+
+    // Prefer splitting at a genuine `user` turn boundary (not an image message injected after a tool).
+    for i in (2..=target).rev() {
+        if role_at(i) == Some("user") && role_at(i - 1) != Some("tool") {
+            return Some(i);
+        }
+    }
+    // Single long turn with many tool rounds: split at an `assistant` turn boundary.
+    for i in (2..=target).rev() {
+        if role_at(i) == Some("assistant") {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Rebuild a compacted conversation preserving `messages[0]` byte-identically, recording the
+/// archived raw transcript path, and maintaining strict role alternation without orphaned tools.
+fn rebuild_compacted_messages(
+    messages: &[Value],
+    split: usize,
+    summary: &str,
+    transcript_path: Option<&Path>,
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len().saturating_sub(split) + 3);
+    if let Some(sys) = messages.first() {
+        out.push(sys.clone());
+    }
+    let archive_note = transcript_path
+        .map(|p| format!("\n\n[Full pre-compaction transcript archived at: {}]", p.display()))
+        .unwrap_or_default();
+    let tail_role = messages
+        .get(split)
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str);
+    if tail_role == Some("user") {
+        out.push(json!({
+            "role": "user",
+            "content": "[Context compacted] Summarize the progress, decisions, and state from the earlier conversation.",
+        }));
+        out.push(json!({
+            "role": "assistant",
+            "content": format!("{summary}{archive_note}"),
+        }));
+    } else {
+        out.push(json!({
+            "role": "user",
+            "content": format!("[Context compacted from earlier steps of this turn]{archive_note}\n\nSummary of progress so far:\n{summary}"),
+        }));
+    }
+    if split < messages.len() {
+        out.extend_from_slice(&messages[split..]);
+    }
+    out
+}
+
+/// Archive the full pre-compaction message history to an exclusive `0600` file, then append ONE
+/// summarization prompt onto the live cached prefix (keeping the exact same system prompt and tool
+/// schema so `m3tis serve` reuses ~100% of its KV/recurrent prefix cache).
+#[allow(clippy::too_many_arguments)]
+fn run_prefix_reusing_summary_compaction(
+    base_url: &str,
+    model: &str,
+    pre_messages: &[Value],
+    tools: &[Value],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    max_ctx: usize,
+    timeout_secs: u64,
+    spill_dir: &Path,
+    cancel: &AtomicBool,
+) -> CompactionOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return CompactionOutcome::Cancelled;
+    }
+    // If the trailing message is the brand-new `user` message just appended for this turn,
+    // summarize the exact already-cached prefix before it to avoid consecutive `user` messages
+    // and maximize KV prefix reuse.
+    let prefix_end = if pre_messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some("user")
+    {
+        pre_messages.len().saturating_sub(1)
+    } else {
+        pre_messages.len()
+    };
+    if prefix_end < 2 {
+        return CompactionOutcome::Fallback;
+    }
+
+    let raw_json = match serde_json::to_vec_pretty(pre_messages) {
+        Ok(b) => b,
+        Err(_) => return CompactionOutcome::Fallback,
+    };
+    let transcript_path = match create_exclusive_spill_with_ext(spill_dir, "transcript", "json", &raw_json)
+    {
+        Ok(p) => p,
+        Err(_) => return CompactionOutcome::Fallback,
+    };
+
+    let mut compact_messages = pre_messages[..prefix_end].to_vec();
+    compact_messages.push(json!({
+        "role": "user",
+        "content": "The context window is nearing capacity. Write a concise, factual handoff summary of this session so far:\n\
+                    1. User goal, requirements, and constraints.\n\
+                    2. Files read or modified (exact paths and key changes).\n\
+                    3. Commands, tests, or checks run and their exact outcomes.\n\
+                    4. Open issues and concrete next steps.\n\
+                    Preserve exact file paths, symbol names, error messages, and numbers. Do not call any tools; reply in plain text only.",
+    }));
+
+    let req = ChatRequest {
+        base_url,
+        model,
+        messages: &compact_messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+        temperature: 0.0,
+        max_tokens: (max_ctx / 2).clamp(512, 4096),
+        timeout_secs: timeout_secs.min(120),
+        cache_ops: None,
+    };
+
+    match stream_chat_completion(&req, Some(cancel), |_| {}, |_| {}) {
+        Ok(resp) if resp.cancelled || cancel.load(Ordering::Acquire) => {
+            let _ = std::fs::remove_file(&transcript_path);
+            CompactionOutcome::Cancelled
+        }
+        Ok(resp) => {
+            let summary = resp.content.trim();
+            if summary.is_empty() || resp.finish_reason == "length" {
+                let _ = std::fs::remove_file(&transcript_path);
+                CompactionOutcome::Fallback
+            } else {
+                CompactionOutcome::Compacted {
+                    summary: summary.to_owned(),
+                    transcript_path,
+                }
+            }
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&transcript_path);
+            if cancel.load(Ordering::Acquire) {
+                CompactionOutcome::Cancelled
+            } else {
+                CompactionOutcome::Fallback
+            }
+        }
+    }
 }
 
 fn is_supported_m3tis_image_mime(mime: &str) -> bool {
@@ -1624,6 +2181,7 @@ mod tests {
             current_cancel: cancel,
             last_prompt_tokens: 7000,
             last_max_ctx: 8192,
+            compaction_cooldown_rounds: 0,
         };
 
         // High-pressure pure-attention turn keeps 4 tool results -> latches index 3.
@@ -1822,5 +2380,277 @@ mod tests {
         assert!(!is_akv_boundary_rejection(
             "effective prompt length 9000 exceeds max_ctx 8192"
         ));
+    }
+
+    #[test]
+    fn runtime_switch_keeps_system_prompt_immutable_after_first_turn() {
+        let (transport, _rx, reader_handle) = AcpTransport::spawn(io::empty(), io::sink());
+        let permissions = Arc::new(Mutex::new(PermissionState::new(PermissionMode::Code)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mcp_hub = Arc::new(
+            McpHub::start(
+                format!("rt_prefix_{}", std::process::id()),
+                Path::new("/tmp"),
+                Path::new("/bin/true"),
+                &[],
+                transport,
+                Arc::clone(&permissions),
+                Arc::clone(&cancel),
+            )
+            .unwrap(),
+        );
+        let repl = Arc::new(Mutex::new(PythonRepl::new(
+            PathBuf::from("/tmp"),
+            mcp_hub.sock_path().to_path_buf(),
+            mcp_hub.bin_dir().to_path_buf(),
+        )));
+
+        let mut st = SessionState {
+            id: "rt-test".to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            model_id: "m".to_owned(),
+            thought_level: ThoughtLevel::Max,
+            runtime: RuntimeMode::Bash,
+            preset: "auto".to_owned(),
+            ark_gdn: "auto".to_owned(),
+            permissions,
+            mcp_hub,
+            repl,
+            messages: Vec::new(),
+            akv_dropped_indices: Vec::new(),
+            akv_ever_dropped: false,
+            system_prompt_runtime: RuntimeMode::Bash,
+            active_prompt: Arc::new(AtomicBool::new(false)),
+            current_cancel: cancel,
+            last_prompt_tokens: 0,
+            last_max_ctx: 32_768,
+            compaction_cooldown_rounds: 0,
+        };
+        st.ensure_system_prompt();
+        assert_eq!(st.messages.len(), 1);
+        assert!(
+            st.messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Active code runtime: bash")
+        );
+
+        // Pre-turn-1 switch updates messages[0] cleanly with no pending notice.
+        apply_config_change(&mut st, "runtime", "python").unwrap();
+        assert!(
+            st.messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Active code runtime: python")
+        );
+        assert!(st.take_runtime_switch_notice().is_none());
+
+        // Record turn 1; messages[0] is now frozen for KV prefix cache reuse.
+        let frozen_sys = st.messages[0].clone();
+        st.messages.push(json!({"role": "user", "content": "turn 1"}));
+        st.messages.push(json!({"role": "assistant", "content": "ok 1"}));
+
+        // Toggling python -> bash -> python before turn 2 produces no notice and preserves messages[0].
+        apply_config_change(&mut st, "runtime", "bash").unwrap();
+        apply_config_change(&mut st, "runtime", "python").unwrap();
+        assert_eq!(st.messages[0], frozen_sys);
+        assert!(st.take_runtime_switch_notice().is_none());
+
+        // Switching python -> both after turn 1 keeps messages[0] byte-identical and yields notice.
+        apply_config_change(&mut st, "runtime", "both").unwrap();
+        st.ensure_system_prompt();
+        assert_eq!(st.messages[0], frozen_sys);
+        let notice = st
+            .take_runtime_switch_notice()
+            .expect("mid-session runtime switch must emit append-only notice");
+        assert!(notice.contains("Runtime switched to 'both'"));
+        assert!(st.take_runtime_switch_notice().is_none());
+
+        // ThoughtLevel::Max is exposed in config_options_json.
+        let opts = st.config_options_json(&[], None);
+        let tl_opts = opts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "thought_level")
+            .unwrap()["options"]
+            .as_array()
+            .unwrap();
+        assert!(tl_opts.iter().any(|o| o["value"] == "max"));
+
+        let _ = reader_handle.join();
+    }
+
+    #[test]
+    fn compaction_split_preserves_alternation_and_never_orphans_tools_or_images() {
+        // Case 1: Multi-turn history with an injected read_file image user message right after a tool.
+        let msgs = vec![
+            json!({"role": "system", "content": "SYS"}),
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "Image a.png"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "Image a.png:"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}),
+            json!({"role": "assistant", "content": "saw image"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({"role": "assistant", "content": "ans 2"}),
+            json!({"role": "user", "content": "turn 3"}),
+            json!({"role": "assistant", "content": "ans 3"}),
+            json!({"role": "user", "content": "turn 4"}),
+        ];
+        // min_keep_tail = 0 returns None safely without indexing out of bounds.
+        assert_eq!(find_safe_compaction_split(&msgs, 0), None);
+
+        // With min_keep_tail = 6 (target = 5), index 4 is an injected image message preceded by
+        // `tool`, so split skips index 4 and lands on the assistant boundary at index 5.
+        let split = find_safe_compaction_split(&msgs, 6).expect("split found");
+        assert_eq!(split, 5);
+        assert_ne!(split, 3, "must never split on tool message");
+        assert_ne!(split, 4, "must never detach image message from its read_file tool result");
+
+        // With min_keep_tail = 4 -> target = 7; lands cleanly on genuine user turn at index 6.
+        let split_u = find_safe_compaction_split(&msgs, 4).expect("user split");
+        assert_eq!(split_u, 6);
+        let rebuilt = rebuild_compacted_messages(
+            &msgs,
+            split_u,
+            "Summary of turn 1.",
+            Some(Path::new("/tmp/transcript-1.json")),
+        );
+        assert_eq!(rebuilt[0], msgs[0]);
+        assert_eq!(rebuilt[1]["role"], "user");
+        assert_eq!(rebuilt[2]["role"], "assistant");
+        assert!(
+            rebuilt[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("/tmp/transcript-1.json")
+        );
+        assert_eq!(rebuilt[3], msgs[6]);
+        // Verify no consecutive user messages and no orphaned tool messages.
+        for w in rebuilt.windows(2) {
+            assert!(
+                !(w[0]["role"] == "user" && w[1]["role"] == "user"),
+                "consecutive user messages: {rebuilt:?}"
+            );
+        }
+
+        // Case 2: Single huge turn with 1 user prompt and 6 tool rounds.
+        let mut single = vec![
+            json!({"role": "system", "content": "SYS"}),
+            json!({"role": "user", "content": "big task"}),
+        ];
+        for i in 0..6 {
+            single.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            single.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": format!("out {i}")}));
+        }
+        let split_s = find_safe_compaction_split(&single, 4).expect("assistant split");
+        assert_eq!(single[split_s]["role"], "assistant");
+        let rebuilt_s = rebuild_compacted_messages(
+            &single,
+            split_s,
+            "Completed steps 0..3.",
+            Some(Path::new("/tmp/transcript-2.json")),
+        );
+        assert_eq!(rebuilt_s[0], single[0]);
+        assert_eq!(rebuilt_s[1]["role"], "user");
+        assert_eq!(rebuilt_s[2]["role"], "assistant");
+        assert_eq!(rebuilt_s[3]["role"], "tool");
+    }
+
+    #[test]
+    fn image_recoverable_rejection_matches_real_m3tis_serve_errors_and_strips_all_images() {
+        for real_err in [
+            "prompt 70000 tokens out of range 1..65536",
+            "images require at least 70000 tokens, exceeding max_ctx 65536",
+            "m3tis serve error: effective prompt length 70000 exceeds max_ctx 65536",
+            "request body exceeds 64 MiB",
+            "write chat request: Connection reset by peer (os error 104)",
+            "write chat request: Broken pipe (os error 32)",
+            "HTTP 413: Payload Too Large",
+            "this model does not have a vision encoder",
+            "image aspect ratio 300.0 exceeds 200",
+            "missing PNG IHDR or IDAT",
+            "unsupported BMP compression 3 bpp=32 (only BI_RGB=0 supported)",
+            "unsupported BMP bit depth 8 (expected 24 or 32)",
+            "unsupported PNM maxval 65535 (expected 255)",
+            "unsupported JPEG SOF marker 0xFFC9",
+            "invalid deflate Huffman code",
+            "invalid zlib header checksum",
+            "truncated JPEG entropy stream",
+            "decoded image 4000x4000 (64000000 bytes) exceeds remaining decoded-image budget (100 bytes)",
+            "image has 100000000 pixels, exceeding 64000000 limit",
+            "image dimensions 20000x100 out of range 1..=16384",
+        ] {
+            assert!(
+                is_image_recoverable_rejection(real_err),
+                "must match real server error: {real_err}"
+            );
+        }
+        assert!(!is_image_recoverable_rejection("connection refused"));
+        assert!(!is_image_recoverable_rejection("internal model panic"));
+
+        // Verify EVERY Err(...) string literal in `crates/m3tis-format/src/image.rs` is matched!
+        let image_rs_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../m3tis-format/src/image.rs");
+        let image_src = std::fs::read_to_string(&image_rs_path)
+            .expect("read m3tis-format/src/image.rs");
+        let mut checked = 0usize;
+        let bytes = image_src.as_bytes();
+        let mut i = 0usize;
+        while i + 4 < bytes.len() {
+            if &bytes[i..i + 4] == b"Err(" {
+                // Find the opening string literal inside this Err(...) call (within 64 bytes).
+                let window_end = (i + 64).min(bytes.len());
+                if let Some(q_rel) = bytes[i + 4..window_end].iter().position(|&b| b == b'"') {
+                    let s_start = i + 4 + q_rel + 1;
+                    let mut s_end = s_start;
+                    while s_end < bytes.len() {
+                        if bytes[s_end] == b'\\' && s_end + 1 < bytes.len() {
+                            s_end += 2;
+                            continue;
+                        }
+                        if bytes[s_end] == b'"' {
+                            break;
+                        }
+                        s_end += 1;
+                    }
+                    let lit = &image_src[s_start..s_end];
+                    // Skip I/O wrapper errors like "open {}: {e}" / "read {}: {e}" that only run on local files.
+                    if !lit.starts_with("open ") && !lit.starts_with("read ") && !lit.starts_with("stat ") {
+                        assert!(
+                            is_image_recoverable_rejection(lit),
+                            "unmatched error literal in m3tis-format/src/image.rs: {lit:?}"
+                        );
+                        checked += 1;
+                    }
+                    i = s_end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        assert!(
+            checked >= 50,
+            "expected >= 50 image.rs error literals checked, got {checked}"
+        );
+
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "Image a.png:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ]}),
+            json!({"role": "assistant", "content": "saw a"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "Image b.png:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB=="}},
+            ]}),
+            json!({"role": "user", "content": "follow up"}),
+        ];
+        assert_eq!(strip_all_images_from_history(&mut msgs), 2);
+        assert!(!messages_contain_images(&msgs));
+        assert!(msgs[1]["content"].as_str().unwrap().contains("Image a.png:"));
+        assert!(msgs[3]["content"].as_str().unwrap().contains("Image b.png:"));
+        assert_eq!(msgs[4]["content"], json!("follow up"));
     }
 }

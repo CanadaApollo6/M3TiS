@@ -2676,7 +2676,9 @@ fn socket_accept_loop(
     state: Arc<HubState>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let _poller_guard = crate::tools::HubPollerGuard::enter(state.session_id.clone());
     while !shutdown.load(Ordering::Acquire) {
+        let _ = crate::tools::poll_tracked_bash_run_files();
         match listener.accept() {
             Ok((stream, _)) => {
                 if shutdown.load(Ordering::Acquire) {
@@ -2688,7 +2690,7 @@ fn socket_accept_loop(
                     .spawn(move || handle_socket_client(stream, &s));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(Duration::from_millis(10));
             }
             Err(_) => break,
         }

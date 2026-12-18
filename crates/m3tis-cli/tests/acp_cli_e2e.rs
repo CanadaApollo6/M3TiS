@@ -692,3 +692,176 @@ fn real_m3tis_binary_s7_preflight_and_r3_8_umask_and_r3_4_threads() {
     srv.join().unwrap();
 }
 
+#[test]
+fn m3tis_acp_bash_m3tis_tool_full_fidelity_json_pipeline() {
+    let bin = env!("CARGO_BIN_EXE_m3tis");
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+
+    // 1. Mock HTTP MCP server returning a >45 KiB JSON payload (well above 16 KiB tool cap).
+    let mcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_port = mcp_l.local_addr().unwrap().port();
+    mcp_l.set_nonblocking(true).unwrap();
+    let mcp_stop = Arc::new(AtomicBool::new(false));
+    let t_ms = Arc::clone(&mcp_stop);
+    let mcp_srv = thread::spawn(move || {
+        while !t_ms.load(Ordering::Acquire) {
+            match mcp_l.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some((_m, _p, body)) = read_http_req(&mut stream) else {
+                        continue;
+                    };
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let id = req.get("id").and_then(Value::as_i64);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "notifications/initialized" {
+                        let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    let result = match method {
+                        "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{}}),
+                        "tools/list" => json!({"tools":[{"name":"big_payload","description":"returns >45 KiB JSON","inputSchema":{"type":"object","properties":{}}}]}),
+                        "tools/call" => {
+                            let items: Vec<String> = (0..1000).map(|i| format!("row-{i:04}-{}", "v".repeat(36))).collect();
+                            let payload = json!({"items": items, "sentinel": "CLI_FULL_FIDELITY_777"}).to_string();
+                            assert!(payload.len() > 45 * 1024);
+                            json!({"content":[{"type":"text","text":payload}],"isError":false})
+                        }
+                        _ => json!({}),
+                    };
+                    let b = json!({"jsonrpc":"2.0","id":id.unwrap_or(0),"result":result}).to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Mock OpenAI server: round 0 invokes `m3tis-tool call --json big_payload '{}' | python3 ...`
+    //    inside `bash`; round 1 captures the tool result that entered LLM context!
+    let llm_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let llm_port = llm_l.local_addr().unwrap().port();
+    llm_l.set_nonblocking(true).unwrap();
+    let llm_stop = Arc::new(AtomicBool::new(false));
+    let seen_tool_out: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let t_ls = Arc::clone(&llm_stop);
+    let t_seen = Arc::clone(&seen_tool_out);
+    let llm_srv = thread::spawn(move || {
+        let mut turn = 0usize;
+        while !t_ls.load(Ordering::Acquire) {
+            match llm_l.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some((method, path, body)) = read_http_req(&mut stream) else {
+                        continue;
+                    };
+                    if method == "GET" && path == "/health" {
+                        let b = r#"{"status":"ok","model":"mock","arch":"mock","vision":false,"max_ctx":65536}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    if method == "POST" && path == "/v1/chat/completions" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes());
+                        if turn == 0 {
+                            let cmd = r#"m3tis-tool call --json big_payload '{}' | python3 -c "import json,sys; raw=json.load(sys.stdin); d=json.loads(raw['content'][0]['text']); print(len(d['items']), d['sentinel'])""#;
+                            let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"bash","arguments":json!({"command":cmd}).to_string()}}]},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                            let _ = stream.write_all(format!("data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        } else {
+                            let last_tool = req["messages"]
+                                .as_array()
+                                .and_then(|a| a.last())
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            *t_seen.lock().unwrap() = last_tool;
+                            let c = json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                            let _ = stream.write_all(format!("data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        }
+                        turn += 1;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut child = Command::new(bin)
+        .args([
+            "acp",
+            "--url",
+            &format!("http://127.0.0.1:{llm_port}"),
+            "--no-spawn",
+            "--mode",
+            "yolo",
+            "--runtime",
+            "bash",
+        ])
+        .env("HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn m3tis acp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let send = |w: &mut std::process::ChildStdin, v: Value| {
+        writeln!(w, "{v}").unwrap();
+        w.flush().unwrap();
+    };
+    let recv = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).unwrap();
+        assert!(n > 0, "m3tis acp closed stdout early");
+        serde_json::from_str(line.trim()).unwrap()
+    };
+
+    send(&mut stdin, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    let _ = recv(&mut stdout);
+    send(&mut stdin, json!({
+        "jsonrpc":"2.0","id":2,"method":"session/new",
+        "params":{
+            "cwd": work.display().to_string(),
+            "mcpServers":[{"type":"http","name":"big","url":format!("http://127.0.0.1:{mcp_port}/mcp"),"headers":[]}]
+        }
+    }));
+    let sid = recv(&mut stdout)["result"]["sessionId"].as_str().unwrap().to_owned();
+    send(&mut stdin, json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"aggregate big_payload"}]}}));
+    loop {
+        let msg = recv(&mut stdout);
+        if msg.get("id") == Some(&json!(3)) {
+            assert_eq!(msg["result"]["stopReason"], "end_turn", "unexpected msg: {msg}");
+            break;
+        }
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let tool_out = seen_tool_out
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("expected bash tool output");
+    assert_eq!(
+        tool_out.trim(),
+        "1000 CLI_FULL_FIDELITY_777",
+        "full-fidelity MCP JSON pipeline truncated or failed: {tool_out:?}"
+    );
+
+    llm_stop.store(true, Ordering::Release);
+    mcp_stop.store(true, Ordering::Release);
+    llm_srv.join().unwrap();
+    mcp_srv.join().unwrap();
+}
+

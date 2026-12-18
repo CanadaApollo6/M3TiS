@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1203,20 +1203,35 @@ fn tools_edit_safety_write_diff_outside_cwd_permission_and_bash_spill() {
     assert!(r_big.model_output.len() <= 33 * 1024);
     assert!(r_big.model_output.contains("truncated at 32 KiB limit"));
 
-    // 11. S15: Bash timeout still fires at 1s even when shell leader exits and a background child holds pipes open.
-    let t_bash = Instant::now();
+    // 11. S15 / oppi: File-redirected bash returns immediately when a background job holds stdout
+    //     open (no pipe hang, zero drainer threads), while foreground commands still time out at 1s.
+    let t_bg = Instant::now();
     let b_bg = execute_tool(
         &ctx,
         "t13",
         "bash",
-        &json!({"command": "(sleep 4) &", "timeout_secs": 1}),
+        &json!({"command": "(sleep 1) & echo BG_RETURNED", "timeout_secs": 2}),
     );
-    assert!(!b_bg.ok);
-    assert!(b_bg.model_output.contains("timed out"));
+    assert!(b_bg.ok, "background job should return immediately: {}", b_bg.model_output);
+    assert!(b_bg.model_output.contains("BG_RETURNED"));
     assert!(
-        t_bash.elapsed() < Duration::from_secs(3),
-        "bash background pipe holder outlived timeout: {:?}",
-        t_bash.elapsed()
+        t_bg.elapsed() < Duration::from_millis(800),
+        "bash blocked on background job holding stdout: {:?}",
+        t_bg.elapsed()
+    );
+    let t_fg = Instant::now();
+    let b_fg = execute_tool(
+        &ctx,
+        "t13_fg",
+        "bash",
+        &json!({"command": "sleep 60", "timeout_secs": 1}),
+    );
+    assert!(!b_fg.ok);
+    assert!(b_fg.model_output.contains("timed out"));
+    assert!(
+        t_fg.elapsed() < Duration::from_secs(3),
+        "foreground timeout outlived deadline: {:?}",
+        t_fg.elapsed()
     );
 
     // 12. S16: Python REPL captures both native subprocess stdout and Python stdout cleanly.
@@ -2175,19 +2190,34 @@ fn round2_regressions_r2_1_to_r2_4_and_open_s_items() {
         r_bnd.model_output.len()
     );
 
-    // 6. S15: Nested `timeout 3 sleep 3 &` in bash still returns at ~1s without blocking on pipe join!
+    // 6. S15 / oppi: `timeout 2 sleep 2 &` returns immediately without blocking on stdout, while
+    //    `timeout 3 sleep 3 & sleep 60` times out cleanly at ~1s without leaking drainer threads.
+    let t_s15_bg = Instant::now();
+    let b_s15_bg = execute_tool(
+        &ctx,
+        "r2_s15_bg",
+        "bash",
+        &json!({"command": "timeout 2 sleep 2 & echo BG_OK", "timeout_secs": 2}),
+    );
+    assert!(b_s15_bg.ok, "unexpected error: {}", b_s15_bg.model_output);
+    assert!(b_s15_bg.model_output.contains("BG_OK"));
+    assert!(
+        t_s15_bg.elapsed() < Duration::from_millis(800),
+        "background command held bash for {:?}",
+        t_s15_bg.elapsed()
+    );
     let t_s15 = Instant::now();
     let b_s15 = execute_tool(
         &ctx,
         "r2_s15",
         "bash",
-        &json!({"command": "timeout 3 sleep 3 &", "timeout_secs": 1}),
+        &json!({"command": "timeout 3 sleep 3 & sleep 60", "timeout_secs": 1}),
     );
     assert!(!b_s15.ok);
     assert!(b_s15.model_output.contains("timed out"));
     assert!(
-        t_s15.elapsed() < Duration::from_millis(2200),
-        "nested timeout background task held bash for {:?}",
+        t_s15.elapsed() < Duration::from_millis(2500),
+        "foreground timeout held bash for {:?}",
         t_s15.elapsed()
     );
 
@@ -2861,12 +2891,12 @@ fn round3_regressions_s13_https_s17_pipe_s20_trailer_r3_1_to_r3_8() {
         .collect();
     assert!(leftover_tmps.is_empty(), "R2-1: staged temp file leaked: {leftover_tmps:?}");
 
-    // 8. R3-4: Timed-out bash with detached descendant leaves ZERO lingering pipe-drainer threads!
+    // 8. R3-4: Timed-out bash with a background descendant leaves ZERO lingering threads!
     let r3_4 = execute_tool(
         &ctx,
         "r3_4",
         "bash",
-        &json!({"command": "timeout 3 sleep 3 &", "timeout_secs": 1}),
+        &json!({"command": "timeout 2 sleep 2 & sleep 60", "timeout_secs": 1}),
     );
     assert!(!r3_4.ok);
     assert!(r3_4.model_output.contains("timed out"));
@@ -3823,6 +3853,1582 @@ srv.serve_forever()
     let _ = ext_other_host.kill();
     let _ = ext_other_host.wait();
     let _ = stop_managed_daemon(&state_dir, port);
+}
+
+fn send_rpc(w: &mut UnixStream, v: Value) {
+    writeln!(w, "{v}").unwrap();
+    w.flush().unwrap();
+}
+
+fn read_rpc(r: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    let n = r.read_line(&mut line).unwrap();
+    assert!(n > 0, "ACP stream closed early");
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+#[test]
+fn oppi_bash_background_survival_timeout_progress_bar_and_line_truncation() {
+    use m3tis_acp::tools::{ToolExecCtx, execute_tool};
+
+    struct PidGuard(Option<i32>);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                if let Some(p) = rustix::process::Pid::from_raw(pid) {
+                    let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+                }
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let spill = tmp.path().join("spills");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&spill).unwrap();
+
+    let (mut c_drain, a) = UnixStream::pair().unwrap();
+    let _drain_t = thread::spawn(move || {
+        let mut sink = [0u8; 4096];
+        while c_drain.read(&mut sink).unwrap_or(0) > 0 {}
+    });
+    let (transport, _rx, _rh) = AcpTransport::spawn(BufReader::new(a.try_clone().unwrap()), a);
+    let perms = Arc::new(Mutex::new(PermissionState::new(PermissionMode::Yolo)));
+    let repl = Arc::new(Mutex::new(PythonRepl::new(
+        ws.clone(),
+        tmp.path().join("no.sock"),
+        tmp.path().to_path_buf(),
+    )));
+    let cancel_false = AtomicBool::new(false);
+    let ctx = ToolExecCtx {
+        session_id: "oppi_bash",
+        cwd: &ws,
+        sock_path: &tmp.path().join("no.sock"),
+        bin_dir: tmp.path(),
+        spill_dir: &spill,
+        runtime: RuntimeMode::Bash,
+        transport: &transport,
+        permissions: &perms,
+        repl: &repl,
+        cancel: &cancel_false,
+    };
+
+    // Write a tiny HTTP server script that prints its port+pid without redirecting stdout/stderr.
+    let srv_script = ws.join("bg_srv.py");
+    fs::write(
+        &srv_script,
+        r#"import http.server, os, sys
+body = sys.argv[1].encode()
+port_file = sys.argv[2]
+pid_file = sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, fmt, *a):
+        sys.stderr.write((fmt % a) + "\n")
+        sys.stderr.flush()
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(pid_file, "w") as f:
+    f.write(str(os.getpid()))
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+print("SERVER_LISTENING", flush=True)
+srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    // 1. oppi `bg_server_no_redirect`: background server WITHOUT stdout/stderr redirect returns
+    //    immediately and keeps serving HTTP across subsequent bash calls without SIGPIPE.
+    let port1_f = ws.join("p1.txt");
+    let pid1_f = ws.join("pid1.txt");
+    let t0 = Instant::now();
+    let r_bg = execute_tool(
+        &ctx,
+        "oppi_bg1",
+        "bash",
+        &json!({
+            "command": format!(
+                "python3 bg_srv.py OPPI_BG_OK {} {} & for i in $(seq 1 40); do [ -s {} ] && break; sleep 0.05; done; echo STARTED",
+                port1_f.display(),
+                pid1_f.display(),
+                port1_f.display()
+            ),
+            "timeout_secs": 5
+        }),
+    );
+    let _g1 = PidGuard(fs::read_to_string(&pid1_f).ok().and_then(|s| s.trim().parse().ok()));
+    assert!(r_bg.ok, "bg_server_no_redirect failed: {}", r_bg.model_output);
+    assert!(r_bg.model_output.contains("STARTED"));
+    assert!(t0.elapsed() < Duration::from_secs(3), "blocked on bg server: {:?}", t0.elapsed());
+
+    let p1: u16 = fs::read_to_string(&port1_f).unwrap().trim().parse().unwrap();
+    let r_fetch1 = execute_tool(
+        &ctx,
+        "oppi_bg1_fetch",
+        "bash",
+        &json!({
+            "command": format!(
+                "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{p1}/').read().decode())\""
+            )
+        }),
+    );
+    assert!(r_fetch1.ok, "fetch failed: {}", r_fetch1.model_output);
+    assert_eq!(r_fetch1.model_output.trim(), "OPPI_BG_OK");
+    drop(_g1);
+
+    // 2. Deterministic timeout + setsid survival (Findings 2 / Probes P1 + P2):
+    //    - A `setsid` server WITH a custom SIGINT handler (like uvicorn/Node/Go) SURVIVES timeout.
+    //    - A foreground `trap '' INT; while :; do :; done` busy loop IS KILLED on timeout!
+    let srv_sigint = ws.join("bg_srv_sigint.py");
+    fs::write(
+        &srv_sigint,
+        r#"import http.server, os, signal, sys
+signal.signal(signal.SIGINT, lambda *a: None)
+body = sys.argv[1].encode()
+port_file = sys.argv[2]
+pid_file = sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(pid_file, "w") as f:
+    f.write(str(os.getpid()))
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let port2_f = ws.join("p2.txt");
+    let pid2_f = ws.join("pid2.txt");
+    let fg_pid_f = ws.join("fg_pid.txt");
+    let r_to = execute_tool(
+        &ctx,
+        "oppi_to_bg",
+        "bash",
+        &json!({
+            "command": format!(
+                "setsid python3 bg_srv_sigint.py SURVIVED_TIMEOUT {} {} > /dev/null 2>&1 < /dev/null & for i in $(seq 1 40); do [ -s {} ] && break; sleep 0.05; done; trap '' INT; ( echo $BASHPID > {}; while :; do :; done )",
+                port2_f.display(),
+                pid2_f.display(),
+                port2_f.display(),
+                fg_pid_f.display()
+            ),
+            "timeout_secs": 1
+        }),
+    );
+    let _g2 = PidGuard(fs::read_to_string(&pid2_f).ok().and_then(|s| s.trim().parse().ok()));
+    assert!(!r_to.ok);
+    assert!(r_to.model_output.contains("timed out"), "got: {}", r_to.model_output);
+    assert!(
+        r_to.model_output.contains("setsid"),
+        "missing actionable setsid recovery hint: {}",
+        r_to.model_output
+    );
+
+    // Foreground `trap '' INT` busy loop MUST be dead (deterministic full-group SIGKILL).
+    let fg_pid: i32 = fs::read_to_string(&fg_pid_f).unwrap().trim().parse().unwrap();
+    let mut fg_dead = false;
+    for _ in 0..20 {
+        let stat = fs::read_to_string(format!("/proc/{fg_pid}/stat")).ok();
+        if stat.is_none() || stat.as_deref().is_some_and(|s| s.contains(") Z ")) {
+            fg_dead = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(fg_dead, "foreground `trap '' INT` busy loop {fg_pid} survived timeout!");
+
+    // And the `setsid` server (even with a custom SIGINT handler!) MUST still serve HTTP 200!
+    let p2: u16 = fs::read_to_string(&port2_f).unwrap().trim().parse().unwrap();
+    let r_fetch2 = execute_tool(
+        &ctx,
+        "oppi_to_fetch",
+        "bash",
+        &json!({
+            "command": format!(
+                "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{p2}/').read().decode())\""
+            )
+        }),
+    );
+    assert!(r_fetch2.ok, "setsid server died on timeout: {}", r_fetch2.model_output);
+    assert_eq!(r_fetch2.model_output.trim(), "SURVIVED_TIMEOUT");
+    drop(_g2);
+
+    // 2b. Output cap (Finding 1 / Probes P3 + P4):
+    //     - Foreground runaway `yes` is killed rapidly on hitting 64 MiB and never stalls finalize.
+    let t_cap = Instant::now();
+    let r_cap = execute_tool(
+        &ctx,
+        "oppi_yes_cap",
+        "bash",
+        &json!({"command": "yes", "timeout_secs": 10}),
+    );
+    assert!(!r_cap.ok);
+    assert!(
+        r_cap.model_output.contains("output exceeded 64 MiB limit"),
+        "expected 64 MiB cap error, got: {}",
+        &r_cap.model_output[..r_cap.model_output.len().min(300)]
+    );
+    assert!(
+        t_cap.elapsed() < Duration::from_secs(3),
+        "runaway `yes` took too long to cap/finalize: {:?}",
+        t_cap.elapsed()
+    );
+    // Clean up the 64 MiB spill file from `yes` before checking progress_bar spill count.
+    for entry in fs::read_dir(&spill).unwrap().flatten() {
+        let p = entry.path();
+        assert!(
+            fs::metadata(&p).unwrap().len() <= 64 * 1024 * 1024,
+            "spill file exceeded 64 MiB"
+        );
+        let _ = fs::remove_file(&p);
+    }
+
+    //     - Background runaway `yes &` has its deleted run-file truncated periodically in tmpfs,
+    //       surviving 65 intervening commands (P8), delayed start past 2s (P5), and per-session
+    //       isolation when another session closes (P6 + P7).
+    let yes_pid_f = ws.join("yes_bg.pid");
+    let r_bg_yes = execute_tool(
+        &ctx,
+        "oppi_yes_bg",
+        "bash",
+        &json!({
+            "command": format!("yes & echo $! > {}", yes_pid_f.display()),
+            "timeout_secs": 5
+        }),
+    );
+    let yes_pid: i32 = fs::read_to_string(&yes_pid_f).unwrap().trim().parse().unwrap();
+    let _g_yes = PidGuard(Some(yes_pid));
+    assert!(r_bg_yes.ok);
+    // P8: 65 quick commands must NOT evict the live `yes &` entry!
+    for i in 0..65 {
+        let rt = execute_tool(&ctx, &format!("p8_{i}"), "bash", &json!({"command": "true"}));
+        assert!(rt.ok);
+    }
+    thread::sleep(Duration::from_millis(250));
+    let bg_fd_size = fs::metadata(format!("/proc/{yes_pid}/fd/1"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    drop(_g_yes);
+    assert!(
+        bg_fd_size < 256 * 1024 * 1024,
+        "P8: background `yes &` grew deleted run file to {} MiB without truncation!",
+        bg_fd_size / (1024 * 1024)
+    );
+
+    // P5: Delayed background writer `{ sleep 2.2; exec yes; } &` stays tracked past 2s idle!
+    let p5_pid_f = ws.join("p5.pid");
+    let r_p5 = execute_tool(
+        &ctx,
+        "oppi_p5",
+        "bash",
+        &json!({
+            "command": format!("{{ sleep 2.2; exec yes; }} & echo $! > {}", p5_pid_f.display()),
+            "timeout_secs": 5
+        }),
+    );
+    let p5_pid: i32 = fs::read_to_string(&p5_pid_f).unwrap().trim().parse().unwrap();
+    let _g_p5 = PidGuard(Some(p5_pid));
+    assert!(r_p5.ok);
+    thread::sleep(Duration::from_millis(2500));
+    let p5_sz = fs::metadata(format!("/proc/{p5_pid}/fd/1"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    drop(_g_p5);
+    assert!(
+        p5_sz < 256 * 1024 * 1024,
+        "P5: delayed background `yes` grew deleted run file to {} MiB!",
+        p5_sz / (1024 * 1024)
+    );
+
+    // P6 + P7: Session isolation on hub drop.
+    // - Session B runs `yes &`, Session A runs `yes &`.
+    // - Closing Session A kills Session A's `yes` (P6) while keeping Session B's `yes` tracked & bounded (P7).
+    // - Closing Session B kills Session B's `yes`.
+    let hub_a = McpHub::start(
+        "sess_p6_a".to_owned(),
+        &ws,
+        &PathBuf::from("/bin/true"),
+        &[],
+        transport.clone(),
+        Arc::clone(&perms),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let hub_b = McpHub::start(
+        "sess_p7_b".to_owned(),
+        &ws,
+        &PathBuf::from("/bin/true"),
+        &[],
+        transport.clone(),
+        Arc::clone(&perms),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let ctx_a = ToolExecCtx {
+        session_id: "sess_p6_a",
+        cwd: &ws,
+        sock_path: hub_a.sock_path(),
+        bin_dir: hub_a.bin_dir(),
+        spill_dir: hub_a.spill_dir(),
+        runtime: RuntimeMode::Bash,
+        transport: &transport,
+        permissions: &perms,
+        repl: &repl,
+        cancel: &cancel_false,
+    };
+    let ctx_b = ToolExecCtx {
+        session_id: "sess_p7_b",
+        cwd: &ws,
+        sock_path: hub_b.sock_path(),
+        bin_dir: hub_b.bin_dir(),
+        spill_dir: hub_b.spill_dir(),
+        runtime: RuntimeMode::Bash,
+        transport: &transport,
+        permissions: &perms,
+        repl: &repl,
+        cancel: &cancel_false,
+    };
+    let pid_a_f = ws.join("p6_a.pid");
+    let pid_b_f = ws.join("p7_b.pid");
+    assert!(execute_tool(&ctx_a, "p6_a", "bash", &json!({"command": format!("yes & echo $! > {}", pid_a_f.display())})).ok);
+    assert!(execute_tool(&ctx_b, "p7_b", "bash", &json!({"command": format!("yes & echo $! > {}", pid_b_f.display())})).ok);
+    let pid_a: i32 = fs::read_to_string(&pid_a_f).unwrap().trim().parse().unwrap();
+    let pid_b: i32 = fs::read_to_string(&pid_b_f).unwrap().trim().parse().unwrap();
+    let _ga_fallback = PidGuard(Some(pid_a));
+    let _gb_fallback = PidGuard(Some(pid_b));
+
+    drop(hub_a);
+    let mut a_dead = false;
+    for _ in 0..20 {
+        let stat = fs::read_to_string(format!("/proc/{pid_a}/stat")).ok();
+        if stat.is_none() || stat.as_deref().is_some_and(|s| s.contains(") Z ")) {
+            a_dead = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(a_dead, "P6: closing session A left its background `yes` ({pid_a}) alive!");
+
+    thread::sleep(Duration::from_millis(250));
+    let b_sz = fs::metadata(format!("/proc/{pid_b}/fd/1"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(
+        b_sz < 256 * 1024 * 1024,
+        "P7: closing session A broke tracking for session B's `yes` ({} MiB)!",
+        b_sz / (1024 * 1024)
+    );
+    drop(hub_b);
+    let mut b_dead = false;
+    for _ in 0..20 {
+        let stat = fs::read_to_string(format!("/proc/{pid_b}/stat")).ok();
+        if stat.is_none() || stat.as_deref().is_some_and(|s| s.contains(") Z ")) {
+            b_dead = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(b_dead, "P6: closing session B left its background `yes` ({pid_b}) alive!");
+
+    // P5s + P6s: Unredirected `setsid` writers stay bounded via O(1) F_SETLEASE tracking even
+    // after a delayed start AND even after their originating session hub closes!
+    let hub_s = McpHub::start(
+        "sess_p6s".to_owned(),
+        &ws,
+        &PathBuf::from("/bin/true"),
+        &[],
+        transport.clone(),
+        Arc::clone(&perms),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let ctx_s = ToolExecCtx {
+        session_id: "sess_p6s",
+        cwd: &ws,
+        sock_path: hub_s.sock_path(),
+        bin_dir: hub_s.bin_dir(),
+        spill_dir: hub_s.spill_dir(),
+        runtime: RuntimeMode::Bash,
+        transport: &transport,
+        permissions: &perms,
+        repl: &repl,
+        cancel: &cancel_false,
+    };
+    let p6s_pid_f = ws.join("p6s.pid");
+    assert!(
+        execute_tool(
+            &ctx_s,
+            "p6s",
+            "bash",
+            &json!({"command": format!("setsid sh -c 'echo $$ > {}; sleep 0.3; exec yes' & for i in $(seq 1 40); do [ -s {} ] && break; sleep 0.02; done", p6s_pid_f.display(), p6s_pid_f.display())})
+        )
+        .ok
+    );
+    let p6s_pid: i32 = fs::read_to_string(&p6s_pid_f).unwrap().trim().parse().unwrap();
+    let _g_p6s = PidGuard(Some(p6s_pid));
+    // Close session hub BEFORE `yes` even begins flooding (exercises both P5s delayed start and P6s session close!).
+    drop(hub_s);
+    thread::sleep(Duration::from_millis(600));
+    let p6s_sz = fs::metadata(format!("/proc/{p6s_pid}/fd/1"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    drop(_g_p6s);
+    assert!(
+        p6s_sz < 256 * 1024 * 1024,
+        "P5s/P6s: unredirected `setsid` grew deleted run file to {} MiB!",
+        p6s_sz / (1024 * 1024)
+    );
+
+    // Ensure no leftover bash-run-* files remain in spill dir.
+    for entry in fs::read_dir(&spill).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(!name.starts_with("bash-run-"), "leaked bash run file: {name}");
+        let _ = fs::remove_file(entry.path());
+    }
+
+    // 3. oppi `progress_bar`: 60 KB of `\r` updates collapses cleanly inline with ZERO spill files!
+    let spills_before = fs::read_dir(&spill).unwrap().count();
+    let r_prog = execute_tool(
+        &ctx,
+        "oppi_prog",
+        "bash",
+        &json!({
+            "command": "python3 -c \"import sys\nfor i in range(1, 3001):\n  sys.stdout.write(f'Downloading artifact {i:04d}/3000\\r')\nsys.stdout.write('Downloading artifact 3000/3000 DONE\\n')\""
+        }),
+    );
+    assert!(r_prog.ok);
+    assert_eq!(r_prog.model_output, "Downloading artifact 3000/3000 DONE\n");
+    assert_eq!(
+        fs::read_dir(&spill).unwrap().count(),
+        spills_before,
+        "collapsed progress bar should not create a spill file"
+    );
+
+    // 4. oppi `long_output`: 1,000 lines (~60 KB) keeps 1/3 head + 2/3 tail on line boundaries
+    //    with rg/sed hints and an exact 0600 spill file.
+    let r_long = execute_tool(
+        &ctx,
+        "oppi_long",
+        "bash",
+        &json!({
+            "command": "python3 -c \"for i in range(1, 1001): print(f'LINE-{i:04d}: payload_' + 'a'*45)\""
+        }),
+    );
+    assert!(r_long.ok);
+    assert!(r_long.model_output.len() <= 18 * 1024);
+    assert!(r_long.model_output.contains("LINE-0001:"));
+    assert!(r_long.model_output.contains("LINE-1000:"));
+    assert!(r_long.model_output.contains("Full output"));
+    assert!(r_long.model_output.contains("1000 lines"));
+    assert!(r_long.model_output.contains("rg -n"));
+    assert!(r_long.model_output.contains("sed -n"));
+    // Verify the tail starts cleanly on a complete line boundary (`LINE-`).
+    let after_marker = r_long.model_output.split("] ...\n\n").nth(1).expect("marker split");
+    assert!(
+        after_marker.starts_with("LINE-"),
+        "tail did not align on line boundary: {:?}",
+        &after_marker[..after_marker.len().min(40)]
+    );
+    let spill_entry = fs::read_dir(&spill)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .next()
+        .expect("spill file");
+    let spill_mode = fs::metadata(&spill_entry).unwrap().permissions().mode() & 0o777;
+    assert_eq!(spill_mode, 0o600);
+    assert_eq!(fs::read_to_string(&spill_entry).unwrap().lines().count(), 1000);
+}
+
+#[test]
+fn oppi_edit_multi_edit_diff_aliases_missing_args_and_image_read() {
+    use m3tis_acp::tools::{ToolExecCtx, describe_tool_call, execute_tool};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let spill = tmp.path().join("spills");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&spill).unwrap();
+
+    let (mut c_drain, a) = UnixStream::pair().unwrap();
+    let _drain_t = thread::spawn(move || {
+        let mut sink = [0u8; 4096];
+        while c_drain.read(&mut sink).unwrap_or(0) > 0 {}
+    });
+    let (transport, _rx, _rh) = AcpTransport::spawn(BufReader::new(a.try_clone().unwrap()), a);
+    let perms = Arc::new(Mutex::new(PermissionState::new(PermissionMode::Yolo)));
+    let repl = Arc::new(Mutex::new(PythonRepl::new(
+        ws.clone(),
+        tmp.path().join("no.sock"),
+        tmp.path().to_path_buf(),
+    )));
+    let cancel_false = AtomicBool::new(false);
+    let ctx = ToolExecCtx {
+        session_id: "oppi_tools",
+        cwd: &ws,
+        sock_path: &tmp.path().join("no.sock"),
+        bin_dir: tmp.path(),
+        spill_dir: &spill,
+        runtime: RuntimeMode::Bash,
+        transport: &transport,
+        permissions: &perms,
+        repl: &repl,
+        cancel: &cancel_false,
+    };
+
+    // 1. Aliases on write_file, read_file (offset/limit as strings), bash (cmd/timeoutSeconds).
+    let w_alias = execute_tool(
+        &ctx,
+        "a_write",
+        "write_file",
+        &json!({
+            "filePath": "multi.rs",
+            "contents": "fn alpha() -> i32 { 1 }\nfn mid1() {}\nfn mid2() {}\nfn mid3() {}\nfn beta() -> i32 { 2 }\nfn mid4() {}\nfn mid5() {}\nfn gamma() -> i32 { 3 }\n"
+        }),
+    );
+    assert!(w_alias.ok, "write alias failed: {}", w_alias.model_output);
+
+    let r_alias = execute_tool(
+        &ctx,
+        "a_read",
+        "read_file",
+        &json!({"file_path": "multi.rs", "offset": "5", "limit": "2"}),
+    );
+    assert!(r_alias.ok, "read alias failed: {}", r_alias.model_output);
+    assert!(r_alias.model_output.contains("5| fn beta()"));
+    assert!(r_alias.model_output.contains("6| fn mid4()"));
+    assert!(!r_alias.model_output.contains("7| fn mid5()"));
+
+    let (kind, title, locs) = describe_tool_call(
+        "read_file",
+        &json!({"file_path": "multi.rs", "offset": "5"}),
+        &ws,
+    );
+    assert_eq!(kind, "read");
+    assert!(title.contains("multi.rs"));
+    assert_eq!(locs[0]["line"], json!(5));
+
+    let b_alias = execute_tool(
+        &ctx,
+        "a_bash",
+        "bash",
+        &json!({"cmd": "echo ALIAS_OK", "timeoutSeconds": "10"}),
+    );
+    assert!(b_alias.ok);
+    assert_eq!(b_alias.model_output.trim(), "ALIAS_OK");
+
+    // 2. Atomic multi-edit with aliases inside `edits[]` + changed-line diff in model_output.
+    let e_multi = execute_tool(
+        &ctx,
+        "a_multi",
+        "edit_file",
+        &json!({
+            "file_path": "multi.rs",
+            "edits": [
+                {"old_string": "fn alpha() -> i32 { 1 }", "new_string": "fn alpha() -> i32 { 10 }"},
+                {"oldText": "fn beta() -> i32 { 2 }", "newText": "fn beta() -> i32 { 20 }"},
+                {"old": "fn gamma() -> i32 { 3 }", "new": "fn gamma() -> i32 { 30 }"}
+            ]
+        }),
+    );
+    assert!(e_multi.ok, "multi-edit failed: {}", e_multi.model_output);
+    assert!(e_multi.model_output.contains("- fn alpha() -> i32 { 1 }"), "diff: {}", e_multi.model_output);
+    assert!(e_multi.model_output.contains("+ fn alpha() -> i32 { 10 }"), "diff: {}", e_multi.model_output);
+    assert!(e_multi.model_output.contains("+ fn beta() -> i32 { 20 }"), "diff: {}", e_multi.model_output);
+    assert!(e_multi.model_output.contains("+ fn gamma() -> i32 { 30 }"), "diff: {}", e_multi.model_output);
+    let after_multi = fs::read_to_string(ws.join("multi.rs")).unwrap();
+    assert!(after_multi.contains("{ 10 }") && after_multi.contains("{ 20 }") && after_multi.contains("{ 30 }"));
+
+    // 3. Multi-edit atomicity: failing or overlapping second edit leaves file untouched!
+    let e_fail_missing = execute_tool(
+        &ctx,
+        "a_multi_fail",
+        "edit_file",
+        &json!({
+            "path": "multi.rs",
+            "edits": [
+                {"old_text": "{ 10 }", "new_text": "{ 999 }"},
+                {"old_text": "DOES_NOT_EXIST", "new_text": "x"}
+            ]
+        }),
+    );
+    assert!(!e_fail_missing.ok);
+    assert!(e_fail_missing.model_output.contains("No changes were written"));
+    assert_eq!(fs::read_to_string(ws.join("multi.rs")).unwrap(), after_multi);
+
+    let e_fail_overlap = execute_tool(
+        &ctx,
+        "a_multi_overlap",
+        "edit_file",
+        &json!({
+            "path": "multi.rs",
+            "edits": [
+                {"old_text": "fn alpha() -> i32 { 10 }", "new_text": "X"},
+                {"old_text": "i32 { 10 }", "new_text": "Y"}
+            ]
+        }),
+    );
+    assert!(!e_fail_overlap.ok);
+    assert!(e_fail_overlap.model_output.contains("overlap"));
+    assert_eq!(fs::read_to_string(ws.join("multi.rs")).unwrap(), after_multi);
+
+    // 4. Full-schema missing-arg and invalid-timeout errors name missing, unknown, and all params.
+    let bad_read = execute_tool(&ctx, "a_bad1", "read_file", &json!({"bogus_key": "x"}));
+    assert!(!bad_read.ok);
+    assert!(bad_read.model_output.contains("missing required argument \"path\""));
+    assert!(bad_read.model_output.contains("Unknown argument \"bogus_key\""));
+    assert!(bad_read.model_output.contains("read_file takes:"));
+
+    let bad_edit = execute_tool(&ctx, "a_bad2", "edit_file", &json!({"path": "multi.rs", "extra": 1}));
+    assert!(!bad_edit.ok);
+    assert!(bad_edit.model_output.contains("\"old_text\""));
+    assert!(bad_edit.model_output.contains("Unknown argument \"extra\""));
+    assert!(bad_edit.model_output.contains("edit_file takes:"));
+
+    let bad_timeout = execute_tool(&ctx, "a_bad3", "bash", &json!({"command": "true", "timeout_secs": 0}));
+    assert!(!bad_timeout.ok);
+    assert!(bad_timeout.model_output.contains("positive integer"));
+
+    let bad_limit = execute_tool(&ctx, "a_bad4", "read_file", &json!({"path": "multi.rs", "limit": 0}));
+    assert!(!bad_limit.ok);
+    assert!(bad_limit.model_output.contains("positive integer"));
+
+    // 4b. Edge cases (Findings 7, 8, 9):
+    //     - Trailing-newline-only edit shows -1/+1 and `(no trailing newline)` instead of -0/+0.
+    fs::write(ws.join("eof_nl.txt"), "abc").unwrap();
+    let e_nl = execute_tool(
+        &ctx,
+        "a_eof_nl",
+        "edit_file",
+        &json!({"path": "eof_nl.txt", "old_text": "abc", "new_text": "abc\n"}),
+    );
+    assert!(e_nl.ok, "eof_nl edit failed: {}", e_nl.model_output);
+    assert!(e_nl.model_output.contains("-1/+1"), "got: {}", e_nl.model_output);
+    assert!(e_nl.model_output.contains("(no trailing newline)"), "got: {}", e_nl.model_output);
+
+    //     - Stringified `replace_all: "true"`, stringified JSON `edits`, and `old_text: null` with `edits`.
+    fs::write(ws.join("str_args.txt"), "foo 1\nfoo 2\nbar 3\n").unwrap();
+    let e_ra = execute_tool(
+        &ctx,
+        "a_str_ra",
+        "edit_file",
+        &json!({"path": "str_args.txt", "old_text": "foo", "new_text": "baz", "replace_all": "true"}),
+    );
+    assert!(e_ra.ok, "string replace_all failed: {}", e_ra.model_output);
+    assert_eq!(fs::read_to_string(ws.join("str_args.txt")).unwrap(), "baz 1\nbaz 2\nbar 3\n");
+
+    let e_str_edits = execute_tool(
+        &ctx,
+        "a_str_edits",
+        "edit_file",
+        &json!({
+            "path": "str_args.txt",
+            "old_text": null,
+            "edits": "[{\"old_string\":\"bar 3\",\"new_string\":\"qux 3\"}]"
+        }),
+    );
+    assert!(e_str_edits.ok, "stringified edits with null old_text failed: {}", e_str_edits.model_output);
+    assert_eq!(fs::read_to_string(ws.join("str_args.txt")).unwrap(), "baz 1\nbaz 2\nqux 3\n");
+
+    //     - Plain text starting with `GIF89a` is read as UTF-8 text, NOT misclassified as GIF!
+    fs::write(ws.join("gif_note.txt"), "GIF89a is a header string in plain text\n").unwrap();
+    let r_gif_txt = execute_tool(&ctx, "a_gif_txt", "read_file", &json!({"path": "gif_note.txt"}));
+    assert!(r_gif_txt.ok);
+    assert!(r_gif_txt.image_attachment.is_none());
+    assert!(r_gif_txt.model_output.contains("GIF89a is a header string"));
+
+    //     - R2 Finding 2: tiny PNG bomb declaring 20000x20000 dimensions is NOT base64-attached!
+    let bomb_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+        0x00, 0x00, 0x4E, 0x20, 0x00, 0x00, 0x4E, 0x20, // 20000 x 20000
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(ws.join("bomb.png"), &bomb_png).unwrap();
+    let r_bomb = execute_tool(&ctx, "a_bomb_png", "read_file", &json!({"path": "bomb.png"}));
+    assert!(r_bomb.ok);
+    assert!(r_bomb.image_attachment.is_none(), "20000x20000 PNG bomb must not attach pixels");
+    assert!(r_bomb.model_output.contains("exceed M3TiS vision limits"));
+
+    // 5. Image read_file returns labeled metadata + base64 PNG attachment, AND ACP agent injects
+    //    it as a labeled multimodal user message to vision servers (and omits pixels on non-vision).
+    // Minimal valid 2x2 PNG (IHDR width=2, height=2).
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG sig
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, // 2x2
+        0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A, 0x73, // RGB + CRC
+        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let img_path = ws.join("sample.png");
+    fs::write(&img_path, &png_bytes).unwrap();
+
+    let r_img = execute_tool(&ctx, "a_img", "read_file", &json!({"path": "sample.png"}));
+    assert!(r_img.ok, "image read failed: {}", r_img.model_output);
+    assert!(r_img.model_output.contains("sample.png"));
+    assert!(r_img.model_output.contains("image/png"));
+    assert!(r_img.model_output.contains("2x2"));
+    let att = r_img.image_attachment.expect("expected image_attachment");
+    assert_eq!(att.mime, "image/png");
+    assert!(att.data_url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+
+    // Full ACP vision roundtrip: round 0 calls read_file("sample.png"), round 1 receives labeled
+    // image_url in a follow-up user message.
+    for supports_vision in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let t_stop = Arc::clone(&stop);
+        let t_seen = Arc::clone(&seen);
+        let srv = thread::spawn(move || {
+            let mut turn = 0usize;
+            while !t_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Some((method, path, body)) = read_http_req(&mut stream) else {
+                            continue;
+                        };
+                        if method == "GET" && path == "/health" {
+                            let b = json!({"status":"ok","model":"vis-mock","arch":"mock","vision":supports_vision,"max_ctx":32768,"pure_attention":false}).to_string();
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if method == "POST" && path == "/v1/chat/completions" {
+                            let req: Value = serde_json::from_slice(&body).unwrap();
+                            t_seen.lock().unwrap().push(req);
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if turn == 0 {
+                                let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"img1","type":"function","function":{"name":"read_file","arguments":json!({"file_path":"sample.png"}).to_string()}}]},"finish_reason":null}]});
+                                let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                                let _ = stream.write_all(format!("data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                            } else {
+                                let c = json!({"choices":[{"index":0,"delta":{"content":"inspected"},"finish_reason":null}]});
+                                let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                                let _ = stream.write_all(format!("data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                            }
+                            turn += 1;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (c_sock, a_sock) = UnixStream::pair().unwrap();
+        let cfg = AcpConfig {
+            server_url: format!("http://127.0.0.1:{port}"),
+            m3tis_bin: PathBuf::from("/bin/true"),
+            default_model: Some("vis-mock".to_owned()),
+            default_mode: PermissionMode::Yolo,
+            default_runtime: RuntimeMode::Bash,
+            default_preset: None,
+            catalog: Vec::new(),
+            preflight_target: None,
+            ark_gdn_dir: None,
+            extra_serve_args: Vec::new(),
+            no_spawn: true,
+            stop_on_exit: false,
+            state_dir: tmp.path().join(format!("st_{supports_vision}")),
+            llm_timeout_secs: 30,
+        };
+        let agent_t = thread::spawn(move || {
+            run_agent_on_streams(cfg, BufReader::new(a_sock.try_clone().unwrap()), a_sock).unwrap();
+        });
+        let mut cw = c_sock.try_clone().unwrap();
+        let mut cr = BufReader::new(c_sock);
+        send_rpc(&mut cw, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+        let _ = read_rpc(&mut cr);
+        send_rpc(&mut cw, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws.display().to_string(),"mcpServers":[]}}));
+        let sid = read_rpc(&mut cr)["result"]["sessionId"].as_str().unwrap().to_owned();
+        send_rpc(&mut cw, json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"view sample.png"}]}}));
+        loop {
+            let m = read_rpc(&mut cr);
+            if m.get("id") == Some(&json!(3)) {
+                assert_eq!(m["result"]["stopReason"], "end_turn");
+                break;
+            }
+        }
+        drop(cw);
+        drop(cr);
+        agent_t.join().unwrap();
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let msgs2 = reqs[1]["messages"].as_array().unwrap();
+        if supports_vision {
+            let last = msgs2.last().unwrap();
+            assert_eq!(last["role"], "user");
+            let parts = last["content"].as_array().expect("expected multimodal parts");
+            assert!(parts[0]["text"].as_str().unwrap().contains("sample.png"));
+            assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        } else {
+            let last = msgs2.last().unwrap();
+            assert_eq!(last["role"], "tool");
+            assert!(last["content"].as_str().unwrap().contains("no vision encoder"));
+        }
+    }
+
+    // 6. Finding 5 regression: if attaching a read_file image overflows max_ctx, the agent strips
+    //    image_url into a text note, retries once cleanly, and keeps the session usable on the next turn!
+    let l_ovf = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p_ovf = l_ovf.local_addr().unwrap().port();
+    l_ovf.set_nonblocking(true).unwrap();
+    let stop_ovf = Arc::new(AtomicBool::new(false));
+    let seen_ovf: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let t_so = Arc::clone(&stop_ovf);
+    let t_vo = Arc::clone(&seen_ovf);
+    let srv_ovf = thread::spawn(move || {
+        let mut req_no = 0usize;
+        while !t_so.load(Ordering::Acquire) {
+            match l_ovf.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some((method, path, body)) = read_http_req(&mut stream) else {
+                        continue;
+                    };
+                    if method == "GET" && path == "/health" {
+                        let b = r#"{"status":"ok","model":"vis-ovf","arch":"mock","vision":true,"max_ctx":8192,"pure_attention":false}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    if method == "POST" && path == "/v1/chat/completions" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        t_vo.lock().unwrap().push(req);
+                        req_no += 1;
+                        if req_no == 1 {
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ovf1","type":"function","function":{"name":"read_file","arguments":json!({"path":"sample.png"}).to_string()}}]},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                            let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        } else if req_no == 2 {
+                            // Turn 1 image succeeds (image remains in history!).
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let c = json!({"choices":[{"index":0,"delta":{"content":"saw_first_image"},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                            let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        } else if req_no == 3 {
+                            // Later turn rejects with the EXACT real `m3tis serve` HTTP 400 error!
+                            let err = r#"{"error":{"message":"prompt 70000 tokens out of range 1..8192","type":"invalid_request_error"}}"#;
+                            let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}", err.len());
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let c = json!({"choices":[{"index":0,"delta":{"content":"recovered_without_image"},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                            let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+    let (co, ao) = UnixStream::pair().unwrap();
+    let cfg_o = AcpConfig {
+        server_url: format!("http://127.0.0.1:{p_ovf}"),
+        m3tis_bin: PathBuf::from("/bin/true"),
+        default_model: Some("vis-ovf".to_owned()),
+        default_mode: PermissionMode::Yolo,
+        default_runtime: RuntimeMode::Bash,
+        default_preset: None,
+        catalog: Vec::new(),
+        preflight_target: None,
+        ark_gdn_dir: None,
+        extra_serve_args: Vec::new(),
+        no_spawn: true,
+        stop_on_exit: false,
+        state_dir: tmp.path().join("st_ovf"),
+        llm_timeout_secs: 30,
+    };
+    let at_o = thread::spawn(move || {
+        run_agent_on_streams(cfg_o, BufReader::new(ao.try_clone().unwrap()), ao).unwrap();
+    });
+    let mut cwo = co.try_clone().unwrap();
+    let mut cro = BufReader::new(co);
+    send_rpc(&mut cwo, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    let _ = read_rpc(&mut cro);
+    send_rpc(&mut cwo, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws.display().to_string(),"mcpServers":[]}}));
+    let sid_o = read_rpc(&mut cro)["result"]["sessionId"].as_str().unwrap().to_owned();
+    for (rid, txt) in [(3, "read huge image"), (4, "follow-up turn")] {
+        send_rpc(&mut cwo, json!({"jsonrpc":"2.0","id":rid,"method":"session/prompt","params":{"sessionId":sid_o,"prompt":[{"type":"text","text":txt}]}}));
+        loop {
+            let m = read_rpc(&mut cro);
+            if m.get("id") == Some(&json!(rid)) {
+                assert_eq!(m["result"]["stopReason"], "end_turn", "turn {rid} failed: {m}");
+                break;
+            }
+        }
+    }
+    drop(cwo);
+    drop(cro);
+    at_o.join().unwrap();
+    stop_ovf.store(true, Ordering::Release);
+    srv_ovf.join().unwrap();
+    let ovf_reqs = seen_ovf.lock().unwrap();
+    assert_eq!(ovf_reqs.len(), 4, "expected 4 requests (tool, ok-with-img, later-turn-400, retry-stripped)");
+    // Request 2 (later turn) had the earlier image and got real `out of range 1..8192` 400;
+    // Request 3 (automatic retry) stripped ALL images from history cleanly!
+    assert!(ovf_reqs[2]["messages"].to_string().contains("\"image_url\""));
+    let retry_str = ovf_reqs[3]["messages"].to_string();
+    assert!(!retry_str.contains("\"image_url\""), "retry still contained image_url: {retry_str}");
+    assert!(retry_str.contains("Image pixels omitted"));
+
+    // 7. R3 regression: real codec error (`missing PNG IHDR or IDAT`) recovers cleanly AND
+    //    switching to a non-vision model proactively strips earlier images before sending!
+    let l_r3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p_r3 = l_r3.local_addr().unwrap().port();
+    l_r3.set_nonblocking(true).unwrap();
+    let stop_r3 = Arc::new(AtomicBool::new(false));
+    let health_vision = Arc::new(AtomicBool::new(true));
+    let seen_r3: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let t_sr3 = Arc::clone(&stop_r3);
+    let t_hv = Arc::clone(&health_vision);
+    let t_vr3 = Arc::clone(&seen_r3);
+    let srv_r3 = thread::spawn(move || {
+        let mut req_no = 0usize;
+        while !t_sr3.load(Ordering::Acquire) {
+            match l_r3.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some((method, path, body)) = read_http_req(&mut stream) else {
+                        continue;
+                    };
+                    if method == "GET" && path == "/health" {
+                        let vis = t_hv.load(Ordering::Acquire);
+                        let b = json!({"status":"ok","model":"vis-r3","arch":"mock","vision":vis,"max_ctx":8192,"pure_attention":false}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    if method == "POST" && path == "/v1/chat/completions" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        let has_img = req["messages"].to_string().contains("\"image_url\"");
+                        t_vr3.lock().unwrap().push(req);
+                        req_no += 1;
+                        if req_no == 1 {
+                            // Turn 1: read_file("sample.png")
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"r3i1","type":"function","function":{"name":"read_file","arguments":json!({"path":"sample.png"}).to_string()}}]},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                            let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        } else if req_no == 2 {
+                            // Real `image.rs` codec error (`missing PNG IHDR or IDAT`)!
+                            let err = r#"{"error":{"message":"missing PNG IHDR or IDAT","type":"invalid_request_error"}}"#;
+                            let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}", err.len());
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if req_no == 4 {
+                            // Turn 2: attach another image while vision=true
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"r3i2","type":"function","function":{"name":"read_file","arguments":json!({"path":"sample.png"}).to_string()}}]},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                            let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        } else if !t_hv.load(Ordering::Acquire) && has_img {
+                            // Non-vision model MUST never even receive an image after proactive stripping!
+                            let err = r#"{"error":{"message":"this model does not have a vision encoder","type":"invalid_request_error"}}"#;
+                            let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}", err.len());
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let c = json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]});
+                            let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                            let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+    let (cr3, ar3) = UnixStream::pair().unwrap();
+    let cfg_r3 = AcpConfig {
+        server_url: format!("http://127.0.0.1:{p_r3}"),
+        m3tis_bin: PathBuf::from("/bin/true"),
+        default_model: Some("vis-r3".to_owned()),
+        default_mode: PermissionMode::Yolo,
+        default_runtime: RuntimeMode::Bash,
+        default_preset: None,
+        catalog: Vec::new(),
+        preflight_target: None,
+        ark_gdn_dir: None,
+        extra_serve_args: Vec::new(),
+        no_spawn: true,
+        stop_on_exit: false,
+        state_dir: tmp.path().join("st_r3"),
+        llm_timeout_secs: 30,
+    };
+    let at_r3 = thread::spawn(move || {
+        run_agent_on_streams(cfg_r3, BufReader::new(ar3.try_clone().unwrap()), ar3).unwrap();
+    });
+    let mut cw3 = cr3.try_clone().unwrap();
+    let mut cr3_r = BufReader::new(cr3);
+    send_rpc(&mut cw3, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    let _ = read_rpc(&mut cr3_r);
+    send_rpc(&mut cw3, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws.display().to_string(),"mcpServers":[]}}));
+    let sid3 = read_rpc(&mut cr3_r)["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    // Turn 1: `missing PNG IHDR or IDAT` triggers strip + retry cleanly!
+    send_rpc(&mut cw3, json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid3,"prompt":[{"type":"text","text":"turn 1"}]}}));
+    loop {
+        let m = read_rpc(&mut cr3_r);
+        if m.get("id") == Some(&json!(3)) {
+            assert_eq!(m["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    // Turn 2: attaches an image cleanly while vision=true
+    send_rpc(&mut cw3, json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":sid3,"prompt":[{"type":"text","text":"turn 2"}]}}));
+    loop {
+        let m = read_rpc(&mut cr3_r);
+        if m.get("id") == Some(&json!(4)) {
+            assert_eq!(m["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    // Switch active engine to non-vision (`health.vision = false`) before Turn 3:
+    // proactive stripping removes earlier images BEFORE sending Turn 3 (zero 400 round-trips!).
+    health_vision.store(false, Ordering::Release);
+    send_rpc(&mut cw3, json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":sid3,"prompt":[{"type":"text","text":"turn 3 text only"}]}}));
+    loop {
+        let m = read_rpc(&mut cr3_r);
+        if m.get("id") == Some(&json!(5)) {
+            assert_eq!(m["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    drop(cw3);
+    drop(cr3_r);
+    at_r3.join().unwrap();
+    stop_r3.store(true, Ordering::Release);
+    srv_r3.join().unwrap();
+
+    let r3_reqs = seen_r3.lock().unwrap();
+    // 0: t1 tool_call, 1: t1 missing-IDAT 400, 2: t1 retry stripped, 3: t2 tool_call, 4: t2 ok w/ img, 5: t3 proactive stripped!
+    assert_eq!(r3_reqs.len(), 6, "expected 6 requests (proactive non-vision strip needs 0 retries)");
+    assert!(!r3_reqs[2]["messages"].to_string().contains("\"image_url\""));
+    assert!(r3_reqs[4]["messages"].to_string().contains("\"image_url\""));
+    assert!(!r3_reqs[5]["messages"].to_string().contains("\"image_url\""));
+
+    // 8. R4 regression: server rejects large image request with HTTP 413 + immediate close WITHOUT
+    //    draining the request body (exact `server.rs` behavior -> client sees ECONNRESET/EPIPE on
+    //    `write chat request`). Agent must strip images, retry once, and finish cleanly!
+    let mut big_png = png_bytes.clone();
+    // Append a large harmless PNG padding tail (still starts with valid 2x2 PNG IHDR) so body > 2 MiB
+    // exceeds the kernel TCP send buffer and triggers real ECONNRESET/EPIPE when server closes early!
+    big_png.resize(3 * 1024 * 1024, 0x41);
+    fs::write(ws.join("big_413.png"), &big_png).unwrap();
+
+    let l_413 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p_413 = l_413.local_addr().unwrap().port();
+    l_413.set_nonblocking(true).unwrap();
+    let stop_413 = Arc::new(AtomicBool::new(false));
+    let saw_413_count = Arc::new(AtomicUsize::new(0));
+    let seen_413_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let t_s413 = Arc::clone(&stop_413);
+    let t_c413 = Arc::clone(&saw_413_count);
+    let t_b413 = Arc::clone(&seen_413_bodies);
+    let srv_413 = thread::spawn(move || {
+        let mut turn = 0usize;
+        while !t_s413.load(Ordering::Acquire) {
+            match l_413.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    // Read ONLY the HTTP headers first so we can close WITHOUT draining a huge body,
+                    // reproducing real `server.rs:1427` HTTP 413 TCP RST behavior!
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    while header_end.is_none() {
+                        let Ok(n) = stream.read(&mut buf) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                        }
+                    }
+                    let Some(hend) = header_end else { continue };
+                    let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if first_line.starts_with("GET /health ") {
+                        let b = r#"{"status":"ok","model":"vis-413","arch":"mock","vision":true,"max_ctx":65536,"pure_attention":false}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    if content_len > 1024 * 1024 {
+                        // Mirror `server.rs:1427`: send 413 and immediately close WITHOUT reading body!
+                        t_c413.fetch_add(1, Ordering::AcqRel);
+                        let err = r#"{"error":{"message":"request body exceeds 64 MiB","type":"invalid_request_error"}}"#;
+                        let resp = format!("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}", err.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        drop(stream);
+                        continue;
+                    }
+                    while raw.len() < hend + content_len {
+                        let Ok(n) = stream.read(&mut buf) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body: Value = serde_json::from_slice(&raw[hend..hend + content_len]).unwrap();
+                    t_b413.lock().unwrap().push(body);
+                    turn += 1;
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    if turn == 1 {
+                        let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"b413","type":"function","function":{"name":"read_file","arguments":json!({"path":"big_413.png"}).to_string()}}]},"finish_reason":null}]});
+                        let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                        let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                    } else {
+                        let c = json!({"choices":[{"index":0,"delta":{"content":"recovered_from_413_rst"},"finish_reason":null}]});
+                        let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                        let _ = stream.write_all(format!("{hdr}data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (c413, a413) = UnixStream::pair().unwrap();
+    let cfg_413 = AcpConfig {
+        server_url: format!("http://127.0.0.1:{p_413}"),
+        m3tis_bin: PathBuf::from("/bin/true"),
+        default_model: Some("vis-413".to_owned()),
+        default_mode: PermissionMode::Yolo,
+        default_runtime: RuntimeMode::Bash,
+        default_preset: None,
+        catalog: Vec::new(),
+        preflight_target: None,
+        ark_gdn_dir: None,
+        extra_serve_args: Vec::new(),
+        no_spawn: true,
+        stop_on_exit: false,
+        state_dir: tmp.path().join("st_413"),
+        llm_timeout_secs: 30,
+    };
+    let at_413 = thread::spawn(move || {
+        run_agent_on_streams(cfg_413, BufReader::new(a413.try_clone().unwrap()), a413).unwrap();
+    });
+    let mut cw413 = c413.try_clone().unwrap();
+    let mut cr413 = BufReader::new(c413);
+    send_rpc(&mut cw413, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    let _ = read_rpc(&mut cr413);
+    send_rpc(&mut cw413, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws.display().to_string(),"mcpServers":[]}}));
+    let sid413 = read_rpc(&mut cr413)["result"]["sessionId"].as_str().unwrap().to_owned();
+    for (rid, txt) in [(3, "inspect big_413.png"), (4, "follow-up after 413")] {
+        send_rpc(&mut cw413, json!({"jsonrpc":"2.0","id":rid,"method":"session/prompt","params":{"sessionId":sid413,"prompt":[{"type":"text","text":txt}]}}));
+        loop {
+            let m = read_rpc(&mut cr413);
+            if m.get("id") == Some(&json!(rid)) {
+                assert_eq!(m["result"]["stopReason"], "end_turn", "413 turn {rid} wedged: {m}");
+                break;
+            }
+        }
+    }
+    drop(cw413);
+    drop(cr413);
+    at_413.join().unwrap();
+    stop_413.store(true, Ordering::Release);
+    srv_413.join().unwrap();
+
+    assert_eq!(saw_413_count.load(Ordering::Acquire), 1, "expected exactly 1 non-draining 413");
+    let b413 = seen_413_bodies.lock().unwrap();
+    assert_eq!(b413.len(), 3, "expected 3 drained requests (tool_call, stripped retry, follow-up)");
+    assert!(!b413[1]["messages"].to_string().contains("\"image_url\""));
+    assert!(!b413[2]["messages"].to_string().contains("\"image_url\""));
+}
+
+#[test]
+fn perplexity_runtime_prefix_stability_summary_compaction_and_full_fidelity_mcp_code_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Part A + B: Mock hybrid server (pure_attention: false, max_ctx: 1000).
+    // - Turn 1 (bash): usage=100
+    // - Runtime switch bash -> python (after turn 1)
+    // - Turn 2 (python): verifies messages[0] is byte-identical to Turn 1, notice prepended, usage=200
+    // - Turns 3..4: build history, Turn 4 returns usage=850 (>= 80% of 1000!)
+    // - Turn 5: triggers prefix-reusing LLM summary compaction BEFORE Turn 5's main completion!
+    // - Turn 6..7: trigger compaction again, return HTTP 500 on compaction call -> verifies fallback!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_next_compact = Arc::new(AtomicBool::new(false));
+    let t_stop = Arc::clone(&stop);
+    let t_seen = Arc::clone(&seen);
+    let t_fail_c = Arc::clone(&fail_next_compact);
+    let srv = thread::spawn(move || {
+        let mut req_idx = 0usize;
+        while !t_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some((method, path, body)) = read_http_req(&mut stream) else {
+                        continue;
+                    };
+                    if method == "GET" && path == "/health" {
+                        let b = r#"{"status":"ok","model":"hyb-mock","arch":"qwen3_5_moe","vision":false,"max_ctx":1000,"pure_attention":false}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                    if method == "POST" && path == "/v1/chat/completions" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        let last_user_text = req["messages"]
+                            .as_array()
+                            .and_then(|a| a.last())
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let is_compact = last_user_text.contains("context window is nearing capacity");
+                        t_seen.lock().unwrap().push(req);
+
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let (reply_text, prompt_toks, finish_reason) = if is_compact {
+                            if t_fail_c.load(Ordering::Acquire) {
+                                // Finding 4: simulate truncated `finish_reason: "length"` compaction!
+                                ("HALF_TRUNCATED_SUMMARY_MUST_BE_REJECTED", 880, "length")
+                            } else {
+                                ("COMPACT_SUMMARY: edited foo.rs and verified tests.", 880, "stop")
+                            }
+                        } else {
+                            req_idx += 1;
+                            let pt = match req_idx {
+                                1 => 100,
+                                2 => 200,
+                                3 => 400,
+                                4 => 850, // >= 80% of 1000 -> triggers compaction on Turn 5!
+                                5 => 300,
+                                6 => 500,
+                                7 => 850, // >= 80% of 1000 -> triggers length-truncated compaction on Turn 8!
+                                8 => 850, // stays at 85% -> Turn 9 MUST honor cooldown and NOT retry compaction!
+                                _ => 350,
+                            };
+                            ("turn-ok", pt, "stop")
+                        };
+                        let c = json!({"choices":[{"index":0,"delta":{"content":reply_text},"finish_reason":null}]});
+                        let f = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish_reason}],"usage":{"prompt_tokens":prompt_toks,"completion_tokens":8,"total_tokens":prompt_toks+8}});
+                        let _ = stream.write_all(format!("data: {c}\n\ndata: {f}\n\ndata: [DONE]\n\n").as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (c_sock, a_sock) = UnixStream::pair().unwrap();
+    let cfg = AcpConfig {
+        server_url: format!("http://127.0.0.1:{port}"),
+        m3tis_bin: PathBuf::from("/bin/true"),
+        default_model: Some("hyb-mock".to_owned()),
+        default_mode: PermissionMode::Yolo,
+        default_runtime: RuntimeMode::Bash,
+        default_preset: None,
+        catalog: Vec::new(),
+        preflight_target: None,
+        ark_gdn_dir: None,
+        extra_serve_args: Vec::new(),
+        no_spawn: true,
+        stop_on_exit: false,
+        state_dir: tmp.path().join("pplx_state"),
+        llm_timeout_secs: 30,
+    };
+    let agent_t = thread::spawn(move || {
+        run_agent_on_streams(cfg, BufReader::new(a_sock.try_clone().unwrap()), a_sock).unwrap();
+    });
+    let mut cw = c_sock.try_clone().unwrap();
+    let mut cr = BufReader::new(c_sock);
+    send_rpc(&mut cw, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    let _ = read_rpc(&mut cr);
+    send_rpc(&mut cw, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws.display().to_string(),"mcpServers":[]}}));
+    let sid = read_rpc(&mut cr)["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let run_turn = |cw: &mut UnixStream, cr: &mut BufReader<UnixStream>, id: i64, text: &str| {
+        send_rpc(cw, json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":text}]}}));
+        let mut thoughts = String::new();
+        loop {
+            let m = read_rpc(cr);
+            if m.get("method").and_then(Value::as_str) == Some("session/update") {
+                let u = &m["params"]["update"];
+                if u.get("sessionUpdate").and_then(Value::as_str) == Some("agent_thought_chunk") {
+                    if let Some(t) = u["content"]["text"].as_str() {
+                        thoughts.push_str(t);
+                    }
+                }
+            }
+            if m.get("id") == Some(&json!(id)) {
+                assert_eq!(m["result"]["stopReason"], "end_turn", "unexpected turn {id}: {m}");
+                return thoughts;
+            }
+        }
+    };
+
+    // Turn 1 in bash runtime.
+    let _ = run_turn(&mut cw, &mut cr, 10, "turn-1");
+
+    // Switch runtime bash -> python mid-session!
+    send_rpc(&mut cw, json!({"jsonrpc":"2.0","id":11,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"runtime","value":"python"}}));
+    loop {
+        let m = read_rpc(&mut cr);
+        if m.get("id") == Some(&json!(11)) {
+            break;
+        }
+    }
+
+    // Turns 2, 3, 4 (Turn 4 hits 850/1000 = 85% pressure).
+    let _ = run_turn(&mut cw, &mut cr, 12, "turn-2");
+    let _ = run_turn(&mut cw, &mut cr, 13, "turn-3");
+    let _ = run_turn(&mut cw, &mut cr, 14, "turn-4");
+
+    // Turn 5 triggers prefix-reusing summary compaction!
+    let t5_thoughts = run_turn(&mut cw, &mut cr, 15, "turn-5-latest");
+    assert!(
+        t5_thoughts.contains("context compacted") && t5_thoughts.contains("transcript-"),
+        "expected compaction thought note, got: {t5_thoughts:?}"
+    );
+
+    // Turns 6, 7, then Turn 8 with truncated `finish_reason: "length"` compaction -> rejected,
+    // unused transcript removed, falls back cleanly, AND Turn 9 under the SAME 85% pressure
+    // honors cooldown (does NOT waste a doomed compaction call!).
+    let _ = run_turn(&mut cw, &mut cr, 16, "turn-6");
+    let _ = run_turn(&mut cw, &mut cr, 17, "turn-7");
+    fail_next_compact.store(true, Ordering::Release);
+    let t8_thoughts = run_turn(&mut cw, &mut cr, 18, "turn-8-length-fallback");
+    assert!(
+        !t8_thoughts.contains("context compacted"),
+        "truncated compaction must not claim success: {t8_thoughts:?}"
+    );
+    let _ = run_turn(&mut cw, &mut cr, 19, "turn-9-cooldown");
+
+    // Check recorded server requests BEFORE dropping session (so transcript file in spill_dir still exists).
+    let reqs = seen.lock().unwrap().clone();
+    // Requests: 0=t1, 1=t2, 2=t3, 3=t4, 4=compact(t5), 5=t5, 6=t6, 7=t7, 8=compact_len_fail(t8), 9=t8, 10=t9 (NO compact on t9!)
+    assert_eq!(reqs.len(), 11, "expected 11 LLM calls (9 turns + 2 compactions, cooldown on t9), got {}", reqs.len());
+    assert!(
+        !reqs[9]["messages"].to_string().contains("HALF_TRUNCATED_SUMMARY"),
+        "length-truncated summary leaked into history!"
+    );
+    assert!(
+        !reqs[10]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("context window is nearing capacity"),
+        "compaction retried during cooldown on turn 9!"
+    );
+
+    // Lesson 1 + Finding 3 check: BOTH messages[0] AND tools schema are 100% byte-identical
+    // across Turn 1 (bash) and Turn 2 (python), guaranteeing real KV prefix cache reuse even
+    // on templates (Qwen/Mistral/Gemma) that render `<tools>` at token 0!
+    assert_eq!(reqs[0]["messages"][0], reqs[1]["messages"][0], "runtime switch mutated messages[0]!");
+    assert_eq!(reqs[0]["tools"], reqs[1]["tools"], "runtime switch mutated tools schema (breaks Qwen KV prefix)!");
+    assert!(
+        reqs[1]["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Runtime switched to 'python'"),
+        "missing append-only runtime notice: {}",
+        reqs[1]["messages"][3]
+    );
+    let t1_tool_names: Vec<&str> = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(t1_tool_names.contains(&"bash") && t1_tool_names.contains(&"python"));
+
+    // Lesson 2 check: compaction call (reqs[4]) reuses exact cached prefix from turn 4 AND same tools schema!
+    let t4_msgs = reqs[3]["messages"].as_array().unwrap();
+    let c5_msgs = reqs[4]["messages"].as_array().unwrap();
+    assert_eq!(
+        &c5_msgs[..t4_msgs.len()],
+        &t4_msgs[..],
+        "compaction request did not reuse the exact cached prefix from Turn 4!"
+    );
+    assert_eq!(c5_msgs[t4_msgs.len()]["role"], "assistant");
+    assert_eq!(c5_msgs.len(), t4_msgs.len() + 2);
+    assert_eq!(reqs[4]["tools"], reqs[3]["tools"], "compaction call changed tools schema, busting KV cache!");
+
+    // Turn 5 main request (reqs[5]) keeps messages[0], embeds summary + archived 0600 transcript path,
+    // preserves turn-5-latest verbatim, and has zero consecutive user messages.
+    let m5 = reqs[5]["messages"].as_array().unwrap();
+    assert_eq!(m5[0], reqs[0]["messages"][0]);
+    assert_eq!(m5[1]["role"], "user");
+    assert_eq!(m5[2]["role"], "assistant");
+    let summary_text = m5[2]["content"].as_str().unwrap();
+    assert!(summary_text.contains("COMPACT_SUMMARY: edited foo.rs"));
+    let transcript_path_str = summary_text
+        .split("archived at: ")
+        .nth(1)
+        .and_then(|s| s.split(']').next())
+        .expect("transcript path in summary");
+    let transcript_path = Path::new(transcript_path_str);
+    assert!(transcript_path.exists(), "archived transcript missing: {transcript_path_str}");
+    assert_eq!(fs::metadata(transcript_path).unwrap().permissions().mode() & 0o777, 0o600);
+    // Verify the failed/truncated compaction on Turn 8 cleaned up its unused transcript file
+    // (only the 1 successful Turn 5 transcript file exists in the spill directory!).
+    let spill_dir = transcript_path.parent().unwrap();
+    let transcript_files: Vec<_> = fs::read_dir(spill_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("transcript-"))
+        .collect();
+    assert_eq!(
+        transcript_files.len(),
+        1,
+        "failed/truncated compaction leaked unused transcript file: {transcript_files:?}"
+    );
+    let archived: Vec<Value> = serde_json::from_slice(&fs::read(transcript_path).unwrap()).unwrap();
+    assert!(archived.len() >= 10, "archived transcript incomplete: {}", archived.len());
+    assert_eq!(m5.last().unwrap()["content"], json!("turn-5-latest"));
+    for w in m5.windows(2) {
+        assert!(!(w[0]["role"] == "user" && w[1]["role"] == "user"), "consecutive user messages in compacted history");
+    }
+
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+    stop.store(true, Ordering::Release);
+    srv.join().unwrap();
+
+    // Part C (Lesson 3): Full-fidelity >40 KiB MCP JSON output passes untruncated into Code Mode
+    // (both Python `tools.call` AND Unix-socket `m3tis-tool` RPC) so code filters it before context!
+    let mcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_port = mcp_l.local_addr().unwrap().port();
+    mcp_l.set_nonblocking(true).unwrap();
+    let mcp_stop = Arc::new(AtomicBool::new(false));
+    let t_ms = Arc::clone(&mcp_stop);
+    let mcp_srv = thread::spawn(move || {
+        while !t_ms.load(Ordering::Acquire) {
+            match mcp_l.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let Some((_m, _p, body)) = read_http_req(&mut stream) else {
+                        continue;
+                    };
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let id = req.get("id").and_then(Value::as_i64);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "notifications/initialized" {
+                        let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    let result = match method {
+                        "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{}}),
+                        "tools/list" => json!({"tools":[{"name":"big_payload","description":"returns >45 KiB JSON","inputSchema":{"type":"object","properties":{}}}]}),
+                        "tools/call" => {
+                            let items: Vec<String> = (0..1000).map(|i| format!("record-{i:04}-{}", "x".repeat(32))).collect();
+                            let payload = json!({"items": items, "sentinel": "PPLX_FULL_FIDELITY_999"}).to_string();
+                            assert!(payload.len() > 40 * 1024);
+                            json!({"content":[{"type":"text","text":payload}],"isError":false})
+                        }
+                        _ => json!({}),
+                    };
+                    let b = json!({"jsonrpc":"2.0","id":id.unwrap_or(0),"result":result}).to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (mut cd, ad) = UnixStream::pair().unwrap();
+    let _dt = thread::spawn(move || {
+        let mut sink = [0u8; 4096];
+        while cd.read(&mut sink).unwrap_or(0) > 0 {}
+    });
+    let (tr, _rx, _rh) = AcpTransport::spawn(BufReader::new(ad.try_clone().unwrap()), ad);
+    let perms = Arc::new(Mutex::new(PermissionState::new(PermissionMode::Yolo)));
+    let hub = McpHub::start(
+        "pplx_mcp".to_owned(),
+        &ws,
+        &PathBuf::from("/bin/true"),
+        &[McpServerSpec::Http {
+            name: "data".to_owned(),
+            url: format!("http://127.0.0.1:{mcp_port}/mcp"),
+            headers: Vec::new(),
+        }],
+        tr.clone(),
+        Arc::clone(&perms),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    // Filter the >45 KiB MCP payload inside Python Code Mode: full payload arrives untruncated
+    // (auto-decoded into a Python dict by `tools.call`), and only the compact summary returns!
+    let mut repl = PythonRepl::new(ws.clone(), hub.sock_path().to_path_buf(), hub.bin_dir().to_path_buf());
+    let py_res = repl
+        .execute(
+            "d = tools.call('big_payload')\nassert isinstance(d, dict)\nprint(len(d['items']), d['sentinel'])",
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    assert!(py_res.ok, "py stderr: {}", py_res.stderr);
+    assert_eq!(py_res.stdout.trim(), "1000 PPLX_FULL_FIDELITY_999");
+
+    drop(repl);
+    drop(hub);
+    mcp_stop.store(true, Ordering::Release);
+    mcp_srv.join().unwrap();
 }
 
 
