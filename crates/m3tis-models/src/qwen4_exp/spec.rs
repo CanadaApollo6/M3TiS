@@ -817,7 +817,7 @@ impl Qwen4ExpEngine {
     }
 
     /// Capture the verify graphs up to `widest` rows before a timed section.
-    fn prepare_verify(&mut self, widest: usize) -> Result<()> {
+    pub(super) fn prepare_verify(&mut self, widest: usize) -> Result<()> {
         self.ensure_graphs_fresh()?;
         if let (Some(graphs), true) = (&mut self.graphs, verify_graph()) {
             graphs.prepare_verify(&mut self.model, &mut self.state, 2..=widest.min(MAX_VERIFY_GRAPH_ROWS))?;
@@ -858,7 +858,7 @@ impl Qwen4ExpEngine {
     }
 
     /// Capture only the verify graph of exact width `width` before a timed section.
-    fn prepare_verify_width(&mut self, width: usize) -> Result<()> {
+    pub(super) fn prepare_verify_width(&mut self, width: usize) -> Result<()> {
         self.ensure_graphs_fresh()?;
         if let (Some(graphs), true) = (&mut self.graphs, verify_graph()) {
             if (2..=MAX_VERIFY_GRAPH_ROWS).contains(&width) {
@@ -1089,18 +1089,7 @@ impl Qwen4ExpEngine {
         };
         result.prefill_secs = start.elapsed().as_secs_f64();
         self.prefix_cache.invalidate_live();
-        if self.is_ark_gdn()
-            && self
-                .graphs
-                .as_ref()
-                .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
-        {
-            if prep_k > 0 {
-                self.prepare_verify_width(prep_k + 1)?;
-            } else {
-                self.ensure_graphs_fresh()?;
-            }
-        }
+        self.refresh_ark_graphs_after_prefill((prep_k > 0).then_some(prep_k + 1), false)?;
         let start = Instant::now();
         let stats = &mut result.spec_stats;
         if prep_k > 0 && self.mtp_snapshot.is_none() {
@@ -1598,18 +1587,7 @@ impl Qwen4ExpEngine {
         // Once speculative drafts advance the MTP KV past the prompt boundary, invalidate live
         // state (the clean post-prefill snapshot remains cached in RAM and on NVMe disk).
         self.prefix_cache.invalidate_live();
-        if self.is_ark_gdn()
-            && self
-                .graphs
-                .as_ref()
-                .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
-        {
-            if prep_k > 0 {
-                self.prepare_verify(prep_k + 1)?;
-            } else {
-                self.ensure_graphs_fresh()?;
-            }
-        }
+        self.refresh_ark_graphs_after_prefill((prep_k > 0).then_some(prep_k + 1), true)?;
         let start = Instant::now();
         let stats = &mut result.spec_stats;
         if prep_k > 0 && self.mtp_snapshot.is_none() {

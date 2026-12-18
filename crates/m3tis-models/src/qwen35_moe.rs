@@ -5713,6 +5713,10 @@ impl Qwen35MoeModel {
                 mrope_h: cfg.mrope_section[1].max(0) as usize,
                 mrope_w: cfg.mrope_section[2].max(0) as usize,
                 min_evict_pos: opts.ark_gdn_min_evict_pos,
+                router_mlp_rank: ac.router_mlp_rank,
+                router_prior_count: ac.router_prior_count,
+                router_block_carry: ac.router_block_carry,
+                allow_neg_eigval: ac.allow_neg_eigval,
             }
         });
         let mut ark_weights: Vec<Option<ArkGdnLayerWeights>> = Vec::new();
@@ -5723,7 +5727,7 @@ impl Qwen35MoeModel {
                 if *kind == LayerKind::FullAttention {
                     if ad.config.is_layer_adapted(l) {
                         let lt = ad.read_layer(l)?;
-                        let w = ArkGdnLayerWeights::upload(
+                        let w = ArkGdnLayerWeights::upload_v5(
                             ctx,
                             &compute_stream,
                             &lt.q_rec_lora_a_bf16,
@@ -5747,6 +5751,10 @@ impl Qwen35MoeModel {
                             &lt.mass_proj_bf16,
                             &lt.mass_proj_bias_f32,
                             &lt.raw_mass_scale_f32,
+                            lt.router_mlp_a_bf16.as_deref(),
+                            lt.router_mlp_b_bf16.as_deref(),
+                            lt.router_blk_prior_mean_f32.as_deref(),
+                            lt.router_blk_prior_std_f32.as_deref(),
                         )?;
                         dense_vram_bytes += w.vram_bytes();
                         ark_weights.push(Some(w));

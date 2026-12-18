@@ -419,6 +419,10 @@ impl DenseRopeEngine {
                 mrope_h: 0,
                 mrope_w: 0,
                 min_evict_pos: opts.ark_gdn_min_evict_pos,
+                router_mlp_rank: ac.router_mlp_rank,
+                router_prior_count: ac.router_prior_count,
+                router_block_carry: ac.router_block_carry,
+                allow_neg_eigval: ac.allow_neg_eigval,
             }
         });
 
@@ -550,7 +554,7 @@ impl DenseRopeEngine {
             let ark_gdn = match adapter.as_ref() {
                 Some(ad) if ad.config.is_layer_adapted(l) => {
                     let lt = ad.read_layer(l)?;
-                    Some(ArkGdnLayerWeights::upload(
+                    Some(ArkGdnLayerWeights::upload_v5(
                         ctx,
                         &stream,
                         &lt.q_rec_lora_a_bf16,
@@ -574,6 +578,10 @@ impl DenseRopeEngine {
                         &lt.mass_proj_bf16,
                         &lt.mass_proj_bias_f32,
                         &lt.raw_mass_scale_f32,
+                        lt.router_mlp_a_bf16.as_deref(),
+                        lt.router_mlp_b_bf16.as_deref(),
+                        lt.router_blk_prior_mean_f32.as_deref(),
+                        lt.router_blk_prior_std_f32.as_deref(),
                     )?)
                 }
                 _ => None,

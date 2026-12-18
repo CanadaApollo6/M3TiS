@@ -1337,6 +1337,8 @@ struct Device {
     ark_gdn: Option<Box<ArkGdnRuntime>>,
     /// True during multi-row speculative verify so Ark-GDN runs read-only and stages `verify` bufs.
     ark_verify_mode: std::cell::Cell<bool>,
+    /// True while capturing a short-context (`pos + 1 <= min_evict_pos`) 1-token Ark-GDN decode graph.
+    ark_short_ctx_capture: std::cell::Cell<bool>,
     /// True during HybridSpec `VerifyGraph::capture` so GDN runs read-only (zero 115 MiB snapshot DtoD).
     gdn_readonly_verify: std::cell::Cell<bool>,
 }
@@ -1541,6 +1543,10 @@ impl Qwen4ExpModel {
                     mrope_h: 11,
                     mrope_w: 10,
                     min_evict_pos: opts.ark_gdn_min_evict_pos,
+                    router_mlp_rank: ac.router_mlp_rank,
+                    router_prior_count: ac.router_prior_count,
+                    router_block_carry: ac.router_block_carry,
+                    allow_neg_eigval: ac.allow_neg_eigval,
                 };
                 let mut weights: Vec<Option<ArkGdnLayerWeights>> = Vec::with_capacity(depth / 4);
                 let mut keep_reader_layers: Vec<usize> = Vec::new();
@@ -1549,7 +1555,7 @@ impl Qwen4ExpModel {
                     if (i + 1) % 4 == 0 {
                         if ac.is_layer_adapted(i) {
                             let lt = ad.read_layer(i)?;
-                            let w = ArkGdnLayerWeights::upload(
+                            let w = ArkGdnLayerWeights::upload_v5(
                                 ctx,
                                 &s,
                                 &lt.q_rec_lora_a_bf16,
@@ -1573,6 +1579,10 @@ impl Qwen4ExpModel {
                                 &lt.mass_proj_bf16,
                                 &lt.mass_proj_bias_f32,
                                 &lt.raw_mass_scale_f32,
+                                lt.router_mlp_a_bf16.as_deref(),
+                                lt.router_mlp_b_bf16.as_deref(),
+                                lt.router_blk_prior_mean_f32.as_deref(),
+                                lt.router_blk_prior_std_f32.as_deref(),
                             )?;
                             weights_bytes += w.vram_bytes();
                             weights.push(Some(w));
@@ -1711,6 +1721,7 @@ impl Qwen4ExpModel {
             lora_mid,
             ark_gdn,
             ark_verify_mode: std::cell::Cell::new(false),
+            ark_short_ctx_capture: std::cell::Cell::new(false),
             gdn_readonly_verify: std::cell::Cell::new(false),
             ctx: ctx.clone(),
             s,
@@ -3024,7 +3035,12 @@ impl Device {
                         self.decode_position,
                     )?;
                 } else if r == 1 && mrope_ptr == 0 {
-                    ark.ops.forward_ark_gdn_decode_d256(
+                    let skip_gdn_override = if self.decode_position != 0 {
+                        Some(self.ark_short_ctx_capture.get())
+                    } else {
+                        None
+                    };
+                    ark.ops.forward_ark_gdn_decode_d256_ex(
                         &self.linear,
                         &self.s,
                         &ark.params,
@@ -3045,6 +3061,7 @@ impl Device {
                         ArkGdnForceMode::Learned,
                         ark.threshold_scale,
                         self.decode_position,
+                        skip_gdn_override,
                     )?;
                 } else {
                     ark.ops.forward_ark_gdn_prefill_chunk_d256(
@@ -4120,6 +4137,9 @@ impl Qwen4ExpEngine {
     pub fn is_ark_gdn(&self) -> bool {
         self.model.dev.is_ark_gdn()
     }
+    /// Drop cached graphs ONLY when an Ark-GDN global KV pool reallocation invalidated a captured pointer.
+    /// Safe to call inside `commit_verified` because pool headroom is reserved before verify, so
+    /// `ark_pool_gen` does not change and live `VerifyGraph::x` pointers stay valid for MTP/DFlash drafts.
     #[inline]
     fn drop_stale_graphs(&mut self) {
         if self
@@ -4127,14 +4147,32 @@ impl Qwen4ExpEngine {
             .as_ref()
             .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
         {
-            // Ensure any async graph consumers (e.g. DFlash tap ingest) finish before freeing graph buffers,
-            // and evict DFlash ingest graphs keyed by retired tap buffer addresses.
-            let _ = self.model.dev.s.synchronize();
-            if let Some(ref mut dr) = self.drafter {
-                dr.clear_ingest_graphs();
-            }
-            self.graphs = None;
+            self.drop_graphs_synced();
         }
+    }
+    #[inline]
+    fn drop_graphs_synced(&mut self) {
+        // Ensure any async graph consumers (e.g. DFlash tap ingest) finish before freeing graph buffers,
+        // and evict DFlash ingest graphs keyed by retired tap buffer addresses.
+        let _ = self.model.dev.s.synchronize();
+        if let Some(ref mut dr) = self.drafter {
+            dr.clear_ingest_graphs();
+        }
+        self.graphs = None;
+    }
+    /// True when cached graphs must be recaptured before the next step/verify.
+    /// When `exact_short_match` is true (between prefill and timed decode), also transitions a full
+    /// graph back to a zero-tax short-context graph on a short prompt after an earlier long request.
+    #[inline]
+    fn graphs_need_ark_refresh(&self, exact_short_match: bool) -> bool {
+        let want_short = self.model.dev.ark_gdn.as_deref().is_some_and(|ark| {
+            ark.params.min_evict_pos > 0 && self.state.position + 1 <= ark.params.min_evict_pos
+        });
+        self.graphs.as_ref().is_some_and(|g| {
+            g.ark_pool_gen != self.state.ark_pool_gen
+                || (g.ark_short_ctx_graph && !want_short)
+                || (exact_short_match && g.ark_short_ctx_graph != want_short)
+        })
     }
     fn ensure_ark_pool_headroom(&mut self, extra_tokens: usize) -> Result<()> {
         let res = self.state.ensure_ark_pool_headroom(&self.model.dev, extra_tokens);
@@ -4144,11 +4182,24 @@ impl Qwen4ExpEngine {
         Ok(())
     }
     fn ensure_graphs_fresh(&mut self) -> Result<()> {
-        self.drop_stale_graphs();
+        if self.graphs_need_ark_refresh(false) {
+            self.drop_graphs_synced();
+        }
         if self.graphs.is_none() && std::env::var_os("M3TIS_NO_GRAPH").is_none() {
             self.graphs = Some(DecodeGraphs::capture(&mut self.model, &mut self.state)?);
         }
         Ok(())
+    }
+    fn refresh_ark_graphs_after_prefill(&mut self, verify_width: Option<usize>, prepare_up_to: bool) -> Result<()> {
+        if !self.is_ark_gdn() || !self.graphs_need_ark_refresh(true) {
+            return Ok(());
+        }
+        self.drop_graphs_synced();
+        match verify_width {
+            Some(w) if prepare_up_to => self.prepare_verify(w),
+            Some(w) => self.prepare_verify_width(w),
+            None => self.ensure_graphs_fresh(),
+        }
     }
     fn commit_ark_gdn_verify(&mut self, pos: usize, accept_len: usize) -> Result<()> {
         if accept_len == 0 || !self.is_ark_gdn() {
@@ -4660,14 +4711,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 first.expect("nonempty Flash-Next prompt")
             };
             result.prefill_secs = start.elapsed().as_secs_f64();
-            if self.is_ark_gdn()
-                && self
-                    .graphs
-                    .as_ref()
-                    .is_some_and(|g| g.ark_pool_gen != self.state.ark_pool_gen)
-            {
-                self.ensure_graphs_fresh()?;
-            }
+            self.refresh_ark_graphs_after_prefill(None, false)?;
             let after_prefill = self.pool_stats();
             let start = Instant::now();
             let mut rng = if req.seed == 0 {
@@ -5209,6 +5253,10 @@ mod ark_gdn_tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 0,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let w = make_synth_weights(&ctx, &stream, &params);
         let scratch = ArkGdnScratch::new(&ctx, &params, 128).unwrap();
@@ -5456,6 +5504,10 @@ mod ark_gdn_tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 0,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let st0 = ArkGdnLayerState::new(&ctx, &stream, &params, 4096, 4).unwrap();
         let st1 = ArkGdnLayerState::new(&ctx, &stream, &params, 4096, 4).unwrap();
@@ -5562,6 +5614,10 @@ mod ark_gdn_tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 0,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let max_ctx = 4096usize;
         let tiered_cfg = TieredKvConfig {
@@ -5823,6 +5879,7 @@ mod ark_gdn_tests {
             ram_gib: 1.0,
             tiered_kv: tiered,
             ark_gdn_dir: Some(ad_dir.clone()),
+            ark_gdn_min_evict_pos: 84,
             ..Default::default()
         };
         let ctx = CudaContext::new(0)?;
@@ -5832,7 +5889,10 @@ mod ark_gdn_tests {
         assert!(model.dev.has_kept_readers());
         assert!(model.dev.has_attn_kv());
         let mut engine = Qwen4ExpEngine::from_model(model, &opts, Instant::now())?;
-        assert!(engine.graphs.is_some(), "expected DecodeGraphs capture (dense + sparse)");
+        assert!(
+            engine.graphs.as_ref().is_some_and(|g| g.ark_short_ctx_graph),
+            "expected initial DecodeGraphs capture at pos=0 to use zero-tax short-ctx graph"
+        );
         assert!(matches!(engine.state.mixers[3], MixerState::ArkGdn { .. }));
         assert!(matches!(engine.state.mixers[7], MixerState::Attn { index: Some(_), .. }));
         // Snapshot is required for `commit_verified` partial-accept rollback.
@@ -5854,6 +5914,11 @@ mod ark_gdn_tests {
 
         engine.reset()?;
         engine.model.prefill_batch(&mut engine.state, &dense_prompt)?;
+        engine.refresh_ark_graphs_after_prefill(Some(4), true)?;
+        assert!(
+            engine.graphs.as_ref().is_some_and(|g| g.ark_short_ctx_graph),
+            "Round A/B must start with ark_short_ctx_graph=true to exercise min_evict_pos crossing inside commit_verified"
+        );
         // Round A: verify 4, accept 2 (partial accept).
         let pos_a = engine.state.position;
         let rows_a = [suffix[0], suffix[1], 999, 998];
@@ -5864,7 +5929,8 @@ mod ark_gdn_tests {
         assert!(g_a, "expected VerifyGraph in dense regime");
         engine.commit_verified(pos_a, &rows_a, 2, g_a)?;
         assert_eq!(engine.state.position, 82);
-        // Round B: verify 4, accept 4 (full accept).
+        // Round B: verify 4, accept 4 (full accept) crossing ark_gdn_min_evict_pos=84 (82 -> 86).
+        // VerifyGraph::x MUST stay alive after commit_verified so MTP/DFlash can read x_b.ptr()!
         let pos_b = engine.state.position;
         let rows_b = [suffix[2], suffix[3], suffix[4], suffix[5]];
         engine.mtp_snapshot.as_mut().unwrap().save(&engine.model.dev, &engine.state)?;
@@ -5875,6 +5941,21 @@ mod ark_gdn_tests {
         let g_b = matches!(x_b, spec::Stacks::Graph(_));
         engine.commit_verified(pos_b, &rows_b, 4, g_b)?;
         assert_eq!(engine.state.position, 86);
+        assert!(
+            engine.graphs.is_some(),
+            "commit_verified crossing min_evict_pos must NOT drop graphs while x_b.ptr() is live"
+        );
+        // Simulate MTP reading x_b.ptr() AFTER commit_verified (would UAF/segfault if graphs were dropped).
+        let scores_b_post = engine.model.row_scores(x_b.ptr(), 3)?;
+        let spec_dense_post = engine.model.dev.read::<f32>(&scores_b_post)?;
+        assert_eq!(spec_dense, spec_dense_post, "x_b.ptr() must remain valid and unchanged after commit_verified");
+        engine.check_decode()?;
+        // Next refresh before the following step must transition out of ark_short_ctx_graph.
+        engine.ensure_graphs_fresh()?;
+        assert!(
+            engine.graphs.as_ref().is_some_and(|g| !g.ark_short_ctx_graph),
+            "ensure_graphs_fresh past min_evict_pos must recapture full GDN decode graph"
+        );
         let dense_diff = serial_dense
             .iter()
             .zip(spec_dense.iter())
@@ -5945,6 +6026,13 @@ mod ark_gdn_tests {
             let lens = state.read_kv_lens(&engine.model.dev.s)?;
             assert_eq!(lens, vec![0, 0]);
         }
+        // Post-prefill refresh on a new short prompt after a long request must reclaim short-ctx graph.
+        engine.model.prefill_batch(&mut engine.state, &dense_prompt[..16])?;
+        engine.refresh_ark_graphs_after_prefill(None, false)?;
+        assert!(
+            engine.graphs.as_ref().is_some_and(|g| g.ark_short_ctx_graph),
+            "refresh_ark_graphs_after_prefill on short prompt must restore zero-tax short-ctx graph"
+        );
 
         let _ = std::fs::remove_dir_all(&ad_dir);
         Ok(())

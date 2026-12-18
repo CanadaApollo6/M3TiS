@@ -2,9 +2,18 @@
 //! Block-Exit Ark-GDN + Dense RoPE CUDA kernels (`ark_gdn_ops.cu`).
 
 use crate::linear::LinearKernels;
-use crate::{CuDevicePtr, CudaContext, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
+use crate::{CuDevicePtr, CudaContext, CudaError, CudaFunction, CudaModule, DeviceBuf, Result, Stream};
 use std::ffi::c_void;
 use std::sync::Arc;
+
+#[inline]
+fn invalid_arg(msg: &'static str) -> CudaError {
+    CudaError {
+        op: "ark_gdn",
+        code: 1, // CUDA_ERROR_INVALID_VALUE
+        msg: msg.to_string(),
+    }
+}
 
 const ARK_GDN_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ark_gdn_ops.cubin"));
 
@@ -25,6 +34,14 @@ pub fn ark_tc_prefill_enabled() -> bool {
     static ARK_TC_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ARK_TC_PREFILL
         .get_or_init(|| std::env::var("M3TIS_ARK_TC_PREFILL").map_or(true, |v| v != "0"))
+}
+
+/// Whether the Ampere `sm_86` Chunkwise Tensor-Core WY GDN prefill pipeline (`BT=64`) is enabled
+/// (`M3TIS_ARK_WY_PREFILL`, enabled by default; set `=0` to force the scalar register-resident GDN fallback).
+pub fn ark_wy_prefill_enabled() -> bool {
+    static ARK_WY_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARK_WY_PREFILL
+        .get_or_init(|| std::env::var("M3TIS_ARK_WY_PREFILL").map_or(true, |v| v != "0"))
 }
 
 /// Geometry & routing hyperparameters shared across all adapted layers of one model.
@@ -58,6 +75,14 @@ pub struct ArkGdnParams {
     /// Any exiting block with `j_evict < min_evict_pos` is kept verbatim in global KV while
     /// still updating causal router statistics. `0` disables the floor (pure learned routing).
     pub min_evict_pos: usize,
+    /// V5 residual 2-layer SiLU bottleneck MLP rank for block-exit router (`0` disables MLP).
+    pub router_mlp_rank: usize,
+    /// V5 lag-1 Bayesian prior pseudo-observation count for block z-score (`0.0` uses V4 inclusive z-score).
+    pub router_prior_count: f32,
+    /// V5 causal 2-token boundary straddle carry weight (`0.0` disables cross-block carry).
+    pub router_block_carry: f32,
+    /// V5 Householder negative-eigenvalue GDN (`beta in (0, 2)` via `2 * sigmoid(b_proj(x))`).
+    pub allow_neg_eigval: bool,
 }
 
 impl ArkGdnParams {
@@ -72,8 +97,13 @@ impl ArkGdnParams {
     }
 
     #[inline]
-    pub fn gates_stride(&self) -> usize {
+    pub fn router_mlp_offset(&self) -> usize {
         3 * self.nh_kv + self.nh_q
+    }
+
+    #[inline]
+    pub fn gates_stride(&self) -> usize {
+        3 * self.nh_kv + self.nh_q + self.router_mlp_rank
     }
 
     #[inline]
@@ -84,22 +114,27 @@ impl ArkGdnParams {
 
 /// Device-resident Block-Exit Ark-GDN side-adapter weights for one adapted layer (~1-2% of backbone).
 pub struct ArkGdnLayerWeights {
-    pub lora_a_fused: DeviceBuf,       // [r_q + r_k + r_v, H] BF16
-    pub gates_fused: DeviceBuf,        // [3*nh_kv + nh_q, H] BF16 ([a, b, router, mass])
-    pub q_lora_b_t: DeviceBuf,         // [r_q, nh_q * D] BF16
-    pub k_lora_b_t: DeviceBuf,         // [r_k, nh_kv * D] BF16
-    pub v_lora_b_t: DeviceBuf,         // [r_v, nh_kv * D] BF16
-    pub q_norm_rec: Option<DeviceBuf>, // [D] BF16
-    pub k_norm_rec: Option<DeviceBuf>, // [D] BF16
-    pub a_log: DeviceBuf,              // [nh_kv] F32
-    pub dt_bias: DeviceBuf,            // [nh_kv] F32
-    pub b_proj_bias: DeviceBuf,        // [nh_kv] F32
-    pub gdn_scale: DeviceBuf,          // [nh_q, D] F32
-    pub router_proj_bias: DeviceBuf,   // [nh_kv] F32
-    pub router_stat_weights: DeviceBuf,// [nh_kv, 3] F32
-    pub router_threshold: DeviceBuf,   // [nh_kv] F32
-    pub mass_proj_bias: DeviceBuf,     // [nh_q] F32
-    pub raw_mass_scale: DeviceBuf,     // [nh_q] F32
+    pub lora_a_fused: DeviceBuf,                  // [r_q + r_k + r_v, H] BF16
+    pub gates_fused: DeviceBuf,                   // [3*nh_kv + nh_q + r_r, H] BF16 ([a, b, router, mass, router_mlp_a])
+    pub q_lora_b_t: DeviceBuf,                    // [r_q, nh_q * D] BF16
+    pub k_lora_b_t: DeviceBuf,                    // [r_k, nh_kv * D] BF16
+    pub v_lora_b_t: DeviceBuf,                    // [r_v, nh_kv * D] BF16
+    pub q_norm_rec: Option<DeviceBuf>,            // [D] BF16
+    pub k_norm_rec: Option<DeviceBuf>,            // [D] BF16
+    pub a_log: DeviceBuf,                         // [nh_kv] F32
+    pub dt_bias: DeviceBuf,                       // [nh_kv] F32
+    pub b_proj_bias: DeviceBuf,                   // [nh_kv] F32
+    pub gdn_scale: DeviceBuf,                     // [nh_q, D] F32
+    pub router_proj_bias: DeviceBuf,              // [nh_kv] F32
+    pub router_mlp_b: Option<DeviceBuf>,          // [nh_kv, r_r] BF16 (V5)
+    pub router_blk_prior_mean: Option<DeviceBuf>, // [nh_kv] F32 (V5)
+    pub router_blk_prior_std: Option<DeviceBuf>,  // [nh_kv] F32 (V5)
+    pub router_stat_weights: DeviceBuf,           // [nh_kv, 3] F32
+    pub router_threshold: DeviceBuf,              // [nh_kv] F32
+    pub mass_proj_bias: DeviceBuf,                // [nh_q] F32
+    pub raw_mass_scale: DeviceBuf,                // [nh_q] F32
+    /// Validated V5 router MLP rank baked into `gates_fused` (`0` when MLP disabled).
+    pub router_mlp_rank: usize,
 }
 
 impl ArkGdnLayerWeights {
@@ -129,17 +164,119 @@ impl ArkGdnLayerWeights {
         mass_proj_bias: &[f32],
         raw_mass_scale: &[f32],
     ) -> Result<Self> {
+        Self::upload_v5(
+            ctx,
+            stream,
+            q_lora_a,
+            q_lora_b_t,
+            k_lora_a,
+            k_lora_b_t,
+            v_lora_a,
+            v_lora_b_t,
+            q_norm_rec,
+            k_norm_rec,
+            a_proj,
+            a_log,
+            dt_bias,
+            b_proj,
+            b_proj_bias,
+            gdn_scale,
+            router_proj,
+            router_proj_bias,
+            router_stat_weights,
+            router_threshold,
+            mass_proj,
+            mass_proj_bias,
+            raw_mass_scale,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_v5(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        q_lora_a: &[u16],
+        q_lora_b_t: &[u16],
+        k_lora_a: &[u16],
+        k_lora_b_t: &[u16],
+        v_lora_a: &[u16],
+        v_lora_b_t: &[u16],
+        q_norm_rec: Option<&[u16]>,
+        k_norm_rec: Option<&[u16]>,
+        a_proj: &[u16],
+        a_log: &[f32],
+        dt_bias: &[f32],
+        b_proj: &[u16],
+        b_proj_bias: &[f32],
+        gdn_scale: &[f32],
+        router_proj: &[u16],
+        router_proj_bias: &[f32],
+        router_stat_weights: &[f32],
+        router_threshold: &[f32],
+        mass_proj: &[u16],
+        mass_proj_bias: &[f32],
+        raw_mass_scale: &[f32],
+        router_mlp_a: Option<&[u16]>,
+        router_mlp_b: Option<&[u16]>,
+        router_blk_prior_mean: Option<&[f32]>,
+        router_blk_prior_std: Option<&[f32]>,
+    ) -> Result<Self> {
+        let nh_kv = a_log.len();
+        if nh_kv == 0 || a_proj.len() % nh_kv != 0 {
+            return Err(invalid_arg("Ark-GDN a_proj / a_log dimension mismatch"));
+        }
+        let hidden = a_proj.len() / nh_kv;
+        if hidden == 0 {
+            return Err(invalid_arg("Ark-GDN hidden_size must be > 0"));
+        }
+        let router_mlp_rank = match (router_mlp_a, router_mlp_b) {
+            (None, None) => 0usize,
+            (Some(ma), Some(mb)) => {
+                if ma.is_empty() || ma.len() % hidden != 0 {
+                    return Err(invalid_arg("Ark-GDN router_mlp_a length not divisible by hidden_size"));
+                }
+                let r = ma.len() / hidden;
+                if mb.len() != nh_kv * r {
+                    return Err(invalid_arg("Ark-GDN router_mlp_b length != nh_kv * router_mlp_rank"));
+                }
+                r
+            }
+            _ => {
+                return Err(invalid_arg("Ark-GDN router_mlp_a and router_mlp_b must be paired"));
+            }
+        };
+        match (router_blk_prior_mean, router_blk_prior_std) {
+            (None, None) => {}
+            (Some(pm), Some(ps)) => {
+                if pm.len() != nh_kv || ps.len() != nh_kv {
+                    return Err(invalid_arg("Ark-GDN router_blk_prior_mean/std length != nh_kv"));
+                }
+            }
+            _ => {
+                return Err(invalid_arg("Ark-GDN router_blk_prior_mean and router_blk_prior_std must be paired"));
+            }
+        }
+
         let mut lora_a_cat = Vec::with_capacity(q_lora_a.len() + k_lora_a.len() + v_lora_a.len());
         lora_a_cat.extend_from_slice(q_lora_a);
         lora_a_cat.extend_from_slice(k_lora_a);
         lora_a_cat.extend_from_slice(v_lora_a);
 
-        let mut gates_cat =
-            Vec::with_capacity(a_proj.len() + b_proj.len() + router_proj.len() + mass_proj.len());
+        let mlp_a_len = router_mlp_a.map_or(0, <[u16]>::len);
+        let mut gates_cat = Vec::with_capacity(
+            a_proj.len() + b_proj.len() + router_proj.len() + mass_proj.len() + mlp_a_len,
+        );
         gates_cat.extend_from_slice(a_proj);
         gates_cat.extend_from_slice(b_proj);
         gates_cat.extend_from_slice(router_proj);
         gates_cat.extend_from_slice(mass_proj);
+        if let Some(ma) = router_mlp_a {
+            gates_cat.extend_from_slice(ma);
+        }
 
         let up_u16 = |s: &[u16]| -> Result<DeviceBuf> {
             let buf = ctx.alloc_device(s.len() * 2)?;
@@ -171,10 +308,23 @@ impl ArkGdnLayerWeights {
             b_proj_bias: up_f32(b_proj_bias)?,
             gdn_scale: up_f32(gdn_scale)?,
             router_proj_bias: up_f32(router_proj_bias)?,
+            router_mlp_b: match router_mlp_b {
+                Some(s) => Some(up_u16(s)?),
+                None => None,
+            },
+            router_blk_prior_mean: match router_blk_prior_mean {
+                Some(s) => Some(up_f32(s)?),
+                None => None,
+            },
+            router_blk_prior_std: match router_blk_prior_std {
+                Some(s) => Some(up_f32(s)?),
+                None => None,
+            },
             router_stat_weights: up_f32(router_stat_weights)?,
             router_threshold: up_f32(router_threshold)?,
             mass_proj_bias: up_f32(mass_proj_bias)?,
             raw_mass_scale: up_f32(raw_mass_scale)?,
+            router_mlp_rank,
         };
         stream.synchronize()?;
         Ok(w)
@@ -193,6 +343,9 @@ impl ArkGdnLayerWeights {
             + self.b_proj_bias.len()
             + self.gdn_scale.len()
             + self.router_proj_bias.len()
+            + self.router_mlp_b.as_ref().map_or(0, DeviceBuf::len)
+            + self.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::len)
+            + self.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::len)
             + self.router_stat_weights.len()
             + self.router_threshold.len()
             + self.mass_proj_bias.len()
@@ -236,6 +389,7 @@ pub struct ArkGdnLayerState {
     pub wmid_sq: DeviceBuf,            // [nh_kv] F32
     pub blk_sum: DeviceBuf,            // [nh_kv] F32
     pub blk_sq: DeviceBuf,             // [nh_kv] F32
+    pub prev_blk_tail: DeviceBuf,      // [nh_kv] F32 (V5 boundary straddle carry)
     pub pending_keep_block: DeviceBuf, // [nh_kv] u8 (padded to 4B)
 
     pub gdn_state: DeviceBuf,          // [nh_kv, D, D] F32
@@ -303,6 +457,7 @@ impl ArkGdnLayerState {
             wmid_sq: ctx.alloc_device(hkv * 4)?,
             blk_sum: ctx.alloc_device(hkv * 4)?,
             blk_sq: ctx.alloc_device(hkv * 4)?,
+            prev_blk_tail: ctx.alloc_device(hkv * 4)?,
             pending_keep_block: ctx.alloc_device(((hkv + 3) / 4) * 4)?,
             gdn_state: ctx.alloc_device(hkv * d * d * 4)?,
             d_eff: ctx.alloc_device(hkv * 4)?,
@@ -337,6 +492,7 @@ impl ArkGdnLayerState {
         zero(&self.wmid_sq)?;
         zero(&self.blk_sum)?;
         zero(&self.blk_sq)?;
+        zero(&self.prev_blk_tail)?;
         zero(&self.pending_keep_block)?;
         zero(&self.gdn_state)?;
         zero(&self.d_eff)?;
@@ -437,6 +593,7 @@ impl ArkGdnLayerState {
             + self.wmid_sq.len()
             + self.blk_sum.len()
             + self.blk_sq.len()
+            + self.prev_blk_tail.len()
             + self.pending_keep_block.len()
             + self.gdn_state.len()
             + self.d_eff.len()
@@ -455,7 +612,7 @@ impl ArkGdnLayerState {
         self.global_k_pool.len() + self.global_v_pool.len()
     }
 
-    fn fixed_bufs(&self) -> [&DeviceBuf; 28] {
+    fn fixed_bufs(&self) -> [&DeviceBuf; 29] {
         [
             &self.sink_k,
             &self.sink_v,
@@ -482,6 +639,7 @@ impl ArkGdnLayerState {
             &self.wmid_sq,
             &self.blk_sum,
             &self.blk_sq,
+            &self.prev_blk_tail,
             &self.pending_keep_block,
             &self.gdn_state,
             &self.d_eff,
@@ -766,6 +924,16 @@ pub struct ArkGdnScratch {
     pub ev_keep_chunk: DeviceBuf,   // [C, nh_kv] u8 (padded 4B)
     pub d_eff_chunk: DeviceBuf,     // [C, nh_kv] F32
     pub global_frontier: DeviceBuf, // [C, nh_kv] i32
+
+    // Chunkwise Tensor-Core WY GDN prefill scratch (BT=64; allocated once per model when max_chunk >= 64)
+    pub wy_n_chunks: usize,
+    pub wy_k_hat: Option<DeviceBuf>,    // [N_chunks, nh_kv, 64, D] BF16
+    pub wy_k_dec: Option<DeviceBuf>,    // [N_chunks, nh_kv, 64, D] BF16
+    pub wy_w: Option<DeviceBuf>,        // [N_chunks, nh_kv, 64, D] BF16
+    pub wy_u0: Option<DeviceBuf>,       // [N_chunks, nh_kv, 64, D] BF16
+    pub wy_u: Option<DeviceBuf>,        // [N_chunks, nh_kv, 64, D] BF16
+    pub wy_g_cum: Option<DeviceBuf>,    // [N_chunks, nh_kv, 64] F32
+    pub wy_h_chunks: Option<DeviceBuf>, // [N_chunks, nh_kv, D, D] BF16
 }
 
 impl ArkGdnScratch {
@@ -776,6 +944,10 @@ impl ArkGdnScratch {
         let d = params.head_dim;
         let w = params.local_window;
         let part_rows = if d == 256 { c.min(16) } else { 1 };
+        let wy_n_chunks = if c >= 64 { (c + 63) / 64 } else { 0 };
+        let wy_vec_bytes = wy_n_chunks * hkv * 64 * d * 2;
+        let wy_g_bytes = wy_n_chunks * hkv * 64 * 4;
+        let wy_h_bytes = wy_n_chunks * hkv * d * d * 2;
         Ok(Self {
             max_chunk: c,
             part_rows,
@@ -807,6 +979,14 @@ impl ArkGdnScratch {
             ev_keep_chunk: ctx.alloc_device((c * hkv + 3) & !3)?,
             d_eff_chunk: ctx.alloc_device(c * hkv * 4)?,
             global_frontier: ctx.alloc_device(c * hkv * 4)?,
+            wy_n_chunks,
+            wy_k_hat: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_vec_bytes)?) } else { None },
+            wy_k_dec: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_vec_bytes)?) } else { None },
+            wy_w: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_vec_bytes)?) } else { None },
+            wy_u0: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_vec_bytes)?) } else { None },
+            wy_u: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_vec_bytes)?) } else { None },
+            wy_g_cum: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_g_bytes)?) } else { None },
+            wy_h_chunks: if wy_n_chunks > 0 { Some(ctx.alloc_device(wy_h_bytes)?) } else { None },
         })
     }
 
@@ -839,6 +1019,13 @@ impl ArkGdnScratch {
             + self.ev_keep_chunk.len()
             + self.d_eff_chunk.len()
             + self.global_frontier.len()
+            + self.wy_k_hat.as_ref().map_or(0, DeviceBuf::len)
+            + self.wy_k_dec.as_ref().map_or(0, DeviceBuf::len)
+            + self.wy_w.as_ref().map_or(0, DeviceBuf::len)
+            + self.wy_u0.as_ref().map_or(0, DeviceBuf::len)
+            + self.wy_u.as_ref().map_or(0, DeviceBuf::len)
+            + self.wy_g_cum.as_ref().map_or(0, DeviceBuf::len)
+            + self.wy_h_chunks.as_ref().map_or(0, DeviceBuf::len)
     }
 }
 
@@ -911,6 +1098,10 @@ pub struct ArkGdnOps {
     prefill_gdn_chunk_d128: CudaFunction,
     prefill_commit_ring_d128: CudaFunction,
     prefill_global_merge_d128: CudaFunction,
+    prefill_global_merge_tc_d128: CudaFunction,
+    wy_prep_d128: CudaFunction,
+    wy_state_d128: CudaFunction,
+    wy_readout_d128: CudaFunction,
     // D=256 Block-Exit Ark-GDN kernels (Ornith / Qwen3.5 / Gemma 3)
     qknorm_rope_d256: CudaFunction,
     lora_b_add_norm_d256: CudaFunction,
@@ -926,6 +1117,9 @@ pub struct ArkGdnOps {
     prefill_global_merge_d256: CudaFunction,
     prefill_global_merge_tc_d256: CudaFunction,
     verify_final_merge_d256: CudaFunction,
+    wy_prep_d256: CudaFunction,
+    wy_state_d256: CudaFunction,
+    wy_readout_d256: CudaFunction,
 }
 
 impl ArkGdnOps {
@@ -952,6 +1146,10 @@ impl ArkGdnOps {
             prefill_gdn_chunk_d128: module.function("m3tis_ark_gdn_prefill_gdn_chunk_d128")?,
             prefill_commit_ring_d128: module.function("m3tis_ark_gdn_prefill_commit_ring_d128")?,
             prefill_global_merge_d128: module.function("m3tis_ark_gdn_prefill_global_merge_d128")?,
+            prefill_global_merge_tc_d128: module.function("m3tis_ark_gdn_prefill_global_merge_tc_d128")?,
+            wy_prep_d128: module.function("m3tis_ark_gdn_wy_prep_d128")?,
+            wy_state_d128: module.function("m3tis_ark_gdn_wy_state_d128")?,
+            wy_readout_d128: module.function("m3tis_ark_gdn_wy_readout_d128")?,
             qknorm_rope_d256: module.function("m3tis_ark_qknorm_rope_d256")?,
             lora_b_add_norm_d256: module.function("m3tis_ark_gdn_lora_b_add_norm_d256")?,
             decode_route_ring_d256: module.function("m3tis_ark_gdn_decode_route_ring_d256")?,
@@ -966,6 +1164,9 @@ impl ArkGdnOps {
             prefill_global_merge_d256: module.function("m3tis_ark_gdn_prefill_global_merge_d256")?,
             prefill_global_merge_tc_d256: module.function("m3tis_ark_gdn_prefill_global_merge_tc_d256")?,
             verify_final_merge_d256: module.function("m3tis_ark_gdn_verify_final_merge_d256")?,
+            wy_prep_d256: module.function("m3tis_ark_gdn_wy_prep_d256")?,
+            wy_state_d256: module.function("m3tis_ark_gdn_wy_state_d256")?,
+            wy_readout_d256: module.function("m3tis_ark_gdn_wy_readout_d256")?,
             _module: module,
         })
     }
@@ -1264,19 +1465,28 @@ impl ArkGdnOps {
         ctrl_ptr: CuDevicePtr,  // nullable [1] i32 = offset
     ) -> Result<()> {
         debug_assert_eq!(params.head_dim, 128);
-        // 1. Fused adapter input projections: lora_a -> BF16, gates (a/b/router/mass) -> FP32
-        linear.linear_bf16(
-            stream,
-            x_norm,
-            params.hidden_size,
-            weights.lora_a_fused.ptr(),
-            scratch.lora_mid.ptr(),
-            params.lora_mid_stride(),
-            1,
-            params.lora_mid_stride(),
-            params.hidden_size,
-            false,
-        )?;
+        if weights.router_mlp_rank != params.router_mlp_rank {
+            return Err(invalid_arg("Ark-GDN weights.router_mlp_rank != params.router_mlp_rank"));
+        }
+        let skip_gdn = ctrl_ptr == 0
+            && force_mode != ArkGdnForceMode::WindowOnly
+            && params.min_evict_pos > 0
+            && pos0 + 1 <= params.min_evict_pos;
+        // 1. Fused adapter input projections: lora_a -> BF16 (skipped in zero-tax short-ctx), gates -> FP32
+        if !skip_gdn {
+            linear.linear_bf16(
+                stream,
+                x_norm,
+                params.hidden_size,
+                weights.lora_a_fused.ptr(),
+                scratch.lora_mid.ptr(),
+                params.lora_mid_stride(),
+                1,
+                params.lora_mid_stride(),
+                params.hidden_size,
+                false,
+            )?;
+        }
         linear.linear_bf16(
             stream,
             x_norm,
@@ -1291,9 +1501,11 @@ impl ArkGdnOps {
         )?;
 
         // 2. Fused LoRA-B + residual add + q/k_norm_rec -> q_r, k_r, v_r
-        self.launch_lora_b_add_norm_d128(
-            stream, params, weights, scratch, q_raw, k_raw, v_raw, q_stride, kv_stride, 1,
-        )?;
+        if !skip_gdn {
+            self.launch_lora_b_add_norm_d128(
+                stream, params, weights, scratch, q_raw, k_raw, v_raw, q_stride, kv_stride, 1,
+            )?;
+        }
 
         // 3. Fused QK-norm + RoPE -> q_exp, k_norope, k_exp, v_cur
         self.qknorm_rope_d128(
@@ -1395,8 +1607,17 @@ impl ArkGdnOps {
         let mut rsem_s = params.router_sem_scale;
         let mut min_ev_i = params.min_evict_pos as i32;
         let mut ctrl = ctrl_ptr;
+        let mut p_mlpb: CuDevicePtr = weights.router_mlp_b.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_pm: CuDevicePtr = weights.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ps: CuDevicePtr = weights.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ptail = state.prev_blk_tail.ptr();
+        let mut mlp_r_i = params.router_mlp_rank as i32;
+        let mut mlp_off_i = params.router_mlp_offset() as i32;
+        let mut prior_c_f = params.router_prior_count;
+        let mut carry_f = params.router_block_carry;
+        let mut skip_gdn_i: i32 = if skip_gdn { 1 } else { 0 };
 
-        let mut route_args: [*mut c_void; 61] = [
+        let mut route_args: [*mut c_void; 70] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -1458,6 +1679,15 @@ impl ArkGdnOps {
             &mut rsem_s as *mut _ as *mut c_void,
             &mut min_ev_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut p_mlpb as *mut _ as *mut c_void,
+            &mut p_pm as *mut _ as *mut c_void,
+            &mut p_ps as *mut _ as *mut c_void,
+            &mut p_ptail as *mut _ as *mut c_void,
+            &mut mlp_r_i as *mut _ as *mut c_void,
+            &mut mlp_off_i as *mut _ as *mut c_void,
+            &mut prior_c_f as *mut _ as *mut c_void,
+            &mut carry_f as *mut _ as *mut c_void,
+            &mut skip_gdn_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.decode_route_ring_d128.launch(
@@ -1469,39 +1699,44 @@ impl ArkGdnOps {
             )?;
         }
 
-        // 5. Fused register-resident GDN update + all-G query readout
+        // 5. Fused register-resident GDN update + all-G query readout (skipped in zero-tax short-ctx)
         let mut p_qr = scratch.q_r.ptr();
         let mut p_gs = weights.gdn_scale.ptr();
         let mut p_gst = state.gdn_state.ptr();
         let mut p_ogdn = scratch.o_gdn.ptr();
         let mut hq_i = params.nh_q as i32;
-        let mut gdn_args: [*mut c_void; 17] = [
-            &mut p_qr as *mut _ as *mut c_void,
-            &mut p_ekr as *mut _ as *mut c_void,
-            &mut p_evr as *mut _ as *mut c_void,
-            &mut p_eg as *mut _ as *mut c_void,
-            &mut p_eb as *mut _ as *mut c_void,
-            &mut p_ek as *mut _ as *mut c_void,
-            &mut p_gs as *mut _ as *mut c_void,
-            &mut p_gst as *mut _ as *mut c_void,
-            &mut p_de as *mut _ as *mut c_void,
-            &mut p_ogdn as *mut _ as *mut c_void,
-            &mut hq_i as *mut _ as *mut c_void,
-            &mut hkv_i as *mut _ as *mut c_void,
-            &mut s_i as *mut _ as *mut c_void,
-            &mut w_i as *mut _ as *mut c_void,
-            &mut pos_i as *mut _ as *mut c_void,
-            &mut fmode_i as *mut _ as *mut c_void,
-            &mut ctrl as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            self.decode_evict_and_readout_d128.launch(
-                (params.nh_kv as u32, 4, 1),
-                (32, 4, 1),
-                0,
-                stream,
-                &mut gdn_args,
-            )?;
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+        if !skip_gdn {
+            let mut gdn_args: [*mut c_void; 19] = [
+                &mut p_qr as *mut _ as *mut c_void,
+                &mut p_ekr as *mut _ as *mut c_void,
+                &mut p_evr as *mut _ as *mut c_void,
+                &mut p_eg as *mut _ as *mut c_void,
+                &mut p_eb as *mut _ as *mut c_void,
+                &mut p_ek as *mut _ as *mut c_void,
+                &mut p_gs as *mut _ as *mut c_void,
+                &mut p_gst as *mut _ as *mut c_void,
+                &mut p_de as *mut _ as *mut c_void,
+                &mut p_ogdn as *mut _ as *mut c_void,
+                &mut hq_i as *mut _ as *mut c_void,
+                &mut hkv_i as *mut _ as *mut c_void,
+                &mut s_i as *mut _ as *mut c_void,
+                &mut w_i as *mut _ as *mut c_void,
+                &mut pos_i as *mut _ as *mut c_void,
+                &mut fmode_i as *mut _ as *mut c_void,
+                &mut ctrl as *mut _ as *mut c_void,
+                &mut neg_eig_i as *mut _ as *mut c_void,
+                &mut min_ev_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.decode_evict_and_readout_d128.launch(
+                    (params.nh_kv as u32, 4, 1),
+                    (32, 4, 1),
+                    0,
+                    stream,
+                    &mut gdn_args,
+                )?;
+            }
         }
 
         // 6. Base softmax attention (Sinks U Local Ring) + win_mid accumulation
@@ -1640,25 +1875,83 @@ impl ArkGdnOps {
         force_mode: ArkGdnForceMode,
         threshold_scale: f32,
     ) -> Result<()> {
+        self.forward_ark_gdn_prefill_chunk_d128_impl(
+            linear,
+            stream,
+            params,
+            weights,
+            state,
+            scratch,
+            x_norm,
+            q_raw,
+            k_raw,
+            v_raw,
+            q_stride,
+            kv_stride,
+            q_norm_w,
+            k_norm_w,
+            out_bf16,
+            rows,
+            pos0,
+            force_mode,
+            threshold_scale,
+            ark_tc_prefill_enabled(),
+            ark_wy_prefill_enabled(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_ark_gdn_prefill_chunk_d128_impl(
+        &self,
+        linear: &LinearKernels,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        x_norm: CuDevicePtr,   // [rows, H] BF16
+        q_raw: CuDevicePtr,    // [rows, q_stride] BF16
+        k_raw: CuDevicePtr,    // [rows, kv_stride] BF16
+        v_raw: CuDevicePtr,    // [rows, kv_stride] BF16
+        q_stride: usize,
+        kv_stride: usize,
+        q_norm_w: CuDevicePtr, // [128] BF16 (or 0)
+        k_norm_w: CuDevicePtr, // [128] BF16 (or 0)
+        out_bf16: CuDevicePtr, // [rows, nh_q * 128] BF16
+        rows: usize,
+        pos0: usize,
+        force_mode: ArkGdnForceMode,
+        threshold_scale: f32,
+        use_tc: bool,
+        use_wy: bool,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         assert!(rows <= scratch.max_chunk);
         debug_assert_eq!(params.head_dim, 128);
+        if weights.router_mlp_rank != params.router_mlp_rank {
+            return Err(invalid_arg("Ark-GDN weights.router_mlp_rank != params.router_mlp_rank"));
+        }
+        let skip_gdn = force_mode != ArkGdnForceMode::WindowOnly
+            && params.min_evict_pos > 0
+            && pos0 + rows <= params.min_evict_pos;
 
-        // 1. Batched adapter projections on Tensor Cores
-        linear.linear_bf16(
-            stream,
-            x_norm,
-            params.hidden_size,
-            weights.lora_a_fused.ptr(),
-            scratch.lora_mid.ptr(),
-            params.lora_mid_stride(),
-            rows,
-            params.lora_mid_stride(),
-            params.hidden_size,
-            false,
-        )?;
+        // 1. Batched adapter projections on Tensor Cores (skip GDN LoRA on zero-tax short-ctx)
+        if !skip_gdn {
+            linear.linear_bf16(
+                stream,
+                x_norm,
+                params.hidden_size,
+                weights.lora_a_fused.ptr(),
+                scratch.lora_mid.ptr(),
+                params.lora_mid_stride(),
+                rows,
+                params.lora_mid_stride(),
+                params.hidden_size,
+                false,
+            )?;
+        }
         linear.linear_bf16(
             stream,
             x_norm,
@@ -1673,9 +1966,11 @@ impl ArkGdnOps {
         )?;
 
         // 2. Batched fused LoRA-B + residual add + q/k_norm_rec
-        self.launch_lora_b_add_norm_d128(
-            stream, params, weights, scratch, q_raw, k_raw, v_raw, q_stride, kv_stride, rows,
-        )?;
+        if !skip_gdn {
+            self.launch_lora_b_add_norm_d128(
+                stream, params, weights, scratch, q_raw, k_raw, v_raw, q_stride, kv_stride, rows,
+            )?;
+        }
 
         // 3. Batched QK-norm + RoPE
         self.qknorm_rope_d128(
@@ -1818,8 +2113,16 @@ impl ArkGdnOps {
         let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
         let mut rsem_s = params.router_sem_scale;
         let mut min_ev_i = params.min_evict_pos as i32;
+        let mut p_mlpb: CuDevicePtr = weights.router_mlp_b.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_pm: CuDevicePtr = weights.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ps: CuDevicePtr = weights.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ptail = state.prev_blk_tail.ptr();
+        let mut mlp_r_i = params.router_mlp_rank as i32;
+        let mut mlp_off_i = params.router_mlp_offset() as i32;
+        let mut prior_c_f = params.router_prior_count;
+        let mut carry_f = params.router_block_carry;
 
-        let mut route_args: [*mut c_void; 59] = [
+        let mut route_args: [*mut c_void; 67] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -1879,6 +2182,14 @@ impl ArkGdnOps {
             &mut rsem_z_i as *mut _ as *mut c_void,
             &mut rsem_s as *mut _ as *mut c_void,
             &mut min_ev_i as *mut _ as *mut c_void,
+            &mut p_mlpb as *mut _ as *mut c_void,
+            &mut p_pm as *mut _ as *mut c_void,
+            &mut p_ps as *mut _ as *mut c_void,
+            &mut p_ptail as *mut _ as *mut c_void,
+            &mut mlp_r_i as *mut _ as *mut c_void,
+            &mut mlp_off_i as *mut _ as *mut c_void,
+            &mut prior_c_f as *mut _ as *mut c_void,
+            &mut carry_f as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_route_evict_d128.launch(
@@ -1890,45 +2201,63 @@ impl ArkGdnOps {
             )?;
         }
 
-        // 6. Register-resident GDN chunk update + readout
+        // 6. GDN chunk update + readout (Chunkwise Tensor-Core WY for rows >= 64, scalar fallback otherwise)
         let mut p_gs = weights.gdn_scale.ptr();
         let mut p_gst = state.gdn_state.ptr();
         let mut p_ogdn = scratch.o_gdn.ptr();
-        let mut gdn_args: [*mut c_void; 21] = [
-            &mut p_qr as *mut _ as *mut c_void,
-            &mut p_kr as *mut _ as *mut c_void,
-            &mut p_vr as *mut _ as *mut c_void,
-            &mut p_cg as *mut _ as *mut c_void,
-            &mut p_cb as *mut _ as *mut c_void,
-            &mut p_evk as *mut _ as *mut c_void,
-            &mut p_rkr as *mut _ as *mut c_void,
-            &mut p_rvr as *mut _ as *mut c_void,
-            &mut p_rg as *mut _ as *mut c_void,
-            &mut p_rbe as *mut _ as *mut c_void,
-            &mut p_gs as *mut _ as *mut c_void,
-            &mut p_gst as *mut _ as *mut c_void,
-            &mut p_dec as *mut _ as *mut c_void,
-            &mut p_ogdn as *mut _ as *mut c_void,
-            &mut c_i as *mut _ as *mut c_void,
-            &mut hq_i as *mut _ as *mut c_void,
-            &mut hkv_i as *mut _ as *mut c_void,
-            &mut s_i as *mut _ as *mut c_void,
-            &mut w_i as *mut _ as *mut c_void,
-            &mut pos_i as *mut _ as *mut c_void,
-            &mut fmode_i as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            self.prefill_gdn_chunk_d128.launch(
-                (params.nh_kv as u32, 4, 1),
-                (32, 4, 1),
-                0,
-                stream,
-                &mut gdn_args,
-            )?;
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+        let gdn_active = !skip_gdn
+            && pos0 + rows > params.sink_tokens + params.local_window
+            && (force_mode == ArkGdnForceMode::WindowOnly
+                || params.min_evict_pos == 0
+                || pos0 + rows > params.min_evict_pos + params.local_window);
+        if gdn_active {
+            let n_wy = (rows + 63) / 64;
+            if use_wy && rows >= 64 && scratch.wy_n_chunks >= n_wy {
+                self.launch_wy_gdn_prefill(
+                    stream, params, weights, state, scratch, rows, pos0, force_mode,
+                )?;
+            } else {
+                let mut gdn_args: [*mut c_void; 23] = [
+                    &mut p_qr as *mut _ as *mut c_void,
+                    &mut p_kr as *mut _ as *mut c_void,
+                    &mut p_vr as *mut _ as *mut c_void,
+                    &mut p_cg as *mut _ as *mut c_void,
+                    &mut p_cb as *mut _ as *mut c_void,
+                    &mut p_evk as *mut _ as *mut c_void,
+                    &mut p_rkr as *mut _ as *mut c_void,
+                    &mut p_rvr as *mut _ as *mut c_void,
+                    &mut p_rg as *mut _ as *mut c_void,
+                    &mut p_rbe as *mut _ as *mut c_void,
+                    &mut p_gs as *mut _ as *mut c_void,
+                    &mut p_gst as *mut _ as *mut c_void,
+                    &mut p_dec as *mut _ as *mut c_void,
+                    &mut p_ogdn as *mut _ as *mut c_void,
+                    &mut c_i as *mut _ as *mut c_void,
+                    &mut hq_i as *mut _ as *mut c_void,
+                    &mut hkv_i as *mut _ as *mut c_void,
+                    &mut s_i as *mut _ as *mut c_void,
+                    &mut w_i as *mut _ as *mut c_void,
+                    &mut pos_i as *mut _ as *mut c_void,
+                    &mut fmode_i as *mut _ as *mut c_void,
+                    &mut neg_eig_i as *mut _ as *mut c_void,
+                    &mut min_ev_i as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.prefill_gdn_chunk_d128.launch(
+                        (params.nh_kv as u32, 4, 1),
+                        (32, 4, 1),
+                        0,
+                        stream,
+                        &mut gdn_args,
+                    )?;
+                }
+            }
         }
 
         // 7. Commit final sink + ring state
-        let mut commit_args: [*mut c_void; 24] = [
+        let mut skip_gdn_i: i32 = if skip_gdn { 1 } else { 0 };
+        let mut commit_args: [*mut c_void; 25] = [
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
             &mut p_kr as *mut _ as *mut c_void,
@@ -1953,6 +2282,7 @@ impl ArkGdnOps {
             &mut s_i as *mut _ as *mut c_void,
             &mut w_i as *mut _ as *mut c_void,
             &mut pos_i as *mut _ as *mut c_void,
+            &mut skip_gdn_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_commit_ring_d128.launch(
@@ -1991,15 +2321,169 @@ impl ArkGdnOps {
             &mut fmode_i as *mut _ as *mut c_void,
             &mut asc as *mut _ as *mut c_void,
         ];
+        if use_tc {
+            unsafe {
+                self.prefill_global_merge_tc_d128.launch(
+                    (((rows + 15) / 16) as u32, params.nh_q as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut merge_args,
+                )
+            }
+        } else {
+            unsafe {
+                self.prefill_global_merge_d128.launch(
+                    (((rows + 31) / 32) as u32, params.nh_q as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut merge_args,
+                )
+            }
+        }
+    }
+
+    /// 3-stage Chunkwise Tensor-Core WY GDN prefill (`BT=64`) for `D=128` or `D=256`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_wy_gdn_prefill(
+        &self,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        rows: usize,
+        pos0: usize,
+        force_mode: ArkGdnForceMode,
+    ) -> Result<()> {
+        let n_chunks = (rows + 63) / 64;
+        debug_assert!(n_chunks > 0 && n_chunks <= scratch.wy_n_chunks);
+        let is_d256 = params.head_dim == 256;
+        let (f_prep, f_state, f_readout, v_tiles) = if is_d256 {
+            (&self.wy_prep_d256, &self.wy_state_d256, &self.wy_readout_d256, 8u32)
+        } else {
+            (&self.wy_prep_d128, &self.wy_state_d128, &self.wy_readout_d128, 4u32)
+        };
+
+        let mut p_kr = scratch.k_r.ptr();
+        let mut p_vr = scratch.v_r.ptr();
+        let mut p_cg = scratch.chunk_g.ptr();
+        let mut p_cb = scratch.chunk_beta.ptr();
+        let mut p_evk = scratch.ev_keep_chunk.ptr();
+        let mut p_rkr = state.ring_k_r.ptr();
+        let mut p_rvr = state.ring_v_r.ptr();
+        let mut p_rg = state.ring_g.ptr();
+        let mut p_rbe = state.ring_beta.ptr();
+
+        let mut p_khat = scratch.wy_k_hat.as_ref().expect("wy_k_hat").ptr();
+        let mut p_kdec = scratch.wy_k_dec.as_ref().expect("wy_k_dec").ptr();
+        let mut p_w = scratch.wy_w.as_ref().expect("wy_w").ptr();
+        let mut p_u0 = scratch.wy_u0.as_ref().expect("wy_u0").ptr();
+        let mut p_u = scratch.wy_u.as_ref().expect("wy_u").ptr();
+        let mut p_gcum = scratch.wy_g_cum.as_ref().expect("wy_g_cum").ptr();
+        let mut p_hchk = scratch.wy_h_chunks.as_ref().expect("wy_h_chunks").ptr();
+
+        let mut c_i = rows as i32;
+        let mut nchk_i = n_chunks as i32;
+        let mut hq_i = params.nh_q as i32;
+        let mut hkv_i = params.nh_kv as i32;
+        let mut s_i = params.sink_tokens as i32;
+        let mut w_i = params.local_window as i32;
+        let mut pos_i = pos0 as i32;
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+
+        // Stage 1: parallel WY prep across all (N_chunks, nh_kv)
+        let mut prep_args: [*mut c_void; 20] = [
+            &mut p_kr as *mut _ as *mut c_void,
+            &mut p_vr as *mut _ as *mut c_void,
+            &mut p_cg as *mut _ as *mut c_void,
+            &mut p_cb as *mut _ as *mut c_void,
+            &mut p_evk as *mut _ as *mut c_void,
+            &mut p_rkr as *mut _ as *mut c_void,
+            &mut p_rvr as *mut _ as *mut c_void,
+            &mut p_rg as *mut _ as *mut c_void,
+            &mut p_rbe as *mut _ as *mut c_void,
+            &mut p_khat as *mut _ as *mut c_void,
+            &mut p_kdec as *mut _ as *mut c_void,
+            &mut p_w as *mut _ as *mut c_void,
+            &mut p_u0 as *mut _ as *mut c_void,
+            &mut p_gcum as *mut _ as *mut c_void,
+            &mut c_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut w_i as *mut _ as *mut c_void,
+            &mut pos_i as *mut _ as *mut c_void,
+            &mut neg_eig_i as *mut _ as *mut c_void,
+        ];
         unsafe {
-            self.prefill_global_merge_d128.launch(
-                (((rows + 31) / 32) as u32, params.nh_q as u32, 1),
-                (256, 1, 1),
+            f_prep.launch(
+                (n_chunks as u32, params.nh_kv as u32, 1),
+                (128, 1, 1),
                 0,
                 stream,
-                &mut merge_args,
-            )
+                &mut prep_args,
+            )?;
         }
+
+        // Stage 2: chunkwise Tensor-Core state recurrence (D/32 V-slices x nh_kv)
+        let want_readout = force_mode == ArkGdnForceMode::Learned;
+        let mut p_gst_in = state.gdn_state.ptr();
+        let mut p_gst_out = state.gdn_state.ptr();
+        let mut p_hchk_arg: CuDevicePtr = if want_readout { p_hchk } else { 0 };
+        let mut p_u_arg: CuDevicePtr = if want_readout { p_u } else { 0 };
+        let mut state_args: [*mut c_void; 10] = [
+            &mut p_kdec as *mut _ as *mut c_void,
+            &mut p_w as *mut _ as *mut c_void,
+            &mut p_u0 as *mut _ as *mut c_void,
+            &mut p_gcum as *mut _ as *mut c_void,
+            &mut p_gst_in as *mut _ as *mut c_void,
+            &mut p_gst_out as *mut _ as *mut c_void,
+            &mut p_hchk_arg as *mut _ as *mut c_void,
+            &mut p_u_arg as *mut _ as *mut c_void,
+            &mut nchk_i as *mut _ as *mut c_void,
+            &mut hkv_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            f_state.launch(
+                (params.nh_kv as u32, v_tiles, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut state_args,
+            )?;
+        }
+
+        // Stage 3: 100%-parallel Tensor-Core query readout across all (N_chunks, nh_q)
+        if want_readout {
+            let mut p_qr = scratch.q_r.ptr();
+            let mut p_gs = weights.gdn_scale.ptr();
+            let mut p_dec = scratch.d_eff_chunk.ptr();
+            let mut p_ogdn = scratch.o_gdn.ptr();
+            let mut read_args: [*mut c_void; 11] = [
+                &mut p_qr as *mut _ as *mut c_void,
+                &mut p_khat as *mut _ as *mut c_void,
+                &mut p_hchk as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+                &mut p_gcum as *mut _ as *mut c_void,
+                &mut p_gs as *mut _ as *mut c_void,
+                &mut p_dec as *mut _ as *mut c_void,
+                &mut p_ogdn as *mut _ as *mut c_void,
+                &mut c_i as *mut _ as *mut c_void,
+                &mut hq_i as *mut _ as *mut c_void,
+                &mut hkv_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                f_readout.launch(
+                    (n_chunks as u32, params.nh_q as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut read_args,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2297,19 +2781,82 @@ impl ArkGdnOps {
         threshold_scale: f32,
         ctrl_ptr: CuDevicePtr,
     ) -> Result<()> {
-        debug_assert_eq!(params.head_dim, 256);
-        linear.linear_bf16(
+        self.forward_ark_gdn_decode_d256_ex(
+            linear,
             stream,
+            params,
+            weights,
+            state,
+            scratch,
             x_norm,
-            params.hidden_size,
-            weights.lora_a_fused.ptr(),
-            scratch.lora_mid.ptr(),
-            params.lora_mid_stride(),
-            1,
-            params.lora_mid_stride(),
-            params.hidden_size,
-            false,
-        )?;
+            q_raw,
+            k_raw,
+            v_raw,
+            q_stride,
+            kv_stride,
+            q_norm_w,
+            k_norm_w,
+            out_bf16,
+            pos0,
+            rope_delta,
+            force_mode,
+            threshold_scale,
+            ctrl_ptr,
+            None,
+        )
+    }
+
+    /// Extended single-token decode (`D=256`) with optional `skip_gdn_override` for CUDA-graph
+    /// callers that enforce graph recapture before `offset` reaches `min_evict_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ark_gdn_decode_d256_ex(
+        &self,
+        linear: &LinearKernels,
+        stream: &Stream,
+        params: &ArkGdnParams,
+        weights: &ArkGdnLayerWeights,
+        state: &ArkGdnLayerState,
+        scratch: &ArkGdnScratch,
+        x_norm: CuDevicePtr,
+        q_raw: CuDevicePtr,
+        k_raw: CuDevicePtr,
+        v_raw: CuDevicePtr,
+        q_stride: usize,
+        kv_stride: usize,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        pos0: usize,
+        rope_delta: i32,
+        force_mode: ArkGdnForceMode,
+        threshold_scale: f32,
+        ctrl_ptr: CuDevicePtr,
+        skip_gdn_override: Option<bool>,
+    ) -> Result<()> {
+        debug_assert_eq!(params.head_dim, 256);
+        if weights.router_mlp_rank != params.router_mlp_rank {
+            return Err(invalid_arg("Ark-GDN weights.router_mlp_rank != params.router_mlp_rank"));
+        }
+        let skip_gdn = skip_gdn_override.unwrap_or_else(|| {
+            ctrl_ptr == 0
+                && force_mode != ArkGdnForceMode::WindowOnly
+                && params.min_evict_pos > 0
+                && pos0 + 1 <= params.min_evict_pos
+        });
+        if !skip_gdn {
+            linear.linear_bf16(
+                stream,
+                x_norm,
+                params.hidden_size,
+                weights.lora_a_fused.ptr(),
+                scratch.lora_mid.ptr(),
+                params.lora_mid_stride(),
+                1,
+                params.lora_mid_stride(),
+                params.hidden_size,
+                false,
+            )?;
+        }
         linear.linear_bf16(
             stream,
             x_norm,
@@ -2322,21 +2869,23 @@ impl ArkGdnOps {
             params.hidden_size,
             true,
         )?;
-        self.launch_lora_b_add_norm_d256(
-            stream,
-            params,
-            weights,
-            scratch,
-            q_raw,
-            k_raw,
-            v_raw,
-            scratch.q_r.ptr(),
-            scratch.k_r.ptr(),
-            scratch.v_r.ptr(),
-            q_stride,
-            kv_stride,
-            1,
-        )?;
+        if !skip_gdn {
+            self.launch_lora_b_add_norm_d256(
+                stream,
+                params,
+                weights,
+                scratch,
+                q_raw,
+                k_raw,
+                v_raw,
+                scratch.q_r.ptr(),
+                scratch.k_r.ptr(),
+                scratch.v_r.ptr(),
+                q_stride,
+                kv_stride,
+                1,
+            )?;
+        }
         self.launch_qknorm_rope_d256(
             stream,
             params,
@@ -2431,8 +2980,17 @@ impl ArkGdnOps {
         let mut rsem_s = params.router_sem_scale;
         let mut min_ev_i = params.min_evict_pos as i32;
         let mut ctrl = ctrl_ptr;
+        let mut p_mlpb: CuDevicePtr = weights.router_mlp_b.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_pm: CuDevicePtr = weights.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ps: CuDevicePtr = weights.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ptail = state.prev_blk_tail.ptr();
+        let mut mlp_r_i = params.router_mlp_rank as i32;
+        let mut mlp_off_i = params.router_mlp_offset() as i32;
+        let mut prior_c_f = params.router_prior_count;
+        let mut carry_f = params.router_block_carry;
+        let mut skip_gdn_i: i32 = if skip_gdn { 1 } else { 0 };
 
-        let mut route_args: [*mut c_void; 61] = [
+        let mut route_args: [*mut c_void; 70] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -2494,6 +3052,15 @@ impl ArkGdnOps {
             &mut rsem_s as *mut _ as *mut c_void,
             &mut min_ev_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut p_mlpb as *mut _ as *mut c_void,
+            &mut p_pm as *mut _ as *mut c_void,
+            &mut p_ps as *mut _ as *mut c_void,
+            &mut p_ptail as *mut _ as *mut c_void,
+            &mut mlp_r_i as *mut _ as *mut c_void,
+            &mut mlp_off_i as *mut _ as *mut c_void,
+            &mut prior_c_f as *mut _ as *mut c_void,
+            &mut carry_f as *mut _ as *mut c_void,
+            &mut skip_gdn_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.decode_route_ring_d256.launch(
@@ -2509,33 +3076,38 @@ impl ArkGdnOps {
         let mut p_gs = weights.gdn_scale.ptr();
         let mut p_gst = state.gdn_state.ptr();
         let mut p_ogdn = scratch.o_gdn.ptr();
-        let mut gdn_args: [*mut c_void; 17] = [
-            &mut p_qr as *mut _ as *mut c_void,
-            &mut p_ekr as *mut _ as *mut c_void,
-            &mut p_evr as *mut _ as *mut c_void,
-            &mut p_eg as *mut _ as *mut c_void,
-            &mut p_eb as *mut _ as *mut c_void,
-            &mut p_ek as *mut _ as *mut c_void,
-            &mut p_gs as *mut _ as *mut c_void,
-            &mut p_gst as *mut _ as *mut c_void,
-            &mut p_de as *mut _ as *mut c_void,
-            &mut p_ogdn as *mut _ as *mut c_void,
-            &mut hq_i as *mut _ as *mut c_void,
-            &mut hkv_i as *mut _ as *mut c_void,
-            &mut s_i as *mut _ as *mut c_void,
-            &mut w_i as *mut _ as *mut c_void,
-            &mut pos_i as *mut _ as *mut c_void,
-            &mut fmode_i as *mut _ as *mut c_void,
-            &mut ctrl as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            self.decode_evict_and_readout_d256.launch(
-                (params.nh_kv as u32, 8, 1),
-                (32, 8, 1),
-                0,
-                stream,
-                &mut gdn_args,
-            )?;
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+        if !skip_gdn {
+            let mut gdn_args: [*mut c_void; 19] = [
+                &mut p_qr as *mut _ as *mut c_void,
+                &mut p_ekr as *mut _ as *mut c_void,
+                &mut p_evr as *mut _ as *mut c_void,
+                &mut p_eg as *mut _ as *mut c_void,
+                &mut p_eb as *mut _ as *mut c_void,
+                &mut p_ek as *mut _ as *mut c_void,
+                &mut p_gs as *mut _ as *mut c_void,
+                &mut p_gst as *mut _ as *mut c_void,
+                &mut p_de as *mut _ as *mut c_void,
+                &mut p_ogdn as *mut _ as *mut c_void,
+                &mut hq_i as *mut _ as *mut c_void,
+                &mut hkv_i as *mut _ as *mut c_void,
+                &mut s_i as *mut _ as *mut c_void,
+                &mut w_i as *mut _ as *mut c_void,
+                &mut pos_i as *mut _ as *mut c_void,
+                &mut fmode_i as *mut _ as *mut c_void,
+                &mut ctrl as *mut _ as *mut c_void,
+                &mut neg_eig_i as *mut _ as *mut c_void,
+                &mut min_ev_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.decode_evict_and_readout_d256.launch(
+                    (params.nh_kv as u32, 8, 1),
+                    (32, 8, 1),
+                    0,
+                    stream,
+                    &mut gdn_args,
+                )?;
+            }
         }
 
         let mut p_qe = scratch.q_exp.ptr();
@@ -2670,6 +3242,7 @@ impl ArkGdnOps {
         threshold_scale: f32,
     ) -> Result<()> {
         let use_tc = ark_tc_prefill_enabled();
+        let use_wy = ark_wy_prefill_enabled();
         self.forward_ark_gdn_prefill_chunk_d256_impl(
             linear,
             stream,
@@ -2693,6 +3266,7 @@ impl ArkGdnOps {
             force_mode,
             threshold_scale,
             use_tc,
+            use_wy,
         )
     }
 
@@ -2721,25 +3295,34 @@ impl ArkGdnOps {
         force_mode: ArkGdnForceMode,
         threshold_scale: f32,
         use_tc: bool,
+        use_wy: bool,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
         assert!(rows <= scratch.max_chunk);
         debug_assert_eq!(params.head_dim, 256);
+        if weights.router_mlp_rank != params.router_mlp_rank {
+            return Err(invalid_arg("Ark-GDN weights.router_mlp_rank != params.router_mlp_rank"));
+        }
+        let skip_gdn = force_mode != ArkGdnForceMode::WindowOnly
+            && params.min_evict_pos > 0
+            && pos0 + rows <= params.min_evict_pos;
 
-        linear.linear_bf16(
-            stream,
-            x_norm,
-            params.hidden_size,
-            weights.lora_a_fused.ptr(),
-            scratch.lora_mid.ptr(),
-            params.lora_mid_stride(),
-            rows,
-            params.lora_mid_stride(),
-            params.hidden_size,
-            false,
-        )?;
+        if !skip_gdn {
+            linear.linear_bf16(
+                stream,
+                x_norm,
+                params.hidden_size,
+                weights.lora_a_fused.ptr(),
+                scratch.lora_mid.ptr(),
+                params.lora_mid_stride(),
+                rows,
+                params.lora_mid_stride(),
+                params.hidden_size,
+                false,
+            )?;
+        }
         linear.linear_bf16(
             stream,
             x_norm,
@@ -2752,21 +3335,23 @@ impl ArkGdnOps {
             params.hidden_size,
             true,
         )?;
-        self.launch_lora_b_add_norm_d256(
-            stream,
-            params,
-            weights,
-            scratch,
-            q_raw,
-            k_raw,
-            v_raw,
-            scratch.q_r.ptr(),
-            scratch.k_r.ptr(),
-            scratch.v_r.ptr(),
-            q_stride,
-            kv_stride,
-            rows,
-        )?;
+        if !skip_gdn {
+            self.launch_lora_b_add_norm_d256(
+                stream,
+                params,
+                weights,
+                scratch,
+                q_raw,
+                k_raw,
+                v_raw,
+                scratch.q_r.ptr(),
+                scratch.k_r.ptr(),
+                scratch.v_r.ptr(),
+                q_stride,
+                kv_stride,
+                rows,
+            )?;
+        }
         self.launch_qknorm_rope_d256(
             stream,
             params,
@@ -2905,8 +3490,16 @@ impl ArkGdnOps {
         let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
         let mut rsem_s = params.router_sem_scale;
         let mut min_ev_i = params.min_evict_pos as i32;
+        let mut p_mlpb: CuDevicePtr = weights.router_mlp_b.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_pm: CuDevicePtr = weights.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ps: CuDevicePtr = weights.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ptail = state.prev_blk_tail.ptr();
+        let mut mlp_r_i = params.router_mlp_rank as i32;
+        let mut mlp_off_i = params.router_mlp_offset() as i32;
+        let mut prior_c_f = params.router_prior_count;
+        let mut carry_f = params.router_block_carry;
 
-        let mut route_args: [*mut c_void; 62] = [
+        let mut route_args: [*mut c_void; 70] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -2969,6 +3562,14 @@ impl ArkGdnOps {
             &mut min_ev_i as *mut _ as *mut c_void,
             &mut ro_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut p_mlpb as *mut _ as *mut c_void,
+            &mut p_pm as *mut _ as *mut c_void,
+            &mut p_ps as *mut _ as *mut c_void,
+            &mut p_ptail as *mut _ as *mut c_void,
+            &mut mlp_r_i as *mut _ as *mut c_void,
+            &mut mlp_off_i as *mut _ as *mut c_void,
+            &mut prior_c_f as *mut _ as *mut c_void,
+            &mut carry_f as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_route_evict_d256.launch(
@@ -2984,42 +3585,60 @@ impl ArkGdnOps {
         let mut p_gst_in = state.gdn_state.ptr();
         let mut p_gst_out = state.gdn_state.ptr();
         let mut p_ogdn = scratch.o_gdn.ptr();
-        let mut gdn_args: [*mut c_void; 23] = [
-            &mut p_qr as *mut _ as *mut c_void,
-            &mut p_kr as *mut _ as *mut c_void,
-            &mut p_vr as *mut _ as *mut c_void,
-            &mut p_cg as *mut _ as *mut c_void,
-            &mut p_cb as *mut _ as *mut c_void,
-            &mut p_evk as *mut _ as *mut c_void,
-            &mut p_rkr as *mut _ as *mut c_void,
-            &mut p_rvr as *mut _ as *mut c_void,
-            &mut p_rg as *mut _ as *mut c_void,
-            &mut p_rbe as *mut _ as *mut c_void,
-            &mut p_gs as *mut _ as *mut c_void,
-            &mut p_gst_in as *mut _ as *mut c_void,
-            &mut p_gst_out as *mut _ as *mut c_void,
-            &mut p_dec as *mut _ as *mut c_void,
-            &mut p_ogdn as *mut _ as *mut c_void,
-            &mut c_i as *mut _ as *mut c_void,
-            &mut hq_i as *mut _ as *mut c_void,
-            &mut hkv_i as *mut _ as *mut c_void,
-            &mut s_i as *mut _ as *mut c_void,
-            &mut w_i as *mut _ as *mut c_void,
-            &mut pos_i as *mut _ as *mut c_void,
-            &mut fmode_i as *mut _ as *mut c_void,
-            &mut ctrl as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            self.prefill_gdn_chunk_d256.launch(
-                (params.nh_kv as u32, 8, 1),
-                (32, 8, 1),
-                0,
-                stream,
-                &mut gdn_args,
-            )?;
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+        let gdn_active = !skip_gdn
+            && pos0 + rows > params.sink_tokens + params.local_window
+            && (force_mode == ArkGdnForceMode::WindowOnly
+                || params.min_evict_pos == 0
+                || pos0 + rows > params.min_evict_pos + params.local_window);
+        if gdn_active {
+            let n_wy = (rows + 63) / 64;
+            if use_wy && rows >= 64 && scratch.wy_n_chunks >= n_wy {
+                self.launch_wy_gdn_prefill(
+                    stream, params, weights, state, scratch, rows, pos0, force_mode,
+                )?;
+            } else {
+                let mut gdn_args: [*mut c_void; 25] = [
+                    &mut p_qr as *mut _ as *mut c_void,
+                    &mut p_kr as *mut _ as *mut c_void,
+                    &mut p_vr as *mut _ as *mut c_void,
+                    &mut p_cg as *mut _ as *mut c_void,
+                    &mut p_cb as *mut _ as *mut c_void,
+                    &mut p_evk as *mut _ as *mut c_void,
+                    &mut p_rkr as *mut _ as *mut c_void,
+                    &mut p_rvr as *mut _ as *mut c_void,
+                    &mut p_rg as *mut _ as *mut c_void,
+                    &mut p_rbe as *mut _ as *mut c_void,
+                    &mut p_gs as *mut _ as *mut c_void,
+                    &mut p_gst_in as *mut _ as *mut c_void,
+                    &mut p_gst_out as *mut _ as *mut c_void,
+                    &mut p_dec as *mut _ as *mut c_void,
+                    &mut p_ogdn as *mut _ as *mut c_void,
+                    &mut c_i as *mut _ as *mut c_void,
+                    &mut hq_i as *mut _ as *mut c_void,
+                    &mut hkv_i as *mut _ as *mut c_void,
+                    &mut s_i as *mut _ as *mut c_void,
+                    &mut w_i as *mut _ as *mut c_void,
+                    &mut pos_i as *mut _ as *mut c_void,
+                    &mut fmode_i as *mut _ as *mut c_void,
+                    &mut ctrl as *mut _ as *mut c_void,
+                    &mut neg_eig_i as *mut _ as *mut c_void,
+                    &mut min_ev_i as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.prefill_gdn_chunk_d256.launch(
+                        (params.nh_kv as u32, 8, 1),
+                        (32, 8, 1),
+                        0,
+                        stream,
+                        &mut gdn_args,
+                    )?;
+                }
+            }
         }
 
-        let mut commit_args: [*mut c_void; 26] = [
+        let mut skip_gdn_i: i32 = if skip_gdn { 1 } else { 0 };
+        let mut commit_args: [*mut c_void; 27] = [
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
             &mut p_kr as *mut _ as *mut c_void,
@@ -3046,6 +3665,7 @@ impl ArkGdnOps {
             &mut w_i as *mut _ as *mut c_void,
             &mut pos_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut skip_gdn_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_commit_ring_d256.launch(
@@ -3179,6 +3799,9 @@ impl ArkGdnOps {
         }
         assert!(rows <= vbufs.max_verify && rows <= scratch.max_chunk);
         debug_assert_eq!(params.head_dim, 256);
+        if weights.router_mlp_rank != params.router_mlp_rank {
+            return Err(invalid_arg("Ark-GDN weights.router_mlp_rank != params.router_mlp_rank"));
+        }
 
         // Save x_norm for commit_verify h_nov (async D2D, ~64 KiB -> <0.5 us)
         if params.router_hnov_scale > 0.0 {
@@ -3356,8 +3979,16 @@ impl ArkGdnOps {
         let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
         let mut rsem_s = params.router_sem_scale;
         let mut min_ev_i = params.min_evict_pos as i32;
+        let mut p_mlpb: CuDevicePtr = weights.router_mlp_b.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_pm: CuDevicePtr = weights.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ps: CuDevicePtr = weights.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ptail = state.prev_blk_tail.ptr();
+        let mut mlp_r_i = params.router_mlp_rank as i32;
+        let mut mlp_off_i = params.router_mlp_offset() as i32;
+        let mut prior_c_f = params.router_prior_count;
+        let mut carry_f = params.router_block_carry;
 
-        let mut route_args: [*mut c_void; 62] = [
+        let mut route_args: [*mut c_void; 70] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -3420,6 +4051,14 @@ impl ArkGdnOps {
             &mut min_ev_i as *mut _ as *mut c_void,
             &mut ro_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut p_mlpb as *mut _ as *mut c_void,
+            &mut p_pm as *mut _ as *mut c_void,
+            &mut p_ps as *mut _ as *mut c_void,
+            &mut p_ptail as *mut _ as *mut c_void,
+            &mut mlp_r_i as *mut _ as *mut c_void,
+            &mut mlp_off_i as *mut _ as *mut c_void,
+            &mut prior_c_f as *mut _ as *mut c_void,
+            &mut carry_f as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_route_evict_d256.launch(
@@ -3436,7 +4075,8 @@ impl ArkGdnOps {
         let mut p_gst_in = state.gdn_state.ptr();
         let mut p_gst_out: CuDevicePtr = 0;
         let mut p_ogdn = scratch.o_gdn.ptr();
-        let mut gdn_args: [*mut c_void; 23] = [
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+        let mut gdn_args: [*mut c_void; 25] = [
             &mut p_qr as *mut _ as *mut c_void,
             &mut p_kr as *mut _ as *mut c_void,
             &mut p_vr as *mut _ as *mut c_void,
@@ -3460,6 +4100,8 @@ impl ArkGdnOps {
             &mut pos_i as *mut _ as *mut c_void,
             &mut fmode_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut neg_eig_i as *mut _ as *mut c_void,
+            &mut min_ev_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_gdn_chunk_d256.launch(
@@ -3619,6 +4261,9 @@ impl ArkGdnOps {
             return Ok(());
         }
         debug_assert_eq!(params.head_dim, 256);
+        if weights.router_mlp_rank != params.router_mlp_rank {
+            return Err(invalid_arg("Ark-GDN weights.router_mlp_rank != params.router_mlp_rank"));
+        }
 
         let mut c_i: i32 = if ctrl_ptr != 0 { -1 } else { accept_len as i32 };
         let mut span_stride_i = (params.local_window + scratch.max_chunk) as i32;
@@ -3710,8 +4355,16 @@ impl ArkGdnOps {
         let mut rsem_z_i: i32 = if params.router_sem_zscore { 1 } else { 0 };
         let mut rsem_s = params.router_sem_scale;
         let mut min_ev_i = params.min_evict_pos as i32;
+        let mut p_mlpb: CuDevicePtr = weights.router_mlp_b.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_pm: CuDevicePtr = weights.router_blk_prior_mean.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ps: CuDevicePtr = weights.router_blk_prior_std.as_ref().map_or(0, DeviceBuf::ptr);
+        let mut p_ptail = state.prev_blk_tail.ptr();
+        let mut mlp_r_i = params.router_mlp_rank as i32;
+        let mut mlp_off_i = params.router_mlp_offset() as i32;
+        let mut prior_c_f = params.router_prior_count;
+        let mut carry_f = params.router_block_carry;
 
-        let mut route_args: [*mut c_void; 62] = [
+        let mut route_args: [*mut c_void; 70] = [
             &mut p_kn as *mut _ as *mut c_void,
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -3774,6 +4427,14 @@ impl ArkGdnOps {
             &mut min_ev_i as *mut _ as *mut c_void,
             &mut ro_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut p_mlpb as *mut _ as *mut c_void,
+            &mut p_pm as *mut _ as *mut c_void,
+            &mut p_ps as *mut _ as *mut c_void,
+            &mut p_ptail as *mut _ as *mut c_void,
+            &mut mlp_r_i as *mut _ as *mut c_void,
+            &mut mlp_off_i as *mut _ as *mut c_void,
+            &mut prior_c_f as *mut _ as *mut c_void,
+            &mut carry_f as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_route_evict_d256.launch(
@@ -3790,7 +4451,8 @@ impl ArkGdnOps {
         let mut p_gs = weights.gdn_scale.ptr();
         let mut p_gst_in = state.gdn_state.ptr();
         let mut p_gst_out = state.gdn_state.ptr();
-        let mut gdn_args: [*mut c_void; 23] = [
+        let mut neg_eig_i: i32 = if params.allow_neg_eigval { 1 } else { 0 };
+        let mut gdn_args: [*mut c_void; 25] = [
             &mut p_null as *mut _ as *mut c_void,
             &mut p_kr as *mut _ as *mut c_void,
             &mut p_vr as *mut _ as *mut c_void,
@@ -3814,6 +4476,8 @@ impl ArkGdnOps {
             &mut pos_i as *mut _ as *mut c_void,
             &mut fmode_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut neg_eig_i as *mut _ as *mut c_void,
+            &mut min_ev_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_gdn_chunk_d256.launch(
@@ -3826,7 +4490,8 @@ impl ArkGdnOps {
         }
 
         // 4. Commit sink & local ring
-        let mut commit_args: [*mut c_void; 26] = [
+        let mut skip_gdn_i: i32 = 0;
+        let mut commit_args: [*mut c_void; 27] = [
             &mut p_ke as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
             &mut p_kr as *mut _ as *mut c_void,
@@ -3853,6 +4518,7 @@ impl ArkGdnOps {
             &mut w_i as *mut _ as *mut c_void,
             &mut pos_i as *mut _ as *mut c_void,
             &mut ctrl as *mut _ as *mut c_void,
+            &mut skip_gdn_i as *mut _ as *mut c_void,
         ];
         unsafe {
             self.prefill_commit_ring_d256.launch(
@@ -3977,6 +4643,10 @@ mod tests {
             mrope_h: 0,
             mrope_w: 0,
             min_evict_pos: 0,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let t_total = 112usize;
         let h = params.hidden_size;
@@ -4208,9 +4878,13 @@ mod tests {
             mrope_h: 0,
             mrope_w: 0,
             min_evict_pos: 0,
+            router_mlp_rank: c.router_mlp_rank,
+            router_prior_count: c.router_prior_count,
+            router_block_carry: c.router_block_carry,
+            allow_neg_eigval: c.allow_neg_eigval,
         };
 
-        let weights = ArkGdnLayerWeights::upload(
+        let weights = ArkGdnLayerWeights::upload_v5(
             &ctx,
             &stream,
             &l0.q_rec_lora_a_bf16,
@@ -4234,6 +4908,10 @@ mod tests {
             &l0.mass_proj_bf16,
             &l0.mass_proj_bias_f32,
             &l0.raw_mass_scale_f32,
+            l0.router_mlp_a_bf16.as_deref(),
+            l0.router_mlp_b_bf16.as_deref(),
+            l0.router_blk_prior_mean_f32.as_deref(),
+            l0.router_blk_prior_std_f32.as_deref(),
         )
         .unwrap();
 
@@ -4504,6 +5182,10 @@ mod tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 0,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let t_total = 112usize;
         let h = params.hidden_size;
@@ -4882,8 +5564,12 @@ mod tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 0,
+            router_mlp_rank: c.router_mlp_rank,
+            router_prior_count: c.router_prior_count,
+            router_block_carry: c.router_block_carry,
+            allow_neg_eigval: c.allow_neg_eigval,
         };
-        let weights = ArkGdnLayerWeights::upload(
+        let weights = ArkGdnLayerWeights::upload_v5(
             &ctx,
             &stream,
             &l3.q_rec_lora_a_bf16,
@@ -4907,6 +5593,10 @@ mod tests {
             &l3.mass_proj_bf16,
             &l3.mass_proj_bias_f32,
             &l3.raw_mass_scale_f32,
+            l3.router_mlp_a_bf16.as_deref(),
+            l3.router_mlp_b_bf16.as_deref(),
+            l3.router_blk_prior_mean_f32.as_deref(),
+            l3.router_blk_prior_std_f32.as_deref(),
         )
         .unwrap();
 
@@ -5089,6 +5779,10 @@ mod tests {
                 mrope_h: 11,
                 mrope_w: 10,
                 min_evict_pos: 0,
+                router_mlp_rank: 0,
+                router_prior_count: 0.0,
+                router_block_carry: 0.0,
+                allow_neg_eigval: false,
             };
             let h = params.hidden_size;
             let q_dim = params.nh_q * 256;
@@ -5184,6 +5878,7 @@ mod tests {
                     ArkGdnForceMode::Learned,
                     1.0,
                     true,
+                    false,
                 )
                 .unwrap();
                 ops.forward_ark_gdn_prefill_chunk_d256_impl(
@@ -5208,6 +5903,7 @@ mod tests {
                     0,
                     ArkGdnForceMode::Learned,
                     1.0,
+                    false,
                     false,
                 )
                 .unwrap();
@@ -5269,6 +5965,10 @@ mod tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 72,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let t_phase1 = 100usize; // max j_evict = 99 - 32 = 67 < 72 => 100% kept, d_eff == 0
         let t_total = 176usize;  // crosses min_evict_pos=72 at pos=104 (j_evict=72)
@@ -5487,6 +6187,10 @@ mod tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 64,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let t_pre = 128usize;
         let t_dec = 24usize;
@@ -5671,6 +6375,1106 @@ mod tests {
         let mut bad_pool = snap.clone();
         bad_pool.global_k_used.pop();
         assert!(st_res.validate_snapshot(&bad_pool).is_err());
+    }
+
+    #[test]
+    fn ark_gdn_v5_all_features_prefill_decode_verify_and_snapshot_d256() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        let params = ArkGdnParams {
+            hidden_size: 256,
+            nh_q: 8,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 32,
+            block_span: 8,
+            kv_block_size: 16,
+            r_q: 32,
+            r_k: 32,
+            r_v: 16,
+            rope_theta: 10_000_000.0,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 256.0f32.powf(-0.5),
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+            min_evict_pos: 48,
+            router_mlp_rank: 32,
+            router_prior_count: 16.0,
+            router_block_carry: 0.25,
+            allow_neg_eigval: true,
+        };
+        let t_pre = 264usize; // crosses min_evict_pos and multiple non-64 chunks
+        let t_ver = 12usize;
+        let t_acc = 9usize;
+        let t_tail = 16usize;
+        let t_total = t_pre + t_acc + t_tail;
+        let t_alloc = t_pre + t_ver + t_tail;
+        let h = params.hidden_size;
+        let q_dim = params.nh_q * 256;
+        let qg_dim = params.nh_q * 512;
+        let kv_dim = params.nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+
+        let mut seed = 0x5555_0123_cafe_babeu64;
+        let mut rand_f32 = |scale: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            u * 2.0 * scale
+        };
+        let mut mk_bf16 = |n: usize, scale: f32| -> Vec<u16> {
+            (0..n).map(|_| f32_to_bf16(rand_f32(scale))).collect()
+        };
+
+        let qn_zc = mk_bf16(256, 0.15);
+        let kn_zc = mk_bf16(256, 0.15);
+        let qn_fold: Vec<u16> = qn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let kn_fold: Vec<u16> = kn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let mlp_a = mk_bf16(params.router_mlp_rank * h, 0.08);
+        let mlp_b = mk_bf16(params.nh_kv * params.router_mlp_rank, 0.08);
+        let prior_mean = vec![0.15f32, -0.05];
+        let prior_std = vec![0.85f32, 1.10];
+
+        let weights = ArkGdnLayerWeights::upload_v5(
+            &ctx,
+            &stream,
+            &mk_bf16(params.r_q * h, 0.04),
+            &mk_bf16(params.r_q * q_dim, 0.04),
+            &mk_bf16(params.r_k * h, 0.04),
+            &mk_bf16(params.r_k * kv_dim, 0.04),
+            &mk_bf16(params.r_v * h, 0.04),
+            &mk_bf16(params.r_v * kv_dim, 0.04),
+            Some(&qn_fold),
+            Some(&kn_fold),
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[-1.2f32, -1.0],
+            &[-0.8f32, -0.9],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[-1.0f32, -0.8],
+            &vec![0.7f32; q_dim],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[0.1f32, -0.1],
+            &[0.3f32; 10],
+            &[0.05f32, 0.15],
+            &mk_bf16(params.nh_q * h, 0.04),
+            &[0.0f32; 8],
+            &[0.15f32; 8],
+            Some(&mlp_a),
+            Some(&mlp_b),
+            Some(&prior_mean),
+            Some(&prior_std),
+        )
+        .unwrap();
+
+        let d_x = upload_u16(&ctx, &stream, &mk_bf16(t_alloc * h, 0.5));
+        let d_qkv = upload_u16(&ctx, &stream, &mk_bf16(t_alloc * qkv_stride, 0.35));
+        let d_qn = upload_u16(&ctx, &stream, &qn_zc);
+        let d_kn = upload_u16(&ctx, &stream, &kn_zc);
+
+        let scratch = ArkGdnScratch::new(&ctx, &params, 192).unwrap();
+        let vbufs = ArkGdnVerifyBufs::new(&ctx, &params, t_ver).unwrap();
+
+        // 1. Scalar prefill (use_tc=false, use_wy=false) on non-multiple-of-64 chunks: [40, 73, 151]
+        let chunk_lens = [40usize, 73, 151];
+        assert_eq!(chunk_lens.iter().sum::<usize>(), t_pre);
+        let mut st_sc = ArkGdnLayerState::new(&ctx, &stream, &params, t_alloc + 16, 16).unwrap();
+        let d_out_sc = ctx.alloc_device(t_pre * q_dim * 2).unwrap();
+        let mut pos = 0usize;
+        for &c in &chunk_lens {
+            st_sc.ensure_pool_blocks(&ctx, &stream, params.nh_kv * (c.div_ceil(params.kv_block_size) + 1)).unwrap();
+            ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                &linear, &stream, &params, &weights, &st_sc, &scratch,
+                d_x.at(pos * h * 2),
+                d_qkv.at(pos * qkv_stride * 2),
+                d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                d_out_sc.at(pos * q_dim * 2),
+                c, pos, 0, ArkGdnForceMode::Learned, 1.0, false, false,
+            ).unwrap();
+            pos += c;
+        }
+
+        // 2. WY + TC prefill (use_tc=true, use_wy=true) on the same chunks
+        let mut st_wy = ArkGdnLayerState::new(&ctx, &stream, &params, t_alloc + 16, 16).unwrap();
+        let d_out_wy = ctx.alloc_device(t_pre * q_dim * 2).unwrap();
+        let mut pos = 0usize;
+        for &c in &chunk_lens {
+            st_wy.ensure_pool_blocks(&ctx, &stream, params.nh_kv * (c.div_ceil(params.kv_block_size) + 1)).unwrap();
+            ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                &linear, &stream, &params, &weights, &st_wy, &scratch,
+                d_x.at(pos * h * 2),
+                d_qkv.at(pos * qkv_stride * 2),
+                d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                d_out_wy.at(pos * q_dim * 2),
+                c, pos, 0, ArkGdnForceMode::Learned, 1.0, true, true,
+            ).unwrap();
+            pos += c;
+        }
+
+        // 3. Serial 1-token decode across full t_total (with zero-tax short-ctx < 48, then full >= 48)
+        let mut st_dec = ArkGdnLayerState::new(&ctx, &stream, &params, t_alloc + 16, 16).unwrap();
+        let d_out_dec = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        for t in 0..t_total {
+            st_dec.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            ops.forward_ark_gdn_decode_d256(
+                &linear, &stream, &params, &weights, &st_dec, &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(t * qkv_stride * 2),
+                d_qkv.at((t * qkv_stride + qg_dim) * 2),
+                d_qkv.at((t * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                d_out_dec.at(t * q_dim * 2),
+                t, 0, ArkGdnForceMode::Learned, 1.0, 0,
+            ).unwrap();
+        }
+
+        // 4. Verify + commit on st_sc at pos=t_pre, then snapshot/restore and decode t_tail
+        let d_out_ver = ctx.alloc_device(t_ver * q_dim * 2).unwrap();
+        st_sc.ensure_pool_blocks(&ctx, &stream, params.nh_kv * 2).unwrap();
+        ops.forward_ark_gdn_verify_d256(
+            &linear, &stream, &params, &weights, &st_sc, &scratch, &vbufs,
+            d_x.at(t_pre * h * 2),
+            d_qkv.at(t_pre * qkv_stride * 2),
+            d_qkv.at((t_pre * qkv_stride + qg_dim) * 2),
+            d_qkv.at((t_pre * qkv_stride + qg_dim + kv_dim) * 2),
+            qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+            d_out_ver.ptr(), t_ver, t_pre, 0, ArkGdnForceMode::Learned, 1.0, 0,
+        ).unwrap();
+        ops.commit_ark_gdn_verify_d256(
+            &stream, &params, &weights, &st_sc, &scratch, &vbufs,
+            t_acc, t_pre, ArkGdnForceMode::Learned, 1.0, 0,
+        ).unwrap();
+
+        let snap = st_sc.snapshot_to_host(&stream).unwrap();
+        let mut st_snap = ArkGdnLayerState::new(&ctx, &stream, &params, t_alloc + 16, 2).unwrap();
+        st_snap.restore_from_host(&ctx, &stream, &snap).unwrap();
+
+        let d_out_tail_sc = ctx.alloc_device(t_tail * q_dim * 2).unwrap();
+        let d_out_tail_snap = ctx.alloc_device(t_tail * q_dim * 2).unwrap();
+        for s in 0..t_tail {
+            let t = t_pre + t_acc + s;
+            st_sc.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            st_snap.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            ops.forward_ark_gdn_decode_d256(
+                &linear, &stream, &params, &weights, &st_sc, &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(t * qkv_stride * 2),
+                d_qkv.at((t * qkv_stride + qg_dim) * 2),
+                d_qkv.at((t * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                d_out_tail_sc.at(s * q_dim * 2),
+                t, 0, ArkGdnForceMode::Learned, 1.0, 0,
+            ).unwrap();
+            ops.forward_ark_gdn_decode_d256(
+                &linear, &stream, &params, &weights, &st_snap, &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(t * qkv_stride * 2),
+                d_qkv.at((t * qkv_stride + qg_dim) * 2),
+                d_qkv.at((t * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                d_out_tail_snap.at(s * q_dim * 2),
+                t, 0, ArkGdnForceMode::Learned, 1.0, 0,
+            ).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // Check routing parity: both prefill paths must agree on kept blocks and both promote + evict
+        let kvl_wy = st_wy.read_kv_lens(&stream).unwrap();
+        let deff_wy = read_dev_f32(&stream, &st_wy.d_eff, params.nh_kv);
+        let ptail_sc = read_dev_f32(&stream, &st_sc.prev_blk_tail, params.nh_kv);
+        let ptail_dec = read_dev_f32(&stream, &st_dec.prev_blk_tail, params.nh_kv);
+        assert!(deff_wy.iter().all(|&v| v > 0.05), "V5 test must exercise GDN eviction, got d_eff={deff_wy:?}");
+        assert!(kvl_wy.iter().all(|&v| v >= 48), "V5 test must exercise global KV promotion, got kv_lens={kvl_wy:?}");
+        assert_eq!(st_sc.read_kv_lens(&stream).unwrap(), st_dec.read_kv_lens(&stream).unwrap());
+        let (pt_max, _) = diff_f32_slices(&ptail_sc, &ptail_dec);
+        assert!(pt_max < 1e-3, "prev_blk_tail drift between prefill+verify and decode: {pt_max}");
+
+        // Compare WY+TC prefill vs scalar prefill on outputs
+        let out_sc = read_dev_u16(&stream, &d_out_sc, t_pre * q_dim);
+        let out_wy = read_dev_u16(&stream, &d_out_wy, t_pre * q_dim);
+        let out_dec_all = read_dev_u16(&stream, &d_out_dec, t_total * q_dim);
+        let (wy_sc_max, wy_sc_mean) = diff_bf16_slices(&out_wy, &out_sc);
+        let (sc_dec_max, sc_dec_mean) = diff_bf16_slices(&out_sc, &out_dec_all[..t_pre * q_dim]);
+        eprintln!(
+            "V5 D=256 all-features: kv_lens={kvl_wy:?} d_eff={deff_wy:?} wy_vs_sc=(max={wy_sc_max:.2e}, mean={wy_sc_mean:.2e}) sc_vs_dec=(max={sc_dec_max:.2e}, mean={sc_dec_mean:.2e})"
+        );
+        assert!(
+            wy_sc_max < 2e-2 && wy_sc_mean < 1e-3,
+            "V5 D=256 WY+TC vs scalar prefill drift: max={wy_sc_max} mean={wy_sc_mean}"
+        );
+        assert!(
+            sc_dec_max < 2e-2 && sc_dec_mean < 1e-3,
+            "V5 D=256 scalar prefill vs decode drift: max={sc_dec_max} mean={sc_dec_mean}"
+        );
+
+        // Compare verify outputs (first t_acc rows) vs serial decode
+        let out_ver = read_dev_u16(&stream, &d_out_ver, t_ver * q_dim);
+        let (ver_max, ver_mean) = diff_bf16_slices(
+            &out_ver[..t_acc * q_dim],
+            &out_dec_all[t_pre * q_dim..(t_pre + t_acc) * q_dim],
+        );
+        assert!(ver_max < 2e-2 && ver_mean < 1e-3, "V5 D=256 verify vs decode drift: max={ver_max} mean={ver_mean}");
+
+        // Compare post-commit tail decode vs continuous serial decode AND snapshot-restored bit-exactness
+        let out_tail_sc = read_dev_u16(&stream, &d_out_tail_sc, t_tail * q_dim);
+        let out_tail_snap = read_dev_u16(&stream, &d_out_tail_snap, t_tail * q_dim);
+        assert_eq!(out_tail_sc, out_tail_snap, "V5 snapshot restore must be bit-exact including prev_blk_tail");
+        let (tail_max, tail_mean) = diff_bf16_slices(
+            &out_tail_sc,
+            &out_dec_all[(t_pre + t_acc) * q_dim..t_total * q_dim],
+        );
+        assert!(tail_max < 2e-2 && tail_mean < 1e-3, "V5 post-commit tail vs decode drift: max={tail_max} mean={tail_mean}");
+    }
+
+    #[test]
+    fn ark_gdn_v5_wy_tc_and_tc_global_merge_d128() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        let params = ArkGdnParams {
+            hidden_size: 256,
+            nh_q: 8,
+            nh_kv: 2,
+            head_dim: 128,
+            sink_tokens: 4,
+            local_window: 32,
+            block_span: 8,
+            kv_block_size: 16,
+            r_q: 32,
+            r_k: 32,
+            r_v: 16,
+            rope_theta: 1_000_000.0,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 128.0f32.powf(-0.5),
+            qk_norm: true,
+            add_one_norm: false,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 128,
+            attn_output_gate: false,
+            mrope_h: 0,
+            mrope_w: 0,
+            min_evict_pos: 40,
+            router_mlp_rank: 32,
+            router_prior_count: 16.0,
+            router_block_carry: 0.25,
+            allow_neg_eigval: true,
+        };
+        let chunk_lens = [73usize, 195];
+        let t_total: usize = chunk_lens.iter().sum();
+        let h = params.hidden_size;
+        let q_dim = params.nh_q * 128;
+        let kv_dim = params.nh_kv * 128;
+        let qkv_stride = q_dim + 2 * kv_dim;
+
+        let mut seed = 0x128d_5555_9999_0001u64;
+        let mut rand_f32 = |scale: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            u * 2.0 * scale
+        };
+        let mut mk_bf16 = |n: usize, scale: f32| -> Vec<u16> {
+            (0..n).map(|_| f32_to_bf16(rand_f32(scale))).collect()
+        };
+
+        let qn = mk_bf16(128, 0.15);
+        let kn = mk_bf16(128, 0.15);
+        let qn_ones: Vec<u16> = qn.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let kn_ones: Vec<u16> = kn.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let mlp_a = mk_bf16(params.router_mlp_rank * h, 0.08);
+        let mlp_b = mk_bf16(params.nh_kv * params.router_mlp_rank, 0.08);
+        let prior_mean = vec![0.1f32, -0.1];
+        let prior_std = vec![0.9f32, 1.05];
+
+        let weights = ArkGdnLayerWeights::upload_v5(
+            &ctx, &stream,
+            &mk_bf16(params.r_q * h, 0.04),
+            &mk_bf16(params.r_q * q_dim, 0.04),
+            &mk_bf16(params.r_k * h, 0.04),
+            &mk_bf16(params.r_k * kv_dim, 0.04),
+            &mk_bf16(params.r_v * h, 0.04),
+            &mk_bf16(params.r_v * kv_dim, 0.04),
+            Some(&qn_ones),
+            Some(&kn_ones),
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[-1.1f32, -1.0],
+            &[-0.8f32, -0.7],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[-0.9f32, -0.7],
+            &vec![0.75f32; q_dim],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[0.05f32, -0.05],
+            &[0.3f32; 10],
+            &[0.0f32, 0.1],
+            &mk_bf16(params.nh_q * h, 0.04),
+            &[0.0f32; 8],
+            &[0.15f32; 8],
+            Some(&mlp_a),
+            Some(&mlp_b),
+            Some(&prior_mean),
+            Some(&prior_std),
+        )
+        .unwrap();
+
+        let d_x = upload_u16(&ctx, &stream, &mk_bf16(t_total * h, 0.5));
+        let d_qkv = upload_u16(&ctx, &stream, &mk_bf16(t_total * qkv_stride, 0.35));
+        let d_qn = upload_u16(&ctx, &stream, &qn_ones);
+        let d_kn = upload_u16(&ctx, &stream, &kn_ones);
+        let scratch = ArkGdnScratch::new(&ctx, &params, 256).unwrap();
+
+        let run_mode = |use_tc: bool, use_wy: bool| -> (Vec<u16>, Vec<f32>, Vec<i32>) {
+            let mut st = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 16).unwrap();
+            let d_out = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+            let mut pos = 0usize;
+            for &c in &chunk_lens {
+                st.ensure_pool_blocks(&ctx, &stream, params.nh_kv * (c.div_ceil(params.kv_block_size) + 1)).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d128_impl(
+                    &linear, &stream, &params, &weights, &st, &scratch,
+                    d_x.at(pos * h * 2),
+                    d_qkv.at(pos * qkv_stride * 2),
+                    d_qkv.at((pos * qkv_stride + q_dim) * 2),
+                    d_qkv.at((pos * qkv_stride + q_dim + kv_dim) * 2),
+                    qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                    d_out.at(pos * q_dim * 2),
+                    c, pos, ArkGdnForceMode::Learned, 1.0, use_tc, use_wy,
+                ).unwrap();
+                pos += c;
+            }
+            stream.synchronize().unwrap();
+            let out = read_dev_u16(&stream, &d_out, t_total * q_dim);
+            let gst = read_dev_f32(&stream, &st.gdn_state, params.nh_kv * 128 * 128);
+            let kvl = st.read_kv_lens(&stream).unwrap();
+            (out, gst, kvl)
+        };
+
+        let (out_ref, gst_ref, kvl_ref) = run_mode(false, false);
+        let (out_tc, gst_tc, kvl_tc) = run_mode(true, false);
+        let (out_wy, gst_wy, kvl_wy) = run_mode(false, true);
+        let (out_both, gst_both, kvl_both) = run_mode(true, true);
+
+        // Serial decode reference
+        let mut st_dec = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 16).unwrap();
+        let d_out_dec = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        for t in 0..t_total {
+            st_dec.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            ops.forward_ark_gdn_decode_d128(
+                &linear, &stream, &params, &weights, &st_dec, &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(t * qkv_stride * 2),
+                d_qkv.at((t * qkv_stride + q_dim) * 2),
+                d_qkv.at((t * qkv_stride + q_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                d_out_dec.at(t * q_dim * 2),
+                t, ArkGdnForceMode::Learned, 1.0, 0,
+            ).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let out_dec = read_dev_u16(&stream, &d_out_dec, t_total * q_dim);
+        let gst_dec = read_dev_f32(&stream, &st_dec.gdn_state, params.nh_kv * 128 * 128);
+
+        assert_eq!(kvl_ref, kvl_tc);
+        assert_eq!(kvl_ref, kvl_wy);
+        assert_eq!(kvl_ref, kvl_both);
+        assert_eq!(kvl_ref, st_dec.read_kv_lens(&stream).unwrap());
+        assert!(kvl_ref.iter().all(|&v| v >= 40), "expected global KV promotions, got {kvl_ref:?}");
+        let g_norm: f32 = gst_ref.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(g_norm > 0.5, "expected non-trivial GDN state norm, got {g_norm}");
+
+        let (tc_max, tc_mean) = diff_bf16_slices(&out_tc, &out_ref);
+        assert!(tc_max < 2e-2 && tc_mean < 1e-3, "D=128 TC global-merge vs scalar: max={tc_max} mean={tc_mean}");
+        assert_eq!(gst_tc, gst_ref, "TC global-merge must not alter scalar GDN state");
+
+        let (wy_max, wy_mean) = diff_bf16_slices(&out_wy, &out_ref);
+        let (wy_st_max, wy_st_mean) = diff_f32_slices(&gst_wy, &gst_ref);
+        let (both_max, both_mean) = diff_bf16_slices(&out_both, &out_dec);
+        let (dec_st_max, dec_st_mean) = diff_f32_slices(&gst_both, &gst_dec);
+        eprintln!(
+            "V5 D=128 WY+TC: kv_lens={kvl_ref:?} tc=(max={tc_max:.2e}, mean={tc_mean:.2e}) wy_out=(max={wy_max:.2e}, mean={wy_mean:.2e}) wy_st=(max={wy_st_max:.2e}, mean={wy_st_mean:.2e}) both_vs_dec=(max={both_max:.2e}, mean={both_mean:.2e})"
+        );
+        assert!(wy_max < 2e-2 && wy_mean < 1e-3, "D=128 WY TC GDN out vs scalar: max={wy_max} mean={wy_mean}");
+        assert!(wy_st_max < 2e-2 && wy_st_mean < 2e-3, "D=128 WY TC GDN state vs scalar: max={wy_st_max} mean={wy_st_mean}");
+        assert!(both_max < 2e-2 && both_mean < 1e-3, "D=128 V5 WY+TC vs decode: max={both_max} mean={both_mean}");
+        assert!(dec_st_max < 2e-2 && dec_st_mean < 2e-3, "D=128 V5 WY state vs decode: max={dec_st_max} mean={dec_st_mean}");
+    }
+
+    #[test]
+    fn ark_gdn_zero_tax_short_ctx_crossing_min_evict_pos_exact() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        // Non-block-aligned min_evict_pos=72 with S=4, W=32, B_span=8 -> blocks 4..76 force-kept.
+        // We poison scratch.q_r, k_r, v_r, o_gdn with NaN before every short-ctx step (t < 72)
+        // and verify bit-for-bit equality against running the full path (skip_gdn_override=Some(false))
+        // from t=0..144 (crossing both min_evict_pos=72 and min_evict_pos+W=104!).
+        let params = ArkGdnParams {
+            hidden_size: 256,
+            nh_q: 8,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 32,
+            block_span: 8,
+            kv_block_size: 16,
+            r_q: 32,
+            r_k: 32,
+            r_v: 16,
+            rope_theta: 10_000_000.0,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 256.0f32.powf(-0.5),
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+            min_evict_pos: 72,
+            router_mlp_rank: 16,
+            router_prior_count: 16.0,
+            router_block_carry: 0.25,
+            allow_neg_eigval: true,
+        };
+        let t_total = 144usize;
+        let h = params.hidden_size;
+        let q_dim = params.nh_q * 256;
+        let qg_dim = params.nh_q * 512;
+        let kv_dim = params.nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+
+        let mut seed = 0x0a0a_7777_beef_1234u64;
+        let mut rand_f32 = |scale: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            u * 2.0 * scale
+        };
+        let mut mk_bf16 = |n: usize, scale: f32| -> Vec<u16> {
+            (0..n).map(|_| f32_to_bf16(rand_f32(scale))).collect()
+        };
+
+        let qn_zc = mk_bf16(256, 0.15);
+        let kn_zc = mk_bf16(256, 0.15);
+        let qn_fold: Vec<u16> = qn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let kn_fold: Vec<u16> = kn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let weights = ArkGdnLayerWeights::upload_v5(
+            &ctx, &stream,
+            &mk_bf16(params.r_q * h, 0.04),
+            &mk_bf16(params.r_q * q_dim, 0.04),
+            &mk_bf16(params.r_k * h, 0.04),
+            &mk_bf16(params.r_k * kv_dim, 0.04),
+            &mk_bf16(params.r_v * h, 0.04),
+            &mk_bf16(params.r_v * kv_dim, 0.04),
+            Some(&qn_fold),
+            Some(&kn_fold),
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[-1.1f32, -1.2],
+            &[-0.8f32, -0.7],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[-0.9f32, -0.8],
+            &vec![0.7f32; q_dim],
+            &mk_bf16(params.nh_kv * h, 0.04),
+            &[0.1f32, -0.1],
+            &[0.25f32; 10],
+            &[5.0f32, 5.0], // force eviction immediately after min_evict_pos
+            &mk_bf16(params.nh_q * h, 0.04),
+            &[0.0f32; 8],
+            &[0.15f32; 8],
+            Some(&mk_bf16(params.router_mlp_rank * h, 0.08)),
+            Some(&mk_bf16(params.nh_kv * params.router_mlp_rank, 0.08)),
+            Some(&[0.0f32, 0.0]),
+            Some(&[1.0f32, 1.0]),
+        )
+        .unwrap();
+
+        let d_x = upload_u16(&ctx, &stream, &mk_bf16(t_total * h, 0.5));
+        let d_qkv = upload_u16(&ctx, &stream, &mk_bf16(t_total * qkv_stride, 0.35));
+        let d_qn = upload_u16(&ctx, &stream, &qn_zc);
+        let d_kn = upload_u16(&ctx, &stream, &kn_zc);
+        let scratch = ArkGdnScratch::new(&ctx, &params, 128).unwrap();
+
+        let nan_q_r = vec![0x7fc0u16; scratch.q_r.len() / 2];
+        let nan_k_r = vec![0x7fc0u16; scratch.k_r.len() / 2];
+        let nan_v_r = vec![0x7fc0u16; scratch.v_r.len() / 2];
+        let nan_o_gdn = vec![f32::NAN; scratch.o_gdn.len() / 4];
+
+        let mut st_fast = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 16).unwrap();
+        let mut st_full = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 16).unwrap();
+        // Poison ring_k_r / ring_v_r in st_fast to prove short-ctx promoted slots are NEVER read by GDN!
+        let nan_ring_kr = vec![0x7fc0u16; st_fast.ring_k_r.len() / 2];
+        let nan_ring_vr = vec![0x7fc0u16; st_fast.ring_v_r.len() / 2];
+        let poison_u16 = |buf: &DeviceBuf, data: &[u16]| unsafe {
+            stream
+                .htod_async(buf.ptr(), data.as_ptr() as *const u8, data.len() * 2)
+                .unwrap();
+        };
+        let poison_f32 = |buf: &DeviceBuf, data: &[f32]| unsafe {
+            stream
+                .htod_async(buf.ptr(), data.as_ptr() as *const u8, data.len() * 4)
+                .unwrap();
+        };
+        poison_u16(&st_fast.ring_k_r, &nan_ring_kr);
+        poison_u16(&st_fast.ring_v_r, &nan_ring_vr);
+
+        let d_out_fast = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        let d_out_full = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+
+        for t in 0..t_total {
+            st_fast.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            st_full.ensure_pool_blocks(&ctx, &stream, params.nh_kv).unwrap();
+            if t + 1 <= params.min_evict_pos {
+                // Poison GDN scratch before every short-ctx step!
+                poison_u16(&scratch.q_r, &nan_q_r[..q_dim]);
+                poison_u16(&scratch.k_r, &nan_k_r[..kv_dim]);
+                poison_u16(&scratch.v_r, &nan_v_r[..kv_dim]);
+                poison_f32(&scratch.o_gdn, &nan_o_gdn[..q_dim]);
+            }
+            ops.forward_ark_gdn_decode_d256_ex(
+                &linear, &stream, &params, &weights, &st_fast, &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(t * qkv_stride * 2),
+                d_qkv.at((t * qkv_stride + qg_dim) * 2),
+                d_qkv.at((t * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                d_out_fast.at(t * q_dim * 2),
+                t, 0, ArkGdnForceMode::Learned, 1.0, 0,
+                None, // auto zero-tax short-ctx for t + 1 <= min_evict_pos
+            ).unwrap();
+            ops.forward_ark_gdn_decode_d256_ex(
+                &linear, &stream, &params, &weights, &st_full, &scratch,
+                d_x.at(t * h * 2),
+                d_qkv.at(t * qkv_stride * 2),
+                d_qkv.at((t * qkv_stride + qg_dim) * 2),
+                d_qkv.at((t * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(),
+                d_out_full.at(t * q_dim * 2),
+                t, 0, ArkGdnForceMode::Learned, 1.0, 0,
+                Some(false), // force full GDN computation on every step
+            ).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let out_fast = read_dev_u16(&stream, &d_out_fast, t_total * q_dim);
+        let out_full = read_dev_u16(&stream, &d_out_full, t_total * q_dim);
+        assert!(
+            out_fast.iter().all(|&u| bf16_to_f32(u).is_finite()),
+            "zero-tax short-ctx leaked NaN from poisoned GDN buffers!"
+        );
+        assert_eq!(out_fast, out_full, "zero-tax short-ctx decode must be BIT-EXACT across min_evict_pos");
+        assert_eq!(st_fast.read_kv_lens(&stream).unwrap(), st_full.read_kv_lens(&stream).unwrap());
+        let gst_fast = read_dev_f32(&stream, &st_fast.gdn_state, params.nh_kv * 256 * 256);
+        let gst_full = read_dev_f32(&stream, &st_full.gdn_state, params.nh_kv * 256 * 256);
+        assert!(gst_fast.iter().all(|v| v.is_finite()), "gdn_state has NaN after crossing min_evict_pos");
+        assert_eq!(gst_fast, gst_full, "gdn_state must be BIT-EXACT after crossing min_evict_pos");
+        assert!(gst_fast.iter().map(|v| v * v).sum::<f32>() > 0.1, "expected active GDN after min_evict_pos+W");
+
+        // Also test chunked prefill crossing min_evict_pos with poisoned ring_k_r/ring_v_r under WY TC!
+        let mut st_pf = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 16).unwrap();
+        poison_u16(&st_pf.ring_k_r, &nan_ring_kr);
+        poison_u16(&st_pf.ring_v_r, &nan_ring_vr);
+        let d_out_pf = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+        for &(pos0, c) in &[(0usize, 72usize), (72usize, 72usize)] {
+            st_pf.ensure_pool_blocks(&ctx, &stream, params.nh_kv * (c.div_ceil(params.kv_block_size) + 1)).unwrap();
+            ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                &linear, &stream, &params, &weights, &st_pf, &scratch,
+                d_x.at(pos0 * h * 2),
+                d_qkv.at(pos0 * qkv_stride * 2),
+                d_qkv.at((pos0 * qkv_stride + qg_dim) * 2),
+                d_qkv.at((pos0 * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                d_out_pf.at(pos0 * q_dim * 2),
+                c, pos0, 0, ArkGdnForceMode::Learned, 1.0, true, true,
+            ).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let out_pf = read_dev_u16(&stream, &d_out_pf, t_total * q_dim);
+        let gst_pf = read_dev_f32(&stream, &st_pf.gdn_state, params.nh_kv * 256 * 256);
+        assert!(out_pf.iter().all(|&u| bf16_to_f32(u).is_finite()), "WY prefill leaked NaN across min_evict_pos");
+        assert!(gst_pf.iter().all(|v| v.is_finite()), "WY gdn_state leaked NaN across min_evict_pos");
+        let (pf_max, pf_mean) = diff_bf16_slices(&out_pf, &out_full);
+        let (st_max, st_mean) = diff_f32_slices(&gst_pf, &gst_full);
+        assert!(pf_max < 2e-2 && pf_mean < 1e-3, "WY prefill crossing min_evict_pos drift: max={pf_max} mean={pf_mean}");
+        assert!(st_max < 2e-2 && st_mean < 2e-3, "WY gdn_state crossing min_evict_pos drift: max={st_max} mean={st_mean}");
+    }
+
+    #[test]
+    fn ark_gdn_wy_tc_allow_neg_eigval_stress_d256() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        for allow_neg in [false, true] {
+            let params = ArkGdnParams {
+                hidden_size: 256,
+                nh_q: 8,
+                nh_kv: 2,
+                head_dim: 256,
+                sink_tokens: 4,
+                local_window: 32,
+                block_span: 8,
+                kv_block_size: 16,
+                r_q: 32,
+                r_k: 32,
+                r_v: 16,
+                rope_theta: 10_000_000.0,
+                rope_linear_factor: 1.0,
+                rms_norm_eps: 1e-6,
+                attn_scale: 256.0f32.powf(-0.5),
+                qk_norm: true,
+                add_one_norm: true,
+                router_sem_zscore: true,
+                router_sem_scale: 0.6,
+                router_hnov_scale: 0.5,
+                rotary_dim: 64,
+                attn_output_gate: true,
+                mrope_h: 11,
+                mrope_w: 10,
+                min_evict_pos: 0,
+                router_mlp_rank: 32,
+                router_prior_count: 16.0,
+                router_block_carry: 0.25,
+                allow_neg_eigval: allow_neg,
+            };
+            let chunk_lens = [64usize, 65, 191, 256];
+            let t_total: usize = chunk_lens.iter().sum();
+            let h = params.hidden_size;
+            let q_dim = params.nh_q * 256;
+            let qg_dim = params.nh_q * 512;
+            let kv_dim = params.nh_kv * 256;
+            let qkv_stride = qg_dim + 2 * kv_dim;
+
+            let mut seed = if allow_neg { 0xdead_beef_0002u64 } else { 0xdead_beef_0001u64 };
+            let mut rand_f32 = |scale: f32| -> f32 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+                u * 2.0 * scale
+            };
+            let mut mk_bf16 = |n: usize, scale: f32| -> Vec<u16> {
+                (0..n).map(|_| f32_to_bf16(rand_f32(scale))).collect()
+            };
+
+            let qn_zc = mk_bf16(256, 0.15);
+            let kn_zc = mk_bf16(256, 0.15);
+            let qn_fold: Vec<u16> = qn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+            let kn_fold: Vec<u16> = kn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+            let weights = ArkGdnLayerWeights::upload_v5(
+                &ctx, &stream,
+                &mk_bf16(params.r_q * h, 0.04),
+                &mk_bf16(params.r_q * q_dim, 0.04),
+                &mk_bf16(params.r_k * h, 0.04),
+                &mk_bf16(params.r_k * kv_dim, 0.04),
+                &mk_bf16(params.r_v * h, 0.04),
+                &mk_bf16(params.r_v * kv_dim, 0.04),
+                Some(&qn_fold),
+                Some(&kn_fold),
+                &mk_bf16(params.nh_kv * h, 0.04),
+                &[-1.0f32, -1.3],
+                &[-0.6f32, -0.8],
+                &mk_bf16(params.nh_kv * h, 0.05),
+                // Positive b_proj_bias exercises beta > 1.0 (negative Householder eigenvalues) when allow_neg=true!
+                &[0.3f32, -0.4],
+                &vec![0.75f32; q_dim],
+                &mk_bf16(params.nh_kv * h, 0.04),
+                &[0.0f32, 0.0],
+                &[0.25f32; 10],
+                &[0.2f32, 0.3],
+                &mk_bf16(params.nh_q * h, 0.04),
+                &[0.0f32; 8],
+                &[0.2f32; 8],
+                Some(&mk_bf16(params.router_mlp_rank * h, 0.08)),
+                Some(&mk_bf16(params.nh_kv * params.router_mlp_rank, 0.08)),
+                Some(&[0.0f32, 0.0]),
+                Some(&[1.0f32, 1.0]),
+            )
+            .unwrap();
+
+            let d_x = upload_u16(&ctx, &stream, &mk_bf16(t_total * h, 0.5));
+            let d_qkv = upload_u16(&ctx, &stream, &mk_bf16(t_total * qkv_stride, 0.35));
+            let d_qn = upload_u16(&ctx, &stream, &qn_zc);
+            let d_kn = upload_u16(&ctx, &stream, &kn_zc);
+            let scratch = ArkGdnScratch::new(&ctx, &params, 256).unwrap();
+
+            let mut st_sc = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 32).unwrap();
+            let mut st_wy = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 32).unwrap();
+            let d_out_sc = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+            let d_out_wy = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+
+            let mut pos = 0usize;
+            for &c in &chunk_lens {
+                let need = params.nh_kv * (c.div_ceil(params.kv_block_size) + 1);
+                st_sc.ensure_pool_blocks(&ctx, &stream, need).unwrap();
+                st_wy.ensure_pool_blocks(&ctx, &stream, need).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                    &linear, &stream, &params, &weights, &st_sc, &scratch,
+                    d_x.at(pos * h * 2),
+                    d_qkv.at(pos * qkv_stride * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                    qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                    d_out_sc.at(pos * q_dim * 2),
+                    c, pos, 0, ArkGdnForceMode::Learned, 1.0, false, false,
+                ).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                    &linear, &stream, &params, &weights, &st_wy, &scratch,
+                    d_x.at(pos * h * 2),
+                    d_qkv.at(pos * qkv_stride * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                    qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                    d_out_wy.at(pos * q_dim * 2),
+                    c, pos, 0, ArkGdnForceMode::Learned, 1.0, false, true,
+                ).unwrap();
+                pos += c;
+            }
+            stream.synchronize().unwrap();
+
+            let out_sc = read_dev_u16(&stream, &d_out_sc, t_total * q_dim);
+            let out_wy = read_dev_u16(&stream, &d_out_wy, t_total * q_dim);
+            let gst_sc = read_dev_f32(&stream, &st_sc.gdn_state, params.nh_kv * 256 * 256);
+            let gst_wy = read_dev_f32(&stream, &st_wy.gdn_state, params.nh_kv * 256 * 256);
+            let (o_max, o_mean) = diff_bf16_slices(&out_wy, &out_sc);
+            let (s_max, s_mean) = diff_f32_slices(&gst_wy, &gst_sc);
+            eprintln!(
+                "D=256 WY stress (allow_neg={allow_neg}): out=(max={o_max:.2e}, mean={o_mean:.2e}) state=(max={s_max:.2e}, mean={s_mean:.2e})"
+            );
+            assert!(
+                o_max < 2e-2 && o_mean < 1e-3,
+                "D=256 WY stress (allow_neg={allow_neg}) out drift: max={o_max} mean={o_mean}"
+            );
+            assert!(
+                s_max < 3e-2 && s_mean < 2e-3,
+                "D=256 WY stress (allow_neg={allow_neg}) state drift: max={s_max} mean={s_mean}"
+            );
+        }
+    }
+
+    #[test]
+    fn ark_gdn_wy_tc_allow_neg_eigval_repeated_keys_4096_d256() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+
+        // Reproduce the adversarial repeated-key, beta~2, weak-decay regime over 4096 tokens
+        // where BF16-rounded T = (I+A)^{-1} or |k_bf|^2 > 1 diverges exponentially.
+        // mode: 0 = random constant key, 1 = 3-equal-entry key (|k_bf|^2 = 1.0027 > 1).
+        let cases: &[(&str, u8, f32, f32, f32)] = &[
+            ("identical_b5_a-9", 0, 0.0, 5.0, -9.0),
+            ("identical_b5_a-6", 0, 0.0, 5.0, -6.0),
+            ("identical_b6.5_a-5", 0, 0.0, 6.5, -5.0),
+            ("identical_b6.5_a-9", 0, 0.0, 6.5, -9.0),
+            ("three_equal_b6.5_a-9", 1, 0.0, 6.5, -9.0),
+            ("noise0.2pct_b5_a-9", 0, 0.002, 5.0, -9.0),
+        ];
+
+        let params = ArkGdnParams {
+            hidden_size: 128,
+            nh_q: 4,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 32,
+            block_span: 8,
+            kv_block_size: 16,
+            r_q: 16,
+            r_k: 16,
+            r_v: 16,
+            rope_theta: 10_000_000.0,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 256.0f32.powf(-0.5),
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.0,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+            min_evict_pos: 0,
+            router_mlp_rank: 0,
+            router_prior_count: 16.0,
+            router_block_carry: 0.25,
+            allow_neg_eigval: true,
+        };
+        let t_total = 4096usize;
+        let chunk = 512usize;
+        let h = params.hidden_size;
+        let q_dim = params.nh_q * 256;
+        let qg_dim = params.nh_q * 512;
+        let kv_dim = params.nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+
+        let mut seed = 0x4096_aaaa_bbbb_0001u64;
+        let mut rand_f32 = |scale: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            u * 2.0 * scale
+        };
+
+        // Base constant row repeated across all 4096 tokens (plus optional 0.2% noise)
+        let base_x: Vec<f32> = (0..h).map(|_| rand_f32(0.5)).collect();
+        let base_qkv: Vec<f32> = (0..qkv_stride).map(|_| rand_f32(0.4)).collect();
+        let qn_zc: Vec<u16> = (0..256).map(|_| f32_to_bf16(rand_f32(0.1))).collect();
+        let kn_zc: Vec<u16> = (0..256).map(|_| f32_to_bf16(rand_f32(0.1))).collect();
+        let qn_fold: Vec<u16> = qn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let kn_fold: Vec<u16> = kn_zc.iter().map(|&u| f32_to_bf16(1.0 + bf16_to_f32(u))).collect();
+        let d_qn = upload_u16(&ctx, &stream, &qn_zc);
+        let d_kn = upload_u16(&ctx, &stream, &kn_zc);
+        let scratch = ArkGdnScratch::new(&ctx, &params, chunk).unwrap();
+
+        // Also validate upload_v5 rejects mismatched/unpaired V5 weights.
+        let zeros_u16 = |n: usize| vec![0u16; n];
+        let bad = ArkGdnLayerWeights::upload_v5(
+            &ctx, &stream,
+            &zeros_u16(params.r_q * h), &zeros_u16(params.r_q * q_dim),
+            &zeros_u16(params.r_k * h), &zeros_u16(params.r_k * kv_dim),
+            &zeros_u16(params.r_v * h), &zeros_u16(params.r_v * kv_dim),
+            None, None,
+            &zeros_u16(params.nh_kv * h), &[-1.0, -1.0], &[0.0, 0.0],
+            &zeros_u16(params.nh_kv * h), &[0.0, 0.0], &vec![1.0; q_dim],
+            &zeros_u16(params.nh_kv * h), &[0.0, 0.0], &[0.0; 6], &[0.0, 0.0],
+            &zeros_u16(params.nh_q * h), &[0.0; 4], &[0.0; 4],
+            Some(&zeros_u16(16 * h)), None, None, None,
+        );
+        assert!(bad.is_err(), "unpaired router_mlp_a without router_mlp_b must fail");
+
+        let ones_256 = vec![f32_to_bf16(1.0); 256];
+        for &(label, mode, noise, b_bias, a_log_v) in cases {
+            let mut row_qkv = base_qkv.clone();
+            if mode == 1 {
+                // Exact 3-equal-entry K vector per KV head: 1/sqrt(3) = 0.57735 -> BF16 0.578125 -> 3 * 0.578125^2 = 1.0026855 > 1!
+                for hkv in 0..params.nh_kv {
+                    let k_off = qg_dim + hkv * 256;
+                    for d in 0..256 {
+                        row_qkv[k_off + d] = if d < 3 { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+            let mut x_host = Vec::with_capacity(t_total * h);
+            let mut qkv_host = Vec::with_capacity(t_total * qkv_stride);
+            for _ in 0..t_total {
+                for &v in &base_x {
+                    let nv = if noise > 0.0 { v + rand_f32(noise) } else { v };
+                    x_host.push(f32_to_bf16(nv));
+                }
+                for &v in &row_qkv {
+                    let nv = if noise > 0.0 { v + rand_f32(noise) } else { v };
+                    qkv_host.push(f32_to_bf16(nv));
+                }
+            }
+            let d_x = upload_u16(&ctx, &stream, &x_host);
+            let d_qkv = upload_u16(&ctx, &stream, &qkv_host);
+
+            // Force every block to evict into GDN (thr=10.0) with zero proj weights on a/b so
+            // g = -exp(a_log_v) * softplus(dt_bias) and beta = 2 * sigmoid(b_bias) are exact.
+            let kn_rec = if mode == 1 { &ones_256 } else { &kn_fold };
+            let weights = ArkGdnLayerWeights::upload_v5(
+                &ctx, &stream,
+                &zeros_u16(params.r_q * h), &zeros_u16(params.r_q * q_dim),
+                &zeros_u16(params.r_k * h), &zeros_u16(params.r_k * kv_dim),
+                &zeros_u16(params.r_v * h), &zeros_u16(params.r_v * kv_dim),
+                Some(&qn_fold), Some(kn_rec),
+                &zeros_u16(params.nh_kv * h), &[a_log_v, a_log_v], &[0.0, 0.0],
+                &zeros_u16(params.nh_kv * h), &[b_bias, b_bias], &vec![0.75; q_dim],
+                &zeros_u16(params.nh_kv * h), &[0.0, 0.0], &[0.25; 6], &[10.0, 10.0],
+                &zeros_u16(params.nh_q * h), &[0.0; 4], &[0.2; 4],
+                None, None, Some(&[0.0, 0.0]), Some(&[1.0, 1.0]),
+            )
+            .unwrap();
+
+            let mut st_sc = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 8).unwrap();
+            let mut st_wy = ArkGdnLayerState::new(&ctx, &stream, &params, t_total + 16, 8).unwrap();
+            let d_out_sc = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+            let d_out_wy = ctx.alloc_device(t_total * q_dim * 2).unwrap();
+
+            for pos in (0..t_total).step_by(chunk) {
+                let c = (t_total - pos).min(chunk);
+                st_sc.ensure_pool_blocks(&ctx, &stream, 4).unwrap();
+                st_wy.ensure_pool_blocks(&ctx, &stream, 4).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                    &linear, &stream, &params, &weights, &st_sc, &scratch,
+                    d_x.at(pos * h * 2),
+                    d_qkv.at(pos * qkv_stride * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                    qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                    d_out_sc.at(pos * q_dim * 2),
+                    c, pos, 0, ArkGdnForceMode::Learned, 1.0, false, false,
+                ).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d256_impl(
+                    &linear, &stream, &params, &weights, &st_wy, &scratch,
+                    d_x.at(pos * h * 2),
+                    d_qkv.at(pos * qkv_stride * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                    d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                    qkv_stride, qkv_stride, d_qn.ptr(), d_kn.ptr(), 0,
+                    d_out_wy.at(pos * q_dim * 2),
+                    c, pos, 0, ArkGdnForceMode::Learned, 1.0, false, true,
+                ).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            let out_sc = read_dev_u16(&stream, &d_out_sc, t_total * q_dim);
+            let out_wy = read_dev_u16(&stream, &d_out_wy, t_total * q_dim);
+            let gst_sc = read_dev_f32(&stream, &st_sc.gdn_state, params.nh_kv * 256 * 256);
+            let gst_wy = read_dev_f32(&stream, &st_wy.gdn_state, params.nh_kv * 256 * 256);
+            assert!(gst_wy.iter().all(|v| v.is_finite()), "{label}: WY state non-finite");
+            let o_num: f64 = out_sc.iter().zip(out_wy.iter()).map(|(&a, &b)| {
+                let d = (bf16_to_f32(a) - bf16_to_f32(b)) as f64;
+                d * d
+            }).sum::<f64>().sqrt();
+            let o_den: f64 = out_sc.iter().map(|&a| { let v = bf16_to_f32(a) as f64; v * v }).sum::<f64>().sqrt().max(1e-12);
+            let s_num: f64 = gst_sc.iter().zip(gst_wy.iter()).map(|(&a, &b)| { let d = (a - b) as f64; d * d }).sum::<f64>().sqrt();
+            let s_den: f64 = gst_sc.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt().max(1e-12);
+            let o_rel = o_num / o_den;
+            let s_rel = s_num / s_den;
+            eprintln!("WY repeated-key 4096 [{label}]: out_rel={o_rel:.3e} state_rel={s_rel:.3e}");
+            assert!(o_rel < 5e-2, "{label}: WY output diverged rel={o_rel:.3e}");
+            assert!(s_rel < 2.0, "{label}: WY state diverged rel={s_rel:.3e}");
+        }
+
+        // Also test D=128 identical-key (b=6.5 -> beta=2.0, a=-9.0) over 32,768 tokens!
+        {
+            let p128 = ArkGdnParams {
+                head_dim: 128,
+                attn_scale: 128.0f32.powf(-0.5),
+                add_one_norm: false,
+                rotary_dim: 128,
+                attn_output_gate: false,
+                mrope_h: 0,
+                mrope_w: 0,
+                ..params
+            };
+            let t32k = 32_768usize;
+            let c32k = 1024usize;
+            let q128 = p128.nh_q * 128;
+            let kv128 = p128.nh_kv * 128;
+            let s128 = q128 + 2 * kv128;
+            let ones_128 = vec![f32_to_bf16(1.0); 128];
+            let d_qn128 = upload_u16(&ctx, &stream, &ones_128);
+            let d_kn128 = upload_u16(&ctx, &stream, &ones_128);
+            let sc128 = ArkGdnScratch::new(&ctx, &p128, c32k).unwrap();
+
+            let row_x128: Vec<u16> = base_x.iter().map(|&v| f32_to_bf16(v)).collect();
+            let mut row_qkv128: Vec<u16> = (0..s128).map(|_| f32_to_bf16(rand_f32(0.4))).collect();
+            // Include 3-equal-entry key on head 1 and random constant key on head 0.
+            for d in 0..128 {
+                row_qkv128[q128 + 128 + d] = f32_to_bf16(if d < 3 { 1.0 } else { 0.0 });
+            }
+            let x_chunk: Vec<u16> = (0..c32k).flat_map(|_| row_x128.iter().copied()).collect();
+            let qkv_chunk: Vec<u16> = (0..c32k).flat_map(|_| row_qkv128.iter().copied()).collect();
+            let d_x128 = upload_u16(&ctx, &stream, &x_chunk);
+            let d_qkv128 = upload_u16(&ctx, &stream, &qkv_chunk);
+
+            let w128 = ArkGdnLayerWeights::upload_v5(
+                &ctx, &stream,
+                &zeros_u16(p128.r_q * h), &zeros_u16(p128.r_q * q128),
+                &zeros_u16(p128.r_k * h), &zeros_u16(p128.r_k * kv128),
+                &zeros_u16(p128.r_v * h), &zeros_u16(p128.r_v * kv128),
+                Some(&ones_128), Some(&ones_128),
+                &zeros_u16(p128.nh_kv * h), &[-9.0, -9.0], &[0.0, 0.0],
+                &zeros_u16(p128.nh_kv * h), &[6.5, 6.5], &vec![0.75; q128],
+                &zeros_u16(p128.nh_kv * h), &[0.0, 0.0], &[0.25; 6], &[10.0, 10.0],
+                &zeros_u16(p128.nh_q * h), &[0.0; 4], &[0.2; 4],
+                None, None, Some(&[0.0, 0.0]), Some(&[1.0, 1.0]),
+            )
+            .unwrap();
+
+            let mut st_sc = ArkGdnLayerState::new(&ctx, &stream, &p128, t32k + 16, 8).unwrap();
+            let mut st_wy = ArkGdnLayerState::new(&ctx, &stream, &p128, t32k + 16, 8).unwrap();
+            let d_out_sc = ctx.alloc_device(c32k * q128 * 2).unwrap();
+            let d_out_wy = ctx.alloc_device(c32k * q128 * 2).unwrap();
+
+            let mut o_num_4k = 0.0f64;
+            let mut o_den_4k = 0.0f64;
+            for pos in (0..t32k).step_by(c32k) {
+                st_sc.ensure_pool_blocks(&ctx, &stream, 4).unwrap();
+                st_wy.ensure_pool_blocks(&ctx, &stream, 4).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d128_impl(
+                    &linear, &stream, &p128, &w128, &st_sc, &sc128,
+                    d_x128.ptr(), d_qkv128.ptr(),
+                    d_qkv128.at(q128 * 2), d_qkv128.at((q128 + kv128) * 2),
+                    s128, s128, d_qn128.ptr(), d_kn128.ptr(),
+                    d_out_sc.ptr(), c32k, pos, ArkGdnForceMode::Learned, 1.0, false, false,
+                ).unwrap();
+                ops.forward_ark_gdn_prefill_chunk_d128_impl(
+                    &linear, &stream, &p128, &w128, &st_wy, &sc128,
+                    d_x128.ptr(), d_qkv128.ptr(),
+                    d_qkv128.at(q128 * 2), d_qkv128.at((q128 + kv128) * 2),
+                    s128, s128, d_qn128.ptr(), d_kn128.ptr(),
+                    d_out_wy.ptr(), c32k, pos, ArkGdnForceMode::Learned, 1.0, false, true,
+                ).unwrap();
+                if pos < 4096 {
+                    stream.synchronize().unwrap();
+                    let osc4 = read_dev_u16(&stream, &d_out_sc, c32k * q128);
+                    let owy4 = read_dev_u16(&stream, &d_out_wy, c32k * q128);
+                    for (&a, &b) in osc4.iter().zip(owy4.iter()) {
+                        let va = bf16_to_f32(a) as f64;
+                        let d = va - (bf16_to_f32(b) as f64);
+                        o_num_4k += d * d;
+                        o_den_4k += va * va;
+                    }
+                }
+            }
+            let o_rel_4k = o_num_4k.sqrt() / o_den_4k.sqrt().max(1e-12);
+            stream.synchronize().unwrap();
+            let out_sc = read_dev_u16(&stream, &d_out_sc, c32k * q128);
+            let out_wy = read_dev_u16(&stream, &d_out_wy, c32k * q128);
+            let gst_sc = read_dev_f32(&stream, &st_sc.gdn_state, p128.nh_kv * 128 * 128);
+            let gst_wy = read_dev_f32(&stream, &st_wy.gdn_state, p128.nh_kv * 128 * 128);
+            assert!(gst_wy.iter().all(|v| v.is_finite()), "D=128 32K WY state non-finite");
+            let o_num: f64 = out_sc.iter().zip(out_wy.iter()).map(|(&a, &b)| {
+                let d = (bf16_to_f32(a) - bf16_to_f32(b)) as f64;
+                d * d
+            }).sum::<f64>().sqrt();
+            let o_den: f64 = out_sc.iter().map(|&a| { let v = bf16_to_f32(a) as f64; v * v }).sum::<f64>().sqrt().max(1e-12);
+            let s_num: f64 = gst_sc.iter().zip(gst_wy.iter()).map(|(&a, &b)| { let d = (a - b) as f64; d * d }).sum::<f64>().sqrt();
+            let s_den: f64 = gst_sc.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt().max(1e-12);
+            let o_rel = o_num / o_den;
+            let s_rel = s_num / s_den;
+            let o_wy_norm: f64 = out_wy.iter().map(|&a| { let v = bf16_to_f32(a) as f64; v * v }).sum::<f64>().sqrt();
+            let s_wy_norm: f64 = gst_wy.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+            eprintln!(
+                "WY repeated-key D=128 [b6.5_a-9]: 4K_out_rel={o_rel_4k:.3e} 32K_out_rel={o_rel:.3e} (sc={o_den:.3e} wy={o_wy_norm:.3e}) 32K_state_rel={s_rel:.3e} (sc={s_den:.3e} wy={s_wy_norm:.3e})"
+            );
+            assert!(o_rel_4k < 5e-2, "D=128 4K WY output diverged rel={o_rel_4k:.3e}");
+            assert!(o_rel < 0.75 && o_wy_norm < 2.0 * o_den, "D=128 32K WY output unbounded rel={o_rel:.3e}");
+            assert!(s_rel < 2.0 && s_wy_norm < 3.0 * s_den, "D=128 32K WY state unbounded rel={s_rel:.3e}");
+        }
     }
 }
 

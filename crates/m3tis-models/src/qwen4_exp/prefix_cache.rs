@@ -16,7 +16,9 @@ use crate::vision::{
     validate_vision_span_keys, vision_prefix_keys_compatible, VisionEmbedSpan, VisionSpanKey,
 };
 use m3tis_cache::kv_pool::GlobalSparseKvPool;
-use m3tis_cuda::ark_gdn::{ark_tc_prefill_enabled, ArkGdnLayerSnapshot, ArkGdnParams};
+use m3tis_cuda::ark_gdn::{
+    ark_tc_prefill_enabled, ark_wy_prefill_enabled, ArkGdnLayerSnapshot, ArkGdnParams,
+};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvSnapshot};
 use m3tis_cuda::Stream;
 use std::io::{self, Read};
@@ -1745,6 +1747,7 @@ fn fingerprint_with_ark_gdn(base: u64, ark: Option<&super::ArkGdnRuntime>) -> u6
         ark.threshold_scale,
         &ark.keep_reader_layers,
         ark_tc_prefill_enabled(),
+        ark_wy_prefill_enabled(),
     )
 }
 
@@ -1755,9 +1758,10 @@ fn fingerprint_with_ark_gdn_parts(
     threshold_scale: f32,
     keep_reader_layers: &[usize],
     tc_prefill: bool,
+    wy_prefill: bool,
 ) -> u64 {
     let mut h = StreamingHasher::new();
-    h.update(b"QWEN4_ARK_GDN_V1");
+    h.update(b"QWEN4_ARK_GDN_V2");
     h.update(&base.to_le_bytes());
     h.update(&adapter_digest.to_le_bytes());
     h.update(&threshold_scale.to_bits().to_le_bytes());
@@ -1766,11 +1770,15 @@ fn fingerprint_with_ark_gdn_parts(
     h.update(&(params.local_window as u64).to_le_bytes());
     h.update(&(params.block_span as u64).to_le_bytes());
     h.update(&(params.kv_block_size as u64).to_le_bytes());
+    h.update(&(params.router_mlp_rank as u64).to_le_bytes());
+    h.update(&params.router_prior_count.to_bits().to_le_bytes());
+    h.update(&params.router_block_carry.to_bits().to_le_bytes());
+    h.update(&[u8::from(params.allow_neg_eigval)]);
     h.update(&(keep_reader_layers.len() as u64).to_le_bytes());
     for &l in keep_reader_layers {
         h.update(&(l as u64).to_le_bytes());
     }
-    h.update(&[u8::from(tc_prefill)]);
+    h.update(&[u8::from(tc_prefill), u8::from(wy_prefill)]);
     h.finish()
 }
 
@@ -2579,33 +2587,62 @@ mod tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 2048,
+            router_mlp_rank: 64,
+            router_prior_count: 16.0,
+            router_block_carry: 0.25,
+            allow_neg_eigval: true,
         };
-        let fp_ref = fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], true);
+        let fp_ref = fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], true, true);
         assert_ne!(fp_ref, base);
         assert_ne!(
             fp_ref,
-            fingerprint_with_ark_gdn_parts(base, 0xbbbb, &p, 1.0, &[27, 31], true),
+            fingerprint_with_ark_gdn_parts(base, 0xbbbb, &p, 1.0, &[27, 31], true, true),
             "adapter digest change must change fingerprint"
         );
         assert_ne!(
             fp_ref,
-            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.25, &[27, 31], true),
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.25, &[27, 31], true, true),
             "threshold_scale change must change fingerprint"
         );
         assert_ne!(
             fp_ref,
-            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { min_evict_pos: 0, ..p }, 1.0, &[27, 31], true),
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { min_evict_pos: 0, ..p }, 1.0, &[27, 31], true, true),
             "min_evict_pos change must change fingerprint"
         );
         assert_ne!(
             fp_ref,
-            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[31], true),
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { router_mlp_rank: 0, ..p }, 1.0, &[27, 31], true, true),
+            "router_mlp_rank change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { router_prior_count: 0.0, ..p }, 1.0, &[27, 31], true, true),
+            "router_prior_count change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { router_block_carry: 0.0, ..p }, 1.0, &[27, 31], true, true),
+            "router_block_carry change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { allow_neg_eigval: false, ..p }, 1.0, &[27, 31], true, true),
+            "allow_neg_eigval change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[31], true, true),
             "keep_reader_layers change must change fingerprint"
         );
         assert_ne!(
             fp_ref,
-            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], false),
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], false, true),
             "tc_prefill toggle must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], true, false),
+            "wy_prefill toggle must change fingerprint"
         );
     }
 
@@ -2646,6 +2683,10 @@ mod tests {
             mrope_h: 11,
             mrope_w: 10,
             min_evict_pos: 64,
+            router_mlp_rank: 0,
+            router_prior_count: 0.0,
+            router_block_carry: 0.0,
+            allow_neg_eigval: false,
         };
         let q_dim = params.nh_q * 256;
         let qg_dim = params.nh_q * 512;
@@ -2733,7 +2774,7 @@ mod tests {
                 .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let fp = fingerprint_with_ark_gdn_parts(0x9999, 0x1111, &params, 1.0, &[27, 31], true);
+        let fp = fingerprint_with_ark_gdn_parts(0x9999, 0x1111, &params, 1.0, &[27, 31], true, true);
         let mut snap = sample_snapshot(false, true);
         snap.tokens = (0..t_pre as i32).collect();
         snap.ark_gdn = vec![ark_snap.clone()];

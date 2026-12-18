@@ -77,6 +77,9 @@ pub(super) struct DecodeGraphs {
     last: usize,
     /// `Qwen4ExpState::ark_pool_gen` at capture time so any global KV pool reallocation forces recapture.
     pub(super) ark_pool_gen: u64,
+    /// True if the 1-token Ark-GDN decode graph was captured in zero-tax short-context mode
+    /// (`min_evict_pos > 0 && pos + 1 <= min_evict_pos`). Must be dropped before crossing `min_evict_pos`.
+    pub(super) ark_short_ctx_graph: bool,
 }
 
 enum Schedule {
@@ -153,16 +156,21 @@ impl DecodeGraphs {
                 model.layers.len(),
             ));
         }
+        let ark_short_ctx_graph = d.ark_gdn.as_deref().is_some_and(|ark| {
+            ark.params.min_evict_pos > 0 && state.position + 1 <= ark.params.min_evict_pos
+        });
+        d.ark_short_ctx_capture.set(ark_short_ctx_graph);
         let result = if d.kv_pool.is_none() && d.ddr5_kv.is_none() && std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
             LayerGraphs::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Layers)
         } else {
             CacheGraph::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers, resident).map(Schedule::Whole)
         };
+        d.ark_short_ctx_capture.set(false);
         *d.tap_capture.borrow_mut() = None;
         d.decode_position = 0;
         let scratch = std::mem::replace(&mut d.scratch, old);
         Ok(Self { schedule: result?, position, buffers, taps, host_embedding, host_packed, input_done, _scratch: scratch,
-                  verify: Vec::new(), last: 1, ark_pool_gen: state.ark_pool_gen })
+                  verify: Vec::new(), last: 1, ark_pool_gen: state.ark_pool_gen, ark_short_ctx_graph })
     }
 
     pub fn step(&mut self, model: &mut Qwen4ExpModel, state: &mut Qwen4ExpState, token: i32) -> Result<Temporary> {

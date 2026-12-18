@@ -1,7 +1,8 @@
 //! Zero-dependency Block-Exit Ark-GDN side-adapter reader (`adapter_config.json` +
 //! `ark_gdn_adapter.safetensors`).
 //!
-//! Validates `m3tis_adapter_version` (`1` legacy tanh or `2` V3 z-score/h_nov router) and
+//! Validates `m3tis_adapter_version` (`1` legacy tanh, `2` V3/V4 z-score/h_nov/readers, or `3` V5
+//! MLP router / lag-1 Bayesian prior / block carry / Householder GDN) and
 //! `adapter_type == "block_exit_ark_gdn"`, parses architectural geometry and block-exit routing
 //! parameters, and reads per-layer adapter tensors into contiguous BF16 / F32 host buffers.
 
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub const ARK_GDN_ADAPTER_TYPE: &str = "block_exit_ark_gdn";
 pub const ARK_GDN_ADAPTER_VERSION: i64 = 1;
-pub const ARK_GDN_ADAPTER_MAX_VERSION: i64 = 2;
+pub const ARK_GDN_ADAPTER_MAX_VERSION: i64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct ArkGdnAdapterConfig {
@@ -56,6 +57,14 @@ pub struct ArkGdnAdapterConfig {
     pub router_sem_zscore: bool,
     pub router_sem_scale: f32,
     pub router_hnov_scale: f32,
+    /// V5 residual 2-layer SiLU bottleneck MLP rank for block-exit router (`0` disables MLP).
+    pub router_mlp_rank: usize,
+    /// V5 lag-1 Bayesian prior pseudo-observation count for block z-score (`0.0` uses legacy inclusive z-score).
+    pub router_prior_count: f32,
+    /// V5 causal 2-token boundary straddle carry weight (`0.0` disables cross-block carry).
+    pub router_block_carry: f32,
+    /// V5 Householder negative-eigenvalue GDN (`beta in (0, 2)` via `2 * sigmoid(b_proj(x))`).
+    pub allow_neg_eigval: bool,
     pub gdn_q_lora_rank: usize,
     pub gdn_k_lora_rank: usize,
     pub gdn_v_lora_rank: usize,
@@ -503,6 +512,82 @@ impl ArkGdnAdapterConfig {
             ));
         }
 
+        let router_mlp_rank = match cfg.get("router_mlp_rank") {
+            None | Some(JsonVal::Null) => 0usize,
+            Some(JsonVal::Num(f))
+                if f.is_finite() && f.fract() == 0.0 && *f >= 0.0 && *f <= (i64::MAX as f64) =>
+            {
+                *f as usize
+            }
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("router_mlp_rank must be a non-negative integer, got {other:?}"),
+                ));
+            }
+        };
+        let router_prior_count = match cfg.get("router_prior_count") {
+            None | Some(JsonVal::Null) => 0.0f32,
+            Some(JsonVal::Num(f)) if f.is_finite() && *f >= 0.0 => {
+                let v = *f as f32;
+                if !v.is_finite() || (*f > 0.0 && v == 0.0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("router_prior_count ({f}) overflows or underflows f32"),
+                    ));
+                }
+                v
+            }
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("router_prior_count must be finite and >= 0, got {other:?}"),
+                ));
+            }
+        };
+        let router_block_carry = match cfg.get("router_block_carry") {
+            None | Some(JsonVal::Null) => 0.0f32,
+            Some(JsonVal::Num(f)) if f.is_finite() && *f >= 0.0 => {
+                let v = *f as f32;
+                if !v.is_finite() || (*f > 0.0 && v == 0.0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("router_block_carry ({f}) overflows or underflows f32"),
+                    ));
+                }
+                v
+            }
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("router_block_carry must be finite and >= 0, got {other:?}"),
+                ));
+            }
+        };
+        let allow_neg_eigval = match cfg.get("allow_neg_eigval") {
+            None | Some(JsonVal::Null) => false,
+            Some(JsonVal::Bool(b)) => *b,
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("allow_neg_eigval must be a boolean, got {other:?}"),
+                ));
+            }
+        };
+        if version < 3
+            && (router_mlp_rank > 0
+                || router_prior_count > 0.0
+                || router_block_carry > 0.0
+                || allow_neg_eigval)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "V5 features (router_mlp_rank={router_mlp_rank}, router_prior_count={router_prior_count}, router_block_carry={router_block_carry}, allow_neg_eigval={allow_neg_eigval}) require m3tis_adapter_version >= 3, got {version}"
+                ),
+            ));
+        }
+
         Ok(Self {
             vocab_size,
             hidden_size,
@@ -549,6 +634,10 @@ impl ArkGdnAdapterConfig {
             router_sem_zscore,
             router_sem_scale,
             router_hnov_scale,
+            router_mlp_rank,
+            router_prior_count,
+            router_block_carry,
+            allow_neg_eigval,
             gdn_q_lora_rank: req_usize("gdn_q_lora_rank")?,
             gdn_k_lora_rank: req_usize("gdn_k_lora_rank")?,
             gdn_v_lora_rank: req_usize("gdn_v_lora_rank")?,
@@ -788,6 +877,10 @@ pub struct ArkGdnLayerTensors {
     pub gdn_scale_f32: Vec<f32>,          // [H_q * D]
     pub router_proj_bf16: Vec<u16>,       // [H_kv, H]
     pub router_proj_bias_f32: Vec<f32>,   // [H_kv]
+    pub router_mlp_a_bf16: Option<Vec<u16>>, // [r_r, H] when router_mlp_rank > 0
+    pub router_mlp_b_bf16: Option<Vec<u16>>, // [H_kv, r_r] when router_mlp_rank > 0
+    pub router_blk_prior_mean_f32: Option<Vec<f32>>, // [H_kv] when router_prior_count > 0
+    pub router_blk_prior_std_f32: Option<Vec<f32>>,  // [H_kv] when router_prior_count > 0
     pub router_stat_weights_f32: Vec<f32>, // [H_kv * 3]
     pub router_threshold_f32: Vec<f32>,   // [H_kv]
     pub mass_proj_bf16: Vec<u16>,         // [H_q, H]
@@ -992,6 +1085,35 @@ impl ArkGdnAdapter {
             read_tensor_bf16_checked(&self.index, &format!("{p}.router_proj.weight"), &[hkv, h])?;
         let router_proj_bias_f32 =
             read_tensor_f32_checked(&self.index, &format!("{p}.router_proj.bias"), &[hkv])?;
+        let (router_mlp_a_bf16, router_mlp_b_bf16) = if c.router_mlp_rank > 0 {
+            (
+                Some(read_tensor_bf16_checked(
+                    &self.index,
+                    &format!("{p}.router_mlp_a.weight"),
+                    &[c.router_mlp_rank, h],
+                )?),
+                Some(read_tensor_bf16_checked(
+                    &self.index,
+                    &format!("{p}.router_mlp_b.weight"),
+                    &[hkv, c.router_mlp_rank],
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+        let (router_blk_prior_mean_f32, router_blk_prior_std_f32) = if c.router_prior_count > 0.0 {
+            let pm = read_tensor_f32_checked(&self.index, &format!("{p}.router_blk_prior_mean"), &[hkv])?;
+            let ps = read_tensor_f32_checked(&self.index, &format!("{p}.router_blk_prior_std"), &[hkv])?;
+            if !pm.iter().all(|v| v.is_finite()) || !ps.iter().all(|v| v.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Ark-GDN layer {layer_idx} router_blk_prior_mean/std contains non-finite values"),
+                ));
+            }
+            (Some(pm), Some(ps))
+        } else {
+            (None, None)
+        };
         let router_stat_weights_f32 =
             read_tensor_f32_checked(&self.index, &format!("{p}.router_stat_weights"), &[hkv, 3])?;
         let router_threshold_f32 =
@@ -1021,6 +1143,10 @@ impl ArkGdnAdapter {
             gdn_scale_f32,
             router_proj_bf16,
             router_proj_bias_f32,
+            router_mlp_a_bf16,
+            router_mlp_b_bf16,
+            router_blk_prior_mean_f32,
+            router_blk_prior_std_f32,
             router_stat_weights_f32,
             router_threshold_f32,
             mass_proj_bf16,
@@ -1066,6 +1192,14 @@ fn validate_adapter_tensor_inventory(
         if config.qk_norm {
             expected.insert(format!("{p}.q_norm_rec.weight"));
             expected.insert(format!("{p}.k_norm_rec.weight"));
+        }
+        if config.router_mlp_rank > 0 {
+            expected.insert(format!("{p}.router_mlp_a.weight"));
+            expected.insert(format!("{p}.router_mlp_b.weight"));
+        }
+        if config.router_prior_count > 0.0 {
+            expected.insert(format!("{p}.router_blk_prior_mean"));
+            expected.insert(format!("{p}.router_blk_prior_std"));
         }
         if config.layer_uses_integral_state(l) {
             for suffix in [
@@ -1246,7 +1380,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_adapter_version_and_type() {
-        let bad_ver = r#"{"adapter_type":"block_exit_ark_gdn","m3tis_adapter_version":3}"#;
+        let bad_ver = r#"{"adapter_type":"block_exit_ark_gdn","m3tis_adapter_version":4}"#;
         assert_eq!(
             ArkGdnAdapterConfig::parse_json_str(bad_ver).unwrap_err().kind(),
             io::ErrorKind::Unsupported
@@ -1716,6 +1850,67 @@ mod tests {
         fs::write(dir.join("adapter_config.json"), mk_cfg("1", true)).unwrap();
         write_st(&layer_keys(0, true));
         assert!(ArkGdnAdapter::open(&dir).is_ok());
+
+        // 6. V5 (m3tis_adapter_version=3) config + inventory validation (MLP router + lag-1 prior).
+        let v5_cfg = r#"{
+            "adapter_type": "block_exit_ark_gdn",
+            "m3tis_adapter_version": 3,
+            "vocab_size": 64,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_heads": 2,
+            "num_kv_heads": 2,
+            "head_dim": 128,
+            "qk_norm": true,
+            "sink_tokens": 4,
+            "local_window": 32,
+            "block_span": 8,
+            "gdn_q_lora_rank": 16,
+            "gdn_k_lora_rank": 16,
+            "gdn_v_lora_rank": 8,
+            "keep_reader_layers": [1],
+            "router_mlp_rank": 32,
+            "router_prior_count": 16.0,
+            "router_block_carry": 0.25,
+            "allow_neg_eigval": true
+        }"#;
+        fs::write(dir.join("adapter_config.json"), v5_cfg).unwrap();
+        // Missing V5 tensors must be rejected
+        write_st(&layer_keys(0, false));
+        let err = ArkGdnAdapter::open(&dir).err().expect("must reject missing V5 tensors");
+        assert!(err.to_string().contains("missing"), "{err}");
+
+        // Adding all 4 V5 tensors opens cleanly
+        let mut v5_keys = layer_keys(0, false);
+        for s in [
+            "router_mlp_a.weight",
+            "router_mlp_b.weight",
+            "router_blk_prior_mean",
+            "router_blk_prior_std",
+        ] {
+            v5_keys.push(format!("layers.0.mixer.{s}"));
+        }
+        write_st(&v5_keys);
+        let ad_v5 = ArkGdnAdapter::open(&dir).expect("valid v3 adapter opens");
+        assert_eq!(ad_v5.config.router_mlp_rank, 32);
+        assert!((ad_v5.config.router_prior_count - 16.0).abs() < 1e-6);
+        assert!((ad_v5.config.router_block_carry - 0.25).abs() < 1e-6);
+        assert!(ad_v5.config.allow_neg_eigval);
+
+        // 7. V5 fields must be rejected on version < 3, and f64->f32 overflow/underflow must be rejected.
+        for bad_json in [
+            v5_cfg.replace("\"m3tis_adapter_version\": 3", "\"m3tis_adapter_version\": 2"),
+            v5_cfg.replace("\"router_prior_count\": 16.0", "\"router_prior_count\": 1e39"),
+            v5_cfg.replace("\"router_prior_count\": 16.0", "\"router_prior_count\": 1e-50"),
+            v5_cfg.replace("\"router_block_carry\": 0.25", "\"router_block_carry\": 1e39"),
+            v5_cfg.replace("\"router_block_carry\": 0.25", "\"router_block_carry\": 1e-50"),
+        ] {
+            let err = ArkGdnAdapterConfig::parse_json_str(&bad_json)
+                .err()
+                .expect("expected bad V5 config to fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
