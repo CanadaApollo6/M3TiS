@@ -16,6 +16,7 @@ use crate::vision::{
     validate_vision_span_keys, vision_prefix_keys_compatible, VisionEmbedSpan, VisionSpanKey,
 };
 use m3tis_cache::kv_pool::GlobalSparseKvPool;
+use m3tis_cuda::ark_gdn::{ark_tc_prefill_enabled, ArkGdnLayerSnapshot, ArkGdnParams};
 use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvSnapshot};
 use m3tis_cuda::Stream;
 use std::io::{self, Read};
@@ -24,8 +25,9 @@ use std::path::Path;
 
 const INDEX_ROW_BYTES: usize = 128 * 2;
 const MIN_DISK_PREFIX_TOKENS: usize = 16;
-// Qwen4 payload flag. The enclosing v2 header retains its existing layout.
+// Qwen4 payload flags. The enclosing v2 header retains its existing layout.
 const FLAG_KV_OFFLOAD: u8 = 1 << 3;
+const FLAG_ARK_GDN: u8 = 1 << 4;
 
 pub(super) fn env_enabled() -> bool {
     std::env::var("M3TIS_QWEN4_PREFIX_CACHE").map_or(true, |v| v != "0")
@@ -73,6 +75,7 @@ pub(super) struct Qwen4PrefixSnapshot {
     pub attn_kv: Vec<TieredKvSnapshot>,
     pub attn_index_raw: Vec<Vec<u8>>,
     pub attn_index_pooled: Vec<Vec<u8>>,
+    pub ark_gdn: Vec<ArkGdnLayerSnapshot>,
     pub mtp: Option<MtpPrefixSnapshot>,
     pub dflash: Option<DFlashPrefixSnapshot>,
     pub last_logits: Option<Vec<f32>>,
@@ -89,6 +92,7 @@ struct Qwen4DiskBody {
     attn_kv: Vec<TieredKvSnapshot>,
     attn_index_raw: Vec<Vec<u8>>,
     attn_index_pooled: Vec<Vec<u8>>,
+    ark_gdn: Vec<ArkGdnLayerSnapshot>,
     mtp: Option<MtpPrefixSnapshot>,
     dflash: Option<DFlashPrefixSnapshot>,
     last_logits: Option<Vec<f32>>,
@@ -108,6 +112,9 @@ fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Resul
     }
     if snap.kv_offload_session.is_some() {
         flags |= FLAG_KV_OFFLOAD;
+    }
+    if !snap.ark_gdn.is_empty() {
+        flags |= FLAG_ARK_GDN;
     }
     write_u8(w, flags)?;
     write_i32_le(w, snap.rope_delta)?;
@@ -153,11 +160,61 @@ fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Resul
             write_u32_le(w, block)?;
         }
     }
+    if flags & FLAG_ARK_GDN != 0 {
+        write_u32_le(
+            w,
+            snap.ark_gdn
+                .len()
+                .try_into()
+                .map_err(|_| io::Error::other("Ark-GDN snapshot layer count overflow"))?,
+        )?;
+        for a in &snap.ark_gdn {
+            write_blob(w, &a.fixed_state)?;
+            write_u32_le(
+                w,
+                a.kv_lens
+                    .len()
+                    .try_into()
+                    .map_err(|_| io::Error::other("Ark-GDN nh_kv overflow"))?,
+            )?;
+            for &kvl in &a.kv_lens {
+                write_i32_le(w, kvl)?;
+            }
+            write_u32_le(
+                w,
+                a.used_blocks
+                    .try_into()
+                    .map_err(|_| io::Error::other("Ark-GDN used_blocks overflow"))?,
+            )?;
+            if a.block_table_used.len() != a.kv_lens.len() {
+                return Err(io::Error::other("Ark-GDN block_table_used head count mismatch"));
+            }
+            for row in &a.block_table_used {
+                write_u32_le(
+                    w,
+                    row.len()
+                        .try_into()
+                        .map_err(|_| io::Error::other("Ark-GDN block_table row overflow"))?,
+                )?;
+                for &phys in row {
+                    write_i32_le(w, phys)?;
+                }
+            }
+            write_blob(w, &a.global_k_used)?;
+            write_blob(w, &a.global_v_used)?;
+        }
+    }
     Ok(())
 }
 
 fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
     let flags = read_u8(r)?;
+    if (flags & FLAG_KV_OFFLOAD) != 0 && (flags & FLAG_ARK_GDN) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Qwen4 snapshot combining KV offload and Ark-GDN flags",
+        ));
+    }
     let has_logits = (flags & (1 << 0)) != 0;
     let has_mtp = (flags & (1 << 1)) != 0;
     let has_dflash = (flags & (1 << 2)) != 0;
@@ -243,6 +300,65 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
     } else {
         None
     };
+    let ark_gdn = if flags & FLAG_ARK_GDN != 0 {
+        let n_ark = read_u32_le(r)? as usize;
+        if n_ark == 0 || n_ark > 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid Qwen4 Ark-GDN layer count {n_ark}"),
+            ));
+        }
+        let mut layers = Vec::with_capacity(n_ark);
+        for _ in 0..n_ark {
+            let fixed_state = read_blob(r, 64 * 1024 * 1024)?;
+            let nh_kv = read_u32_le(r)? as usize;
+            if nh_kv == 0 || nh_kv > 64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Ark-GDN nh_kv {nh_kv}"),
+                ));
+            }
+            let mut kv_lens = Vec::with_capacity(nh_kv);
+            for _ in 0..nh_kv {
+                kv_lens.push(read_i32_le(r)?);
+            }
+            let used_blocks = read_u32_le(r)? as usize;
+            if used_blocks > 1_048_576 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Ark-GDN used_blocks {used_blocks}"),
+                ));
+            }
+            let mut block_table_used = Vec::with_capacity(nh_kv);
+            for _ in 0..nh_kv {
+                let n_blks = read_u32_le(r)? as usize;
+                if n_blks > 1_048_576 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Ark-GDN block_table len {n_blks}"),
+                    ));
+                }
+                let mut row = Vec::with_capacity(n_blks.min(1024));
+                for _ in 0..n_blks {
+                    row.push(read_i32_le(r)?);
+                }
+                block_table_used.push(row);
+            }
+            let global_k_used = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+            let global_v_used = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+            layers.push(ArkGdnLayerSnapshot {
+                fixed_state,
+                kv_lens,
+                used_blocks,
+                block_table_used,
+                global_k_used,
+                global_v_used,
+            });
+        }
+        layers
+    } else {
+        Vec::new()
+    };
     Ok(Qwen4DiskBody {
         rope_delta,
         history: [h0, h1],
@@ -252,6 +368,7 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
         attn_kv,
         attn_index_raw,
         attn_index_pooled,
+        ark_gdn,
         mtp,
         dflash,
         last_logits,
@@ -659,6 +776,7 @@ impl PrefixCache {
                         attn_kv: body.attn_kv,
                         attn_index_raw: body.attn_index_raw,
                         attn_index_pooled: body.attn_index_pooled,
+                        ark_gdn: body.ark_gdn,
                         mtp: body.mtp,
                         dflash: body.dflash,
                         last_logits: body.last_logits,
@@ -853,6 +971,7 @@ fn capture_snapshot(
     let mut attn_kv = Vec::new();
     let mut attn_index_raw = Vec::new();
     let mut attn_index_pooled = Vec::new();
+    let mut ark_gdn = Vec::new();
     let mut mtp_snap = None;
 
     let copy_res: Result<()> = (|| {
@@ -903,8 +1022,8 @@ fn capture_snapshot(
                         attn_index_pooled.push(Vec::new());
                     }
                 }
-                MixerState::ArkGdn { .. } => {
-                    return Err("prefix cache snapshots are not supported when --ark-gdn is active".into());
+                MixerState::ArkGdn { state: ark_st, .. } => {
+                    ark_gdn.push(ark_st.snapshot_to_host(stream)?);
                 }
             }
         }
@@ -967,6 +1086,7 @@ fn capture_snapshot(
         attn_kv,
         attn_index_raw,
         attn_index_pooled,
+        ark_gdn,
         mtp: mtp_snap,
         dflash,
         last_logits,
@@ -1031,6 +1151,13 @@ fn validate_snapshot(
     }
     let mut gdn_i = 0usize;
     let mut attn_i = 0usize;
+    let mut ark_i = 0usize;
+    let max_ark_evicted = model
+        .dev
+        .ark_gdn
+        .as_deref()
+        .map(|ark| pos.saturating_sub(ark.params.sink_tokens + ark.params.local_window))
+        .unwrap_or(pos);
     for mixer in &state.mixers {
         match mixer {
             MixerState::Gdn { conv, recurrent } => {
@@ -1068,8 +1195,21 @@ fn validate_snapshot(
                 }
                 attn_i += 1;
             }
-            MixerState::ArkGdn { .. } => {
-                return Err("prefix cache snapshots are not supported when --ark-gdn is active".to_owned());
+            MixerState::ArkGdn { state: ark_st, .. } => {
+                if ark_i >= snap.ark_gdn.len() {
+                    return Err("Qwen4Exp Ark-GDN layer count mismatch".to_owned());
+                }
+                let a = &snap.ark_gdn[ark_i];
+                ark_st
+                    .validate_snapshot(a)
+                    .map_err(|e| format!("Qwen4Exp Ark-GDN[{ark_i}] invalid: {e}"))?;
+                if a.kv_lens.iter().any(|&kvl| (kvl as usize) > max_ark_evicted) {
+                    return Err(format!(
+                        "Qwen4Exp Ark-GDN[{ark_i}] kv_lens {:?} exceeds max_evicted {max_ark_evicted} at pos {pos}",
+                        a.kv_lens
+                    ));
+                }
+                ark_i += 1;
             }
         }
     }
@@ -1078,6 +1218,7 @@ fn validate_snapshot(
         || attn_i != snap.attn_kv.len()
         || attn_i != snap.attn_index_raw.len()
         || attn_i != snap.attn_index_pooled.len()
+        || ark_i != snap.ark_gdn.len()
     {
         return Err("Qwen4Exp snapshot has extra layers".to_owned());
     }
@@ -1162,7 +1303,14 @@ fn copy_snapshot_to_device(
     snap: &Qwen4PrefixSnapshot,
 ) -> Result<()> {
     let pos = snap.tokens.len();
+    if state.mixers.iter().any(|m| matches!(m, MixerState::ArkGdn { .. })) {
+        // Force the next forward/decode step to re-verify Ark-GDN global KV pool headroom.
+        state.ark_pool_safe_steps = 0;
+    }
+    let ctx = &model.dev.ctx;
     let stream = &model.dev.s;
+    let mixers = &mut state.mixers;
+    let ark_pool_gen = &mut state.ark_pool_gen;
     let copy_res: Result<()> = (|| {
         unsafe {
             stream.htod_async(
@@ -1173,7 +1321,8 @@ fn copy_snapshot_to_device(
         }
         let mut gdn_i = 0usize;
         let mut attn_i = 0usize;
-        for mixer in &mut state.mixers {
+        let mut ark_i = 0usize;
+        for mixer in mixers.iter_mut() {
             match mixer {
                 MixerState::Gdn { conv, recurrent } => {
                     unsafe {
@@ -1216,8 +1365,16 @@ fn copy_snapshot_to_device(
                     }
                     attn_i += 1;
                 }
-                MixerState::ArkGdn { .. } => {
-                    return Err("prefix cache snapshots are not supported when --ark-gdn is active".into());
+                MixerState::ArkGdn { state: ark_st, .. } => {
+                    let will_grow = snap.ark_gdn[ark_i].used_blocks > ark_st.cap_blocks;
+                    if will_grow {
+                        *ark_pool_gen = ark_pool_gen.wrapping_add(1);
+                    }
+                    let grew = ark_st.restore_from_host(ctx, stream, &snap.ark_gdn[ark_i])?;
+                    if grew && !will_grow {
+                        *ark_pool_gen = ark_pool_gen.wrapping_add(1);
+                    }
+                    ark_i += 1;
                 }
             }
         }
@@ -1423,12 +1580,53 @@ fn compute_fingerprint(
     );
     let fp = fingerprint_with_kv_offload(base, chunk, model.dev.kv_pool.is_some());
     let fp = fingerprint_with_lora(fp, model.lora_digest);
+    let fp = fingerprint_with_ark_gdn(fp, model.dev.ark_gdn.as_deref());
     Ok(fingerprint_with_moe_routing(
         fp,
         model.cfg.dims.top_k,
         model.cfg.dims.k_train,
         model.cfg.dims.norm_k,
     ))
+}
+
+fn fingerprint_with_ark_gdn(base: u64, ark: Option<&super::ArkGdnRuntime>) -> u64 {
+    let Some(ark) = ark else {
+        return base;
+    };
+    fingerprint_with_ark_gdn_parts(
+        base,
+        ark.adapter_digest,
+        &ark.params,
+        ark.threshold_scale,
+        &ark.keep_reader_layers,
+        ark_tc_prefill_enabled(),
+    )
+}
+
+fn fingerprint_with_ark_gdn_parts(
+    base: u64,
+    adapter_digest: u64,
+    params: &ArkGdnParams,
+    threshold_scale: f32,
+    keep_reader_layers: &[usize],
+    tc_prefill: bool,
+) -> u64 {
+    let mut h = StreamingHasher::new();
+    h.update(b"QWEN4_ARK_GDN_V1");
+    h.update(&base.to_le_bytes());
+    h.update(&adapter_digest.to_le_bytes());
+    h.update(&threshold_scale.to_bits().to_le_bytes());
+    h.update(&(params.min_evict_pos as u64).to_le_bytes());
+    h.update(&(params.sink_tokens as u64).to_le_bytes());
+    h.update(&(params.local_window as u64).to_le_bytes());
+    h.update(&(params.block_span as u64).to_le_bytes());
+    h.update(&(params.kv_block_size as u64).to_le_bytes());
+    h.update(&(keep_reader_layers.len() as u64).to_le_bytes());
+    for &l in keep_reader_layers {
+        h.update(&(l as u64).to_le_bytes());
+    }
+    h.update(&[u8::from(tc_prefill)]);
+    h.finish()
 }
 
 fn fingerprint_with_moe_routing(base: u64, top_k: usize, k_train: usize, norm_k: usize) -> u64 {
@@ -1750,6 +1948,7 @@ mod tests {
             attn_kv: vec![sample_kv(pos)],
             attn_index_raw: vec![vec![5u8; pos * INDEX_ROW_BYTES]],
             attn_index_pooled: vec![vec![6u8; (pos / 4) * INDEX_ROW_BYTES]],
+            ark_gdn: Vec::new(),
             mtp: with_mtp.then(|| MtpPrefixSnapshot {
                 kv: sample_kv(pos - 1),
                 index_raw: vec![8u8; (pos - 1) * INDEX_ROW_BYTES],
@@ -2103,5 +2302,324 @@ mod tests {
         assert_ne!(k4_cal, base);
         assert_ne!(k4_plain, k4_cal);
         assert_ne!(k4_cal, k16_cal);
+    }
+
+    #[test]
+    fn disk_prefix_store_qwen4_roundtrip_with_ark_gdn_and_readers() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_qwen4_pfx_ark_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fp = 0x4444_a2c0_0000_0001u64;
+        let mut snap = sample_snapshot(false, true);
+        snap.dflash = Some(DFlashPrefixSnapshot {
+            drafter_ctx: (0..20 * 16).map(|i| (0x3c00u16).wrapping_add(i as u16)).collect(),
+            drafter_from_pos: 0,
+        });
+        snap.ark_gdn = vec![
+            ArkGdnLayerSnapshot {
+                fixed_state: vec![0x5au8; 512],
+                kv_lens: vec![32, 16],
+                used_blocks: 3,
+                block_table_used: vec![vec![0, 2], vec![1]],
+                global_k_used: vec![0x11u8; 3 * 16 * 256 * 2],
+                global_v_used: vec![0x22u8; 3 * 16 * 256 * 2],
+            },
+            ArkGdnLayerSnapshot {
+                fixed_state: vec![0xa5u8; 512],
+                kv_lens: vec![0, 0],
+                used_blocks: 0,
+                block_table_used: vec![vec![], vec![]],
+                global_k_used: Vec::new(),
+                global_v_used: Vec::new(),
+            },
+        ];
+        let mut raw_body = Vec::new();
+        write_payload(&mut raw_body, &snap).unwrap();
+        assert_eq!(raw_body[0], FLAG_ARK_GDN | (1 << 2) | (1 << 0));
+        {
+            let mut store =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+            let meta = DiskPrefixMeta {
+                tokens: &snap.tokens,
+                vision_spans: &snap.vision_spans,
+                pos: snap.tokens.len(),
+                has_logits: true,
+                has_drafter: true,
+                has_tiered_kv: false,
+            };
+            store.save_stream(&meta, |w| write_payload(w, &snap)).unwrap();
+        }
+        let mut reopened =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+        let (idx, matched) = reopened
+            .find_best_keys_filtered(&snap.tokens, &[], 4096, true, true)
+            .expect("expected persisted Ark-GDN entry");
+        assert_eq!(matched, snap.tokens.len());
+        let (meta, body) = reopened.load_stream(idx, read_payload).unwrap();
+        assert!(meta.has_logits && meta.has_drafter);
+        assert_eq!(body.attn_kv.len(), 1, "kept Reader layer preserved alongside Ark-GDN");
+        assert_eq!(body.ark_gdn.len(), 2);
+        for (got, want) in body.ark_gdn.iter().zip(&snap.ark_gdn) {
+            assert_eq!(got.fixed_state, want.fixed_state);
+            assert_eq!(got.kv_lens, want.kv_lens);
+            assert_eq!(got.used_blocks, want.used_blocks);
+            assert_eq!(got.block_table_used, want.block_table_used);
+            assert_eq!(got.global_k_used, want.global_k_used);
+            assert_eq!(got.global_v_used, want.global_v_used);
+        }
+
+        // Corrupt wire check: combining FLAG_KV_OFFLOAD and FLAG_ARK_GDN must be rejected.
+        let mut bad_wire = raw_body.clone();
+        bad_wire[0] |= FLAG_KV_OFFLOAD;
+        let fp_bad = fp ^ 0xff;
+        {
+            let mut store =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp_bad, 64 << 20)
+                    .unwrap();
+            let meta = DiskPrefixMeta {
+                tokens: &snap.tokens,
+                vision_spans: &snap.vision_spans,
+                pos: snap.tokens.len(),
+                has_logits: true,
+                has_drafter: true,
+                has_tiered_kv: false,
+            };
+            store.save_stream(&meta, |w| w.write_all(&bad_wire)).unwrap();
+        }
+        let mut reopened_bad =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp_bad, 64 << 20).unwrap();
+        let (bad_idx, _) = reopened_bad
+            .find_best_keys_filtered(&snap.tokens, &[], 4096, true, true)
+            .expect("expected stored corrupt-flags entry");
+        assert!(reopened_bad.load_stream(bad_idx, read_payload).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_isolates_ark_gdn_config() {
+        let base = 0x1234_5678_9abc_def0u64;
+        assert_eq!(fingerprint_with_ark_gdn(base, None), base);
+        let p = ArkGdnParams {
+            hidden_size: 2048,
+            nh_q: 16,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 64,
+            block_span: 16,
+            kv_block_size: 32,
+            r_q: 16,
+            r_k: 16,
+            r_v: 16,
+            rope_theta: 1e7,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 1.0 / 16.0,
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+            min_evict_pos: 2048,
+        };
+        let fp_ref = fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], true);
+        assert_ne!(fp_ref, base);
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xbbbb, &p, 1.0, &[27, 31], true),
+            "adapter digest change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.25, &[27, 31], true),
+            "threshold_scale change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &ArkGdnParams { min_evict_pos: 0, ..p }, 1.0, &[27, 31], true),
+            "min_evict_pos change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[31], true),
+            "keep_reader_layers change must change fingerprint"
+        );
+        assert_ne!(
+            fp_ref,
+            fingerprint_with_ark_gdn_parts(base, 0xaaaa, &p, 1.0, &[27, 31], false),
+            "tc_prefill toggle must change fingerprint"
+        );
+    }
+
+    #[test]
+    fn gpu_disk_roundtrip_restores_ark_gdn_and_grows_pool() {
+        use m3tis_cuda::ark_gdn::{ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnScratch};
+        use m3tis_cuda::linear::LinearKernels;
+        use m3tis_cuda::CudaContext;
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let linear = LinearKernels::load(&ctx).unwrap();
+        let ops = ArkGdnOps::load(&ctx).unwrap();
+        let params = ArkGdnParams {
+            hidden_size: 256,
+            nh_q: 8,
+            nh_kv: 2,
+            head_dim: 256,
+            sink_tokens: 4,
+            local_window: 32,
+            block_span: 8,
+            kv_block_size: 16,
+            r_q: 16,
+            r_k: 16,
+            r_v: 16,
+            rope_theta: 1e7,
+            rope_linear_factor: 1.0,
+            rms_norm_eps: 1e-6,
+            attn_scale: 1.0 / 16.0,
+            qk_norm: true,
+            add_one_norm: true,
+            router_sem_zscore: true,
+            router_sem_scale: 0.6,
+            router_hnov_scale: 0.5,
+            rotary_dim: 64,
+            attn_output_gate: true,
+            mrope_h: 11,
+            mrope_w: 10,
+            min_evict_pos: 64,
+        };
+        let q_dim = params.nh_q * 256;
+        let qg_dim = params.nh_q * 512;
+        let kv_dim = params.nh_kv * 256;
+        let qkv_stride = qg_dim + 2 * kv_dim;
+        let t_pre = 112usize;
+        let bf16_one = 0x3f80u16;
+        let bf16_small = 0x3c80u16; // ~0.015625
+        let w = ArkGdnLayerWeights::upload(
+            &ctx,
+            &stream,
+            &vec![bf16_small; params.r_q * params.hidden_size],
+            &vec![bf16_small; params.r_q * q_dim],
+            &vec![bf16_small; params.r_k * params.hidden_size],
+            &vec![bf16_small; params.r_k * kv_dim],
+            &vec![bf16_small; params.r_v * params.hidden_size],
+            &vec![bf16_small; params.r_v * kv_dim],
+            Some(&vec![bf16_one; 256]),
+            Some(&vec![bf16_one; 256]),
+            &vec![bf16_small; params.nh_kv * params.hidden_size],
+            &[-1.0; 2],
+            &[-1.0; 2],
+            &vec![bf16_small; params.nh_kv * params.hidden_size],
+            &[-0.5; 2],
+            &vec![0.7; q_dim],
+            &vec![bf16_small; params.nh_kv * params.hidden_size],
+            &[0.0; 2],
+            &[0.2; 10],
+            &[-0.5, 0.2],
+            &vec![bf16_small; params.nh_q * params.hidden_size],
+            &[0.0; 8],
+            &[0.1; 8],
+        )
+        .unwrap();
+
+        let d_x = ctx.alloc_device(t_pre * params.hidden_size * 2).unwrap();
+        let d_qkv = ctx.alloc_device(t_pre * qkv_stride * 2).unwrap();
+        let d_qn = ctx.alloc_device(256 * 2).unwrap();
+        let d_kn = ctx.alloc_device(256 * 2).unwrap();
+        let d_out = ctx.alloc_device(t_pre * q_dim * 2).unwrap();
+        stream.memset_d32_async(d_x.ptr(), 0x3d80_3d80, d_x.len() / 4).unwrap();
+        stream.memset_d32_async(d_qkv.ptr(), 0x3d00_3d00, d_qkv.len() / 4).unwrap();
+        stream.memset_d32_async(d_qn.ptr(), 0, d_qn.len() / 4).unwrap();
+        stream.memset_d32_async(d_kn.ptr(), 0, d_kn.len() / 4).unwrap();
+
+        let scratch = ArkGdnScratch::new(&ctx, &params, 64).unwrap();
+        let mut st_src = ArkGdnLayerState::new(&ctx, &stream, &params, 256, 4).unwrap();
+        for pos in (0..t_pre).step_by(64) {
+            let c = (t_pre - pos).min(64);
+            st_src.ensure_pool_blocks(&ctx, &stream, params.nh_kv * 5).unwrap();
+            ops.forward_ark_gdn_prefill_chunk_d256(
+                &linear,
+                &stream,
+                &params,
+                &w,
+                &st_src,
+                &scratch,
+                d_x.at(pos * params.hidden_size * 2),
+                d_qkv.at(pos * qkv_stride * 2),
+                d_qkv.at((pos * qkv_stride + qg_dim) * 2),
+                d_qkv.at((pos * qkv_stride + qg_dim + kv_dim) * 2),
+                qkv_stride,
+                qkv_stride,
+                d_qn.ptr(),
+                d_kn.ptr(),
+                0,
+                d_out.at(pos * q_dim * 2),
+                c,
+                pos,
+                0,
+                ArkGdnForceMode::Learned,
+                1.0,
+            )
+            .unwrap();
+        }
+        let ark_snap = st_src.snapshot_to_host(&stream).unwrap();
+        assert!(ark_snap.used_blocks >= 8);
+
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_qwen4_gpu_ark_pfx_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fp = fingerprint_with_ark_gdn_parts(0x9999, 0x1111, &params, 1.0, &[27, 31], true);
+        let mut snap = sample_snapshot(false, true);
+        snap.tokens = (0..t_pre as i32).collect();
+        snap.ark_gdn = vec![ark_snap.clone()];
+        {
+            let mut store =
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+            let meta = DiskPrefixMeta {
+                tokens: &snap.tokens,
+                vision_spans: &snap.vision_spans,
+                pos: snap.tokens.len(),
+                has_logits: true,
+                has_drafter: false,
+                has_tiered_kv: false,
+            };
+            store.save_stream(&meta, |w| write_payload(w, &snap)).unwrap();
+        }
+        let mut reopened =
+            DiskPrefixStore::open(dir.clone(), DiskEngineKind::Qwen4Exp, fp, 64 << 20).unwrap();
+        let (idx, matched) = reopened
+            .find_best_keys_filtered(&snap.tokens, &[], 256, true, false)
+            .expect("expected persisted GPU Ark-GDN entry");
+        assert_eq!(matched, t_pre);
+        let (_, body) = reopened.load_stream(idx, read_payload).unwrap();
+        let mut st_dst = ArkGdnLayerState::new(&ctx, &stream, &params, 256, 1).unwrap();
+        let grew = st_dst.restore_from_host(&ctx, &stream, &body.ark_gdn[0]).unwrap();
+        assert!(grew, "restoring disk Ark-GDN snapshot into cap=1 must grow pool");
+        let after = st_dst.snapshot_to_host(&stream).unwrap();
+        assert_eq!(after.fixed_state, ark_snap.fixed_state);
+        assert_eq!(after.kv_lens, ark_snap.kv_lens);
+        assert_eq!(after.used_blocks, ark_snap.used_blocks);
+        assert_eq!(after.block_table_used, ark_snap.block_table_used);
+        assert_eq!(after.global_k_used, ark_snap.global_k_used);
+        assert_eq!(after.global_v_used, ark_snap.global_v_used);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

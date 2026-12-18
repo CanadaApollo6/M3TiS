@@ -966,6 +966,7 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d128(
     float threshold_scale,
     int32_t router_sem_zscore,
     float router_sem_scale,
+    int32_t min_evict_pos,
     const int32_t* __restrict__ ctrl_ptr
 ) {
     const int hkv = blockIdx.x;
@@ -1028,8 +1029,9 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d128(
                 const float b_mean = bs / (float)b_cnt;
                 const float b_std = sqrtf(fmaxf(bq / (float)b_cnt - b_mean * b_mean, 1e-4f));
                 const float z_blk = fminf(fmaxf((blk_score - b_mean) / b_std, -4.0f), 4.0f);
+                const uint8_t force_keep = (min_evict_pos > 0 && j_evict < min_evict_pos) ? 1u : 0u;
                 pending_keep_block[hkv] =
-                    (force_mode == 1) ? 0u : ((z_blk >= router_threshold[hkv] * threshold_scale) ? 1u : 0u);
+                    (force_mode == 1) ? 0u : ((force_keep != 0u || z_blk >= router_threshold[hkv] * threshold_scale) ? 1u : 0u);
             }
             sh_keep = pending_keep_block[hkv];
         }
@@ -1303,7 +1305,8 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d128(
     const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
 
     const int sink_len = min(offset + 1, S);
-    const int n_ring = (offset < S) ? 0 : min(offset - S + 1, W);
+    const int j_lo = max(S, offset - W + 1);
+    const int n_ring = (offset < S) ? 0 : (offset - j_lo + 1);
     const int total_k = sink_len + n_ring;
 
     __shared__ float sc_sh[256];
@@ -1324,9 +1327,13 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d128(
         m3tis_ark::load_bf16x4(q_exp + (size_t)hq * 128 + lane * 4, q0, q1, q2, q3);
 
         for (int idx = warp; idx < total_k; idx += 4) {
-            const __nv_bfloat16* k_ptr = (idx < sink_len)
-                ? (sk_base + (size_t)idx * 128 + lane * 4)
-                : (rk_base + (size_t)(idx - sink_len) * 128 + lane * 4);
+            const __nv_bfloat16* k_ptr;
+            if (idx < sink_len) {
+                k_ptr = sk_base + (size_t)idx * 128 + lane * 4;
+            } else {
+                const int slot = (j_lo + (idx - sink_len) - S) % W;
+                k_ptr = rk_base + (size_t)slot * 128 + lane * 4;
+            }
             float k0, k1, k2, k3;
             m3tis_ark::load_bf16x4(k_ptr, k0, k1, k2, k3);
             float dot = m3tis_ark::warp_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)))) * attn_scale;
@@ -1367,13 +1374,14 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d128(
         }
         __syncthreads();
 
-        // Accumulate V (thread tid owns dimension d = tid)
+        // Accumulate V in chronological order (matching prefill_base_attn_d128 to 0 ULP)
         float acc = 0.0f;
         for (int idx = 0; idx < sink_len; ++idx) {
             acc = fmaf(sc_sh[idx], __bfloat162float(sv_base[(size_t)idx * 128 + tid]), acc);
         }
         for (int idx = 0; idx < n_ring; ++idx) {
-            acc = fmaf(sc_sh[sink_len + idx], __bfloat162float(rv_base[(size_t)idx * 128 + tid]), acc);
+            const int slot = (j_lo + idx - S) % W;
+            acc = fmaf(sc_sh[sink_len + idx], __bfloat162float(rv_base[(size_t)slot * 128 + tid]), acc);
         }
         o_base_out[(size_t)hq * 128 + tid] = acc;
         __syncthreads();
@@ -1382,10 +1390,12 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d128(
     // Update ring_win_mid for slots inside [win_min_d, win_obs_w)
     if (n_ring > 0) {
         const float inv_g = 1.0f / (float)G;
-        for (int slot = tid; slot < n_ring; slot += 128) {
-            const int32_t dist = offset - ring_pos[slot];
+        for (int idx = tid; idx < n_ring; idx += 128) {
+            const int32_t j = j_lo + idx;
+            const int32_t dist = offset - j;
             if (dist >= win_min_d && dist < win_obs_w) {
-                ring_win_mid[(size_t)hkv * W + slot] += p_ring_sum[slot] * inv_g;
+                const int slot = (j - S) % W;
+                ring_win_mid[(size_t)hkv * W + slot] += p_ring_sum[idx] * inv_g;
             }
         }
     }
@@ -1759,7 +1769,8 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
     int32_t force_mode,
     float threshold_scale,
     int32_t router_sem_zscore,
-    float router_sem_scale
+    float router_sem_scale,
+    int32_t min_evict_pos
 ) {
     const int hkv = blockIdx.x;
     const int d = threadIdx.x; // 0..127
@@ -1871,7 +1882,8 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d128(
                     const float b_mean = blks_reg / (float)b_cnt;
                     const float b_std = sqrtf(fmaxf(blkq_reg / (float)b_cnt - b_mean * b_mean, 1e-4f));
                     const float z_blk = fminf(fmaxf((blk_score - b_mean) / b_std, -4.0f), 4.0f);
-                    pend_reg = (force_mode == 1) ? 0u : ((z_blk >= thr_eff) ? 1u : 0u);
+                    const uint8_t force_keep = (min_evict_pos > 0 && j_evict < min_evict_pos) ? 1u : 0u;
+                    pend_reg = (force_mode == 1) ? 0u : ((force_keep != 0u || z_blk >= thr_eff) ? 1u : 0u);
                     pending_keep_block[hkv] = pend_reg;
                 }
                 sh_keep = pend_reg;
@@ -2658,6 +2670,7 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d256(
     float threshold_scale,
     int32_t router_sem_zscore,
     float router_sem_scale,
+    int32_t min_evict_pos,
     const int32_t* __restrict__ ctrl_ptr
 ) {
     const int hkv = blockIdx.x;
@@ -2718,8 +2731,9 @@ __global__ void m3tis_ark_gdn_decode_route_ring_d256(
                 const float b_mean = bs / (float)b_cnt;
                 const float b_std = sqrtf(fmaxf(bq / (float)b_cnt - b_mean * b_mean, 1e-4f));
                 const float z_blk = fminf(fmaxf((blk_score - b_mean) / b_std, -4.0f), 4.0f);
+                const uint8_t force_keep = (min_evict_pos > 0 && j_evict < min_evict_pos) ? 1u : 0u;
                 pending_keep_block[hkv] =
-                    (force_mode == 1) ? 0u : ((z_blk >= router_threshold[hkv] * threshold_scale) ? 1u : 0u);
+                    (force_mode == 1) ? 0u : ((force_keep != 0u || z_blk >= router_threshold[hkv] * threshold_scale) ? 1u : 0u);
             }
             sh_keep = pending_keep_block[hkv];
         }
@@ -2992,7 +3006,8 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d256(
     const int32_t offset = (ctrl_ptr != nullptr) ? ctrl_ptr[0] : pos0;
 
     const int sink_len = min(offset + 1, S);
-    const int n_ring = (offset < S) ? 0 : min(offset - S + 1, W);
+    const int j_lo = max(S, offset - W + 1);
+    const int n_ring = (offset < S) ? 0 : (offset - j_lo + 1);
     const int total_k = sink_len + n_ring;
 
     __shared__ float sc_sh[256];
@@ -3014,9 +3029,13 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d256(
         m3tis_ark::load_bf16x4(q_exp + (size_t)hq * 256 + 128 + lane * 4, q4, q5, q6, q7);
 
         for (int idx = warp; idx < total_k; idx += 8) {
-            const __nv_bfloat16* k_row = (idx < sink_len)
-                ? (sk_base + (size_t)idx * 256)
-                : (rk_base + (size_t)(idx - sink_len) * 256);
+            const __nv_bfloat16* k_row;
+            if (idx < sink_len) {
+                k_row = sk_base + (size_t)idx * 256;
+            } else {
+                const int slot = (j_lo + (idx - sink_len) - S) % W;
+                k_row = rk_base + (size_t)slot * 256;
+            }
             float k0, k1, k2, k3, k4, k5, k6, k7;
             m3tis_ark::load_bf16x4(k_row + lane * 4, k0, k1, k2, k3);
             m3tis_ark::load_bf16x4(k_row + 128 + lane * 4, k4, k5, k6, k7);
@@ -3056,7 +3075,8 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d256(
             acc = fmaf(sc_sh[idx], __bfloat162float(sv_base[(size_t)idx * 256 + tid]), acc);
         }
         for (int idx = 0; idx < n_ring; ++idx) {
-            acc = fmaf(sc_sh[sink_len + idx], __bfloat162float(rv_base[(size_t)idx * 256 + tid]), acc);
+            const int slot = (j_lo + idx - S) % W;
+            acc = fmaf(sc_sh[sink_len + idx], __bfloat162float(rv_base[(size_t)slot * 256 + tid]), acc);
         }
         o_base_out[(size_t)hq * 256 + tid] = acc;
         __syncthreads();
@@ -3064,9 +3084,11 @@ __global__ void m3tis_ark_gdn_decode_base_attn_winmid_d256(
 
     if (n_ring > 0 && tid < n_ring) {
         const float inv_g = 1.0f / (float)G;
-        const int32_t dist = offset - ring_pos[tid];
+        const int32_t j = j_lo + tid;
+        const int32_t dist = offset - j;
         if (dist >= win_min_d && dist < win_obs_w) {
-            ring_win_mid[(size_t)hkv * W + tid] += p_ring_sum[tid] * inv_g;
+            const int slot = (j - S) % W;
+            ring_win_mid[(size_t)hkv * W + slot] += p_ring_sum[tid] * inv_g;
         }
     }
 }
@@ -3460,6 +3482,7 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d256(
     float threshold_scale,
     int32_t router_sem_zscore,
     float router_sem_scale,
+    int32_t min_evict_pos,
     int32_t read_only,
     const int32_t* __restrict__ ctrl_ptr
 ) {
@@ -3575,7 +3598,8 @@ __global__ void m3tis_ark_gdn_prefill_route_evict_d256(
                     const float b_mean = blks_reg / (float)b_cnt;
                     const float b_std = sqrtf(fmaxf(blkq_reg / (float)b_cnt - b_mean * b_mean, 1e-4f));
                     const float z_blk = fminf(fmaxf((blk_score - b_mean) / b_std, -4.0f), 4.0f);
-                    pend_reg = (force_mode == 1) ? 0u : ((z_blk >= thr_eff) ? 1u : 0u);
+                    const uint8_t force_keep = (min_evict_pos > 0 && j_evict < min_evict_pos) ? 1u : 0u;
+                    pend_reg = (force_mode == 1) ? 0u : ((force_keep != 0u || z_blk >= thr_eff) ? 1u : 0u);
                     if (read_only == 0) pending_keep_block[hkv] = pend_reg;
                 }
                 sh_keep = pend_reg;
@@ -4317,11 +4341,6 @@ __global__ void m3tis_ark_gdn_verify_final_merge_d256(
         float wb = (lse_b > m3tis_ark::VALID_LSE) ? expf(lse_b - m_all) : 0.0f;
         float z = wb;
         float acc = wb * o_base[rh_idx * 256 + d];
-        if (lse_ext > m3tis_ark::VALID_LSE) {
-            const float we = expf(lse_ext - m_all);
-            z += we;
-            acc = fmaf(we, o_ext, acc);
-        }
         for (int sp = 0; sp < num_splits; ++sp) {
             const float lse = lse_p_row[sp];
             if (lse > m3tis_ark::VALID_LSE) {
@@ -4329,6 +4348,11 @@ __global__ void m3tis_ark_gdn_verify_final_merge_d256(
                 z += w;
                 acc = fmaf(w, o_p_row[(size_t)sp * 256 + d], acc);
             }
+        }
+        if (lse_ext > m3tis_ark::VALID_LSE) {
+            const float we = expf(lse_ext - m_all);
+            z += we;
+            acc = fmaf(we, o_ext, acc);
         }
         const float z_safe = fmaxf(z, 1e-30f);
         o_E = acc / z_safe;
@@ -4354,6 +4378,310 @@ __global__ void m3tis_ark_gdn_verify_final_merge_d256(
         o_merged = o_bf * sig_bf;
     }
     out_bf16[rh_idx * 256 + d] = __float2bfloat16_rn(o_merged);
+}
+
+// ============================================================================
+// 31. Ampere sm_86 BF16 Tensor Core Paged Global Attention + LSE/GDN Merge + Gate (D=256).
+// 4 warps (128 threads) cooperatively load 16 paged BF16 keys/values per step and execute
+// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` with per-query causal `global_frontier`.
+// Launch: grid((C + 15) / 16, nh_q, 1), block(128, 1, 1)
+// ============================================================================
+__global__ void __launch_bounds__(128) m3tis_ark_gdn_prefill_global_merge_tc_d256(
+    const __nv_bfloat16* __restrict__ q_exp,         // [C, nh_q, 256]
+    const __nv_bfloat16* __restrict__ global_k_pool, // [cap_blocks, kv_block_size, 256]
+    const __nv_bfloat16* __restrict__ global_v_pool, // [cap_blocks, kv_block_size, 256]
+    const int32_t* __restrict__ block_table,         // [nh_kv, max_blocks_per_head]
+    const int32_t* __restrict__ global_frontier,     // [C, nh_kv]
+    const float* __restrict__ o_base,                // [C, nh_q, 256]
+    const float* __restrict__ lse_base,              // [C, nh_q]
+    const float* __restrict__ o_gdn,                 // [C, nh_q, 256]
+    const float* __restrict__ d_eff_chunk,           // [C, nh_kv]
+    const float* __restrict__ gates_raw,             // [C, gates_stride]
+    const float* __restrict__ mass_proj_bias,        // [nh_q]
+    const float* __restrict__ raw_mass_scale,        // [nh_q]
+    const __nv_bfloat16* __restrict__ qg_raw,        // nullable [C, qg_stride]
+    __nv_bfloat16* __restrict__ out_bf16,            // [C, nh_q, 256]
+    int32_t C,
+    int32_t nh_q,
+    int32_t nh_kv,
+    int32_t gates_stride,
+    int32_t qg_stride,
+    int32_t kv_block_size,
+    int32_t max_blocks_per_head,
+    int32_t force_mode,
+    float attn_scale
+) {
+    const int r_base = blockIdx.x * 16;
+    const int hq = blockIdx.y;
+    if (r_base >= C || hq >= nh_q) return;
+
+    const int q_rows = min(16, C - r_base);
+    const int hkv = hq / (nh_q / nh_kv);
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int g = lane >> 2;     // 0..7
+    const int t = lane & 3;      // 0..3
+    const int c0 = warp * 64;
+    const int h_sub = lane >> 4; // 0..1
+    const int kk_lane = lane & 15; // 0..15
+    const int qr0 = warp * 4 + h_sub * 2;
+    const uint32_t half_mask = (h_sub == 0) ? 0x0000ffffu : 0xffff0000u;
+
+    __shared__ __align__(16) __nv_bfloat16 sh_k[16][256];
+    __shared__ __align__(16) __nv_bfloat16 sh_v[16][264];
+    __shared__ float sh_s_part[4][16][16];
+    __shared__ __nv_bfloat16 sh_p[16][16];
+    __shared__ float sh_alpha[16];
+    __shared__ int32_t sh_front[16];
+    __shared__ float sh_m[16];
+    __shared__ float sh_l[16];
+
+    if (tid < 16) {
+        sh_front[tid] = (tid < q_rows && force_mode != 1)
+            ? global_frontier[(size_t)(r_base + tid) * nh_kv + hkv]
+            : 0;
+        sh_m[tid] = m3tis_ark::NEG_INF;
+        sh_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const int max_front = (force_mode == 1) ? 0 : sh_front[q_rows - 1];
+
+    float o_acc[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) o_acc[nt][c] = 0.0f;
+    }
+
+    if (max_front > 0) {
+        // Cooperatively load Q[16, 256] into sh_k and pack into MMA fragments.
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int rl = warp * 4 + i;
+            if (rl < q_rows) {
+                const __nv_bfloat16* qr = q_exp + ((size_t)(r_base + rl) * nh_q + hq) * 256 + lane * 8;
+                *reinterpret_cast<uint4*>(&sh_k[rl][lane * 8]) = *reinterpret_cast<const uint4*>(qr);
+            } else {
+                *reinterpret_cast<uint4*>(&sh_k[rl][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        uint32_t q_frag[4][4];
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = c0 + ks * 16 + 2 * t;
+            q_frag[ks][0] = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0]);
+            q_frag[ks][1] = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0]);
+            q_frag[ks][2] = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0 + 8]);
+            q_frag[ks][3] = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0 + 8]);
+        }
+        __syncthreads();
+
+        float m_max[2] = {m3tis_ark::NEG_INF, m3tis_ark::NEG_INF};
+        float l_sum[2] = {0.0f, 0.0f};
+        const int32_t* bt = block_table + (size_t)hkv * max_blocks_per_head;
+
+        for (int t0 = 0; t0 < max_front; t0 += 16) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int kk = warp * 4 + i;
+                const int t_load = t0 + kk;
+                if (t_load < max_front) {
+                    const int l_blk = t_load / kv_block_size;
+                    const int off = t_load - l_blk * kv_block_size;
+                    const int phys = bt[l_blk];
+                    const size_t kv_off = ((size_t)phys * kv_block_size + off) * 256 + lane * 8;
+                    *reinterpret_cast<uint4*>(&sh_k[kk][lane * 8]) =
+                        *reinterpret_cast<const uint4*>(global_k_pool + kv_off);
+                    *reinterpret_cast<uint4*>(&sh_v[kk][lane * 8]) =
+                        *reinterpret_cast<const uint4*>(global_v_pool + kv_off);
+                } else {
+                    *reinterpret_cast<uint4*>(&sh_k[kk][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(&sh_v[kk][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int k0 = c0 + ks * 16 + 2 * t;
+                const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0]);
+                const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&sh_k[g][k0 + 8]);
+                const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0]);
+                const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&sh_k[g + 8][k0 + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(s0[0]), "+f"(s0[1]), "+f"(s0[2]), "+f"(s0[3])
+                    : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]), "r"(b00), "r"(b01)
+                );
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(s1[0]), "+f"(s1[1]), "+f"(s1[2]), "+f"(s1[3])
+                    : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]), "r"(b10), "r"(b11)
+                );
+            }
+            sh_s_part[warp][g][2 * t]             = s0[0];
+            sh_s_part[warp][g][2 * t + 1]         = s0[1];
+            sh_s_part[warp][g + 8][2 * t]         = s0[2];
+            sh_s_part[warp][g + 8][2 * t + 1]     = s0[3];
+            sh_s_part[warp][g][8 + 2 * t]         = s1[0];
+            sh_s_part[warp][g][8 + 2 * t + 1]     = s1[1];
+            sh_s_part[warp][g + 8][8 + 2 * t]     = s1[2];
+            sh_s_part[warp][g + 8][8 + 2 * t + 1] = s1[3];
+            __syncthreads();
+
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int qr = qr0 + ri;
+                const bool valid = (qr < q_rows) && (t0 + kk_lane < sh_front[qr]);
+                float sc = sh_s_part[0][qr][kk_lane] + sh_s_part[1][qr][kk_lane]
+                         + sh_s_part[2][qr][kk_lane] + sh_s_part[3][qr][kk_lane];
+                sc = valid ? (sc * attn_scale) : m3tis_ark::NEG_INF;
+
+                float m_blk = sc;
+                m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 8));
+                m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 4));
+                m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 2));
+                m_blk = fmaxf(m_blk, __shfl_xor_sync(half_mask, m_blk, 1));
+
+                const bool has_any = (m_blk > m3tis_ark::VALID_LSE);
+                const float m_new = has_any ? fmaxf(m_max[ri], m_blk) : m_max[ri];
+                const float alpha = has_any
+                    ? ((m_max[ri] > m3tis_ark::VALID_LSE) ? expf(m_max[ri] - m_new) : 0.0f)
+                    : 1.0f;
+                const float p = (has_any && valid) ? expf(sc - m_new) : 0.0f;
+                float l_blk = p;
+                l_blk += __shfl_xor_sync(half_mask, l_blk, 8);
+                l_blk += __shfl_xor_sync(half_mask, l_blk, 4);
+                l_blk += __shfl_xor_sync(half_mask, l_blk, 2);
+                l_blk += __shfl_xor_sync(half_mask, l_blk, 1);
+                if (has_any) {
+                    l_sum[ri] = fmaf(l_sum[ri], alpha, l_blk);
+                    m_max[ri] = m_new;
+                }
+                sh_p[qr][kk_lane] = __float2bfloat16_rn(p);
+                if (kk_lane == 0) {
+                    sh_alpha[qr] = alpha;
+                }
+            }
+            __syncthreads();
+
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&sh_p[g][2 * t]);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&sh_p[g + 8][2 * t]);
+            const uint32_t p2 = *reinterpret_cast<const uint32_t*>(&sh_p[g][8 + 2 * t]);
+            const uint32_t p3 = *reinterpret_cast<const uint32_t*>(&sh_p[g + 8][8 + 2 * t]);
+            const float al0 = sh_alpha[g];
+            const float al1 = sh_alpha[g + 8];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                o_acc[nt][0] *= al0;
+                o_acc[nt][1] *= al0;
+                o_acc[nt][2] *= al1;
+                o_acc[nt][3] *= al1;
+                const int vc = c0 + nt * 8 + g;
+                const uint16_t v0a = *reinterpret_cast<const uint16_t*>(&sh_v[2 * t][vc]);
+                const uint16_t v0b = *reinterpret_cast<const uint16_t*>(&sh_v[2 * t + 1][vc]);
+                const uint16_t v1a = *reinterpret_cast<const uint16_t*>(&sh_v[8 + 2 * t][vc]);
+                const uint16_t v1b = *reinterpret_cast<const uint16_t*>(&sh_v[8 + 2 * t + 1][vc]);
+                const uint32_t vb0 = (uint32_t)v0a | ((uint32_t)v0b << 16);
+                const uint32_t vb1 = (uint32_t)v1a | ((uint32_t)v1b << 16);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])
+                    : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(vb0), "r"(vb1)
+                );
+            }
+            __syncthreads();
+        }
+
+        if (kk_lane == 0) {
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int qr = qr0 + ri;
+                if (qr < q_rows) {
+                    sh_m[qr] = m_max[ri];
+                    sh_l[qr] = l_sum[ri];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float ms = m3tis_ark::softplus_f32(raw_mass_scale[hq]);
+    const float m_bias = mass_proj_bias[hq];
+
+    auto finish_row = [&](int qr, int row_slot) {
+        if (qr >= q_rows) return;
+        const int r = r_base + qr;
+        const size_t row_off = ((size_t)r * nh_q + hq) * 256;
+        const float lse_b = lse_base[(size_t)r * nh_q + hq];
+        const float mg = sh_m[qr];
+        const float lg = sh_l[qr];
+        const bool has_g = (mg > m3tis_ark::VALID_LSE && lg > 0.0f);
+        float wb = 1.0f;
+        float wg_inv_l = 0.0f;
+        float lse_E = lse_b;
+        if (has_g) {
+            const float inv_l = 1.0f / fmaxf(lg, 1e-30f);
+            const float lse_g = mg + logf(fmaxf(lg, 1e-30f));
+            const float m = fmaxf(lse_b, lse_g);
+            const float eb = (lse_b > m3tis_ark::VALID_LSE) ? expf(lse_b - m) : 0.0f;
+            const float eg = expf(lse_g - m);
+            const float inv_z = 1.0f / fmaxf(eb + eg, 1e-30f);
+            wb = eb * inv_z;
+            wg_inv_l = eg * inv_l * inv_z;
+            lse_E = m + logf(fmaxf(eb + eg, 1e-30f));
+        }
+        const float d_val = d_eff_chunk[(size_t)r * nh_kv + hkv];
+        const bool use_gdn = (force_mode == 0 && d_val > 1e-6f && lse_E > m3tis_ark::VALID_LSE);
+        float w_E = 1.0f;
+        float w_g = 0.0f;
+        if (use_gdn) {
+            const float s_gdn = __bfloat162float(__float2bfloat16_rn(
+                gates_raw[(size_t)r * gates_stride + 3 * nh_kv + hq] + m_bias
+            ));
+            const float log_d = log1pf(fmaxf(d_val, 0.0f));
+            w_E = m3tis_ark::sigmoid_f32(ms * (lse_E - log_d - s_gdn));
+            w_g = 1.0f - w_E;
+        }
+        const __nv_bfloat16* gp = (qg_raw != nullptr)
+            ? (qg_raw + (size_t)r * qg_stride + (size_t)hq * 512 + 256)
+            : nullptr;
+
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int oc = c0 + nt * 8 + 2 * t;
+            float v0 = has_g
+                ? (wb * o_base[row_off + oc] + wg_inv_l * o_acc[nt][row_slot])
+                : o_base[row_off + oc];
+            float v1 = has_g
+                ? (wb * o_base[row_off + oc + 1] + wg_inv_l * o_acc[nt][row_slot + 1])
+                : o_base[row_off + oc + 1];
+            if (use_gdn) {
+                v0 = w_E * v0 + w_g * o_gdn[row_off + oc];
+                v1 = w_E * v1 + w_g * o_gdn[row_off + oc + 1];
+            }
+            if (gp != nullptr) {
+                const float g0 = __bfloat162float(gp[oc]);
+                const float g1 = __bfloat162float(gp[oc + 1]);
+                v0 = __bfloat162float(__float2bfloat16_rn(v0)) * __bfloat162float(__float2bfloat16_rn(m3tis_ark::sigmoid_f32(g0)));
+                v1 = __bfloat162float(__float2bfloat16_rn(v1)) * __bfloat162float(__float2bfloat16_rn(m3tis_ark::sigmoid_f32(g1)));
+            }
+            out_bf16[row_off + oc] = __float2bfloat16_rn(v0);
+            out_bf16[row_off + oc + 1] = __float2bfloat16_rn(v1);
+        }
+    };
+
+    finish_row(g, 0);
+    finish_row(g + 8, 2);
 }
 
 } // extern "C"

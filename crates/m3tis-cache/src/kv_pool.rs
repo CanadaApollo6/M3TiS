@@ -336,10 +336,26 @@ impl KvNvmeStore {
         if buf.as_ptr() as usize % SECTOR_BYTES != 0 {
             return Err("unaligned KV read staging".into());
         }
-        read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())])?;
         let mut prefetch_read_ring = IoRing::new_transferable_with_priority(64, false, IoPriority::PrefetchRead)?;
-        // IoRing uses ordinary reads when the second registration exceeds RLIMIT_MEMLOCK.
-        let _ = prefetch_read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())]);
+        match read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())]) {
+            Ok(()) => {
+                // IoRing uses ordinary reads when the second registration exceeds RLIMIT_MEMLOCK.
+                let _ = prefetch_read_ring.register_buffers(&[(buf.as_mut_ptr(), buf.len())]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                // Under default desktop RLIMIT_MEMLOCK (often 8 MiB), registering the full
+                // pinned read staging buffer fails with ENOMEM. IoRing automatically falls back
+                // to ordinary O_DIRECT reads when `registered_bufs == false`.
+                static MEMLOCK_NOTE: std::sync::Once = std::sync::Once::new();
+                MEMLOCK_NOTE.call_once(|| {
+                    eprintln!(
+                        "[kv-pool] note: register_buffers unavailable for {:.1} MiB staging ({e}); falling back to direct O_DIRECT reads",
+                        buf.len() as f64 / (1024.0 * 1024.0),
+                    );
+                });
+            }
+            Err(e) => return Err(e.into()),
+        }
         let depth = if cfg.write_max_inflight == 0 {
             4
         } else {
@@ -2505,6 +2521,75 @@ mod tests {
         assert!(p.prepare_graph_replay(&s).is_err());
         assert_eq!(p.nvme.pages.len(), 1);
         assert!(p.nvme.free_pages.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn large_staging_pool_falls_back_on_memlock_and_roundtrips_blocks() -> Result<()> {
+        #[repr(C)]
+        struct RLimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+        unsafe extern "C" {
+            fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
+        }
+        const RLIMIT_MEMLOCK: i32 = 8;
+        let mut rlim = RLimit { rlim_cur: u64::MAX, rlim_max: u64::MAX };
+        if unsafe { getrlimit(RLIMIT_MEMLOCK, &mut rlim) } != 0
+            || rlim.rlim_cur == u64::MAX
+            || rlim.rlim_cur >= 32 * 1024 * 1024
+        {
+            eprintln!(
+                "skipping memlock fallback test: RLIMIT_MEMLOCK={} >= 32 MiB",
+                rlim.rlim_cur
+            );
+            return Ok(());
+        }
+
+        let dir = TestDir::new();
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.stream()?;
+        let block_bytes = 64 * 1024;
+        let mut cfg = dir.config(1, 8);
+        cfg.block_bytes = block_bytes;
+        cfg.pool_slots = READ_BATCH; // 512 * 64 KiB = 32 MiB read staging (> RLIMIT_MEMLOCK)
+        cfg.max_nvme_bytes = 64 * 1024 * 1024;
+        let mut pool = GlobalSparseKvPool::new(&ctx, cfg)?;
+        assert!(
+            !pool.nvme.read_ring.as_ref().unwrap().registered_bufs,
+            "expected ENOMEM fallback to leave read_ring unregistered"
+        );
+        assert!(
+            !pool.nvme.prefetch_read_ring.as_ref().unwrap().registered_bufs,
+            "expected ENOMEM fallback to leave prefetch_read_ring unregistered"
+        );
+        let id = pool.new_session();
+        let mut image = MAGIC.to_vec();
+        image.extend((block_bytes as u32).to_le_bytes());
+        image.extend(4u32.to_le_bytes());
+        image.extend(2u64.to_le_bytes());
+        let payload0 = vec![0xA5u8; block_bytes];
+        let payload1 = vec![0x3Cu8; block_bytes];
+        image.extend(0u16.to_le_bytes());
+        image.extend(0u32.to_le_bytes());
+        image.extend(&payload0);
+        image.extend(0u16.to_le_bytes());
+        image.extend(1u32.to_le_bytes());
+        image.extend(&payload1);
+        assert_eq!(
+            pool.import_session_blocks_with_warmup(&s, id, &mut image.as_slice(), &[(0, 0)])?,
+            1
+        );
+        let k0 = KvBlockKey { session_id: id, layer_id: 0, block_id: 0 };
+        let k1 = KvBlockKey { session_id: id, layer_id: 0, block_id: 1 };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let got_crit = pool.nvme.read_critical_until(&[k0, k1], deadline, || false)?;
+        assert_eq!(&got_crit[..block_bytes], payload0.as_slice());
+        assert_eq!(&got_crit[block_bytes..2 * block_bytes], payload1.as_slice());
+        let got_pf = pool.nvme.read_prefetch(&[k1, k0])?;
+        assert_eq!(&got_pf[..block_bytes], payload1.as_slice());
+        assert_eq!(&got_pf[block_bytes..2 * block_bytes], payload0.as_slice());
         Ok(())
     }
 }

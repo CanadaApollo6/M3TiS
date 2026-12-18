@@ -5712,6 +5712,7 @@ impl Qwen35MoeModel {
                 attn_output_gate: ac.attn_output_gate,
                 mrope_h: cfg.mrope_section[1].max(0) as usize,
                 mrope_w: cfg.mrope_section[2].max(0) as usize,
+                min_evict_pos: opts.ark_gdn_min_evict_pos,
             }
         });
         let mut ark_weights: Vec<Option<ArkGdnLayerWeights>> = Vec::new();
@@ -5762,8 +5763,11 @@ impl Qwen35MoeModel {
             if let (Some(ad), Some(ap)) = (ark_adapter.as_ref(), ark_params.as_ref()) {
                 let scale = opts.ark_gdn_threshold_scale.clamp(0.5, 2.0);
                 let est_frac = ((ad.config.target_global_kv_budget / scale) * 1.5).clamp(0.20, 0.40);
-                let est_toks = ((opts.max_ctx as f32) * est_frac).ceil() as usize;
-                let blocks_per_head = (est_toks + ap.kv_block_size - 1) / ap.kv_block_size;
+                let min_keep = ap.min_evict_pos.min(opts.max_ctx);
+                let est_toks = (((opts.max_ctx as f32) * est_frac).ceil() as usize).max(min_keep);
+                let max_blocks_per_head = (opts.max_ctx + ap.kv_block_size - 1) / ap.kv_block_size;
+                let blocks_per_head = ((est_toks + ap.kv_block_size - 1) / ap.kv_block_size)
+                    .min(max_blocks_per_head);
                 (blocks_per_head * ap.nh_kv).max(ap.nh_kv * 4)
             } else {
                 0
@@ -5783,13 +5787,14 @@ impl Qwen35MoeModel {
                 format!(", kept_readers={ark_keep_reader_layers:?}")
             };
             println!(
-                "[{}] Block-Exit Ark-GDN active on {adapted_cnt}/{total_full} full-attn layers{readers_tag} (adapter {ark_w_mib:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
+                "[{}] Block-Exit Ark-GDN active on {adapted_cnt}/{total_full} full-attn layers{readers_tag} (adapter {ark_w_mib:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, min_evict={}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
                 cfg.arch().as_str(),
                 ap.sink_tokens,
                 ap.local_window,
                 ap.block_span,
                 ap.kv_block_size,
                 opts.ark_gdn_threshold_scale,
+                ap.min_evict_pos,
                 if ap.router_sem_zscore { "zscore" } else { "tanh" },
                 ap.router_hnov_scale,
                 ark_initial_blocks,

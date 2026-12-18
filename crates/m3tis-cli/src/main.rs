@@ -117,7 +117,7 @@ fn print_usage() {
         "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
     );
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
-    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
@@ -134,7 +134,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
-    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
+    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -373,9 +373,12 @@ fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> 
     default
 }
 
+const DEFAULT_ARK_GDN_MIN_EVICT_POS: usize = 2048;
+
 const KNOWN_CLI_FLAGS: &[&str] = &[
     "--adaptive-draft",
     "--ark-gdn",
+    "--ark-gdn-min-evict-pos",
     "--ark-gdn-threshold-scale",
     "--auto-pull",
     "--batch",
@@ -1571,6 +1574,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     if !ark_gdn_threshold_scale.is_finite() || ark_gdn_threshold_scale <= 0.0 {
         return Err(format!("invalid --ark-gdn-threshold-scale '{ark_gdn_threshold_scale}'").into());
     }
+    let ark_gdn_min_evict_pos: usize =
+        parse_flag_checked(args, "--ark-gdn-min-evict-pos", DEFAULT_ARK_GDN_MIN_EVICT_POS)?;
     let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(args)?;
     let pfx_dir_str: String = parse_flag(args, "--prefix-cache-dir", String::new());
     let prefix_cache_dir = if pfx_dir_str.is_empty() {
@@ -1619,6 +1624,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         solospec_dir,
         ark_gdn_dir,
         ark_gdn_threshold_scale,
+        ark_gdn_min_evict_pos,
         moe_top_k,
         moe_topk_norm_calibration,
         prefix_cache_slots,
@@ -2526,6 +2532,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     if !ark_gdn_threshold_scale.is_finite() || ark_gdn_threshold_scale <= 0.0 {
         return Err(format!("invalid --ark-gdn-threshold-scale '{ark_gdn_threshold_scale}'").into());
     }
+    let ark_gdn_min_evict_pos: usize =
+        parse_flag_checked(args, "--ark-gdn-min-evict-pos", DEFAULT_ARK_GDN_MIN_EVICT_POS)?;
     let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(args)?;
 
     let t_tok = Instant::now();
@@ -2577,6 +2585,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         solospec_dir,
         ark_gdn_dir,
         ark_gdn_threshold_scale,
+        ark_gdn_min_evict_pos,
         moe_top_k,
         moe_topk_norm_calibration,
         prewarm_vram: tuning.prewarm_vram,
@@ -3016,6 +3025,12 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "model preflight failed: invalid --ark-gdn-threshold-scale '{ark_scale}'"
                 ));
             }
+            let ark_min_evict: usize = parse_flag_checked(
+                serve_args,
+                "--ark-gdn-min-evict-pos",
+                DEFAULT_ARK_GDN_MIN_EVICT_POS,
+            )
+            .map_err(|e| format!("model preflight failed: {e}"))?;
             let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(serve_args)
                 .map_err(|e| format!("model preflight failed: {e}"))?;
             if let Some(ref explicit_drafter) = drafter.explicit {
@@ -3058,6 +3073,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 solospec_dir,
                 ark_gdn_dir,
                 ark_gdn_threshold_scale: ark_scale,
+                ark_gdn_min_evict_pos: ark_min_evict,
                 moe_top_k,
                 moe_topk_norm_calibration,
                 ..LoadOptions::default()

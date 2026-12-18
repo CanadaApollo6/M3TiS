@@ -1229,6 +1229,7 @@ struct ArkGdnRuntime {
     keep_reader_layers: Vec<usize>,
     scratch: ArkGdnScratch,
     threshold_scale: f32,
+    adapter_digest: u64,
     initial_blocks: usize,
     weights_bytes: usize,
     desc: String,
@@ -1435,6 +1436,15 @@ impl Qwen4ExpModel {
                     return Err("--ark-gdn cannot be combined with --kv-offload-mib on qwen4_exp".into());
                 }
                 let ad = ArkGdnAdapter::open(ark_dir)?;
+                let adapter_digest = {
+                    let mut h = crate::prefix_disk::StreamingHasher::new();
+                    h.update(b"M3TIS_ARK_GDN_ADAPTER_V1");
+                    let cfg_d = crate::prefix_disk::digest_file_full(&ark_dir.join("adapter_config.json"))?;
+                    let w_d = crate::prefix_disk::digest_file_full(&ark_dir.join("ark_gdn_adapter.safetensors"))?;
+                    h.update(&cfg_d.to_le_bytes());
+                    h.update(&w_d.to_le_bytes());
+                    h.finish()
+                };
                 let full_attn_mask: Vec<bool> = (0..cfg.num_layers).map(|i| (i + 1) % 4 == 0).collect();
                 ad.validate_against_qwen4_model(
                     cfg.num_layers,
@@ -1475,6 +1485,7 @@ impl Qwen4ExpModel {
                     attn_output_gate: true,
                     mrope_h: 11,
                     mrope_w: 10,
+                    min_evict_pos: opts.ark_gdn_min_evict_pos,
                 };
                 let mut weights: Vec<Option<ArkGdnLayerWeights>> = Vec::with_capacity(depth / 4);
                 let mut keep_reader_layers: Vec<usize> = Vec::new();
@@ -1522,7 +1533,8 @@ impl Qwen4ExpModel {
                 let scratch = ArkGdnScratch::new(ctx, &params, max_chunk)?;
                 let scale = opts.ark_gdn_threshold_scale.clamp(0.5, 2.0);
                 let est_frac = ((ac.target_global_kv_budget / scale) * 1.5).clamp(0.20, 0.40);
-                let est_toks = ((opts.max_ctx as f32) * est_frac).ceil() as usize;
+                let min_keep = params.min_evict_pos.min(opts.max_ctx);
+                let est_toks = (((opts.max_ctx as f32) * est_frac).ceil() as usize).max(min_keep);
                 let max_blocks_per_head = (opts.max_ctx + params.kv_block_size - 1) / params.kv_block_size;
                 let blocks_per_head = ((est_toks + params.kv_block_size - 1) / params.kv_block_size)
                     .min(max_blocks_per_head);
@@ -1533,16 +1545,17 @@ impl Qwen4ExpModel {
                     format!(" readers={keep_reader_layers:?}")
                 };
                 let desc = format!(
-                    "on ({adapted_cnt}/{total_full}L{readers_desc} S={} W={} span={} thr={:.2} sem={}/hnov={:.2})",
+                    "on ({adapted_cnt}/{total_full}L{readers_desc} S={} W={} span={} thr={:.2} min_evict={} sem={}/hnov={:.2})",
                     params.sink_tokens,
                     params.local_window,
                     params.block_span,
                     opts.ark_gdn_threshold_scale,
+                    params.min_evict_pos,
                     if params.router_sem_zscore { "zscore" } else { "tanh" },
                     params.router_hnov_scale,
                 );
                 eprintln!(
-                    "[{}] Block-Exit Ark-GDN active on {adapted_cnt}/{total_full} full-attn layers{readers_desc} (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
+                    "[{}] Block-Exit Ark-GDN active on {adapted_cnt}/{total_full} full-attn layers{readers_desc} (adapter {:.1} MiB, S={} W={} span={} bs={}, thr_scale={:.2}, min_evict={}, sem={}/hnov={:.2}, init_pool={} blks/layer)",
                     dims.arch.as_str(),
                     weights_bytes as f64 / (1024.0 * 1024.0),
                     params.sink_tokens,
@@ -1550,6 +1563,7 @@ impl Qwen4ExpModel {
                     params.block_span,
                     params.kv_block_size,
                     opts.ark_gdn_threshold_scale,
+                    params.min_evict_pos,
                     if params.router_sem_zscore { "zscore" } else { "tanh" },
                     params.router_hnov_scale,
                     initial_blocks,
@@ -1561,6 +1575,7 @@ impl Qwen4ExpModel {
                     keep_reader_layers,
                     scratch,
                     threshold_scale: opts.ark_gdn_threshold_scale,
+                    adapter_digest,
                     initial_blocks,
                     weights_bytes,
                     desc,
@@ -3817,20 +3832,16 @@ impl Qwen4ExpEngine {
         let dflash_id = drafter.as_ref().zip(model.dflash_taps.as_ref()).map(|(d, taps)| {
             (d.cfg.config_digest, d.content_digest, d.pack_mode, taps.source.fingerprint_tag())
         });
-        let disk = if model.dev.is_ark_gdn() {
-            None
-        } else {
-            prefix_cache::open_disk_store(
-                pack,
-                model.pack_meta.as_ref(),
-                &model,
-                opts.max_ctx,
-                opts.prefix_cache_dir.as_deref(),
-                opts.prefix_cache_max_gib,
-                &vision_tag,
-                dflash_id,
-            )
-        };
+        let disk = prefix_cache::open_disk_store(
+            pack,
+            model.pack_meta.as_ref(),
+            &model,
+            opts.max_ctx,
+            opts.prefix_cache_dir.as_deref(),
+            opts.prefix_cache_max_gib,
+            &vision_tag,
+            dflash_id,
+        );
         Self::from_parts(model, state, opts, start, disk, dir.to_path_buf(), vision, drafter)
     }
     #[cfg(test)]
@@ -3912,8 +3923,8 @@ impl Qwen4ExpEngine {
             // Preserve the original tile boundaries for non-multiple batch limits.
             if rows < CHUNK { rows } else { rows / CHUNK * CHUNK }
         };
-        let pfx_slots = if model.dev.is_ark_gdn() { 0 } else { opts.prefix_cache_slots };
-        let pfx_disk = if model.dev.is_ark_gdn() { None } else { disk };
+        let pfx_slots = opts.prefix_cache_slots;
+        let pfx_disk = disk;
         Ok(Self {
             graphs,
             model,
@@ -5011,6 +5022,7 @@ mod ark_gdn_tests {
             attn_output_gate: true,
             mrope_h: 11,
             mrope_w: 10,
+            min_evict_pos: 0,
         };
         let w = make_synth_weights(&ctx, &stream, &params);
         let scratch = ArkGdnScratch::new(&ctx, &params, 128).unwrap();
@@ -5257,6 +5269,7 @@ mod ark_gdn_tests {
             attn_output_gate: true,
             mrope_h: 11,
             mrope_w: 10,
+            min_evict_pos: 0,
         };
         let st0 = ArkGdnLayerState::new(&ctx, &stream, &params, 4096, 4).unwrap();
         let st1 = ArkGdnLayerState::new(&ctx, &stream, &params, 4096, 4).unwrap();
@@ -5362,6 +5375,7 @@ mod ark_gdn_tests {
             attn_output_gate: true,
             mrope_h: 11,
             mrope_w: 10,
+            min_evict_pos: 0,
         };
         let max_ctx = 4096usize;
         let tiered_cfg = TieredKvConfig {

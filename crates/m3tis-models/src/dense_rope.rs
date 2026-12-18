@@ -418,6 +418,7 @@ impl DenseRopeEngine {
                 attn_output_gate: ac.attn_output_gate,
                 mrope_h: 0,
                 mrope_w: 0,
+                min_evict_pos: opts.ark_gdn_min_evict_pos,
             }
         });
 

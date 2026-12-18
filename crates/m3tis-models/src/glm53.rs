@@ -263,6 +263,10 @@ pub struct Glm53LoadOptions {
     /// Runtime multiplier applied to learned Block-Exit Ark-GDN router thresholds (`1.0` = default trained budget;
     /// meaningful for positive learned thresholds).
     pub ark_gdn_threshold_scale: f32,
+    /// Minimum sequence position before Block-Exit Ark-GDN may evict tokens from global KV to GDN state.
+    /// Any exiting block with `j_evict < ark_gdn_min_evict_pos` stays verbatim in global KV while still
+    /// updating causal router statistics (`0` = disabled / pure learned routing).
+    pub ark_gdn_min_evict_pos: usize,
     /// Optional test-time MoE active expert count override (`1..=16`; `None` = checkpoint `num_experts_per_tok`).
     pub moe_top_k: Option<usize>,
     /// Test-time MoE Top-K norm calibration mode (`None` = standard renormalization; `TokenAlpha` = Eq. 4 mass ratio).
@@ -314,6 +318,7 @@ impl Default for Glm53LoadOptions {
             solospec_dir: None,
             ark_gdn_dir: None,
             ark_gdn_threshold_scale: 1.0,
+            ark_gdn_min_evict_pos: 0,
             moe_top_k: None,
             moe_topk_norm_calibration: MoeTopkNormCalibration::None,
             pack_drafter_q4: true,
