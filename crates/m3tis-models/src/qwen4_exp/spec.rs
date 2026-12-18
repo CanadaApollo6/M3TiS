@@ -1054,6 +1054,7 @@ impl Qwen4ExpEngine {
                                     .to_vec(),
                                 drafter_from_pos: n - keep_rows,
                             });
+                            self.model.dev.check_kv_fault()?;
                             self.prefix_cache.record_live_after_prefill(
                                 prompt,
                                 &req_vision_keys,
@@ -1081,6 +1082,7 @@ impl Qwen4ExpEngine {
                         let (mixed, _) = self.model.dev.mix(&x, &self.model.final_site, last_rows)?;
                         first = Some(self.model.greedy_row(&mixed, last_rows - 1)?);
                     }
+                    self.model.dev.check_kv_fault()?;
                 }
             }
             first.expect("nonempty Qwen4 prompt")
@@ -1558,6 +1560,7 @@ impl Qwen4ExpEngine {
                         });
                         if use_cache {
                             let stack_host = self.model.dev.read::<f32>(&last_stack)?;
+                            self.model.dev.check_kv_fault()?;
                             let mtp_pos = n.saturating_sub(1) + shift;
                             self.prefix_cache.record_live_after_prefill(
                                 prompt,
@@ -1586,6 +1589,7 @@ impl Qwen4ExpEngine {
                     } else {
                         first = Some(self.model.greedy_row(&mixed, tail_rows - 1)?);
                     }
+                    self.model.dev.check_kv_fault()?;
                 }
             }
             first.expect("nonempty Flash-Next prompt")
@@ -1965,11 +1969,15 @@ impl Qwen4ExpEngine {
             }
             let x = self.verify_rows(chunk)?;
             let used_graph = matches!(x, Stacks::Graph(_)) && chunk.len() >= 2;
+            let mut step_logits = Vec::with_capacity(chunk.len());
             for row in 0..chunk.len() {
                 let scores = self.model.row_scores(x.ptr(), row)?;
-                on_logits(start + row, &self.model.dev.read::<f32>(&scores)?, true)?;
+                step_logits.push(self.model.dev.read::<f32>(&scores)?);
             }
             self.check_decode()?;
+            for (row, logits) in step_logits.iter().enumerate() {
+                on_logits(start + row, logits, true)?;
+            }
             if let Some(s) = snapshot.as_ref() {
                 if chunk.len() >= 2 || !self.is_ark_gdn() {
                     s.restore(&self.model.dev, &mut self.state)?;

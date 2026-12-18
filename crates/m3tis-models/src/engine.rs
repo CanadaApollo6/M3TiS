@@ -1015,6 +1015,27 @@ pub fn preflight_engine_cpu(
             return Err("--solospec cannot be combined with --drafter".into());
         }
     }
+    if opts.tiered_kv.cold_fmt == m3tis_cuda::tiered_kv::ColdKvFormat::CpuDdr5 {
+        if !matches!(arch, ModelArch::Qwen4Exp | ModelArch::Qwen4Moe) {
+            return Err(format!(
+                "--kv-tier ddr5 is currently only supported for 'qwen4_exp' and 'qwen4_moe' checkpoints (detected '{}')",
+                arch.as_str()
+            )
+            .into());
+        }
+        if opts.kv_offload_mib > 0 {
+            return Err("--kv-tier ddr5 cannot be combined with --kv-offload-mib".into());
+        }
+        if opts.ark_gdn_dir.is_some() {
+            return Err("--kv-tier ddr5 cannot be combined with --ark-gdn".into());
+        }
+        if opts.tiered_kv.n_sink % 4 != 0
+            || opts.tiered_kv.flush_block == 0
+            || opts.tiered_kv.flush_block % 4 != 0
+        {
+            return Err("--kv-tier ddr5 requires 4-token-aligned --kv-sink and flush_block".into());
+        }
+    }
     let st = m3tis_format::safetensors::SafetensorsIndex::open_dir(ckpt_dir)?;
     match arch {
         ModelArch::Glm5Next => {
@@ -1187,6 +1208,27 @@ pub fn open_engine(
         }
         if opts.drafter_dir.is_some() {
             return Err("--solospec cannot be combined with --drafter".into());
+        }
+    }
+    if opts.tiered_kv.cold_fmt == m3tis_cuda::tiered_kv::ColdKvFormat::CpuDdr5 {
+        if !matches!(arch, ModelArch::Qwen4Exp | ModelArch::Qwen4Moe) {
+            return Err(format!(
+                "--kv-tier ddr5 is currently only supported for 'qwen4_exp' and 'qwen4_moe' checkpoints (detected '{}')",
+                arch.as_str()
+            )
+            .into());
+        }
+        if opts.kv_offload_mib > 0 {
+            return Err("--kv-tier ddr5 cannot be combined with --kv-offload-mib".into());
+        }
+        if opts.ark_gdn_dir.is_some() {
+            return Err("--kv-tier ddr5 cannot be combined with --ark-gdn".into());
+        }
+        if opts.tiered_kv.n_sink % 4 != 0
+            || opts.tiered_kv.flush_block == 0
+            || opts.tiered_kv.flush_block % 4 != 0
+        {
+            return Err("--kv-tier ddr5 requires 4-token-aligned --kv-sink and flush_block".into());
         }
     }
     match arch {

@@ -40,10 +40,12 @@ fn fork_state(model: &Qwen4ExpModel, state: &Qwen4ExpState) -> Result<Qwen4ExpSt
                 MixerState::Attn {
                     kv,
                     index: Some(idx),
+                    ..
                 },
                 MixerState::Attn {
                     kv: other,
                     index: Some(j),
+                    ..
                 },
             ) => {
                 transfer(&kv.hot_k, &other.hot_k, n * 512 * 2)?;

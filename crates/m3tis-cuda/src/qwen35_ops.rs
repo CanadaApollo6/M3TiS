@@ -56,6 +56,10 @@ pub struct Qwen35Ops {
     q4_flash_split_paged: CudaFunction,
     q4_flash_split_tiered: [CudaFunction; 3],
     q4_flash_combine: CudaFunction,
+    q4_ddr5_submit: CudaFunction,
+    q4_ddr5_wait: CudaFunction,
+    q4_flash_split_ddr5: CudaFunction,
+    q4_flash_combine_ddr5: CudaFunction,
     q4_flash_split_shared: CudaFunction,
     q4_flash_split_shared_tiered: [CudaFunction; 3],
     q4_flash_combine_shared: CudaFunction,
@@ -166,6 +170,10 @@ impl Qwen35Ops {
                 q4f(format!("m3tis_qwen4_flash_split_tiered_kvarn2{h_suf}"))?,
             ],
             q4_flash_combine: q4f(format!("m3tis_qwen4_flash_combine{h_suf}"))?,
+            q4_ddr5_submit: module.function("m3tis_qwen4_ddr5_submit")?,
+            q4_ddr5_wait: module.function("m3tis_qwen4_ddr5_wait")?,
+            q4_flash_split_ddr5: q4f(format!("m3tis_qwen4_flash_split_ddr5_hotsink{h_suf}"))?,
+            q4_flash_combine_ddr5: q4f(format!("m3tis_qwen4_flash_combine_ddr5{h_suf}"))?,
             q4_flash_split_shared: q4f(format!("m3tis_qwen4_flash_split_shared{h_suf}"))?,
             q4_flash_split_shared_tiered: [
                 q4f(format!("m3tis_qwen4_flash_split_shared_tiered_q4{h_suf}"))?,
@@ -1290,6 +1298,96 @@ impl Qwen35Ops {
         view.validate();
         self.q4_flash_decode_impl(stream, q, gate, view.hot_k, view.hot_v, out, blocks, scratch,
             rows, pos, view.hot_cap as usize, control, Some((&self.q4_flash_split_paged, view)))
+    }
+
+    /// Split GPU+CPU DDR5 cold-KV flash decode (`rows = 1..=8`, capture-safe inside CUDA Driver Graphs):
+    /// 1. `ddr5_submit`: copies `q` FP16 + `blocks` into mapped-pinned `doorbell` and rings CPU SpinPool.
+    /// 2. `flash_split_ddr5`: concurrently computes GPU hot-ring + sink splits (early-exits all-cold splits).
+    /// 3. `ddr5_wait`: 1-thread bounded spin wait for CPU `ack_seq >= req_seq`.
+    /// 4. `flash_combine_ddr5`: exact online log-sum-exp combine of GPU splits + CPU cold split + gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_flash_decode_ddr5(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut gate: CuDevicePtr,
+        mut view: crate::tiered_kv::Ddr5HotSinkKvF16View,
+        mut out: CuDevicePtr,
+        mut blocks: CuDevicePtr,
+        scratch: CuDevicePtr,
+        mut doorbell: CuDevicePtr,
+        mut fault: CuDevicePtr,
+        mut timeout_ns: u64,
+        rows: usize,
+        pos: usize,
+        mut control: CuDevicePtr,
+    ) -> Result<()> {
+        assert!((1..=8).contains(&rows));
+        assert!(doorbell != 0 && fault != 0 && view.hot_cap > 0);
+        let nh = self.q4_nh_q;
+        let split_threads = ((nh / 2) * 32) as u32;
+        let mut r_i = rows as i32;
+        let mut nh_i = nh as i32;
+        let mut p = pos as i32;
+        let mut cold_fb = view.cold_end;
+        let mut sink_fb = view.n_sink;
+        let mut partial = scratch;
+        let mut stats = scratch + (rows * nh * Self::Q4_FLASH_SPLITS * 256 * 4) as u64;
+
+        let mut submit_args = [
+            (&raw mut doorbell).cast(),
+            (&raw mut q).cast(),
+            (&raw mut blocks).cast(),
+            (&raw mut r_i).cast(),
+            (&raw mut nh_i).cast(),
+            (&raw mut p).cast(),
+            (&raw mut cold_fb).cast(),
+            (&raw mut sink_fb).cast(),
+            (&raw mut control).cast(),
+            (&raw mut fault).cast(),
+        ];
+        let mut split_args = [
+            (&raw mut q).cast(),
+            (&raw mut blocks).cast(),
+            (&raw mut partial).cast(),
+            (&raw mut stats).cast(),
+            (&raw mut p).cast(),
+            (&raw mut view).cast(),
+            (&raw mut control).cast(),
+        ];
+        let mut wait_args = [
+            (&raw mut doorbell).cast(),
+            (&raw mut fault).cast(),
+            (&raw mut timeout_ns).cast(),
+        ];
+        let mut combine_args = [
+            (&raw mut partial).cast(),
+            (&raw mut stats).cast(),
+            (&raw mut gate).cast(),
+            (&raw mut out).cast(),
+            (&raw mut doorbell).cast(),
+            (&raw mut fault).cast(),
+            (&raw mut p).cast(),
+            (&raw mut control).cast(),
+        ];
+        unsafe {
+            self.q4_ddr5_submit.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut submit_args)?;
+            self.q4_flash_split_ddr5.launch(
+                (Self::Q4_FLASH_SPLITS as u32, 2, rows as u32),
+                (split_threads, 1, 1),
+                0,
+                stream,
+                &mut split_args,
+            )?;
+            self.q4_ddr5_wait.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut wait_args)?;
+            self.q4_flash_combine_ddr5.launch(
+                (nh as u32, rows as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut combine_args,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -4,7 +4,7 @@
 //! MTP drafter state at a prompt or turn boundary. Lookup prefers Live > RAM > Disk on ties and
 //! falls back cleanly to cold prefill on any invalid or corrupt disk entry.
 
-use super::{Device, KV_BLOCK_TOKENS, KV_TOP_K, mtp, MixerState, Qwen4ExpModel, Qwen4ExpState, Result, DENSE_LIMIT, VOCAB};
+use super::{Device, KV_BLOCK_BYTES, KV_BLOCK_TOKENS, KV_TOP_K, mtp, MixerState, Qwen4ExpModel, Qwen4ExpState, Result, DENSE_LIMIT, VOCAB};
 use crate::prefix_disk::{
     digest_pack_identity, max_bytes_from_gib, read_blob, read_f32_vec, read_i32_le,
     read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
@@ -28,6 +28,7 @@ const MIN_DISK_PREFIX_TOKENS: usize = 16;
 // Qwen4 payload flags. The enclosing v2 header retains its existing layout.
 const FLAG_KV_OFFLOAD: u8 = 1 << 3;
 const FLAG_ARK_GDN: u8 = 1 << 4;
+const FLAG_DDR5_KV: u8 = 1 << 5;
 
 pub(super) fn env_enabled() -> bool {
     std::env::var("M3TIS_QWEN4_PREFIX_CACHE").map_or(true, |v| v != "0")
@@ -43,6 +44,7 @@ pub(super) struct MtpPrefixSnapshot {
     pub index_pooled: Vec<u8>,
     pub mtp_pos: usize,
     pub last_stack: Vec<f32>,
+    pub ddr5_cold_blocks: Vec<u8>,
 }
 
 /// Optional DFlash / DFlash2 drafter fused-context tail captured at a prefix boundary:
@@ -76,6 +78,7 @@ pub(super) struct Qwen4PrefixSnapshot {
     pub attn_index_raw: Vec<Vec<u8>>,
     pub attn_index_pooled: Vec<Vec<u8>>,
     pub ark_gdn: Vec<ArkGdnLayerSnapshot>,
+    pub ddr5_cold_blocks: Vec<Vec<u8>>,
     pub mtp: Option<MtpPrefixSnapshot>,
     pub dflash: Option<DFlashPrefixSnapshot>,
     pub last_logits: Option<Vec<f32>>,
@@ -93,6 +96,7 @@ struct Qwen4DiskBody {
     attn_index_raw: Vec<Vec<u8>>,
     attn_index_pooled: Vec<Vec<u8>>,
     ark_gdn: Vec<ArkGdnLayerSnapshot>,
+    ddr5_cold_blocks: Vec<Vec<u8>>,
     mtp: Option<MtpPrefixSnapshot>,
     dflash: Option<DFlashPrefixSnapshot>,
     last_logits: Option<Vec<f32>>,
@@ -115,6 +119,9 @@ fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Resul
     }
     if !snap.ark_gdn.is_empty() {
         flags |= FLAG_ARK_GDN;
+    }
+    if !snap.ddr5_cold_blocks.is_empty() {
+        flags |= FLAG_DDR5_KV;
     }
     write_u8(w, flags)?;
     write_i32_le(w, snap.rope_delta)?;
@@ -204,6 +211,21 @@ fn write_payload(w: &mut dyn io::Write, snap: &Qwen4PrefixSnapshot) -> io::Resul
             write_blob(w, &a.global_v_used)?;
         }
     }
+    if flags & FLAG_DDR5_KV != 0 {
+        write_u32_le(
+            w,
+            snap.ddr5_cold_blocks
+                .len()
+                .try_into()
+                .map_err(|_| io::Error::other("DDR5 KV layer count overflow"))?,
+        )?;
+        for layer_bytes in &snap.ddr5_cold_blocks {
+            write_blob(w, layer_bytes)?;
+        }
+        if let Some(ref m) = snap.mtp {
+            write_blob(w, &m.ddr5_cold_blocks)?;
+        }
+    }
     Ok(())
 }
 
@@ -213,6 +235,12 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid Qwen4 snapshot combining KV offload and Ark-GDN flags",
+        ));
+    }
+    if (flags & FLAG_DDR5_KV) != 0 && ((flags & FLAG_KV_OFFLOAD) != 0 || (flags & FLAG_ARK_GDN) != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Qwen4 snapshot combining DDR5 KV with KV offload or Ark-GDN flags",
         ));
     }
     let has_logits = (flags & (1 << 0)) != 0;
@@ -264,6 +292,7 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
             index_pooled,
             mtp_pos,
             last_stack,
+            ddr5_cold_blocks: Vec::new(),
         })
     } else {
         None
@@ -359,6 +388,26 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
     } else {
         Vec::new()
     };
+    let mut mtp = mtp;
+    let ddr5_cold_blocks = if flags & FLAG_DDR5_KV != 0 {
+        let n_ddr5 = read_u32_le(r)? as usize;
+        if n_ddr5 > 256 || n_ddr5 != n_attn {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid Qwen4 DDR5 KV layer count {n_ddr5} (expected {n_attn})"),
+            ));
+        }
+        let mut layers = Vec::with_capacity(n_ddr5);
+        for _ in 0..n_ddr5 {
+            layers.push(read_blob(r, MAX_DISK_BLOB_BYTES)?);
+        }
+        if let Some(ref mut m) = mtp {
+            m.ddr5_cold_blocks = read_blob(r, MAX_DISK_BLOB_BYTES)?;
+        }
+        layers
+    } else {
+        Vec::new()
+    };
     Ok(Qwen4DiskBody {
         rope_delta,
         history: [h0, h1],
@@ -369,6 +418,7 @@ fn read_payload(r: &mut PayloadReader<'_>) -> io::Result<Qwen4DiskBody> {
         attn_index_raw,
         attn_index_pooled,
         ark_gdn,
+        ddr5_cold_blocks,
         mtp,
         dflash,
         last_logits,
@@ -634,6 +684,15 @@ impl PrefixCache {
         need: DrafterNeed,
     ) -> Result<PrefixHit> {
         state.clear_prefill_tail(model);
+        if let Some(ddr5) = &model.dev.ddr5_kv {
+            let p = ddr5.borrow();
+            if p.check_fault().is_err() {
+                // Live GPU/DDR5 state may be poisoned by the faulted step; drop live eligibility
+                // before clearing the fault so clean RAM/disk snapshots restore safely.
+                self.invalidate_live();
+                p.recover_from_fault(&model.dev.s)?;
+            }
+        }
         if !self.enabled() || prompt.is_empty() {
             return Ok(PrefixHit {
                 cached_len: 0,
@@ -777,6 +836,7 @@ impl PrefixCache {
                         attn_index_raw: body.attn_index_raw,
                         attn_index_pooled: body.attn_index_pooled,
                         ark_gdn: body.ark_gdn,
+                        ddr5_cold_blocks: body.ddr5_cold_blocks,
                         mtp: body.mtp,
                         dflash: body.dflash,
                         last_logits: body.last_logits,
@@ -972,6 +1032,7 @@ fn capture_snapshot(
     let mut attn_index_raw = Vec::new();
     let mut attn_index_pooled = Vec::new();
     let mut ark_gdn = Vec::new();
+    let mut ddr5_cold_blocks = Vec::new();
     let mut mtp_snap = None;
 
     let copy_res: Result<()> = (|| {
@@ -990,12 +1051,25 @@ fn capture_snapshot(
                         stream.dtoh_async(rb.as_mut_ptr(), recurrent.ptr(), rb.len())?;
                     }
                 }
-                MixerState::Attn { kv, index } => {
+                MixerState::Attn { kv, index, ddr5_layer } => {
                     attn_kv.push(if kv.is_paged() {
                         kv.snapshot_hot_sink(stream, pos)?
                     } else {
                         kv.snapshot(stream, pos)?
                     });
+                    if let Some(layer) = *ddr5_layer {
+                        let cold_lo = kv.cfg.n_sink / KV_BLOCK_TOKENS;
+                        let cold_hi = kv.cold_end() / KV_BLOCK_TOKENS;
+                        let n_blks = cold_hi.saturating_sub(cold_lo);
+                        let bytes = model
+                            .dev
+                            .ddr5_kv
+                            .as_ref()
+                            .expect("DDR5 KV pool")
+                            .borrow()
+                            .export_layer_blocks(layer as usize, cold_lo, n_blks)?;
+                        ddr5_cold_blocks.push(bytes);
+                    }
                     if let Some(planes) = index {
                         let raw_bytes = pos * INDEX_ROW_BYTES;
                         let pooled_bytes = (pos / 4) * INDEX_ROW_BYTES;
@@ -1028,11 +1102,25 @@ fn capture_snapshot(
             }
         }
         if let (Some(m), Some(m_pos), Some(stack)) = (&model.mtp, mtp_pos, last_stack) {
-            if let Some(MixerState::Attn { kv, index }) = m.state_ref() {
+            if let Some(MixerState::Attn { kv, index, ddr5_layer }) = m.state_ref() {
                 let kv_snap = if kv.is_paged() {
                     kv.snapshot_hot_sink(stream, m_pos)?
                 } else {
                     kv.snapshot(stream, m_pos)?
+                };
+                let mtp_ddr5_cold = if let Some(layer) = *ddr5_layer {
+                    let cold_lo = kv.cfg.n_sink / KV_BLOCK_TOKENS;
+                    let cold_hi = kv.cold_end() / KV_BLOCK_TOKENS;
+                    let n_blks = cold_hi.saturating_sub(cold_lo);
+                    model
+                        .dev
+                        .ddr5_kv
+                        .as_ref()
+                        .expect("DDR5 KV pool")
+                        .borrow()
+                        .export_layer_blocks(layer as usize, cold_lo, n_blks)?
+                } else {
+                    Vec::new()
                 };
                 let (index_raw, index_pooled) = if let Some(planes) = index {
                     let raw_bytes = m_pos * INDEX_ROW_BYTES;
@@ -1063,6 +1151,7 @@ fn capture_snapshot(
                     index_pooled,
                     mtp_pos: m_pos,
                     last_stack: stack,
+                    ddr5_cold_blocks: mtp_ddr5_cold,
                 });
             }
         }
@@ -1087,6 +1176,7 @@ fn capture_snapshot(
         attn_index_raw,
         attn_index_pooled,
         ark_gdn,
+        ddr5_cold_blocks,
         mtp: mtp_snap,
         dflash,
         last_logits,
@@ -1134,6 +1224,10 @@ fn validate_snapshot(
     if snap.kv_offload_session.is_some() != state.kv_session.is_some() {
         return Err("prefix snapshot uses a different KV backing mode".into());
     }
+    let expect_ddr5 = model.dev.ddr5_kv.is_some();
+    if expect_ddr5 != !snap.ddr5_cold_blocks.is_empty() {
+        return Err("prefix snapshot uses a different DDR5 KV backing mode".into());
+    }
     let pos = snap.tokens.len();
     if pos == 0 || pos >= state.max_ctx {
         return Err(format!(
@@ -1171,7 +1265,7 @@ fn validate_snapshot(
                 }
                 gdn_i += 1;
             }
-            MixerState::Attn { kv, index } => {
+            MixerState::Attn { kv, index, ddr5_layer } => {
                 if attn_i >= snap.attn_kv.len()
                     || attn_i >= snap.attn_index_raw.len()
                     || attn_i >= snap.attn_index_pooled.len()
@@ -1183,6 +1277,22 @@ fn validate_snapshot(
                 }
                 kv.validate_snapshot(&snap.attn_kv[attn_i], pos)
                     .map_err(|e| format!("Qwen4Exp KV[{attn_i}] invalid: {e}"))?;
+                if ddr5_layer.is_some() {
+                    if attn_i >= snap.ddr5_cold_blocks.len() {
+                        return Err("Qwen4Exp DDR5 KV layer count mismatch".to_owned());
+                    }
+                    let ce = snap.attn_kv[attn_i].cold_end;
+                    if ce % KV_BLOCK_TOKENS != 0 || (ce != 0 && ce < kv.cfg.n_sink) {
+                        return Err(format!("Qwen4Exp DDR5 KV[{attn_i}] invalid cold_end {ce}"));
+                    }
+                    let want_ddr5 = (ce.saturating_sub(kv.cfg.n_sink) / KV_BLOCK_TOKENS) * KV_BLOCK_BYTES;
+                    if snap.ddr5_cold_blocks[attn_i].len() != want_ddr5 {
+                        return Err(format!(
+                            "Qwen4Exp DDR5 KV[{attn_i}] bytes {} != expected {want_ddr5}",
+                            snap.ddr5_cold_blocks[attn_i].len()
+                        ));
+                    }
+                }
                 let (want_raw, want_pooled) = if index.is_some() {
                     (pos * INDEX_ROW_BYTES, (pos / 4) * INDEX_ROW_BYTES)
                 } else {
@@ -1218,6 +1328,7 @@ fn validate_snapshot(
         || attn_i != snap.attn_kv.len()
         || attn_i != snap.attn_index_raw.len()
         || attn_i != snap.attn_index_pooled.len()
+        || (expect_ddr5 && attn_i != snap.ddr5_cold_blocks.len())
         || ark_i != snap.ark_gdn.len()
     {
         return Err("Qwen4Exp snapshot has extra layers".to_owned());
@@ -1242,11 +1353,26 @@ fn validate_snapshot(
                     ms.mtp_pos
                 ));
             }
-            let Some(MixerState::Attn { kv, index }) = m.state_ref() else {
+            let Some(MixerState::Attn { kv, index, ddr5_layer }) = m.state_ref() else {
                 return Err("MTP head missing attention state".to_owned());
             };
             kv.validate_snapshot(&ms.kv, ms.mtp_pos)
                 .map_err(|e| format!("MTP KV invalid: {e}"))?;
+            if ddr5_layer.is_some() {
+                let ce = ms.kv.cold_end;
+                if ce % KV_BLOCK_TOKENS != 0 || (ce != 0 && ce < kv.cfg.n_sink) {
+                    return Err(format!("MTP DDR5 KV invalid cold_end {ce}"));
+                }
+                let want_ddr5 = (ce.saturating_sub(kv.cfg.n_sink) / KV_BLOCK_TOKENS) * KV_BLOCK_BYTES;
+                if ms.ddr5_cold_blocks.len() != want_ddr5 {
+                    return Err(format!(
+                        "MTP DDR5 KV bytes {} != expected {want_ddr5}",
+                        ms.ddr5_cold_blocks.len()
+                    ));
+                }
+            } else if !ms.ddr5_cold_blocks.is_empty() {
+                return Err("MTP snapshot has unexpected DDR5 KV bytes".to_owned());
+            }
             let (want_raw, want_pooled) = if index.is_some() {
                 (
                     ms.mtp_pos * INDEX_ROW_BYTES,
@@ -1309,6 +1435,11 @@ fn copy_snapshot_to_device(
     }
     let ctx = &model.dev.ctx;
     let stream = &model.dev.s;
+    if model.dev.ddr5_kv.is_some() {
+        // Ensure no prior async GPU decode graph is still reading the DDR5 arena before overwrite.
+        stream.synchronize()?;
+    }
+    let ddr5_kv = model.dev.ddr5_kv.as_ref();
     let mixers = &mut state.mixers;
     let ark_pool_gen = &mut state.ark_pool_gen;
     let copy_res: Result<()> = (|| {
@@ -1339,11 +1470,18 @@ fn copy_snapshot_to_device(
                     }
                     gdn_i += 1;
                 }
-                MixerState::Attn { kv, index } => {
+                MixerState::Attn { kv, index, ddr5_layer } => {
                     if kv.is_paged() {
                         kv.restore_hot_sink(stream, &snap.attn_kv[attn_i], pos)?;
                     } else {
                         kv.restore(stream, &snap.attn_kv[attn_i], pos)?;
+                    }
+                    if let Some(layer) = *ddr5_layer {
+                        let start_blk = kv.cfg.n_sink / KV_BLOCK_TOKENS;
+                        ddr5_kv
+                            .expect("DDR5 KV pool")
+                            .borrow_mut()
+                            .import_layer_blocks(layer as usize, start_blk, &snap.ddr5_cold_blocks[attn_i])?;
                     }
                     if let Some(planes) = index {
                         let raw = &snap.attn_index_raw[attn_i];
@@ -1380,11 +1518,18 @@ fn copy_snapshot_to_device(
         }
         if need_mtp {
             if let (Some(ms), Some(m)) = (&snap.mtp, &mut model.mtp) {
-                if let Some(MixerState::Attn { kv, index }) = m.state_mut() {
+                if let Some(MixerState::Attn { kv, index, ddr5_layer }) = m.state_mut() {
                     if kv.is_paged() {
                         kv.restore_hot_sink(stream, &ms.kv, ms.mtp_pos)?;
                     } else {
                         kv.restore(stream, &ms.kv, ms.mtp_pos)?;
+                    }
+                    if let Some(layer) = *ddr5_layer {
+                        let start_blk = kv.cfg.n_sink / KV_BLOCK_TOKENS;
+                        ddr5_kv
+                            .expect("DDR5 KV pool")
+                            .borrow_mut()
+                            .import_layer_blocks(layer as usize, start_blk, &ms.ddr5_cold_blocks)?;
                     }
                     if let Some(planes) = index {
                         if !ms.index_raw.is_empty() {
@@ -1799,7 +1944,7 @@ mod tests {
         let pool = dev.kv_pool.as_ref().unwrap();
         assert_eq!(pool.borrow().config().n_layers, layer + 1);
         let mtp = model.mtp.as_ref().expect("enable M3TIS_QWEN4_MTP");
-        let Some(MixerState::Attn { kv, index }) = mtp.state_ref() else { panic!("MTP attention") };
+        let Some(MixerState::Attn { kv, index, .. }) = mtp.state_ref() else { panic!("MTP attention") };
         assert!(kv.is_paged());
         assert_eq!(index.as_ref().unwrap().paging.as_ref().unwrap().layer as usize, layer);
         // A zeroed prefix can be established without running thousands of identical draft rows.
@@ -1949,12 +2094,14 @@ mod tests {
             attn_index_raw: vec![vec![5u8; pos * INDEX_ROW_BYTES]],
             attn_index_pooled: vec![vec![6u8; (pos / 4) * INDEX_ROW_BYTES]],
             ark_gdn: Vec::new(),
+            ddr5_cold_blocks: Vec::new(),
             mtp: with_mtp.then(|| MtpPrefixSnapshot {
                 kv: sample_kv(pos - 1),
                 index_raw: vec![8u8; (pos - 1) * INDEX_ROW_BYTES],
                 index_pooled: vec![9u8; ((pos - 1) / 4) * INDEX_ROW_BYTES],
                 mtp_pos: pos - 1,
                 last_stack: vec![0.25; 16],
+                ddr5_cold_blocks: Vec::new(),
             }),
             dflash: None,
             last_logits: with_logits.then(|| vec![1.5f32; 32]),
@@ -2620,6 +2767,111 @@ mod tests {
         assert_eq!(after.block_table_used, ark_snap.block_table_used);
         assert_eq!(after.global_k_used, ark_snap.global_k_used);
         assert_eq!(after.global_v_used, ark_snap.global_v_used);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_prefix_store_qwen4_ddr5_kv_roundtrip_and_isolation() {
+        use m3tis_cuda::tiered_kv::ColdKvFormat;
+
+        // 1. Fingerprint isolation across DDR5 vs BF16 vs WHT-Q4.
+        let mk_fp = |fmt: ColdKvFormat| {
+            fingerprint_from_identities(
+                "qwen4_moe",
+                2048,
+                0x1111,
+                0x2222,
+                0x3333,
+                0x4444,
+                16384,
+                TieredKvConfig::tiered(fmt, 64, 2048).with_fp16(),
+                64,
+                true,
+                40,
+                "",
+                None,
+            )
+        };
+        let fp_ddr5 = mk_fp(ColdKvFormat::CpuDdr5);
+        assert_ne!(fp_ddr5, mk_fp(ColdKvFormat::Bf16));
+        assert_ne!(fp_ddr5, mk_fp(ColdKvFormat::WhtQ4));
+        assert_ne!(fp_ddr5, mk_fp(ColdKvFormat::Int8));
+        assert_ne!(fp_ddr5, mk_fp(ColdKvFormat::KVarN2Nested));
+
+        // 2. M3TISPFX v2 disk roundtrip with FLAG_DDR5_KV (with and without MTP cold blocks).
+        let dir = std::env::temp_dir().join(format!(
+            "m3tis_qwen4_ddr5_pfx_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (i, with_mtp) in [false, true].into_iter().enumerate() {
+            let sub = dir.join(format!("case_{i}"));
+            let mut snap = sample_snapshot(with_mtp, true);
+            snap.ddr5_cold_blocks = vec![vec![0x5Au8; 2 * KV_BLOCK_BYTES]];
+            if let Some(ref mut m) = snap.mtp {
+                m.ddr5_cold_blocks = vec![0xA5u8; KV_BLOCK_BYTES];
+            }
+            {
+                let mut store =
+                    DiskPrefixStore::open(sub.clone(), DiskEngineKind::Qwen4Exp, fp_ddr5, 64 << 20)
+                        .unwrap();
+                let meta = DiskPrefixMeta {
+                    tokens: &snap.tokens,
+                    vision_spans: &snap.vision_spans,
+                    pos: snap.tokens.len(),
+                    has_logits: true,
+                    has_drafter: with_mtp,
+                    has_tiered_kv: true,
+                };
+                store.save_stream(&meta, |w| write_payload(w, &snap)).unwrap();
+            }
+            let mut reopened =
+                DiskPrefixStore::open(sub.clone(), DiskEngineKind::Qwen4Exp, fp_ddr5, 64 << 20)
+                    .unwrap();
+            let (idx, matched) = reopened
+                .find_best_keys_filtered(&snap.tokens, &[], 64, true, with_mtp)
+                .expect("expected persisted DDR5 KV entry");
+            assert_eq!(matched, snap.tokens.len());
+            let (_, body) = reopened.load_stream(idx, read_payload).unwrap();
+            assert_eq!(body.ddr5_cold_blocks, snap.ddr5_cold_blocks);
+            if with_mtp {
+                assert_eq!(
+                    body.mtp.as_ref().unwrap().ddr5_cold_blocks,
+                    snap.mtp.as_ref().unwrap().ddr5_cold_blocks
+                );
+            }
+        }
+
+        // 3. Corrupt flag combinations (DDR5 + KV_OFFLOAD or DDR5 + ARK_GDN) must be rejected.
+        for (j, bad_flags) in [FLAG_DDR5_KV | FLAG_KV_OFFLOAD, FLAG_DDR5_KV | FLAG_ARK_GDN]
+            .into_iter()
+            .enumerate()
+        {
+            let sub = dir.join(format!("bad_{j}"));
+            let tokens: Vec<i32> = (0..20).collect();
+            let mut store =
+                DiskPrefixStore::open(sub.clone(), DiskEngineKind::Qwen4Exp, fp_ddr5, 64 << 20)
+                    .unwrap();
+            let meta = DiskPrefixMeta {
+                tokens: &tokens,
+                vision_spans: &[],
+                pos: tokens.len(),
+                has_logits: true,
+                has_drafter: false,
+                has_tiered_kv: true,
+            };
+            store.save_stream(&meta, |w| write_u8(w, bad_flags)).unwrap();
+            let (idx, _) = store
+                .find_best_keys_filtered(&tokens, &[], 64, true, false)
+                .unwrap();
+            let err = store.load_stream(idx, read_payload).err().expect("conflicting flags must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,7 @@ use crate::engine::{
 use crate::glm53::{GenerateResult, LoadSummary};
 use crate::qwen35_moe::{EmbedTable, MoeRuntime, upload_direct_exl3_weight, upload_f32_tensor};
 use crate::weight_cache::PinnedUploader;
+use m3tis_cache::ddr5_kv::{DDR5_KV_GRANT_TIMEOUT_NS, Ddr5KvPool, Ddr5KvPoolConfig};
 use m3tis_cache::kv_pool::{GlobalSparseKvPool, SparseKvPoolConfig, SparseKvPoolStats};
 use m3tis_cache::{TieredExpertPool, scales::Exl3ScaleBank};
 use m3tis_cuda::ark_gdn::{
@@ -18,7 +19,7 @@ use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::sparse_kv_pool::{KV_DOORBELL_MAX_MISSES, PagedKvF16View};
-use m3tis_cuda::tiered_kv::{TieredKvConfig, TieredKvKernels, TieredKvLayer};
+use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::{
     ark_gdn::ArkGdnAdapter,
@@ -180,6 +181,42 @@ fn open_kv_pool(
         max_nvme_bytes,
         write_max_inflight: 0,
     })?;
+    Ok(Some(RefCell::new(pool)))
+}
+
+fn open_ddr5_kv(
+    ctx: &Arc<CudaContext>,
+    opts: &LoadOptions,
+    tiered_kv: TieredKvConfig,
+    n_layers: usize,
+) -> Result<Option<RefCell<Ddr5KvPool>>> {
+    if tiered_kv.cold_fmt != ColdKvFormat::CpuDdr5 {
+        return Ok(None);
+    }
+    if opts.kv_offload_mib > 0 {
+        return Err("--kv-tier ddr5 cannot be combined with --kv-offload-mib".into());
+    }
+    if opts.ark_gdn_dir.is_some() {
+        return Err("--kv-tier ddr5 cannot be combined with --ark-gdn".into());
+    }
+    if tiered_kv.n_sink % KV_BLOCK_TOKENS != 0
+        || tiered_kv.flush_block == 0
+        || tiered_kv.flush_block % KV_BLOCK_TOKENS != 0
+    {
+        return Err("--kv-tier ddr5 requires 4-token-aligned --kv-sink and flush_block".into());
+    }
+    if !tiered_kv.is_active_for(opts.max_ctx) || n_layers == 0 {
+        return Ok(None);
+    }
+    let max_blocks_per_layer = opts.max_ctx.div_ceil(KV_BLOCK_TOKENS);
+    let pool = Ddr5KvPool::new(
+        ctx,
+        Ddr5KvPoolConfig {
+            n_layers,
+            max_blocks_per_layer,
+            requested_threads: 0,
+        },
+    )?;
     Ok(Some(RefCell::new(pool)))
 }
 
@@ -765,6 +802,7 @@ enum MixerState {
     Attn {
         kv: TieredKvLayer,
         index: Option<IndexPlanes>,
+        ddr5_layer: Option<u16>,
     },
     ArkGdn {
         layer_idx: usize,
@@ -816,7 +854,23 @@ impl MixerState {
     }
 
     fn commit_trunk_kv(&mut self, d: &Device, session: Option<u64>, pos: usize, rows: usize) -> Result<()> {
-        if let Self::Attn { kv, index: Some(index) } = self && let Some(paging) = &index.paging {
+        if let Self::Attn { kv, ddr5_layer: Some(layer), .. } = self {
+            kv.on_kv_written(&d.tkv, &d.s, pos, rows)?;
+            if let Some((start, count, end)) = kv.pending_evict_range(pos + rows) {
+                d.ddr5_kv.as_ref().expect("DDR5 KV pool").borrow_mut().evict_from_hot_ring(
+                    &d.s,
+                    *layer as usize,
+                    kv.hot_k_ptr(),
+                    kv.hot_v_ptr(),
+                    kv.hot_cap,
+                    start,
+                    count / KV_BLOCK_TOKENS,
+                )?;
+                kv.advance_cold_end(end);
+            }
+            return Ok(());
+        }
+        if let Self::Attn { kv, index: Some(index), .. } = self && let Some(paging) = &index.paging {
             kv.on_kv_written(&d.tkv, &d.s, pos, rows)?;
             if let Some((start, count, end)) = kv.pending_evict_range(pos + rows) {
                 d.kv_pool.as_ref().expect("paged KV pool").borrow_mut().ingest_evicted_f16_blocks(
@@ -1237,6 +1291,7 @@ struct ArkGdnRuntime {
 
 struct Device {
     kv_pool: Option<RefCell<GlobalSparseKvPool>>,
+    ddr5_kv: Option<RefCell<Ddr5KvPool>>,
     // Weak owners let snapshots retire on eviction without doing I/O in Drop.
     kv_sessions: RefCell<Vec<(u64, Weak<u64>)>>,
     tkv: TieredKvKernels,
@@ -1590,10 +1645,21 @@ impl Qwen4ExpModel {
         } else {
             open_kv_pool(ctx, opts, depth / 4 + usize::from(with_mtp))?
         };
-        let mtp_layer = kv_pool.as_ref().map(|_| (depth / 4) as u16);
+        let ddr5_kv = open_ddr5_kv(ctx, opts, tiered_kv, depth / 4 + usize::from(with_mtp))?;
+        let mtp_layer = (kv_pool.is_some() || ddr5_kv.is_some()).then_some((depth / 4) as u16);
         if let Some(pool) = &kv_pool {
             eprintln!("[load {}] kv_offload={} MiB ({} slots)", dims.arch.as_str(),
                 opts.kv_offload_mib, pool.borrow().config().pool_slots);
+        } else if let Some(pool) = &ddr5_kv {
+            let p = pool.borrow();
+            eprintln!(
+                "[tiered-kv] ddr5 FP16 (0 MiB cold VRAM, {} CPU AVX2 threads, sinks={} hot_window={} flush_block={}, stage={:.1} MiB VRAM)",
+                p.num_threads(),
+                tiered_kv.n_sink,
+                tiered_kv.hot_window,
+                tiered_kv.flush_block,
+                p.vram_bytes() as f64 / (1024.0 * 1024.0),
+            );
         } else if (ark_gdn.is_none()
             || ark_gdn
                 .as_deref()
@@ -1617,6 +1683,7 @@ impl Qwen4ExpModel {
         };
         let dev = Device {
             kv_pool,
+            ddr5_kv,
             kv_sessions: RefCell::new(Vec::new()),
             tkv: TieredKvKernels::load(ctx)?,
             dims,
@@ -2035,18 +2102,27 @@ impl Qwen4ExpModel {
         paged_layer: Option<u16>,
     ) -> Result<MixerState> {
         let chunk = d.ds.max_rows.max(decode_graph::MAX_VERIFY_GRAPH_ROWS);
-        let (kv, paging) = if let Some(layer) = paged_layer {
+        let (kv, paging, ddr5_layer) = if let Some(layer) = paged_layer {
             cfg.hot_window = cfg.hot_window.max(2048);
             let kv = TieredKvLayer::alloc_paged(&d.ctx, cfg, max_ctx, 2, 256, chunk)?;
-            let max_blocks = d.kv_pool.as_ref().unwrap().borrow().config().max_blocks_per_layer;
-            let paging = PagedIndex {
-                layer,
-                tail_counts: d.ctx.alloc_device(max_blocks * 8)?,
-                tail_start: None,
-            };
-            (kv, Some(paging))
+            if let Some(kv_pool) = d.kv_pool.as_ref() {
+                let max_blocks = kv_pool.borrow().config().max_blocks_per_layer;
+                let paging = PagedIndex {
+                    layer,
+                    tail_counts: d.ctx.alloc_device(max_blocks * 8)?,
+                    tail_start: None,
+                };
+                (kv, Some(paging), None)
+            } else {
+                (kv, None, Some(layer))
+            }
         } else {
-            (TieredKvLayer::alloc(&d.ctx, cfg, max_ctx, 2, 256, chunk)?, None)
+            let eff_cfg = if cfg.cold_fmt == ColdKvFormat::CpuDdr5 {
+                TieredKvConfig::fp16()
+            } else {
+                cfg
+            };
+            (TieredKvLayer::alloc(&d.ctx, eff_cfg, max_ctx, 2, 256, chunk)?, None, None)
         };
         Ok(MixerState::Attn {
             kv,
@@ -2060,6 +2136,7 @@ impl Qwen4ExpModel {
             } else {
                 None
             },
+            ddr5_layer,
         })
     }
     fn allocate_state(d: &Device, layers: &[Layer], eos: i32, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<Qwen4ExpState> {
@@ -2094,7 +2171,7 @@ impl Qwen4ExpModel {
                             verify: ArkGdnVerifyBufs::new(&d.ctx, &ark.params, d.max_verify_rows())?,
                         }
                     } else {
-                        let paged_layer = d.kv_pool.as_ref().map(|_| attn_idx as u16);
+                        let paged_layer = (d.kv_pool.is_some() || d.ddr5_kv.is_some()).then_some(attn_idx as u16);
                         Self::attn_state_with_paging(d, max_ctx, tiered_kv, paged_layer)?
                     }
                 }
@@ -2198,7 +2275,13 @@ impl Device {
     }
 
     fn check_kv_fault(&self) -> Result<()> {
-        self.kv_pool.as_ref().map_or(Ok(()), |pool| pool.borrow().check_fault())
+        if let Some(pool) = &self.kv_pool {
+            pool.borrow().check_fault()?;
+        }
+        if let Some(ddr5) = &self.ddr5_kv {
+            ddr5.borrow().check_fault()?;
+        }
+        Ok(())
     }
 
     fn zeros(&self, bytes: usize) -> Result<DeviceBuf> {
@@ -2736,7 +2819,7 @@ impl Device {
                 )?;
                 self.exl(gated.ptr(), InputDType::Bf16, &g.out, r, InputDType::F32)
             }
-            (Mixer::Attn(a), MixerState::Attn { kv, index }) => {
+            (Mixer::Attn(a), MixerState::Attn { kv, index, ddr5_layer }) => {
                 let paging = index.as_ref().and_then(|p| p.paging.as_ref());
                 let paged_sparse = paging.is_some() && pos + r > DENSE_LIMIT;
                 let mut selection = None;
@@ -2811,6 +2894,21 @@ impl Device {
                 }
                 if !paged_sparse {
                     selection = self.select_blocks(x, &a.indexer, index.as_ref(), pos, r)?;
+                }
+                if let Some(layer) = *ddr5_layer
+                    && (kv.cold_len() != 0 || self.decode_position != 0)
+                {
+                    self.attend_ddr5(
+                        kv,
+                        layer as usize,
+                        q.ptr(),
+                        qg.ptr(),
+                        out.ptr(),
+                        selection.unwrap_or(0),
+                        r,
+                        pos,
+                    )?;
+                    return self.project_attn_out(out.ptr(), a, r);
                 }
                 if let (Some(paging), Some(blocks)) = (paging, selection)
                     && (kv.cold_len() != 0 || self.decode_position != 0)
@@ -3030,6 +3128,83 @@ impl Device {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_ddr5(
+        &self,
+        kv: &TieredKvLayer,
+        layer: usize,
+        q: CuDevicePtr,
+        gate: CuDevicePtr,
+        out: CuDevicePtr,
+        blocks: CuDevicePtr,
+        rows: usize,
+        pos: usize,
+    ) -> Result<()> {
+        if rows <= MAX_VERIFY_GRAPH_ROWS {
+            let pool = self.ddr5_kv.as_ref().expect("DDR5 KV pool").borrow();
+            let _guard = (self.decode_position == 0)
+                .then(|| pool.prepare_graph_replay())
+                .transpose()?;
+            let scratch = self.temp(self.q.q4_flash_scratch_bytes_for(rows))?;
+            self.q.q4_flash_decode_ddr5(
+                &self.s,
+                q,
+                gate,
+                kv.ddr5_hotsink_view(),
+                out,
+                blocks,
+                scratch.ptr(),
+                pool.doorbell_layer_dev_ptr(layer),
+                pool.fault_dev_ptr(),
+                DDR5_KV_GRANT_TIMEOUT_NS,
+                rows,
+                pos,
+                self.decode_position,
+            )?;
+            return Ok(());
+        }
+        let mut pool = self.ddr5_kv.as_ref().expect("DDR5 KV pool").borrow_mut();
+        let (sink_k, sink_v) = kv.sink_ptrs();
+        let q_dim = self.dims.q_dim;
+        let qg_dim = self.dims.qg_dim;
+        pool.run_prefill_staged(
+            &self.s,
+            layer,
+            kv.hot_k_ptr(),
+            kv.hot_v_ptr(),
+            sink_k,
+            sink_v,
+            kv.hot_cap,
+            kv.cfg.n_sink,
+            kv.cold_end(),
+            blocks,
+            rows,
+            pos,
+            |r0, r1, view| {
+                let count = r1 - r0;
+                let q_row = (r0 * q_dim * 2) as u64;
+                let g_row = (r0 * qg_dim * 2) as u64;
+                let sel = if blocks != 0 {
+                    blocks + (r0 * KV_TOP_K * 4) as u64
+                } else {
+                    0
+                };
+                self.q.sparse_gqa_paged(
+                    &self.s,
+                    q + q_row,
+                    gate + g_row,
+                    view,
+                    out + q_row,
+                    sel,
+                    count,
+                    pos + r0,
+                    0,
+                )?;
+                Ok(())
+            },
+        )
     }
 
     fn maybe_capture_attn_tap(
@@ -3870,7 +4045,8 @@ impl Qwen4ExpEngine {
         } else {
             None
         };
-        let pager_bytes = model.dev.kv_pool.as_ref().map_or(0, |pool| pool.borrow().vram_bytes());
+        let pager_bytes = model.dev.kv_pool.as_ref().map_or(0, |pool| pool.borrow().vram_bytes())
+            + model.dev.ddr5_kv.as_ref().map_or(0, |pool| pool.borrow().vram_bytes());
         let ark_scratch_bytes = model
             .dev
             .ark_gdn
@@ -3884,7 +4060,7 @@ impl Qwen4ExpEngine {
                 .iter()
                 .map(|m| match m {
                     MixerState::Gdn { conv, recurrent } => conv.len() + recurrent.len(),
-                    MixerState::Attn { kv, index } => {
+                    MixerState::Attn { kv, index, .. } => {
                         kv.vram_bytes()
                             + index
                                 .as_ref()
@@ -4102,7 +4278,9 @@ impl Qwen4ExpEngine {
                 let p = start + row;
                 if p % stride == stride - 1 {
                     let scores = engine.model.device_logits_row(&mixed, row)?;
-                    on_logits(p, &engine.model.dev.read::<f32>(&scores)?, false)?;
+                    let logits = engine.model.dev.read::<f32>(&scores)?;
+                    engine.model.dev.check_kv_fault()?;
+                    on_logits(p, &logits, false)?;
                 }
             }
             Ok(())
@@ -4128,6 +4306,12 @@ impl Qwen4ExpEngine {
             self.state.last_tail_warmup.clear();
             self.model.dev.activate_kv_session(&self.state)?;
             self.model.dev.reap_kv_sessions()?;
+        }
+        if let Some(ddr5) = &self.model.dev.ddr5_kv {
+            let p = ddr5.borrow();
+            if p.check_fault().is_err() {
+                p.recover_from_fault(&self.model.dev.s)?;
+            }
         }
         let s = &self.model.dev.s;
         let clear = |b: &DeviceBuf| s.memset_d32_async(b.ptr(), 0, b.len() / 4);
@@ -4440,6 +4624,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                             } else {
                                 SamplerInput::Scores(host_logits.clone())
                             });
+                            self.model.dev.check_kv_fault()?;
                             self.prefix_cache.record_live_after_prefill(
                                 prompt,
                                 &req_vision_keys,
@@ -4469,6 +4654,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                         } else {
                             first = Some(self.sampler_input(&scores, greedy)?);
                         }
+                        self.model.dev.check_kv_fault()?;
                     }
                 }
                 first.expect("nonempty Flash-Next prompt")
@@ -5410,6 +5596,7 @@ mod ark_gdn_tests {
                 MixerState::Attn {
                     kv: reader_kv,
                     index: Some(reader_index),
+                    ddr5_layer: None,
                 },
             ],
             ple_conv: ctx.alloc_device(16).unwrap(),

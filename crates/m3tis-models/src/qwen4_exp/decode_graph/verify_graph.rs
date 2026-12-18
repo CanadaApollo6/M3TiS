@@ -757,6 +757,7 @@ impl VerifyGraph {
         state.write_graph_position(&d.s, &self.position)?;
         let session = state.kv_session.as_deref().copied();
         let mut pool = d.kv_pool.as_ref().filter(|_| sparse).map(RefCell::borrow_mut);
+        let ddr5_pool = d.ddr5_kv.as_ref().map(RefCell::borrow);
         if self.resident {
             debug_assert!(model.all_experts_vram_resident());
             self.input_done.synchronize()?;
@@ -777,6 +778,10 @@ impl VerifyGraph {
             d.op.expand(&d.s, self.embedding.ptr(), self.x.ptr(), dims.d, rows * dims.hd)?;
             model.moe.pool.flush_dev_map_if_dirty(&d.s)?;
             let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };
+            let _ddr5_guard = ddr5_pool
+                .as_deref()
+                .map(m3tis_cache::ddr5_kv::Ddr5KvPool::prepare_graph_replay)
+                .transpose()?;
             let guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
             graph.launch(&d.s)?;
             if let Some(mut guard) = guard {
@@ -807,6 +812,10 @@ impl VerifyGraph {
             let _ = d.s.synchronize();
             return Err(error.into());
         }
+        let _ddr5_guard = ddr5_pool
+            .as_deref()
+            .map(m3tis_cache::ddr5_kv::Ddr5KvPool::prepare_graph_replay)
+            .transpose()?;
         let mut kv_guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
         let mut release = Release { words, layers, stream: &d.s, service: &self.service, armed: true };
         let graph = if sparse { self.sparse.as_ref().unwrap() } else { &self.dense };

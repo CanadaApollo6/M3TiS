@@ -35,6 +35,10 @@ pub enum ColdKvFormat {
     /// StrataFlux-KV nested 2-bit VRAM + 4-bit zero-copy pinned-RAM (`gs = 64`, 2.50 bpw VRAM =
     /// 2.00x less VRAM than `WhtQ4`, 6.40x less than BF16; 6-bit total on top `1/128` 2-token groups).
     KVarN2Nested,
+    /// Split GPU+CPU DDR5 Cold-KV Attention (Qwen4 sparse attention only): 0 MiB cold VRAM;
+    /// cold FP16 blocks live in `MADV_HUGEPAGE` host DDR5 and are evaluated concurrently by an
+    /// AVX2+F16C+FMA SpinPool via mapped-pinned doorbells inside captured CUDA Driver Graphs.
+    CpuDdr5,
 }
 
 impl ColdKvFormat {
@@ -44,6 +48,7 @@ impl ColdKvFormat {
             Self::Int8 => "int8",
             Self::WhtQ4 => "q4",
             Self::KVarN2Nested => "kvarn2",
+            Self::CpuDdr5 => "ddr5",
         }
     }
 
@@ -53,6 +58,7 @@ impl ColdKvFormat {
             "int8" | "q8" | "i8" => Some(Self::Int8),
             "q4" | "wht-q4" | "wht_q4" | "int4" => Some(Self::WhtQ4),
             "kvarn2" | "strataflux" | "q2" | "n2" => Some(Self::KVarN2Nested),
+            "ddr5" | "cpu-ddr5" | "cpu_ddr5" => Some(Self::CpuDdr5),
             _ => None,
         }
     }
@@ -149,13 +155,30 @@ pub struct TieredKvF16View {
 
 const _: () = assert!(std::mem::size_of::<TieredKvF16View>() == 96);
 
+/// By-value kernel argument for Split GPU+CPU DDR5 cold-KV attention (GPU attends sinks + hot ring only).
+/// Matches `m3tis_tkv::Ddr5HotSinkView`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Ddr5HotSinkKvF16View {
+    pub hot_k: CuDevicePtr,
+    pub hot_v: CuDevicePtr,
+    pub sink_k: CuDevicePtr,
+    pub sink_v: CuDevicePtr,
+    pub hot_cap: i32,
+    pub n_sink: i32,
+    pub cold_end: i32,
+    pub _pad: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<Ddr5HotSinkKvF16View>() == 48);
+
 impl TieredKvF16View {
     pub(crate) fn kernel<'a>(&self, funcs: &'a [CudaFunction; 3]) -> &'a CudaFunction {
         match self.cold_fmt {
             ColdKvFormat::WhtQ4 => &funcs[0],
             ColdKvFormat::Int8 => &funcs[1],
             ColdKvFormat::KVarN2Nested => &funcs[2],
-            ColdKvFormat::Bf16 => unreachable!("uniform cache has no tiered view"),
+            ColdKvFormat::Bf16 | ColdKvFormat::CpuDdr5 => unreachable!("uniform or DDR5 cache has no tiered VRAM view"),
         }
     }
 }
@@ -233,6 +256,8 @@ impl TieredKvConfig {
             ColdKvFormat::WhtQ4 => 2 * (head_dim / 2 + (head_dim / 32) * 4),
             // K + V: `D/4` 2-bit codes + `(D/64) * 4` half2 scales each (2.50 bpw VRAM; +4b in pinned RAM)
             ColdKvFormat::KVarN2Nested => 2 * (head_dim / 4 + (head_dim / 64) * 4),
+            // Cold FP16 blocks live in host DDR5 RAM (`0` bytes of cold VRAM).
+            ColdKvFormat::CpuDdr5 => 0,
         }
     }
 
@@ -1263,6 +1288,13 @@ impl TieredKvLayer {
         paged: bool,
     ) -> Result<Self> {
         let kv_dim = nh_kv * head_dim;
+        if !paged && cfg.cold_fmt == ColdKvFormat::CpuDdr5 {
+            return Err(CudaError {
+                op: "TieredKvLayer::alloc",
+                code: 1,
+                msg: "--kv-tier ddr5 is supported only on Qwen4 sparse-attention models".into(),
+            });
+        }
         if !paged && !cfg.is_active_for(max_ctx) {
             let hot_k = ctx.alloc_device(max_ctx * kv_dim * 2)?;
             let hot_v = ctx.alloc_device(max_ctx * kv_dim * 2)?;
@@ -1305,7 +1337,7 @@ impl TieredKvLayer {
                 ColdKvFormat::WhtQ4 => (head_dim / 2, (head_dim / 32) * 4, 0),
                 ColdKvFormat::Int8 => (head_dim, 4, 0),
                 ColdKvFormat::KVarN2Nested => (head_dim / 4, (head_dim / 64) * 4, head_dim / 2),
-                ColdKvFormat::Bf16 => unreachable!(),
+                ColdKvFormat::Bf16 | ColdKvFormat::CpuDdr5 => unreachable!(),
             };
             let cold_k_q = ctx.alloc_device(cold_cap * nh_kv * q_bytes_per_head)?;
             let cold_k_s = ctx.alloc_device(cold_cap * nh_kv * s_bytes_per_head)?;
@@ -1389,6 +1421,20 @@ impl TieredKvLayer {
             hot_cap: self.hot_cap as i32, n_sink: self.cfg.n_sink as i32,
             cold_end: self.cold_end as i32, cold_fmt: self.cfg.cold_fmt,
         })
+    }
+
+    pub fn ddr5_hotsink_view(&self) -> Ddr5HotSinkKvF16View {
+        let (sink_k, sink_v) = self.sink_ptrs();
+        Ddr5HotSinkKvF16View {
+            hot_k: self.hot_k.ptr(),
+            hot_v: self.hot_v.ptr(),
+            sink_k,
+            sink_v,
+            hot_cap: self.hot_cap as i32,
+            n_sink: self.cfg.n_sink as i32,
+            cold_end: self.cold_end as i32,
+            _pad: 0,
+        }
     }
 
     #[inline]
@@ -1750,7 +1796,7 @@ impl TieredKvLayer {
                         ColdKvFormat::KVarN2Nested => {
                             (self.head_dim / 4, (self.head_dim / 64) * 4, self.head_dim / 2)
                         }
-                        ColdKvFormat::Bf16 => unreachable!(),
+                        ColdKvFormat::Bf16 | ColdKvFormat::CpuDdr5 => unreachable!(),
                     };
                     let qb = cl * self.nh_kv * qb_h;
                     let sb = cl * self.nh_kv * sb_h;
@@ -1949,7 +1995,7 @@ impl TieredKvLayer {
                     ColdKvFormat::KVarN2Nested => {
                         (self.head_dim / 4, (self.head_dim / 64) * 4, self.head_dim / 2)
                     }
-                    ColdKvFormat::Bf16 => unreachable!(),
+                    ColdKvFormat::Bf16 | ColdKvFormat::CpuDdr5 => unreachable!(),
                 };
                 let exp_q = cl
                     .checked_mul(self.nh_kv)

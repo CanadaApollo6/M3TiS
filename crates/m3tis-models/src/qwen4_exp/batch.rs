@@ -388,6 +388,7 @@ impl Qwen4ExpEngine {
                 let last_rows = (tokens.len() - 1) % CHUNK + 1;
                 let scores = self.model.last_device_logits(&x, last_rows)?;
                 let host_logits = self.model.dev.read::<f32>(&scores)?;
+                self.model.dev.check_kv_fault()?;
                 if use_cache {
                     self.prefix_cache.record_live_after_prefill(
                         prompt,
@@ -937,6 +938,7 @@ impl Qwen4ExpEngine {
         let any_needs_wave = req.seqs.iter().any(branch_needs_wave);
         let single_slot_fits_all = !self.is_ark_gdn()
             && self.model.dev.kv_pool.is_none()
+            && self.model.dev.ddr5_kv.is_none()
             && flash_decode()
             && (!any_needs_wave || max_cache_wave_b >= 2)
             && req.seqs.iter().all(|spec| {
@@ -963,7 +965,9 @@ impl Qwen4ExpEngine {
             });
         if !single_slot_fits_all {
             let mut warm_shared_prefix = None;
-            if self.model.dev.kv_pool.is_some() && self.prefix_cache.enabled() {
+            if (self.model.dev.kv_pool.is_some() || self.model.dev.ddr5_kv.is_some())
+                && self.prefix_cache.enabled()
+            {
                 let mut active = req.seqs.iter().filter(|spec| {
                     effective_branch_max_tokens(prefix_len, spec.suffix_tokens.len(), spec.max_tokens, max_ctx) > 0
                 });

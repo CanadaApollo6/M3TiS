@@ -468,6 +468,7 @@ impl CacheGraph {
         let is_sparse = d.has_attn_kv() && pos >= DENSE_LIMIT;
         let session = state.kv_session.as_deref().copied();
         let mut pool = d.kv_pool.as_ref().filter(|_| is_sparse).map(RefCell::borrow_mut);
+        let ddr5_pool = d.ddr5_kv.as_ref().map(RefCell::borrow);
         if self.resident {
             debug_assert!(model.all_experts_vram_resident());
             model.moe.pool.flush_dev_map_if_dirty(&model.dev.s)?;
@@ -476,6 +477,10 @@ impl CacheGraph {
             } else {
                 &self.dense
             };
+            let _ddr5_guard = ddr5_pool
+                .as_deref()
+                .map(m3tis_cache::ddr5_kv::Ddr5KvPool::prepare_graph_replay)
+                .transpose()?;
             let guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
             graph.launch(&d.s)?;
             if let Some(mut guard) = guard {
@@ -497,6 +502,10 @@ impl CacheGraph {
         let stage_this_step = gated && self.adaptive.should_stage();
         let mut step_miss_layers = 0usize;
         let mut step_staged_used = 0usize;
+        let _ddr5_guard = ddr5_pool
+            .as_deref()
+            .map(m3tis_cache::ddr5_kv::Ddr5KvPool::prepare_graph_replay)
+            .transpose()?;
         let mut kv_guard = pool.as_deref_mut().map(|p| p.prepare_graph_replay(&d.s)).transpose()?;
         let mut grants = Grants { words, hints, layers: model.layers.len(), stream: &d.s, armed: true };
         let runtime = &mut model.moe;

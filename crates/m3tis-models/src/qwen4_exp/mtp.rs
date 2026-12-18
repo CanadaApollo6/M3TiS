@@ -173,7 +173,7 @@ impl MtpHead {
             return Ok(());
         }
         let Some(state) = &mut self.state else { return Ok(()) };
-        let MixerState::Attn { kv, index } = state else { return Ok(()) };
+        let MixerState::Attn { kv, index, .. } = state else { return Ok(()) };
         let kv_words = shift.min(kv.hot_cap) * 2 * 256 * 2 / 4;
         stream.memset_d32_async(kv.hot_k.ptr(), 0, kv_words)?;
         stream.memset_d32_async(kv.hot_v.ptr(), 0, kv_words)?;

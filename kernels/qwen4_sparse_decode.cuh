@@ -376,12 +376,25 @@ __device__ __forceinline__ void q4_flash_split_impl(
     const int start = split * q4_flash_chunk;
     if (start >= count) return;
     const int n = min(q4_flash_chunk, count - start);
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const int* rb = blocks ? blocks + row * 512 : nullptr;
+    unsigned active_mask = 0xffffffffu;
+    if constexpr (MODE == 5) {
+        int tok_lane = -1;
+        if (lane < n) tok_lane = m3tis_tkv::q4_cache_token_abs(rb, start + lane, length);
+        const bool is_gpu = (lane < n) && (tok_lane >= 0) &&
+                            (tok_lane < view.n_sink || tok_lane >= view.cold_end);
+        active_mask = __ballot_sync(0xffffffffu, is_gpu);
+        if (active_mask == 0u) {
+            const size_t head_slot = (size_t(row) * NH_Q + kv * H_PER_KV + warp) * q4_flash_splits + split;
+            if (!lane) stats[head_slot] = make_float2(-1e30f, 0.f);
+            return;
+        }
+    }
     __shared__ __align__(16) float qs[H_PER_KV][256];
     __shared__ __align__(16) half ks[q4_flash_chunk][264];
     __shared__ __align__(16) half vs[q4_flash_chunk][256];
     __shared__ __align__(16) float ps[q4_flash_chunk][H_PER_KV];
-    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
-    const int* rb = blocks ? blocks + row * 512 : nullptr;
     constexpr int per = (q4_flash_chunk * 32 + THREADS - 1) / THREADS;
     uint4 kk[per], vv[per];
     #pragma unroll
@@ -394,6 +407,9 @@ __device__ __forceinline__ void q4_flash_split_impl(
             if constexpr (std::is_same_v<View, m3tis_tkv::PagedF16View>) {
                 kk[i] = m3tis_tkv::load_paged_kv_token_f16<false>(view, token, kv, lane);
                 vv[i] = m3tis_tkv::load_paged_kv_token_f16<true>(view, token, kv, lane);
+            } else if constexpr (std::is_same_v<View, m3tis_tkv::Ddr5HotSinkView>) {
+                kk[i] = m3tis_tkv::load_ddr5_hotsink_token_f16<false>(view, token, kv, lane);
+                vv[i] = m3tis_tkv::load_ddr5_hotsink_token_f16<true>(view, token, kv, lane);
             } else if constexpr (MODE) {
                 kk[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, false>(view, token, kv, lane);
                 vv[i] = m3tis_tkv::load_tiered_kv_token_f16<256, MODE, true>(view, token, kv, lane);
@@ -438,11 +454,12 @@ __device__ __forceinline__ void q4_flash_split_impl(
         f = __half22float2(k2[3]); acc = fmaf(qb.z, f.x, acc); acc = fmaf(qb.w, f.y, acc);
     }
     float s = (part[0] + part[1]) + (part[2] + part[3]);
-    s = lane < n ? s : -1e30f;
+    const bool valid = (MODE == 5) ? (((active_mask >> lane) & 1u) != 0u) : (lane < n);
+    s = valid ? s : -1e30f;
     float m = s;
     #pragma unroll
     for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const float p = lane < n ? __expf(s - m) : 0.f;
+    const float p = valid ? __expf(s - m) : 0.f;
     float l = p;
     #pragma unroll
     for (int o = 16; o; o /= 2) l += __shfl_xor_sync(0xffffffffu, l, o);
@@ -799,3 +816,242 @@ __global__ void m3tis_qwen4_sparse_prefill_paged##SUFFIX( \
 Q4_PAGED_KERNELS(, 24)
 Q4_PAGED_KERNELS(_h16, 16)
 #undef Q4_PAGED_KERNELS
+
+// Split GPU+CPU DDR5 Cold-KV Attention (`--kv-tier ddr5`):
+// Exact shared doorbell layout mirroring `kernels/ddr5_kv_cpu.cpp`.
+extern "C++" {
+struct alignas(64) Ddr5LayerDoorbell {
+    uint64_t req_seq;
+    int32_t rows;
+    int32_t nh_q;
+    int32_t pos;
+    int32_t cold_end;
+    int32_t n_sink;
+    int32_t top_k;
+    uint64_t _pad_req[4];
+
+    uint64_t ack_seq;
+    int32_t status;
+    int32_t cold_blocks_used;
+    uint64_t _pad_ack[6];
+
+    uint16_t q_f16[8 * 24 * 256];
+    int32_t blocks[8 * 512];
+
+    float out_ml[8 * 24 * 2];
+    float out_o[8 * 24 * 256];
+};
+static_assert(offsetof(Ddr5LayerDoorbell, req_seq) == 0);
+static_assert(offsetof(Ddr5LayerDoorbell, ack_seq) == 64);
+static_assert(offsetof(Ddr5LayerDoorbell, status) == 72);
+static_assert(offsetof(Ddr5LayerDoorbell, cold_blocks_used) == 76);
+static_assert(offsetof(Ddr5LayerDoorbell, q_f16) == 128);
+static_assert(offsetof(Ddr5LayerDoorbell, blocks) == 98432);
+static_assert(offsetof(Ddr5LayerDoorbell, out_ml) == 114816);
+static_assert(offsetof(Ddr5LayerDoorbell, out_o) == 116352);
+static_assert(sizeof(Ddr5LayerDoorbell) == 312960);
+
+template<int NH_Q>
+__device__ __forceinline__ void q4_flash_combine_ddr5_impl(
+    const float* partial, const float2* stats, const half* gate, half* out,
+    const Ddr5LayerDoorbell* db, const uint32_t* fault, int pos, const int* position) {
+    __shared__ uint32_t s_fault;
+    const int pair = threadIdx.x;
+    if (!pair) {
+        uint32_t f = 0;
+        if (fault) {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(f) : "l"(fault));
+        }
+        s_fault = f;
+    }
+    __syncthreads();
+    if (s_fault != 0u) return;
+
+    if (position) pos = *position;
+    const int head = blockIdx.x, row = blockIdx.y;
+    const int length = pos + row + 1;
+    const int splits = (q4_visible_count(length) + q4_flash_chunk - 1) / q4_flash_chunk;
+    const size_t base = (size_t(row) * NH_Q + head) * q4_flash_splits;
+    __shared__ float weight[q4_flash_splits + 4];
+    __shared__ float total;
+
+    float2 ml = make_float2(-1e30f, 0.f);
+    if (pair < splits) {
+        ml = stats[base + pair];
+    } else if (pair == splits) {
+        ml = reinterpret_cast<const float2*>(db->out_ml)[row * NH_Q + head];
+    }
+    const bool active = (pair <= splits) && (ml.y > 0.f);
+    float top = active ? ml.x : -1e30f;
+    #pragma unroll
+    for (int o = 16; o; o /= 2) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    __shared__ float tops[4];
+    if (pair % 32 == 0) tops[pair / 32] = top;
+    __syncthreads();
+    top = fmaxf(fmaxf(tops[0], tops[1]), fmaxf(tops[2], tops[3]));
+
+    const float w = active ? __expf(ml.x - top) : 0.f;
+    if (pair <= q4_flash_splits) weight[pair] = w;
+    float d = w * ml.y;
+    #pragma unroll
+    for (int o = 16; o; o /= 2) d += __shfl_xor_sync(0xffffffffu, d, o);
+    __syncthreads();
+    if (pair % 32 == 0) tops[pair / 32] = d;
+    __syncthreads();
+    if (!pair) total = (tops[0] + tops[1]) + (tops[2] + tops[3]);
+    __syncthreads();
+
+    const float2* src = reinterpret_cast<const float2*>(partial) + base * 128 + pair;
+    float xs = 0.f, ys = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        const float ws = weight[s];
+        // Warp-uniform skip avoids reading uninitialized scratch for all-cold splits (NaN-safe!).
+        if (ws > 0.f) {
+            const float2 a = src[s * 128];
+            xs = fmaf(ws, a.x, xs);
+            ys = fmaf(ws, a.y, ys);
+        }
+    }
+    const float w_cpu = weight[splits];
+    if (w_cpu > 0.f) {
+        const float2 c = reinterpret_cast<const float2*>(
+            db->out_o + (size_t(row) * NH_Q + head) * 256)[pair];
+        xs = fmaf(w_cpu, c.x, xs);
+        ys = fmaf(w_cpu, c.y, ys);
+    }
+
+    const float inv = total > 0.f ? 1.f / total : 0.f;
+    const half2 g = reinterpret_cast<const half2*>(gate)[(row * NH_Q + head) * 256 + 128 + pair];
+    reinterpret_cast<half2*>(out)[(row * NH_Q + head) * 128 + pair] =
+        gate_attention(xs * inv, ys * inv, g, length / 4 > 512);
+}
+}
+
+__global__ void __launch_bounds__(256) m3tis_qwen4_ddr5_submit(
+    Ddr5LayerDoorbell* db, const half* q, const int* blocks,
+    int rows, int nh_q, int pos_fallback, int cold_end_fallback, int n_sink_fallback,
+    const int* position, const uint32_t* fault) {
+    __shared__ uint32_t s_fault;
+    const int t = threadIdx.x;
+    if (!t) {
+        uint32_t f = 0;
+        if (fault) {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(f) : "l"(fault));
+        }
+        s_fault = f;
+    }
+    __syncthreads();
+    if (s_fault != 0u) return;
+
+    const int pos = position ? position[0] : pos_fallback;
+    const int cold_end = position ? position[2] : cold_end_fallback;
+    const int n_sink = position ? position[3] : n_sink_fallback;
+    if (cold_end <= n_sink) {
+        const int n_ml = rows * nh_q;
+        for (int i = t; i < n_ml; i += blockDim.x) {
+            reinterpret_cast<float2*>(db->out_ml)[i] = make_float2(-1e30f, 0.f);
+        }
+        return;
+    }
+
+    // Coalesced copy of Q [rows, nh_q, 256] FP16 into mapped-pinned doorbell.
+    if ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u) {
+        const int n_q_vec = rows * nh_q * 32;
+        const uint4* q_src = reinterpret_cast<const uint4*>(q);
+        uint4* q_dst = reinterpret_cast<uint4*>(db->q_f16);
+        for (int i = t; i < n_q_vec; i += blockDim.x) {
+            q_dst[i] = q_src[i];
+        }
+    } else {
+        const int n_q_u16 = rows * nh_q * 256;
+        const uint16_t* q_src = reinterpret_cast<const uint16_t*>(q);
+        for (int i = t; i < n_q_u16; i += blockDim.x) {
+            db->q_f16[i] = q_src[i];
+        }
+    }
+
+    const bool need_blocks = (blocks != nullptr) && ((pos + rows) / 4 > 512);
+    if (need_blocks) {
+        if ((reinterpret_cast<uintptr_t>(blocks) & 15u) == 0u) {
+            const int n_blk_vec = rows * 128;
+            const uint4* b_src = reinterpret_cast<const uint4*>(blocks);
+            uint4* b_dst = reinterpret_cast<uint4*>(db->blocks);
+            for (int i = t; i < n_blk_vec; i += blockDim.x) {
+                b_dst[i] = b_src[i];
+            }
+        } else {
+            const int n_blk = rows * 512;
+            for (int i = t; i < n_blk; i += blockDim.x) {
+                db->blocks[i] = blocks[i];
+            }
+        }
+    }
+
+    if (!t) {
+        db->rows = rows;
+        db->nh_q = nh_q;
+        db->pos = pos;
+        db->cold_end = cold_end;
+        db->n_sink = n_sink;
+        db->top_k = need_blocks ? 512 : 0;
+    }
+    __syncthreads();
+    if (!t) {
+        const uint64_t next_seq = db->req_seq + 1ULL;
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+    }
+}
+
+__global__ void __launch_bounds__(1) m3tis_qwen4_ddr5_wait(
+    const Ddr5LayerDoorbell* db, uint32_t* fault, uint64_t timeout_ns) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    uint32_t f = 0;
+    if (fault) {
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(f) : "l"(fault));
+        if (f != 0u) return;
+    }
+    const uint64_t target = db->req_seq;
+    uint64_t ack = 0;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ack) : "l"(&db->ack_seq));
+    if (ack >= target) {
+        if (db->status != 0 && fault) {
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(fault), "r"(1u) : "memory");
+        }
+        return;
+    }
+    uint64_t t0 = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (true) {
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ack) : "l"(&db->ack_seq));
+        if (ack >= target) {
+            if (db->status != 0 && fault) {
+                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(fault), "r"(1u) : "memory");
+            }
+            return;
+        }
+        uint64_t now = 0;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (now - t0 >= timeout_ns) {
+            if (fault) {
+                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(fault), "r"(1u) : "memory");
+            }
+            return;
+        }
+        asm volatile("nanosleep.u32 100;");
+    }
+}
+
+#define Q4_DDR5_KERNELS(SUFFIX, NH) \
+__global__ __launch_bounds__(NH / 2 * 32) void m3tis_qwen4_flash_split_ddr5_hotsink##SUFFIX( \
+        const half* q, const int* blocks, float* partial, float2* stats, int pos, \
+        m3tis_tkv::Ddr5HotSinkView view, const int* position) { \
+    q4_flash_split_impl<NH, 5>(q, nullptr, nullptr, blocks, partial, stats, pos, view.hot_cap, position, view); \
+} \
+__global__ __launch_bounds__(128) void m3tis_qwen4_flash_combine_ddr5##SUFFIX( \
+        const float* partial, const float2* stats, const half* gate, half* out, \
+        const Ddr5LayerDoorbell* db, const uint32_t* fault, int pos, const int* position) { \
+    q4_flash_combine_ddr5_impl<NH>(partial, stats, gate, out, db, fault, pos, position); \
+}
+Q4_DDR5_KERNELS(, 24)
+Q4_DDR5_KERNELS(_h16, 16)
+#undef Q4_DDR5_KERNELS

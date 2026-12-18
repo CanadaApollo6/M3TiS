@@ -96,6 +96,7 @@ struct DriverApi {
     cuDevicePrimaryCtxRetain: unsafe extern "C" fn(*mut CuContext, CuDevice) -> CuResult,
     cuDevicePrimaryCtxRelease_v2: unsafe extern "C" fn(CuDevice) -> CuResult,
     cuCtxSetCurrent: unsafe extern "C" fn(CuContext) -> CuResult,
+    cuCtxSynchronize: unsafe extern "C" fn() -> CuResult,
     cuMemGetInfo_v2: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
     cuMemAlloc_v2: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cuMemFree_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
@@ -179,6 +180,7 @@ impl DriverApi {
                 cuDevicePrimaryCtxRetain: load_sym(lib, "cuDevicePrimaryCtxRetain")?,
                 cuDevicePrimaryCtxRelease_v2: load_sym(lib, "cuDevicePrimaryCtxRelease_v2")?,
                 cuCtxSetCurrent: load_sym(lib, "cuCtxSetCurrent")?,
+                cuCtxSynchronize: load_sym(lib, "cuCtxSynchronize")?,
                 cuMemGetInfo_v2: load_sym(lib, "cuMemGetInfo_v2")?,
                 cuMemAlloc_v2: load_sym(lib, "cuMemAlloc_v2")?,
                 cuMemFree_v2: load_sym(lib, "cuMemFree_v2")?,
@@ -382,6 +384,12 @@ impl CudaContext {
             ctx: Arc::clone(self),
             raw,
         })
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        unsafe {
+            self.api.check((self.api.cuCtxSynchronize)(), "cuCtxSynchronize")
+        }
     }
 }
 

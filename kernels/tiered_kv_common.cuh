@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <math.h>
 #include <type_traits>
@@ -499,6 +500,38 @@ __device__ __forceinline__ uint4 load_paged_kv_token_f16(
         if (unsigned(slot) >= unsigned(view.pool_slots)) return make_uint4(0, 0, 0, 0);
         base = view.pool_slab + size_t(slot) * 4096 + (V ? 2048 : 0);
         offset = token % view.block_tokens;
+    }
+    return reinterpret_cast<const uint4*>(base)[(size_t(offset) * 2 + head) * 32 + lane];
+}
+
+// By-value Qwen4 argument for Split GPU+CPU DDR5 cold-KV attention (GPU attends sinks + hot ring only).
+struct Ddr5HotSinkView {
+    const half *hot_k, *hot_v, *sink_k, *sink_v;
+    int hot_cap, n_sink, cold_end, _pad;
+
+    __device__ void control(const int* position) {
+        if (position) {
+            cold_end = position[2];
+            n_sink = position[3];
+        }
+    }
+};
+static_assert(sizeof(Ddr5HotSinkView) == 48);
+
+template<bool V>
+__device__ __forceinline__ uint4 load_ddr5_hotsink_token_f16(
+        const Ddr5HotSinkView& view, int token, int head, int lane) {
+    if (token < 0) return make_uint4(0, 0, 0, 0);
+    const half* base;
+    int offset;
+    if (token >= view.cold_end) {
+        base = V ? view.hot_v : view.hot_k;
+        offset = token % view.hot_cap;
+    } else if (token < view.n_sink) {
+        base = V ? view.sink_v : view.sink_k;
+        offset = token;
+    } else {
+        return make_uint4(0, 0, 0, 0);
     }
     return reinterpret_cast<const uint4*>(base)[(size_t(offset) * 2 + head) * 32 + lane];
 }

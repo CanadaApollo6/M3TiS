@@ -153,7 +153,7 @@ impl DecodeGraphs {
                 model.layers.len(),
             ));
         }
-        let result = if d.kv_pool.is_none() && std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
+        let result = if d.kv_pool.is_none() && d.ddr5_kv.is_none() && std::env::var_os("M3TIS_QWEN4_LAYER_GRAPHS").is_some() {
             LayerGraphs::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers).map(Schedule::Layers)
         } else {
             CacheGraph::capture(d, &model.layers, state, &model.moe, &model.ple, &buffers, resident).map(Schedule::Whole)

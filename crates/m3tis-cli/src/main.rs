@@ -119,7 +119,7 @@ fn print_usage() {
     eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
     eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
-    eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
+    eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16|ddr5] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
@@ -135,7 +135,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
-    eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16] [--kv-sink 64] [--kv-window 2048]");
+    eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16|ddr5] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
@@ -275,7 +275,7 @@ fn parse_weight_cache_opts(args: &[String]) -> Result<(Option<PathBuf>, f64), Bo
 fn parse_tiered_kv(args: &[String]) -> Result<TieredKvConfig, Box<dyn std::error::Error>> {
     let tier_str: String = parse_flag(args, "--kv-tier", "q4".to_string());
     let cold_fmt = ColdKvFormat::parse(&tier_str).ok_or_else(|| {
-        format!("unknown --kv-tier '{tier_str}' (expected q4|kvarn2|int8|bf16)")
+        format!("unknown --kv-tier '{tier_str}' (expected q4|kvarn2|int8|bf16|ddr5)")
     })?;
     let n_sink: usize = parse_flag(args, "--kv-sink", 64);
     let hot_window: usize = parse_flag(args, "--kv-window", 2048);
@@ -1597,6 +1597,17 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         max_ctx >= 65536
     };
     let tiered_kv = parse_tiered_kv(args)?;
+    if tiered_kv.cold_fmt == ColdKvFormat::CpuDdr5 {
+        if !arch.is_qwen4() {
+            return Err("--kv-tier ddr5 is supported by Qwen4 models".into());
+        }
+        if kv_offload_mib > 0 {
+            return Err("--kv-tier ddr5 cannot be combined with --kv-offload-mib".into());
+        }
+        if ark_gdn_dir.is_some() {
+            return Err("--kv-tier ddr5 cannot be combined with --ark-gdn".into());
+        }
+    }
     let load_opts = Glm53LoadOptions {
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
@@ -2555,6 +2566,17 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         cat.map_or(max_ctx >= 65536, |c| c.default_kv_int8 || max_ctx >= 65536)
     };
     let tiered_kv = parse_tiered_kv(args)?;
+    if tiered_kv.cold_fmt == ColdKvFormat::CpuDdr5 {
+        if detected_arch.is_some() && !is_qwen4 {
+            return Err("--kv-tier ddr5 is supported by Qwen4 models".into());
+        }
+        if kv_offload_mib > 0 {
+            return Err("--kv-tier ddr5 cannot be combined with --kv-offload-mib".into());
+        }
+        if ark_gdn_dir.is_some() {
+            return Err("--kv-tier ddr5 cannot be combined with --ark-gdn".into());
+        }
+    }
     let load_opts = LoadOptions {
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
@@ -3017,6 +3039,26 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("model preflight failed: {e}"))?;
             let ark_gdn_dir =
                 (!ark_gdn_str.trim().is_empty()).then(|| PathBuf::from(ark_gdn_str.trim()));
+            if tiered_kv.cold_fmt == ColdKvFormat::CpuDdr5 {
+                if !arch.is_qwen4() {
+                    return Err(
+                        "model preflight failed: --kv-tier ddr5 is supported by Qwen4 models"
+                            .to_owned(),
+                    );
+                }
+                if kv_offload_mib > 0 {
+                    return Err(
+                        "model preflight failed: --kv-tier ddr5 cannot be combined with --kv-offload-mib"
+                            .to_owned(),
+                    );
+                }
+                if ark_gdn_dir.is_some() {
+                    return Err(
+                        "model preflight failed: --kv-tier ddr5 cannot be combined with --ark-gdn"
+                            .to_owned(),
+                    );
+                }
+            }
             let ark_scale: f32 =
                 parse_flag_checked(serve_args, "--ark-gdn-threshold-scale", 1.0f32)
                     .map_err(|e| format!("model preflight failed: {e}"))?;
