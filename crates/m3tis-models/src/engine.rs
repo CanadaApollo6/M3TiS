@@ -38,6 +38,7 @@ pub enum ModelArch {
     Inkling2,
     Ernie55,
     Mistral5,
+    MuseGlimmer,
 }
 
 impl ModelArch {
@@ -54,6 +55,7 @@ impl ModelArch {
             ModelArch::Inkling2 => "inkling2",
             ModelArch::Ernie55 => "ernie5_5_moe",
             ModelArch::Mistral5 => "mistral5",
+            ModelArch::MuseGlimmer => "muse_glimmer",
         }
     }
 
@@ -76,6 +78,7 @@ impl ModelArch {
             ModelArch::Inkling2Loop | ModelArch::Inkling2 => ChatTemplateKind::Inkling2,
             ModelArch::Ernie55 => ChatTemplateKind::Ernie55,
             ModelArch::Mistral5 => ChatTemplateKind::Mistral5,
+            ModelArch::MuseGlimmer => ChatTemplateKind::MuseGlimmer,
         }
     }
 }
@@ -97,6 +100,8 @@ pub enum ChatTemplateKind {
     Ernie55,
     /// Mistral 5 (`NemoChonk`) Tekken v15 `[MODEL_SETTINGS]` / `[INST]` / `[THINK]` / `[TOOL_CALLS]`.
     Mistral5,
+    /// Meta Muse-Glimmer-1.5 `<|begin_of_text|><|start|>role<|message|>...<|eot|>/<|eom|>` with `<atem:function_calls>`.
+    MuseGlimmer,
 }
 
 /// Live server health snapshot returned by `GET /health`.
@@ -840,6 +845,7 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
             "inkling2" | "inkling2_text" => return Ok(ModelArch::Inkling2),
             "inkling2_loop" | "inkling2_loop_text" => return Ok(ModelArch::Inkling2Loop),
             "ernie5_5_moe" => return Ok(ModelArch::Ernie55),
+            "muse_glimmer" | "muse_glimmer_text" => return Ok(ModelArch::MuseGlimmer),
             _ => {}
         }
     }
@@ -1079,6 +1085,9 @@ pub fn preflight_engine_cpu(
         ModelArch::Mistral5 => {
             crate::mistral5::Mistral5Engine::preflight_cpu(ckpt_dir, pack_path)?;
         }
+        ModelArch::MuseGlimmer => {
+            crate::muse_glimmer::MuseGlimmerEngine::preflight_cpu(ckpt_dir)?;
+        }
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             let cfg = crate::qwen35_moe::Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
             if !cfg.is_dense {
@@ -1236,6 +1245,7 @@ pub fn open_engine(
         ModelArch::Qwen3 => Ok(Box::new(crate::dense_rope::DenseRopeEngine::load(ctx, ckpt_dir, opts)?)),
         ModelArch::Ernie55 => Ok(Box::new(crate::ernie55::Ernie55Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Mistral5 => Ok(Box::new(crate::mistral5::Mistral5Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
+        ModelArch::MuseGlimmer => Ok(Box::new(crate::muse_glimmer::MuseGlimmerEngine::load(ctx, ckpt_dir, opts)?)),
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?))
         }

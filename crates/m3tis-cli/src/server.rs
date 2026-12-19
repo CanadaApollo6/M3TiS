@@ -12,12 +12,13 @@ use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
     ernie55, format_ernie55_messages_segments_with_spans, format_glm53_messages_with_spans,
     format_inkling2_messages_segments_with_spans, format_mistral5_messages_segments_with_spans,
-    format_qwen35_messages_segments_with_spans, format_qwen38_messages_segments_with_spans,
-    format_qwen4_messages_segments_with_spans, parse_ernie55_tools, parse_openai_message_content,
-    parse_openai_tools, parse_openai_tools_ernie55, parse_tool_call_args_kv, ControlTag,
-    Ernie55StreamParser, Glm53StreamParser, Inkling2StreamParser, MessagePayloadSpan,
-    Mistral5ControlTag, Mistral5StreamParser, ParsedToolCall, PromptSegment, RichChatMessage,
-    StreamDelta, ToolCallMsg, ToolSpec,
+    format_muse_glimmer_messages_segments_with_spans, format_qwen35_messages_segments_with_spans,
+    format_qwen38_messages_segments_with_spans, format_qwen4_messages_segments_with_spans,
+    parse_ernie55_tools, parse_openai_message_content, parse_openai_tools,
+    parse_openai_tools_ernie55, parse_tool_call_args_kv, ControlTag, Ernie55StreamParser,
+    Glm53StreamParser, Inkling2StreamParser, MessagePayloadSpan, Mistral5ControlTag,
+    Mistral5StreamParser, MuseGlimmerControlTag, MuseGlimmerStreamParser, ParsedToolCall,
+    PromptSegment, RichChatMessage, StreamDelta, ToolCallMsg, ToolSpec,
 };
 use m3tis_format::image::{decode_image_url_with_budget, pixtral_image_tokens, DecodedImage};
 use m3tis_format::json::{json_quote, parse_json, JsonVal};
@@ -564,6 +565,18 @@ fn render_chat_segments_with_spans(
             enable_thinking,
             reasoning_effort,
         ),
+        ChatTemplateKind::MuseGlimmer => {
+            if has_images {
+                Err("Muse-Glimmer vision encoder (Phase 2) is not yet enabled in this build".to_owned())
+            } else {
+                format_muse_glimmer_messages_segments_with_spans(
+                    messages,
+                    tools,
+                    enable_thinking,
+                    reasoning_effort,
+                )
+            }
+        }
     }
 }
 
@@ -2058,6 +2071,38 @@ impl Mistral5ControlIds {
     }
 }
 
+/// Dedicated Muse-Glimmer structural token IDs driving [`MuseGlimmerStreamParser`].
+#[derive(Debug, Clone, Copy)]
+struct MuseGlimmerControlIds {
+    tags: [(Option<i32>, MuseGlimmerControlTag); 3],
+    turn_ends: [Option<i32>; 2],
+}
+
+impl MuseGlimmerControlIds {
+    fn from_tokenizer(tokenizer: &BpeTokenizer) -> Self {
+        let tags = [
+            MuseGlimmerControlTag::Start,
+            MuseGlimmerControlTag::Message,
+            MuseGlimmerControlTag::Eom,
+        ]
+        .map(|tag| (tokenizer.token_id(tag.as_str()), tag));
+        Self {
+            tags,
+            turn_ends: [
+                tokenizer.token_id("<|eot|>").or(Some(200_008)),
+                tokenizer.token_id("<|end_of_text|>").or(Some(200_001)),
+            ],
+        }
+    }
+
+    fn classify(&self, tid: i32) -> Option<MuseGlimmerControlTag> {
+        self.tags
+            .iter()
+            .find(|(id, _)| *id == Some(tid))
+            .map(|&(_, tag)| tag)
+    }
+}
+
 /// Per-choice token decoder + stop matcher + reasoning/tool parser shared by both SSE and JSON paths.
 struct ChoiceDecoder {
     dec: StreamDecoder,
@@ -2067,6 +2112,8 @@ struct ChoiceDecoder {
     ernie_parser: Option<Ernie55StreamParser>,
     mistral_parser: Option<Mistral5StreamParser>,
     mistral_controls: Option<Mistral5ControlIds>,
+    muse_parser: Option<MuseGlimmerStreamParser>,
+    muse_controls: Option<MuseGlimmerControlIds>,
     controls: Option<ControlIds>,
     skip_special_decode: bool,
     consumed_toks: usize,
@@ -2086,16 +2133,19 @@ impl ChoiceDecoder {
         let is_inkling2 = chat_template == ChatTemplateKind::Inkling2;
         let is_ernie55 = chat_template == ChatTemplateKind::Ernie55;
         let is_mistral5 = chat_template == ChatTemplateKind::Mistral5;
+        let is_muse = chat_template == ChatTemplateKind::MuseGlimmer;
         Self {
             dec: StreamDecoder::new(),
             matcher: StopMatcher::new(stop_seqs),
-            glm_parser: (!is_inkling2 && !is_ernie55 && !is_mistral5)
+            glm_parser: (!is_inkling2 && !is_ernie55 && !is_mistral5 && !is_muse)
                 .then(|| Glm53StreamParser::new(enable_thinking, tools, call_prefix)),
             ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(call_prefix)),
             ernie_parser: is_ernie55
                 .then(|| Ernie55StreamParser::new(enable_thinking, tools, call_prefix)),
             mistral_parser: is_mistral5.then(|| Mistral5StreamParser::new(call_prefix)),
             mistral_controls: is_mistral5.then(|| Mistral5ControlIds::from_tokenizer(tokenizer)),
+            muse_parser: is_muse.then(|| MuseGlimmerStreamParser::new(tools, call_prefix)),
+            muse_controls: is_muse.then(|| MuseGlimmerControlIds::from_tokenizer(tokenizer)),
             controls: ControlIds::for_template(chat_template, tokenizer),
             skip_special_decode: !is_inkling2,
             consumed_toks: 0,
@@ -2111,6 +2161,8 @@ impl ChoiceDecoder {
         if let Some(ref mut p) = self.ink_parser {
             out.extend(p.push(text));
         } else if let Some(ref mut p) = self.mistral_parser {
+            out.extend(p.push_literal(text));
+        } else if let Some(ref mut p) = self.muse_parser {
             out.extend(p.push_literal(text));
         } else {
             out.extend(self.glm_parser.as_mut().unwrap().push(text));
@@ -2143,6 +2195,51 @@ impl ChoiceDecoder {
     }
 
     fn push_token(&mut self, tokenizer: &BpeTokenizer, tok_id: i32) -> (Vec<StreamDelta>, bool) {
+        if let Some(mc) = self.muse_controls {
+            if mc.turn_ends.contains(&Some(tok_id)) {
+                self.turn_ended = true;
+                self.stopped = true;
+                return (Vec::new(), true);
+            }
+            self.consumed_toks += 1;
+            let mut deltas = Vec::new();
+            if let Some(tag) = mc.classify(tok_id) {
+                let tail = self.dec.flush();
+                let in_hdr = self.muse_parser.as_ref().unwrap().is_in_hidden_header();
+                if in_hdr {
+                    if !tail.is_empty() {
+                        deltas.extend(self.muse_parser.as_mut().unwrap().push_literal(&tail));
+                    }
+                } else {
+                    if !tail.is_empty() && !self.matcher.matched() {
+                        let (ready, hit_stop) = self.matcher.push(&tail);
+                        self.feed_text(&ready, &mut deltas);
+                        if hit_stop {
+                            self.stopped = true;
+                            return (deltas, true);
+                        }
+                    }
+                    let pending = self.matcher.finish();
+                    self.feed_text(&pending, &mut deltas);
+                }
+                deltas.extend(self.muse_parser.as_mut().unwrap().push_control_tag(tag));
+                return (deltas, false);
+            }
+            let piece = self.dec.push(tokenizer, tok_id, true);
+            if piece.is_empty() {
+                return (deltas, false);
+            }
+            if self.muse_parser.as_ref().unwrap().is_in_hidden_header() {
+                deltas.extend(self.muse_parser.as_mut().unwrap().push_literal(&piece));
+                return (deltas, false);
+            }
+            let (ready, hit_stop) = self.matcher.push(&piece);
+            self.feed_text(&ready, &mut deltas);
+            if hit_stop {
+                self.stopped = true;
+            }
+            return (deltas, hit_stop);
+        }
         if let Some(mc) = self.mistral_controls {
             if mc.turn_end == Some(tok_id) {
                 self.turn_ended = true;
@@ -2244,15 +2341,27 @@ impl ChoiceDecoder {
             return deltas;
         }
         let tail_piece = self.dec.flush();
-        if !tail_piece.is_empty() && !self.matcher.matched() {
-            let (ready, _) = self.matcher.push(&tail_piece);
-            self.feed_text(&ready, &mut deltas);
+        let muse_in_hdr = self
+            .muse_parser
+            .as_ref()
+            .is_some_and(MuseGlimmerStreamParser::is_in_hidden_header);
+        if muse_in_hdr {
+            if !tail_piece.is_empty() {
+                deltas.extend(self.muse_parser.as_mut().unwrap().push_literal(&tail_piece));
+            }
+        } else {
+            if !tail_piece.is_empty() && !self.matcher.matched() {
+                let (ready, _) = self.matcher.push(&tail_piece);
+                self.feed_text(&ready, &mut deltas);
+            }
+            let tail = self.matcher.finish();
+            self.feed_text(&tail, &mut deltas);
         }
-        let tail = self.matcher.finish();
-        self.feed_text(&tail, &mut deltas);
         if let Some(ref mut p) = self.ink_parser {
             deltas.extend(p.finish());
         } else if let Some(ref mut p) = self.mistral_parser {
+            deltas.extend(p.finish());
+        } else if let Some(ref mut p) = self.muse_parser {
             deltas.extend(p.finish());
         } else {
             deltas.extend(self.glm_parser.as_mut().unwrap().finish());
@@ -2267,6 +2376,8 @@ impl ChoiceDecoder {
             p.tool_call_count()
         } else if let Some(ref p) = self.mistral_parser {
             p.tool_call_count()
+        } else if let Some(ref p) = self.muse_parser {
+            p.tool_call_count()
         } else {
             self.glm_parser.as_ref().unwrap().tool_call_count()
         }
@@ -2277,6 +2388,9 @@ impl ChoiceDecoder {
             return p.has_truncated_tool_call();
         }
         if let Some(ref p) = self.mistral_parser {
+            return p.has_truncated_tool_call();
+        }
+        if let Some(ref p) = self.muse_parser {
             return p.has_truncated_tool_call();
         }
         self.glm_parser
@@ -4537,6 +4651,70 @@ mod tests {
         let (_, content, calls) = collect_choice(&mut dec, &tok, &[17, 106, 107, 108]);
         assert!(content.is_empty() && calls.is_empty());
         assert_eq!(dec.finish_reason("length"), "length");
+    }
+
+    #[test]
+    fn muse_glimmer_choice_decoder_recipients_and_atem_calls() {
+        let tok = BpeTokenizer::from_json_bytes(
+            r#"{
+            "model": {
+                "vocab": {
+                    "Ġto=self": 100, "plan": 101, "assistant": 102, "Ġto=read": 103,
+                    "<atem:function_calls>Ċ<atem:invokeĠname=\"read\">Ċ<atem:parameterĠname=\"path\">foo.rs</atem:parameter>Ċ</atem:invoke>Ċ</atem:function_calls>": 104,
+                    "Ġto=user": 105, "Done!": 106
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 200000, "content": "<|begin_of_text|>", "special": true},
+                {"id": 200001, "content": "<|end_of_text|>", "special": true},
+                {"id": 200007, "content": "<|eom|>", "special": true},
+                {"id": 200008, "content": "<|eot|>", "special": true},
+                {"id": 200022, "content": "<|start|>", "special": true},
+                {"id": 200023, "content": "<|message|>", "special": true}
+            ]
+        }"#
+            .as_bytes(),
+        )
+        .unwrap();
+        let tools_json = parse_json(
+            br#"[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]"#,
+        )
+        .unwrap();
+        let tools = parse_openai_tools(Some(&tools_json));
+
+        let mut dec = ChoiceDecoder::new(
+            ChatTemplateKind::MuseGlimmer,
+            &tok,
+            true,
+            &tools,
+            vec![],
+            "call_mg",
+        );
+        let ids = [100, 200023, 101, 200007, 200022, 102, 103, 200023, 104, 200008, 106];
+        let (reasoning, content, calls) = collect_choice(&mut dec, &tok, &ids);
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments_json, r#"{"path":"foo.rs"}"#);
+        assert_eq!(dec.finish_reason("length"), "tool_calls");
+
+        // Stop string `"user"` must NOT match the hidden recipient header ` to=user`,
+        // while `"Done"` DOES stop visible body text cleanly!
+        let mut dec_stop = ChoiceDecoder::new(
+            ChatTemplateKind::MuseGlimmer,
+            &tok,
+            true,
+            &tools,
+            vec!["user".to_owned()],
+            "call_mg2",
+        );
+        let ids_user = [105, 200023, 106, 200008];
+        let (r2, c2, tc2) = collect_choice(&mut dec_stop, &tok, &ids_user);
+        assert_eq!((r2.as_str(), c2.as_str()), ("", "Done!"));
+        assert!(tc2.is_empty());
+        assert_eq!(dec_stop.finish_reason("length"), "stop");
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub struct ToolSpec {
     pub ernie55_json: String,
     /// Mistral 5 v15 tool entry (`{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}`).
     pub mistral5_json: String,
+    /// Muse-Glimmer-1.5 function schema line (`{"name": ..., "description": ..., "parameters": ...}` with `additionalProperties: false` injected when absent).
+    pub muse_glimmer_json: String,
     pub defer_loading: bool,
     pub param_types: HashMap<String, ToolParamType>,
     /// Every type each parameter accepts, with unions and local `$ref`s resolved (ERNIE-5.5).
@@ -323,6 +325,26 @@ fn parse_openai_tools_impl(tools_val: Option<&JsonVal>, ernie55: bool) -> Vec<To
             ("type".to_owned(), JsonVal::Str(tool_type.to_owned())),
         ])
         .to_json_compact();
+        let mg_params_json = match &params_val {
+            JsonVal::Null => {
+                r#"{"type": "object", "properties": {}, "additionalProperties": false}"#.to_owned()
+            }
+            JsonVal::Obj(entries) if entries.is_empty() => {
+                r#"{"type": "object", "properties": {}, "additionalProperties": false}"#.to_owned()
+            }
+            JsonVal::Obj(entries) if !entries.iter().any(|(k, _)| k == "additionalProperties") => {
+                let mut cloned = entries.clone();
+                cloned.push(("additionalProperties".to_owned(), JsonVal::Bool(false)));
+                JsonVal::Obj(cloned).to_json_spaced()
+            }
+            other => other.to_json_spaced(),
+        };
+        let muse_glimmer_json = format!(
+            "{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+            json_quote(name),
+            json_quote(desc_str),
+            mg_params_json
+        );
         let mistral5_json = JsonVal::Obj(vec![
             ("type".to_owned(), JsonVal::Str(tool_type.to_owned())),
             (
@@ -371,6 +393,7 @@ fn parse_openai_tools_impl(tools_val: Option<&JsonVal>, ernie55: bool) -> Vec<To
             inkling2_json,
             ernie55_json,
             mistral5_json,
+            muse_glimmer_json,
             defer_loading,
             param_types,
             param_type_sets,
@@ -3976,6 +3999,608 @@ impl Mistral5StreamParser {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Meta Muse-Glimmer-1.5 Chat Template & Streaming Parser (`<atem:function_calls>`)
+// -----------------------------------------------------------------------------
+
+fn mg_esc(s: &str) -> String {
+    s.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn mg_esc_header(s: &str) -> String {
+    mg_esc(s).replace('\r', " ").replace('\n', " ")
+}
+
+fn mg_esc_attr(s: &str) -> String {
+    mg_esc_header(s)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn mg_unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub fn resolve_muse_glimmer_reasoning_strength(
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<u32, String> {
+    if let Some(raw) = reasoning_effort {
+        let low = raw.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            return match low.as_str() {
+                "low" => Ok(8),
+                "medium" => Ok(32),
+                "high" => Ok(256),
+                "xhigh" => Ok(512),
+                other => Err(format!(
+                    "unsupported Muse-Glimmer reasoning_effort '{other}' (expected low, medium, high, or xhigh)"
+                )),
+            };
+        }
+    }
+    Ok(if enable_thinking { 512 } else { 8 })
+}
+
+fn mg_render_tool_defs(tools: &[ToolSpec]) -> String {
+    let mut out = String::new();
+    out.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+    out.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+    out.push_str("Here are the functions available in JSONSchema format:\n");
+    out.push_str("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas");
+    for t in tools {
+        out.push('\n');
+        out.push_str(&mg_esc(&t.muse_glimmer_json));
+    }
+    out.push_str("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+    out.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+    out.push_str("to=example_tool_name_1.example_function_name_1\n\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n");
+    out.push_str("<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n");
+    out.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("to=example_tool_name_2.example_function_name_2\n\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n");
+    out.push_str("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n");
+    out.push_str("<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n");
+    out.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("Tool Use Constraints:\n");
+    out.push_str("You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+    out
+}
+
+fn mg_render_valid_recipients(tools: &[ToolSpec]) -> String {
+    let mut out = String::new();
+    let mut recipients = vec!["\"self\"".to_owned(), "\"commentary\"".to_owned()];
+    out.push_str("Use the appropriate recipient for each message:\n\n");
+    out.push_str("- \"self\": private reasoning and tool planning.\n");
+    out.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    if let Some(first) = tools.first() {
+        recipients.push(format!("\"{}\"", mg_esc_header(&format!("[func_name] (e.g., {})", first.name))));
+        out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recipients.push("\"user\"".to_owned());
+    out.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
+    out.push_str("\n# Valid recipients: ");
+    out.push_str(&recipients.join(", "));
+    out.push('.');
+    out
+}
+
+fn mg_render_atem_call(tc: &ToolCallMsg) -> String {
+    let mut out = String::new();
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"");
+    out.push_str(&mg_esc_attr(&tc.name));
+    out.push_str("\">\n");
+    for (k, v) in &tc.args_kv {
+        out.push_str("<atem:parameter name=\"");
+        out.push_str(&mg_esc_attr(k));
+        out.push_str("\">");
+        out.push_str(&mg_esc(v));
+        out.push_str("</atem:parameter>\n");
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+pub fn format_muse_glimmer_messages_segments(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<Vec<PromptSegment>, String> {
+    let (segs, _) = format_muse_glimmer_messages_segments_with_spans(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_effort,
+    )?;
+    Ok(segs)
+}
+
+fn push_mg_literal(segs: &mut Vec<PromptSegment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(PromptSegment::LiteralText(last)) = segs.last_mut() {
+        last.push_str(text);
+    } else {
+        segs.push(PromptSegment::LiteralText(text.to_owned()));
+    }
+}
+
+fn push_tracked_mg_literal(
+    segs: &mut Vec<PromptSegment>,
+    spans: &mut Vec<MessagePayloadSpan>,
+    msg_idx: usize,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (seg_idx, byte_start) = match segs.last() {
+        Some(PromptSegment::LiteralText(last)) => (segs.len() - 1, last.len()),
+        _ => (segs.len(), 0),
+    };
+    push_mg_literal(segs, text);
+    spans.push(MessagePayloadSpan {
+        msg_idx,
+        seg_idx,
+        byte_start,
+        byte_end: byte_start + text.len(),
+    });
+}
+
+pub fn format_muse_glimmer_messages_segments_with_spans(
+    messages: &[RichChatMessage],
+    tools: &[ToolSpec],
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<PromptSegment>, Vec<MessagePayloadSpan>), String> {
+    let strength = resolve_muse_glimmer_reasoning_strength(enable_thinking, reasoning_effort)?;
+    let mut segs: Vec<PromptSegment> = Vec::new();
+    let mut spans: Vec<MessagePayloadSpan> = Vec::new();
+
+    let (instructions, rest_start) = if let Some(m0) = messages.first() {
+        if m0.role == "system" || m0.role == "developer" {
+            let rewritten = mg_esc(&m0.content)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            (Some(rewritten), 1usize)
+        } else {
+            (None, 0usize)
+        }
+    } else {
+        (None, 0usize)
+    };
+
+    let has_explicit_strength = instructions
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("reasoning strength:"));
+    let mut sys_tail: Vec<String> = Vec::new();
+    if !tools.is_empty() {
+        sys_tail.push(mg_render_tool_defs(tools));
+    }
+    if !has_explicit_strength {
+        sys_tail.push(format!("Reasoning strength: {strength}."));
+    }
+    sys_tail.push(mg_render_valid_recipients(tools));
+
+    segs.push(PromptSegment::Text("<|begin_of_text|><|start|>system<|message|>".to_owned()));
+    push_mg_literal(
+        &mut segs,
+        "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n",
+    );
+    if let Some(inst) = instructions {
+        if !inst.is_empty() {
+            // Include the trailing `\n\n` separator in the tracked span so a trailing `.`
+            // never merges across a BPE boundary when `cache_ops` drops the system prompt.
+            push_tracked_mg_literal(&mut segs, &mut spans, 0, &format!("{inst}\n\n"));
+        }
+    }
+    push_mg_literal(&mut segs, &sys_tail.join("\n\n"));
+    segs.push(PromptSegment::Text("<|eot|>".to_owned()));
+
+    let rest = &messages[rest_start..];
+    for (idx, msg) in rest.iter().enumerate() {
+        let orig_idx = rest_start + idx;
+        let next_same_role = rest.get(idx + 1).is_some_and(|n| n.role == msg.role);
+        let end_tok = if next_same_role { "<|eom|>" } else { "<|eot|>" };
+
+        match msg.role.as_str() {
+            "system" | "developer" => {
+                segs.push(PromptSegment::Text(format!("<|start|>{}<|message|>", msg.role)));
+                let body = mg_esc(&msg.content);
+                push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &body);
+                segs.push(PromptSegment::Text("<|eot|>".to_owned()));
+            }
+            "user" => {
+                segs.push(PromptSegment::Text("<|start|>user<|message|>".to_owned()));
+                if msg.content_parts.is_empty() {
+                    let body = mg_esc(&msg.content);
+                    push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &body);
+                } else {
+                    let mut text_run = String::new();
+                    for part in &msg.content_parts {
+                        match part {
+                            ChatContentPart::Text(t) => {
+                                text_run.push_str(&mg_esc(t));
+                            }
+                            ChatContentPart::Image(image_idx) => {
+                                if !text_run.is_empty() {
+                                    push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &text_run);
+                                    text_run.clear();
+                                }
+                                segs.push(PromptSegment::ImagePlaceholder {
+                                    image_idx: *image_idx,
+                                });
+                            }
+                        }
+                    }
+                    if !text_run.is_empty() {
+                        push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &text_run);
+                    }
+                }
+                segs.push(PromptSegment::Text("<|eot|>".to_owned()));
+            }
+            "tool" => {
+                let mut tname = String::new();
+                if let Some(ref tcid) = msg.tool_call_id {
+                    for m in messages {
+                        for tc in &m.tool_calls {
+                            if &tc.id == tcid {
+                                tname = tc.name.clone();
+                            }
+                        }
+                    }
+                    if tname.is_empty() {
+                        tname = tcid.clone();
+                    }
+                }
+                if tname.is_empty() {
+                    tname = "tool".to_owned();
+                }
+                segs.push(PromptSegment::Text("<|start|>".to_owned()));
+                push_mg_literal(&mut segs, &format!("tool {}", mg_esc_header(&tname)));
+                segs.push(PromptSegment::Text("<|message|>".to_owned()));
+                // Build and track the entire `<tool_output>...</tool_output>` block as one
+                // LiteralText segment so BPE merges match `chat_template.jinja` AND `cache_ops`
+                // drops never split across a BPE boundary between tag and body.
+                let full_tool_out = format!(
+                    "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                    mg_esc_attr(&tname),
+                    mg_esc(&msg.content),
+                );
+                push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &full_tool_out);
+                segs.push(PromptSegment::Text("<|eot|>".to_owned()));
+            }
+            "assistant" => {
+                let mut has_reasoning = false;
+                if let Some(ref rc) = msg.reasoning_content {
+                    if !rc.is_empty() {
+                        has_reasoning = true;
+                        segs.push(PromptSegment::Text("<|start|>assistant to=self<|message|>".to_owned()));
+                        let body = mg_esc(rc);
+                        push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &body);
+                        segs.push(PromptSegment::Text("<|eom|>".to_owned()));
+                    }
+                }
+                let body = mg_esc(&msg.content);
+                if !msg.tool_calls.is_empty() {
+                    if !body.is_empty() {
+                        segs.push(PromptSegment::Text(
+                            "<|start|>assistant to=commentary<|message|>".to_owned(),
+                        ));
+                        push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &body);
+                        segs.push(PromptSegment::Text("<|eom|>".to_owned()));
+                    }
+                    for (tci, tc) in msg.tool_calls.iter().enumerate() {
+                        let is_last_tc = tci + 1 == msg.tool_calls.len();
+                        segs.push(PromptSegment::Text("<|start|>".to_owned()));
+                        push_mg_literal(
+                            &mut segs,
+                            &format!("assistant to={}", mg_esc_header(&tc.name)),
+                        );
+                        segs.push(PromptSegment::Text("<|message|>".to_owned()));
+                        push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &mg_render_atem_call(tc));
+                        segs.push(PromptSegment::Text(
+                            if is_last_tc { end_tok } else { "<|eom|>" }.to_owned(),
+                        ));
+                    }
+                } else if !body.is_empty() || !has_reasoning {
+                    segs.push(PromptSegment::Text("<|start|>assistant to=user<|message|>".to_owned()));
+                    push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &body);
+                    segs.push(PromptSegment::Text("<|eot|>".to_owned()));
+                }
+            }
+            other => {
+                return Err(format!("unsupported message role '{other}'"));
+            }
+        }
+    }
+
+    segs.push(PromptSegment::Text("<|start|>assistant".to_owned()));
+    Ok((segs, spans))
+}
+
+/// Special structural tokens driving [`MuseGlimmerStreamParser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuseGlimmerControlTag {
+    Start,   // <|start|> (200022)
+    Message, // <|message|> (200023)
+    Eom,     // <|eom|> (200007)
+}
+
+impl MuseGlimmerControlTag {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MuseGlimmerControlTag::Start => "<|start|>",
+            MuseGlimmerControlTag::Message => "<|message|>",
+            MuseGlimmerControlTag::Eom => "<|eom|>",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MuseGlimmerParseMode {
+    /// Collecting header between `<|start|>` (or initial `<|start|>assistant`) and `<|message|>`.
+    Header(String),
+    /// `to=self` private reasoning.
+    Reasoning,
+    /// `to=user` or `to=commentary` visible content.
+    Content,
+    /// `to=<tool_name>` buffering `<atem:function_calls>...</atem:function_calls>`.
+    ToolBody { recipient: String, buf: String },
+    /// After `<|eom|>`, waiting for next `<|start|>`.
+    BetweenMessages,
+}
+
+pub struct MuseGlimmerStreamParser {
+    mode: MuseGlimmerParseMode,
+    tool_types: HashMap<String, HashMap<String, ToolParamType>>,
+    id_prefix: String,
+    call_counter: usize,
+    truncated_tool_call: bool,
+}
+
+impl MuseGlimmerStreamParser {
+    pub fn new(tools: &[ToolSpec], id_prefix: &str) -> Self {
+        let mut tool_types = HashMap::with_capacity(tools.len());
+        for t in tools {
+            tool_types.insert(t.name.clone(), t.param_types.clone());
+        }
+        Self {
+            mode: MuseGlimmerParseMode::Header(String::new()),
+            tool_types,
+            id_prefix: id_prefix.to_owned(),
+            call_counter: 0,
+            truncated_tool_call: false,
+        }
+    }
+
+    pub fn tool_call_count(&self) -> usize {
+        self.call_counter
+    }
+
+    pub fn has_truncated_tool_call(&self) -> bool {
+        self.truncated_tool_call
+    }
+
+    /// True while collecting the hidden recipient header between `<|start|>` and `<|message|>`.
+    /// Callers skip stop-string matching on hidden header text so `stop: ["user"]` cannot
+    /// match `to=user` and abort an empty response.
+    pub fn is_in_hidden_header(&self) -> bool {
+        matches!(self.mode, MuseGlimmerParseMode::Header(_))
+    }
+
+    fn parse_recipient(header: &str) -> &str {
+        if let Some(pos) = header.find("to=") {
+            header[pos + 3..].trim()
+        } else {
+            ""
+        }
+    }
+
+    fn parse_atem_body(&mut self, recipient: &str, body: &str, final_flush: bool) -> Vec<StreamDelta> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            if final_flush {
+                self.truncated_tool_call = true;
+            }
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut rest = trimmed;
+        let mut found_any = false;
+        while let Some(inv_pos) = rest.find("<atem:invoke") {
+            let after_tag = &rest[inv_pos + "<atem:invoke".len()..];
+            let Some(gt) = after_tag.find('>') else {
+                self.truncated_tool_call = true;
+                break;
+            };
+            let attr_part = &after_tag[..gt];
+            if attr_part.contains('<') {
+                self.truncated_tool_call = true;
+                break;
+            }
+            let name = Self::extract_name_attr(attr_part)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| recipient.to_owned());
+            let schema_types = self.tool_types.get(&name);
+            let mut args_json = String::from("{");
+            let mut first = true;
+            let mut cur = &after_tag[gt + 1..];
+            let mut invoke_ok = false;
+
+            // Scan `<atem:parameter ...>...</atem:parameter>` sequentially before matching `</atem:invoke>`.
+            // This both prevents a literal `</atem:invoke>` inside a parameter value from terminating
+            // the call early and ensures any unclosed/malformed parameter aborts the call as truncated.
+            loop {
+                cur = cur.trim_start();
+                if let Some(after_end) = cur.strip_prefix("</atem:invoke>") {
+                    rest = after_end;
+                    invoke_ok = true;
+                    break;
+                }
+                if let Some(after_ptag) = cur.strip_prefix("<atem:parameter") {
+                    let Some(pgt) = after_ptag.find('>') else {
+                        self.truncated_tool_call = true;
+                        break;
+                    };
+                    let p_attr = &after_ptag[..pgt];
+                    if p_attr.contains('<') {
+                        self.truncated_tool_call = true;
+                        break;
+                    }
+                    let Some(key) = Self::extract_name_attr(p_attr).filter(|k| !k.is_empty()) else {
+                        self.truncated_tool_call = true;
+                        break;
+                    };
+                    let after_open = &after_ptag[pgt + 1..];
+                    let Some(pe) = after_open.find("</atem:parameter>") else {
+                        self.truncated_tool_call = true;
+                        break;
+                    };
+                    let raw_val = &after_open[..pe];
+                    if raw_val.contains("<atem:parameter") {
+                        self.truncated_tool_call = true;
+                        break;
+                    }
+                    cur = &after_open[pe + "</atem:parameter>".len()..];
+                    if !first {
+                        args_json.push(',');
+                    }
+                    first = false;
+                    args_json.push_str(&json_quote(&key));
+                    args_json.push(':');
+                    let expected = schema_types
+                        .and_then(|m| m.get(&key))
+                        .copied()
+                        .unwrap_or(ToolParamType::Any);
+                    args_json.push_str(&format_typed_arg_value(raw_val, expected));
+                    continue;
+                }
+                // Any non-whitespace tail that isn't `<atem:parameter` or `</atem:invoke>` (including
+                // EOF or a partial `<atem:par...` tag) means this invoke block is truncated or malformed.
+                self.truncated_tool_call = true;
+                break;
+            }
+            if !invoke_ok {
+                break;
+            }
+            args_json.push('}');
+            let index = self.call_counter;
+            self.call_counter += 1;
+            let id = format!("{}_{}", self.id_prefix, index + 1);
+            out.push(StreamDelta::ToolCall(ParsedToolCall {
+                index,
+                id,
+                name,
+                arguments_json: args_json,
+            }));
+            found_any = true;
+        }
+        if !found_any && !self.truncated_tool_call {
+            if trimmed.contains("<atem:") {
+                self.truncated_tool_call = true;
+            } else {
+                out.push(StreamDelta::Content(body.to_owned()));
+            }
+        }
+        out
+    }
+
+    fn extract_name_attr(attr_part: &str) -> Option<String> {
+        let idx = attr_part.find("name=")?;
+        let after = attr_part[idx + 5..].trim_start();
+        let quote = after.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let inner = &after[1..];
+        let end = inner.find(quote)?;
+        Some(mg_unescape_attr(&inner[..end]))
+    }
+
+    pub fn push_control_tag(&mut self, tag: MuseGlimmerControlTag) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        let mode = std::mem::replace(&mut self.mode, MuseGlimmerParseMode::BetweenMessages);
+        match (mode, tag) {
+            (MuseGlimmerParseMode::Header(hdr), MuseGlimmerControlTag::Message) => {
+                let recipient = Self::parse_recipient(&hdr);
+                self.mode = match recipient {
+                    "self" => MuseGlimmerParseMode::Reasoning,
+                    "user" | "commentary" | "" => MuseGlimmerParseMode::Content,
+                    tool_name => MuseGlimmerParseMode::ToolBody {
+                        recipient: tool_name.to_owned(),
+                        buf: String::new(),
+                    },
+                };
+            }
+            (MuseGlimmerParseMode::ToolBody { recipient, buf }, MuseGlimmerControlTag::Eom) => {
+                out.extend(self.parse_atem_body(&recipient, &buf, false));
+                self.mode = MuseGlimmerParseMode::BetweenMessages;
+            }
+            (MuseGlimmerParseMode::ToolBody { recipient, buf }, MuseGlimmerControlTag::Start) => {
+                out.extend(self.parse_atem_body(&recipient, &buf, false));
+                self.mode = MuseGlimmerParseMode::Header(String::new());
+            }
+            (_, MuseGlimmerControlTag::Start) => {
+                self.mode = MuseGlimmerParseMode::Header(String::new());
+            }
+            (_, MuseGlimmerControlTag::Eom) => {
+                self.mode = MuseGlimmerParseMode::BetweenMessages;
+            }
+            (other, MuseGlimmerControlTag::Message) => {
+                self.mode = other;
+            }
+        }
+        out
+    }
+
+    pub fn push_literal(&mut self, text: &str) -> Vec<StreamDelta> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match &mut self.mode {
+            MuseGlimmerParseMode::Header(hdr) => hdr.push_str(text),
+            MuseGlimmerParseMode::Reasoning => out.push(StreamDelta::Reasoning(text.to_owned())),
+            MuseGlimmerParseMode::Content => out.push(StreamDelta::Content(text.to_owned())),
+            MuseGlimmerParseMode::ToolBody { buf, .. } => buf.push_str(text),
+            MuseGlimmerParseMode::BetweenMessages => {
+                if !text.trim().is_empty() {
+                    self.mode = MuseGlimmerParseMode::Content;
+                    out.push(StreamDelta::Content(text.to_owned()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mode = std::mem::replace(&mut self.mode, MuseGlimmerParseMode::BetweenMessages);
+        match mode {
+            MuseGlimmerParseMode::ToolBody { recipient, buf } => {
+                self.parse_atem_body(&recipient, &buf, true)
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5103,5 +5728,375 @@ mod tests {
         assert_eq!(resolve_mistral5_reasoning_effort(false, None).unwrap(), "low");
         assert_eq!(resolve_mistral5_reasoning_effort(true, Some("max")).unwrap(), "max");
         assert!(resolve_mistral5_reasoning_effort(true, Some("none")).is_err());
+    }
+
+    #[test]
+    fn muse_glimmer_chat_template_and_stream_parser() {
+        let tools_json = parse_json(
+            br#"[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "description": "Read a file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "limit": {"type": "integer"}
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                }
+            ]"#,
+        )
+        .unwrap();
+        let tools = parse_openai_tools(Some(&tools_json));
+        let msgs = vec![
+            RichChatMessage {
+                role: "system".to_owned(),
+                content: "Be concise.".to_owned(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "user".to_owned(),
+                content: "Read foo.rs".to_owned(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".to_owned(),
+                content: "Checking foo.rs now.".to_owned(),
+                content_parts: vec![],
+                reasoning_content: Some("Let me read foo.rs.".to_owned()),
+                tool_calls: vec![ToolCallMsg {
+                    id: "call_1".to_owned(),
+                    name: "read".to_owned(),
+                    args_kv: vec![
+                        ("path".to_owned(), "foo.rs".to_owned()),
+                        ("limit".to_owned(), "50".to_owned()),
+                    ],
+                    arguments_json: r#"{"path":"foo.rs","limit":50}"#.to_owned(),
+                }],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "tool".to_owned(),
+                content: "fn main() {}".to_owned(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("call_1".to_owned()),
+            },
+        ];
+
+        let (segs, spans) = format_muse_glimmer_messages_segments_with_spans(
+            &msgs,
+            &tools,
+            true,
+            Some("xhigh"),
+        )
+        .unwrap();
+        assert!(!spans.is_empty());
+        let rendered: String = segs
+            .iter()
+            .map(|s| match s {
+                PromptSegment::Text(t) | PromptSegment::LiteralText(t) => t.as_str(),
+                PromptSegment::ImagePlaceholder { .. } => "",
+            })
+            .collect();
+        assert!(rendered.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+        assert!(rendered.contains("Reasoning strength: 512."));
+        assert!(rendered.contains("\"additionalProperties\": false"));
+        assert!(rendered.contains("<|start|>assistant to=self<|message|>Let me read foo.rs.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=commentary<|message|>Checking foo.rs now.<|eom|>"));
+        assert!(rendered.contains("<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">foo.rs</atem:parameter>\n<atem:parameter name=\"limit\">50</atem:parameter>\n</atem:invoke>"));
+        assert!(rendered.contains("<|start|>tool read<|message|><tool_output name=\"read\">\nfn main() {}\n</tool_output><|eot|>"));
+        assert!(rendered.ends_with("<|start|>assistant"));
+
+        // Exact byte-for-byte golden rendered by Meta's official `chat_template.jinja` via Jinja2.
+        const GOLDEN_JINJA: &str = concat!(
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n",
+            "Knowledge cutoff: 2026-02-28.\n\n",
+            "Be concise.\n\n",
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\n",
+            "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n",
+            "<atem:function_calls>\n",
+            "<atem:invoke name=\"$FUNCTION_NAME\">\n",
+            "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n",
+            "...\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls>\n\n",
+            "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n",
+            "Here are the functions available in JSONSchema format:\n",
+            "// Tool metadata\n",
+            "{\"name\": \"\", \"description\": \"\"}\n",
+            "// Function schemas\n",
+            "{\"name\": \"read\", \"description\": \"Read a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"], \"additionalProperties\": false}}\n\n",
+            "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n",
+            "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n",
+            "to=example_tool_name_1.example_function_name_1\n\n",
+            "<atem:function_calls>\n",
+            "<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n",
+            "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls>\n\n",
+            "to=example_tool_name_2.example_function_name_2\n\n",
+            "<atem:function_calls>\n",
+            "<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n",
+            "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n",
+            "that can span\n",
+            "\"multiple\" lines\n",
+            "</atem:parameter>\n",
+            "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls>\n\n",
+            "Tool Use Constraints:\n",
+            "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\n",
+            "Reasoning strength: 512.\n\n",
+            "Use the appropriate recipient for each message:\n\n",
+            "- \"self\": private reasoning and tool planning.\n",
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+            "- \"tool\" or \"[tool name]\": the name of the tool to call.\n",
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n",
+            "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., read)\", \"user\".<|eot|>",
+            "<|start|>user<|message|>Read foo.rs<|eot|>",
+            "<|start|>assistant to=self<|message|>Let me read foo.rs.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking foo.rs now.<|eom|>",
+            "<|start|>assistant to=read<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"read\">\n",
+            "<atem:parameter name=\"path\">foo.rs</atem:parameter>\n",
+            "<atem:parameter name=\"limit\">50</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls><|eot|>",
+            "<|start|>tool read<|message|><tool_output name=\"read\">\n",
+            "fn main() {}\n",
+            "</tool_output><|eot|>",
+            "<|start|>assistant",
+        );
+        assert_eq!(rendered, GOLDEN_JINJA, "Muse-Glimmer prompt diverged from chat_template.jinja");
+
+        // Stream parser: reasoning + commentary + parallel tool calls + final user text + space preservation
+        use MuseGlimmerControlTag as Tag;
+        let mut p = MuseGlimmerStreamParser::new(&tools, "call_mg");
+        let mut deltas = Vec::new();
+        deltas.extend(p.push_literal(" to=self"));
+        deltas.extend(p.push_control_tag(Tag::Message));
+        deltas.extend(p.push_literal("Thinking step 1."));
+        deltas.extend(p.push_control_tag(Tag::Eom));
+        deltas.extend(p.push_control_tag(Tag::Start));
+        deltas.extend(p.push_literal("assistant to=commentary"));
+        deltas.extend(p.push_control_tag(Tag::Message));
+        deltas.extend(p.push_literal("Reading file..."));
+        deltas.extend(p.push_control_tag(Tag::Eom));
+        deltas.extend(p.push_control_tag(Tag::Start));
+        deltas.extend(p.push_literal("assistant to=read"));
+        deltas.extend(p.push_control_tag(Tag::Message));
+        deltas.extend(p.push_literal(
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\"> a/b &amp; c.rs </atem:parameter>\n<atem:parameter name=\"limit\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        ));
+        deltas.extend(p.push_control_tag(Tag::Eom));
+        deltas.extend(p.push_control_tag(Tag::Start));
+        deltas.extend(p.push_literal("assistant to=read"));
+        deltas.extend(p.push_control_tag(Tag::Message));
+        deltas.extend(p.push_literal(
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">bar.rs</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        ));
+        deltas.extend(p.finish());
+
+        let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(s) => r.push_str(&s),
+                StreamDelta::Content(s) => c.push_str(&s),
+                StreamDelta::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert_eq!(r, "Thinking step 1.");
+        assert_eq!(c, "Reading file...");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments_json, r#"{"path":" a/b &amp; c.rs ","limit":42}"#);
+        assert_eq!(calls[1].name, "read");
+        assert_eq!(calls[1].arguments_json, r#"{"path":"bar.rs"}"#);
+        assert!(!p.has_truncated_tool_call());
+
+        // Truncated tool call detection
+        let mut p_cut = MuseGlimmerStreamParser::new(&tools, "cut");
+        p_cut.push_literal(" to=read");
+        p_cut.push_control_tag(Tag::Message);
+        p_cut.push_literal("<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">foo");
+        assert!(p_cut.finish().is_empty());
+        assert!(p_cut.has_truncated_tool_call());
+        assert_eq!(p_cut.tool_call_count(), 0);
+
+        // Reasoning strength resolution
+        assert_eq!(resolve_muse_glimmer_reasoning_strength(true, None).unwrap(), 512);
+        assert_eq!(resolve_muse_glimmer_reasoning_strength(false, None).unwrap(), 8);
+        assert_eq!(resolve_muse_glimmer_reasoning_strength(true, Some("medium")).unwrap(), 32);
+        assert_eq!(resolve_muse_glimmer_reasoning_strength(true, Some("high")).unwrap(), 256);
+        assert!(resolve_muse_glimmer_reasoning_strength(true, Some("bogus")).is_err());
+
+        // Finding #3: tool output tags+body AND adjacent user text parts each fuse into ONE LiteralText segment!
+        let tool_lits: Vec<&str> = segs
+            .iter()
+            .filter_map(|s| match s {
+                PromptSegment::LiteralText(t) if t.contains("<tool_output name=\"read\">") => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_lits,
+            vec!["<tool_output name=\"read\">\nfn main() {}\n</tool_output>"],
+            "tool output opening/body/closing must fuse into one LiteralText segment"
+        );
+        // Verify leading system prompt (msg 0) and assistant tool call (msg 2) are tracked for `cache_ops` drops!
+        let sys_span = spans.iter().find(|sp| sp.msg_idx == 0).expect("system payload span");
+        match &segs[sys_span.seg_idx] {
+            PromptSegment::LiteralText(t) => {
+                assert_eq!(&t[sys_span.byte_start..sys_span.byte_end], "Be concise.\n\n");
+            }
+            other => panic!("expected LiteralText, got {other:?}"),
+        }
+        assert!(
+            spans.iter().any(|sp| {
+                sp.msg_idx == 2
+                    && matches!(
+                        &segs[sp.seg_idx],
+                        PromptSegment::LiteralText(t) if t[sp.byte_start..sp.byte_end].starts_with("<atem:function_calls>")
+                    )
+            }),
+            "assistant tool call block must be tracked in MessagePayloadSpan"
+        );
+
+        // Verify tracked payload span covers the whole fused `<tool_output>...</tool_output>` segment
+        // so `cache_ops` drops never split across a BPE boundary!
+        let tool_span = spans.iter().find(|sp| sp.msg_idx == 3).expect("tool payload span");
+        match &segs[tool_span.seg_idx] {
+            PromptSegment::LiteralText(t) => {
+                assert_eq!(
+                    &t[tool_span.byte_start..tool_span.byte_end],
+                    "<tool_output name=\"read\">\nfn main() {}\n</tool_output>"
+                );
+                assert_eq!((tool_span.byte_start, tool_span.byte_end), (0, t.len()));
+            }
+            other => panic!("expected LiteralText, got {other:?}"),
+        }
+        let adj_user = vec![RichChatMessage {
+            role: "user".to_owned(),
+            content: "hello".to_owned(),
+            content_parts: vec![
+                ChatContentPart::Text("hel".to_owned()),
+                ChatContentPart::Text("lo".to_owned()),
+            ],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let (adj_segs, adj_spans) =
+            format_muse_glimmer_messages_segments_with_spans(&adj_user, &[], true, None).unwrap();
+        let hello_seg = adj_segs
+            .iter()
+            .position(|s| matches!(s, PromptSegment::LiteralText(t) if t == "hello"))
+            .expect("adjacent user text parts must fuse into one LiteralText");
+        assert_eq!(adj_spans.len(), 1);
+        assert_eq!(adj_spans[0].seg_idx, hello_seg);
+        assert_eq!((adj_spans[0].byte_start, adj_spans[0].byte_end), (0, 5));
+
+        // Finding #4: malformed/unclosed parameters flag truncated & emit no broken call; `</atem:invoke>` inside value works!
+        for bad_atem in [
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">foo.rs\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">foo.rs</atem:parameter>\n<atem:parameter name=\"limit\">10\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">a.rs\n<atem:parameter name=\"limit\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\"\n<atem:parameter name=\"limit\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=path>a.rs</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter>orphan</atem:parameter>\n<atem:parameter name=\"path\">a.rs</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"read\"\n<atem:parameter name=\"path\">a.rs</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        ] {
+            let mut pb = MuseGlimmerStreamParser::new(&tools, "bad");
+            pb.push_literal(" to=read");
+            pb.push_control_tag(Tag::Message);
+            pb.push_literal(bad_atem);
+            assert!(
+                pb.push_control_tag(Tag::Eom).is_empty(),
+                "malformed call should emit no ToolCall: {bad_atem}"
+            );
+            assert!(
+                pb.has_truncated_tool_call(),
+                "malformed call should set truncated_tool_call: {bad_atem}"
+            );
+            assert_eq!(pb.tool_call_count(), 0);
+        }
+
+        let mut p_nested = MuseGlimmerStreamParser::new(&tools, "n");
+        p_nested.push_literal(" to=read");
+        p_nested.push_control_tag(Tag::Message);
+        p_nested.push_literal("<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">a</atem:invoke>b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        let nd = p_nested.push_control_tag(Tag::Eom);
+        assert!(!p_nested.has_truncated_tool_call());
+        assert_eq!(nd.len(), 1);
+        match &nd[0] {
+            StreamDelta::ToolCall(tc) => {
+                assert_eq!(tc.name, "read");
+                assert_eq!(tc.arguments_json, r#"{"path":"a</atem:invoke>b"}"#);
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        // Finding #5: reasoning-only assistant turn emits NO trailing empty `to=user` message!
+        let ronly = vec![
+            RichChatMessage {
+                role: "user".to_owned(),
+                content: "hi".to_owned(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                content_parts: vec![],
+                reasoning_content: Some("still thinking".to_owned()),
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+        ];
+        let ronly_segs = format_muse_glimmer_messages_segments(&ronly, &[], true, None).unwrap();
+        let ronly_s: String = ronly_segs
+            .iter()
+            .map(|s| match s {
+                PromptSegment::Text(t) | PromptSegment::LiteralText(t) => t.as_str(),
+                PromptSegment::ImagePlaceholder { .. } => "",
+            })
+            .collect();
+        assert!(ronly_s.contains("<|start|>assistant to=self<|message|>still thinking<|eom|><|start|>assistant"));
+        assert!(!ronly_s.contains("assistant to=user"));
+
+        // Nits: `parameters: null` becomes empty object schema; unknown role errors cleanly!
+        let null_tool = parse_json(
+            br#"[{"type":"function","function":{"name":"ping","description":"Ping","parameters":null}}]"#,
+        )
+        .unwrap();
+        let parsed_null = parse_openai_tools(Some(&null_tool));
+        assert_eq!(
+            parsed_null[0].muse_glimmer_json,
+            r#"{"name": "ping", "description": "Ping", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}"#
+        );
+        let bad_role = vec![RichChatMessage {
+            role: "moderator".to_owned(),
+            content: "x".to_owned(),
+            content_parts: vec![],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        assert!(format_muse_glimmer_messages_segments(&bad_role, &[], true, None).is_err());
     }
 }

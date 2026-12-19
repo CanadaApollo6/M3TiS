@@ -293,6 +293,33 @@ pub const CATALOG: &[CatalogEntry] = &[
         pack_build_bytes: 0,
     },
     CatalogEntry {
+        id: "muse-glimmer-1.5-30b",
+        aliases: &[
+            "muse-glimmer-1.5-30b",
+            "muse-glimmer-1.5",
+            "muse-glimmer",
+            "glimmer-1.5",
+            "glimmer",
+        ],
+        directory_aliases: &["Muse-Glimmer-1.5-30B-INT4"],
+        adopted_dirs: &[],
+        display_name: "Muse-Glimmer-1.5-30B (Meta QAD INT4 + DFlash-2)",
+        hf_repo: "meta-models/Muse-Glimmer-1.5-30B-INT4",
+        hf_revision: None,
+        drafter_hf_repo: Some("meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"),
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: 131_072,
+        default_prefill_batch: 0,
+        default_kv_int8: false,
+        default_ram_gib: 0.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 32_768,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 0,
+    },
+    CatalogEntry {
         id: "ernie-5.5-flash",
         aliases: &["ernie-5.5-flash", "ernie-5.5", "ernie55", "ernie"],
         directory_aliases: &["ERNIE-5.5-Flash-Preview"],
@@ -969,12 +996,13 @@ fn resolve_target(
             match chosen.map_or_else(|| discover_pack_in_dir(&ckpt_dir), Ok) {
                 Ok(p) => p,
                 Err(e) => {
-                    // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3 / Qwen3.8) do not require a `.m3tis` pack.
+                    // Native safetensors models (Inkling-2-Mini NVFP4/MXFP8, dense Qwen3 / Qwen3.8 / Muse-Glimmer) do not require a `.m3tis` pack.
                     if matches!(
                         m3tis_models::engine::detect_model_arch(&ckpt_dir),
                         Ok(m3tis_models::engine::ModelArch::Inkling2Loop
                             | m3tis_models::engine::ModelArch::Qwen35Dense
-                            | m3tis_models::engine::ModelArch::Qwen3)
+                            | m3tis_models::engine::ModelArch::Qwen3
+                            | m3tis_models::engine::ModelArch::MuseGlimmer)
                     ) {
                         PathBuf::new()
                     } else {
@@ -1414,7 +1442,9 @@ mod tests {
             .flatten()
             {
                 assert!(
-                    repo.starts_with("CanadaApollo6/") || repo.starts_with("mistralai/"),
+                    repo.starts_with("CanadaApollo6/")
+                        || repo.starts_with("mistralai/")
+                        || repo.starts_with("meta-models/"),
                     "{repo}"
                 );
             }
@@ -1660,5 +1690,12 @@ mod tests {
         assert_eq!(m5_flash.hf_repo, "mistralai/NemoChonk-Flash-422B-A24B-Preview");
         assert_eq!(lookup_catalog("nemochonk-flash").map(|c| c.id), Some("mistral-5-flash"));
         assert!(m5_flash.supports_vision);
+        let mg = lookup_catalog("muse-glimmer-1.5-30b").expect("muse-glimmer-1.5-30b catalog entry");
+        assert_eq!(mg.hf_repo, "meta-models/Muse-Glimmer-1.5-30B-INT4");
+        assert_eq!(
+            mg.drafter_hf_repo,
+            Some("meta-models/Muse-Glimmer-1.5-30B-INT4-assistant")
+        );
+        assert_eq!(lookup_catalog("glimmer").map(|c| c.id), Some("muse-glimmer-1.5-30b"));
     }
 }

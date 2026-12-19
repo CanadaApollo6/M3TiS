@@ -22,6 +22,7 @@ pub mod inkling2_dspark;
 pub mod inkling2_ops;
 pub mod linear;
 pub mod mistral5_ops;
+pub mod muse_glimmer;
 pub mod nvfp4_moe;
 pub mod qwen35_ops;
 pub mod qwen4_exp_ops;

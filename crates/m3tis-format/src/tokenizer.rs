@@ -1537,12 +1537,12 @@ fn match_o200k_contraction(s: &str) -> usize {
 
 #[inline]
 fn is_o200k_upper(c: char) -> bool {
-    c.is_alphabetic() && !c.is_lowercase()
+    is_unicode_mark(c) || (c.is_alphabetic() && !c.is_lowercase())
 }
 
 #[inline]
 fn is_o200k_lower(c: char) -> bool {
-    c.is_alphabetic() && !c.is_uppercase()
+    is_unicode_mark(c) || (c.is_alphabetic() && !c.is_uppercase())
 }
 
 /// Zero-dep exact implementation of the o200k_base pre-tokenizer regex used by Inkling-2-Mini.
@@ -2397,5 +2397,71 @@ mod tests {
             tok.encode(v15),
             vec![1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 10, 13, 159287, 1769, 6040, 1046, 4]
         );
+    }
+
+    #[test]
+    fn muse_glimmer_tokenizer_matches_hf_reference() {
+        let dir = Path::new("/mnt/models/m3tis/Muse-Glimmer-1.5-30B-INT4");
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(dir).expect("load Muse-Glimmer tokenizer.json");
+        assert!(tok.is_o200k, "Muse-Glimmer must detect o200k_base pre-tokenizer");
+        assert!(tok.include_marks, "Muse-Glimmer must detect \\p{{M}} marks");
+        assert_eq!(tok.token_id("<|begin_of_text|>"), Some(200_000));
+        assert_eq!(tok.token_id("<|end_of_text|>"), Some(200_001));
+        assert_eq!(tok.token_id("<|eom|>"), Some(200_007));
+        assert_eq!(tok.token_id("<|eot|>"), Some(200_008));
+        assert_eq!(tok.token_id("<|start|>"), Some(200_022));
+        assert_eq!(tok.token_id("<|message|>"), Some(200_023));
+
+        // Exact token-ID goldens from HuggingFace `tokenizers` on Meta's `Muse-Glimmer-1.5-30B-INT4/tokenizer.json`.
+        let cases: &[(&str, &[i32])] = &[
+            ("Hello, world!", &[19873, 24, 3817, 13]),
+            (
+                "def fib(n: int) -> int:\n    return n if n < 2 else fib(n-1) + fib(n-2)\n",
+                &[1251, 16483, 2736, 38, 873, 21, 2572, 873, 600, 277, 677, 307, 563, 307, 440, 220, 30, 1383, 16483, 2736, 25, 29, 21, 584, 16483, 2736, 25, 30, 402],
+            ),
+            (
+                "1234567890 https://example.com/a/b/c don't won't I'm they're",
+                &[7235, 19596, 30054, 28, 2274, 1050, 15860, 1127, 11159, 4790, 2646, 5863, 21094, 8542, 28661],
+            ),
+            (
+                "caf\u{00e9} na\u{00ef}ve r\u{00e9}sum\u{00e9} \u{65e5}\u{672c}\u{8a9e} \u{1f680}\u{1f525}",
+                &[1349, 53389, 1181, 164301, 143987, 188957, 147654, 222, 79933, 111],
+            ),
+            (
+                "<|begin_of_text|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=self<|message|>thinking<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>",
+                &[200000, 200022, 1556, 200023, 25181, 200008, 200022, 140680, 328, 19669, 200023, 184494, 200007, 200022, 140680, 328, 76976, 200023, 19873, 13, 200008],
+            ),
+            (
+                "<atem:function_calls>\n<atem:invoke name=\"bash\">\n<atem:parameter name=\"cmd\">ls -la</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                &[40, 33255, 50337, 123688, 460, 40, 33255, 38, 68137, 1327, 508, 26652, 1153, 40, 33255, 38, 16691, 1327, 508, 21884, 1110, 5805, 430, 1717, 695, 33255, 38, 16691, 460, 695, 33255, 38, 68137, 460, 695, 33255, 50337, 123688, 42],
+            ),
+            // Scripts with Unicode combining marks (Hindi, Thai, Bengali, Tamil)
+            (
+                "नमस्ते दुनिया! यह हिंदी परीक्षण है।",
+                &[1479, 2511, 23194, 790, 106801, 13, 15399, 142240, 35823, 166867, 3185, 2710],
+            ),
+            (
+                "สวัสดีชาวโลก ทดสอบภาษาไทย",
+                &[2585, 39174, 2585, 26361, 90188, 60993, 28369, 2259, 64539, 90238, 935, 36930],
+            ),
+            (
+                "হ্যালো বিশ্ব! বাংলা পরীক্ষা।",
+                &[19927, 120744, 8758, 132634, 13, 195203, 28654, 171752, 1759, 2710],
+            ),
+            (
+                "வணக்கம் உலகம்! தமிழ் சோதனை.",
+                &[87440, 116414, 174861, 131321, 197008, 72163, 73462, 131321, 13, 84006, 63606, 25438, 125, 11502, 98569, 103657, 51183, 61985, 51669, 26],
+            ),
+        ];
+        for &(text, want) in cases {
+            assert_eq!(
+                tok.encode(text).as_slice(),
+                want,
+                "Muse-Glimmer BPE mismatch vs HF tokenizers on {text:?}"
+            );
+        }
     }
 }

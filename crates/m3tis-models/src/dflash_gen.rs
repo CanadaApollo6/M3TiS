@@ -9,12 +9,14 @@
 //! - Auto-loads optional `mask_embedding.safetensors` for exact mask-token embeddings
 //! - Shares target's `embed_tokens` and `lm_head` (zero duplicate embedding/head VRAM!)
 
+use crate::muse_glimmer::weights::{load_fq4_stacked, load_fq4_weight};
 use crate::weight_cache::{
     compute_weight_fingerprint, is_cache_data_error, WeightCacheReader, WeightCacheStore,
     WeightCacheWriter,
 };
 use m3tis_cuda::dflash_gen::DFlashGenKernels;
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
+use m3tis_cuda::muse_glimmer::{Fq4Weight, MuseGlimmerKernels};
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::json::{parse_json, JsonVal};
@@ -205,6 +207,7 @@ impl DFlashGenConfig {
 enum DfLinear {
     Q4(Q4Weight),
     Q3(Q3Weight),
+    Fq4(Fq4Weight),
     Bf16 { buf: DeviceBuf, n: usize, k: usize },
 }
 
@@ -213,6 +216,7 @@ impl DfLinear {
         match self {
             DfLinear::Q4(q) => q.vram_bytes(),
             DfLinear::Q3(q) => q.vram_bytes(),
+            DfLinear::Fq4(q) => q.vram_bytes(),
             DfLinear::Bf16 { buf, .. } => buf.len(),
         }
     }
@@ -221,6 +225,7 @@ impl DfLinear {
     fn apply(
         &self,
         lin: &LinearKernels,
+        mg: Option<&MuseGlimmerKernels>,
         stream: &Stream,
         x_ptr: CuDevicePtr,
         x_stride: usize,
@@ -236,6 +241,11 @@ impl DfLinear {
             DfLinear::Q3(q) => {
                 lin.linear_q3(stream, x_ptr, x_stride, q, out_ptr, out_stride, rows, out_f32)
             }
+            DfLinear::Fq4(q) => mg
+                .expect("MuseGlimmerKernels must be loaded for DfLinear::Fq4")
+                .fq4_linear_w4a16(
+                    stream, x_ptr, x_stride, q, out_ptr, out_stride, rows, 0, q.n, out_f32, 1.0, 0.0,
+                ),
             DfLinear::Bf16 { buf, n, k } => lin.linear_bf16(
                 stream,
                 x_ptr,
@@ -255,6 +265,7 @@ impl DfLinear {
     fn apply_row_slice(
         &self,
         lin: &LinearKernels,
+        mg: Option<&MuseGlimmerKernels>,
         stream: &Stream,
         x_ptr: CuDevicePtr,
         x_stride: usize,
@@ -272,6 +283,11 @@ impl DfLinear {
             DfLinear::Q3(q) => lin.linear_q3_row_slice(
                 stream, x_ptr, x_stride, q, row_off, n_slice, out_ptr, out_stride, rows, out_f32,
             ),
+            DfLinear::Fq4(q) => mg
+                .expect("MuseGlimmerKernels must be loaded for DfLinear::Fq4")
+                .fq4_linear_w4a16(
+                    stream, x_ptr, x_stride, q, out_ptr, out_stride, rows, row_off, n_slice, out_f32, 1.0, 0.0,
+                ),
             DfLinear::Bf16 { buf, k, .. } => lin.linear_bf16(
                 stream,
                 x_ptr,
@@ -324,6 +340,7 @@ struct DfLayer {
 pub struct DFlashGenDrafter {
     pub cfg: DFlashGenConfig,
     kernels: DFlashGenKernels,
+    mg_kernels: Option<MuseGlimmerKernels>,
     fc: DfLinear,
     hnorm: DeviceBuf,
     norm: DeviceBuf,
@@ -372,7 +389,7 @@ pub struct DFlashGenDrafter {
     h_top_vals: PinnedHostBuf, // [M - 1, 16] f32
     d_propose_ctrl: DeviceBuf, // [4] i64: [pos, from_pos, 0, 0]
     h_propose_ctrl: PinnedHostBuf,
-    propose_graphs: HashMap<(usize, bool), CudaGraphExec>,
+    propose_graphs: HashMap<(usize, u8), CudaGraphExec>,
     pub vram_bytes: usize,
     pub load_secs: f64,
     pub pack_mode: u8,
@@ -496,6 +513,7 @@ fn write_df_linear(
     match lin {
         DfLinear::Q4(q) => w.write_q4(stream, key, q),
         DfLinear::Q3(q) => w.write_q3(stream, key, q),
+        DfLinear::Fq4(_) => Err("fractional_q4 drafter weights are loaded directly without cache".into()),
         DfLinear::Bf16 { buf, .. } => w.write_raw_buf(stream, key, buf),
     }
 }
@@ -692,7 +710,15 @@ impl DFlashGenDrafter {
         let kernels = DFlashGenKernels::load(ctx)?;
         let mut st = SafetensorsIndex::open_dir(drafter_dir)?;
         st.enable_content_digest();
-        let pack_mode: u8 = if pack_q3 {
+        let is_fq4 = st.tensors.contains_key("fc.weight_packed");
+        let mg_kernels = if is_fq4 {
+            Some(MuseGlimmerKernels::load(ctx)?)
+        } else {
+            None
+        };
+        let pack_mode: u8 = if is_fq4 {
+            3
+        } else if pack_q3 {
             2
         } else if pack_q4 {
             1
@@ -749,33 +775,37 @@ impl DFlashGenDrafter {
         let has_selector = st.tensors.contains_key("candidate_selector.hidden_projection.weight");
 
         let mut wgt_st_meta: Option<u64> = None;
-        let wgt_store: Option<WeightCacheStore> = if let Some(wdir) = weight_cache_dir {
-            match st.shards_meta_digest() {
-                Ok(st_meta) if st_meta_pre_mask == Some(st_meta) => {
-                    wgt_st_meta = Some(st_meta);
-                    let fp = compute_weight_fingerprint(&[
-                        b"dflash_gen",
-                        &cfg.config_digest.to_le_bytes(),
-                        &st_meta.to_le_bytes(),
-                        &raw_digest_after_mask.to_le_bytes(),
-                        &[pack_mode, u8::from(has_conv), u8::from(has_selector)],
-                    ]);
-                    match WeightCacheStore::open(wdir, "dflash_gen", fp, weight_cache_max_gib) {
-                        Ok(store) => store,
-                        Err(e) => {
-                            eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
-                            None
+        let wgt_store: Option<WeightCacheStore> = if !is_fq4 {
+            if let Some(wdir) = weight_cache_dir {
+                match st.shards_meta_digest() {
+                    Ok(st_meta) if st_meta_pre_mask == Some(st_meta) => {
+                        wgt_st_meta = Some(st_meta);
+                        let fp = compute_weight_fingerprint(&[
+                            b"dflash_gen",
+                            &cfg.config_digest.to_le_bytes(),
+                            &st_meta.to_le_bytes(),
+                            &raw_digest_after_mask.to_le_bytes(),
+                            &[pack_mode, u8::from(has_conv), u8::from(has_selector)],
+                        ]);
+                        match WeightCacheStore::open(wdir, "dflash_gen", fp, weight_cache_max_gib) {
+                            Ok(store) => store,
+                            Err(e) => {
+                                eprintln!("[weight-cache] warning: could not open {}: {e}", wdir.display());
+                                None
+                            }
                         }
                     }
+                    Ok(_) => {
+                        eprintln!("[weight-cache] warning: drafter shards changed during mask load; skipping cache");
+                        None
+                    }
+                    Err(e) => {
+                        eprintln!("[weight-cache] warning: drafter fingerprint failed ({e}); skipping cache");
+                        None
+                    }
                 }
-                Ok(_) => {
-                    eprintln!("[weight-cache] warning: drafter shards changed during mask load; skipping cache");
-                    None
-                }
-                Err(e) => {
-                    eprintln!("[weight-cache] warning: drafter fingerprint failed ({e}); skipping cache");
-                    None
-                }
+            } else {
+                None
             }
         } else {
             None
@@ -838,7 +868,11 @@ impl DFlashGenDrafter {
             hit
         } else {
             let mut vram = 0usize;
-            let fc = load_linear(ctx, stream, lin, &st, "fc.weight", pack_q4, pack_q3)?;
+            let fc = if is_fq4 {
+                DfLinear::Fq4(load_fq4_weight(ctx, stream, &st, "fc")?)
+            } else {
+                load_linear(ctx, stream, lin, &st, "fc.weight", pack_q4, pack_q3)?
+            };
             let hnorm = load_bf16_buf(ctx, stream, &st, "hidden_norm.weight")?;
             let norm = load_bf16_buf(ctx, stream, &st, "norm.weight")?;
             vram += fc.vram_bytes() + hnorm.len() + norm.len();
@@ -854,11 +888,14 @@ impl DFlashGenDrafter {
                 let conv = if has_conv {
                     let a_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.attention_conv.base_kernel"))?;
                     let m_base = load_bf16_buf(ctx, stream, &st, &format!("{lp}.mlp_conv.base_kernel"))?;
+                    // Native fractional_q4 drafters store conv kernel_projection unquantized in BF16.
+                    let conv_q4 = pack_q4 && !is_fq4;
+                    let conv_q3 = pack_q3 && !is_fq4;
                     let a_proj = load_linear(
-                        ctx, stream, lin, &st, &format!("{lp}.attention_conv.kernel_projection.weight"), pack_q4, pack_q3,
+                        ctx, stream, lin, &st, &format!("{lp}.attention_conv.kernel_projection.weight"), conv_q4, conv_q3,
                     )?;
                     let m_proj = load_linear(
-                        ctx, stream, lin, &st, &format!("{lp}.mlp_conv.kernel_projection.weight"), pack_q4, pack_q3,
+                        ctx, stream, lin, &st, &format!("{lp}.mlp_conv.kernel_projection.weight"), conv_q4, conv_q3,
                     )?;
                     vram += a_base.len() + m_base.len() + a_proj.vram_bytes() + m_proj.vram_bytes();
                     Some(DfConvWeights {
@@ -871,33 +908,54 @@ impl DFlashGenDrafter {
                     None
                 };
 
-                let qkv_proj = load_fused_stacked(
-                    ctx,
-                    stream,
-                    lin,
-                    &st,
-                    &[
-                        &format!("{lp}.self_attn.q_proj.weight"),
-                        &format!("{lp}.self_attn.k_proj.weight"),
-                        &format!("{lp}.self_attn.v_proj.weight"),
-                    ],
-                    pack_q4,
-                    pack_q3,
-                )?;
-                let o_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4, pack_q3)?;
-                let gate_up_proj = load_fused_stacked(
-                    ctx,
-                    stream,
-                    lin,
-                    &st,
-                    &[
-                        &format!("{lp}.mlp.gate_proj.weight"),
-                        &format!("{lp}.mlp.up_proj.weight"),
-                    ],
-                    pack_q4,
-                    pack_q3,
-                )?;
-                let down_proj = load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4, pack_q3)?;
+                let qkv_proj = if is_fq4 {
+                    let qp = format!("{lp}.self_attn.q_proj");
+                    let kp = format!("{lp}.self_attn.k_proj");
+                    let vp = format!("{lp}.self_attn.v_proj");
+                    DfLinear::Fq4(load_fq4_stacked(ctx, stream, &st, &[&qp, &kp, &vp])?)
+                } else {
+                    load_fused_stacked(
+                        ctx,
+                        stream,
+                        lin,
+                        &st,
+                        &[
+                            &format!("{lp}.self_attn.q_proj.weight"),
+                            &format!("{lp}.self_attn.k_proj.weight"),
+                            &format!("{lp}.self_attn.v_proj.weight"),
+                        ],
+                        pack_q4,
+                        pack_q3,
+                    )?
+                };
+                let o_proj = if is_fq4 {
+                    DfLinear::Fq4(load_fq4_weight(ctx, stream, &st, &format!("{lp}.self_attn.o_proj"))?)
+                } else {
+                    load_linear(ctx, stream, lin, &st, &format!("{lp}.self_attn.o_proj.weight"), pack_q4, pack_q3)?
+                };
+                let gate_up_proj = if is_fq4 {
+                    let gp = format!("{lp}.mlp.gate_proj");
+                    let up = format!("{lp}.mlp.up_proj");
+                    DfLinear::Fq4(load_fq4_stacked(ctx, stream, &st, &[&gp, &up])?)
+                } else {
+                    load_fused_stacked(
+                        ctx,
+                        stream,
+                        lin,
+                        &st,
+                        &[
+                            &format!("{lp}.mlp.gate_proj.weight"),
+                            &format!("{lp}.mlp.up_proj.weight"),
+                        ],
+                        pack_q4,
+                        pack_q3,
+                    )?
+                };
+                let down_proj = if is_fq4 {
+                    DfLinear::Fq4(load_fq4_weight(ctx, stream, &st, &format!("{lp}.mlp.down_proj"))?)
+                } else {
+                    load_linear(ctx, stream, lin, &st, &format!("{lp}.mlp.down_proj.weight"), pack_q4, pack_q3)?
+                };
 
                 let sliding_win = cfg.layer_sliding_windows[l];
                 let is_causal = cfg.layer_is_causal[l];
@@ -1066,6 +1124,7 @@ impl DFlashGenDrafter {
         Ok(Self {
             cfg,
             kernels,
+            mg_kernels,
             fc,
             hnorm,
             norm,
@@ -1229,7 +1288,7 @@ impl DFlashGenDrafter {
                     let ctrl_ptr = self.d_ingest_ctrl.ptr();
                     stream.begin_capture()?;
                     let cap_res: Result<(), Box<dyn Error>> = (|| {
-                        self.fc.apply(lin, stream, src, concat_d, self.c1.ptr(), d, m, false)?;
+                        self.fc.apply(lin, self.mg_kernels.as_ref(), stream, src, concat_d, self.c1.ptr(), d, m, false)?;
                         self.kernels.rmsnorm(
                             stream,
                             self.c1.ptr(),
@@ -1251,7 +1310,7 @@ impl DFlashGenDrafter {
                 }
                 self.ingest_graphs[&gkey].launch(stream)?;
             } else {
-                self.fc.apply(lin, stream, src, concat_d, self.c1.ptr(), d, m, false)?;
+                self.fc.apply(lin, self.mg_kernels.as_ref(), stream, src, concat_d, self.c1.ptr(), d, m, false)?;
                 self.kernels.rmsnorm(
                     stream,
                     self.c1.ptr(),
@@ -1339,6 +1398,7 @@ impl DFlashGenDrafter {
         for lw in &self.layers {
             lw.qkv_proj.apply_row_slice(
                 lin,
+                self.mg_kernels.as_ref(),
                 stream,
                 ctx_ptr,
                 d,
@@ -1405,7 +1465,7 @@ impl DFlashGenDrafter {
             let attn_in = if let Some(ref conv) = lw.conv {
                 let dyn_ptr = self.dyn_w.as_ref().unwrap().ptr();
                 let dyn_dim = 4 * (d / self.cfg.conv_group_size);
-                conv.a_proj.apply(lin, stream, self.y.ptr(), d, dyn_ptr, dyn_dim, block, false)?;
+                conv.a_proj.apply(lin, self.mg_kernels.as_ref(), stream, self.y.ptr(), d, dyn_ptr, dyn_dim, block, false)?;
                 self.kernels.conv(
                     stream, self.y.ptr(), dyn_ptr, 0, conv.a_base.ptr(), self.y2.ptr(),
                     block, d, self.cfg.conv_group_size, block, false,
@@ -1415,7 +1475,7 @@ impl DFlashGenDrafter {
                 self.y.ptr()
             };
 
-            lw.qkv_proj.apply(lin, stream, attn_in, d, self.qkv_buf.ptr(), qkv_stride, block, false)?;
+            lw.qkv_proj.apply(lin, self.mg_kernels.as_ref(), stream, attn_in, d, self.qkv_buf.ptr(), qkv_stride, block, false)?;
             self.kernels.block_qk_rope_strided_ctrl(
                 stream,
                 self.qkv_buf.ptr(),
@@ -1457,7 +1517,7 @@ impl DFlashGenDrafter {
                 qkv_stride,
                 ctrl_ptr,
             )?;
-            lw.o_proj.apply(lin, stream, self.att.ptr(), q_dim, self.a_buf.ptr(), d, block, false)?;
+            lw.o_proj.apply(lin, self.mg_kernels.as_ref(), stream, self.att.ptr(), q_dim, self.a_buf.ptr(), d, block, false)?;
             if let Some(ref conv) = lw.conv {
                 let dyn_ptr = self.dyn_w.as_ref().unwrap().ptr();
                 self.kernels.conv(
@@ -1473,7 +1533,7 @@ impl DFlashGenDrafter {
             let mlp_in = if let Some(ref conv) = lw.conv {
                 let dyn_ptr = self.dyn_w.as_ref().unwrap().ptr();
                 let dyn_dim = 4 * (d / self.cfg.conv_group_size);
-                conv.m_proj.apply(lin, stream, self.y.ptr(), d, dyn_ptr, dyn_dim, block, false)?;
+                conv.m_proj.apply(lin, self.mg_kernels.as_ref(), stream, self.y.ptr(), d, dyn_ptr, dyn_dim, block, false)?;
                 self.kernels.conv(
                     stream, self.y.ptr(), dyn_ptr, 0, conv.m_base.ptr(), self.y2.ptr(),
                     block, d, self.cfg.conv_group_size, block, false,
@@ -1482,9 +1542,9 @@ impl DFlashGenDrafter {
             } else {
                 self.y.ptr()
             };
-            lw.gate_up_proj.apply(lin, stream, mlp_in, d, self.mlp_gu.ptr(), 2 * ff, block, false)?;
+            lw.gate_up_proj.apply(lin, self.mg_kernels.as_ref(), stream, mlp_in, d, self.mlp_gu.ptr(), 2 * ff, block, false)?;
             lin.swiglu_split_bf16(stream, self.mlp_gu.ptr(), self.mlp_act.ptr(), block, ff, 0.0)?;
-            lw.down_proj.apply(lin, stream, self.mlp_act.ptr(), ff, self.a_buf.ptr(), d, block, false)?;
+            lw.down_proj.apply(lin, self.mg_kernels.as_ref(), stream, self.mlp_act.ptr(), ff, self.a_buf.ptr(), d, block, false)?;
             if let Some(ref conv) = lw.conv {
                 let dyn_ptr = self.dyn_w.as_ref().unwrap().ptr();
                 self.kernels.conv(
@@ -1571,7 +1631,7 @@ impl DFlashGenDrafter {
                 *p.add(1) = self.from_pos;
                 stream.htod_async(self.d_propose_ctrl.ptr(), self.h_propose_ctrl.as_ptr(), 16)?;
             }
-            let gkey = (n_draft, has_prep);
+            let gkey = (n_draft, u8::from(has_prep));
             if !self.propose_graphs.contains_key(&gkey) {
                 let ctrl_ptr = self.d_propose_ctrl.ptr();
                 stream.begin_capture()?;
@@ -1600,6 +1660,70 @@ impl DFlashGenDrafter {
         }
         stream.synchronize()?;
         Ok(n_draft)
+    }
+
+    /// Zero-CPU-gather GPU-embedded variant of `propose_sampled_with_probs`:
+    /// `embed_x(stream, dst_x_bf16, block)` fills `[block, D]` directly on GPU inside the captured CUDA Graph!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_gpu_embed_sampled_with_probs<E, H>(
+        &mut self,
+        stream: &Stream,
+        lin: &LinearKernels,
+        mut embed_x: E,
+        mut apply_lm_head: H,
+        anchor: i32,
+        pos: usize,
+        max_drafts: usize,
+        conf_threshold: f64,
+        temperature: f32,
+        top_p: f32,
+        rng_state: Option<&mut u64>,
+    ) -> Result<(Vec<i32>, Vec<Vec<(usize, f64)>>, Vec<f64>), Box<dyn Error>>
+    where
+        E: FnMut(&Stream, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+        H: FnMut(&Stream, CuDevicePtr, CuDevicePtr, usize) -> Result<(), Box<dyn Error>>,
+    {
+        let block_cap = self.cfg.block_size;
+        let n_draft = max_drafts.min(block_cap.saturating_sub(1)).max(1);
+        let block = (n_draft + 1).min(block_cap);
+        let mut prep = |s: &Stream, _src_y: CuDevicePtr, dst_x: CuDevicePtr, b: usize, _hm: bool| {
+            embed_x(s, dst_x, b)
+        };
+        if self.graphs_enabled {
+            unsafe {
+                let p = self.h_propose_ctrl.as_mut_ptr() as *mut i64;
+                *p = pos as i64;
+                *p.add(1) = self.from_pos;
+                stream.htod_async(self.d_propose_ctrl.ptr(), self.h_propose_ctrl.as_ptr(), 16)?;
+            }
+            let gkey = (n_draft, 2u8);
+            if !self.propose_graphs.contains_key(&gkey) {
+                let ctrl_ptr = self.d_propose_ctrl.ptr();
+                stream.begin_capture()?;
+                if let Err(e) = self.launch_propose_body(
+                    stream, lin, &mut Some(&mut prep), &mut apply_lm_head, block, n_draft, pos, ctrl_ptr,
+                ) {
+                    stream.abort_capture();
+                    return Err(e);
+                }
+                let exec = stream.end_capture_instantiate()?;
+                self.propose_graphs.insert(gkey, exec);
+            }
+            self.propose_graphs[&gkey].launch(stream)?;
+        } else {
+            self.launch_propose_body(stream, lin, &mut Some(&mut prep), &mut apply_lm_head, block, n_draft, pos, 0)?;
+        }
+        if let Some(ref mut sel) = self.selector {
+            unsafe {
+                stream.dtoh_async(sel.h_g.as_mut_ptr(), sel.g_dev.ptr(), n_draft * sel.rank * 4)?;
+            }
+        }
+        unsafe {
+            stream.dtoh_async(self.h_top_ids.as_mut_ptr(), self.d_top_ids.ptr(), n_draft * TOPK * 4)?;
+            stream.dtoh_async(self.h_top_vals.as_mut_ptr(), self.d_top_vals.ptr(), n_draft * TOPK * 4)?;
+        }
+        stream.synchronize()?;
+        Ok(self.select_draft_path(anchor, n_draft, conf_threshold, temperature, top_p, rng_state))
     }
 
     /// Propose up to `max_drafts` (`<= block_size - 1`) speculative draft tokens following `anchor` at `pos`.

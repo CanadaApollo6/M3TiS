@@ -1467,6 +1467,36 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     }
                     text
                 }
+                ChatTemplateKind::MuseGlimmer => {
+                    use m3tis_format::chat::{format_muse_glimmer_messages_segments, PromptSegment};
+                    let effort_opt: String = parse_flag(args, "--reasoning-effort", String::new());
+                    let effort_ref = (!effort_opt.trim().is_empty()).then_some(effort_opt.as_str());
+                    let segs = format_muse_glimmer_messages_segments(
+                        &[RichChatMessage {
+                            role: "user".to_string(),
+                            content: prompt_text.clone(),
+                            content_parts: vec![],
+                            reasoning_content: None,
+                            tool_calls: vec![],
+                            tool_call_id: None,
+                        }],
+                        &[],
+                        thinking,
+                        effort_ref,
+                    )?;
+                    let text: String = segs
+                        .iter()
+                        .map(|seg| match seg {
+                            PromptSegment::Text(t) | PromptSegment::LiteralText(t) => t.as_str(),
+                            PromptSegment::ImagePlaceholder { .. } => "",
+                        })
+                        .collect();
+                    let seg_ids = server::tokenize_prompt_segments(tok, &segs, &[], 0).0;
+                    if tok.encode(&text) != seg_ids {
+                        return Err("--prompt contains Muse-Glimmer control markers; pass --tokens instead".into());
+                    }
+                    text
+                }
             };
             tok.encode(&formatted)
         }
@@ -1523,7 +1553,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
     let default_ram = match arch {
         ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
-        ModelArch::Qwen4Moe | ModelArch::Inkling2 => 0.0,
+        ModelArch::Qwen4Moe | ModelArch::Inkling2 | ModelArch::MuseGlimmer => 0.0,
         ModelArch::Ernie55 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         ModelArch::Mistral5 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         _ => 10.0,
@@ -1656,9 +1686,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ctx.name,
         free0 as f64 / (1u64 << 30) as f64,
         tot0 as f64 / (1u64 << 30) as f64,
-        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if arch == ModelArch::MuseGlimmer { "fq4" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
-        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
+        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if arch == ModelArch::MuseGlimmer && !no_drafter && load_opts.drafter_dir.is_none() { "DFlash2 auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
         load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
@@ -1702,6 +1732,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             max_drafts
         } else if engine.arch() == ModelArch::Mistral5 && engine.has_drafter() {
             3
+        } else if engine.arch() == ModelArch::MuseGlimmer && engine.has_drafter() {
+            15
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -1788,7 +1820,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         effort_ref,
                     )?
                 }
-                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 => {
+                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 | ChatTemplateKind::MuseGlimmer => {
                     return Err("this model does not support image inputs".into());
                 }
             };
@@ -1967,7 +1999,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 let (decode_count, decode_note) = if arch == ModelArch::Ernie55 {
                     let skipped = post_stats.nvme_tail_skipped - pre_stats.nvme_tail_skipped;
                     (generated, format!(" ({dec_steps} steps, {skipped} NVMe routes skipped)"))
-                } else if arch == ModelArch::Mistral5 {
+                } else if arch == ModelArch::Mistral5 || arch == ModelArch::MuseGlimmer {
                     (generated, format!(" ({dec_steps} steps)"))
                 } else {
                     (dec_steps, String::new())
@@ -2648,7 +2680,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             ls.prewarm_ram_loaded,
             ls.prewarm_secs,
             ls.dense_vram_mib,
-            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if engine.arch() == ModelArch::MuseGlimmer { "fq4" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
             ls.drafter_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
@@ -2701,6 +2733,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         if engine.has_drafter() { max_drafts } else { 0 }
     } else if engine.arch() == ModelArch::Mistral5 {
         if engine.has_drafter() { 3 } else { 0 }
+    } else if engine.arch() == ModelArch::MuseGlimmer {
+        if engine.has_drafter() { 15 } else { 0 }
     } else {
         max_drafts
     };
@@ -2710,7 +2744,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         draft_conf
     } else if engine.arch().is_inkling2() {
         0.45
-    } else if engine.arch() == ModelArch::Qwen35Dense {
+    } else if matches!(engine.arch(), ModelArch::Qwen35Dense | ModelArch::MuseGlimmer) {
         0.0
     } else if engine.arch() == ModelArch::Qwen35Moe {
         if fwd_opts.residency_bias > 0.0 {
@@ -3005,6 +3039,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     | ModelArch::Qwen3
                     | ModelArch::Ernie55
                     | ModelArch::Mistral5
+                    | ModelArch::MuseGlimmer
                     | ModelArch::Qwen35Dense
                     | ModelArch::Qwen35Moe
                     | ModelArch::Qwen4Exp
