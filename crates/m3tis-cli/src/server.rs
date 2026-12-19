@@ -30,8 +30,8 @@ use m3tis_models::engine::{
     SharedPrefixBatchResult, MAX_SHARED_PREFIX_BATCH,
 };
 use m3tis_models::glm53::{ForwardOpts, SpecDecodeStats};
-use m3tis_models::vision::{VisionEmbedSpan, VisionImageLayout, VisionSpec};
-use std::collections::VecDeque;
+use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout, VisionSpec};
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -67,6 +67,156 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const HEADER_READ_DEADLINE: Duration = Duration::from_secs(5);
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(30);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Host RAM budget for cached encoded visual embeddings across turns in `m3tis serve`.
+const VISION_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const VISION_CACHE_MAX_ENTRIES: usize = 64;
+
+struct CachedVisionEntry {
+    encoded: Arc<EncodedImage>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded RAM LRU cache of `Arc<EncodedImage>` keyed by decoded-image `content_sha256`.
+///
+/// Eliminates redundant vision-tower streaming on multi-turn chats, prefix-cache hits,
+/// repeated/shared images within a request, and `n > 1` / coalesced batches across all
+/// vision architectures while keeping GPU idle VRAM at 0 MiB.
+struct EncodedVisionCache {
+    max_bytes: usize,
+    max_entries: usize,
+    used_bytes: usize,
+    clock: u64,
+    entries: HashMap<[u8; 32], CachedVisionEntry>,
+}
+
+impl EncodedVisionCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+            used_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, sha: [u8; 32], encoded: Arc<EncodedImage>) {
+        let bytes = encoded.embeds_bf16.len().saturating_mul(2);
+        if self.max_bytes == 0 || self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.used_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(&evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.insert(
+            sha,
+            CachedVisionEntry {
+                encoded,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    /// Resolve `images` via LRU cache, deduplicating uncached misses and invoking `encode_fn`
+    /// at most once for the unique uncached subset. Returns `(resolved, cache_hits, newly_encoded)`.
+    fn encode_or_get_with<F>(
+        &mut self,
+        images: &[DecodedImage],
+        mut encode_fn: F,
+    ) -> Result<(Vec<Arc<EncodedImage>>, usize, usize), Box<dyn Error>>
+    where
+        F: FnMut(&[DecodedImage]) -> Result<Vec<EncodedImage>, Box<dyn Error>>,
+    {
+        if images.is_empty() {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let mut out: Vec<Option<Arc<EncodedImage>>> = vec![None; images.len()];
+        let mut hits = 0usize;
+        let mut unique_miss_shas: Vec<[u8; 32]> = Vec::new();
+        let mut unique_miss_src_idx: Vec<usize> = Vec::new();
+        let mut miss_slot_by_sha: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut pending_fill: Vec<(usize, usize)> = Vec::new();
+
+        for (i, img) in images.iter().enumerate() {
+            let sha = img.content_sha256();
+            if let Some(entry) = self.entries.get_mut(&sha) {
+                self.clock = self.clock.wrapping_add(1);
+                entry.last_used = self.clock;
+                out[i] = Some(Arc::clone(&entry.encoded));
+                hits += 1;
+            } else if let Some(&miss_idx) = miss_slot_by_sha.get(&sha) {
+                pending_fill.push((i, miss_idx));
+            } else {
+                let miss_idx = unique_miss_shas.len();
+                unique_miss_shas.push(sha);
+                unique_miss_src_idx.push(i);
+                miss_slot_by_sha.insert(sha, miss_idx);
+                pending_fill.push((i, miss_idx));
+            }
+        }
+
+        let newly_encoded = unique_miss_shas.len();
+        if newly_encoded > 0 {
+            // Zero-copy fast path when every image in the request is a distinct cache miss.
+            let encoded_new = if newly_encoded == images.len() {
+                encode_fn(images)?
+            } else {
+                let subset: Vec<DecodedImage> = unique_miss_src_idx
+                    .iter()
+                    .map(|&idx| images[idx].clone())
+                    .collect();
+                encode_fn(&subset)?
+            };
+            if encoded_new.len() != newly_encoded {
+                return Err(format!(
+                    "vision encoder returned {} image(s) for {newly_encoded} requested",
+                    encoded_new.len()
+                )
+                .into());
+            }
+            let mut arcs: Vec<Arc<EncodedImage>> = Vec::with_capacity(newly_encoded);
+            for (sha, enc) in unique_miss_shas.into_iter().zip(encoded_new.into_iter()) {
+                let arc = Arc::new(enc);
+                self.insert(sha, Arc::clone(&arc));
+                arcs.push(arc);
+            }
+            for (out_idx, miss_idx) in pending_fill {
+                out[out_idx] = Some(Arc::clone(&arcs[miss_idx]));
+            }
+        }
+
+        let resolved: Vec<Arc<EncodedImage>> = out
+            .into_iter()
+            .map(|o| o.expect("all image slots must be resolved"))
+            .collect();
+        Ok((resolved, hits, newly_encoded))
+    }
+
+    fn encode_or_get(
+        &mut self,
+        engine: &mut dyn InferenceEngine,
+        images: &[DecodedImage],
+    ) -> Result<(Vec<Arc<EncodedImage>>, usize, usize), Box<dyn Error>> {
+        self.encode_or_get_with(images, |batch| engine.encode_images(batch))
+    }
+}
 
 struct ServerMeta {
     chat_template: ChatTemplateKind,
@@ -938,6 +1088,8 @@ pub fn run_server(
         // Coalesces concurrent shared-prefix requests into a single lockstep GPU batch while
         // keeping single-user (`active_gen == 1`, `n == 1`) requests on the 0ms-overhead B=1 fast path.
         let mut pending: VecDeque<EngineJob> = VecDeque::new();
+        let mut vision_cache =
+            EncodedVisionCache::new(VISION_CACHE_MAX_BYTES, VISION_CACHE_MAX_ENTRIES);
         loop {
             let first = if let Some(j) = pending.pop_front() {
                 j
@@ -986,17 +1138,21 @@ pub fn run_server(
                     Ok(Vec::new())
                 } else {
                     let t_vis = Instant::now();
-                    let enc = engine.encode_images(&job.images);
-                    if let Ok(ref imgs) = enc {
-                        let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
-                        println!(
-                            "[vision] encoded {} image(s) -> {} tokens in {:.1} ms",
-                            imgs.len(),
-                            n_toks,
-                            t_vis.elapsed().as_secs_f64() * 1e3
-                        );
+                    match vision_cache.encode_or_get(engine, &job.images) {
+                        Ok((imgs, hits, encoded_n)) => {
+                            let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
+                            println!(
+                                "[vision] {} image(s) -> {} tokens in {:.1} ms (cached={} encoded={})",
+                                imgs.len(),
+                                n_toks,
+                                t_vis.elapsed().as_secs_f64() * 1e3,
+                                hits,
+                                encoded_n,
+                            );
+                            Ok(imgs)
+                        }
+                        Err(e) => Err(e),
                     }
-                    enc
                 };
 
                 let res = match encoded_res {
@@ -1101,17 +1257,21 @@ pub fn run_server(
                     Ok(Vec::new())
                 } else {
                     let t_vis = Instant::now();
-                    let enc = engine.encode_images(&jobs[0].images);
-                    if let Ok(ref imgs) = enc {
-                        let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
-                        println!(
-                            "[vision] encoded {} shared image(s) -> {} tokens in {:.1} ms (batch={total_seqs})",
-                            imgs.len(),
-                            n_toks,
-                            t_vis.elapsed().as_secs_f64() * 1e3
-                        );
+                    match vision_cache.encode_or_get(engine, &jobs[0].images) {
+                        Ok((imgs, hits, encoded_n)) => {
+                            let n_toks: usize = imgs.iter().map(|i| i.token_count).sum();
+                            println!(
+                                "[vision] {} shared image(s) -> {} tokens in {:.1} ms (cached={} encoded={} batch={total_seqs})",
+                                imgs.len(),
+                                n_toks,
+                                t_vis.elapsed().as_secs_f64() * 1e3,
+                                hits,
+                                encoded_n,
+                            );
+                            Ok(imgs)
+                        }
+                        Err(e) => Err(e),
                     }
-                    enc
                 };
 
                 let mut seq_owner: Vec<(usize, usize)> = Vec::with_capacity(total_seqs);
@@ -5189,5 +5349,99 @@ mod tests {
                 "<think>/<\\/think> must stay balanced: {decoded}"
             );
         }
+    }
+
+    #[test]
+    fn encoded_vision_cache_hits_dedups_and_evicts_lru_by_bytes_and_count() {
+        use m3tis_models::vision::encoded_vision_sha256;
+        let mk_img = |tag: u8| {
+            DecodedImage::from_rgba(4, 4, vec![tag; 4 * 4 * 4], false).unwrap()
+        };
+        // Return the derived `encoded_vision_sha256` (like Qwen3-VL / Inkling-2) rather than the
+        // raw `DecodedImage::content_sha256` so the cache must not require raw-hash equality.
+        let mk_enc = |img: &DecodedImage, elems: usize, fill: u16| {
+            let embeds_bf16 = vec![fill; elems];
+            let grid_thw = [1, 2, 2];
+            let content_sha256 = encoded_vision_sha256(&img.content_sha256(), grid_thw, &embeds_bf16);
+            EncodedImage {
+                grid_thw,
+                token_count: 1,
+                hidden_size: elems,
+                embeds_bf16,
+                content_sha256,
+            }
+        };
+
+        // 1. Intra-request dedup + cross-turn zero-reencode cache hit + partial hit
+        let mut cache = EncodedVisionCache::new(64, 4); // 64 bytes = 32 u16 elements max
+        let a = mk_img(1);
+        let b = mk_img(2);
+        let c = mk_img(3);
+        let mut calls = 0usize;
+
+        let (r1, h1, e1) = cache
+            .encode_or_get_with(&[a.clone(), a.clone(), b.clone()], |batch| {
+                calls += 1;
+                assert_eq!(batch.len(), 2, "duplicate A in one request must be deduped");
+                Ok(batch
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, img)| mk_enc(img, 10, (idx + 1) as u16))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!((calls, h1, e1), (1, 0, 2));
+        assert!(Arc::ptr_eq(&r1[0], &r1[1]), "deduped slots must share the same Arc");
+        assert_eq!(cache.used_bytes, 40); // 2 * (10 * 2B)
+
+        // Full hit on [b, a]: encoder must NOT be invoked, and `b` becomes MRU while `a` is MRU after it
+        let (r2, h2, e2) = cache
+            .encode_or_get_with(&[b.clone(), a.clone()], |_| {
+                panic!("full cache hit must not invoke vision encoder");
+            })
+            .unwrap();
+        assert_eq!((h2, e2), (2, 0));
+        assert!(Arc::ptr_eq(&r2[0], &r1[2]));
+        assert!(Arc::ptr_eq(&r2[1], &r1[0]));
+
+        // Touch `b` again so `a` is strictly LRU; then insert `c` (30 bytes) -> 40+30=70 > 64 -> evicts `a`!
+        let _ = cache
+            .encode_or_get_with(&[b.clone()], |_| panic!("should hit b"))
+            .unwrap();
+        let (r3, h3, e3) = cache
+            .encode_or_get_with(&[b.clone(), c.clone()], |batch| {
+                calls += 1;
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].content_sha256(), c.content_sha256());
+                Ok(vec![mk_enc(&batch[0], 15, 99)])
+            })
+            .unwrap();
+        assert_eq!((calls, h3, e3), (2, 1, 1));
+        assert!(Arc::ptr_eq(&r3[0], &r1[2]));
+        assert_eq!(cache.used_bytes, 50); // b (20B) + c (30B)
+        assert!(!cache.entries.contains_key(&a.content_sha256()));
+        assert!(cache.entries.contains_key(&b.content_sha256()));
+        assert!(cache.entries.contains_key(&c.content_sha256()));
+
+        // Oversized image (> max_bytes) passes through without wiping existing cache entries!
+        let huge = mk_img(9);
+        let (r4, h4, e4) = cache
+            .encode_or_get_with(&[huge.clone()], |batch| Ok(vec![mk_enc(&batch[0], 50, 7)]))
+            .unwrap();
+        assert_eq!((h4, e4), (0, 1));
+        assert_eq!(r4[0].embeds_bf16.len(), 50);
+        assert_eq!(cache.used_bytes, 50);
+        assert!(cache.entries.contains_key(&b.content_sha256()));
+        assert!(cache.entries.contains_key(&c.content_sha256()));
+
+        // Entry-count cap eviction (max_entries = 2)
+        let mut small_cnt = EncodedVisionCache::new(1024, 2);
+        let _ = small_cnt
+            .encode_or_get_with(&[a.clone(), b.clone(), c.clone()], |batch| {
+                Ok(batch.iter().map(|img| mk_enc(img, 4, 1)).collect())
+            })
+            .unwrap();
+        assert_eq!(small_cnt.entries.len(), 2);
+        assert!(!small_cnt.entries.contains_key(&a.content_sha256()));
     }
 }

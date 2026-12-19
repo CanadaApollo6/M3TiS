@@ -2289,6 +2289,30 @@ mod tests {
             "vision encode leaked GPU memory: before={free_before} after={free_after}"
         );
 
+        // Multi-image single-pass batching with mixed aspect ratios/sizes (84x56 + 56x112)
+        // must be bit-for-bit identical to encoding each image individually!
+        let img_c = {
+            let (w, ht) = (56u32, 112u32); // grid_h=8, grid_w=4 -> 32 patches, 8 tokens (different from img_a's 4x6!)
+            let mut rgba = Vec::with_capacity((w * ht * 4) as usize);
+            for y in 0..ht {
+                for x in 0..w {
+                    rgba.push(((x * 7 + y * 2) & 0xFF) as u8);
+                    rgba.push(((y * 5 + 19) & 0xFF) as u8);
+                    rgba.push((((x + y) * 9) & 0xFF) as u8);
+                    rgba.push(255);
+                }
+            }
+            DecodedImage::from_rgba(w, ht, rgba, false).unwrap()
+        };
+        let enc_mixed = engine
+            .encode_images(&[img_a.clone(), img_c.clone()])
+            .expect("mixed-size batched encode");
+        let enc_a_solo = engine.encode_images(&[img_a.clone()]).expect("solo img_a");
+        let enc_c_solo = engine.encode_images(&[img_c.clone()]).expect("solo img_c");
+        assert_eq!(enc_mixed[0].embeds_bf16, enc_a_solo[0].embeds_bf16, "batched img_a != solo img_a");
+        assert_eq!(enc_mixed[1].embeds_bf16, enc_c_solo[0].embeds_bf16, "batched img_c != solo img_c");
+        assert_eq!(enc_mixed[0].embeds_bf16, enc[0].embeds_bf16, "same-size batch != mixed-size batch");
+
         // Exact CPU FP32 reference for img_a through the entire ViT + adapter + projection + perception_emb_norm
         let pre = m3tis_format::image::preprocess_muse_glimmer_image(
             &img_a,

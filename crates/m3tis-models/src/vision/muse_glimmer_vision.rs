@@ -2,9 +2,9 @@
 //!
 //! Architecture invariants:
 //! - **0 MiB idle VRAM**: all vision weights stream one ViT block at a time from shard 4
-//!   safetensors into reusable single-block GPU staging buffers (`~52 MiB`) and are dropped
-//!   before returning. MLP runs in 2048-row tiles (`~35 MiB` intermediate), keeping peak VRAM
-//!   under ~360 MiB even at maximum 4096-token (16,384-patch) resolution.
+//!   safetensors into reusable single-block GPU staging buffers and are dropped before
+//!   returning. Multi-image requests batch up to `192 MiB` of hidden states per shard pass with
+//!   2048-row tiled MLP (~380 MiB peak for one 4096-token image, ~525 MiB for a full 4-image batch).
 //! - **Exact Meta Muse-Glimmer-1.5 ViT-G/14 math**:
 //!   - `smart_resize` + PIL-exact Lanczos + `[T=2, C=3, 14, 14]` patchify (`preprocess_muse_glimmer_image`)
 //!   - Linear `patch_embedding` (`[1536, 1176]`, padded to `1216` for `tc64`) + bilinear
@@ -37,6 +37,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MLP_TILE_ROWS: usize = 2048;
+/// Cap total per-image hidden-state (`x`) VRAM held simultaneously across a multi-image batch
+/// (`192 MiB` fits up to 4 max-res 4096-token images or ~16 1080p screenshots in a single pass
+/// of shard 4 while keeping peak VRAM tightly bounded).
+const MAX_BATCH_X_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MuseGlimmerVisionConfig {
@@ -688,6 +692,21 @@ pub(crate) fn build_muse_glimmer_window_plan(
     (window_index, reverse_index, cu_window_seqlens, pos_wh)
 }
 
+struct PreparedMgImage {
+    grid_h: usize,
+    grid_w: usize,
+    n_patches: usize,
+    n_tokens: usize,
+    content_sha256: [u8; 32],
+    pv_bf16: Vec<u16>,
+    idx4_h: Vec<i32>,
+    wt4_h: Vec<f32>,
+    win_idx_h: Vec<i32>,
+    rev_idx_h: Vec<i32>,
+    cu_win: Vec<usize>,
+    pos_wh_h: Vec<i32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_muse_glimmer_images(
     cfg: &MuseGlimmerVisionConfig,
@@ -713,8 +732,9 @@ pub fn encode_muse_glimmer_images(
     let proj_d = cfg.projector_hidden_size;
     let text_d = cfg.text_hidden_size;
 
-    let mut results = Vec::with_capacity(images.len());
-
+    // Preprocess all images on CPU so we can partition into VRAM-bounded batches and stream
+    // shard 4 weights once per batch with the 50-layer loop outermost.
+    let mut prepared: Vec<PreparedMgImage> = Vec::with_capacity(images.len());
     for img in images {
         let pre = preprocess_muse_glimmer_image(
             img,
@@ -730,7 +750,6 @@ pub fn encode_muse_glimmer_images(
         let grid_w = pre.grid_w;
         let n_patches = grid_h * grid_w;
         let n_tokens = pre.token_count;
-
         let (idx4_h, wt4_h) = build_muse_glimmer_pos_embed_interp(
             grid_h,
             grid_w,
@@ -740,42 +759,56 @@ pub fn encode_muse_glimmer_images(
         );
         let (win_idx_h, rev_idx_h, cu_win, pos_wh_h) =
             build_muse_glimmer_window_plan(grid_h, grid_w, cfg.pos_emb_height, cfg.pos_emb_width);
+        let mut pv_bf16 = Vec::with_capacity(pre.pixel_values_patches.len());
+        for &v in &pre.pixel_values_patches {
+            pv_bf16.push(f32_to_bf16(v));
+        }
+        prepared.push(PreparedMgImage {
+            grid_h,
+            grid_w,
+            n_patches,
+            n_tokens,
+            content_sha256: img.content_sha256(),
+            pv_bf16,
+            idx4_h,
+            wt4_h,
+            win_idx_h,
+            rev_idx_h,
+            cu_win,
+            pos_wh_h,
+        });
+    }
 
-        // 1. Patch embedding + bilinear learned pos_embed + ln_pre + permute to window order
-        let x = ctx.alloc_device(n_patches * d * 2)?;
-        let xn = ctx.alloc_device(n_patches * d * 2)?;
+    let mut results = Vec::with_capacity(prepared.len());
+    let mut batch_start = 0usize;
+
+    while batch_start < prepared.len() {
+        // Pack as many images as fit inside `MAX_BATCH_X_BYTES` (always at least 1).
+        let mut batch_end = batch_start;
+        let mut batch_x_bytes = 0usize;
+        while batch_end < prepared.len() {
+            let need = prepared[batch_end].n_patches * d * 2;
+            if batch_end > batch_start && batch_x_bytes + need > MAX_BATCH_X_BYTES {
+                break;
+            }
+            batch_x_bytes += need;
+            batch_end += 1;
+        }
+        let batch = &prepared[batch_start..batch_end];
+        let b_len = batch.len();
+        let max_patches = batch.iter().map(|b| b.n_patches).max().unwrap();
+        let max_tokens = batch.iter().map(|b| b.n_tokens).max().unwrap();
+
+        // Per-image hidden states `xs[bi]` (`[n_patches, d]`) + shared scratch (`xn`)
+        let mut xs: Vec<DeviceBuf> = Vec::with_capacity(b_len);
+        for item in batch {
+            xs.push(ctx.alloc_device(item.n_patches * d * 2)?);
+        }
+        let xn = ctx.alloc_device(max_patches * d * 2)?;
+
+        // 1. Patch embedding + bilinear learned pos_embed + ln_pre + window gather
+        //    (each shared weight is read once from shard 4 for the whole batch).
         {
-            // Convert f32 patches -> BF16 on host to halve H2D bandwidth.
-            let mut pv_bf16 = Vec::with_capacity(pre.pixel_values_patches.len());
-            for &v in &pre.pixel_values_patches {
-                pv_bf16.push(f32_to_bf16(v));
-            }
-            let d_pv_raw = ctx.alloc_device(pv_bf16.len() * 2)?;
-            unsafe {
-                stream.htod_async(
-                    d_pv_raw.ptr(),
-                    pv_bf16.as_ptr() as *const u8,
-                    pv_bf16.len() * 2,
-                )?;
-            }
-            stream.synchronize()?;
-
-            let d_pv = if patch_dim_pad == patch_dim {
-                d_pv_raw
-            } else {
-                let padded = ctx.alloc_device(n_patches * patch_dim_pad * 2)?;
-                vis.pad_rows_bf16(
-                    stream,
-                    d_pv_raw.ptr(),
-                    padded.ptr(),
-                    n_patches,
-                    patch_dim,
-                    patch_dim_pad,
-                )?;
-                stream.synchronize()?;
-                padded
-            };
-
             let d_pw_raw = load_tensor_as_bf16_checked(
                 ctx,
                 stream,
@@ -788,26 +821,17 @@ pub fn encode_muse_glimmer_images(
                 d_pw_raw
             } else {
                 let padded = ctx.alloc_device(d * patch_dim_pad * 2)?;
-                vis.pad_rows_bf16(stream, d_pw_raw.ptr(), padded.ptr(), d, patch_dim, patch_dim_pad)?;
+                vis.pad_rows_bf16(
+                    stream,
+                    d_pw_raw.ptr(),
+                    padded.ptr(),
+                    d,
+                    patch_dim,
+                    patch_dim_pad,
+                )?;
                 stream.synchronize()?;
                 padded
             };
-            linear.linear_bf16(
-                stream,
-                d_pv.ptr(),
-                patch_dim_pad,
-                d_pw.ptr(),
-                xn.ptr(),
-                d,
-                n_patches,
-                d,
-                patch_dim_pad,
-                false,
-            )?;
-            stream.synchronize()?;
-            drop((d_pv, d_pw));
-
-            // Bilinear zero-padded pos_embed add
             let d_pos_tbl = load_tensor_as_bf16_checked(
                 ctx,
                 stream,
@@ -816,25 +840,6 @@ pub fn encode_muse_glimmer_images(
                 "model.vision_tower.patch_embedder.position_embedding_table.weight",
                 cfg.pos_emb_height * cfg.pos_emb_width * d,
             )?;
-            let d_idx4 = ctx.alloc_device(idx4_h.len() * 4)?;
-            let d_wt4 = ctx.alloc_device(wt4_h.len() * 4)?;
-            unsafe {
-                stream.htod_async(d_idx4.ptr(), idx4_h.as_ptr() as *const u8, idx4_h.len() * 4)?;
-                stream.htod_async(d_wt4.ptr(), wt4_h.as_ptr() as *const u8, wt4_h.len() * 4)?;
-            }
-            vis.pos_embed_bilinear_add_bf16(
-                stream,
-                xn.ptr(),
-                d_pos_tbl.ptr(),
-                d_idx4.ptr(),
-                d_wt4.ptr(),
-                n_patches,
-                d,
-            )?;
-            stream.synchronize()?;
-            drop((d_pos_tbl, d_idx4, d_wt4));
-
-            // `ln_pre` runs in-place on `xn`, then rows are gathered into window order in `x`.
             let d_ln_w = load_tensor_as_bf16_checked(
                 ctx,
                 stream,
@@ -851,294 +856,297 @@ pub fn encode_muse_glimmer_images(
                 "model.vision_tower.ln_pre.bias",
                 d,
             )?;
-            vis.layernorm_bf16(
-                stream,
-                xn.ptr(),
-                d_ln_w.ptr(),
-                d_ln_b.ptr(),
-                xn.ptr(),
-                n_patches,
-                d,
-                cfg.layer_norm_eps,
-            )?;
-            stream.synchronize()?;
-            drop((d_ln_w, d_ln_b));
 
-            // Gather raster-order `xn` into window-order `x`
-            let d_win_idx = ctx.alloc_device(win_idx_h.len() * 4)?;
-            unsafe {
-                stream.htod_async(
-                    d_win_idx.ptr(),
-                    win_idx_h.as_ptr() as *const u8,
-                    win_idx_h.len() * 4,
+            for (bi, item) in batch.iter().enumerate() {
+                let n_p = item.n_patches;
+                let d_pv_raw = ctx.alloc_device(item.pv_bf16.len() * 2)?;
+                unsafe {
+                    stream.htod_async(
+                        d_pv_raw.ptr(),
+                        item.pv_bf16.as_ptr() as *const u8,
+                        item.pv_bf16.len() * 2,
+                    )?;
+                }
+                let d_pv = if patch_dim_pad == patch_dim {
+                    d_pv_raw
+                } else {
+                    let padded = ctx.alloc_device(n_p * patch_dim_pad * 2)?;
+                    vis.pad_rows_bf16(
+                        stream,
+                        d_pv_raw.ptr(),
+                        padded.ptr(),
+                        n_p,
+                        patch_dim,
+                        patch_dim_pad,
+                    )?;
+                    stream.synchronize()?;
+                    padded
+                };
+                linear.linear_bf16(
+                    stream,
+                    d_pv.ptr(),
+                    patch_dim_pad,
+                    d_pw.ptr(),
+                    xn.ptr(),
+                    d,
+                    n_p,
+                    d,
+                    patch_dim_pad,
+                    false,
                 )?;
+                let d_idx4 = ctx.alloc_device(item.idx4_h.len() * 4)?;
+                let d_wt4 = ctx.alloc_device(item.wt4_h.len() * 4)?;
+                let d_win_idx = ctx.alloc_device(item.win_idx_h.len() * 4)?;
+                unsafe {
+                    stream.htod_async(
+                        d_idx4.ptr(),
+                        item.idx4_h.as_ptr() as *const u8,
+                        item.idx4_h.len() * 4,
+                    )?;
+                    stream.htod_async(
+                        d_wt4.ptr(),
+                        item.wt4_h.as_ptr() as *const u8,
+                        item.wt4_h.len() * 4,
+                    )?;
+                    stream.htod_async(
+                        d_win_idx.ptr(),
+                        item.win_idx_h.as_ptr() as *const u8,
+                        item.win_idx_h.len() * 4,
+                    )?;
+                }
+                vis.pos_embed_bilinear_add_bf16(
+                    stream,
+                    xn.ptr(),
+                    d_pos_tbl.ptr(),
+                    d_idx4.ptr(),
+                    d_wt4.ptr(),
+                    n_p,
+                    d,
+                )?;
+                // `ln_pre` runs in-place on `xn`, then rows are gathered into window order in `xs[bi]`.
+                vis.layernorm_bf16(
+                    stream,
+                    xn.ptr(),
+                    d_ln_w.ptr(),
+                    d_ln_b.ptr(),
+                    xn.ptr(),
+                    n_p,
+                    d,
+                    cfg.layer_norm_eps,
+                )?;
+                mg.gather_rows_bf16(stream, xn.ptr(), d_win_idx.ptr(), xs[bi].ptr(), n_p, n_p, d)?;
+                stream.synchronize()?;
             }
-            mg.gather_rows_bf16(stream, xn.ptr(), d_win_idx.ptr(), x.ptr(), n_patches, n_patches, d)?;
-            stream.synchronize()?;
         }
 
-        // 2. Upload 2D RoPE coordinates and allocate reusable per-block buffers
-        let d_pos_wh = ctx.alloc_device(pos_wh_h.len() * 4)?;
-        unsafe {
-            stream.htod_async(
-                d_pos_wh.ptr(),
-                pos_wh_h.as_ptr() as *const u8,
-                pos_wh_h.len() * 4,
-            )?;
+        // 2. Upload per-image 2D RoPE coordinates and allocate reusable per-block buffers
+        let mut d_pos_whs: Vec<DeviceBuf> = Vec::with_capacity(b_len);
+        for item in batch {
+            let d_pos = ctx.alloc_device(item.pos_wh_h.len() * 4)?;
+            unsafe {
+                stream.htod_async(
+                    d_pos.ptr(),
+                    item.pos_wh_h.as_ptr() as *const u8,
+                    item.pos_wh_h.len() * 4,
+                )?;
+            }
+            d_pos_whs.push(d_pos);
         }
         stream.synchronize()?;
 
         let staging = MgWeightStaging::alloc(ctx, d, ff)?;
-        let w_dd = ctx.alloc_device(d * d * 2)?;
+        let w_q = ctx.alloc_device(d * d * 2)?;
+        let w_k = ctx.alloc_device(d * d * 2)?;
+        let w_v = ctx.alloc_device(d * d * 2)?;
+        let w_proj = ctx.alloc_device(d * d * 2)?;
         let w_fc1 = ctx.alloc_device(ff * d * 2)?;
         let w_fc2 = ctx.alloc_device(d * ff * 2)?;
-        let vec_d0 = ctx.alloc_device(d * 2)?;
-        let vec_d1 = ctx.alloc_device(d * 2)?;
-        let vec_ff = ctx.alloc_device(ff * 2)?;
+        let n1_w = ctx.alloc_device(d * 2)?;
+        let n1_b = ctx.alloc_device(d * 2)?;
+        let b_q = ctx.alloc_device(d * 2)?;
+        let b_k = ctx.alloc_device(d * 2)?;
+        let b_v = ctx.alloc_device(d * 2)?;
+        let b_proj = ctx.alloc_device(d * 2)?;
+        let n2_w = ctx.alloc_device(d * 2)?;
+        let n2_b = ctx.alloc_device(d * 2)?;
+        let b_fc1 = ctx.alloc_device(ff * 2)?;
+        let b_fc2 = ctx.alloc_device(d * 2)?;
 
-        let q = ctx.alloc_device(n_patches * d * 2)?;
-        let k = ctx.alloc_device(n_patches * d * 2)?;
-        let v = ctx.alloc_device(n_patches * d * 2)?;
-        let mlp_tile = n_patches.min(MLP_TILE_ROWS);
+        let q = ctx.alloc_device(max_patches * d * 2)?;
+        let k = ctx.alloc_device(max_patches * d * 2)?;
+        let v = ctx.alloc_device(max_patches * d * 2)?;
+        let mlp_tile = max_patches.min(MLP_TILE_ROWS);
         let mlp_h = ctx.alloc_device(mlp_tile * ff * 2)?;
 
-        let full_seqlens = [0usize, n_patches];
-
-        // 3. Stream 50 ViT-G/14 blocks one at a time
+        // 3. Stream 50 ViT-G/14 blocks once per batch (layer outermost, images innermost)
         for layer in 0..cfg.num_hidden_layers {
             let p = format!("model.vision_tower.layers.{layer}");
 
-            // 3a. norm1 -> Q, K, V -> 2D axial RoPE -> window/full attention -> proj -> residual
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm1.weight"), &vec_d0, d)?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm1.bias"), &vec_d1, d)?;
-            vis.layernorm_bf16(
-                stream,
-                x.ptr(),
-                vec_d0.ptr(),
-                vec_d1.ptr(),
-                xn.ptr(),
-                n_patches,
-                d,
-                cfg.layer_norm_eps,
-            )?;
-
-            // Q
+            // Load & dequantize this layer's weights once for all `b_len` images
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm1.weight"), &n1_w, d)?;
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm1.bias"), &n1_b, d)?;
             load_mg_vision_linear_into_bf16(
-                ctx,
-                stream,
-                vis,
-                &mg,
-                &staging,
-                st,
-                &format!("{p}.attn.q_proj"),
-                &w_dd,
-                d,
-                d,
+                ctx, stream, vis, &mg, &staging, st, &format!("{p}.attn.q_proj"), &w_q, d, d,
             )?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.q_proj.bias"), &vec_d0, d)?;
-            linear.linear_bf16(stream, xn.ptr(), d, w_dd.ptr(), q.ptr(), d, n_patches, d, d, false)?;
-            vis.bias_act_pad_bf16(stream, q.ptr(), vec_d0.ptr(), n_patches, d, d, VisionAct::None)?;
-
-            // K
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.q_proj.bias"), &b_q, d)?;
             load_mg_vision_linear_into_bf16(
-                ctx,
-                stream,
-                vis,
-                &mg,
-                &staging,
-                st,
-                &format!("{p}.attn.k_proj"),
-                &w_dd,
-                d,
-                d,
+                ctx, stream, vis, &mg, &staging, st, &format!("{p}.attn.k_proj"), &w_k, d, d,
             )?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.k_proj.bias"), &vec_d0, d)?;
-            linear.linear_bf16(stream, xn.ptr(), d, w_dd.ptr(), k.ptr(), d, n_patches, d, d, false)?;
-            vis.bias_act_pad_bf16(stream, k.ptr(), vec_d0.ptr(), n_patches, d, d, VisionAct::None)?;
-
-            // V
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.k_proj.bias"), &b_k, d)?;
             load_mg_vision_linear_into_bf16(
-                ctx,
-                stream,
-                vis,
-                &mg,
-                &staging,
-                st,
-                &format!("{p}.attn.v_proj"),
-                &w_dd,
-                d,
-                d,
+                ctx, stream, vis, &mg, &staging, st, &format!("{p}.attn.v_proj"), &w_v, d, d,
             )?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.v_proj.bias"), &vec_d0, d)?;
-            linear.linear_bf16(stream, xn.ptr(), d, w_dd.ptr(), v.ptr(), d, n_patches, d, d, false)?;
-            vis.bias_act_pad_bf16(stream, v.ptr(), vec_d0.ptr(), n_patches, d, d, VisionAct::None)?;
-
-            // 2D axial RoPE on Q and K (in-place)
-            mg.vision_rope_2d_bf16(
-                stream,
-                q.ptr(),
-                k.ptr(),
-                d_pos_wh.ptr(),
-                n_patches,
-                nh,
-                hd,
-                cfg.rope_theta,
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.v_proj.bias"), &b_v, d)?;
+            load_mg_vision_linear_into_bf16(
+                ctx, stream, vis, &mg, &staging, st, &format!("{p}.attn.proj"), &w_proj, d, d,
             )?;
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.proj.bias"), &b_proj, d)?;
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm2.weight"), &n2_w, d)?;
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm2.bias"), &n2_b, d)?;
+            load_mg_vision_linear_into_bf16(
+                ctx, stream, vis, &mg, &staging, st, &format!("{p}.mlp.fc1"), &w_fc1, ff, d,
+            )?;
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.mlp.fc1.bias"), &b_fc1, ff)?;
+            load_mg_vision_linear_into_bf16(
+                ctx, stream, vis, &mg, &staging, st, &format!("{p}.mlp.fc2"), &w_fc2, d, ff,
+            )?;
+            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.mlp.fc2.bias"), &b_fc2, d)?;
 
-            // Bidirectional attention into `xn` (`xn` is no longer needed after Q/K/V)
-            let segs: &[usize] = if cfg.layer_is_window[layer] {
-                &cu_win
-            } else {
-                &full_seqlens
-            };
-            for pair in segs.windows(2) {
-                let s0 = pair[0];
-                let len = pair[1] - s0;
-                if len > 0 {
-                    vis.attn_bidir_bf16(
-                        stream,
-                        q.ptr(),
-                        k.ptr(),
-                        v.ptr(),
-                        xn.ptr(),
-                        s0,
-                        len,
-                        nh,
-                        hd,
-                        attn_scale,
-                    )?;
+            let is_window = cfg.layer_is_window[layer];
+            for (bi, item) in batch.iter().enumerate() {
+                let n_p = item.n_patches;
+                let x = &xs[bi];
+
+                // 3a. norm1 -> Q, K, V -> 2D axial RoPE -> window/full attention -> proj -> residual
+                vis.layernorm_bf16(
+                    stream,
+                    x.ptr(),
+                    n1_w.ptr(),
+                    n1_b.ptr(),
+                    xn.ptr(),
+                    n_p,
+                    d,
+                    cfg.layer_norm_eps,
+                )?;
+                linear.linear_bf16(stream, xn.ptr(), d, w_q.ptr(), q.ptr(), d, n_p, d, d, false)?;
+                vis.bias_act_pad_bf16(stream, q.ptr(), b_q.ptr(), n_p, d, d, VisionAct::None)?;
+                linear.linear_bf16(stream, xn.ptr(), d, w_k.ptr(), k.ptr(), d, n_p, d, d, false)?;
+                vis.bias_act_pad_bf16(stream, k.ptr(), b_k.ptr(), n_p, d, d, VisionAct::None)?;
+                linear.linear_bf16(stream, xn.ptr(), d, w_v.ptr(), v.ptr(), d, n_p, d, d, false)?;
+                vis.bias_act_pad_bf16(stream, v.ptr(), b_v.ptr(), n_p, d, d, VisionAct::None)?;
+
+                mg.vision_rope_2d_bf16(
+                    stream,
+                    q.ptr(),
+                    k.ptr(),
+                    d_pos_whs[bi].ptr(),
+                    n_p,
+                    nh,
+                    hd,
+                    cfg.rope_theta,
+                )?;
+
+                let full_seqlens = [0usize, n_p];
+                let segs: &[usize] = if is_window {
+                    &item.cu_win
+                } else {
+                    &full_seqlens
+                };
+                for pair in segs.windows(2) {
+                    let s0 = pair[0];
+                    let len = pair[1] - s0;
+                    if len > 0 {
+                        vis.attn_bidir_bf16(
+                            stream,
+                            q.ptr(),
+                            k.ptr(),
+                            v.ptr(),
+                            xn.ptr(),
+                            s0,
+                            len,
+                            nh,
+                            hd,
+                            attn_scale,
+                        )?;
+                    }
                 }
-            }
 
-            // Output projection `xn -> q` + bias + residual `x += q`
-            load_mg_vision_linear_into_bf16(
-                ctx,
-                stream,
-                vis,
-                &mg,
-                &staging,
-                st,
-                &format!("{p}.attn.proj"),
-                &w_dd,
-                d,
-                d,
-            )?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.attn.proj.bias"), &vec_d0, d)?;
-            linear.linear_bf16(stream, xn.ptr(), d, w_dd.ptr(), q.ptr(), d, n_patches, d, d, false)?;
-            vis.bias_act_pad_bf16(stream, q.ptr(), vec_d0.ptr(), n_patches, d, d, VisionAct::None)?;
-            vis.residual_add_bf16(stream, x.ptr(), q.ptr(), n_patches * d)?;
+                linear.linear_bf16(stream, xn.ptr(), d, w_proj.ptr(), q.ptr(), d, n_p, d, d, false)?;
+                vis.bias_act_pad_bf16(stream, q.ptr(), b_proj.ptr(), n_p, d, d, VisionAct::None)?;
+                vis.residual_add_bf16(stream, x.ptr(), q.ptr(), n_p * d)?;
 
-            // 3b. norm2 -> tiled MLP (fc1 -> gelu -> fc2 -> residual)
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm2.weight"), &vec_d0, d)?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.norm2.bias"), &vec_d1, d)?;
-            vis.layernorm_bf16(
-                stream,
-                x.ptr(),
-                vec_d0.ptr(),
-                vec_d1.ptr(),
-                xn.ptr(),
-                n_patches,
-                d,
-                cfg.layer_norm_eps,
-            )?;
-
-            load_mg_vision_linear_into_bf16(
-                ctx,
-                stream,
-                vis,
-                &mg,
-                &staging,
-                st,
-                &format!("{p}.mlp.fc1"),
-                &w_fc1,
-                ff,
-                d,
-            )?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.mlp.fc1.bias"), &vec_ff, ff)?;
-            load_mg_vision_linear_into_bf16(
-                ctx,
-                stream,
-                vis,
-                &mg,
-                &staging,
-                st,
-                &format!("{p}.mlp.fc2"),
-                &w_fc2,
-                d,
-                ff,
-            )?;
-            load_vec_into_bf16(stream, vis, &staging, st, &format!("{p}.mlp.fc2.bias"), &vec_d0, d)?;
-
-            let mut t0 = 0usize;
-            while t0 < n_patches {
-                let rows = (n_patches - t0).min(mlp_tile);
-                let byte_off = t0 * d * 2;
-                linear.linear_bf16(
+                // 3b. norm2 -> tiled MLP (fc1 -> gelu -> fc2 -> residual)
+                vis.layernorm_bf16(
                     stream,
-                    xn.at(byte_off),
+                    x.ptr(),
+                    n2_w.ptr(),
+                    n2_b.ptr(),
+                    xn.ptr(),
+                    n_p,
                     d,
-                    w_fc1.ptr(),
-                    mlp_h.ptr(),
-                    ff,
-                    rows,
-                    ff,
-                    d,
-                    false,
+                    cfg.layer_norm_eps,
                 )?;
-                vis.bias_act_pad_bf16(
-                    stream,
-                    mlp_h.ptr(),
-                    vec_ff.ptr(),
-                    rows,
-                    ff,
-                    ff,
-                    cfg.hidden_act,
-                )?;
-                linear.linear_bf16(
-                    stream,
-                    mlp_h.ptr(),
-                    ff,
-                    w_fc2.ptr(),
-                    q.at(byte_off),
-                    d,
-                    rows,
-                    d,
-                    ff,
-                    false,
-                )?;
-                vis.bias_act_pad_bf16(
-                    stream,
-                    q.at(byte_off),
-                    vec_d0.ptr(),
-                    rows,
-                    d,
-                    d,
-                    VisionAct::None,
-                )?;
-                vis.residual_add_bf16(stream, x.at(byte_off), q.at(byte_off), rows * d)?;
-                t0 += rows;
+                let mut t0 = 0usize;
+                while t0 < n_p {
+                    let rows = (n_p - t0).min(mlp_tile);
+                    let byte_off = t0 * d * 2;
+                    linear.linear_bf16(
+                        stream,
+                        xn.at(byte_off),
+                        d,
+                        w_fc1.ptr(),
+                        mlp_h.ptr(),
+                        ff,
+                        rows,
+                        ff,
+                        d,
+                        false,
+                    )?;
+                    vis.bias_act_pad_bf16(
+                        stream,
+                        mlp_h.ptr(),
+                        b_fc1.ptr(),
+                        rows,
+                        ff,
+                        ff,
+                        cfg.hidden_act,
+                    )?;
+                    linear.linear_bf16(
+                        stream,
+                        mlp_h.ptr(),
+                        ff,
+                        w_fc2.ptr(),
+                        q.at(byte_off),
+                        d,
+                        rows,
+                        d,
+                        ff,
+                        false,
+                    )?;
+                    vis.bias_act_pad_bf16(
+                        stream,
+                        q.at(byte_off),
+                        b_fc2.ptr(),
+                        rows,
+                        d,
+                        d,
+                        VisionAct::None,
+                    )?;
+                    vis.residual_add_bf16(stream, x.at(byte_off), q.at(byte_off), rows * d)?;
+                    t0 += rows;
+                }
             }
             stream.synchronize()?;
         }
 
         // Release all per-block scratch before projector allocations
-        drop((d_pos_wh, staging, w_dd, w_fc1, w_fc2, vec_d0, vec_d1, vec_ff, q, k, v, mlp_h));
+        drop((
+            d_pos_whs, staging, w_q, w_k, w_v, w_proj, w_fc1, w_fc2, n1_w, n1_b, b_q, b_k, b_v,
+            b_proj, n2_w, n2_b, b_fc1, b_fc2, q, k, v, mlp_h,
+        ));
 
-        // 4. Un-window (`x -> xn`) -> `ln_post` (`xn -> xn`) -> `pixel_shuffle` (`xn -> shuffled`)
-        {
-            let d_rev_idx = ctx.alloc_device(rev_idx_h.len() * 4)?;
-            unsafe {
-                stream.htod_async(
-                    d_rev_idx.ptr(),
-                    rev_idx_h.as_ptr() as *const u8,
-                    rev_idx_h.len() * 4,
-                )?;
-            }
-            mg.gather_rows_bf16(stream, x.ptr(), d_rev_idx.ptr(), xn.ptr(), n_patches, n_patches, d)?;
-            stream.synchronize()?;
-        }
-        drop(x);
-
+        // 4. Un-window (`xs[bi] -> xn`) -> `ln_post` (`xn -> xn`) -> `pixel_shuffle` (`xn -> xs[bi]`,
+        //    same byte size `n_patches * d * 2 == n_tokens * out_d * 2`).
         {
             let d_ln_w = load_tensor_as_bf16_checked(
                 ctx,
@@ -1156,26 +1164,45 @@ pub fn encode_muse_glimmer_images(
                 "model.vision_tower.ln_post.bias",
                 d,
             )?;
-            vis.layernorm_bf16(
-                stream,
-                xn.ptr(),
-                d_ln_w.ptr(),
-                d_ln_b.ptr(),
-                xn.ptr(),
-                n_patches,
-                d,
-                cfg.layer_norm_eps,
-            )?;
-            stream.synchronize()?;
+            for (bi, item) in batch.iter().enumerate() {
+                let n_p = item.n_patches;
+                debug_assert_eq!(xs[bi].len(), item.n_tokens * out_d * 2);
+                let d_rev_idx = ctx.alloc_device(item.rev_idx_h.len() * 4)?;
+                unsafe {
+                    stream.htod_async(
+                        d_rev_idx.ptr(),
+                        item.rev_idx_h.as_ptr() as *const u8,
+                        item.rev_idx_h.len() * 4,
+                    )?;
+                }
+                mg.gather_rows_bf16(stream, xs[bi].ptr(), d_rev_idx.ptr(), xn.ptr(), n_p, n_p, d)?;
+                vis.layernorm_bf16(
+                    stream,
+                    xn.ptr(),
+                    d_ln_w.ptr(),
+                    d_ln_b.ptr(),
+                    xn.ptr(),
+                    n_p,
+                    d,
+                    cfg.layer_norm_eps,
+                )?;
+                mg.pixel_shuffle_bf16(
+                    stream,
+                    xn.ptr(),
+                    xs[bi].ptr(),
+                    item.grid_h,
+                    item.grid_w,
+                    d,
+                    cfg.merge_size,
+                )?;
+                stream.synchronize()?;
+            }
         }
-
-        let shuffled = ctx.alloc_device(n_tokens * out_d * 2)?;
-        mg.pixel_shuffle_bf16(stream, xn.ptr(), shuffled.ptr(), grid_h, grid_w, d, cfg.merge_size)?;
-        stream.synchronize()?;
         drop(xn);
 
         // 5. vision_adapter (`fc1 -> gelu -> fc2 -> gelu`) -> vision_projection -> perception_emb_norm
-        let proj1 = ctx.alloc_device(n_tokens * proj_d * 2)?;
+        //    (each projector weight is read once for the whole batch).
+        let mut proj1s: Vec<DeviceBuf> = Vec::with_capacity(b_len);
         {
             let w1 = load_tensor_as_bf16_checked(
                 ctx,
@@ -1185,32 +1212,37 @@ pub fn encode_muse_glimmer_images(
                 "model.vision_adapter.fc1.weight",
                 proj_d * out_d,
             )?;
-            linear.linear_bf16(
-                stream,
-                shuffled.ptr(),
-                out_d,
-                w1.ptr(),
-                proj1.ptr(),
-                proj_d,
-                n_tokens,
-                proj_d,
-                out_d,
-                false,
-            )?;
-            vis.bias_act_pad_bf16(
-                stream,
-                proj1.ptr(),
-                0,
-                n_tokens,
-                proj_d,
-                proj_d,
-                cfg.projector_hidden_act,
-            )?;
+            for (bi, item) in batch.iter().enumerate() {
+                let n_tok = item.n_tokens;
+                let proj1 = ctx.alloc_device(n_tok * proj_d * 2)?;
+                linear.linear_bf16(
+                    stream,
+                    xs[bi].ptr(),
+                    out_d,
+                    w1.ptr(),
+                    proj1.ptr(),
+                    proj_d,
+                    n_tok,
+                    proj_d,
+                    out_d,
+                    false,
+                )?;
+                vis.bias_act_pad_bf16(
+                    stream,
+                    proj1.ptr(),
+                    0,
+                    n_tok,
+                    proj_d,
+                    proj_d,
+                    cfg.projector_hidden_act,
+                )?;
+                proj1s.push(proj1);
+            }
             stream.synchronize()?;
         }
-        drop(shuffled);
+        drop(xs);
 
-        let proj2 = ctx.alloc_device(n_tokens * proj_d * 2)?;
+        let mut proj2s: Vec<DeviceBuf> = Vec::with_capacity(b_len);
         {
             let w2 = load_tensor_as_bf16_checked(
                 ctx,
@@ -1220,32 +1252,37 @@ pub fn encode_muse_glimmer_images(
                 "model.vision_adapter.fc2.weight",
                 proj_d * proj_d,
             )?;
-            linear.linear_bf16(
-                stream,
-                proj1.ptr(),
-                proj_d,
-                w2.ptr(),
-                proj2.ptr(),
-                proj_d,
-                n_tokens,
-                proj_d,
-                proj_d,
-                false,
-            )?;
-            vis.bias_act_pad_bf16(
-                stream,
-                proj2.ptr(),
-                0,
-                n_tokens,
-                proj_d,
-                proj_d,
-                cfg.projector_hidden_act,
-            )?;
+            for (bi, item) in batch.iter().enumerate() {
+                let n_tok = item.n_tokens;
+                let proj2 = ctx.alloc_device(n_tok * proj_d * 2)?;
+                linear.linear_bf16(
+                    stream,
+                    proj1s[bi].ptr(),
+                    proj_d,
+                    w2.ptr(),
+                    proj2.ptr(),
+                    proj_d,
+                    n_tok,
+                    proj_d,
+                    proj_d,
+                    false,
+                )?;
+                vis.bias_act_pad_bf16(
+                    stream,
+                    proj2.ptr(),
+                    0,
+                    n_tok,
+                    proj_d,
+                    proj_d,
+                    cfg.projector_hidden_act,
+                )?;
+                proj2s.push(proj2);
+            }
             stream.synchronize()?;
         }
-        drop(proj1);
+        drop(proj1s);
 
-        let vis_out = ctx.alloc_device(n_tokens * text_d * 2)?;
+        let vis_out = ctx.alloc_device(max_tokens * text_d * 2)?;
         {
             let wp = load_tensor_as_bf16_checked(
                 ctx,
@@ -1255,48 +1292,49 @@ pub fn encode_muse_glimmer_images(
                 "model.vision_projection.weight",
                 text_d * proj_d,
             )?;
-            linear.linear_bf16(
-                stream,
-                proj2.ptr(),
-                proj_d,
-                wp.ptr(),
-                vis_out.ptr(),
-                text_d,
-                n_tokens,
-                text_d,
-                proj_d,
-                false,
-            )?;
-            mg.rmsnorm_weightless_bf16(
-                stream,
-                vis_out.ptr(),
-                vis_out.ptr(),
-                n_tokens,
-                text_d,
-                cfg.text_rms_norm_eps,
-            )?;
-            stream.synchronize()?;
+            for (bi, item) in batch.iter().enumerate() {
+                let n_tok = item.n_tokens;
+                linear.linear_bf16(
+                    stream,
+                    proj2s[bi].ptr(),
+                    proj_d,
+                    wp.ptr(),
+                    vis_out.ptr(),
+                    text_d,
+                    n_tok,
+                    text_d,
+                    proj_d,
+                    false,
+                )?;
+                mg.rmsnorm_weightless_bf16(
+                    stream,
+                    vis_out.ptr(),
+                    vis_out.ptr(),
+                    n_tok,
+                    text_d,
+                    cfg.text_rms_norm_eps,
+                )?;
+                let mut embeds_bf16 = vec![0u16; n_tok * text_d];
+                unsafe {
+                    stream.dtoh_async(
+                        embeds_bf16.as_mut_ptr() as *mut u8,
+                        vis_out.ptr(),
+                        embeds_bf16.len() * 2,
+                    )?;
+                }
+                stream.synchronize()?;
+                results.push(EncodedImage {
+                    grid_thw: [1, item.grid_h, item.grid_w],
+                    token_count: n_tok,
+                    hidden_size: text_d,
+                    embeds_bf16,
+                    content_sha256: item.content_sha256,
+                });
+            }
         }
-        drop(proj2);
+        drop((proj2s, vis_out));
 
-        let mut embeds_bf16 = vec![0u16; n_tokens * text_d];
-        unsafe {
-            stream.dtoh_async(
-                embeds_bf16.as_mut_ptr() as *mut u8,
-                vis_out.ptr(),
-                embeds_bf16.len() * 2,
-            )?;
-        }
-        stream.synchronize()?;
-        drop(vis_out);
-
-        results.push(EncodedImage {
-            grid_thw: [1, grid_h, grid_w],
-            token_count: n_tokens,
-            hidden_size: text_d,
-            embeds_bf16,
-            content_sha256: img.content_sha256(),
-        });
+        batch_start = batch_end;
     }
 
     Ok(results)
