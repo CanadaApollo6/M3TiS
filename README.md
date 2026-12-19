@@ -2,21 +2,22 @@
 
 **M3TiS** is a zero-dependency Rust, C++, and CUDA inference engine for large sparse Mixture-of-Experts and dense hybrid language models on single-GPU consumer workstations. It treats GPU VRAM, pinned host RAM, and NVMe storage (`O_DIRECT` via dual Linux `io_uring` rings) as one exclusive 3-tier memory hierarchy — running **27B to 594B** models on a single **NVIDIA RTX 3090 (24 GiB)** with 64 GiB DDR5 and one NVMe SSD.
 
-- **Zero third-party Rust crates** · 7 workspace crates · 26 CUDA/C++ files (`sm_86` + AVX2/F16C) · 490 default tests (`compute-sanitizer` memcheck & racecheck clean)
+- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 505 default tests (`compute-sanitizer` memcheck & racecheck clean)
 - **Full local stack** · OpenAI-compatible HTTP/SSE server (`m3tis serve`), interactive TUI + [Pi](https://pi.dev) launcher (`metis`), and an ACP v1 local coding agent (`m3tis acp` + `m3tis tool`)
-- **Long-context & multimodal** · On-demand `0 MiB`-idle vision (`Qwen3-VL`, `Inkling-2`), `B=2..8` shared-prefix batching, Split GPU+CPU DDR5 Cold-KV (`--kv-tier ddr5`, `0 MiB` cold VRAM), Block-Exit [Ark-GDN](https://github.com/CanadaApollo6/ark-gdn) V3/V4 + Selective Readers up to 256K (`M3TISPFX` v2 reload + TC prefill), StrataFlux-KV (`kvarn2`), MFlashKV NVMe offload, AKV cache engineering, SoloSpec self-speculation, DICE `temp>0` speculation, and HybridSpec dynamic verification
+- **Long-context & multimodal** · On-demand `0 MiB`-idle vision (`Qwen3-VL`, `Inkling-2`, `Pixtral`, `Muse-Glimmer ViT-G/14`) with bounded host-RAM LRU vision caching, `B=2..8` shared-prefix batching, Split GPU+CPU DDR5 Cold-KV (`--kv-tier ddr5`, `0 MiB` cold VRAM), Block-Exit [Ark-GDN](https://github.com/CanadaApollo6/ark-gdn) V3/V4 + Selective Readers up to 256K (`M3TISPFX` v2 reload + TC prefill), StrataFlux-KV (`kvarn2`), MFlashKV NVMe offload, AKV cache engineering, SoloSpec self-speculation, DICE `temp>0` speculation, and HybridSpec dynamic verification
 
 ![M3TiS Engine Architecture](docs/assets/architecture.png)
 
 ## Supported Models
 
-All catalog models pull directly from [`CanadaApollo6`](https://huggingface.co/CanadaApollo6) pre-packed M3TiS bundles (with upstream checkpoints and quantizers credited in [References](#references--credits)).
+Catalog models pull directly from [`CanadaApollo6`](https://huggingface.co/CanadaApollo6) pre-packed M3TiS bundles or native upstream INT4 checkpoints such as [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) (with upstream checkpoints and quantizers credited in [References](#references--credits)).
 
 | Model | Params (Total / Active) | Quantization & Drafter | Edit / Rust Decode | Cold Prefill | Extras |
 | --- | --- | --- | --- | --- | --- |
 | [`Qwen4-35B-A3B`](https://huggingface.co/CanadaApollo6/Qwen4-35B-A3B-Abliterated-M3TiS-v2) | 35B / 3B | EXL3 3.65 bpw (VRAM) + DFlash2 Q4 | **523.3** / 343.0 tok/s | 3,579 tok/s (1,973 @ 115K) | Vision, Pi LoRA, **DDR5 Cold-KV (256K)**, **Ark-GDN V4+Readers**, MFlashKV, NVMe PLE |
 | [`Ornith-1.5-35B-A3B`](https://huggingface.co/CanadaApollo6/Ornith-1.5-35B-A3B-M3TiS-v2) | 35B / 3B | EXL3 3.0 bpw (VRAM) + DFlash v1 | **426.4** / 365.6 tok/s | 4,678 tok/s (4,589 Q4) | Vision, **Ark-GDN V3** (256K), `B=8` 654 tok/s |
 | [`Qwen3.8-Flash-Next`](https://huggingface.co/CanadaApollo6/Qwen3.8-Flash-Next-M3TiS-v2) *(+ [Uncensored](https://huggingface.co/CanadaApollo6/Qwen3.8-Flash-Next-Uncensored-M3TiS-v2))* | 125B / 6B | EXL3 2.68 bpw (VRAM+RAM) + DFlash2 Q4 | **230.2** / 189.9 tok/s | 2,465 tok/s (1,319 @ 40K) | Vision, **Ark-GDN V3**, 48 GiB NVMe PLE |
+| [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | 30B dense | Native QAD `fractional_q4` (W4A8, VRAM) + [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) | **213.6** / 288.3 tok/s | 1,150 tok/s (214 @ 122K) | 50L ViT-G/14 Vision + LRU cache, 39 SWA-2048 + 13 Global Q4 KV (714 MiB @ 128K), ATEM tools |
 | [`Qwen3.8-27B`](https://huggingface.co/CanadaApollo6/Qwen3.8-27B-M3TiS-v2) | 27B dense | Direct `cp.async` EXL3 / Q4 + DFlash2 | **166.0** / 137.0 tok/s | 523 tok/s (459 @ 14K) | Vision, Pi LoRA, **Ark-GDN V3** (256K) |
 | [`Inkling-2-Mini`](https://huggingface.co/CanadaApollo6/Inkling-2-Mini-M3TiS-v2) | 26B / 3B (looped 24→48) | NVFP4 + MXFP8 (VRAM) + DFlash2 / DSpark | **125.7** / 99.1 tok/s | 887 tok/s (TC NVFP4) | Vision, Pi LoRA, 128K VRAM-resident |
 | [`Ornith-1.5-122B`](https://huggingface.co/CanadaApollo6/Ornith-1.5-122B-M3TiS-v2) | 122B / 10B | EXL3 3.0 bpw (VRAM+RAM) + DFlash2 | **106.7** warp / 58.5 exact | 1,158 tok/s (8K) | Vision, **Ark-GDN V3**, 0 NVMe misses |
@@ -47,7 +48,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ![Long-Context Memory, Speculation, and Storage Upgrades](docs/assets/long_context_and_spec.png)
 
 <details>
-<summary><b>Full per-model benchmark & verification tables (all 9 models)</b></summary>
+<summary><b>Full per-model benchmark & verification tables (all 10 measured models)</b></summary>
 
 #### Qwen4-35B-A3B (`qwen4_moe`, 35B / 3B active, 100% VRAM EXL3 + NVMe PLE)
 | Workload | Configuration | Throughput | Verification |
@@ -80,6 +81,14 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 | 6K–40K prefill & `M3TISPFX` v2 reload | `--kv-tier q4` (`-996.5 MiB` at 64K, `+628` experts) | **2,465** 6K / **1,319** 40K pf; **0.14 s** reload (**27.8×** 8K QSA) | Verbatim `KESTREL-4918-NORTH` & `FALCON-8412-RIDGE` |
 | PLE N-gram 48.28 GiB `O_DIRECT` | Multi-lane 4T `io_uring` + flat `RowCache` | Cold 16K **1,939 → 164 ms** (**11.8×**); warm **100.5 → 25.2 ms** (**4.0×**) | Full-byte digest parity; 16-seq decode **3.76×** |
 
+#### Muse-Glimmer-1.5-30B (`muse_glimmer`, 30B dense, 100% VRAM QAD W4A8 + DFlash-2)
+| Workload | Configuration | Throughput | Verification |
+| --- | --- | --- | --- |
+| Novel Rust `RingBuf<T>` (5 warm runs) | CUDA Graphs, QAD W4A8 + DFlash2 (`block=16`) | **288.26 tok/s** med (`288.04–288.48`, `10.44 tok/rd`, `63.1%` acc; **290.34** @ 1,071-tok stop) vs **43.73** serial (**6.59×**) | `1,024/1,024` bit-exact greedy parity; medium effort (`226.6 tok/s`, 1,435 tok) passes 3/3 `rustc --test` |
+| Rust `LruCache` edit & prose (5 warm runs) | CUDA Graphs, QAD W4A8 + DFlash2 / `--no-drafter` | **213.55** edit (`212.86–214.56`, `8.16 tok/rd`, **5.16×** vs `41.37` serial) · **89.38** prose (`3.11 tok/rd`, **1.95×** vs `45.92` serial) | `1,536/1,536` edit & `512/512` prose bit-exact greedy parity; medium effort edit (`158.5 tok/s`, 2,715 tok) passes 3/3 `rustc --test`; `8.6–9.0 s` NVMe load (`13.38` LM + `1.50 GiB` DFlash2) |
+| 32K / 64K / 128K multi-needle (`122,037` tok) | 39 SWA-2048 BF16 + 13 Global NoPE Q4-g32 (`--max-ctx 131072`) | **506.7** pf / **65.2** dec (32K) · **348.4** / **50.2** (64K) · **214.0** / **33.7 tok/s** (128K, `58 ms` RAM prefix hit) | `340` / `486` / **`713.8 MiB`** state+KV (`0.70 GiB` @ 128K), **3/3** verbatim needles at every length |
+| 50L ViT-G/14 Vision & server LRU cache | NVMe SSD streaming (`0 MiB` idle VRAM), `m3tis serve` | **1.64 s** 1-img (`598` tok, **1,124** pf / **351.0 tok/s** dec) · **9.66 s** 2-img single-pass batch (`2,974` tok) · **0.0 ms** Turn 2/3 LRU hits (`0.73 s` Turn 2 wall) | `+0.0 MiB` idle VRAM delta, exact multi-column table & phone OCR |
+
 #### Qwen3.8-27B (`qwen3_5`, dense 27B hybrid)
 | Workload | Configuration | Throughput | Verification |
 | --- | --- | --- | --- |
@@ -110,7 +119,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 
 ### 1. Exclusive 3-Tier Storage, Quantized Kernels & MoE Routing
 - **Exclusive VRAM ↔ Pinned RAM ↔ NVMe pool (`m3tis-cache`, `m3tis-io`).** Routed experts never duplicate across tiers. Split 3-bit hot / 2-bit cold slabs (`M3TISPK1`–`M3TISPK4`), sampled-LFU eviction, zero-NVMe PCIe RAM swap, layer-ahead NVMe prefetch, and `O_DIRECT` + `FS_NOCOW_FL` `io_uring` rings keep cold storage off the critical path.
-- **Direct `cp.async` EXL3, NVFP4/MXFP8, MXFP4 & native FP8 TC (`kernels/`).** Unmodified EXL3 trellis projections (`1b..8b`, MCG and `mul1` — [QTIP](https://arxiv.org/abs/2406.11235), [QuIP#](https://arxiv.org/abs/2402.04396), [ExLlamaV3](https://github.com/turboderp-org/exllamav3)) run directly on `sm_86` with fused `FWHT128 + svh` (`0 ULP` `m=1` vs `m=2..8`). Non-EXL3 weights fuse PEFT [LoRA](https://arxiv.org/abs/2106.09685) deltas on GPU and persist in `~/.cache/m3tis/packed-weights` (`M3TISWGT` v1) over double-buffered `O_DIRECT` DMA.
+- **Direct `cp.async` EXL3, QAD `fractional_q4` (W4A8), NVFP4/MXFP8, MXFP4 & native FP8 TC (`kernels/`).** Unmodified EXL3 trellis projections (`1b..8b`, MCG and `mul1` — [QTIP](https://arxiv.org/abs/2406.11235), [QuIP#](https://arxiv.org/abs/2402.04396), [ExLlamaV3](https://github.com/turboderp-org/exllamav3)) run directly on `sm_86` with fused `FWHT128 + svh` (`0 ULP` `m=1` vs `m=2..8`). Native `fractional_q4` (`gs=256`) loads directly from safetensors with zero repacking for QAD W4A8 (`__dp4a` GEMV + `mma.m16n8k32.s8` Tensor Cores). Non-EXL3 weights fuse PEFT [LoRA](https://arxiv.org/abs/2106.09685) deltas on GPU and persist in `~/.cache/m3tis/packed-weights` (`M3TISWGT` v1) over double-buffered `O_DIRECT` DMA.
 - **MoE Address-Block precision guardrail & test-time top-k calibration.** `pack-v2 --protect-address-layers` (enabled by default, surfaced on `/health`) keeps Encode (`L0`) and mid-late Address MoE layers at full precision to prevent hybrid retrieval collapse ([Zeng et al., 2026a](https://arxiv.org/abs/2611.01909)). Runtime `--moe-top-k` and `--moe-topk-norm-calibration token_alpha` implement unbiased per-token probability-mass rescaling ([Ebing et al., 2026](https://arxiv.org/abs/2612.13386)).
 - **Multi-lane `io_uring` PLE n-gram table.** Inspired by [`seppia/ple-aio`](https://github.com/zengjiajun0623/seppia/tree/ple-aio), Qwen4's 20–48 GiB n-gram embedding tables use a 4-way set-associative `RowCache`, 256-SQE registered-buffer `io_uring` lanes, and demand-preemptible cross-chunk prefetch (**11.8×** faster cold 16K gathers on `Flash-Next`).
 
@@ -128,7 +137,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 
 ### 4. Local Coding Agent (`m3tis acp`), Vision & Shared-Prefix Batching
 - **ACP v1 coding harness (`m3tis-acp`).** Runs local M3TiS models directly in ACP clients (such as T3 Code) with pinned `read_file`/`edit_file`/`multi_edit`/`write_file` tools, native diffs, image reads with 413 recovery, bounded background `bash` and persistent Python REPLs, full-fidelity code-mode MCP execution (`m3tis tool` over `$M3TIS_TOOL_SOCK`), immutable system-prefix summary compaction, rolling AKV drops, and `pidfd`-verified single-GPU daemon management.
-- **Native vision & `B=2..8` batching.** `Qwen3_5VisionModel` (3D interleaved M-RoPE) and `Inkling2VisionModel` stream ViT blocks one layer at a time (`0 MiB` idle VRAM) with SHA-256 multimodal prefix keys. Shared-prefix lockstep batching serves OpenAI `n=1..=8` and coalesces concurrent HTTP requests with zero retained idle VRAM.
+- **Native vision, LRU vision cache & `B=2..8` batching.** `Qwen3_5VisionModel` (3D interleaved M-RoPE), `Inkling2VisionModel`, `Pixtral`, and 50-layer single-pass batched `Muse-Glimmer ViT-G/14` stream ViT blocks layer-by-layer (`0 MiB` idle VRAM) with SHA-256 multimodal prefix keys. `m3tis serve` caches encoded `Arc<EncodedImage>` embeddings in a bounded `256 MiB` host-RAM LRU cache with intra-request deduplication (`0.0 ms` vision encode on repeat turns). Shared-prefix lockstep batching serves OpenAI `n=1..=8` and coalesces concurrent HTTP requests with zero retained idle VRAM.
 
 ---
 
@@ -142,7 +151,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ### Build & Test
 ```bash
 cargo build --release
-cargo test --workspace -- --test-threads=1   # 490 default tests (0 memcheck/racecheck hazards)
+cargo test --workspace -- --test-threads=1   # 505 default tests (0 memcheck/racecheck hazards)
 ```
 
 ### Pick, Pull & Serve
@@ -226,10 +235,10 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
 | `crates/m3tis-io` | Linux `io_uring` (`O_DIRECT`, `FS_NOCOW_FL`, `O_TMPFILE`, 256-SQE fixed buffers, `IoPriority`, `BoundedWriteRing`, `IORING_FEAT_EXT_ARG`, unwind-safe ring retirement). |
 | `crates/m3tis-cuda` | CUDA driver FFI (`libcuda.so`), CUDA Driver Graphs, mapped pinned memory, `tiered_kv` (`WHT-Q4`/`kvarn2`), `sparse_kv_pool`, `dice`, `ark_gdn`, `exl3_dense`, and `sm_86` cubins. |
 | `crates/m3tis-cache` | Exclusive 3-tier `VRAM ← RAM ← NVMe` expert pool, split slabs, sampled-LFU swap, AVX2 EXL3 fallback, `GlobalSparseKvPool` (MFlashKV), and `Ddr5KvPool` (Split GPU+CPU DDR5 Cold-KV). |
-| `crates/m3tis-models` | Seven engine modules (`glm53`, `qwen35_moe`, `dense_rope`, `qwen4_exp`, `inkling2`, `ernie55`, `mistral5`), DFlash/DSpark/SoloSpec/DICE/HybridSpec, on-demand vision, `M3TISPFX` v2, and `M3TISWGT` v1. |
+| `crates/m3tis-models` | Eight engine modules (`glm53`, `qwen35_moe`, `dense_rope`, `qwen4_exp`, `inkling2`, `ernie55`, `mistral5`, `muse_glimmer`), DFlash/DSpark/SoloSpec/DICE/HybridSpec, on-demand vision, `M3TISPFX` v2, and `M3TISWGT` v1. |
 | `crates/m3tis-acp` | Local ACP v1 stdio coding-agent harness, pinned file tools, bash/Python REPL, code-mode MCP bridge, rolling AKV cache drops, and `pidfd` daemon manager. |
-| `crates/m3tis-cli` | `m3tis`/`metis` binary, 12-worker OpenAI HTTP/SSE server with `B=2..8` coalescing, catalog downloader/verifier, Pi integration, `pack`/`pack-v2`, and benchmarks. |
-| `kernels/` | 20 CUDA `.cu` files, 4 `.cuh` headers (`sm_86`), and 2 AVX2 C++20 files (`exl3_cpu.cpp`, `ddr5_kv_cpu.cpp`). |
+| `crates/m3tis-cli` | `m3tis`/`metis` binary, 12-worker OpenAI HTTP/SSE server with `B=2..8` coalescing and LRU vision cache, catalog downloader/verifier, Pi integration, `pack`/`pack-v2`, and benchmarks. |
+| `kernels/` | 21 CUDA `.cu` files, 4 `.cuh` headers (`sm_86`), and 2 AVX2 C++20 files (`exl3_cpu.cpp`, `ddr5_kv_cpu.cpp`). |
 | `tools/` | `m3tis_pack.py`, `m3tis_bundle.py`, `m3tis_verify_hub.py`, `qwen4_exp_bench.py`, and `render_readme_charts.py`. |
 
 ---
@@ -263,7 +272,7 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
   - Block-Exit Ark-GDN side-adapter distillation: [CanadaApollo6/ark-gdn](https://github.com/CanadaApollo6/ark-gdn)
 
 ### Model, Drafter & Quantizer Credits
-Upstream weights, drafters, Pi adapters, and quantizations are courtesy of **Qwen**, **Mistral AI**, **NVIDIA**, **Thinking Machines Lab** (`Inkling-2`), **Ornith AI**, **Zhipu AI** (`GLM-5.3`), **Baidu** (`ERNIE-5.5`), **turboderp**, **Mia-AiLab**, **JRamirez-UAB**, **davetha**, **orcarouter**, **incoai**, **RadixArk**, **harness-hub**, and **[Pi](https://pi.dev)**.
+Upstream weights, drafters, Pi adapters, and quantizations are courtesy of **Qwen**, **Meta Superintelligence Labs** (`Muse-Glimmer-1.5`), **Mistral AI**, **NVIDIA**, **Thinking Machines Lab** (`Inkling-2`), **Ornith AI**, **Zhipu AI** (`GLM-5.3`), **Baidu** (`ERNIE-5.5`), **turboderp**, **Mia-AiLab**, **JRamirez-UAB**, **davetha**, **orcarouter**, **incoai**, **RadixArk**, **harness-hub**, and **[Pi](https://pi.dev)**.
 
 ---
 

@@ -314,6 +314,7 @@ def chart_decode_and_batch() -> str:
     decode_rows = [
         ("Qwen4-35B-A3B", "35B-A3B · 100% VRAM EXL3 + DFlash2 Q4", 523.3, "523.3 tok/s", "edit", 187.6, "187.6 tok/s", "serial", "linear-gradient(90deg,#38bdf8,#0ea5e9)", "#334155"),
         ("Ornith-1.5-35B-A3B", "35B-A3B · 100% VRAM EXL3 + DFlash v1", 426.4, "426.4 tok/s", "edit", 365.6, "365.6 tok/s", "Rust", "linear-gradient(90deg,#22d3ee,#06b6d4)", "#155e75"),
+        ("Muse-Glimmer-1.5-30B", "30B dense · QAD W4A8 + DFlash2 (6.6× vs 43.7 serial)", 288.3, "288.3 tok/s", "Rust", 213.6, "213.6 tok/s", "edit", "linear-gradient(90deg,#60a5fa,#2563eb)", "#1e3a8a"),
         ("Qwen3.8-Flash-Next", "125B-A6B · VRAM/RAM EXL3 + DFlash2 Q4", 230.2, "230.2 tok/s", "Rust", 105.2, "105.2 tok/s", "serial", "linear-gradient(90deg,#34d399,#10b981)", "#334155"),
         ("Qwen3.8-27B", "27B dense · cp.async Q4/EXL3 + DFlash2 + Pi LoRA", 166.0, "166.0 tok/s", "edit", 137.0, "137.0 tok/s", "Rust", "linear-gradient(90deg,#fb7185,#e11d48)", "#881337"),
         ("Inkling-2-Mini", "26B-A3B looped · NVFP4/MXFP8 + DFlash2", 125.7, "125.7 tok/s", "edit", 91.6, "91.6 tok/s", "serial", "linear-gradient(90deg,#fbbf24,#f59e0b)", "#334155"),
@@ -341,7 +342,7 @@ def chart_decode_and_batch() -> str:
         <div class="title">M3TiS Decode &amp; Batched Throughput on 1× RTX 3090 (24 GiB)</div>
         <div class="subtitle">Zero-dependency Rust + CUDA sm_86 + Linux dual-io_uring · i5-13600K · 64 GiB DDR5 · Samsung 990 PRO NVMe</div>
       </div>
-      <div class="pill"><span class="pill-dot"></span>448 default tests · 0 memcheck / racecheck hazards</div>
+      <div class="pill"><span class="pill-dot"></span>505 default tests · 0 memcheck / racecheck hazards</div>
     </div>
 
     <div class="grid-2-wide">
@@ -388,6 +389,7 @@ def chart_prefill_and_caches() -> str:
         ("Qwen4-35B-A3B", "6.8K QSA / 115K cold-archive needle (128K)", 3579, "3,579 tok/s", "6.8K", 1973, "1,973 tok/s", "115K Q4", "linear-gradient(90deg,#38bdf8,#0ea5e9)", "#075985"),
         ("Qwen3.8-Flash-Next 125B", "6K agent prompt / 40K needle (64K Q4)", 2465, "2,465 tok/s", "6K", 1319, "1,319 tok/s", "40K Q4", "linear-gradient(90deg,#34d399,#10b981)", "#065f46"),
         ("Ornith-1.5-122B", "8K macro-batch · VRAM+RAM, 0 NVMe misses", 1158, "1,158 tok/s", "8K", 1015, "1,015 tok/s", "Pi 7.5K", "linear-gradient(90deg,#a78bfa,#8b5cf6)", "#4c1d95"),
+        ("Muse-Glimmer-1.5-30B", "30B dense · short QAD W4A8 / 122K needle (714 MiB KV)", 1150, "1,150 tok/s", "short", 214, "214 tok/s", "122K Q4", "linear-gradient(90deg,#60a5fa,#2563eb)", "#1e3a8a"),
         ("Inkling-2-Mini", "Fused sm_86 TC NVFP4/MXFP8 · chunk 512 / 256", 887, "887 tok/s", "c512", 799, "799 tok/s", "c256", "linear-gradient(90deg,#fbbf24,#f59e0b)", "#78350f"),
         ("GLM-5.3-Flash 320B", "114K verified needle at 128K · sparse DSA + 1.77 GiB INT8 KV", 680, "680 tok/s", "114K", None, "", "", "linear-gradient(90deg,#4ade80,#16a34a)", ""),
         ("Qwen3.8-27B (dense)", "636-tok prompt / 14K needle at 64K Q4", 523, "523 tok/s", "short", 459, "459 tok/s", "14K Q4", "linear-gradient(90deg,#fb7185,#e11d48)", "#881337"),
@@ -706,7 +708,7 @@ def chart_architecture() -> str:
     <div class="header">
       <div>
         <div class="title">M3TiS Engine Architecture</div>
-        <div class="subtitle">7 zero-dependency Rust crates · 24 CUDA / C++ kernels · Exclusive 3-tier VRAM ↔ Pinned RAM ↔ NVMe io_uring pool</div>
+        <div class="subtitle">7 zero-dependency Rust crates · 27 CUDA / C++ kernels · Exclusive 3-tier VRAM ↔ Pinned RAM ↔ NVMe io_uring pool</div>
       </div>
       <div class="pill pill-blue"><span class="pill-dot"></span>Zero 3rd-party crates · Apache 2.0</div>
     </div>
@@ -738,24 +740,24 @@ def chart_architecture() -> str:
       <div class="layer" style="border-color:rgba(52,211,153,0.35);">
         <div class="layer-head">
           <div class="layer-title" style="color:#34d399;">2. Execution, Speculation &amp; Long-Context Memory (m3tis-models · m3tis-cuda)</div>
-          <div class="layer-note">8 model families (27B–594B) · CUDA Driver Graphs (sm_86)</div>
+          <div class="layer-note">8 engine modules (27B–594B) · CUDA Driver Graphs (sm_86)</div>
         </div>
         <div class="boxes-4">
           <div class="box">
             <div class="box-t">Speculative Decoding</div>
-            <div class="box-d">DFlash v1/v2, DSpark, MTP + <b>DICE</b> 52-bit Gumbel-Max (<code>T&gt;0</code>) + <b>HybridSpec</b> Dinkelbach width &amp; 2-launch GDN commit.</div>
+            <div class="box-d">DFlash v1/v2, DSpark, MTP, SoloSpec + <b>DICE</b> 52-bit Gumbel-Max (<code>T&gt;0</code>) + <b>HybridSpec</b> Dinkelbach width &amp; 2-launch GDN commit.</div>
           </div>
           <div class="box">
             <div class="box-t">Tiered KV &amp; Offload</div>
-            <div class="box-d">Sinks + hot ring + cold <code>WHT-Q4</code> / <code>INT8</code> / <b>StrataFlux <code>kvarn2</code></b> (2.5 bpw VRAM + 4b RAM) + <b>MFlashKV</b> NVMe doorbells.</div>
+            <div class="box-d">Sinks + hot ring + cold <code>WHT-Q4</code> / <code>INT8</code> / <b>StrataFlux</b> / <b>DDR5 Cold-KV</b> (<code>0 MiB</code> cold VRAM) + <b>MFlashKV</b> NVMe doorbells.</div>
           </div>
           <div class="box">
             <div class="box-t">Ark-GDN &amp; AKV Cache Ops</div>
-            <div class="box-d"><b>Block-Exit Ark-GDN V3</b> + kept softmax Reader layers (256K ctx); <b>AKV</b> in-place KV <code>drop</code> + RoPE <code>repos</code> (0 extra VRAM).</div>
+            <div class="box-d"><b>Block-Exit Ark-GDN V3/V4</b> + selective Readers (256K ctx); <b>AKV</b> in-place KV <code>drop</code> + RoPE <code>repos</code> (0 extra VRAM).</div>
           </div>
           <div class="box">
             <div class="box-t">Vision &amp; Routing Controls</div>
-            <div class="box-d">On-demand <code>0 MiB</code>-idle <code>Qwen3-VL</code> &amp; <code>Inkling-2</code> ViT; lockstep <code>B=2..8</code> batching; <code>--moe-top-k</code> + <code>token_alpha</code> calibration.</div>
+            <div class="box-d">On-demand <code>0 MiB</code>-idle <code>Qwen3-VL</code>, <code>Inkling-2</code>, <code>Pixtral</code> &amp; <code>Muse-Glimmer ViT-G/14</code> + LRU cache; <code>B=2..8</code>; <code>--moe-top-k</code>.</div>
           </div>
         </div>
       </div>
@@ -770,12 +772,12 @@ def chart_architecture() -> str:
         <div class="tier-grid">
           <div class="tier-box" style="border:1px solid rgba(56,189,248,0.45);">
             <div class="box-t" style="color:#38bdf8;">Tier 1 · GPU VRAM (24 GiB)</div>
-            <div class="box-d">Hot 3-bit / cold 2-bit split EXL3 slabs, NVFP4/MXFP8, MXFP4, direct <code>cp.async</code> EXL3 dense, 128×128 FP8 TC, Pi LoRA fusion, active KV &amp; GDN state.</div>
+            <div class="box-d">Hot 3-bit / cold 2-bit split EXL3 slabs, QAD <code>fractional_q4</code> (W4A8), NVFP4/MXFP8, MXFP4, direct <code>cp.async</code> EXL3, FP8 TC, Pi LoRA, active KV &amp; GDN state.</div>
           </div>
           <div class="tier-arrow">⇄</div>
           <div class="tier-box" style="border:1px solid rgba(52,211,153,0.45);">
             <div class="box-t" style="color:#34d399;">Tier 2 · Pinned Host RAM (64 GiB)</div>
-            <div class="box-d">Exclusive warm expert pool (zero-NVMe PCIe swap), <b>StrataFlux</b> <code>+4b</code> zero-copy KV refine bank, 4-way flat <code>RowCache</code> for PLE n-grams, AVX2 fallback.</div>
+            <div class="box-d">Exclusive warm expert pool (zero-NVMe PCIe swap), <b>DDR5 Cold-KV</b> AVX2 SpinPool, <b>StrataFlux</b> <code>+4b</code> refine bank, <code>256 MiB</code> LRU vision cache, PLE <code>RowCache</code>.</div>
           </div>
           <div class="tier-arrow">⇄</div>
           <div class="tier-box" style="border:1px solid rgba(251,191,36,0.45);">
@@ -902,10 +904,10 @@ def render_png(html_str: str, out_path: pathlib.Path, height_hint: int = 1600) -
 
 
 def main() -> None:
-    render_png(chart_architecture(), ASSETS_DIR / "architecture.png", height_hint=1100)
-    render_png(chart_decode_and_batch(), ASSETS_DIR / "benchmarks.png", height_hint=1100)
-    render_png(chart_prefill_and_caches(), ASSETS_DIR / "prefill_and_caches.png", height_hint=1150)
-    render_png(chart_long_context_and_spec(), ASSETS_DIR / "long_context_and_spec.png", height_hint=1200)
+    render_png(chart_architecture(), ASSETS_DIR / "architecture.png", height_hint=1150)
+    render_png(chart_decode_and_batch(), ASSETS_DIR / "benchmarks.png", height_hint=1250)
+    render_png(chart_prefill_and_caches(), ASSETS_DIR / "prefill_and_caches.png", height_hint=1300)
+    render_png(chart_long_context_and_spec(), ASSETS_DIR / "long_context_and_spec.png", height_hint=1250)
 
 
 if __name__ == "__main__":
