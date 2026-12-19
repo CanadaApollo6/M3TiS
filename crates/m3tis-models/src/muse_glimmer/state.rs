@@ -2,6 +2,7 @@
 //! reusable activation scratch, and RAM prefix cache for Muse-Glimmer-1.5.
 
 use super::config::MuseGlimmerConfig;
+use crate::vision::{vision_prefix_keys_compatible, VisionSpanKey};
 use m3tis_cuda::muse_glimmer::{ActI8Scratch, MG_ARGMAX_PARTS, MG_GLOBAL_SPLITS};
 use m3tis_cuda::{CudaContext, DeviceBuf, PinnedHostBuf, Stream};
 use std::error::Error;
@@ -100,6 +101,7 @@ pub struct MuseGlimmerState {
     pub global_kv: Vec<GlobalKv>,
     pub pos: usize,
     pub prefix_tokens: Vec<i32>,
+    pub prefix_vision_spans: Vec<VisionSpanKey>,
     pub has_logits: bool,
     pub last_logits_f32: Vec<f32>,
     /// Running fused DFlash-2 context rows (`[pos, H] bf16` tail up to `drafter_max_ring`) for prefix snapshots.
@@ -221,6 +223,7 @@ impl MuseGlimmerState {
             global_kv,
             pos: 0,
             prefix_tokens: Vec::new(),
+            prefix_vision_spans: Vec::new(),
             has_logits: false,
             last_logits_f32: Vec::new(),
             dflash_ctx_log: Vec::new(),
@@ -257,6 +260,7 @@ impl MuseGlimmerState {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.prefix_tokens.clear();
+        self.prefix_vision_spans.clear();
         self.has_logits = false;
         self.last_logits_f32.clear();
         self.dflash_ctx_log.clear();
@@ -294,6 +298,7 @@ struct GlobalSnap {
 
 struct PrefixSnap {
     tokens: Vec<i32>,
+    vision_spans: Vec<VisionSpanKey>,
     swa: Vec<SwaSnap>,
     global: Vec<GlobalSnap>,
     last_logits_f32: Vec<f32>,
@@ -334,6 +339,7 @@ impl MuseGlimmerPrefixCache {
         cfg: &MuseGlimmerConfig,
         state: &mut MuseGlimmerState,
         prompt: &[i32],
+        req_vision_keys: &[VisionSpanKey],
     ) -> Result<PrefixPrepHit, Box<dyn Error>> {
         if self.slots == 0 {
             state.reset();
@@ -349,6 +355,7 @@ impl MuseGlimmerPrefixCache {
             && prompt.len() >= state.pos
             && prompt[..state.pos] == state.prefix_tokens[..state.pos]
             && (prompt.len() > state.pos || state.has_logits)
+            && vision_prefix_keys_compatible(state.pos, &state.prefix_vision_spans, req_vision_keys)
         {
             return Ok(PrefixPrepHit {
                 tokens: state.pos,
@@ -365,6 +372,7 @@ impl MuseGlimmerPrefixCache {
                 && sl > best_len
                 && prompt[..sl] == snap.tokens[..sl]
                 && (prompt.len() > sl || !snap.last_logits_f32.is_empty())
+                && vision_prefix_keys_compatible(sl, &snap.vision_spans, req_vision_keys)
             {
                 best_len = sl;
                 best_idx = Some(idx);
@@ -398,8 +406,12 @@ impl MuseGlimmerPrefixCache {
         if self.slots == 0 || state.pos == 0 || state.prefix_tokens.len() != state.pos {
             return Ok(());
         }
-        // Skip if identical token prefix is already cached.
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == state.prefix_tokens) {
+        // Skip if identical token + vision prefix is already cached.
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.tokens == state.prefix_tokens && e.vision_spans == state.prefix_vision_spans)
+        {
             self.clock = self.clock.wrapping_add(1);
             existing.last_used = self.clock;
             return Ok(());
@@ -506,6 +518,7 @@ fn capture_snapshot(
 
     Ok(PrefixSnap {
         tokens: state.prefix_tokens.clone(),
+        vision_spans: state.prefix_vision_spans.clone(),
         swa,
         global,
         last_logits_f32: if state.has_logits {
@@ -575,6 +588,7 @@ fn restore_snapshot(
 
     state.pos = snap.tokens.len();
     state.prefix_tokens = snap.tokens.clone();
+    state.prefix_vision_spans = snap.vision_spans.clone();
     state.has_logits = !snap.last_logits_f32.is_empty();
     state.last_logits_f32 = snap.last_logits_f32.clone();
     state.dflash_ctx_log = snap.dflash_ctx_log.clone();

@@ -1820,7 +1820,17 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         effort_ref,
                     )?
                 }
-                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 | ChatTemplateKind::MuseGlimmer => {
+                ChatTemplateKind::MuseGlimmer => {
+                    let effort_opt: String = parse_flag(args, "--reasoning-effort", String::new());
+                    let effort_ref = (!effort_opt.trim().is_empty()).then_some(effort_opt.as_str());
+                    m3tis_format::chat::format_muse_glimmer_messages_segments(
+                        &msgs,
+                        &[],
+                        thinking,
+                        effort_ref,
+                    )?
+                }
+                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 => {
                     return Err("this model does not support image inputs".into());
                 }
             };

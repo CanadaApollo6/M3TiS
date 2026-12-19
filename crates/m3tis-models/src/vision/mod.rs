@@ -13,10 +13,12 @@
 //!     Perception-Encoder ViT with CLS token, 1-indexed `(W, H)` pairwise 2D RoPE, and LayerScale.
 
 pub mod inkling2_vision;
+pub mod muse_glimmer_vision;
 pub mod pixtral;
 pub mod qwen3_vl;
 
 use crate::vision::inkling2_vision::{encode_inkling2_images, Inkling2VisionConfig};
+use crate::vision::muse_glimmer_vision::{encode_muse_glimmer_images, MuseGlimmerVisionConfig};
 use crate::vision::pixtral::{encode_pixtral_images, PixtralVisionConfig};
 use crate::vision::qwen3_vl::{encode_qwen3_vl_images, Qwen3VlVisionConfig};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels};
@@ -247,6 +249,7 @@ pub enum VisionSpec {
     Qwen3Vl(Qwen3VlVisionConfig),
     Inkling2(Inkling2VisionConfig),
     Pixtral(PixtralVisionConfig),
+    MuseGlimmer(MuseGlimmerVisionConfig),
 }
 
 impl VisionSpec {
@@ -255,6 +258,7 @@ impl VisionSpec {
             VisionSpec::Qwen3Vl(_) => "qwen3_vl",
             VisionSpec::Inkling2(_) => "inkling2_vision",
             VisionSpec::Pixtral(_) => "pixtral",
+            VisionSpec::MuseGlimmer(_) => "muse_glimmer_vision",
         }
     }
 
@@ -263,6 +267,7 @@ impl VisionSpec {
             VisionSpec::Qwen3Vl(c) => c.image_token_id,
             VisionSpec::Inkling2(c) => c.image_token_id,
             VisionSpec::Pixtral(c) => c.image_token_id,
+            VisionSpec::MuseGlimmer(c) => c.image_token_id,
         }
     }
 
@@ -272,6 +277,7 @@ impl VisionSpec {
             VisionSpec::Qwen3Vl(c) => c.plan_image(img),
             VisionSpec::Inkling2(c) => c.plan_image(img),
             VisionSpec::Pixtral(c) => c.plan_image(img),
+            VisionSpec::MuseGlimmer(c) => c.plan_image(img),
         }
     }
 
@@ -347,6 +353,44 @@ impl VisionSpec {
                 c.image_break_token_id,
                 c.image_end_token_id,
             ),
+            VisionSpec::MuseGlimmer(c) => {
+                let win_bits: String = c
+                    .layer_is_window
+                    .iter()
+                    .map(|&w| if w { '1' } else { '0' })
+                    .collect();
+                format!(
+                    "mgv:l={}:h={}:i={}:nh={}:hd={}:ps={}:pt={}:ms={}:pe={}x{}:ij={}:oh={}:ph={}:th={}:eps={:08x}:teps={:08x}:rt={:08x}:act={},{}:mt={}:rf={:08x}:m={:08x},{:08x},{:08x}:s={:08x},{:08x},{:08x}:tok={}:w={win_bits}",
+                    c.num_hidden_layers,
+                    c.hidden_size,
+                    c.intermediate_size,
+                    c.num_attention_heads,
+                    c.head_dim,
+                    c.patch_size,
+                    c.patch_temporal,
+                    c.merge_size,
+                    c.pos_emb_height,
+                    c.pos_emb_width,
+                    u8::from(c.use_ij_pos_encoding),
+                    c.out_hidden_size,
+                    c.projector_hidden_size,
+                    c.text_hidden_size,
+                    c.layer_norm_eps.to_bits(),
+                    c.text_rms_norm_eps.to_bits(),
+                    c.rope_theta.to_bits(),
+                    c.hidden_act as i32,
+                    c.projector_hidden_act as i32,
+                    c.max_image_tokens,
+                    c.rescale_factor.to_bits(),
+                    c.image_mean[0].to_bits(),
+                    c.image_mean[1].to_bits(),
+                    c.image_mean[2].to_bits(),
+                    c.image_std[0].to_bits(),
+                    c.image_std[1].to_bits(),
+                    c.image_std[2].to_bits(),
+                    c.image_token_id,
+                )
+            }
         }
     }
 }
@@ -445,6 +489,20 @@ fn detect_vision_spec_from_parsed(
         return Ok(Some(VisionSpec::Qwen3Vl(cfg)));
     }
 
+    if vtype == "muse_glimmer_vision"
+        || root_type == "muse_glimmer"
+        || text_type == Some("muse_glimmer_text")
+    {
+        if !st
+            .tensors
+            .contains_key("model.vision_tower.patch_embedder.patch_embedding.weight")
+        {
+            return Ok(None);
+        }
+        let cfg = MuseGlimmerVisionConfig::from_dir(ckpt_dir, root, vc)?;
+        return Ok(Some(VisionSpec::MuseGlimmer(cfg)));
+    }
+
     Ok(None)
 }
 
@@ -474,6 +532,9 @@ pub fn encode_images_on_demand(
         }
         VisionSpec::Pixtral(cfg) => {
             encode_pixtral_images(cfg, ctx, stream, linear, &vis, &st, images)
+        }
+        VisionSpec::MuseGlimmer(cfg) => {
+            encode_muse_glimmer_images(cfg, ctx, stream, linear, &vis, &st, images)
         }
     }
 }

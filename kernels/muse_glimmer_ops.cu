@@ -1808,4 +1808,204 @@ __global__ void m3tis_mg_argmax_merge(
     }
 }
 
+// -----------------------------------------------------------------------------
+// 6. Muse-Glimmer ViT-G/14 Vision Encoder Helpers
+// -----------------------------------------------------------------------------
+
+// Dequantize `int4_affine` (group_size = 32) packed weight `[N, K/2] u8` + `scale/min [N, K/32] f16`
+// into `[N, K] bf16`. Low nibble = even col, high nibble = odd col; `w = bf16(q * scale + min)`.
+// Launch: grid((N * (K / 2) + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_mg_dequant_q4_affine_gs32_bf16(
+    const uint8_t* __restrict__ packed,
+    const __half* __restrict__ scale,
+    const __half* __restrict__ min_val,
+    __nv_bfloat16* __restrict__ out,
+    int32_t n,
+    int32_t k
+) {
+    const size_t half_k = (size_t)(k >> 1);
+    const size_t total = (size_t)n * half_k;
+    const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t row = idx / half_k;
+    const size_t byte_col = idx - row * half_k;
+    const size_t col0 = byte_col << 1;
+    const size_t grp = col0 >> 5; // group_size = 32; col0 & col0+1 always share the same group
+    const size_t gs_idx = row * (size_t)(k >> 5) + grp;
+
+    const uint8_t b = packed[idx];
+    const float sc = __half2float(scale[gs_idx]);
+    const float mn = __half2float(min_val[gs_idx]);
+    const float q0 = (float)(b & 0x0Fu);
+    const float q1 = (float)(b >> 4);
+
+    const size_t out_base = row * (size_t)k + col0;
+    out[out_base]     = m3tis_mg::tobf(fmaf(q0, sc, mn));
+    out[out_base + 1] = m3tis_mg::tobf(fmaf(q1, sc, mn));
+}
+
+// Dequantize `int8_symmetric` (group_size = 32) weight `[N, K] i8` + `scale [N, K/32] f16`
+// into `[N, K] bf16`: `w = bf16(float(q) * scale)`.
+// Launch: grid((N * K + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_mg_dequant_i8_sym_gs32_bf16(
+    const int8_t* __restrict__ weight,
+    const __half* __restrict__ scale,
+    __nv_bfloat16* __restrict__ out,
+    int32_t n,
+    int32_t k
+) {
+    const size_t total = (size_t)n * (size_t)k;
+    const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t row = idx / (size_t)k;
+    const size_t col = idx - row * (size_t)k;
+    const size_t gs_idx = row * (size_t)(k >> 5) + (col >> 5);
+    const float w = (float)weight[idx] * __half2float(scale[gs_idx]);
+    out[idx] = m3tis_mg::tobf(w);
+}
+
+// In-place 2D axial Vision RoPE for Muse-Glimmer ViT-G/14 (`rotate_half`, `hd % 4 == 0`, `hd = 96`).
+// `q, k`: `[rows, nh, hd]` BF16 (in-place).
+// `pos_wh`: `[rows, 2]` i32 = `(w + 1, h + 1)` (1-indexed, width first, height second, matching
+// `get_vision_position_ids(grid_thw, 1).flip(-1) + 1`, indexed into window order).
+// Matches HF `MuseGlimmerVisionRotaryEmbedding` (cos/sin rounded to BF16 before `apply_rotary_pos_emb_vision`).
+// Launch: grid(rows, nh, 1), block(hd / 2, 1, 1)
+__global__ void m3tis_mg_vision_rope_2d_bf16(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k,
+    const int32_t* __restrict__ pos_wh,
+    int32_t rows,
+    int32_t nh,
+    int32_t hd,
+    float theta
+) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int p = threadIdx.x; // 0 .. half-1
+    const int half = hd >> 1;
+    const int qtr = hd >> 2;
+    if (r >= rows || h >= nh || p >= half) return;
+
+    const int axis = (p < qtr) ? 0 : 1; // 0 = width+1, 1 = height+1
+    const int k_freq = (p < qtr) ? p : (p - qtr);
+    const float inv_freq = 1.0f / powf(theta, (2.0f * (float)k_freq) / (float)half);
+    const float coord = (float)pos_wh[(size_t)r * 2 + axis];
+    float s, c;
+    sincosf(coord * inv_freq, &s, &c);
+    // Match HF `rotary_emb` returning BF16 cos/sin upcast to FP32 inside `apply_rotary_pos_emb_vision`.
+    c = m3tis_mg::bf(m3tis_mg::tobf(c));
+    s = m3tis_mg::bf(m3tis_mg::tobf(s));
+
+    const size_t base = ((size_t)r * (size_t)nh + (size_t)h) * (size_t)hd;
+    const float q0 = m3tis_mg::bf(q[base + p]);
+    const float q1 = m3tis_mg::bf(q[base + p + half]);
+    q[base + p]        = m3tis_mg::tobf(q0 * c - q1 * s);
+    q[base + p + half] = m3tis_mg::tobf(q1 * c + q0 * s);
+
+    const float k0 = m3tis_mg::bf(k[base + p]);
+    const float k1 = m3tis_mg::bf(k[base + p + half]);
+    k[base + p]        = m3tis_mg::tobf(k0 * c - k1 * s);
+    k[base + p + half] = m3tis_mg::tobf(k1 * c + k0 * s);
+}
+
+// Gather rows by `idx[out_rows]`: `out[r, c] = src[idx[r], c]`.
+// Launch: grid(out_rows, 1, 1), block(256, 1, 1)
+__global__ void m3tis_mg_gather_rows_bf16(
+    const __nv_bfloat16* __restrict__ src,
+    const int32_t* __restrict__ idx,
+    __nv_bfloat16* __restrict__ out,
+    int32_t src_rows,
+    int32_t out_rows,
+    int32_t dim
+) {
+    const int r = blockIdx.x;
+    if (r >= out_rows) return;
+    const int sr = idx[r];
+    if (sr < 0 || sr >= src_rows) return;
+    const __nv_bfloat16* srow = src + (size_t)sr * (size_t)dim;
+    __nv_bfloat16* drow = out + (size_t)r * (size_t)dim;
+    for (int c = threadIdx.x; c < dim; c += 256) {
+        drow[c] = srow[c];
+    }
+}
+
+// Muse-Glimmer `pixel_shuffle` (`merge_size = m`, `f2 = m * m`):
+// Fuses spatial block gather + channel-outer transpose:
+//   `out[tok, d * f2 + s] = x[((br * m + ir) * grid_w + (bc * m + ic)) * dim + d]`
+// where `tok = br * (grid_w / m) + bc` and `s = ir * m + ic`.
+// Matches `x[shuffle_index].view(-1, m*m, dim).permute(0, 2, 1).reshape(-1, dim * m*m)`.
+// Launch: grid((n_tokens * dim * f2 + 255) / 256, 1, 1), block(256, 1, 1)
+__global__ void m3tis_mg_pixel_shuffle_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int32_t grid_h,
+    int32_t grid_w,
+    int32_t dim,
+    int32_t merge_size
+) {
+    const int blocks_h = grid_h / merge_size;
+    const int blocks_w = grid_w / merge_size;
+    const int f2 = merge_size * merge_size;
+    const size_t n_tokens = (size_t)blocks_h * (size_t)blocks_w;
+    const size_t out_dim = (size_t)dim * (size_t)f2;
+    const size_t total = n_tokens * out_dim;
+    const size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t tok = idx / out_dim;
+    const size_t col = idx - tok * out_dim;
+    const int d = (int)(col / (size_t)f2);
+    const int s = (int)(col - (size_t)d * (size_t)f2);
+
+    const int br = (int)(tok / (size_t)blocks_w);
+    const int bc = (int)(tok - (size_t)br * (size_t)blocks_w);
+    const int ir = s / merge_size;
+    const int ic = s - ir * merge_size;
+
+    const size_t src_row = (size_t)(br * merge_size + ir) * (size_t)grid_w + (size_t)(bc * merge_size + ic);
+    out[idx] = x[src_row * (size_t)dim + (size_t)d];
+}
+
+// Weightless RMSNorm (`MuseGlimmerRMSNorm(with_scale=False)`, used for `perception_emb_norm`).
+// Supports in-place (`x == out`).
+// Launch: grid(rows, 1, 1), block(256, 1, 1)
+__global__ void m3tis_mg_rmsnorm_weightless_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int32_t rows,
+    int32_t dim,
+    float eps
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float smem[8];
+
+    const __nv_bfloat16* xr = x + (size_t)r * (size_t)dim;
+    float sq = 0.0f;
+    for (int i = tid; i < dim; i += 256) {
+        const float v = m3tis_mg::bf(xr[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = m3tis_mg::warp_sum(sq);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? smem[lane] : 0.0f;
+        tot = m3tis_mg::warp_sum(tot);
+        if (lane == 0) smem[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+
+    __nv_bfloat16* dst = out + (size_t)r * (size_t)dim;
+    for (int i = tid; i < dim; i += 256) {
+        dst[i] = m3tis_mg::tobf(m3tis_mg::bf(xr[i]) * inv);
+    }
+}
+
 } // extern "C"

@@ -25,10 +25,15 @@ use crate::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::vision::{
+    detect_vision_spec_from_loaded, encode_images_on_demand, validate_vision_spans, EncodedImage,
+    VisionEmbedSpan, VisionSpanKey, VisionSpec,
+};
 use m3tis_cache::PoolStats;
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::muse_glimmer::MuseGlimmerKernels;
 use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, Stream};
+use m3tis_format::image::DecodedImage;
 use m3tis_format::safetensors::SafetensorsIndex;
 use std::collections::HashMap;
 use std::error::Error;
@@ -49,7 +54,9 @@ fn discover_sibling_assistant(ckpt_dir: &Path) -> Option<PathBuf> {
 
 pub struct MuseGlimmerEngine {
     pub cfg: MuseGlimmerConfig,
-    _ctx: Arc<CudaContext>,
+    ctx: Arc<CudaContext>,
+    ckpt_dir: PathBuf,
+    vision_spec: Option<VisionSpec>,
     stream: Stream,
     mg: MuseGlimmerKernels,
     linear: LinearKernels,
@@ -115,6 +122,8 @@ impl MuseGlimmerEngine {
         let t0 = Instant::now();
         let st = SafetensorsIndex::open_dir(ckpt_dir)?;
         let cfg = MuseGlimmerConfig::from_ckpt_dir(ckpt_dir, &st)?;
+        let cfg_raw = std::fs::read(ckpt_dir.join("config.json"))?;
+        let vision_spec = detect_vision_spec_from_loaded(ckpt_dir, &cfg_raw, &st)?;
         let stream = ctx.stream()?;
         let mg = MuseGlimmerKernels::load(ctx)?;
         let linear = LinearKernels::load(ctx)?;
@@ -244,7 +253,7 @@ impl MuseGlimmerEngine {
         let n_swa = cfg.layer_is_sliding.iter().filter(|&&s| s).count();
         let n_global = cfg.num_layers - n_swa;
         eprintln!(
-            "[muse_glimmer] loaded {}L H={} ({} SWA-{} BF16 + {} Global NoPE {}) | {} | LM={:.2} GiB KV+scratch={:.2} GiB DFlash2={:.2} GiB (max_ctx={}) in {:.2}s",
+            "[muse_glimmer] loaded {}L H={} ({} SWA-{} BF16 + {} Global NoPE {}) | {} | vision={} | LM={:.2} GiB KV+scratch={:.2} GiB DFlash2={:.2} GiB (max_ctx={}) in {:.2}s",
             cfg.num_layers,
             cfg.hidden_size,
             n_swa,
@@ -252,6 +261,7 @@ impl MuseGlimmerEngine {
             n_global,
             if kv_q4 { "Q4-g32" } else { "BF16" },
             if use_w4a8 { "QAD-W4A8" } else { "W4A16" },
+            vision_spec.as_ref().map_or("none", VisionSpec::arch_name),
             weights.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             state.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             drafter_vram as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -263,7 +273,9 @@ impl MuseGlimmerEngine {
 
         Ok(Self {
             cfg,
-            _ctx: Arc::clone(ctx),
+            ctx: Arc::clone(ctx),
+            ckpt_dir: ckpt_dir.to_path_buf(),
+            vision_spec,
             stream,
             mg,
             linear,
@@ -340,6 +352,7 @@ impl MuseGlimmerEngine {
         rows: usize,
         pos0: i64,
         ctrl_ptr: CuDevicePtr,
+        vision_spans: &[VisionEmbedSpan<'_>],
         capture_taps: bool,
         compute_logits_rows: usize,
         logits_from_row: usize,
@@ -357,7 +370,8 @@ impl MuseGlimmerEngine {
         let post_eps = self.cfg.post_norm_eps;
         let attn_scale = self.cfg.attn_scale();
 
-        // 1. Embed + weightless embed_norm
+        // 1. Embed text tokens (+ weightless embed_norm), then splice already-normed
+        //    (`perception_emb_norm`) visual embeddings directly over `<|patch|>` rows.
         self.mg.embed_fq4(
             &self.stream,
             self.state.d_tok_ids.ptr(),
@@ -367,6 +381,30 @@ impl MuseGlimmerEngine {
             eps,
             true,
         )?;
+        if !vision_spans.is_empty() {
+            debug_assert_eq!(ctrl_ptr, 0, "vision_spans splice must not run inside CUDA graph capture");
+            let chunk_start = pos0 as usize;
+            let chunk_end = chunk_start + rows;
+            for sp in vision_spans {
+                let sp_start = sp.token_start;
+                let sp_end = sp.token_start + sp.token_len;
+                let ov_start = chunk_start.max(sp_start);
+                let ov_end = chunk_end.min(sp_end);
+                if ov_start < ov_end {
+                    let dst_row = ov_start - chunk_start;
+                    let src_row = ov_start - sp_start;
+                    let n_rows = ov_end - ov_start;
+                    let src = &sp.embeds_bf16[src_row * h..(src_row + n_rows) * h];
+                    unsafe {
+                        self.stream.htod_async(
+                            self.state.x.at(dst_row * h * 2),
+                            src.as_ptr() as *const u8,
+                            n_rows * h * 2,
+                        )?;
+                    }
+                }
+            }
+        }
 
         let tap_ids: &[usize] = if capture_taps {
             self.drafter
@@ -663,6 +701,7 @@ impl MuseGlimmerEngine {
                     rows,
                     pos0 as i64,
                     ctrl_ptr,
+                    &[],
                     capture_taps,
                     rows,
                     0,
@@ -676,16 +715,18 @@ impl MuseGlimmerEngine {
             }
             self.step_graphs[&gkey].launch(&self.stream)?;
         } else {
-            self.launch_forward_body(rows, pos0 as i64, 0, capture_taps, rows, 0, run_argmax)?;
+            self.launch_forward_body(rows, pos0 as i64, 0, &[], capture_taps, rows, 0, run_argmax)?;
         }
         Ok(())
     }
 
-    /// Prefill prompt tail `tokens` starting at `self.state.pos`, ingesting DFlash-2 taps if loaded,
-    /// and populating `self.state.last_logits_f32` from the final prompt token.
+    /// Prefill prompt tail `tokens` starting at `self.state.pos`, splicing any overlapping
+    /// `vision_spans`, ingesting DFlash-2 taps if loaded, and populating `self.state.last_logits_f32`
+    /// from the final prompt token.
     fn forward_prefill(
         &mut self,
         tokens: &[i32],
+        vision_spans: &[VisionEmbedSpan<'_>],
         capture_ctx_log: bool,
     ) -> Result<(), Box<dyn Error>> {
         let total = tokens.len();
@@ -716,6 +757,7 @@ impl MuseGlimmerEngine {
                 chunk,
                 pos0 as i64,
                 0,
+                vision_spans,
                 has_dr,
                 usize::from(is_last),
                 chunk - 1,
@@ -812,9 +854,18 @@ impl MuseGlimmerEngine {
 
         // 1. Prefix cache lookup + prompt prefill
         let pf_t0 = Instant::now();
-        let hit = self
-            .prefix_cache
-            .prepare(&self.stream, &self.cfg, &mut self.state, prompt)?;
+        let req_vision_keys: Vec<VisionSpanKey> = req
+            .vision_spans
+            .iter()
+            .map(VisionSpanKey::from_span)
+            .collect();
+        let hit = self.prefix_cache.prepare(
+            &self.stream,
+            &self.cfg,
+            &mut self.state,
+            prompt,
+            &req_vision_keys,
+        )?;
         let prefix_cached_tokens = hit.tokens;
 
         if hit.tokens == 0 {
@@ -837,8 +888,9 @@ impl MuseGlimmerEngine {
 
         if hit.tokens < prompt.len() {
             let tail = &prompt[hit.tokens..];
-            self.forward_prefill(tail, use_cache)?;
+            self.forward_prefill(tail, req.vision_spans, use_cache)?;
         }
+        self.state.prefix_vision_spans = req_vision_keys;
         let prefill_secs = pf_t0.elapsed().as_secs_f64();
 
         // Snapshot prompt prefix before generation mutates live state
@@ -1230,6 +1282,31 @@ impl InferenceEngine for MuseGlimmerEngine {
         self.drafter.is_some()
     }
 
+    fn vision_spec(&self) -> Option<VisionSpec> {
+        self.vision_spec.clone()
+    }
+
+    fn encode_images(
+        &mut self,
+        images: &[DecodedImage],
+    ) -> Result<Vec<EncodedImage>, Box<dyn Error>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(spec) = self.vision_spec.as_ref() else {
+            return Err("this Muse-Glimmer checkpoint does not include a vision encoder".into());
+        };
+        encode_images_on_demand(
+            spec,
+            &self.ctx,
+            &self.stream,
+            &self.linear,
+            None,
+            &self.ckpt_dir,
+            images,
+        )
+    }
+
     fn pool_stats(&self) -> PoolStats {
         PoolStats::default()
     }
@@ -1249,7 +1326,7 @@ impl InferenceEngine for MuseGlimmerEngine {
             arch: ModelArch::MuseGlimmer.as_str(),
             pure_attention: true,
             drafter: self.drafter.is_some(),
-            vision: false,
+            vision: self.vision_spec.is_some(),
             max_ctx: self.state.max_ctx,
             vram_slots: 0,
             ram_slots: 0,
@@ -1280,9 +1357,7 @@ impl InferenceEngine for MuseGlimmerEngine {
             )
             .into());
         }
-        if !req.vision_spans.is_empty() {
-            return Err("Muse-Glimmer vision encoder (Phase 2) is not yet enabled in this build".into());
-        }
+        validate_vision_spans(prompt.len(), self.cfg.hidden_size, req.vision_spans)?;
 
         let res = self.generate_stream_inner(req, on_token);
         if res.is_err() {
@@ -1863,6 +1938,630 @@ mod tests {
                 "unexpected error for {label}: got '{err}', expected substring '{want_err}'"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn muse_glimmer_synthetic_vision_e2e_and_prefix_collision_safety() {
+        use crate::vision::f32_to_bf16;
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_mg_vis_synth_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ckpt = base.join("Muse-Glimmer-Vis-Synth");
+        std::fs::create_dir_all(&ckpt).unwrap();
+
+        let h = 256usize;
+        let ff = 256usize;
+        let qh = 2usize;
+        let kvh = 2usize;
+        let hd = 128usize;
+        let q_dim = qh * hd;
+        let kv_dim = kvh * hd;
+        let vocab = 512usize;
+        let swin = 16usize;
+
+        // Vision tower: non-square image 56x84 -> grid 4x6 (24 patches, 6 merged tokens),
+        // pos_emb 2x2 -> 6 separate 2x2 windows in layer 0 ("window_attention") + 1 global
+        // segment in layer 1 ("full_attention"), with `use_ij_pos_encoding: true`.
+        let vh = 128usize;
+        let vff = 256usize;
+        let vnh = 4usize;
+        let vhd = vh / vnh; // 32
+        let ps = 14usize;
+        let ms = 2usize;
+        let pt = 2usize;
+        let pe_h = 2usize;
+        let pe_w = 2usize;
+        let patch_dim = pt * 3 * ps * ps; // 1176
+        let out_h = vh * ms * ms; // 512
+        let proj_h = 256usize;
+        let img_tok = 505i32;
+
+        std::fs::write(
+            ckpt.join("config.json"),
+            format!(
+                r#"{{
+                  "architectures": ["MuseGlimmerForConditionalGeneration"],
+                  "model_type": "muse_glimmer",
+                  "image_token_id": {img_tok},
+                  "out_hidden_size": {out_h},
+                  "projector_hidden_size": {proj_h},
+                  "projector_hidden_act": "gelu",
+                  "text_config": {{
+                    "model_type": "muse_glimmer_text",
+                    "hidden_size": {h},
+                    "intermediate_size": {ff},
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": {qh},
+                    "num_key_value_heads": {kvh},
+                    "head_dim": {hd},
+                    "vocab_size": {vocab},
+                    "sliding_window": {swin},
+                    "max_position_embeddings": 1024,
+                    "rms_norm_eps": 1e-5,
+                    "post_norm_eps": 1e-8,
+                    "qk_scale_factor": 3.87,
+                    "output_multiplier": 0.25,
+                    "final_logit_softcapping": 20.0,
+                    "bos_token_id": 1,
+                    "eos_token_id": 2,
+                    "pad_token_id": 0,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                    "layer_rope_theta": [500000.0, 0]
+                  }},
+                  "vision_config": {{
+                    "model_type": "muse_glimmer_vision",
+                    "hidden_size": {vh},
+                    "intermediate_size": {vff},
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": {vnh},
+                    "patch_size": {ps},
+                    "patch_temporal": {pt},
+                    "merge_size": {ms},
+                    "pos_emb_height": {pe_h},
+                    "pos_emb_width": {pe_w},
+                    "use_ij_pos_encoding": true,
+                    "layer_norm_eps": 1e-5,
+                    "hidden_act": "gelu",
+                    "rope_parameters": {{"rope_theta": 10000.0, "rope_type": "default"}},
+                    "layer_types": ["window_attention", "full_attention"]
+                  }},
+                  "quantization_config": {{"quant_method": "fractional_q4", "bits": 4, "group_size": 256}}
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let mut seed = 0x5150_7777_1234_abcd_u64;
+        let next_f = |s: &mut u64| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((*s >> 40) as i32) - 8_388_608) as f32 / 8_388_608.0
+        };
+        let f32_to_f16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32;
+            let frac = bits & 0x7fffff;
+            if exp == 255 {
+                return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+            }
+            let new_exp = exp - 127 + 15;
+            if new_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            if new_exp <= 0 {
+                if new_exp < -10 {
+                    return sign;
+                }
+                let mant = (frac | 0x800000) >> (1 - new_exp);
+                let round = (mant + 0x1000 + ((mant >> 13) & 1)) >> 13;
+                return sign | (round as u16);
+            }
+            let round = frac + 0x0fff + ((frac >> 13) & 1);
+            if round >= 0x800000 {
+                sign | (((new_exp + 1) as u16) << 10)
+            } else {
+                sign | ((new_exp as u16) << 10) | ((round >> 13) as u16)
+            }
+        };
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = ((h >> 15) & 1) as u32;
+            let exp = ((h >> 10) & 0x1f) as u32;
+            let frac = (h & 0x3ff) as u32;
+            if exp == 0 {
+                if frac == 0 {
+                    f32::from_bits(sign << 31)
+                } else {
+                    let s = if sign != 0 { -1.0f32 } else { 1.0f32 };
+                    s * (frac as f32) * 2.0f32.powi(-24)
+                }
+            } else if exp == 31 {
+                f32::from_bits((sign << 31) | 0x7f80_0000 | (frac << 13))
+            } else {
+                f32::from_bits((sign << 31) | ((exp + 112) << 23) | (frac << 13))
+            }
+        };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+
+        let mut list: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let wp = "model.language_model";
+        push_fq4_synth(&mut list, &format!("{wp}.embed_tokens"), vocab, h, &mut seed);
+        push_fq4_synth(&mut list, "lm_head", vocab, h, &mut seed);
+        push_bf16_const(&mut list, &format!("{wp}.norm.weight"), vec![h], 1.0);
+        for l in 0..2 {
+            let lp = format!("{wp}.layers.{l}");
+            push_bf16_const(&mut list, &format!("{lp}.input_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut list, &format!("{lp}.post_attention_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut list, &format!("{lp}.pre_feedforward_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut list, &format!("{lp}.post_feedforward_layernorm.weight"), vec![h], 0.0);
+            push_fq4_synth(&mut list, &format!("{lp}.self_attn.q_proj"), q_dim, h, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.self_attn.k_proj"), kv_dim, h, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.self_attn.v_proj"), kv_dim, h, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.self_attn.gate_proj"), q_dim, h, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.self_attn.o_proj"), h, q_dim, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.mlp.gate_proj"), ff, h, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.mlp.up_proj"), ff, h, &mut seed);
+            push_fq4_synth(&mut list, &format!("{lp}.mlp.down_proj"), h, ff, &mut seed);
+        }
+
+        // Helpers that push vision tensors AND return exact BF16-dequantized FP32 values for CPU reference.
+        let push_bf16_rand = |list: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                                  name: &str,
+                                  shape: Vec<usize>,
+                                  scale: f32,
+                                  bias_add: f32,
+                                  seed: &mut u64|
+         -> Vec<f32> {
+            let n: usize = shape.iter().product();
+            let mut raw = Vec::with_capacity(n * 2);
+            let mut fvals = Vec::with_capacity(n);
+            for _ in 0..n {
+                let b = f32_to_bf16(next_f(seed) * scale + bias_add);
+                raw.extend_from_slice(&b.to_le_bytes());
+                fvals.push(bf16_to_f32(b));
+            }
+            list.push((name.to_owned(), "BF16", shape, raw));
+            fvals
+        };
+        let push_q4_affine = |list: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                                  base_name: &str,
+                                  n: usize,
+                                  k: usize,
+                                  seed: &mut u64|
+         -> Vec<f32> {
+            let groups = k / 32;
+            let mut pk = vec![0u8; n * (k / 2)];
+            let mut sc = Vec::with_capacity(n * groups * 2);
+            let mut mn = Vec::with_capacity(n * groups * 2);
+            let mut sc_f = Vec::with_capacity(n * groups);
+            let mut mn_f = Vec::with_capacity(n * groups);
+            for _ in 0..(n * groups) {
+                let sh = f32_to_f16(0.01 + 0.02 * (next_f(seed) * 0.5 + 0.5));
+                let mh = f32_to_f16(-0.15 + 0.05 * next_f(seed));
+                sc.extend_from_slice(&sh.to_le_bytes());
+                mn.extend_from_slice(&mh.to_le_bytes());
+                sc_f.push(f16_to_f32(sh));
+                mn_f.push(f16_to_f32(mh));
+            }
+            let mut deq = vec![0.0f32; n * k];
+            for r in 0..n {
+                for b in 0..(k / 2) {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let byte = (*seed >> 40) as u8;
+                    pk[r * (k / 2) + b] = byte;
+                    let g = (2 * b) / 32;
+                    let s = sc_f[r * groups + g];
+                    let m = mn_f[r * groups + g];
+                    deq[r * k + 2 * b] = bf16_to_f32(f32_to_bf16(((byte & 0xF) as f32).mul_add(s, m)));
+                    deq[r * k + 2 * b + 1] = bf16_to_f32(f32_to_bf16(((byte >> 4) as f32).mul_add(s, m)));
+                }
+            }
+            list.push((format!("{base_name}.weight_packed"), "U8", vec![n, k / 2], pk));
+            list.push((format!("{base_name}.weight_scale"), "F16", vec![n, groups], sc));
+            list.push((format!("{base_name}.weight_min"), "F16", vec![n, groups], mn));
+            deq
+        };
+        let push_i8_sym = |list: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                               base_name: &str,
+                               n: usize,
+                               k: usize,
+                               seed: &mut u64|
+         -> Vec<f32> {
+            let groups = k / 32;
+            let mut w_raw = vec![0u8; n * k];
+            let mut sc = Vec::with_capacity(n * groups * 2);
+            let mut sc_f = Vec::with_capacity(n * groups);
+            for _ in 0..(n * groups) {
+                let sh = f32_to_f16(0.002 + 0.003 * (next_f(seed) * 0.5 + 0.5));
+                sc.extend_from_slice(&sh.to_le_bytes());
+                sc_f.push(f16_to_f32(sh));
+            }
+            let mut deq = vec![0.0f32; n * k];
+            for r in 0..n {
+                for c in 0..k {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let qi = ((*seed >> 48) as i8).clamp(-127, 127);
+                    w_raw[r * k + c] = qi as u8;
+                    let s = sc_f[r * groups + c / 32];
+                    deq[r * k + c] = bf16_to_f32(f32_to_bf16((qi as f32) * s));
+                }
+            }
+            list.push((format!("{base_name}.weight"), "I8", vec![n, k], w_raw));
+            list.push((format!("{base_name}.weight_scale"), "F16", vec![n, groups], sc));
+            deq
+        };
+
+        let patch_w = push_bf16_rand(&mut list, "model.vision_tower.patch_embedder.patch_embedding.weight", vec![vh, patch_dim], 0.05, 0.0, &mut seed);
+        let pos_tbl = push_bf16_rand(&mut list, "model.vision_tower.patch_embedder.position_embedding_table.weight", vec![pe_h * pe_w, vh], 0.2, 0.0, &mut seed);
+        let ln_pre_w = push_bf16_rand(&mut list, "model.vision_tower.ln_pre.weight", vec![vh], 0.1, 1.0, &mut seed);
+        let ln_pre_b = push_bf16_rand(&mut list, "model.vision_tower.ln_pre.bias", vec![vh], 0.05, 0.0, &mut seed);
+        let ln_post_w = push_bf16_rand(&mut list, "model.vision_tower.ln_post.weight", vec![vh], 0.1, 1.0, &mut seed);
+        let ln_post_b = push_bf16_rand(&mut list, "model.vision_tower.ln_post.bias", vec![vh], 0.05, 0.0, &mut seed);
+
+        struct RefBlock {
+            n1w: Vec<f32>, n1b: Vec<f32>,
+            n2w: Vec<f32>, n2b: Vec<f32>,
+            wq: Vec<f32>, bq: Vec<f32>,
+            wk: Vec<f32>, bk: Vec<f32>,
+            wv: Vec<f32>, bv: Vec<f32>,
+            wp: Vec<f32>, bp: Vec<f32>,
+            fc1: Vec<f32>, b1: Vec<f32>,
+            fc2: Vec<f32>, b2: Vec<f32>,
+            is_win: bool,
+        }
+        let mut ref_blocks = Vec::new();
+        for l in 0..2 {
+            let p = format!("model.vision_tower.layers.{l}");
+            ref_blocks.push(RefBlock {
+                n1w: push_bf16_rand(&mut list, &format!("{p}.norm1.weight"), vec![vh], 0.1, 1.0, &mut seed),
+                n1b: push_bf16_rand(&mut list, &format!("{p}.norm1.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                n2w: push_bf16_rand(&mut list, &format!("{p}.norm2.weight"), vec![vh], 0.1, 1.0, &mut seed),
+                n2b: push_bf16_rand(&mut list, &format!("{p}.norm2.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                wq: push_q4_affine(&mut list, &format!("{p}.attn.q_proj"), vh, vh, &mut seed),
+                bq: push_bf16_rand(&mut list, &format!("{p}.attn.q_proj.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                wk: push_q4_affine(&mut list, &format!("{p}.attn.k_proj"), vh, vh, &mut seed),
+                bk: push_bf16_rand(&mut list, &format!("{p}.attn.k_proj.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                wv: push_i8_sym(&mut list, &format!("{p}.attn.v_proj"), vh, vh, &mut seed),
+                bv: push_bf16_rand(&mut list, &format!("{p}.attn.v_proj.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                wp: push_q4_affine(&mut list, &format!("{p}.attn.proj"), vh, vh, &mut seed),
+                bp: push_bf16_rand(&mut list, &format!("{p}.attn.proj.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                fc1: push_q4_affine(&mut list, &format!("{p}.mlp.fc1"), vff, vh, &mut seed),
+                b1: push_bf16_rand(&mut list, &format!("{p}.mlp.fc1.bias"), vec![vff], 0.05, 0.0, &mut seed),
+                fc2: push_i8_sym(&mut list, &format!("{p}.mlp.fc2"), vh, vff, &mut seed),
+                b2: push_bf16_rand(&mut list, &format!("{p}.mlp.fc2.bias"), vec![vh], 0.05, 0.0, &mut seed),
+                is_win: l == 0,
+            });
+        }
+        let ad_fc1 = push_bf16_rand(&mut list, "model.vision_adapter.fc1.weight", vec![proj_h, out_h], 0.05, 0.0, &mut seed);
+        let ad_fc2 = push_bf16_rand(&mut list, "model.vision_adapter.fc2.weight", vec![proj_h, proj_h], 0.05, 0.0, &mut seed);
+        let vis_proj = push_bf16_rand(&mut list, "model.vision_projection.weight", vec![h, proj_h], 0.05, 0.0, &mut seed);
+
+        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = list
+            .iter()
+            .map(|(n, dt, sh, d)| (n.as_str(), *dt, sh.clone(), d.clone()))
+            .collect();
+        write_safetensors(&ckpt.join("model.safetensors"), &refs);
+
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let opts = LoadOptions {
+            max_ctx: 128,
+            prefix_cache_slots: 4,
+            disable_drafter: true,
+            ..LoadOptions::default()
+        };
+        let mut engine = MuseGlimmerEngine::load(&ctx, &ckpt, &opts).expect("load vision synth");
+        assert!(engine.health().vision, "health().vision must be true");
+        let vspec = engine.vision_spec().expect("vision_spec must be Some");
+        assert_eq!(vspec.arch_name(), "muse_glimmer_vision");
+        assert_eq!(vspec.image_token_id(), img_tok);
+
+        // Two distinct non-square 84x56 (W=84, H=56 -> grid_h=4, grid_w=6 -> 6 tokens) images!
+        let mk_img = |phase: u32| {
+            let (w, ht) = (84u32, 56u32);
+            let mut rgba = Vec::with_capacity((w * ht * 4) as usize);
+            for y in 0..ht {
+                for x in 0..w {
+                    rgba.push(((x * 3 + phase * 41) & 0xFF) as u8);
+                    rgba.push(((y * 4 + phase * 83) & 0xFF) as u8);
+                    rgba.push((((x ^ y) * 5 + phase * 127) & 0xFF) as u8);
+                    rgba.push(255);
+                }
+            }
+            DecodedImage::from_rgba(w, ht, rgba, false).unwrap()
+        };
+        let img_a = mk_img(1);
+        let img_b = mk_img(2);
+        let lay_a = vspec.plan_image(&img_a).unwrap();
+        assert_eq!(lay_a.grid_thw, [1, 4, 6]);
+        assert_eq!(lay_a.token_count, 6);
+
+        let (free_before, _) = ctx.mem_info().unwrap();
+        let enc = engine.encode_images(&[img_a.clone(), img_b.clone()]).expect("encode_images");
+        let (free_after, _) = ctx.mem_info().unwrap();
+        assert_eq!(enc.len(), 2);
+        assert_eq!(enc[0].token_count, 6);
+        assert_eq!(enc[0].hidden_size, h);
+        assert!(
+            free_before.abs_diff(free_after) <= 16 * 1024 * 1024,
+            "vision encode leaked GPU memory: before={free_before} after={free_after}"
+        );
+
+        // Exact CPU FP32 reference for img_a through the entire ViT + adapter + projection + perception_emb_norm
+        let pre = m3tis_format::image::preprocess_muse_glimmer_image(
+            &img_a,
+            ps as u32,
+            ms as u32,
+            pt as u32,
+            4096,
+            1.0 / 255.0,
+            m3tis_format::image::MUSE_GLIMMER_IMAGE_MEAN,
+            m3tis_format::image::MUSE_GLIMMER_IMAGE_STD,
+        )
+        .unwrap();
+        let n_p = 24usize;
+        let qbf = |v: &mut [f32]| {
+            for x in v.iter_mut() {
+                *x = bf16_to_f32(f32_to_bf16(*x));
+            }
+        };
+        let lin_cpu = |x: &[f32], w: &[f32], b: Option<&[f32]>, rows: usize, n: usize, k: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows * n];
+            for r in 0..rows {
+                for j in 0..n {
+                    let mut s = 0.0f64;
+                    for i in 0..k {
+                        s += x[r * k + i] as f64 * w[j * k + i] as f64;
+                    }
+                    let mut v = bf16_to_f32(f32_to_bf16(s as f32));
+                    if let Some(bv) = b {
+                        v = bf16_to_f32(f32_to_bf16(v + bv[j]));
+                    }
+                    out[r * n + j] = v;
+                }
+            }
+            out
+        };
+        let ln_cpu = |x: &[f32], w: &[f32], b: &[f32], rows: usize, d: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows * d];
+            for r in 0..rows {
+                let row = &x[r * d..(r + 1) * d];
+                let mean = row.iter().map(|&v| v as f64).sum::<f64>() / d as f64;
+                let var = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / d as f64;
+                let inv = (var + 1e-5).sqrt().recip();
+                for c in 0..d {
+                    let v = (((row[c] as f64 - mean) * inv) * w[c] as f64 + b[c] as f64) as f32;
+                    out[r * d + c] = bf16_to_f32(f32_to_bf16(v));
+                }
+            }
+            out
+        };
+        let gelu_exact = |v: f32| -> f32 {
+            // Abramowitz-Stegun / libm-equivalent exact erf via Taylor/asymptotic (accurate to <1e-7)
+            let x = (v as f64) * std::f64::consts::FRAC_1_SQRT_2;
+            let sign = if x < 0.0 { -1.0 } else { 1.0 };
+            let ax = x.abs();
+            let t = 1.0 / (1.0 + 0.3275911 * ax);
+            let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+            let erf = sign * (1.0 - poly * (-ax * ax).exp());
+            (0.5 * (v as f64) * (1.0 + erf)) as f32
+        };
+
+        let pv_q: Vec<f32> = pre.pixel_values_patches.iter().map(|&v| bf16_to_f32(f32_to_bf16(v))).collect();
+        let mut x_ref = lin_cpu(&pv_q, &patch_w, None, n_p, vh, patch_dim);
+        let (idx4, wt4) = crate::vision::muse_glimmer_vision::build_muse_glimmer_pos_embed_interp(4, 6, pe_h, pe_w, true);
+        for r in 0..n_p {
+            for c in 0..vh {
+                let mut pe = 0.0f32;
+                for t in 0..4 {
+                    pe += wt4[r * 4 + t] * pos_tbl[idx4[r * 4 + t] as usize * vh + c];
+                }
+                let pe_b = bf16_to_f32(f32_to_bf16(pe));
+                x_ref[r * vh + c] = bf16_to_f32(f32_to_bf16(x_ref[r * vh + c] + pe_b));
+            }
+        }
+        x_ref = ln_cpu(&x_ref, &ln_pre_w, &ln_pre_b, n_p, vh);
+        let (widx, ridx, cu_win, pos_wh) =
+            crate::vision::muse_glimmer_vision::build_muse_glimmer_window_plan(4, 6, pe_h, pe_w);
+        assert_eq!(cu_win, vec![0, 4, 8, 12, 16, 20, 24]);
+        let mut xw = vec![0.0f32; n_p * vh];
+        for (i, &oi) in widx.iter().enumerate() {
+            xw[i * vh..(i + 1) * vh].copy_from_slice(&x_ref[oi as usize * vh..(oi as usize + 1) * vh]);
+        }
+        let full_cu = [0usize, n_p];
+        for blk in &ref_blocks {
+            let xn = ln_cpu(&xw, &blk.n1w, &blk.n1b, n_p, vh);
+            let mut q = lin_cpu(&xn, &blk.wq, Some(&blk.bq), n_p, vh, vh);
+            let mut k = lin_cpu(&xn, &blk.wk, Some(&blk.bk), n_p, vh, vh);
+            let v = lin_cpu(&xn, &blk.wv, Some(&blk.bv), n_p, vh, vh);
+            // 2D RoPE
+            let half = vhd / 2;
+            let qtr = vhd / 4;
+            for r in 0..n_p {
+                for hh in 0..vnh {
+                    for p in 0..half {
+                        let axis = if p < qtr { 0 } else { 1 };
+                        let kf = if p < qtr { p } else { p - qtr };
+                        let inv_f = 1.0f32 / 10_000.0f32.powf((2.0 * kf as f32) / half as f32);
+                        let ang = (pos_wh[r * 2 + axis] as f32) * inv_f;
+                        let sn = bf16_to_f32(f32_to_bf16(ang.sin()));
+                        let cs = bf16_to_f32(f32_to_bf16(ang.cos()));
+                        let b = (r * vnh + hh) * vhd;
+                        let (q0, q1) = (q[b + p], q[b + p + half]);
+                        q[b + p] = bf16_to_f32(f32_to_bf16(q0 * cs - q1 * sn));
+                        q[b + p + half] = bf16_to_f32(f32_to_bf16(q1 * cs + q0 * sn));
+                        let (k0, k1) = (k[b + p], k[b + p + half]);
+                        k[b + p] = bf16_to_f32(f32_to_bf16(k0 * cs - k1 * sn));
+                        k[b + p + half] = bf16_to_f32(f32_to_bf16(k1 * cs + k0 * sn));
+                    }
+                }
+            }
+            let mut ao = vec![0.0f32; n_p * vh];
+            let segs: &[usize] = if blk.is_win { &cu_win } else { &full_cu };
+            let sc = (vhd as f64).sqrt().recip();
+            for pair in segs.windows(2) {
+                let (s0, s1) = (pair[0], pair[1]);
+                for hh in 0..vnh {
+                    for qr in s0..s1 {
+                        let mut scores = Vec::with_capacity(s1 - s0);
+                        let mut mx = f64::NEG_INFINITY;
+                        for kr in s0..s1 {
+                            let mut dot = 0.0f64;
+                            for d in 0..vhd {
+                                dot += q[(qr * vnh + hh) * vhd + d] as f64
+                                    * k[(kr * vnh + hh) * vhd + d] as f64;
+                            }
+                            let sv = dot * sc;
+                            mx = mx.max(sv);
+                            scores.push(sv);
+                        }
+                        let exps: Vec<f64> = scores.iter().map(|&sv| (sv - mx).exp()).collect();
+                        let denom: f64 = exps.iter().sum();
+                        for d in 0..vhd {
+                            let mut acc = 0.0f64;
+                            for (ki, &w_e) in exps.iter().enumerate() {
+                                acc += (w_e / denom) * v[((s0 + ki) * vnh + hh) * vhd + d] as f64;
+                            }
+                            ao[(qr * vnh + hh) * vhd + d] = bf16_to_f32(f32_to_bf16(acc as f32));
+                        }
+                    }
+                }
+            }
+            let pr = lin_cpu(&ao, &blk.wp, Some(&blk.bp), n_p, vh, vh);
+            for i in 0..xw.len() {
+                xw[i] = bf16_to_f32(f32_to_bf16(xw[i] + pr[i]));
+            }
+            let xn2 = ln_cpu(&xw, &blk.n2w, &blk.n2b, n_p, vh);
+            let mut mh = lin_cpu(&xn2, &blk.fc1, Some(&blk.b1), n_p, vff, vh);
+            for mv in &mut mh {
+                *mv = bf16_to_f32(f32_to_bf16(gelu_exact(*mv)));
+            }
+            let mo = lin_cpu(&mh, &blk.fc2, Some(&blk.b2), n_p, vh, vff);
+            for i in 0..xw.len() {
+                xw[i] = bf16_to_f32(f32_to_bf16(xw[i] + mo[i]));
+            }
+        }
+        // Un-window -> ln_post -> pixel_shuffle -> adapter -> projection -> perception_emb_norm
+        let mut xu = vec![0.0f32; n_p * vh];
+        for (i, &wi) in ridx.iter().enumerate() {
+            xu[i * vh..(i + 1) * vh].copy_from_slice(&xw[wi as usize * vh..(wi as usize + 1) * vh]);
+        }
+        xu = ln_cpu(&xu, &ln_post_w, &ln_post_b, n_p, vh);
+        let mut shuf = vec![0.0f32; 6 * out_h];
+        for br in 0..2 {
+            for bc in 0..3 {
+                let tok = br * 3 + bc;
+                for d in 0..vh {
+                    for ir in 0..2 {
+                        for ic in 0..2 {
+                            let sr = (br * 2 + ir) * 6 + (bc * 2 + ic);
+                            shuf[tok * out_h + d * 4 + ir * 2 + ic] = xu[sr * vh + d];
+                        }
+                    }
+                }
+            }
+        }
+        let mut a1 = lin_cpu(&shuf, &ad_fc1, None, 6, proj_h, out_h);
+        for v in &mut a1 { *v = gelu_exact(*v); }
+        qbf(&mut a1);
+        let mut a2 = lin_cpu(&a1, &ad_fc2, None, 6, proj_h, proj_h);
+        for v in &mut a2 { *v = gelu_exact(*v); }
+        qbf(&mut a2);
+        let mut vp = lin_cpu(&a2, &vis_proj, None, 6, h, proj_h);
+        for tok in 0..6 {
+            let row = &mut vp[tok * h..(tok + 1) * h];
+            let ms_v = row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / h as f64;
+            let inv = (ms_v + 1e-5).sqrt().recip() as f32;
+            for v in row {
+                *v = bf16_to_f32(f32_to_bf16(*v * inv));
+            }
+        }
+        let mut max_vis_err = 0.0f32;
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, &got_b) in enc[0].embeds_bf16.iter().enumerate() {
+            let gv = bf16_to_f32(got_b);
+            assert!(gv.is_finite());
+            max_vis_err = max_vis_err.max((gv - vp[i]).abs());
+            dot += gv as f64 * vp[i] as f64;
+            na += (gv as f64).powi(2);
+            nb += (vp[i] as f64).powi(2);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(
+            max_vis_err <= 0.04 && cos > 0.99995,
+            "Muse-Glimmer synthetic ViT-G/14 parity failed: max_err={max_vis_err} cos={cos:.6}"
+        );
+
+        // Multimodal LLM splicing + prefix-cache collision safety!
+        let prompt = vec![1, 10, img_tok, img_tok, img_tok, img_tok, img_tok, img_tok, 20, 21];
+        let span_a = [VisionEmbedSpan {
+            token_start: 2,
+            token_len: 6,
+            grid_thw: enc[0].grid_thw,
+            embeds_bf16: &enc[0].embeds_bf16,
+            content_sha256: enc[0].content_sha256,
+        }];
+        let span_b = [VisionEmbedSpan {
+            token_start: 2,
+            token_len: 6,
+            grid_thw: enc[1].grid_thw,
+            embeds_bf16: &enc[1].embeds_bf16,
+            content_sha256: enc[1].content_sha256,
+        }];
+        fn mk_vreq<'a>(p: &'a [i32], sp: &'a [VisionEmbedSpan<'a>]) -> GenerateRequest<'a> {
+            GenerateRequest {
+                prompt_tokens: p,
+                vision_spans: sp,
+                max_tokens: 4,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 0.95,
+                min_p: 0.0,
+                seed: 7,
+                fwd_opts: ForwardOpts::default(),
+            }
+        }
+
+        let run_a1 = engine.generate_stream(&mk_vreq(&prompt, &span_a), &mut |_| true).unwrap();
+        assert_eq!(run_a1.prefix_cached_tokens, 0);
+        let logits_a1 = engine.state.last_logits_f32.clone();
+
+        // Same prompt + same image A -> exact RAM snapshot hit!
+        let run_a2 = engine.generate_stream(&mk_vreq(&prompt, &span_a), &mut |_| true).unwrap();
+        assert_eq!(run_a2.prefix_cached_tokens, prompt.len());
+        assert_eq!(run_a2.generated_tokens, run_a1.generated_tokens);
+
+        // Identical token IDs + DIFFERENT image B -> MUST miss cache and produce distinct logits!
+        let run_b1 = engine.generate_stream(&mk_vreq(&prompt, &span_b), &mut |_| true).unwrap();
+        assert_eq!(run_b1.prefix_cached_tokens, 0, "different image must not hit image A's prefix!");
+        let logits_diff = logits_a1
+            .iter()
+            .zip(&engine.state.last_logits_f32)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(logits_diff > 1e-4, "spliced image B must change LLM logits (diff={logits_diff})");
+
+        // Multi-turn extension on image B hits cached prefix B cleanly!
+        let mut ext_b = prompt.clone();
+        ext_b.extend_from_slice(&[30, 31]);
+        let run_b_ext = engine.generate_stream(&mk_vreq(&ext_b, &span_b), &mut |_| true).unwrap();
+        assert_eq!(run_b_ext.prefix_cached_tokens, prompt.len());
+
+        // Invalid vision span (out of range) returns Err cleanly WITHOUT corrupting cached image A replay!
+        let bad_span = [VisionEmbedSpan {
+            token_start: 8,
+            token_len: 6,
+            grid_thw: enc[0].grid_thw,
+            embeds_bf16: &enc[0].embeds_bf16,
+            content_sha256: enc[0].content_sha256,
+        }];
+        assert!(engine.generate_stream(&mk_vreq(&prompt, &bad_span), &mut |_| true).is_err());
+        let run_a3 = engine.generate_stream(&mk_vreq(&prompt, &span_a), &mut |_| true).unwrap();
+        assert_eq!(run_a3.prefix_cached_tokens, prompt.len());
+        assert_eq!(run_a3.generated_tokens, run_a1.generated_tokens);
 
         let _ = std::fs::remove_dir_all(&base);
     }

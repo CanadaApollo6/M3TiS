@@ -78,6 +78,12 @@ pub struct MuseGlimmerKernels {
     copy_tap: CudaFunction,
     argmax_part: CudaFunction,
     argmax_merge: CudaFunction,
+    dequant_q4_affine_gs32_bf16: CudaFunction,
+    dequant_i8_sym_gs32_bf16: CudaFunction,
+    vision_rope_2d_bf16: CudaFunction,
+    gather_rows_bf16: CudaFunction,
+    pixel_shuffle_bf16: CudaFunction,
+    rmsnorm_weightless_bf16: CudaFunction,
 }
 
 impl MuseGlimmerKernels {
@@ -103,6 +109,12 @@ impl MuseGlimmerKernels {
             copy_tap: module.function("m3tis_mg_copy_tap")?,
             argmax_part: module.function("m3tis_mg_argmax_part")?,
             argmax_merge: module.function("m3tis_mg_argmax_merge")?,
+            dequant_q4_affine_gs32_bf16: module.function("m3tis_mg_dequant_q4_affine_gs32_bf16")?,
+            dequant_i8_sym_gs32_bf16: module.function("m3tis_mg_dequant_i8_sym_gs32_bf16")?,
+            vision_rope_2d_bf16: module.function("m3tis_mg_vision_rope_2d_bf16")?,
+            gather_rows_bf16: module.function("m3tis_mg_gather_rows_bf16")?,
+            pixel_shuffle_bf16: module.function("m3tis_mg_pixel_shuffle_bf16")?,
+            rmsnorm_weightless_bf16: module.function("m3tis_mg_rmsnorm_weightless_bf16")?,
             _module: module,
         })
     }
@@ -791,6 +803,208 @@ impl MuseGlimmerKernels {
         ];
         unsafe {
             self.argmax_merge.launch((rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args2)
+        }
+    }
+
+    /// Dequantize `int4_affine` (`gs = 32`) packed weight `[N, K/2] u8` + `scale/min [N, K/32] f16`
+    /// into `[N, K] bf16` (`w = bf16(q * scale + min)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_q4_affine_gs32_bf16(
+        &self,
+        stream: &Stream,
+        mut packed: CuDevicePtr,
+        mut scale: CuDevicePtr,
+        mut min_val: CuDevicePtr,
+        mut out: CuDevicePtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        assert!(k % 32 == 0, "dequant_q4_affine_gs32_bf16 requires k % 32 == 0 (got {k})");
+        let total = n * (k / 2);
+        let blocks = ((total + 255) / 256) as u32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut packed as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut min_val as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.dequant_q4_affine_gs32_bf16
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Dequantize `int8_symmetric` (`gs = 32`) weight `[N, K] i8` + `scale [N, K/32] f16`
+    /// into `[N, K] bf16` (`w = bf16(q * scale)`).
+    pub fn dequant_i8_sym_gs32_bf16(
+        &self,
+        stream: &Stream,
+        mut weight: CuDevicePtr,
+        mut scale: CuDevicePtr,
+        mut out: CuDevicePtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        assert!(k % 32 == 0, "dequant_i8_sym_gs32_bf16 requires k % 32 == 0 (got {k})");
+        let total = n * k;
+        let blocks = ((total + 255) / 256) as u32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut weight as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.dequant_i8_sym_gs32_bf16
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// In-place 2D axial Vision RoPE (`rotate_half`, 1-indexed `(w + 1, h + 1)`) on `q, k [rows, nh, hd]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_rope_2d_bf16(
+        &self,
+        stream: &Stream,
+        mut q: CuDevicePtr,
+        mut k: CuDevicePtr,
+        mut pos_wh: CuDevicePtr,
+        rows: usize,
+        nh: usize,
+        hd: usize,
+        mut theta: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(
+            hd > 0 && hd % 4 == 0 && (hd / 2) <= 1024,
+            "vision_rope_2d_bf16 requires hd % 4 == 0 && hd <= 2048 (got {hd})"
+        );
+        let mut r_i = rows as i32;
+        let mut nh_i = nh as i32;
+        let mut hd_i = hd as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut pos_wh as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut nh_i as *mut _ as *mut c_void,
+            &mut hd_i as *mut _ as *mut c_void,
+            &mut theta as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_rope_2d_bf16
+                .launch((rows as u32, nh as u32, 1), ((hd / 2) as u32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Gather rows from `src[src_rows, dim]` by `idx[out_rows]` into `out[out_rows, dim]`.
+    pub fn gather_rows_bf16(
+        &self,
+        stream: &Stream,
+        mut src: CuDevicePtr,
+        mut idx: CuDevicePtr,
+        mut out: CuDevicePtr,
+        src_rows: usize,
+        out_rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if out_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let mut sr_i = src_rows as i32;
+        let mut or_i = out_rows as i32;
+        let mut d_i = dim as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut src as *mut _ as *mut c_void,
+            &mut idx as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut sr_i as *mut _ as *mut c_void,
+            &mut or_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gather_rows_bf16
+                .launch((out_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Fused Muse-Glimmer `pixel_shuffle` (`[grid_h * grid_w, dim]` -> `[n_tokens, dim * merge_size^2]`).
+    pub fn pixel_shuffle_bf16(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut out: CuDevicePtr,
+        grid_h: usize,
+        grid_w: usize,
+        dim: usize,
+        merge_size: usize,
+    ) -> Result<()> {
+        if grid_h == 0 || grid_w == 0 || dim == 0 {
+            return Ok(());
+        }
+        assert!(
+            merge_size > 0 && grid_h % merge_size == 0 && grid_w % merge_size == 0,
+            "pixel_shuffle_bf16 requires grid ({grid_h}x{grid_w}) divisible by merge_size={merge_size}"
+        );
+        let total = grid_h * grid_w * dim;
+        let blocks = ((total + 255) / 256) as u32;
+        let mut gh_i = grid_h as i32;
+        let mut gw_i = grid_w as i32;
+        let mut d_i = dim as i32;
+        let mut m_i = merge_size as i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut gh_i as *mut _ as *mut c_void,
+            &mut gw_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut m_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.pixel_shuffle_bf16
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Weightless RMSNorm (`MuseGlimmerRMSNorm(with_scale=False)`), supporting in-place (`x == out`).
+    pub fn rmsnorm_weightless_bf16(
+        &self,
+        stream: &Stream,
+        mut x: CuDevicePtr,
+        mut out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        mut eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rmsnorm_weightless_bf16
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
 }
@@ -1545,5 +1759,204 @@ mod tests {
             assert_eq!(o1[c].to_bits(), o16[c].to_bits(), "W4A8 gemv != tc16 at col {c}: {} vs {}", o1[c], o16[c]);
             assert_eq!(o1[c].to_bits(), o64[c].to_bits(), "W4A8 gemv != tc64 at col {c}: {} vs {}", o1[c], o64[c]);
         }
+    }
+
+    #[test]
+    fn muse_glimmer_vision_helpers_parity() {
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let mg = MuseGlimmerKernels::load(&ctx).expect("load muse_glimmer_ops");
+        let mut seed = 0xfeed_face_cafe_beefu64;
+
+        // 1. int4_affine gs=32 dequant -> BF16
+        let (n, k) = (37usize, 96usize);
+        let gs = k / 32;
+        let mut packed = vec![0u8; n * (k / 2)];
+        let mut sc = vec![0u16; n * gs];
+        let mut mn = vec![0u16; n * gs];
+        for b in &mut packed {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (seed >> 40) as u8;
+        }
+        for i in 0..sc.len() {
+            sc[i] = f32_to_f16(0.01 + 0.05 * (lcg(&mut seed) * 0.5 + 0.5));
+            mn[i] = f32_to_f16(-0.4 + 0.2 * lcg(&mut seed));
+        }
+        let d_pk = ctx.alloc_device(packed.len()).unwrap();
+        let d_sc = ctx.alloc_device(sc.len() * 2).unwrap();
+        let d_mn = ctx.alloc_device(mn.len() * 2).unwrap();
+        let d_out = ctx.alloc_device(n * k * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_pk.ptr(), packed.as_ptr(), packed.len()).unwrap();
+            stream.htod_async(d_sc.ptr(), sc.as_ptr() as *const u8, sc.len() * 2).unwrap();
+            stream.htod_async(d_mn.ptr(), mn.as_ptr() as *const u8, mn.len() * 2).unwrap();
+        }
+        mg.dequant_q4_affine_gs32_bf16(&stream, d_pk.ptr(), d_sc.ptr(), d_mn.ptr(), d_out.ptr(), n, k)
+            .unwrap();
+        let mut got_q4 = vec![0u16; n * k];
+        unsafe {
+            stream.dtoh_async(got_q4.as_mut_ptr() as *mut u8, d_out.ptr(), n * k * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for r in 0..n {
+            for c in 0..k {
+                let byte = packed[r * (k / 2) + c / 2];
+                let q = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 } as f32;
+                let s = f16_to_f32(sc[r * gs + c / 32]);
+                let m = f16_to_f32(mn[r * gs + c / 32]);
+                let expect = f32_to_bf16(q.mul_add(s, m));
+                assert_eq!(got_q4[r * k + c], expect, "q4_affine mismatch at ({r},{c})");
+            }
+        }
+
+        // 2. int8_symmetric gs=32 dequant -> BF16
+        let mut w_i8 = vec![0i8; n * k];
+        for v in &mut w_i8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = (seed >> 48) as i8;
+        }
+        let d_i8 = ctx.alloc_device(w_i8.len()).unwrap();
+        unsafe {
+            stream.htod_async(d_i8.ptr(), w_i8.as_ptr() as *const u8, w_i8.len()).unwrap();
+        }
+        mg.dequant_i8_sym_gs32_bf16(&stream, d_i8.ptr(), d_sc.ptr(), d_out.ptr(), n, k).unwrap();
+        let mut got_i8 = vec![0u16; n * k];
+        unsafe {
+            stream.dtoh_async(got_i8.as_mut_ptr() as *mut u8, d_out.ptr(), n * k * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for r in 0..n {
+            for c in 0..k {
+                let expect = f32_to_bf16((w_i8[r * k + c] as f32) * f16_to_f32(sc[r * gs + c / 32]));
+                assert_eq!(got_i8[r * k + c], expect, "i8_sym mismatch at ({r},{c})");
+            }
+        }
+
+        // 3. 2D axial Vision RoPE (hd=96, nh=16, 1-indexed (w+1, h+1), rotate_half)
+        let (rows, nh, hd) = (24usize, 16usize, 96usize);
+        let mut q_h = vec![0u16; rows * nh * hd];
+        let mut k_h = vec![0u16; rows * nh * hd];
+        for v in q_h.iter_mut().chain(k_h.iter_mut()) {
+            *v = f32_to_bf16(lcg(&mut seed) * 2.0);
+        }
+        let mut pos_wh = Vec::with_capacity(rows * 2);
+        for r in 0..rows {
+            pos_wh.push(((r % 6) + 1) as i32); // w + 1
+            pos_wh.push(((r / 6) + 1) as i32); // h + 1
+        }
+        let d_q = ctx.alloc_device(q_h.len() * 2).unwrap();
+        let d_k = ctx.alloc_device(k_h.len() * 2).unwrap();
+        let d_pos = ctx.alloc_device(pos_wh.len() * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_q.ptr(), q_h.as_ptr() as *const u8, q_h.len() * 2).unwrap();
+            stream.htod_async(d_k.ptr(), k_h.as_ptr() as *const u8, k_h.len() * 2).unwrap();
+            stream.htod_async(d_pos.ptr(), pos_wh.as_ptr() as *const u8, pos_wh.len() * 4).unwrap();
+        }
+        mg.vision_rope_2d_bf16(&stream, d_q.ptr(), d_k.ptr(), d_pos.ptr(), rows, nh, hd, 10_000.0)
+            .unwrap();
+        let mut got_q = vec![0u16; q_h.len()];
+        let mut got_k = vec![0u16; k_h.len()];
+        unsafe {
+            stream.dtoh_async(got_q.as_mut_ptr() as *mut u8, d_q.ptr(), got_q.len() * 2).unwrap();
+            stream.dtoh_async(got_k.as_mut_ptr() as *mut u8, d_k.ptr(), got_k.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let half = hd / 2;
+        let qtr = hd / 4;
+        let mut max_rope_err = 0.0f32;
+        for r in 0..rows {
+            for h in 0..nh {
+                for p in 0..half {
+                    let axis = if p < qtr { 0 } else { 1 };
+                    let kf = if p < qtr { p } else { p - qtr };
+                    let inv_freq = 1.0f32 / 10_000.0f32.powf((2.0 * kf as f32) / half as f32);
+                    let ang = (pos_wh[r * 2 + axis] as f32) * inv_freq;
+                    let c = bf16_to_f32(f32_to_bf16(ang.cos()));
+                    let s = bf16_to_f32(f32_to_bf16(ang.sin()));
+                    let base = (r * nh + h) * hd;
+                    for (orig, got) in [(&q_h, &got_q), (&k_h, &got_k)] {
+                        let x0 = bf16_to_f32(orig[base + p]);
+                        let x1 = bf16_to_f32(orig[base + p + half]);
+                        let e0 = bf16_to_f32(f32_to_bf16(x0 * c - x1 * s));
+                        let e1 = bf16_to_f32(f32_to_bf16(x1 * c + x0 * s));
+                        max_rope_err = max_rope_err
+                            .max((bf16_to_f32(got[base + p]) - e0).abs())
+                            .max((bf16_to_f32(got[base + p + half]) - e1).abs());
+                    }
+                }
+            }
+        }
+        assert!(max_rope_err <= 2e-2, "vision_rope_2d max_err={max_rope_err}");
+
+        // 4. gather_rows_bf16 & pixel_shuffle_bf16 (non-square 4x6 grid, dim=19, merge_size=2)
+        let (gh, gw, dim, ms) = (4usize, 6usize, 19usize, 2usize);
+        let n_p = gh * gw;
+        let src_rows: Vec<u16> = (0..(n_p * dim)).map(|i| f32_to_bf16((i % 251) as f32 * 0.25)).collect();
+        let perm: Vec<i32> = (0..n_p as i32).rev().collect();
+        let d_src = ctx.alloc_device(src_rows.len() * 2).unwrap();
+        let d_perm = ctx.alloc_device(perm.len() * 4).unwrap();
+        let d_gath = ctx.alloc_device(src_rows.len() * 2).unwrap();
+        let d_shuf = ctx.alloc_device(src_rows.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_src.ptr(), src_rows.as_ptr() as *const u8, src_rows.len() * 2).unwrap();
+            stream.htod_async(d_perm.ptr(), perm.as_ptr() as *const u8, perm.len() * 4).unwrap();
+        }
+        mg.gather_rows_bf16(&stream, d_src.ptr(), d_perm.ptr(), d_gath.ptr(), n_p, n_p, dim).unwrap();
+        mg.pixel_shuffle_bf16(&stream, d_src.ptr(), d_shuf.ptr(), gh, gw, dim, ms).unwrap();
+        let mut got_gath = vec![0u16; src_rows.len()];
+        let mut got_shuf = vec![0u16; src_rows.len()];
+        unsafe {
+            stream.dtoh_async(got_gath.as_mut_ptr() as *mut u8, d_gath.ptr(), got_gath.len() * 2).unwrap();
+            stream.dtoh_async(got_shuf.as_mut_ptr() as *mut u8, d_shuf.ptr(), got_shuf.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for r in 0..n_p {
+            let sr = perm[r] as usize;
+            assert_eq!(&got_gath[r * dim..(r + 1) * dim], &src_rows[sr * dim..(sr + 1) * dim]);
+        }
+        let bw = gw / ms;
+        let f2 = ms * ms;
+        for br in 0..(gh / ms) {
+            for bc in 0..bw {
+                let tok = br * bw + bc;
+                for d in 0..dim {
+                    for ir in 0..ms {
+                        for ic in 0..ms {
+                            let s = ir * ms + ic;
+                            let sr = (br * ms + ir) * gw + (bc * ms + ic);
+                            assert_eq!(
+                                got_shuf[tok * dim * f2 + d * f2 + s],
+                                src_rows[sr * dim + d],
+                                "pixel_shuffle mismatch at tok={tok} d={d} s={s}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. rmsnorm_weightless_bf16 (in-place!)
+        let (nr, nd) = (5usize, 320usize);
+        let x_rn: Vec<u16> = (0..(nr * nd)).map(|_| f32_to_bf16(lcg(&mut seed) * 3.0)).collect();
+        let d_rn = ctx.alloc_device(x_rn.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_rn.ptr(), x_rn.as_ptr() as *const u8, x_rn.len() * 2).unwrap();
+        }
+        mg.rmsnorm_weightless_bf16(&stream, d_rn.ptr(), d_rn.ptr(), nr, nd, 1e-5).unwrap();
+        let mut got_rn = vec![0u16; x_rn.len()];
+        unsafe {
+            stream.dtoh_async(got_rn.as_mut_ptr() as *mut u8, d_rn.ptr(), got_rn.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut max_rn_err = 0.0f32;
+        for r in 0..nr {
+            let ms_v: f32 = (0..nd).map(|c| bf16_to_f32(x_rn[r * nd + c]).powi(2)).sum::<f32>() / nd as f32;
+            let inv = (ms_v + 1e-5).sqrt().recip();
+            for c in 0..nd {
+                let expect = bf16_to_f32(f32_to_bf16(bf16_to_f32(x_rn[r * nd + c]) * inv));
+                max_rn_err = max_rn_err.max((bf16_to_f32(got_rn[r * nd + c]) - expect).abs());
+            }
+        }
+        assert!(max_rn_err <= 2e-2, "rmsnorm_weightless max_err={max_rn_err}");
     }
 }

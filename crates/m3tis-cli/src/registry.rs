@@ -314,7 +314,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_kv_int8: false,
         default_ram_gib: 0.0,
         default_thinking: true,
-        supports_vision: false,
+        supports_vision: true,
         max_output_tokens: 32_768,
         max_ctx_ceiling: Some(1_048_576),
         pack_build_bytes: 0,
@@ -1697,5 +1697,6 @@ mod tests {
             Some("meta-models/Muse-Glimmer-1.5-30B-INT4-assistant")
         );
         assert_eq!(lookup_catalog("glimmer").map(|c| c.id), Some("muse-glimmer-1.5-30b"));
+        assert!(mg.supports_vision);
     }
 }

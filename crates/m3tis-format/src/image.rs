@@ -386,6 +386,26 @@ fn pil_cubic_weight(x: f64) -> f64 {
     }
 }
 
+#[inline]
+fn pil_sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        1.0
+    } else {
+        let px = x * std::f64::consts::PI;
+        px.sin() / px
+    }
+}
+
+#[inline]
+fn pil_lanczos_weight(x: f64) -> f64 {
+    // Truncated sinc with a = 3 (exact match to PIL.Image.Resampling.LANCZOS).
+    if (-3.0..3.0).contains(&x) {
+        pil_sinc(x) * pil_sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
+
 struct AxisCoeffs {
     bounds: Vec<(usize, usize)>, // (start_src, count)
     weights: Vec<i64>,           // PIL 8bpc fixed-point coefficients
@@ -393,10 +413,15 @@ struct AxisCoeffs {
     precision_bits: u32,
 }
 
-fn build_bicubic_axis(src_len: usize, dst_len: usize) -> AxisCoeffs {
+fn build_pil_axis(
+    src_len: usize,
+    dst_len: usize,
+    support_radius: f64,
+    weight_fn: fn(f64) -> f64,
+) -> AxisCoeffs {
     let scale = (src_len as f64) / (dst_len as f64);
     let filter_scale = scale.max(1.0);
-    let support = 2.0 * filter_scale;
+    let support = support_radius * filter_scale;
     let ksize = (support.ceil() as usize) * 2 + 1;
 
     let mut bounds = Vec::with_capacity(dst_len);
@@ -412,7 +437,7 @@ fn build_bicubic_axis(src_len: usize, dst_len: usize) -> AxisCoeffs {
         let mut sum = 0.0f64;
         for k in 0..count {
             let x = (xmin + k) as f64 + 0.5 - center;
-            let w = pil_cubic_weight(x / filter_scale);
+            let w = weight_fn(x / filter_scale);
             row[k] = w;
             sum += w;
         }
@@ -456,14 +481,14 @@ fn build_bicubic_axis(src_len: usize, dst_len: usize) -> AxisCoeffs {
     }
 }
 
-/// Separable PIL-exact RGB8 bicubic resize (`a = -0.5` with downscale antialiasing, fixed-point
-/// 8bpc coefficient rounding, and intermediate horizontal RGB8 clipping between passes).
-pub fn resize_rgb_bicubic(
+fn resize_rgb_pil(
     rgb: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    support_radius: f64,
+    weight_fn: fn(f64) -> f64,
 ) -> Vec<u8> {
     if src_w == dst_w && src_h == dst_h {
         return rgb.to_vec();
@@ -474,34 +499,43 @@ pub fn resize_rgb_bicubic(
     let dh = dst_h as usize;
 
     // Horizontal pass: [sh, sw, 3] -> [sh, dw, 3] (rounded & clipped to RGB8, matching PIL)
-    let hx = build_bicubic_axis(sw, dw);
-    let init_x = if hx.precision_bits > 0 { 1i64 << (hx.precision_bits - 1) } else { 0 };
-    let mut tmp = vec![0u8; sh * dw * 3];
-    for y in 0..sh {
-        let srow = &rgb[y * sw * 3..(y + 1) * sw * 3];
-        let drow = &mut tmp[y * dw * 3..(y + 1) * dw * 3];
-        for x in 0..dw {
-            let (xmin, cnt) = hx.bounds[x];
-            let wts = &hx.weights[x * hx.ksize..x * hx.ksize + cnt];
-            let mut r = init_x;
-            let mut g = init_x;
-            let mut b = init_x;
-            for k in 0..cnt {
-                let w = wts[k];
-                let p = (xmin + k) * 3;
-                r += (srow[p] as i64) * w;
-                g += (srow[p + 1] as i64) * w;
-                b += (srow[p + 2] as i64) * w;
+    let tmp = if sw == dw {
+        rgb.to_vec()
+    } else {
+        let hx = build_pil_axis(sw, dw, support_radius, weight_fn);
+        let init_x = if hx.precision_bits > 0 { 1i64 << (hx.precision_bits - 1) } else { 0 };
+        let mut buf = vec![0u8; sh * dw * 3];
+        for y in 0..sh {
+            let srow = &rgb[y * sw * 3..(y + 1) * sw * 3];
+            let drow = &mut buf[y * dw * 3..(y + 1) * dw * 3];
+            for x in 0..dw {
+                let (xmin, cnt) = hx.bounds[x];
+                let wts = &hx.weights[x * hx.ksize..x * hx.ksize + cnt];
+                let mut r = init_x;
+                let mut g = init_x;
+                let mut b = init_x;
+                for k in 0..cnt {
+                    let w = wts[k];
+                    let p = (xmin + k) * 3;
+                    r += (srow[p] as i64) * w;
+                    g += (srow[p + 1] as i64) * w;
+                    b += (srow[p + 2] as i64) * w;
+                }
+                let o = x * 3;
+                drow[o] = (r >> hx.precision_bits).clamp(0, 255) as u8;
+                drow[o + 1] = (g >> hx.precision_bits).clamp(0, 255) as u8;
+                drow[o + 2] = (b >> hx.precision_bits).clamp(0, 255) as u8;
             }
-            let o = x * 3;
-            drow[o] = (r >> hx.precision_bits).clamp(0, 255) as u8;
-            drow[o + 1] = (g >> hx.precision_bits).clamp(0, 255) as u8;
-            drow[o + 2] = (b >> hx.precision_bits).clamp(0, 255) as u8;
         }
+        buf
+    };
+
+    if sh == dh {
+        return tmp;
     }
 
     // Vertical pass: [sh, dw, 3] -> [dh, dw, 3] (RGB8)
-    let hy = build_bicubic_axis(sh, dh);
+    let hy = build_pil_axis(sh, dh, support_radius, weight_fn);
     let init_y = if hy.precision_bits > 0 { 1i64 << (hy.precision_bits - 1) } else { 0 };
     let mut out = vec![0u8; dh * dw * 3];
     for y in 0..dh {
@@ -526,6 +560,227 @@ pub fn resize_rgb_bicubic(
         }
     }
     out
+}
+
+/// Separable PIL-exact RGB8 bicubic resize (`a = -0.5` with downscale antialiasing, fixed-point
+/// 8bpc coefficient rounding, and intermediate horizontal RGB8 clipping between passes).
+pub fn resize_rgb_bicubic(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    resize_rgb_pil(rgb, src_w, src_h, dst_w, dst_h, 2.0, pil_cubic_weight)
+}
+
+/// Separable PIL-exact RGB8 Lanczos resize (`a = 3` truncated sinc with downscale antialiasing,
+/// fixed-point 8bpc coefficient rounding, and intermediate horizontal RGB8 clipping between passes).
+pub fn resize_rgb_lanczos(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    resize_rgb_pil(rgb, src_w, src_h, dst_w, dst_h, 3.0, pil_lanczos_weight)
+}
+
+// =================================================================================================
+// 1c. Muse-Glimmer Vision Preprocessing (`smart_resize` + PIL Lanczos + `[T, C, ph, pw]` patchify)
+// =================================================================================================
+
+/// Default normalization mean for `MuseGlimmerImageProcessor` (`[0.5, 0.5, 0.5]`).
+pub const MUSE_GLIMMER_IMAGE_MEAN: [f32; 3] = [0.5, 0.5, 0.5];
+/// Default normalization std for `MuseGlimmerImageProcessor` (`[0.5, 0.5, 0.5]`).
+pub const MUSE_GLIMMER_IMAGE_STD: [f32; 3] = [0.5, 0.5, 0.5];
+
+/// Preprocessed Muse-Glimmer image tensor + unmerged patch / merged token grid dimensions.
+#[derive(Debug, Clone)]
+pub struct MuseGlimmerPreprocessedImage {
+    /// Resized pixel height (`grid_h * patch_size`).
+    pub height: usize,
+    /// Resized pixel width (`grid_w * patch_size`).
+    pub width: usize,
+    /// Unmerged patch grid height (`height / patch_size`).
+    pub grid_h: usize,
+    /// Unmerged patch grid width (`width / patch_size`).
+    pub grid_w: usize,
+    /// Merged vision token count (`(grid_h / merge_size) * (grid_w / merge_size)`).
+    pub token_count: usize,
+    /// Flat row-major patch tensor `[grid_h * grid_w, temporal_patch_size * 3 * patch_size * patch_size]`
+    /// in `(temporal, channel, ph, pw)` layout, normalized by `(px * rescale_factor - mean) / std`.
+    pub pixel_values_patches: Vec<f32>,
+}
+
+/// Compute the Muse-Glimmer dynamic patch grid closest to the input aspect ratio under `max_tokens`.
+///
+/// Matches HuggingFace `MuseGlimmerImageProcessor` `smart_resize` except aspect-ratio ties
+/// deterministically prefer the larger token grid (matching `llama.cpp` instead of Python `set`
+/// hash order). Returns `(resized_height, resized_width)` in pixels (`merged_h * factor`,
+/// `merged_w * factor` where `factor = patch_size * merge_size`).
+pub fn muse_glimmer_smart_resize(
+    height: u32,
+    width: u32,
+    factor: u32,
+    max_tokens: u32,
+) -> Result<(u32, u32), String> {
+    if height == 0 || width == 0 || factor == 0 || max_tokens == 0 {
+        return Err(format!(
+            "invalid Muse-Glimmer smart_resize dims {width}x{height} factor={factor} max_tokens={max_tokens}"
+        ));
+    }
+    let f = factor as f64;
+    let max_t = max_tokens as f64;
+    let mut ideal_h = (height as f64) / f;
+    let mut ideal_w = (width as f64) / f;
+    let ratio = if ideal_h > 0.0 { ideal_w / ideal_h } else { 1.0 };
+    if ideal_h * ideal_w > max_t {
+        ideal_h = (max_t / ratio).sqrt();
+        ideal_w = ideal_h * ratio;
+    }
+
+    let mut cands: Vec<(u64, u64)> = Vec::with_capacity(4);
+    let hs = [ideal_h.floor().max(0.0) as u64, ideal_h.ceil().max(0.0) as u64];
+    let ws = [ideal_w.floor().max(0.0) as u64, ideal_w.ceil().max(0.0) as u64];
+    for ph in hs {
+        for pw in ws {
+            if ph >= 1
+                && pw >= 1
+                && ph.saturating_mul(pw) <= max_tokens as u64
+                && !cands.contains(&(ph, pw))
+            {
+                cands.push((ph, pw));
+            }
+        }
+    }
+    if cands.is_empty() {
+        let py_round = |x: f64| -> u64 {
+            let fl = x.floor();
+            let diff = x - fl;
+            let r = if (diff - 0.5).abs() < 1e-12 {
+                if (fl as i64) % 2 == 0 { fl } else { fl + 1.0 }
+            } else {
+                x.round()
+            };
+            r.max(1.0) as u64
+        };
+        let mut ph = py_round(ideal_h);
+        let mut pw = py_round(ideal_w);
+        if ph.saturating_mul(pw) > max_tokens as u64 {
+            if ph >= pw {
+                ph = (max_tokens as u64 / pw.max(1)).max(1);
+            } else {
+                pw = (max_tokens as u64 / ph.max(1)).max(1);
+            }
+        }
+        cands.push((ph, pw));
+    }
+    cands.sort_unstable();
+    let target_ratio = (height as f64) / (width as f64);
+    let mut best = cands[0];
+    let mut best_err = ((best.0 as f64) / (best.1 as f64) - target_ratio).abs();
+    for &(ph, pw) in &cands[1..] {
+        let err = ((ph as f64) / (pw as f64) - target_ratio).abs();
+        if err < best_err || (err == best_err && ph * pw > best.0 * best.1) {
+            best = (ph, pw);
+            best_err = err;
+        }
+    }
+    let out_h = u32::try_from(best.0)
+        .ok()
+        .and_then(|v| v.checked_mul(factor))
+        .ok_or_else(|| "Muse-Glimmer smart_resize height overflow".to_owned())?;
+    let out_w = u32::try_from(best.1)
+        .ok()
+        .and_then(|v| v.checked_mul(factor))
+        .ok_or_else(|| "Muse-Glimmer smart_resize width overflow".to_owned())?;
+    Ok((out_h, out_w))
+}
+
+/// Preprocess a decoded image for Muse-Glimmer ViT-G/14:
+/// RGBA -> white-composited RGB, `smart_resize` + PIL Lanczos resize, rescale/normalize, and
+/// patchify into `[grid_h * grid_w, temporal_patch_size * 3 * patch_size * patch_size]` with
+/// `(temporal, channel, ph, pw)` flat patch layout.
+#[allow(clippy::too_many_arguments)]
+pub fn preprocess_muse_glimmer_image(
+    img: &DecodedImage,
+    patch_size: u32,
+    merge_size: u32,
+    temporal_patch_size: u32,
+    max_image_tokens: u32,
+    rescale_factor: f32,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<MuseGlimmerPreprocessedImage, String> {
+    if patch_size == 0 || merge_size == 0 || temporal_patch_size == 0 {
+        return Err(format!(
+            "invalid Muse-Glimmer patch params patch={patch_size} merge={merge_size} temporal={temporal_patch_size}"
+        ));
+    }
+    if std.iter().any(|&s| !s.is_finite() || s == 0.0)
+        || mean.iter().any(|&m| !m.is_finite())
+        || !rescale_factor.is_finite()
+    {
+        return Err("invalid Muse-Glimmer normalization parameters".to_owned());
+    }
+    let factor = patch_size
+        .checked_mul(merge_size)
+        .ok_or_else(|| "patch_size * merge_size overflow".to_owned())?;
+    let (dst_h_u32, dst_w_u32) =
+        muse_glimmer_smart_resize(img.height(), img.width(), factor, max_image_tokens)?;
+    let rgb = img.to_rgb_on_white();
+    let resized = resize_rgb_lanczos(&rgb, img.width(), img.height(), dst_w_u32, dst_h_u32);
+
+    let dst_h = dst_h_u32 as usize;
+    let dst_w = dst_w_u32 as usize;
+    let ps = patch_size as usize;
+    let ms = merge_size as usize;
+    let tp = temporal_patch_size as usize;
+    let grid_h = dst_h / ps;
+    let grid_w = dst_w / ps;
+    let n_patches = grid_h * grid_w;
+    let token_count = (grid_h / ms) * (grid_w / ms);
+    let single_frame_dim = 3 * ps * ps;
+    let patch_dim = tp * single_frame_dim;
+
+    let inv_std = [1.0f32 / std[0], 1.0f32 / std[1], 1.0f32 / std[2]];
+    let mut patches = vec![0.0f32; n_patches * patch_dim];
+    for gh in 0..grid_h {
+        let y0 = gh * ps;
+        for gw in 0..grid_w {
+            let x0 = gw * ps;
+            let row_base = (gh * grid_w + gw) * patch_dim;
+            // Fill temporal slice 0 in `[channel, py, px]` order, then replicate across `1..tp`.
+            for c in 0..3usize {
+                let m = mean[c];
+                let is = inv_std[c];
+                let c_off = row_base + c * ps * ps;
+                for py in 0..ps {
+                    let src_row = (y0 + py) * dst_w + x0;
+                    let dst_row = c_off + py * ps;
+                    for px in 0..ps {
+                        let v = resized[(src_row + px) * 3 + c] as f32;
+                        patches[dst_row + px] = (v * rescale_factor - m) * is;
+                    }
+                }
+            }
+            for t in 1..tp {
+                let src_start = row_base;
+                let dst_start = row_base + t * single_frame_dim;
+                patches.copy_within(src_start..src_start + single_frame_dim, dst_start);
+            }
+        }
+    }
+
+    Ok(MuseGlimmerPreprocessedImage {
+        height: dst_h,
+        width: dst_w,
+        grid_h,
+        grid_w,
+        token_count,
+        pixel_values_patches: patches,
+    })
 }
 
 // =================================================================================================
@@ -2893,5 +3148,71 @@ mod tests {
             "100x56->108x56 dx=27 must match OpenCV 1/inv_scale: got {}",
             out_ramp[27 * 3]
         );
+    }
+
+    #[test]
+    fn muse_glimmer_smart_resize_lanczos_and_patchify_layout() {
+        // Exact Muse-Glimmer smart_resize cases (factor = 14 * 2 = 28, max = 4096),
+        // with deterministic higher-resolution tie-breaking on exact aspect ratio ties.
+        assert_eq!(muse_glimmer_smart_resize(42, 42, 28, 4096).unwrap(), (56, 56));
+        assert_eq!(muse_glimmer_smart_resize(100, 100, 28, 4096).unwrap(), (112, 112));
+        assert_eq!(muse_glimmer_smart_resize(1000, 500, 28, 4096).unwrap(), (1008, 504));
+        assert_eq!(muse_glimmer_smart_resize(1920, 1080, 28, 4096).unwrap(), (1932, 1092));
+        assert_eq!(muse_glimmer_smart_resize(4096, 4096, 28, 4096).unwrap(), (1792, 1792));
+        assert_eq!(muse_glimmer_smart_resize(10, 10, 28, 4096).unwrap(), (28, 28));
+        // Extreme aspect ratio still respects max_tokens cap
+        let (eh, ew) = muse_glimmer_smart_resize(16384, 1, 28, 4096).unwrap();
+        assert!((eh / 28) * (ew / 28) <= 4096);
+
+        // Constant color preserved exactly by Lanczos upscale & downscale
+        let mut solid = Vec::with_capacity(64 * 48 * 3);
+        for _ in 0..(64 * 48) {
+            solid.extend_from_slice(&[73, 149, 211]);
+        }
+        for px in resize_rgb_lanczos(&solid, 64, 48, 112, 56).chunks_exact(3) {
+            assert_eq!(px, &[73, 149, 211]);
+        }
+        for px in resize_rgb_lanczos(&solid, 64, 48, 28, 28).chunks_exact(3) {
+            assert_eq!(px, &[73, 149, 211]);
+        }
+
+        // Exact [temporal, channel, ph, pw] patch layout verification on 28x56 (grid 2x4 = 8 patches, 2 tokens)
+        let (w, h) = (56u32, 28u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = if y < 14 && x < 14 { 255 } else { 0 };
+                let g = if y >= 14 && x >= 42 { 255 } else { 0 };
+                let b = ((y * 4 + x) & 0xFF) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let img = DecodedImage::from_rgba(w, h, rgba, false).unwrap();
+        let prep = preprocess_muse_glimmer_image(
+            &img,
+            14,
+            2,
+            2,
+            4096,
+            1.0 / 255.0,
+            MUSE_GLIMMER_IMAGE_MEAN,
+            MUSE_GLIMMER_IMAGE_STD,
+        )
+        .unwrap();
+        assert_eq!((prep.height, prep.width, prep.grid_h, prep.grid_w, prep.token_count), (28, 56, 2, 4, 2));
+        assert_eq!(prep.pixel_values_patches.len(), 8 * 1176);
+
+        // Patch 0 (gh=0, gw=0): R=+1.0, G=-1.0 in BOTH temporal slice 0 (0..588) and slice 1 (588..1176)
+        let p0 = &prep.pixel_values_patches[0..1176];
+        assert_eq!(&p0[0..588], &p0[588..1176]);
+        assert!((p0[0] - 1.0).abs() < 1e-6); // t=0, c=0 (R), py=0, px=0
+        assert!((p0[196] - (-1.0)).abs() < 1e-6); // t=0, c=1 (G), py=0, px=0
+        // Patch 7 (gh=1, gw=3): R=-1.0, G=+1.0, B at (py=13, px=13) -> y=27, x=55 -> b = (27*4+55)=163
+        let p7 = &prep.pixel_values_patches[7 * 1176..8 * 1176];
+        assert_eq!(&p7[0..588], &p7[588..1176]);
+        assert!((p7[0] - (-1.0)).abs() < 1e-6);
+        assert!((p7[196] - 1.0).abs() < 1e-6);
+        let expect_b = (163.0f32 / 255.0 - 0.5) / 0.5;
+        assert!((p7[2 * 196 + 13 * 14 + 13] - expect_b).abs() < 1e-5);
     }
 }

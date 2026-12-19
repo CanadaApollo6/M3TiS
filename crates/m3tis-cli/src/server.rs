@@ -565,18 +565,12 @@ fn render_chat_segments_with_spans(
             enable_thinking,
             reasoning_effort,
         ),
-        ChatTemplateKind::MuseGlimmer => {
-            if has_images {
-                Err("Muse-Glimmer vision encoder (Phase 2) is not yet enabled in this build".to_owned())
-            } else {
-                format_muse_glimmer_messages_segments_with_spans(
-                    messages,
-                    tools,
-                    enable_thinking,
-                    reasoning_effort,
-                )
-            }
-        }
+        ChatTemplateKind::MuseGlimmer => format_muse_glimmer_messages_segments_with_spans(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        ),
     }
 }
 

@@ -4173,6 +4173,9 @@ pub fn format_muse_glimmer_messages_segments_with_spans(
 
     let (instructions, rest_start) = if let Some(m0) = messages.first() {
         if m0.role == "system" || m0.role == "developer" {
+            if m0.has_images() {
+                return Err(format!("{} message cannot contain images", m0.role));
+            }
             let rewritten = mg_esc(&m0.content)
                 .replace("Reasoning effort", "Reasoning strength")
                 .replace("Reasoning Effort", "Reasoning Strength")
@@ -4221,6 +4224,9 @@ pub fn format_muse_glimmer_messages_segments_with_spans(
 
         match msg.role.as_str() {
             "system" | "developer" => {
+                if msg.has_images() {
+                    return Err(format!("{} message cannot contain images", msg.role));
+                }
                 segs.push(PromptSegment::Text(format!("<|start|>{}<|message|>", msg.role)));
                 let body = mg_esc(&msg.content);
                 push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &body);
@@ -4243,9 +4249,11 @@ pub fn format_muse_glimmer_messages_segments_with_spans(
                                     push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &text_run);
                                     text_run.clear();
                                 }
+                                segs.push(PromptSegment::Text("<|image_start|>".to_owned()));
                                 segs.push(PromptSegment::ImagePlaceholder {
                                     image_idx: *image_idx,
                                 });
+                                segs.push(PromptSegment::Text("<|image_end|>".to_owned()));
                             }
                         }
                     }
@@ -4275,18 +4283,48 @@ pub fn format_muse_glimmer_messages_segments_with_spans(
                 segs.push(PromptSegment::Text("<|start|>".to_owned()));
                 push_mg_literal(&mut segs, &format!("tool {}", mg_esc_header(&tname)));
                 segs.push(PromptSegment::Text("<|message|>".to_owned()));
-                // Build and track the entire `<tool_output>...</tool_output>` block as one
-                // LiteralText segment so BPE merges match `chat_template.jinja` AND `cache_ops`
-                // drops never split across a BPE boundary between tag and body.
-                let full_tool_out = format!(
-                    "<tool_output name=\"{}\">\n{}\n</tool_output>",
-                    mg_esc_attr(&tname),
-                    mg_esc(&msg.content),
-                );
-                push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &full_tool_out);
+                if !msg.has_images() {
+                    // Build and track the entire `<tool_output>...</tool_output>` block as one
+                    // LiteralText segment so BPE merges match `chat_template.jinja` AND `cache_ops`
+                    // drops never split across a BPE boundary between tag and body.
+                    let full_tool_out = format!(
+                        "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                        mg_esc_attr(&tname),
+                        mg_esc(&msg.content),
+                    );
+                    push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &full_tool_out);
+                } else {
+                    let mut text_run = format!("<tool_output name=\"{}\">\n", mg_esc_attr(&tname));
+                    for part in &msg.content_parts {
+                        match part {
+                            ChatContentPart::Text(t) => text_run.push_str(&mg_esc(t)),
+                            ChatContentPart::Image(image_idx) => {
+                                if !text_run.is_empty() {
+                                    push_tracked_mg_literal(
+                                        &mut segs,
+                                        &mut spans,
+                                        orig_idx,
+                                        &text_run,
+                                    );
+                                    text_run.clear();
+                                }
+                                segs.push(PromptSegment::Text("<|image_start|>".to_owned()));
+                                segs.push(PromptSegment::ImagePlaceholder {
+                                    image_idx: *image_idx,
+                                });
+                                segs.push(PromptSegment::Text("<|image_end|>".to_owned()));
+                            }
+                        }
+                    }
+                    text_run.push_str("\n</tool_output>");
+                    push_tracked_mg_literal(&mut segs, &mut spans, orig_idx, &text_run);
+                }
                 segs.push(PromptSegment::Text("<|eot|>".to_owned()));
             }
             "assistant" => {
+                if msg.has_images() {
+                    return Err("assistant message cannot contain images".to_owned());
+                }
                 let mut has_reasoning = false;
                 if let Some(ref rc) = msg.reasoning_content {
                     if !rc.is_empty() {
@@ -6098,5 +6136,54 @@ mod tests {
             tool_call_id: None,
         }];
         assert!(format_muse_glimmer_messages_segments(&bad_role, &[], true, None).is_err());
+
+        // Multimodal: user and tool images emit `<|image_start|>` + `ImagePlaceholder` + `<|image_end|>`;
+        // system/assistant images are rejected.
+        let mm = vec![
+            RichChatMessage {
+                role: "user".to_owned(),
+                content: String::new(),
+                content_parts: vec![
+                    ChatContentPart::Image(0),
+                    ChatContentPart::Text("Describe this.".to_owned()),
+                ],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            RichChatMessage {
+                role: "tool".to_owned(),
+                content: String::new(),
+                content_parts: vec![
+                    ChatContentPart::Text("shot:".to_owned()),
+                    ChatContentPart::Image(1),
+                ],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: Some("shot_tool".to_owned()),
+            },
+        ];
+        let mm_segs = format_muse_glimmer_messages_segments(&mm, &[], true, None).unwrap();
+        let img0_pos = mm_segs
+            .iter()
+            .position(|s| matches!(s, PromptSegment::ImagePlaceholder { image_idx: 0 }))
+            .expect("missing image 0 placeholder");
+        assert_eq!(mm_segs[img0_pos - 1], PromptSegment::Text("<|image_start|>".to_owned()));
+        assert_eq!(mm_segs[img0_pos + 1], PromptSegment::Text("<|image_end|>".to_owned()));
+        let img1_pos = mm_segs
+            .iter()
+            .position(|s| matches!(s, PromptSegment::ImagePlaceholder { image_idx: 1 }))
+            .expect("missing image 1 placeholder");
+        assert_eq!(mm_segs[img1_pos - 1], PromptSegment::Text("<|image_start|>".to_owned()));
+        assert_eq!(mm_segs[img1_pos + 1], PromptSegment::Text("<|image_end|>".to_owned()));
+        let sys_img = vec![RichChatMessage {
+            role: "system".to_owned(),
+            content: String::new(),
+            content_parts: vec![ChatContentPart::Image(0)],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        assert!(format_muse_glimmer_messages_segments(&sys_img, &[], true, None).is_err());
     }
 }
