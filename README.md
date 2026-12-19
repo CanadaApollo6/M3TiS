@@ -2,7 +2,7 @@
 
 **M3TiS** is a zero-dependency Rust, C++, and CUDA inference engine for large sparse Mixture-of-Experts and dense hybrid language models on single-GPU consumer workstations. It treats GPU VRAM, pinned host RAM, and NVMe storage (`O_DIRECT` via dual Linux `io_uring` rings) as one exclusive 3-tier memory hierarchy — running **27B to 594B** models on a single **NVIDIA RTX 3090 (24 GiB)** with 64 GiB DDR5 and one NVMe SSD.
 
-- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 505 default tests (`compute-sanitizer` memcheck & racecheck clean)
+- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 4 ZeroLang-verified x86-64 leaves (`932` B in read-only `.text`) · 513 default tests (`compute-sanitizer` memcheck & racecheck clean)
 - **Full local stack** · OpenAI-compatible HTTP/SSE server (`m3tis serve`), interactive TUI + [Pi](https://pi.dev) launcher (`metis`), and an ACP v1 local coding agent (`m3tis acp` + `m3tis tool`)
 - **Long-context & multimodal** · On-demand `0 MiB`-idle vision (`Qwen3-VL`, `Inkling-2`, `Pixtral`, `Muse-Glimmer ViT-G/14`) with bounded host-RAM LRU vision caching, `B=2..8` shared-prefix batching, Split GPU+CPU DDR5 Cold-KV (`--kv-tier ddr5`, `0 MiB` cold VRAM), Block-Exit [Ark-GDN](https://github.com/CanadaApollo6/ark-gdn) V3/V4 + Selective Readers up to 256K (`M3TISPFX` v2 reload + TC prefill), StrataFlux-KV (`kvarn2`), MFlashKV NVMe offload, AKV cache engineering, SoloSpec self-speculation, DICE `temp>0` speculation, and HybridSpec dynamic verification
 
@@ -138,6 +138,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ### 4. Local Coding Agent (`m3tis acp`), Vision & Shared-Prefix Batching
 - **ACP v1 coding harness (`m3tis-acp`).** Runs local M3TiS models directly in ACP clients (such as T3 Code) with pinned `read_file`/`edit_file`/`multi_edit`/`write_file` tools, native diffs, image reads with 413 recovery, bounded background `bash` and persistent Python REPLs, full-fidelity code-mode MCP execution (`m3tis tool` over `$M3TIS_TOOL_SOCK`), immutable system-prefix summary compaction, rolling AKV drops, and `pidfd`-verified single-GPU daemon management.
 - **Native vision, LRU vision cache & `B=2..8` batching.** `Qwen3_5VisionModel` (3D interleaved M-RoPE), `Inkling2VisionModel`, `Pixtral`, and 50-layer single-pass batched `Muse-Glimmer ViT-G/14` stream ViT blocks layer-by-layer (`0 MiB` idle VRAM) with SHA-256 multimodal prefix keys. `m3tis serve` caches encoded `Arc<EncodedImage>` embeddings in a bounded `256 MiB` host-RAM LRU cache with intra-request deduplication (`0.0 ms` vision encode on repeat turns). Shared-prefix lockstep batching serves OpenAI `n=1..=8` and coalesces concurrent HTTP requests with zero retained idle VRAM.
+- **ZeroLang 0.13.0 verified x86-64 host leaves (`kernels/zero/`).** Four statically verified machine-code leaves (`json_scan_str`, `json_scan_escape`, `b64_decode_fast`, `rgba_to_rgb`; `932` B total, passing `zero lint`, `zero catalog validate`, and `zero catalog verify`) are SHA-256 + manifest-verified in `m3tis-format/build.rs`, embedded into read-only `.text` with non-executable `.note.GNU-stack` via `core::arch::global_asm!`, and called strictly within their verified contract bounds (with portable pure-Rust fallbacks on non-`linux-x86_64` or `M3TIS_DISABLE_ZERO_KERNELS=1`). Paired with row-major `resize_rgb_area_f32`, P-core release runs reach **38.0×** faster base64 decode (`21.53 → 0.567 ms`, `7.23 GB/s`), **26.9×** faster `json_quote` (`1.450 → 0.054 ms`, `10.41 GB/s`), **12.1×** faster RGBA→RGB (`2.573 → 0.212 ms`, `34.91 GB/s`), **4.37×** faster 567K JSON parse (`0.398 → 0.091 ms`), and **2.22×** faster end-to-end Pixtral preprocessing (`22.23 → 10.00 ms`).
 
 ---
 
@@ -151,7 +152,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ### Build & Test
 ```bash
 cargo build --release
-cargo test --workspace -- --test-threads=1   # 505 default tests (0 memcheck/racecheck hazards)
+cargo test --workspace -- --test-threads=1   # 513 default tests (0 memcheck/racecheck hazards)
 ```
 
 ### Pick, Pull & Serve
@@ -231,15 +232,15 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/m3tis-format` | `.m3tis` packs (`M3TISPK1`–`4`), `O_DIRECT` safetensors, PEFT LoRA, Ark-GDN v1/v2 & MoE Address Guardrail, zero-dep image codec, BPE tokenizer, JSON DOM, and chat/tool parsers. |
+| `crates/m3tis-format` | `.m3tis` packs (`M3TISPK1`–`4`), `O_DIRECT` safetensors, PEFT LoRA, Ark-GDN v1/v2 & MoE Address Guardrail, zero-dep image codec, BPE tokenizer, JSON DOM, chat/tool parsers, and ZeroLang leaf verification/bindings. |
 | `crates/m3tis-io` | Linux `io_uring` (`O_DIRECT`, `FS_NOCOW_FL`, `O_TMPFILE`, 256-SQE fixed buffers, `IoPriority`, `BoundedWriteRing`, `IORING_FEAT_EXT_ARG`, unwind-safe ring retirement). |
 | `crates/m3tis-cuda` | CUDA driver FFI (`libcuda.so`), CUDA Driver Graphs, mapped pinned memory, `tiered_kv` (`WHT-Q4`/`kvarn2`), `sparse_kv_pool`, `dice`, `ark_gdn`, `exl3_dense`, and `sm_86` cubins. |
 | `crates/m3tis-cache` | Exclusive 3-tier `VRAM ← RAM ← NVMe` expert pool, split slabs, sampled-LFU swap, AVX2 EXL3 fallback, `GlobalSparseKvPool` (MFlashKV), and `Ddr5KvPool` (Split GPU+CPU DDR5 Cold-KV). |
 | `crates/m3tis-models` | Eight engine modules (`glm53`, `qwen35_moe`, `dense_rope`, `qwen4_exp`, `inkling2`, `ernie55`, `mistral5`, `muse_glimmer`), DFlash/DSpark/SoloSpec/DICE/HybridSpec, on-demand vision, `M3TISPFX` v2, and `M3TISWGT` v1. |
 | `crates/m3tis-acp` | Local ACP v1 stdio coding-agent harness, pinned file tools, bash/Python REPL, code-mode MCP bridge, rolling AKV cache drops, and `pidfd` daemon manager. |
 | `crates/m3tis-cli` | `m3tis`/`metis` binary, 12-worker OpenAI HTTP/SSE server with `B=2..8` coalescing and LRU vision cache, catalog downloader/verifier, Pi integration, `pack`/`pack-v2`, and benchmarks. |
-| `kernels/` | 21 CUDA `.cu` files, 4 `.cuh` headers (`sm_86`), and 2 AVX2 C++20 files (`exl3_cpu.cpp`, `ddr5_kv_cpu.cpp`). |
-| `tools/` | `m3tis_pack.py`, `m3tis_bundle.py`, `m3tis_verify_hub.py`, `qwen4_exp_bench.py`, and `render_readme_charts.py`. |
+| `kernels/` | 21 CUDA `.cu` files, 4 `.cuh` headers (`sm_86`), 2 AVX2 C++20 files (`exl3_cpu.cpp`, `ddr5_kv_cpu.cpp`), and 4 ZeroLang 0.13.0 verified x86-64 leaf bundles (`kernels/zero/`). |
+| `tools/` | `m3tis_pack.py`, `m3tis_bundle.py`, `m3tis_verify_hub.py`, `build_zero_bundles.py`, `qwen4_exp_bench.py`, and `render_readme_charts.py`. |
 
 ---
 
@@ -270,6 +271,7 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
   - EXL3 trellis format & quantizer: [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3)
   - Async `io_uring` PLE n-gram design inspiration: [zengjiajun0623/seppia (`ple-aio`)](https://github.com/zengjiajun0623/seppia/tree/ple-aio)
   - Block-Exit Ark-GDN side-adapter distillation: [CanadaApollo6/ark-gdn](https://github.com/CanadaApollo6/ark-gdn)
+  - Formally verified x86-64 leaf bundles: [ZeroLang](https://zerolang.ai) ([vercel-labs/zerolang](https://github.com/vercel-labs/zerolang))
 
 ### Model, Drafter & Quantizer Credits
 Upstream weights, drafters, Pi adapters, and quantizations are courtesy of **Qwen**, **Meta Superintelligence Labs** (`Muse-Glimmer-1.5`), **Mistral AI**, **NVIDIA**, **Thinking Machines Lab** (`Inkling-2`), **Ornith AI**, **Zhipu AI** (`GLM-5.3`), **Baidu** (`ERNIE-5.5`), **turboderp**, **Mia-AiLab**, **JRamirez-UAB**, **davetha**, **orcarouter**, **incoai**, **RadixArk**, **harness-hub**, and **[Pi](https://pi.dev)**.
