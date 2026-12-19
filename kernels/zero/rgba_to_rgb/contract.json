@@ -1,0 +1,138 @@
+{
+  "schema": "zerolang-contract-v2",
+  "id": "m3tis/rgba_to_rgb",
+  "version": "0.1.0",
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-simd-v1",
+  "verification_mode": "self_verified",
+  "code_sha256": "sha256:4894d9db0aa2747c5757b985b084b916b5fcfe3c181b957f2d1480d5bce4b0f1",
+  "code_bytes": 167,
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "abi": {
+    "params": [
+      {
+        "reg": "rdi",
+        "name": "dst",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "scratch",
+          "arena",
+          "framebuf",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "param",
+          "reg": "rsi"
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "reg": "rsi",
+        "name": "dst_len",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 3072
+      },
+      {
+        "reg": "rdx",
+        "name": "src",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "scratch",
+          "arena",
+          "framebuf",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "mul",
+          "a": {
+            "op": "param",
+            "reg": "rcx"
+          },
+          "b": {
+            "op": "const",
+            "value": 4
+          }
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "reg": "rcx",
+        "name": "n_pixels",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 1024
+      }
+    ],
+    "returns": [],
+    "clobbers": [
+      "rax",
+      "r8",
+      "r9",
+      "r10",
+      "flags",
+      "xmm0",
+      "xmm1",
+      "xmm2"
+    ],
+    "preserves": [
+      "rbx",
+      "rcx",
+      "rdx",
+      "rsi",
+      "rdi",
+      "rbp",
+      "rsp",
+      "r11",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "xmm3",
+      "xmm4",
+      "xmm5",
+      "xmm6",
+      "xmm7",
+      "xmm8",
+      "xmm9",
+      "xmm10",
+      "xmm11",
+      "xmm12",
+      "xmm13",
+      "xmm14",
+      "xmm15"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 8
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "rdi",
+        "rdx"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "param",
+      "reg": "rcx"
+    }
+  }
+}

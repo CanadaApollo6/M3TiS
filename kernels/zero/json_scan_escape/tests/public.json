@@ -1,0 +1,32 @@
+{
+  "cases": [
+    {
+      "name": "empty",
+      "buf_hex": "0a",
+      "buf_offset": 0,
+      "len": 0,
+      "expected_rax": 0
+    },
+    {
+      "name": "newline_at_19",
+      "buf_hex": "616161616161616161616161616161616161610a78797a",
+      "buf_offset": 0,
+      "len": 23,
+      "expected_rax": 19
+    },
+    {
+      "name": "utf8_pass_ctrl_at_35",
+      "buf_hex": "78787878787878787878787878787878c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a909",
+      "buf_offset": 0,
+      "len": 35,
+      "expected_rax": 34
+    },
+    {
+      "name": "clean_32",
+      "buf_hex": "7e217e217e217e217e217e217e217e217e217e217e217e217e217e217e217e21",
+      "buf_offset": 0,
+      "len": 32,
+      "expected_rax": 32
+    }
+  ]
+}

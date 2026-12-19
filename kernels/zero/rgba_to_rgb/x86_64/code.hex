@@ -1,0 +1,50 @@
+0000: 31 c0                    ; xor    eax,eax
+0002: 45 31 c0                 ; xor    r8d,r8d
+0005: 48 83 f9 04              ; cmp    rcx,0x4
+0009: 72 65                    ; jb 0x70
+000b: 48 83 fe 0c              ; cmp    rsi,0xc
+000f: 72 5f                    ; jb 0x70
+0011: 49 b9 00 01 02 04 05     ; movabs r9,0x908060504020100
+0018: 06 08 09                 ; 
+001b: 66 49 0f 6e c9           ; movq   xmm1,r9
+0020: 49 b9 0a 0c 0d 0e 80     ; movabs r9,0x808080800e0d0c0a
+0027: 80 80 80                 ; 
+002a: 66 49 0f 6e d1           ; movq   xmm2,r9
+002f: 0f 16 ca                 ; movlhps xmm1,xmm2
+0032: 4c 8d 49 fc              ; lea    r9,[rcx-0x4]
+0036: 4c 8d 56 f4              ; lea    r10,[rsi-0xc]
+003a: 90                       ; nop
+003b: 90                       ; nop
+003c: 90                       ; nop
+003d: 90                       ; nop
+003e: 90                       ; nop
+003f: 90                       ; nop
+0040: 4c 39 c8                 ; cmp    rax,r9
+0043: 77 2b                    ; ja 0x70
+0045: 4d 39 d0                 ; cmp    r8,r10
+0048: 77 26                    ; ja 0x70
+004a: f3 0f 6f 04 82           ; movdqu xmm0,XMMWORD PTR [rdx+rax*4]
+004f: 66 0f 38 00 c1           ; pshufb xmm0,xmm1
+0054: 66 42 0f d6 04 07        ; movq   QWORD PTR [rdi+r8*1],xmm0
+005a: 66 0f 73 d8 08           ; psrldq xmm0,0x8
+005f: 66 42 0f 7e 44 07 08     ; movd   DWORD PTR [rdi+r8*1+0x8],xmm0
+0066: 48 83 c0 04              ; add    rax,0x4
+006a: 49 83 c0 0c              ; add    r8,0xc
+006e: eb d0                    ; jmp 0x40
+0070: 48 39 c8                 ; cmp    rax,rcx
+0073: 73 31                    ; jae 0xa6
+0075: 48 83 fe 03              ; cmp    rsi,0x3
+0079: 72 2b                    ; jb 0xa6
+007b: 4c 8d 56 fd              ; lea    r10,[rsi-0x3]
+007f: 90                       ; nop
+0080: 4d 39 d0                 ; cmp    r8,r10
+0083: 77 21                    ; ja 0xa6
+0085: 44 0f b7 0c 82           ; movzx  r9d,WORD PTR [rdx+rax*4]
+008a: 66 46 89 0c 07           ; mov    WORD PTR [rdi+r8*1],r9w
+008f: 44 0f b6 4c 82 02        ; movzx  r9d,BYTE PTR [rdx+rax*4+0x2]
+0095: 46 88 4c 07 02           ; mov    BYTE PTR [rdi+r8*1+0x2],r9b
+009a: 48 ff c0                 ; inc    rax
+009d: 49 83 c0 03              ; add    r8,0x3
+00a1: 48 39 c8                 ; cmp    rax,rcx
+00a4: 72 da                    ; jb 0x80
+00a6: c3                       ; ret

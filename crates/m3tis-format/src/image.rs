@@ -89,14 +89,7 @@ impl DecodedImage {
 
     /// Convert to tightly packed RGB8 by dropping alpha (matches `PIL.Image.convert("RGB")`).
     pub fn to_rgb(&self) -> Vec<u8> {
-        let n = (self.width as usize) * (self.height as usize);
-        let mut out = Vec::with_capacity(n * 3);
-        for px in self.rgba.chunks_exact(4) {
-            out.push(px[0]);
-            out.push(px[1]);
-            out.push(px[2]);
-        }
-        out
+        crate::zero_kernels::rgba_to_rgb_vec(&self.rgba)
     }
 
     /// Convert to tightly packed RGB8, compositing alpha onto a solid white `(255, 255, 255)`
@@ -202,13 +195,35 @@ pub fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
 /// Decode RFC 4648 base64 (standard or URL-safe, ignoring ASCII whitespace).
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let max_b64_chars = (MAX_IMAGE_FILE_BYTES / 3 + 2) * 4;
-    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).min(MAX_IMAGE_FILE_BYTES));
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 4).saturating_mul(3).min(MAX_IMAGE_FILE_BYTES));
     let mut buf = [0u8; 4];
     let mut n = 0usize;
     let mut seen_chars = 0usize;
     let mut pad = 0usize;
+    let mut i = 0usize;
 
-    for b in input.bytes() {
+    while i < bytes.len() {
+        if n == 0 && pad == 0 {
+            let max_quads = ((bytes.len() - i) / 4)
+                .min((MAX_IMAGE_FILE_BYTES - out.len()) / 3)
+                .min(max_b64_chars.saturating_sub(seen_chars) / 4);
+            if max_quads > 0 {
+                let decoded = crate::zero_kernels::b64_decode_fast_into_vec(
+                    &mut out,
+                    &bytes[i..i + max_quads * 4],
+                    max_quads,
+                );
+                if decoded > 0 {
+                    i += decoded * 4;
+                    seen_chars += decoded * 4;
+                    continue;
+                }
+            }
+        }
+
+        let b = bytes[i];
+        i += 1;
         if b.is_ascii_whitespace() {
             continue;
         }
@@ -890,39 +905,60 @@ pub fn resize_rgb_area_f32(
 
     let use_box = dst_w <= src_w && dst_h <= src_h;
 
-    // Horizontal pass: [src_h, src_w, 3] u8 -> [src_h, dst_w, 3] f32
-    let mut tmp = vec![0.0f32; src_h * dst_w * 3];
+    // Horizontal pass: [src_h, src_w, 3] u8 -> [src_h, dst_w, 3] f32 (precomputed taps, row-major).
+    let row_stride = dst_w * 3;
+    let mut tmp = vec![0.0f32; src_h * row_stride];
     if use_box {
         let scale_x = src_w as f64 / dst_w as f64;
+        let mut h_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(dst_w);
+        let mut h_weights: Vec<f64> = Vec::with_capacity(dst_w * 4);
         for dx in 0..dst_w {
             let x0 = dx as f64 * scale_x;
             let x1 = (dx + 1) as f64 * scale_x;
             let s0 = (x0.floor() as usize).min(src_w - 1);
             let s1 = (x1.ceil() as usize).min(src_w);
             let inv_area = 1.0 / (x1 - x0);
-            for y in 0..src_h {
-                let mut acc = [0.0f64; 3];
-                let row = y * src_w * 3;
-                for sx in s0..s1 {
-                    let lo = x0.max(sx as f64);
-                    let hi = x1.min((sx + 1) as f64);
-                    let w = (hi - lo) * inv_area;
-                    if w > 0.0 {
-                        let p = row + sx * 3;
-                        acc[0] += rgb[p] as f64 * w;
-                        acc[1] += rgb[p + 1] as f64 * w;
-                        acc[2] += rgb[p + 2] as f64 * w;
+            let w_off = h_weights.len();
+            let mut first_sx = s0;
+            let mut started = false;
+            for sx in s0..s1 {
+                let lo = x0.max(sx as f64);
+                let hi = x1.min((sx + 1) as f64);
+                let w = (hi - lo) * inv_area;
+                if w > 0.0 {
+                    if !started {
+                        first_sx = sx;
+                        started = true;
                     }
+                    h_weights.push(w);
                 }
-                let o = (y * dst_w + dx) * 3;
-                tmp[o] = acc[0] as f32;
-                tmp[o + 1] = acc[1] as f32;
-                tmp[o + 2] = acc[2] as f32;
+            }
+            h_spans.push((first_sx, w_off, h_weights.len() - w_off));
+        }
+        for y in 0..src_h {
+            let srow = &rgb[y * src_w * 3..(y + 1) * src_w * 3];
+            let drow = &mut tmp[y * row_stride..(y + 1) * row_stride];
+            for (dx, &(first_sx, w_off, w_cnt)) in h_spans.iter().enumerate() {
+                let mut acc0 = 0.0f64;
+                let mut acc1 = 0.0f64;
+                let mut acc2 = 0.0f64;
+                let wts = &h_weights[w_off..w_off + w_cnt];
+                for (k, &w) in wts.iter().enumerate() {
+                    let p = (first_sx + k) * 3;
+                    acc0 += srow[p] as f64 * w;
+                    acc1 += srow[p + 1] as f64 * w;
+                    acc2 += srow[p + 2] as f64 * w;
+                }
+                let o = dx * 3;
+                drow[o] = acc0 as f32;
+                drow[o + 1] = acc1 as f32;
+                drow[o + 2] = acc2 as f32;
             }
         }
     } else {
         let inv_scale_x = dst_w as f64 / src_w as f64;
         let scale_x = 1.0 / inv_scale_x;
+        let mut h_taps: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(dst_w);
         for dx in 0..dst_w {
             let mut sx = (dx as f64 * scale_x).floor() as isize;
             let mut fx = ((dx as f64 + 1.0) - (sx as f64 + 1.0) * inv_scale_x) as f32;
@@ -936,21 +972,22 @@ pub fn resize_rgb_area_f32(
             }
             let sx0 = sx as usize;
             let sx1 = (sx0 + 1).min(src_w - 1);
-            let w0 = 1.0f32 - fx;
-            let w1 = fx;
-            for y in 0..src_h {
-                let p0 = (y * src_w + sx0) * 3;
-                let p1 = (y * src_w + sx1) * 3;
-                let o = (y * dst_w + dx) * 3;
-                tmp[o] = rgb[p0] as f32 * w0 + rgb[p1] as f32 * w1;
-                tmp[o + 1] = rgb[p0 + 1] as f32 * w0 + rgb[p1 + 1] as f32 * w1;
-                tmp[o + 2] = rgb[p0 + 2] as f32 * w0 + rgb[p1 + 2] as f32 * w1;
+            h_taps.push((sx0 * 3, sx1 * 3, 1.0f32 - fx, fx));
+        }
+        for y in 0..src_h {
+            let srow = &rgb[y * src_w * 3..(y + 1) * src_w * 3];
+            let drow = &mut tmp[y * row_stride..(y + 1) * row_stride];
+            for (dx, &(p0, p1, w0, w1)) in h_taps.iter().enumerate() {
+                let o = dx * 3;
+                drow[o] = srow[p0] as f32 * w0 + srow[p1] as f32 * w1;
+                drow[o + 1] = srow[p0 + 1] as f32 * w0 + srow[p1 + 1] as f32 * w1;
+                drow[o + 2] = srow[p0 + 2] as f32 * w0 + srow[p1 + 2] as f32 * w1;
             }
         }
     }
 
-    // Vertical pass: [src_h, dst_w, 3] f32 -> [dst_h, dst_w, 3] f32
-    let mut out = vec![0.0f32; dst_h * dst_w * 3];
+    // Vertical pass: [src_h, dst_w, 3] f32 -> [dst_h, dst_w, 3] f32 (row-major auto-vectorized SSE2).
+    let mut out = vec![0.0f32; dst_h * row_stride];
     if use_box {
         let scale_y = src_h as f64 / dst_h as f64;
         for dy in 0..dst_h {
@@ -959,23 +996,17 @@ pub fn resize_rgb_area_f32(
             let s0 = (y0.floor() as usize).min(src_h - 1);
             let s1 = (y1.ceil() as usize).min(src_h);
             let inv_area = 1.0 / (y1 - y0);
-            for dx in 0..dst_w {
-                let mut acc = [0.0f64; 3];
-                for sy in s0..s1 {
-                    let lo = y0.max(sy as f64);
-                    let hi = y1.min((sy + 1) as f64);
-                    let w = (hi - lo) * inv_area;
-                    if w > 0.0 {
-                        let p = (sy * dst_w + dx) * 3;
-                        acc[0] += tmp[p] as f64 * w;
-                        acc[1] += tmp[p + 1] as f64 * w;
-                        acc[2] += tmp[p + 2] as f64 * w;
+            let orow = &mut out[dy * row_stride..(dy + 1) * row_stride];
+            for sy in s0..s1 {
+                let lo = y0.max(sy as f64);
+                let hi = y1.min((sy + 1) as f64);
+                let w = ((hi - lo) * inv_area) as f32;
+                if w > 0.0 {
+                    let srow = &tmp[sy * row_stride..(sy + 1) * row_stride];
+                    for (d, &s) in orow.iter_mut().zip(srow.iter()) {
+                        *d += s * w;
                     }
                 }
-                let o = (dy * dst_w + dx) * 3;
-                out[o] = acc[0] as f32;
-                out[o + 1] = acc[1] as f32;
-                out[o + 2] = acc[2] as f32;
             }
         }
     } else {
@@ -996,13 +1027,11 @@ pub fn resize_rgb_area_f32(
             let sy1 = (sy0 + 1).min(src_h - 1);
             let w0 = 1.0f32 - fy;
             let w1 = fy;
-            for dx in 0..dst_w {
-                let p0 = (sy0 * dst_w + dx) * 3;
-                let p1 = (sy1 * dst_w + dx) * 3;
-                let o = (dy * dst_w + dx) * 3;
-                out[o] = tmp[p0] * w0 + tmp[p1] * w1;
-                out[o + 1] = tmp[p0 + 1] * w0 + tmp[p1 + 1] * w1;
-                out[o + 2] = tmp[p0 + 2] * w0 + tmp[p1 + 2] * w1;
+            let orow = &mut out[dy * row_stride..(dy + 1) * row_stride];
+            let srow0 = &tmp[sy0 * row_stride..(sy0 + 1) * row_stride];
+            let srow1 = &tmp[sy1 * row_stride..(sy1 + 1) * row_stride];
+            for ((d, &s0), &s1) in orow.iter_mut().zip(srow0.iter()).zip(srow1.iter()) {
+                *d = s0 * w0 + s1 * w1;
             }
         }
     }

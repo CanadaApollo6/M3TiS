@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/rgba_to_rgb",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:8b34e3d5c4d3a0d4c29c9f3ec1925f75a0db4e277d928c9be5f7be2a2d0aa722",
+    "intent.md": "sha256:65dc3c93c46f60dab6adf851eb6255f66a8a5ce38c587258b3bc1f1981e989cf",
+    "tests/public.json": "sha256:d04f0097ab618de763cee5d1bf975ca94b0548d68f37829bd02268e04cf4f43f",
+    "x86_64/code.bin": "sha256:4894d9db0aa2747c5757b985b084b916b5fcfe3c181b957f2d1480d5bce4b0f1",
+    "x86_64/code.hex": "sha256:2e4f926ca65a3266c3e39b15767545890b90a0133fc433cdb7beab80731236b9",
+    "x86_64/convention.md": "sha256:1777cb599aa01e73b753664931f7d7dbeb9d7366ca564a2450fb2bf82844b196",
+    "x86_64/proof-card.md": "sha256:f9aee0247149a5b18d120b4f94ee83a392704bc5b069054e38e56d5f62a4745a"
+  },
+  "bundle_digest": "sha256:e0e00ef662ed3a7cbaf0c24cef93f98a175dea8df450481878ccecc7a3b32aef"
+}

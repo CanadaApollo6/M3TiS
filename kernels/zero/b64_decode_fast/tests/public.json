@@ -1,0 +1,21 @@
+{
+  "cases": [
+    {
+      "name": "zero_quads",
+      "n_quads": 0,
+      "expected_rax": 0
+    },
+    {
+      "name": "hello_world_3_quads",
+      "src_ascii": "SGVsbG8sIFdv",
+      "expected_dst_ascii": "Hello, Wo",
+      "expected_rax": 3
+    },
+    {
+      "name": "stops_at_padding",
+      "src_ascii": "SGVsIQ==",
+      "expected_dst_ascii": "Hel",
+      "expected_rax": 1
+    }
+  ]
+}

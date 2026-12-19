@@ -232,19 +232,43 @@ fn write_json_num(n: f64, out: &mut String) {
 }
 
 pub fn json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let run = crate::zero_kernels::json_scan_escape(&bytes[pos..]);
+        if run > 0 {
+            out.push_str(&s[pos..pos + run]);
+            pos += run;
+            if pos >= bytes.len() {
+                break;
+            }
+        }
+        let b = bytes[pos];
+        pos += 1;
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            c if c < 0x20 => {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(c >> 4) as usize],
+                    HEX[(c & 0x0f) as usize],
+                ];
+                // SAFETY: `esc` contains only ASCII bytes.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(&esc) });
+            }
+            _ => unreachable!("json_scan_escape only stops at '\"', '\\\\', or < 0x20"),
         }
     }
     out.push('"');
@@ -375,7 +399,27 @@ fn parse_str(b: &[u8], pos: &mut usize) -> Result<String, String> {
         return Err(format!("expected '\"' at {}", *pos));
     }
     *pos += 1;
-    let mut out = String::new();
+
+    // Fast path: plain ASCII string with no escapes or multi-byte UTF-8 (99%+ of JSON strings).
+    let first_run = crate::zero_kernels::json_scan_str(&b[*pos..]);
+    if *pos + first_run < b.len() && b[*pos + first_run] == b'"' {
+        let slice = &b[*pos..*pos + first_run];
+        debug_assert!(slice.iter().all(|&x| x < 0x80));
+        // SAFETY: `json_scan_str` stops at any byte `>= 0x80`, so `slice` is strictly 7-bit ASCII.
+        let s = unsafe { std::str::from_utf8_unchecked(slice) }.to_owned();
+        *pos += first_run + 1;
+        return Ok(s);
+    }
+
+    let mut out = String::with_capacity(first_run + 16);
+    if first_run > 0 {
+        let slice = &b[*pos..*pos + first_run];
+        debug_assert!(slice.iter().all(|&x| x < 0x80));
+        // SAFETY: `json_scan_str` stops at any byte `>= 0x80`, so `slice` is strictly 7-bit ASCII.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(slice) });
+        *pos += first_run;
+    }
+
     while *pos < b.len() {
         let c = b[*pos];
         *pos += 1;
@@ -425,7 +469,20 @@ fn parse_str(b: &[u8], pos: &mut usize) -> Result<String, String> {
                 other => out.push(other as char),
             }
         } else if c < 0x80 {
-            out.push(c as char);
+            let start = *pos - 1;
+            let run = if b
+                .get(*pos)
+                .is_some_and(|&n| n < 0x80 && n != b'"' && n != b'\\')
+            {
+                1 + crate::zero_kernels::json_scan_str(&b[*pos..])
+            } else {
+                1
+            };
+            let slice = &b[start..start + run];
+            debug_assert!(slice.iter().all(|&x| x < 0x80));
+            // SAFETY: `c < 0x80` and `json_scan_str` stops at any byte `>= 0x80`.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(slice) });
+            *pos = start + run;
         } else {
             let s0 = *pos - 1;
             let mut len = 1;

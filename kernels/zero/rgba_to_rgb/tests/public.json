@@ -1,0 +1,14 @@
+{
+  "cases": [
+    {
+      "name": "zero_pixels",
+      "n_pixels": 0
+    },
+    {
+      "name": "five_pixels",
+      "n_pixels": 5,
+      "src_hex": "010203ff040506fe070809fd0a0b0cfc0d0e0ffb",
+      "expected_dst_hex": "0102030405060708090a0b0c0d0e0f"
+    }
+  ]
+}

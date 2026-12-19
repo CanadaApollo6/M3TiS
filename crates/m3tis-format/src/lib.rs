@@ -23,6 +23,7 @@ pub mod lora;
 pub mod moe_guardrail;
 pub mod safetensors;
 pub mod tokenizer;
+mod zero_kernels;
 
 pub const SECTOR_BYTES: usize = 4096;
 pub const MAGIC_V1: &[u8; 8] = b"M3TISPK1";
